@@ -1,0 +1,17 @@
+[package]
+name = "harmony-crypto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+harmony-core-types.workspace = true
+openmls = "=0.8.1"
+openmls_basic_credential = "=0.5.0"
+openmls_rust_crypto = "=0.5.1"
+thiserror.workspace = true
+# TODO(integration): `cargo add openmls openmls_rust_crypto`.
+# If you switch the channel model to Signal Sender Keys instead of MLS, this is
+# the ONLY crate that should need to change. See CLAUDE.md.

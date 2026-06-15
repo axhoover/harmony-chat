@@ -1,0 +1,9 @@
+/target
+**/*.rs.bk
+.DS_Store
+.env
+*.db
+*.redb
+# NOTE: this is an application, so DO commit Cargo.lock (do not ignore it).
+# Override a global ignore of *.lock (~/.gitignore_global) so it gets committed.
+!Cargo.lock

@@ -1,0 +1,18 @@
+[package]
+name = "harmony-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "harmony"
+path = "src/main.rs"
+
+[dependencies]
+harmony-core-types.workspace = true
+harmony-engine.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+# TODO(integration): `cargo add eframe egui` for the Discord-like feed UI.

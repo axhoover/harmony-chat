@@ -1,0 +1,35 @@
+[package]
+name = "harmony-identity"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+harmony-core-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+# envelope encryption / signing
+argon2 = "0.5.3"                                                      # Argon2id KDF (password factor KEK)
+chacha20poly1305 = "0.10.1"                                           # XChaCha20-Poly1305 AEAD (DEK + key wrap)
+ed25519-dalek = { version = "2.2.0", features = ["rand_core", "zeroize"] }
+hkdf = "0.12.4"                                                       # HKDF-SHA256 (passkey factor KEK)
+rand_core = { version = "0.6.4", features = ["getrandom"] }          # OsRng (matches dalek/aead's rand_core)
+sha2 = "0.10.9"
+zeroize = { version = "1.9.0", features = ["derive"] }
+
+directories = "6.0.0"                                                # default app-data keystore path
+
+# TODO(integration): the real passkey factor needs a WebAuthn PRF / CTAP2
+# `hmac-secret` evaluator wired behind the `PrfEvaluator` trait (see src/prf.rs).
+# The OS platform authenticator (Touch ID / Windows Hello) is the production
+# path; `passkey-rs`'s software authenticator (which DOES expose `hmac-secret`
+# via `HmacSecretConfig`) can back it for dev/integration. Neither is pulled in
+# yet — kept out of the build until that work lands (heavy dep; not unit-testable
+# without hardware). The envelope/wrapping logic is fully tested via the trait.
+
+[dev-dependencies]
+tempfile = "3.27.0"

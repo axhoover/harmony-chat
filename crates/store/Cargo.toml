@@ -1,0 +1,13 @@
+[package]
+name = "harmony-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+harmony-core-types.workspace = true
+thiserror.workspace = true
+# TODO(integration): pick a backend — `cargo add redb` (pure Rust, embedded)
+# or `cargo add rusqlite` (SQLite).

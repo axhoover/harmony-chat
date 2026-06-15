@@ -1,0 +1,38 @@
+[workspace]
+resolver = "2"
+members = ["crates/*", "xtask"]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/axhoover/harmony-chat"
+publish = false
+
+[workspace.dependencies]
+# --- stable foundation (broad version reqs are fine here) ---
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# --- internal crates ---
+harmony-core-types = { path = "crates/core-types" }
+harmony-identity   = { path = "crates/identity" }
+harmony-crypto     = { path = "crates/crypto" }
+harmony-ordering   = { path = "crates/ordering" }
+harmony-transport  = { path = "crates/transport" }
+harmony-relay      = { path = "crates/relay" }
+harmony-store      = { path = "crates/store" }
+harmony-engine     = { path = "crates/engine" }
+
+# --- heavy / fast-moving integrations ---
+# Add these PER CRATE with `cargo add` so you pin the real current versions.
+# See CLAUDE.md "Dependency policy". DO NOT guess versions for these:
+#   iroh, iroh-gossip, iroh-blobs   -> crates/transport  (1.0-rc, pin EXACT)
+#   openmls, openmls_rust_crypto    -> crates/crypto
+#   webauthn-rs / passkey           -> crates/identity
+#   redb (or rusqlite)              -> crates/store
+#   eframe, egui                    -> crates/app
