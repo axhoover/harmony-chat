@@ -1,33 +1,563 @@
 //! Peer-to-peer transport over iroh.
 //!
-//! Responsibilities:
-//!   * an iroh `Endpoint`: dial peers by `EndpointId` (QUIC + hole-punching,
-//!     relay-assisted fallback).
-//!   * channel broadcast via `iroh-gossip` (a pub-sub overlay per channel
-//!     topic).
-//!   * blob transfer via `iroh-blobs` (BLAKE3 content-addressed) for files,
-//!     images, custom emoji and avatars — roadmap features.
+//! This crate moves **opaque frames** between peers. A frame is whatever
+//! `harmony-crypto` hands us (already-encrypted MLS bytes); transport never
+//! looks inside it, never sees plaintext, and never touches an OpenMLS type —
+//! the same boundary discipline `harmony-crypto` keeps with OpenMLS. Everything
+//! that crosses this crate's public surface is plain bytes plus addressing.
 //!
-//! The `Transport` trait exists so `harmony-engine` can be driven by an
-//! in-memory fake in tests, with no real network. See CLAUDE.md.
+//! # Model
+//! - A channel maps to exactly one [`iroh_gossip`] topic. The 32-byte
+//!   [`TopicId`] is derived deterministically from the [`ChannelId`] string (see
+//!   [`channel_topic`]) so every peer that joins `"general"` lands on the same
+//!   topic with no coordination.
+//! - An iroh [`Endpoint`] provides QUIC connectivity; [`iroh_gossip`] runs a
+//!   pub-sub broadcast tree on top of it. Subscribing to a topic yields a
+//!   sender + a stream of inbound messages, which we fan into a single
+//!   [`Transport::subscribe`] receiver tagged by channel.
+//!
+//! # Two keys, kept separate (read this before touching identity)
+//! The iroh endpoint keypair is a **transport-layer** key. It is NOT the
+//! messaging identity (the MLS credential / harmony [`IdentityId`]). Trust comes
+//! from MLS at the message layer, never from iroh's authenticated endpoint id.
+//! We deliberately do not bind the two here: [`IrohTransport::spawn`] takes a
+//! caller-provided endpoint secret key or makes an ephemeral one, and
+//! [`IncomingFrame::sender`] is a transport id that a higher layer reconciles
+//! against the real author inside the decrypted frame. Binding the endpoint key
+//! to an identity is a later design decision; do not shortcut it.
+//!
+//! [`IdentityId`]: harmony_core_types::IdentityId
+//!
+//! # Scope of this milestone (deferred work is flagged with TODOs)
+//! - Manual bootstrap only: peers exchange [`PeerAddr`] out of band. Real
+//!   discovery is a later milestone.
+//! - Relays are disabled; connectivity is direct. Relay/hole-punch config later.
+//! - No store-and-forward, no offline buffering, no engine wiring. This crate
+//!   only ships frames between peers that are online together.
 
+use std::collections::HashMap;
+use std::future::Future;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use bytes::Bytes;
+use futures_lite::StreamExt;
 use harmony_core_types::ChannelId;
+use iroh::address_lookup::MemoryLookup;
+use iroh::endpoint::presets;
+use iroh::protocol::Router;
+use iroh::{Endpoint, EndpointAddr, PublicKey, RelayMode, RelayUrl, SecretKey};
+use iroh_gossip::api::{Event, GossipSender};
+use iroh_gossip::net::Gossip;
+use iroh_gossip::proto::TopicId;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use tokio::sync::{mpsc, watch};
 
+/// Buffer for the aggregate inbound-frame channel handed out by
+/// [`Transport::subscribe`]. Frames are dropped from gossip (not from us) if a
+/// slow consumer lets this fill, so keep it generously sized.
+const INBOUND_CAPACITY: usize = 1024;
+
+/// Domain-separation prefix for [`channel_topic`]. Keeps channel topic ids from
+/// ever colliding with other BLAKE3 uses in the workspace (e.g. message ids in
+/// `core-types`). Bump the version suffix if the derivation ever changes.
+const TOPIC_DOMAIN: &[u8] = b"harmony-channel-topic:v1\0";
+
+/// A library error wrapped behind one of [`TransportError`]'s typed categories.
+///
+/// We box the underlying iroh/gossip error as a `dyn Error` source rather than
+/// re-exporting concrete iroh types: no raw iroh type crosses this crate's
+/// public boundary, but the original message is still preserved in the error
+/// chain for logs.
+type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
+
+/// Errors surfaced at the transport boundary.
 #[derive(Debug, Error)]
 pub enum TransportError {
+    /// The transport has not been started (or is no longer usable).
     #[error("transport not started")]
     NotStarted,
+    /// Broadcast was attempted on a channel whose topic was never joined.
     #[error("gossip topic for channel {0:?} not joined")]
     NotJoined(ChannelId),
+    /// Building or binding the iroh endpoint failed.
+    #[error("failed to bind iroh endpoint")]
+    Bind(#[source] BoxError),
+    /// A peer address could not be turned into something dialable (bad endpoint
+    /// public-key bytes or relay url).
+    #[error("failed to set up peer connection")]
+    Connect(#[source] BoxError),
+    /// The gossip layer (subscribe / broadcast / receive) failed.
+    #[error("gossip error")]
+    Gossip(#[source] BoxError),
+    /// An underlying I/O error.
+    #[error("transport io error")]
+    Io(#[from] std::io::Error),
 }
 
-/// Abstract transport. Real impl wraps iroh; test impl is in-memory.
+/// Out-of-band addressing for a peer, so two peers can find each other before
+/// any discovery service exists.
+///
+/// This is the iroh endpoint's address: its public-key bytes plus the direct
+/// socket addresses (and optionally a relay url) it can be reached at. It is
+/// serde-serializable so it can be copy-pasted / shared by any side channel.
+///
+/// Note `endpoint_pubkey` is the **transport** key, not a messaging identity —
+/// see the crate-level docs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerAddr {
+    /// Raw iroh endpoint public-key bytes (the `EndpointId`).
+    pub endpoint_pubkey: [u8; 32],
+    /// Direct socket addresses the endpoint is bound to / reachable at.
+    pub direct_addrs: Vec<SocketAddr>,
+    /// Optional home-relay url. `None` while relays are disabled (this
+    /// milestone); reserved for when relay-assisted connectivity lands.
+    pub relay_url: Option<String>,
+}
+
+impl PeerAddr {
+    /// Build a dialable iroh [`EndpointAddr`] from this address.
+    fn to_endpoint_addr(&self) -> Result<EndpointAddr, TransportError> {
+        let id = PublicKey::from_bytes(&self.endpoint_pubkey)
+            .map_err(|e| TransportError::Connect(Box::new(e)))?;
+        let mut addr = EndpointAddr::new(id);
+        for socket_addr in &self.direct_addrs {
+            addr = addr.with_ip_addr(*socket_addr);
+        }
+        if let Some(url) = &self.relay_url {
+            let relay: RelayUrl = url
+                .parse()
+                .map_err(|e| TransportError::Connect(Box::new(e)))?;
+            addr = addr.with_relay_url(relay);
+        }
+        Ok(addr)
+    }
+}
+
+/// An inbound opaque frame, tagged with the channel it arrived on and the
+/// transport-level sender.
+///
+/// `sender` is the raw iroh endpoint public-key bytes of the **delivering
+/// neighbor** in the gossip mesh. In a direct (single-hop) swarm that is the
+/// original broadcaster; across multiple hops it is whichever neighbor relayed
+/// the message to us, NOT necessarily the author. This transport id is distinct
+/// from the messaging [`IdentityId`]; the authoritative author lives inside the
+/// (still-encrypted) `bytes` and is verified at the MLS layer. Do not treat
+/// `sender` as authentication.
+///
+/// [`IdentityId`]: harmony_core_types::IdentityId
+#[derive(Clone, Debug)]
+pub struct IncomingFrame {
+    /// Channel (gossip topic) the frame arrived on.
+    pub channel: ChannelId,
+    /// Raw iroh endpoint public-key bytes of the delivering neighbor.
+    pub sender: [u8; 32],
+    /// The opaque frame payload, exactly as broadcast.
+    pub bytes: Vec<u8>,
+}
+
+/// Abstract transport. The real impl ([`IrohTransport`]) wraps iroh; a future
+/// in-memory fake can implement this trait so `harmony-engine` is testable with
+/// no network.
 pub trait Transport {
     /// Broadcast an opaque (already-encrypted) frame to a channel's overlay.
     fn broadcast(
         &self,
         channel: &ChannelId,
         frame: Vec<u8>,
-    ) -> impl std::future::Future<Output = Result<(), TransportError>> + Send;
+    ) -> impl Future<Output = Result<(), TransportError>> + Send;
+
+    /// Take the single aggregate stream of inbound frames across all joined
+    /// channels.
+    ///
+    /// This is single-consumer: the receiver is handed out once. Calling it
+    /// again returns an already-closed receiver (it never panics) — hold on to
+    /// the first one.
+    fn subscribe(&self) -> mpsc::Receiver<IncomingFrame>;
+}
+
+/// Per-channel state we keep after joining its gossip topic.
+struct ChannelState {
+    /// Sender half of the gossip topic, used by [`Transport::broadcast`].
+    sender: GossipSender,
+    /// Flips to `true` once the topic has at least one neighbor. Lets callers
+    /// await connectivity (see [`IrohTransport::wait_joined`]) instead of
+    /// sleeping before a first broadcast.
+    joined: watch::Receiver<bool>,
+}
+
+/// iroh-backed [`Transport`].
+///
+/// Holds the endpoint, the gossip handle, and a [`Router`] that accepts inbound
+/// gossip connections. Each joined channel runs a background task that drains
+/// that topic's gossip stream into the shared inbound channel.
+pub struct IrohTransport {
+    endpoint: Endpoint,
+    gossip: Gossip,
+    /// Kept alive so the accept loop keeps running; dropping it stops accepting
+    /// inbound gossip connections.
+    _router: Router,
+    /// Manual address book: bootstrap peers are added here so gossip can resolve
+    /// their endpoint ids to dialable addresses (no discovery service yet).
+    lookup: MemoryLookup,
+    inbound_tx: mpsc::Sender<IncomingFrame>,
+    inbound_rx: Mutex<Option<mpsc::Receiver<IncomingFrame>>>,
+    channels: Mutex<HashMap<ChannelId, ChannelState>>,
+}
+
+impl IrohTransport {
+    /// Build the endpoint + gossip and start accepting connections.
+    ///
+    /// `secret_key` is the iroh **endpoint** (transport) secret key as raw
+    /// bytes; pass `None` for an ephemeral key. This is NOT the messaging
+    /// identity key (see crate docs).
+    ///
+    /// The endpoint binds to IPv4 loopback with relays disabled. That matches
+    /// this milestone's capabilities exactly (manual bootstrap over direct
+    /// addresses, no relay, no discovery) and keeps tests offline.
+    /// TODO(transport): production binding (all interfaces), relay-assisted
+    /// connectivity, and a real discovery service are later milestones.
+    pub async fn spawn(secret_key: Option<[u8; 32]>) -> Result<Self, TransportError> {
+        let secret_key = match secret_key {
+            Some(bytes) => SecretKey::from_bytes(&bytes),
+            None => SecretKey::generate(),
+        };
+
+        let endpoint = Endpoint::builder(presets::Minimal)
+            .secret_key(secret_key)
+            .relay_mode(RelayMode::Disabled)
+            .bind_addr((Ipv4Addr::LOCALHOST, 0))
+            .map_err(|e| TransportError::Bind(Box::new(e)))?
+            .bind()
+            .await
+            .map_err(|e| TransportError::Bind(Box::new(e)))?;
+
+        // Register a manual address book on the endpoint and keep a handle so
+        // join_channel can teach it about bootstrap peers later.
+        let lookup = MemoryLookup::new();
+        endpoint
+            .address_lookup()
+            .map_err(|e| TransportError::Bind(Box::new(e)))?
+            .add(lookup.clone());
+
+        let gossip = Gossip::builder().spawn(endpoint.clone());
+        let router = Router::builder(endpoint.clone())
+            .accept(iroh_gossip::ALPN, gossip.clone())
+            .spawn();
+
+        let (inbound_tx, inbound_rx) = mpsc::channel(INBOUND_CAPACITY);
+
+        Ok(Self {
+            endpoint,
+            gossip,
+            _router: router,
+            lookup,
+            inbound_tx,
+            inbound_rx: Mutex::new(Some(inbound_rx)),
+            channels: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// This endpoint's address, to hand to other peers out of band so they can
+    /// bootstrap to us.
+    pub fn local_peer_addr(&self) -> PeerAddr {
+        let addr = self.endpoint.addr();
+        let relay_url = addr.relay_urls().next().map(|url| url.to_string());
+        PeerAddr {
+            endpoint_pubkey: *self.endpoint.id().as_bytes(),
+            direct_addrs: self.endpoint.bound_sockets(),
+            relay_url,
+        }
+    }
+
+    /// Join a channel's gossip topic, seeding the swarm with `bootstrap_peers`.
+    ///
+    /// Returns as soon as the subscription is registered; it does NOT block on
+    /// connectivity (the first peer of a channel has no one to connect to). Use
+    /// [`Self::wait_joined`] to await a neighbor before the first broadcast.
+    pub async fn join_channel(
+        &self,
+        channel: &ChannelId,
+        bootstrap_peers: &[PeerAddr],
+    ) -> Result<(), TransportError> {
+        let topic = channel_topic(channel);
+
+        // Teach our address book about each bootstrap peer, and collect their
+        // endpoint ids to seed the gossip swarm.
+        let mut bootstrap_ids = Vec::with_capacity(bootstrap_peers.len());
+        for peer in bootstrap_peers {
+            let addr = peer.to_endpoint_addr()?;
+            bootstrap_ids.push(addr.id);
+            self.lookup.add_endpoint_info(addr);
+        }
+
+        let topic = self
+            .gossip
+            .subscribe(topic, bootstrap_ids)
+            .await
+            .map_err(|e| TransportError::Gossip(Box::new(e)))?;
+        let (sender, mut receiver) = topic.split();
+
+        let (joined_tx, joined_rx) = watch::channel(false);
+        let inbound_tx = self.inbound_tx.clone();
+        let channel_id = channel.clone();
+
+        // Drain this topic's gossip stream into the shared inbound channel,
+        // tracking connectivity as we go.
+        tokio::spawn(async move {
+            while let Some(event) = receiver.next().await {
+                let event = match event {
+                    Ok(event) => event,
+                    // The topic was closed (transport shutting down); stop.
+                    Err(_) => break,
+                };
+
+                // Surface connectivity for wait_joined: true once we have a
+                // neighbor on this topic.
+                if receiver.neighbors().next().is_some() {
+                    let _ = joined_tx.send(true);
+                }
+
+                if let Event::Received(message) = event {
+                    let frame = IncomingFrame {
+                        channel: channel_id.clone(),
+                        sender: *message.delivered_from.as_bytes(),
+                        bytes: message.content.to_vec(),
+                    };
+                    // Consumer gone -> nothing more to do for this topic.
+                    if inbound_tx.send(frame).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+
+        lock(&self.channels).insert(
+            channel.clone(),
+            ChannelState {
+                sender,
+                joined: joined_rx,
+            },
+        );
+        Ok(())
+    }
+
+    /// Await until `channel` has at least one neighbor (initial connectivity).
+    ///
+    /// Resolves immediately if already connected. Errors with
+    /// [`TransportError::NotJoined`] if the channel was never joined. Callers
+    /// should wrap this in their own timeout.
+    pub async fn wait_joined(&self, channel: &ChannelId) -> Result<(), TransportError> {
+        let mut joined = lock(&self.channels)
+            .get(channel)
+            .map(|state| state.joined.clone())
+            .ok_or_else(|| TransportError::NotJoined(channel.clone()))?;
+        joined
+            .wait_for(|connected| *connected)
+            .await
+            .map_err(|e| TransportError::Gossip(Box::new(e)))?;
+        Ok(())
+    }
+}
+
+impl Transport for IrohTransport {
+    fn broadcast(
+        &self,
+        channel: &ChannelId,
+        frame: Vec<u8>,
+    ) -> impl Future<Output = Result<(), TransportError>> + Send {
+        // Resolve the sender synchronously so we never hold the lock across an
+        // await, and so the returned future owns everything it needs (Send).
+        let channel = channel.clone();
+        let sender = lock(&self.channels)
+            .get(&channel)
+            .map(|state| state.sender.clone());
+        async move {
+            let sender = sender.ok_or(TransportError::NotJoined(channel))?;
+            sender
+                .broadcast(Bytes::from(frame))
+                .await
+                .map_err(|e| TransportError::Gossip(Box::new(e)))?;
+            Ok(())
+        }
+    }
+
+    fn subscribe(&self) -> mpsc::Receiver<IncomingFrame> {
+        match lock(&self.inbound_rx).take() {
+            Some(receiver) => receiver,
+            None => {
+                // Already taken: return an immediately-closed receiver rather
+                // than panicking. Single-consumer is documented on the trait.
+                let (_closed, receiver) = mpsc::channel(1);
+                receiver
+            }
+        }
+    }
+}
+
+/// Derive the gossip [`TopicId`] for a channel.
+///
+/// `TopicId = BLAKE3(TOPIC_DOMAIN || channel_id_utf8)`. Deterministic and
+/// keyless, so every peer that joins the same channel name computes the same
+/// 32-byte topic without any coordination. The domain-separation prefix keeps
+/// these bytes disjoint from other BLAKE3 uses in the workspace.
+pub fn channel_topic(channel: &ChannelId) -> TopicId {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(TOPIC_DOMAIN);
+    hasher.update(channel.0.as_bytes());
+    TopicId::from_bytes(*hasher.finalize().as_bytes())
+}
+
+/// Lock a mutex, recovering the guard if a previous holder panicked.
+///
+/// Our non-test code never panics while holding these locks, so poisoning
+/// cannot actually happen; recovering the guard simply avoids an `unwrap`.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    /// Generous wall-clock budget for real-network handshakes in-process. Long
+    /// enough not to be flaky in CI, short enough that a hang fails loudly.
+    const TEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+    fn channel(name: &str) -> ChannelId {
+        ChannelId(name.to_string())
+    }
+
+    /// Two in-process endpoints, manually bootstrapped to each other, round-trip
+    /// an opaque frame over channel "general".
+    #[tokio::test]
+    async fn two_endpoint_round_trip() -> Result<(), Box<dyn std::error::Error>> {
+        let alice = IrohTransport::spawn(None).await?;
+        let bob = IrohTransport::spawn(None).await?;
+
+        let alice_addr = alice.local_peer_addr();
+        let bob_addr = bob.local_peer_addr();
+
+        let general = channel("general");
+
+        // Each joins, seeding the other as bootstrap. join_channel is
+        // non-blocking, so both subscriptions register before either connects.
+        alice
+            .join_channel(&general, std::slice::from_ref(&bob_addr))
+            .await?;
+        bob.join_channel(&general, std::slice::from_ref(&alice_addr))
+            .await?;
+
+        let mut bob_inbox = bob.subscribe();
+
+        // Await connectivity on both sides before broadcasting (no sleeps).
+        timeout(TEST_TIMEOUT, alice.wait_joined(&general)).await??;
+        timeout(TEST_TIMEOUT, bob.wait_joined(&general)).await??;
+
+        let payload = b"opaque-mls-ciphertext".to_vec();
+        alice.broadcast(&general, payload.clone()).await?;
+
+        let frame = timeout(TEST_TIMEOUT, bob_inbox.recv())
+            .await?
+            .ok_or("inbound channel closed before a frame arrived")?;
+
+        assert_eq!(frame.channel, general, "frame tagged with wrong channel");
+        assert_eq!(
+            frame.bytes, payload,
+            "frame bytes were not preserved exactly"
+        );
+        assert_eq!(
+            frame.sender, alice_addr.endpoint_pubkey,
+            "frame not tagged with the sender's endpoint key"
+        );
+        Ok(())
+    }
+
+    /// A frame broadcast on a channel B never joined must not reach B's
+    /// receiver, which is scoped to "general".
+    #[tokio::test]
+    async fn channel_isolation() -> Result<(), Box<dyn std::error::Error>> {
+        let alice = IrohTransport::spawn(None).await?;
+        let bob = IrohTransport::spawn(None).await?;
+
+        let alice_addr = alice.local_peer_addr();
+        let bob_addr = bob.local_peer_addr();
+
+        let general = channel("general");
+        let random = channel("random");
+
+        // Both share "general"; only Alice also joins "random".
+        alice
+            .join_channel(&general, std::slice::from_ref(&bob_addr))
+            .await?;
+        bob.join_channel(&general, std::slice::from_ref(&alice_addr))
+            .await?;
+        alice
+            .join_channel(&random, std::slice::from_ref(&bob_addr))
+            .await?;
+
+        let mut bob_inbox = bob.subscribe();
+
+        timeout(TEST_TIMEOUT, alice.wait_joined(&general)).await??;
+        timeout(TEST_TIMEOUT, bob.wait_joined(&general)).await??;
+
+        let leaked = b"should-stay-on-random".to_vec();
+        let expected = b"belongs-on-general".to_vec();
+
+        // Broadcast the isolated frame first, then a control frame on the shared
+        // channel. Bob receives the control frame; the "random" frame must never
+        // appear, because Bob is not subscribed to that topic at all.
+        alice.broadcast(&random, leaked.clone()).await?;
+        alice.broadcast(&general, expected.clone()).await?;
+
+        loop {
+            let frame = timeout(TEST_TIMEOUT, bob_inbox.recv())
+                .await?
+                .ok_or("inbound channel closed before the control frame arrived")?;
+            assert_ne!(
+                frame.bytes, leaked,
+                "a frame from an unjoined channel leaked to the general receiver"
+            );
+            if frame.channel == general && frame.bytes == expected {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Broadcasting on a never-joined channel surfaces NotJoined, never panics.
+    #[tokio::test]
+    async fn broadcast_without_join_is_not_joined() -> Result<(), Box<dyn std::error::Error>> {
+        let alice = IrohTransport::spawn(None).await?;
+        let general = channel("general");
+
+        let err = alice
+            .broadcast(&general, b"no-topic-here".to_vec())
+            .await
+            .expect_err("broadcast on an unjoined channel must fail");
+
+        match err {
+            TransportError::NotJoined(got) => assert_eq!(got, general),
+            other => panic!("expected NotJoined, got {other:?}"),
+        }
+        Ok(())
+    }
+
+    /// The topic derivation is deterministic per channel name and distinct
+    /// across names — no network needed.
+    #[test]
+    fn topic_derivation_is_deterministic_and_distinct() {
+        let a1 = channel_topic(&channel("general"));
+        let a2 = channel_topic(&channel("general"));
+        let b = channel_topic(&channel("random"));
+        assert_eq!(a1.as_bytes(), a2.as_bytes(), "same name -> same topic");
+        assert_ne!(
+            a1.as_bytes(),
+            b.as_bytes(),
+            "different name -> different topic"
+        );
+    }
 }

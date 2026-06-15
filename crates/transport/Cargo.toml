@@ -9,6 +9,24 @@ publish.workspace = true
 [dependencies]
 harmony-core-types.workspace = true
 thiserror.workspace = true
-# TODO(integration): `cargo add iroh iroh-gossip iroh-blobs`.
-# Pin EXACT versions — iroh is at 1.0-rc and the API is still moving.
-# (Heads-up: `NodeId` was renamed `EndpointId`.)
+
+# iroh / iroh-gossip are pinned EXACT: iroh is at 1.0 and iroh-gossip tracks it
+# on its own (0.x) cadence, so the two only interoperate on a matched pair.
+# Verified against the vendored source of these exact versions (the public API
+# moved a lot pre-1.0 — e.g. `NodeId` -> `EndpointId`, `NodeAddr` -> `EndpointAddr`,
+# discovery -> "address lookup"). DO NOT bump without re-checking the API.
+iroh = "=1.0.0"
+iroh-gossip = "=0.101.0"
+
+# blake3 derives the per-channel gossip TopicId from the ChannelId string.
+blake3 = "=1.8.5"
+
+# `bytes::Bytes` is the payload type iroh-gossip's broadcast/receive API speaks.
+bytes = "1"
+
+# Async runtime (shared workspace pin) + Stream combinators for draining the
+# gossip receiver. tokio features: rt/rt-multi-thread for spawn, sync for
+# mpsc/watch/Mutex, macros/time for tests.
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "sync", "time"] }
+futures-lite = "2"
+serde = { workspace = true, features = ["derive"] }
