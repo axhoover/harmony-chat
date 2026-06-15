@@ -1,0 +1,228 @@
+//! Deterministic persistence tests. No network.
+//!
+//! The message-log tests run against both the in-memory fake and the redb
+//! backend (with a reopen-from-disk check). The group-state test is a real
+//! restart round-trip driven through `harmony-crypto`: it persists actual MLS
+//! provider snapshots, drops every in-memory object, reopens the store, and
+//! proves a member can still decrypt a message sent before the "restart".
+
+use super::*;
+use harmony_core_types::{Content, IdentityId, Message, MessageId, SendTime};
+
+fn channel() -> ChannelId {
+    ChannelId("general".to_string())
+}
+
+/// Build a message with explicit logical timestamp and id; the id is what makes
+/// the total order deterministic when logical timestamps tie.
+fn msg(channel: &ChannelId, author: u8, logical: u64, id: [u8; 32]) -> Message {
+    Message {
+        id: MessageId(id),
+        channel: channel.clone(),
+        author: IdentityId([author; 32]),
+        time: SendTime {
+            logical,
+            wall_clock_ms: 0,
+        },
+        content: Content::Text(format!("logical={logical}")),
+    }
+}
+
+fn ids(history: &[Message]) -> Vec<[u8; 32]> {
+    history.iter().map(|m| m.id.0).collect()
+}
+
+/// Open a fresh redb store in a temp dir.
+fn temp_store() -> (tempfile::TempDir, RedbStore) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = RedbStore::open(dir.path().join("store.redb")).expect("open store");
+    (dir, store)
+}
+
+// 1. Out-of-order append -> history() returns the total order; reopen -> same.
+#[test]
+fn history_is_totally_ordered_and_survives_reopen() {
+    let ch = channel();
+    // Append in a deliberately scrambled order.
+    let appended = vec![
+        msg(&ch, 1, 5, [5; 32]),
+        msg(&ch, 1, 1, [1; 32]),
+        msg(&ch, 1, 3, [3; 32]),
+        msg(&ch, 1, 2, [2; 32]),
+        msg(&ch, 1, 4, [4; 32]),
+    ];
+    let expected = vec![[1; 32], [2; 32], [3; 32], [4; 32], [5; 32]];
+
+    // In-memory fake.
+    let mut mem = MemoryStore::new();
+    for m in &appended {
+        mem.append(m.clone()).expect("mem append");
+    }
+    assert_eq!(ids(&mem.history(&ch).expect("mem history")), expected);
+
+    // redb, then reopen from disk.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("store.redb");
+    {
+        let mut store = RedbStore::open(&path).expect("open");
+        for m in &appended {
+            store.append(m.clone()).expect("append");
+        }
+        assert_eq!(ids(&store.history(&ch).expect("history")), expected);
+    }
+    let reopened = RedbStore::open(&path).expect("reopen");
+    assert_eq!(
+        ids(&reopened.history(&ch).expect("history after reopen")),
+        expected,
+        "total order must survive restart"
+    );
+}
+
+// 2. Idempotency: appending the same MessageId twice -> one entry, no error.
+#[test]
+fn append_is_idempotent_by_message_id() {
+    let ch = channel();
+    let m = msg(&ch, 1, 7, [42; 32]);
+
+    let mut mem = MemoryStore::new();
+    mem.append(m.clone()).expect("first");
+    mem.append(m.clone()).expect("redeliver");
+    assert_eq!(mem.history(&ch).expect("history").len(), 1);
+
+    let (_dir, mut store) = temp_store();
+    store.append(m.clone()).expect("first");
+    store.append(m.clone()).expect("redeliver");
+    assert_eq!(store.history(&ch).expect("history").len(), 1);
+}
+
+// 3. Equal logical timestamps from two authors -> deterministic order by id.
+#[test]
+fn equal_logical_timestamps_break_ties_by_message_id() {
+    let ch = channel();
+    let lower = msg(&ch, 1, 9, [0x10; 32]);
+    let higher = msg(&ch, 2, 9, [0x20; 32]);
+
+    // Append in both orders across the two backends; the result is identical and
+    // sorted by MessageId, never by insertion order.
+    for (first, second) in [(&lower, &higher), (&higher, &lower)] {
+        let mut mem = MemoryStore::new();
+        mem.append(first.clone()).expect("a");
+        mem.append(second.clone()).expect("b");
+        assert_eq!(
+            ids(&mem.history(&ch).expect("history")),
+            vec![[0x10; 32], [0x20; 32]]
+        );
+
+        let (_dir, mut store) = temp_store();
+        store.append(first.clone()).expect("a");
+        store.append(second.clone()).expect("b");
+        assert_eq!(
+            ids(&store.history(&ch).expect("history")),
+            vec![[0x10; 32], [0x20; 32]]
+        );
+    }
+}
+
+// History is scoped to one channel.
+#[test]
+fn history_is_scoped_per_channel() {
+    let general = ChannelId("general".to_string());
+    let random = ChannelId("random".to_string());
+
+    let (_dir, mut store) = temp_store();
+    store
+        .append(msg(&general, 1, 1, [1; 32]))
+        .expect("append general");
+    store
+        .append(msg(&random, 1, 1, [2; 32]))
+        .expect("append random");
+
+    assert_eq!(
+        ids(&store.history(&general).expect("general")),
+        vec![[1; 32]]
+    );
+    assert_eq!(ids(&store.history(&random).expect("random")), vec![[2; 32]]);
+    assert!(store
+        .history(&ChannelId("empty".to_string()))
+        .expect("empty")
+        .is_empty());
+}
+
+// 4. RESTART ROUND-TRIP through harmony-crypto: B decrypts (after a simulated
+//    restart) a message A encrypted before the restart.
+#[test]
+fn group_state_restart_roundtrip_b_still_decrypts() {
+    use harmony_crypto::{ChannelGroup, Incoming, PendingMember};
+    use openmls_basic_credential::SignatureKeyPair;
+    use openmls_traits::types::SignatureScheme;
+
+    let ch = channel();
+    let a_id = IdentityId([1; 32]);
+    let b_id = IdentityId([2; 32]);
+    let a_signer = SignatureKeyPair::new(SignatureScheme::ED25519).expect("a signer");
+    let b_signer = SignatureKeyPair::new(SignatureScheme::ED25519).expect("b signer");
+
+    // A creates the channel and adds B.
+    let mut group_a = ChannelGroup::create(&ch, &a_signer, &a_id).expect("create");
+    let pending_b = PendingMember::new(&ch);
+    let kp_b = pending_b
+        .publish_key_package(&b_signer, &b_id)
+        .expect("publish kp");
+    let (_commit, welcome) = group_a.add_member(&a_signer, &kp_b).expect("add b");
+    let group_b = pending_b.join_from_welcome(&welcome).expect("b joins");
+
+    // A encrypts a message *before* the restart.
+    let frame = group_a
+        .encrypt_app(&a_signer, b"before the restart")
+        .expect("encrypt");
+
+    // Persist both members' provider snapshots, keyed by channel.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("store.redb");
+    {
+        let mut store = RedbStore::open(&path).expect("open");
+        store
+            .save_state(&ch, &group_a.save_state().expect("a save"))
+            .expect("persist a");
+        store
+            .save_state(&ch, &group_b.save_state().expect("b save"))
+            .expect("persist b");
+    }
+
+    // SIMULATE RESTART: drop every in-memory crypto/provider object and the store
+    // handle. Only the bytes on disk and `frame` survive.
+    drop(group_a);
+    drop(group_b);
+
+    // Reopen the store and revive B's group from persisted bytes alone.
+    let reopened = RedbStore::open(&path).expect("reopen");
+    let b_blob = reopened.load_state(&ch).expect("load b state");
+    let mut revived_b = ChannelGroup::load_state(&ch, &b_blob).expect("revive b");
+
+    // B, reconstructed purely from disk, still decrypts A's pre-restart message.
+    match revived_b.process_incoming(&frame).expect("b processes") {
+        Incoming::Application(pt) => assert_eq!(pt, b"before the restart"),
+        other => panic!("expected application message, got {other:?}"),
+    }
+
+    // And the channel is discoverable via the store index.
+    assert_eq!(reopened.list_channels().expect("list"), vec![ch]);
+}
+
+// 5. load_state for an unknown channel -> typed NotFound, no panic.
+#[test]
+fn load_state_unknown_channel_is_not_found() {
+    let unknown = ChannelId("does-not-exist".to_string());
+
+    let mem = MemoryStore::new();
+    match mem.load_state(&unknown) {
+        Err(StoreError::NotFound(ch)) => assert_eq!(ch, unknown),
+        other => panic!("expected NotFound, got {other:?}"),
+    }
+
+    let (_dir, store) = temp_store();
+    match store.load_state(&unknown) {
+        Err(StoreError::NotFound(ch)) => assert_eq!(ch, unknown),
+        other => panic!("expected NotFound, got {other:?}"),
+    }
+}

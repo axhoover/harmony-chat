@@ -372,6 +372,66 @@ impl ChannelGroup {
         }
     }
 
+    /// Serialize this group's *entire* provider storage as one opaque snapshot
+    /// blob, for durable persistence by `harmony-store`.
+    ///
+    /// PERSISTENCE PATH (A) — see `harmony-store` and CLAUDE.md. The pinned
+    /// `openmls_rust_crypto` provider keeps all MLS state (ratchet tree, epoch
+    /// secrets, own leaf index, group config, ...) in an in-memory
+    /// `MemoryStorage` whose backing `values: RwLock<HashMap<Vec<u8>, Vec<u8>>>`
+    /// map is public. We snapshot that map verbatim. `harmony-store` stores the
+    /// resulting bytes durably and atomically and NEVER inspects them — it must
+    /// not depend on openmls — so the (de)serialization of the snapshot lives
+    /// here, in the crate that owns the provider.
+    ///
+    /// The encoding is a self-describing, length-prefixed key/value dump (no
+    /// extra serde dependency): `count:u64` then `count` records of
+    /// `klen:u64 ‖ key ‖ vlen:u64 ‖ value`, all little-endian. Round-trips with
+    /// [`ChannelGroup::load_state`].
+    pub fn save_state(&self) -> Result<Vec<u8>, CryptoError> {
+        let values = self
+            .provider
+            .storage()
+            .values
+            .read()
+            .map_err(|_| CryptoError::Mls("provider storage lock poisoned".into()))?;
+        Ok(encode_kv(&values))
+    }
+
+    /// Reconstruct a [`ChannelGroup`] from a snapshot produced by
+    /// [`ChannelGroup::save_state`].
+    ///
+    /// Revives a fresh provider's storage from the blob, then re-loads the
+    /// `MlsGroup` by its (channel-derived) group id. After this the group can
+    /// decrypt messages encrypted *before* the snapshot was taken — that is the
+    /// whole point of persistence. `channel` must be the same channel the
+    /// snapshot was taken for (the MLS group id is derived from it).
+    ///
+    /// Returns [`CryptoError::NotAMember`] if the snapshot does not actually
+    /// contain a loadable group for `channel` (e.g. truncated or unrelated
+    /// bytes); deserialization framing errors surface as [`CryptoError::Mls`].
+    pub fn load_state(channel: &ChannelId, bytes: &[u8]) -> Result<Self, CryptoError> {
+        let provider = OpenMlsRustCrypto::default();
+        let decoded = decode_kv(bytes)?;
+        {
+            let mut values = provider
+                .storage()
+                .values
+                .write()
+                .map_err(|_| CryptoError::Mls("provider storage lock poisoned".into()))?;
+            *values = decoded;
+        }
+        let group_id = GroupId::from_slice(channel.0.as_bytes());
+        let group = MlsGroup::load(provider.storage(), &group_id)
+            .map_err(CryptoError::mls)?
+            .ok_or_else(|| CryptoError::NotAMember(channel.clone()))?;
+        Ok(Self {
+            channel: channel.clone(),
+            group,
+            provider,
+        })
+    }
+
     /// Find a member's leaf index by their harmony identity (the BasicCredential
     /// identity bytes ARE the [`IdentityId`]).
     fn leaf_index_of(&self, identity: &IdentityId) -> Option<LeafNodeIndex> {
@@ -413,6 +473,56 @@ fn classify_process_error<S: core::fmt::Display>(
         }
         other => CryptoError::mls(other),
     }
+}
+
+/// Encode the provider's storage map as the length-prefixed snapshot blob
+/// described on [`ChannelGroup::save_state`].
+fn encode_kv(map: &std::collections::HashMap<Vec<u8>, Vec<u8>>) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&(map.len() as u64).to_le_bytes());
+    for (k, v) in map {
+        out.extend_from_slice(&(k.len() as u64).to_le_bytes());
+        out.extend_from_slice(k);
+        out.extend_from_slice(&(v.len() as u64).to_le_bytes());
+        out.extend_from_slice(v);
+    }
+    out
+}
+
+/// Inverse of [`encode_kv`]. Framing errors (truncated input, lengths that run
+/// past the buffer) are typed, never a panic.
+fn decode_kv(bytes: &[u8]) -> Result<std::collections::HashMap<Vec<u8>, Vec<u8>>, CryptoError> {
+    let mut cur = bytes;
+    let count = read_u64(&mut cur)?;
+    let mut map = std::collections::HashMap::new();
+    for _ in 0..count {
+        let klen = read_u64(&mut cur)? as usize;
+        let key = read_bytes(&mut cur, klen)?;
+        let vlen = read_u64(&mut cur)? as usize;
+        let value = read_bytes(&mut cur, vlen)?;
+        map.insert(key, value);
+    }
+    Ok(map)
+}
+
+fn read_u64(cur: &mut &[u8]) -> Result<u64, CryptoError> {
+    if cur.len() < 8 {
+        return Err(CryptoError::Mls("truncated group-state snapshot".into()));
+    }
+    let (head, tail) = cur.split_at(8);
+    let mut buf = [0u8; 8];
+    buf.copy_from_slice(head);
+    *cur = tail;
+    Ok(u64::from_le_bytes(buf))
+}
+
+fn read_bytes(cur: &mut &[u8], len: usize) -> Result<Vec<u8>, CryptoError> {
+    if cur.len() < len {
+        return Err(CryptoError::Mls("truncated group-state snapshot".into()));
+    }
+    let (head, tail) = cur.split_at(len);
+    *cur = tail;
+    Ok(head.to_vec())
 }
 
 /// Build the `CredentialWithKey` that binds an [`IdentityId`] to a signer's

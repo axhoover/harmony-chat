@@ -1,21 +1,287 @@
 //! Local persistence: the message log + MLS group state, durable and ordered.
 //!
-//! The message log is append-only, keyed by (channel, logical timestamp) so the
-//! UI can render a stable order even as late messages arrive. MLS group/ratchet
-//! state must persist so a restart does not lose the ability to decrypt.
+//! Two things are persisted, both fully offline (no iroh, no relay logic):
+//!
+//! 1. **Message log** — an append-only log of decrypted [`Message`]s. Render
+//!    order is a *total* order over `(logical timestamp, MessageId bytes)`:
+//!    Lamport timestamps can tie across peers, so the content-addressed
+//!    [`MessageId`] is the deterministic tiebreak. `append` is idempotent
+//!    (store-and-forward redelivers), and the order survives restart.
+//!
+//! 2. **MLS group state** — opaque snapshot blobs keyed by [`ChannelId`]. This
+//!    crate treats them as bytes and **does not depend on `openmls`**;
+//!    `harmony-crypto` owns what is inside (it produces the blob via
+//!    `ChannelGroup::save_state` and revives it via `ChannelGroup::load_state`).
+//!    Persisting the whole provider snapshot keeps the boundary clean: `store`
+//!    only does durable, atomic blob storage and never touches MLS internals.
+//!
+//! The backend is [`redb`] (pure Rust, embedded, transactional). Each logical
+//! write is exactly one committed write transaction at redb's default
+//! [`Durability::Immediate`], so a crash mid-write cannot leave half-written —
+//! and therefore unrecoverable — ratchet state on disk. Values are serialized
+//! with [`postcard`] (compact, deterministic, `no_std`-friendly).
+
+use std::collections::BTreeMap;
+use std::path::Path;
 
 use harmony_core_types::{ChannelId, Message};
+use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 use thiserror::Error;
 
+/// Errors surfaced at the persistence boundary.
 #[derive(Debug, Error)]
 pub enum StoreError {
+    /// An I/O failure opening or accessing the database file.
+    #[error("io error: {0}")]
+    Io(String),
+    /// A backend (redb transaction/table) failure.
     #[error("backend error: {0}")]
     Backend(String),
+    /// A value could not be (de)serialized.
+    #[error("serialization error: {0}")]
+    Serialization(String),
+    /// The requested key (e.g. a channel's group state) does not exist.
+    #[error("not found: {0:?}")]
+    NotFound(ChannelId),
+    /// Stored bytes are present but structurally invalid.
+    #[error("corrupt data: {0}")]
+    Corrupt(String),
 }
 
-/// Append-only, causally-ordered message log.
+fn backend(e: impl core::fmt::Display) -> StoreError {
+    StoreError::Backend(e.to_string())
+}
+
+fn serialization(e: impl core::fmt::Display) -> StoreError {
+    StoreError::Serialization(e.to_string())
+}
+
+/// Append-only, totally-ordered message log.
+///
+/// `&mut self` on writes lets in-memory fakes mutate without interior
+/// mutability; the redb impl is internally transactional and does not need it,
+/// but keeps the signature uniform.
 pub trait MessageLog {
+    /// Append a message. Idempotent: appending an already-present [`MessageId`]
+    /// is a silent no-op (store-and-forward will redeliver), never an error or a
+    /// duplicate.
     fn append(&mut self, message: Message) -> Result<(), StoreError>;
-    /// Messages for a channel in causal (logical-timestamp) order.
+
+    /// All messages for `channel`, in the total order
+    /// `(logical timestamp, MessageId bytes)`.
     fn history(&self, channel: &ChannelId) -> Result<Vec<Message>, StoreError>;
 }
+
+/// Durable storage for opaque MLS group-state snapshot blobs, keyed by channel.
+///
+/// The blob is produced and consumed by `harmony-crypto`; this crate never
+/// interprets it.
+pub trait GroupStateStore {
+    /// Persist (overwriting any prior snapshot) the group-state blob for
+    /// `channel`. One atomic write.
+    fn save_state(&mut self, channel: &ChannelId, blob: &[u8]) -> Result<(), StoreError>;
+
+    /// Load the most recently saved group-state blob for `channel`, or
+    /// [`StoreError::NotFound`] if none was ever saved.
+    fn load_state(&self, channel: &ChannelId) -> Result<Vec<u8>, StoreError>;
+
+    /// Every channel that currently has a saved group state.
+    fn list_channels(&self) -> Result<Vec<ChannelId>, StoreError>;
+}
+
+// === Ordering key ===
+//
+// redb 4.x has no tuple-key impls, so the message-log key is a hand-built,
+// order-preserving byte string. Layout:
+//
+//     [channel_len: u32 BE][channel utf8][logical: u64 BE][message_id: 32 bytes]
+//
+// Big-endian numerics make lexicographic byte order match numeric order. The
+// 4-byte channel length prefix makes each channel's keys a contiguous range
+// (every key for one channel shares the identical `[len][channel]` prefix), so
+// `history` is a single prefix range scan — correct even if a channel name
+// happens to contain arbitrary bytes.
+
+fn message_key(channel: &str, logical: u64, id: &[u8; 32]) -> Vec<u8> {
+    let chan = channel.as_bytes();
+    let mut key = Vec::with_capacity(4 + chan.len() + 8 + 32);
+    key.extend_from_slice(&(chan.len() as u32).to_be_bytes());
+    key.extend_from_slice(chan);
+    key.extend_from_slice(&logical.to_be_bytes());
+    key.extend_from_slice(id);
+    key
+}
+
+/// Inclusive `[lo, hi]` byte-key bounds covering exactly `channel`'s messages.
+fn channel_bounds(channel: &str) -> (Vec<u8>, Vec<u8>) {
+    (
+        message_key(channel, u64::MIN, &[0x00; 32]),
+        message_key(channel, u64::MAX, &[0xFF; 32]),
+    )
+}
+
+// === redb-backed store ===
+
+const MESSAGES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("messages");
+const GROUP_STATE: TableDefinition<&str, &[u8]> = TableDefinition::new("group_state");
+
+/// A durable store backed by a single redb database file. Implements both
+/// [`MessageLog`] and [`GroupStateStore`] over distinct tables in that file.
+pub struct RedbStore {
+    db: Database,
+}
+
+impl RedbStore {
+    /// Open (creating if absent) the store at `path`.
+    ///
+    /// Creates both tables up front in one transaction so later read
+    /// transactions never fail on a missing table.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        let db = Database::create(path).map_err(|e| StoreError::Io(e.to_string()))?;
+        let txn = db.begin_write().map_err(backend)?;
+        {
+            txn.open_table(MESSAGES).map_err(backend)?;
+            txn.open_table(GROUP_STATE).map_err(backend)?;
+        }
+        txn.commit().map_err(backend)?;
+        Ok(Self { db })
+    }
+}
+
+impl MessageLog for RedbStore {
+    fn append(&mut self, message: Message) -> Result<(), StoreError> {
+        let key = message_key(&message.channel.0, message.time.logical, &message.id.0);
+        let txn = self.db.begin_write().map_err(backend)?;
+        let inserted;
+        {
+            let mut table = txn.open_table(MESSAGES).map_err(backend)?;
+            // Idempotency: a redelivered message is content-addressed, so it maps
+            // to the identical key. If present, do nothing.
+            if table.get(key.as_slice()).map_err(backend)?.is_some() {
+                inserted = false;
+            } else {
+                let value = postcard::to_allocvec(&message).map_err(serialization)?;
+                table
+                    .insert(key.as_slice(), value.as_slice())
+                    .map_err(backend)?;
+                inserted = true;
+            }
+        }
+        if inserted {
+            txn.commit().map_err(backend)?;
+        } else {
+            txn.abort().map_err(backend)?;
+        }
+        Ok(())
+    }
+
+    fn history(&self, channel: &ChannelId) -> Result<Vec<Message>, StoreError> {
+        let txn = self.db.begin_read().map_err(backend)?;
+        let table = txn.open_table(MESSAGES).map_err(backend)?;
+        let (lo, hi) = channel_bounds(&channel.0);
+        let mut out = Vec::new();
+        for entry in table
+            .range(lo.as_slice()..=hi.as_slice())
+            .map_err(backend)?
+        {
+            let (_key, value) = entry.map_err(backend)?;
+            let message: Message = postcard::from_bytes(value.value()).map_err(serialization)?;
+            out.push(message);
+        }
+        Ok(out)
+    }
+}
+
+impl GroupStateStore for RedbStore {
+    fn save_state(&mut self, channel: &ChannelId, blob: &[u8]) -> Result<(), StoreError> {
+        let txn = self.db.begin_write().map_err(backend)?;
+        {
+            let mut table = txn.open_table(GROUP_STATE).map_err(backend)?;
+            table.insert(channel.0.as_str(), blob).map_err(backend)?;
+        }
+        txn.commit().map_err(backend)?;
+        Ok(())
+    }
+
+    fn load_state(&self, channel: &ChannelId) -> Result<Vec<u8>, StoreError> {
+        let txn = self.db.begin_read().map_err(backend)?;
+        let table = txn.open_table(GROUP_STATE).map_err(backend)?;
+        match table.get(channel.0.as_str()).map_err(backend)? {
+            Some(blob) => Ok(blob.value().to_vec()),
+            None => Err(StoreError::NotFound(channel.clone())),
+        }
+    }
+
+    fn list_channels(&self) -> Result<Vec<ChannelId>, StoreError> {
+        let txn = self.db.begin_read().map_err(backend)?;
+        let table = txn.open_table(GROUP_STATE).map_err(backend)?;
+        let mut out = Vec::new();
+        for entry in table.iter().map_err(backend)? {
+            let (key, _value) = entry.map_err(backend)?;
+            out.push(ChannelId(key.value().to_string()));
+        }
+        Ok(out)
+    }
+}
+
+// === In-memory fakes (for headless engine tests; no I/O) ===
+
+/// In-memory [`MessageLog`] + [`GroupStateStore`] for tests. Same total order
+/// and idempotency semantics as [`RedbStore`], without touching disk.
+#[derive(Default)]
+pub struct MemoryStore {
+    /// Keyed by the same order-preserving byte key as [`RedbStore`], so a
+    /// `BTreeMap` yields the `(logical, MessageId)` total order directly.
+    messages: BTreeMap<Vec<u8>, Message>,
+    group_state: BTreeMap<String, Vec<u8>>,
+}
+
+impl MemoryStore {
+    /// A fresh, empty in-memory store.
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl MessageLog for MemoryStore {
+    fn append(&mut self, message: Message) -> Result<(), StoreError> {
+        let key = message_key(&message.channel.0, message.time.logical, &message.id.0);
+        // Idempotent: keep the first insertion, ignore redeliveries.
+        self.messages.entry(key).or_insert(message);
+        Ok(())
+    }
+
+    fn history(&self, channel: &ChannelId) -> Result<Vec<Message>, StoreError> {
+        let (lo, hi) = channel_bounds(&channel.0);
+        Ok(self
+            .messages
+            .range(lo..=hi)
+            .map(|(_key, message)| message.clone())
+            .collect())
+    }
+}
+
+impl GroupStateStore for MemoryStore {
+    fn save_state(&mut self, channel: &ChannelId, blob: &[u8]) -> Result<(), StoreError> {
+        self.group_state.insert(channel.0.clone(), blob.to_vec());
+        Ok(())
+    }
+
+    fn load_state(&self, channel: &ChannelId) -> Result<Vec<u8>, StoreError> {
+        self.group_state
+            .get(&channel.0)
+            .cloned()
+            .ok_or_else(|| StoreError::NotFound(channel.clone()))
+    }
+
+    fn list_channels(&self) -> Result<Vec<ChannelId>, StoreError> {
+        Ok(self
+            .group_state
+            .keys()
+            .map(|k| ChannelId(k.clone()))
+            .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests;

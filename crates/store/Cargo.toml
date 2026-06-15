@@ -6,8 +6,20 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+# redb is pinned EXACT: it's a 4.x embedded store whose Key/Value surface has
+# shifted across majors (no tuple-key impls here -> we build composite byte keys
+# by hand). postcard is our pinned on-disk value format (compact, deterministic).
 [dependencies]
 harmony-core-types.workspace = true
+postcard = { version = "=1.1.3", features = ["use-std"] }
+redb = "=4.1.0"
 thiserror.workspace = true
-# TODO(integration): pick a backend — `cargo add redb` (pure Rust, embedded)
-# or `cargo add rusqlite` (SQLite).
+
+# harmony-crypto (+ the openmls signer crates) are DEV-only, for the restart
+# round-trip integration test. The `store` crate itself never depends on openmls;
+# it persists opaque blobs.
+[dev-dependencies]
+harmony-crypto.workspace = true
+openmls_basic_credential = "=0.5.0"
+openmls_traits = "=0.5.0"
+tempfile = "3.27.0"
