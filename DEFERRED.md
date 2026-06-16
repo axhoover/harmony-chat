@@ -23,3 +23,11 @@ Operational
 10. Keystore unlock is password-only in practice — the platform-passkey path (PlatformPrfEvaluator) is still stubbed. Fine for a prototype, but "passkey login" isn't real yet.
 
 11. No key rotation / device management / account recovery story. Lose the keystore, lose the identity.
+
+## GUI (`harmony-app`)
+
+12. No profile propagation. `Message` carries only `author: IdentityId`. The app renders the LOCAL user's chosen name + colour (from `settings.json`) but shows REMOTE users as a short identity-derived label + a deterministic identity-derived colour. Broadcasting your name/colour to peers is not built — it needs a profile message type the engine can carry and order.
+13. Theme `System` does not auto-detect the OS appearance — it falls back to dark. Wiring real light/system detection was deliberately out of scope.
+14. Manual peer bootstrap only (no discovery). Two users connect by copy-pasting `PeerAddr` connection strings (base64+postcard). The transport endpoint key is ephemeral per run, so a connection string is only valid for the current session.
+15. Scope-out UI: member list, markdown rendering, emoji picker, file/image messages, voice/video, and profile-picture upload are not implemented (the latter two appear as visibly-disabled "coming soon" affordances). No feed auto-scroll yet.
+16. GUI is not integration-tested. Only the pure bits are unit-tested (settings round-trip, deterministic colour-from-identity, connection-string codec); the rendering/wiring is validated by building + launching, not by an automated UI harness (consistent with item 9's philosophy).

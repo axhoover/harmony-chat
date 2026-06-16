@@ -430,3 +430,30 @@ fn membership_and_authorship_are_bound_to_the_keystore_identity() {
     let at_b = deliver_all(&after, &mut b, &a.id, 10_000);
     assert!(received(&at_b).is_none(), "evicted B cannot read on");
 }
+
+// === Additive accessors used by the runner/UI (milestone: app) ===
+
+/// `active_channels` lists exactly the channels we hold an active membership for
+/// (the set `Engine::new` revives on restart), and `set_ttl_ms` plumbs through to
+/// the relay without disturbing membership. Pure, no network.
+#[test]
+fn active_channels_lists_members_and_set_ttl_is_accepted() {
+    let mut a = node("alice");
+    assert!(a.engine.active_channels().is_empty());
+
+    let ch = channel();
+    a.engine.create_channel(&ch).expect("create");
+    assert_eq!(a.engine.active_channels(), vec![ch.clone()]);
+
+    let other = ChannelId("random".to_string());
+    a.engine.create_channel(&other).expect("create other");
+    let mut got = a.engine.active_channels();
+    got.sort_by(|x, y| x.0.cmp(&y.0));
+    assert_eq!(got, vec![ch.clone(), other]);
+
+    // Runtime TTL change is accepted and does not drop our memberships.
+    a.engine.set_ttl_ms(1_000);
+    a.engine.set_ttl_ms(7 * 24 * 60 * 60 * 1_000);
+    assert_eq!(a.engine.active_channels().len(), 2);
+    assert!(a.engine.epoch(&ch).is_some());
+}

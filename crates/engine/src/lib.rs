@@ -304,6 +304,28 @@ where
         matches!(self.channels.get(channel), Some(ChannelEntry::Active(a)) if a.pending.is_some())
     }
 
+    /// The channels we are an ACTIVE member of (a Welcome-completed membership,
+    /// not a still-pending join). Lets a host repopulate its UI after a restart:
+    /// [`Engine::new`] revives exactly these from the persisted store.
+    pub fn active_channels(&self) -> Vec<ChannelId> {
+        self.channels
+            .iter()
+            .filter_map(|(id, entry)| match entry {
+                ChannelEntry::Active(_) => Some(id.clone()),
+                ChannelEntry::Joining(_) => None,
+            })
+            .collect()
+    }
+
+    /// Update the store-and-forward TTL backstop (ms) at runtime, plumbing to the
+    /// [`Relay`]. Affects only how long *future*-buffered frames are retained; the
+    /// engine makes no relay/ordering decision here — it forwards the host's
+    /// preference to the relay it owns.
+    pub fn set_ttl_ms(&mut self, ttl_ms: u64) {
+        self.config.ttl_ms = ttl_ms;
+        self.relay.set_ttl_ms(ttl_ms);
+    }
+
     /// Recover the owned keystore and store (e.g. to simulate a restart in tests,
     /// or hand the durable store to a new engine instance).
     pub fn into_parts(self) -> (Keystore, S) {

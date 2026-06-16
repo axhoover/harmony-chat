@@ -11,9 +11,42 @@ name = "harmony"
 path = "src/main.rs"
 
 [dependencies]
-harmony-engine.workspace = true
+# Internal crates: the GUI drives the engine ENTIRELY through the runner handle
+# and renders EngineEvents. It holds zero protocol logic (see CLAUDE.md).
+harmony-core-types.workspace = true
 harmony-identity.workspace = true
 harmony-store.workspace = true
+harmony-engine.workspace = true
+harmony-runner.workspace = true
+harmony-transport.workspace = true
+
+# Dioxus 0.7 desktop (native webview). Pinned EXACT: the 0.7 API is precise and
+# we verified every call against this version's source. The `desktop` feature
+# pulls in the multi-threaded tokio runtime the renderer runs on (see main.rs).
+dioxus = { version = "=0.7.9", features = ["desktop"] }
+
+# UI-settings persistence (a SEPARATE JSON file, NOT the protocol store).
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+directories = "=6.0.0"
+
+# Connection-string codec for manual peer bootstrap: base64(postcard(PeerAddr)).
+base64 = "=0.22.1"
+postcard = { version = "=1.1.3", features = ["use-std"] }
+
+# Local-time message timestamps (display only). default-features off keeps it
+# lean; `clock` provides the system timezone.
+chrono = { version = "=0.4.45", default-features = false, features = ["clock"] }
+
+# Only for `spawn_blocking`: keystore create/unlock runs Argon2 (hundreds of ms)
+# which would otherwise block the Dioxus task that polls on the main thread. We
+# run on the renderer's own multi-threaded tokio runtime (see main.rs); this
+# never starts a second runtime.
+tokio = { workspace = true, features = ["rt"] }
+
+thiserror.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
-# TODO(integration): `cargo add eframe egui` for the Discord-like feed UI.
+
+[dev-dependencies]
+tempfile = "3.27.0"

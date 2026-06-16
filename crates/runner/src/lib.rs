@@ -253,6 +253,17 @@ enum Command {
         channel: ChannelId,
         reply: oneshot::Sender<Option<u64>>,
     },
+    /// Read the channels we are an active member of (to repopulate the UI rail on
+    /// restart). A pure engine read; produces no effects.
+    Channels {
+        reply: oneshot::Sender<Vec<ChannelId>>,
+    },
+    /// Update the store-and-forward TTL backstop (ms) at runtime, plumbing to the
+    /// engine's relay. A pure control knob; produces no effects.
+    SetTtl {
+        ttl_ms: u64,
+        reply: oneshot::Sender<()>,
+    },
     Shutdown,
 }
 
@@ -373,6 +384,20 @@ impl RunnerHandle {
     /// The current MLS epoch for `channel`, or `None` if not an active member.
     pub async fn epoch(&self, channel: ChannelId) -> Result<Option<u64>, RunnerError> {
         self.request(|reply| Command::Epoch { channel, reply })
+            .await
+    }
+
+    /// The channels we are an active member of — for repopulating the UI rail on
+    /// restart (a restarted peer is revived from its persisted store, so it is
+    /// already a member without re-joining).
+    pub async fn channels(&self) -> Result<Vec<ChannelId>, RunnerError> {
+        self.request(|reply| Command::Channels { reply }).await
+    }
+
+    /// Update the store-and-forward TTL backstop (ms) at runtime; plumbs to the
+    /// engine's relay. Resolves once applied.
+    pub async fn set_ttl_ms(&self, ttl_ms: u64) -> Result<(), RunnerError> {
+        self.request(|reply| Command::SetTtl { ttl_ms, reply })
             .await
     }
 
@@ -605,6 +630,13 @@ impl LoopState {
             }
             Command::Epoch { channel, reply } => {
                 let _ = reply.send(engine.epoch(&channel));
+            }
+            Command::Channels { reply } => {
+                let _ = reply.send(engine.active_channels());
+            }
+            Command::SetTtl { ttl_ms, reply } => {
+                engine.set_ttl_ms(ttl_ms);
+                let _ = reply.send(());
             }
             // Exit is handled by the select loop; never dispatched here.
             Command::Shutdown => {}

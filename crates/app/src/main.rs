@@ -1,28 +1,956 @@
-//! harmony-chat desktop client.
+//! harmony-chat desktop client — a Dioxus 0.7 (native webview) GUI.
 //!
-//! TODO: build the Discord-like feed with `eframe`/`egui` — channel list, a
-//! message stream colored per user, username/color settings, channel creation.
-//! For now this is a placeholder that boots the headless engine so `cargo run`
-//! does something visible.
+//! # The GUI holds ZERO protocol logic
+//! Every action goes through [`harmony_runner::RunnerHandle`]; the UI only
+//! renders [`harmony_engine::EngineEvent`]s folded into Dioxus signals. If this
+//! file ever made a crypto / relay / ordering decision, that would be a bug — the
+//! proven core (crypto/relay/ordering/engine) cannot be corrupted from here.
+//!
+//! # Runtime bridge (the one real integration risk)
+//! The runner is built on `tokio`; Dioxus desktop *owns* a multi-threaded tokio
+//! runtime — `dioxus-desktop`'s `launch` builds `Builder::new_multi_thread()
+//! .enable_all()` and `block_on`s the event loop inside it, and the webview
+//! enters that runtime (`Handle::current().enter()`) while polling. So Dioxus
+//! `spawn` / `use_future` / event-handler futures all run inside ONE tokio
+//! runtime: we build [`IrohTransport`] + [`Engine`] + [`Runner::spawn`] there and
+//! `.await` `RunnerHandle` methods directly — no second runtime, no manual
+//! bridge. The only nuance: Argon2 in keystore create/unlock is CPU-blocking, so
+//! we push it onto `tokio::task::spawn_blocking` to keep the main-thread task
+//! poller free (see [`build_session`]).
+//!
+//! A single events pump (one task, started once the session exists) owns the
+//! [`RunnerHandle::events`] receiver and folds each event into signals; UI
+//! actions call handle methods via `spawn`. The UI thread never blocks.
 
-use harmony_engine::{Engine, EngineConfig};
+mod connstr;
+mod paths;
+mod profile;
+mod settings;
+
+use std::collections::HashMap;
+
+use dioxus::desktop::{Config, LogicalSize, WindowBuilder};
+use dioxus::prelude::*;
+
+use harmony_core_types::{ChannelId, Content, IdentityId, Message};
+use harmony_engine::{Engine, EngineConfig, EngineEvent};
 use harmony_identity::Keystore;
-use harmony_store::MemoryStore;
+use harmony_runner::{Runner, RunnerConfig, RunnerHandle};
+use harmony_store::RedbStore;
+use harmony_transport::{IrohTransport, PeerAddr};
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    tracing_subscriber::fmt::init();
+use settings::{Settings, Theme};
 
-    // Dev placeholder: an ephemeral identity + in-memory store so `cargo run`
-    // boots the headless engine. The passkey-gated unlock flow and the durable
-    // `RedbStore` are wired up in the later UI milestone (see CLAUDE.md scope).
-    let path = std::env::temp_dir()
-        .join(format!("harmony-dev-{}", std::process::id()))
-        .join("keystore.json");
-    let keystore = Keystore::create(&path, "dev", "dev-password")?;
-    let identity = keystore.identity();
-    let _engine = Engine::new(keystore, MemoryStore::new(), EngineConfig::default())?;
+/// The bundled stylesheet (palette + layout). `asset!` embeds it; the desktop
+/// renderer serves it over its asset protocol for both `cargo run` and `dx serve`.
+const CSS: Asset = asset!("/assets/main.css");
 
-    tracing::info!(identity = ?identity, "harmony-chat booting (UI not yet wired)");
-    println!("harmony-chat: scaffold is alive. Engine initialised; UI is TODO.");
-    Ok(())
+fn main() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("harmony_app=info,warn")),
+        )
+        .init();
+
+    let window = WindowBuilder::new()
+        .with_title("harmony")
+        .with_inner_size(LogicalSize::new(1100.0, 720.0))
+        .with_min_inner_size(LogicalSize::new(760.0, 480.0));
+
+    dioxus::LaunchBuilder::desktop()
+        .with_cfg(Config::new().with_window(window))
+        .launch(App);
+}
+
+// ============================================================================
+// App-wide reactive state (a bundle of signals shared via context)
+// ============================================================================
+
+/// A live, unlocked session: the handle the UI drives, plus a little local
+/// display context. `RunnerHandle` keeps the runner task alive as long as it
+/// lives (every handle dropping closes the command channel and stops the loop).
+#[derive(Clone)]
+struct Session {
+    handle: RunnerHandle,
+    me: IdentityId,
+    username: String,
+    local_addr: PeerAddr,
+}
+
+/// Which modal overlay (if any) is open.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Modal {
+    None,
+    AddChannel,
+}
+
+/// All app state, as `Copy` signal handles, shared through context.
+#[derive(Clone, Copy)]
+struct Ui {
+    settings: Signal<Settings>,
+    session: Signal<Option<Session>>,
+    selected: Signal<Option<ChannelId>>,
+    channels: Signal<Vec<ChannelId>>,
+    messages: Signal<HashMap<ChannelId, Vec<Message>>>,
+    epochs: Signal<HashMap<ChannelId, u64>>,
+    show_settings: Signal<bool>,
+    modal: Signal<Modal>,
+}
+
+#[component]
+fn App() -> Element {
+    let ui = Ui {
+        settings: use_signal(|| {
+            paths::settings_path()
+                .map(settings::load)
+                .unwrap_or_default()
+        }),
+        session: use_signal(|| None),
+        selected: use_signal(|| None),
+        channels: use_signal(Vec::new),
+        messages: use_signal(HashMap::new),
+        epochs: use_signal(HashMap::new),
+        show_settings: use_signal(|| false),
+        modal: use_signal(|| Modal::None),
+    };
+    use_context_provider(|| ui);
+
+    // Start the single events pump exactly once, when a session first appears.
+    // `use_effect` re-runs when `session` changes; the guard makes it idempotent.
+    // It lives in the (never-unmounted) root scope, so the task is never dropped.
+    let mut pump_started = use_signal(|| false);
+    use_effect(move || {
+        if ui.session.read().is_some() && !pump_started() {
+            pump_started.set(true);
+            if let Some(session) = ui.session.peek().clone() {
+                spawn(run_event_pump(ui, session));
+            }
+        }
+    });
+
+    let theme_attr = ui.settings.read().theme.data_attr();
+
+    rsx! {
+        document::Stylesheet { href: CSS }
+        div { class: "app-root", "data-theme": theme_attr,
+            if ui.session.read().is_some() {
+                Shell {}
+            } else {
+                Gate {}
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Session construction + the events pump (the async bridge in one place)
+// ============================================================================
+
+/// How to obtain the unlocked keystore for a new session.
+enum BuildKind {
+    Create {
+        path: std::path::PathBuf,
+        username: String,
+        password: String,
+    },
+    Unlock {
+        path: std::path::PathBuf,
+        password: String,
+    },
+}
+
+/// Build a full session: unlock/create the keystore, open the durable store,
+/// construct the engine, spawn the transport + runner. The blocking keystore +
+/// store + engine construction (Argon2 is CPU-heavy) runs on `spawn_blocking`;
+/// the async transport/runner work runs on the shared runtime. Returns a calm,
+/// already-stringified error for display.
+async fn build_session(kind: BuildKind, ttl_ms: u64) -> Result<Session, String> {
+    let (engine, me, username) = tokio::task::spawn_blocking(move || -> Result<_, String> {
+        let keystore = match kind {
+            BuildKind::Create {
+                path,
+                username,
+                password,
+            } => Keystore::create(&path, username, &password).map_err(|e| e.to_string())?,
+            BuildKind::Unlock { path, password } => Keystore::open(&path)
+                .map_err(|e| e.to_string())?
+                .unlock_with_password(&password)
+                .map_err(|e| e.to_string())?,
+        };
+        let me = keystore.identity();
+        let username = keystore.username().to_string();
+        let store_path =
+            paths::store_path().ok_or_else(|| "no data directory available".to_string())?;
+        let store = RedbStore::open(&store_path).map_err(|e| format!("store: {e}"))?;
+        let config = EngineConfig {
+            ttl_ms,
+            ..EngineConfig::default()
+        };
+        let engine = Engine::new(keystore, store, config).map_err(|e| format!("engine: {e}"))?;
+        Ok((engine, me, username))
+    })
+    .await
+    .map_err(|e| format!("init task failed: {e}"))??;
+
+    let transport = IrohTransport::spawn(None)
+        .await
+        .map_err(|e| format!("transport: {e}"))?;
+    let local_addr = transport.local_peer_addr();
+    // The JoinHandle is dropped (it detaches, does NOT abort); the runner stays
+    // alive because `handle` lives in the session.
+    let (handle, _join) = Runner::spawn(engine, transport, RunnerConfig::default());
+    Ok(Session {
+        handle,
+        me,
+        username,
+        local_addr,
+    })
+}
+
+/// The ONE consumer of the engine's event stream. Repopulates state from the
+/// durable log on start (rail + history + epochs — important after a restart),
+/// then folds each live [`EngineEvent`] into signals forever.
+async fn run_event_pump(mut ui: Ui, session: Session) {
+    // Repopulate channels we are already a member of (restart path).
+    if let Ok(channels) = session.handle.channels().await {
+        for ch in &channels {
+            if let Ok(history) = session.handle.history(ch.clone()).await {
+                ui.messages.write().insert(ch.clone(), history);
+            }
+            refresh_epoch(ui, &session.handle, ch).await;
+        }
+        if ui.selected.peek().is_none() {
+            if let Some(first) = channels.first() {
+                ui.selected.set(Some(first.clone()));
+            }
+        }
+        ui.channels.set(channels);
+    }
+
+    let Some(mut rx) = session.handle.events() else {
+        tracing::warn!("event stream already taken; pump exiting");
+        return;
+    };
+
+    while let Some(event) = rx.recv().await {
+        match event {
+            EngineEvent::MessageReceived(message) => {
+                let channel = message.channel.clone();
+                {
+                    let mut map = ui.messages.write();
+                    insert_message(map.entry(channel.clone()).or_default(), message);
+                }
+                ensure_channel_listed(ui, &channel);
+            }
+            EngineEvent::ChannelJoined(channel) => {
+                ensure_channel_listed(ui, &channel);
+                if let Ok(history) = session.handle.history(channel.clone()).await {
+                    ui.messages.write().insert(channel.clone(), history);
+                }
+                refresh_epoch(ui, &session.handle, &channel).await;
+                if ui.selected.peek().is_none() {
+                    ui.selected.set(Some(channel));
+                }
+            }
+            EngineEvent::MembershipChanged { channel }
+            | EngineEvent::CommitFinalized { channel } => {
+                refresh_epoch(ui, &session.handle, &channel).await;
+            }
+            EngineEvent::CommitRejected { channel, .. } => {
+                // Rollback != intent: the engine never auto-retries. We just
+                // reflect the new epoch; re-originating is a deliberate user act.
+                tracing::info!(?channel, "a local commit lost its epoch");
+                refresh_epoch(ui, &session.handle, &channel).await;
+            }
+            EngineEvent::Dropped { channel, reason } => {
+                tracing::warn!(?channel, %reason, "engine dropped a frame");
+            }
+            EngineEvent::Warning(warning) => tracing::warn!(%warning, "engine warning"),
+        }
+    }
+}
+
+/// Add `channel` to the rail if it is not already there.
+fn ensure_channel_listed(mut ui: Ui, channel: &ChannelId) {
+    if !ui.channels.peek().contains(channel) {
+        ui.channels.write().push(channel.clone());
+    }
+}
+
+/// Pull the current epoch for `channel` and store it (best effort).
+async fn refresh_epoch(mut ui: Ui, handle: &RunnerHandle, channel: &ChannelId) {
+    if let Ok(Some(epoch)) = handle.epoch(channel.clone()).await {
+        ui.epochs.write().insert(channel.clone(), epoch);
+    }
+}
+
+/// Total order for display: logical (Lamport) time, then message id as the
+/// deterministic tie-break — the same order the store uses. De-duplicates by id
+/// so a message present in both history and the live stream appears once.
+fn insert_message(list: &mut Vec<Message>, message: Message) {
+    if list.iter().any(|m| m.id == message.id) {
+        return;
+    }
+    let key = (message.time.logical, message.id.0);
+    let pos = list.partition_point(|m| (m.time.logical, m.id.0) < key);
+    list.insert(pos, message);
+}
+
+// ============================================================================
+// Onboarding / unlock gate
+// ============================================================================
+
+#[component]
+fn Gate() -> Element {
+    let ui = use_context::<Ui>();
+    // First run iff no keystore exists yet. Computed once; it does not change
+    // while this screen is shown.
+    let is_create = use_signal(|| !paths::keystore_path().map(|p| p.exists()).unwrap_or(false));
+    let mut username = use_signal(String::new);
+    let mut password = use_signal(String::new);
+    let mut error = use_signal(String::new);
+    let mut busy = use_signal(|| false);
+
+    let submit = use_callback(move |_: ()| {
+        if busy() {
+            return;
+        }
+        let password_value = password.peek().clone();
+        if password_value.is_empty() {
+            error.set("Enter a password".to_string());
+            return;
+        }
+        let creating = *is_create.peek();
+        let username_value = username.peek().trim().to_string();
+        if creating && username_value.is_empty() {
+            error.set("Choose a username".to_string());
+            return;
+        }
+        let Some(path) = paths::keystore_path() else {
+            error.set("No data directory available on this platform".to_string());
+            return;
+        };
+        let ttl_ms = ui.settings.peek().ttl_ms;
+        error.set(String::new());
+        busy.set(true);
+        let mut ui = ui;
+        spawn(async move {
+            let kind = if creating {
+                BuildKind::Create {
+                    path,
+                    username: username_value,
+                    password: password_value,
+                }
+            } else {
+                BuildKind::Unlock {
+                    path,
+                    password: password_value,
+                }
+            };
+            match build_session(kind, ttl_ms).await {
+                Ok(session) => ui.session.set(Some(session)),
+                Err(message) => {
+                    error.set(message);
+                    busy.set(false);
+                }
+            }
+        });
+    });
+
+    rsx! {
+        div { class: "gate",
+            div { class: "gate-card",
+                h1 { class: "gate-wordmark mono", "harmony" }
+                p { class: "gate-sub",
+                    if is_create() {
+                        "Create your local identity."
+                    } else {
+                        "Welcome back. Unlock to continue."
+                    }
+                }
+                if is_create() {
+                    input {
+                        r#type: "text",
+                        placeholder: "username",
+                        value: "{username}",
+                        autofocus: true,
+                        oninput: move |e| username.set(e.value()),
+                        onkeydown: move |e| if e.key() == Key::Enter { submit.call(()); },
+                    }
+                }
+                input {
+                    r#type: "password",
+                    placeholder: "password",
+                    value: "{password}",
+                    oninput: move |e| password.set(e.value()),
+                    onkeydown: move |e| if e.key() == Key::Enter { submit.call(()); },
+                }
+                div { class: "gate-error", "{error}" }
+                button {
+                    class: "btn-accent",
+                    disabled: busy(),
+                    onclick: move |_| submit.call(()),
+                    if busy() {
+                        "Working…"
+                    } else if is_create() {
+                        "Create identity"
+                    } else {
+                        "Unlock"
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Main three-pane shell
+// ============================================================================
+
+#[component]
+fn Shell() -> Element {
+    let ui = use_context::<Ui>();
+    rsx! {
+        div { class: "shell",
+            Rail {}
+            TopBar {}
+            if *ui.show_settings.read() {
+                SettingsPanel {}
+            } else {
+                Feed {}
+            }
+        }
+        if *ui.modal.read() == Modal::AddChannel {
+            AddChannelModal {}
+        }
+    }
+}
+
+#[component]
+fn Rail() -> Element {
+    let ui = use_context::<Ui>();
+    let channels = ui.channels.read().clone();
+    let selected = ui.selected.read().clone();
+
+    rsx! {
+        div { class: "rail",
+            div { class: "rail-header",
+                span { "Channels" }
+                button {
+                    class: "rail-add",
+                    title: "Create or join a channel",
+                    onclick: move |_| ui.modal.clone().set(Modal::AddChannel),
+                    "+"
+                }
+            }
+            div { class: "rail-list",
+                if channels.is_empty() {
+                    div { class: "rail-empty", "No channels yet.\nUse ＋ to start one." }
+                }
+                for channel in channels.iter() {
+                    {
+                        let is_selected = selected.as_ref() == Some(channel);
+                        let this = channel.clone();
+                        rsx! {
+                            button {
+                                key: "{channel.0}",
+                                class: if is_selected { "rail-item selected" } else { "rail-item" },
+                                onclick: move |_| {
+                                    ui.selected.clone().set(Some(this.clone()));
+                                    ui.show_settings.clone().set(false);
+                                },
+                                span { class: "rail-hash", "#" }
+                                span { "{channel.0}" }
+                            }
+                        }
+                    }
+                }
+            }
+            button {
+                class: "rail-gear",
+                onclick: move |_| ui.show_settings.clone().set(true),
+                "⚙  Settings"
+            }
+        }
+    }
+}
+
+#[component]
+fn TopBar() -> Element {
+    let ui = use_context::<Ui>();
+    let selected = ui.selected.read().clone();
+    let epoch = selected
+        .as_ref()
+        .and_then(|ch| ui.epochs.read().get(ch).copied());
+
+    rsx! {
+        div { class: "topbar",
+            span { class: "wordmark mono", "harmony" }
+            div { class: "topbar-divider" }
+            if let Some(channel) = selected {
+                span { class: "topbar-channel", "# {channel.0}" }
+                if let Some(epoch) = epoch {
+                    span { class: "topbar-epoch", "epoch {epoch}" }
+                } else {
+                    span { class: "topbar-epoch", "connecting…" }
+                }
+            } else {
+                span { class: "topbar-epoch", "no channel selected" }
+            }
+        }
+    }
+}
+
+/// A header + run of consecutive lines from one author (Discord-style grouping).
+struct Group {
+    name: String,
+    color: String,
+    initial: char,
+    /// (timestamp, text) per line.
+    lines: Vec<(String, String)>,
+}
+
+#[component]
+fn Feed() -> Element {
+    let ui = use_context::<Ui>();
+    let Some(session) = ui.session.read().clone() else {
+        return rsx! {};
+    };
+    let Some(channel) = ui.selected.read().clone() else {
+        return rsx! {
+            div { class: "feed-wrap",
+                div { class: "feed-empty", "Select a channel, or create one with ＋." }
+            }
+        };
+    };
+
+    let settings = ui.settings.read().clone();
+    let my_name = local_display_name(&settings, &session.username);
+    let list = ui
+        .messages
+        .read()
+        .get(&channel)
+        .cloned()
+        .unwrap_or_default();
+    let groups = group_messages(&list, &session.me, &my_name, &settings.message_color);
+
+    rsx! {
+        div { class: "feed-wrap",
+            div { class: "feed",
+                if groups.is_empty() {
+                    div { class: "feed-empty", "No messages yet. Say hello." }
+                }
+                for (i, group) in groups.iter().enumerate() {
+                    div { key: "{i}", class: "msg-group",
+                        div { class: "avatar", style: "background:{group.color}", "{group.initial}" }
+                        div { class: "msg-body",
+                            div { class: "msg-head",
+                                span { class: "msg-author", style: "color:{group.color}", "{group.name}" }
+                                if let Some((time, _)) = group.lines.first() {
+                                    span { class: "msg-time mono", "{time}" }
+                                }
+                            }
+                            for (j , (_ , text)) in group.lines.iter().enumerate() {
+                                div { key: "{j}", class: "msg-line", "{text}" }
+                            }
+                        }
+                    }
+                }
+            }
+            Composer { channel }
+        }
+    }
+}
+
+#[component]
+fn Composer(channel: ChannelId) -> Element {
+    let ui = use_context::<Ui>();
+    let mut draft = use_signal(String::new);
+
+    let send = use_callback(move |_: ()| {
+        let text = draft.peek().trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        let Some(session) = ui.session.peek().clone() else {
+            return;
+        };
+        let Some(channel) = ui.selected.peek().clone() else {
+            return;
+        };
+        draft.set(String::new());
+        spawn(async move {
+            if let Err(e) = session.handle.send_text(channel, text).await {
+                tracing::warn!("send failed: {e}");
+            }
+        });
+    });
+
+    rsx! {
+        div { class: "composer",
+            input {
+                r#type: "text",
+                placeholder: "Message #{channel.0}",
+                value: "{draft}",
+                oninput: move |e| draft.set(e.value()),
+                onkeydown: move |e| if e.key() == Key::Enter { send.call(()); },
+            }
+            button { class: "btn-accent", onclick: move |_| send.call(()), "Send" }
+        }
+    }
+}
+
+// ============================================================================
+// Settings panel
+// ============================================================================
+
+#[component]
+fn SettingsPanel() -> Element {
+    let ui = use_context::<Ui>();
+    let Some(session) = ui.session.read().clone() else {
+        return rsx! {};
+    };
+    let settings = ui.settings.read().clone();
+    let conn = connstr::encode(&session.local_addr).unwrap_or_default();
+    let mut copied = use_signal(|| false);
+
+    // Persist a new settings value: update the signal AND write the JSON file.
+    let mut settings_sig = ui.settings;
+    let apply = use_callback(move |new: Settings| {
+        settings_sig.set(new.clone());
+        if let Some(path) = paths::settings_path() {
+            if let Err(e) = settings::save(&path, &new) {
+                tracing::warn!("could not save settings: {e}");
+            }
+        }
+    });
+
+    let ttl_days = settings.ttl_ms as f64 / 86_400_000.0;
+
+    rsx! {
+        div { class: "settings",
+            h2 { "Settings" }
+
+            // --- Appearance ---
+            div { class: "settings-section",
+                h3 { "Appearance" }
+                div { class: "settings-row",
+                    label { "Theme" }
+                    select {
+                        value: settings.theme.select_value(),
+                        onchange: move |e| {
+                            let mut next = ui.settings.peek().clone();
+                            next.theme = Theme::from_select(&e.value());
+                            apply.call(next);
+                        },
+                        option { value: "dark", "Dark" }
+                        option { value: "light", "Light" }
+                        option { value: "system", "System (uses dark for now)" }
+                    }
+                }
+            }
+
+            // --- Profile (local only; not yet broadcast) ---
+            div { class: "settings-section",
+                h3 { "Profile" }
+                p { class: "settings-hint",
+                    "Your name and colour are shown on your own messages. Broadcasting them to other peers is not built yet."
+                }
+                div { class: "settings-row",
+                    label { "Display name" }
+                    input {
+                        r#type: "text",
+                        placeholder: "{session.username}",
+                        value: "{settings.display_name}",
+                        oninput: move |e| {
+                            let mut next = ui.settings.peek().clone();
+                            next.display_name = e.value();
+                            apply.call(next);
+                        },
+                    }
+                }
+                div { class: "settings-row",
+                    label { "Message colour" }
+                    div { class: "connstr",
+                        div { class: "swatch", style: "background:{settings.message_color}" }
+                        input {
+                            r#type: "color",
+                            value: "{settings.message_color}",
+                            oninput: move |e| {
+                                let mut next = ui.settings.peek().clone();
+                                next.message_color = e.value();
+                                apply.call(next);
+                            },
+                        }
+                    }
+                }
+                div { class: "settings-row disabled",
+                    label {
+                        "Profile picture"
+                        span { class: "badge-soon", "coming soon" }
+                    }
+                    button { class: "btn-ghost", disabled: true, "Upload…" }
+                }
+                div { class: "settings-row disabled",
+                    label {
+                        "Custom emoji"
+                        span { class: "badge-soon", "coming soon" }
+                    }
+                    button { class: "btn-ghost", disabled: true, "Manage…" }
+                }
+            }
+
+            // --- Delivery ---
+            div { class: "settings-section",
+                h3 { "Delivery" }
+                div { class: "settings-row",
+                    label {
+                        "Message buffer TTL (days)"
+                        div { class: "settings-hint",
+                            "How long this peer stores & forwards messages for offline members."
+                        }
+                    }
+                    input {
+                        r#type: "number",
+                        min: "0",
+                        step: "0.5",
+                        value: "{ttl_days}",
+                        onchange: move |e| {
+                            let Ok(days) = e.value().parse::<f64>() else { return };
+                            if days < 0.0 {
+                                return;
+                            }
+                            let ms = (days * 86_400_000.0) as u64;
+                            let mut next = ui.settings.peek().clone();
+                            next.ttl_ms = ms;
+                            apply.call(next);
+                            if let Some(session) = ui.session.peek().clone() {
+                                spawn(async move {
+                                    if let Err(e) = session.handle.set_ttl_ms(ms).await {
+                                        tracing::warn!("set_ttl_ms failed: {e}");
+                                    }
+                                });
+                            }
+                        },
+                    }
+                }
+            }
+
+            // --- Connectivity ---
+            div { class: "settings-section",
+                h3 { "Your connection string" }
+                p { class: "settings-hint",
+                    "Share this so another person can add you to a channel. Paste theirs when you join. (Discovery is not built yet — bootstrap is manual.)"
+                }
+                div { class: "connstr",
+                    input { r#type: "text", readonly: true, value: "{conn}" }
+                    button {
+                        class: "btn-ghost",
+                        onclick: move |_| {
+                            let value = conn.clone();
+                            copied.set(true);
+                            spawn(async move {
+                                let js = format!("navigator.clipboard.writeText({value:?})");
+                                let _ = document::eval(&js).await;
+                            });
+                        },
+                        "Copy"
+                    }
+                    if copied() {
+                        span { class: "copied", "copied" }
+                    }
+                }
+            }
+
+            button {
+                class: "btn-ghost",
+                onclick: move |_| ui.show_settings.clone().set(false),
+                "← Back to chat"
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Create / join modal
+// ============================================================================
+
+#[component]
+fn AddChannelModal() -> Element {
+    let ui = use_context::<Ui>();
+    // 0 = create, 1 = join.
+    let mut tab = use_signal(|| 0u8);
+    let mut name = use_signal(String::new);
+    let mut conn = use_signal(String::new);
+    let mut error = use_signal(String::new);
+    let mut busy = use_signal(|| false);
+
+    let close = move |_| ui.modal.clone().set(Modal::None);
+
+    let submit = use_callback(move |_: ()| {
+        if busy() {
+            return;
+        }
+        let channel_name = name.peek().trim().to_string();
+        if channel_name.is_empty() {
+            error.set("Enter a channel name".to_string());
+            return;
+        }
+        let joining = *tab.peek() == 1;
+        let bootstrap = if joining {
+            match connstr::decode(&conn.peek()) {
+                Ok(addr) => vec![addr],
+                Err(e) => {
+                    error.set(format!("Invalid connection string: {e}"));
+                    return;
+                }
+            }
+        } else {
+            Vec::new()
+        };
+        let Some(session) = ui.session.peek().clone() else {
+            return;
+        };
+        error.set(String::new());
+        busy.set(true);
+        let mut ui = ui;
+        spawn(async move {
+            let channel = ChannelId(channel_name);
+            let result = if joining {
+                session
+                    .handle
+                    .join_channel(channel.clone(), bootstrap)
+                    .await
+            } else {
+                session.handle.create_channel(channel.clone()).await
+            };
+            match result {
+                Ok(()) => {
+                    ui.selected.set(Some(channel));
+                    ui.show_settings.set(false);
+                    ui.modal.set(Modal::None);
+                }
+                Err(e) => {
+                    error.set(format!("{e}"));
+                    busy.set(false);
+                }
+            }
+        });
+    });
+
+    rsx! {
+        div { class: "modal-scrim", onclick: close,
+            div { class: "modal", onclick: move |e| e.stop_propagation(),
+                h3 { "Add a channel" }
+                div { class: "tabs",
+                    button {
+                        class: if tab() == 0 { "tab active" } else { "tab" },
+                        onclick: move |_| {
+                            tab.set(0);
+                            error.set(String::new());
+                        },
+                        "Create"
+                    }
+                    button {
+                        class: if tab() == 1 { "tab active" } else { "tab" },
+                        onclick: move |_| {
+                            tab.set(1);
+                            error.set(String::new());
+                        },
+                        "Join"
+                    }
+                }
+                input {
+                    r#type: "text",
+                    placeholder: "channel name (e.g. general)",
+                    value: "{name}",
+                    autofocus: true,
+                    oninput: move |e| name.set(e.value()),
+                }
+                if tab() == 1 {
+                    textarea {
+                        placeholder: "paste a peer's connection string",
+                        value: "{conn}",
+                        oninput: move |e| conn.set(e.value()),
+                    }
+                }
+                div { class: "modal-error", "{error}" }
+                div { class: "modal-actions",
+                    button { class: "btn-ghost", onclick: close, "Cancel" }
+                    button {
+                        class: "btn-accent",
+                        disabled: busy(),
+                        onclick: move |_| submit.call(()),
+                        if busy() {
+                            "Working…"
+                        } else if tab() == 1 {
+                            "Join"
+                        } else {
+                            "Create"
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Pure view helpers
+// ============================================================================
+
+/// The local user's display name: their chosen name, or the keystore username.
+fn local_display_name(settings: &Settings, username: &str) -> String {
+    let chosen = settings.display_name.trim();
+    if chosen.is_empty() {
+        username.to_string()
+    } else {
+        chosen.to_string()
+    }
+}
+
+/// Group consecutive messages by author into render-ready blocks, resolving each
+/// author's name + colour. The LOCAL user uses their settings; REMOTE users get
+/// an identity-derived label + deterministic colour (no profile propagation yet).
+fn group_messages(list: &[Message], me: &IdentityId, my_name: &str, my_color: &str) -> Vec<Group> {
+    let mut groups: Vec<Group> = Vec::new();
+    let mut current_author: Option<IdentityId> = None;
+
+    for message in list {
+        let Content::Text(text) = &message.content;
+        let line = (fmt_time(message.time.wall_clock_ms), text.clone());
+
+        if current_author.as_ref() == Some(&message.author) {
+            if let Some(group) = groups.last_mut() {
+                group.lines.push(line);
+                continue;
+            }
+        }
+
+        let (name, color) = if &message.author == me {
+            (my_name.to_string(), my_color.to_string())
+        } else {
+            (
+                profile::short_label(&message.author),
+                profile::color_for_identity(&message.author),
+            )
+        };
+        groups.push(Group {
+            initial: profile::avatar_initial(&name, &message.author),
+            name,
+            color,
+            lines: vec![line],
+        });
+        current_author = Some(message.author.clone());
+    }
+    groups
+}
+
+/// Format a wall-clock millisecond timestamp as local `HH:MM` (display only —
+/// ordering is by logical clock, never this).
+fn fmt_time(wall_clock_ms: u64) -> String {
+    chrono::DateTime::from_timestamp_millis(wall_clock_ms as i64)
+        .map(|dt| dt.with_timezone(&chrono::Local).format("%H:%M").to_string())
+        .unwrap_or_default()
 }

@@ -530,3 +530,44 @@ async fn clean_shutdown_is_idempotent() {
         "expected a closed-channel error, got {err:?}"
     );
 }
+
+// =============================================================================
+// 6. ADDITIVE HANDLE READS/KNOBS (channels + set_ttl_ms)
+// =============================================================================
+
+/// `channels()` reflects engine membership (empty, then the founded channel),
+/// and `set_ttl_ms()` is accepted at runtime. Single peer, no wire traffic.
+#[tokio::test]
+async fn channels_and_set_ttl() {
+    init_tracing();
+    let a = spawn_peer("alice").await;
+
+    assert!(
+        timeout(T, a.handle.channels())
+            .await
+            .expect("channels timeout")
+            .expect("channels ok")
+            .is_empty(),
+        "no channels before creating one"
+    );
+
+    let ch = channel();
+    timeout(T, a.handle.create_channel(ch.clone()))
+        .await
+        .expect("create timeout")
+        .expect("create ok");
+
+    let listed = timeout(T, a.handle.channels())
+        .await
+        .expect("channels timeout")
+        .expect("channels ok");
+    assert_eq!(listed, vec![ch.clone()], "founded channel is listed");
+
+    timeout(T, a.handle.set_ttl_ms(60_000))
+        .await
+        .expect("set_ttl timeout")
+        .expect("set_ttl ok");
+
+    a.handle.shutdown().await;
+    timeout(T, a.join).await.expect("a ended").expect("a clean");
+}
