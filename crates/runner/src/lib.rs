@@ -44,9 +44,15 @@
 //!
 //! The engine never names a recipient on a [`KeyExchange`] ("the deliverer knows
 //! its target out of band"), so the runner keeps that small per-channel routing
-//! context. The single-concurrent-commit scope (the engine rejects a second
-//! in-flight commit per channel) means at most one pending invitee per channel,
-//! so the mapping is unambiguous. See `tests/runner.rs`.
+//! context. The engine allows only ONE in-flight commit per channel, so a Welcome
+//! release is unambiguous ONLY if the runner never has two adds outstanding for a
+//! channel at once. The runner therefore SERIALIZES invites: concurrent join
+//! requests for a channel are queued ([`LoopState::pending_invites`]) and issued
+//! one at a time, each recording its invitee's reply address atomically with its
+//! add, so the single outstanding Welcome always routes to the right newcomer. A
+//! KeyPackage from an identity that is ALREADY a member is a reconnect, not a new
+//! join, and is skipped (re-adding fails MLS's duplicate-key check). See
+//! `tests/runner.rs`.
 //!
 //! # Catch-up delivery and connectivity
 //! Catch-up (PULL of missed frames on rejoin) also rides the direct channel. A
@@ -70,7 +76,7 @@
 //! already in the group, so [`RunnerHandle::join_channel`] just reconnects the
 //! transport and schedules the same catch-up — no key-package / welcome dance.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -213,6 +219,23 @@ enum KxArtifact {
         channel: ChannelId,
         frame: Vec<u8>,
     },
+}
+
+/// One queued join request awaiting its turn to be added to a channel.
+///
+/// Adds are serialized per channel — only one membership commit (hence one
+/// outstanding Welcome) may be in flight at a time, because the engine does not
+/// name a Welcome's recipient and the runner must keep the channel->reply mapping
+/// unambiguous. Concurrent requests for the same channel wait here until the
+/// in-flight add finalizes (see [`LoopState::pump_invites`]).
+struct PendingInvite {
+    /// The would-be member's identity, read from their key package. Lets us skip a
+    /// redundant add if the identity is admitted before its turn comes up.
+    invitee: IdentityId,
+    /// Their published KeyPackage bytes, fed to [`Engine::add_member`].
+    key_package: Vec<u8>,
+    /// Where to send the Welcome once this add's commit finalizes.
+    reply: PeerAddr,
 }
 
 /// Commands sent from a [`RunnerHandle`] to the engine-owning task.
@@ -451,6 +474,7 @@ impl Runner {
             events: event_tx,
             internal_tx,
             welcome_dest: HashMap::new(),
+            pending_invites: HashMap::new(),
             keypackage_dest: HashMap::new(),
             catch_up_peers: HashMap::new(),
             tasks: JoinSet::new(),
@@ -497,8 +521,15 @@ struct LoopState {
     events: mpsc::Sender<EngineEvent>,
     internal_tx: mpsc::Sender<Internal>,
     /// Per-channel: where to send the Welcome once our add-commit finalizes (the
-    /// invitee's reply address, learned from their KeyPackage envelope).
+    /// invitee's reply address, learned from their KeyPackage envelope). At most
+    /// one entry per channel — set when an add is issued, cleared when its Welcome
+    /// routes — because invites are serialized one at a time (see
+    /// [`Self::pending_invites`]).
     welcome_dest: HashMap<ChannelId, PeerAddr>,
+    /// Per-channel FIFO of join requests not yet issued. Drained one add at a time
+    /// (a finalized commit frees the next), so two concurrent joiners never collide
+    /// over the single per-channel Welcome route. See [`Self::pump_invites`].
+    pending_invites: HashMap<ChannelId, VecDeque<PendingInvite>>,
     /// Per-channel: where to send the KeyPackage we are about to publish (the
     /// inviter, i.e. the first bootstrap peer of a join).
     keypackage_dest: HashMap<ChannelId, PeerAddr>,
@@ -669,17 +700,9 @@ impl LoopState {
         let KxEnvelope { from, artifact } = envelope;
         match artifact {
             KxArtifact::KeyPackage { channel, bytes } => {
-                // A newcomer wants in. Remember where to return the Welcome, then
-                // add them; the engine releases the Welcome later (on finalize),
-                // which `drain` routes back to this address.
-                self.welcome_dest.insert(channel.clone(), from);
-                match engine.add_member(&channel, &bytes, now_ms()) {
-                    Ok(step) => self.drain(step).await,
-                    Err(e) => {
-                        self.welcome_dest.remove(&channel);
-                        tracing::warn!(error = %e, channel = ?channel, "could not add member from key package");
-                    }
-                }
+                // A newcomer wants in. Dedup reconnects and serialize concurrent
+                // invites before issuing any add (see `on_key_package`).
+                self.on_key_package(engine, channel, bytes, from).await;
             }
             KxArtifact::Welcome { channel, bytes } => {
                 match engine.join_from_welcome(&channel, &bytes) {
@@ -776,6 +799,9 @@ impl LoopState {
             Ok(step) => self.drain(step).await,
             Err(e) => tracing::warn!(error = %e, "tick failed"),
         }
+        // A finalized membership commit (above) frees the next queued add per
+        // channel — issue it now so serialized joiners drain one tick at a time.
+        self.pump_all_invites(engine).await;
     }
 
     // === Command helpers ===
@@ -826,6 +852,129 @@ impl LoopState {
         let step = engine.publish_key_package(&channel)?;
         self.drain(step).await;
         Ok(())
+    }
+
+    // === Invite admission (BUG 1 dedup + BUG 2 serialization) ===
+
+    /// Handle a KeyPackage that arrived on the direct channel: a newcomer wants
+    /// into `channel`. Two membership hazards are handled here:
+    ///
+    /// 1. RECONNECT, not a new join: if the named identity is ALREADY a member, a
+    ///    re-add fails MLS's duplicate-signature-key check. Skip it — the peer
+    ///    reattaches via gossip + catch-up, no key-exchange dance needed.
+    /// 2. Concurrent invites: only ONE membership commit may be in flight per
+    ///    channel, so ENQUEUE the request and let [`Self::pump_invites`] issue adds
+    ///    STRICTLY one at a time, recording each invitee's Welcome destination
+    ///    atomically with its add so the single released Welcome always routes back
+    ///    to the right newcomer.
+    async fn on_key_package<S: RunnerStore>(
+        &mut self,
+        engine: &mut Engine<S>,
+        channel: ChannelId,
+        key_package: Vec<u8>,
+        reply: PeerAddr,
+    ) {
+        // Unverified read of the would-be member's identity (the real add in
+        // `Engine::add_member` re-validates the package). Undecodable -> drop.
+        let invitee = match engine.key_package_identity(&key_package) {
+            Ok(id) => id,
+            Err(e) => {
+                tracing::warn!(error = %e, channel = ?channel, "undecodable key package; ignoring join request");
+                return;
+            }
+        };
+        // BUG 1 (inviter side): an identity already in the group is RECONNECTING,
+        // not joining new. Re-adding it errors, so skip the add entirely.
+        if engine.is_member(&channel, &invitee) {
+            tracing::info!(
+                channel = ?channel,
+                "key package from an existing member; skipping add (reconnect, not a new join)"
+            );
+            return;
+        }
+        // BUG 2: serialize. Enqueue, then pump (issues the add now only if no
+        // commit is already in flight for this channel).
+        self.pending_invites
+            .entry(channel.clone())
+            .or_default()
+            .push_back(PendingInvite {
+                invitee,
+                key_package,
+                reply,
+            });
+        self.pump_invites(engine, &channel).await;
+    }
+
+    /// Issue the next queued add for `channel`, if any, AS LONG AS no membership
+    /// commit is already in flight for it. The in-flight commit (whose Welcome is
+    /// not yet released) is the gate that keeps exactly one outstanding Welcome per
+    /// channel, so its channel->reply mapping is never ambiguous. Recording the
+    /// destination and issuing the add happen together. Called after enqueuing a
+    /// request and after every tick (a finalize clears the in-flight commit).
+    async fn pump_invites<S: RunnerStore>(&mut self, engine: &mut Engine<S>, channel: &ChannelId) {
+        // A pending commit means an add is in flight with its Welcome not yet
+        // released: hold the rest so we never overwrite a still-pending route.
+        if engine.has_pending_commit(channel) {
+            return;
+        }
+        loop {
+            let invite = match self
+                .pending_invites
+                .get_mut(channel)
+                .and_then(VecDeque::pop_front)
+            {
+                Some(invite) => invite,
+                None => {
+                    // Queue drained: don't leave an empty deque lying around.
+                    self.pending_invites.remove(channel);
+                    return;
+                }
+            };
+            // Re-check at issue time: a duplicate request, or an add via another
+            // path, may have admitted this identity while it waited. Re-adding a
+            // member fails the duplicate-key check, so skip it (BUG 1 backstop).
+            if engine.is_member(channel, &invite.invitee) {
+                tracing::info!(channel = ?channel, "queued invitee already a member; skipping add");
+                continue;
+            }
+            // Record where THIS add's Welcome goes, ATOMICALLY with issuing it. The
+            // in-flight gate above guarantees we never clobber an entry whose
+            // Welcome is still pending.
+            self.welcome_dest
+                .insert(channel.clone(), invite.reply.clone());
+            match engine.add_member(channel, &invite.key_package, now_ms()) {
+                Ok(step) => {
+                    self.drain(step).await;
+                    return; // One add in flight; the rest wait for it to finalize.
+                }
+                Err(harmony_engine::EngineError::CommitInFlight(_)) => {
+                    // Raced with another commit between the gate and here: put the
+                    // request back at the front and wait for the next finalize.
+                    self.welcome_dest.remove(channel);
+                    if let Some(queue) = self.pending_invites.get_mut(channel) {
+                        queue.push_front(invite);
+                    }
+                    return;
+                }
+                Err(e) => {
+                    // Unroutable add (bad key package, or we are no longer a member
+                    // here): drop it with a typed warning, leaving NO dangling
+                    // Welcome entry, then try the next queued request.
+                    self.welcome_dest.remove(channel);
+                    tracing::warn!(error = %e, channel = ?channel, "could not add member from key package; dropping join request");
+                    continue;
+                }
+            }
+        }
+    }
+
+    /// Pump every channel that has queued join requests. Called after a tick,
+    /// whose finalize may have freed an in-flight add for one or more channels.
+    async fn pump_all_invites<S: RunnerStore>(&mut self, engine: &mut Engine<S>) {
+        let channels: Vec<ChannelId> = self.pending_invites.keys().cloned().collect();
+        for channel in channels {
+            self.pump_invites(engine, &channel).await;
+        }
     }
 
     /// Schedule catch-up for `channel`, re-firing a few times so a transient drop

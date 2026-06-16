@@ -273,6 +273,17 @@ impl ChannelGroup {
         self.group.epoch().as_u64()
     }
 
+    /// Whether `identity` is currently a member of this group (its BasicCredential
+    /// appears in the ratchet tree). The credential identity bytes ARE the
+    /// [`IdentityId`] (see [`Self::leaf_index_of`]).
+    ///
+    /// The engine uses this to tell a RECONNECTING member apart from a NEW joiner:
+    /// re-adding an existing member fails MLS's duplicate-signature-key check, so
+    /// the add must be skipped for one that is already present.
+    pub fn is_member(&self, identity: &IdentityId) -> bool {
+        self.leaf_index_of(identity).is_some()
+    }
+
     /// Add a member from their published KeyPackage bytes.
     ///
     /// Like [`Self::self_update`], this stages a *pending* Commit and does NOT
@@ -621,6 +632,27 @@ fn read_bytes(cur: &mut &[u8], len: usize) -> Result<Vec<u8>, CryptoError> {
     let (head, tail) = cur.split_at(len);
     *cur = tail;
     Ok(head.to_vec())
+}
+
+/// Read the harmony [`IdentityId`] a published KeyPackage was built for, WITHOUT
+/// verifying the package's signature.
+///
+/// The credential identity bytes ARE the [`IdentityId`] (see
+/// [`credential_with_key`]). This is deliberately an UNVERIFIED read used only to
+/// make a routing/membership decision (is this would-be member already in the
+/// group?). The real [`ChannelGroup::add_member`] re-deserializes and VALIDATES
+/// the key package before it touches any group state, so a forged credential here
+/// can at worst make us SKIP an add — never admit an unverified member.
+pub fn identity_in_key_package(key_package_bytes: &[u8]) -> Result<IdentityId, CryptoError> {
+    let key_package = match MlsMessageIn::tls_deserialize_exact(key_package_bytes)
+        .map_err(CryptoError::mls)?
+        .extract()
+    {
+        MlsMessageBodyIn::KeyPackage(kp) => kp,
+        _ => return Err(CryptoError::Mls("expected a KeyPackage message".into())),
+    };
+    let credential = key_package.unverified_credential();
+    identity_from_credential(&credential.credential)
 }
 
 /// Recover an [`IdentityId`] from an MLS-authenticated [`Credential`].

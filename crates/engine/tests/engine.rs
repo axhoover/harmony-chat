@@ -8,7 +8,9 @@
 //! is provable without spinning up iroh or a window.
 
 use harmony_core_types::{ChannelId, Content, IdentityId, Message};
-use harmony_engine::{CommitIntent, Engine, EngineConfig, EngineEvent, EngineStep, KeyExchange};
+use harmony_engine::{
+    CommitIntent, Engine, EngineConfig, EngineError, EngineEvent, EngineStep, KeyExchange,
+};
 use harmony_identity::Keystore;
 use harmony_store::MemoryStore;
 
@@ -429,6 +431,68 @@ fn membership_and_authorship_are_bound_to_the_keystore_identity() {
         .expect("send");
     let at_b = deliver_all(&after, &mut b, &a.id, 10_000);
     assert!(received(&at_b).is_none(), "evicted B cannot read on");
+}
+
+// === 8. Inviter-side duplicate-member guard (the primitive the runner uses) ===
+
+/// The inviter dedup primitive: once B is a member, A recognizes B's key package
+/// as belonging to an EXISTING member and would therefore SKIP the add — because
+/// re-adding B errors (MLS's duplicate-signature-key check). This is exactly the
+/// `is_member` + `key_package_identity` guard the runner branches on to tell a
+/// reconnect apart from a new join (a stale/redelivered key package for someone
+/// already in the group).
+#[test]
+fn inviter_detects_existing_member_and_re_add_errors() {
+    let ch = channel();
+    let mut a = node("alice");
+    let mut b = node("bob");
+
+    // Found + add B by hand so we can KEEP B's published key package and replay it
+    // after B is a member (the duplicate a reconnecting peer would re-deliver).
+    a.engine.create_channel(&ch).expect("create");
+    let kp_b = first_key_package(&b.engine.publish_key_package(&ch).expect("publish kp"));
+    a.engine.add_member(&ch, &kp_b, 1_000).expect("add b");
+    let finalized = a.engine.tick(6_000).expect("tick");
+    let welcome = first_welcome(&finalized);
+    b.engine.join_from_welcome(&ch, &welcome).expect("b joins");
+    assert_eq!(a.engine.epoch(&ch), Some(1));
+
+    // B is now a member; a never-seen identity is not.
+    assert!(
+        a.engine.is_member(&ch, &b.id),
+        "B is a member of the channel"
+    );
+    let outsider = node("carol");
+    assert!(
+        !a.engine.is_member(&ch, &outsider.id),
+        "an outsider is not a member"
+    );
+
+    // B's key package names B's identity; the runner's guard is
+    // `is_member(channel, key_package_identity(kp))`, which fires here.
+    assert_eq!(
+        a.engine.key_package_identity(&kp_b).expect("read identity"),
+        b.id,
+        "the key package names B's identity"
+    );
+    let invitee = a.engine.key_package_identity(&kp_b).expect("read identity");
+    assert!(
+        a.engine.is_member(&ch, &invitee),
+        "the inbound key package is for an existing member -> skip the add"
+    );
+
+    // The WHY behind skipping: re-adding an existing member is the duplicate-key
+    // error, and it leaves no pending commit and does not advance the epoch.
+    let err = a
+        .engine
+        .add_member(&ch, &kp_b, 7_000)
+        .expect_err("re-adding an existing member must error");
+    assert!(
+        matches!(err, EngineError::Crypto(_)),
+        "duplicate add surfaces a crypto error, got {err:?}"
+    );
+    assert!(!a.engine.has_pending_commit(&ch));
+    assert_eq!(a.engine.epoch(&ch), Some(1));
 }
 
 // === Additive accessors used by the runner/UI (milestone: app) ===

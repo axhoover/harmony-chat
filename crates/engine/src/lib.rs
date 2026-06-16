@@ -41,7 +41,8 @@ use std::collections::HashMap;
 
 use harmony_core_types::{ChannelId, Content, IdentityId, Message, MessageId, SendTime};
 use harmony_crypto::{
-    signer_from_identity, ChannelGroup, CryptoError, Incoming, PendingMember, SignatureKeyPair,
+    identity_in_key_package, signer_from_identity, ChannelGroup, CryptoError, Incoming,
+    PendingMember, SignatureKeyPair,
 };
 use harmony_identity::Keystore;
 use harmony_ordering::LamportClock;
@@ -302,6 +303,25 @@ where
     /// Whether a locally-issued commit is currently in flight for `channel`.
     pub fn has_pending_commit(&self, channel: &ChannelId) -> bool {
         matches!(self.channels.get(channel), Some(ChannelEntry::Active(a)) if a.pending.is_some())
+    }
+
+    /// Whether `identity` is an ACTIVE member of `channel`.
+    ///
+    /// Lets the host tell a RECONNECTING peer (already in the group, e.g. revived
+    /// from its persisted store) apart from a NEW joiner: re-adding an existing
+    /// member fails MLS's duplicate-signature-key check, so the host must skip the
+    /// add for one that is already a member. A `Joining` (not-yet-welcomed) entry
+    /// is not yet a member, so this is `false` for it.
+    pub fn is_member(&self, channel: &ChannelId, identity: &IdentityId) -> bool {
+        matches!(self.channels.get(channel), Some(ChannelEntry::Active(a)) if a.group.is_member(identity))
+    }
+
+    /// The harmony [`IdentityId`] a published KeyPackage names, read WITHOUT
+    /// verifying the package (the verifying add happens in [`Self::add_member`]).
+    /// The host pairs this with [`Self::is_member`] to decide whether an inbound
+    /// key package is a new join or a redundant re-add of an existing member.
+    pub fn key_package_identity(&self, key_package: &[u8]) -> Result<IdentityId, EngineError> {
+        Ok(identity_in_key_package(key_package)?)
     }
 
     /// The channels we are an ACTIVE member of (a Welcome-completed membership,

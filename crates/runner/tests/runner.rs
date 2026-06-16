@@ -536,7 +536,242 @@ async fn clean_shutdown_is_idempotent() {
 }
 
 // =============================================================================
-// 6. ADDITIVE HANDLE READS/KNOBS (channels + set_ttl_ms)
+// 5. RECONNECT ISSUES NO ADD (BUG 1)
+// =============================================================================
+
+/// A member rebuilt via `Engine::new` over its persisted store "joins" the
+/// channel again. This is a RECONNECT, not a new join: the runner must NOT run
+/// the key-package/welcome dance (which would try to re-add an identity already
+/// in the group — MLS's "duplicate signature key" error). We prove it by checking
+/// the inviter's epoch is UNCHANGED across the reconnect (no re-add commit), and
+/// that the reconnected peer still both sends and receives.
+#[tokio::test]
+async fn reconnect_member_issues_no_add() {
+    init_tracing();
+    let ch = channel();
+    let a = spawn_peer("alice").await;
+    let b = spawn_peer("bob").await;
+    let mut a_events = a.handle.events().expect("a events");
+    let mut b_events = b.handle.events().expect("b events");
+    let a_addr = a.handle.local_peer_addr();
+
+    timeout(T, a.handle.create_channel(ch.clone()))
+        .await
+        .expect("create timeout")
+        .expect("create ok");
+    timeout(T, b.handle.join_channel(ch.clone(), vec![a_addr.clone()]))
+        .await
+        .expect("b join timeout")
+        .expect("b join ok");
+    wait_for(&mut b_events, "B joined (reconnect)", |e| is_joined(e, &ch)).await;
+
+    // Exchange both directions so B is a known originator (its frames are retained
+    // for catch-up) and the add has fully settled.
+    timeout(T, a.handle.send_text(ch.clone(), "before".to_string()))
+        .await
+        .expect("send timeout")
+        .expect("send ok");
+    wait_for(&mut b_events, "B got before", |e| is_text(e, "before")).await;
+    timeout(T, b.handle.send_text(ch.clone(), "from-b".to_string()))
+        .await
+        .expect("b send timeout")
+        .expect("b send ok");
+    wait_for(&mut a_events, "A got from-b", |e| is_text(e, "from-b")).await;
+
+    // The inviter's epoch after exactly one add (B). The reconnect must NOT bump it.
+    let epoch_before = timeout(T, a.handle.epoch(ch.clone()))
+        .await
+        .expect("a epoch timeout")
+        .expect("a epoch ok");
+    assert_eq!(epoch_before, Some(1), "epoch after the single add of B");
+    drop(b_events);
+
+    // Restart B from disk alone, then RECONNECT (B is already a member). The
+    // engine was revived by `Engine::new`, so a join here must take the reconnect
+    // path: resubscribe + catch-up, with NO key package and NO add.
+    let b = restart_peer(b).await;
+    let mut b_events = b.handle.events().expect("b2 events");
+    timeout(T, b.handle.join_channel(ch.clone(), vec![a_addr]))
+        .await
+        .expect("rejoin timeout")
+        .expect("rejoin ok");
+
+    // B receives a NEW message after reconnect — proving it resubscribed and is
+    // delivered to without any re-join handshake. (B already proved it can SEND
+    // via "from-b" before the restart; a freshly-rejoined peer's own broadcasts
+    // reach established members only after the mesh re-integrates, so — like
+    // `restart_continuity` — we assert the reliable receive direction here.)
+    timeout(T, a.handle.send_text(ch.clone(), "after".to_string()))
+        .await
+        .expect("send2 timeout")
+        .expect("send2 ok");
+    wait_for(&mut b_events, "B got after (reconnect)", |e| {
+        is_text(e, "after")
+    })
+    .await;
+
+    // The inviter issued NO re-add: its epoch is exactly what it was before the
+    // reconnect (a re-add — the BUG-1 symptom — would have advanced it, if it did
+    // not first fail outright with a duplicate-signature-key error).
+    let epoch_after = timeout(T, a.handle.epoch(ch.clone()))
+        .await
+        .expect("a epoch2 timeout")
+        .expect("a epoch2 ok");
+    assert_eq!(
+        epoch_after, epoch_before,
+        "reconnect must not issue an add; A's epoch is unchanged"
+    );
+
+    // B's log is intact with no duplicates from the rejoin/catch-up: the two
+    // pre-restart messages plus the one received after.
+    let hist = timeout(T, b.handle.history(ch.clone()))
+        .await
+        .expect("history timeout")
+        .expect("history ok");
+    let texts: Vec<String> = hist
+        .iter()
+        .map(|m| match &m.content {
+            Content::Text(t) => t.clone(),
+        })
+        .collect();
+    assert_eq!(
+        texts.len(),
+        3,
+        "exactly three messages, no duplicates: {texts:?}"
+    );
+
+    a.handle.shutdown().await;
+    b.handle.shutdown().await;
+    timeout(T, a.join).await.expect("a ended").expect("a clean");
+    timeout(T, b.join).await.expect("b ended").expect("b clean");
+}
+
+// =============================================================================
+// 6. TWO CONCURRENT JOINERS, SERIALIZED (BUG 2)
+// =============================================================================
+
+/// A founds a channel; B and C request to join AT THE SAME TIME, both with A as
+/// their (sole) inviter. Two adds race for A's single in-flight commit slot. The
+/// runner serializes them: each gets its Welcome (so both fire `ChannelJoined`),
+/// A's epoch advances by exactly two (two distinct, ordered adds), and both
+/// newcomers go on to send and receive. Without serialization, the second add is
+/// rejected and its Welcome is orphaned ("no invitee recorded for welcome"),
+/// stranding one joiner in the gossip topic but never an MLS member.
+#[tokio::test]
+async fn two_concurrent_joiners_are_both_admitted() {
+    init_tracing();
+    let ch = channel();
+    let a = spawn_peer("alice").await;
+    let b = spawn_peer("bob").await;
+    let c = spawn_peer("carol").await;
+    let mut a_events = a.handle.events().expect("a events");
+    let mut b_events = b.handle.events().expect("b events");
+    let mut c_events = c.handle.events().expect("c events");
+    let a_addr = a.handle.local_peer_addr();
+
+    timeout(T, a.handle.create_channel(ch.clone()))
+        .await
+        .expect("create timeout")
+        .expect("create ok");
+
+    // B and C fire their join requests CONCURRENTLY — both publish a KeyPackage to
+    // A, so A sees the two adds racing for its one in-flight commit slot.
+    let (rb, rc) = tokio::join!(
+        timeout(T, b.handle.join_channel(ch.clone(), vec![a_addr.clone()])),
+        timeout(T, c.handle.join_channel(ch.clone(), vec![a_addr.clone()])),
+    );
+    rb.expect("b join timeout").expect("b join ok");
+    rc.expect("c join timeout").expect("c join ok");
+
+    // Both newcomers receive their Welcome — the serialized adds BOTH landed. This
+    // is the crux: without serialization, the second add is rejected and its
+    // Welcome is orphaned, so one of these `ChannelJoined`s would never arrive.
+    wait_for(&mut b_events, "B joined (concurrent)", |e| {
+        is_joined(e, &ch)
+    })
+    .await;
+    wait_for(&mut c_events, "C joined (concurrent)", |e| {
+        is_joined(e, &ch)
+    })
+    .await;
+
+    // Exactly two adds happened, in sequence: create(0) -> +first -> +second == 2.
+    // (Without serialization the second add is rejected; A would be at epoch 1.)
+    let a_epoch = timeout(T, a.handle.epoch(ch.clone()))
+        .await
+        .expect("a epoch timeout")
+        .expect("a epoch ok");
+    assert_eq!(
+        a_epoch,
+        Some(2),
+        "two serialized adds advanced A to epoch 2"
+    );
+
+    // The two adds are ordered, so one joiner was added SECOND (joining directly at
+    // epoch 2, in lock-step with A) and the other FIRST (joining at epoch 1). Which
+    // is which is nondeterministic, so discover it: the one already at A's epoch is
+    // a fresh full-member that can talk to A live (like the capstone's C).
+    let b_epoch = timeout(T, b.handle.epoch(ch.clone()))
+        .await
+        .expect("b epoch timeout")
+        .expect("b epoch ok");
+    let c_epoch = timeout(T, c.handle.epoch(ch.clone()))
+        .await
+        .expect("c epoch timeout")
+        .expect("c epoch ok");
+    let (live_h, live_ev, lagging_h) = if b_epoch == Some(2) {
+        (&b.handle, &mut b_events, &c.handle)
+    } else {
+        (&c.handle, &mut c_events, &b.handle)
+    };
+
+    // BOTH joiners hold an MLS membership (each got its Welcome) — neither is the
+    // stranded "in the topic but not a member" victim of the orphaned-Welcome bug.
+    assert!(
+        b_epoch.is_some() && c_epoch.is_some(),
+        "both are active members"
+    );
+
+    // SEND proof: the in-lock-step joiner sends, and A receives it.
+    timeout(T, live_h.send_text(ch.clone(), "from-joiner".to_string()))
+        .await
+        .expect("joiner send timeout")
+        .expect("joiner send ok");
+    wait_for(&mut a_events, "A got from-joiner", |e| {
+        is_text(e, "from-joiner")
+    })
+    .await;
+
+    // RECEIVE proof: A broadcasts and the in-lock-step joiner gets it live.
+    timeout(T, a.handle.send_text(ch.clone(), "all-welcome".to_string()))
+        .await
+        .expect("send timeout")
+        .expect("send ok");
+    wait_for(live_ev, "live joiner got all-welcome", |e| {
+        is_text(e, "all-welcome")
+    })
+    .await;
+
+    // NOTE on the OTHER joiner: it was added first, so it sits one epoch behind A
+    // until it applies the second add. Bringing an online-but-behind *lurker* (one
+    // that never originated a frame) fully current is the store-and-forward /
+    // catch-up concern — its missed commit can be implicit-ack GC'd before it pulls
+    // it, exactly the caveat the offline-catch-up capstone documents — and is
+    // orthogonal to this fix. So, like the capstone with its middle peer, we assert
+    // it is an admitted member (above) but do not re-assert its live convergence
+    // here. The serialized admission of BOTH joiners is the property under test.
+    let _ = lagging_h;
+
+    a.handle.shutdown().await;
+    b.handle.shutdown().await;
+    c.handle.shutdown().await;
+    timeout(T, a.join).await.expect("a ended").expect("a clean");
+    timeout(T, b.join).await.expect("b ended").expect("b clean");
+    timeout(T, c.join).await.expect("c ended").expect("c clean");
+}
+
+// =============================================================================
+// 7. ADDITIVE HANDLE READS/KNOBS (channels + set_ttl_ms)
 // =============================================================================
 
 /// `channels()` reflects engine membership (empty, then the founded channel),

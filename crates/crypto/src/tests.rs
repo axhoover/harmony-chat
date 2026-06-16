@@ -229,6 +229,40 @@ fn concurrent_commits_detected_not_corrupting() {
 }
 
 #[test]
+fn is_member_reflects_group_membership() {
+    let a = Peer::new(1);
+    let b = Peer::new(2);
+    let c = Peer::new(3);
+    let (group_a, group_b) = two_member_group(&a, &b);
+
+    // A and B both see each other (and themselves) as members; an outsider isn't.
+    assert!(group_a.is_member(&a.identity), "a sees itself");
+    assert!(group_a.is_member(&b.identity), "a sees b");
+    assert!(group_b.is_member(&a.identity), "b sees a");
+    assert!(!group_a.is_member(&c.identity), "c is not a member yet");
+    assert!(!group_b.is_member(&c.identity), "c is not a member yet");
+}
+
+#[test]
+fn identity_in_key_package_reads_the_credential_identity() {
+    let b = Peer::new(7);
+    let pending = PendingMember::new(&channel());
+    let kp = pending
+        .publish_key_package(&b.signer, &b.identity)
+        .expect("publish key package");
+
+    // The unverified read recovers exactly the identity the package was built for.
+    let read = identity_in_key_package(&kp).expect("read identity");
+    assert_eq!(read, b.identity);
+
+    // Garbage bytes are a typed error, never a panic.
+    assert!(matches!(
+        identity_in_key_package(b"not a key package"),
+        Err(CryptoError::Mls(_))
+    ));
+}
+
+#[test]
 fn reprocessing_a_stale_commit_is_a_typed_error_and_changes_nothing() {
     let a = Peer::new(1);
     let b = Peer::new(2);
