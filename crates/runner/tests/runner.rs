@@ -15,7 +15,7 @@ use harmony_engine::{Engine, EngineConfig, EngineEvent};
 use harmony_identity::Keystore;
 use harmony_runner::{Runner, RunnerConfig, RunnerError, RunnerHandle};
 use harmony_store::RedbStore;
-use harmony_transport::IrohTransport;
+use harmony_transport::{IrohTransport, NetMode};
 use tempfile::TempDir;
 use tokio::sync::mpsc::Receiver;
 use tokio::task::JoinHandle;
@@ -78,7 +78,9 @@ async fn spawn_peer(name: &str) -> Peer {
     let id = keystore.identity();
     let store = RedbStore::open(&store_path).expect("open store");
     let engine = Engine::new(keystore, store, engine_config()).expect("engine::new");
-    let transport = IrohTransport::spawn(None).await.expect("spawn transport");
+    let transport = IrohTransport::spawn(NetMode::Local, None)
+        .await
+        .expect("spawn transport");
     let (handle, join) = Runner::spawn(engine, transport, runner_config());
 
     Peer {
@@ -116,7 +118,9 @@ async fn restart_peer(peer: Peer) -> Peer {
         .expect("unlock");
     let store = RedbStore::open(&store_path).expect("reopen store");
     let engine = Engine::new(keystore, store, engine_config()).expect("rebuild engine");
-    let transport = IrohTransport::spawn(None).await.expect("respawn transport");
+    let transport = IrohTransport::spawn(NetMode::Local, None)
+        .await
+        .expect("respawn transport");
     let (handle, join) = Runner::spawn(engine, transport, runner_config());
 
     Peer {
@@ -340,7 +344,7 @@ async fn offline_catch_up_capstone() {
         .expect("unlock c");
     let store = RedbStore::open(&c_store).expect("reopen c store");
     let engine = Engine::new(keystore, store, engine_config()).expect("rebuild c");
-    let transport = IrohTransport::spawn(None)
+    let transport = IrohTransport::spawn(NetMode::Local, None)
         .await
         .expect("respawn c transport");
     let (c_handle, c_join) = Runner::spawn(engine, transport, runner_config());

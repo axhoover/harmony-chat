@@ -96,6 +96,23 @@ that is not the resolver's concern.
   model. A withholding peer only costs liveness (it cannot force convergence on a
   divergent state); covered later, if ever.
 
+### Threat model (transport / iroh network relays)
+NOTE: "iroh relays" here are NETWORK relays (hole-punch / fallback relay servers),
+a different thing from the `harmony-relay` crate above (a commit resolver +
+store-and-forward).
+- iroh network relays are NO LONGER hard-disabled in the app. `transport` now has
+  two presets (`NetMode`, selected by `HARMONY_NET=local|internet`, default
+  `internet`): `Local` keeps `RelayMode::Disabled` (loopback-only, zero internet);
+  `Internet` enables iroh's default public (n0) relays plus mDNS + DNS/pkarr
+  discovery. So in the default mode some peers' traffic may transit n0's relay
+  servers when a direct path can't be punched.
+- This costs METADATA only, never confidentiality: every frame is already MLS
+  ciphertext before it reaches `transport` (the same opaque-bytes boundary as
+  before). A relay sees endpoint ids, sizes, and timing — not plaintext, and not
+  the messaging identity (the iroh endpoint key is a transport key, distinct from
+  the MLS credential). A self-hosted or pinned relay set, and onion-style metadata
+  hardening, are later work; for now this is an accepted, documented exposure.
+
 ### Deferred boundary (documented, NOT handled — do not "fix" silently)
 A competing commit for epoch E that arrives AFTER this peer finalized E (it is
 already at E+1) is treated as stale (wrong-epoch `CommitConflict`) and dropped.

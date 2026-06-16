@@ -18,6 +18,13 @@ thiserror.workspace = true
 iroh = "=1.0.0"
 iroh-gossip = "=0.101.0"
 
+# mDNS / LAN address lookup for INTERNET-mode discovery. In iroh 1.0 the mDNS
+# discovery service was moved OUT of the iroh crate into this separate crate
+# (DNS/pkarr lookup stayed in iroh, via `presets::N0`). Pinned EXACT and verified
+# against its source: it depends on `iroh =1.0.0` and its `MdnsAddressLookup`
+# builder plugs into `Endpoint::builder(..).address_lookup(..)`. Track iroh's pin.
+iroh-mdns-address-lookup = "=0.4.0"
+
 # blake3 derives the per-channel gossip TopicId from the ChannelId string.
 blake3 = "=1.8.5"
 

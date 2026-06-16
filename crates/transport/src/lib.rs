@@ -34,10 +34,25 @@
 //!
 //! [`IdentityId`]: harmony_core_types::IdentityId
 //!
-//! # Scope of this milestone (deferred work is flagged with TODOs)
-//! - Manual bootstrap only: peers exchange [`PeerAddr`] out of band. Real
-//!   discovery is a later milestone.
-//! - Relays are disabled; connectivity is direct. Relay/hole-punch config later.
+//! # Connectivity modes ([`NetMode`])
+//! [`IrohTransport::spawn`] takes a [`NetMode`] preset so the same code path
+//! serves two very different situations without leaking any raw iroh type:
+//! - [`NetMode::Local`] binds loopback only, with relays **disabled** and no
+//!   discovery. Two instances on one machine (different data dirs) connect with
+//!   zero internet — the same-machine smoke-test path. (Binding all interfaces
+//!   here would make each instance advertise the shared public IP, and UDP to
+//!   your own public IP hairpins and fails with `EADDRNOTAVAIL`; loopback avoids
+//!   that entirely.)
+//! - [`NetMode::Internet`] binds all interfaces, **enables** iroh's default
+//!   public relays (so cross-NAT peers still reach each other when a direct path
+//!   can't be punched), and turns on discovery: mDNS for same-LAN peers plus
+//!   DNS/pkarr so dial-by-`EndpointId` works without copy-pasting addresses.
+//!
+//! In BOTH modes the manual [`PeerAddr`] bootstrap path (the connection string)
+//! keeps working as a fallback: a [`MemoryLookup`] address book is always
+//! registered alongside whatever discovery the mode enabled.
+//!
+//! # Still deferred (flagged with TODOs)
 //! - No store-and-forward, no offline buffering, no engine wiring. This crate
 //!   only ships frames between peers that are online together.
 
@@ -56,6 +71,7 @@ use iroh::{Endpoint, EndpointAddr, PublicKey, RelayMode, RelayUrl, SecretKey};
 use iroh_gossip::api::{Event, GossipSender};
 use iroh_gossip::net::Gossip;
 use iroh_gossip::proto::TopicId;
+use iroh_mdns_address_lookup::MdnsAddressLookup;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::{mpsc, watch};
@@ -168,6 +184,39 @@ pub enum TransportError {
     /// An underlying I/O error.
     #[error("transport io error")]
     Io(#[from] std::io::Error),
+}
+
+/// Which connectivity preset [`IrohTransport::spawn`] binds with. See the
+/// crate-level "Connectivity modes" docs for the full rationale.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum NetMode {
+    /// Loopback-only bind, relays disabled, no discovery. Zero-internet
+    /// same-machine smoke test: two instances on one host (different data dirs)
+    /// connect over `127.0.0.1`.
+    Local,
+    /// Bind all interfaces, enable iroh's default public relays, and turn on
+    /// discovery (mDNS on the LAN + DNS/pkarr for dial-by-`EndpointId`). The
+    /// default — real peer-to-peer use across NATs.
+    #[default]
+    Internet,
+}
+
+impl NetMode {
+    /// Name of the environment variable that selects the mode.
+    pub const ENV_VAR: &'static str = "HARMONY_NET";
+
+    /// Read the mode from the [`Self::ENV_VAR`] environment variable.
+    ///
+    /// `"local"` (any case) selects [`NetMode::Local`]; anything else — including
+    /// an unset, empty, or unrecognized value — selects the default
+    /// [`NetMode::Internet`]. Reading happens here (not in `app`) so the policy
+    /// and its vocabulary live in one place.
+    pub fn from_env() -> Self {
+        match std::env::var(Self::ENV_VAR) {
+            Ok(value) if value.trim().eq_ignore_ascii_case("local") => NetMode::Local,
+            _ => NetMode::Internet,
+        }
+    }
 }
 
 /// Out-of-band addressing for a peer, so two peers can find each other before
@@ -287,32 +336,57 @@ pub struct IrohTransport {
 impl IrohTransport {
     /// Build the endpoint + gossip and start accepting connections.
     ///
-    /// `secret_key` is the iroh **endpoint** (transport) secret key as raw
-    /// bytes; pass `None` for an ephemeral key. This is NOT the messaging
-    /// identity key (see crate docs).
+    /// `mode` selects the connectivity preset (see [`NetMode`]). `secret_key` is
+    /// the iroh **endpoint** (transport) secret key as raw bytes; pass `None` for
+    /// an ephemeral key. This is NOT the messaging identity key (see crate docs).
     ///
-    /// The endpoint binds to IPv4 loopback with relays disabled. That matches
-    /// this milestone's capabilities exactly (manual bootstrap over direct
-    /// addresses, no relay, no discovery) and keeps tests offline.
-    /// TODO(transport): production binding (all interfaces), relay-assisted
-    /// connectivity, and a real discovery service are later milestones.
-    pub async fn spawn(secret_key: Option<[u8; 32]>) -> Result<Self, TransportError> {
+    /// - [`NetMode::Local`]: bind IPv4 loopback only, relays disabled, no
+    ///   discovery — a zero-internet same-machine path that also keeps tests
+    ///   offline.
+    /// - [`NetMode::Internet`]: bind all interfaces (the iroh default), enable
+    ///   the n0 public relays, and add mDNS + DNS/pkarr discovery on top of the
+    ///   `presets::N0` defaults.
+    ///
+    /// In both modes a [`MemoryLookup`] is registered afterwards so the manual
+    /// [`PeerAddr`] (connection-string) bootstrap path keeps working.
+    pub async fn spawn(
+        mode: NetMode,
+        secret_key: Option<[u8; 32]>,
+    ) -> Result<Self, TransportError> {
         let secret_key = match secret_key {
             Some(bytes) => SecretKey::from_bytes(&bytes),
             None => SecretKey::generate(),
         };
 
-        let endpoint = Endpoint::builder(presets::Minimal)
-            .secret_key(secret_key)
-            .relay_mode(RelayMode::Disabled)
-            .bind_addr((Ipv4Addr::LOCALHOST, 0))
-            .map_err(|e| TransportError::Bind(Box::new(e)))?
-            .bind()
-            .await
-            .map_err(|e| TransportError::Bind(Box::new(e)))?;
+        let endpoint = match mode {
+            // Loopback only, relays off, no discovery. `clear_ip_transports`
+            // drops the builder's default `0.0.0.0` + `[::]` unspecified sockets
+            // so the ONLY bound socket is loopback — nothing touches the network.
+            NetMode::Local => Endpoint::builder(presets::Minimal)
+                .secret_key(secret_key)
+                .relay_mode(RelayMode::Disabled)
+                .clear_ip_transports()
+                .bind_addr((Ipv4Addr::LOCALHOST, 0))
+                .map_err(|e| TransportError::Bind(Box::new(e)))?
+                .bind()
+                .await
+                .map_err(|e| TransportError::Bind(Box::new(e)))?,
+            // `presets::N0` already binds all interfaces, enables the n0 public
+            // relays (`default_relay_mode`), and wires DNS/pkarr address lookup
+            // for dial-by-EndpointId. We add mDNS so same-LAN peers also find
+            // each other directly.
+            NetMode::Internet => Endpoint::builder(presets::N0)
+                .secret_key(secret_key)
+                .address_lookup(MdnsAddressLookup::builder())
+                .bind()
+                .await
+                .map_err(|e| TransportError::Bind(Box::new(e)))?,
+        };
 
         // Register a manual address book on the endpoint and keep a handle so
-        // join_channel can teach it about bootstrap peers later.
+        // join_channel can teach it about bootstrap peers later. This is the
+        // connection-string fallback, present in BOTH modes alongside whatever
+        // discovery the mode enabled.
         let lookup = MemoryLookup::new();
         endpoint
             .address_lookup()
@@ -345,12 +419,30 @@ impl IrohTransport {
 
     /// This endpoint's address, to hand to other peers out of band so they can
     /// bootstrap to us.
+    ///
+    /// Direct addresses come from the bound sockets, with any *unspecified*
+    /// wildcard (`0.0.0.0` / `[::]`) dropped — in [`NetMode::Internet`] the
+    /// sockets bind the wildcard, which is not dialable — and merged with the
+    /// real addresses iroh has discovered for us (LAN / public IPs, populated as
+    /// net-report runs). The home-relay url is included when one exists, so even
+    /// before direct addresses are known the peer is reachable via relay.
     pub fn local_peer_addr(&self) -> PeerAddr {
-        let addr = self.endpoint.addr();
-        let relay_url = addr.relay_urls().next().map(|url| url.to_string());
+        let endpoint_addr = self.endpoint.addr();
+        let mut direct_addrs: Vec<SocketAddr> = self
+            .endpoint
+            .bound_sockets()
+            .into_iter()
+            .filter(|socket| !socket.ip().is_unspecified())
+            .collect();
+        for addr in endpoint_addr.ip_addrs() {
+            if !direct_addrs.contains(addr) {
+                direct_addrs.push(*addr);
+            }
+        }
+        let relay_url = endpoint_addr.relay_urls().next().map(|url| url.to_string());
         PeerAddr {
             endpoint_pubkey: *self.endpoint.id().as_bytes(),
-            direct_addrs: self.endpoint.bound_sockets(),
+            direct_addrs,
             relay_url,
         }
     }
@@ -579,8 +671,8 @@ mod tests {
     /// an opaque frame over channel "general".
     #[tokio::test]
     async fn two_endpoint_round_trip() -> Result<(), Box<dyn std::error::Error>> {
-        let alice = IrohTransport::spawn(None).await?;
-        let bob = IrohTransport::spawn(None).await?;
+        let alice = IrohTransport::spawn(NetMode::Local, None).await?;
+        let bob = IrohTransport::spawn(NetMode::Local, None).await?;
 
         let alice_addr = alice.local_peer_addr();
         let bob_addr = bob.local_peer_addr();
@@ -625,8 +717,8 @@ mod tests {
     /// at all.
     #[tokio::test]
     async fn direct_round_trip() -> Result<(), Box<dyn std::error::Error>> {
-        let alice = IrohTransport::spawn(None).await?;
-        let bob = IrohTransport::spawn(None).await?;
+        let alice = IrohTransport::spawn(NetMode::Local, None).await?;
+        let bob = IrohTransport::spawn(NetMode::Local, None).await?;
 
         let alice_addr = alice.local_peer_addr();
         let bob_addr = bob.local_peer_addr();
@@ -651,8 +743,8 @@ mod tests {
     /// receiver, which is scoped to "general".
     #[tokio::test]
     async fn channel_isolation() -> Result<(), Box<dyn std::error::Error>> {
-        let alice = IrohTransport::spawn(None).await?;
-        let bob = IrohTransport::spawn(None).await?;
+        let alice = IrohTransport::spawn(NetMode::Local, None).await?;
+        let bob = IrohTransport::spawn(NetMode::Local, None).await?;
 
         let alice_addr = alice.local_peer_addr();
         let bob_addr = bob.local_peer_addr();
@@ -702,7 +794,7 @@ mod tests {
     /// Broadcasting on a never-joined channel surfaces NotJoined, never panics.
     #[tokio::test]
     async fn broadcast_without_join_is_not_joined() -> Result<(), Box<dyn std::error::Error>> {
-        let alice = IrohTransport::spawn(None).await?;
+        let alice = IrohTransport::spawn(NetMode::Local, None).await?;
         let general = channel("general");
 
         let err = alice

@@ -37,7 +37,7 @@ use harmony_engine::{Engine, EngineConfig, EngineEvent};
 use harmony_identity::Keystore;
 use harmony_runner::{Runner, RunnerConfig, RunnerHandle};
 use harmony_store::RedbStore;
-use harmony_transport::{IrohTransport, PeerAddr};
+use harmony_transport::{IrohTransport, NetMode, PeerAddr};
 
 use settings::{Settings, Theme};
 
@@ -193,7 +193,12 @@ async fn build_session(kind: BuildKind, ttl_ms: u64) -> Result<Session, String> 
     .await
     .map_err(|e| format!("init task failed: {e}"))??;
 
-    let transport = IrohTransport::spawn(None)
+    // Connectivity preset, chosen via the HARMONY_NET env var (default internet).
+    // LOCAL is the zero-internet same-machine smoke-test path; INTERNET enables
+    // relays + discovery for real cross-NAT use.
+    let net = NetMode::from_env();
+    tracing::info!(mode = ?net, "starting transport");
+    let transport = IrohTransport::spawn(net, None)
         .await
         .map_err(|e| format!("transport: {e}"))?;
     let local_addr = transport.local_peer_addr();
@@ -741,7 +746,7 @@ fn SettingsPanel() -> Element {
             div { class: "settings-section",
                 h3 { "Your connection string" }
                 p { class: "settings-hint",
-                    "Share this so another person can add you to a channel. Paste theirs when you join. (Discovery is not built yet — bootstrap is manual.)"
+                    "Share this so another person can add you to a channel. Paste theirs when you join. On the internet, peers on the same LAN (or reachable by EndpointId) can also find each other automatically; this string is the manual fallback."
                 }
                 div { class: "connstr",
                     input { r#type: "text", readonly: true, value: "{conn}" }
