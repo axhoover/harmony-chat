@@ -268,6 +268,16 @@ async fn run_event_pump(mut ui: Ui, session: Session) {
                 tracing::info!(?channel, "a local commit lost its epoch");
                 refresh_epoch(ui, &session.handle, &channel).await;
             }
+            EngineEvent::BehindDetected {
+                channel,
+                target_epoch,
+            } => {
+                // We missed a commit and are catching up; the runner is already
+                // pulling the gap over the direct channel. Reflect the epoch once we
+                // recover (the catch-up's MembershipChanged refreshes it too).
+                tracing::info!(?channel, target_epoch, "behind detected; catching up");
+                refresh_epoch(ui, &session.handle, &channel).await;
+            }
             EngineEvent::Dropped { channel, reason } => {
                 tracing::warn!(?channel, %reason, "engine dropped a frame");
             }

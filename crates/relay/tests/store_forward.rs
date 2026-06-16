@@ -10,12 +10,20 @@
 //! Milestone one (the commit-conflict resolver) lives in `tests/resolver.rs` and
 //! is untouched.
 
+use std::collections::HashMap;
+
 use harmony_core_types::{ChannelId, IdentityId};
-use harmony_relay::{BufferedFrame, Relay, RelayMsg, DEFAULT_TTL_MS};
+use harmony_relay::{BufferedFrame, FrameKind, Relay, RelayMsg, DEFAULT_TTL_MS};
 use harmony_store::RedbStore;
 
 fn channel() -> ChannelId {
     ChannelId("general".to_string())
+}
+
+/// An empty roster map: commit retention then falls back to the best-effort
+/// application rule. Tests that only exercise application frames use this.
+fn no_rosters() -> HashMap<ChannelId, Vec<IdentityId>> {
+    HashMap::new()
 }
 
 /// A buffered-frame batch's seq numbers, in the order the batch carries them.
@@ -45,11 +53,11 @@ fn marks_are_per_channel_not_global() {
     let a = IdentityId([1; 32]);
 
     let mut server = Relay::new();
-    server.observe(&x, &a, 0, b"x1".to_vec()); // X seq 1
-    server.observe(&x, &a, 0, b"x2".to_vec()); // X seq 2
-    server.observe(&y, &a, 0, b"y1".to_vec()); // Y seq 1
-    server.observe(&y, &a, 0, b"y2".to_vec()); // Y seq 2
-    server.observe(&y, &a, 0, b"y3".to_vec()); // Y seq 3
+    server.observe(&x, &a, 0, FrameKind::App, b"x1".to_vec()); // X seq 1
+    server.observe(&x, &a, 0, FrameKind::App, b"x2".to_vec()); // X seq 2
+    server.observe(&y, &a, 0, FrameKind::App, b"y1".to_vec()); // Y seq 1
+    server.observe(&y, &a, 0, FrameKind::App, b"y2".to_vec()); // Y seq 2
+    server.observe(&y, &a, 0, FrameKind::App, b"y3".to_vec()); // Y seq 3
 
     let mut client = Relay::new();
 
@@ -80,7 +88,7 @@ fn catch_up_is_incremental_from_the_high_water_mark() {
     let a = IdentityId([1; 32]);
     let mut server = Relay::new();
     for i in 1u8..=5 {
-        server.observe(&ch, &a, 0, vec![i]); // seq 1..5
+        server.observe(&ch, &a, 0, FrameKind::App, vec![i]); // seq 1..5
     }
 
     // Fast-forward the client to seq 2 by applying the first two frames.
@@ -117,8 +125,8 @@ fn disabled_relay_serves_an_empty_batch() {
     let ch = channel();
     let a = IdentityId([1; 32]);
     let mut server = Relay::new();
-    server.observe(&ch, &a, 0, b"f1".to_vec());
-    server.observe(&ch, &a, 0, b"f2".to_vec());
+    server.observe(&ch, &a, 0, FrameKind::App, b"f1".to_vec());
+    server.observe(&ch, &a, 0, FrameKind::App, b"f2".to_vec());
 
     let req = RelayMsg::CatchUpRequest {
         channel: ch.clone(),
@@ -150,14 +158,14 @@ fn prune_drops_frames_every_member_has_acked_past() {
     let b = IdentityId([2; 32]);
 
     let mut relay = Relay::new();
-    relay.observe(&ch, &a, 0, vec![1]); // seq 1, origin A -> acked A=1
-    relay.observe(&ch, &b, 0, vec![2]); // seq 2, origin B -> acked B=2
-    relay.observe(&ch, &a, 0, vec![3]); // seq 3, origin A -> acked A=3
-    relay.observe(&ch, &b, 0, vec![4]); // seq 4, origin B -> acked B=4
+    relay.observe(&ch, &a, 0, FrameKind::App, vec![1]); // seq 1, origin A -> acked A=1
+    relay.observe(&ch, &b, 0, FrameKind::App, vec![2]); // seq 2, origin B -> acked B=2
+    relay.observe(&ch, &a, 0, FrameKind::App, vec![3]); // seq 3, origin A -> acked A=3
+    relay.observe(&ch, &b, 0, FrameKind::App, vec![4]); // seq 4, origin B -> acked B=4
 
     // Known members A,B; the ack threshold is min(A=3, B=4) = 3. Prune well
     // within the TTL so only the implicit-ack rule can fire.
-    let dropped = relay.prune(1_000);
+    let dropped = relay.prune(1_000, &no_rosters());
     assert_eq!(dropped, 3, "frames seq 1..3 are acked by both A and B");
 
     // seq 4 is acked by B (it originated it) but NOT by A, so it survives: a
@@ -171,7 +179,7 @@ fn prune_drops_frames_every_member_has_acked_past() {
     assert_eq!(batch_seqs(&remaining), vec![4]);
 
     // Idempotent: nothing new is droppable on a second prune within the TTL.
-    assert_eq!(relay.prune(1_000), 0);
+    assert_eq!(relay.prune(1_000, &no_rosters()), 0);
 }
 
 // 6. TTL GC: a frame older than the TTL is pruned even if un-acked (the silent
@@ -191,13 +199,13 @@ fn prune_reaps_un_acked_frames_past_the_ttl() {
     assert_eq!(relay.ttl_ms(), ttl);
 
     // The lurker originates once early (seq 1) then goes silent; A keeps going.
-    relay.observe(&ch, &lurker, 0, vec![1]); // seq 1, origin lurker -> acked=1
-    relay.observe(&ch, &a, 0, vec![2]); // seq 2, origin A -> acked A=2
-    relay.observe(&ch, &a, 0, vec![3]); // seq 3, origin A -> acked A=3
+    relay.observe(&ch, &lurker, 0, FrameKind::App, vec![1]); // seq 1, origin lurker -> acked=1
+    relay.observe(&ch, &a, 0, FrameKind::App, vec![2]); // seq 2, origin A -> acked A=2
+    relay.observe(&ch, &a, 0, FrameKind::App, vec![3]); // seq 3, origin A -> acked A=3
 
     // Ack threshold = min(lurker=1, A=3) = 1, so seq 2 and 3 are NOT
     // ack-droppable (the lurker never caught up). Within the TTL only seq 1 goes.
-    let dropped_fresh = relay.prune(500);
+    let dropped_fresh = relay.prune(500, &no_rosters());
     assert_eq!(
         dropped_fresh, 1,
         "only the all-acked seq 1 drops while fresh"
@@ -216,7 +224,7 @@ fn prune_reaps_un_acked_frames_past_the_ttl() {
 
     // Advance the clock past the TTL: now the un-acked frames the lurker still
     // needs are reaped by the TTL backstop.
-    let dropped_expired = relay.prune(ttl + 1);
+    let dropped_expired = relay.prune(ttl + 1, &no_rosters());
     assert_eq!(
         dropped_expired, 2,
         "the TTL reaps the lingering un-acked frames"
@@ -228,6 +236,84 @@ fn prune_reaps_un_acked_frames_past_the_ttl() {
         })
         .expect("serve");
     assert!(batch_seqs(&empty).is_empty());
+}
+
+// 6b. QUIET-MEMBER COMMIT RETENTION (the epoch-divergence defense-in-depth): a
+//     member that joined but never originated must still be able to pull a commit
+//     it missed. Pre-fix GC counted only originators, so once the TALKERS acked
+//     past the commit it was pruned out from under the quiet member. Post-fix,
+//     COMMIT retention is keyed on the CURRENT ROSTER, so a quiet member (acked 0)
+//     pins the commit until the TTL — while application frames stay best-effort.
+#[test]
+fn commit_is_retained_for_a_quiet_roster_member() {
+    let ch = channel();
+    let a = IdentityId([1; 32]); // talker (the committer)
+    let b = IdentityId([2; 32]); // talker
+    let c = IdentityId([3; 32]); // joined, but never originates (the quiet member)
+
+    // Observe the SAME stream into two relays: a COMMIT, then app frames from the
+    // two talkers — who thereby ack PAST the commit. C never originates.
+    let observe_stream = |relay: &mut Relay| {
+        relay.observe(&ch, &a, 0, FrameKind::Commit, b"commit".to_vec()); // seq 1
+        relay.observe(&ch, &a, 0, FrameKind::App, b"a1".to_vec()); // seq 2 -> acked A=2
+        relay.observe(&ch, &b, 0, FrameKind::App, b"b1".to_vec()); // seq 3 -> acked B=3
+    };
+
+    // PRE-FIX equivalent: NO roster supplied, so the commit falls back to the
+    // best-effort application rule. Both talkers (A=2, B=3) have acked past the
+    // commit at seq 1, so it is pruned — exactly the bug.
+    let mut pre_fix = Relay::new();
+    observe_stream(&mut pre_fix);
+    let dropped = pre_fix.prune(1_000, &no_rosters());
+    assert!(
+        dropped >= 1,
+        "pre-fix prune drops the commit the talkers already acked past"
+    );
+    let pre = pre_fix
+        .handle_request(&RelayMsg::CatchUpRequest {
+            channel: ch.clone(),
+            since: 0,
+        })
+        .expect("serve");
+    assert!(
+        !batch_seqs(&pre).contains(&1),
+        "pre-fix: the missed commit (seq 1) was pruned out from under the quiet member"
+    );
+
+    // POST-FIX: the current roster includes the quiet member C. C has never acked
+    // (acked 0), so the commit-retention threshold is 0 and the commit at seq 1
+    // SURVIVES — C can still pull it. (The TTL is the only backstop for a member
+    // that never acks; we are well within it here.)
+    let mut post_fix = Relay::new();
+    observe_stream(&mut post_fix);
+    let mut rosters = HashMap::new();
+    rosters.insert(ch.clone(), vec![a.clone(), b.clone(), c.clone()]);
+    post_fix.prune(1_000, &rosters);
+    let post = post_fix
+        .handle_request(&RelayMsg::CatchUpRequest {
+            channel: ch.clone(),
+            since: 0,
+        })
+        .expect("serve");
+    assert!(
+        batch_seqs(&post).contains(&1),
+        "post-fix: the commit survives until the quiet roster member C acks past it"
+    );
+
+    // And it really is gated on C: once C finally acks past the commit (it
+    // originates, advancing its mark), the commit becomes collectable again.
+    post_fix.observe(&ch, &c, 0, FrameKind::App, b"c1".to_vec()); // seq 4 -> acked C=4
+    post_fix.prune(1_000, &rosters);
+    let after = post_fix
+        .handle_request(&RelayMsg::CatchUpRequest {
+            channel: ch.clone(),
+            since: 0,
+        })
+        .expect("serve");
+    assert!(
+        !batch_seqs(&after).contains(&1),
+        "once every roster member (incl. C) acks past it, the commit is collectable"
+    );
 }
 
 // 7. RESTART: persisted high-water marks survive a store reopen, so a rejoining
@@ -343,9 +429,9 @@ fn replay_preserves_commit_before_app_frame_so_offline_peer_decrypts() {
     // A buffering server observes the three frames in that exact order: one
     // per-channel sequence over BOTH app frames and the commit.
     let mut server = Relay::new();
-    let s0 = server.observe(&ch, &a_id, 0, app0.clone());
-    let s1 = server.observe(&ch, &a_id, 0, commit.clone());
-    let s2 = server.observe(&ch, &a_id, 0, app1.clone());
+    let s0 = server.observe(&ch, &a_id, 0, FrameKind::App, app0.clone());
+    let s1 = server.observe(&ch, &a_id, 0, FrameKind::Commit, commit.clone());
+    let s2 = server.observe(&ch, &a_id, 0, FrameKind::App, app1.clone());
     assert_eq!((s0, s1, s2), (1, 2, 3));
 
     // B was offline (still at base): it pulls everything and applies in seq order.

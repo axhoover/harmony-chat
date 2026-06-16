@@ -72,6 +72,17 @@
 //! it does NOT wait on [`IrohTransport::wait_joined`]; only the broadcast fallback
 //! (used when there are no bootstrap peers) waits for a gossip neighbor first.
 //!
+//! # Behind-detection catch-up (an ONLINE peer that missed a commit)
+//! Catch-up is not only for rejoins. An online member that misses a single commit
+//! (e.g. another peer's add dropped by best-effort gossip) is stranded on a stale
+//! epoch and would otherwise just drop every later frame as undecryptable. The
+//! engine now reads each inbound frame's cleartext epoch and, when it is ahead of
+//! ours, emits [`EngineEvent::BehindDetected`]. The runner reacts in
+//! [`LoopState::drain`] by scheduling the SAME reliable direct catch-up — so a live
+//! strand heals over the direct channel exactly like a rejoin, and the recovered
+//! epoch is persisted (the engine snapshots group state as it applies the missed
+//! commit), so a later restart does not re-strand the peer.
+//!
 //! A restarted member (revived by [`Engine::new`] over its persisted store) is
 //! already in the group, so [`RunnerHandle::join_channel`] just reconnects the
 //! transport and schedules the same catch-up — no key-package / welcome dance.
@@ -1029,6 +1040,18 @@ impl LoopState {
     /// frames to the overlay verbatim, key-exchange artifacts to their addressed
     /// peer. This is the SINGLE place effects leave the engine.
     async fn drain(&mut self, step: EngineStep) {
+        // A behind-detection signal means we missed a commit and are stranded on a
+        // stale epoch. Pull the gap over the reliable DIRECT channel (the same
+        // carrier as reconnect catch-up) rather than gossip — a stranded peer's
+        // broadcasts may not reach established members. The engine already
+        // rate-limits BehindDetected, so this does not spam; `schedule_catch_up` is
+        // idempotent (replays apply in seq order, the missed commit before the app
+        // frames encrypted to it).
+        for event in &step.events {
+            if let EngineEvent::BehindDetected { channel, .. } = event {
+                self.schedule_catch_up(channel.clone());
+            }
+        }
         self.drain_events(step.events);
 
         for out in step.outbound {

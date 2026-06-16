@@ -47,7 +47,7 @@ mod winner;
 mod wire;
 
 pub use resolver::{resolve_epoch, CommitBytes, Outcome, RelayError};
-pub use store_forward::{Relay, StoreForwardError, DEFAULT_TTL_MS};
+pub use store_forward::{FrameKind, Relay, StoreForwardError, DEFAULT_TTL_MS};
 pub use winner::{winner, CommitId};
 pub use wire::{
     decode_frame, frame_live, frame_relay, BufferedFrame, InboundFrame, RelayMsg, WireError,

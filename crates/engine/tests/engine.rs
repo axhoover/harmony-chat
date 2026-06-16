@@ -521,3 +521,223 @@ fn active_channels_lists_members_and_set_ttl_is_accepted() {
     assert_eq!(a.engine.active_channels().len(), 2);
     assert!(a.engine.epoch(&ch).is_some());
 }
+
+// === 9. Epoch-divergence recovery (behind-detection -> catch-up) ===
+
+/// True for the warnings the OLD code mislabeled a "behind" frame with: a frame
+/// whose cleartext epoch is AHEAD of ours is NOT stale/wrong-epoch/undecryptable.
+fn is_stale_or_undecryptable_warning(e: &EngineEvent) -> bool {
+    matches!(e, EngineEvent::Warning(w)
+        if w.contains("stale") || w.contains("wrong-epoch") || w.contains("undecryptable"))
+}
+
+/// The exact field setup. A,B reach epoch 1; B sends at epoch 1 (so it is a
+/// CURRENT originator on A's relay — its ack mark is up to date). Then A adds C and
+/// finalizes to epoch 2, but the add-commit is NEVER delivered to B (the single
+/// dropped frame), so B is stranded at epoch 1. C joins. Returns A's app message
+/// sent AT epoch 2 (not yet delivered to B) — the frame whose cleartext epoch will
+/// reveal to B that it is behind.
+fn strand_b_behind_at_epoch1(
+    a: &mut Node,
+    b: &mut Node,
+    carol: &mut Node,
+    ch: &ChannelId,
+) -> EngineStep {
+    found_and_add(a, b, ch, 1_000); // A, B at epoch 1.
+
+    // B participates at epoch 1 (several frames), so A buffers B as a current
+    // originator — exactly the field condition that kept the missed commit retained.
+    for (i, t) in [(1, 7_000), (2, 7_100), (3, 7_200)] {
+        let m = b
+            .engine
+            .send_text(ch, &format!("b-msg-{i}"), t)
+            .expect("b send at epoch 1");
+        deliver_all(&m, a, &b.id, t);
+    }
+    assert_eq!(a.engine.epoch(ch), Some(1));
+    assert_eq!(b.engine.epoch(ch), Some(1));
+
+    // A adds C and finalizes to epoch 2. The add-commit IS broadcast (returned by
+    // add_member) but we deliberately drop it to B (never deliver), so B never
+    // advances. C joins from the released welcome.
+    let kp_c = first_key_package(&carol.engine.publish_key_package(ch).expect("kp c"));
+    a.engine.add_member(ch, &kp_c, 8_000).expect("a adds c"); // commit dropped to B
+    let finalized = a.engine.tick(9_500).expect("tick finalize");
+    let welcome = first_welcome(&finalized);
+    carol
+        .engine
+        .join_from_welcome(ch, &welcome)
+        .expect("c joins");
+    assert_eq!(a.engine.epoch(ch), Some(2));
+    assert_eq!(carol.engine.epoch(ch), Some(2));
+    assert_eq!(
+        b.engine.epoch(ch),
+        Some(1),
+        "B missed the add-commit and is stranded at epoch 1"
+    );
+
+    // A speaks at epoch 2; this is the frame whose cleartext epoch (2) tells B it
+    // is behind. Buffered by A's relay (seq advances), not yet delivered to B.
+    a.engine
+        .send_text(ch, "after C joined", 10_000)
+        .expect("a send at epoch 2")
+}
+
+/// TEST 1 (THE FIELD FAILURE): a member that missed a commit detects it is BEHIND
+/// from the cleartext epoch, pulls catch-up, applies the missed commit, reaches the
+/// current epoch, decrypts the message it could not read, and can SEND again.
+#[test]
+fn behind_peer_detects_missed_commit_and_recovers() {
+    let ch = channel();
+    let mut a = node("alice");
+    let mut b = node("bob");
+    let mut carol = node("carol");
+    let sent = strand_b_behind_at_epoch1(&mut a, &mut b, &mut carol, &ch);
+
+    // Live-deliver A's epoch-2 frame to B (still at epoch 1). B must DETECT behind
+    // (cleartext epoch 2 > local 1) — NOT mislabel it stale/wrong-epoch/undecryptable
+    // — and not apply it.
+    let at_b = deliver_all(&sent, &mut b, &a.id, 10_000);
+    let target = at_b.events.iter().find_map(|e| match e {
+        EngineEvent::BehindDetected {
+            channel,
+            target_epoch,
+        } if channel == &ch => Some(*target_epoch),
+        _ => None,
+    });
+    assert_eq!(target, Some(2), "B detects it is behind, target epoch 2");
+    assert!(
+        !at_b.events.iter().any(is_stale_or_undecryptable_warning),
+        "the behind frame must NOT be mislabeled stale/wrong-epoch/undecryptable"
+    );
+    assert_eq!(
+        b.engine.epoch(&ch),
+        Some(1),
+        "the behind frame was not applied (it is not at our epoch)"
+    );
+
+    // A prunes (a tick) BEFORE B pulls. The missed add-commit must SURVIVE: B has
+    // not acked past it, and roster-keyed retention holds commits for every member.
+    // (B was a current originator, so even the pre-fix GC retained it — this is the
+    // priority note's point that Part 1 is THE fix; we assert recovery succeeds.)
+    a.engine.tick(11_000).expect("a prune tick");
+
+    // The host reacts to BehindDetected by pulling catch-up. In the runner this is
+    // routed over the reliable DIRECT channel; here the harness shuttles it. The
+    // batch replays the missed add-commit BEFORE the app frame encrypted to epoch 2.
+    let request = b.engine.request_catch_up(&ch).expect("catch-up request");
+    let batch = deliver_all(&request, &mut a, &b.id, 11_500);
+    let applied = deliver_all(&batch, &mut b, &a.id, 11_500);
+
+    // B advanced across the missed commit to epoch 2 and decrypted A's message.
+    assert_eq!(
+        b.engine.epoch(&ch),
+        Some(2),
+        "B caught up across the missed commit (it was NOT pruned)"
+    );
+    assert_eq!(received(&applied), Some((&a.id, "after C joined")));
+    assert!(b
+        .engine
+        .history(&ch)
+        .expect("history")
+        .iter()
+        .any(|m| matches!(&m.content, Content::Text(t) if t == "after C joined")));
+
+    // The field symptom was 'lost the ability to send'. B can SEND again now, and A
+    // (at the same epoch) receives it.
+    let reply = b
+        .engine
+        .send_text(&ch, "b can speak again", 12_000)
+        .expect("b send after recovery");
+    let at_a = deliver_all(&reply, &mut a, &b.id, 12_000);
+    assert_eq!(received(&at_a), Some((&b.id, "b can speak again")));
+}
+
+/// TEST 3 (STALE STILL IGNORED): a past-epoch commit (cleartext epoch < local) is
+/// ignored quietly — NOT flagged behind, and it triggers NO catch-up (no loop, no
+/// regression of the existing stale-drop behavior).
+#[test]
+fn past_epoch_commit_is_ignored_without_catch_up() {
+    let ch = channel();
+    let mut a = node("alice");
+    let mut b = node("bob");
+    found_and_add(&mut a, &mut b, &ch, 1_000); // epoch 1
+
+    // A self-updates at epoch 1 and broadcasts the commit; B applies it live -> 2;
+    // A finalizes -> 2. Both are now at epoch 2.
+    let upd = a.engine.self_update(&ch, 5_000).expect("a self-update");
+    deliver_all(&upd, &mut b, &a.id, 5_000); // B -> epoch 2
+    a.engine.tick(7_000).expect("a finalize"); // A -> epoch 2
+    assert_eq!(a.engine.epoch(&ch), Some(2));
+    assert_eq!(b.engine.epoch(&ch), Some(2));
+
+    // Re-deliver the SAME (epoch-1-framed) commit to B, now at epoch 2: a genuinely
+    // STALE, past-epoch commit.
+    let stale = deliver_all(&upd, &mut b, &a.id, 8_000);
+    assert!(
+        !stale
+            .events
+            .iter()
+            .any(|e| matches!(e, EngineEvent::BehindDetected { .. })),
+        "a past-epoch commit must NOT be flagged behind"
+    );
+    assert!(
+        stale.outbound.is_empty(),
+        "a stale commit must trigger NO catch-up request (no loop)"
+    );
+    assert_eq!(
+        count(&stale, |e| matches!(
+            e,
+            EngineEvent::MembershipChanged { .. }
+        )),
+        0,
+        "the stale commit changes nothing"
+    );
+    assert_eq!(
+        b.engine.epoch(&ch),
+        Some(2),
+        "epoch is unchanged by the stale commit"
+    );
+}
+
+/// TEST 4 (RESTART AFTER RECOVERY): a peer that recovered to the current epoch via
+/// catch-up persisted that recovery, so a restart (Engine::new over the same store)
+/// comes back at the recovered epoch — it does NOT re-strand.
+#[test]
+fn recovered_epoch_survives_restart() {
+    let ch = channel();
+    let mut a = node("alice");
+    let mut b = node("bob");
+    let mut carol = node("carol");
+    let sent = strand_b_behind_at_epoch1(&mut a, &mut b, &mut carol, &ch);
+
+    // B detects behind and recovers to epoch 2 via catch-up (as in test 1).
+    deliver_all(&sent, &mut b, &a.id, 10_000);
+    a.engine.tick(11_000).expect("a prune");
+    let request = b.engine.request_catch_up(&ch).expect("catch-up request");
+    let batch = deliver_all(&request, &mut a, &b.id, 11_500);
+    deliver_all(&batch, &mut b, &a.id, 11_500);
+    assert_eq!(b.engine.epoch(&ch), Some(2), "B recovered to epoch 2");
+
+    // Restart B from its persisted store alone. The recovered epoch was saved as the
+    // missed commit was applied, so B revives at epoch 2 — not re-stranded at 1.
+    let b_id = b.id.clone();
+    let (keystore, store) = b.engine.into_parts();
+    let mut b = Node {
+        engine: Engine::new(keystore, store, config()).expect("rebuild"),
+        id: b_id,
+    };
+    assert_eq!(
+        b.engine.epoch(&ch),
+        Some(2),
+        "the recovered epoch persisted across restart"
+    );
+
+    // And B — rebuilt purely from disk — still decrypts A's epoch-2 traffic.
+    let after = a
+        .engine
+        .send_text(&ch, "post-restart", 13_000)
+        .expect("a send");
+    let got = deliver_all(&after, &mut b, &a.id, 13_000);
+    assert_eq!(received(&got), Some((&a.id, "post-restart")));
+}

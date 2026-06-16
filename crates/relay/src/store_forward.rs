@@ -34,18 +34,26 @@
 //! restart, so those alone are persisted.
 //!
 //! # Garbage collection: implicit-ack + TTL backstop, caller-driven
-//! [`Relay::prune`] drops a buffered frame when EITHER:
-//! - **Implicit ack** — every KNOWN member has originated a frame at a `seq`
-//!   past it. Originating a frame proves a member had the channel up to its own
-//!   known point, so it advances that member's acked mark. A "known member" is
-//!   any identity the relay has seen originate on the channel; a member with no
-//!   origination holds the threshold at 0.
-//! - **TTL backstop** — the frame is older than [`Relay::ttl_ms`] (default
-//!   [`DEFAULT_TTL_MS`], 3 days). This reaps frames a silent lurker (who never
-//!   originates, so never acks) would otherwise pin forever.
+//! [`Relay::prune`] drops a buffered frame when EITHER its acked-by-all threshold
+//! OR the TTL fires — but the acked-by-all rule differs by [`FrameKind`]:
+//! - **Application frames** are best-effort: dropped once every KNOWN ORIGINATOR
+//!   has acked past them. A "known originator" is any identity the relay has seen
+//!   originate on the channel; one that never originates does not constrain them.
+//! - **Commit frames** (epoch-advancing handshakes) are dropped only once every
+//!   CURRENT ROSTER member has acked past them — including a member who joined but
+//!   has never originated, who is invisible to the application rule. A peer that
+//!   missed a commit MUST still be able to pull it; pruning it the moment the
+//!   talkers ack past it is exactly the epoch-divergence bug this guards against.
+//!   The roster is supplied per-prune as plain [`IdentityId`]s (the relay never
+//!   parses MLS); a frame's kind is tagged at [`Relay::observe`] by the engine.
+//! - **TTL backstop** — any frame older than [`Relay::ttl_ms`] (default
+//!   [`DEFAULT_TTL_MS`], 3 days) is reaped regardless of acks. For commits this is
+//!   the ONLY bound on a roster member who never acks (vanished / silent); a member
+//!   offline past the TTL is the deferred remove/re-add case, NOT handled here.
 //!
 //! GC is an EXPLICIT [`Relay::prune`] call — there are NO background timers or
-//! tasks in this crate. WHEN to prune is the caller's (engine's) policy.
+//! tasks in this crate. WHEN to prune (and the current roster) is the caller's
+//! (engine's) policy.
 //!
 //! # Threat model (consistent with CLAUDE.md)
 //! The buffer stores OPAQUE bytes and never decrypts. Forged/injected frames are
@@ -87,11 +95,27 @@ pub enum StoreForwardError {
     Store(#[from] StoreError),
 }
 
-/// One buffered frame: opaque bytes, its per-channel seq, and when we buffered it
-/// (for the TTL backstop).
+/// Whether a buffered frame is an epoch-advancing handshake COMMIT or an ordinary
+/// application frame. The relay never parses MLS — the engine, which already
+/// classified the frame while processing it, tags it at [`Relay::observe`]. The
+/// two kinds have different retention rules (see [`Relay::prune`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameKind {
+    /// An epoch-advancing handshake commit. Retained until every CURRENT ROSTER
+    /// member has acked past it (so a member that missed it can still pull it),
+    /// with the TTL as the only backstop for a vanished member.
+    Commit,
+    /// An ordinary application frame. Best-effort: retained until every KNOWN
+    /// ORIGINATOR has acked past it, or the TTL expires.
+    App,
+}
+
+/// One buffered frame: opaque bytes, its per-channel seq, its kind (for the
+/// retention rule), and when we buffered it (for the TTL backstop).
 struct Entry {
     seq: u64,
     buffered_at_ms: u64,
+    kind: FrameKind,
     bytes: Vec<u8>,
 }
 
@@ -183,11 +207,16 @@ impl Relay {
     /// When `relay_enabled == false` the frame is NOT buffered, but the seq
     /// counter still advances and the origin still acks — so opting out costs only
     /// the willingness to SERVE history, not local bookkeeping.
+    ///
+    /// `kind` tags the frame as a commit or an application frame so [`Relay::prune`]
+    /// can apply the right retention rule. The caller (engine) already knows which
+    /// it is from processing it; the relay never parses MLS to find out.
     pub fn observe(
         &mut self,
         channel: &ChannelId,
         origin: &IdentityId,
         now_ms: u64,
+        kind: FrameKind,
         bytes: Vec<u8>,
     ) -> u64 {
         let buf = self.channels.entry(channel.clone()).or_default();
@@ -197,6 +226,7 @@ impl Relay {
             buf.entries.push(Entry {
                 seq,
                 buffered_at_ms: now_ms,
+                kind,
                 bytes,
             });
         }
@@ -285,29 +315,53 @@ impl Relay {
         Ok(out)
     }
 
-    /// Garbage-collect buffered frames: drop any frame that EITHER every known
-    /// member has acked past (implicit ack) OR is older than the TTL. Returns the
-    /// number of frames dropped across all channels.
+    /// Garbage-collect buffered frames: drop any frame that is acked-by-all (per
+    /// its [`FrameKind`]'s rule) OR is older than the TTL. Returns the number of
+    /// frames dropped across all channels.
+    ///
+    /// `rosters` maps each channel to its CURRENT MLS roster as plain
+    /// [`IdentityId`]s (the relay never derives this — the engine supplies it from
+    /// its own group state). It governs COMMIT retention only: a commit survives
+    /// until every roster member has acked past it, so a member that joined but has
+    /// not yet originated (and is therefore invisible to the application-frame rule)
+    /// still keeps the commit it needs. Application frames ignore the roster and use
+    /// the best-effort known-originator rule. A channel missing from `rosters`
+    /// falls back to that same best-effort rule for its commits too (never
+    /// over-retaining unboundedly when roster info is absent).
     ///
     /// `now_ms` is the current wall-clock time (ms); a frame's age is
     /// `now_ms - buffered_at_ms`, saturating so backwards clock skew never reaps
     /// a fresh frame. This is the ONLY GC entry point — no background timers.
-    pub fn prune(&mut self, now_ms: u64) -> usize {
+    pub fn prune(&mut self, now_ms: u64, rosters: &HashMap<ChannelId, Vec<IdentityId>>) -> usize {
         let ttl_ms = self.ttl_ms;
         let acked = &self.acked;
         let mut dropped = 0;
         for (channel, buf) in self.channels.iter_mut() {
-            // The implicit-ack threshold is the LOWEST acked mark across known
-            // members: a frame is safe to drop only once EVERY known member has
-            // originated past it. No known members -> threshold 0 (drop nothing
-            // by the ack rule; the TTL is the only reaper).
-            let ack_threshold = acked
-                .get(channel)
-                .and_then(|members| members.values().min().copied())
-                .unwrap_or(0);
+            let members = acked.get(channel);
+            // Application frames (best-effort): the LOWEST acked mark across known
+            // ORIGINATORS — drop only once every originator has passed it. No known
+            // originators -> 0 (the TTL is the only reaper).
+            let app_threshold = members.and_then(|m| m.values().min().copied()).unwrap_or(0);
+            // Commits: the LOWEST acked mark across the CURRENT ROSTER, counting a
+            // roster member that has never acked as 0. So a single quiet/missing
+            // member pins commits to the TTL backstop — exactly so a peer that
+            // missed a commit can still pull it. No roster supplied -> fall back to
+            // the application rule rather than retaining unboundedly.
+            let commit_threshold = match rosters.get(channel) {
+                Some(roster) if !roster.is_empty() => roster
+                    .iter()
+                    .map(|id| members.and_then(|m| m.get(id)).copied().unwrap_or(0))
+                    .min()
+                    .unwrap_or(0),
+                _ => app_threshold,
+            };
             let before = buf.entries.len();
             buf.entries.retain(|e| {
-                let acked_by_all = e.seq <= ack_threshold;
+                let threshold = match e.kind {
+                    FrameKind::Commit => commit_threshold,
+                    FrameKind::App => app_threshold,
+                };
+                let acked_by_all = e.seq <= threshold;
                 let expired = now_ms.saturating_sub(e.buffered_at_ms) > ttl_ms;
                 !(acked_by_all || expired)
             });

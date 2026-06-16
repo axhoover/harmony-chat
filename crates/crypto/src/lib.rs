@@ -34,7 +34,7 @@ use harmony_core_types::{ChannelId, IdentityId};
 use openmls::group::MlsGroupStateError;
 use openmls::prelude::tls_codec::{Deserialize as _, Serialize as _};
 use openmls::prelude::{
-    BasicCredential, Ciphersuite, Credential, CredentialWithKey, GroupId, KeyPackage,
+    BasicCredential, Ciphersuite, ContentType, Credential, CredentialWithKey, GroupId, KeyPackage,
     LeafNodeIndex, LeafNodeParameters, MlsGroup, MlsGroupCreateConfig, MlsGroupJoinConfig,
     MlsMessageBodyIn, MlsMessageIn, MlsMessageOut, OpenMlsProvider, ProcessMessageError,
     ProcessedMessageContent, ProtocolMessage, ProtocolVersion, SignatureScheme, StagedWelcome,
@@ -131,6 +131,45 @@ pub enum Incoming {
         /// The authenticated committer of the foreign (competing) Commit.
         committer: IdentityId,
     },
+}
+
+/// Cleartext framing metadata read from an inbound MLS frame WITHOUT decrypting
+/// it or touching group state.
+///
+/// Every MLS message — application ([`PrivateMessage`]) and handshake
+/// ([`PublicMessage`]) alike — carries its sender epoch and content type in the
+/// CLEARTEXT framing header (RFC 9420 §6: `group_id`, `epoch`, `content_type`
+/// precede the ciphertext). [`frame_meta`] deserializes just that header. The
+/// engine uses it to tell a "we are BEHIND" frame (epoch ahead of ours -> trigger
+/// catch-up) from a genuinely STALE one (epoch behind ours -> drop) BEFORE it
+/// commits to a full [`ChannelGroup::process_incoming`], so a peer stranded on an
+/// old epoch can recover instead of silently dropping every undecryptable frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameMeta {
+    /// The frame's sender epoch (the group epoch it was produced at). For a commit
+    /// this is the epoch it advances FROM (apply it at this epoch -> epoch + 1).
+    pub epoch: u64,
+    /// Whether this frame is a handshake Commit (advances the epoch) rather than
+    /// an application message or a bare proposal.
+    pub is_commit: bool,
+}
+
+/// Read an inbound frame's [`FrameMeta`] (epoch + commit-ness) from its cleartext
+/// framing header, without decrypting the payload or mutating any group state.
+///
+/// Returns an error for bytes that are not a deserializable channel
+/// [`ProtocolMessage`] (e.g. a Welcome / KeyPackage, which never ride a channel
+/// broadcast). The caller treats that as "cannot pre-classify" and falls back to
+/// the full [`ChannelGroup::process_incoming`].
+pub fn frame_meta(frame: &[u8]) -> Result<FrameMeta, CryptoError> {
+    let message = MlsMessageIn::tls_deserialize_exact(frame).map_err(CryptoError::mls)?;
+    let protocol: ProtocolMessage = message
+        .try_into_protocol_message()
+        .map_err(CryptoError::mls)?;
+    Ok(FrameMeta {
+        epoch: protocol.epoch().as_u64(),
+        is_commit: matches!(protocol.content_type(), ContentType::Commit),
+    })
 }
 
 /// Build the MLS signer for this crate's ciphersuite from a long-term Ed25519
@@ -282,6 +321,18 @@ impl ChannelGroup {
     /// the add must be skipped for one that is already present.
     pub fn is_member(&self, identity: &IdentityId) -> bool {
         self.leaf_index_of(identity).is_some()
+    }
+
+    /// The current roster: the harmony [`IdentityId`] of every active member, read
+    /// from the ratchet tree. Returned as plain identities (no MLS types) so a
+    /// non-crypto layer — e.g. `harmony-relay`'s roster-keyed commit retention —
+    /// can consume it without depending on OpenMLS. A member whose credential is
+    /// not one of ours (not 32 bytes) is skipped rather than panicking.
+    pub fn members(&self) -> Vec<IdentityId> {
+        self.group
+            .members()
+            .filter_map(|m| identity_from_credential(&m.credential).ok())
+            .collect()
     }
 
     /// Add a member from their published KeyPackage bytes.
@@ -575,9 +626,15 @@ fn classify_process_error<S: core::fmt::Display>(
         ProcessMessageError::GroupStateError(MlsGroupStateError::UseAfterEviction) => {
             CryptoError::NotAMember(channel.clone())
         }
-        // Application ciphertext we cannot open (corrupt, or epoch secrets gone).
+        // Application ciphertext we cannot open (corrupt, or epoch secrets gone),
+        // or our OWN application frame replayed back to us during catch-up (its
+        // single-use decryption key was consumed when we sent it — RFC 9420's
+        // deletion schedule). All are a benign skip, never fatal: the frame is
+        // already in our own log, and catch-up replay must stay idempotent so a
+        // behind peer that re-pulls from seq 0 can recover.
         ProcessMessageError::ValidationError(ValidationError::UnableToDecrypt(_))
-        | ProcessMessageError::ValidationError(ValidationError::NoPastEpochData) => {
+        | ProcessMessageError::ValidationError(ValidationError::NoPastEpochData)
+        | ProcessMessageError::ValidationError(ValidationError::CannotDecryptOwnMessage) => {
             CryptoError::DecryptFailed
         }
         other => CryptoError::mls(other),

@@ -41,14 +41,14 @@ use std::collections::HashMap;
 
 use harmony_core_types::{ChannelId, Content, IdentityId, Message, MessageId, SendTime};
 use harmony_crypto::{
-    identity_in_key_package, signer_from_identity, ChannelGroup, CryptoError, Incoming,
+    frame_meta, identity_in_key_package, signer_from_identity, ChannelGroup, CryptoError, Incoming,
     PendingMember, SignatureKeyPair,
 };
 use harmony_identity::Keystore;
 use harmony_ordering::LamportClock;
 use harmony_relay::{
-    decode_frame, frame_live, frame_relay, resolve_epoch, InboundFrame, Outcome, Relay, RelayError,
-    RelayMsg, StoreForwardError, WireError, DEFAULT_TTL_MS,
+    decode_frame, frame_live, frame_relay, resolve_epoch, FrameKind, InboundFrame, Outcome, Relay,
+    RelayError, RelayMsg, StoreForwardError, WireError, DEFAULT_TTL_MS,
 };
 use harmony_store::{GroupStateStore, MessageLog, RelayMarkStore, StoreError};
 use thiserror::Error;
@@ -137,6 +137,16 @@ pub enum EngineEvent {
         channel: ChannelId,
         intent: CommitIntent,
     },
+    /// An inbound frame's CLEARTEXT epoch is AHEAD of our local epoch: we missed a
+    /// commit and are stranded on a stale epoch. NOT a stale/wrong-epoch drop — the
+    /// engine has flagged this so the host pulls the gap (the runner routes a
+    /// catch-up request over the reliable direct channel). Rate-limited so a burst
+    /// of future-epoch frames does not spam catch-up.
+    BehindDetected {
+        channel: ChannelId,
+        /// The epoch the incoming frame was produced at; we must reach at least it.
+        target_epoch: u64,
+    },
     /// A frame was authenticated by MLS but its self-declared author did not match
     /// the authenticated sender; it was dropped (not stored, not buffered).
     Dropped { channel: ChannelId, reason: String },
@@ -184,6 +194,22 @@ pub enum EngineError {
     Inconsistent(&'static str),
 }
 
+/// Minimum gap (ms) between re-issuing a catch-up for the SAME behind-epoch on a
+/// channel. Behind-detection escalates immediately to a HIGHER target epoch, but a
+/// repeat at the same gap is suppressed until this cools down — so a burst of
+/// future-epoch frames (or a catch-up still in flight) does not spam requests. The
+/// runner additionally fires its own spaced attempts per request; this only bounds
+/// how often the ENGINE re-flags the same gap.
+const BEHIND_REQUEST_COOLDOWN_MS: u64 = 5_000;
+
+/// Per-channel behind-detection bookkeeping: the highest target epoch we have
+/// already issued a catch-up for, and when. Drives the idempotent / rate-limited
+/// re-issue rule (see [`Engine::should_flag_behind`]).
+struct BehindMark {
+    target_epoch: u64,
+    last_request_ms: u64,
+}
+
 /// A locally-issued, staged-but-unmerged commit awaiting finalization.
 struct PendingCommit {
     /// The exact wire bytes of our staged commit (used as our entry in the
@@ -222,6 +248,8 @@ pub struct Engine<S> {
     relay: Relay,
     store: S,
     channels: HashMap<ChannelId, ChannelEntry>,
+    /// Per-channel behind-detection state, for rate-limiting catch-up requests.
+    behind: HashMap<ChannelId, BehindMark>,
     config: EngineConfig,
 }
 
@@ -273,6 +301,7 @@ where
             relay,
             store,
             channels,
+            behind: HashMap::new(),
             config,
         })
     }
@@ -322,6 +351,19 @@ where
     /// key package is a new join or a redundant re-add of an existing member.
     pub fn key_package_identity(&self, key_package: &[u8]) -> Result<IdentityId, EngineError> {
         Ok(identity_in_key_package(key_package)?)
+    }
+
+    /// The current roster of `channel`: the [`IdentityId`] of every active member,
+    /// or an empty vec if we are not an active member. Read-only (no MLS types
+    /// leak). The runner reads this to hand the relay the per-channel roster that
+    /// keys COMMIT retention (a member who joined but never originated must still be
+    /// able to pull the commit they missed); the engine also uses it internally
+    /// when pruning. See `harmony_relay::Relay::prune` and CLAUDE.md.
+    pub fn members(&self, channel: &ChannelId) -> Vec<IdentityId> {
+        match self.channels.get(channel) {
+            Some(ChannelEntry::Active(a)) => a.group.members(),
+            _ => Vec::new(),
+        }
     }
 
     /// The channels we are an ACTIVE member of (a Welcome-completed membership,
@@ -565,7 +607,8 @@ where
 
         // Local echo + buffer so we can serve this frame to catch-up peers.
         self.store.append(message.clone())?;
-        self.relay.observe(channel, &self.me, now_ms, mls.clone());
+        self.relay
+            .observe(channel, &self.me, now_ms, FrameKind::App, mls.clone());
 
         let mut step = EngineStep::default();
         step.events.push(EngineEvent::MessageReceived(message));
@@ -641,11 +684,57 @@ where
         for channel in ready {
             self.finalize_pending(&channel, now_ms, &mut step)?;
         }
-        self.relay.prune(now_ms);
+        // Hand the relay the CURRENT roster of every active channel so commit
+        // retention can hold a commit until EVERY member (even one that joined but
+        // never originated) has acked past it — only the TTL reaps a vanished
+        // member. The roster crosses as plain IdentityIds; the relay never parses
+        // MLS. App-frame retention stays best-effort and ignores the roster.
+        let rosters: HashMap<ChannelId, Vec<IdentityId>> = self
+            .channels
+            .iter()
+            .filter_map(|(channel, entry)| match entry {
+                ChannelEntry::Active(a) => Some((channel.clone(), a.group.members())),
+                ChannelEntry::Joining(_) => None,
+            })
+            .collect();
+        self.relay.prune(now_ms, &rosters);
         Ok(step)
     }
 
     // === Internals ===
+
+    /// Whether to (re)flag a behind-detected gap for `channel`, rate-limiting so a
+    /// burst of future-epoch frames does not spam catch-up. Returns `true` (and
+    /// records the decision) when the gap is NEW/larger than one we already flagged,
+    /// or when [`BEHIND_REQUEST_COOLDOWN_MS`] has elapsed since the last flag for
+    /// this channel; `false` otherwise. The mark is cleared on forward progress
+    /// (see [`Self::process_live`]), so a fresh strand re-flags immediately.
+    fn should_flag_behind(&mut self, channel: &ChannelId, target_epoch: u64, now_ms: u64) -> bool {
+        match self.behind.get_mut(channel) {
+            Some(mark) => {
+                let escalated = target_epoch > mark.target_epoch;
+                let cooled =
+                    now_ms.saturating_sub(mark.last_request_ms) >= BEHIND_REQUEST_COOLDOWN_MS;
+                if escalated || cooled {
+                    mark.target_epoch = mark.target_epoch.max(target_epoch);
+                    mark.last_request_ms = now_ms;
+                    true
+                } else {
+                    false
+                }
+            }
+            None => {
+                self.behind.insert(
+                    channel.clone(),
+                    BehindMark {
+                        target_epoch,
+                        last_request_ms: now_ms,
+                    },
+                );
+                true
+            }
+        }
+    }
 
     fn push_catch_up_request(
         &self,
@@ -683,70 +772,101 @@ where
                     return Ok(());
                 }
             };
-            match active.group.process_incoming(&mls) {
-                Ok(Incoming::Application { plaintext, sender }) => {
-                    LiveAction::App { plaintext, sender }
-                }
-                Ok(Incoming::MembershipChanged { committer }) => LiveAction::Applied { committer },
-                Ok(Incoming::Conflict {
-                    foreign_commit,
-                    committer,
-                }) => {
-                    // A competitor for our pending epoch arrived. Resolve now
-                    // (single-concurrent-commit scope): the coordinator-free
-                    // BLAKE3 tie-break converges every peer onto the same winner.
-                    let pending = active.pending.take();
-                    let local = pending.as_ref().map(|p| p.commit_bytes.clone());
-                    let outcome = resolve_epoch(
-                        &mut active.group,
-                        local,
-                        core::slice::from_ref(&foreign_commit),
-                    )?;
-                    match (outcome, pending) {
-                        (Outcome::LocalWon, Some(p)) => LiveAction::Won {
-                            commit_bytes: p.commit_bytes,
-                            welcome: p.welcome,
-                        },
-                        (Outcome::LocalLost, Some(p)) => LiveAction::Lost {
-                            committer,
-                            intent: p.intent,
-                        },
-                        // A Conflict implies we had a pending commit; if not, the
-                        // resolver applied the foreign winner without contest.
-                        (_, _) => LiveAction::Applied { committer },
+            // Read the frame's CLEARTEXT framing epoch (no decryption, no state
+            // change). If it is AHEAD of ours we missed a commit and are BEHIND:
+            // surface it and trigger catch-up rather than dropping it as a generic
+            // undecryptable / wrong-epoch frame. epoch == ours -> process normally;
+            // epoch < ours -> fall through (genuinely stale; process_incoming
+            // classifies and ignores it). An unreadable header (not a channel
+            // protocol message) also falls through to be classified there.
+            let local_epoch = active.group.epoch();
+            match frame_meta(&mls) {
+                Ok(meta) if meta.epoch > local_epoch => LiveAction::Behind {
+                    target_epoch: meta.epoch,
+                },
+                _ => match active.group.process_incoming(&mls) {
+                    Ok(Incoming::Application { plaintext, sender }) => {
+                        LiveAction::App { plaintext, sender }
                     }
-                }
-                // Stale / wrong-epoch commit with nothing pending: the deferred
-                // late-arrival boundary. Log and ignore; state is unchanged.
-                Err(CryptoError::CommitConflict) => {
-                    step.events.push(EngineEvent::Warning(format!(
-                        "ignored a stale / wrong-epoch commit on channel {channel:?}"
-                    )));
-                    LiveAction::Nothing
-                }
-                // We have been evicted; drop the frame, don't crash.
-                Err(CryptoError::NotAMember(ch)) => {
-                    step.events.push(EngineEvent::Warning(format!(
-                        "dropped a frame for channel {ch:?}: we are not a member"
-                    )));
-                    LiveAction::Nothing
-                }
-                // Undecryptable app ciphertext (e.g. a replayed frame from an epoch
-                // we predate during catch-up): skip it, never fatal.
-                Err(CryptoError::DecryptFailed) => {
-                    step.events.push(EngineEvent::Warning(format!(
-                        "skipped an undecryptable frame on channel {channel:?}"
-                    )));
-                    LiveAction::Nothing
-                }
-                Err(e) => return Err(EngineError::Crypto(e)),
+                    Ok(Incoming::MembershipChanged { committer }) => {
+                        LiveAction::Applied { committer }
+                    }
+                    Ok(Incoming::Conflict {
+                        foreign_commit,
+                        committer,
+                    }) => {
+                        // A competitor for our pending epoch arrived. Resolve now
+                        // (single-concurrent-commit scope): the coordinator-free
+                        // BLAKE3 tie-break converges every peer onto the same winner.
+                        let pending = active.pending.take();
+                        let local = pending.as_ref().map(|p| p.commit_bytes.clone());
+                        let outcome = resolve_epoch(
+                            &mut active.group,
+                            local,
+                            core::slice::from_ref(&foreign_commit),
+                        )?;
+                        match (outcome, pending) {
+                            (Outcome::LocalWon, Some(p)) => LiveAction::Won {
+                                commit_bytes: p.commit_bytes,
+                                welcome: p.welcome,
+                            },
+                            (Outcome::LocalLost, Some(p)) => LiveAction::Lost {
+                                committer,
+                                intent: p.intent,
+                            },
+                            // A Conflict implies we had a pending commit; if not, the
+                            // resolver applied the foreign winner without contest.
+                            (_, _) => LiveAction::Applied { committer },
+                        }
+                    }
+                    // Stale / wrong-epoch commit with nothing pending: the deferred
+                    // late-arrival boundary. Log and ignore; state is unchanged.
+                    Err(CryptoError::CommitConflict) => {
+                        step.events.push(EngineEvent::Warning(format!(
+                            "ignored a stale / wrong-epoch commit on channel {channel:?}"
+                        )));
+                        LiveAction::Nothing
+                    }
+                    // We have been evicted; drop the frame, don't crash.
+                    Err(CryptoError::NotAMember(ch)) => {
+                        step.events.push(EngineEvent::Warning(format!(
+                            "dropped a frame for channel {ch:?}: we are not a member"
+                        )));
+                        LiveAction::Nothing
+                    }
+                    // Undecryptable app ciphertext (e.g. a replayed frame from an epoch
+                    // we predate during catch-up): skip it, never fatal.
+                    Err(CryptoError::DecryptFailed) => {
+                        step.events.push(EngineEvent::Warning(format!(
+                            "skipped an undecryptable frame on channel {channel:?}"
+                        )));
+                        LiveAction::Nothing
+                    }
+                    Err(e) => return Err(EngineError::Crypto(e)),
+                },
             }
         };
 
         // Phase 2 — apply effects (store / relay / clock / events) with no channel
-        // borrow held.
+        // borrow held. Any successful processing means we are no longer behind for
+        // this frame, so clear the behind mark; a later, higher gap re-arms it.
+        if !matches!(action, LiveAction::Behind { .. } | LiveAction::Nothing) {
+            self.behind.remove(channel);
+        }
         match action {
             LiveAction::Nothing => {}
+            LiveAction::Behind { target_epoch } => {
+                // Surface the gap (the host/runner reacts by pulling catch-up over
+                // the reliable direct channel). Idempotent / rate-limited: re-flag
+                // only on a NEW (higher) gap or once the per-channel cooldown elapses,
+                // so a burst of future-epoch frames does not spam catch-up.
+                if self.should_flag_behind(channel, target_epoch, now_ms) {
+                    step.events.push(EngineEvent::BehindDetected {
+                        channel: channel.clone(),
+                        target_epoch,
+                    });
+                }
+            }
             LiveAction::App { plaintext, sender } => {
                 let message = decode_message(&plaintext)?;
                 // Author binding: the self-declared author MUST equal the
@@ -762,12 +882,14 @@ where
                     return Ok(());
                 }
                 self.store.append(message.clone())?;
-                self.relay.observe(channel, &sender, now_ms, mls);
+                self.relay
+                    .observe(channel, &sender, now_ms, FrameKind::App, mls);
                 self.clock.observe(message.time.logical);
                 step.events.push(EngineEvent::MessageReceived(message));
             }
             LiveAction::Applied { committer } => {
-                self.relay.observe(channel, &committer, now_ms, mls);
+                self.relay
+                    .observe(channel, &committer, now_ms, FrameKind::Commit, mls);
                 self.persist_group(channel)?;
                 step.events.push(EngineEvent::MembershipChanged {
                     channel: channel.clone(),
@@ -779,7 +901,8 @@ where
             } => {
                 // Our own commit won; buffer OUR commit bytes (not the loser's
                 // incoming frame) as the epoch-advancing frame.
-                self.relay.observe(channel, &self.me, now_ms, commit_bytes);
+                self.relay
+                    .observe(channel, &self.me, now_ms, FrameKind::Commit, commit_bytes);
                 self.persist_group(channel)?;
                 step.events.push(EngineEvent::CommitFinalized {
                     channel: channel.clone(),
@@ -794,7 +917,8 @@ where
             LiveAction::Lost { committer, intent } => {
                 // `mls` IS the winning foreign commit (crypto returns the inbound
                 // frame verbatim as foreign_commit); buffer it to serve onward.
-                self.relay.observe(channel, &committer, now_ms, mls);
+                self.relay
+                    .observe(channel, &committer, now_ms, FrameKind::Commit, mls);
                 self.persist_group(channel)?;
                 step.events.push(EngineEvent::CommitRejected {
                     channel: channel.clone(),
@@ -825,7 +949,8 @@ where
             active.group.merge_pending()?;
             (pending.commit_bytes, pending.welcome)
         };
-        self.relay.observe(channel, &self.me, now_ms, commit_bytes);
+        self.relay
+            .observe(channel, &self.me, now_ms, FrameKind::Commit, commit_bytes);
         self.persist_group(channel)?;
         step.events.push(EngineEvent::CommitFinalized {
             channel: channel.clone(),
@@ -858,6 +983,10 @@ where
 /// the channel borrow, applied (store/relay/events) in phase 2 with no borrow.
 enum LiveAction {
     Nothing,
+    /// The frame's cleartext epoch is ahead of ours: we missed a commit.
+    Behind {
+        target_epoch: u64,
+    },
     App {
         plaintext: Vec<u8>,
         sender: IdentityId,
