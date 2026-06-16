@@ -7,9 +7,9 @@
 //! whole point of the sans-io design — the ordering / conflict / catch-up logic
 //! is provable without spinning up iroh or a window.
 
-use harmony_core_types::{ChannelId, Content, IdentityId, Message};
+use harmony_core_types::{AppPayload, ChannelId, Content, IdentityId, Message, ProfileRecord};
 use harmony_engine::{
-    CommitIntent, Engine, EngineConfig, EngineError, EngineEvent, EngineStep, KeyExchange,
+    CommitIntent, Engine, EngineConfig, EngineError, EngineEvent, EngineStep, KeyExchange, Outbound,
 };
 use harmony_identity::Keystore;
 use harmony_store::MemoryStore;
@@ -111,6 +111,44 @@ fn is_rejected(e: &EngineEvent) -> bool {
     matches!(e, EngineEvent::CommitRejected { .. })
 }
 
+/// The `(display_name, color, status)` of the first `ProfileUpdated` event for
+/// `who`, if any.
+fn profile_update_for<'a>(
+    step: &'a EngineStep,
+    who: &IdentityId,
+) -> Option<(&'a str, &'a str, &'a str)> {
+    step.events.iter().find_map(|e| match e {
+        EngineEvent::ProfileUpdated {
+            identity,
+            display_name,
+            color,
+            status,
+        } if identity == who => Some((display_name.as_str(), color.as_str(), status.as_str())),
+        _ => None,
+    })
+}
+
+fn is_dropped(e: &EngineEvent) -> bool {
+    matches!(e, EngineEvent::Dropped { .. })
+}
+
+/// Wrap a single crafted [`Outbound`] (from `encrypt_payload_for_test`) so the
+/// `deliver_all` harness can shuttle it into a peer.
+fn one(out: Outbound) -> EngineStep {
+    EngineStep {
+        outbound: vec![out],
+        ..EngineStep::default()
+    }
+}
+
+/// Whether `step` carries ANY `ProfileUpdated` event (for asserting a forgery /
+/// stale record produced none).
+fn any_profile_update(step: &EngineStep) -> bool {
+    step.events
+        .iter()
+        .any(|e| matches!(e, EngineEvent::ProfileUpdated { .. }))
+}
+
 /// A founds `ch`, B publishes a key package, A adds B and ticks to finalize, B
 /// joins from the released welcome. Leaves A and B active at epoch 1, lock-step.
 fn found_and_add(a: &mut Node, b: &mut Node, ch: &ChannelId, now: u64) {
@@ -121,7 +159,9 @@ fn found_and_add(a: &mut Node, b: &mut Node, ch: &ChannelId, now: u64) {
     // Uncontested: the settle window finalizes it and releases B's welcome.
     let finalized = a.engine.tick(now + 5_000).expect("tick");
     let welcome = first_welcome(&finalized);
-    b.engine.join_from_welcome(ch, &welcome).expect("b joins");
+    b.engine
+        .join_from_welcome(ch, &welcome, now + 5_000)
+        .expect("b joins");
 }
 
 // === 1. Two-party happy path ===
@@ -308,7 +348,7 @@ fn catch_up_replays_commit_then_app_frame_in_order() {
     let welcome = first_welcome(&finalized);
     carol
         .engine
-        .join_from_welcome(&ch, &welcome)
+        .join_from_welcome(&ch, &welcome, 4_000)
         .expect("c joins"); // C -> epoch 2
     assert_eq!(a.engine.epoch(&ch), Some(2));
     assert_eq!(b.engine.epoch(&ch), Some(2));
@@ -454,7 +494,9 @@ fn inviter_detects_existing_member_and_re_add_errors() {
     a.engine.add_member(&ch, &kp_b, 1_000).expect("add b");
     let finalized = a.engine.tick(6_000).expect("tick");
     let welcome = first_welcome(&finalized);
-    b.engine.join_from_welcome(&ch, &welcome).expect("b joins");
+    b.engine
+        .join_from_welcome(&ch, &welcome, 6_000)
+        .expect("b joins");
     assert_eq!(a.engine.epoch(&ch), Some(1));
 
     // B is now a member; a never-seen identity is not.
@@ -566,7 +608,7 @@ fn strand_b_behind_at_epoch1(
     let welcome = first_welcome(&finalized);
     carol
         .engine
-        .join_from_welcome(ch, &welcome)
+        .join_from_welcome(ch, &welcome, 9_500)
         .expect("c joins");
     assert_eq!(a.engine.epoch(ch), Some(2));
     assert_eq!(carol.engine.epoch(ch), Some(2));
@@ -740,4 +782,276 @@ fn recovered_epoch_survives_restart() {
         .expect("a send");
     let got = deliver_all(&after, &mut b, &a.id, 13_000);
     assert_eq!(received(&got), Some((&a.id, "post-restart")));
+}
+
+// === PROFILE PROPAGATION (the signed-record rail) ===
+//
+// These exercise the same sans-io harness: an announce is an ordinary
+// `Outbound` app frame, so `deliver_all` shuttles it into a peer's
+// `handle_inbound`, which decodes `AppPayload::Profile` and emits `ProfileUpdated`.
+
+/// 1. PROPAGATION: A sets a profile; B (same channel) receives `ProfileUpdated`
+///    with A's name/colour and B's cached view of A is updated.
+#[test]
+fn profile_propagates_to_a_peer_in_the_channel() {
+    let ch = channel();
+    let mut a = node("alice");
+    let mut b = node("bob");
+    found_and_add(&mut a, &mut b, &ch, 1_000);
+
+    // A sets a profile: a local self-`ProfileUpdated` plus an announce outbound.
+    let set = a
+        .engine
+        .set_profile("alice", "#ff8800", "say hi", 5_000)
+        .expect("set profile");
+    assert_eq!(
+        profile_update_for(&set, &a.id),
+        Some(("alice", "#ff8800", "say hi")),
+        "A's own view updates immediately"
+    );
+    assert_eq!(
+        a.engine.own_profile().map(|p| p.display_name),
+        Some("alice".to_string())
+    );
+
+    // B receives the announce and learns A.
+    let got = deliver_all(&set, &mut b, &a.id, 5_000);
+    assert_eq!(
+        profile_update_for(&got, &a.id),
+        Some(("alice", "#ff8800", "say hi"))
+    );
+    let b_view = b.engine.profile(&a.id).expect("B knows A now");
+    assert_eq!(b_view.display_name, "alice");
+    assert_eq!(b_view.color, "#ff8800");
+    assert_eq!(b_view.status, "say hi");
+}
+
+/// 2. LATE JOINER LEARNS EVERYONE: A,B set profiles; C joins; C learns A's and
+///    B's profiles (announce-on-new-member), and A,B learn C's (announce-on-join).
+#[test]
+fn late_joiner_learns_everyone_and_is_learned() {
+    let ch = channel();
+    let mut a = node("alice");
+    let mut b = node("bob");
+    found_and_add(&mut a, &mut b, &ch, 1_000); // A,B at epoch 1
+
+    // A and B each set a profile and exchange them so they already know each other.
+    let a_set = a
+        .engine
+        .set_profile("alice", "#aa0000", "", 5_000)
+        .expect("a");
+    let b_set = b
+        .engine
+        .set_profile("bob", "#00bb00", "", 5_000)
+        .expect("b");
+    deliver_all(&a_set, &mut b, &a.id, 5_000);
+    deliver_all(&b_set, &mut a, &b.id, 5_000);
+    assert_eq!(b.engine.profile(&a.id).unwrap().display_name, "alice");
+    assert_eq!(a.engine.profile(&b.id).unwrap().display_name, "bob");
+
+    // C joins. C sets its profile BEFORE joining so its announce-on-join carries it.
+    let mut carol = node("carol");
+    carol
+        .engine
+        .set_profile("carol", "#0000cc", "new here", 6_000)
+        .expect("c set");
+
+    let kp_c = first_key_package(&carol.engine.publish_key_package(&ch).expect("kp c"));
+    let a_add = a.engine.add_member(&ch, &kp_c, 6_000).expect("a adds c");
+
+    // B applies the add live -> B re-announces (the roster grew to include C).
+    let b_reannounce = deliver_all(&a_add, &mut b, &a.id, 6_000); // B -> epoch 2
+
+    // A finalizes the add -> releases C's welcome AND re-announces to the new roster.
+    let a_final = a.engine.tick(8_000).expect("a finalize"); // A -> epoch 2
+    let welcome = first_welcome(&a_final);
+
+    // C joins from the welcome -> announce-on-join produces C's own profile frame.
+    let c_join = carol
+        .engine
+        .join_from_welcome(&ch, &welcome, 8_000)
+        .expect("c joins");
+    assert_eq!(carol.engine.epoch(&ch), Some(2));
+
+    // Deliver A's and B's re-announces to C: C learns both existing members.
+    let c_learns_a = deliver_all(&a_final, &mut carol, &a.id, 8_000);
+    let c_learns_b = deliver_all(&b_reannounce, &mut carol, &b.id, 8_000);
+    assert_eq!(
+        profile_update_for(&c_learns_a, &a.id).map(|p| p.0),
+        Some("alice"),
+        "C learns A via announce-on-new-member"
+    );
+    assert_eq!(
+        profile_update_for(&c_learns_b, &b.id).map(|p| p.0),
+        Some("bob"),
+        "C learns B via announce-on-new-member"
+    );
+    assert_eq!(carol.engine.profile(&a.id).unwrap().display_name, "alice");
+    assert_eq!(carol.engine.profile(&b.id).unwrap().display_name, "bob");
+
+    // Deliver C's announce-on-join to A and B: they learn C.
+    let a_learns_c = deliver_all(&c_join, &mut a, &carol.id, 8_000);
+    let b_learns_c = deliver_all(&c_join, &mut b, &carol.id, 8_000);
+    assert_eq!(
+        profile_update_for(&a_learns_c, &carol.id),
+        Some(("carol", "#0000cc", "new here"))
+    );
+    assert_eq!(
+        profile_update_for(&b_learns_c, &carol.id).map(|p| p.0),
+        Some("carol")
+    );
+    assert_eq!(a.engine.profile(&carol.id).unwrap().display_name, "carol");
+    assert_eq!(b.engine.profile(&carol.id).unwrap().display_name, "carol");
+}
+
+/// 3. LAST-WRITER-WINS: A announces version 2, then a reordered stale version 1
+///    arrives -> the v1 is ignored; the newest wins.
+#[test]
+fn newer_profile_wins_and_reordered_stale_is_ignored() {
+    let ch = channel();
+    let mut a = node("alice");
+    let mut b = node("bob");
+    found_and_add(&mut a, &mut b, &ch, 1_000);
+
+    // A's first and second profile announcements (versions 1 then 2).
+    let v1 = a
+        .engine
+        .set_profile("alice-v1", "#111111", "", 5_000)
+        .expect("v1");
+    let v2 = a
+        .engine
+        .set_profile("alice-v2", "#222222", "", 6_000)
+        .expect("v2");
+
+    // The newer announcement arrives first and is accepted.
+    let got2 = deliver_all(&v2, &mut b, &a.id, 6_000);
+    assert_eq!(
+        profile_update_for(&got2, &a.id).map(|p| p.0),
+        Some("alice-v2")
+    );
+    assert_eq!(b.engine.profile(&a.id).unwrap().display_name, "alice-v2");
+
+    // The reordered, stale v1 arrives later: ignored, no event, view unchanged.
+    let got1 = deliver_all(&v1, &mut b, &a.id, 7_000);
+    assert!(
+        !any_profile_update(&got1),
+        "a stale (lower-version) profile produces no ProfileUpdated"
+    );
+    assert_eq!(
+        b.engine.profile(&a.id).unwrap().display_name,
+        "alice-v2",
+        "the newest version still wins after the stale arrival"
+    );
+}
+
+/// 4. FORGERY REJECTED: a Profile frame whose `identity` != MLS sender, OR whose
+///    signature is invalid, is dropped — no cache update, a typed `Dropped` event.
+#[test]
+fn forged_profiles_are_dropped() {
+    let ch = channel();
+    let mut a = node("alice");
+    let mut b = node("bob");
+    found_and_add(&mut a, &mut b, &ch, 1_000);
+
+    // (a) Identity mismatch: A sends a profile claiming to be B's. The signature is
+    // irrelevant here — the identity != sender check drops it first.
+    let impersonation = ProfileRecord {
+        identity: b.id.clone(),
+        version: 9,
+        display_name: "not-really-bob".to_string(),
+        color: "#123456".to_string(),
+        status: String::new(),
+        updated_ms: 5_000,
+        signature: [0u8; 64],
+    };
+    let frame = a
+        .engine
+        .encrypt_payload_for_test(&ch, &AppPayload::Profile(impersonation))
+        .expect("encrypt forged profile");
+    let out = deliver_all(&one(frame), &mut b, &a.id, 5_000);
+    assert!(
+        !any_profile_update(&out),
+        "an impersonating profile produces no ProfileUpdated"
+    );
+    assert!(out.events.iter().any(is_dropped), "it is dropped, typed");
+    assert!(
+        b.engine.profile(&b.id).is_none() && b.engine.profile(&a.id).is_none(),
+        "no cache entry was created by the forgery"
+    );
+
+    // (b) Bad signature: A sends a profile FOR ITSELF (identity == sender) but with
+    // a bogus signature. It passes the identity check, then fails verification.
+    let bad_sig = ProfileRecord {
+        identity: a.id.clone(),
+        version: 1,
+        display_name: "alice".to_string(),
+        color: "#abcdef".to_string(),
+        status: String::new(),
+        updated_ms: 5_000,
+        signature: [7u8; 64], // not a valid signature over the record
+    };
+    let frame = a
+        .engine
+        .encrypt_payload_for_test(&ch, &AppPayload::Profile(bad_sig))
+        .expect("encrypt bad-sig profile");
+    let out = deliver_all(&one(frame), &mut b, &a.id, 5_000);
+    assert!(
+        !any_profile_update(&out),
+        "a bad-signature profile produces no ProfileUpdated"
+    );
+    assert!(out.events.iter().any(is_dropped), "it is dropped, typed");
+    assert!(
+        b.engine.profile(&a.id).is_none(),
+        "the bad-signature profile was not cached"
+    );
+
+    // Sanity: a LEGITIMATE profile from A (after the forgeries) is still accepted.
+    let good = a
+        .engine
+        .set_profile("alice", "#00ff00", "", 6_000)
+        .expect("good");
+    let out = deliver_all(&good, &mut b, &a.id, 6_000);
+    assert_eq!(profile_update_for(&out, &a.id).map(|p| p.0), Some("alice"));
+    assert_eq!(b.engine.profile(&a.id).unwrap().display_name, "alice");
+}
+
+/// 5. PERSISTENCE: profiles (both ours and a learned peer's) survive an
+///    `Engine::new` restart — known names still render with no re-announce.
+#[test]
+fn profiles_survive_restart() {
+    let ch = channel();
+    let mut a = node("alice");
+    let mut b = node("bob");
+    found_and_add(&mut a, &mut b, &ch, 1_000);
+
+    // B sets its own profile; A announces and B caches A's profile.
+    b.engine
+        .set_profile("bob", "#00bb00", "brb", 5_000)
+        .expect("b set");
+    let a_set = a
+        .engine
+        .set_profile("alice", "#aa0000", "", 5_000)
+        .expect("a set");
+    deliver_all(&a_set, &mut b, &a.id, 5_000);
+    assert_eq!(b.engine.profile(&a.id).unwrap().display_name, "alice");
+    assert_eq!(b.engine.own_profile().unwrap().display_name, "bob");
+
+    // "Restart" B from its persisted store + keystore alone.
+    let b_id = b.id.clone();
+    let (keystore, store) = b.engine.into_parts();
+    let b = Node {
+        engine: Engine::new(keystore, store, config()).expect("rebuild"),
+        id: b_id,
+    };
+
+    // Both the learned (A) and the own (B) profile survived — no re-announce needed
+    // to still render known names.
+    assert_eq!(
+        b.engine.profile(&a.id).map(|p| p.display_name),
+        Some("alice".to_string()),
+        "a learned peer's profile persists across restart"
+    );
+    let own = b.engine.own_profile().expect("own profile persists");
+    assert_eq!(own.display_name, "bob");
+    assert_eq!(own.status, "brb");
 }

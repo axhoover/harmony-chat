@@ -7,7 +7,7 @@
 //! proves a member can still decrypt a message sent before the "restart".
 
 use super::*;
-use harmony_core_types::{Content, IdentityId, Message, MessageId, SendTime};
+use harmony_core_types::{Content, IdentityId, Message, MessageId, ProfileRecord, SendTime};
 
 fn channel() -> ChannelId {
     ChannelId("general".to_string())
@@ -210,6 +210,73 @@ fn group_state_restart_roundtrip_b_still_decrypts() {
 
     // And the channel is discoverable via the store index.
     assert_eq!(reopened.list_channels().expect("list"), vec![ch]);
+}
+
+/// Build a profile record at a given version. The signature bytes are arbitrary
+/// here — the store does NOT verify signatures (the engine does); it only does
+/// LWW-by-version durable storage.
+fn profile(identity: u8, version: u64, name: &str) -> ProfileRecord {
+    ProfileRecord {
+        identity: IdentityId([identity; 32]),
+        version,
+        display_name: name.to_string(),
+        color: "#abcdef".to_string(),
+        status: String::new(),
+        updated_ms: version * 10,
+        signature: [identity; 64],
+    }
+}
+
+// 6. Profiles: upsert is last-writer-wins by version, get/list read back, and
+//    the cache survives a reopen-from-disk (the persistence the engine relies on).
+#[test]
+fn profiles_are_lww_by_version_and_survive_reopen() {
+    let id = IdentityId([7; 32]);
+
+    // In-memory fake: newer wins, older/equal is ignored.
+    let mut mem = MemoryStore::new();
+    mem.upsert_profile(profile(7, 2, "v2")).expect("v2");
+    mem.upsert_profile(profile(7, 1, "v1-stale")).expect("v1");
+    assert_eq!(
+        mem.get_profile(&id).expect("get").map(|p| p.display_name),
+        Some("v2".to_string()),
+        "a stale (lower version) record must not overwrite"
+    );
+    mem.upsert_profile(profile(7, 3, "v3")).expect("v3");
+    assert_eq!(
+        mem.get_profile(&id).expect("get").map(|p| p.display_name),
+        Some("v3".to_string()),
+        "a newer record wins"
+    );
+
+    // redb, then reopen from disk: the cache (and LWW) persists.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("store.redb");
+    {
+        let mut store = RedbStore::open(&path).expect("open");
+        store.upsert_profile(profile(7, 2, "v2")).expect("v2");
+        store
+            .upsert_profile(profile(7, 1, "v1-stale"))
+            .expect("v1 stale");
+        store.upsert_profile(profile(9, 5, "other")).expect("other");
+        let got = store.get_profile(&id).expect("get").expect("present");
+        assert_eq!(got.display_name, "v2");
+        assert_eq!(got.version, 2);
+    }
+    let reopened = RedbStore::open(&path).expect("reopen");
+    let got = reopened.get_profile(&id).expect("get").expect("present");
+    assert_eq!(got.display_name, "v2", "profile cache survives restart");
+    let mut all = reopened.list_profiles().expect("list");
+    all.sort_by_key(|p| p.identity.0);
+    assert_eq!(all.len(), 2, "both identities' profiles are listed");
+    assert_eq!(all[0].identity, id);
+    assert_eq!(all[1].identity, IdentityId([9; 32]));
+
+    // Unknown identity -> None, no error.
+    assert!(reopened
+        .get_profile(&IdentityId([255; 32]))
+        .expect("get unknown")
+        .is_none());
 }
 
 // 5. load_state for an unknown channel -> typed NotFound, no panic.

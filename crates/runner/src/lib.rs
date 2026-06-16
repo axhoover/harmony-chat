@@ -91,9 +91,9 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use harmony_core_types::{ChannelId, IdentityId, Message};
+use harmony_core_types::{ChannelId, IdentityId, Message, ProfileRecord};
 use harmony_engine::{Engine, EngineEvent, EngineStep, KeyExchange};
-use harmony_store::{GroupStateStore, MessageLog, RelayMarkStore};
+use harmony_store::{GroupStateStore, MessageLog, ProfileStore, RelayMarkStore};
 use harmony_transport::{
     DirectFrame, IncomingFrame, IrohTransport, PeerAddr, Transport, TransportError,
 };
@@ -124,8 +124,14 @@ const DEFAULT_BUFFER: usize = 1024;
 
 /// Trait alias for the durable stores the engine is generic over, plus the
 /// `Send + 'static` the runner's task needs.
-pub trait RunnerStore: MessageLog + GroupStateStore + RelayMarkStore + Send + 'static {}
-impl<S> RunnerStore for S where S: MessageLog + GroupStateStore + RelayMarkStore + Send + 'static {}
+pub trait RunnerStore:
+    MessageLog + GroupStateStore + RelayMarkStore + ProfileStore + Send + 'static
+{
+}
+impl<S> RunnerStore for S where
+    S: MessageLog + GroupStateStore + RelayMarkStore + ProfileStore + Send + 'static
+{
+}
 
 /// Tunables for the runner shell (distinct from [`harmony_engine::EngineConfig`],
 /// which the caller bakes into the [`Engine`] it hands to [`Runner::spawn`]).
@@ -298,6 +304,23 @@ enum Command {
         ttl_ms: u64,
         reply: oneshot::Sender<()>,
     },
+    /// Set our own display profile (bumps version, persists, announces to all
+    /// joined channels). Produces effects (the announce outbounds).
+    SetProfile {
+        display_name: String,
+        color: String,
+        status: String,
+        reply: oneshot::Sender<Result<(), RunnerError>>,
+    },
+    /// Read the cached profile for an identity (read-through for the GUI's paint).
+    Profile {
+        identity: IdentityId,
+        reply: oneshot::Sender<Option<ProfileRecord>>,
+    },
+    /// Read every cached profile (to seed the GUI's name/colour map on start).
+    Profiles {
+        reply: oneshot::Sender<Vec<ProfileRecord>>,
+    },
     Shutdown,
 }
 
@@ -433,6 +456,39 @@ impl RunnerHandle {
     pub async fn set_ttl_ms(&self, ttl_ms: u64) -> Result<(), RunnerError> {
         self.request(|reply| Command::SetTtl { ttl_ms, reply })
             .await
+    }
+
+    /// Set (and broadcast) our own display profile: persists it locally, bumping
+    /// our profile version, and announces it to every joined channel so peers
+    /// learn our name/colour/status.
+    pub async fn set_profile(
+        &self,
+        display_name: String,
+        color: String,
+        status: String,
+    ) -> Result<(), RunnerError> {
+        self.request(|reply| Command::SetProfile {
+            display_name,
+            color,
+            status,
+            reply,
+        })
+        .await?
+    }
+
+    /// The cached profile for `identity`, or `None` if unknown. Read-through to the
+    /// engine's durable profile cache.
+    pub async fn profile(
+        &self,
+        identity: IdentityId,
+    ) -> Result<Option<ProfileRecord>, RunnerError> {
+        self.request(|reply| Command::Profile { identity, reply })
+            .await
+    }
+
+    /// Every cached profile — for seeding the GUI's name/colour map on start.
+    pub async fn profiles(&self) -> Result<Vec<ProfileRecord>, RunnerError> {
+        self.request(|reply| Command::Profiles { reply }).await
     }
 
     /// Stop the runner task. Idempotent: a second call (after the task is gone)
@@ -680,6 +736,27 @@ impl LoopState {
                 engine.set_ttl_ms(ttl_ms);
                 let _ = reply.send(());
             }
+            Command::SetProfile {
+                display_name,
+                color,
+                status,
+                reply,
+            } => {
+                let result = match engine.set_profile(&display_name, &color, &status, now_ms()) {
+                    Ok(step) => {
+                        self.drain(step).await;
+                        Ok(())
+                    }
+                    Err(e) => Err(RunnerError::Engine(e)),
+                };
+                let _ = reply.send(result);
+            }
+            Command::Profile { identity, reply } => {
+                let _ = reply.send(engine.profile(&identity));
+            }
+            Command::Profiles { reply } => {
+                let _ = reply.send(engine.profiles());
+            }
             // Exit is handled by the select loop; never dispatched here.
             Command::Shutdown => {}
         }
@@ -716,7 +793,7 @@ impl LoopState {
                 self.on_key_package(engine, channel, bytes, from).await;
             }
             KxArtifact::Welcome { channel, bytes } => {
-                match engine.join_from_welcome(&channel, &bytes) {
+                match engine.join_from_welcome(&channel, &bytes, now_ms()) {
                     Ok(step) => {
                         self.drain(step).await;
                         // The inline catch-up request from `join_from_welcome`

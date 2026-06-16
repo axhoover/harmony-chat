@@ -24,7 +24,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use harmony_core_types::{ChannelId, Message};
+use harmony_core_types::{ChannelId, IdentityId, Message, ProfileRecord};
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 use thiserror::Error;
 
@@ -117,6 +117,29 @@ pub trait GroupStateStore {
     fn list_channels(&self) -> Result<Vec<ChannelId>, StoreError>;
 }
 
+/// Durable, last-writer-wins cache of peers' display [`ProfileRecord`]s, keyed by
+/// [`IdentityId`].
+///
+/// This is the persistent half of profile propagation (see CLAUDE.md / the
+/// signed-record rail): the engine verifies a received record (author == MLS
+/// sender, valid signature) and then upserts it here, so a restarted peer still
+/// renders known names/colours WITHOUT waiting for a fresh announce. Persisting
+/// across restart is the whole point — `Engine::new` reads back through this
+/// trait. Like the other stores it is opaque to the relay/MLS layers.
+pub trait ProfileStore {
+    /// Insert or update a profile, last-writer-wins: the record is stored only if
+    /// no record exists for its identity yet, or its [`ProfileRecord::version`] is
+    /// strictly greater than the stored one. A stale (lower-or-equal version)
+    /// record is a silent no-op. One atomic write.
+    fn upsert_profile(&mut self, record: ProfileRecord) -> Result<(), StoreError>;
+
+    /// The cached profile for `identity`, or `None` if none is known.
+    fn get_profile(&self, identity: &IdentityId) -> Result<Option<ProfileRecord>, StoreError>;
+
+    /// Every cached profile (for warming a UI's initial paint).
+    fn list_profiles(&self) -> Result<Vec<ProfileRecord>, StoreError>;
+}
+
 // === Ordering key ===
 //
 // redb 4.x has no tuple-key impls, so the message-log key is a hand-built,
@@ -155,6 +178,9 @@ const GROUP_STATE: TableDefinition<&str, &[u8]> = TableDefinition::new("group_st
 /// Per-channel relay catch-up marks. Key is the channel name; value is the
 /// `u64` high-water mark (redb has a native `u64` value impl, no postcard).
 const RELAY_MARKS: TableDefinition<&str, u64> = TableDefinition::new("relay_marks");
+/// Profile cache. Key is the 32-byte [`IdentityId`]; value is a postcard-encoded
+/// [`ProfileRecord`].
+const PROFILES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("profiles");
 
 /// A durable store backed by a single redb database file. Implements both
 /// [`MessageLog`] and [`GroupStateStore`] over distinct tables in that file.
@@ -174,6 +200,7 @@ impl RedbStore {
             txn.open_table(MESSAGES).map_err(backend)?;
             txn.open_table(GROUP_STATE).map_err(backend)?;
             txn.open_table(RELAY_MARKS).map_err(backend)?;
+            txn.open_table(PROFILES).map_err(backend)?;
         }
         txn.commit().map_err(backend)?;
         Ok(Self { db })
@@ -289,6 +316,65 @@ impl RelayMarkStore for RedbStore {
     }
 }
 
+impl ProfileStore for RedbStore {
+    fn upsert_profile(&mut self, record: ProfileRecord) -> Result<(), StoreError> {
+        let key = record.identity.0;
+        let txn = self.db.begin_write().map_err(backend)?;
+        let mut wrote = false;
+        {
+            let mut table = txn.open_table(PROFILES).map_err(backend)?;
+            // Last-writer-wins: only overwrite when strictly newer.
+            let keep = match table.get(key.as_slice()).map_err(backend)? {
+                Some(existing) => {
+                    let current: ProfileRecord =
+                        postcard::from_bytes(existing.value()).map_err(serialization)?;
+                    record.version > current.version
+                }
+                None => true,
+            };
+            if keep {
+                let value = postcard::to_allocvec(&record).map_err(serialization)?;
+                table
+                    .insert(key.as_slice(), value.as_slice())
+                    .map_err(backend)?;
+                wrote = true;
+            }
+        }
+        if wrote {
+            txn.commit().map_err(backend)?;
+        } else {
+            txn.abort().map_err(backend)?;
+        }
+        Ok(())
+    }
+
+    fn get_profile(&self, identity: &IdentityId) -> Result<Option<ProfileRecord>, StoreError> {
+        let txn = self.db.begin_read().map_err(backend)?;
+        let table = txn.open_table(PROFILES).map_err(backend)?;
+        match table.get(identity.0.as_slice()).map_err(backend)? {
+            Some(value) => {
+                let record: ProfileRecord =
+                    postcard::from_bytes(value.value()).map_err(serialization)?;
+                Ok(Some(record))
+            }
+            None => Ok(None),
+        }
+    }
+
+    fn list_profiles(&self) -> Result<Vec<ProfileRecord>, StoreError> {
+        let txn = self.db.begin_read().map_err(backend)?;
+        let table = txn.open_table(PROFILES).map_err(backend)?;
+        let mut out = Vec::new();
+        for entry in table.iter().map_err(backend)? {
+            let (_key, value) = entry.map_err(backend)?;
+            let record: ProfileRecord =
+                postcard::from_bytes(value.value()).map_err(serialization)?;
+            out.push(record);
+        }
+        Ok(out)
+    }
+}
+
 // === In-memory fakes (for headless engine tests; no I/O) ===
 
 /// In-memory [`MessageLog`] + [`GroupStateStore`] for tests. Same total order
@@ -300,6 +386,7 @@ pub struct MemoryStore {
     messages: BTreeMap<Vec<u8>, Message>,
     group_state: BTreeMap<String, Vec<u8>>,
     relay_marks: BTreeMap<String, u64>,
+    profiles: BTreeMap<[u8; 32], ProfileRecord>,
 }
 
 impl MemoryStore {
@@ -365,6 +452,27 @@ impl RelayMarkStore for MemoryStore {
             .iter()
             .map(|(k, v)| (ChannelId(k.clone()), *v))
             .collect())
+    }
+}
+
+impl ProfileStore for MemoryStore {
+    fn upsert_profile(&mut self, record: ProfileRecord) -> Result<(), StoreError> {
+        // Last-writer-wins: keep the existing record unless the new one is newer.
+        match self.profiles.get(&record.identity.0) {
+            Some(current) if record.version <= current.version => {}
+            _ => {
+                self.profiles.insert(record.identity.0, record);
+            }
+        }
+        Ok(())
+    }
+
+    fn get_profile(&self, identity: &IdentityId) -> Result<Option<ProfileRecord>, StoreError> {
+        Ok(self.profiles.get(&identity.0).cloned())
+    }
+
+    fn list_profiles(&self) -> Result<Vec<ProfileRecord>, StoreError> {
+        Ok(self.profiles.values().cloned().collect())
     }
 }
 

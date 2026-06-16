@@ -74,6 +74,8 @@ pub struct Settings {
     pub display_name: String,
     /// Local message colour as `#rrggbb`.
     pub message_color: String,
+    /// Short free-text status, broadcast with our profile (may be empty).
+    pub status: String,
 }
 
 impl Default for Settings {
@@ -83,6 +85,7 @@ impl Default for Settings {
             ttl_ms: DEFAULT_TTL_MS,
             display_name: String::new(),
             message_color: DEFAULT_COLOR.to_string(),
+            status: String::new(),
         }
     }
 }
@@ -150,6 +153,7 @@ mod tests {
             ttl_ms: 12_345,
             display_name: "alice".to_string(),
             message_color: "#abcdef".to_string(),
+            status: "away".to_string(),
         };
         save(&path, &original).expect("save");
         assert_eq!(load(&path), original);

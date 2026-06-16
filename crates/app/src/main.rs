@@ -85,6 +85,16 @@ enum Modal {
     AddChannel,
 }
 
+/// A peer's display profile as the UI needs it (the render-relevant slice of a
+/// `ProfileRecord`). Seeded from `RunnerHandle::profiles()` on start and updated
+/// from [`EngineEvent::ProfileUpdated`].
+#[derive(Clone)]
+struct ProfileView {
+    display_name: String,
+    color: String,
+    status: String,
+}
+
 /// All app state, as `Copy` signal handles, shared through context.
 #[derive(Clone, Copy)]
 struct Ui {
@@ -94,6 +104,9 @@ struct Ui {
     channels: Signal<Vec<ChannelId>>,
     messages: Signal<HashMap<ChannelId, Vec<Message>>>,
     epochs: Signal<HashMap<ChannelId, u64>>,
+    /// Known peer profiles, keyed by identity. Drives author name/colour in the
+    /// feed; a missing entry falls back to the deterministic identity-derived look.
+    profiles: Signal<HashMap<IdentityId, ProfileView>>,
     show_settings: Signal<bool>,
     modal: Signal<Modal>,
 }
@@ -111,6 +124,7 @@ fn App() -> Element {
         channels: use_signal(Vec::new),
         messages: use_signal(HashMap::new),
         epochs: use_signal(HashMap::new),
+        profiles: use_signal(HashMap::new),
         show_settings: use_signal(|| false),
         modal: use_signal(|| Modal::None),
     };
@@ -233,6 +247,37 @@ async fn run_event_pump(mut ui: Ui, session: Session) {
         ui.channels.set(channels);
     }
 
+    // Seed the profile map from the durable cache (names/colours learned in prior
+    // runs render immediately, before anyone re-announces).
+    if let Ok(profiles) = session.handle.profiles().await {
+        let mut map = ui.profiles.write();
+        for p in profiles {
+            map.insert(
+                p.identity,
+                ProfileView {
+                    display_name: p.display_name,
+                    color: p.color,
+                    status: p.status,
+                },
+            );
+        }
+    }
+
+    // Push our own profile from the local UI settings: this persists + announces
+    // it to every joined channel so peers learn our chosen name/colour/status.
+    // (The resulting ProfileUpdated for ourselves folds back through the loop.)
+    {
+        let settings = ui.settings.peek().clone();
+        let name = local_display_name(&settings, &session.username);
+        if let Err(e) = session
+            .handle
+            .set_profile(name, settings.message_color, settings.status)
+            .await
+        {
+            tracing::warn!("initial set_profile failed: {e}");
+        }
+    }
+
     let Some(mut rx) = session.handle.events() else {
         tracing::warn!("event stream already taken; pump exiting");
         return;
@@ -277,6 +322,21 @@ async fn run_event_pump(mut ui: Ui, session: Session) {
                 // recover (the catch-up's MembershipChanged refreshes it too).
                 tracing::info!(?channel, target_epoch, "behind detected; catching up");
                 refresh_epoch(ui, &session.handle, &channel).await;
+            }
+            EngineEvent::ProfileUpdated {
+                identity,
+                display_name,
+                color,
+                status,
+            } => {
+                ui.profiles.write().insert(
+                    identity,
+                    ProfileView {
+                        display_name,
+                        color,
+                        status,
+                    },
+                );
             }
             EngineEvent::Dropped { channel, reason } => {
                 tracing::warn!(?channel, %reason, "engine dropped a frame");
@@ -521,6 +581,8 @@ fn TopBar() -> Element {
 struct Group {
     name: String,
     color: String,
+    /// The author's status line, if any (shown as a tooltip on the name).
+    status: String,
     initial: char,
     /// (timestamp, text) per line.
     lines: Vec<(String, String)>,
@@ -548,7 +610,14 @@ fn Feed() -> Element {
         .get(&channel)
         .cloned()
         .unwrap_or_default();
-    let groups = group_messages(&list, &session.me, &my_name, &settings.message_color);
+    let groups = group_messages(
+        &list,
+        &session.me,
+        &my_name,
+        &settings.message_color,
+        &settings.status,
+        &ui.profiles.read(),
+    );
 
     rsx! {
         div { class: "feed-wrap",
@@ -561,7 +630,15 @@ fn Feed() -> Element {
                         div { class: "avatar", style: "background:{group.color}", "{group.initial}" }
                         div { class: "msg-body",
                             div { class: "msg-head",
-                                span { class: "msg-author", style: "color:{group.color}", "{group.name}" }
+                                span {
+                                    class: "msg-author",
+                                    style: "color:{group.color}",
+                                    title: "{group.status}",
+                                    "{group.name}"
+                                }
+                                if !group.status.is_empty() {
+                                    span { class: "msg-status", "{group.status}" }
+                                }
                                 if let Some((time, _)) = group.lines.first() {
                                     span { class: "msg-time mono", "{time}" }
                                 }
@@ -641,6 +718,27 @@ fn SettingsPanel() -> Element {
         }
     });
 
+    // Push the local profile (name/colour/status) onto the wire so peers learn it.
+    // Fired on COMMIT (onchange) of a profile field — not per keystroke — so we do
+    // not bump our profile version and re-announce on every character. Reads the
+    // latest settings (already updated by the field's oninput -> `apply`).
+    let push_profile = use_callback(move |_: ()| {
+        let current = ui.settings.peek().clone();
+        let Some(session) = ui.session.peek().clone() else {
+            return;
+        };
+        let name = local_display_name(&current, &session.username);
+        spawn(async move {
+            if let Err(e) = session
+                .handle
+                .set_profile(name, current.message_color, current.status)
+                .await
+            {
+                tracing::warn!("set_profile failed: {e}");
+            }
+        });
+    });
+
     let ttl_days = settings.ttl_ms as f64 / 86_400_000.0;
 
     rsx! {
@@ -666,11 +764,11 @@ fn SettingsPanel() -> Element {
                 }
             }
 
-            // --- Profile (local only; not yet broadcast) ---
+            // --- Profile (broadcast to peers via set_profile) ---
             div { class: "settings-section",
                 h3 { "Profile" }
                 p { class: "settings-hint",
-                    "Your name and colour are shown on your own messages. Broadcasting them to other peers is not built yet."
+                    "Your name, colour, and status are shown on your messages and broadcast to peers in your channels."
                 }
                 div { class: "settings-row",
                     label { "Display name" }
@@ -683,6 +781,7 @@ fn SettingsPanel() -> Element {
                             next.display_name = e.value();
                             apply.call(next);
                         },
+                        onchange: move |_| push_profile.call(()),
                     }
                 }
                 div { class: "settings-row",
@@ -697,7 +796,22 @@ fn SettingsPanel() -> Element {
                                 next.message_color = e.value();
                                 apply.call(next);
                             },
+                            onchange: move |_| push_profile.call(()),
                         }
+                    }
+                }
+                div { class: "settings-row",
+                    label { "Status" }
+                    input {
+                        r#type: "text",
+                        placeholder: "What you're up to (optional)",
+                        value: "{settings.status}",
+                        oninput: move |e| {
+                            let mut next = ui.settings.peek().clone();
+                            next.status = e.value();
+                            apply.call(next);
+                        },
+                        onchange: move |_| push_profile.call(()),
                     }
                 }
                 div { class: "settings-row disabled",
@@ -926,9 +1040,18 @@ fn local_display_name(settings: &Settings, username: &str) -> String {
 }
 
 /// Group consecutive messages by author into render-ready blocks, resolving each
-/// author's name + colour. The LOCAL user uses their settings; REMOTE users get
-/// an identity-derived label + deterministic colour (no profile propagation yet).
-fn group_messages(list: &[Message], me: &IdentityId, my_name: &str, my_color: &str) -> Vec<Group> {
+/// author's name + colour + status. The LOCAL user uses their own settings (so
+/// their chosen name/colour show immediately, ahead of any round-trip). A REMOTE
+/// user uses their propagated [`ProfileView`] if known, else falls back to the
+/// deterministic identity-derived label + colour.
+fn group_messages(
+    list: &[Message],
+    me: &IdentityId,
+    my_name: &str,
+    my_color: &str,
+    my_status: &str,
+    profiles: &HashMap<IdentityId, ProfileView>,
+) -> Vec<Group> {
     let mut groups: Vec<Group> = Vec::new();
     let mut current_author: Option<IdentityId> = None;
 
@@ -943,18 +1066,26 @@ fn group_messages(list: &[Message], me: &IdentityId, my_name: &str, my_color: &s
             }
         }
 
-        let (name, color) = if &message.author == me {
-            (my_name.to_string(), my_color.to_string())
+        let (name, color, status) = if &message.author == me {
+            (
+                my_name.to_string(),
+                my_color.to_string(),
+                my_status.to_string(),
+            )
+        } else if let Some(p) = profiles.get(&message.author) {
+            (p.display_name.clone(), p.color.clone(), p.status.clone())
         } else {
             (
                 profile::short_label(&message.author),
                 profile::color_for_identity(&message.author),
+                String::new(),
             )
         };
         groups.push(Group {
             initial: profile::avatar_initial(&name, &message.author),
             name,
             color,
+            status,
             lines: vec![line],
         });
         current_author = Some(message.author.clone());

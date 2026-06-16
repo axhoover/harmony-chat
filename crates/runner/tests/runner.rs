@@ -10,7 +10,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use harmony_core_types::{ChannelId, Content};
+use harmony_core_types::{ChannelId, Content, IdentityId};
 use harmony_engine::{Engine, EngineConfig, EngineEvent};
 use harmony_identity::Keystore;
 use harmony_runner::{Runner, RunnerConfig, RunnerError, RunnerHandle};
@@ -768,6 +768,114 @@ async fn two_concurrent_joiners_are_both_admitted() {
     timeout(T, a.join).await.expect("a ended").expect("a clean");
     timeout(T, b.join).await.expect("b ended").expect("b clean");
     timeout(T, c.join).await.expect("c ended").expect("c clean");
+}
+
+// =============================================================================
+// 8. PROFILE PROPAGATION OVER THE WIRE
+// =============================================================================
+
+fn is_profile(ev: &EngineEvent, who: &IdentityId, name: &str) -> bool {
+    matches!(ev, EngineEvent::ProfileUpdated { identity, display_name, .. }
+        if identity == who && display_name == name)
+}
+
+/// Over a warmed-up mesh, `set_profile` propagates a name/colour to the other
+/// peer in BOTH directions, and the `profile()` / `profiles()` read-throughs then
+/// reflect it — the GUI's update + initial-paint paths, exercised end to end.
+///
+/// We first exchange a chat message each way so the gossip overlay is established
+/// in both directions before announcing. (Reliably delivering a profile to a
+/// brand-new, not-yet-meshed joiner is the same store-and-forward "lurker gap"
+/// that bounds chat history — DEFERRED.md #3 — and is covered deterministically
+/// by the engine's late-joiner test, not asserted over best-effort gossip here.)
+#[tokio::test]
+async fn profile_propagates_over_the_wire() {
+    init_tracing();
+    let a = spawn_peer("alice").await;
+    let b = spawn_peer("bob").await;
+    let mut a_events = a.handle.events().expect("a events");
+    let mut b_events = b.handle.events().expect("b events");
+    let ch = channel();
+    let a_addr = a.handle.local_peer_addr();
+
+    timeout(T, a.handle.create_channel(ch.clone()))
+        .await
+        .expect("create timeout")
+        .expect("create ok");
+    timeout(T, b.handle.join_channel(ch.clone(), vec![a_addr]))
+        .await
+        .expect("join timeout")
+        .expect("join ok");
+    wait_for(&mut b_events, "B joined (profile)", |e| is_joined(e, &ch)).await;
+
+    // Warm the mesh BOTH ways so later profile broadcasts are reliably delivered.
+    timeout(T, a.handle.send_text(ch.clone(), "hi".to_string()))
+        .await
+        .expect("a send timeout")
+        .expect("a send ok");
+    wait_for(&mut b_events, "B got hi", |e| is_text(e, "hi")).await;
+    timeout(T, b.handle.send_text(ch.clone(), "yo".to_string()))
+        .await
+        .expect("b send timeout")
+        .expect("b send ok");
+    wait_for(&mut a_events, "A got yo", |e| is_text(e, "yo")).await;
+
+    // A announces a profile; B learns it.
+    timeout(
+        T,
+        a.handle
+            .set_profile("alice".into(), "#ff8800".into(), "say hi".into()),
+    )
+    .await
+    .expect("a set_profile timeout")
+    .expect("a set_profile ok");
+    wait_for(&mut b_events, "B learns A's profile", |e| {
+        is_profile(e, &a.id, "alice")
+    })
+    .await;
+    let a_seen = timeout(T, b.handle.profile(a.id.clone()))
+        .await
+        .expect("profile timeout")
+        .expect("profile ok");
+    assert_eq!(
+        a_seen.map(|p| (p.display_name, p.color)),
+        Some(("alice".to_string(), "#ff8800".to_string())),
+        "B's read-through view of A reflects the announced profile"
+    );
+
+    // B announces its own profile; A learns it.
+    timeout(
+        T,
+        b.handle
+            .set_profile("bob".into(), "#00bb00".into(), String::new()),
+    )
+    .await
+    .expect("b set_profile timeout")
+    .expect("b set_profile ok");
+    wait_for(&mut a_events, "A learns B's profile", |e| {
+        is_profile(e, &b.id, "bob")
+    })
+    .await;
+
+    // `profiles()` lists both identities for the GUI's initial paint.
+    let listed = timeout(T, a.handle.profiles())
+        .await
+        .expect("profiles timeout")
+        .expect("profiles ok");
+    assert!(
+        listed
+            .iter()
+            .any(|p| p.identity == a.id && p.display_name == "alice")
+            && listed
+                .iter()
+                .any(|p| p.identity == b.id && p.display_name == "bob"),
+        "A's profile cache holds both profiles: {listed:?}"
+    );
+
+    a.handle.shutdown().await;
+    b.handle.shutdown().await;
+    timeout(T, a.join).await.expect("a ended").expect("a clean");
+    timeout(T, b.join).await.expect("b ended").expect("b clean");
 }
 
 // =============================================================================

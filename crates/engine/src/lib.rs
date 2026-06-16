@@ -37,9 +37,11 @@
 //! single-concurrent-commit + no-suppression scope (see CLAUDE.md); deciding the
 //! window from real network timing is async-runner policy, the next milestone.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use harmony_core_types::{ChannelId, Content, IdentityId, Message, MessageId, SendTime};
+use harmony_core_types::{
+    AppPayload, ChannelId, Content, IdentityId, Message, MessageId, ProfileRecord, SendTime,
+};
 use harmony_crypto::{
     frame_meta, identity_in_key_package, signer_from_identity, ChannelGroup, CryptoError, Incoming,
     PendingMember, SignatureKeyPair,
@@ -50,7 +52,7 @@ use harmony_relay::{
     decode_frame, frame_live, frame_relay, resolve_epoch, FrameKind, InboundFrame, Outcome, Relay,
     RelayError, RelayMsg, StoreForwardError, WireError, DEFAULT_TTL_MS,
 };
-use harmony_store::{GroupStateStore, MessageLog, RelayMarkStore, StoreError};
+use harmony_store::{GroupStateStore, MessageLog, ProfileStore, RelayMarkStore, StoreError};
 use thiserror::Error;
 
 /// Tunables the host supplies once at construction.
@@ -150,6 +152,16 @@ pub enum EngineEvent {
     /// A frame was authenticated by MLS but its self-declared author did not match
     /// the authenticated sender; it was dropped (not stored, not buffered).
     Dropped { channel: ChannelId, reason: String },
+    /// A verified, newer [`ProfileRecord`] for `identity` was accepted into the
+    /// profile cache (last-writer-wins). Carries the display fields so the UI can
+    /// update its name/colour map without re-reading the store. Emitted for our
+    /// OWN profile on [`Engine::set_profile`] too, so the local view stays in sync.
+    ProfileUpdated {
+        identity: IdentityId,
+        display_name: String,
+        color: String,
+        status: String,
+    },
     /// A non-fatal anomaly (a frame for an un-joined channel, a stale commit, an
     /// undecryptable replayed frame). Surfaced rather than silently swallowed.
     Warning(String),
@@ -182,6 +194,8 @@ pub enum EngineError {
     Wire(#[from] WireError),
     #[error("message serialization error: {0}")]
     Serialization(String),
+    #[error("invalid profile: {0}")]
+    InvalidProfile(String),
     #[error("not joined to channel {0:?}")]
     NotJoined(ChannelId),
     #[error("already have channel {0:?}")]
@@ -208,6 +222,16 @@ const BEHIND_REQUEST_COOLDOWN_MS: u64 = 5_000;
 struct BehindMark {
     target_epoch: u64,
     last_request_ms: u64,
+}
+
+/// Per-channel record of the last profile announcement we broadcast there, used
+/// to dedup so a join/membership burst does not re-announce the same profile to
+/// the same membership. We re-announce when our profile [`version`](Self::version)
+/// changes (a local edit) OR when a member appears who was not in
+/// [`roster`](Self::roster) at the last announce (a new joiner who must learn us).
+struct AnnounceMark {
+    version: u64,
+    roster: HashSet<IdentityId>,
 }
 
 /// A locally-issued, staged-but-unmerged commit awaiting finalization.
@@ -250,12 +274,15 @@ pub struct Engine<S> {
     channels: HashMap<ChannelId, ChannelEntry>,
     /// Per-channel behind-detection state, for rate-limiting catch-up requests.
     behind: HashMap<ChannelId, BehindMark>,
+    /// Per-channel profile-announcement dedup state (see [`AnnounceMark`]).
+    /// In-memory only: a restart simply re-announces on the next trigger.
+    announced: HashMap<ChannelId, AnnounceMark>,
     config: EngineConfig,
 }
 
 impl<S> Engine<S>
 where
-    S: MessageLog + GroupStateStore + RelayMarkStore,
+    S: MessageLog + GroupStateStore + RelayMarkStore + ProfileStore,
 {
     /// Build an engine from an unlocked keystore and durable stores.
     ///
@@ -302,6 +329,7 @@ where
             store,
             channels,
             behind: HashMap::new(),
+            announced: HashMap::new(),
             config,
         })
     }
@@ -379,6 +407,25 @@ where
             .collect()
     }
 
+    /// The cached display profile for `identity`, or `None` if we have never
+    /// received (or set, for ourselves) one. Read-through to the durable
+    /// [`ProfileStore`]; a store read error surfaces as `None` (the UI falls back
+    /// to the deterministic identity-derived label/colour).
+    pub fn profile(&self, identity: &IdentityId) -> Option<ProfileRecord> {
+        self.store.get_profile(identity).ok().flatten()
+    }
+
+    /// Our own cached profile, if we have set one.
+    pub fn own_profile(&self) -> Option<ProfileRecord> {
+        self.profile(&self.me)
+    }
+
+    /// Every cached profile, for warming a UI's initial paint. A store read error
+    /// surfaces as an empty list.
+    pub fn profiles(&self) -> Vec<ProfileRecord> {
+        self.store.list_profiles().unwrap_or_default()
+    }
+
     /// Update the store-and-forward TTL backstop (ms) at runtime, plumbing to the
     /// [`Relay`]. Affects only how long *future*-buffered frames are retained; the
     /// engine makes no relay/ordering decision here — it forwards the host's
@@ -414,6 +461,10 @@ where
         let mut step = EngineStep::default();
         step.events
             .push(EngineEvent::ChannelJoined(channel.clone()));
+        // No announce here: the founder is the sole member, so there is no one to
+        // tell, and a frame encrypted at this epoch is undecryptable by any future
+        // joiner anyway. Our profile propagates via `set_profile` and the
+        // re-announce when a member is added (both buffered for catch-up).
         Ok(step)
     }
 
@@ -444,6 +495,7 @@ where
         &mut self,
         channel: &ChannelId,
         welcome: &[u8],
+        now_ms: u64,
     ) -> Result<EngineStep, EngineError> {
         let pending = match self.channels.remove(channel) {
             Some(ChannelEntry::Joining(p)) => p,
@@ -468,6 +520,10 @@ where
         step.events
             .push(EngineEvent::ChannelJoined(channel.clone()));
         self.push_catch_up_request(channel, &mut step)?;
+        // Announce-on-join: tell the channel who we are (no-op until a profile is
+        // set). Buffered for store-and-forward so a LATER joiner can pull it from
+        // us; existing members also re-announce when they observe us added.
+        self.maybe_announce(channel, now_ms, &mut step)?;
         Ok(step)
     }
 
@@ -596,7 +652,7 @@ where
             content,
         };
 
-        let plaintext = encode_message(&message)?;
+        let plaintext = encode_payload(&AppPayload::Chat(message.clone()))?;
         let mls = {
             let active = match self.channels.get_mut(channel) {
                 Some(ChannelEntry::Active(a)) => a,
@@ -617,6 +673,81 @@ where
             frame: frame_live(&mls),
         });
         Ok(step)
+    }
+
+    // === Profile propagation (the signed-record rail) ===
+
+    /// Set (and broadcast) our own display profile.
+    ///
+    /// Bumps our profile version (last-writer-wins), signs the canonical record
+    /// with our long-term identity key, persists it to the [`ProfileStore`], emits
+    /// [`EngineEvent::ProfileUpdated`] for ourselves (so the local view updates
+    /// immediately), and announces it to every channel we are an active member of.
+    /// `color` must be a `#rrggbb` hex string or this returns
+    /// [`EngineError::InvalidProfile`] and changes nothing.
+    pub fn set_profile(
+        &mut self,
+        display_name: &str,
+        color: &str,
+        status: &str,
+        now_ms: u64,
+    ) -> Result<EngineStep, EngineError> {
+        let color = normalize_color(color)?;
+        let version = self.own_profile().map(|p| p.version).unwrap_or(0) + 1;
+        let mut record = ProfileRecord {
+            identity: self.me.clone(),
+            version,
+            display_name: display_name.to_string(),
+            color,
+            status: status.to_string(),
+            updated_ms: now_ms,
+            signature: [0u8; 64],
+        };
+        // Sign over the canonical bytes with the long-term Ed25519 identity key
+        // (the same key behind our MLS credential), so the record self-verifies.
+        record.signature = self.keystore.sign(&record.signing_bytes()).to_bytes();
+        self.store.upsert_profile(record.clone())?;
+
+        let mut step = EngineStep::default();
+        step.events.push(profile_updated_event(&record));
+        // Announce to every active channel. The dedup mark re-broadcasts on later
+        // membership growth, so new joiners still learn us (see `maybe_announce`).
+        let channels: Vec<ChannelId> = self
+            .channels
+            .iter()
+            .filter_map(|(id, entry)| match entry {
+                ChannelEntry::Active(_) => Some(id.clone()),
+                ChannelEntry::Joining(_) => None,
+            })
+            .collect();
+        for channel in channels {
+            self.maybe_announce(&channel, now_ms, &mut step)?;
+        }
+        Ok(step)
+    }
+
+    /// Test-only: encrypt an arbitrary [`AppPayload`] into a live [`Outbound`] on
+    /// `channel`, bypassing [`Self::send_text`] / [`Self::set_profile`]. This is
+    /// the ONLY way a test can mint a frame that is MLS-authenticated as us yet
+    /// carries a crafted (e.g. forged) payload — exactly what the receive-side
+    /// verification is meant to reject. It is `#[doc(hidden)]` and exists purely
+    /// for the deterministic test harness; production code never calls it.
+    #[doc(hidden)]
+    pub fn encrypt_payload_for_test(
+        &mut self,
+        channel: &ChannelId,
+        payload: &AppPayload,
+    ) -> Result<Outbound, EngineError> {
+        let plaintext = encode_payload(payload)?;
+        let active = match self.channels.get_mut(channel) {
+            Some(ChannelEntry::Active(a)) => a,
+            _ => return Err(EngineError::NotJoined(channel.clone())),
+        };
+        let mls = active.group.encrypt_app(&self.signer, &plaintext)?;
+        Ok(Outbound {
+            channel: channel.clone(),
+            frame: frame_live(&mls),
+        })
     }
 
     // === Receive path ===
@@ -868,24 +999,31 @@ where
                 }
             }
             LiveAction::App { plaintext, sender } => {
-                let message = decode_message(&plaintext)?;
-                // Author binding: the self-declared author MUST equal the
-                // MLS-authenticated sender, else drop (don't store, don't buffer).
-                if message.author != sender {
-                    step.events.push(EngineEvent::Dropped {
-                        channel: channel.clone(),
-                        reason: format!(
-                            "author {:?} != MLS-authenticated sender {:?}",
-                            message.author, sender
-                        ),
-                    });
-                    return Ok(());
+                // One app frame now carries an `AppPayload`; route by variant.
+                match decode_payload(&plaintext)? {
+                    AppPayload::Chat(message) => {
+                        // Author binding: the self-declared author MUST equal the
+                        // MLS-authenticated sender, else drop (don't store/buffer).
+                        if message.author != sender {
+                            step.events.push(EngineEvent::Dropped {
+                                channel: channel.clone(),
+                                reason: format!(
+                                    "author {:?} != MLS-authenticated sender {:?}",
+                                    message.author, sender
+                                ),
+                            });
+                            return Ok(());
+                        }
+                        self.store.append(message.clone())?;
+                        self.relay
+                            .observe(channel, &sender, now_ms, FrameKind::App, mls);
+                        self.clock.observe(message.time.logical);
+                        step.events.push(EngineEvent::MessageReceived(message));
+                    }
+                    AppPayload::Profile(record) => {
+                        self.handle_profile_record(channel, record, &sender, step)?;
+                    }
                 }
-                self.store.append(message.clone())?;
-                self.relay
-                    .observe(channel, &sender, now_ms, FrameKind::App, mls);
-                self.clock.observe(message.time.logical);
-                step.events.push(EngineEvent::MessageReceived(message));
             }
             LiveAction::Applied { committer } => {
                 self.relay
@@ -894,6 +1032,9 @@ where
                 step.events.push(EngineEvent::MembershipChanged {
                     channel: channel.clone(),
                 });
+                // A new member may have just joined: re-announce so they learn us
+                // (deduped — only fires when the roster actually grew).
+                self.maybe_announce(channel, now_ms, step)?;
             }
             LiveAction::Won {
                 commit_bytes,
@@ -913,6 +1054,9 @@ where
                         bytes,
                     });
                 }
+                // Our add finalized: re-announce so the new member learns us
+                // (deduped — only fires when the roster actually grew).
+                self.maybe_announce(channel, now_ms, step)?;
             }
             LiveAction::Lost { committer, intent } => {
                 // `mls` IS the winning foreign commit (crypto returns the inbound
@@ -961,6 +1105,9 @@ where
                 bytes,
             });
         }
+        // An uncontested add just finalized: re-announce so the new member learns
+        // us (deduped — only fires when the roster actually grew).
+        self.maybe_announce(channel, now_ms, step)?;
         Ok(())
     }
 
@@ -975,6 +1122,133 @@ where
             }
         };
         self.store.save_state(channel, &blob)?;
+        Ok(())
+    }
+
+    /// Verify and (last-writer-wins) accept an inbound [`ProfileRecord`] decoded
+    /// from an [`AppPayload::Profile`] app frame on `channel`. `sender` is the
+    /// MLS-authenticated originator. Every rejection is a typed event, never a
+    /// panic and never a partial cache update:
+    /// - identity != sender (a member announcing someone else's profile) -> drop;
+    /// - bad detached signature -> drop;
+    /// - malformed colour -> drop;
+    /// - not strictly newer than the cached version (stale / reordered) -> warn.
+    ///
+    /// On acceptance the cache is updated and [`EngineEvent::ProfileUpdated`] fires.
+    fn handle_profile_record(
+        &mut self,
+        channel: &ChannelId,
+        record: ProfileRecord,
+        sender: &IdentityId,
+        step: &mut EngineStep,
+    ) -> Result<(), EngineError> {
+        // (a) A member may announce only their OWN profile.
+        if &record.identity != sender {
+            step.events.push(EngineEvent::Dropped {
+                channel: channel.clone(),
+                reason: format!(
+                    "profile identity {:?} != MLS-authenticated sender {:?}",
+                    record.identity, sender
+                ),
+            });
+            return Ok(());
+        }
+        // (b) The detached signature must verify against that identity's key.
+        if !verify_profile_signature(&record) {
+            step.events.push(EngineEvent::Dropped {
+                channel: channel.clone(),
+                reason: format!(
+                    "profile for {:?} failed Ed25519 signature verification",
+                    record.identity
+                ),
+            });
+            return Ok(());
+        }
+        // Defensive: a peer must not poison our cache with a malformed colour.
+        if !is_valid_hex_color(&record.color) {
+            step.events.push(EngineEvent::Dropped {
+                channel: channel.clone(),
+                reason: format!(
+                    "profile for {:?} has invalid colour {:?}",
+                    record.identity, record.color
+                ),
+            });
+            return Ok(());
+        }
+        // (c) Last-writer-wins: accept only a strictly newer version.
+        let cached = self
+            .profile(&record.identity)
+            .map(|p| p.version)
+            .unwrap_or(0);
+        if record.version <= cached {
+            step.events.push(EngineEvent::Warning(format!(
+                "ignored a stale profile for {:?} (version {} <= cached {cached})",
+                record.identity, record.version
+            )));
+            return Ok(());
+        }
+        // (d) Update the cache and (e) surface the change.
+        self.store.upsert_profile(record.clone())?;
+        step.events.push(profile_updated_event(&record));
+        Ok(())
+    }
+
+    /// Broadcast our own profile to `channel`, deduped via the per-channel
+    /// [`AnnounceMark`]: skip if we already announced this exact version to a
+    /// membership that already contained everyone currently present (no new member
+    /// to inform). A no-op until we have set a profile, or for a channel we are not
+    /// an active member of.
+    ///
+    /// The announce is BOTH broadcast live AND buffered for store-and-forward
+    /// (`relay.observe`), exactly like a chat frame: a peer who is already meshed
+    /// gets it live, and a peer catching up may pull it from the buffer. Buffering
+    /// is BEST-EFFORT and shares chat's retention rules — the implicit-ack GC can
+    /// prune a sole originator's frame before a brand-new joiner pulls it (the
+    /// documented "lurker gap"), so the durable cross-restart guarantee is the
+    /// persisted [`ProfileStore`], not this buffer. The dedup mark guarantees each
+    /// (version, new-membership) is announced at most once.
+    fn maybe_announce(
+        &mut self,
+        channel: &ChannelId,
+        now_ms: u64,
+        step: &mut EngineStep,
+    ) -> Result<(), EngineError> {
+        let record = match self.own_profile() {
+            Some(record) => record,
+            None => return Ok(()), // nothing to announce yet
+        };
+        let roster: HashSet<IdentityId> = match self.channels.get(channel) {
+            Some(ChannelEntry::Active(a)) => a.group.members().into_iter().collect(),
+            _ => return Ok(()), // not an active member: nothing to announce on
+        };
+        if let Some(mark) = self.announced.get(channel) {
+            // Same version AND no member here we have not already announced to.
+            if mark.version == record.version && roster.is_subset(&mark.roster) {
+                return Ok(());
+            }
+        }
+        let plaintext = encode_payload(&AppPayload::Profile(record.clone()))?;
+        let mls = {
+            let active = match self.channels.get_mut(channel) {
+                Some(ChannelEntry::Active(a)) => a,
+                _ => return Ok(()),
+            };
+            active.group.encrypt_app(&self.signer, &plaintext)?
+        };
+        // Buffer for catch-up (reliable joiner delivery) and broadcast live.
+        self.relay
+            .observe(channel, &self.me, now_ms, FrameKind::App, mls.clone());
+        step.outbound.push(Outbound {
+            channel: channel.clone(),
+            frame: frame_live(&mls),
+        });
+        self.announced.insert(
+            channel.clone(),
+            AnnounceMark {
+                version: record.version,
+                roster,
+            },
+        );
         Ok(())
     }
 }
@@ -1037,11 +1311,74 @@ fn message_id(
     Ok(MessageId(*hasher.finalize().as_bytes()))
 }
 
-/// Canonical wire encoding of a [`Message`] (the plaintext that is encrypted).
-fn encode_message(message: &Message) -> Result<Vec<u8>, EngineError> {
-    postcard::to_allocvec(message).map_err(|e| EngineError::Serialization(e.to_string()))
+/// On-wire format tag for the app-frame payload encoding. A single leading byte
+/// versions the framing so a future breaking change to the encoding is detectable
+/// rather than silently misparsed; new [`AppPayload`] *variants* do not need a new
+/// tag (postcard carries the variant discriminant inside the body).
+const APP_PAYLOAD_V1: u8 = 1;
+
+/// Canonical wire encoding of an [`AppPayload`] (the plaintext that is encrypted
+/// into an app frame): a `[version byte] ‖ postcard(payload)`.
+fn encode_payload(payload: &AppPayload) -> Result<Vec<u8>, EngineError> {
+    let body =
+        postcard::to_allocvec(payload).map_err(|e| EngineError::Serialization(e.to_string()))?;
+    let mut out = Vec::with_capacity(1 + body.len());
+    out.push(APP_PAYLOAD_V1);
+    out.extend_from_slice(&body);
+    Ok(out)
 }
 
-fn decode_message(bytes: &[u8]) -> Result<Message, EngineError> {
-    postcard::from_bytes(bytes).map_err(|e| EngineError::Serialization(e.to_string()))
+/// Inverse of [`encode_payload`]. An unknown leading version byte is a typed error
+/// (a peer speaking a newer framing), never a panic or a misparse.
+fn decode_payload(bytes: &[u8]) -> Result<AppPayload, EngineError> {
+    match bytes.split_first() {
+        Some((&APP_PAYLOAD_V1, body)) => {
+            postcard::from_bytes(body).map_err(|e| EngineError::Serialization(e.to_string()))
+        }
+        Some((&version, _)) => Err(EngineError::Serialization(format!(
+            "unknown app-payload format version {version}"
+        ))),
+        None => Err(EngineError::Serialization("empty app payload".into())),
+    }
+}
+
+/// Build a [`EngineEvent::ProfileUpdated`] from an accepted record.
+fn profile_updated_event(record: &ProfileRecord) -> EngineEvent {
+    EngineEvent::ProfileUpdated {
+        identity: record.identity.clone(),
+        display_name: record.display_name.clone(),
+        color: record.color.clone(),
+        status: record.status.clone(),
+    }
+}
+
+/// Verify a [`ProfileRecord`]'s detached Ed25519 signature against the public key
+/// in [`ProfileRecord::identity`]. A non-point identity, or a signature that does
+/// not verify over [`ProfileRecord::signing_bytes`], yields `false`.
+fn verify_profile_signature(record: &ProfileRecord) -> bool {
+    use harmony_identity::ed25519_dalek::{Signature, Verifier, VerifyingKey};
+    let Ok(verifying_key) = VerifyingKey::from_bytes(&record.identity.0) else {
+        return false;
+    };
+    let signature = Signature::from_bytes(&record.signature);
+    verifying_key
+        .verify(&record.signing_bytes(), &signature)
+        .is_ok()
+}
+
+/// Validate and pass through a `#rrggbb` colour, or fail with a typed error.
+fn normalize_color(color: &str) -> Result<String, EngineError> {
+    if is_valid_hex_color(color) {
+        Ok(color.to_string())
+    } else {
+        Err(EngineError::InvalidProfile(format!(
+            "colour {color:?} is not a #rrggbb hex string"
+        )))
+    }
+}
+
+/// Whether `color` is exactly `#` followed by six ASCII hex digits.
+fn is_valid_hex_color(color: &str) -> bool {
+    let bytes = color.as_bytes();
+    bytes.len() == 7 && bytes[0] == b'#' && bytes[1..].iter().all(u8::is_ascii_hexdigit)
 }
