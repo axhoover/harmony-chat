@@ -571,6 +571,10 @@ select:focus {
 .composer-input {
   flex: 1;
   background: var(--surface-2);
+  /* A bare <textarea> does not inherit the theme text colour (unlike the global
+     input/select rule), so set it explicitly — otherwise it renders near-black on
+     the dark surface and is unreadable. */
+  color: var(--text);
   border-radius: 10px;
   padding: 12px 14px;
   font: inherit;
@@ -578,6 +582,10 @@ select:focus {
   resize: none;
   overflow-y: auto;
   max-height: 160px;
+}
+
+.composer-input::placeholder {
+  color: var(--text-muted);
 }
 
 /* ===================== Settings panel ===================== */

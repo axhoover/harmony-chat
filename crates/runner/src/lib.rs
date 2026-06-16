@@ -1196,7 +1196,12 @@ impl LoopState {
         // through unchanged so the contract is explicit.
         let hint = IdentityId(frame.sender);
         match engine.handle_inbound(&frame.channel, &hint, &frame.bytes, now_ms()) {
-            Ok(step) => self.drain(step).await,
+            Ok(step) => {
+                // An in-channel profile announce caches the avatar ref but does not
+                // fetch bytes; pull them now so the avatar appears without a click.
+                self.auto_fetch_avatars(engine, &step);
+                self.drain(step).await;
+            }
             Err(e) => {
                 tracing::warn!(error = %e, channel = ?frame.channel, "skipped a bad inbound frame");
             }
@@ -1276,7 +1281,12 @@ impl LoopState {
                     "catch-up: received batch"
                 );
                 match engine.handle_inbound(&channel, &hint, &frame, now_ms()) {
-                    Ok(step) => self.drain(step).await,
+                    Ok(step) => {
+                        // A replayed batch may carry profile announces; fetch their
+                        // avatars too (the ref-only announce never pulls bytes).
+                        self.auto_fetch_avatars(engine, &step);
+                        self.drain(step).await;
+                    }
                     Err(e) => {
                         tracing::warn!(error = %e, channel = ?channel, "could not apply catch-up batch");
                     }
@@ -1523,20 +1533,21 @@ impl LoopState {
         engine: &mut Engine<S>,
         identity: IdentityId,
     ) -> OpenedProfile {
-        // Read the cached record synchronously, then resolve a provider: any peer we
-        // have learned on a channel where `identity` is a member. (The transport
-        // endpoint key is distinct from the messaging identity, so we cannot address
-        // the identity directly; but the profile responder serves any cached record,
-        // so a shared-channel peer suffices.)
+        // Read the cached record synchronously, then resolve a provider (a learned
+        // peer on a channel where `identity` is a member).
         let record = engine.profile(&identity);
-        let member_channels: Vec<ChannelId> = engine
-            .active_channels()
-            .into_iter()
-            .filter(|channel| engine.is_member(channel, &identity))
-            .collect();
-        let refreshing = match first_learned_peer(&member_channels, &self.catch_up_peers) {
+        let refreshing = match self.resolve_provider(engine, &identity) {
             Some(peer) => {
-                let step = engine.refresh_profile(&identity, encode_peer(&peer));
+                let hint = encode_peer(&peer);
+                // Pull the latest record...
+                let step = engine.refresh_profile(&identity, hint.clone());
+                self.drain(step).await;
+                // ...AND, independently of record freshness, fetch the avatar bytes
+                // if we hold only the ref (the common case: the ref arrived via the
+                // in-channel announce, which never fetches the image). Without this a
+                // pull-on-click of an already-cached record is a no-op and the avatar
+                // never appears.
+                let step = engine.fetch_avatar_if_missing(&identity, hint);
                 self.drain(step).await;
                 true
             }
@@ -1544,6 +1555,53 @@ impl LoopState {
         };
         let view = self.build_view(record).await;
         OpenedProfile { view, refreshing }
+    }
+
+    /// Resolve ONE provider peer for an out-of-band profile/avatar pull for
+    /// `identity`: the first peer we have learned on a channel where `identity` is a
+    /// member. (The transport endpoint key is distinct from the messaging identity,
+    /// so we cannot address the identity directly; the profile responder serves any
+    /// cached record, and the author serves its own avatar bytes — a shared-channel
+    /// peer is the best available provider.) `None` if none is known (the caller then
+    /// performs no fetch). Synchronous, so it holds no `&Engine` across an await.
+    fn resolve_provider<S: RunnerStore>(
+        &self,
+        engine: &Engine<S>,
+        identity: &IdentityId,
+    ) -> Option<PeerAddr> {
+        let member_channels: Vec<ChannelId> = engine
+            .active_channels()
+            .into_iter()
+            .filter(|channel| engine.is_member(channel, identity))
+            .collect();
+        first_learned_peer(&member_channels, &self.catch_up_peers)
+    }
+
+    /// For every peer `ProfileUpdated` in `step` (a record accepted off the wire),
+    /// fetch its avatar bytes from a resolvable provider IF we hold the ref but not
+    /// the image. The in-channel announce rail caches the ref WITHOUT fetching bytes
+    /// (see [`Engine::fetch_avatar_if_missing`]), so this is what makes a peer's
+    /// avatar appear without an explicit click. Dispatches only the resulting
+    /// blob-fetch effects — no events, no recursion (the result rejoins via the
+    /// internal channel and emits `AvatarUpdated`). Fetches at most once per unheld
+    /// avatar (`available_avatars` gates re-announces).
+    fn auto_fetch_avatars<S: RunnerStore>(&mut self, engine: &mut Engine<S>, step: &EngineStep) {
+        let identities: Vec<IdentityId> = step
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                EngineEvent::ProfileUpdated { identity, .. } => Some(identity.clone()),
+                _ => None,
+            })
+            .collect();
+        for identity in identities {
+            if let Some(peer) = self.resolve_provider(engine, &identity) {
+                let step = engine.fetch_avatar_if_missing(&identity, encode_peer(&peer));
+                for effect in step.profile_io {
+                    self.dispatch_profile_effect(effect);
+                }
+            }
+        }
     }
 
     // === Own-avatar re-serve shim (stopgap pending FsStore, DEFERRED.md #24) ===

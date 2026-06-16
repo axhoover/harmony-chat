@@ -1411,6 +1411,29 @@ where
         step
     }
 
+    /// Intent: if we hold a profile for `identity` whose avatar BYTES we do not yet
+    /// have locally, emit a [`ProfileEffect::FetchAvatar`] to pull them from `peer`.
+    /// Pure: no state change.
+    ///
+    /// Unlike [`Self::on_profile_record_received`] (which fetches only on a strictly
+    /// newer record), this is independent of record freshness — it covers the common
+    /// case where we ALREADY cached the [`AvatarRef`] (e.g. via the in-channel
+    /// announce rail, which deliberately does not fetch bytes) but never pulled the
+    /// image. The host calls it on a profile open (pull-on-click) and when a record
+    /// referencing an unheld avatar is accepted, so the bytes actually arrive.
+    pub fn fetch_avatar_if_missing(&mut self, identity: &IdentityId, peer: PeerHint) -> EngineStep {
+        let mut step = EngineStep::default();
+        if let Some(avatar) = self.profile(identity).and_then(|p| p.avatar) {
+            if !self.available_avatars.contains(&avatar.hash) {
+                step.profile_io.push(ProfileEffect::FetchAvatar {
+                    provider: peer,
+                    avatar,
+                });
+            }
+        }
+        step
+    }
+
     /// Ingest opaque postcard bytes of a [`ProfileRecord`] pulled from `provider`.
     /// Decodes, verifies (the signature binds to the record's OWN identity — no
     /// channel/sender context needed), validates fields/colour and the avatar size

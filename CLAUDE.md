@@ -185,6 +185,19 @@ click-to-view peer profiles. The GUI holds ZERO protocol logic and never sees a
   read-through). NEW soft event `EngineEvent::ProfileRefreshFailed { identity,
   reason }` is RUNNER-emitted (the card's "couldn't refresh" affordance), never a
   hard error.
+- **Avatar bytes are fetched, not click-only.** The in-channel announce rail caches
+  an `AvatarRef` but never fetches the image (1A invariant, unchanged). So the
+  RUNNER auto-fetches: on every peer `ProfileUpdated` it sees off the wire (live
+  frame or catch-up batch) AND on a profile open, it calls
+  `Engine::fetch_avatar_if_missing(identity, provider)` — which emits `FetchAvatar`
+  ONLY when we hold the ref but not the bytes, INDEPENDENT of record freshness. (The
+  1A pull path fetched only on a strictly-NEWER record, so a peer that already had
+  your record from the announce never pulled the image — the silent "avatar won't
+  propagate" bug.) The provider is `resolve_provider` (a learned peer on a shared
+  channel); the author serves its own bytes, so this works whenever the author is
+  reachable (a hub's avatar reaches every spoke). Spoke→spoke in a pure star still
+  can't fetch (no shared path, fetched bytes are not re-relayed) — an accepted v1
+  limit.
 - **Avatar tri-state (`set_own_profile`).** `avatar_source: None` KEEPS the current
   avatar (a text edit must never drop the picture); `Some` replaces it. Internally
   the `SetProfile` command carries `AvatarChange { Keep | Clear | Set(bytes) }`;

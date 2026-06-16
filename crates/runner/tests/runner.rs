@@ -1796,3 +1796,81 @@ async fn own_avatar_is_reserved_from_disk_after_restart() {
     timeout(T, b.join).await.expect("b ended").expect("b clean");
     drop(a_dir);
 }
+
+/// Regression: a peer's avatar appears WITHOUT a click. When A announces a profile
+/// with an avatar over the channel, the in-channel rail caches only the ref; the
+/// runner auto-fetches the bytes from a resolvable provider so B ends up holding
+/// the image (the bug was that an already-cached ref was never turned into bytes).
+#[tokio::test]
+async fn avatar_auto_fetches_from_a_channel_announce() {
+    init_tracing();
+    let a = spawn_peer("alice").await;
+    let b = spawn_peer("bob").await;
+    let mut a_events = a.handle.events().expect("a events");
+    let mut b_events = b.handle.events().expect("b events");
+    let ch = channel();
+    let a_addr = a.handle.local_peer_addr();
+
+    timeout(T, a.handle.create_channel(ch.clone()))
+        .await
+        .expect("create timeout")
+        .expect("create ok");
+    timeout(T, b.handle.join_channel(ch.clone(), vec![a_addr]))
+        .await
+        .expect("join timeout")
+        .expect("join ok");
+    wait_for(&mut b_events, "B joined", |e| is_joined(e, &ch)).await;
+
+    // Warm the mesh both ways so the later announce reliably reaches B.
+    timeout(T, a.handle.send_text(ch.clone(), "hi".to_string()))
+        .await
+        .expect("a send timeout")
+        .expect("a send ok");
+    wait_for(&mut b_events, "B got hi", |e| is_text(e, "hi")).await;
+    timeout(T, b.handle.send_text(ch.clone(), "yo".to_string()))
+        .await
+        .expect("b send timeout")
+        .expect("b send ok");
+    wait_for(&mut a_events, "A got yo", |e| is_text(e, "yo")).await;
+
+    // A sets an avatar; B learns the record over the channel AND auto-fetches the
+    // bytes (no click / explicit refresh).
+    let image = make_test_png(180, 140, 31);
+    timeout(
+        T,
+        a.handle
+            .set_profile_with_avatar("alice".into(), "#ff8800".into(), "hi".into(), image),
+    )
+    .await
+    .expect("set timeout")
+    .expect("set ok");
+    wait_for(&mut b_events, "B learns A's profile", |e| {
+        is_profile(e, &a.id, "alice")
+    })
+    .await;
+    let hash = hash_of(
+        &wait_for(&mut b_events, "B auto-fetches A's avatar", |e| {
+            is_avatar(e, &a.id)
+        })
+        .await,
+    );
+
+    let view = timeout(T, b.handle.profile_view(a.id.clone()))
+        .await
+        .expect("view timeout")
+        .expect("view ok")
+        .expect("B view present");
+    let image = view
+        .avatar
+        .expect("B holds A's avatar bytes (auto-fetched)");
+    assert_eq!(
+        blake3::hash(&image.bytes).as_bytes(),
+        &hash,
+        "the auto-fetched bytes hash to the referenced avatar"
+    );
+
+    a.handle.shutdown().await;
+    b.handle.shutdown().await;
+    timeout(T, a.join).await.expect("a ended").expect("a clean");
+    timeout(T, b.join).await.expect("b ended").expect("b clean");
+}
