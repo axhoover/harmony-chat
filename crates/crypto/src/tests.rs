@@ -66,7 +66,11 @@ fn add_member_join_and_roundtrip_both_directions() {
         .encrypt_app(&a.signer, b"hello from a")
         .expect("a encrypts");
     match group_b.process_incoming(&frame).expect("b processes") {
-        Incoming::Application(pt) => assert_eq!(pt, b"hello from a"),
+        Incoming::Application { plaintext, sender } => {
+            assert_eq!(plaintext, b"hello from a");
+            // The authenticated sender is A's harmony identity.
+            assert_eq!(sender, a.identity);
+        }
         other => panic!("expected application message, got {other:?}"),
     }
 
@@ -75,7 +79,10 @@ fn add_member_join_and_roundtrip_both_directions() {
         .encrypt_app(&b.signer, b"hi back from b")
         .expect("b encrypts");
     match group_a.process_incoming(&frame).expect("a processes") {
-        Incoming::Application(pt) => assert_eq!(pt, b"hi back from b"),
+        Incoming::Application { plaintext, sender } => {
+            assert_eq!(plaintext, b"hi back from b");
+            assert_eq!(sender, b.identity);
+        }
         other => panic!("expected application message, got {other:?}"),
     }
 }
@@ -98,7 +105,7 @@ fn removed_member_cannot_decrypt_subsequent_message() {
         .process_incoming(&commit)
         .expect("b processes removal")
     {
-        Incoming::MembershipChanged => {}
+        Incoming::MembershipChanged { committer } => assert_eq!(committer, a.identity),
         other => panic!("expected membership change, got {other:?}"),
     }
 
@@ -155,7 +162,7 @@ fn concurrent_commits_detected_not_corrupting() {
         .process_incoming(&commit_a)
         .expect("c applies a's commit")
     {
-        Incoming::MembershipChanged => {}
+        Incoming::MembershipChanged { committer } => assert_eq!(committer, a.identity),
         other => panic!("expected membership change on winning branch, got {other:?}"),
     }
 
@@ -167,7 +174,13 @@ fn concurrent_commits_detected_not_corrupting() {
         .process_incoming(&commit_a)
         .expect("b surfaces a conflict, not an error")
     {
-        Incoming::Conflict { foreign_commit } => assert_eq!(foreign_commit, commit_a),
+        Incoming::Conflict {
+            foreign_commit,
+            committer,
+        } => {
+            assert_eq!(foreign_commit, commit_a);
+            assert_eq!(committer, a.identity);
+        }
         other => panic!("loser must surface Incoming::Conflict, got {other:?}"),
     }
 
@@ -177,7 +190,13 @@ fn concurrent_commits_detected_not_corrupting() {
         .process_incoming(&commit_b)
         .expect("a surfaces a conflict, not an error")
     {
-        Incoming::Conflict { foreign_commit } => assert_eq!(foreign_commit, commit_b),
+        Incoming::Conflict {
+            foreign_commit,
+            committer,
+        } => {
+            assert_eq!(foreign_commit, commit_b);
+            assert_eq!(committer, b.identity);
+        }
         other => panic!("winner must also surface Incoming::Conflict, got {other:?}"),
     }
 
@@ -201,7 +220,10 @@ fn concurrent_commits_detected_not_corrupting() {
         .process_incoming(&frame)
         .expect("c decrypts on winning branch")
     {
-        Incoming::Application(pt) => assert_eq!(pt, b"winning branch lives"),
+        Incoming::Application { plaintext, sender } => {
+            assert_eq!(plaintext, b"winning branch lives");
+            assert_eq!(sender, a.identity);
+        }
         other => panic!("expected application message, got {other:?}"),
     }
 }
@@ -242,7 +264,10 @@ fn reprocessing_a_stale_commit_is_a_typed_error_and_changes_nothing() {
         .encrypt_app(&a.signer, b"still fine")
         .expect("a encrypts");
     match group_b.process_incoming(&frame).expect("b processes") {
-        Incoming::Application(pt) => assert_eq!(pt, b"still fine"),
+        Incoming::Application { plaintext, sender } => {
+            assert_eq!(plaintext, b"still fine");
+            assert_eq!(sender, a.identity);
+        }
         other => panic!("expected application message, got {other:?}"),
     }
 }

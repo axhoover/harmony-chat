@@ -34,13 +34,13 @@ use harmony_core_types::{ChannelId, IdentityId};
 use openmls::group::MlsGroupStateError;
 use openmls::prelude::tls_codec::{Deserialize as _, Serialize as _};
 use openmls::prelude::{
-    BasicCredential, Ciphersuite, CredentialWithKey, GroupId, KeyPackage, LeafNodeIndex,
-    LeafNodeParameters, MlsGroup, MlsGroupCreateConfig, MlsGroupJoinConfig, MlsMessageBodyIn,
-    MlsMessageIn, MlsMessageOut, OpenMlsProvider, ProcessMessageError, ProcessedMessageContent,
-    ProtocolMessage, ProtocolVersion, StagedWelcome, ValidationError, Welcome,
-    PURE_PLAINTEXT_WIRE_FORMAT_POLICY,
+    BasicCredential, Ciphersuite, Credential, CredentialWithKey, GroupId, KeyPackage,
+    LeafNodeIndex, LeafNodeParameters, MlsGroup, MlsGroupCreateConfig, MlsGroupJoinConfig,
+    MlsMessageBodyIn, MlsMessageIn, MlsMessageOut, OpenMlsProvider, ProcessMessageError,
+    ProcessedMessageContent, ProtocolMessage, ProtocolVersion, SignatureScheme, StagedWelcome,
+    ValidationError, Welcome, PURE_PLAINTEXT_WIRE_FORMAT_POLICY,
 };
-use openmls_basic_credential::SignatureKeyPair;
+pub use openmls_basic_credential::SignatureKeyPair;
 use openmls_rust_crypto::OpenMlsRustCrypto;
 use thiserror::Error;
 
@@ -87,12 +87,29 @@ impl CryptoError {
 }
 
 /// The result of feeding one inbound frame to [`ChannelGroup::process_incoming`].
+///
+/// Every variant carries the MLS-**authenticated** originator's [`IdentityId`]
+/// (the `sender` / `committer`): the harmony identity in the signer's
+/// BasicCredential, verified by MLS during processing. This is NOT the transport
+/// neighbor that relayed the frame — it is the cryptographic author. The engine
+/// uses it to (a) set the store-and-forward `observe` origin to the true
+/// originator and (b) reject an application [`harmony_core_types::Message`] whose
+/// self-declared `author` does not match the authenticated `sender`.
 #[derive(Debug)]
 pub enum Incoming {
-    /// A decrypted application payload, ready to hand to the engine.
-    Application(Vec<u8>),
-    /// A handshake (Commit) was applied and group membership/state changed.
-    MembershipChanged,
+    /// A decrypted application payload, ready to hand to the engine, plus the
+    /// MLS-authenticated `sender` that produced it.
+    Application {
+        plaintext: Vec<u8>,
+        /// The authenticated originator (BasicCredential identity == IdentityId).
+        sender: IdentityId,
+    },
+    /// A handshake (Commit) was applied and group membership/state changed, plus
+    /// the MLS-authenticated `committer` whose Commit was applied.
+    MembershipChanged {
+        /// The authenticated committer (BasicCredential identity == IdentityId).
+        committer: IdentityId,
+    },
     /// A foreign Commit arrived for the SAME epoch while our OWN Commit is still
     /// pending: a concurrent-commit collision. We do NOT apply the foreign
     /// Commit (state is left intact at the base epoch) and instead hand the
@@ -103,12 +120,34 @@ pub enum Incoming {
     /// into [`crate::ChannelGroup::process_incoming`] again once our pending
     /// commit has been discarded (if the resolver decides the foreign Commit
     /// won). It is byte-identical on every peer, so every peer hashes the same
-    /// bytes and converges on the same winner.
+    /// bytes and converges on the same winner. `committer` is the authenticated
+    /// author of that foreign Commit.
     ///
     /// Distinct from [`CryptoError::CommitConflict`], which is reserved for a
     /// *stale* / wrong-epoch Commit (one with NO local pending commit to contend
     /// with — e.g. a replay, or a commit for an epoch we already moved past).
-    Conflict { foreign_commit: Vec<u8> },
+    Conflict {
+        foreign_commit: Vec<u8>,
+        /// The authenticated committer of the foreign (competing) Commit.
+        committer: IdentityId,
+    },
+}
+
+/// Build the MLS signer for this crate's ciphersuite from a long-term Ed25519
+/// key exported by `harmony-identity`.
+///
+/// This closes the identity <-> MLS-signature binding seam: `seed` is the 32-byte
+/// Ed25519 private seed (from `Keystore::export_signing_seed`) and `identity` is
+/// the matching public key (`Keystore::identity`), which is also the credential
+/// identity. The signature scheme is pinned to [`CIPHERSUITE`]'s Ed25519 so the
+/// signer can never disagree with the group ciphersuite; centralizing it here
+/// keeps the MLS constant in the crate that owns the ciphersuite, so the engine
+/// never hardcodes one. The resulting [`SignatureKeyPair`] is what every
+/// [`ChannelGroup`] / [`PendingMember`] method signs with.
+pub fn signer_from_identity(seed: &[u8; 32], identity: &IdentityId) -> SignatureKeyPair {
+    // ED25519 is the signature scheme of `CIPHERSUITE`
+    // (MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519); they must stay in lock-step.
+    SignatureKeyPair::from_raw(SignatureScheme::ED25519, seed.to_vec(), identity.0.to_vec())
 }
 
 /// Local key material for a member who has not yet joined a channel.
@@ -390,10 +429,17 @@ impl ChannelGroup {
             Err(e) => return Err(classify_process_error(e, &self.channel)),
         };
 
+        // The MLS-authenticated originator: the BasicCredential identity bytes ARE
+        // the harmony IdentityId (see `credential_with_key`). Extract it before
+        // `into_content` consumes the processed message, so every outcome can
+        // carry the verified author/committer up to the engine.
+        let originator = identity_from_credential(processed.credential())?;
+
         match processed.into_content() {
-            ProcessedMessageContent::ApplicationMessage(app) => {
-                Ok(Incoming::Application(app.into_bytes()))
-            }
+            ProcessedMessageContent::ApplicationMessage(app) => Ok(Incoming::Application {
+                plaintext: app.into_bytes(),
+                sender: originator,
+            }),
             ProcessedMessageContent::StagedCommitMessage(staged) => {
                 if had_pending {
                     // Our own pending commit would be made stale by merging this
@@ -404,12 +450,15 @@ impl ChannelGroup {
                     let _ = staged;
                     return Ok(Incoming::Conflict {
                         foreign_commit: frame.to_vec(),
+                        committer: originator,
                     });
                 }
                 self.group
                     .merge_staged_commit(&self.provider, *staged)
                     .map_err(CryptoError::mls)?;
-                Ok(Incoming::MembershipChanged)
+                Ok(Incoming::MembershipChanged {
+                    committer: originator,
+                })
             }
             // We only ever emit full Commits in this milestone; a bare proposal
             // is unexpected. Don't guess -- surface it.
@@ -572,6 +621,21 @@ fn read_bytes(cur: &mut &[u8], len: usize) -> Result<Vec<u8>, CryptoError> {
     let (head, tail) = cur.split_at(len);
     *cur = tail;
     Ok(head.to_vec())
+}
+
+/// Recover an [`IdentityId`] from an MLS-authenticated [`Credential`].
+///
+/// The inverse of [`credential_with_key`]: we always issue BasicCredentials whose
+/// serialized content is exactly the 32 [`IdentityId`] bytes, so a processed
+/// message's credential deserializes straight back to the author's harmony
+/// identity. A credential whose content is not 32 bytes is not one of ours (or is
+/// malformed) and surfaces as a typed [`CryptoError`] rather than a panic.
+fn identity_from_credential(credential: &Credential) -> Result<IdentityId, CryptoError> {
+    let bytes: [u8; 32] = credential
+        .serialized_content()
+        .try_into()
+        .map_err(|_| CryptoError::Mls("credential identity is not 32 bytes".into()))?;
+    Ok(IdentityId(bytes))
 }
 
 /// Build the `CredentialWithKey` that binds an [`IdentityId`] to a signer's

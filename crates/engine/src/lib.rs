@@ -1,55 +1,876 @@
-//! The headless client core: wires identity + crypto + transport + relay +
-//! store + ordering together.
+//! The headless client core: a synchronous, **sans-io** decision/state machine
+//! that wires identity + crypto + relay + store + ordering into one client.
 //!
-//! There is NO UI and NO real network here. The UI (`app`) drives this, and
-//! tests drive it with in-memory fakes. Keeping the engine headless IS the
-//! testing strategy: the gnarly ordering / relay / commit-conflict logic gets
-//! deterministic tests without spinning up iroh or a window. See CLAUDE.md.
+//! # Sans-io / effect-returning (milestone one)
+//! The core never performs I/O of its own. Every method MUTATES engine state and
+//! RETURNS an [`EngineStep`] of effects:
+//! - [`EngineStep::events`] — things to surface to the UI ([`EngineEvent`]).
+//! - [`EngineStep::outbound`] — opaque, already-relay-framed [`Outbound`] frames
+//!   to broadcast on a channel overlay.
+//! - [`EngineStep::key_exchange`] — addressed key material ([`KeyExchange`]):
+//!   published KeyPackages and Welcomes that do NOT ride a channel broadcast.
+//!
+//! A (future) async driver will send `outbound` via `harmony-transport`, deliver
+//! `key_exchange` out of band, and hand `events` to the UI. Because the core is
+//! pure of async/network/clock — **time enters only as a caller-supplied
+//! `now_ms`**, exactly like `harmony-relay` — two engines can be tested by a
+//! harness that shuttles each [`Outbound`] into the other's [`Engine::handle_inbound`].
+//! See the integration tests.
+//!
+//! NON-TEST code here depends on NEITHER iroh NOR `harmony-transport`, and names
+//! no OpenMLS type directly (`harmony-crypto` re-exports the one signer type the
+//! engine must hold and owns the signer constructor). See CLAUDE.md.
+//!
+//! # Identity binding
+//! The MLS signature key IS the keystore's long-term Ed25519 key, and the MLS
+//! credential identity bytes ARE the [`IdentityId`]. The engine derives an MLS
+//! signer once at construction via [`harmony_crypto::signer_from_identity`] over
+//! the keystore's exported seed (the ONLY place that secret leaves the keystore),
+//! binding channel membership to the harmony identity.
+//!
+//! # Finalization (the settle window)
+//! A locally-issued membership/self-update commit is staged PENDING, not merged.
+//! [`Engine::tick`] finalizes a pending commit that has gone uncontested for
+//! `settle_window_ms`. If a competitor arrives first, [`Engine::handle_inbound`]
+//! resolves the epoch immediately (coordinator-free tie-break). This settle-window
+//! rule is a deliberate simplification that is correct under the project's
+//! single-concurrent-commit + no-suppression scope (see CLAUDE.md); deciding the
+//! window from real network timing is async-runner policy, the next milestone.
 
-use harmony_core_types::{ChannelId, IdentityId, Message};
+use std::collections::HashMap;
+
+use harmony_core_types::{ChannelId, Content, IdentityId, Message, MessageId, SendTime};
+use harmony_crypto::{
+    signer_from_identity, ChannelGroup, CryptoError, Incoming, PendingMember, SignatureKeyPair,
+};
+use harmony_identity::Keystore;
 use harmony_ordering::LamportClock;
+use harmony_relay::{
+    decode_frame, frame_live, frame_relay, resolve_epoch, InboundFrame, Outcome, Relay, RelayError,
+    RelayMsg, StoreForwardError, WireError, DEFAULT_TTL_MS,
+};
+use harmony_store::{GroupStateStore, MessageLog, RelayMarkStore, StoreError};
+use thiserror::Error;
 
-/// Events the engine emits up to the UI.
-#[derive(Debug)]
-pub enum EngineEvent {
-    MessageReceived(Message),
-    ChannelJoined(ChannelId),
+/// Tunables the host supplies once at construction.
+#[derive(Clone, Debug)]
+pub struct EngineConfig {
+    /// How long (ms) a locally-issued commit must sit uncontested before
+    /// [`Engine::tick`] finalizes it. See the crate-level note on the settle
+    /// window.
+    pub settle_window_ms: u64,
+    /// Store-and-forward TTL backstop (ms), handed to [`Relay`].
+    pub ttl_ms: u64,
+    /// Whether this peer buffers & serves replays for others (it still tracks its
+    /// own catch-up cursor either way). See [`Relay::relay_enabled`].
+    pub relay_enabled: bool,
 }
 
-/// The client core.
-pub struct Engine {
-    clock: LamportClock,
-    me: IdentityId,
-}
-
-impl Engine {
-    pub fn new(me: IdentityId) -> Self {
+impl Default for EngineConfig {
+    fn default() -> Self {
         Self {
-            clock: LamportClock::new(),
-            me,
+            // 30s: comfortably past a gossip round-trip without stranding intent.
+            settle_window_ms: 30_000,
+            ttl_ms: DEFAULT_TTL_MS,
+            relay_enabled: true,
         }
     }
+}
 
-    pub fn me(&self) -> &IdentityId {
+/// Effects produced by one engine call: UI events, channel broadcasts, and
+/// addressed key material. The async driver dispatches each lane; tests route
+/// them by hand.
+///
+/// `key_exchange` is the one extension beyond the `{events, outbound}` sketch:
+/// KeyPackages and Welcomes are addressed, out-of-band artifacts (the recipient
+/// is not yet a channel member, so they cannot ride a channel broadcast), and a
+/// Welcome is released only once the add-commit behind it is finalized — so it
+/// must surface as a distinct lane rather than as a UI event or a channel frame.
+#[derive(Debug, Default)]
+pub struct EngineStep {
+    pub events: Vec<EngineEvent>,
+    pub outbound: Vec<Outbound>,
+    pub key_exchange: Vec<KeyExchange>,
+}
+
+/// An opaque, already-relay-framed frame to broadcast on a channel overlay.
+#[derive(Clone, Debug)]
+pub struct Outbound {
+    pub channel: ChannelId,
+    /// Relay-framed bytes (a `TAG_LIVE` MLS frame or a `TAG_RELAY` control
+    /// message); feed verbatim into a peer's [`Engine::handle_inbound`].
+    pub frame: Vec<u8>,
+}
+
+/// Addressed key material that does not ride a channel broadcast.
+#[derive(Clone, Debug)]
+pub enum KeyExchange {
+    /// A KeyPackage we published so a peer can add us to `channel`. The async
+    /// runner advertises it (directory / direct send); a peer feeds `bytes` into
+    /// [`Engine::add_member`].
+    KeyPackage { channel: ChannelId, bytes: Vec<u8> },
+    /// A Welcome inviting a new member to `channel`, released once our add-commit
+    /// finalized. Deliver `bytes` to the invitee's [`Engine::join_from_welcome`].
+    /// We do not surface the invitee id — the crypto layer does not expose it; the
+    /// deliverer knows its target out of band.
+    Welcome { channel: ChannelId, bytes: Vec<u8> },
+}
+
+/// Events the engine surfaces up to the UI.
+#[derive(Debug)]
+pub enum EngineEvent {
+    /// A decrypted, author-verified message was appended to the log (a peer's
+    /// message OR our own local echo).
+    MessageReceived(Message),
+    /// We founded or joined `channel` (it is now active).
+    ChannelJoined(ChannelId),
+    /// A foreign membership/self-update commit was applied; membership changed.
+    MembershipChanged { channel: ChannelId },
+    /// A locally-issued commit was finalized (won its epoch / settled uncontested)
+    /// and merged.
+    CommitFinalized { channel: ChannelId },
+    /// A locally-issued commit LOST its epoch and was rolled back. The `intent`
+    /// is returned so the host MAY re-originate it on the new epoch; the engine
+    /// never auto-retries (see CLAUDE.md "rollback != intent").
+    CommitRejected {
+        channel: ChannelId,
+        intent: CommitIntent,
+    },
+    /// A frame was authenticated by MLS but its self-declared author did not match
+    /// the authenticated sender; it was dropped (not stored, not buffered).
+    Dropped { channel: ChannelId, reason: String },
+    /// A non-fatal anomaly (a frame for an un-joined channel, a stale commit, an
+    /// undecryptable replayed frame). Surfaced rather than silently swallowed.
+    Warning(String),
+}
+
+/// What a locally-issued, still-pending commit was FOR. Returned in
+/// [`EngineEvent::CommitRejected`] so the host can choose to re-originate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CommitIntent {
+    /// Add the member described by these published KeyPackage bytes.
+    AddMember { key_package: Vec<u8> },
+    /// Remove the member with this identity.
+    RemoveMember { identity: IdentityId },
+    /// Rotate our own leaf key.
+    SelfUpdate,
+}
+
+/// Typed engine errors, wrapping the source errors of every layer it drives.
+#[derive(Debug, Error)]
+pub enum EngineError {
+    #[error("crypto error: {0}")]
+    Crypto(#[from] CryptoError),
+    #[error("persistence error: {0}")]
+    Store(#[from] StoreError),
+    #[error("commit-conflict resolution failed: {0}")]
+    Resolver(#[from] RelayError),
+    #[error("store-and-forward error: {0}")]
+    StoreForward(#[from] StoreForwardError),
+    #[error("transport frame error: {0}")]
+    Wire(#[from] WireError),
+    #[error("message serialization error: {0}")]
+    Serialization(String),
+    #[error("not joined to channel {0:?}")]
+    NotJoined(ChannelId),
+    #[error("already have channel {0:?}")]
+    AlreadyJoined(ChannelId),
+    #[error("no pending key package for channel {0:?}")]
+    NotJoining(ChannelId),
+    #[error("a commit is already in flight for channel {0:?}; finalize or resolve it first")]
+    CommitInFlight(ChannelId),
+    #[error("engine state inconsistency: {0}")]
+    Inconsistent(&'static str),
+}
+
+/// A locally-issued, staged-but-unmerged commit awaiting finalization.
+struct PendingCommit {
+    /// The exact wire bytes of our staged commit (used as our entry in the
+    /// resolver's contested set, and buffered into the relay once finalized).
+    commit_bytes: Vec<u8>,
+    /// What the commit was for, so a loser can re-originate.
+    intent: CommitIntent,
+    /// `now_ms` at which we issued it (settle-window anchor).
+    issued_at_ms: u64,
+    /// The Welcome to release once an `AddMember` commit is finalized; `None` for
+    /// remove / self-update.
+    welcome: Option<Vec<u8>>,
+}
+
+/// An active membership in a channel, plus any commit we have in flight for it.
+struct ActiveChannel {
+    group: ChannelGroup,
+    pending: Option<PendingCommit>,
+}
+
+/// Per-channel state: either we have published a KeyPackage and await a Welcome,
+/// or we hold an active membership. Both arms are boxed — each wraps a heavy
+/// provider-backed OpenMLS value — to keep the enum (and the channel map) compact.
+enum ChannelEntry {
+    Joining(Box<PendingMember>),
+    Active(Box<ActiveChannel>),
+}
+
+/// The headless client core. Generic over the durable stores so tests inject
+/// `harmony_store::MemoryStore` and production injects `harmony_store::RedbStore`.
+pub struct Engine<S> {
+    keystore: Keystore,
+    me: IdentityId,
+    signer: SignatureKeyPair,
+    clock: LamportClock,
+    relay: Relay,
+    store: S,
+    channels: HashMap<ChannelId, ChannelEntry>,
+    config: EngineConfig,
+}
+
+impl<S> Engine<S>
+where
+    S: MessageLog + GroupStateStore + RelayMarkStore,
+{
+    /// Build an engine from an unlocked keystore and durable stores.
+    ///
+    /// Restart-aware: revives every channel whose group state is persisted (so a
+    /// restarted peer keeps decrypting WITHOUT re-pulling history), warms the
+    /// relay catch-up cursors from the [`RelayMarkStore`], and seeds the Lamport
+    /// clock past the highest logical time already in the durable log so a restart
+    /// never re-issues a timestamp it already used.
+    pub fn new(keystore: Keystore, store: S, config: EngineConfig) -> Result<Self, EngineError> {
+        let me = keystore.identity();
+        // The ONLY place the long-term secret leaves the keystore: a zeroizing
+        // export, consumed immediately to build the MLS signer, then dropped.
+        let signer = {
+            let seed = keystore.export_signing_seed();
+            signer_from_identity(&seed, &me)
+        };
+
+        let mut relay = Relay::with_config(config.relay_enabled, config.ttl_ms);
+        relay.load_marks(&store)?;
+
+        let mut clock = LamportClock::new();
+        let mut channels = HashMap::new();
+        for channel in store.list_channels()? {
+            let blob = store.load_state(&channel)?;
+            let group = ChannelGroup::load_state(&channel, &blob)?;
+            for message in store.history(&channel)? {
+                clock.observe(message.time.logical);
+            }
+            channels.insert(
+                channel,
+                ChannelEntry::Active(Box::new(ActiveChannel {
+                    group,
+                    pending: None,
+                })),
+            );
+        }
+
+        Ok(Self {
+            keystore,
+            me,
+            signer,
+            clock,
+            relay,
+            store,
+            channels,
+            config,
+        })
+    }
+
+    /// Our public messaging identity.
+    pub fn identity(&self) -> &IdentityId {
         &self.me
     }
 
-    /// Send text to a channel. Stub: assigns a logical time. The real impl will
-    /// encrypt via `harmony-crypto` and broadcast via `harmony-transport`.
-    pub fn send_text(&mut self, _channel: &ChannelId, _text: String) -> u64 {
-        self.clock.tick()
+    /// The owned, unlocked keystore (for factor management by the host).
+    pub fn keystore(&self) -> &Keystore {
+        &self.keystore
+    }
+
+    /// The decrypted, totally-ordered message history for `channel`.
+    pub fn history(&self, channel: &ChannelId) -> Result<Vec<Message>, EngineError> {
+        Ok(self.store.history(channel)?)
+    }
+
+    /// The current MLS epoch for an active channel (for tests / diagnostics).
+    pub fn epoch(&self, channel: &ChannelId) -> Option<u64> {
+        match self.channels.get(channel) {
+            Some(ChannelEntry::Active(a)) => Some(a.group.epoch()),
+            _ => None,
+        }
+    }
+
+    /// Whether a locally-issued commit is currently in flight for `channel`.
+    pub fn has_pending_commit(&self, channel: &ChannelId) -> bool {
+        matches!(self.channels.get(channel), Some(ChannelEntry::Active(a)) if a.pending.is_some())
+    }
+
+    /// Recover the owned keystore and store (e.g. to simulate a restart in tests,
+    /// or hand the durable store to a new engine instance).
+    pub fn into_parts(self) -> (Keystore, S) {
+        (self.keystore, self.store)
+    }
+
+    // === Channel operations (each returns an EngineStep of effects) ===
+
+    /// Found a brand-new channel (MLS group) with us as the sole member.
+    pub fn create_channel(&mut self, channel: &ChannelId) -> Result<EngineStep, EngineError> {
+        if self.channels.contains_key(channel) {
+            return Err(EngineError::AlreadyJoined(channel.clone()));
+        }
+        let group = ChannelGroup::create(channel, &self.signer, &self.me)?;
+        let blob = group.save_state()?;
+        self.store.save_state(channel, &blob)?;
+        self.channels.insert(
+            channel.clone(),
+            ChannelEntry::Active(Box::new(ActiveChannel {
+                group,
+                pending: None,
+            })),
+        );
+        let mut step = EngineStep::default();
+        step.events
+            .push(EngineEvent::ChannelJoined(channel.clone()));
+        Ok(step)
+    }
+
+    /// Publish a KeyPackage so others can add us to `channel`, retaining the
+    /// private keys locally for a later [`Engine::join_from_welcome`].
+    pub fn publish_key_package(&mut self, channel: &ChannelId) -> Result<EngineStep, EngineError> {
+        if self.channels.contains_key(channel) {
+            return Err(EngineError::AlreadyJoined(channel.clone()));
+        }
+        let pending = PendingMember::new(channel);
+        let kp = pending.publish_key_package(&self.signer, &self.me)?;
+        self.channels
+            .insert(channel.clone(), ChannelEntry::Joining(Box::new(pending)));
+        let mut step = EngineStep::default();
+        step.key_exchange.push(KeyExchange::KeyPackage {
+            channel: channel.clone(),
+            bytes: kp,
+        });
+        Ok(step)
+    }
+
+    /// Join `channel` from a Welcome produced by another member's add-commit.
+    ///
+    /// Consumes the staged [`PendingMember`]; a failed join therefore discards it
+    /// (the host must re-publish a key package to retry). On success also emits a
+    /// catch-up request so a freshly-joined peer pulls history it predates.
+    pub fn join_from_welcome(
+        &mut self,
+        channel: &ChannelId,
+        welcome: &[u8],
+    ) -> Result<EngineStep, EngineError> {
+        let pending = match self.channels.remove(channel) {
+            Some(ChannelEntry::Joining(p)) => p,
+            Some(other) => {
+                // Not a join in progress: leave state untouched.
+                self.channels.insert(channel.clone(), other);
+                return Err(EngineError::NotJoining(channel.clone()));
+            }
+            None => return Err(EngineError::NotJoining(channel.clone())),
+        };
+        let group = pending.join_from_welcome(welcome)?;
+        let blob = group.save_state()?;
+        self.store.save_state(channel, &blob)?;
+        self.channels.insert(
+            channel.clone(),
+            ChannelEntry::Active(Box::new(ActiveChannel {
+                group,
+                pending: None,
+            })),
+        );
+        let mut step = EngineStep::default();
+        step.events
+            .push(EngineEvent::ChannelJoined(channel.clone()));
+        self.push_catch_up_request(channel, &mut step)?;
+        Ok(step)
+    }
+
+    /// Ask the channel for everything after our high-water mark (e.g. on
+    /// reconnect). Emits a single relay-control [`Outbound`].
+    pub fn request_catch_up(&self, channel: &ChannelId) -> Result<EngineStep, EngineError> {
+        let mut step = EngineStep::default();
+        self.push_catch_up_request(channel, &mut step)?;
+        Ok(step)
+    }
+
+    /// Add a member from their published KeyPackage bytes. Stages a PENDING
+    /// commit (broadcast now; finalized on [`Engine::tick`] or resolved on a
+    /// conflict) and holds the Welcome until the commit is finalized.
+    pub fn add_member(
+        &mut self,
+        channel: &ChannelId,
+        key_package: &[u8],
+        now_ms: u64,
+    ) -> Result<EngineStep, EngineError> {
+        let commit = {
+            // Direct field access (not a `&mut self` helper) so `self.signer` can
+            // be borrowed disjointly from `self.channels`.
+            let active = match self.channels.get_mut(channel) {
+                Some(ChannelEntry::Active(a)) => a,
+                _ => return Err(EngineError::NotJoined(channel.clone())),
+            };
+            if active.pending.is_some() {
+                return Err(EngineError::CommitInFlight(channel.clone()));
+            }
+            let (commit, welcome) = active.group.add_member(&self.signer, key_package)?;
+            active.pending = Some(PendingCommit {
+                commit_bytes: commit.clone(),
+                intent: CommitIntent::AddMember {
+                    key_package: key_package.to_vec(),
+                },
+                issued_at_ms: now_ms,
+                welcome: Some(welcome),
+            });
+            commit
+        };
+        Ok(broadcast_live(channel, &commit))
+    }
+
+    /// Remove a member by their identity. Stages a PENDING commit, like
+    /// [`Engine::add_member`].
+    pub fn remove_member(
+        &mut self,
+        channel: &ChannelId,
+        identity: &IdentityId,
+        now_ms: u64,
+    ) -> Result<EngineStep, EngineError> {
+        let commit = {
+            let active = match self.channels.get_mut(channel) {
+                Some(ChannelEntry::Active(a)) => a,
+                _ => return Err(EngineError::NotJoined(channel.clone())),
+            };
+            if active.pending.is_some() {
+                return Err(EngineError::CommitInFlight(channel.clone()));
+            }
+            let commit = active.group.remove_member(&self.signer, identity)?;
+            active.pending = Some(PendingCommit {
+                commit_bytes: commit.clone(),
+                intent: CommitIntent::RemoveMember {
+                    identity: identity.clone(),
+                },
+                issued_at_ms: now_ms,
+                welcome: None,
+            });
+            commit
+        };
+        Ok(broadcast_live(channel, &commit))
+    }
+
+    /// Rotate our own leaf key. Stages a PENDING commit, like
+    /// [`Engine::add_member`].
+    pub fn self_update(
+        &mut self,
+        channel: &ChannelId,
+        now_ms: u64,
+    ) -> Result<EngineStep, EngineError> {
+        let commit = {
+            let active = match self.channels.get_mut(channel) {
+                Some(ChannelEntry::Active(a)) => a,
+                _ => return Err(EngineError::NotJoined(channel.clone())),
+            };
+            if active.pending.is_some() {
+                return Err(EngineError::CommitInFlight(channel.clone()));
+            }
+            let commit = active.group.self_update(&self.signer)?;
+            active.pending = Some(PendingCommit {
+                commit_bytes: commit.clone(),
+                intent: CommitIntent::SelfUpdate,
+                issued_at_ms: now_ms,
+                welcome: None,
+            });
+            commit
+        };
+        Ok(broadcast_live(channel, &commit))
+    }
+
+    /// Send text to a channel: tick Lamport, build a content-addressed
+    /// [`Message`], encrypt it, LOCAL-ECHO it into our own log, buffer it for
+    /// store-and-forward, and emit the live [`Outbound`].
+    pub fn send_text(
+        &mut self,
+        channel: &ChannelId,
+        text: &str,
+        now_ms: u64,
+    ) -> Result<EngineStep, EngineError> {
+        // Don't tick the clock for a channel we cannot send to.
+        if !matches!(self.channels.get(channel), Some(ChannelEntry::Active(_))) {
+            return Err(EngineError::NotJoined(channel.clone()));
+        }
+        let logical = self.clock.tick();
+        let content = Content::Text(text.to_string());
+        let id = message_id(&self.me, channel, logical, &content)?;
+        let message = Message {
+            id,
+            channel: channel.clone(),
+            author: self.me.clone(),
+            time: SendTime {
+                logical,
+                wall_clock_ms: now_ms,
+            },
+            content,
+        };
+
+        let plaintext = encode_message(&message)?;
+        let mls = {
+            let active = match self.channels.get_mut(channel) {
+                Some(ChannelEntry::Active(a)) => a,
+                _ => return Err(EngineError::NotJoined(channel.clone())),
+            };
+            active.group.encrypt_app(&self.signer, &plaintext)?
+        };
+
+        // Local echo + buffer so we can serve this frame to catch-up peers.
+        self.store.append(message.clone())?;
+        self.relay.observe(channel, &self.me, now_ms, mls.clone());
+
+        let mut step = EngineStep::default();
+        step.events.push(EngineEvent::MessageReceived(message));
+        step.outbound.push(Outbound {
+            channel: channel.clone(),
+            frame: frame_live(&mls),
+        });
+        Ok(step)
+    }
+
+    // === Receive path ===
+
+    /// Handle one inbound transport frame. `sender_hint` is the transport
+    /// neighbour that relayed it — NOT authenticated; never used for authorship
+    /// or acks (those come from MLS). Decodes the relay tag and routes a live MLS
+    /// frame or a relay-control message.
+    pub fn handle_inbound(
+        &mut self,
+        channel: &ChannelId,
+        sender_hint: &IdentityId,
+        bytes: &[u8],
+        now_ms: u64,
+    ) -> Result<EngineStep, EngineError> {
+        // Deliberately untrusted: the authenticated originator always comes from
+        // crypto, never from the transport neighbour.
+        let _ = sender_hint;
+
+        let mut step = EngineStep::default();
+        match decode_frame(bytes)? {
+            InboundFrame::Live(mls) => {
+                self.process_live(channel, mls, now_ms, &mut step)?;
+            }
+            InboundFrame::Relay(msg) => match msg {
+                RelayMsg::CatchUpRequest { .. } => {
+                    // Answer with the frames the requester is missing (empty if we
+                    // have opted out of relaying), broadcast back on the channel.
+                    let batch = self.relay.handle_request(&msg)?;
+                    step.outbound.push(Outbound {
+                        channel: channel.clone(),
+                        frame: frame_relay(&batch)?,
+                    });
+                }
+                RelayMsg::CatchUpBatch { .. } => {
+                    // Replay the missing frames IN SEQ ORDER through the SAME live
+                    // handling, so a replayed commit advances the epoch BEFORE the
+                    // app frame encrypted to it.
+                    let frames = self.relay.apply_batch(msg)?;
+                    for mls in frames {
+                        self.process_live(channel, mls, now_ms, &mut step)?;
+                    }
+                    self.relay.persist_marks(&mut self.store)?;
+                }
+            },
+        }
+        Ok(step)
+    }
+
+    /// Explicit, host-driven tick (NO timer): finalize uncontested pending commits
+    /// past the settle window, then prune the relay buffer.
+    pub fn tick(&mut self, now_ms: u64) -> Result<EngineStep, EngineError> {
+        let mut step = EngineStep::default();
+        let settle = self.config.settle_window_ms;
+        let ready: Vec<ChannelId> = self
+            .channels
+            .iter()
+            .filter_map(|(channel, entry)| match entry {
+                ChannelEntry::Active(a) => a.pending.as_ref().and_then(|p| {
+                    (now_ms.saturating_sub(p.issued_at_ms) >= settle).then(|| channel.clone())
+                }),
+                ChannelEntry::Joining(_) => None,
+            })
+            .collect();
+        for channel in ready {
+            self.finalize_pending(&channel, now_ms, &mut step)?;
+        }
+        self.relay.prune(now_ms);
+        Ok(step)
+    }
+
+    // === Internals ===
+
+    fn push_catch_up_request(
+        &self,
+        channel: &ChannelId,
+        step: &mut EngineStep,
+    ) -> Result<(), EngineError> {
+        let req = self.relay.make_catch_up_request(channel);
+        step.outbound.push(Outbound {
+            channel: channel.clone(),
+            frame: frame_relay(&req)?,
+        });
+        Ok(())
+    }
+
+    /// Process one decoded LIVE (MLS) frame: an application message or a handshake
+    /// commit (possibly a conflicting one). Split into two phases so the crypto
+    /// borrow of `self.channels` is released before touching `self.store` /
+    /// `self.relay`.
+    fn process_live(
+        &mut self,
+        channel: &ChannelId,
+        mls: Vec<u8>,
+        now_ms: u64,
+        step: &mut EngineStep,
+    ) -> Result<(), EngineError> {
+        // Phase 1 — drive crypto (and, on a conflict, the resolver) under the
+        // channel borrow; reduce the outcome to an owned `LiveAction`.
+        let action = {
+            let active = match self.channels.get_mut(channel) {
+                Some(ChannelEntry::Active(a)) => a,
+                Some(ChannelEntry::Joining(_)) | None => {
+                    step.events.push(EngineEvent::Warning(format!(
+                        "dropped a live frame for channel {channel:?} we have not joined"
+                    )));
+                    return Ok(());
+                }
+            };
+            match active.group.process_incoming(&mls) {
+                Ok(Incoming::Application { plaintext, sender }) => {
+                    LiveAction::App { plaintext, sender }
+                }
+                Ok(Incoming::MembershipChanged { committer }) => LiveAction::Applied { committer },
+                Ok(Incoming::Conflict {
+                    foreign_commit,
+                    committer,
+                }) => {
+                    // A competitor for our pending epoch arrived. Resolve now
+                    // (single-concurrent-commit scope): the coordinator-free
+                    // BLAKE3 tie-break converges every peer onto the same winner.
+                    let pending = active.pending.take();
+                    let local = pending.as_ref().map(|p| p.commit_bytes.clone());
+                    let outcome = resolve_epoch(
+                        &mut active.group,
+                        local,
+                        core::slice::from_ref(&foreign_commit),
+                    )?;
+                    match (outcome, pending) {
+                        (Outcome::LocalWon, Some(p)) => LiveAction::Won {
+                            commit_bytes: p.commit_bytes,
+                            welcome: p.welcome,
+                        },
+                        (Outcome::LocalLost, Some(p)) => LiveAction::Lost {
+                            committer,
+                            intent: p.intent,
+                        },
+                        // A Conflict implies we had a pending commit; if not, the
+                        // resolver applied the foreign winner without contest.
+                        (_, _) => LiveAction::Applied { committer },
+                    }
+                }
+                // Stale / wrong-epoch commit with nothing pending: the deferred
+                // late-arrival boundary. Log and ignore; state is unchanged.
+                Err(CryptoError::CommitConflict) => {
+                    step.events.push(EngineEvent::Warning(format!(
+                        "ignored a stale / wrong-epoch commit on channel {channel:?}"
+                    )));
+                    LiveAction::Nothing
+                }
+                // We have been evicted; drop the frame, don't crash.
+                Err(CryptoError::NotAMember(ch)) => {
+                    step.events.push(EngineEvent::Warning(format!(
+                        "dropped a frame for channel {ch:?}: we are not a member"
+                    )));
+                    LiveAction::Nothing
+                }
+                // Undecryptable app ciphertext (e.g. a replayed frame from an epoch
+                // we predate during catch-up): skip it, never fatal.
+                Err(CryptoError::DecryptFailed) => {
+                    step.events.push(EngineEvent::Warning(format!(
+                        "skipped an undecryptable frame on channel {channel:?}"
+                    )));
+                    LiveAction::Nothing
+                }
+                Err(e) => return Err(EngineError::Crypto(e)),
+            }
+        };
+
+        // Phase 2 — apply effects (store / relay / clock / events) with no channel
+        // borrow held.
+        match action {
+            LiveAction::Nothing => {}
+            LiveAction::App { plaintext, sender } => {
+                let message = decode_message(&plaintext)?;
+                // Author binding: the self-declared author MUST equal the
+                // MLS-authenticated sender, else drop (don't store, don't buffer).
+                if message.author != sender {
+                    step.events.push(EngineEvent::Dropped {
+                        channel: channel.clone(),
+                        reason: format!(
+                            "author {:?} != MLS-authenticated sender {:?}",
+                            message.author, sender
+                        ),
+                    });
+                    return Ok(());
+                }
+                self.store.append(message.clone())?;
+                self.relay.observe(channel, &sender, now_ms, mls);
+                self.clock.observe(message.time.logical);
+                step.events.push(EngineEvent::MessageReceived(message));
+            }
+            LiveAction::Applied { committer } => {
+                self.relay.observe(channel, &committer, now_ms, mls);
+                self.persist_group(channel)?;
+                step.events.push(EngineEvent::MembershipChanged {
+                    channel: channel.clone(),
+                });
+            }
+            LiveAction::Won {
+                commit_bytes,
+                welcome,
+            } => {
+                // Our own commit won; buffer OUR commit bytes (not the loser's
+                // incoming frame) as the epoch-advancing frame.
+                self.relay.observe(channel, &self.me, now_ms, commit_bytes);
+                self.persist_group(channel)?;
+                step.events.push(EngineEvent::CommitFinalized {
+                    channel: channel.clone(),
+                });
+                if let Some(bytes) = welcome {
+                    step.key_exchange.push(KeyExchange::Welcome {
+                        channel: channel.clone(),
+                        bytes,
+                    });
+                }
+            }
+            LiveAction::Lost { committer, intent } => {
+                // `mls` IS the winning foreign commit (crypto returns the inbound
+                // frame verbatim as foreign_commit); buffer it to serve onward.
+                self.relay.observe(channel, &committer, now_ms, mls);
+                self.persist_group(channel)?;
+                step.events.push(EngineEvent::CommitRejected {
+                    channel: channel.clone(),
+                    intent,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Finalize a single uncontested pending commit: merge it, buffer it, persist
+    /// the new group state, and release any held Welcome.
+    fn finalize_pending(
+        &mut self,
+        channel: &ChannelId,
+        now_ms: u64,
+        step: &mut EngineStep,
+    ) -> Result<(), EngineError> {
+        let (commit_bytes, welcome) = {
+            let active = match self.channels.get_mut(channel) {
+                Some(ChannelEntry::Active(a)) => a,
+                _ => return Err(EngineError::NotJoined(channel.clone())),
+            };
+            let pending = match active.pending.take() {
+                Some(p) => p,
+                None => return Ok(()),
+            };
+            active.group.merge_pending()?;
+            (pending.commit_bytes, pending.welcome)
+        };
+        self.relay.observe(channel, &self.me, now_ms, commit_bytes);
+        self.persist_group(channel)?;
+        step.events.push(EngineEvent::CommitFinalized {
+            channel: channel.clone(),
+        });
+        if let Some(bytes) = welcome {
+            step.key_exchange.push(KeyExchange::Welcome {
+                channel: channel.clone(),
+                bytes,
+            });
+        }
+        Ok(())
+    }
+
+    /// Snapshot a channel's MLS group state and persist it durably.
+    fn persist_group(&mut self, channel: &ChannelId) -> Result<(), EngineError> {
+        let blob = match self.channels.get(channel) {
+            Some(ChannelEntry::Active(a)) => a.group.save_state()?,
+            _ => {
+                return Err(EngineError::Inconsistent(
+                    "persist_group called for a non-active channel",
+                ))
+            }
+        };
+        self.store.save_state(channel, &blob)?;
+        Ok(())
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// Phase-1 outcome of [`Engine::process_live`]: an owned summary computed under
+/// the channel borrow, applied (store/relay/events) in phase 2 with no borrow.
+enum LiveAction {
+    Nothing,
+    App {
+        plaintext: Vec<u8>,
+        sender: IdentityId,
+    },
+    Applied {
+        committer: IdentityId,
+    },
+    Won {
+        commit_bytes: Vec<u8>,
+        welcome: Option<Vec<u8>>,
+    },
+    Lost {
+        committer: IdentityId,
+        intent: CommitIntent,
+    },
+}
 
-    #[test]
-    fn send_advances_logical_clock() {
-        let mut e = Engine::new(IdentityId([7u8; 32]));
-        let ch = ChannelId("general".into());
-        assert_eq!(e.send_text(&ch, "hi".into()), 1);
-        assert_eq!(e.send_text(&ch, "again".into()), 2);
-    }
+/// One-line helper: an [`EngineStep`] that broadcasts a live MLS frame.
+fn broadcast_live(channel: &ChannelId, mls: &[u8]) -> EngineStep {
+    let mut step = EngineStep::default();
+    step.outbound.push(Outbound {
+        channel: channel.clone(),
+        frame: frame_live(mls),
+    });
+    step
+}
+
+/// Content-addressed [`MessageId`]: BLAKE3 over the canonical, unambiguous
+/// encoding of `(author, channel, logical, content)`. Identical inputs hash
+/// identically on every peer, so a redelivered message maps to the same id and
+/// `MessageLog::append` is idempotent.
+fn message_id(
+    author: &IdentityId,
+    channel: &ChannelId,
+    logical: u64,
+    content: &Content,
+) -> Result<MessageId, EngineError> {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"harmony-message-id:v1");
+    hasher.update(&author.0);
+    let chan = channel.0.as_bytes();
+    hasher.update(&(chan.len() as u64).to_le_bytes());
+    hasher.update(chan);
+    hasher.update(&logical.to_le_bytes());
+    let content_bytes =
+        postcard::to_allocvec(content).map_err(|e| EngineError::Serialization(e.to_string()))?;
+    hasher.update(&content_bytes);
+    Ok(MessageId(*hasher.finalize().as_bytes()))
+}
+
+/// Canonical wire encoding of a [`Message`] (the plaintext that is encrypted).
+fn encode_message(message: &Message) -> Result<Vec<u8>, EngineError> {
+    postcard::to_allocvec(message).map_err(|e| EngineError::Serialization(e.to_string()))
+}
+
+fn decode_message(bytes: &[u8]) -> Result<Message, EngineError> {
+    postcard::from_bytes(bytes).map_err(|e| EngineError::Serialization(e.to_string()))
 }

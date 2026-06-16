@@ -204,7 +204,7 @@ fn group_state_restart_roundtrip_b_still_decrypts() {
 
     // B, reconstructed purely from disk, still decrypts A's pre-restart message.
     match revived_b.process_incoming(&frame).expect("b processes") {
-        Incoming::Application(pt) => assert_eq!(pt, b"before the restart"),
+        Incoming::Application { plaintext, .. } => assert_eq!(plaintext, b"before the restart"),
         other => panic!("expected application message, got {other:?}"),
     }
 

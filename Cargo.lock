@@ -1280,8 +1280,9 @@ dependencies = [
 name = "harmony-app"
 version = "0.0.1"
 dependencies = [
- "harmony-core-types",
  "harmony-engine",
+ "harmony-identity",
+ "harmony-store",
  "tracing",
  "tracing-subscriber",
 ]
@@ -1308,8 +1309,16 @@ dependencies = [
 name = "harmony-engine"
 version = "0.0.1"
 dependencies = [
+ "blake3",
  "harmony-core-types",
+ "harmony-crypto",
+ "harmony-identity",
  "harmony-ordering",
+ "harmony-relay",
+ "harmony-store",
+ "postcard",
+ "tempfile",
+ "thiserror 2.0.18",
 ]
 
 [[package]]

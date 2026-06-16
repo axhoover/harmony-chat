@@ -6,9 +6,31 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+# The headless client core: a synchronous, sans-io decision/state machine that
+# wires identity + crypto + relay + store + ordering together. NON-TEST code here
+# depends on NEITHER iroh NOR harmony-transport: time enters via caller-supplied
+# `now_ms`, and all I/O is returned as effects (see `EngineStep`). The async
+# runner that drives a real iroh transport is the NEXT milestone.
+#
+# It does NOT name any OpenMLS type directly: `harmony-crypto` re-exports the one
+# signer type it must hold (`SignatureKeyPair`) and owns the signer constructor,
+# so the engine never hardcodes an MLS constant. blake3 is the content-addressed
+# MessageId hash (reuse the workspace-wide EXACT pin); postcard frames the
+# canonical Message encoding that is encrypted onto the wire.
 [dependencies]
 harmony-core-types.workspace = true
 harmony-ordering.workspace = true
-# Wire these in as the engine grows (kept out for now so the scaffold builds
-# clean): harmony-identity, harmony-crypto, harmony-transport, harmony-relay,
-# harmony-store.
+harmony-identity.workspace = true
+harmony-crypto.workspace = true
+harmony-relay.workspace = true
+harmony-store.workspace = true
+blake3 = "=1.8.5"
+postcard = { version = "=1.1.3", features = ["use-std"] }
+thiserror.workspace = true
+
+# Tests drive two in-memory engines (MemoryStore + real crypto/relay + real
+# keystores) through a harness that shuttles each Outbound into the other's
+# handle_inbound — no async, no network, no real clock. Real keystores need a
+# temp path on disk; nothing else touches I/O.
+[dev-dependencies]
+tempfile = "3.27.0"

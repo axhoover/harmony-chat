@@ -11,8 +11,9 @@ name = "harmony"
 path = "src/main.rs"
 
 [dependencies]
-harmony-core-types.workspace = true
 harmony-engine.workspace = true
+harmony-identity.workspace = true
+harmony-store.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 # TODO(integration): `cargo add eframe egui` for the Discord-like feed UI.

@@ -68,7 +68,7 @@ fn build_group(peers: &[&Peer]) -> Vec<ChannelGroup> {
         // Existing non-creator members apply the add commit too.
         for member in groups.iter_mut().skip(1) {
             match member.process_incoming(&commit).expect("apply add") {
-                Incoming::MembershipChanged => {}
+                Incoming::MembershipChanged { .. } => {}
                 other => panic!("expected membership change, got {other:?}"),
             }
         }
@@ -93,7 +93,7 @@ fn assert_roundtrip(
         .encrypt_app(&sender_peer.signer, msg)
         .expect("encrypt");
     match receiver.process_incoming(&frame).expect("decrypt") {
-        Incoming::Application(pt) => assert_eq!(pt, msg),
+        Incoming::Application { plaintext, .. } => assert_eq!(plaintext, msg),
         other => panic!("expected application message, got {other:?}"),
     }
 }
@@ -211,7 +211,7 @@ fn order_independence_opposite_delivery_orders_converge() {
         .expect("encrypt");
     for observer in [&mut group_c, &mut group_d] {
         match observer.process_incoming(&frame).expect("decrypt") {
-            Incoming::Application(pt) => assert_eq!(pt, b"converged"),
+            Incoming::Application { plaintext, .. } => assert_eq!(plaintext, b"converged"),
             other => panic!("expected application message, got {other:?}"),
         }
     }

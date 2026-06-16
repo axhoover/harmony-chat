@@ -45,6 +45,7 @@ use ed25519_dalek::SigningKey;
 use harmony_core_types::IdentityId;
 use rand_core::OsRng;
 use std::path::{Path, PathBuf};
+use zeroize::Zeroizing;
 
 // On-disk format version.
 pub(crate) const FORMAT_VERSION: u32 = 1;
@@ -171,6 +172,25 @@ impl Keystore {
     pub fn sign(&self, msg: &[u8]) -> ed25519_dalek::Signature {
         use ed25519_dalek::Signer;
         self.signing_key.sign(msg)
+    }
+
+    /// Export the long-term Ed25519 **signing seed** (the 32-byte private scalar
+    /// seed) so a caller can build an MLS signer bound to this identity.
+    ///
+    /// SENSITIVE — this is the ONLY place the long-term secret leaves the
+    /// keystore. The seed is returned wrapped in [`Zeroizing`] so it is wiped
+    /// from memory on drop; keep it borrowed only as long as needed and never
+    /// persist it. The matching *public* key is available (in the clear) via
+    /// [`Keystore::identity`]; together they construct an OpenMLS
+    /// `SignatureKeyPair` (e.g. via `SignatureKeyPair::from_raw`) WITHOUT this
+    /// crate having to depend on `openmls` — keeping the identity <-> MLS-signature
+    /// binding decided at the engine layer, exactly as `harmony-crypto` documents.
+    ///
+    /// The seed is the canonical Ed25519 private representation (the same bytes
+    /// `ed25519_dalek::SigningKey::to_bytes` returns), so a reconstructed signing
+    /// key reproduces this identity's public key verbatim.
+    pub fn export_signing_seed(&self) -> Zeroizing<[u8; KEY_LEN]> {
+        Zeroizing::new(self.signing_key.to_bytes())
     }
 
     /// Non-secret summary of the configured unlock factors.
@@ -551,6 +571,28 @@ mod tests {
         let vk = ed25519_dalek::VerifyingKey::from_bytes(&id.0).unwrap();
         assert!(vk.verify(msg, &sig).is_ok());
         assert!(vk.verify(b"tampered", &sig).is_err());
+    }
+
+    #[test]
+    fn exported_seed_reconstructs_the_same_identity() {
+        let dir = tempdir().unwrap();
+        let path = ks_path(&dir);
+        let ks = Keystore::create(&path, "alice", "pw").unwrap();
+        let id = ks.identity();
+
+        // The exported seed rebuilds a SigningKey whose public key IS the
+        // IdentityId — this is the seam the engine uses to bind the MLS signer.
+        let seed = ks.export_signing_seed();
+        let rebuilt = SigningKey::from_bytes(&seed);
+        assert_eq!(rebuilt.verifying_key().to_bytes(), id.0);
+
+        // And it really is a usable signing key: a signature under the rebuilt
+        // key verifies against the public identity.
+        use ed25519_dalek::{Signer, Verifier};
+        let msg = b"bound to the harmony identity";
+        let sig = rebuilt.sign(msg);
+        let vk = ed25519_dalek::VerifyingKey::from_bytes(&id.0).unwrap();
+        assert!(vk.verify(msg, &sig).is_ok());
     }
 
     #[test]

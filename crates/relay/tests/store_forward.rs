@@ -366,14 +366,14 @@ fn replay_preserves_commit_before_app_frame_so_offline_peer_decrypts() {
         .process_incoming(&frames[0])
         .expect("b applies app0")
     {
-        Incoming::Application(pt) => assert_eq!(pt, b"hello at base"),
+        Incoming::Application { plaintext, .. } => assert_eq!(plaintext, b"hello at base"),
         other => panic!("expected application message, got {other:?}"),
     }
     match group_b
         .process_incoming(&frames[1])
         .expect("b applies commit")
     {
-        Incoming::MembershipChanged => {}
+        Incoming::MembershipChanged { .. } => {}
         other => panic!("expected membership change, got {other:?}"),
     }
     assert_eq!(group_b.epoch(), base + 1, "the commit advanced B's epoch");
@@ -381,7 +381,7 @@ fn replay_preserves_commit_before_app_frame_so_offline_peer_decrypts() {
         .process_incoming(&frames[2])
         .expect("b applies app1")
     {
-        Incoming::Application(pt) => assert_eq!(pt, b"hello at base+1"),
+        Incoming::Application { plaintext, .. } => assert_eq!(plaintext, b"hello at base+1"),
         other => panic!("expected application message, got {other:?}"),
     }
 }

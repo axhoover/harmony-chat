@@ -161,10 +161,10 @@ pub fn resolve_epoch(
 /// commit of its own at this point, so `process_incoming` cleanly merges it.
 fn apply_winning_commit(group: &mut ChannelGroup, commit: &[u8]) -> Result<(), RelayError> {
     match group.process_incoming(commit)? {
-        Incoming::MembershipChanged => Ok(()),
+        Incoming::MembershipChanged { .. } => Ok(()),
         // The winner was supposed to be a commit. An application payload, or a
         // conflict (which would mean a pending commit still lingers), is a
         // caller/state inconsistency — surface it, do not guess.
-        Incoming::Application(_) | Incoming::Conflict { .. } => Err(RelayError::NotACommit),
+        Incoming::Application { .. } | Incoming::Conflict { .. } => Err(RelayError::NotACommit),
     }
 }
