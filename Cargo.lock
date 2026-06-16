@@ -1342,7 +1342,12 @@ dependencies = [
 name = "harmony-relay"
 version = "0.0.1"
 dependencies = [
+ "blake3",
  "harmony-core-types",
+ "harmony-crypto",
+ "openmls",
+ "openmls_basic_credential",
+ "thiserror 2.0.18",
 ]
 
 [[package]]

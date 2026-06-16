@@ -10,7 +10,11 @@
 //! apply Commits in the SAME order. With no central Delivery Service, concurrent
 //! Commits collide and must be resolved. Resolution lives in `harmony-relay`
 //! and `harmony-ordering`; THIS crate only DETECTS and SURFACES collisions
-//! ([`CryptoError::CommitConflict`]) rather than silently papering over them.
+//! rather than silently papering over them. A same-epoch foreign Commit that
+//! collides with our own pending Commit surfaces as [`Incoming::Conflict`]
+//! (carrying the foreign wire bytes for the resolver); a stale / wrong-epoch
+//! Commit with nothing of ours pending surfaces as [`CryptoError::CommitConflict`].
+//! Either way we keep group state intact and never guess a winner.
 //!
 //! # Scope of this milestone
 //! - In-memory only: uses [`OpenMlsRustCrypto`]'s in-memory storage provider.
@@ -46,23 +50,25 @@ const CIPHERSUITE: Ciphersuite = Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA2
 
 /// Errors surfaced at the crypto boundary.
 ///
-/// Note the two ways a concurrent-commit collision is detected, both mapped to
-/// [`CryptoError::CommitConflict`] (never silently dropped):
-/// 1. We received a Commit for the wrong/old epoch (a commit that lost the race
-///    and is now stale) -> OpenMLS [`ValidationError::WrongEpoch`].
-/// 2. A foreign Commit arrived while our OWN commit is still pending; applying
-///    it would strand our in-flight commit. We refuse to merge and surface the
-///    conflict, leaving state intact for the resolution layer.
+/// A same-epoch collision against our OWN pending Commit is NOT an error: it is
+/// returned as [`Incoming::Conflict`] (with the foreign wire bytes) so the
+/// resolver can tie-break. [`CryptoError::CommitConflict`] is reserved for the
+/// remaining stale case below — a Commit for the wrong/old epoch with nothing of
+/// ours pending to contend it (e.g. a replay, or a Commit for an epoch we have
+/// already moved past) -> OpenMLS [`ValidationError::WrongEpoch`]. Never silently
+/// dropped.
 #[derive(Debug, Error)]
 pub enum CryptoError {
     /// We are not (or no longer) a member of this channel, or the target of an
     /// operation is not a member.
     #[error("not a member of channel {0:?}")]
     NotAMember(ChannelId),
-    /// A concurrent Commit was detected. The resolution layer
-    /// (`harmony-relay` + `harmony-ordering`) must pick a winner and re-apply
-    /// the loser; this crate leaves local group state intact and untouched.
-    #[error("commit conflict: concurrent commit detected; resolution required")]
+    /// A stale / wrong-epoch Commit with no local pending Commit to contend it
+    /// (a replay, or a Commit for an epoch we already passed). A *live*
+    /// same-epoch collision against our own pending Commit is NOT this error —
+    /// it is [`Incoming::Conflict`]. This crate leaves local group state intact
+    /// and untouched either way.
+    #[error("commit conflict: stale or wrong-epoch commit; resolution required")]
     CommitConflict,
     /// An application message could not be decrypted (bad ciphertext, missing
     /// epoch secrets, ...). Distinct from a commit conflict.
@@ -87,15 +93,22 @@ pub enum Incoming {
     Application(Vec<u8>),
     /// A handshake (Commit) was applied and group membership/state changed.
     MembershipChanged,
-    /// A conflict was detected.
+    /// A foreign Commit arrived for the SAME epoch while our OWN Commit is still
+    /// pending: a concurrent-commit collision. We do NOT apply the foreign
+    /// Commit (state is left intact at the base epoch) and instead hand the
+    /// resolution layer (`harmony-relay`) the foreign Commit's exact wire bytes
+    /// so it can run the tie-break and decide which Commit wins.
     ///
-    /// Reserved for the richer resolution-layer API. In this milestone
-    /// `process_incoming` surfaces conflicts as the typed
-    /// [`CryptoError::CommitConflict`] error (see the type docs), so this
-    /// variant is not currently produced. It is kept to pin the public shape
-    /// the relay/ordering layer will consume once it can hand back the staged,
-    /// unmerged commit instead of an error.
-    Conflict,
+    /// `foreign_commit` is the verbatim inbound frame, suitable to feed straight
+    /// into [`crate::ChannelGroup::process_incoming`] again once our pending
+    /// commit has been discarded (if the resolver decides the foreign Commit
+    /// won). It is byte-identical on every peer, so every peer hashes the same
+    /// bytes and converges on the same winner.
+    ///
+    /// Distinct from [`CryptoError::CommitConflict`], which is reserved for a
+    /// *stale* / wrong-epoch Commit (one with NO local pending commit to contend
+    /// with — e.g. a replay, or a commit for an epoch we already moved past).
+    Conflict { foreign_commit: Vec<u8> },
 }
 
 /// Local key material for a member who has not yet joined a channel.
@@ -223,15 +236,17 @@ impl ChannelGroup {
 
     /// Add a member from their published KeyPackage bytes.
     ///
-    /// Stages and immediately merges the Commit locally (we are authoritative
-    /// for the change we just made), so the returned Welcome and our state are
-    /// at the same new epoch. Returns `(commit_bytes, welcome_bytes)` to
-    /// broadcast: the Commit to existing members, the Welcome to the new member.
+    /// Like [`Self::self_update`], this stages a *pending* Commit and does NOT
+    /// merge it: a membership Commit advances the epoch and therefore races
+    /// against every other Commit in the same epoch. The committer applies it
+    /// only once the resolution layer confirms it won its epoch (via
+    /// [`Self::merge_pending`]); if it loses, [`Self::discard_pending_commit`]
+    /// rolls it back. Returns `(commit_bytes, welcome_bytes)` to broadcast: the
+    /// Commit to existing members, the Welcome to the new member.
     ///
-    /// TODO(resolution): a fuller design stages-then-merges *after* the ordering
-    /// layer confirms this commit won its epoch. Auto-merging here is a
-    /// milestone simplification; conflicts are still detected on the receiving
-    /// side.
+    /// The returned Welcome already describes the post-Commit (new) epoch, so it
+    /// stays valid whether or not we later merge — send it to the new member
+    /// only after this Commit has won and been merged.
     pub fn add_member(
         &mut self,
         signer: &SignatureKeyPair,
@@ -251,9 +266,6 @@ impl ChannelGroup {
             .group
             .add_members(&self.provider, signer, core::slice::from_ref(&key_package))
             .map_err(CryptoError::mls)?;
-        self.group
-            .merge_pending_commit(&self.provider)
-            .map_err(CryptoError::mls)?;
 
         let commit_bytes = commit.tls_serialize_detached().map_err(CryptoError::mls)?;
         let welcome_bytes = welcome.tls_serialize_detached().map_err(CryptoError::mls)?;
@@ -262,8 +274,11 @@ impl ChannelGroup {
 
     /// Remove a member identified by their harmony [`IdentityId`].
     ///
-    /// Stages and immediately merges the Commit locally (see [`Self::add_member`]
-    /// for the auto-merge note). Returns the Commit bytes to broadcast.
+    /// Like [`Self::add_member`], this stages a *pending* Commit and does NOT
+    /// merge it — a removal advances the epoch and races against concurrent
+    /// Commits. Apply it with [`Self::merge_pending`] once it has won, or roll
+    /// it back with [`Self::discard_pending_commit`] if it lost. Returns the
+    /// Commit bytes to broadcast.
     pub fn remove_member(
         &mut self,
         signer: &SignatureKeyPair,
@@ -275,9 +290,6 @@ impl ChannelGroup {
         let (commit, _welcome, _group_info) = self
             .group
             .remove_members(&self.provider, signer, &[index])
-            .map_err(CryptoError::mls)?;
-        self.group
-            .merge_pending_commit(&self.provider)
             .map_err(CryptoError::mls)?;
         commit.tls_serialize_detached().map_err(CryptoError::mls)
     }
@@ -300,11 +312,36 @@ impl ChannelGroup {
     }
 
     /// Apply our own pending Commit (the committer-side counterpart to
-    /// [`Self::process_incoming`]). Call this once the ordering layer confirms
-    /// our staged self-update won its epoch. No-op if nothing is pending.
+    /// [`Self::process_incoming`]). Call this once the resolution layer confirms
+    /// our staged Commit — a `self_update`, `add_member`, or `remove_member` —
+    /// won its epoch. No-op if nothing is pending.
     pub fn merge_pending(&mut self) -> Result<(), CryptoError> {
         self.group
             .merge_pending_commit(&self.provider)
+            .map_err(CryptoError::mls)
+    }
+
+    /// Whether we currently hold a staged-but-unmerged local Commit.
+    ///
+    /// The resolution layer uses this to know whether a local Commit is in
+    /// flight for the contested epoch (and therefore whether an inbound foreign
+    /// Commit is a concurrent collision vs. a clean apply).
+    pub fn has_pending_commit(&self) -> bool {
+        self.group.pending_commit().is_some()
+    }
+
+    /// Discard our staged local Commit, returning the group to its base-epoch
+    /// (E) state with no pending Commit.
+    ///
+    /// This is the rollback half of conflict resolution: when the resolution
+    /// layer determines our pending Commit LOST its epoch, it discards the
+    /// Commit (this call) and then applies the winning foreign Commit via
+    /// [`Self::process_incoming`]. It rolls back the failed *Commit*, never the
+    /// caller's *intent* — re-originating the intent on the new epoch is the
+    /// caller's decision (see `harmony-relay`). No-op if nothing is pending.
+    pub fn discard_pending_commit(&mut self) -> Result<(), CryptoError> {
+        self.group
+            .clear_pending_commit(self.provider.storage())
             .map_err(CryptoError::mls)
     }
 
@@ -324,10 +361,17 @@ impl ChannelGroup {
     /// Process one inbound frame: an application message or a handshake Commit.
     ///
     /// Succeeds (applying a Commit, or returning a decrypted payload) only if we
-    /// are a member and our state can absorb it. Otherwise returns a typed
-    /// error for the relay/ordering layer:
-    /// - wrong/old-epoch Commit (a stale commit that lost a race), or a Commit
-    ///   that arrives while our own commit is pending -> [`CryptoError::CommitConflict`].
+    /// are a member and our state can absorb it. The two outcomes the resolution
+    /// layer cares about:
+    /// - a foreign Commit for the SAME epoch arrives while our OWN Commit is
+    ///   pending: a concurrent collision. We leave state intact and return
+    ///   [`Incoming::Conflict`] carrying the foreign Commit's wire bytes (NOT an
+    ///   error) so the resolver can run its tie-break.
+    /// - a wrong/old-epoch Commit with NO local pending Commit (a stale replay,
+    ///   or a Commit for an epoch we already passed) -> the typed
+    ///   [`CryptoError::CommitConflict`] error.
+    ///
+    /// Other typed errors:
     /// - we were evicted -> [`CryptoError::NotAMember`].
     /// - app ciphertext we cannot decrypt -> [`CryptoError::DecryptFailed`].
     pub fn process_incoming(&mut self, frame: &[u8]) -> Result<Incoming, CryptoError> {
@@ -352,10 +396,15 @@ impl ChannelGroup {
             }
             ProcessedMessageContent::StagedCommitMessage(staged) => {
                 if had_pending {
-                    // Our own pending commit would be made stale by merging
-                    // this one. Surface the conflict; leave state intact so the
-                    // resolution layer can pick a winner.
-                    return Err(CryptoError::CommitConflict);
+                    // Our own pending commit would be made stale by merging this
+                    // one: a same-epoch concurrent collision. Don't merge; leave
+                    // state intact at the base epoch and hand the resolution
+                    // layer the foreign commit's exact wire bytes so it can run
+                    // the tie-break. (We drop `staged` unmerged.)
+                    let _ = staged;
+                    return Ok(Incoming::Conflict {
+                        foreign_commit: frame.to_vec(),
+                    });
                 }
                 self.group
                     .merge_staged_commit(&self.provider, *staged)

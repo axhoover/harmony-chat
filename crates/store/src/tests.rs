@@ -169,6 +169,9 @@ fn group_state_restart_roundtrip_b_still_decrypts() {
         .publish_key_package(&b_signer, &b_id)
         .expect("publish kp");
     let (_commit, welcome) = group_a.add_member(&a_signer, &kp_b).expect("add b");
+    // add_member now stages a pending commit; the committer applies it
+    // explicitly before encrypting at the new epoch.
+    group_a.merge_pending().expect("a merges the add");
     let group_b = pending_b.join_from_welcome(&welcome).expect("b joins");
 
     // A encrypts a message *before* the restart.

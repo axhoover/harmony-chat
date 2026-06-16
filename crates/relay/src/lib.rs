@@ -1,68 +1,44 @@
-//! Store-and-forward: every online peer acts as a *partial Delivery Service*.
+//! `harmony-relay`: convergence and store-and-forward for a serverless,
+//! coordinator-free MLS group.
 //!
-//! When A sends to a channel but member B is offline, online peers buffer the
-//! (encrypted) frames AND the ordered handshake / Commit stream, then replay
-//! them to B in causal order when B returns. This is NOT "forward one blob": B
-//! may have missed group-state changes and needs them IN ORDER to catch up.
+//! MLS requires every member to apply Commits in the SAME linear order, but
+//! harmony has no central Delivery Service to impose one. Two members who commit
+//! in the same epoch (add_member / remove_member / self_update) therefore
+//! collide. `harmony-crypto` DETECTS such a collision and keeps state intact;
+//! THIS crate RESOLVES it, driving both peers to converge on the same epoch.
 //!
-//! Pairs with `harmony-ordering` (causal order) and `harmony-crypto` (which
-//! surfaces the Commit conflicts this layer must resolve).
+//! # Milestones
+//! - **One — the commit-conflict resolver ([`resolver`], [`winner`]).** Pure,
+//!   in-memory convergence: a coordinator-free BLAKE3 tie-break over commit wire
+//!   bytes that every peer computes identically. This is implemented.
+//! - **Two — store-and-forward ([`outbox`]).** Buffer the ordered encrypted +
+//!   handshake stream for offline peers and replay it in causal order on return.
+//!   Skeleton only; the iroh wiring, GC, timers, and finalization *timing* policy
+//!   live here later.
+//!
+//! # Boundaries (see CLAUDE.md)
+//! Non-test code in this crate depends on NEITHER iroh NOR raw OpenMLS types. It
+//! drives `harmony-crypto`'s opaque-bytes primitives and `harmony-core-types`
+//! only; commits cross the boundary as opaque, TLS-serialized `Vec<u8>`.
+//!
+//! # Threat model
+//! - Injection / forged frames are IGNORED: MLS authentication rejects them
+//!   inside `harmony-crypto` before they reach this layer.
+//! - Suppression and malicious reordering by a relaying peer are OUT of the
+//!   current threat model — a withholding peer only costs liveness (it cannot
+//!   force convergence on a divergent state); covered later, if ever.
+//!
+//! # Deferred boundary
+//! A competing commit for epoch `E` that arrives AFTER a peer has finalized `E`
+//! (it is already on `E+1`) is dropped as stale (wrong-epoch). This is correct
+//! for a single concurrent conflict. The case where that late arrival had a lower
+//! hash — the multi-commit / partition-healing scenario — is explicitly NOT
+//! solved in this milestone. See [`resolver`] for details.
 
-use harmony_core_types::{ChannelId, IdentityId};
+mod outbox;
+mod resolver;
+mod winner;
 
-/// A buffered frame awaiting delivery to peers that were offline.
-pub struct PendingFrame {
-    pub channel: ChannelId,
-    pub logical: u64,
-    pub frame: Vec<u8>,
-}
-
-/// Per-node outbox of frames to replay to returning peers.
-#[derive(Default)]
-pub struct Outbox {
-    pending: Vec<PendingFrame>,
-}
-
-impl Outbox {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn buffer(&mut self, frame: PendingFrame) {
-        self.pending.push(frame);
-    }
-
-    /// Frames a returning peer is missing, in causal order.
-    /// TODO: track per-peer high-water marks instead of a caller-supplied
-    /// `since`, and garbage-collect frames every peer has acknowledged.
-    pub fn replay_for(&self, _peer: &IdentityId, since: u64) -> Vec<&PendingFrame> {
-        let mut out: Vec<&PendingFrame> =
-            self.pending.iter().filter(|f| f.logical > since).collect();
-        out.sort_by_key(|f| f.logical);
-        out
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn frame(logical: u64) -> PendingFrame {
-        PendingFrame {
-            channel: ChannelId("general".into()),
-            logical,
-            frame: vec![logical as u8],
-        }
-    }
-
-    #[test]
-    fn replay_returns_missing_frames_in_order() {
-        let mut o = Outbox::new();
-        o.buffer(frame(3));
-        o.buffer(frame(1));
-        o.buffer(frame(2));
-        let peer = IdentityId([0u8; 32]);
-        let got: Vec<u64> = o.replay_for(&peer, 1).iter().map(|f| f.logical).collect();
-        assert_eq!(got, vec![2, 3]); // > 1, ascending
-    }
-}
+pub use outbox::{Outbox, PendingFrame};
+pub use resolver::{resolve_epoch, CommitBytes, Outcome, RelayError};
+pub use winner::{winner, CommitId};

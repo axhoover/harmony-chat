@@ -18,7 +18,8 @@ serverless group chat written in Rust. Read this before making changes.
                   channel model (e.g. to Signal Sender Keys).
 - `ordering`    — Lamport clock & causal order. Pure, deterministic, well-tested.
 - `transport`   — iroh endpoint, iroh-gossip channels, iroh-blobs files.
-- `relay`       — store-and-forward (every online peer = partial Delivery Service).
+- `relay`       — commit-conflict RESOLVER (milestone 1, done) + store-and-forward
+                  (milestone 2; every online peer = partial Delivery Service).
 - `store`       — durable, ordered message log + persisted MLS state (redb/sqlite).
 - `engine`      — headless client core that wires it all together.
 - `app`         — egui/eframe UI. Thin: it drives `engine`, holds no protocol logic.
@@ -26,10 +27,9 @@ serverless group chat written in Rust. Read this before making changes.
 
 ## The three things this design gets wrong if you're not careful
 1. **MLS needs a single agreed Commit order; we have no central orderer.**
-   Concurrent Commits WILL collide. `crypto` must surface
-   `CryptoError::CommitConflict`; `relay` + `ordering` resolve it
-   (propose-and-commit, deterministic tie-break, re-apply losers). Never hide a
-   conflict by guessing.
+   Concurrent Commits WILL collide. `crypto` surfaces the collision (NEVER hides
+   it by guessing); `relay` resolves it. See "Commit-conflict resolver" below for
+   how the resolver is built and what it deliberately does NOT do yet.
 2. **A passkey is NOT the messaging key.** WebAuthn credentials only sign
    challenges; they can't do key agreement. The passkey unlocks a locally-stored
    long-term Ed25519 key. The app is its own Relying Party.
@@ -61,3 +61,44 @@ two online peers -> persistence -> store-and-forward for offline peers ->
 multiple channels -> UI polish. Do not start voice/video/file/emoji features
 until text channels are correct. Flag, don't silently work around, anything that
 touches the three hard problems above.
+
+## Commit-conflict resolver (`harmony-relay`, milestone 1)
+Only COMMITS conflict (add_member / remove_member / self_update each advance the
+MLS epoch, which must be one linear chain). Application/chat messages do NOT
+conflict — `harmony-store` orders them for display by logical clock + MessageId;
+that is not the resolver's concern.
+
+- **`crypto` detects, `relay` resolves.** `add_member` / `remove_member` /
+  `self_update` all leave a PENDING commit (return the bytes; require an explicit
+  `merge_pending()`); `has_pending_commit()` / `discard_pending_commit()` expose
+  and roll back that staged commit. When `process_incoming` sees a foreign commit
+  for the same epoch while a local commit is pending, it returns
+  `Incoming::Conflict { foreign_commit }` (the foreign wire bytes) — NOT an error.
+  `CryptoError::CommitConflict` is reserved for a stale / wrong-epoch commit with
+  nothing pending.
+- **Tie-break (coordinator-free).** Winner = the competing commit whose BLAKE3
+  hash over its exact tls-serialized wire bytes is lexicographically smallest.
+  Every peer hashes identical bytes, so every peer picks the same winner with no
+  coordinator and no favored member. `relay::winner` is pure and crypto-free;
+  `relay::resolve_epoch` orchestrates it over `crypto`'s primitives.
+- **Rollback ≠ intent.** The resolver rolls back the failed COMMIT, not the
+  user's INTENT. A loser (`Outcome::LocalLost`) discards its commit and applies
+  the winner; RE-originating the intent on the new epoch is the CALLER's choice.
+  The resolver never auto-retries.
+- **Finalization timing is out of scope.** `resolve_epoch` is an explicit call;
+  WHEN a peer has seen all competitors (settle window / timers) is engine/transport
+  policy, milestone 2.
+
+### Threat model (resolver)
+- Injection / forged frames: IGNORED — MLS authentication rejects them inside
+  `crypto` before they reach `relay`.
+- Suppression / malicious reordering by a relaying peer: OUT of the current threat
+  model. A withholding peer only costs liveness (it cannot force convergence on a
+  divergent state); covered later, if ever.
+
+### Deferred boundary (documented, NOT handled — do not "fix" silently)
+A competing commit for epoch E that arrives AFTER this peer finalized E (it is
+already at E+1) is treated as stale (wrong-epoch `CommitConflict`) and dropped.
+Correct for a single concurrent conflict. The case where that late arrival had a
+LOWER hash — and would have won had we waited — is the multi-commit /
+partition-healing scenario this milestone explicitly does NOT solve.

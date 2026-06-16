@@ -43,6 +43,9 @@ fn two_member_group(a: &Peer, b: &Peer) -> (ChannelGroup, ChannelGroup) {
         .expect("publish key package");
 
     let (_commit, welcome) = group_a.add_member(&a.signer, &kp_b).expect("add member b");
+    // add_member now stages a pending commit; the committer applies it
+    // explicitly (it is the sole, uncontested commit for this epoch).
+    group_a.merge_pending().expect("a merges the add");
     let group_b = pending_b.join_from_welcome(&welcome).expect("b joins");
 
     (group_a, group_b)
@@ -83,10 +86,12 @@ fn removed_member_cannot_decrypt_subsequent_message() {
     let b = Peer::new(2);
     let (mut group_a, mut group_b) = two_member_group(&a, &b);
 
-    // A removes B and applies the removal locally.
+    // A removes B and applies the removal locally (remove_member now stages a
+    // pending commit; A merges it explicitly as the uncontested committer).
     let commit = group_a
         .remove_member(&a.signer, &b.identity)
         .expect("remove b");
+    group_a.merge_pending().expect("a merges the removal");
 
     // B applies the removal commit and learns it has been evicted.
     match group_b
@@ -126,6 +131,7 @@ fn concurrent_commits_detected_not_corrupting() {
         .publish_key_package(&c.signer, &c.identity)
         .expect("publish c");
     let (commit_add_c, welcome_c) = group_a.add_member(&a.signer, &kp_c).expect("add c");
+    group_a.merge_pending().expect("a merges the add-c");
     group_b
         .process_incoming(&commit_add_c)
         .expect("b applies add-c");
@@ -154,17 +160,25 @@ fn concurrent_commits_detected_not_corrupting() {
     }
 
     // The LOSER (B) receives A's commit while its OWN commit is still pending.
-    // This is a concurrent-commit collision: it MUST surface as CommitConflict,
-    // and B's state must be left intact (not corrupted).
-    match group_b.process_incoming(&commit_a) {
-        Err(CryptoError::CommitConflict) => {}
-        other => panic!("loser must surface CommitConflict, got {other:?}"),
+    // This is a same-epoch concurrent collision: it MUST surface as
+    // Incoming::Conflict carrying A's exact wire bytes (NOT an error), and B's
+    // state must be left intact (not corrupted).
+    match group_b
+        .process_incoming(&commit_a)
+        .expect("b surfaces a conflict, not an error")
+    {
+        Incoming::Conflict { foreign_commit } => assert_eq!(foreign_commit, commit_a),
+        other => panic!("loser must surface Incoming::Conflict, got {other:?}"),
     }
 
-    // Symmetrically, A receiving B's losing commit also detects the conflict.
-    match group_a.process_incoming(&commit_b) {
-        Err(CryptoError::CommitConflict) => {}
-        other => panic!("winner must also detect the conflict, got {other:?}"),
+    // Symmetrically, A receiving B's competing commit also surfaces the conflict
+    // (with B's wire bytes) instead of merging it.
+    match group_a
+        .process_incoming(&commit_b)
+        .expect("a surfaces a conflict, not an error")
+    {
+        Incoming::Conflict { foreign_commit } => assert_eq!(foreign_commit, commit_b),
+        other => panic!("winner must also surface Incoming::Conflict, got {other:?}"),
     }
 
     // The winner (A) finalizes its branch by merging its own pending commit.
@@ -205,6 +219,7 @@ fn reprocessing_a_stale_commit_is_a_typed_error_and_changes_nothing() {
         .publish_key_package(&c.signer, &c.identity)
         .expect("publish c");
     let (commit, _welcome) = group_a.add_member(&a.signer, &kp_c).expect("add c");
+    group_a.merge_pending().expect("a merges the add");
 
     // B applies the commit once: state advances.
     group_b.process_incoming(&commit).expect("b applies once");

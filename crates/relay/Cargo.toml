@@ -6,5 +6,19 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+# blake3 is the commit tie-break hash; reuse the EXACT workspace pin (=1.8.5,
+# already used by harmony-transport). harmony-crypto supplies the in-memory
+# ChannelGroup primitives the orchestration layer drives. NON-TEST code here
+# depends on NEITHER iroh NOR raw OpenMLS types (see crate docs / CLAUDE.md).
 [dependencies]
+blake3 = "=1.8.5"
 harmony-core-types.workspace = true
+harmony-crypto.workspace = true
+thiserror.workspace = true
+
+# Integration tests build ephemeral MLS signers exactly like harmony-crypto's
+# own tests (and harmony-store's). These are DEV-only; the resolver itself never
+# touches OpenMLS. Pinned EXACT to match harmony-crypto.
+[dev-dependencies]
+openmls = "=0.8.1"
+openmls_basic_credential = "=0.5.0"
