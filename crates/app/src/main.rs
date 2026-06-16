@@ -24,6 +24,7 @@
 
 mod connstr;
 mod endpoint_key;
+mod invite;
 mod paths;
 mod profile;
 mod render;
@@ -46,6 +47,11 @@ use settings::{Settings, Theme};
 /// The bundled stylesheet (palette + layout). `asset!` embeds it; the desktop
 /// renderer serves it over its asset protocol for both `cargo run` and `dx serve`.
 const CSS: Asset = asset!("/assets/main.css");
+
+/// The bundled stylesheet's TEXT, embedded at compile time. Same file as [`CSS`],
+/// but as a string the settings UI can hand to the user via "Download default
+/// theme CSS" — a starting template they can edit and re-import as custom CSS.
+const DEFAULT_CSS_TEXT: &str = include_str!("../assets/main.css");
 
 fn main() {
     tracing_subscriber::fmt()
@@ -94,6 +100,23 @@ enum Modal {
     AddChannel,
 }
 
+/// An open right-click context menu on a channel in the rail: which channel and
+/// where (viewport client coords) to anchor the menu.
+#[derive(Clone, PartialEq)]
+struct ChannelMenu {
+    channel: ChannelId,
+    x: f64,
+    y: f64,
+}
+
+/// The generated invite link being shown for sharing (channel name + the
+/// `harmony://join/…` link to copy).
+#[derive(Clone, PartialEq)]
+struct InvitePrompt {
+    channel: ChannelId,
+    link: String,
+}
+
 /// The open click-to-view peer profile card. The card RENDERS from the live
 /// `profiles` map (so it updates in place as `ProfileUpdated` / `AvatarUpdated`
 /// arrive); this just holds whose card it is and the transient refresh state.
@@ -123,6 +146,10 @@ enum SendStatus {
 #[derive(Clone, Copy)]
 struct Ui {
     settings: Signal<Settings>,
+    /// The user's custom stylesheet text (display-only; layered over the bundled
+    /// theme when `settings.custom_css_enabled`). Empty = none. Persisted separately
+    /// at [`paths::custom_css_path`], loaded once on start.
+    custom_css: Signal<String>,
     session: Signal<Option<Session>>,
     selected: Signal<Option<ChannelId>>,
     channels: Signal<Vec<ChannelId>>,
@@ -140,6 +167,10 @@ struct Ui {
     modal: Signal<Modal>,
     /// The open click-to-view peer profile card, if any.
     profile_card: Signal<Option<ProfileCard>>,
+    /// The open right-click channel context menu, if any.
+    channel_menu: Signal<Option<ChannelMenu>>,
+    /// A generated invite link being shown for sharing, if any.
+    invite: Signal<Option<InvitePrompt>>,
 }
 
 #[component]
@@ -148,6 +179,11 @@ fn App() -> Element {
         settings: use_signal(|| {
             paths::settings_path()
                 .map(settings::load)
+                .unwrap_or_default()
+        }),
+        custom_css: use_signal(|| {
+            paths::custom_css_path()
+                .map(settings::load_custom_css)
                 .unwrap_or_default()
         }),
         session: use_signal(|| None),
@@ -161,6 +197,8 @@ fn App() -> Element {
         show_settings: use_signal(|| false),
         modal: use_signal(|| Modal::None),
         profile_card: use_signal(|| None),
+        channel_menu: use_signal(|| None),
+        invite: use_signal(|| None),
     };
     use_context_provider(|| ui);
 
@@ -175,6 +213,31 @@ fn App() -> Element {
                 spawn(run_event_pump(ui, session));
             }
         }
+    });
+
+    // Sync the user's custom stylesheet into a single `<style id="harmony-user-css">`
+    // appended to <head> (so it cascades OVER the bundled theme). This re-runs
+    // whenever the CSS text or its enabled flag changes; we use `document::eval`
+    // rather than `document::Style` because the latter only inserts once and ignores
+    // later prop changes (per its own docs), so it cannot live-apply edits. Assigning
+    // `textContent` does no HTML parsing, so a stylesheet cannot inject markup/script.
+    use_effect(move || {
+        let css = if ui.settings.read().custom_css_enabled {
+            ui.custom_css.read().clone()
+        } else {
+            String::new()
+        };
+        // Serialize as a JS string literal so any quotes/newlines/backslashes are
+        // safely escaped.
+        let css_literal = serde_json::to_string(&css).unwrap_or_else(|_| "\"\"".to_string());
+        let js = format!(
+            "(() => {{ let el = document.getElementById('harmony-user-css'); \
+             if (!el) {{ el = document.createElement('style'); el.id = 'harmony-user-css'; \
+             document.head.appendChild(el); }} el.textContent = {css_literal}; }})()"
+        );
+        spawn(async move {
+            let _ = document::eval(&js).await;
+        });
     });
 
     let theme_attr = ui.settings.read().theme.data_attr();
@@ -701,6 +764,12 @@ fn Shell() -> Element {
         if ui.profile_card.read().is_some() {
             ProfileCardPanel {}
         }
+        if ui.channel_menu.read().is_some() {
+            ChannelMenuOverlay {}
+        }
+        if ui.invite.read().is_some() {
+            InviteModal {}
+        }
     }
 }
 
@@ -730,6 +799,7 @@ fn Rail() -> Element {
                     {
                         let is_selected = selected.as_ref() == Some(channel);
                         let this = channel.clone();
+                        let menu_channel = channel.clone();
                         let (dot_class, dot_title) = conn_indicator(connections.get(channel).copied());
                         rsx! {
                             button {
@@ -738,6 +808,17 @@ fn Rail() -> Element {
                                 onclick: move |_| {
                                     ui.selected.clone().set(Some(this.clone()));
                                     ui.show_settings.clone().set(false);
+                                },
+                                // Right-click: open the channel context menu (e.g. to
+                                // create an invite link) anchored at the cursor.
+                                oncontextmenu: move |e| {
+                                    e.prevent_default();
+                                    let p = e.client_coordinates();
+                                    ui.channel_menu.clone().set(Some(ChannelMenu {
+                                        channel: menu_channel.clone(),
+                                        x: p.x,
+                                        y: p.y,
+                                    }));
                                 },
                                 span { class: "{dot_class}", title: "{dot_title}" }
                                 span { class: "rail-hash", "#" }
@@ -1181,7 +1262,83 @@ fn SettingsPanel() -> Element {
         });
     });
 
+    // Transient status line for the custom-CSS controls (e.g. "Imported 1.2 KB").
+    let mut css_note = use_signal(String::new);
+
+    // Import a stylesheet: read the chosen file as text, persist it, light it up.
+    let import_css = use_callback(move |_: ()| {
+        let mut custom_css = ui.custom_css;
+        spawn(async move {
+            let Some(file) = rfd::AsyncFileDialog::new()
+                .add_filter("CSS", &["css"])
+                .set_title("Import a custom stylesheet")
+                .pick_file()
+                .await
+            else {
+                return; // cancelled
+            };
+            let text = String::from_utf8_lossy(&file.read().await).into_owned();
+            let Some(path) = paths::custom_css_path() else {
+                css_note.set("No data directory available".to_string());
+                return;
+            };
+            if let Err(e) = settings::save_custom_css(&path, &text) {
+                css_note.set(format!("Could not save: {e}"));
+                return;
+            }
+            let len = text.len();
+            custom_css.set(text);
+            // Importing implicitly enables it (otherwise nothing visible happens).
+            let mut next = ui.settings.peek().clone();
+            next.custom_css_enabled = true;
+            apply.call(next);
+            css_note.set(format!("Imported {len} bytes"));
+        });
+    });
+
+    // Remove the custom stylesheet entirely and turn the feature off.
+    let clear_css = use_callback(move |_: ()| {
+        let mut custom_css = ui.custom_css;
+        if let Some(path) = paths::custom_css_path() {
+            if let Err(e) = settings::clear_custom_css(&path) {
+                css_note.set(format!("Could not clear: {e}"));
+                return;
+            }
+        }
+        custom_css.set(String::new());
+        let mut next = ui.settings.peek().clone();
+        next.custom_css_enabled = false;
+        apply.call(next);
+        css_note.set("Cleared".to_string());
+    });
+
+    // Download a stylesheet to a user-chosen file. `default` picks the bundled
+    // theme (a template) vs the user's current custom CSS.
+    let download_css = use_callback(move |default: bool| {
+        let (suggested, contents) = if default {
+            ("harmony-default-theme.css", DEFAULT_CSS_TEXT.to_string())
+        } else {
+            ("harmony-custom.css", ui.custom_css.peek().clone())
+        };
+        spawn(async move {
+            let Some(file) = rfd::AsyncFileDialog::new()
+                .add_filter("CSS", &["css"])
+                .set_file_name(suggested)
+                .set_title("Save stylesheet")
+                .save_file()
+                .await
+            else {
+                return; // cancelled
+            };
+            match file.write(contents.as_bytes()).await {
+                Ok(()) => css_note.set(format!("Saved {}", file.file_name())),
+                Err(e) => css_note.set(format!("Could not save: {e}")),
+            }
+        });
+    });
+
     let ttl_days = settings.ttl_ms as f64 / 86_400_000.0;
+    let has_custom_css = !ui.custom_css.read().is_empty();
 
     rsx! {
         div { class: "settings",
@@ -1201,8 +1358,62 @@ fn SettingsPanel() -> Element {
                         },
                         option { value: "dark", "Dark" }
                         option { value: "light", "Light" }
-                        option { value: "system", "System (uses dark for now)" }
+                        option { value: "system", "System (follow OS)" }
                     }
+                }
+            }
+
+            // --- Custom CSS (display-only; layered over the bundled theme) ---
+            div { class: "settings-section",
+                h3 { "Custom CSS" }
+                p { class: "settings-hint",
+                    "Advanced: layer your own stylesheet over the built-in theme. Download the default theme as a starting point, edit it, and import it back. Bad rules can break the layout — use Clear to revert."
+                }
+                div { class: "settings-row",
+                    label {
+                        "Enable custom CSS"
+                        div { class: "settings-hint", "Apply your imported stylesheet." }
+                    }
+                    input {
+                        r#type: "checkbox",
+                        checked: settings.custom_css_enabled,
+                        disabled: !has_custom_css,
+                        onchange: move |e| {
+                            let mut next = ui.settings.peek().clone();
+                            next.custom_css_enabled = e.checked();
+                            apply.call(next);
+                        },
+                    }
+                }
+                div { class: "settings-row",
+                    label { "Stylesheet" }
+                    div { class: "css-actions",
+                        button {
+                            class: "btn-ghost",
+                            onclick: move |_| import_css.call(()),
+                            "Import CSS file…"
+                        }
+                        button {
+                            class: "btn-ghost",
+                            onclick: move |_| download_css.call(true),
+                            "Download default theme"
+                        }
+                        if has_custom_css {
+                            button {
+                                class: "btn-ghost",
+                                onclick: move |_| download_css.call(false),
+                                "Download current"
+                            }
+                            button {
+                                class: "btn-ghost",
+                                onclick: move |_| clear_css.call(()),
+                                "Clear"
+                            }
+                        }
+                    }
+                }
+                if !css_note.read().is_empty() {
+                    div { class: "settings-hint", "{css_note}" }
                 }
             }
 
@@ -1408,23 +1619,46 @@ fn AddChannelModal() -> Element {
         if busy() {
             return;
         }
-        let channel_name = name.peek().trim().to_string();
-        if channel_name.is_empty() {
-            error.set("Enter a channel name".to_string());
-            return;
-        }
         let joining = *tab.peek() == 1;
-        let bootstrap = if joining {
-            match connstr::decode(&conn.peek()) {
-                Ok(addr) => vec![addr],
-                Err(e) => {
-                    error.set(format!("Invalid connection string: {e}"));
+
+        // Resolve (channel, bootstrap). On the Join tab, an invite link carries
+        // BOTH the channel and the inviter, so it is preferred and the name field is
+        // ignored; otherwise we fall back to the channel-name field + a raw
+        // connection string. (Both are base64, so we key off the `harmony://join/`
+        // scheme to disambiguate — see `invite::is_invite_link`.)
+        let (channel, bootstrap) = if joining {
+            let pasted = conn.peek().trim().to_string();
+            if invite::is_invite_link(&pasted) {
+                match invite::decode(&pasted) {
+                    Ok(inv) => (inv.channel, vec![inv.inviter]),
+                    Err(e) => {
+                        error.set(format!("Invalid invite link: {e}"));
+                        return;
+                    }
+                }
+            } else {
+                let channel_name = name.peek().trim().to_string();
+                if channel_name.is_empty() {
+                    error.set("Enter a channel name, or paste an invite link".to_string());
                     return;
+                }
+                match connstr::decode(&pasted) {
+                    Ok(addr) => (ChannelId(channel_name), vec![addr]),
+                    Err(e) => {
+                        error.set(format!("Invalid connection string: {e}"));
+                        return;
+                    }
                 }
             }
         } else {
-            Vec::new()
+            let channel_name = name.peek().trim().to_string();
+            if channel_name.is_empty() {
+                error.set("Enter a channel name".to_string());
+                return;
+            }
+            (ChannelId(channel_name), Vec::new())
         };
+
         let Some(session) = ui.session.peek().clone() else {
             return;
         };
@@ -1432,7 +1666,6 @@ fn AddChannelModal() -> Element {
         busy.set(true);
         let mut ui = ui;
         spawn(async move {
-            let channel = ChannelId(channel_name);
             let result = if joining {
                 session
                     .handle
@@ -1493,13 +1726,16 @@ fn AddChannelModal() -> Element {
                 }
                 if tab() == 1 {
                     textarea {
-                        placeholder: "paste a peer's connection string",
+                        placeholder: "paste an invite link, or a peer's connection string",
                         value: "{conn}",
                         autocomplete: "off",
                         "autocorrect": "off",
                         "autocapitalize": "off",
                         spellcheck: false,
                         oninput: move |e| conn.set(e.value()),
+                    }
+                    div { class: "settings-hint",
+                        "An invite link fills in the channel for you. With a plain connection string, also enter the channel name above."
                     }
                 }
                 div { class: "modal-error", "{error}" }
@@ -1582,6 +1818,98 @@ fn ProfileCardPanel() -> Element {
                 }
                 if card.refresh_failed {
                     div { class: "profile-card-note", "Couldn't refresh — showing the last known profile." }
+                }
+                div { class: "modal-actions",
+                    button { class: "btn-ghost", onclick: close, "Close" }
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Channel right-click menu + invite link
+// ============================================================================
+
+/// The right-click context menu on a rail channel. A transparent full-viewport
+/// scrim (click anywhere to dismiss) with a small menu anchored at the cursor. Its
+/// one action builds a `harmony://join/…` invite link (channel + our own address)
+/// and opens the share modal. Holds ZERO protocol logic — the link is a pure
+/// bundling of the inputs `join_channel` already takes.
+#[component]
+fn ChannelMenuOverlay() -> Element {
+    let ui = use_context::<Ui>();
+    let Some(menu) = ui.channel_menu.read().clone() else {
+        return rsx! {};
+    };
+    let close = move |_| ui.channel_menu.clone().set(None);
+
+    rsx! {
+        div { class: "context-menu-scrim", onclick: close, oncontextmenu: move |e| { e.prevent_default(); ui.channel_menu.clone().set(None); },
+            div {
+                class: "context-menu",
+                style: "left: {menu.x}px; top: {menu.y}px",
+                onclick: move |e| e.stop_propagation(),
+                div { class: "context-menu-label", "# {menu.channel.0}" }
+                button {
+                    class: "context-menu-item",
+                    onclick: move |_| {
+                        let Some(session) = ui.session.peek().clone() else {
+                            return;
+                        };
+                        let channel = menu.channel.clone();
+                        match invite::encode(&invite::Invite {
+                            channel: channel.clone(),
+                            inviter: session.local_addr,
+                        }) {
+                            Ok(link) => ui.invite.clone().set(Some(InvitePrompt { channel, link })),
+                            Err(e) => tracing::warn!("could not encode invite: {e}"),
+                        }
+                        ui.channel_menu.clone().set(None);
+                    },
+                    "Create invite link"
+                }
+            }
+        }
+    }
+}
+
+/// The invite-share modal: shows the generated `harmony://join/…` link with a Copy
+/// button. The recipient pastes it into the Join box to join in one step.
+#[component]
+fn InviteModal() -> Element {
+    let ui = use_context::<Ui>();
+    let Some(prompt) = ui.invite.read().clone() else {
+        return rsx! {};
+    };
+    let mut copied = use_signal(|| false);
+    let close = move |_| ui.invite.clone().set(None);
+    let link = prompt.link.clone();
+
+    rsx! {
+        div { class: "modal-scrim", onclick: close,
+            div { class: "modal", onclick: move |e| e.stop_propagation(),
+                h3 { "Invite to #{prompt.channel.0}" }
+                p { class: "settings-hint",
+                    "Share this link. Anyone with it can join the channel; you must be online when they redeem it."
+                }
+                div { class: "connstr",
+                    input { r#type: "text", readonly: true, value: "{prompt.link}" }
+                    button {
+                        class: "btn-ghost",
+                        onclick: move |_| {
+                            let value = link.clone();
+                            copied.set(true);
+                            spawn(async move {
+                                let js = format!("navigator.clipboard.writeText({value:?})");
+                                let _ = document::eval(&js).await;
+                            });
+                        },
+                        "Copy"
+                    }
+                    if copied() {
+                        span { class: "copied", "copied" }
+                    }
                 }
                 div { class: "modal-actions",
                     button { class: "btn-ghost", onclick: close, "Close" }

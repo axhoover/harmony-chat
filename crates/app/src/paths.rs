@@ -65,6 +65,13 @@ pub fn settings_path() -> Option<PathBuf> {
     data_dir().map(|dir| dir.join("settings.json"))
 }
 
+/// The user's custom stylesheet path. UI-only (display): the contents are layered
+/// over the bundled theme at render time and never touch the protocol store. Kept
+/// in its own file rather than `settings.json` because a stylesheet can be large.
+pub fn custom_css_path() -> Option<PathBuf> {
+    data_dir().map(|dir| dir.join("custom.css"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

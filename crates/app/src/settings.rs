@@ -19,9 +19,12 @@ pub const DEFAULT_TTL_MS: u64 = 3 * 24 * 60 * 60 * 1000;
 /// Default local message colour (the dark-purple accent).
 pub const DEFAULT_COLOR: &str = "#6D28D9";
 
-/// Which palette the UI renders. `System` is accepted but currently behaves like
-/// `Dark` — auto-detecting the OS theme is explicitly out of scope this
-/// milestone (TODO).
+/// Which palette the UI renders. `System` follows the OS light/dark appearance
+/// live: it maps to a distinct `data-theme="system"` whose CSS variables are
+/// driven by the webview's own `prefers-color-scheme` media query (see
+/// `assets/main.css`), so flipping the OS appearance updates the UI without a
+/// restart. When the platform cannot report an appearance, `system` falls back to
+/// the dark palette.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Theme {
@@ -31,12 +34,14 @@ pub enum Theme {
 }
 
 impl Theme {
-    /// The concrete `data-theme` attribute value to put on the root element.
-    /// `System` resolves to `dark` for now (see the type note).
+    /// The concrete `data-theme` attribute value to put on the root element. Each
+    /// variant maps to its own attribute; `system` is resolved to a concrete
+    /// palette in CSS via `prefers-color-scheme` rather than here.
     pub fn data_attr(self) -> &'static str {
         match self {
             Theme::Light => "light",
-            Theme::Dark | Theme::System => "dark",
+            Theme::Dark => "dark",
+            Theme::System => "system",
         }
     }
 
@@ -76,16 +81,21 @@ pub struct Settings {
     pub message_color: String,
     /// Short free-text status, broadcast with our profile (may be empty).
     pub status: String,
+    /// Whether the user's custom stylesheet (stored separately at
+    /// [`crate::paths::custom_css_path`]) is layered over the bundled theme. The CSS
+    /// text itself is NOT kept here — only this on/off switch.
+    pub custom_css_enabled: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            theme: Theme::Dark,
+            theme: Theme::System,
             ttl_ms: DEFAULT_TTL_MS,
             display_name: String::new(),
             message_color: DEFAULT_COLOR.to_string(),
             status: String::new(),
+            custom_css_enabled: false,
         }
     }
 }
@@ -127,6 +137,40 @@ pub fn save(path: impl AsRef<Path>, settings: &Settings) -> Result<(), SettingsE
     Ok(())
 }
 
+/// Load the user's custom stylesheet from `path`. Total: a missing or unreadable
+/// file (or non-UTF-8 contents) yields an empty string rather than an error — a
+/// stylesheet is never worth failing over, and "no custom CSS" is the safe default.
+pub fn load_custom_css(path: impl AsRef<Path>) -> String {
+    std::fs::read_to_string(path.as_ref()).unwrap_or_default()
+}
+
+/// Save the user's custom stylesheet to `path` atomically (temp file + rename),
+/// creating the parent directory if needed — same durability as [`save`].
+pub fn save_custom_css(path: impl AsRef<Path>, css: &str) -> Result<(), SettingsError> {
+    let path = path.as_ref();
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = std::path::PathBuf::from(tmp);
+    std::fs::write(&tmp, css.as_bytes())?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// Remove the user's custom stylesheet file. Idempotent: a missing file is a
+/// success (the end state — no custom CSS — is what we want either way).
+pub fn clear_custom_css(path: impl AsRef<Path>) -> Result<(), SettingsError> {
+    match std::fs::remove_file(path.as_ref()) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(SettingsError::Io(e)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -138,7 +182,7 @@ mod tests {
         let path = dir.path().join("nope/settings.json");
         let s = load(&path);
         assert_eq!(s, Settings::default());
-        assert_eq!(s.theme, Theme::Dark);
+        assert_eq!(s.theme, Theme::System);
         assert_eq!(s.ttl_ms, DEFAULT_TTL_MS);
         assert_eq!(s.message_color, DEFAULT_COLOR);
         assert!(s.display_name.is_empty());
@@ -154,9 +198,27 @@ mod tests {
             display_name: "alice".to_string(),
             message_color: "#abcdef".to_string(),
             status: "away".to_string(),
+            custom_css_enabled: true,
         };
         save(&path, &original).expect("save");
         assert_eq!(load(&path), original);
+    }
+
+    #[test]
+    fn custom_css_round_trips_and_clears() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("nested/custom.css");
+        // Absent file -> empty (the safe default), never an error.
+        assert_eq!(load_custom_css(&path), "");
+
+        let css = ".feed { background: #123456 }\n";
+        save_custom_css(&path, css).expect("save css");
+        assert_eq!(load_custom_css(&path), css);
+
+        clear_custom_css(&path).expect("clear css");
+        assert_eq!(load_custom_css(&path), "");
+        // Clearing an already-absent file is a no-op success.
+        clear_custom_css(&path).expect("clear is idempotent");
     }
 
     #[test]
@@ -175,13 +237,14 @@ mod tests {
         let s = load(&path);
         assert_eq!(s.display_name, "bob");
         assert_eq!(s.ttl_ms, DEFAULT_TTL_MS); // missing -> default
-        assert_eq!(s.theme, Theme::Dark);
+        assert_eq!(s.theme, Theme::System);
     }
 
     #[test]
     fn theme_data_attr() {
         assert_eq!(Theme::Dark.data_attr(), "dark");
         assert_eq!(Theme::Light.data_attr(), "light");
-        assert_eq!(Theme::System.data_attr(), "dark");
+        // `system` is a distinct attribute; CSS resolves it via prefers-color-scheme.
+        assert_eq!(Theme::System.data_attr(), "system");
     }
 }

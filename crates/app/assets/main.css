@@ -1,9 +1,15 @@
 /* harmony-chat — Discord layout, Aether restraint, dark by default.
    Palette lives in CSS custom properties so it is tweakable and theme-swappable
-   via a `data-theme` attribute on the root (see crate settings::Theme). */
+   via a `data-theme` attribute on the root (see crate settings::Theme).
+
+   Three themes: `dark`, `light`, and `system`. `system` follows the OS appearance
+   live via the webview's `prefers-color-scheme` media query — it defaults to the
+   dark palette (so an unknown/undeterminable appearance stays dark, the historical
+   fallback) and switches to the light palette only when the OS reports light. */
 
 :root,
-[data-theme="dark"] {
+[data-theme="dark"],
+[data-theme="system"] {
   --bg: #0e0e11;
   --surface: #16161a;
   --surface-2: #1d1d22;
@@ -27,6 +33,22 @@
   --accent-pressed: #5b21b6;
   --accent-soft: rgba(109, 40, 217, 0.15);
   --danger: #d33;
+}
+
+/* System theme, light OS appearance: mirror the explicit light palette. */
+@media (prefers-color-scheme: light) {
+  [data-theme="system"] {
+    --bg: #fafafb;
+    --surface: #ffffff;
+    --surface-2: #f1f1f4;
+    --border: #e6e6ea;
+    --text: #1a1a1f;
+    --text-muted: #6b6b76;
+    --accent: #6d28d9;
+    --accent-pressed: #5b21b6;
+    --accent-soft: rgba(109, 40, 217, 0.15);
+    --danger: #d33;
+  }
 }
 
 * {
@@ -674,6 +696,46 @@ select:focus {
   z-index: 50;
 }
 
+/* Right-click channel menu: a transparent click-away layer + a small floating
+   menu anchored at the cursor (positioned inline via left/top). */
+.context-menu-scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+}
+
+.context-menu {
+  position: fixed;
+  min-width: 180px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 6px;
+  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.45);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.context-menu-label {
+  padding: 6px 10px;
+  font-size: 12px;
+  color: var(--text-muted);
+  border-bottom: 1px solid var(--border);
+  margin-bottom: 4px;
+}
+
+.context-menu-item {
+  text-align: left;
+  padding: 8px 10px;
+  border-radius: 6px;
+  color: var(--text);
+}
+
+.context-menu-item:hover {
+  background: var(--surface-2);
+}
+
 .modal {
   background: var(--surface);
   border: 1px solid var(--border);
@@ -800,6 +862,14 @@ select:focus {
 
 .avatar-picker-actions {
   display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+/* Custom-CSS action buttons: wrap onto multiple rows on a narrow panel. */
+.css-actions {
+  display: flex;
+  flex-wrap: wrap;
   gap: 8px;
   align-items: center;
 }
