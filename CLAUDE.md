@@ -82,9 +82,15 @@ plain `Content::Text`; we reinterpret that text only when rendering.
   - Images: alt text only, NO fetch, no image node.
   - Emoji `:shortcode:` substitution happens ONLY in text runs, never inside inline
     code or code blocks.
+- **Links display shortened, target full.** A bare `http(s)://…` url in prose is
+  auto-linkified (at a word boundary, never inside code or an existing link); any
+  link whose visible text IS its url (autolink / `[url](url)`) displays as `host/…`
+  but still opens the full url (shown on hover via `title`). Custom `[label](url)`
+  text is left untouched.
 - Headings render as BOLD inline text (no large block heading) to protect chat
-  layout. Tables / tasklists / footnotes / bare-URL autolinking are OUT of scope
-  (see DEFERRED.md).
+  layout. Soft line breaks render as real newlines (chat preserves Shift+Enter
+  newlines; the composer is a `textarea` where Enter sends, Shift+Enter inserts a
+  newline). Tables / tasklists / footnotes are OUT of scope (see DEFERRED.md).
 
 ## Commit-conflict resolver (`harmony-relay`, milestone 1)
 Only COMMITS conflict (add_member / remove_member / self_update each advance the

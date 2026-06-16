@@ -95,6 +95,9 @@ fn render_inline(inline: &Inline) -> Element {
                 span {
                     class: "md-link",
                     role: "link",
+                    // Hover shows the full destination even when the display is
+                    // shortened to `host/…`.
+                    title: "{href}",
                     onclick: move |_| {
                         // Open in the system default handler; the webview never
                         // navigates (this is a span, not an <a href>). No panic.
@@ -106,8 +109,10 @@ fn render_inline(inline: &Inline) -> Element {
                 }
             }
         }
-        // CommonMark soft break: a space. Hard break: a real line break.
-        Inline::SoftBreak => rsx! { " " },
+        // Render both breaks as a real line break: chat users expect their newlines
+        // (typed with Shift+Enter) preserved, not collapsed to a space. `.md-p` is
+        // `white-space: pre-wrap`, so a literal newline wraps the line.
+        Inline::SoftBreak => rsx! { "\n" },
         Inline::HardBreak => rsx! { br {} },
     }
 }

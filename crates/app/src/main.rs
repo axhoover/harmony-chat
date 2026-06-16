@@ -915,18 +915,29 @@ fn Composer(channel: ChannelId) -> Element {
         });
     });
 
+    // Grow the textarea with its content (newline count), capped so it never eats
+    // the feed. A rough line count is enough; wrapped long lines aren't measured.
+    let rows = draft.read().split('\n').count().clamp(1, 6);
+
     rsx! {
         div { class: "composer",
-            input {
-                r#type: "text",
-                placeholder: "Message #{channel.0}",
+            textarea {
+                class: "composer-input",
+                placeholder: "Message #{channel.0}  (Shift+Enter for a new line)",
                 value: "{draft}",
+                rows: "{rows}",
                 autocomplete: "off",
                 "autocorrect": "off",
                 "autocapitalize": "off",
                 spellcheck: false,
                 oninput: move |e| draft.set(e.value()),
-                onkeydown: move |e| if e.key() == Key::Enter { send.call(()); },
+                onkeydown: move |e| {
+                    // Enter sends; Shift+Enter inserts a newline (default action).
+                    if e.key() == Key::Enter && !e.modifiers().shift() {
+                        e.prevent_default();
+                        send.call(());
+                    }
+                },
             }
             button { class: "btn-accent", onclick: move |_| send.call(()), "Send" }
         }

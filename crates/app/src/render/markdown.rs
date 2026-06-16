@@ -219,13 +219,18 @@ fn frame_kind_for(tag: &Tag) -> FrameKind {
     }
 }
 
-/// A `Text` event: emoji-substitute into inline nodes, UNLESS the innermost frame
-/// is a code block or image-alt (which collect verbatim text).
+/// A `Text` event: scan into inline nodes (emoji substitution + bare-URL
+/// autolinking), UNLESS the innermost frame is a code block or image-alt (which
+/// collect verbatim text). Bare-URL autolinking is suppressed inside an existing
+/// link so we never nest a link inside a link.
 fn on_text(stack: &mut [Frame], s: &str) {
+    let in_link = stack
+        .iter()
+        .any(|f| matches!(f.kind, FrameKind::Link { .. }));
     if let Some(top) = stack.last_mut() {
         match top.kind {
             FrameKind::CodeBlock { .. } | FrameKind::Image => top.text.push_str(s),
-            _ => substitute_emoji(s, &mut top.inlines),
+            _ => scan_text_run(s, &mut top.inlines, !in_link),
         }
     }
 }
@@ -279,10 +284,13 @@ fn close_top(stack: &mut Vec<Frame>) {
         FrameKind::Emphasis => parent.inlines.push(Inline::Emphasis(top.inlines)),
         FrameKind::Strike => parent.inlines.push(Inline::Strike(top.inlines)),
         FrameKind::Link { href } => match href {
-            Some(href) => parent.inlines.push(Inline::Link {
-                href,
-                children: top.inlines,
-            }),
+            Some(href) => {
+                // If the visible text is just the url itself (an `<autolink>` or a
+                // `[url](url)`), shorten the display to `host/…` while keeping the
+                // full href as the target.
+                let children = shorten_if_bare(&href, top.inlines);
+                parent.inlines.push(Inline::Link { href, children });
+            }
             // Dropped scheme: degrade to the link text as plain inlines.
             None => parent.inlines.extend(top.inlines),
         },
@@ -345,18 +353,79 @@ fn sanitize_href(url: &str) -> Option<String> {
 }
 
 // ----------------------------------------------------------------------------
-// Emoji shortcode substitution
+// Bare-URL shortening
 // ----------------------------------------------------------------------------
 
-/// Scan a text run and emit interleaved [`Inline::Text`] / [`Inline::Emoji`] nodes,
-/// substituting `:shortcode:` tokens (charset `[a-z0-9_+-]`, covering `:+1:` /
-/// `:-1:`) via [`emojis::get_by_shortcode`]. Unknown shortcodes and lone/ambiguous
-/// colons (`:)`, `http://`) pass through literally.
-fn substitute_emoji(input: &str, out: &mut Vec<Inline>) {
+/// If the link's visible content is exactly its url (a single `Text` equal to the
+/// href — i.e. an `<autolink>` or `[url](url)`), replace it with a shortened
+/// `host/…` display. Otherwise keep the author's label untouched.
+fn shorten_if_bare(href: &str, children: Vec<Inline>) -> Vec<Inline> {
+    if let [Inline::Text(text)] = children.as_slice() {
+        if text == href {
+            return vec![Inline::Text(shorten_url(href))];
+        }
+    }
+    children
+}
+
+/// Compact a url for display: `host` (sans a leading `www.`), plus `/…` when there
+/// is any path/query/fragment. `mailto:` shows the bare address. Used both for
+/// autolinked bare urls and for `<url>` / `[url](url)` links.
+fn shorten_url(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once(':') else {
+        return url.to_string();
+    };
+    if scheme.eq_ignore_ascii_case("mailto") {
+        return rest.to_string();
+    }
+    let after = rest.strip_prefix("//").unwrap_or(rest);
+    let host_end = after.find(['/', '?', '#']).unwrap_or(after.len());
+    let host = after[..host_end]
+        .strip_prefix("www.")
+        .unwrap_or(&after[..host_end]);
+    let tail = &after[host_end..];
+    if tail.is_empty() || tail == "/" {
+        host.to_string()
+    } else {
+        format!("{host}/…")
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Text-run scan: emoji shortcodes + bare-URL autolinking
+// ----------------------------------------------------------------------------
+
+/// Scan a text run into inline nodes:
+/// - `:shortcode:` tokens (charset `[a-z0-9_+-]`, covering `:+1:` / `:-1:`) become
+///   [`Inline::Emoji`] via [`emojis::get_by_shortcode`]; unknown shortcodes and
+///   lone/ambiguous colons (`:)`) pass through literally.
+/// - When `linkify` is set, a bare `http(s)://…` url at a word boundary becomes an
+///   [`Inline::Link`] (full url as the target, shortened `host/…` as the display).
+///   `linkify` is off inside an existing link so links never nest.
+fn scan_text_run(input: &str, out: &mut Vec<Inline>, linkify: bool) {
     let chars: Vec<char> = input.chars().collect();
     let mut text = String::new();
     let mut i = 0;
     while i < chars.len() {
+        // Bare-URL autolink, only at a word boundary (so we don't glue onto a
+        // preceding word like `xhttp://…`).
+        let boundary = i == 0 || !chars[i - 1].is_alphanumeric();
+        if linkify && boundary {
+            if let Some(len) = url_at(&chars, i) {
+                if !text.is_empty() {
+                    out.push(Inline::Text(std::mem::take(&mut text)));
+                }
+                let url: String = chars[i..i + len].iter().collect();
+                let display = shorten_url(&url);
+                out.push(Inline::Link {
+                    href: url,
+                    children: vec![Inline::Text(display)],
+                });
+                i += len;
+                continue;
+            }
+        }
+
         if chars[i] == ':' {
             // Try to read a shortcode: `:` token `:`.
             let mut j = i + 1;
@@ -390,6 +459,58 @@ fn substitute_emoji(input: &str, out: &mut Vec<Inline>) {
 
 fn is_shortcode_char(c: char) -> bool {
     matches!(c, 'a'..='z' | '0'..='9' | '_' | '+' | '-')
+}
+
+/// If a bare `http://` / `https://` url starts at `chars[i]`, return its length in
+/// chars; else `None`. The url runs to the next whitespace or delimiter, with
+/// trailing sentence punctuation trimmed back (so `(see https://e.com/a).` keeps
+/// the trailing `).` out of the link). Requires at least one host char after the
+/// scheme.
+fn url_at(chars: &[char], i: usize) -> Option<usize> {
+    let rest = &chars[i..];
+    let scheme = if slice_starts_with_ci(rest, "https://") {
+        8
+    } else if slice_starts_with_ci(rest, "http://") {
+        7
+    } else {
+        return None;
+    };
+    let host_start = i + scheme;
+    let mut end = host_start;
+    while end < chars.len() && !chars[end].is_whitespace() && !is_url_delimiter(chars[end]) {
+        end += 1;
+    }
+    // Trim trailing punctuation that reads as prose, not part of the url.
+    while end > host_start && is_url_trailing_trim(chars[end - 1]) {
+        end -= 1;
+    }
+    if end > host_start {
+        Some(end - host_start + scheme)
+    } else {
+        None
+    }
+}
+
+/// Characters that always terminate a bare url (never part of it).
+fn is_url_delimiter(c: char) -> bool {
+    matches!(c, '<' | '>' | '"' | '`' | '\\' | '{' | '}' | '|' | '^')
+}
+
+/// Trailing characters trimmed off a bare url (more likely prose punctuation).
+fn is_url_trailing_trim(c: char) -> bool {
+    matches!(
+        c,
+        '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '}' | '\'' | '"'
+    )
+}
+
+/// ASCII-case-insensitive prefix test for a `char` slice.
+fn slice_starts_with_ci(s: &[char], pat: &str) -> bool {
+    let mut it = s.iter();
+    pat.chars().all(|pc| match it.next() {
+        Some(c) => c.eq_ignore_ascii_case(&pc),
+        None => false,
+    })
 }
 
 #[cfg(test)]
@@ -512,6 +633,74 @@ mod tests {
                 "{url} should degrade to plain text",
             );
         }
+    }
+
+    // A custom label is preserved; a url-as-label / autolink is shortened.
+    #[test]
+    fn link_display_shortening() {
+        // Explicit label untouched.
+        assert_eq!(
+            para("[my site](https://github.com/a/b)"),
+            vec![Inline::Link {
+                href: "https://github.com/a/b".into(),
+                children: vec![Inline::Text("my site".into())],
+            }]
+        );
+        // `<autolink>` shows shortened host/… but targets the full url.
+        assert_eq!(
+            para("<https://github.com/a/b?x=1>"),
+            vec![Inline::Link {
+                href: "https://github.com/a/b?x=1".into(),
+                children: vec![Inline::Text("github.com/…".into())],
+            }]
+        );
+        // Bare host, no path -> just the host (www. stripped).
+        assert_eq!(shorten_url("https://www.example.com"), "example.com");
+        assert_eq!(shorten_url("https://example.com/"), "example.com");
+        assert_eq!(shorten_url("https://example.com/a/b"), "example.com/…");
+        assert_eq!(shorten_url("mailto:a@b.com"), "a@b.com");
+    }
+
+    // A bare url in prose becomes a clickable, shortened link; the full url is the
+    // target. Trailing prose punctuation stays out of the link.
+    #[test]
+    fn bare_url_autolinking() {
+        let inlines = para("see https://github.com/a/b, ok");
+        assert_eq!(
+            inlines,
+            vec![
+                Inline::Text("see ".into()),
+                Inline::Link {
+                    href: "https://github.com/a/b".into(),
+                    children: vec![Inline::Text("github.com/…".into())],
+                },
+                Inline::Text(", ok".into()),
+            ]
+        );
+        // Not glued onto a preceding word, and only http(s).
+        assert!(para("xhttps://e.com")
+            .iter()
+            .all(|i| matches!(i, Inline::Text(_))));
+        assert_eq!(
+            para("ftp://e.com/x"),
+            vec![Inline::Text("ftp://e.com/x".into())]
+        );
+        // A bare url inside a code span is NOT linkified.
+        assert_eq!(
+            para("`https://e.com`"),
+            vec![Inline::Code("https://e.com".into())]
+        );
+        // A bare url used as an explicit link label does NOT nest a link.
+        assert_eq!(
+            para("[https://e.com](https://e.com/path)"),
+            vec![Inline::Link {
+                href: "https://e.com/path".into(),
+                // Label text equals neither nothing special; it is shortened only
+                // when it equals the href, which it doesn't here, so kept as typed
+                // (and crucially NOT re-linkified into a nested link).
+                children: vec![Inline::Text("https://e.com".into())],
+            }]
+        );
     }
 
     // (6) an image becomes plain alt text — no link, no fetch.
