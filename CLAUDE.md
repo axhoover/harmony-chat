@@ -156,6 +156,58 @@ do not.
   internal channel). `RunnerHandle`: `set_profile_with_avatar`, `refresh_profile`,
   `avatar_bytes(hash)` (the existing 3-arg `set_profile` stays, avatar = None).
 
+## Profile UI (milestone 1B, `harmony-app` + `harmony-runner`)
+The GUI surface for 1A: an own-profile editor (name/status/colour/avatar) and
+click-to-view peer profiles. The GUI holds ZERO protocol logic and never sees a
+`ProfileRecord`.
+
+- **Display-only view-model (the GUI boundary, in `harmony-runner`).**
+  `ProfileView { identity, display_name, status, color, avatar: Option<AvatarImage> }`
+  and `AvatarImage { mime, bytes }` carry render data ONLY — by construction NO
+  signature / version / `updated_ms` / `PeerHint` / transport / iroh / openmls /
+  postcard types. A destructuring test (`view_model_is_display_only`) is the
+  compile-time purity guard. `RawImage { bytes, mime_hint }` is the GUI's staged
+  upload. The avatar BYTES on a `ProfileView` are the endpoint of a fetch/serve
+  (the 1A CORE INVARIANT holds): the GUI renders them as a self-contained base64
+  `data:{mime};base64,…` URI (`app::profile::avatar_data_uri`, pure + golden-tested)
+  so the webview makes no network request and never re-propagates them. No avatar →
+  a fallback circle in the profile colour with the first display-name initial.
+- **App↔runner surface (EXTENDED, not replaced).** Same `RunnerHandle` + single
+  `mpsc::Receiver<EngineEvent>` stream. New handle methods:
+  `set_own_profile(name, status, color, avatar_source: Option<RawImage>)` (the
+  editor; a validation failure returns the core-types typed error for the GUI to
+  render — the caps are NOT re-implemented in the GUI), `profile_view(id)` /
+  `profile_views()` (build the view-model: cached record + any held avatar bytes),
+  and `open_peer_profile(id) -> OpenedProfile { view, refreshing }` (cached view +
+  whether a refresh fired). The view-model events stay the EXISTING
+  `EngineEvent::ProfileUpdated` (text fields) + `AvatarUpdated { identity, hash }`
+  (hash only — the engine never holds bytes, so the GUI rebuilds the view via a
+  read-through). NEW soft event `EngineEvent::ProfileRefreshFailed { identity,
+  reason }` is RUNNER-emitted (the card's "couldn't refresh" affordance), never a
+  hard error.
+- **Avatar tri-state (`set_own_profile`).** `avatar_source: None` KEEPS the current
+  avatar (a text edit must never drop the picture); `Some` replaces it. Internally
+  the `SetProfile` command carries `AvatarChange { Keep | Clear | Set(bytes) }`;
+  `Keep` re-attaches the existing `AvatarRef`, so editing name/colour/status
+  re-signs the same avatar into the bumped record. (The legacy 3-arg `set_profile`
+  is `Clear`; `set_profile_with_avatar` is `Set`.)
+- **PeerHint resolution (no identity↔endpoint map exists — the endpoint key is
+  distinct from the MLS identity).** `open_peer_profile` resolves a provider as the
+  first learned `PeerAddr` of a channel where the target is a member
+  (`first_learned_peer`, pure + unit-tested). The profile responder serves any
+  cached record, so a shared-channel peer is a valid provider; if none is
+  resolvable (offline/unknown) it returns the cached view and fires NO fetch.
+- **Own-avatar re-serve shim (stopgap pending FsStore, DEFERRED.md #24).** The blob
+  store is in-memory, so a restart wipes served avatars. `RunnerConfig.avatar_dir`
+  (the app sets `<data_dir>/avatars`) persists OUR normalized avatar bytes keyed by
+  hex hash on `set_profile`; on startup `restore_own_profile` re-publishes the
+  persisted own record to the profile responder AND re-serves its avatar bytes from
+  disk (typed log + skip if the file is missing or mis-hashes; never panics) so a
+  restarted peer answers pulls for itself before any edit.
+- **Deps (EXACT pins, `harmony-app`).** `rfd =0.17.2` (already in the lock via
+  dioxus-desktop; the native "Choose image…" picker uses only `AsyncFileDialog`),
+  `base64 =0.22.1` (already present; also builds the data URI). Dioxus is `=0.7.9`.
+
 ## Commit-conflict resolver (`harmony-relay`, milestone 1)
 Only COMMITS conflict (add_member / remove_member / self_update each advance the
 MLS epoch, which must be one linear chain). Application/chat messages do NOT

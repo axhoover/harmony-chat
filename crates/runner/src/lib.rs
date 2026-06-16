@@ -182,6 +182,29 @@ fn decode_peer(hint: &PeerHint) -> Option<PeerAddr> {
     postcard::from_bytes(&hint.0).ok()
 }
 
+/// Resolve ONE provider peer for an out-of-band profile pull: the first learned
+/// peer of the first `member_channels` entry that has any. Pure (no I/O), so the
+/// "exactly one provider when resolvable, none otherwise" rule (acceptance #2) is
+/// unit-testable offline. `member_channels` is the caller-filtered set of channels
+/// the target identity is a member of.
+fn first_learned_peer(
+    member_channels: &[ChannelId],
+    peers: &HashMap<ChannelId, Vec<PeerAddr>>,
+) -> Option<PeerAddr> {
+    member_channels
+        .iter()
+        .find_map(|channel| peers.get(channel).and_then(|list| list.first()).cloned())
+}
+
+/// Lowercase hex of a 32-byte hash — the filename our own avatar is persisted under.
+fn hex32(bytes: &[u8; 32]) -> String {
+    let mut s = String::with_capacity(64);
+    for b in bytes {
+        s.push_str(&format!("{b:02x}"));
+    }
+    s
+}
+
 /// Trait alias for the durable stores the engine is generic over, plus the
 /// `Send + 'static` the runner's task needs.
 pub trait RunnerStore:
@@ -220,6 +243,11 @@ pub struct RunnerConfig {
     pub command_buffer: usize,
     /// Depth of the event stream mpsc.
     pub event_buffer: usize,
+    /// Where to persist our OWN normalized avatar bytes, keyed by hex hash, so they
+    /// can be re-served after a restart wipes the in-memory blob store. `None`
+    /// disables the shim (no persistence, no re-serve). STOPGAP pending the durable
+    /// `FsStore` (DEFERRED.md #24); see [`LoopState::reserve_own_avatar`].
+    pub avatar_dir: Option<std::path::PathBuf>,
 }
 
 impl Default for RunnerConfig {
@@ -232,6 +260,7 @@ impl Default for RunnerConfig {
             send_ack_timeout: DEFAULT_SEND_ACK_TIMEOUT,
             command_buffer: DEFAULT_BUFFER,
             event_buffer: DEFAULT_BUFFER,
+            avatar_dir: None,
         }
     }
 }
@@ -255,6 +284,58 @@ pub enum RunnerError {
     NoInviter(ChannelId),
     #[error("avatar image normalization error: {0}")]
     Image(String),
+}
+
+// === Display-only view-model (the GUI boundary, milestone 1B) ===
+//
+// These types are what the GUI sees instead of a `ProfileRecord`. They carry ONLY
+// render-relevant data — there is, by construction, NO signature, version,
+// `updated_ms`, `PeerHint`/`PeerAddr`, or any iroh/openmls/postcard type on them.
+// Acceptance #4 pins this with a destructuring assertion in the tests below; if a
+// protocol field is ever added here, that test stops compiling.
+
+/// Decoded avatar image bytes, ready for the GUI to render (e.g. as a base64 data
+/// URI). The bytes are the endpoint of a fetch/serve — surfacing them here never
+/// puts them back on any propagation path (the 1A CORE INVARIANT).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AvatarImage {
+    pub mime: AvatarMime,
+    pub bytes: Vec<u8>,
+}
+
+/// A peer's (or our own) display profile as the GUI needs it: the render-relevant
+/// slice of a cached `ProfileRecord` plus any locally-held avatar bytes. Pure
+/// display data — see the module note above.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProfileView {
+    pub identity: IdentityId,
+    pub display_name: String,
+    pub status: String,
+    pub color: String,
+    /// The avatar image, present only if we already hold its bytes locally. `None`
+    /// while bytes are absent (never fetched, or a fetch is still in flight); the
+    /// GUI renders the fallback initial circle in that case.
+    pub avatar: Option<AvatarImage>,
+}
+
+/// A raw, untrusted image the GUI staged for the own-profile editor. The runner
+/// normalizes it (decode behind a size guard, downscale, re-encode to PNG) before
+/// serving it as a blob — exactly the 1A path. `mime_hint` is advisory only; the
+/// decoder sniffs the real format.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawImage {
+    pub bytes: Vec<u8>,
+    pub mime_hint: Option<String>,
+}
+
+/// The result of [`RunnerHandle::open_peer_profile`]: the cached [`ProfileView`]
+/// for instant render, plus whether an out-of-band refresh was actually fired
+/// (`true` only when a provider peer was resolvable). The GUI shows a spinner on
+/// the avatar region only while `refreshing` is true.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpenedProfile {
+    pub view: Option<ProfileView>,
+    pub refreshing: bool,
 }
 
 /// Out-of-band envelope carried inside a [`DirectFrame`]'s payload: an opaque
@@ -327,6 +408,17 @@ struct PendingInvite {
     reply: PeerAddr,
 }
 
+/// How a [`Command::SetProfile`] treats the avatar — a tri-state so editing a text
+/// field never silently drops an existing picture. `Keep` re-attaches the current
+/// [`AvatarRef`] (the bytes are already served/persisted); `Clear` removes it;
+/// `Set` normalizes + serves new image bytes. (The engine's record always carries
+/// `Option<AvatarRef>`; this just decides which to sign into the bumped record.)
+enum AvatarChange {
+    Keep,
+    Clear,
+    Set(Vec<u8>),
+}
+
 /// Commands sent from a [`RunnerHandle`] to the engine-owning task.
 enum Command {
     CreateChannel {
@@ -384,7 +476,7 @@ enum Command {
         display_name: String,
         color: String,
         status: String,
-        avatar_image: Option<Vec<u8>>,
+        avatar: AvatarChange,
         reply: oneshot::Sender<Result<(), RunnerError>>,
     },
     /// Pull `identity`'s latest profile record directly from `peer` (out of band
@@ -407,6 +499,24 @@ enum Command {
     /// Read every cached profile (to seed the GUI's name/colour map on start).
     Profiles {
         reply: oneshot::Sender<Vec<ProfileRecord>>,
+    },
+    /// Build the display-only [`ProfileView`] for `identity` (cached record + any
+    /// locally-held avatar bytes), or `None` if we have no record for it.
+    ProfileView {
+        identity: IdentityId,
+        reply: oneshot::Sender<Option<ProfileView>>,
+    },
+    /// Build a [`ProfileView`] for every cached profile (the GUI's initial paint).
+    ProfileViews {
+        reply: oneshot::Sender<Vec<ProfileView>>,
+    },
+    /// Open a peer's profile: return its CACHED [`ProfileView`] immediately AND, if
+    /// a provider peer is resolvable from shared-channel membership, fire exactly
+    /// one out-of-band refresh (record pull + avatar fetch). No resolvable peer ⇒
+    /// return the cached view and perform NO network fetch.
+    OpenPeerProfile {
+        identity: IdentityId,
+        reply: oneshot::Sender<OpenedProfile>,
     },
     /// Re-broadcast a previously-failed message's RETAINED frame (same bytes, so no
     /// new MLS generation and no duplicate id), and re-run send confirmation.
@@ -450,6 +560,13 @@ enum Internal {
     AvatarFetched { hash: [u8; 32], bytes: Vec<u8> },
     /// An avatar fetch for `hash` failed; let the engine surface a diagnostic.
     AvatarFetchFailed { hash: [u8; 32], reason: String },
+    /// A profile-record pull for `identity` failed (provider unreachable, or it held
+    /// no record). Surfaced as a SOFT [`EngineEvent::ProfileRefreshFailed`] so the
+    /// profile card can show a "couldn't refresh" affordance — never a hard error.
+    ProfileRefreshFailed {
+        identity: IdentityId,
+        reason: String,
+    },
 }
 
 /// A cheap, cloneable async handle to a running [`Runner`]. The GUI drives the
@@ -589,7 +706,7 @@ impl RunnerHandle {
             display_name,
             color,
             status,
-            avatar_image: None,
+            avatar: AvatarChange::Clear,
             reply,
         })
         .await?
@@ -610,7 +727,7 @@ impl RunnerHandle {
             display_name,
             color,
             status,
-            avatar_image: Some(avatar_image),
+            avatar: AvatarChange::Set(avatar_image),
             reply,
         })
         .await?
@@ -653,6 +770,66 @@ impl RunnerHandle {
     /// Every cached profile — for seeding the GUI's name/colour map on start.
     pub async fn profiles(&self) -> Result<Vec<ProfileRecord>, RunnerError> {
         self.request(|reply| Command::Profiles { reply }).await
+    }
+
+    /// Set (and broadcast) our own display profile from the GUI's display-only
+    /// inputs, optionally with a raw image to normalize + serve as the avatar. This
+    /// is the milestone-1B own-profile-editor entry point: a validation failure
+    /// returns the core-types typed error (wrapped in [`RunnerError::Engine`]) for
+    /// the GUI to render; the field caps live in `core-types`, never re-implemented
+    /// here. A bad/oversize image returns [`RunnerError::Image`] and changes nothing.
+    ///
+    /// `avatar_source` of `None` KEEPS the current avatar (a text-only edit never
+    /// drops the picture); `Some` replaces it. There is no GUI "remove picture"
+    /// affordance this milestone, so clearing is not exposed here.
+    pub async fn set_own_profile(
+        &self,
+        display_name: String,
+        status: String,
+        color: String,
+        avatar_source: Option<RawImage>,
+    ) -> Result<(), RunnerError> {
+        let avatar = match avatar_source {
+            Some(raw) => AvatarChange::Set(raw.bytes),
+            None => AvatarChange::Keep,
+        };
+        self.request(|reply| Command::SetProfile {
+            display_name,
+            color,
+            status,
+            avatar,
+            reply,
+        })
+        .await?
+    }
+
+    /// The display-only [`ProfileView`] for `identity` (cached record + any avatar
+    /// bytes we hold), or `None` if we have no record. The GUI rebuilds its view on
+    /// each [`EngineEvent::ProfileUpdated`] / [`EngineEvent::AvatarUpdated`].
+    pub async fn profile_view(
+        &self,
+        identity: IdentityId,
+    ) -> Result<Option<ProfileView>, RunnerError> {
+        self.request(|reply| Command::ProfileView { identity, reply })
+            .await
+    }
+
+    /// A [`ProfileView`] for every cached profile — the GUI's initial paint.
+    pub async fn profile_views(&self) -> Result<Vec<ProfileView>, RunnerError> {
+        self.request(|reply| Command::ProfileViews { reply }).await
+    }
+
+    /// Open a peer's profile card: returns the CACHED [`ProfileView`] for instant
+    /// render AND, when a provider peer is resolvable from shared-channel
+    /// membership, fires exactly one out-of-band refresh (the fresh record/avatar
+    /// then arrive as [`EngineEvent`]s). When no peer is resolvable (offline /
+    /// unknown), returns the cached view and performs NO network fetch.
+    pub async fn open_peer_profile(
+        &self,
+        identity: IdentityId,
+    ) -> Result<OpenedProfile, RunnerError> {
+        self.request(|reply| Command::OpenPeerProfile { identity, reply })
+            .await
     }
 
     /// Re-attempt a failed send: re-broadcast its retained frame and re-confirm. A
@@ -741,6 +918,7 @@ impl Runner {
             catch_up_interval: config.catch_up_interval,
             send_ack_timeout: config.send_ack_timeout,
             local_addr: local_addr.clone(),
+            avatar_dir: config.avatar_dir,
         };
 
         let peer: String = local_addr
@@ -809,6 +987,9 @@ struct LoopState {
     catch_up_interval: Duration,
     send_ack_timeout: Duration,
     local_addr: PeerAddr,
+    /// Where our OWN normalized avatar bytes are persisted for cross-restart
+    /// re-serve (see [`Self::reserve_own_avatar`]). `None` disables the shim.
+    avatar_dir: Option<std::path::PathBuf>,
 }
 
 /// Real wall clock as milliseconds since the Unix epoch — the impure time source
@@ -833,6 +1014,13 @@ async fn run_loop<S: RunnerStore>(
 ) {
     let mut ticker = tokio::time::interval(tick_interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    // Restore our own profile to the in-memory transport state a restart wiped:
+    // re-publish the persisted record to the profile responder (so peers can pull it
+    // before any edit) and re-serve its avatar bytes from disk. BEFORE serving any
+    // request. Read the engine synchronously so the await holds no `&Engine` borrow.
+    let own_profile = engine.own_profile();
+    state.restore_own_profile(own_profile).await;
 
     loop {
         tokio::select! {
@@ -939,11 +1127,11 @@ impl LoopState {
                 display_name,
                 color,
                 status,
-                avatar_image,
+                avatar,
                 reply,
             } => {
                 let result = self
-                    .do_set_profile(engine, display_name, color, status, avatar_image)
+                    .do_set_profile(engine, display_name, color, status, avatar)
                     .await;
                 let _ = reply.send(result);
             }
@@ -964,6 +1152,24 @@ impl LoopState {
             }
             Command::Profiles { reply } => {
                 let _ = reply.send(engine.profiles());
+            }
+            Command::ProfileView { identity, reply } => {
+                let record = engine.profile(&identity);
+                let _ = reply.send(self.build_view(record).await);
+            }
+            Command::ProfileViews { reply } => {
+                let records = engine.profiles();
+                let mut views = Vec::with_capacity(records.len());
+                for record in records {
+                    if let Some(view) = self.build_view(Some(record)).await {
+                        views.push(view);
+                    }
+                }
+                let _ = reply.send(views);
+            }
+            Command::OpenPeerProfile { identity, reply } => {
+                let opened = self.do_open_peer_profile(engine, identity).await;
+                let _ = reply.send(opened);
             }
             Command::Resend {
                 channel,
@@ -1155,6 +1361,10 @@ impl LoopState {
                 let step = engine.on_avatar_fetch_failed(hash, reason);
                 self.drain(step).await;
             }
+            Internal::ProfileRefreshFailed { identity, reason } => {
+                // Soft: the cached view stays; the GUI just shows "couldn't refresh".
+                self.drain_events(vec![EngineEvent::ProfileRefreshFailed { identity, reason }]);
+            }
         }
     }
 
@@ -1246,22 +1456,178 @@ impl LoopState {
         display_name: String,
         color: String,
         status: String,
-        avatar_image: Option<Vec<u8>>,
+        avatar: AvatarChange,
     ) -> Result<(), RunnerError> {
-        let avatar = match avatar_image {
-            Some(image) => {
+        let avatar = match avatar {
+            // Re-attach the current ref so a text-only edit never drops the picture.
+            AvatarChange::Keep => engine.own_profile().and_then(|profile| profile.avatar),
+            AvatarChange::Clear => None,
+            AvatarChange::Set(image) => {
                 let (bytes, mime) = normalize_avatar_image(&image)?;
                 let size = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
                 // Serve (and pin) the normalized bytes; the engine only ever sees
                 // the resulting reference — bytes never enter the engine.
-                let hash = self.transport.serve_blob(bytes).await?;
+                let hash = self.transport.serve_blob(bytes.clone()).await?;
+                // Persist the normalized bytes keyed by their content hash, so a
+                // restart can re-serve them after the in-memory blob store is wiped
+                // (stopgap pending FsStore, DEFERRED.md #24). Best-effort: a write
+                // failure is logged, never fatal.
+                self.persist_own_avatar(&hash, &bytes);
                 Some(AvatarRef { hash, size, mime })
             }
-            None => None,
         };
         let step = engine.set_profile(&display_name, &color, &status, avatar, now_ms())?;
         self.drain(step).await;
         Ok(())
+    }
+
+    // === Profile view-model (the GUI boundary) ===
+
+    /// Build the display-only [`ProfileView`] from an already-read cached `record`:
+    /// its render fields plus the avatar BYTES if we hold them locally (read from
+    /// the blob store by hash). `None` if `record` is `None`. The bytes surfaced
+    /// here are the endpoint of a fetch/serve — this never re-propagates them.
+    ///
+    /// Takes the OWNED record (not `&Engine`) on purpose: the loop reads the engine
+    /// synchronously and hands the result here, so this `.await`s without holding a
+    /// `&Engine` borrow across it (which would make the loop future non-`Send`,
+    /// since `Engine` is `Send` but not `Sync`).
+    async fn build_view(&self, record: Option<ProfileRecord>) -> Option<ProfileView> {
+        let record = record?;
+        let avatar = match record.avatar {
+            Some(reference) => {
+                self.transport
+                    .read_blob(reference.hash)
+                    .await
+                    .map(|bytes| AvatarImage {
+                        mime: reference.mime,
+                        bytes,
+                    })
+            }
+            None => None,
+        };
+        Some(ProfileView {
+            identity: record.identity,
+            display_name: record.display_name,
+            status: record.status,
+            color: record.color,
+            avatar,
+        })
+    }
+
+    /// Open a peer's profile: build its cached [`ProfileView`] for instant render,
+    /// then (best-effort) fire exactly one out-of-band refresh if a provider peer is
+    /// resolvable from shared-channel membership. No resolvable peer ⇒ no fetch.
+    async fn do_open_peer_profile<S: RunnerStore>(
+        &mut self,
+        engine: &mut Engine<S>,
+        identity: IdentityId,
+    ) -> OpenedProfile {
+        // Read the cached record synchronously, then resolve a provider: any peer we
+        // have learned on a channel where `identity` is a member. (The transport
+        // endpoint key is distinct from the messaging identity, so we cannot address
+        // the identity directly; but the profile responder serves any cached record,
+        // so a shared-channel peer suffices.)
+        let record = engine.profile(&identity);
+        let member_channels: Vec<ChannelId> = engine
+            .active_channels()
+            .into_iter()
+            .filter(|channel| engine.is_member(channel, &identity))
+            .collect();
+        let refreshing = match first_learned_peer(&member_channels, &self.catch_up_peers) {
+            Some(peer) => {
+                let step = engine.refresh_profile(&identity, encode_peer(&peer));
+                self.drain(step).await;
+                true
+            }
+            None => false,
+        };
+        let view = self.build_view(record).await;
+        OpenedProfile { view, refreshing }
+    }
+
+    // === Own-avatar re-serve shim (stopgap pending FsStore, DEFERRED.md #24) ===
+
+    /// The on-disk path our own normalized avatar bytes for `hash` are persisted at,
+    /// or `None` if no `avatar_dir` is configured.
+    fn own_avatar_path(&self, hash: &[u8; 32]) -> Option<std::path::PathBuf> {
+        self.avatar_dir.as_ref().map(|dir| dir.join(hex32(hash)))
+    }
+
+    /// Persist our own normalized avatar bytes keyed by content hash. Best-effort:
+    /// creates the directory if needed; a failure is logged, never fatal (the blob
+    /// is still served this session — only a later restart would miss it).
+    fn persist_own_avatar(&self, hash: &[u8; 32], bytes: &[u8]) {
+        let Some(path) = self.own_avatar_path(hash) else {
+            return;
+        };
+        if let Some(dir) = path.parent() {
+            if let Err(e) = std::fs::create_dir_all(dir) {
+                tracing::warn!(error = %e, "could not create avatar dir; own avatar will not survive a restart");
+                return;
+            }
+        }
+        if let Err(e) = std::fs::write(&path, bytes) {
+            tracing::warn!(error = %e, "could not persist own avatar; it will not survive a restart");
+        }
+    }
+
+    /// On startup, restore the in-memory transport state a restart wiped for our OWN
+    /// persisted profile: re-publish the record to the profile responder (so peers
+    /// can pull it before we make any edit), then re-serve its avatar bytes from
+    /// disk. Takes the OWNED record (read synchronously) so it does not hold a
+    /// `&Engine` borrow across its `.await`s. A no-op if we have set no profile.
+    async fn restore_own_profile(&self, record: Option<ProfileRecord>) {
+        let Some(record) = record else {
+            return;
+        };
+        match postcard::to_allocvec(&record) {
+            Ok(bytes) => self
+                .transport
+                .publish_profile_record(record.identity.0, bytes),
+            Err(e) => {
+                tracing::warn!(error = %e, "could not re-publish own profile record on startup")
+            }
+        }
+        self.reserve_own_avatar(record.avatar).await;
+    }
+
+    /// On startup, re-serve our own avatar from disk if the (in-memory) blob store
+    /// no longer holds it — so peers can still fetch it after a restart. A no-op if
+    /// we have no avatar, the bytes are already served, or no `avatar_dir` is set.
+    /// Typed log + skip if the file is missing or its bytes do not hash to the ref;
+    /// never panics.
+    ///
+    /// Takes the OWNED [`AvatarRef`] (the caller reads `own_profile()` synchronously)
+    /// so this does not hold a `&Engine` borrow across its `.await`s.
+    async fn reserve_own_avatar(&self, reference: Option<AvatarRef>) {
+        let Some(reference) = reference else {
+            return;
+        };
+        if self.transport.read_blob(reference.hash).await.is_some() {
+            return; // already served this session
+        }
+        let Some(path) = self.own_avatar_path(&reference.hash) else {
+            return;
+        };
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                tracing::warn!(error = %e, path = %path.display(), "own avatar file missing; cannot re-serve (peers will not fetch it until next set_profile)");
+                return;
+            }
+        };
+        match self.transport.serve_blob(bytes).await {
+            Ok(served) if served == reference.hash => {
+                tracing::info!("re-served own avatar from disk after restart");
+            }
+            Ok(_) => {
+                tracing::warn!(
+                    "persisted own avatar bytes do not match the referenced hash; not re-served"
+                );
+            }
+            Err(e) => tracing::warn!(error = %e, "could not re-serve own avatar"),
+        }
     }
 
     /// Dispatch one [`ProfileEffect`]: publish our record to the responder (sync),
@@ -1296,9 +1662,23 @@ impl LoopState {
                                 .await;
                         }
                         Ok(None) => {
-                            tracing::debug!("peer holds no record for the requested identity")
+                            tracing::debug!("peer holds no record for the requested identity");
+                            let _ = internal
+                                .send(Internal::ProfileRefreshFailed {
+                                    identity,
+                                    reason: "peer holds no record".to_string(),
+                                })
+                                .await;
                         }
-                        Err(e) => tracing::warn!(error = %e, "profile pull failed"),
+                        Err(e) => {
+                            tracing::warn!(error = %e, "profile pull failed");
+                            let _ = internal
+                                .send(Internal::ProfileRefreshFailed {
+                                    identity,
+                                    reason: e.to_string(),
+                                })
+                                .await;
+                        }
                     }
                 });
             }
@@ -1839,5 +2219,79 @@ mod tests {
         let huge = vec![0u8; MAX_AVATAR_SOURCE_BYTES + 1];
         let err = normalize_avatar_image(&huge).unwrap_err();
         assert!(matches!(err, RunnerError::Image(_)));
+    }
+
+    /// A dialable-but-fake address for resolution tests (no network).
+    fn addr(seed: u8) -> PeerAddr {
+        PeerAddr {
+            endpoint_pubkey: [seed; 32],
+            direct_addrs: Vec::new(),
+            relay_url: None,
+        }
+    }
+
+    /// Acceptance #2 (pure core): a provider resolves to exactly one peer when the
+    /// target shares a channel that has a learned peer, and to `None` otherwise — so
+    /// `OpenPeerProfile` fires at most one refresh and never spams a fetch when no
+    /// provider is known.
+    #[test]
+    fn first_learned_peer_resolves_one_or_none() {
+        let ch = |s: &str| ChannelId(s.to_string());
+        let mut peers: HashMap<ChannelId, Vec<PeerAddr>> = HashMap::new();
+        peers.insert(ch("general"), vec![addr(1), addr(2)]);
+        peers.insert(ch("random"), vec![addr(3)]);
+
+        // A member channel with peers -> the FIRST of its peers, exactly one.
+        assert_eq!(first_learned_peer(&[ch("general")], &peers), Some(addr(1)));
+        // No member channels -> no provider (no network fetch).
+        assert_eq!(first_learned_peer(&[], &peers), None);
+        // A member channel we have no learned peers for -> no provider.
+        assert_eq!(first_learned_peer(&[ch("empty")], &peers), None);
+        // Falls through to the first member channel that HAS a peer.
+        assert_eq!(
+            first_learned_peer(&[ch("empty"), ch("random")], &peers),
+            Some(addr(3))
+        );
+    }
+
+    #[test]
+    fn hex32_is_lowercase_64_chars() {
+        assert_eq!(
+            hex32(&[0xab; 32]),
+            "abababababababababababababababababababababababababababababababab"
+        );
+        assert_eq!(hex32(&[0u8; 32]).len(), 64);
+    }
+
+    /// Acceptance #4: the GUI-facing view-model carries DISPLAY data only. These
+    /// destructurings name every field exhaustively, so adding a protocol field
+    /// (signature / version / `updated_ms` / a `PeerHint`/transport type) to any of
+    /// them stops this test compiling — a compile-time purity guard.
+    #[test]
+    fn view_model_is_display_only() {
+        let view = ProfileView {
+            identity: IdentityId([0u8; 32]),
+            display_name: String::new(),
+            status: String::new(),
+            color: String::new(),
+            avatar: None,
+        };
+        let ProfileView {
+            identity: _,
+            display_name: _,
+            status: _,
+            color: _,
+            avatar,
+        } = view;
+        if let Some(image) = avatar {
+            let AvatarImage { mime: _, bytes: _ } = image;
+        }
+        let RawImage {
+            bytes: _,
+            mime_hint: _,
+        } = RawImage {
+            bytes: Vec::new(),
+            mime_hint: None,
+        };
     }
 }

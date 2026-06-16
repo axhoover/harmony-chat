@@ -264,6 +264,15 @@ pub enum EngineEvent {
         identity: IdentityId,
         hash: [u8; 32],
     },
+    /// An out-of-band profile-record pull for `identity` could not be fulfilled
+    /// (the provider was unreachable, or held no record). RUNNER-emitted (the
+    /// engine core never originates it): a SOFT signal so a profile card can show a
+    /// "couldn't refresh" affordance while keeping its cached view. NOT a hard
+    /// error — the cached profile is unchanged.
+    ProfileRefreshFailed {
+        identity: IdentityId,
+        reason: String,
+    },
     /// A non-fatal anomaly (a frame for an un-joined channel, a stale commit, an
     /// undecryptable replayed frame). Surfaced rather than silently swallowed.
     Warning(String),

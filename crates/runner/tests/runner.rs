@@ -10,10 +10,10 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use harmony_core_types::{ChannelId, Content, IdentityId};
+use harmony_core_types::{AvatarMime, ChannelId, Content, IdentityId};
 use harmony_engine::{Engine, EngineConfig, EngineEvent};
 use harmony_identity::Keystore;
-use harmony_runner::{Runner, RunnerConfig, RunnerError, RunnerHandle};
+use harmony_runner::{RawImage, Runner, RunnerConfig, RunnerError, RunnerHandle};
 use harmony_store::RedbStore;
 use harmony_transport::{IrohTransport, NetMode};
 use tempfile::TempDir;
@@ -49,6 +49,7 @@ fn runner_config() -> RunnerConfig {
         send_ack_timeout: Duration::from_secs(2),
         command_buffer: 256,
         event_buffer: 1024,
+        avatar_dir: None,
     }
 }
 
@@ -1550,4 +1551,248 @@ async fn profile_and_avatar_pull_round_trip() {
     b.handle.shutdown().await;
     timeout(T, a.join).await.expect("a ended").expect("a clean");
     timeout(T, b.join).await.expect("b ended").expect("b clean");
+}
+
+// =============================================================================
+// PROFILE UI VIEW-MODEL (milestone 1B)
+// =============================================================================
+
+/// Acceptance #1: `set_own_profile` rejects an over-cap name with the core-types
+/// typed error (surfaced for the GUI), while a valid call with an image yields a
+/// ProfileUpdated and a `ProfileView` whose avatar bytes are locally available.
+/// (Own-avatar bytes are already local, so there is no `AvatarUpdated` for self —
+/// availability is observed through the view-model.)
+#[tokio::test]
+async fn set_own_profile_validates_and_yields_a_view() {
+    init_tracing();
+    let a = spawn_peer("alice").await;
+
+    // Over the 64-scalar display-name cap -> the core-types typed error, surfaced.
+    let too_long = "x".repeat(65);
+    let err = timeout(
+        T,
+        a.handle
+            .set_own_profile(too_long, String::new(), "#6d28d9".into(), None),
+    )
+    .await
+    .expect("set timeout")
+    .expect_err("over-cap name must be rejected");
+    assert!(
+        format!("{err}").contains("display name"),
+        "the runner surfaces the core-types validation error, got: {err}"
+    );
+
+    // Valid, WITH an image: a ProfileUpdated for ourselves, and the view-model then
+    // exposes the avatar bytes (served locally — no cross-peer fetch needed).
+    let mut a_events = a.handle.events().expect("a events");
+    let image = make_test_png(160, 120, 11);
+    timeout(
+        T,
+        a.handle.set_own_profile(
+            "alice".into(),
+            "here".into(),
+            "#6d28d9".into(),
+            Some(RawImage {
+                bytes: image,
+                mime_hint: Some("png".into()),
+            }),
+        ),
+    )
+    .await
+    .expect("set timeout")
+    .expect("valid set ok");
+    wait_for(&mut a_events, "own profile updated", |e| {
+        is_profile(e, &a.id, "alice")
+    })
+    .await;
+
+    let view = timeout(T, a.handle.profile_view(a.id.clone()))
+        .await
+        .expect("view timeout")
+        .expect("view ok")
+        .expect("own view present");
+    assert_eq!(view.display_name, "alice");
+    assert_eq!(view.status, "here");
+    let image = view.avatar.expect("own view carries avatar bytes");
+    assert_eq!(image.mime, AvatarMime::Png);
+    assert!(
+        !image.bytes.is_empty(),
+        "the view-model exposes the served avatar bytes"
+    );
+
+    a.handle.shutdown().await;
+    timeout(T, a.join).await.expect("a ended").expect("a clean");
+}
+
+/// Acceptance #2 (over the wire): `open_peer_profile` returns the cached view AND
+/// fires exactly one refresh when a provider is resolvable (B shares our channel
+/// and we learned its address), pulling B's profile; and for a stranger we share
+/// no channel with, it fires NO fetch and returns no cached view.
+#[tokio::test]
+async fn open_peer_profile_refreshes_only_when_resolvable() {
+    init_tracing();
+    let a = spawn_peer("alice").await;
+    let b = spawn_peer("bob").await;
+    let mut a_events = a.handle.events().expect("a events");
+    let mut b_events = b.handle.events().expect("b events");
+    let ch = channel();
+    let a_addr = a.handle.local_peer_addr();
+
+    timeout(T, a.handle.create_channel(ch.clone()))
+        .await
+        .expect("create timeout")
+        .expect("create ok");
+    timeout(T, b.handle.join_channel(ch.clone(), vec![a_addr]))
+        .await
+        .expect("join timeout")
+        .expect("join ok");
+    wait_for(&mut b_events, "B joined", |e| is_joined(e, &ch)).await;
+    // A's add of B finalizes: now B is a member from A's view and A has learned B's
+    // address (from B's key-package envelope) — so B is a resolvable provider.
+    wait_for(&mut a_events, "A finalized B's add", is_finalized).await;
+
+    timeout(
+        T,
+        b.handle
+            .set_own_profile("bob".into(), "yo".into(), "#00bb00".into(), None),
+    )
+    .await
+    .expect("b set timeout")
+    .expect("b set ok");
+
+    // Stranger: we share no channel, so no provider resolves -> no fetch, no view.
+    let stranger = IdentityId([42u8; 32]);
+    let opened = timeout(T, a.handle.open_peer_profile(stranger))
+        .await
+        .expect("open timeout")
+        .expect("open ok");
+    assert!(!opened.refreshing, "no provider for a stranger -> no fetch");
+    assert!(opened.view.is_none(), "no cached view for a stranger");
+
+    // Resolvable: B is a member of our shared channel and we hold its address.
+    let opened = timeout(T, a.handle.open_peer_profile(b.id.clone()))
+        .await
+        .expect("open timeout")
+        .expect("open ok");
+    assert!(
+        opened.refreshing,
+        "B is resolvable -> exactly one refresh fired"
+    );
+    // The direct pull (point-to-point, reliable) delivers B's profile to A.
+    wait_for(&mut a_events, "A learns B via open_peer_profile", |e| {
+        is_profile(e, &b.id, "bob")
+    })
+    .await;
+    let view = timeout(T, a.handle.profile_view(b.id.clone()))
+        .await
+        .expect("view timeout")
+        .expect("view ok")
+        .expect("B view present");
+    assert_eq!(view.display_name, "bob");
+    assert_eq!(view.status, "yo");
+
+    a.handle.shutdown().await;
+    b.handle.shutdown().await;
+    timeout(T, a.join).await.expect("a ended").expect("a clean");
+    timeout(T, b.join).await.expect("b ended").expect("b clean");
+}
+
+/// Acceptance #3: own-avatar re-serve shim. A sets an avatar (persisted to its
+/// `avatar_dir`); after a simulated restart that wipes the in-memory blob store,
+/// the runner re-serves the avatar from disk on launch, so a second peer can still
+/// fetch it and the bytes' BLAKE3 equals the referenced hash.
+#[tokio::test]
+async fn own_avatar_is_reserved_from_disk_after_restart() {
+    init_tracing();
+    let a_dir = tempfile::tempdir().expect("tempdir");
+    let avatars = a_dir.path().join("avatars");
+    let keystore_path = a_dir.path().join("keystore.json");
+    let store_path = a_dir.path().join("store.redb");
+
+    let mut config = runner_config();
+    config.avatar_dir = Some(avatars.clone());
+
+    // First run: set an avatar, capture its ref.
+    let keystore = Keystore::create(&keystore_path, "alice", PASSWORD).expect("create ks");
+    let a_id = keystore.identity();
+    let store = RedbStore::open(&store_path).expect("open store");
+    let engine = Engine::new(keystore, store, engine_config()).expect("engine");
+    let transport = IrohTransport::spawn(NetMode::Local, None)
+        .await
+        .expect("transport");
+    let (handle, join) = Runner::spawn(engine, transport, config.clone());
+
+    let image = make_test_png(220, 180, 23);
+    timeout(
+        T,
+        handle.set_own_profile(
+            "alice".into(),
+            String::new(),
+            "#6d28d9".into(),
+            Some(RawImage {
+                bytes: image,
+                mime_hint: Some("png".into()),
+            }),
+        ),
+    )
+    .await
+    .expect("set timeout")
+    .expect("set ok");
+    let record = timeout(T, handle.profile(a_id.clone()))
+        .await
+        .expect("profile timeout")
+        .expect("profile ok")
+        .expect("record present");
+    let avatar_ref = record.avatar.expect("record carries an avatar ref");
+
+    // Simulate a restart: shut down, then rebuild engine + a FRESH transport (empty
+    // in-memory blob store) from the SAME store + avatar_dir.
+    handle.shutdown().await;
+    timeout(T, join).await.expect("ended").expect("clean");
+    let keystore = Keystore::open(&keystore_path)
+        .expect("reopen ks")
+        .unlock_with_password(PASSWORD)
+        .expect("unlock");
+    let store = RedbStore::open(&store_path).expect("reopen store");
+    let engine = Engine::new(keystore, store, engine_config()).expect("rebuild engine");
+    let transport = IrohTransport::spawn(NetMode::Local, None)
+        .await
+        .expect("respawn transport");
+    let a_addr = transport.local_peer_addr();
+    let (handle, join) = Runner::spawn(engine, transport, config);
+
+    // A second peer pulls A's profile + avatar; the re-served blob is fetchable.
+    let b = spawn_peer("bob").await;
+    let mut b_events = b.handle.events().expect("b events");
+    timeout(T, b.handle.refresh_profile(a_id.clone(), a_addr))
+        .await
+        .expect("refresh timeout")
+        .expect("refresh ok");
+    let hash = hash_of(
+        &wait_for(&mut b_events, "B fetches A's re-served avatar", |e| {
+            is_avatar(e, &a_id)
+        })
+        .await,
+    );
+    assert_eq!(
+        hash, avatar_ref.hash,
+        "the re-served avatar has the same hash"
+    );
+    let bytes = timeout(T, b.handle.avatar_bytes(hash))
+        .await
+        .expect("bytes timeout")
+        .expect("bytes ok")
+        .expect("avatar bytes present");
+    assert_eq!(
+        blake3::hash(&bytes).as_bytes(),
+        &avatar_ref.hash,
+        "re-served bytes hash to the referenced hash"
+    );
+    assert_eq!(bytes.len() as u32, avatar_ref.size);
+
+    handle.shutdown().await;
+    b.handle.shutdown().await;
+    timeout(T, join).await.expect("a ended").expect("a clean");
+    timeout(T, b.join).await.expect("b ended").expect("b clean");
+    drop(a_dir);
 }

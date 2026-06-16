@@ -31,8 +31,14 @@ serde_json.workspace = true
 directories = "=6.0.0"
 
 # Connection-string codec for manual peer bootstrap: base64(postcard(PeerAddr)).
+# base64 also builds the `data:` URI an avatar <img> renders from.
 base64 = "=0.22.1"
 postcard = { version = "=1.1.3", features = ["use-std"] }
+
+# Native "Choose image…" file dialog for the own-profile avatar picker. Pinned to
+# the version dioxus-desktop already pulls in (no new tree); we use only its async
+# dialog (`AsyncFileDialog`) so the picker never blocks the render thread.
+rfd = "=0.17.2"
 
 # Local-time message timestamps (display only). default-features off keeps it
 # lean; `clock` provides the system timezone.
@@ -42,7 +48,7 @@ chrono = { version = "=0.4.45", default-features = false, features = ["clock"] }
 # which would otherwise block the Dioxus task that polls on the main thread. We
 # run on the renderer's own multi-threaded tokio runtime (see main.rs); this
 # never starts a second runtime.
-tokio = { workspace = true, features = ["rt"] }
+tokio = { workspace = true, features = ["rt", "time"] }
 
 thiserror.workspace = true
 tracing.workspace = true

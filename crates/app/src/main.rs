@@ -37,7 +37,7 @@ use dioxus::prelude::*;
 use harmony_core_types::{ChannelId, Content, IdentityId, Message, MessageId};
 use harmony_engine::{Engine, EngineConfig, EngineEvent};
 use harmony_identity::Keystore;
-use harmony_runner::{Runner, RunnerConfig, RunnerHandle};
+use harmony_runner::{AvatarImage, ProfileView, RawImage, Runner, RunnerConfig, RunnerHandle};
 use harmony_store::RedbStore;
 use harmony_transport::{IrohTransport, NetMode, PeerAddr};
 
@@ -94,14 +94,18 @@ enum Modal {
     AddChannel,
 }
 
-/// A peer's display profile as the UI needs it (the render-relevant slice of a
-/// `ProfileRecord`). Seeded from `RunnerHandle::profiles()` on start and updated
-/// from [`EngineEvent::ProfileUpdated`].
-#[derive(Clone)]
-struct ProfileView {
-    display_name: String,
-    color: String,
-    status: String,
+/// The open click-to-view peer profile card. The card RENDERS from the live
+/// `profiles` map (so it updates in place as `ProfileUpdated` / `AvatarUpdated`
+/// arrive); this just holds whose card it is and the transient refresh state.
+#[derive(Clone, PartialEq)]
+struct ProfileCard {
+    identity: IdentityId,
+    /// A refresh is in flight (a provider was resolvable) — show a spinner on the
+    /// avatar region until a profile/avatar update or a refresh-failure clears it.
+    fetching: bool,
+    /// The last refresh could not be fulfilled (offline / unknown peer). Shows a
+    /// subtle "couldn't refresh" affordance; the cached view is still rendered.
+    refresh_failed: bool,
 }
 
 /// UI delivery state for one of OUR OWN messages. Absent from the map = settled
@@ -134,6 +138,8 @@ struct Ui {
     connections: Signal<HashMap<ChannelId, bool>>,
     show_settings: Signal<bool>,
     modal: Signal<Modal>,
+    /// The open click-to-view peer profile card, if any.
+    profile_card: Signal<Option<ProfileCard>>,
 }
 
 #[component]
@@ -154,6 +160,7 @@ fn App() -> Element {
         connections: use_signal(HashMap::new),
         show_settings: use_signal(|| false),
         modal: use_signal(|| Modal::None),
+        profile_card: use_signal(|| None),
     };
     use_context_provider(|| ui);
 
@@ -251,9 +258,16 @@ async fn build_session(kind: BuildKind, ttl_ms: u64) -> Result<Session, String> 
         .await
         .map_err(|e| format!("transport: {e}"))?;
     let local_addr = transport.local_peer_addr();
+    // Persist our own normalized avatar bytes here so they survive a restart that
+    // wipes the in-memory blob store (the runner re-serves them on launch — stopgap
+    // pending FsStore, DEFERRED.md #24).
+    let runner_config = RunnerConfig {
+        avatar_dir: paths::data_dir().map(|dir| dir.join("avatars")),
+        ..RunnerConfig::default()
+    };
     // The JoinHandle is dropped (it detaches, does NOT abort); the runner stays
     // alive because `handle` lives in the session.
-    let (handle, _join) = Runner::spawn(engine, transport, RunnerConfig::default());
+    let (handle, _join) = Runner::spawn(engine, transport, runner_config);
     Ok(Session {
         handle,
         me,
@@ -293,34 +307,30 @@ async fn run_event_pump(mut ui: Ui, session: Session) {
         ui.channels.set(channels);
     }
 
-    // Seed the profile map from the durable cache (names/colours learned in prior
-    // runs render immediately, before anyone re-announces).
-    if let Ok(profiles) = session.handle.profiles().await {
+    // Seed the profile map from the durable cache (names/colours — and any held
+    // avatar bytes — learned in prior runs render immediately, before anyone
+    // re-announces). The display-only `ProfileView` is the GUI's whole window onto
+    // a profile: no signature/version/transport types reach here.
+    if let Ok(views) = session.handle.profile_views().await {
         let mut map = ui.profiles.write();
-        for p in profiles {
-            map.insert(
-                p.identity,
-                ProfileView {
-                    display_name: p.display_name,
-                    color: p.color,
-                    status: p.status,
-                },
-            );
+        for view in views {
+            map.insert(view.identity.clone(), view);
         }
     }
 
     // Push our own profile from the local UI settings: this persists + announces
     // it to every joined channel so peers learn our chosen name/colour/status.
-    // (The resulting ProfileUpdated for ourselves folds back through the loop.)
+    // `None` KEEPS any existing avatar (a restart/auto-push must not drop the
+    // picture). The resulting ProfileUpdated for ourselves folds back through the loop.
     {
         let settings = ui.settings.peek().clone();
         let name = local_display_name(&settings, &session.username);
         if let Err(e) = session
             .handle
-            .set_profile(name, settings.message_color, settings.status)
+            .set_own_profile(name, settings.status, settings.message_color, None)
             .await
         {
-            tracing::warn!("initial set_profile failed: {e}");
+            tracing::warn!("initial set_own_profile failed: {e}");
         }
     }
 
@@ -403,26 +413,30 @@ async fn run_event_pump(mut ui: Ui, session: Session) {
                 tracing::info!(?channel, target_epoch, "behind detected; catching up");
                 refresh_epoch(ui, &session.handle, &channel).await;
             }
-            EngineEvent::ProfileUpdated {
-                identity,
-                display_name,
-                color,
-                status,
-            } => {
-                ui.profiles.write().insert(
-                    identity,
-                    ProfileView {
-                        display_name,
-                        color,
-                        status,
-                    },
-                );
+            EngineEvent::ProfileUpdated { identity, .. } => {
+                // Rebuild the full display-only view (which folds in any held avatar
+                // bytes) rather than trust the event's text fields alone, so a
+                // name/colour edit never drops a previously-rendered avatar.
+                refresh_profile_view(ui, &session.handle, &identity).await;
+                clear_card_fetching(ui, &identity);
             }
-            // Avatar bytes for a profile are now available in the blob store. The
-            // GUI does not yet render avatars (that is the avatars-UI milestone);
-            // for now we just note it so the wiring is observable via RUST_LOG.
+            // Avatar bytes for a profile are now available locally: rebuild the view
+            // so the held bytes render (and the open card swaps its spinner for the
+            // image in place).
             EngineEvent::AvatarUpdated { identity, .. } => {
-                tracing::debug!(?identity, "avatar bytes available");
+                refresh_profile_view(ui, &session.handle, &identity).await;
+                clear_card_fetching(ui, &identity);
+            }
+            // Soft: an out-of-band refresh could not be fulfilled (offline/unknown
+            // peer). Keep the cached view; the card shows a subtle "couldn't refresh".
+            EngineEvent::ProfileRefreshFailed { identity, reason } => {
+                tracing::debug!(?identity, %reason, "profile refresh failed");
+                if let Some(card) = ui.profile_card.write().as_mut() {
+                    if card.identity == identity {
+                        card.fetching = false;
+                        card.refresh_failed = true;
+                    }
+                }
             }
             EngineEvent::ConnectionChanged { channel, connected } => {
                 ui.connections.write().insert(channel, connected);
@@ -450,6 +464,71 @@ async fn refresh_epoch(mut ui: Ui, handle: &RunnerHandle, channel: &ChannelId) {
     if let Ok(Some(epoch)) = handle.epoch(channel.clone()).await {
         ui.epochs.write().insert(channel.clone(), epoch);
     }
+}
+
+/// Rebuild the display-only [`ProfileView`] for `identity` from the runner and fold
+/// it into the map (best effort). The view includes any locally-held avatar bytes.
+async fn refresh_profile_view(mut ui: Ui, handle: &RunnerHandle, identity: &IdentityId) {
+    if let Ok(Some(view)) = handle.profile_view(identity.clone()).await {
+        ui.profiles.write().insert(identity.clone(), view);
+    }
+}
+
+/// If the open profile card is for `identity`, clear its in-flight refresh state
+/// (a fresh profile/avatar update arrived).
+fn clear_card_fetching(mut ui: Ui, identity: &IdentityId) {
+    if let Some(card) = ui.profile_card.write().as_mut() {
+        if &card.identity == identity {
+            card.fetching = false;
+            card.refresh_failed = false;
+        }
+    }
+}
+
+/// Open the click-to-view profile card for `identity`: show it IMMEDIATELY (the
+/// card renders from the cached `profiles` map), then ask the runner to refresh —
+/// it returns the cached view plus whether a provider was resolvable, so the card
+/// only shows a spinner when a fetch is actually in flight. All protocol work
+/// (resolving a peer, pulling the record/avatar) stays in the runner.
+fn open_profile_card(mut ui: Ui, identity: IdentityId) {
+    ui.profile_card.set(Some(ProfileCard {
+        identity: identity.clone(),
+        fetching: false,
+        refresh_failed: false,
+    }));
+    let Some(session) = ui.session.peek().clone() else {
+        return;
+    };
+    spawn(async move {
+        match session.handle.open_peer_profile(identity.clone()).await {
+            Ok(opened) => {
+                if let Some(view) = opened.view {
+                    ui.profiles.write().insert(identity.clone(), view);
+                }
+                // Reflect whether a refresh is actually in flight (spinner) — but
+                // only if the card is still on this identity.
+                if let Some(card) = ui.profile_card.write().as_mut() {
+                    if card.identity == identity {
+                        card.fetching = opened.refreshing;
+                    }
+                }
+                // Bounded fallback: a refresh that pulls an unchanged record emits
+                // no ProfileUpdated/AvatarUpdated, so events alone could leave the
+                // spinner up forever. Clear it after a grace window if still set —
+                // a real update (success/failure) clears it sooner. This is pure UI
+                // polish; no protocol decision rides on it.
+                if opened.refreshing {
+                    tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+                    if let Some(card) = ui.profile_card.write().as_mut() {
+                        if card.identity == identity {
+                            card.fetching = false;
+                        }
+                    }
+                }
+            }
+            Err(e) => tracing::warn!("open_peer_profile failed: {e}"),
+        }
+    });
 }
 
 /// The DISPLAY order key: wall-clock time first (so the visible HH:MM timestamps
@@ -619,6 +698,9 @@ fn Shell() -> Element {
         if *ui.modal.read() == Modal::AddChannel {
             AddChannelModal {}
         }
+        if ui.profile_card.read().is_some() {
+            ProfileCardPanel {}
+        }
     }
 }
 
@@ -720,13 +802,33 @@ fn conn_indicator(connected: Option<bool>) -> (&'static str, &'static str) {
     }
 }
 
+/// A round avatar: the held image rendered from a self-contained base64 data URI
+/// (the webview makes no network request), or a fallback circle filled with the
+/// profile colour showing the display-name initial when no bytes are held.
+#[component]
+fn AvatarCircle(color: String, initial: char, avatar: Option<AvatarImage>) -> Element {
+    match avatar {
+        Some(image) => {
+            let uri = profile::avatar_data_uri(image.mime, &image.bytes);
+            rsx! { img { class: "avatar avatar-img", src: "{uri}", alt: "avatar" } }
+        }
+        None => rsx! {
+            div { class: "avatar", style: "background:{color}", "{initial}" }
+        },
+    }
+}
+
 /// A header + run of consecutive lines from one author (Discord-style grouping).
 struct Group {
+    /// The author — clicking the header opens their profile card.
+    identity: IdentityId,
     name: String,
     color: String,
     /// The author's status line, if any (shown as a tooltip on the name).
     status: String,
     initial: char,
+    /// The author's avatar bytes if we hold them; `None` renders the initial circle.
+    avatar: Option<AvatarImage>,
     lines: Vec<Line>,
 }
 
@@ -799,30 +901,46 @@ fn Feed() -> Element {
                     div { class: "feed-empty", "No messages yet. Say hello." }
                 }
                 for (i, group) in groups.iter().enumerate() {
-                    div { key: "{i}", class: "msg-group",
-                        div { class: "avatar", style: "background:{group.color}", "{group.initial}" }
-                        div { class: "msg-body",
-                            div { class: "msg-head",
-                                span {
-                                    class: "msg-author",
-                                    style: "color:{group.color}",
-                                    title: "{group.status}",
-                                    "{group.name}"
+                    {
+                        let on_avatar = group.identity.clone();
+                        let on_name = group.identity.clone();
+                        rsx! {
+                            div { key: "{i}", class: "msg-group",
+                                div {
+                                    class: "avatar-click",
+                                    title: "View profile",
+                                    onclick: move |_| open_profile_card(ui, on_avatar.clone()),
+                                    AvatarCircle {
+                                        color: group.color.clone(),
+                                        initial: group.initial,
+                                        avatar: group.avatar.clone(),
+                                    }
                                 }
-                                if !group.status.is_empty() {
-                                    span { class: "msg-status", "{group.status}" }
-                                }
-                                if let Some(line) = group.lines.first() {
-                                    span { class: "msg-time mono", "{line.time}" }
-                                }
-                            }
-                            for line in group.lines.iter() {
-                                MsgLine {
-                                    key: "{line.id.0:?}",
-                                    channel: channel.clone(),
-                                    id: line.id.clone(),
-                                    text: line.text.clone(),
-                                    send: line.send,
+                                div { class: "msg-body",
+                                    div { class: "msg-head",
+                                        span {
+                                            class: "msg-author clickable",
+                                            style: "color:{group.color}",
+                                            title: "{group.status}",
+                                            onclick: move |_| open_profile_card(ui, on_name.clone()),
+                                            "{group.name}"
+                                        }
+                                        if !group.status.is_empty() {
+                                            span { class: "msg-status", "{group.status}" }
+                                        }
+                                        if let Some(line) = group.lines.first() {
+                                            span { class: "msg-time mono", "{line.time}" }
+                                        }
+                                    }
+                                    for line in group.lines.iter() {
+                                        MsgLine {
+                                            key: "{line.id.0:?}",
+                                            channel: channel.clone(),
+                                            id: line.id.clone(),
+                                            text: line.text.clone(),
+                                            send: line.send,
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -963,6 +1081,20 @@ fn SettingsPanel() -> Element {
     let settings = ui.settings.read().clone();
     let conn = connstr::encode(&session.local_addr).unwrap_or_default();
     let mut copied = use_signal(|| false);
+    // A raw image the user chose but has not saved yet (bytes + filename for the
+    // hint). Staged here until "Save picture" sends it through `set_own_profile`.
+    let mut staged_avatar = use_signal(|| None::<RawImage>);
+    let mut staged_name = use_signal(|| None::<String>);
+    // The runner's typed validation error for the profile, rendered inline. The
+    // GUI never re-implements the caps — it just shows what the runner returns.
+    let mut profile_error = use_signal(String::new);
+    // Our own currently-saved avatar (round-tripped back into the profile map), to
+    // preview the live picture next to the editor.
+    let own_avatar = ui
+        .profiles
+        .read()
+        .get(&session.me)
+        .and_then(|p| p.avatar.clone());
 
     // Persist a new settings value: update the signal AND write the JSON file.
     let mut settings_sig = ui.settings;
@@ -978,7 +1110,9 @@ fn SettingsPanel() -> Element {
     // Push the local profile (name/colour/status) onto the wire so peers learn it.
     // Fired on COMMIT (onchange) of a profile field — not per keystroke — so we do
     // not bump our profile version and re-announce on every character. Reads the
-    // latest settings (already updated by the field's oninput -> `apply`).
+    // latest settings (already updated by the field's oninput -> `apply`). `None`
+    // KEEPS the avatar (a text edit must never drop the picture); the runner's
+    // typed validation error (if any) is surfaced inline.
     let push_profile = use_callback(move |_: ()| {
         let current = ui.settings.peek().clone();
         let Some(session) = ui.session.peek().clone() else {
@@ -986,12 +1120,63 @@ fn SettingsPanel() -> Element {
         };
         let name = local_display_name(&current, &session.username);
         spawn(async move {
-            if let Err(e) = session
+            match session
                 .handle
-                .set_profile(name, current.message_color, current.status)
+                .set_own_profile(name, current.status, current.message_color, None)
                 .await
             {
-                tracing::warn!("set_profile failed: {e}");
+                Ok(()) => profile_error.set(String::new()),
+                Err(e) => profile_error.set(format!("{e}")),
+            }
+        });
+    });
+
+    // Open a native file picker, read the chosen image bytes, and stage them. All
+    // errors become UI state (a cleared selection / inline note) — never a panic.
+    let choose_avatar = use_callback(move |_: ()| {
+        spawn(async move {
+            let Some(file) = rfd::AsyncFileDialog::new()
+                .add_filter("Images", &["png", "jpg", "jpeg", "webp", "gif"])
+                .set_title("Choose a profile picture")
+                .pick_file()
+                .await
+            else {
+                return; // user cancelled
+            };
+            let name = file.file_name();
+            let mime_hint = name
+                .rsplit_once('.')
+                .map(|(_, ext)| ext.to_ascii_lowercase());
+            let bytes = file.read().await;
+            staged_name.set(Some(name));
+            staged_avatar.set(Some(RawImage { bytes, mime_hint }));
+            profile_error.set(String::new());
+        });
+    });
+
+    // Save the staged picture: normalize + serve happens in the runner; a typed
+    // error (bad/oversize image, or field caps) is surfaced inline.
+    let save_avatar = use_callback(move |_: ()| {
+        let Some(raw) = staged_avatar.peek().clone() else {
+            return;
+        };
+        let current = ui.settings.peek().clone();
+        let Some(session) = ui.session.peek().clone() else {
+            return;
+        };
+        let name = local_display_name(&current, &session.username);
+        spawn(async move {
+            match session
+                .handle
+                .set_own_profile(name, current.status, current.message_color, Some(raw))
+                .await
+            {
+                Ok(()) => {
+                    staged_avatar.set(None);
+                    staged_name.set(None);
+                    profile_error.set(String::new());
+                }
+                Err(e) => profile_error.set(format!("{e}")),
             }
         });
     });
@@ -1079,12 +1264,49 @@ fn SettingsPanel() -> Element {
                         onchange: move |_| push_profile.call(()),
                     }
                 }
-                div { class: "settings-row disabled",
+                div { class: "settings-row",
                     label {
                         "Profile picture"
-                        span { class: "badge-soon", "coming soon" }
+                        div { class: "settings-hint",
+                            "PNG/JPEG/WebP/GIF; centre-cropped & downscaled to 256², ≤256 KiB."
+                        }
                     }
-                    button { class: "btn-ghost", disabled: true, "Upload…" }
+                    div { class: "avatar-picker",
+                        // Preview the currently-SAVED avatar (round-tripped through the
+                        // profile cache) or the fallback initial circle.
+                        match own_avatar.clone() {
+                            Some(image) => {
+                                let uri = profile::avatar_data_uri(image.mime, &image.bytes);
+                                rsx! { img { class: "avatar-preview avatar-img", src: "{uri}", alt: "avatar" } }
+                            }
+                            None => {
+                                let label = local_display_name(&settings, &session.username);
+                                let initial = profile::avatar_initial(&label, &session.me);
+                                let color = settings.message_color.clone();
+                                rsx! { div { class: "avatar-preview", style: "background:{color}", "{initial}" } }
+                            }
+                        }
+                        div { class: "avatar-picker-actions",
+                            button {
+                                class: "btn-ghost",
+                                onclick: move |_| choose_avatar.call(()),
+                                "Choose image…"
+                            }
+                            if staged_avatar.read().is_some() {
+                                button {
+                                    class: "btn-accent",
+                                    onclick: move |_| save_avatar.call(()),
+                                    "Save picture"
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(name) = staged_name.read().clone() {
+                    div { class: "settings-hint", "Selected (not yet saved): {name}" }
+                }
+                if !profile_error.read().is_empty() {
+                    div { class: "modal-error", "{profile_error}" }
                 }
                 div { class: "settings-row disabled",
                     label {
@@ -1302,6 +1524,74 @@ fn AddChannelModal() -> Element {
 }
 
 // ============================================================================
+// Click-to-view peer profile card
+// ============================================================================
+
+/// The click-to-view profile card. Renders from the live `profiles` map, so it
+/// fills in/updates in place as `ProfileUpdated` / `AvatarUpdated` arrive; shows a
+/// spinner over the avatar only while a refresh is in flight, and a subtle note
+/// when the last refresh could not be fulfilled. Holds ZERO protocol logic.
+#[component]
+fn ProfileCardPanel() -> Element {
+    let ui = use_context::<Ui>();
+    let Some(card) = ui.profile_card.read().clone() else {
+        return rsx! {};
+    };
+    let identity = card.identity.clone();
+    // Display fields from the live view-model, falling back to the deterministic
+    // identity-derived look when we hold no record yet.
+    let view = ui.profiles.read().get(&identity).cloned();
+    let (name, color, status, avatar) = match view {
+        Some(v) => (v.display_name, v.color, v.status, v.avatar),
+        None => (
+            profile::short_label(&identity),
+            profile::color_for_identity(&identity),
+            String::new(),
+            None,
+        ),
+    };
+    let initial = profile::avatar_initial(&name, &identity);
+    let id_label = profile::short_label(&identity);
+    let close = move |_| ui.profile_card.clone().set(None);
+
+    rsx! {
+        div { class: "modal-scrim", onclick: close,
+            div { class: "modal profile-card", onclick: move |e| e.stop_propagation(),
+                div { class: "profile-card-head",
+                    div { class: "card-avatar-wrap",
+                        match avatar {
+                            Some(image) => {
+                                let uri = profile::avatar_data_uri(image.mime, &image.bytes);
+                                rsx! { img { class: "card-avatar avatar-img", src: "{uri}", alt: "avatar" } }
+                            }
+                            None => rsx! {
+                                div { class: "card-avatar", style: "background:{color}", "{initial}" }
+                            },
+                        }
+                        if card.fetching {
+                            div { class: "avatar-spinner", title: "Refreshing…" }
+                        }
+                    }
+                    div { class: "profile-card-id",
+                        div { class: "profile-card-name", style: "color:{color}", "{name}" }
+                        div { class: "profile-card-hash mono", "{id_label}" }
+                    }
+                }
+                if !status.is_empty() {
+                    div { class: "profile-card-status", "{status}" }
+                }
+                if card.refresh_failed {
+                    div { class: "profile-card-note", "Couldn't refresh — showing the last known profile." }
+                }
+                div { class: "modal-actions",
+                    button { class: "btn-ghost", onclick: close, "Close" }
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
 // Pure view helpers
 // ============================================================================
 
@@ -1369,11 +1659,16 @@ fn group_messages(
                 String::new(),
             )
         };
+        // Avatar bytes come from the propagated profile view for ANY author,
+        // including ourselves (own avatar round-trips back through the cache).
+        let avatar = profiles.get(&message.author).and_then(|p| p.avatar.clone());
         groups.push(Group {
+            identity: message.author.clone(),
             initial: profile::avatar_initial(&name, &message.author),
             name,
             color,
             status,
+            avatar,
             lines: vec![line],
         });
         current_author = Some(message.author.clone());
