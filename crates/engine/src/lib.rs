@@ -52,7 +52,9 @@ use harmony_relay::{
     decode_frame, frame_live, frame_relay, resolve_epoch, FrameKind, InboundFrame, Outcome, Relay,
     RelayError, RelayMsg, StoreForwardError, WireError, DEFAULT_TTL_MS,
 };
-use harmony_store::{GroupStateStore, MessageLog, ProfileStore, RelayMarkStore, StoreError};
+use harmony_store::{
+    ChannelPeerStore, GroupStateStore, MessageLog, ProfileStore, RelayMarkStore, StoreError,
+};
 use thiserror::Error;
 
 /// Tunables the host supplies once at construction.
@@ -168,6 +170,11 @@ pub enum EngineEvent {
         channel: ChannelId,
         message: MessageId,
     },
+    /// This client's live connectivity to `channel`'s overlay changed: `connected`
+    /// is true when at least one gossip neighbour is present, false when none are.
+    /// RUNNER-emitted (only the transport shell knows the mesh state); drives the
+    /// per-channel online/offline indicator. NOT per-member presence.
+    ConnectionChanged { channel: ChannelId, connected: bool },
     /// We founded or joined `channel` (it is now active).
     ChannelJoined(ChannelId),
     /// A foreign membership/self-update commit was applied; membership changed.
@@ -325,7 +332,7 @@ pub struct Engine<S> {
 
 impl<S> Engine<S>
 where
-    S: MessageLog + GroupStateStore + RelayMarkStore + ProfileStore,
+    S: MessageLog + GroupStateStore + RelayMarkStore + ProfileStore + ChannelPeerStore,
 {
     /// Build an engine from an unlocked keystore and durable stores.
     ///
@@ -748,6 +755,24 @@ where
         Ok(step)
     }
 
+    /// Persist the runner's learned bootstrap-peers blob for `channel` (opaque
+    /// bytes; the runner postcard-encodes the `PeerAddr`s). A durable pass-through
+    /// only — the engine never interprets transport addressing — so a restarted
+    /// peer (including a founder) can re-dial known members on reconnect.
+    pub fn save_channel_peers(
+        &mut self,
+        channel: &ChannelId,
+        blob: &[u8],
+    ) -> Result<(), EngineError> {
+        self.store.save_peers(channel, blob)?;
+        Ok(())
+    }
+
+    /// Load the persisted learned-peers blob for `channel`, or `None` if none.
+    pub fn channel_peers(&self, channel: &ChannelId) -> Result<Option<Vec<u8>>, EngineError> {
+        Ok(self.store.load_peers(channel)?)
+    }
+
     // === Profile propagation (the signed-record rail) ===
 
     /// Set (and broadcast) our own display profile.
@@ -962,7 +987,14 @@ where
         let action = {
             let active = match self.channels.get_mut(channel) {
                 Some(ChannelEntry::Active(a)) => a,
-                Some(ChannelEntry::Joining(_)) | None => {
+                // Mid-join: we are subscribed to the gossip topic but not yet an MLS
+                // member, so live frames we cannot process are EXPECTED here. Drop
+                // them silently — surfacing a Warning per frame is just noise during
+                // the join window (the Welcome + catch-up bring us current).
+                Some(ChannelEntry::Joining(_)) => return Ok(()),
+                // Not joining at all: more surprising, but still non-fatal. Surface
+                // it (the app logs Warning at debug).
+                None => {
                     step.events.push(EngineEvent::Warning(format!(
                         "dropped a live frame for channel {channel:?} we have not joined"
                     )));

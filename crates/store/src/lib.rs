@@ -122,6 +122,23 @@ pub trait GroupStateStore {
     fn list_channels(&self) -> Result<Vec<ChannelId>, StoreError>;
 }
 
+/// Durable storage for a per-channel **bootstrap-peers** blob, keyed by channel.
+///
+/// The runner persists the dialable addresses (`PeerAddr`s) it has learned for a
+/// channel so a restarted peer — including a founder, which has no join-time
+/// inviter — can re-dial known members and re-form the gossip mesh instead of
+/// waiting to be rediscovered. The blob is opaque here (the runner postcard-encodes
+/// a `Vec<PeerAddr>`); this crate never interprets it, exactly like
+/// [`GroupStateStore`].
+pub trait ChannelPeerStore {
+    /// Persist (overwriting any prior blob) the learned-peers blob for `channel`.
+    /// One atomic write.
+    fn save_peers(&mut self, channel: &ChannelId, blob: &[u8]) -> Result<(), StoreError>;
+
+    /// Load the learned-peers blob for `channel`, or `None` if none was saved.
+    fn load_peers(&self, channel: &ChannelId) -> Result<Option<Vec<u8>>, StoreError>;
+}
+
 /// Durable, last-writer-wins cache of peers' display [`ProfileRecord`]s, keyed by
 /// [`IdentityId`].
 ///
@@ -186,6 +203,10 @@ const RELAY_MARKS: TableDefinition<&str, u64> = TableDefinition::new("relay_mark
 /// Profile cache. Key is the 32-byte [`IdentityId`]; value is a postcard-encoded
 /// [`ProfileRecord`].
 const PROFILES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("profiles");
+/// Per-channel learned bootstrap peers, stored as ONE opaque blob per channel
+/// (the runner postcard-encodes a `Vec<PeerAddr>`). Keyed by channel name; this
+/// crate never interprets the bytes — same boundary discipline as [`GROUP_STATE`].
+const CHANNEL_PEERS: TableDefinition<&str, &[u8]> = TableDefinition::new("channel_peers");
 
 /// A durable store backed by a single redb database file. Implements both
 /// [`MessageLog`] and [`GroupStateStore`] over distinct tables in that file.
@@ -206,6 +227,7 @@ impl RedbStore {
             txn.open_table(GROUP_STATE).map_err(backend)?;
             txn.open_table(RELAY_MARKS).map_err(backend)?;
             txn.open_table(PROFILES).map_err(backend)?;
+            txn.open_table(CHANNEL_PEERS).map_err(backend)?;
         }
         txn.commit().map_err(backend)?;
         Ok(Self { db })
@@ -319,6 +341,27 @@ impl GroupStateStore for RedbStore {
     }
 }
 
+impl ChannelPeerStore for RedbStore {
+    fn save_peers(&mut self, channel: &ChannelId, blob: &[u8]) -> Result<(), StoreError> {
+        let txn = self.db.begin_write().map_err(backend)?;
+        {
+            let mut table = txn.open_table(CHANNEL_PEERS).map_err(backend)?;
+            table.insert(channel.0.as_str(), blob).map_err(backend)?;
+        }
+        txn.commit().map_err(backend)?;
+        Ok(())
+    }
+
+    fn load_peers(&self, channel: &ChannelId) -> Result<Option<Vec<u8>>, StoreError> {
+        let txn = self.db.begin_read().map_err(backend)?;
+        let table = txn.open_table(CHANNEL_PEERS).map_err(backend)?;
+        Ok(table
+            .get(channel.0.as_str())
+            .map_err(backend)?
+            .map(|blob| blob.value().to_vec()))
+    }
+}
+
 impl RelayMarkStore for RedbStore {
     fn save_mark(&mut self, channel: &ChannelId, mark: u64) -> Result<(), StoreError> {
         let txn = self.db.begin_write().map_err(backend)?;
@@ -423,6 +466,7 @@ pub struct MemoryStore {
     group_state: BTreeMap<String, Vec<u8>>,
     relay_marks: BTreeMap<String, u64>,
     profiles: BTreeMap<[u8; 32], ProfileRecord>,
+    channel_peers: BTreeMap<String, Vec<u8>>,
 }
 
 impl MemoryStore {
@@ -482,6 +526,17 @@ impl GroupStateStore for MemoryStore {
             .keys()
             .map(|k| ChannelId(k.clone()))
             .collect())
+    }
+}
+
+impl ChannelPeerStore for MemoryStore {
+    fn save_peers(&mut self, channel: &ChannelId, blob: &[u8]) -> Result<(), StoreError> {
+        self.channel_peers.insert(channel.0.clone(), blob.to_vec());
+        Ok(())
+    }
+
+    fn load_peers(&self, channel: &ChannelId) -> Result<Option<Vec<u8>>, StoreError> {
+        Ok(self.channel_peers.get(&channel.0).cloned())
     }
 }
 

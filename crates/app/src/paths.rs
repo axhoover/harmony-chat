@@ -60,13 +60,6 @@ pub fn endpoint_key_path() -> Option<PathBuf> {
     data_dir().map(|dir| dir.join("endpoint_key"))
 }
 
-/// The per-channel bootstrap-peers sidecar path (UI-adjacent, NOT the protocol
-/// store). Lets the app re-dial a channel's inviter on restart without the user
-/// re-pasting a connection string.
-pub fn peers_path() -> Option<PathBuf> {
-    data_dir().map(|dir| dir.join("peers.json"))
-}
-
 /// The UI-settings JSON path.
 pub fn settings_path() -> Option<PathBuf> {
     data_dir().map(|dir| dir.join("settings.json"))

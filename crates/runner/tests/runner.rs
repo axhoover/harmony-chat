@@ -863,6 +863,112 @@ async fn resend_reattempts_a_failed_message() {
 }
 
 // =============================================================================
+// 3e. FOUNDER RECONNECT + CONNECTION INDICATOR
+// =============================================================================
+
+/// The channel CREATOR reconnects after a restart using ONLY its persisted learned
+/// peers — no bootstrap re-supplied. A founder has no join-time inviter, so before
+/// this fix it dialed nobody on reconnect and was severed. The runner now remembers
+/// every member it learns (here, B, from B's KeyPackage envelope) and re-dials them.
+#[tokio::test]
+async fn founder_reconnects_without_re_passing_peers() {
+    init_tracing();
+    let ch = channel();
+    let a = spawn_peer("alice").await; // the founder
+    let b = spawn_peer("bob").await;
+    let mut a_events = a.handle.events().expect("a events");
+    let mut b_events = b.handle.events().expect("b events");
+    let a_addr = a.handle.local_peer_addr();
+
+    timeout(T, a.handle.create_channel(ch.clone()))
+        .await
+        .expect("create timeout")
+        .expect("create ok");
+    // B joins → A receives B's KeyPackage and persists B's address.
+    timeout(T, b.handle.join_channel(ch.clone(), vec![a_addr]))
+        .await
+        .expect("b join timeout")
+        .expect("b join ok");
+    wait_for(&mut b_events, "B joined (founder-reconnect)", |e| {
+        is_joined(e, &ch)
+    })
+    .await;
+
+    // Exchange both ways so the live mesh is established and B is a known originator.
+    timeout(T, a.handle.send_text(ch.clone(), "a1".to_string()))
+        .await
+        .expect("a1 timeout")
+        .expect("a1 ok");
+    wait_for(&mut b_events, "B got a1", |e| is_text(e, "a1")).await;
+    timeout(T, b.handle.send_text(ch.clone(), "b1".to_string()))
+        .await
+        .expect("b1 timeout")
+        .expect("b1 ok");
+    wait_for(&mut a_events, "A got b1", |e| is_text(e, "b1")).await;
+    drop(a_events);
+
+    // Restart the FOUNDER and reconnect with NO bootstrap — exactly what the app's
+    // run_event_pump does (`join_channel(ch, [])`). The founder must re-dial its
+    // PERSISTED member B; pre-fix this timed out, severed.
+    let a = restart_peer(a).await;
+    let mut a_events = a.handle.events().expect("a2 events");
+    timeout(T, a.handle.join_channel(ch.clone(), Vec::new()))
+        .await
+        .expect("rejoin timeout")
+        .expect("rejoin ok");
+
+    // B sends; the reconnected founder receives it — proving it re-formed the mesh
+    // from persisted peers alone.
+    timeout(T, b.handle.send_text(ch.clone(), "b2".to_string()))
+        .await
+        .expect("b2 timeout")
+        .expect("b2 ok");
+    wait_for(&mut a_events, "founder got b2 after reconnect", |e| {
+        is_text(e, "b2")
+    })
+    .await;
+
+    a.handle.shutdown().await;
+    b.handle.shutdown().await;
+    timeout(T, a.join).await.expect("a ended").expect("a clean");
+    timeout(T, b.join).await.expect("b ended").expect("b clean");
+}
+
+/// Joining a channel that gains a neighbour emits `ConnectionChanged{connected:true}`
+/// — the per-channel online indicator.
+#[tokio::test]
+async fn connection_changed_is_emitted_on_join() {
+    init_tracing();
+    let ch = channel();
+    let a = spawn_peer("alice").await;
+    let b = spawn_peer("bob").await;
+    let mut a_events = a.handle.events().expect("a events");
+    let mut b_events = b.handle.events().expect("b events");
+    let a_addr = a.handle.local_peer_addr();
+
+    timeout(T, a.handle.create_channel(ch.clone()))
+        .await
+        .expect("create timeout")
+        .expect("create ok");
+    timeout(T, b.handle.join_channel(ch.clone(), vec![a_addr]))
+        .await
+        .expect("b join timeout")
+        .expect("b join ok");
+    wait_for(&mut b_events, "B joined (conn)", |e| is_joined(e, &ch)).await;
+
+    // Once the mesh forms, A observes its channel go connected.
+    wait_for(&mut a_events, "A sees connected", |e| {
+        matches!(e, EngineEvent::ConnectionChanged { channel, connected: true } if channel == &ch)
+    })
+    .await;
+
+    a.handle.shutdown().await;
+    b.handle.shutdown().await;
+    timeout(T, a.join).await.expect("a ended").expect("a clean");
+    timeout(T, b.join).await.expect("b ended").expect("b clean");
+}
+
+// =============================================================================
 // 4. CLEAN SHUTDOWN
 // =============================================================================
 

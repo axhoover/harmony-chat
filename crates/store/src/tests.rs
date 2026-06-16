@@ -296,3 +296,43 @@ fn load_state_unknown_channel_is_not_found() {
         other => panic!("expected NotFound, got {other:?}"),
     }
 }
+
+// 6. ChannelPeerStore: opaque per-channel blob round-trips, overwrites, and an
+//    absent channel reads back `None` (no panic), on both backends + reopen.
+#[test]
+fn channel_peers_roundtrip_overwrite_and_absent() {
+    let ch = channel();
+    let other = ChannelId("random".to_string());
+
+    // In-memory backend.
+    let mut mem = MemoryStore::new();
+    assert_eq!(mem.load_peers(&ch).expect("load absent"), None);
+    mem.save_peers(&ch, b"peers-v1").expect("save");
+    assert_eq!(
+        mem.load_peers(&ch).expect("load").as_deref(),
+        Some(&b"peers-v1"[..])
+    );
+    mem.save_peers(&ch, b"peers-v2").expect("overwrite");
+    assert_eq!(
+        mem.load_peers(&ch).expect("load").as_deref(),
+        Some(&b"peers-v2"[..]),
+        "save_peers overwrites the prior blob"
+    );
+    assert_eq!(mem.load_peers(&other).expect("load other"), None);
+
+    // redb backend, persisted across a reopen.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("store.redb");
+    {
+        let mut store = RedbStore::open(&path).expect("open");
+        assert_eq!(store.load_peers(&ch).expect("load absent"), None);
+        store.save_peers(&ch, b"on-disk").expect("save");
+    }
+    let reopened = RedbStore::open(&path).expect("reopen");
+    assert_eq!(
+        reopened.load_peers(&ch).expect("load").as_deref(),
+        Some(&b"on-disk"[..]),
+        "the learned-peers blob survives a restart"
+    );
+    assert_eq!(reopened.load_peers(&other).expect("load other"), None);
+}

@@ -309,6 +309,36 @@ select:focus {
   font-size: 12px;
 }
 
+.topbar-conn {
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+/* Per-channel connection indicator dot (rail + topbar). */
+.conn-dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  margin-right: 6px;
+  flex: 0 0 auto;
+  background: var(--text-muted, #8b8b93);
+}
+
+.conn-dot.online {
+  background: var(--success, #3fb950);
+  box-shadow: 0 0 0 2px rgba(63, 145, 80, 0.18);
+}
+
+.conn-dot.offline {
+  background: var(--danger, #e5534b);
+}
+
+.conn-dot.unknown {
+  background: var(--text-muted, #8b8b93);
+  opacity: 0.5;
+}
+
 /* Center feed */
 .feed-wrap {
   grid-area: feed;

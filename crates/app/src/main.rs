@@ -25,7 +25,6 @@
 mod connstr;
 mod endpoint_key;
 mod paths;
-mod peers;
 mod profile;
 mod settings;
 
@@ -50,8 +49,15 @@ const CSS: Asset = asset!("/assets/main.css");
 fn main() {
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("harmony_app=info,warn")),
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+                // Quiet openmls' internal validation logs (Wrong Epoch etc.) — they
+                // are EXPECTED during the join handshake / concurrent-commit warmup,
+                // and the engine surfaces the meaningful outcome itself. Everything is
+                // overridable via RUST_LOG.
+                tracing_subscriber::EnvFilter::new(
+                    "harmony_app=info,harmony_runner=info,harmony_transport=info,warn,openmls=off",
+                )
+            }),
         )
         .init();
 
@@ -122,6 +128,9 @@ struct Ui {
     profiles: Signal<HashMap<IdentityId, ProfileView>>,
     /// Send status for OUR OWN messages, keyed by id. Absent = settled/normal.
     send_status: Signal<HashMap<MessageId, SendStatus>>,
+    /// Live per-channel connectivity (true = ≥1 connected peer). Drives the
+    /// online/offline indicator. Absent = unknown/connecting.
+    connections: Signal<HashMap<ChannelId, bool>>,
     show_settings: Signal<bool>,
     modal: Signal<Modal>,
 }
@@ -141,6 +150,7 @@ fn App() -> Element {
         epochs: use_signal(HashMap::new),
         profiles: use_signal(HashMap::new),
         send_status: use_signal(HashMap::new),
+        connections: use_signal(HashMap::new),
         show_settings: use_signal(|| false),
         modal: use_signal(|| Modal::None),
     };
@@ -259,18 +269,12 @@ async fn run_event_pump(mut ui: Ui, session: Session) {
     // for reconnect — RE-SUBSCRIBE each one's transport overlay. On restart the
     // engine is revived from the durable store (already a member), but the freshly
     // built transport is subscribed to NOTHING; without re-joining, the peer is
-    // severed (no live frames, no catch-up). `join_channel` takes the reconnect
-    // branch for an existing member: it re-joins the gossip topic and schedules
-    // catch-up, dialing the bootstrap peers we persisted when the channel was first
-    // joined (empty for a channel we founded — others dial in to us).
+    // severed (no live frames, no catch-up). We pass NO bootstrap: the runner owns a
+    // durable per-channel address book of every member it has learned, so it
+    // re-dials them itself — this is what lets even a FOUNDER (no inviter) reconnect.
     if let Ok(channels) = session.handle.channels().await {
-        let book = paths::peers_path().map(peers::load).unwrap_or_default();
         for ch in &channels {
-            if let Err(e) = session
-                .handle
-                .join_channel(ch.clone(), book.peers(ch))
-                .await
-            {
+            if let Err(e) = session.handle.join_channel(ch.clone(), Vec::new()).await {
                 tracing::warn!(channel = ?ch, error = %e, "could not reconnect channel on restart");
             }
             if let Ok(history) = session.handle.history(ch.clone()).await {
@@ -409,10 +413,16 @@ async fn run_event_pump(mut ui: Ui, session: Session) {
                     },
                 );
             }
+            EngineEvent::ConnectionChanged { channel, connected } => {
+                ui.connections.write().insert(channel, connected);
+            }
             EngineEvent::Dropped { channel, reason } => {
                 tracing::warn!(?channel, %reason, "engine dropped a frame");
             }
-            EngineEvent::Warning(warning) => tracing::warn!(%warning, "engine warning"),
+            // `Warning` is the engine's NON-FATAL anomaly channel (un-joined frame,
+            // stale commit, undecryptable replay) — expected churn during join /
+            // warmup. Log at debug so it does not alarm; visible via RUST_LOG.
+            EngineEvent::Warning(warning) => tracing::debug!(%warning, "engine warning"),
         }
     }
 }
@@ -578,6 +588,7 @@ fn Rail() -> Element {
     let ui = use_context::<Ui>();
     let channels = ui.channels.read().clone();
     let selected = ui.selected.read().clone();
+    let connections = ui.connections.read().clone();
 
     rsx! {
         div { class: "rail",
@@ -598,6 +609,7 @@ fn Rail() -> Element {
                     {
                         let is_selected = selected.as_ref() == Some(channel);
                         let this = channel.clone();
+                        let (dot_class, dot_title) = conn_indicator(connections.get(channel).copied());
                         rsx! {
                             button {
                                 key: "{channel.0}",
@@ -606,6 +618,7 @@ fn Rail() -> Element {
                                     ui.selected.clone().set(Some(this.clone()));
                                     ui.show_settings.clone().set(false);
                                 },
+                                span { class: "{dot_class}", title: "{dot_title}" }
                                 span { class: "rail-hash", "#" }
                                 span { "{channel.0}" }
                             }
@@ -629,13 +642,23 @@ fn TopBar() -> Element {
     let epoch = selected
         .as_ref()
         .and_then(|ch| ui.epochs.read().get(ch).copied());
+    let connected = selected
+        .as_ref()
+        .and_then(|ch| ui.connections.read().get(ch).copied());
 
     rsx! {
         div { class: "topbar",
             span { class: "wordmark mono", "harmony" }
             div { class: "topbar-divider" }
             if let Some(channel) = selected {
-                span { class: "topbar-channel", "# {channel.0}" }
+                {
+                    let (dot_class, label) = conn_indicator(connected);
+                    rsx! {
+                        span { class: "{dot_class}" }
+                        span { class: "topbar-channel", "# {channel.0}" }
+                        span { class: "topbar-conn", "{label}" }
+                    }
+                }
                 if let Some(epoch) = epoch {
                     span { class: "topbar-epoch", "epoch {epoch}" }
                 } else {
@@ -645,6 +668,16 @@ fn TopBar() -> Element {
                 span { class: "topbar-epoch", "no channel selected" }
             }
         }
+    }
+}
+
+/// Map a channel's known connectivity to a CSS dot class + human label.
+/// `None` = not yet known (just opened / connecting).
+fn conn_indicator(connected: Option<bool>) -> (&'static str, &'static str) {
+    match connected {
+        Some(true) => ("conn-dot online", "connected"),
+        Some(false) => ("conn-dot offline", "offline"),
+        None => ("conn-dot unknown", "connecting…"),
     }
 }
 
@@ -1107,12 +1140,9 @@ fn AddChannelModal() -> Element {
             };
             match result {
                 Ok(()) => {
-                    // Remember the inviter's address so a later RESTART can reconnect
-                    // this channel without the user re-pasting a connection string
-                    // (see `run_event_pump`). Empty for a founded channel; ignored.
-                    if let Some(path) = paths::peers_path() {
-                        peers::remember(path, &channel, bootstrap);
-                    }
+                    // No peer persistence here: the runner durably remembers every
+                    // member address it learns and re-dials them on reconnect.
+                    let _ = bootstrap;
                     ui.selected.set(Some(channel));
                     ui.show_settings.set(false);
                     ui.modal.set(Modal::None);

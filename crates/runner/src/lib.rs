@@ -93,7 +93,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use harmony_core_types::{ChannelId, IdentityId, Message, MessageId, ProfileRecord};
 use harmony_engine::{Engine, EngineEvent, EngineStep, KeyExchange};
-use harmony_store::{GroupStateStore, MessageLog, ProfileStore, RelayMarkStore};
+use harmony_store::{ChannelPeerStore, GroupStateStore, MessageLog, ProfileStore, RelayMarkStore};
 use harmony_transport::{
     DirectFrame, IncomingFrame, IrohTransport, PeerAddr, Transport, TransportError,
 };
@@ -130,11 +130,17 @@ const DEFAULT_BUFFER: usize = 1024;
 /// Trait alias for the durable stores the engine is generic over, plus the
 /// `Send + 'static` the runner's task needs.
 pub trait RunnerStore:
-    MessageLog + GroupStateStore + RelayMarkStore + ProfileStore + Send + 'static
+    MessageLog + GroupStateStore + RelayMarkStore + ProfileStore + ChannelPeerStore + Send + 'static
 {
 }
 impl<S> RunnerStore for S where
-    S: MessageLog + GroupStateStore + RelayMarkStore + ProfileStore + Send + 'static
+    S: MessageLog
+        + GroupStateStore
+        + RelayMarkStore
+        + ProfileStore
+        + ChannelPeerStore
+        + Send
+        + 'static
 {
 }
 
@@ -869,11 +875,15 @@ impl LoopState {
         let KxEnvelope { from, artifact } = envelope;
         match artifact {
             KxArtifact::KeyPackage { channel, bytes } => {
+                // Remember the newcomer's address so we can re-dial it on a later
+                // reconnect (this is how a founder learns its members).
+                self.learn_peer(engine, &channel, from.clone());
                 // A newcomer wants in. Dedup reconnects and serialize concurrent
                 // invites before issuing any add (see `on_key_package`).
                 self.on_key_package(engine, channel, bytes, from).await;
             }
             KxArtifact::Welcome { channel, bytes } => {
+                self.learn_peer(engine, &channel, from);
                 match engine.join_from_welcome(&channel, &bytes, now_ms()) {
                     Ok(step) => {
                         self.drain(step).await;
@@ -888,9 +898,12 @@ impl LoopState {
                 }
             }
             KxArtifact::CatchUpRequest { channel, frame } => {
-                // A (re)joining peer is pulling history from us. Feed its request
-                // to the engine and send the resulting batch STRAIGHT BACK to it
-                // (not via broadcast), so the answer does not depend on the mesh.
+                // A (re)joining peer is pulling history from us — remember its
+                // (possibly new) address so we can re-dial it later.
+                self.learn_peer(engine, &channel, from.clone());
+                // Feed its request to the engine and send the resulting batch
+                // STRAIGHT BACK to it (not via broadcast), so the answer does not
+                // depend on the mesh.
                 match engine.handle_inbound(&channel, &hint, &frame, now_ms()) {
                     Ok(step) => {
                         self.drain_events(step.events);
@@ -913,7 +926,9 @@ impl LoopState {
                 }
             }
             KxArtifact::CatchUpBatch { channel, frame } => {
-                // The answer to our catch-up: replay it in order through the engine.
+                // The answer to our catch-up came from a member — remember it.
+                self.learn_peer(engine, &channel, from);
+                // Replay the batch in order through the engine.
                 tracing::debug!(
                     channel = ?channel,
                     bytes = frame.len(),
@@ -1014,6 +1029,7 @@ impl LoopState {
         // Subscribe the overlay (we are the founder: no bootstrap peers) so we
         // can receive joiners' traffic and serve catch-up.
         self.transport.join_channel(&channel, &[]).await?;
+        self.watch_connection(channel.clone());
         let step = engine.create_channel(&channel)?;
         self.drain(step).await;
         Ok(())
@@ -1025,30 +1041,41 @@ impl LoopState {
         channel: ChannelId,
         bootstrap: Vec<PeerAddr>,
     ) -> Result<(), RunnerError> {
-        self.transport.join_channel(&channel, &bootstrap).await?;
-
-        // Remember the bootstrap peers so catch-up can be requested point-to-point
-        // (a freshly-joined endpoint's gossip broadcasts may not reach existing
-        // members for a while; direct delivery does not depend on the mesh).
-        if !bootstrap.is_empty() {
-            self.catch_up_peers
-                .insert(channel.clone(), bootstrap.clone());
+        // Build the dial set: peers PERSISTED for this channel (members learned in
+        // prior sessions) ∪ the caller's bootstrap. This is what lets a reconnect —
+        // including a FOUNDER, which has no inviter — actively re-dial known members
+        // and re-form the mesh, instead of waiting to be rediscovered.
+        for peer in self.load_persisted_peers(engine, &channel) {
+            self.remember_peer(&channel, peer);
         }
+        for peer in &bootstrap {
+            self.remember_peer(&channel, peer.clone());
+        }
+        let dial = self
+            .catch_up_peers
+            .get(&channel)
+            .cloned()
+            .unwrap_or_default();
+
+        self.transport.join_channel(&channel, &dial).await?;
+        self.persist_peers(engine, &channel);
+        self.watch_connection(channel.clone());
 
         // Already a member (e.g. a restart revived us): just reconnect and pull
         // anything we missed once connectivity exists. No key-package dance.
         if engine.epoch(&channel).is_some() {
             tracing::debug!(
                 channel = ?channel,
-                bootstrap = self.catch_up_peers.get(&channel).map(Vec::len).unwrap_or(0),
+                peers = dial.len(),
                 "reconnect (already a member): re-subscribed overlay, scheduling catch-up"
             );
             self.schedule_catch_up(channel);
             return Ok(());
         }
 
-        // Fresh join: the FIRST bootstrap peer is our inviter. Sending the
-        // KeyPackage to exactly one peer avoids several members racing to add us.
+        // Fresh join: the FIRST caller-provided bootstrap peer is our inviter.
+        // Sending the KeyPackage to exactly one peer avoids several members racing
+        // to add us.
         let inviter = bootstrap
             .into_iter()
             .next()
@@ -1057,6 +1084,120 @@ impl LoopState {
         let step = engine.publish_key_package(&channel)?;
         self.drain(step).await;
         Ok(())
+    }
+
+    // === Learned-peer address book (durable reconnect bootstrap) ===
+
+    /// Insert `peer` into `channel`'s learned set, deduped by endpoint key (the
+    /// stable transport identity). If the endpoint is already known but its address
+    /// changed (e.g. a peer reconnected on a new port), refresh to the latest.
+    /// Returns whether the set changed.
+    fn remember_peer(&mut self, channel: &ChannelId, peer: PeerAddr) -> bool {
+        let peers = self.catch_up_peers.entry(channel.clone()).or_default();
+        match peers
+            .iter_mut()
+            .find(|p| p.endpoint_pubkey == peer.endpoint_pubkey)
+        {
+            Some(existing) if *existing == peer => false,
+            Some(existing) => {
+                *existing = peer;
+                true
+            }
+            None => {
+                peers.push(peer);
+                true
+            }
+        }
+    }
+
+    /// Persist `channel`'s learned-peer set durably (opaque postcard bytes via the
+    /// engine's store) so a restart can re-dial them. Best-effort: logged, never fatal.
+    fn persist_peers<S: RunnerStore>(&mut self, engine: &mut Engine<S>, channel: &ChannelId) {
+        let peers = match self.catch_up_peers.get(channel) {
+            Some(peers) if !peers.is_empty() => peers,
+            _ => return,
+        };
+        match postcard::to_allocvec(peers) {
+            Ok(bytes) => {
+                if let Err(e) = engine.save_channel_peers(channel, &bytes) {
+                    tracing::warn!(error = %e, channel = ?channel, "could not persist learned peers");
+                }
+            }
+            Err(e) => tracing::warn!(error = %e, "could not encode learned peers"),
+        }
+    }
+
+    /// Load `channel`'s persisted learned-peer set (empty on absence/corruption).
+    fn load_persisted_peers<S: RunnerStore>(
+        &self,
+        engine: &Engine<S>,
+        channel: &ChannelId,
+    ) -> Vec<PeerAddr> {
+        match engine.channel_peers(channel) {
+            Ok(Some(bytes)) => postcard::from_bytes(&bytes).unwrap_or_else(|e| {
+                tracing::warn!(error = %e, channel = ?channel, "corrupt persisted peers; ignoring");
+                Vec::new()
+            }),
+            Ok(None) => Vec::new(),
+            Err(e) => {
+                tracing::warn!(error = %e, channel = ?channel, "could not load persisted peers");
+                Vec::new()
+            }
+        }
+    }
+
+    /// Record a peer address learned at runtime (from an inbound direct envelope's
+    /// reply-to) and persist if it was new — so an inviter remembers each joiner and
+    /// members remember rejoining peers, for the next reconnect.
+    fn learn_peer<S: RunnerStore>(
+        &mut self,
+        engine: &mut Engine<S>,
+        channel: &ChannelId,
+        peer: PeerAddr,
+    ) {
+        if self.remember_peer(channel, peer) {
+            self.persist_peers(engine, channel);
+        }
+    }
+
+    /// Spawn a detached task forwarding `channel`'s live connectivity transitions to
+    /// the event stream as [`EngineEvent::ConnectionChanged`] (the per-channel
+    /// online/offline indicator). Emits the initial state, then each change; ends
+    /// when the watch closes (transport gone) or the consumer drops.
+    fn watch_connection(&mut self, channel: ChannelId) {
+        let Some(mut status) = self.transport.connection_status(&channel) else {
+            return;
+        };
+        let events = self.events.clone();
+        self.tasks.spawn(async move {
+            let mut last = *status.borrow_and_update();
+            if events
+                .send(EngineEvent::ConnectionChanged {
+                    channel: channel.clone(),
+                    connected: last,
+                })
+                .await
+                .is_err()
+            {
+                return;
+            }
+            while status.changed().await.is_ok() {
+                let connected = *status.borrow_and_update();
+                if connected != last {
+                    last = connected;
+                    if events
+                        .send(EngineEvent::ConnectionChanged {
+                            channel: channel.clone(),
+                            connected,
+                        })
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        });
     }
 
     // === Invite admission (BUG 1 dedup + BUG 2 serialization) ===

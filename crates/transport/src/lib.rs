@@ -514,12 +514,18 @@ impl IrohTransport {
                     Err(_) => break,
                 };
 
-                // Surface connectivity for wait_joined: true once we have a
-                // neighbor on this topic. Log the first transition to "joined" so a
-                // (re)joining peer's mesh integration is visible in the diagnosis.
-                if receiver.neighbors().next().is_some() && !*joined_tx.borrow() {
-                    tracing::debug!(channel = ?channel_id, "gossip topic joined (first neighbor up)");
-                    let _ = joined_tx.send(true);
+                // Reflect CURRENT connectivity (NOT latched): true with >=1 gossip
+                // neighbor, false at 0. Drives both `wait_joined` and the live
+                // per-channel connection indicator (`connection_status`). Only emit
+                // on an actual transition so watchers are not woken spuriously.
+                let connected = receiver.neighbors().next().is_some();
+                if *joined_tx.borrow() != connected {
+                    tracing::debug!(
+                        channel = ?channel_id,
+                        connected,
+                        "gossip topic connectivity changed"
+                    );
+                    let _ = joined_tx.send(connected);
                 }
 
                 if let Event::Received(message) = event {
@@ -561,6 +567,16 @@ impl IrohTransport {
             .await
             .map_err(|e| TransportError::Gossip(Box::new(e)))?;
         Ok(())
+    }
+
+    /// A [`watch::Receiver`] of `channel`'s LIVE connectivity (true with >=1 gossip
+    /// neighbor, false at 0), for a per-channel online/offline indicator. `None` if
+    /// the channel was never joined. The current value is readable immediately and
+    /// `changed()` resolves on each transition.
+    pub fn connection_status(&self, channel: &ChannelId) -> Option<watch::Receiver<bool>> {
+        lock(&self.channels)
+            .get(channel)
+            .map(|state| state.joined.clone())
     }
 
     /// Take the single aggregate stream of directly-addressed inbound blobs (see
@@ -895,6 +911,41 @@ mod tests {
             "the same persisted endpoint secret must yield the same EndpointId \
              across restarts (EndpointId is the deterministic Ed25519 public key)"
         );
+        Ok(())
+    }
+
+    /// The per-channel connectivity watch reflects CURRENT neighbor presence: it
+    /// goes `false -> true` when a neighbor appears and `true -> false` when the
+    /// only neighbor leaves (it does NOT latch). This backs the live connection
+    /// indicator.
+    #[tokio::test]
+    async fn connection_status_tracks_neighbor_up_and_down(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let alice = IrohTransport::spawn(NetMode::Local, None).await?;
+        let bob = IrohTransport::spawn(NetMode::Local, None).await?;
+        let alice_addr = alice.local_peer_addr();
+        let bob_addr = bob.local_peer_addr();
+        let general = channel("general");
+
+        alice
+            .join_channel(&general, std::slice::from_ref(&bob_addr))
+            .await?;
+        bob.join_channel(&general, std::slice::from_ref(&alice_addr))
+            .await?;
+
+        let mut status = alice
+            .connection_status(&general)
+            .ok_or("a joined channel exposes connection status")?;
+
+        // Up: a neighbor appears.
+        timeout(TEST_TIMEOUT, status.wait_for(|c| *c)).await??;
+
+        // Down: Bob leaves; Alice's only neighbor goes away, so the watch resets to
+        // false — proving the watch is current, not latched.
+        bob.shutdown().await;
+        drop(bob);
+        timeout(TEST_TIMEOUT, status.wait_for(|c| !*c)).await??;
+
         Ok(())
     }
 
