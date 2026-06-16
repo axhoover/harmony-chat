@@ -1,0 +1,113 @@
+//! View layer for the markdown render model.
+//!
+//! [`markdown`] is the PURE, unit-tested transform (text -> [`markdown::Block`]
+//! tree). This module is the thin Dioxus mapping from that model to TYPED rsx
+//! elements. It builds elements only — NEVER an HTML string, NEVER
+//! `dangerous_inner_html`. The safety decisions (link scheme allowlist, no image
+//! fetch, literal raw HTML, emoji-only-in-text) all live in [`markdown`]; here we
+//! just render what the model already vetted.
+//!
+//! Links are rendered as click-handled `span`s (NOT `<a href>`), so the webview
+//! has nothing to navigate to: a click opens the url in the SYSTEM browser via
+//! [`open::that`], and a failure is logged, never panicked.
+
+pub mod markdown;
+
+use dioxus::prelude::*;
+
+use markdown::{Block, Inline};
+
+/// Render a message body (plain wire text) as a typed markdown subtree.
+#[component]
+pub fn Markdown(text: String) -> Element {
+    let blocks = markdown::render(&text);
+    rsx! {
+        div { class: "msg-text md",
+            { render_blocks(&blocks) }
+        }
+    }
+}
+
+fn render_blocks(blocks: &[Block]) -> Element {
+    rsx! {
+        for (i, block) in blocks.iter().enumerate() {
+            { render_block(i, block) }
+        }
+    }
+}
+
+fn render_block(key: usize, block: &Block) -> Element {
+    match block {
+        Block::Paragraph(inlines) => rsx! {
+            div { key: "{key}", class: "md-p", { render_inlines(inlines) } }
+        },
+        // A heading renders as BOLD inline text inside a normal line — no large
+        // heading block, to protect chat layout.
+        Block::Heading(inlines) => rsx! {
+            div { key: "{key}", class: "md-p",
+                strong { class: "md-heading", { render_inlines(inlines) } }
+            }
+        },
+        Block::CodeBlock { lang, text } => rsx! {
+            pre { key: "{key}", class: "md-pre", "data-lang": lang.clone().unwrap_or_default(),
+                code { class: "md-codeblock", "{text}" }
+            }
+        },
+        Block::BlockQuote(inner) => rsx! {
+            blockquote { key: "{key}", class: "md-quote", { render_blocks(inner) } }
+        },
+        Block::List { ordered, items } if *ordered => rsx! {
+            ol { key: "{key}", class: "md-list",
+                for (j, item) in items.iter().enumerate() {
+                    li { key: "{j}", { render_blocks(item) } }
+                }
+            }
+        },
+        Block::List { items, .. } => rsx! {
+            ul { key: "{key}", class: "md-list",
+                for (j, item) in items.iter().enumerate() {
+                    li { key: "{j}", { render_blocks(item) } }
+                }
+            }
+        },
+    }
+}
+
+fn render_inlines(inlines: &[Inline]) -> Element {
+    rsx! {
+        for inline in inlines.iter() {
+            { render_inline(inline) }
+        }
+    }
+}
+
+fn render_inline(inline: &Inline) -> Element {
+    match inline {
+        Inline::Text(s) => rsx! { "{s}" },
+        Inline::Emoji(s) => rsx! { span { class: "md-emoji", "{s}" } },
+        Inline::Code(s) => rsx! { code { class: "md-code", "{s}" } },
+        Inline::Strong(children) => rsx! { strong { { render_inlines(children) } } },
+        Inline::Emphasis(children) => rsx! { em { { render_inlines(children) } } },
+        Inline::Strike(children) => rsx! { del { { render_inlines(children) } } },
+        Inline::Link { href, children } => {
+            let href = href.clone();
+            rsx! {
+                span {
+                    class: "md-link",
+                    role: "link",
+                    onclick: move |_| {
+                        // Open in the system default handler; the webview never
+                        // navigates (this is a span, not an <a href>). No panic.
+                        if let Err(e) = open::that(&href) {
+                            tracing::warn!("failed to open link {href}: {e}");
+                        }
+                    },
+                    { render_inlines(children) }
+                }
+            }
+        }
+        // CommonMark soft break: a space. Hard break: a real line break.
+        Inline::SoftBreak => rsx! { " " },
+        Inline::HardBreak => rsx! { br {} },
+    }
+}

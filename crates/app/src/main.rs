@@ -26,6 +26,7 @@ mod connstr;
 mod endpoint_key;
 mod paths;
 mod profile;
+mod render;
 mod settings;
 
 use std::collections::HashMap;
@@ -840,7 +841,7 @@ fn MsgLine(channel: ChannelId, id: MessageId, text: String, send: Option<SendSta
     };
     rsx! {
         div { class: "{line_class}",
-            span { class: "msg-text", "{text}" }
+            render::Markdown { text }
             match send {
                 Some(SendStatus::Sending) => rsx! {
                     span { class: "msg-tag", "sending…" }

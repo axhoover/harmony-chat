@@ -62,6 +62,30 @@ multiple channels -> UI polish. Do not start voice/video/file/emoji features
 until text channels are correct. Flag, don't silently work around, anything that
 touches the three hard problems above.
 
+## Markdown + emoji rendering (`harmony-app`, DISPLAY-ONLY)
+A pure VIEW-TIME feature. **Zero protocol change:** messages stay on the wire as
+plain `Content::Text`; we reinterpret that text only when rendering.
+- `crates/app/src/render/markdown.rs` is the PURE, unit-tested transform:
+  `render(&str) -> Vec<Block>` (an `Inline`/`Block` model). Total and panic-free —
+  no I/O, no Dioxus, no `Result`. Worst case degrades to a single text node.
+- `crates/app/src/render/mod.rs` is the THIN Dioxus mapping: model -> TYPED rsx
+  elements. It builds elements only.
+- Deps (EXACT pins, in `harmony-app`): `pulldown-cmark =0.13.3`
+  (`default-features = false`), `emojis =0.8.2`, `open =5.3.5`.
+- **Safety invariants (enforced in `markdown.rs`, so the view stays dumb):**
+  - NO `dangerous_inner_html`, NEVER generate an HTML string.
+  - Link scheme ALLOWLIST: only `http` / `https` / `mailto` become clickable
+    `Inline::Link`; any other scheme (`javascript:`, `data:`, `file:`, …) is
+    dropped to plain text. Links render as click-handled `span`s (not `<a href>`)
+    that open in the SYSTEM browser via `open::that` — the webview never navigates.
+  - Raw HTML renders as LITERAL characters; never interpreted.
+  - Images: alt text only, NO fetch, no image node.
+  - Emoji `:shortcode:` substitution happens ONLY in text runs, never inside inline
+    code or code blocks.
+- Headings render as BOLD inline text (no large block heading) to protect chat
+  layout. Tables / tasklists / footnotes / bare-URL autolinking are OUT of scope
+  (see DEFERRED.md).
+
 ## Commit-conflict resolver (`harmony-relay`, milestone 1)
 Only COMMITS conflict (add_member / remove_member / self_update each advance the
 MLS epoch, which must be one linear chain). Application/chat messages do NOT
