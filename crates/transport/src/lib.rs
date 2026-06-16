@@ -59,7 +59,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use bytes::Bytes;
 use futures_lite::StreamExt;
@@ -68,6 +68,8 @@ use iroh::address_lookup::MemoryLookup;
 use iroh::endpoint::{presets, Connection};
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh::{Endpoint, EndpointAddr, PublicKey, RelayMode, RelayUrl, SecretKey};
+use iroh_blobs::store::mem::MemStore;
+use iroh_blobs::{BlobsProtocol, Hash};
 use iroh_gossip::api::{Event, GossipSender};
 use iroh_gossip::net::Gossip;
 use iroh_gossip::proto::TopicId;
@@ -105,6 +107,28 @@ const MAX_DIRECT_BYTES: usize = 1024 * 1024;
 /// Single ack byte the receiver writes back so the sender knows its payload
 /// reached the inbox before the connection is torn down (prevents truncation).
 const DIRECT_ACK: &[u8] = &[1];
+
+/// ALPN for the **profile pull**: a one-shot request/response that fetches one
+/// peer's latest signed `ProfileRecord` by [`IdentityId`], out of band from any
+/// channel. The request is 32 identity bytes; the response is opaque postcard
+/// record bytes (transport never parses them) framed by a 1-byte present-marker.
+///
+/// This carries the RECORD ONLY — NEVER avatar bytes. Avatar bytes move solely
+/// via [`IrohTransport::fetch_blob`] over [`iroh_blobs::ALPN`] (the CORE INVARIANT).
+///
+/// [`IdentityId`]: harmony_core_types::IdentityId
+const PROFILE_ALPN: &[u8] = b"harmony/profile/0";
+
+/// Upper bound on a profile request/response payload. A `ProfileRecord` is well
+/// under a KiB; this is a generous cap that bounds `read_to_end`.
+const MAX_PROFILE_BYTES: usize = 64 * 1024;
+
+/// Tag-name prefix for blobs we SERVE (our own avatar). A blob added via
+/// [`IrohTransport::serve_blob`] is pinned under the tag `OWN_BLOB_TAG_PREFIX ‖
+/// hash` so it is never garbage-collected while it is ours to offer. Blobs we
+/// FETCH from peers ([`IrohTransport::fetch_blob`]) are deliberately left
+/// UNtagged, so they are collectable cache under the store's GC/TTL backstop.
+const OWN_BLOB_TAG_PREFIX: &[u8] = b"harmony-own-blob:";
 
 /// An inbound, directly-addressed opaque blob, tagged with the transport-level
 /// sender that delivered it over [`DIRECT_ALPN`].
@@ -154,6 +178,49 @@ impl ProtocolHandler for DirectProtocol {
     }
 }
 
+/// Shared map of records we will answer profile pulls with: `IdentityId` bytes ->
+/// opaque postcard `ProfileRecord` bytes. The higher layer (runner) populates it
+/// via [`IrohTransport::publish_profile_record`]; the [`ProfileProtocol`] reads it.
+type ServedProfiles = Arc<Mutex<HashMap<[u8; 32], Vec<u8>>>>;
+
+/// [`ProtocolHandler`] for [`PROFILE_ALPN`]: reads a 32-byte identity request and
+/// writes back that identity's latest record bytes (1-byte present-marker, then
+/// the opaque postcard bytes) or a single `0` byte for "unknown". Transport never
+/// parses the record — it serves opaque bytes only, and NEVER avatar bytes.
+#[derive(Debug, Clone)]
+struct ProfileProtocol {
+    records: ServedProfiles,
+}
+
+impl ProtocolHandler for ProfileProtocol {
+    async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
+        let (mut send, mut recv) = connection
+            .accept_bi()
+            .await
+            .map_err(AcceptError::from_err)?;
+        let request = recv.read_to_end(32).await.map_err(AcceptError::from_err)?;
+        let mut response = Vec::new();
+        if let Ok(identity) = <[u8; 32]>::try_from(request.as_slice()) {
+            match lock(&self.records).get(&identity).cloned() {
+                Some(bytes) => {
+                    response.push(1);
+                    response.extend_from_slice(&bytes);
+                }
+                None => response.push(0),
+            }
+        } else {
+            // Malformed request length: answer "unknown" rather than erroring.
+            response.push(0);
+        }
+        send.write_all(&response)
+            .await
+            .map_err(AcceptError::from_err)?;
+        send.finish().map_err(AcceptError::from_err)?;
+        connection.closed().await;
+        Ok(())
+    }
+}
+
 /// A library error wrapped behind one of [`TransportError`]'s typed categories.
 ///
 /// We box the underlying iroh/gossip error as a `dyn Error` source rather than
@@ -181,6 +248,24 @@ pub enum TransportError {
     /// The gossip layer (subscribe / broadcast / receive) failed.
     #[error("gossip error")]
     Gossip(#[source] BoxError),
+    /// A content-addressed blob operation (serve / fetch / read-back) failed. The
+    /// underlying iroh-blobs error message is preserved as a string (its error
+    /// types are not re-exported across this boundary).
+    #[error("blob error: {0}")]
+    Blob(String),
+    /// A fetched blob's verified length did not match the expected length — a
+    /// mismatched [`AvatarRef`] or an oversize/decompression abuse attempt. The
+    /// bytes are rejected.
+    ///
+    /// [`AvatarRef`]: harmony_core_types::AvatarRef
+    #[error("blob length mismatch: expected {expected} bytes, got {got}")]
+    BlobLength { expected: u32, got: u32 },
+    /// A fetched blob's BLAKE3 hash did not match the requested hash. Rejected.
+    #[error("blob hash mismatch: content does not match the requested hash")]
+    BlobHash,
+    /// A direct profile-record pull failed (dial / stream / oversize response).
+    #[error("profile request error: {0}")]
+    Profile(String),
     /// An underlying I/O error.
     #[error("transport io error")]
     Io(#[from] std::io::Error),
@@ -331,6 +416,12 @@ pub struct IrohTransport {
     /// Single-consumer, handed out once, exactly like [`Self::subscribe`].
     direct_rx: Mutex<Option<mpsc::Receiver<DirectFrame>>>,
     channels: Mutex<HashMap<ChannelId, ChannelState>>,
+    /// Content-addressed blob store (avatars, later files). Served over
+    /// [`iroh_blobs::ALPN`] via the [`BlobsProtocol`] registered on [`Self::router`].
+    blobs: MemStore,
+    /// Records we answer profile pulls with (see [`ProfileProtocol`]). Shared with
+    /// the handler in the router.
+    served_profiles: ServedProfiles,
 }
 
 impl IrohTransport {
@@ -412,9 +503,23 @@ impl IrohTransport {
         // The direct-delivery inbox: its protocol handler fans accepted blobs
         // into a single receiver, mirroring the gossip inbound channel.
         let (direct_tx, direct_rx) = mpsc::channel(INBOUND_CAPACITY);
+
+        // Content-addressed blob store + its protocol (avatars ride this), and the
+        // profile-pull responder. Both register their own ALPN on the same router,
+        // alongside gossip and the direct channel.
+        let blobs = MemStore::new();
+        let blobs_protocol = BlobsProtocol::new(&blobs, None);
+        let served_profiles: ServedProfiles = Arc::new(Mutex::new(HashMap::new()));
         let router = Router::builder(endpoint.clone())
             .accept(iroh_gossip::ALPN, gossip.clone())
             .accept(DIRECT_ALPN, DirectProtocol { inbox: direct_tx })
+            .accept(iroh_blobs::ALPN, blobs_protocol)
+            .accept(
+                PROFILE_ALPN,
+                ProfileProtocol {
+                    records: Arc::clone(&served_profiles),
+                },
+            )
             .spawn();
 
         let (inbound_tx, inbound_rx) = mpsc::channel(INBOUND_CAPACITY);
@@ -439,6 +544,8 @@ impl IrohTransport {
             inbound_rx: Mutex::new(Some(inbound_rx)),
             direct_rx: Mutex::new(Some(direct_rx)),
             channels: Mutex::new(HashMap::new()),
+            blobs,
+            served_profiles,
         })
     }
 
@@ -638,6 +745,141 @@ impl IrohTransport {
         connection.close(0u32.into(), b"done");
         tracing::debug!("direct dial: delivered");
         Ok(())
+    }
+
+    // === Content-addressed blobs (avatars; the file-transfer primitive) ===
+
+    /// Add `bytes` to the local blob store and PIN them, returning the BLAKE3 hash
+    /// (the content address). The pin (an own-blob tag) keeps the blob from being
+    /// garbage-collected for as long as we serve it — use this for OUR OWN avatar.
+    ///
+    /// The returned hash is iroh's content hash, which IS the BLAKE3 of `bytes`, so
+    /// it matches an [`AvatarRef::hash`] computed independently with `blake3`.
+    ///
+    /// [`AvatarRef::hash`]: harmony_core_types::AvatarRef::hash
+    pub async fn serve_blob(&self, bytes: Vec<u8>) -> Result<[u8; 32], TransportError> {
+        let hash = Hash::new(&bytes);
+        let mut tag_name = Vec::with_capacity(OWN_BLOB_TAG_PREFIX.len() + 32);
+        tag_name.extend_from_slice(OWN_BLOB_TAG_PREFIX);
+        tag_name.extend_from_slice(hash.as_bytes());
+        let haf = self
+            .blobs
+            .blobs()
+            .add_bytes(bytes)
+            .with_named_tag(tag_name)
+            .await
+            .map_err(|e| TransportError::Blob(e.to_string()))?;
+        Ok(*haf.hash.as_bytes())
+    }
+
+    /// Fetch the blob `hash` from a single `provider`, returning its bytes.
+    ///
+    /// `expected_len` is the length the caller already committed to (an
+    /// [`AvatarRef::size`]); this is rejected up front if it exceeds the avatar cap,
+    /// and the fetched bytes are rejected if their length differs. iroh-blobs
+    /// bao-verifies the streamed content against `hash` as it arrives, so we never
+    /// accept bytes that do not hash to what we asked for — bounding the buffered
+    /// size to the hash's true preimage even before the length re-check. An unknown
+    /// hash (the provider lacks it) surfaces as a typed [`TransportError::Blob`],
+    /// never a panic. Fetched blobs are left UNtagged (collectable cache).
+    ///
+    /// [`AvatarRef::size`]: harmony_core_types::AvatarRef::size
+    pub async fn fetch_blob(
+        &self,
+        provider: &PeerAddr,
+        hash: [u8; 32],
+        expected_len: u32,
+    ) -> Result<Vec<u8>, TransportError> {
+        if u64::from(expected_len) > u64::from(harmony_core_types::MAX_AVATAR_BYTES) {
+            return Err(TransportError::BlobLength {
+                expected: expected_len,
+                got: 0,
+            });
+        }
+        let addr = provider.to_endpoint_addr()?;
+        let hash = Hash::from(hash);
+        let connection = self
+            .endpoint
+            .connect(addr, iroh_blobs::ALPN)
+            .await
+            .map_err(|e| TransportError::Blob(e.to_string()))?;
+        self.blobs
+            .remote()
+            .fetch(connection, hash)
+            .await
+            .map_err(|e| TransportError::Blob(e.to_string()))?;
+        let bytes = self
+            .blobs
+            .blobs()
+            .get_bytes(hash)
+            .await
+            .map_err(|e| TransportError::Blob(e.to_string()))?;
+        if bytes.len() as u64 != u64::from(expected_len) {
+            return Err(TransportError::BlobLength {
+                expected: expected_len,
+                got: u32::try_from(bytes.len()).unwrap_or(u32::MAX),
+            });
+        }
+        if Hash::new(&bytes) != hash {
+            return Err(TransportError::BlobHash);
+        }
+        Ok(bytes.to_vec())
+    }
+
+    /// Read a blob's bytes from the LOCAL store (an avatar we serve or have
+    /// fetched), or `None` if we do not hold it. Does not touch the network.
+    pub async fn read_blob(&self, hash: [u8; 32]) -> Option<Vec<u8>> {
+        self.blobs
+            .blobs()
+            .get_bytes(Hash::from(hash))
+            .await
+            .ok()
+            .map(|bytes| bytes.to_vec())
+    }
+
+    // === Profile-record pull (out-of-channel, by IdentityId) ===
+
+    /// Make `record_bytes` (opaque postcard `ProfileRecord` bytes) the answer this
+    /// endpoint serves for profile pulls of `identity`. Overwrites any previous
+    /// record for that identity. NEVER pass avatar bytes here (CORE INVARIANT) —
+    /// only the record, which references the avatar by hash.
+    pub fn publish_profile_record(&self, identity: [u8; 32], record_bytes: Vec<u8>) {
+        lock(&self.served_profiles).insert(identity, record_bytes);
+    }
+
+    /// Pull `identity`'s latest record directly from `provider` over
+    /// [`PROFILE_ALPN`]. Returns the opaque record bytes, or `None` if the provider
+    /// has no record for that identity. Transport does not parse the bytes; the
+    /// response carries the RECORD ONLY, never avatar bytes.
+    pub async fn fetch_profile(
+        &self,
+        provider: &PeerAddr,
+        identity: [u8; 32],
+    ) -> Result<Option<Vec<u8>>, TransportError> {
+        let addr = provider.to_endpoint_addr()?;
+        let connection = self
+            .endpoint
+            .connect(addr, PROFILE_ALPN)
+            .await
+            .map_err(|e| TransportError::Profile(e.to_string()))?;
+        let (mut send, mut recv) = connection
+            .open_bi()
+            .await
+            .map_err(|e| TransportError::Profile(e.to_string()))?;
+        send.write_all(&identity)
+            .await
+            .map_err(|e| TransportError::Profile(e.to_string()))?;
+        send.finish()
+            .map_err(|e| TransportError::Profile(e.to_string()))?;
+        let response = recv
+            .read_to_end(MAX_PROFILE_BYTES)
+            .await
+            .map_err(|e| TransportError::Profile(e.to_string()))?;
+        connection.close(0u32.into(), b"done");
+        match response.split_first() {
+            Some((1, body)) => Ok(Some(body.to_vec())),
+            _ => Ok(None),
+        }
     }
 
     /// Gracefully tear the transport down: stop the accept loop and close the
@@ -946,6 +1188,89 @@ mod tests {
         drop(bob);
         timeout(TEST_TIMEOUT, status.wait_for(|c| !*c)).await??;
 
+        Ok(())
+    }
+
+    /// serve_blob on one endpoint, fetch_blob from a second: the bytes come back
+    /// byte-identical and their BLAKE3 equals the returned content hash.
+    #[tokio::test]
+    async fn serve_then_fetch_blob_round_trips() -> Result<(), Box<dyn std::error::Error>> {
+        let alice = IrohTransport::spawn(NetMode::Local, None).await?;
+        let bob = IrohTransport::spawn(NetMode::Local, None).await?;
+        let alice_addr = alice.local_peer_addr();
+
+        let payload = b"normalized-avatar-bytes".repeat(10);
+        let hash = alice.serve_blob(payload.clone()).await?;
+        assert_eq!(
+            &hash,
+            blake3::hash(&payload).as_bytes(),
+            "serve_blob returns the BLAKE3 content hash"
+        );
+
+        let len = payload.len() as u32;
+        let fetched = timeout(TEST_TIMEOUT, bob.fetch_blob(&alice_addr, hash, len)).await??;
+        assert_eq!(fetched, payload, "fetched bytes are byte-identical");
+        assert_eq!(
+            blake3::hash(&fetched).as_bytes(),
+            &hash,
+            "fetched bytes hash to the requested hash"
+        );
+        Ok(())
+    }
+
+    /// fetch_blob of a hash no provider holds returns a typed error, never a hang
+    /// or panic.
+    #[tokio::test]
+    async fn fetch_unknown_blob_is_typed_error() -> Result<(), Box<dyn std::error::Error>> {
+        let alice = IrohTransport::spawn(NetMode::Local, None).await?;
+        let bob = IrohTransport::spawn(NetMode::Local, None).await?;
+        let alice_addr = alice.local_peer_addr();
+
+        let result = timeout(TEST_TIMEOUT, bob.fetch_blob(&alice_addr, [9u8; 32], 16)).await?;
+        assert!(
+            matches!(result, Err(TransportError::Blob(_))),
+            "unknown hash must be a typed Blob error, got {result:?}"
+        );
+        Ok(())
+    }
+
+    /// fetch_blob whose expected length disagrees with the served blob is rejected
+    /// with [`TransportError::BlobLength`].
+    #[tokio::test]
+    async fn fetch_blob_rejects_wrong_expected_len() -> Result<(), Box<dyn std::error::Error>> {
+        let alice = IrohTransport::spawn(NetMode::Local, None).await?;
+        let bob = IrohTransport::spawn(NetMode::Local, None).await?;
+        let alice_addr = alice.local_peer_addr();
+
+        let payload = b"some-bytes".to_vec();
+        let hash = alice.serve_blob(payload.clone()).await?;
+        let wrong = payload.len() as u32 + 1;
+        let result = timeout(TEST_TIMEOUT, bob.fetch_blob(&alice_addr, hash, wrong)).await?;
+        assert!(
+            matches!(result, Err(TransportError::BlobLength { .. })),
+            "a length mismatch must be rejected, got {result:?}"
+        );
+        Ok(())
+    }
+
+    /// A profile pull returns the published record bytes for a known identity and
+    /// `None` for an unknown one — and never carries avatar bytes.
+    #[tokio::test]
+    async fn profile_pull_round_trips_and_unknown_is_none() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let alice = IrohTransport::spawn(NetMode::Local, None).await?;
+        let bob = IrohTransport::spawn(NetMode::Local, None).await?;
+        let alice_addr = alice.local_peer_addr();
+
+        let id = [3u8; 32];
+        let record = b"opaque-postcard-profile-record".to_vec();
+        alice.publish_profile_record(id, record.clone());
+
+        let got = timeout(TEST_TIMEOUT, bob.fetch_profile(&alice_addr, id)).await??;
+        assert_eq!(got, Some(record), "published record is returned verbatim");
+
+        let none = timeout(TEST_TIMEOUT, bob.fetch_profile(&alice_addr, [4u8; 32])).await??;
+        assert_eq!(none, None, "an unknown identity yields None");
         Ok(())
     }
 

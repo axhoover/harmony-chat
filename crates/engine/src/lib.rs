@@ -40,13 +40,14 @@
 use std::collections::{HashMap, HashSet};
 
 use harmony_core_types::{
-    AppPayload, ChannelId, Content, IdentityId, Message, MessageId, ProfileRecord, SendTime,
+    AppPayload, AvatarRef, ChannelId, Content, IdentityId, Message, MessageId, ProfileRecord,
+    SendTime,
 };
 use harmony_crypto::{
     frame_meta, identity_in_key_package, signer_from_identity, ChannelGroup, CryptoError, Incoming,
     PendingMember, SignatureKeyPair,
 };
-use harmony_identity::Keystore;
+use harmony_identity::{verify_profile, Keystore};
 use harmony_ordering::LamportClock;
 use harmony_relay::{
     decode_frame, frame_live, frame_relay, resolve_epoch, FrameKind, InboundFrame, Outcome, Relay,
@@ -96,6 +97,11 @@ pub struct EngineStep {
     pub events: Vec<EngineEvent>,
     pub outbound: Vec<Outbound>,
     pub key_exchange: Vec<KeyExchange>,
+    /// Profile / avatar side effects that ride NEITHER a channel broadcast NOR the
+    /// key-exchange lane: an out-of-channel profile-record pull, a blob fetch, and
+    /// "make our record servable". The runner dispatches each to `harmony-transport`
+    /// (see [`ProfileEffect`]). Empty for every non-profile call.
+    pub profile_io: Vec<ProfileEffect>,
 }
 
 /// An opaque, already-relay-framed frame to broadcast on a channel overlay.
@@ -138,6 +144,43 @@ pub enum KeyExchange {
     /// We do not surface the invitee id — the crypto layer does not expose it; the
     /// deliverer knows its target out of band.
     Welcome { channel: ChannelId, bytes: Vec<u8> },
+}
+
+/// Opaque transport addressing for ONE peer, threaded through the engine without
+/// interpretation. The engine depends on neither iroh nor `harmony-transport`, so
+/// it cannot hold a `PeerAddr`; the runner encodes a `PeerAddr` into these bytes
+/// when it issues a [`Engine::refresh_profile`] and decodes them back when it
+/// handles the matching [`ProfileEffect`]. To the engine they are just bytes it
+/// receives and echoes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeerHint(pub Vec<u8>);
+
+/// Profile / avatar effects: out-of-channel pulls and content-addressed blob I/O
+/// the runner performs against `harmony-transport`. Distinct from [`Outbound`]
+/// (channel broadcast) and [`KeyExchange`] (addressed key material).
+///
+/// CORE INVARIANT: none of these ever carries avatar BYTES. A record carries an
+/// [`AvatarRef`] (hash/size/mime); the bytes move only via [`Self::FetchAvatar`]
+/// -> `fetch_blob`.
+#[derive(Clone, Debug)]
+pub enum ProfileEffect {
+    /// Make our latest signed record answerable to profile pulls. The runner
+    /// registers `record` (postcard) under our [`IdentityId`] on the transport's
+    /// profile responder. Re-emitted whenever our profile changes.
+    PublishOwnProfileRecord { record: ProfileRecord },
+    /// Pull `identity`'s latest record directly from `peer`. The runner fetches the
+    /// opaque record bytes and feeds them into [`Engine::on_profile_record_received`].
+    RequestProfileRecord {
+        identity: IdentityId,
+        peer: PeerHint,
+    },
+    /// Fetch the avatar bytes referenced by `avatar` from `provider`. The runner
+    /// calls `fetch_blob` and feeds the result into [`Engine::on_avatar_fetched`]
+    /// or [`Engine::on_avatar_fetch_failed`].
+    FetchAvatar {
+        provider: PeerHint,
+        avatar: AvatarRef,
+    },
 }
 
 /// Events the engine surfaces up to the UI.
@@ -211,6 +254,15 @@ pub enum EngineEvent {
         display_name: String,
         color: String,
         status: String,
+    },
+    /// The avatar bytes referenced by an accepted profile are now available locally
+    /// (fetched and verified: BLAKE3 == ref hash, length == ref size). The UI can
+    /// now render `identity`'s avatar from the blob store by `hash`. Distinct from
+    /// [`Self::ProfileUpdated`], which fires when the RECORD (and its [`AvatarRef`])
+    /// is accepted — the bytes may still be pending a fetch at that point.
+    AvatarUpdated {
+        identity: IdentityId,
+        hash: [u8; 32],
     },
     /// A non-fatal anomaly (a frame for an un-joined channel, a stale commit, an
     /// undecryptable replayed frame). Surfaced rather than silently swallowed.
@@ -327,6 +379,14 @@ pub struct Engine<S> {
     /// Per-channel profile-announcement dedup state (see [`AnnounceMark`]).
     /// In-memory only: a restart simply re-announces on the next trigger.
     announced: HashMap<ChannelId, AnnounceMark>,
+    /// Avatar content hashes whose BYTES we hold locally (our own served avatar +
+    /// any we have fetched and verified this session). Used to avoid re-fetching an
+    /// avatar we already have. In-memory only: a restart starts empty and re-fetches
+    /// on demand (the blob store, not this set, is the durable byte cache).
+    available_avatars: HashSet<[u8; 32]>,
+    /// Maps an avatar hash to the identity whose accepted record references it, so a
+    /// completed fetch can resolve the owner (to re-check size and emit the event).
+    avatar_owners: HashMap<[u8; 32], IdentityId>,
     config: EngineConfig,
 }
 
@@ -380,6 +440,8 @@ where
             channels,
             behind: HashMap::new(),
             announced: HashMap::new(),
+            available_avatars: HashSet::new(),
+            avatar_owners: HashMap::new(),
             config,
         })
     }
@@ -775,39 +837,48 @@ where
 
     // === Profile propagation (the signed-record rail) ===
 
-    /// Set (and broadcast) our own display profile.
+    /// Set (and propagate) our own display profile, optionally with an avatar.
     ///
-    /// Bumps our profile version (last-writer-wins), signs the canonical record
-    /// with our long-term identity key, persists it to the [`ProfileStore`], emits
-    /// [`EngineEvent::ProfileUpdated`] for ourselves (so the local view updates
-    /// immediately), and announces it to every channel we are an active member of.
-    /// `color` must be a `#rrggbb` hex string or this returns
-    /// [`EngineError::InvalidProfile`] and changes nothing.
+    /// Bumps our profile version (last-writer-wins), validates the fields (caps,
+    /// `#rrggbb` colour, avatar size cap) and signs the canonical record with our
+    /// long-term identity key via [`Keystore::sign_profile`]; on any violation it
+    /// returns [`EngineError::InvalidProfile`] and changes nothing. On success it
+    /// persists the record, emits [`EngineEvent::ProfileUpdated`] for ourselves,
+    /// emits [`ProfileEffect::PublishOwnProfileRecord`] so the runner makes the
+    /// record answerable to direct profile pulls, and announces it to every channel
+    /// we are an active member of.
+    ///
+    /// `avatar` is an [`AvatarRef`] the runner has ALREADY served as a blob (its
+    /// bytes are local and offered); the engine records the hash as locally
+    /// available so it never tries to fetch its own avatar.
     pub fn set_profile(
         &mut self,
         display_name: &str,
         color: &str,
         status: &str,
+        avatar: Option<AvatarRef>,
         now_ms: u64,
     ) -> Result<EngineStep, EngineError> {
-        let color = normalize_color(color)?;
         let version = self.own_profile().map(|p| p.version).unwrap_or(0) + 1;
-        let mut record = ProfileRecord {
-            identity: self.me.clone(),
-            version,
-            display_name: display_name.to_string(),
-            color,
-            status: status.to_string(),
-            updated_ms: now_ms,
-            signature: [0u8; 64],
-        };
-        // Sign over the canonical bytes with the long-term Ed25519 identity key
-        // (the same key behind our MLS credential), so the record self-verifies.
-        record.signature = self.keystore.sign(&record.signing_bytes()).to_bytes();
+        // Validate + sign in one place; an invalid record is never constructed.
+        let record = self
+            .keystore
+            .sign_profile(display_name, color, status, avatar, version, now_ms)
+            .map_err(|e| EngineError::InvalidProfile(e.to_string()))?;
         self.store.upsert_profile(record.clone())?;
+        if let Some(a) = &record.avatar {
+            self.available_avatars.insert(a.hash);
+            self.avatar_owners.insert(a.hash, self.me.clone());
+        }
 
         let mut step = EngineStep::default();
         step.events.push(profile_updated_event(&record));
+        // Make the record answerable to direct profile pulls (record ONLY — never
+        // avatar bytes; see the CORE INVARIANT).
+        step.profile_io
+            .push(ProfileEffect::PublishOwnProfileRecord {
+                record: record.clone(),
+            });
         // Announce to every active channel. The dedup mark re-broadcasts on later
         // membership growth, so new joiners still learn us (see `maybe_announce`).
         let channels: Vec<ChannelId> = self
@@ -1257,44 +1328,179 @@ where
             });
             return Ok(());
         }
-        // (b) The detached signature must verify against that identity's key.
-        if !verify_profile_signature(&record) {
-            step.events.push(EngineEvent::Dropped {
-                channel: channel.clone(),
-                reason: format!(
-                    "profile for {:?} failed Ed25519 signature verification",
-                    record.identity
-                ),
-            });
-            return Ok(());
+        // (b) Verify signature + fields, then last-writer-wins. On the MLS rail we
+        // cache the record (including its AvatarRef) but do NOT fetch avatar bytes:
+        // bytes are pulled only via the explicit refresh path, which carries a
+        // provider to fetch from (see `on_profile_record_received`).
+        match self.evaluate_record(&record) {
+            ProfileVerdict::Reject(reason) => {
+                step.events.push(EngineEvent::Dropped {
+                    channel: channel.clone(),
+                    reason: format!("profile for {:?} rejected: {reason}", record.identity),
+                });
+            }
+            ProfileVerdict::Stale => {
+                step.events.push(EngineEvent::Warning(format!(
+                    "ignored a stale profile for {:?} (version {})",
+                    record.identity, record.version
+                )));
+            }
+            ProfileVerdict::Accept => self.commit_record(record, step)?,
         }
-        // Defensive: a peer must not poison our cache with a malformed colour.
-        if !is_valid_hex_color(&record.color) {
-            step.events.push(EngineEvent::Dropped {
-                channel: channel.clone(),
-                reason: format!(
-                    "profile for {:?} has invalid colour {:?}",
-                    record.identity, record.color
-                ),
-            });
-            return Ok(());
+        Ok(())
+    }
+
+    // === Out-of-channel profile pull + avatar fetch (milestone 1A) ===
+
+    /// Verify + validate + last-writer-wins check for an inbound record WITHOUT
+    /// mutating state. Pure CPU: domain-separated signature (binds to the record's
+    /// own identity, [`verify_profile`]), then field/colour/avatar-size caps
+    /// ([`ProfileRecord::validate`]), then the strictly-newer-version rule.
+    fn evaluate_record(&self, record: &ProfileRecord) -> ProfileVerdict {
+        if verify_profile(record).is_err() {
+            return ProfileVerdict::Reject("signature did not verify".to_string());
         }
-        // (c) Last-writer-wins: accept only a strictly newer version.
+        if let Err(e) = record.validate() {
+            return ProfileVerdict::Reject(e.to_string());
+        }
         let cached = self
             .profile(&record.identity)
             .map(|p| p.version)
             .unwrap_or(0);
         if record.version <= cached {
-            step.events.push(EngineEvent::Warning(format!(
-                "ignored a stale profile for {:?} (version {} <= cached {cached})",
-                record.identity, record.version
-            )));
-            return Ok(());
+            return ProfileVerdict::Stale;
         }
-        // (d) Update the cache and (e) surface the change.
+        ProfileVerdict::Accept
+    }
+
+    /// Commit an accepted record: durable last-writer-wins upsert, remember any
+    /// avatar owner (so a later fetch can resolve it), and surface
+    /// [`EngineEvent::ProfileUpdated`].
+    fn commit_record(
+        &mut self,
+        record: ProfileRecord,
+        step: &mut EngineStep,
+    ) -> Result<(), EngineError> {
+        if let Some(a) = &record.avatar {
+            self.avatar_owners.insert(a.hash, record.identity.clone());
+        }
         self.store.upsert_profile(record.clone())?;
         step.events.push(profile_updated_event(&record));
         Ok(())
+    }
+
+    /// Intent: pull `identity`'s latest profile record directly from `peer`, out of
+    /// band from any channel. Emits [`ProfileEffect::RequestProfileRecord`]; the
+    /// runner performs the pull and feeds the answer to
+    /// [`Self::on_profile_record_received`]. Pure: no state change here.
+    pub fn refresh_profile(&mut self, identity: &IdentityId, peer: PeerHint) -> EngineStep {
+        let mut step = EngineStep::default();
+        step.profile_io.push(ProfileEffect::RequestProfileRecord {
+            identity: identity.clone(),
+            peer,
+        });
+        step
+    }
+
+    /// Ingest opaque postcard bytes of a [`ProfileRecord`] pulled from `provider`.
+    /// Decodes, verifies (the signature binds to the record's OWN identity — no
+    /// channel/sender context needed), validates fields/colour and the avatar size
+    /// cap, and last-writer-wins upserts. A silently-invalid or stale record is
+    /// dropped with a diagnostic [`EngineEvent::Warning`] and NO state change. On a
+    /// fresh accept, if the record references an avatar whose bytes we do not already
+    /// hold, emits [`ProfileEffect::FetchAvatar`] to pull them from the SAME provider.
+    pub fn on_profile_record_received(
+        &mut self,
+        bytes: &[u8],
+        provider: PeerHint,
+    ) -> Result<EngineStep, EngineError> {
+        let mut step = EngineStep::default();
+        let record: ProfileRecord = match postcard::from_bytes(bytes) {
+            Ok(record) => record,
+            Err(e) => {
+                step.events.push(EngineEvent::Warning(format!(
+                    "undecodable profile record pulled from a peer: {e}"
+                )));
+                return Ok(step);
+            }
+        };
+        match self.evaluate_record(&record) {
+            ProfileVerdict::Reject(reason) => {
+                step.events.push(EngineEvent::Warning(format!(
+                    "rejected a pulled profile for {:?}: {reason}",
+                    record.identity
+                )));
+            }
+            ProfileVerdict::Stale => {
+                step.events.push(EngineEvent::Warning(format!(
+                    "ignored a stale pulled profile for {:?} (version {})",
+                    record.identity, record.version
+                )));
+            }
+            ProfileVerdict::Accept => {
+                // `avatar` is Copy; capture it before `record` is moved into commit.
+                let avatar = record.avatar;
+                self.commit_record(record, &mut step)?;
+                if let Some(avatar) = avatar {
+                    if !self.available_avatars.contains(&avatar.hash) {
+                        step.profile_io
+                            .push(ProfileEffect::FetchAvatar { provider, avatar });
+                    }
+                }
+            }
+        }
+        Ok(step)
+    }
+
+    /// Ingest avatar bytes a fetch produced for `hash`. Re-validates BLAKE3(bytes)
+    /// == `hash` and, when we know the referencing record, that the length matches
+    /// its [`AvatarRef::size`]. On success marks the avatar locally available and
+    /// emits [`EngineEvent::AvatarUpdated`]; on any mismatch drops the bytes with a
+    /// diagnostic [`EngineEvent::Warning`] and changes nothing. Never panics.
+    pub fn on_avatar_fetched(&mut self, hash: [u8; 32], bytes: &[u8]) -> EngineStep {
+        let mut step = EngineStep::default();
+        if blake3::hash(bytes).as_bytes() != &hash {
+            step.events.push(EngineEvent::Warning(
+                "fetched avatar bytes failed hash verification; discarded".to_string(),
+            ));
+            return step;
+        }
+        let owner = self.avatar_owners.get(&hash).cloned();
+        // If we know the referencing record, the declared size must match too.
+        if let Some(identity) = &owner {
+            if let Some(size) = self
+                .profile(identity)
+                .and_then(|p| p.avatar)
+                .filter(|a| a.hash == hash)
+                .map(|a| a.size)
+            {
+                if bytes.len() as u64 != u64::from(size) {
+                    step.events.push(EngineEvent::Warning(
+                        "fetched avatar length does not match the referenced size; discarded"
+                            .to_string(),
+                    ));
+                    return step;
+                }
+            }
+        }
+        self.available_avatars.insert(hash);
+        if let Some(identity) = owner {
+            step.events
+                .push(EngineEvent::AvatarUpdated { identity, hash });
+        }
+        step
+    }
+
+    /// A blob fetch for an avatar failed (provider unreachable, unknown hash, length
+    /// mismatch at the transport). Surfaces a diagnostic; no state change. The host
+    /// MAY retry via [`Self::refresh_profile`]; the engine never auto-retries.
+    pub fn on_avatar_fetch_failed(&mut self, hash: [u8; 32], reason: String) -> EngineStep {
+        let _ = hash;
+        let mut step = EngineStep::default();
+        step.events.push(EngineEvent::Warning(format!(
+            "avatar fetch failed: {reason}"
+        )));
+        step
     }
 
     /// Broadcast our own profile to `channel`, deduped via the per-channel
@@ -1455,33 +1661,11 @@ fn profile_updated_event(record: &ProfileRecord) -> EngineEvent {
     }
 }
 
-/// Verify a [`ProfileRecord`]'s detached Ed25519 signature against the public key
-/// in [`ProfileRecord::identity`]. A non-point identity, or a signature that does
-/// not verify over [`ProfileRecord::signing_bytes`], yields `false`.
-fn verify_profile_signature(record: &ProfileRecord) -> bool {
-    use harmony_identity::ed25519_dalek::{Signature, Verifier, VerifyingKey};
-    let Ok(verifying_key) = VerifyingKey::from_bytes(&record.identity.0) else {
-        return false;
-    };
-    let signature = Signature::from_bytes(&record.signature);
-    verifying_key
-        .verify(&record.signing_bytes(), &signature)
-        .is_ok()
-}
-
-/// Validate and pass through a `#rrggbb` colour, or fail with a typed error.
-fn normalize_color(color: &str) -> Result<String, EngineError> {
-    if is_valid_hex_color(color) {
-        Ok(color.to_string())
-    } else {
-        Err(EngineError::InvalidProfile(format!(
-            "colour {color:?} is not a #rrggbb hex string"
-        )))
-    }
-}
-
-/// Whether `color` is exactly `#` followed by six ASCII hex digits.
-fn is_valid_hex_color(color: &str) -> bool {
-    let bytes = color.as_bytes();
-    bytes.len() == 7 && bytes[0] == b'#' && bytes[1..].iter().all(u8::is_ascii_hexdigit)
+/// Outcome of [`Engine::evaluate_record`], decided before any state mutation: a
+/// fresh valid record to commit, a valid-but-not-newer record to ignore, or an
+/// invalid record to drop with the given reason.
+enum ProfileVerdict {
+    Accept,
+    Stale,
+    Reject(String),
 }

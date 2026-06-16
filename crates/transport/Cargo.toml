@@ -41,3 +41,4 @@ bytes = "1"
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "sync", "time"] }
 futures-lite = "2"
 serde = { workspace = true, features = ["derive"] }
+iroh-blobs = "=0.103.0"

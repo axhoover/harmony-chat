@@ -7,9 +7,13 @@
 //! whole point of the sans-io design — the ordering / conflict / catch-up logic
 //! is provable without spinning up iroh or a window.
 
-use harmony_core_types::{AppPayload, ChannelId, Content, IdentityId, Message, ProfileRecord};
+use harmony_core_types::{
+    AppPayload, AvatarMime, AvatarRef, ChannelId, Content, IdentityId, Message, ProfileRecord,
+    MAX_AVATAR_BYTES,
+};
 use harmony_engine::{
-    CommitIntent, Engine, EngineConfig, EngineError, EngineEvent, EngineStep, KeyExchange, Outbound,
+    CommitIntent, Engine, EngineConfig, EngineError, EngineEvent, EngineStep, KeyExchange,
+    Outbound, PeerHint, ProfileEffect,
 };
 use harmony_identity::Keystore;
 use harmony_store::MemoryStore;
@@ -65,6 +69,7 @@ fn absorb(acc: &mut EngineStep, step: EngineStep) {
     acc.events.extend(step.events);
     acc.outbound.extend(step.outbound);
     acc.key_exchange.extend(step.key_exchange);
+    acc.profile_io.extend(step.profile_io);
 }
 
 fn first_key_package(step: &EngineStep) -> Vec<u8> {
@@ -890,7 +895,7 @@ fn profile_propagates_to_a_peer_in_the_channel() {
     // A sets a profile: a local self-`ProfileUpdated` plus an announce outbound.
     let set = a
         .engine
-        .set_profile("alice", "#ff8800", "say hi", 5_000)
+        .set_profile("alice", "#ff8800", "say hi", None, 5_000)
         .expect("set profile");
     assert_eq!(
         profile_update_for(&set, &a.id),
@@ -926,11 +931,11 @@ fn late_joiner_learns_everyone_and_is_learned() {
     // A and B each set a profile and exchange them so they already know each other.
     let a_set = a
         .engine
-        .set_profile("alice", "#aa0000", "", 5_000)
+        .set_profile("alice", "#aa0000", "", None, 5_000)
         .expect("a");
     let b_set = b
         .engine
-        .set_profile("bob", "#00bb00", "", 5_000)
+        .set_profile("bob", "#00bb00", "", None, 5_000)
         .expect("b");
     deliver_all(&a_set, &mut b, &a.id, 5_000);
     deliver_all(&b_set, &mut a, &b.id, 5_000);
@@ -941,7 +946,7 @@ fn late_joiner_learns_everyone_and_is_learned() {
     let mut carol = node("carol");
     carol
         .engine
-        .set_profile("carol", "#0000cc", "new here", 6_000)
+        .set_profile("carol", "#0000cc", "new here", None, 6_000)
         .expect("c set");
 
     let kp_c = first_key_package(&carol.engine.publish_key_package(&ch).expect("kp c"));
@@ -1004,11 +1009,11 @@ fn newer_profile_wins_and_reordered_stale_is_ignored() {
     // A's first and second profile announcements (versions 1 then 2).
     let v1 = a
         .engine
-        .set_profile("alice-v1", "#111111", "", 5_000)
+        .set_profile("alice-v1", "#111111", "", None, 5_000)
         .expect("v1");
     let v2 = a
         .engine
-        .set_profile("alice-v2", "#222222", "", 6_000)
+        .set_profile("alice-v2", "#222222", "", None, 6_000)
         .expect("v2");
 
     // The newer announcement arrives first and is accepted.
@@ -1050,6 +1055,7 @@ fn forged_profiles_are_dropped() {
         color: "#123456".to_string(),
         status: String::new(),
         updated_ms: 5_000,
+        avatar: None,
         signature: [0u8; 64],
     };
     let frame = a
@@ -1076,6 +1082,7 @@ fn forged_profiles_are_dropped() {
         color: "#abcdef".to_string(),
         status: String::new(),
         updated_ms: 5_000,
+        avatar: None,
         signature: [7u8; 64], // not a valid signature over the record
     };
     let frame = a
@@ -1096,7 +1103,7 @@ fn forged_profiles_are_dropped() {
     // Sanity: a LEGITIMATE profile from A (after the forgeries) is still accepted.
     let good = a
         .engine
-        .set_profile("alice", "#00ff00", "", 6_000)
+        .set_profile("alice", "#00ff00", "", None, 6_000)
         .expect("good");
     let out = deliver_all(&good, &mut b, &a.id, 6_000);
     assert_eq!(profile_update_for(&out, &a.id).map(|p| p.0), Some("alice"));
@@ -1114,11 +1121,11 @@ fn profiles_survive_restart() {
 
     // B sets its own profile; A announces and B caches A's profile.
     b.engine
-        .set_profile("bob", "#00bb00", "brb", 5_000)
+        .set_profile("bob", "#00bb00", "brb", None, 5_000)
         .expect("b set");
     let a_set = a
         .engine
-        .set_profile("alice", "#aa0000", "", 5_000)
+        .set_profile("alice", "#aa0000", "", None, 5_000)
         .expect("a set");
     deliver_all(&a_set, &mut b, &a.id, 5_000);
     assert_eq!(b.engine.profile(&a.id).unwrap().display_name, "alice");
@@ -1142,4 +1149,220 @@ fn profiles_survive_restart() {
     let own = b.engine.own_profile().expect("own profile persists");
     assert_eq!(own.display_name, "bob");
     assert_eq!(own.status, "brb");
+}
+
+// === Milestone 1A: out-of-channel profile pull + avatar fetch ===
+
+/// Encode a record signed by `node`'s keystore into the opaque bytes the runner
+/// would pull over the profile ALPN.
+fn pulled_record(node: &Node, name: &str, version: u64, avatar: Option<AvatarRef>) -> Vec<u8> {
+    let record = node
+        .engine
+        .keystore()
+        .sign_profile(name, "#112233", "hi", avatar, version, 1_000)
+        .expect("sign profile");
+    postcard::to_allocvec(&record).expect("encode record")
+}
+
+fn fetch_avatar_effect(step: &EngineStep) -> Option<AvatarRef> {
+    step.profile_io.iter().find_map(|e| match e {
+        ProfileEffect::FetchAvatar { avatar, .. } => Some(*avatar),
+        _ => None,
+    })
+}
+
+fn is_profile_update_for(step: &EngineStep, id: &IdentityId) -> bool {
+    step.events
+        .iter()
+        .any(|e| matches!(e, EngineEvent::ProfileUpdated { identity, .. } if identity == id))
+}
+
+/// Acceptance #4 (pull path): a pulled record is accepted only when strictly
+/// newer; equal/older are ignored. And its avatar (unknown locally) triggers a
+/// FetchAvatar to the SAME provider.
+#[test]
+fn pulled_profile_is_lww_and_triggers_avatar_fetch() {
+    let alice = node("alice");
+    let mut bob = node("bob");
+    let avatar = AvatarRef {
+        hash: [1u8; 32],
+        size: 100,
+        mime: AvatarMime::Png,
+    };
+    let peer = PeerHint(vec![9, 9, 9]);
+
+    // v1 accepted; avatar bytes unknown -> FetchAvatar from the provider.
+    let v1 = pulled_record(&alice, "alice", 1, Some(avatar));
+    let step = bob
+        .engine
+        .on_profile_record_received(&v1, peer.clone())
+        .expect("ingest v1");
+    assert!(is_profile_update_for(&step, &alice.id), "v1 accepted");
+    assert_eq!(bob.engine.profile(&alice.id).unwrap().display_name, "alice");
+    assert_eq!(
+        fetch_avatar_effect(&step),
+        Some(avatar),
+        "an unknown avatar triggers a fetch from the same provider"
+    );
+
+    // Equal seq (1) ignored: no ProfileUpdated, no new fetch.
+    let again = pulled_record(&alice, "alice-dup", 1, Some(avatar));
+    let step = bob
+        .engine
+        .on_profile_record_received(&again, peer.clone())
+        .expect("ingest equal");
+    assert!(
+        !is_profile_update_for(&step, &alice.id),
+        "equal seq ignored"
+    );
+    assert_eq!(
+        bob.engine.profile(&alice.id).unwrap().display_name,
+        "alice",
+        "the equal-seq record did not overwrite"
+    );
+
+    // Strictly-newer seq (2) accepted.
+    let v2 = pulled_record(&alice, "alice-v2", 2, None);
+    let step = bob
+        .engine
+        .on_profile_record_received(&v2, peer)
+        .expect("ingest v2");
+    assert!(is_profile_update_for(&step, &alice.id), "v2 accepted");
+    assert_eq!(
+        bob.engine.profile(&alice.id).unwrap().display_name,
+        "alice-v2"
+    );
+}
+
+/// Acceptance #5 (ingest cap): a pulled record whose AvatarRef.size exceeds the
+/// cap is rejected at ingest, BEFORE any fetch — even with a valid signature.
+#[test]
+fn pulled_profile_with_oversize_avatar_is_rejected_before_fetch() {
+    let alice = node("alice");
+    let mut bob = node("bob");
+    // Hand-build a record with an oversize avatar and a VALID signature (sign_profile
+    // would refuse to make this, so we sign the canonical bytes directly).
+    let mut record = ProfileRecord {
+        identity: alice.id.clone(),
+        version: 1,
+        display_name: "alice".to_string(),
+        color: "#112233".to_string(),
+        status: String::new(),
+        updated_ms: 0,
+        avatar: Some(AvatarRef {
+            hash: [2u8; 32],
+            size: MAX_AVATAR_BYTES + 1,
+            mime: AvatarMime::Png,
+        }),
+        signature: [0u8; 64],
+    };
+    record.signature = alice
+        .engine
+        .keystore()
+        .sign(&record.signing_bytes())
+        .to_bytes();
+    let bytes = postcard::to_allocvec(&record).expect("encode");
+
+    let step = bob
+        .engine
+        .on_profile_record_received(&bytes, PeerHint(vec![1]))
+        .expect("ingest");
+    assert!(
+        !is_profile_update_for(&step, &alice.id),
+        "oversize-avatar record is not accepted"
+    );
+    assert!(
+        fetch_avatar_effect(&step).is_none(),
+        "no fetch is attempted for a rejected record"
+    );
+    assert!(
+        bob.engine.profile(&alice.id).is_none(),
+        "nothing was cached"
+    );
+}
+
+/// Acceptance #5 (fetched bytes): AvatarFetched with mismatched bytes is rejected
+/// (no AvatarUpdated, no panic); the correct bytes are accepted and surfaced.
+#[test]
+fn fetched_avatar_bytes_are_verified() {
+    let alice = node("alice");
+    let mut bob = node("bob");
+    let avatar_bytes = b"the-real-avatar-bytes".to_vec();
+    let hash = *blake3::hash(&avatar_bytes).as_bytes();
+    let avatar = AvatarRef {
+        hash,
+        size: avatar_bytes.len() as u32,
+        mime: AvatarMime::Png,
+    };
+    let record = pulled_record(&alice, "alice", 1, Some(avatar));
+    bob.engine
+        .on_profile_record_received(&record, PeerHint(vec![7]))
+        .expect("ingest");
+
+    // Wrong bytes: hash mismatch -> rejected, no AvatarUpdated.
+    let step = bob.engine.on_avatar_fetched(hash, b"WRONG");
+    assert!(
+        !step
+            .events
+            .iter()
+            .any(|e| matches!(e, EngineEvent::AvatarUpdated { .. })),
+        "mismatched avatar bytes produce no AvatarUpdated"
+    );
+
+    // Correct bytes: accepted, AvatarUpdated for alice.
+    let step = bob.engine.on_avatar_fetched(hash, &avatar_bytes);
+    assert!(
+        step.events.iter().any(|e| matches!(
+            e,
+            EngineEvent::AvatarUpdated { identity, hash: h }
+                if identity == &alice.id && h == &hash
+        )),
+        "verified avatar bytes surface AvatarUpdated"
+    );
+}
+
+/// Acceptance #10 (pull path): a pulled record with a bad signature is rejected at
+/// the engine and never cached.
+#[test]
+fn pulled_profile_with_bad_signature_is_rejected() {
+    let alice = node("alice");
+    let mut bob = node("bob");
+    let record = ProfileRecord {
+        identity: alice.id.clone(),
+        version: 1,
+        display_name: "alice".to_string(),
+        color: "#112233".to_string(),
+        status: String::new(),
+        updated_ms: 0,
+        avatar: None,
+        signature: [7u8; 64], // not a valid signature over the record
+    };
+    let bytes = postcard::to_allocvec(&record).expect("encode");
+    let step = bob
+        .engine
+        .on_profile_record_received(&bytes, PeerHint(vec![1]))
+        .expect("ingest");
+    assert!(!is_profile_update_for(&step, &alice.id));
+    assert!(
+        bob.engine.profile(&alice.id).is_none(),
+        "a bad-signature pulled record is never cached"
+    );
+}
+
+/// refresh_profile emits a RequestProfileRecord effect addressed to the given peer
+/// hint (the runner performs the actual pull).
+#[test]
+fn refresh_profile_emits_request_effect() {
+    let mut bob = node("bob");
+    let alice = node("alice");
+    let peer = PeerHint(vec![1, 2, 3]);
+    let step = bob.engine.refresh_profile(&alice.id, peer.clone());
+    assert!(
+        step.profile_io.iter().any(|e| matches!(
+            e,
+            ProfileEffect::RequestProfileRecord { identity, peer: p }
+                if identity == &alice.id && p == &peer
+        )),
+        "refresh_profile requests the record from the given peer"
+    );
 }

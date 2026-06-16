@@ -92,6 +92,70 @@ plain `Content::Text`; we reinterpret that text only when rendering.
   newlines; the composer is a `textarea` where Enter sends, Shift+Enter inserts a
   newline). Tables / tasklists / footnotes are OUT of scope (see DEFERRED.md).
 
+## Signed user profiles + avatars (milestone 1A, HEADLESS)
+A signed, self-verifying `ProfileRecord` (`core-types`) now also carries an
+optional avatar, fetchable out of channel. The record propagates; the image bytes
+do not.
+
+- **CORE INVARIANT — avatar BYTES never propagate.** What MAY propagate / be
+  cached: `ProfileRecord`s and their fields (`identity`, `version`,
+  `display_name`, `color`, `status`, `updated_ms`, and the `AvatarRef`
+  = hash/size/mime). Image BYTES move ONLY via an explicit, on-demand
+  `transport::fetch_blob` (triggered by a refresh / click). They are NEVER in
+  gossip, store-and-forward, the `ProfileRecord`, or the ALPN profile response.
+  Any code path that puts avatar bytes on the propagation path is a bug.
+- **Types (`core-types`).** `AvatarMime { Png, Webp }` (stable `signing_tag()`
+  bytes — never renumber); `AvatarRef { hash:[u8;32] (BLAKE3 of NORMALIZED bytes),
+  size:u32, mime }`; `ProfileRecord.avatar: Option<AvatarRef>`. Decision: we
+  EXTENDED the existing record (kept `color` + `version`, reused `ProfileStore`)
+  rather than forking a second profile type.
+- **Field caps (enforced in `core-types::validate_profile_fields` /
+  `ProfileRecord::validate`, typed `ProfileError`, never panic).** `display_name`:
+  1..=64 scalar values (`chars().count()`) AND <=256 UTF-8 bytes, non-empty after
+  trim, no control chars. `status`: 0..=140 scalars AND <=560 bytes, no control
+  chars. Counts are by SCALAR; the byte ceilings only bound wire/signing size.
+  `color` is `#rrggbb`. `MAX_AVATAR_BYTES = 256 KiB`; `AVATAR_TARGET_DIM = 256`.
+- **Signing input (unchanged scheme, extended).** `ProfileRecord::signing_bytes`
+  is the hand-rolled, length-delimited `b"harmony-profile-record:v1" || …`. The
+  avatar is appended (1-byte present-marker, then hash‖size‖mime tag) ONLY when
+  `Some`, so avatar-less records keep byte-identical signing input and their old
+  signatures stay valid. Sign via `identity::Keystore::sign_profile` (validates
+  then signs); verify via `identity::verify_profile` (binds to the `IdentityId`
+  = the Ed25519 verifying-key bytes; no commitment, no carried key).
+- **Blob primitive (`transport`, wraps iroh-blobs `=0.103.0`, leaks nothing).**
+  `serve_blob(bytes) -> [u8;32]` adds + PINS (own-blob tag) and returns the BLAKE3
+  hash. `fetch_blob(provider, hash, expected_len) -> Vec<u8>` downloads from one
+  peer; rejects if `expected_len` exceeds the cap up front, bao-verifies the stream
+  against `hash`, and re-checks length + hash; unknown hash -> typed error.
+  `read_blob(hash)` reads local bytes. GC TAG SCHEME: served own blobs are pinned
+  under `OWN_BLOB_TAG_PREFIX‖hash`; FETCHED remote blobs are left UNtagged
+  (collectable cache under the store's GC/TTL backstop). The store is in-memory
+  (`MemStore`) this milestone — fetched avatars re-fetch after a restart.
+- **Profile pull ALPN (`transport`).** `PROFILE_ALPN = b"harmony/profile/0"`:
+  request = 32 identity bytes, response = present-marker ‖ opaque postcard record
+  bytes (or `0` for unknown). `publish_profile_record(id, bytes)` /
+  `fetch_profile(provider, id)`. Record ONLY — never avatar bytes.
+- **Engine additions (still sans-io).** Intents: `set_profile(.., avatar:
+  Option<AvatarRef>, ..)`, `refresh_profile(identity, PeerHint)`. Inbound (from
+  runner): `on_profile_record_received(bytes, PeerHint)`,
+  `on_avatar_fetched(hash, bytes)`, `on_avatar_fetch_failed(hash, reason)`. New
+  effect lane `EngineStep.profile_io: Vec<ProfileEffect>` =
+  `PublishOwnProfileRecord | RequestProfileRecord{identity,peer} |
+  FetchAvatar{provider,avatar}`. New event `EngineEvent::AvatarUpdated{identity,
+  hash}` (bytes verified + available). `PeerHint(Vec<u8>)` is OPAQUE peer
+  addressing the engine echoes without interpreting (it has no transport types;
+  the runner encodes/decodes a `PeerAddr`). Receive path verifies sig + fields +
+  avatar-size cap (reject BEFORE any fetch) + last-writer-wins; the MLS-rail
+  caches the ref but does NOT auto-fetch bytes (only the explicit pull, which
+  carries a provider, does).
+- **Runner (impure shell).** Image normalization lives HERE (`image =0.25.10`,
+  default-features off): decode behind an 8 MiB pre-decode guard, downscale to
+  256², re-encode PNG, reject if > cap, `serve_blob` -> `AvatarRef`. Maps the
+  three `ProfileEffect`s to `publish_profile_record` / `fetch_profile` /
+  `fetch_blob` (the latter two as detached tasks that feed results back via the
+  internal channel). `RunnerHandle`: `set_profile_with_avatar`, `refresh_profile`,
+  `avatar_bytes(hash)` (the existing 3-arg `set_profile` stays, avatar = None).
+
 ## Commit-conflict resolver (`harmony-relay`, milestone 1)
 Only COMMITS conflict (add_member / remove_member / self_update each advance the
 MLS epoch, which must be one linear chain). Application/chat messages do NOT

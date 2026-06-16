@@ -1383,3 +1383,171 @@ async fn channels_and_set_ttl() {
     a.handle.shutdown().await;
     timeout(T, a.join).await.expect("a ended").expect("a clean");
 }
+
+// =============================================================================
+// PROFILE + AVATAR PULL (milestone 1A capstone)
+// =============================================================================
+
+fn is_avatar(ev: &EngineEvent, who: &IdentityId) -> bool {
+    matches!(ev, EngineEvent::AvatarUpdated { identity, .. } if identity == who)
+}
+
+/// A fresh PNG; `seed` varies the content so two avatars get different hashes.
+fn make_test_png(w: u32, h: u32, seed: u8) -> Vec<u8> {
+    let img = image::RgbImage::from_fn(w, h, |x, y| {
+        image::Rgb([
+            (x as u8).wrapping_add(seed),
+            (y as u8).wrapping_mul(2),
+            seed.wrapping_add(50),
+        ])
+    });
+    let mut bytes = Vec::new();
+    image::DynamicImage::ImageRgb8(img)
+        .write_to(
+            &mut std::io::Cursor::new(&mut bytes),
+            image::ImageFormat::Png,
+        )
+        .expect("encode test png");
+    bytes
+}
+
+fn hash_of(ev: &EngineEvent) -> [u8; 32] {
+    match ev {
+        EngineEvent::AvatarUpdated { hash, .. } => *hash,
+        other => panic!("expected AvatarUpdated, got {other:?}"),
+    }
+}
+
+/// Acceptance #9: B sets a profile WITH an avatar; A pulls it directly (out of
+/// channel) and ends up holding B's name/status AND the avatar bytes (BLAKE3 ==
+/// ref). B updates the avatar (seq+1); A's next refresh yields the new hash/bytes.
+/// The profile record (= the ALPN response) carries NO avatar bytes — only the
+/// reference. A re-pull of the same (non-newer) record does not downgrade A.
+#[tokio::test]
+async fn profile_and_avatar_pull_round_trip() {
+    init_tracing();
+    let a = spawn_peer("alice").await;
+    let b = spawn_peer("bob").await;
+    let mut a_events = a.handle.events().expect("a events");
+    let b_addr = b.handle.local_peer_addr();
+
+    // B sets a profile with a v1 avatar. No channel is involved — this is the
+    // out-of-band, pull-on-demand path.
+    let image_v1 = make_test_png(300, 200, 1);
+    timeout(
+        T,
+        b.handle
+            .set_profile_with_avatar("bob".into(), "#00bb00".into(), "hi".into(), image_v1),
+    )
+    .await
+    .expect("b set timeout")
+    .expect("b set ok");
+
+    // A pulls B's profile directly; the avatar bytes are then fetched automatically.
+    timeout(T, a.handle.refresh_profile(b.id.clone(), b_addr.clone()))
+        .await
+        .expect("refresh timeout")
+        .expect("refresh ok");
+    wait_for(&mut a_events, "A learns B's profile", |e| {
+        is_profile(e, &b.id, "bob")
+    })
+    .await;
+    let hash1 =
+        hash_of(&wait_for(&mut a_events, "A gets B's avatar", |e| is_avatar(e, &b.id)).await);
+
+    // A holds the record (name/status + an AvatarRef) and the avatar BYTES.
+    let rec1 = timeout(T, a.handle.profile(b.id.clone()))
+        .await
+        .expect("p timeout")
+        .expect("p ok")
+        .expect("present");
+    assert_eq!(rec1.display_name, "bob");
+    assert_eq!(rec1.status, "hi");
+    let ref1 = rec1.avatar.expect("record carries an avatar ref");
+    assert_eq!(ref1.hash, hash1);
+
+    let bytes1 = timeout(T, a.handle.avatar_bytes(hash1))
+        .await
+        .expect("ab timeout")
+        .expect("ab ok")
+        .expect("avatar bytes present");
+    assert_eq!(
+        blake3::hash(&bytes1).as_bytes(),
+        &hash1,
+        "fetched avatar bytes hash to the referenced hash"
+    );
+    assert_eq!(
+        bytes1.len() as u32,
+        ref1.size,
+        "byte length matches the ref"
+    );
+
+    // CORE INVARIANT: the profile RECORD (the ALPN response payload) carries NO
+    // avatar bytes — only a small fixed-size reference. Its wire encoding is far
+    // smaller than the image it points at.
+    let record_wire = postcard::to_allocvec(&rec1).expect("encode record");
+    assert!(
+        record_wire.len() < bytes1.len() && record_wire.len() < 1024,
+        "the profile record is a tiny reference, not an image ({} bytes)",
+        record_wire.len()
+    );
+
+    // B updates its avatar (version bumps); A's next refresh yields the new bytes.
+    let image_v2 = make_test_png(256, 256, 2);
+    timeout(
+        T,
+        b.handle
+            .set_profile_with_avatar("bob".into(), "#00bb00".into(), "v2".into(), image_v2),
+    )
+    .await
+    .expect("b set2 timeout")
+    .expect("b set2 ok");
+    timeout(T, a.handle.refresh_profile(b.id.clone(), b_addr.clone()))
+        .await
+        .expect("refresh2 timeout")
+        .expect("refresh2 ok");
+    let hash2 = hash_of(
+        &wait_for(&mut a_events, "A gets B's v2 avatar", |e| {
+            matches!(e, EngineEvent::AvatarUpdated { identity, hash }
+                if identity == &b.id && hash != &hash1)
+        })
+        .await,
+    );
+    assert_ne!(hash2, hash1, "the updated avatar has a new content hash");
+    let bytes2 = timeout(T, a.handle.avatar_bytes(hash2))
+        .await
+        .expect("ab2 timeout")
+        .expect("ab2 ok")
+        .expect("v2 avatar bytes");
+    assert_eq!(blake3::hash(&bytes2).as_bytes(), &hash2);
+    let rec2 = timeout(T, a.handle.profile(b.id.clone()))
+        .await
+        .expect("p2 timeout")
+        .expect("p2 ok")
+        .expect("present");
+    assert_eq!(rec2.status, "v2", "A advanced to the newer record");
+    let v2 = rec2.version;
+
+    // A re-pulls the SAME (now non-newer) record: last-writer-wins means it does
+    // NOT downgrade or duplicate. (Strictly-older replay is unit-tested in the
+    // engine; here we prove an equal-seq re-pull is a no-op for A's cached state.)
+    timeout(T, a.handle.refresh_profile(b.id.clone(), b_addr.clone()))
+        .await
+        .expect("refresh3 timeout")
+        .expect("refresh3 ok");
+    let rec3 = timeout(T, a.handle.profile(b.id.clone()))
+        .await
+        .expect("p3 timeout")
+        .expect("p3 ok")
+        .expect("present");
+    assert_eq!(
+        rec3.version, v2,
+        "an equal-seq re-pull does not change A's record"
+    );
+    assert_eq!(rec3.status, "v2");
+
+    a.handle.shutdown().await;
+    b.handle.shutdown().await;
+    timeout(T, a.join).await.expect("a ended").expect("a clean");
+    timeout(T, b.join).await.expect("b ended").expect("b clean");
+}

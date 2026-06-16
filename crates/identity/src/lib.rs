@@ -31,11 +31,13 @@ mod crypto;
 mod error;
 mod format;
 mod prf;
+mod profile;
 mod secret;
 
 pub use crate::error::IdentityError;
 pub use crate::format::{FactorId, FactorInfo, FactorKind};
 pub use crate::prf::{PlatformPrfEvaluator, PrfEvaluator, PrfOutput};
+pub use crate::profile::verify_profile;
 pub use ed25519_dalek;
 
 use crate::format::KeystoreFile;

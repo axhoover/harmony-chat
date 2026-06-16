@@ -88,15 +88,20 @@
 //! transport and schedules the same catch-up — no key-package / welcome dance.
 
 use std::collections::{HashMap, VecDeque};
+use std::io::Cursor;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use harmony_core_types::{ChannelId, IdentityId, Message, MessageId, ProfileRecord};
-use harmony_engine::{Engine, EngineEvent, EngineStep, KeyExchange};
+use harmony_core_types::{
+    AvatarMime, AvatarRef, ChannelId, IdentityId, Message, MessageId, ProfileRecord,
+    AVATAR_TARGET_DIM, MAX_AVATAR_BYTES,
+};
+use harmony_engine::{Engine, EngineEvent, EngineStep, KeyExchange, PeerHint, ProfileEffect};
 use harmony_store::{ChannelPeerStore, GroupStateStore, MessageLog, ProfileStore, RelayMarkStore};
 use harmony_transport::{
     DirectFrame, IncomingFrame, IrohTransport, PeerAddr, Transport, TransportError,
 };
+use image::{imageops::FilterType, ImageFormat};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot};
@@ -126,6 +131,56 @@ const DEFAULT_SEND_ACK_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Default mpsc depth for commands and the event stream.
 const DEFAULT_BUFFER: usize = 1024;
+
+/// Hard cap on the RAW (encoded) bytes of an uploaded image we will even attempt
+/// to decode — a guard against decode bombs applied BEFORE the bytes reach the
+/// decoder. The decoded + re-encoded result is separately bounded by
+/// [`MAX_AVATAR_BYTES`].
+const MAX_AVATAR_SOURCE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Decode an untrusted image, downscale it to the [`AVATAR_TARGET_DIM`] square, and
+/// re-encode it to PNG, returning the normalized bytes + their [`AvatarMime`].
+///
+/// This is the ONE place raw image bytes are handled; it lives in the runner (the
+/// impure shell), never the engine. Pure CPU and total: a malformed or oversize
+/// image yields a typed [`RunnerError::Image`], never a panic. The encoded output
+/// is rejected if it exceeds [`MAX_AVATAR_BYTES`].
+fn normalize_avatar_image(input: &[u8]) -> Result<(Vec<u8>, AvatarMime), RunnerError> {
+    if input.len() > MAX_AVATAR_SOURCE_BYTES {
+        return Err(RunnerError::Image(format!(
+            "source image is {} bytes, over the {MAX_AVATAR_SOURCE_BYTES}-byte decode guard",
+            input.len()
+        )));
+    }
+    let image =
+        image::load_from_memory(input).map_err(|e| RunnerError::Image(format!("decode: {e}")))?;
+    // `resize_to_fill` crops to a centered square at the target dimension.
+    let resized = image.resize_to_fill(AVATAR_TARGET_DIM, AVATAR_TARGET_DIM, FilterType::Lanczos3);
+    let mut out = Vec::new();
+    resized
+        .write_to(&mut Cursor::new(&mut out), ImageFormat::Png)
+        .map_err(|e| RunnerError::Image(format!("encode: {e}")))?;
+    if out.len() as u64 > u64::from(MAX_AVATAR_BYTES) {
+        return Err(RunnerError::Image(format!(
+            "normalized avatar is {} bytes, over the {MAX_AVATAR_BYTES}-byte cap",
+            out.len()
+        )));
+    }
+    Ok((out, AvatarMime::Png))
+}
+
+/// Encode a [`PeerAddr`] into the opaque [`PeerHint`] the engine threads through a
+/// profile pull / avatar fetch effect without interpreting it.
+fn encode_peer(addr: &PeerAddr) -> PeerHint {
+    PeerHint(postcard::to_allocvec(addr).unwrap_or_default())
+}
+
+/// Decode a [`PeerHint`] the engine handed back on an effect into a dialable
+/// [`PeerAddr`]. `None` if the bytes are corrupt (we encoded them, so this is a bug
+/// rather than untrusted input).
+fn decode_peer(hint: &PeerHint) -> Option<PeerAddr> {
+    postcard::from_bytes(&hint.0).ok()
+}
 
 /// Trait alias for the durable stores the engine is generic over, plus the
 /// `Send + 'static` the runner's task needs.
@@ -198,6 +253,8 @@ pub enum RunnerError {
     Join(String),
     #[error("cannot join channel {0:?}: no bootstrap peer to invite us")]
     NoInviter(ChannelId),
+    #[error("avatar image normalization error: {0}")]
+    Image(String),
 }
 
 /// Out-of-band envelope carried inside a [`DirectFrame`]'s payload: an opaque
@@ -320,12 +377,27 @@ enum Command {
         reply: oneshot::Sender<()>,
     },
     /// Set our own display profile (bumps version, persists, announces to all
-    /// joined channels). Produces effects (the announce outbounds).
+    /// joined channels, re-publishes the record to the profile responder). When
+    /// `avatar_image` is `Some`, the runner normalizes + serves it as a blob and
+    /// attaches the resulting [`AvatarRef`]. Produces effects.
     SetProfile {
         display_name: String,
         color: String,
         status: String,
+        avatar_image: Option<Vec<u8>>,
         reply: oneshot::Sender<Result<(), RunnerError>>,
+    },
+    /// Pull `identity`'s latest profile record directly from `peer` (out of band
+    /// from any channel), then fetch its avatar bytes if needed.
+    RefreshProfile {
+        identity: IdentityId,
+        peer: PeerAddr,
+        reply: oneshot::Sender<Result<(), RunnerError>>,
+    },
+    /// Read a blob's bytes from the LOCAL store (e.g. a fetched avatar), or `None`.
+    ReadBlob {
+        hash: [u8; 32],
+        reply: oneshot::Sender<Option<Vec<u8>>>,
     },
     /// Read the cached profile for an identity (read-through for the GUI's paint).
     Profile {
@@ -370,6 +442,14 @@ enum Internal {
         ok: bool,
         reason: Option<String>,
     },
+    /// A profile record was pulled from `provider` over the profile ALPN; feed its
+    /// opaque bytes back into the engine.
+    ProfilePulled { provider: PeerHint, bytes: Vec<u8> },
+    /// Avatar bytes for `hash` were fetched and transport-verified; feed them to
+    /// the engine for its own re-verification.
+    AvatarFetched { hash: [u8; 32], bytes: Vec<u8> },
+    /// An avatar fetch for `hash` failed; let the engine surface a diagnostic.
+    AvatarFetchFailed { hash: [u8; 32], reason: String },
 }
 
 /// A cheap, cloneable async handle to a running [`Runner`]. The GUI drives the
@@ -509,9 +589,55 @@ impl RunnerHandle {
             display_name,
             color,
             status,
+            avatar_image: None,
             reply,
         })
         .await?
+    }
+
+    /// Set our display profile WITH an avatar from a raw (untrusted) image. The
+    /// runner normalizes it (decode behind a size guard, downscale, re-encode to
+    /// PNG), serves it as a content-addressed blob, and attaches the [`AvatarRef`].
+    /// A malformed/oversize image returns [`RunnerError::Image`] and changes nothing.
+    pub async fn set_profile_with_avatar(
+        &self,
+        display_name: String,
+        color: String,
+        status: String,
+        avatar_image: Vec<u8>,
+    ) -> Result<(), RunnerError> {
+        self.request(|reply| Command::SetProfile {
+            display_name,
+            color,
+            status,
+            avatar_image: Some(avatar_image),
+            reply,
+        })
+        .await?
+    }
+
+    /// Pull `peer`'s latest profile record (for `identity`) directly, out of band
+    /// from any channel, and fetch its avatar bytes if we do not already hold them.
+    /// Resolves once the pull is issued; the resulting profile/avatar updates arrive
+    /// as [`EngineEvent`]s on the event stream.
+    pub async fn refresh_profile(
+        &self,
+        identity: IdentityId,
+        peer: PeerAddr,
+    ) -> Result<(), RunnerError> {
+        self.request(|reply| Command::RefreshProfile {
+            identity,
+            peer,
+            reply,
+        })
+        .await?
+    }
+
+    /// Read a locally-held blob's bytes (e.g. a fetched avatar) by hash, or `None`
+    /// if we do not hold it. For the UI to paint an avatar from the blob store.
+    pub async fn avatar_bytes(&self, hash: [u8; 32]) -> Result<Option<Vec<u8>>, RunnerError> {
+        self.request(|reply| Command::ReadBlob { hash, reply })
+            .await
     }
 
     /// The cached profile for `identity`, or `None` if unknown. Read-through to the
@@ -813,16 +939,25 @@ impl LoopState {
                 display_name,
                 color,
                 status,
+                avatar_image,
                 reply,
             } => {
-                let result = match engine.set_profile(&display_name, &color, &status, now_ms()) {
-                    Ok(step) => {
-                        self.drain(step).await;
-                        Ok(())
-                    }
-                    Err(e) => Err(RunnerError::Engine(e)),
-                };
+                let result = self
+                    .do_set_profile(engine, display_name, color, status, avatar_image)
+                    .await;
                 let _ = reply.send(result);
+            }
+            Command::RefreshProfile {
+                identity,
+                peer,
+                reply,
+            } => {
+                let step = engine.refresh_profile(&identity, encode_peer(&peer));
+                self.drain(step).await;
+                let _ = reply.send(Ok(()));
+            }
+            Command::ReadBlob { hash, reply } => {
+                let _ = reply.send(self.transport.read_blob(hash).await);
             }
             Command::Profile { identity, reply } => {
                 let _ = reply.send(engine.profile(&identity));
@@ -1004,6 +1139,22 @@ impl LoopState {
                 };
                 self.drain_events(vec![event]);
             }
+            Internal::ProfilePulled { provider, bytes } => {
+                match engine.on_profile_record_received(&bytes, provider) {
+                    Ok(step) => self.drain(step).await,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "could not ingest pulled profile record")
+                    }
+                }
+            }
+            Internal::AvatarFetched { hash, bytes } => {
+                let step = engine.on_avatar_fetched(hash, &bytes);
+                self.drain(step).await;
+            }
+            Internal::AvatarFetchFailed { hash, reason } => {
+                let step = engine.on_avatar_fetch_failed(hash, reason);
+                self.drain(step).await;
+            }
         }
     }
 
@@ -1084,6 +1235,96 @@ impl LoopState {
         let step = engine.publish_key_package(&channel)?;
         self.drain(step).await;
         Ok(())
+    }
+
+    /// Apply a profile change, normalizing + serving the avatar image first when one
+    /// is supplied. Image work happens HERE (the impure shell), never the engine;
+    /// the engine receives only the resulting [`AvatarRef`].
+    async fn do_set_profile<S: RunnerStore>(
+        &mut self,
+        engine: &mut Engine<S>,
+        display_name: String,
+        color: String,
+        status: String,
+        avatar_image: Option<Vec<u8>>,
+    ) -> Result<(), RunnerError> {
+        let avatar = match avatar_image {
+            Some(image) => {
+                let (bytes, mime) = normalize_avatar_image(&image)?;
+                let size = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+                // Serve (and pin) the normalized bytes; the engine only ever sees
+                // the resulting reference — bytes never enter the engine.
+                let hash = self.transport.serve_blob(bytes).await?;
+                Some(AvatarRef { hash, size, mime })
+            }
+            None => None,
+        };
+        let step = engine.set_profile(&display_name, &color, &status, avatar, now_ms())?;
+        self.drain(step).await;
+        Ok(())
+    }
+
+    /// Dispatch one [`ProfileEffect`]: publish our record to the responder (sync),
+    /// or spawn a detached task that pulls a record / fetches an avatar over the
+    /// transport and pokes the result back via the internal channel. Avatar BYTES
+    /// move ONLY through [`IrohTransport::fetch_blob`] here — never the record path.
+    fn dispatch_profile_effect(&mut self, effect: ProfileEffect) {
+        match effect {
+            ProfileEffect::PublishOwnProfileRecord { record } => {
+                match postcard::to_allocvec(&record) {
+                    Ok(bytes) => self
+                        .transport
+                        .publish_profile_record(record.identity.0, bytes),
+                    Err(e) => tracing::warn!(error = %e, "could not encode own profile record"),
+                }
+            }
+            ProfileEffect::RequestProfileRecord { identity, peer } => {
+                let Some(addr) = decode_peer(&peer) else {
+                    tracing::warn!("undecodable peer hint for profile request; skipped");
+                    return;
+                };
+                let transport = Arc::clone(&self.transport);
+                let internal = self.internal_tx.clone();
+                self.tasks.spawn(async move {
+                    match transport.fetch_profile(&addr, identity.0).await {
+                        Ok(Some(bytes)) => {
+                            let _ = internal
+                                .send(Internal::ProfilePulled {
+                                    provider: peer,
+                                    bytes,
+                                })
+                                .await;
+                        }
+                        Ok(None) => {
+                            tracing::debug!("peer holds no record for the requested identity")
+                        }
+                        Err(e) => tracing::warn!(error = %e, "profile pull failed"),
+                    }
+                });
+            }
+            ProfileEffect::FetchAvatar { provider, avatar } => {
+                let Some(addr) = decode_peer(&provider) else {
+                    tracing::warn!("undecodable peer hint for avatar fetch; skipped");
+                    return;
+                };
+                let transport = Arc::clone(&self.transport);
+                let internal = self.internal_tx.clone();
+                self.tasks.spawn(async move {
+                    let outcome = match transport.fetch_blob(&addr, avatar.hash, avatar.size).await
+                    {
+                        Ok(bytes) => Internal::AvatarFetched {
+                            hash: avatar.hash,
+                            bytes,
+                        },
+                        Err(e) => Internal::AvatarFetchFailed {
+                            hash: avatar.hash,
+                            reason: e.to_string(),
+                        },
+                    };
+                    let _ = internal.send(outcome).await;
+                });
+            }
+        }
     }
 
     // === Learned-peer address book (durable reconnect bootstrap) ===
@@ -1413,6 +1654,10 @@ impl LoopState {
         for artifact in step.key_exchange {
             self.deliver_key_exchange(artifact);
         }
+
+        for effect in step.profile_io {
+            self.dispatch_profile_effect(effect);
+        }
     }
 
     /// Spawn a detached waiter that decides a send's outcome and reports it back
@@ -1544,5 +1789,55 @@ impl LoopState {
                 tracing::warn!(error = %e, "failed to deliver direct artifact");
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Encode a fresh PNG of `w`x`h` so a test has a valid image to normalize.
+    fn png(w: u32, h: u32) -> Vec<u8> {
+        let img = image::RgbImage::from_fn(w, h, |x, y| {
+            image::Rgb([(x % 256) as u8, (y % 256) as u8, 128])
+        });
+        let mut bytes = Vec::new();
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut Cursor::new(&mut bytes), ImageFormat::Png)
+            .expect("encode test png");
+        bytes
+    }
+
+    /// Acceptance #7: a valid image normalizes to <= cap and the target square.
+    #[test]
+    fn normalizes_a_valid_image_to_target_dims_and_cap() {
+        let (bytes, mime) = normalize_avatar_image(&png(640, 400)).expect("normalize");
+        assert_eq!(mime, AvatarMime::Png);
+        assert!(
+            bytes.len() as u32 <= MAX_AVATAR_BYTES,
+            "normalized avatar is within the cap"
+        );
+        let decoded = image::load_from_memory(&bytes).expect("re-decode normalized");
+        assert_eq!(
+            (decoded.width(), decoded.height()),
+            (AVATAR_TARGET_DIM, AVATAR_TARGET_DIM),
+            "downscaled to the target square"
+        );
+    }
+
+    /// Acceptance #7: a malformed image returns a typed error, never a panic.
+    #[test]
+    fn malformed_image_is_a_typed_error() {
+        let err = normalize_avatar_image(b"definitely not an image").unwrap_err();
+        assert!(matches!(err, RunnerError::Image(_)));
+    }
+
+    /// Acceptance #7: input over the pre-decode size guard is a typed error (we
+    /// never hand oversize bytes to the decoder).
+    #[test]
+    fn oversize_source_is_rejected_before_decode() {
+        let huge = vec![0u8; MAX_AVATAR_SOURCE_BYTES + 1];
+        let err = normalize_avatar_image(&huge).unwrap_err();
+        assert!(matches!(err, RunnerError::Image(_)));
     }
 }

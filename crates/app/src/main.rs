@@ -418,6 +418,12 @@ async fn run_event_pump(mut ui: Ui, session: Session) {
                     },
                 );
             }
+            // Avatar bytes for a profile are now available in the blob store. The
+            // GUI does not yet render avatars (that is the avatars-UI milestone);
+            // for now we just note it so the wiring is observable via RUST_LOG.
+            EngineEvent::AvatarUpdated { identity, .. } => {
+                tracing::debug!(?identity, "avatar bytes available");
+            }
             EngineEvent::ConnectionChanged { channel, connected } => {
                 ui.connections.write().insert(channel, connected);
             }

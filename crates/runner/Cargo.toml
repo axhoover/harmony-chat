@@ -27,6 +27,16 @@ serde = { workspace = true, features = ["derive"] }
 # Canonical, compact framing for the addressed KeyExchange envelope (reuse the
 # workspace-wide EXACT pin).
 postcard = { version = "=1.1.3", features = ["use-std"] }
+# Avatar normalization lives in the runner (the impure shell), NOT the engine:
+# decode an untrusted image behind a size guard, downscale, re-encode to PNG.
+# Pinned EXACT; default features off, with just the codecs we accept on input
+# (png/jpeg/webp/gif) — png also gives us the encoder for the normalized output.
+image = { version = "=0.25.10", default-features = false, features = [
+    "png",
+    "jpeg",
+    "webp",
+    "gif",
+] }
 
 # The capstone is a REAL multi-peer end-to-end over loopback: real IrohTransport
 # (offline iroh config), real RedbStore in tempdirs, real keystores.
@@ -35,3 +45,8 @@ harmony-identity.workspace = true
 harmony-store.workspace = true
 tempfile = "3.27.0"
 tracing-subscriber.workspace = true
+# The profile+avatar capstone test builds a PNG, decodes the pulled record, and
+# checks content hashes — reuse the same pins as the crate's own deps.
+image = { version = "=0.25.10", default-features = false, features = ["png"] }
+postcard = { version = "=1.1.3", features = ["use-std"] }
+blake3 = "=1.8.5"

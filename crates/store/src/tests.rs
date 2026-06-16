@@ -7,7 +7,9 @@
 //! proves a member can still decrypt a message sent before the "restart".
 
 use super::*;
-use harmony_core_types::{Content, IdentityId, Message, MessageId, ProfileRecord, SendTime};
+use harmony_core_types::{
+    AvatarMime, AvatarRef, Content, IdentityId, Message, MessageId, ProfileRecord, SendTime,
+};
 
 fn channel() -> ChannelId {
     ChannelId("general".to_string())
@@ -223,6 +225,14 @@ fn profile(identity: u8, version: u64, name: &str) -> ProfileRecord {
         color: "#abcdef".to_string(),
         status: String::new(),
         updated_ms: version * 10,
+        // An AvatarRef carries (hash, size, mime) but never bytes; the store
+        // persists the ref opaquely as part of the record. Including one here
+        // proves the new field round-trips through redb across a restart.
+        avatar: Some(AvatarRef {
+            hash: [identity; 32],
+            size: version as u32,
+            mime: AvatarMime::Webp,
+        }),
         signature: [identity; 64],
     }
 }
@@ -266,6 +276,16 @@ fn profiles_are_lww_by_version_and_survive_reopen() {
     let reopened = RedbStore::open(&path).expect("reopen");
     let got = reopened.get_profile(&id).expect("get").expect("present");
     assert_eq!(got.display_name, "v2", "profile cache survives restart");
+    assert_eq!(got.version, 2, "last-writer-wins version survives restart");
+    assert_eq!(
+        got.avatar,
+        Some(AvatarRef {
+            hash: [7; 32],
+            size: 2,
+            mime: AvatarMime::Webp,
+        }),
+        "the AvatarRef round-trips through redb across a restart"
+    );
     let mut all = reopened.list_profiles().expect("list");
     all.sort_by_key(|p| p.identity.0);
     assert_eq!(all.len(), 2, "both identities' profiles are listed");

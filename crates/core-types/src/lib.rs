@@ -5,6 +5,7 @@
 //! heavy dependencies (iroh, OpenMLS, ...) OUT of this crate.
 
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
 
 /// A stable public messaging identity: the bytes of a user's long-term Ed25519
 /// signing key.
@@ -94,6 +95,134 @@ pub enum AppPayload {
     Profile(ProfileRecord),
 }
 
+// === Avatar references & profile field caps (milestone 1A) ===
+
+/// Allowed output encodings for a normalized avatar image. The runner re-encodes
+/// every uploaded image to one of these before serving it as a blob; upper layers
+/// treat the choice opaquely.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub enum AvatarMime {
+    Png,
+    Webp,
+}
+
+impl AvatarMime {
+    /// Stable 1-byte tag used inside [`ProfileRecord::signing_bytes`]. These values
+    /// are part of the signing input and MUST NEVER be renumbered.
+    pub fn signing_tag(self) -> u8 {
+        match self {
+            AvatarMime::Png => 0,
+            AvatarMime::Webp => 1,
+        }
+    }
+
+    /// The IANA media type string (for display / content-type hints).
+    pub fn media_type(self) -> &'static str {
+        match self {
+            AvatarMime::Png => "image/png",
+            AvatarMime::Webp => "image/webp",
+        }
+    }
+}
+
+/// A content-addressed reference to an avatar image. This is the ONLY avatar
+/// artifact that ever propagates (in a [`ProfileRecord`], gossip, store-and-forward,
+/// or the ALPN profile response): it names the bytes without carrying them. The
+/// bytes themselves move only via an explicit, on-demand blob fetch keyed by
+/// [`hash`](Self::hash). Putting avatar bytes onto any propagation path is a bug.
+///
+/// `hash` is the BLAKE3 of the NORMALIZED avatar bytes; `size` is their exact
+/// length in bytes (a fetch MUST reject a mismatch before buffering); `mime` is
+/// the normalized encoding.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct AvatarRef {
+    /// BLAKE3 hash of the normalized avatar bytes — the content address.
+    pub hash: [u8; 32],
+    /// Exact byte length of the normalized avatar bytes.
+    pub size: u32,
+    /// Encoding of the normalized bytes.
+    pub mime: AvatarMime,
+}
+
+/// `display_name` upper bound, counted in Unicode scalar values (`chars().count()`).
+pub const DISPLAY_NAME_MAX_SCALARS: usize = 64;
+/// `display_name` upper bound in UTF-8 bytes (bounds wire/signing-input size; the
+/// scalar cap is the real product limit).
+pub const DISPLAY_NAME_MAX_BYTES: usize = 256;
+/// `status` upper bound, counted in Unicode scalar values.
+pub const STATUS_MAX_SCALARS: usize = 140;
+/// `status` upper bound in UTF-8 bytes.
+pub const STATUS_MAX_BYTES: usize = 560;
+/// Hard cap on a normalized avatar's byte length. An [`AvatarRef`] whose `size`
+/// exceeds this is rejected at ingest, BEFORE any blob fetch (defense against
+/// decompression / oversize abuse).
+pub const MAX_AVATAR_BYTES: u32 = 256 * 1024;
+/// Target square dimension (px) the runner downscales avatars to before encoding.
+pub const AVATAR_TARGET_DIM: u32 = 256;
+
+/// Typed reasons a profile's fields fail validation, its colour is malformed, its
+/// avatar is oversized, or its signature does not verify. Pure and panic-free; no
+/// path here ever constructs an invalid [`ProfileRecord`].
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+pub enum ProfileError {
+    #[error("display name must be 1..=64 Unicode scalar values")]
+    DisplayNameLength,
+    #[error("display name exceeds 256 UTF-8 bytes")]
+    DisplayNameBytes,
+    #[error("display name is empty after trimming surrounding whitespace")]
+    DisplayNameEmpty,
+    #[error("status exceeds 140 Unicode scalar values")]
+    StatusLength,
+    #[error("status exceeds 560 UTF-8 bytes")]
+    StatusBytes,
+    #[error("a profile field contains a control character")]
+    ControlChar,
+    #[error("colour is not a #rrggbb hex string")]
+    InvalidColor,
+    #[error("avatar exceeds the 256 KiB cap")]
+    AvatarTooLarge,
+    #[error("profile signature did not verify")]
+    BadSignature,
+    #[error("profile identity is not a valid Ed25519 verifying key")]
+    BadVerifyingKey,
+}
+
+/// Validate the two free-text profile fields against the documented caps. Counts
+/// are by Unicode scalar value; the byte ceilings only bound wire/signing size.
+/// Interior control characters are rejected in both fields. Pure; the first
+/// violation wins. See [`DISPLAY_NAME_MAX_SCALARS`] etc. for the caps.
+pub fn validate_profile_fields(display_name: &str, status: &str) -> Result<(), ProfileError> {
+    if display_name.trim().is_empty() {
+        return Err(ProfileError::DisplayNameEmpty);
+    }
+    let name_scalars = display_name.chars().count();
+    if name_scalars == 0 || name_scalars > DISPLAY_NAME_MAX_SCALARS {
+        return Err(ProfileError::DisplayNameLength);
+    }
+    if display_name.len() > DISPLAY_NAME_MAX_BYTES {
+        return Err(ProfileError::DisplayNameBytes);
+    }
+    if display_name.chars().any(char::is_control) {
+        return Err(ProfileError::ControlChar);
+    }
+    if status.chars().count() > STATUS_MAX_SCALARS {
+        return Err(ProfileError::StatusLength);
+    }
+    if status.len() > STATUS_MAX_BYTES {
+        return Err(ProfileError::StatusBytes);
+    }
+    if status.chars().any(char::is_control) {
+        return Err(ProfileError::ControlChar);
+    }
+    Ok(())
+}
+
+/// Whether `color` is a `#rrggbb` hex string (the canonical accent-colour form).
+pub fn is_valid_hex_color(color: &str) -> bool {
+    let bytes = color.as_bytes();
+    bytes.len() == 7 && bytes[0] == b'#' && bytes[1..].iter().all(u8::is_ascii_hexdigit)
+}
+
 /// A signed, self-verifying announcement of one identity's display profile.
 ///
 /// This is the first record type on the general signed-record rail: a member
@@ -121,6 +250,9 @@ pub struct ProfileRecord {
     /// Wall-clock millis the author stamped; a DISPLAY tiebreak only, never an
     /// ordering authority (versions order records).
     pub updated_ms: u64,
+    /// Reference to the author's avatar image, if any. Carries the content hash /
+    /// size / mime — NEVER the bytes (see [`AvatarRef`]). `None` means no avatar.
+    pub avatar: Option<AvatarRef>,
     /// Detached Ed25519 signature over [`Self::signing_bytes`].
     #[serde(with = "sig64")]
     pub signature: [u8; 64],
@@ -142,7 +274,36 @@ impl ProfileRecord {
         push_str(&mut out, &self.color);
         push_str(&mut out, &self.status);
         out.extend_from_slice(&self.updated_ms.to_le_bytes());
+        // The avatar is appended ONLY when present, with a 1-byte present-marker
+        // then its fixed-width fields. A record with `avatar: None` therefore
+        // produces byte-identical signing input to a record that predates avatars,
+        // so its existing signature stays valid (no format break). The marker plus
+        // the length-delimited fields above make every distinct record map to a
+        // distinct byte string (no `None`/`Some` collision).
+        if let Some(avatar) = &self.avatar {
+            out.push(1);
+            out.extend_from_slice(&avatar.hash);
+            out.extend_from_slice(&avatar.size.to_le_bytes());
+            out.push(avatar.mime.signing_tag());
+        }
         out
+    }
+
+    /// Validate every author-controlled field against the documented caps: the
+    /// free-text fields ([`validate_profile_fields`]), the `#rrggbb` colour, and
+    /// the avatar size cap ([`MAX_AVATAR_BYTES`]). Pure; does NOT check the
+    /// signature (see [`crate`]-level signing / `harmony-identity::verify_profile`).
+    pub fn validate(&self) -> Result<(), ProfileError> {
+        validate_profile_fields(&self.display_name, &self.status)?;
+        if !is_valid_hex_color(&self.color) {
+            return Err(ProfileError::InvalidColor);
+        }
+        if let Some(avatar) = &self.avatar {
+            if avatar.size > MAX_AVATAR_BYTES {
+                return Err(ProfileError::AvatarTooLarge);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -208,4 +369,184 @@ fn hex_short(bytes: &[u8]) -> String {
     }
     s.push('\u{2026}'); // ellipsis
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record() -> ProfileRecord {
+        ProfileRecord {
+            identity: IdentityId([0u8; 32]),
+            version: 1,
+            display_name: "a".to_string(),
+            color: "#000000".to_string(),
+            status: String::new(),
+            updated_ms: 0,
+            avatar: None,
+            signature: [0u8; 64],
+        }
+    }
+
+    // === Acceptance test #1: postcard round-trip + stable signing input ===
+
+    #[test]
+    fn profile_record_postcard_round_trips() {
+        let mut rec = record();
+        rec.display_name = "Ada Lovelace".to_string();
+        rec.status = "computing".to_string();
+        rec.avatar = Some(AvatarRef {
+            hash: [9u8; 32],
+            size: 1234,
+            mime: AvatarMime::Webp,
+        });
+        rec.signature = [3u8; 64];
+        let bytes = postcard::to_allocvec(&rec).expect("serialize");
+        let back: ProfileRecord = postcard::from_bytes(&bytes).expect("deserialize");
+        assert_eq!(rec, back);
+    }
+
+    /// Golden: the signing input is re-derived INDEPENDENTLY here (not by calling
+    /// the production builder), pinning the exact byte layout. Changing the format
+    /// must change this test.
+    #[test]
+    fn signing_input_is_a_stable_golden() {
+        let rec = record();
+        let mut expected = Vec::new();
+        expected.extend_from_slice(b"harmony-profile-record:v1");
+        expected.extend_from_slice(&[0u8; 32]); // identity
+        expected.extend_from_slice(&1u64.to_le_bytes()); // version
+        expected.extend_from_slice(&1u64.to_le_bytes()); // display_name len
+        expected.push(b'a');
+        expected.extend_from_slice(&7u64.to_le_bytes()); // color len
+        expected.extend_from_slice(b"#000000");
+        expected.extend_from_slice(&0u64.to_le_bytes()); // status len
+        expected.extend_from_slice(&0u64.to_le_bytes()); // updated_ms
+                                                         // avatar: None -> nothing appended.
+        assert_eq!(rec.signing_bytes(), expected);
+    }
+
+    /// A `None` avatar appends nothing (so pre-avatar signatures stay valid); a
+    /// `Some` avatar appends a marker + its fixed-width fields, and the two differ.
+    #[test]
+    fn avatar_extends_signing_input_only_when_present() {
+        let none = record();
+        let none_bytes = none.signing_bytes();
+
+        let mut some = record();
+        some.avatar = Some(AvatarRef {
+            hash: [7u8; 32],
+            size: 42,
+            mime: AvatarMime::Png,
+        });
+        let mut expected = none_bytes.clone();
+        expected.push(1);
+        expected.extend_from_slice(&[7u8; 32]);
+        expected.extend_from_slice(&42u32.to_le_bytes());
+        expected.push(AvatarMime::Png.signing_tag());
+        assert_eq!(some.signing_bytes(), expected);
+        assert_ne!(some.signing_bytes(), none_bytes);
+    }
+
+    #[test]
+    fn signing_input_changes_with_every_signable_field() {
+        let base = record().signing_bytes();
+        let mut id = record();
+        id.identity = IdentityId([1u8; 32]);
+        let mut ver = record();
+        ver.version = 2;
+        let mut name = record();
+        name.display_name = "b".to_string();
+        let mut color = record();
+        color.color = "#ffffff".to_string();
+        let mut status = record();
+        status.status = "x".to_string();
+        let mut ts = record();
+        ts.updated_ms = 1;
+        for changed in [id, ver, name, color, status, ts] {
+            assert_ne!(changed.signing_bytes(), base);
+        }
+        // The signature itself is NOT part of the signing input.
+        let mut sig = record();
+        sig.signature = [1u8; 64];
+        assert_eq!(sig.signing_bytes(), base);
+    }
+
+    // === Acceptance test #2: profile field bounds ===
+
+    #[test]
+    fn display_name_scalar_bounds() {
+        assert!(validate_profile_fields(&"x".repeat(64), "").is_ok());
+        assert_eq!(
+            validate_profile_fields(&"x".repeat(65), ""),
+            Err(ProfileError::DisplayNameLength)
+        );
+    }
+
+    #[test]
+    fn display_name_multibyte_within_caps_ok() {
+        // 64 two-byte scalars = 128 UTF-8 bytes: within both the 64-scalar and the
+        // 256-byte caps.
+        let name = "é".repeat(64);
+        assert_eq!(name.chars().count(), 64);
+        assert!(name.len() <= DISPLAY_NAME_MAX_BYTES);
+        assert!(validate_profile_fields(&name, "").is_ok());
+    }
+
+    #[test]
+    fn display_name_empty_or_whitespace_rejected() {
+        assert_eq!(
+            validate_profile_fields("", ""),
+            Err(ProfileError::DisplayNameEmpty)
+        );
+        assert_eq!(
+            validate_profile_fields("   ", ""),
+            Err(ProfileError::DisplayNameEmpty)
+        );
+    }
+
+    #[test]
+    fn status_scalar_bounds() {
+        assert!(validate_profile_fields("ok", "").is_ok());
+        assert!(validate_profile_fields("ok", &"s".repeat(140)).is_ok());
+        assert_eq!(
+            validate_profile_fields("ok", &"s".repeat(141)),
+            Err(ProfileError::StatusLength)
+        );
+    }
+
+    #[test]
+    fn control_chars_rejected_in_both_fields() {
+        assert_eq!(
+            validate_profile_fields("a\u{0}b", ""),
+            Err(ProfileError::ControlChar)
+        );
+        assert_eq!(
+            validate_profile_fields("ok", "line\nbreak"),
+            Err(ProfileError::ControlChar)
+        );
+    }
+
+    #[test]
+    fn record_validate_checks_color_and_avatar_cap() {
+        let mut rec = record();
+        rec.color = "red".to_string();
+        assert_eq!(rec.validate(), Err(ProfileError::InvalidColor));
+
+        let mut rec = record();
+        rec.avatar = Some(AvatarRef {
+            hash: [0u8; 32],
+            size: MAX_AVATAR_BYTES + 1,
+            mime: AvatarMime::Png,
+        });
+        assert_eq!(rec.validate(), Err(ProfileError::AvatarTooLarge));
+
+        let mut rec = record();
+        rec.avatar = Some(AvatarRef {
+            hash: [0u8; 32],
+            size: MAX_AVATAR_BYTES,
+            mime: AvatarMime::Png,
+        });
+        assert!(rec.validate().is_ok());
+    }
 }

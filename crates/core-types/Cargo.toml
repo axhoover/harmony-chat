@@ -8,3 +8,12 @@ publish.workspace = true
 
 [dependencies]
 serde.workspace = true
+# Typed validation/verification errors for profile fields and signatures. A
+# derive-only, runtime-free dep — light enough for `core-types`' "no heavy deps"
+# rule, and the workspace-wide error convention.
+thiserror.workspace = true
+
+[dev-dependencies]
+# Round-trip + stable-signing-input golden tests for the wire types use the
+# workspace's pinned serialization format.
+postcard = { version = "=1.1.3", features = ["use-std"] }
