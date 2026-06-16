@@ -393,6 +393,12 @@ struct ChannelState {
     /// await connectivity (see [`IrohTransport::wait_joined`]) instead of
     /// sleeping before a first broadcast.
     joined: watch::Receiver<bool>,
+    /// Abort handle for the spawned task draining this topic's gossip stream. Held
+    /// so a re-subscribe (reconnect) and [`IrohTransport::leave_channel`] can stop
+    /// the old task — dropping it together with `sender` releases BOTH halves of the
+    /// gossip topic, unsubscribing it. Without this the draining task (which owns
+    /// the receiver half) would outlive a removed entry.
+    task: tokio::task::AbortHandle,
 }
 
 /// iroh-backed [`Transport`].
@@ -613,7 +619,7 @@ impl IrohTransport {
 
         // Drain this topic's gossip stream into the shared inbound channel,
         // tracking connectivity as we go.
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             while let Some(event) = receiver.next().await {
                 let event = match event {
                     Ok(event) => event,
@@ -649,14 +655,34 @@ impl IrohTransport {
             }
         });
 
-        lock(&self.channels).insert(
+        // Replace any prior subscription for this channel (a reconnect re-subscribes
+        // the same topic): abort the old draining task so it does not linger holding
+        // a stale receiver, then install the new state. Dropping the old `sender`
+        // (via `insert`) plus aborting the old task releases both halves of the old
+        // topic.
+        let mut channels = lock(&self.channels);
+        if let Some(old) = channels.insert(
             channel.clone(),
             ChannelState {
                 sender,
                 joined: joined_rx,
+                task: task.abort_handle(),
             },
-        );
+        ) {
+            old.task.abort();
+        }
         Ok(())
+    }
+
+    /// Leave `channel`'s overlay: stop draining its gossip stream and drop our
+    /// ability to broadcast to it. Aborting the draining task drops the receiver
+    /// half and removing the [`ChannelState`] drops the sender half, so the gossip
+    /// topic is released (unsubscribed). Idempotent: leaving a channel we never
+    /// joined is a no-op. Local only — peers are not notified.
+    pub async fn leave_channel(&self, channel: &ChannelId) {
+        if let Some(state) = lock(&self.channels).remove(channel) {
+            state.task.abort();
+        }
     }
 
     /// Await until `channel` has at least one neighbor (initial connectivity).

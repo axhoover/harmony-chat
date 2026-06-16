@@ -471,3 +471,43 @@ fn replay_preserves_commit_before_app_frame_so_offline_peer_decrypts() {
         other => panic!("expected application message, got {other:?}"),
     }
 }
+
+// LEAVE: forget_channel drops ALL in-memory state for one channel — its buffer,
+// ack marks, and catch-up cursor — while leaving a sibling channel fully intact.
+#[test]
+fn forget_channel_drops_only_that_channel() {
+    let x = ChannelId("x".to_string());
+    let y = ChannelId("y".to_string());
+    let a = IdentityId([1; 32]);
+
+    let mut server = Relay::new();
+    server.observe(&x, &a, 0, FrameKind::App, b"x1".to_vec());
+    server.observe(&x, &a, 0, FrameKind::App, b"x2".to_vec());
+    server.observe(&y, &a, 0, FrameKind::App, b"y1".to_vec());
+
+    // Sanity: before leaving, a fresh client pulls X's two frames.
+    let mut before = Relay::new();
+    assert_eq!(catch_up(&server, &mut before, &x), vec![b"x1", b"x2"]);
+
+    // Leave X.
+    server.forget_channel(&x);
+
+    // X now serves nothing (its buffer is gone), and the cursor reset to 0.
+    let mut after = Relay::new();
+    assert!(
+        catch_up(&server, &mut after, &x).is_empty(),
+        "a forgotten channel buffers/serves nothing"
+    );
+    assert!(matches!(
+        server.make_catch_up_request(&x),
+        RelayMsg::CatchUpRequest { since: 0, .. }
+    ));
+
+    // Y is untouched: still serves its frame.
+    let mut y_client = Relay::new();
+    assert_eq!(catch_up(&server, &mut y_client, &y), vec![b"y1"]);
+
+    // Idempotent: forgetting an already-forgotten (or never-seen) channel is fine.
+    server.forget_channel(&x);
+    server.forget_channel(&ChannelId("never".to_string()));
+}

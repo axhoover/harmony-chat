@@ -127,6 +127,19 @@ select:focus {
   cursor: not-allowed;
 }
 
+.btn-danger {
+  background: var(--danger);
+  color: #fff;
+  border-radius: 8px;
+  padding: 10px 16px;
+  font-weight: 600;
+  transition: filter 0.15s ease;
+}
+
+.btn-danger:hover {
+  filter: brightness(0.92);
+}
+
 .btn-ghost {
   color: var(--text-muted);
   border: 1px solid var(--border);
@@ -258,7 +271,23 @@ select:focus {
   display: flex;
   align-items: center;
   gap: 8px;
+  width: 100%;
   transition: background 0.12s ease, color 0.12s ease;
+}
+
+/* The channel name truncates with an ellipsis so a long name can never widen the
+   rail or push other controls around (the full name shows on hover via `title`). */
+.rail-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* A channel being dragged to reorder. */
+.rail-item.dragging {
+  opacity: 0.5;
 }
 
 .rail-item:hover {
@@ -707,6 +736,7 @@ select:focus {
 .context-menu {
   position: fixed;
   min-width: 180px;
+  max-width: 240px;
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: 10px;
@@ -717,12 +747,16 @@ select:focus {
   gap: 2px;
 }
 
+/* A long channel name truncates rather than ballooning the menu width. */
 .context-menu-label {
   padding: 6px 10px;
   font-size: 12px;
   color: var(--text-muted);
   border-bottom: 1px solid var(--border);
   margin-bottom: 4px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .context-menu-item {
@@ -734,6 +768,10 @@ select:focus {
 
 .context-menu-item:hover {
   background: var(--surface-2);
+}
+
+.context-menu-item.danger {
+  color: var(--danger);
 }
 
 .modal {

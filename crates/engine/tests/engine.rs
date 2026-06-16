@@ -1366,3 +1366,48 @@ fn refresh_profile_emits_request_effect() {
         "refresh_profile requests the record from the given peer"
     );
 }
+
+// === Leave channel ===
+
+// Leaving purges ALL local state for the channel (membership + history) and emits
+// ChannelLeft, while a DIFFERENT joined channel is untouched. The leave is local:
+// it never errors and needs no other peer.
+#[test]
+fn leave_channel_purges_local_state_and_spares_others() {
+    let ch = channel();
+    let other = ChannelId("other".to_string());
+    let mut a = node("alice");
+    let mut b = node("bob");
+    found_and_add(&mut a, &mut b, &ch, 1_000);
+    a.engine.create_channel(&other).expect("create other");
+
+    a.engine.send_text(&ch, "hello", 5_000).expect("send");
+    assert_eq!(a.engine.history(&ch).expect("history").len(), 1);
+    assert_eq!(a.engine.epoch(&ch), Some(1));
+
+    // Alice leaves `ch`.
+    let step = a.engine.leave_channel(&ch).expect("leave");
+    assert!(
+        step.events
+            .iter()
+            .any(|e| matches!(e, EngineEvent::ChannelLeft(c) if c == &ch)),
+        "leave emits ChannelLeft"
+    );
+
+    // Local state for `ch` is gone: not a member, no history, not listed.
+    assert_eq!(a.engine.epoch(&ch), None);
+    assert!(a.engine.history(&ch).expect("history").is_empty());
+    let active = a.engine.active_channels();
+    assert!(!active.contains(&ch), "left channel is no longer active");
+    assert!(active.contains(&other), "the other channel is untouched");
+
+    // Bob is unaffected — still a member with his own history.
+    assert_eq!(b.engine.epoch(&ch), Some(1));
+
+    // Idempotent: leaving again (now not a member) is a clean no-op + event.
+    let again = a.engine.leave_channel(&ch).expect("leave again");
+    assert!(again
+        .events
+        .iter()
+        .any(|e| matches!(e, EngineEvent::ChannelLeft(_))));
+}

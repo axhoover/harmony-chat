@@ -85,6 +85,11 @@ pub struct Settings {
     /// [`crate::paths::custom_css_path`]) is layered over the bundled theme. The CSS
     /// text itself is NOT kept here — only this on/off switch.
     pub custom_css_enabled: bool,
+    /// The user's preferred channel order, by channel name. Drives the rail order on
+    /// launch (channels not listed here keep their discovery order, after the listed
+    /// ones). Updated when the user drags to reorder. Stale names are harmless and
+    /// pruned on the next save.
+    pub channel_order: Vec<String>,
 }
 
 impl Default for Settings {
@@ -96,6 +101,7 @@ impl Default for Settings {
             message_color: DEFAULT_COLOR.to_string(),
             status: String::new(),
             custom_css_enabled: false,
+            channel_order: Vec::new(),
         }
     }
 }
@@ -199,6 +205,7 @@ mod tests {
             message_color: "#abcdef".to_string(),
             status: "away".to_string(),
             custom_css_enabled: true,
+            channel_order: vec!["general".to_string(), "random".to_string()],
         };
         save(&path, &original).expect("save");
         assert_eq!(load(&path), original);

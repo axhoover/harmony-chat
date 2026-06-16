@@ -75,6 +75,11 @@ pub trait MessageLog {
     /// missing id is a silent no-op. Used to discard a FAILED local send (see
     /// `Engine::delete_message`) — there is no retraction of messages others hold.
     fn remove(&mut self, channel: &ChannelId, message: &MessageId) -> Result<(), StoreError>;
+
+    /// Remove ALL messages for `channel`. Idempotent: an empty channel is a no-op.
+    /// Used when LEAVING a channel (see `Engine::leave_channel`) — the local copy of
+    /// the channel's history is deleted; this never touches other peers' logs.
+    fn clear_channel(&mut self, channel: &ChannelId) -> Result<(), StoreError>;
 }
 
 /// Durable per-channel store-and-forward high-water marks for `harmony-relay`.
@@ -103,6 +108,10 @@ pub trait RelayMarkStore {
     /// Every `(channel, mark)` pair currently persisted. Used by the relay to
     /// warm its in-memory cursor cache at startup.
     fn list_marks(&self) -> Result<Vec<(ChannelId, u64)>, StoreError>;
+
+    /// Delete `channel`'s catch-up mark. Idempotent: a missing mark is a no-op.
+    /// Used when leaving a channel so a re-join later starts catch-up afresh.
+    fn delete_mark(&mut self, channel: &ChannelId) -> Result<(), StoreError>;
 }
 
 /// Durable storage for opaque MLS group-state snapshot blobs, keyed by channel.
@@ -120,6 +129,12 @@ pub trait GroupStateStore {
 
     /// Every channel that currently has a saved group state.
     fn list_channels(&self) -> Result<Vec<ChannelId>, StoreError>;
+
+    /// Delete `channel`'s group-state snapshot. Idempotent: absent state is a
+    /// no-op. After this, `list_channels` no longer reports the channel, so a
+    /// restarted peer does not revive (and re-subscribe to) it — the durable
+    /// signal that we have LEFT.
+    fn delete_state(&mut self, channel: &ChannelId) -> Result<(), StoreError>;
 }
 
 /// Durable storage for a per-channel **bootstrap-peers** blob, keyed by channel.
@@ -137,6 +152,10 @@ pub trait ChannelPeerStore {
 
     /// Load the learned-peers blob for `channel`, or `None` if none was saved.
     fn load_peers(&self, channel: &ChannelId) -> Result<Option<Vec<u8>>, StoreError>;
+
+    /// Delete `channel`'s learned-peers blob. Idempotent: absent is a no-op. Used
+    /// when leaving so we stop re-dialing a channel we are no longer in.
+    fn delete_peers(&mut self, channel: &ChannelId) -> Result<(), StoreError>;
 }
 
 /// Durable, last-writer-wins cache of peers' display [`ProfileRecord`]s, keyed by
@@ -307,6 +326,27 @@ impl MessageLog for RedbStore {
         }
         Ok(())
     }
+
+    fn clear_channel(&mut self, channel: &ChannelId) -> Result<(), StoreError> {
+        let txn = self.db.begin_write().map_err(backend)?;
+        {
+            let mut table = txn.open_table(MESSAGES).map_err(backend)?;
+            let (lo, hi) = channel_bounds(&channel.0);
+            // Collect the keys in range first (the range iterator borrows the table
+            // immutably; removing needs a mutable borrow), then delete each.
+            let keys: Vec<Vec<u8>> = table
+                .range(lo.as_slice()..=hi.as_slice())
+                .map_err(backend)?
+                .map(|entry| entry.map(|(key, _value)| key.value().to_vec()))
+                .collect::<Result<_, _>>()
+                .map_err(backend)?;
+            for key in keys {
+                table.remove(key.as_slice()).map_err(backend)?;
+            }
+        }
+        txn.commit().map_err(backend)?;
+        Ok(())
+    }
 }
 
 impl GroupStateStore for RedbStore {
@@ -339,6 +379,16 @@ impl GroupStateStore for RedbStore {
         }
         Ok(out)
     }
+
+    fn delete_state(&mut self, channel: &ChannelId) -> Result<(), StoreError> {
+        let txn = self.db.begin_write().map_err(backend)?;
+        {
+            let mut table = txn.open_table(GROUP_STATE).map_err(backend)?;
+            table.remove(channel.0.as_str()).map_err(backend)?;
+        }
+        txn.commit().map_err(backend)?;
+        Ok(())
+    }
 }
 
 impl ChannelPeerStore for RedbStore {
@@ -359,6 +409,16 @@ impl ChannelPeerStore for RedbStore {
             .get(channel.0.as_str())
             .map_err(backend)?
             .map(|blob| blob.value().to_vec()))
+    }
+
+    fn delete_peers(&mut self, channel: &ChannelId) -> Result<(), StoreError> {
+        let txn = self.db.begin_write().map_err(backend)?;
+        {
+            let mut table = txn.open_table(CHANNEL_PEERS).map_err(backend)?;
+            table.remove(channel.0.as_str()).map_err(backend)?;
+        }
+        txn.commit().map_err(backend)?;
+        Ok(())
     }
 }
 
@@ -392,6 +452,16 @@ impl RelayMarkStore for RedbStore {
             out.push((ChannelId(key.value().to_string()), value.value()));
         }
         Ok(out)
+    }
+
+    fn delete_mark(&mut self, channel: &ChannelId) -> Result<(), StoreError> {
+        let txn = self.db.begin_write().map_err(backend)?;
+        {
+            let mut table = txn.open_table(RELAY_MARKS).map_err(backend)?;
+            table.remove(channel.0.as_str()).map_err(backend)?;
+        }
+        txn.commit().map_err(backend)?;
+        Ok(())
     }
 }
 
@@ -505,6 +575,19 @@ impl MessageLog for MemoryStore {
         }
         Ok(())
     }
+
+    fn clear_channel(&mut self, channel: &ChannelId) -> Result<(), StoreError> {
+        let (lo, hi) = channel_bounds(&channel.0);
+        let keys: Vec<Vec<u8>> = self
+            .messages
+            .range(lo..=hi)
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in keys {
+            self.messages.remove(&key);
+        }
+        Ok(())
+    }
 }
 
 impl GroupStateStore for MemoryStore {
@@ -527,6 +610,11 @@ impl GroupStateStore for MemoryStore {
             .map(|k| ChannelId(k.clone()))
             .collect())
     }
+
+    fn delete_state(&mut self, channel: &ChannelId) -> Result<(), StoreError> {
+        self.group_state.remove(&channel.0);
+        Ok(())
+    }
 }
 
 impl ChannelPeerStore for MemoryStore {
@@ -537,6 +625,11 @@ impl ChannelPeerStore for MemoryStore {
 
     fn load_peers(&self, channel: &ChannelId) -> Result<Option<Vec<u8>>, StoreError> {
         Ok(self.channel_peers.get(&channel.0).cloned())
+    }
+
+    fn delete_peers(&mut self, channel: &ChannelId) -> Result<(), StoreError> {
+        self.channel_peers.remove(&channel.0);
+        Ok(())
     }
 }
 
@@ -556,6 +649,11 @@ impl RelayMarkStore for MemoryStore {
             .iter()
             .map(|(k, v)| (ChannelId(k.clone()), *v))
             .collect())
+    }
+
+    fn delete_mark(&mut self, channel: &ChannelId) -> Result<(), StoreError> {
+        self.relay_marks.remove(&channel.0);
+        Ok(())
     }
 }
 

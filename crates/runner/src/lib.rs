@@ -430,6 +430,10 @@ enum Command {
         bootstrap: Vec<PeerAddr>,
         reply: oneshot::Sender<Result<(), RunnerError>>,
     },
+    LeaveChannel {
+        channel: ChannelId,
+        reply: oneshot::Sender<Result<(), RunnerError>>,
+    },
     SendText {
         channel: ChannelId,
         text: String,
@@ -620,6 +624,17 @@ impl RunnerHandle {
             reply,
         })
         .await?
+    }
+
+    /// Leave `channel`: unsubscribe its overlay, drop the runner's per-channel
+    /// routing state, and have the engine purge all local state (membership,
+    /// history, relay buffers/marks, learned peers) — emitting
+    /// [`EngineEvent::ChannelLeft`]. A LOCAL leave: other members are not notified
+    /// (no MLS removal), so they still see this peer as a member until they too
+    /// leave. Idempotent.
+    pub async fn leave_channel(&self, channel: ChannelId) -> Result<(), RunnerError> {
+        self.request(|reply| Command::LeaveChannel { channel, reply })
+            .await?
     }
 
     /// Send text to a channel.
@@ -1058,6 +1073,9 @@ impl LoopState {
             } => {
                 let _ = reply.send(self.do_join(engine, channel, bootstrap).await);
             }
+            Command::LeaveChannel { channel, reply } => {
+                let _ = reply.send(self.do_leave(engine, channel).await);
+            }
             Command::SendText {
                 channel,
                 text,
@@ -1453,6 +1471,30 @@ impl LoopState {
             .ok_or_else(|| RunnerError::NoInviter(channel.clone()))?;
         self.keypackage_dest.insert(channel.clone(), inviter);
         let step = engine.publish_key_package(&channel)?;
+        self.drain(step).await;
+        Ok(())
+    }
+
+    /// Leave `channel`: tear down the transport overlay, drop ALL per-channel
+    /// routing state we hold for it, then have the engine purge its local state
+    /// (which emits [`EngineEvent::ChannelLeft`]). Transport teardown happens FIRST
+    /// so no further frames for the channel arrive while the engine drops it.
+    async fn do_leave<S: RunnerStore>(
+        &mut self,
+        engine: &mut Engine<S>,
+        channel: ChannelId,
+    ) -> Result<(), RunnerError> {
+        // Stop receiving/broadcasting on the overlay.
+        self.transport.leave_channel(&channel).await;
+        // Forget every per-channel routing entry (catch-up peers, invite routing,
+        // and any retained unsent frames for this channel).
+        self.catch_up_peers.remove(&channel);
+        self.welcome_dest.remove(&channel);
+        self.keypackage_dest.remove(&channel);
+        self.pending_invites.remove(&channel);
+        self.pending_frames.retain(|_, (ch, _)| ch != &channel);
+        // Purge the engine's local state for the channel; emits ChannelLeft.
+        let step = engine.leave_channel(&channel)?;
         self.drain(step).await;
         Ok(())
     }

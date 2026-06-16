@@ -356,3 +356,59 @@ fn channel_peers_roundtrip_overwrite_and_absent() {
     );
     assert_eq!(reopened.load_peers(&other).expect("load other"), None);
 }
+
+// Leaving a channel: the per-channel deletes purge that channel's messages, group
+// state, relay mark, and peers — and leave a sibling channel untouched. Verified to
+// survive a reopen (it is a real on-disk delete, not just an in-memory drop).
+#[test]
+fn per_channel_deletes_purge_one_channel_and_spare_others() {
+    let ch = channel();
+    let other = ChannelId("other".to_string());
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("store.redb");
+    {
+        let mut store = RedbStore::open(&path).expect("open");
+        // Populate BOTH channels across all four per-channel tables.
+        for c in [&ch, &other] {
+            store.append(msg(c, 1, 1, [1; 32])).expect("append a");
+            store.append(msg(c, 1, 2, [2; 32])).expect("append b");
+            store.save_state(c, b"group-state").expect("state");
+            store.save_mark(c, 42).expect("mark");
+            store.save_peers(c, b"peers").expect("peers");
+        }
+
+        // Leave `ch`: purge everything for it.
+        store.clear_channel(&ch).expect("clear messages");
+        store.delete_state(&ch).expect("delete state");
+        store.delete_mark(&ch).expect("delete mark");
+        store.delete_peers(&ch).expect("delete peers");
+
+        assert!(store.history(&ch).expect("history").is_empty());
+        assert!(matches!(
+            store.load_state(&ch),
+            Err(StoreError::NotFound(_))
+        ));
+        assert_eq!(store.load_mark(&ch).expect("mark"), 0);
+        assert_eq!(store.load_peers(&ch).expect("peers"), None);
+        // `list_channels` no longer reports it (the durable "we left" signal).
+        assert_eq!(
+            store.list_channels().expect("channels"),
+            vec![other.clone()]
+        );
+
+        // Deletes are idempotent: a second leave of the same (now-absent) channel
+        // is a clean no-op, never an error.
+        store.clear_channel(&ch).expect("clear again");
+        store.delete_state(&ch).expect("delete state again");
+    }
+    // The sibling channel is fully intact across a reopen.
+    let reopened = RedbStore::open(&path).expect("reopen");
+    assert_eq!(reopened.history(&other).expect("history").len(), 2);
+    assert_eq!(reopened.load_state(&other).expect("state"), b"group-state");
+    assert_eq!(reopened.load_mark(&other).expect("mark"), 42);
+    assert_eq!(
+        reopened.load_peers(&other).expect("peers").as_deref(),
+        Some(&b"peers"[..])
+    );
+    assert!(reopened.history(&ch).expect("history").is_empty());
+}

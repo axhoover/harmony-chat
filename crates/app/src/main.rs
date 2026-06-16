@@ -171,6 +171,10 @@ struct Ui {
     channel_menu: Signal<Option<ChannelMenu>>,
     /// A generated invite link being shown for sharing, if any.
     invite: Signal<Option<InvitePrompt>>,
+    /// A channel awaiting a leave confirmation, if any (the confirm modal is open).
+    leave_confirm: Signal<Option<ChannelId>>,
+    /// The channel currently being dragged in the rail to reorder, if any.
+    drag_channel: Signal<Option<ChannelId>>,
 }
 
 #[component]
@@ -199,6 +203,8 @@ fn App() -> Element {
         profile_card: use_signal(|| None),
         channel_menu: use_signal(|| None),
         invite: use_signal(|| None),
+        leave_confirm: use_signal(|| None),
+        drag_channel: use_signal(|| None),
     };
     use_context_provider(|| ui);
 
@@ -211,6 +217,28 @@ fn App() -> Element {
             pump_started.set(true);
             if let Some(session) = ui.session.peek().clone() {
                 spawn(run_event_pump(ui, session));
+            }
+        }
+    });
+
+    // Global "open Settings" shortcut: ⌘, on macOS / Ctrl+, elsewhere, the
+    // platform convention for Preferences. We install ONE document-level keydown
+    // listener via `document::eval` (a root-element `onkeydown` would miss key
+    // presses while focus is on the body) that posts back over the eval channel;
+    // this future stays alive holding the eval, so the listener keeps firing.
+    use_future(move || async move {
+        let mut eval = document::eval(
+            "window.addEventListener('keydown', (e) => { \
+               if ((e.metaKey || e.ctrlKey) && e.key === ',') { \
+                 e.preventDefault(); dioxus.send(true); \
+               } \
+             });",
+        );
+        // Each message is one shortcut press; open Settings (only once a session
+        // exists — there is no Settings panel on the unlock gate).
+        while eval.recv::<bool>().await.is_ok() {
+            if ui.session.peek().is_some() {
+                ui.show_settings.clone().set(true);
             }
         }
     });
@@ -351,6 +379,8 @@ async fn run_event_pump(mut ui: Ui, session: Session) {
     // durable per-channel address book of every member it has learned, so it
     // re-dials them itself — this is what lets even a FOUNDER (no inviter) reconnect.
     if let Ok(channels) = session.handle.channels().await {
+        // Restore the user's preferred rail order (drag-to-reorder, persisted).
+        let channels = apply_channel_order(channels, &ui.settings.peek().channel_order);
         for ch in &channels {
             if let Err(e) = session.handle.join_channel(ch.clone(), Vec::new()).await {
                 tracing::warn!(channel = ?ch, error = %e, "could not reconnect channel on restart");
@@ -456,6 +486,18 @@ async fn run_event_pump(mut ui: Ui, session: Session) {
                     ui.selected.set(Some(channel));
                 }
             }
+            EngineEvent::ChannelLeft(channel) => {
+                // Drop every trace of the left channel from the UI; if it was the
+                // selected one, fall back to the first remaining channel (or none).
+                ui.channels.write().retain(|c| c != &channel);
+                ui.messages.write().remove(&channel);
+                ui.epochs.write().remove(&channel);
+                ui.connections.write().remove(&channel);
+                if ui.selected.peek().as_ref() == Some(&channel) {
+                    let next = ui.channels.peek().first().cloned();
+                    ui.selected.set(next);
+                }
+            }
             EngineEvent::MembershipChanged { channel }
             | EngineEvent::CommitFinalized { channel } => {
                 refresh_epoch(ui, &session.handle, &channel).await;
@@ -520,6 +562,54 @@ fn ensure_channel_listed(mut ui: Ui, channel: &ChannelId) {
     if !ui.channels.peek().contains(channel) {
         ui.channels.write().push(channel.clone());
     }
+}
+
+/// Reorder the rail by moving `src` to `target`'s position, then persist the new
+/// order. A no-op if `src == target` or `src` is not in the rail.
+fn reorder_channels(mut ui: Ui, src: &ChannelId, target: &ChannelId) {
+    if src == target {
+        return;
+    }
+    let mut list = ui.channels.peek().clone();
+    let Some(from) = list.iter().position(|c| c == src) else {
+        return;
+    };
+    list.remove(from);
+    // Drop `src` just before `target` (or at the end if `target` vanished).
+    let at = list.iter().position(|c| c == target).unwrap_or(list.len());
+    list.insert(at, src.clone());
+    ui.channels.set(list);
+    persist_channel_order(ui);
+}
+
+/// Persist the current rail order (channel names, in order) to settings.json so it
+/// is restored on the next launch. A no-op if the order is unchanged.
+fn persist_channel_order(mut ui: Ui) {
+    let order: Vec<String> = ui.channels.peek().iter().map(|c| c.0.clone()).collect();
+    let mut next = ui.settings.peek().clone();
+    if next.channel_order == order {
+        return;
+    }
+    next.channel_order = order;
+    ui.settings.set(next.clone());
+    if let Some(path) = paths::settings_path() {
+        if let Err(e) = settings::save(&path, &next) {
+            tracing::warn!("could not save channel order: {e}");
+        }
+    }
+}
+
+/// Apply the saved channel order to a freshly-loaded channel list. Stable: channels
+/// named in `order` come first (in that order); any others keep their original
+/// (discovery) order, after the listed ones.
+fn apply_channel_order(mut channels: Vec<ChannelId>, order: &[String]) -> Vec<ChannelId> {
+    channels.sort_by_key(|c| {
+        order
+            .iter()
+            .position(|name| name == &c.0)
+            .unwrap_or(usize::MAX)
+    });
+    channels
 }
 
 /// Pull the current epoch for `channel` and store it (best effort).
@@ -770,6 +860,9 @@ fn Shell() -> Element {
         if ui.invite.read().is_some() {
             InviteModal {}
         }
+        if ui.leave_confirm.read().is_some() {
+            LeaveModal {}
+        }
     }
 }
 
@@ -800,11 +893,23 @@ fn Rail() -> Element {
                         let is_selected = selected.as_ref() == Some(channel);
                         let this = channel.clone();
                         let menu_channel = channel.clone();
+                        let drag_src = channel.clone();
+                        let drop_target = channel.clone();
+                        let dragging = ui.drag_channel.read().as_ref() == Some(channel);
+                        let mut item_class = String::from("rail-item");
+                        if is_selected {
+                            item_class.push_str(" selected");
+                        }
+                        if dragging {
+                            item_class.push_str(" dragging");
+                        }
                         let (dot_class, dot_title) = conn_indicator(connections.get(channel).copied());
                         rsx! {
                             button {
                                 key: "{channel.0}",
-                                class: if is_selected { "rail-item selected" } else { "rail-item" },
+                                class: "{item_class}",
+                                // Drag to reorder; the order persists (see `reorder_channels`).
+                                draggable: true,
                                 onclick: move |_| {
                                     ui.selected.clone().set(Some(this.clone()));
                                     ui.show_settings.clone().set(false);
@@ -820,9 +925,20 @@ fn Rail() -> Element {
                                         y: p.y,
                                     }));
                                 },
+                                ondragstart: move |_| ui.drag_channel.clone().set(Some(drag_src.clone())),
+                                // Allow a drop here (default would reject it).
+                                ondragover: move |e| e.prevent_default(),
+                                ondrop: move |e| {
+                                    e.prevent_default();
+                                    if let Some(src) = ui.drag_channel.peek().clone() {
+                                        reorder_channels(ui, &src, &drop_target);
+                                    }
+                                    ui.drag_channel.clone().set(None);
+                                },
+                                ondragend: move |_| ui.drag_channel.clone().set(None),
                                 span { class: "{dot_class}", title: "{dot_title}" }
                                 span { class: "rail-hash", "#" }
-                                span { "{channel.0}" }
+                                span { class: "rail-name", title: "{channel.0}", "{channel.0}" }
                             }
                         }
                     }
@@ -1651,12 +1767,14 @@ fn AddChannelModal() -> Element {
                 }
             }
         } else {
-            let channel_name = name.peek().trim().to_string();
-            if channel_name.is_empty() {
-                error.set("Enter a channel name".to_string());
-                return;
+            // Validate + trim the name (non-empty, ≤ the char cap) at creation.
+            match ChannelId::validate_name(&name.peek()) {
+                Ok(valid) => (ChannelId(valid), Vec::new()),
+                Err(reason) => {
+                    error.set(reason);
+                    return;
+                }
             }
-            (ChannelId(channel_name), Vec::new())
         };
 
         let Some(session) = ui.session.peek().clone() else {
@@ -1717,6 +1835,7 @@ fn AddChannelModal() -> Element {
                     r#type: "text",
                     placeholder: "channel name (e.g. general)",
                     value: "{name}",
+                    maxlength: "30",
                     autofocus: true,
                     autocomplete: "off",
                     "autocorrect": "off",
@@ -1843,21 +1962,30 @@ fn ChannelMenuOverlay() -> Element {
         return rsx! {};
     };
     let close = move |_| ui.channel_menu.clone().set(None);
+    // One clone per action closure (each is a `move` closure; `ChannelId` is not Copy).
+    let (label_channel, invite_channel, leave_channel) = (
+        menu.channel.clone(),
+        menu.channel.clone(),
+        menu.channel.clone(),
+    );
+    let (x, y) = (menu.x, menu.y);
 
     rsx! {
         div { class: "context-menu-scrim", onclick: close, oncontextmenu: move |e| { e.prevent_default(); ui.channel_menu.clone().set(None); },
             div {
                 class: "context-menu",
-                style: "left: {menu.x}px; top: {menu.y}px",
+                // Clamp into the viewport so the menu (and its bottom "Leave" item)
+                // is never pushed off-screen when right-clicking low/near an edge.
+                style: "left: max(8px, min({x}px, calc(100vw - 270px))); top: max(8px, min({y}px, calc(100vh - 140px)))",
                 onclick: move |e| e.stop_propagation(),
-                div { class: "context-menu-label", "# {menu.channel.0}" }
+                div { class: "context-menu-label", "# {label_channel.0}" }
                 button {
                     class: "context-menu-item",
                     onclick: move |_| {
                         let Some(session) = ui.session.peek().clone() else {
                             return;
                         };
-                        let channel = menu.channel.clone();
+                        let channel = invite_channel.clone();
                         match invite::encode(&invite::Invite {
                             channel: channel.clone(),
                             inviter: session.local_addr,
@@ -1868,6 +1996,62 @@ fn ChannelMenuOverlay() -> Element {
                         ui.channel_menu.clone().set(None);
                     },
                     "Create invite link"
+                }
+                button {
+                    class: "context-menu-item danger",
+                    onclick: move |_| {
+                        // Confirm first (leaving deletes local history).
+                        ui.leave_confirm.clone().set(Some(leave_channel.clone()));
+                        ui.channel_menu.clone().set(None);
+                    },
+                    "Leave channel"
+                }
+            }
+        }
+    }
+}
+
+/// Confirmation modal for leaving a channel. Leaving is irreversible-ish (it
+/// deletes the local history), so we confirm before calling the runner.
+#[component]
+fn LeaveModal() -> Element {
+    let ui = use_context::<Ui>();
+    let Some(channel) = ui.leave_confirm.read().clone() else {
+        return rsx! {};
+    };
+    let close = move |_| ui.leave_confirm.clone().set(None);
+    let confirm_channel = channel.clone();
+
+    rsx! {
+        div { class: "modal-scrim", onclick: close,
+            div { class: "modal", onclick: move |e| e.stop_propagation(),
+                h3 { "Leave #{channel.0}?" }
+                p { class: "settings-hint",
+                    "You'll stop receiving messages and your local history for this channel will be deleted. Others in the channel are not affected. You can re-join later with an invite link."
+                }
+                div { class: "modal-actions",
+                    button { class: "btn-ghost", onclick: close, "Cancel" }
+                    button {
+                        class: "btn-danger",
+                        onclick: move |_| {
+                            let Some(session) = ui.session.peek().clone() else {
+                                return;
+                            };
+                            let channel = confirm_channel.clone();
+                            // Close the modal only AFTER the leave round-trip: setting
+                            // `leave_confirm` to None here would unmount this component
+                            // and Dioxus would cancel the task spawned in its scope,
+                            // dropping the leave before it reaches the runner (the bug
+                            // that made "Leave" do nothing). Mirror `AddChannelModal`.
+                            spawn(async move {
+                                if let Err(e) = session.handle.leave_channel(channel).await {
+                                    tracing::warn!("leave failed: {e}");
+                                }
+                                ui.leave_confirm.clone().set(None);
+                            });
+                        },
+                        "Leave"
+                    }
                 }
             }
         }
@@ -2074,5 +2258,35 @@ mod tests {
         insert_message(&mut list, m.clone());
         insert_message(&mut list, m);
         assert_eq!(list.len(), 1, "a message present twice appears once");
+    }
+
+    fn chans(names: &[&str]) -> Vec<ChannelId> {
+        names.iter().map(|n| ChannelId(n.to_string())).collect()
+    }
+
+    #[test]
+    fn apply_channel_order_sorts_known_first_then_keeps_rest_stable() {
+        // Saved order [c, a]; the live set {a, b, c, d} (discovery order) becomes
+        // [c, a, b, d]: listed names in saved order, then unlisted in original order.
+        let channels = chans(&["a", "b", "c", "d"]);
+        let order = vec!["c".to_string(), "a".to_string()];
+        assert_eq!(
+            apply_channel_order(channels, &order),
+            chans(&["c", "a", "b", "d"])
+        );
+    }
+
+    #[test]
+    fn apply_channel_order_ignores_stale_names_and_empty_order() {
+        // A saved name no longer present is simply ignored; an empty order is identity.
+        let channels = chans(&["a", "b"]);
+        assert_eq!(
+            apply_channel_order(channels.clone(), &["gone".to_string(), "b".to_string()]),
+            chans(&["b", "a"])
+        );
+        assert_eq!(
+            apply_channel_order(chans(&["a", "b"]), &[]),
+            chans(&["a", "b"])
+        );
     }
 }

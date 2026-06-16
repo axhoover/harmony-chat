@@ -26,6 +26,31 @@ impl core::fmt::Debug for IdentityId {
 #[derive(Clone, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
 pub struct ChannelId(pub String);
 
+/// Maximum channel-name length, counted in Unicode scalar values (`chars()`), as
+/// enforced by the UI when creating a channel. Keeps names readable in the rail
+/// and the topbar; existing longer names (created before this cap) still load.
+pub const MAX_CHANNEL_NAME_CHARS: usize = 30;
+
+impl ChannelId {
+    /// Validate a would-be channel name for creation: non-empty after trimming and
+    /// at most [`MAX_CHANNEL_NAME_CHARS`] scalar values. Returns the trimmed name on
+    /// success, or a human-readable reason. Length is by scalar (`chars().count()`),
+    /// matching how the cap is described to the user.
+    pub fn validate_name(name: &str) -> Result<String, String> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err("Enter a channel name".to_string());
+        }
+        let len = trimmed.chars().count();
+        if len > MAX_CHANNEL_NAME_CHARS {
+            return Err(format!(
+                "Channel name is too long ({len}/{MAX_CHANNEL_NAME_CHARS} characters)"
+            ));
+        }
+        Ok(trimmed.to_string())
+    }
+}
+
 /// User-controlled display profile.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct UserProfile {
@@ -374,6 +399,25 @@ fn hex_short(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn channel_name_validation() {
+        // Trims and accepts a normal name.
+        assert_eq!(
+            ChannelId::validate_name("  general  "),
+            Ok("general".into())
+        );
+        // Empty (or whitespace-only) is rejected.
+        assert!(ChannelId::validate_name("   ").is_err());
+        // Exactly at the cap is allowed; one over is not.
+        let at_cap: String = "a".repeat(MAX_CHANNEL_NAME_CHARS);
+        assert_eq!(ChannelId::validate_name(&at_cap), Ok(at_cap.clone()));
+        let over: String = "a".repeat(MAX_CHANNEL_NAME_CHARS + 1);
+        assert!(ChannelId::validate_name(&over).is_err());
+        // The cap counts scalar values, not bytes: 30 multi-byte chars is fine.
+        let multibyte: String = "é".repeat(MAX_CHANNEL_NAME_CHARS);
+        assert!(ChannelId::validate_name(&multibyte).is_ok());
+    }
 
     fn record() -> ProfileRecord {
         ProfileRecord {

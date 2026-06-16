@@ -389,4 +389,16 @@ impl Relay {
         }
         Ok(())
     }
+
+    /// Drop ALL in-memory state for `channel`: its frame buffer, the per-member
+    /// implicit-ack marks, and this node's catch-up cursor. Used when LEAVING a
+    /// channel — the relay stops buffering/serving and tracking it. Idempotent: a
+    /// channel with no state is a no-op. Note this clears only the memory-only
+    /// state; the durable catch-up mark is deleted via [`RelayMarkStore::delete_mark`]
+    /// by the caller (the engine), since the relay never deletes from a store.
+    pub fn forget_channel(&mut self, channel: &ChannelId) {
+        self.channels.remove(channel);
+        self.acked.remove(channel);
+        self.local_mark.remove(channel);
+    }
 }

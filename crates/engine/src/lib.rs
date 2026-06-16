@@ -220,6 +220,10 @@ pub enum EngineEvent {
     ConnectionChanged { channel: ChannelId, connected: bool },
     /// We founded or joined `channel` (it is now active).
     ChannelJoined(ChannelId),
+    /// We LEFT `channel`: all local state for it (membership, history, relay
+    /// buffers/marks, learned peers) has been purged. A LOCAL action — other
+    /// members are not notified (see `Engine::leave_channel`). The UI drops it.
+    ChannelLeft(ChannelId),
     /// A foreign membership/self-update commit was applied; membership changed.
     MembershipChanged { channel: ChannelId },
     /// A locally-issued commit was finalized (won its epoch / settled uncontested)
@@ -823,6 +827,39 @@ where
             channel: channel.clone(),
             message: message.clone(),
         });
+        Ok(step)
+    }
+
+    /// Leave `channel`, purging ALL local state for it: in-memory membership (any
+    /// active group or pending join), the relay's buffers/cursor, and every durable
+    /// per-channel record — group-state snapshot, message history, relay mark, and
+    /// learned peers. Emits [`EngineEvent::ChannelLeft`].
+    ///
+    /// This is a LOCAL leave (CLAUDE.md scope): it does NOT issue an MLS removal, so
+    /// the OTHER members' group state still lists this peer as a member (a "ghost"
+    /// leaf) — they may keep encrypting to a member who is gone. A propagated
+    /// self-removal would need an MLS self-Remove proposal committed by another
+    /// member (online coordination through the conflict resolver) and is out of
+    /// scope; see DEFERRED.md. Because we delete the group-state snapshot,
+    /// [`Self::active_channels`] no longer lists the channel, so a restart neither
+    /// revives nor re-subscribes it — the durable record that we left.
+    ///
+    /// Idempotent: leaving a channel we are not in still purges any persisted
+    /// remnants and emits the event, never an error.
+    pub fn leave_channel(&mut self, channel: &ChannelId) -> Result<EngineStep, EngineError> {
+        // Drop in-memory membership and per-channel bookkeeping.
+        self.channels.remove(channel);
+        self.behind.remove(channel);
+        self.announced.remove(channel);
+        // Drop the relay's in-memory state (buffer, ack marks, catch-up cursor).
+        self.relay.forget_channel(channel);
+        // Purge the durable per-channel records. Each delete is idempotent.
+        self.store.clear_channel(channel)?;
+        self.store.delete_state(channel)?;
+        self.store.delete_mark(channel)?;
+        self.store.delete_peers(channel)?;
+        let mut step = EngineStep::default();
+        step.events.push(EngineEvent::ChannelLeft(channel.clone()));
         Ok(step)
     }
 
