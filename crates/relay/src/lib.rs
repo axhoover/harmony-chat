@@ -11,15 +11,21 @@
 //! - **One — the commit-conflict resolver ([`resolver`], [`winner`]).** Pure,
 //!   in-memory convergence: a coordinator-free BLAKE3 tie-break over commit wire
 //!   bytes that every peer computes identically. This is implemented.
-//! - **Two — store-and-forward ([`outbox`]).** Buffer the ordered encrypted +
-//!   handshake stream for offline peers and replay it in causal order on return.
-//!   Skeleton only; the iroh wiring, GC, timers, and finalization *timing* policy
-//!   live here later.
+//! - **Two — store-and-forward ([`store_forward`], [`wire`]).** Every online peer
+//!   BUFFERS a channel's ordered encrypted + handshake stream so an offline peer
+//!   can PULL "everything after my high-water mark" on return and replay it in
+//!   the one order that decrypts. Implemented: the [`Relay`] buffer, per-channel
+//!   catch-up marks (persisted via `harmony-store`), the [`RelayMsg`] wire
+//!   vocabulary + framing, and explicit (timer-free) GC. The iroh wiring and the
+//!   *when-to-prune* / finalization timing policy are engine glue, still later.
 //!
 //! # Boundaries (see CLAUDE.md)
 //! Non-test code in this crate depends on NEITHER iroh NOR raw OpenMLS types. It
-//! drives `harmony-crypto`'s opaque-bytes primitives and `harmony-core-types`
-//! only; commits cross the boundary as opaque, TLS-serialized `Vec<u8>`.
+//! drives `harmony-crypto`'s opaque-bytes primitives, `harmony-core-types`, and
+//! `harmony-store`'s offline persistence only; commits and buffered frames cross
+//! the boundary as opaque `Vec<u8>`. The [`wire`] framing defines how a relay
+//! control message rides the SAME opaque transport as a live channel frame, but
+//! references no iroh type — the engine wires it to `harmony-transport`.
 //!
 //! # Threat model
 //! - Injection / forged frames are IGNORED: MLS authentication rejects them
@@ -35,10 +41,15 @@
 //! hash — the multi-commit / partition-healing scenario — is explicitly NOT
 //! solved in this milestone. See [`resolver`] for details.
 
-mod outbox;
 mod resolver;
+mod store_forward;
 mod winner;
+mod wire;
 
-pub use outbox::{Outbox, PendingFrame};
 pub use resolver::{resolve_epoch, CommitBytes, Outcome, RelayError};
+pub use store_forward::{Relay, StoreForwardError, DEFAULT_TTL_MS};
 pub use winner::{winner, CommitId};
+pub use wire::{
+    decode_frame, frame_live, frame_relay, BufferedFrame, InboundFrame, RelayMsg, WireError,
+    TAG_LIVE, TAG_RELAY,
+};

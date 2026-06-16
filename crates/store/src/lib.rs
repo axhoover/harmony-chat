@@ -72,6 +72,34 @@ pub trait MessageLog {
     fn history(&self, channel: &ChannelId) -> Result<Vec<Message>, StoreError>;
 }
 
+/// Durable per-channel store-and-forward high-water marks for `harmony-relay`.
+///
+/// The mark is the *catch-up cursor*: the highest buffering-peer sequence number
+/// this node has already applied for a channel. On rejoin the relay asks for
+/// "everything after my mark", so persisting it means a restarted peer does NOT
+/// re-request a channel's entire history (see `harmony-relay`'s restart test).
+///
+/// This is deliberately ADDITIVE and minimal: marks are tiny per-channel `u64`s,
+/// the only relay state that *must* survive restart. The opaque per-channel
+/// frame buffers themselves are intentionally NOT persisted here — they are
+/// memory-only in the relay (a restarted peer simply re-buffers live traffic and
+/// serves less history; other still-online peers cover the gap). The mark is
+/// per-(this peer, channel); it never conflates progress across channels (a
+/// global cursor would be a bug).
+pub trait RelayMarkStore {
+    /// Persist (overwriting any prior value) the catch-up mark for `channel`.
+    /// One atomic write. Idempotent re-writes of the same value are fine.
+    fn save_mark(&mut self, channel: &ChannelId, mark: u64) -> Result<(), StoreError>;
+
+    /// Load the catch-up mark for `channel`, or `0` if none was ever saved
+    /// (`0` == "caught up to nothing", i.e. request from the very beginning).
+    fn load_mark(&self, channel: &ChannelId) -> Result<u64, StoreError>;
+
+    /// Every `(channel, mark)` pair currently persisted. Used by the relay to
+    /// warm its in-memory cursor cache at startup.
+    fn list_marks(&self) -> Result<Vec<(ChannelId, u64)>, StoreError>;
+}
+
 /// Durable storage for opaque MLS group-state snapshot blobs, keyed by channel.
 ///
 /// The blob is produced and consumed by `harmony-crypto`; this crate never
@@ -124,6 +152,9 @@ fn channel_bounds(channel: &str) -> (Vec<u8>, Vec<u8>) {
 
 const MESSAGES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("messages");
 const GROUP_STATE: TableDefinition<&str, &[u8]> = TableDefinition::new("group_state");
+/// Per-channel relay catch-up marks. Key is the channel name; value is the
+/// `u64` high-water mark (redb has a native `u64` value impl, no postcard).
+const RELAY_MARKS: TableDefinition<&str, u64> = TableDefinition::new("relay_marks");
 
 /// A durable store backed by a single redb database file. Implements both
 /// [`MessageLog`] and [`GroupStateStore`] over distinct tables in that file.
@@ -142,6 +173,7 @@ impl RedbStore {
         {
             txn.open_table(MESSAGES).map_err(backend)?;
             txn.open_table(GROUP_STATE).map_err(backend)?;
+            txn.open_table(RELAY_MARKS).map_err(backend)?;
         }
         txn.commit().map_err(backend)?;
         Ok(Self { db })
@@ -224,6 +256,39 @@ impl GroupStateStore for RedbStore {
     }
 }
 
+impl RelayMarkStore for RedbStore {
+    fn save_mark(&mut self, channel: &ChannelId, mark: u64) -> Result<(), StoreError> {
+        let txn = self.db.begin_write().map_err(backend)?;
+        {
+            let mut table = txn.open_table(RELAY_MARKS).map_err(backend)?;
+            table.insert(channel.0.as_str(), mark).map_err(backend)?;
+        }
+        txn.commit().map_err(backend)?;
+        Ok(())
+    }
+
+    fn load_mark(&self, channel: &ChannelId) -> Result<u64, StoreError> {
+        let txn = self.db.begin_read().map_err(backend)?;
+        let table = txn.open_table(RELAY_MARKS).map_err(backend)?;
+        Ok(table
+            .get(channel.0.as_str())
+            .map_err(backend)?
+            .map(|v| v.value())
+            .unwrap_or(0))
+    }
+
+    fn list_marks(&self) -> Result<Vec<(ChannelId, u64)>, StoreError> {
+        let txn = self.db.begin_read().map_err(backend)?;
+        let table = txn.open_table(RELAY_MARKS).map_err(backend)?;
+        let mut out = Vec::new();
+        for entry in table.iter().map_err(backend)? {
+            let (key, value) = entry.map_err(backend)?;
+            out.push((ChannelId(key.value().to_string()), value.value()));
+        }
+        Ok(out)
+    }
+}
+
 // === In-memory fakes (for headless engine tests; no I/O) ===
 
 /// In-memory [`MessageLog`] + [`GroupStateStore`] for tests. Same total order
@@ -234,6 +299,7 @@ pub struct MemoryStore {
     /// `BTreeMap` yields the `(logical, MessageId)` total order directly.
     messages: BTreeMap<Vec<u8>, Message>,
     group_state: BTreeMap<String, Vec<u8>>,
+    relay_marks: BTreeMap<String, u64>,
 }
 
 impl MemoryStore {
@@ -279,6 +345,25 @@ impl GroupStateStore for MemoryStore {
             .group_state
             .keys()
             .map(|k| ChannelId(k.clone()))
+            .collect())
+    }
+}
+
+impl RelayMarkStore for MemoryStore {
+    fn save_mark(&mut self, channel: &ChannelId, mark: u64) -> Result<(), StoreError> {
+        self.relay_marks.insert(channel.0.clone(), mark);
+        Ok(())
+    }
+
+    fn load_mark(&self, channel: &ChannelId) -> Result<u64, StoreError> {
+        Ok(self.relay_marks.get(&channel.0).copied().unwrap_or(0))
+    }
+
+    fn list_marks(&self) -> Result<Vec<(ChannelId, u64)>, StoreError> {
+        Ok(self
+            .relay_marks
+            .iter()
+            .map(|(k, v)| (ChannelId(k.clone()), *v))
             .collect())
     }
 }

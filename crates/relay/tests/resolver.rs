@@ -130,12 +130,18 @@ fn convergence_two_peers_self_update_concurrently() {
     assert!(group_b.has_pending_commit());
 
     // Each peer resolves the contested epoch against the other's commit.
-    let outcome_a =
-        resolve_epoch(&mut group_a, Some(commit_a.clone()), std::slice::from_ref(&commit_b))
-            .expect("a resolves");
-    let outcome_b =
-        resolve_epoch(&mut group_b, Some(commit_b.clone()), std::slice::from_ref(&commit_a))
-            .expect("b resolves");
+    let outcome_a = resolve_epoch(
+        &mut group_a,
+        Some(commit_a.clone()),
+        std::slice::from_ref(&commit_b),
+    )
+    .expect("a resolves");
+    let outcome_b = resolve_epoch(
+        &mut group_b,
+        Some(commit_b.clone()),
+        std::slice::from_ref(&commit_a),
+    )
+    .expect("b resolves");
 
     // Exactly one won. The winner matches the pure, coordinator-free tie-break.
     assert_complementary(outcome_a, outcome_b);
@@ -172,10 +178,18 @@ fn order_independence_opposite_delivery_orders_converge() {
     let commit_b = group_b.self_update(&b.signer).expect("b self-update");
 
     // The two committers resolve against each other.
-    resolve_epoch(&mut group_a, Some(commit_a.clone()), std::slice::from_ref(&commit_b))
-        .expect("a resolves");
-    resolve_epoch(&mut group_b, Some(commit_b.clone()), std::slice::from_ref(&commit_a))
-        .expect("b resolves");
+    resolve_epoch(
+        &mut group_a,
+        Some(commit_a.clone()),
+        std::slice::from_ref(&commit_b),
+    )
+    .expect("a resolves");
+    resolve_epoch(
+        &mut group_b,
+        Some(commit_b.clone()),
+        std::slice::from_ref(&commit_a),
+    )
+    .expect("b resolves");
 
     // Two passive members observe the SAME contested set in OPPOSITE orders.
     let oc = resolve_epoch(&mut group_c, None, &[commit_a.clone(), commit_b.clone()]).expect("c");
@@ -226,12 +240,18 @@ fn membership_conflict_two_admins_remove_same_member() {
         .remove_member(&b.signer, &s.identity)
         .expect("b removes s");
 
-    let outcome_a =
-        resolve_epoch(&mut group_a, Some(commit_a.clone()), std::slice::from_ref(&commit_b))
-            .expect("a resolves");
-    let outcome_b =
-        resolve_epoch(&mut group_b, Some(commit_b.clone()), std::slice::from_ref(&commit_a))
-            .expect("b resolves");
+    let outcome_a = resolve_epoch(
+        &mut group_a,
+        Some(commit_a.clone()),
+        std::slice::from_ref(&commit_b),
+    )
+    .expect("a resolves");
+    let outcome_b = resolve_epoch(
+        &mut group_b,
+        Some(commit_b.clone()),
+        std::slice::from_ref(&commit_a),
+    )
+    .expect("b resolves");
     // S, a passive member, applies whichever removal won and evicts itself.
     let outcome_s = resolve_epoch(&mut group_s, None, &[commit_a.clone(), commit_b.clone()])
         .expect("s resolves");

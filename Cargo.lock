@@ -1345,8 +1345,12 @@ dependencies = [
  "blake3",
  "harmony-core-types",
  "harmony-crypto",
+ "harmony-store",
  "openmls",
  "openmls_basic_credential",
+ "postcard",
+ "serde",
+ "tempfile",
  "thiserror 2.0.18",
 ]
 
