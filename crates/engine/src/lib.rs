@@ -103,6 +103,25 @@ pub struct Outbound {
     /// Relay-framed bytes (a `TAG_LIVE` MLS frame or a `TAG_RELAY` control
     /// message); feed verbatim into a peer's [`Engine::handle_inbound`].
     pub frame: Vec<u8>,
+    /// The id of the user-visible chat message this frame carries, if any.
+    /// `Some` ONLY for a local [`Engine::send_text`], so the runner can report
+    /// that message's send outcome ([`EngineEvent::MessageSent`] /
+    /// [`EngineEvent::MessageSendFailed`]) back to the UI. `None` for relay,
+    /// commit, profile-announce, and catch-up frames — they carry no single
+    /// message whose "sending…" state the user is watching.
+    pub origin: Option<MessageId>,
+}
+
+impl Outbound {
+    /// A broadcast frame with no user-visible origin message (relay / commit /
+    /// profile-announce / catch-up).
+    fn broadcast(channel: ChannelId, frame: Vec<u8>) -> Self {
+        Self {
+            channel,
+            frame,
+            origin: None,
+        }
+    }
 }
 
 /// Addressed key material that does not ride a channel broadcast.
@@ -125,6 +144,30 @@ pub enum EngineEvent {
     /// A decrypted, author-verified message was appended to the log (a peer's
     /// message OR our own local echo).
     MessageReceived(Message),
+    /// One of OUR messages was handed to a LIVE channel overlay (broadcast with at
+    /// least one connected neighbour). Emitted by the RUNNER, not the engine core —
+    /// only the transport shell knows whether a frame reached the overlay. Lets the
+    /// UI clear a message's "sending…" state. NOT a delivery/read receipt: gossip is
+    /// best-effort and there is no per-message ack (see DEFERRED.md #4).
+    MessageSent {
+        channel: ChannelId,
+        message: MessageId,
+    },
+    /// One of OUR messages could NOT be put on a live overlay (no connected peer
+    /// within the send window, or the broadcast errored). RUNNER-emitted. The UI
+    /// marks it failed and offers resend/delete; the runner retains the frame so a
+    /// resend re-broadcasts the SAME bytes (no new MLS generation, no duplicate id).
+    MessageSendFailed {
+        channel: ChannelId,
+        message: MessageId,
+        reason: String,
+    },
+    /// A locally-held message was removed from the durable log (a user discarding a
+    /// failed send). Engine-emitted from [`Engine::delete_message`]; the UI drops it.
+    MessageDeleted {
+        channel: ChannelId,
+        message: MessageId,
+    },
     /// We founded or joined `channel` (it is now active).
     ChannelJoined(ChannelId),
     /// A foreign membership/self-update commit was applied; membership changed.
@@ -665,12 +708,42 @@ where
         self.store.append(message.clone())?;
         self.relay
             .observe(channel, &self.me, now_ms, FrameKind::App, mls.clone());
+        // `encrypt_app` advanced our MLS sender ratchet. Persist it NOW: only
+        // commits persisted before, so a restart would rewind the ratchet and the
+        // next send would reuse an already-consumed generation (SecretReuseError on
+        // every receiver). See `persist_group`.
+        self.persist_group(channel)?;
 
         let mut step = EngineStep::default();
+        let origin = message.id.clone();
         step.events.push(EngineEvent::MessageReceived(message));
         step.outbound.push(Outbound {
             channel: channel.clone(),
             frame: frame_live(&mls),
+            // Tag the frame with this message's id so the runner can report its
+            // send outcome (sent onto a live overlay vs. failed) back to the UI.
+            origin: Some(origin),
+        });
+        Ok(step)
+    }
+
+    /// Delete a locally-held message from the durable log by id.
+    ///
+    /// Intended for a FAILED send the user chooses to discard: that frame never
+    /// reached anyone else, so dropping our local copy keeps no one out of sync.
+    /// (Deleting a message others already hold removes it only HERE — there is no
+    /// retraction protocol; that is a deliberate non-goal of this feature.) Emits
+    /// [`EngineEvent::MessageDeleted`] so the UI can drop it from the feed.
+    pub fn delete_message(
+        &mut self,
+        channel: &ChannelId,
+        message: &MessageId,
+    ) -> Result<EngineStep, EngineError> {
+        self.store.remove(channel, message)?;
+        let mut step = EngineStep::default();
+        step.events.push(EngineEvent::MessageDeleted {
+            channel: channel.clone(),
+            message: message.clone(),
         });
         Ok(step)
     }
@@ -744,10 +817,7 @@ where
             _ => return Err(EngineError::NotJoined(channel.clone())),
         };
         let mls = active.group.encrypt_app(&self.signer, &plaintext)?;
-        Ok(Outbound {
-            channel: channel.clone(),
-            frame: frame_live(&mls),
-        })
+        Ok(Outbound::broadcast(channel.clone(), frame_live(&mls)))
     }
 
     // === Receive path ===
@@ -777,10 +847,8 @@ where
                     // Answer with the frames the requester is missing (empty if we
                     // have opted out of relaying), broadcast back on the channel.
                     let batch = self.relay.handle_request(&msg)?;
-                    step.outbound.push(Outbound {
-                        channel: channel.clone(),
-                        frame: frame_relay(&batch)?,
-                    });
+                    step.outbound
+                        .push(Outbound::broadcast(channel.clone(), frame_relay(&batch)?));
                 }
                 RelayMsg::CatchUpBatch { .. } => {
                     // Replay the missing frames IN SEQ ORDER through the SAME live
@@ -873,10 +941,8 @@ where
         step: &mut EngineStep,
     ) -> Result<(), EngineError> {
         let req = self.relay.make_catch_up_request(channel);
-        step.outbound.push(Outbound {
-            channel: channel.clone(),
-            frame: frame_relay(&req)?,
-        });
+        step.outbound
+            .push(Outbound::broadcast(channel.clone(), frame_relay(&req)?));
         Ok(())
     }
 
@@ -999,6 +1065,12 @@ where
                 }
             }
             LiveAction::App { plaintext, sender } => {
+                // Decrypting this frame advanced our receive ratchet for `sender`.
+                // Persist it so a restart does not rewind it and then have to
+                // re-ratchet across the whole gap (which can exceed MLS's
+                // out-of-order window after a long absence). Done before decode so a
+                // malformed/forged payload still records the advance we already made.
+                self.persist_group(channel)?;
                 // One app frame now carries an `AppPayload`; route by variant.
                 match decode_payload(&plaintext)? {
                     AppPayload::Chat(message) => {
@@ -1238,10 +1310,11 @@ where
         // Buffer for catch-up (reliable joiner delivery) and broadcast live.
         self.relay
             .observe(channel, &self.me, now_ms, FrameKind::App, mls.clone());
-        step.outbound.push(Outbound {
-            channel: channel.clone(),
-            frame: frame_live(&mls),
-        });
+        // A profile announce is an app frame too: `encrypt_app` advanced the sender
+        // ratchet, so persist it or a restart rewinds it (same rule as `send_text`).
+        self.persist_group(channel)?;
+        step.outbound
+            .push(Outbound::broadcast(channel.clone(), frame_live(&mls)));
         self.announced.insert(
             channel.clone(),
             AnnounceMark {
@@ -1281,10 +1354,8 @@ enum LiveAction {
 /// One-line helper: an [`EngineStep`] that broadcasts a live MLS frame.
 fn broadcast_live(channel: &ChannelId, mls: &[u8]) -> EngineStep {
     let mut step = EngineStep::default();
-    step.outbound.push(Outbound {
-        channel: channel.clone(),
-        frame: frame_live(mls),
-    });
+    step.outbound
+        .push(Outbound::broadcast(channel.clone(), frame_live(mls)));
     step
 }
 

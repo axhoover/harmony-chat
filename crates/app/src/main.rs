@@ -23,7 +23,9 @@
 //! actions call handle methods via `spawn`. The UI thread never blocks.
 
 mod connstr;
+mod endpoint_key;
 mod paths;
+mod peers;
 mod profile;
 mod settings;
 
@@ -32,7 +34,7 @@ use std::collections::HashMap;
 use dioxus::desktop::{Config, LogicalSize, WindowBuilder};
 use dioxus::prelude::*;
 
-use harmony_core_types::{ChannelId, Content, IdentityId, Message};
+use harmony_core_types::{ChannelId, Content, IdentityId, Message, MessageId};
 use harmony_engine::{Engine, EngineConfig, EngineEvent};
 use harmony_identity::Keystore;
 use harmony_runner::{Runner, RunnerConfig, RunnerHandle};
@@ -95,6 +97,17 @@ struct ProfileView {
     status: String,
 }
 
+/// UI delivery state for one of OUR OWN messages. Absent from the map = settled
+/// (a peer's message, or an own send the runner confirmed reached a live overlay).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SendStatus {
+    /// Broadcast, awaiting confirmation it reached a live overlay — rendered greyed.
+    Sending,
+    /// Could not reach any connected peer (e.g. severed after reconnect). Rendered
+    /// with a "failed" affordance plus Resend / Delete actions.
+    Failed,
+}
+
 /// All app state, as `Copy` signal handles, shared through context.
 #[derive(Clone, Copy)]
 struct Ui {
@@ -107,6 +120,8 @@ struct Ui {
     /// Known peer profiles, keyed by identity. Drives author name/colour in the
     /// feed; a missing entry falls back to the deterministic identity-derived look.
     profiles: Signal<HashMap<IdentityId, ProfileView>>,
+    /// Send status for OUR OWN messages, keyed by id. Absent = settled/normal.
+    send_status: Signal<HashMap<MessageId, SendStatus>>,
     show_settings: Signal<bool>,
     modal: Signal<Modal>,
 }
@@ -125,6 +140,7 @@ fn App() -> Element {
         messages: use_signal(HashMap::new),
         epochs: use_signal(HashMap::new),
         profiles: use_signal(HashMap::new),
+        send_status: use_signal(HashMap::new),
         show_settings: use_signal(|| false),
         modal: use_signal(|| Modal::None),
     };
@@ -211,8 +227,16 @@ async fn build_session(kind: BuildKind, ttl_ms: u64) -> Result<Session, String> 
     // LOCAL is the zero-internet same-machine smoke-test path; INTERNET enables
     // relays + discovery for real cross-NAT use.
     let net = NetMode::from_env();
+    // Persisted transport endpoint key, so the EndpointId is STABLE across restarts
+    // (a fresh `None` key each launch would make a reopened peer undiscoverable
+    // under its old connection string). Separate from the identity keystore.
+    let endpoint_secret = paths::endpoint_key_path()
+        .ok_or_else(|| "no data directory available".to_string())
+        .and_then(|path| {
+            endpoint_key::load_or_create(path).map_err(|e| format!("endpoint key: {e}"))
+        })?;
     tracing::info!(mode = ?net, "starting transport");
-    let transport = IrohTransport::spawn(net, None)
+    let transport = IrohTransport::spawn(net, Some(endpoint_secret))
         .await
         .map_err(|e| format!("transport: {e}"))?;
     let local_addr = transport.local_peer_addr();
@@ -231,9 +255,24 @@ async fn build_session(kind: BuildKind, ttl_ms: u64) -> Result<Session, String> 
 /// durable log on start (rail + history + epochs — important after a restart),
 /// then folds each live [`EngineEvent`] into signals forever.
 async fn run_event_pump(mut ui: Ui, session: Session) {
-    // Repopulate channels we are already a member of (restart path).
+    // Repopulate channels we are already a member of (restart path) and — crucial
+    // for reconnect — RE-SUBSCRIBE each one's transport overlay. On restart the
+    // engine is revived from the durable store (already a member), but the freshly
+    // built transport is subscribed to NOTHING; without re-joining, the peer is
+    // severed (no live frames, no catch-up). `join_channel` takes the reconnect
+    // branch for an existing member: it re-joins the gossip topic and schedules
+    // catch-up, dialing the bootstrap peers we persisted when the channel was first
+    // joined (empty for a channel we founded — others dial in to us).
     if let Ok(channels) = session.handle.channels().await {
+        let book = paths::peers_path().map(peers::load).unwrap_or_default();
         for ch in &channels {
+            if let Err(e) = session
+                .handle
+                .join_channel(ch.clone(), book.peers(ch))
+                .await
+            {
+                tracing::warn!(channel = ?ch, error = %e, "could not reconnect channel on restart");
+            }
             if let Ok(history) = session.handle.history(ch.clone()).await {
                 ui.messages.write().insert(ch.clone(), history);
             }
@@ -287,11 +326,43 @@ async fn run_event_pump(mut ui: Ui, session: Session) {
         match event {
             EngineEvent::MessageReceived(message) => {
                 let channel = message.channel.clone();
+                let id = message.id.clone();
+                let is_own = message.author == session.me;
+                // Distinguish a FRESH local send from a re-receive (catch-up of our
+                // own old message already in the log) so only fresh sends go grey.
+                let already_present = ui
+                    .messages
+                    .peek()
+                    .get(&channel)
+                    .is_some_and(|v| v.iter().any(|m| m.id == id));
                 {
                     let mut map = ui.messages.write();
                     insert_message(map.entry(channel.clone()).or_default(), message);
                 }
+                if is_own && !already_present {
+                    // Greyed "sending…" until the runner confirms it reached a live
+                    // overlay (MessageSent) or could not (MessageSendFailed).
+                    ui.send_status.write().insert(id, SendStatus::Sending);
+                }
                 ensure_channel_listed(ui, &channel);
+            }
+            EngineEvent::MessageSent { message, .. } => {
+                // Reached a live overlay: clear the pending state -> normal text.
+                ui.send_status.write().remove(&message);
+            }
+            EngineEvent::MessageSendFailed {
+                channel,
+                message,
+                reason,
+            } => {
+                tracing::warn!(?channel, %reason, "message failed to send");
+                ui.send_status.write().insert(message, SendStatus::Failed);
+            }
+            EngineEvent::MessageDeleted { channel, message } => {
+                ui.send_status.write().remove(&message);
+                if let Some(list) = ui.messages.write().get_mut(&channel) {
+                    list.retain(|m| m.id != message);
+                }
             }
             EngineEvent::ChannelJoined(channel) => {
                 ensure_channel_listed(ui, &channel);
@@ -584,8 +655,18 @@ struct Group {
     /// The author's status line, if any (shown as a tooltip on the name).
     status: String,
     initial: char,
-    /// (timestamp, text) per line.
-    lines: Vec<(String, String)>,
+    lines: Vec<Line>,
+}
+
+/// One rendered message line, plus the state the feed needs to style it and (for a
+/// failed own send) offer resend/delete.
+struct Line {
+    id: MessageId,
+    time: String,
+    text: String,
+    /// `Some` only for OUR OWN unsettled messages; `None` = a peer's, or a settled
+    /// own send (rendered as normal text).
+    send: Option<SendStatus>,
 }
 
 #[component]
@@ -617,6 +698,7 @@ fn Feed() -> Element {
         &settings.message_color,
         &settings.status,
         &ui.profiles.read(),
+        &ui.send_status.read(),
     );
 
     rsx! {
@@ -639,18 +721,87 @@ fn Feed() -> Element {
                                 if !group.status.is_empty() {
                                     span { class: "msg-status", "{group.status}" }
                                 }
-                                if let Some((time, _)) = group.lines.first() {
-                                    span { class: "msg-time mono", "{time}" }
+                                if let Some(line) = group.lines.first() {
+                                    span { class: "msg-time mono", "{line.time}" }
                                 }
                             }
-                            for (j , (_ , text)) in group.lines.iter().enumerate() {
-                                div { key: "{j}", class: "msg-line", "{text}" }
+                            for line in group.lines.iter() {
+                                MsgLine {
+                                    key: "{line.id.0:?}",
+                                    channel: channel.clone(),
+                                    id: line.id.clone(),
+                                    text: line.text.clone(),
+                                    send: line.send,
+                                }
                             }
                         }
                     }
                 }
             }
             Composer { channel }
+        }
+    }
+}
+
+/// One message line. Normal text for a peer's message or a settled own send;
+/// greyed "sending…" while a send is in flight; a "not sent" note with Resend /
+/// Delete actions for a failed own send.
+#[component]
+fn MsgLine(channel: ChannelId, id: MessageId, text: String, send: Option<SendStatus>) -> Element {
+    let ui = use_context::<Ui>();
+    let line_class = match send {
+        Some(SendStatus::Sending) => "msg-line sending",
+        Some(SendStatus::Failed) => "msg-line failed",
+        None => "msg-line",
+    };
+    rsx! {
+        div { class: "{line_class}",
+            span { class: "msg-text", "{text}" }
+            match send {
+                Some(SendStatus::Sending) => rsx! {
+                    span { class: "msg-tag", "sending…" }
+                },
+                Some(SendStatus::Failed) => {
+                    let resend_ch = channel.clone();
+                    let resend_id = id.clone();
+                    let delete_ch = channel.clone();
+                    let delete_id = id.clone();
+                    rsx! {
+                        span { class: "msg-tag failed", "not sent" }
+                        button {
+                            class: "msg-action",
+                            onclick: move |_| {
+                                let Some(session) = ui.session.peek().clone() else {
+                                    return;
+                                };
+                                let (ch, mid) = (resend_ch.clone(), resend_id.clone());
+                                spawn(async move {
+                                    if let Err(e) = session.handle.resend(ch, mid).await {
+                                        tracing::warn!("resend failed: {e}");
+                                    }
+                                });
+                            },
+                            "Resend"
+                        }
+                        button {
+                            class: "msg-action ghost",
+                            onclick: move |_| {
+                                let Some(session) = ui.session.peek().clone() else {
+                                    return;
+                                };
+                                let (ch, mid) = (delete_ch.clone(), delete_id.clone());
+                                spawn(async move {
+                                    if let Err(e) = session.handle.delete_message(ch, mid).await {
+                                        tracing::warn!("delete failed: {e}");
+                                    }
+                                });
+                            },
+                            "Delete"
+                        }
+                    }
+                }
+                None => rsx! {},
+            }
         }
     }
 }
@@ -949,13 +1100,19 @@ fn AddChannelModal() -> Element {
             let result = if joining {
                 session
                     .handle
-                    .join_channel(channel.clone(), bootstrap)
+                    .join_channel(channel.clone(), bootstrap.clone())
                     .await
             } else {
                 session.handle.create_channel(channel.clone()).await
             };
             match result {
                 Ok(()) => {
+                    // Remember the inviter's address so a later RESTART can reconnect
+                    // this channel without the user re-pasting a connection string
+                    // (see `run_event_pump`). Empty for a founded channel; ignored.
+                    if let Some(path) = paths::peers_path() {
+                        peers::remember(path, &channel, bootstrap);
+                    }
                     ui.selected.set(Some(channel));
                     ui.show_settings.set(false);
                     ui.modal.set(Modal::None);
@@ -1051,13 +1208,25 @@ fn group_messages(
     my_color: &str,
     my_status: &str,
     profiles: &HashMap<IdentityId, ProfileView>,
+    send_status: &HashMap<MessageId, SendStatus>,
 ) -> Vec<Group> {
     let mut groups: Vec<Group> = Vec::new();
     let mut current_author: Option<IdentityId> = None;
 
     for message in list {
         let Content::Text(text) = &message.content;
-        let line = (fmt_time(message.time.wall_clock_ms), text.clone());
+        // Send status applies only to our own messages; a peer's is always normal.
+        let send = if &message.author == me {
+            send_status.get(&message.id).copied()
+        } else {
+            None
+        };
+        let line = Line {
+            id: message.id.clone(),
+            time: fmt_time(message.time.wall_clock_ms),
+            text: text.clone(),
+            send,
+        };
 
         if current_author.as_ref() == Some(&message.author) {
             if let Some(group) = groups.last_mut() {

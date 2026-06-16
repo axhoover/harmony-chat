@@ -388,6 +388,60 @@ select:focus {
   color: var(--text);
   white-space: pre-wrap;
   word-break: break-word;
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.msg-line .msg-text {
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+/* Pending: greyed + italic until the send is confirmed onto a live overlay. */
+.msg-line.sending .msg-text {
+  color: var(--text-dim, #8b8b93);
+  font-style: italic;
+}
+
+/* Failed: tint the text and surface the inline actions. */
+.msg-line.failed .msg-text {
+  color: var(--danger, #e5534b);
+}
+
+/* Small inline status tag ("sending…" / "not sent"). */
+.msg-tag {
+  font-size: 11px;
+  color: var(--text-dim, #8b8b93);
+  white-space: nowrap;
+}
+
+.msg-tag.failed {
+  color: var(--danger, #e5534b);
+}
+
+/* Inline Resend / Delete buttons on a failed line. */
+.msg-action {
+  font-size: 11px;
+  padding: 1px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--danger, #e5534b);
+  background: transparent;
+  color: var(--danger, #e5534b);
+  cursor: pointer;
+}
+
+.msg-action:hover {
+  background: rgba(229, 83, 75, 0.12);
+}
+
+.msg-action.ghost {
+  border-color: var(--border, #3a3a42);
+  color: var(--text-dim, #8b8b93);
+}
+
+.msg-action.ghost:hover {
+  background: var(--surface-2, rgba(255, 255, 255, 0.05));
 }
 
 /* Composer */

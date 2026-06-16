@@ -45,6 +45,8 @@ fn runner_config() -> RunnerConfig {
         connectivity_timeout: Duration::from_secs(15),
         catch_up_attempts: 5,
         catch_up_interval: Duration::from_millis(300),
+        // Short so a no-peer send is reported failed quickly in tests.
+        send_ack_timeout: Duration::from_secs(2),
         command_buffer: 256,
         event_buffer: 1024,
     }
@@ -501,6 +503,363 @@ async fn restart_continuity() {
     b.handle.shutdown().await;
     timeout(T, a.join).await.expect("a ended").expect("a clean");
     timeout(T, b.join).await.expect("b ended").expect("b clean");
+}
+
+// =============================================================================
+// 3b. REGRESSION — reconnect after restart pulls messages sent while offline
+// =============================================================================
+
+/// Guards the reported "disconnect/reconnect severs the connection; backlog never
+/// arrives" bug (case b, process restart). A peer that restarts and reconnects must
+/// PULL the messages a still-online peer sent while it was down — not merely resume
+/// live traffic. `restart_continuity` covers the live-resume direction; this adds
+/// the offline-BACKLOG direction for the minimal two-peer, chat-only case (the
+/// 3-peer capstone additionally exercises a missed commit; this is the focused
+/// guard for the exact symptom).
+///
+/// `harmony-app` reconnects on restart by replaying `join_channel` with the
+/// bootstrap peers it persisted on the original join (see `run_event_pump` and the
+/// `peers` sidecar). This test drives that same runner reconnect path directly: the
+/// fix it guards is that the restart path re-subscribes the overlay at all.
+#[tokio::test]
+async fn reconnect_after_restart_pulls_offline_messages() {
+    init_tracing();
+    let ch = channel();
+    let a = spawn_peer("alice").await;
+    let b = spawn_peer("bob").await;
+    let mut a_events = a.handle.events().expect("a events");
+    let mut b_events = b.handle.events().expect("b events");
+    let a_addr = a.handle.local_peer_addr();
+
+    timeout(T, a.handle.create_channel(ch.clone()))
+        .await
+        .expect("create timeout")
+        .expect("create ok");
+    timeout(T, b.handle.join_channel(ch.clone(), vec![a_addr.clone()]))
+        .await
+        .expect("b join timeout")
+        .expect("b join ok");
+    wait_for(&mut b_events, "B joined (offline-backlog)", |e| {
+        is_joined(e, &ch)
+    })
+    .await;
+
+    // Both originate so A retains post-departure frames for B (implicit-ack GC).
+    timeout(T, a.handle.send_text(ch.clone(), "before".to_string()))
+        .await
+        .expect("send timeout")
+        .expect("send ok");
+    wait_for(&mut b_events, "B got before", |e| is_text(e, "before")).await;
+    timeout(T, b.handle.send_text(ch.clone(), "from-b".to_string()))
+        .await
+        .expect("b send timeout")
+        .expect("b send ok");
+    wait_for(&mut a_events, "A got from-b", |e| is_text(e, "from-b")).await;
+    drop(b_events);
+
+    // Restart B (rebuilds engine + a FRESH transport, exactly like the app). It is
+    // NOT yet reconnected — its new transport has joined no topic.
+    let b = restart_peer(b).await;
+    let mut b_events = b.handle.events().expect("b2 events");
+
+    // While B is rebuilt-but-not-reconnected, A sends a message B misses live. A is
+    // the only other talker and B is a known originator, so A buffers it FOR B.
+    timeout(T, a.handle.send_text(ch.clone(), "while-away".to_string()))
+        .await
+        .expect("away send timeout")
+        .expect("away send ok");
+
+    // B reconnects exactly as harmony-app does: `join_channel` with the remembered
+    // bootstrap peer. Already a member, so this re-subscribes the overlay and pulls
+    // catch-up over the direct channel — no key-package/welcome dance.
+    timeout(T, b.handle.join_channel(ch.clone(), vec![a_addr]))
+        .await
+        .expect("rejoin timeout")
+        .expect("rejoin ok");
+
+    // The crux: the message sent while B was offline arrives via catch-up — the
+    // backlog the severance bug dropped on the floor.
+    wait_for(&mut b_events, "B pulled while-away backlog", |e| {
+        is_text(e, "while-away")
+    })
+    .await;
+
+    // History is consistent and duplicate-free across the restart + catch-up.
+    let hist = timeout(T, b.handle.history(ch.clone()))
+        .await
+        .expect("history timeout")
+        .expect("history ok");
+    let texts: Vec<String> = hist
+        .iter()
+        .map(|m| match &m.content {
+            Content::Text(t) => t.clone(),
+        })
+        .collect();
+    assert_eq!(
+        texts.len(),
+        3,
+        "before + from-b + while-away, no duplicates: {texts:?}"
+    );
+    assert!(
+        texts.contains(&"while-away".to_string()),
+        "offline backlog was pulled on reconnect: {texts:?}"
+    );
+
+    a.handle.shutdown().await;
+    b.handle.shutdown().await;
+    timeout(T, a.join).await.expect("a ended").expect("a clean");
+    timeout(T, b.join).await.expect("b ended").expect("b clean");
+}
+
+// =============================================================================
+// 3c. REGRESSION — a reconnected peer can still SEND decryptably
+// =============================================================================
+
+/// Guards the reported "after reconnect, the peer can no longer send" bug over the
+/// real stack (real iroh + the redb `GroupStateStore`, which the deterministic
+/// engine test `restart_after_send_does_not_rewind_the_sender_ratchet` exercises
+/// with an in-memory store). A peer that SENT before restarting advanced its MLS
+/// sender ratchet; if that advance was not persisted, the restart rewinds it and
+/// the next send reuses a consumed generation, which every receiver rejects with
+/// `SecretReuseError` — the messages vanish. Here B sends before AND after a
+/// restart, and A must decrypt the post-restart message.
+#[tokio::test]
+async fn reconnected_peer_can_still_send() {
+    init_tracing();
+    let ch = channel();
+    let a = spawn_peer("alice").await;
+    let b = spawn_peer("bob").await;
+    let mut a_events = a.handle.events().expect("a events");
+    let mut b_events = b.handle.events().expect("b events");
+    let a_addr = a.handle.local_peer_addr();
+
+    timeout(T, a.handle.create_channel(ch.clone()))
+        .await
+        .expect("create timeout")
+        .expect("create ok");
+    timeout(T, b.handle.join_channel(ch.clone(), vec![a_addr.clone()]))
+        .await
+        .expect("b join timeout")
+        .expect("b join ok");
+    wait_for(&mut b_events, "B joined (send-after-restart)", |e| {
+        is_joined(e, &ch)
+    })
+    .await;
+
+    // B sends BEFORE restarting — A consumes B's first sender-ratchet generation.
+    timeout(T, b.handle.send_text(ch.clone(), "b-before".to_string()))
+        .await
+        .expect("b1 send timeout")
+        .expect("b1 send ok");
+    wait_for(&mut a_events, "A got b-before", |e| is_text(e, "b-before")).await;
+    drop(b_events);
+
+    // Restart B and reconnect (replays join_channel like harmony-app does).
+    let b = restart_peer(b).await;
+    let mut b_events = b.handle.events().expect("b2 events");
+    timeout(T, b.handle.join_channel(ch.clone(), vec![a_addr]))
+        .await
+        .expect("rejoin timeout")
+        .expect("rejoin ok");
+
+    // Warm the mesh in the RELIABLE direction first (established A -> rejoined B), so
+    // A and B are gossip neighbours before B broadcasts back. A freshly-rejoined
+    // peer's own broadcasts reach established members only once the mesh integrates
+    // (see `restart_continuity` / `reconnect_member_issues_no_add`); this is a
+    // transport timing concern, orthogonal to the ratchet bug under test here.
+    timeout(T, a.handle.send_text(ch.clone(), "warm".to_string()))
+        .await
+        .expect("warm send timeout")
+        .expect("warm send ok");
+    wait_for(&mut b_events, "B got warm", |e| is_text(e, "warm")).await;
+
+    // B sends AGAIN. With the ratchet persisted this uses a fresh generation and A
+    // decrypts it; with the rewind bug it reuses "b-before"'s generation and A
+    // drops it as undecryptable (SecretReuseError) — the message never arrives.
+    timeout(T, b.handle.send_text(ch.clone(), "b-after".to_string()))
+        .await
+        .expect("b2 send timeout")
+        .expect("b2 send ok");
+    wait_for(&mut a_events, "A got b-after (reconnected send)", |e| {
+        is_text(e, "b-after")
+    })
+    .await;
+
+    a.handle.shutdown().await;
+    b.handle.shutdown().await;
+    timeout(T, a.join).await.expect("a ended").expect("a clean");
+    timeout(T, b.join).await.expect("b ended").expect("b clean");
+}
+
+// =============================================================================
+// 3d. SEND STATUS — pending / sent / failed, plus resend & delete
+// =============================================================================
+
+/// A send with NO connected peer is reported failed (the severed-after-reconnect
+/// case the UI greys then flags), and the failed message is RETAINED locally — not
+/// dropped — so the user can resend or delete it.
+#[tokio::test]
+async fn send_without_a_peer_is_reported_failed() {
+    init_tracing();
+    let a = spawn_peer("alice").await;
+    let mut a_events = a.handle.events().expect("a events");
+    let ch = channel();
+    timeout(T, a.handle.create_channel(ch.clone()))
+        .await
+        .expect("create timeout")
+        .expect("create ok");
+
+    timeout(T, a.handle.send_text(ch.clone(), "nobody-home".to_string()))
+        .await
+        .expect("send timeout")
+        .expect("send ok");
+
+    wait_for(
+        &mut a_events,
+        "send failed (no peer)",
+        |e| matches!(e, EngineEvent::MessageSendFailed { channel, .. } if channel == &ch),
+    )
+    .await;
+    assert_eq!(
+        timeout(T, a.handle.history(ch.clone()))
+            .await
+            .expect("hist timeout")
+            .expect("hist ok")
+            .len(),
+        1,
+        "a failed send is retained locally, not dropped"
+    );
+
+    a.handle.shutdown().await;
+    timeout(T, a.join).await.expect("a ended").expect("a clean");
+}
+
+/// A send on a channel with a connected peer is reported sent (UI clears the
+/// "sending…" state), and the peer receives it.
+#[tokio::test]
+async fn send_with_a_connected_peer_is_reported_sent() {
+    init_tracing();
+    let ch = channel();
+    let a = spawn_peer("alice").await;
+    let b = spawn_peer("bob").await;
+    let mut a_events = a.handle.events().expect("a events");
+    let mut b_events = b.handle.events().expect("b events");
+    let a_addr = a.handle.local_peer_addr();
+
+    timeout(T, a.handle.create_channel(ch.clone()))
+        .await
+        .expect("create timeout")
+        .expect("create ok");
+    timeout(T, b.handle.join_channel(ch.clone(), vec![a_addr]))
+        .await
+        .expect("b join timeout")
+        .expect("b join ok");
+    wait_for(&mut b_events, "B joined (sent)", |e| is_joined(e, &ch)).await;
+
+    timeout(T, a.handle.send_text(ch.clone(), "hello".to_string()))
+        .await
+        .expect("send timeout")
+        .expect("send ok");
+    wait_for(
+        &mut a_events,
+        "A send confirmed sent",
+        |e| matches!(e, EngineEvent::MessageSent { channel, .. } if channel == &ch),
+    )
+    .await;
+    wait_for(&mut b_events, "B got hello", |e| is_text(e, "hello")).await;
+
+    a.handle.shutdown().await;
+    b.handle.shutdown().await;
+    timeout(T, a.join).await.expect("a ended").expect("a clean");
+    timeout(T, b.join).await.expect("b ended").expect("b clean");
+}
+
+/// Deleting a failed message removes it from the durable log (and announces it).
+#[tokio::test]
+async fn delete_removes_a_failed_message() {
+    init_tracing();
+    let a = spawn_peer("alice").await;
+    let mut a_events = a.handle.events().expect("a events");
+    let ch = channel();
+    timeout(T, a.handle.create_channel(ch.clone()))
+        .await
+        .expect("create timeout")
+        .expect("create ok");
+    timeout(T, a.handle.send_text(ch.clone(), "oops".to_string()))
+        .await
+        .expect("send timeout")
+        .expect("send ok");
+
+    let ev = wait_for(&mut a_events, "failed", |e| {
+        matches!(e, EngineEvent::MessageSendFailed { .. })
+    })
+    .await;
+    let EngineEvent::MessageSendFailed { message, .. } = ev else {
+        unreachable!()
+    };
+
+    timeout(T, a.handle.delete_message(ch.clone(), message.clone()))
+        .await
+        .expect("delete timeout")
+        .expect("delete ok");
+    wait_for(
+        &mut a_events,
+        "deleted",
+        |e| matches!(e, EngineEvent::MessageDeleted { message: m, .. } if m == &message),
+    )
+    .await;
+    assert!(
+        timeout(T, a.handle.history(ch.clone()))
+            .await
+            .expect("hist timeout")
+            .expect("hist ok")
+            .is_empty(),
+        "the deleted message is gone from the log"
+    );
+
+    a.handle.shutdown().await;
+    timeout(T, a.join).await.expect("a ended").expect("a clean");
+}
+
+/// Resending a failed message re-broadcasts its RETAINED frame and re-confirms.
+/// With still no peer it fails again for the SAME id — proving the frame was kept
+/// and re-attempted (rather than minting a new message).
+#[tokio::test]
+async fn resend_reattempts_a_failed_message() {
+    init_tracing();
+    let a = spawn_peer("alice").await;
+    let mut a_events = a.handle.events().expect("a events");
+    let ch = channel();
+    timeout(T, a.handle.create_channel(ch.clone()))
+        .await
+        .expect("create timeout")
+        .expect("create ok");
+    timeout(T, a.handle.send_text(ch.clone(), "retry-me".to_string()))
+        .await
+        .expect("send timeout")
+        .expect("send ok");
+
+    let ev = wait_for(&mut a_events, "failed once", |e| {
+        matches!(e, EngineEvent::MessageSendFailed { .. })
+    })
+    .await;
+    let EngineEvent::MessageSendFailed { message, .. } = ev else {
+        unreachable!()
+    };
+
+    timeout(T, a.handle.resend(ch.clone(), message.clone()))
+        .await
+        .expect("resend timeout")
+        .expect("resend ok");
+    wait_for(
+        &mut a_events,
+        "failed again (resend)",
+        |e| matches!(e, EngineEvent::MessageSendFailed { message: m, .. } if m == &message),
+    )
+    .await;
+
+    a.handle.shutdown().await;
+    timeout(T, a.join).await.expect("a ended").expect("a clean");
 }
 
 // =============================================================================

@@ -24,7 +24,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use harmony_core_types::{ChannelId, IdentityId, Message, ProfileRecord};
+use harmony_core_types::{ChannelId, IdentityId, Message, MessageId, ProfileRecord};
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 use thiserror::Error;
 
@@ -70,6 +70,11 @@ pub trait MessageLog {
     /// All messages for `channel`, in the total order
     /// `(logical timestamp, MessageId bytes)`.
     fn history(&self, channel: &ChannelId) -> Result<Vec<Message>, StoreError>;
+
+    /// Remove a single message by id from `channel`, if present. Idempotent: a
+    /// missing id is a silent no-op. Used to discard a FAILED local send (see
+    /// `Engine::delete_message`) — there is no retraction of messages others hold.
+    fn remove(&mut self, channel: &ChannelId, message: &MessageId) -> Result<(), StoreError>;
 }
 
 /// Durable per-channel store-and-forward high-water marks for `harmony-relay`.
@@ -249,6 +254,37 @@ impl MessageLog for RedbStore {
         }
         Ok(out)
     }
+
+    fn remove(&mut self, channel: &ChannelId, message: &MessageId) -> Result<(), StoreError> {
+        let txn = self.db.begin_write().map_err(backend)?;
+        let mut victim: Option<Vec<u8>> = None;
+        {
+            let mut table = txn.open_table(MESSAGES).map_err(backend)?;
+            let (lo, hi) = channel_bounds(&channel.0);
+            // The key embeds the logical clock, which we are not given here, so
+            // locate the row by scanning the channel range for the matching id.
+            for entry in table
+                .range(lo.as_slice()..=hi.as_slice())
+                .map_err(backend)?
+            {
+                let (key, value) = entry.map_err(backend)?;
+                let m: Message = postcard::from_bytes(value.value()).map_err(serialization)?;
+                if m.id == *message {
+                    victim = Some(key.value().to_vec());
+                    break;
+                }
+            }
+            if let Some(key) = &victim {
+                table.remove(key.as_slice()).map_err(backend)?;
+            }
+        }
+        if victim.is_some() {
+            txn.commit().map_err(backend)?;
+        } else {
+            txn.abort().map_err(backend)?;
+        }
+        Ok(())
+    }
 }
 
 impl GroupStateStore for RedbStore {
@@ -411,6 +447,19 @@ impl MessageLog for MemoryStore {
             .range(lo..=hi)
             .map(|(_key, message)| message.clone())
             .collect())
+    }
+
+    fn remove(&mut self, channel: &ChannelId, message: &MessageId) -> Result<(), StoreError> {
+        let (lo, hi) = channel_bounds(&channel.0);
+        let key = self
+            .messages
+            .range(lo..=hi)
+            .find(|(_, m)| m.id == *message)
+            .map(|(key, _)| key.clone());
+        if let Some(key) = key {
+            self.messages.remove(&key);
+        }
+        Ok(())
     }
 }
 

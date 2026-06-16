@@ -91,7 +91,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use harmony_core_types::{ChannelId, IdentityId, Message, ProfileRecord};
+use harmony_core_types::{ChannelId, IdentityId, Message, MessageId, ProfileRecord};
 use harmony_engine::{Engine, EngineEvent, EngineStep, KeyExchange};
 use harmony_store::{GroupStateStore, MessageLog, ProfileStore, RelayMarkStore};
 use harmony_transport::{
@@ -118,6 +118,11 @@ const DEFAULT_CATCH_UP_ATTEMPTS: u32 = 4;
 
 /// Default spacing between those catch-up attempts.
 const DEFAULT_CATCH_UP_INTERVAL: Duration = Duration::from_millis(400);
+
+/// Default grace window for a `send_text` to land on a live overlay before it is
+/// reported failed. Long enough for a just-reconnected mesh to surface a neighbor,
+/// short enough that a truly severed peer learns it quickly.
+const DEFAULT_SEND_ACK_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Default mpsc depth for commands and the event stream.
 const DEFAULT_BUFFER: usize = 1024;
@@ -147,6 +152,9 @@ pub struct RunnerConfig {
     pub catch_up_attempts: u32,
     /// Spacing between catch-up attempts.
     pub catch_up_interval: Duration,
+    /// How long a `send_text` may take to reach a live overlay (gain a gossip
+    /// neighbor) before it is surfaced as [`EngineEvent::MessageSendFailed`].
+    pub send_ack_timeout: Duration,
     /// Depth of the command mpsc.
     pub command_buffer: usize,
     /// Depth of the event stream mpsc.
@@ -160,6 +168,7 @@ impl Default for RunnerConfig {
             connectivity_timeout: DEFAULT_CONNECTIVITY_TIMEOUT,
             catch_up_attempts: DEFAULT_CATCH_UP_ATTEMPTS,
             catch_up_interval: DEFAULT_CATCH_UP_INTERVAL,
+            send_ack_timeout: DEFAULT_SEND_ACK_TIMEOUT,
             command_buffer: DEFAULT_BUFFER,
             event_buffer: DEFAULT_BUFFER,
         }
@@ -321,6 +330,20 @@ enum Command {
     Profiles {
         reply: oneshot::Sender<Vec<ProfileRecord>>,
     },
+    /// Re-broadcast a previously-failed message's RETAINED frame (same bytes, so no
+    /// new MLS generation and no duplicate id), and re-run send confirmation.
+    Resend {
+        channel: ChannelId,
+        message: MessageId,
+        reply: oneshot::Sender<Result<(), RunnerError>>,
+    },
+    /// Discard a locally-held (failed) message: drop its retained frame and remove
+    /// it from the durable log (emits [`EngineEvent::MessageDeleted`]).
+    Delete {
+        channel: ChannelId,
+        message: MessageId,
+        reply: oneshot::Sender<Result<(), RunnerError>>,
+    },
     Shutdown,
 }
 
@@ -332,6 +355,15 @@ enum Command {
 enum Internal {
     /// Connectivity for `channel` is up; issue a catch-up request now.
     CatchUp(ChannelId),
+    /// The outcome of confirming a `send_text`: whether its frame reached a live
+    /// overlay within the grace window. Reported from a detached waiter so the
+    /// `select!` loop can emit the matching UI event and manage the retained frame.
+    SendOutcome {
+        channel: ChannelId,
+        message: MessageId,
+        ok: bool,
+        reason: Option<String>,
+    },
 }
 
 /// A cheap, cloneable async handle to a running [`Runner`]. The GUI drives the
@@ -491,6 +523,32 @@ impl RunnerHandle {
         self.request(|reply| Command::Profiles { reply }).await
     }
 
+    /// Re-attempt a failed send: re-broadcast its retained frame and re-confirm. A
+    /// no-op if nothing is retained for `message` (already sent, or unknown).
+    pub async fn resend(&self, channel: ChannelId, message: MessageId) -> Result<(), RunnerError> {
+        self.request(|reply| Command::Resend {
+            channel,
+            message,
+            reply,
+        })
+        .await?
+    }
+
+    /// Discard a locally-held (failed) message: drop its retained frame and remove
+    /// it from the durable log. Emits [`EngineEvent::MessageDeleted`].
+    pub async fn delete_message(
+        &self,
+        channel: ChannelId,
+        message: MessageId,
+    ) -> Result<(), RunnerError> {
+        self.request(|reply| Command::Delete {
+            channel,
+            message,
+            reply,
+        })
+        .await?
+    }
+
     /// Stop the runner task. Idempotent: a second call (after the task is gone)
     /// is a no-op, never a panic or an error.
     pub async fn shutdown(&self) {
@@ -544,10 +602,12 @@ impl Runner {
             pending_invites: HashMap::new(),
             keypackage_dest: HashMap::new(),
             catch_up_peers: HashMap::new(),
+            pending_frames: HashMap::new(),
             tasks: JoinSet::new(),
             connectivity_timeout: config.connectivity_timeout,
             catch_up_attempts: config.catch_up_attempts.max(1),
             catch_up_interval: config.catch_up_interval,
+            send_ack_timeout: config.send_ack_timeout,
             local_addr: local_addr.clone(),
         };
 
@@ -603,12 +663,19 @@ struct LoopState {
     /// Per-channel: the bootstrap peers to request catch-up from point-to-point
     /// (see [`KxArtifact`]). Recorded on (re)join.
     catch_up_peers: HashMap<ChannelId, Vec<PeerAddr>>,
+    /// Retained frames for our own sends, keyed by message id, kept so a resend
+    /// re-broadcasts the EXACT SAME bytes (no new MLS generation, no duplicate id).
+    /// Inserted when a send is broadcast; dropped once it reaches a live overlay
+    /// ([`Internal::SendOutcome`] ok) or the user deletes it. A failed send's frame
+    /// is retained for resend.
+    pending_frames: HashMap<MessageId, (ChannelId, Vec<u8>)>,
     /// Detached helper tasks (connectivity-gated catch-up waiters, direct sends).
     /// Owned here so shutdown can abort them — no leaks.
     tasks: JoinSet<()>,
     connectivity_timeout: Duration,
     catch_up_attempts: u32,
     catch_up_interval: Duration,
+    send_ack_timeout: Duration,
     local_addr: PeerAddr,
 }
 
@@ -757,6 +824,20 @@ impl LoopState {
             Command::Profiles { reply } => {
                 let _ = reply.send(engine.profiles());
             }
+            Command::Resend {
+                channel,
+                message,
+                reply,
+            } => {
+                let _ = reply.send(self.do_resend(channel, message).await);
+            }
+            Command::Delete {
+                channel,
+                message,
+                reply,
+            } => {
+                let _ = reply.send(self.do_delete(engine, channel, message).await);
+            }
             // Exit is handled by the select loop; never dispatched here.
             Command::Shutdown => {}
         }
@@ -833,6 +914,11 @@ impl LoopState {
             }
             KxArtifact::CatchUpBatch { channel, frame } => {
                 // The answer to our catch-up: replay it in order through the engine.
+                tracing::debug!(
+                    channel = ?channel,
+                    bytes = frame.len(),
+                    "catch-up: received batch"
+                );
                 match engine.handle_inbound(&channel, &hint, &frame, now_ms()) {
                     Ok(step) => self.drain(step).await,
                     Err(e) => {
@@ -860,6 +946,11 @@ impl LoopState {
                         // Deliver the request point-to-point to each bootstrap
                         // peer; each answers directly. The request's only effect is
                         // the outbound frame(s); there are no events to surface.
+                        tracing::debug!(
+                            channel = ?channel,
+                            peers = peers.len(),
+                            "catch-up: sending request point-to-point"
+                        );
                         for out in step.outbound {
                             for peer in &peers {
                                 self.direct_send(
@@ -877,6 +968,27 @@ impl LoopState {
                     tracing::warn!(error = %e, channel = ?channel, "catch-up request failed");
                 }
             },
+            Internal::SendOutcome {
+                channel,
+                message,
+                ok,
+                reason,
+            } => {
+                let event = if ok {
+                    // Reached a live overlay: no resend needed, release the frame.
+                    self.pending_frames.remove(&message);
+                    EngineEvent::MessageSent { channel, message }
+                } else {
+                    // Keep the retained frame so the user can resend the same bytes.
+                    tracing::debug!(channel = ?channel, "send failed to reach a live overlay");
+                    EngineEvent::MessageSendFailed {
+                        channel,
+                        message,
+                        reason: reason.unwrap_or_default(),
+                    }
+                };
+                self.drain_events(vec![event]);
+            }
         }
     }
 
@@ -926,6 +1038,11 @@ impl LoopState {
         // Already a member (e.g. a restart revived us): just reconnect and pull
         // anything we missed once connectivity exists. No key-package dance.
         if engine.epoch(&channel).is_some() {
+            tracing::debug!(
+                channel = ?channel,
+                bootstrap = self.catch_up_peers.get(&channel).map(Vec::len).unwrap_or(0),
+                "reconnect (already a member): re-subscribed overlay, scheduling catch-up"
+            );
             self.schedule_catch_up(channel);
             return Ok(());
         }
@@ -1132,14 +1249,99 @@ impl LoopState {
         self.drain_events(step.events);
 
         for out in step.outbound {
+            let channel = out.channel;
+            let origin = out.origin;
+            // For a user-visible send, retain the frame (so a resend re-broadcasts
+            // the SAME bytes) before we hand ownership to the transport.
+            if let Some(message) = &origin {
+                self.pending_frames
+                    .insert(message.clone(), (channel.clone(), out.frame.clone()));
+            }
             // Already relay-framed; broadcast VERBATIM, in order.
-            if let Err(e) = self.transport.broadcast(&out.channel, out.frame).await {
-                tracing::warn!(error = %e, channel = ?out.channel, "broadcast failed");
+            let result = self.transport.broadcast(&channel, out.frame).await;
+            if let Err(e) = &result {
+                tracing::warn!(error = %e, channel = ?channel, "broadcast failed");
+            }
+            // Confirm the send asynchronously (did it reach a live overlay?) so the
+            // UI can show sent vs. failed without blocking the loop.
+            if let Some(message) = origin {
+                self.confirm_send(channel, message, result.is_ok());
             }
         }
 
         for artifact in step.key_exchange {
             self.deliver_key_exchange(artifact);
+        }
+    }
+
+    /// Spawn a detached waiter that decides a send's outcome and reports it back
+    /// over the internal channel. Success = the broadcast went out AND the channel
+    /// has a gossip neighbor within `send_ack_timeout` (someone could receive it);
+    /// failure = the broadcast errored, or no neighbor surfaced in time (the
+    /// severed-after-reconnect case). This is NOT a per-message delivery ack —
+    /// gossip is best-effort — only "did it reach a live overlay".
+    fn confirm_send(&mut self, channel: ChannelId, message: MessageId, broadcast_ok: bool) {
+        let transport = Arc::clone(&self.transport);
+        let internal = self.internal_tx.clone();
+        let timeout = self.send_ack_timeout;
+        self.tasks.spawn(async move {
+            let (ok, reason) = if !broadcast_ok {
+                (false, Some("broadcast failed".to_string()))
+            } else {
+                match tokio::time::timeout(timeout, transport.wait_joined(&channel)).await {
+                    Ok(Ok(())) => (true, None),
+                    Ok(Err(_)) => (false, Some("channel not joined".to_string())),
+                    Err(_) => (
+                        false,
+                        Some("no connected peer within the send window".to_string()),
+                    ),
+                }
+            };
+            let _ = internal
+                .send(Internal::SendOutcome {
+                    channel,
+                    message,
+                    ok,
+                    reason,
+                })
+                .await;
+        });
+    }
+
+    /// Re-broadcast a failed message's retained frame and re-run confirmation. A
+    /// no-op (still `Ok`) if nothing is retained for `message`.
+    async fn do_resend(
+        &mut self,
+        channel: ChannelId,
+        message: MessageId,
+    ) -> Result<(), RunnerError> {
+        let frame = match self.pending_frames.get(&message) {
+            Some((_, frame)) => frame.clone(),
+            None => return Ok(()),
+        };
+        let result = self.transport.broadcast(&channel, frame).await;
+        if let Err(e) = &result {
+            tracing::warn!(error = %e, channel = ?channel, "resend broadcast failed");
+        }
+        self.confirm_send(channel, message, result.is_ok());
+        Ok(())
+    }
+
+    /// Discard a (failed) message: drop its retained frame and remove it from the
+    /// durable log via the engine (which emits [`EngineEvent::MessageDeleted`]).
+    async fn do_delete<S: RunnerStore>(
+        &mut self,
+        engine: &mut Engine<S>,
+        channel: ChannelId,
+        message: MessageId,
+    ) -> Result<(), RunnerError> {
+        self.pending_frames.remove(&message);
+        match engine.delete_message(&channel, &message) {
+            Ok(step) => {
+                self.drain(step).await;
+                Ok(())
+            }
+            Err(e) => Err(RunnerError::Engine(e)),
         }
     }
 

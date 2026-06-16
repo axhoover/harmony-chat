@@ -334,6 +334,19 @@ pub struct IrohTransport {
 }
 
 impl IrohTransport {
+    /// Generate a fresh random endpoint (transport) secret key as raw bytes.
+    ///
+    /// The caller persists these and feeds them back to [`Self::spawn`] as
+    /// `Some(..)` so the [`EndpointId`] stays STABLE across restarts (it is the
+    /// deterministic Ed25519 public key of this secret). Kept here because this
+    /// crate owns the key type; callers never construct an iroh `SecretKey`. This
+    /// is the transport key, NOT the messaging identity (see crate docs).
+    ///
+    /// [`EndpointId`]: iroh::EndpointId
+    pub fn generate_endpoint_secret() -> [u8; 32] {
+        SecretKey::generate().to_bytes()
+    }
+
     /// Build the endpoint + gossip and start accepting connections.
     ///
     /// `mode` selects the connectivity preset (see [`NetMode`]). `secret_key` is
@@ -353,6 +366,7 @@ impl IrohTransport {
         mode: NetMode,
         secret_key: Option<[u8; 32]>,
     ) -> Result<Self, TransportError> {
+        let secret_key_provided = secret_key.is_some();
         let secret_key = match secret_key {
             Some(bytes) => SecretKey::from_bytes(&bytes),
             None => SecretKey::generate(),
@@ -404,6 +418,17 @@ impl IrohTransport {
             .spawn();
 
         let (inbound_tx, inbound_rx) = mpsc::channel(INBOUND_CAPACITY);
+
+        // The local EndpointId at bind. This is the transport identity other peers
+        // address us by; with an ephemeral secret key it CHANGES every launch, so a
+        // restarted peer is undiscoverable under its old id (see the reconnect
+        // diagnosis). Logging it makes that instability visible across restarts.
+        tracing::debug!(
+            endpoint_id = %endpoint.id(),
+            ?mode,
+            persisted_key = secret_key_provided,
+            "transport endpoint bound"
+        );
 
         Ok(Self {
             endpoint,
@@ -490,8 +515,10 @@ impl IrohTransport {
                 };
 
                 // Surface connectivity for wait_joined: true once we have a
-                // neighbor on this topic.
-                if receiver.neighbors().next().is_some() {
+                // neighbor on this topic. Log the first transition to "joined" so a
+                // (re)joining peer's mesh integration is visible in the diagnosis.
+                if receiver.neighbors().next().is_some() && !*joined_tx.borrow() {
+                    tracing::debug!(channel = ?channel_id, "gossip topic joined (first neighbor up)");
                     let _ = joined_tx.send(true);
                 }
 
@@ -565,11 +592,18 @@ impl IrohTransport {
     /// material (KeyPackages / Welcomes). Transport never interprets `payload`.
     pub async fn send_direct(&self, to: &PeerAddr, payload: Vec<u8>) -> Result<(), TransportError> {
         let addr = to.to_endpoint_addr()?;
-        let connection = self
-            .endpoint
-            .connect(addr, DIRECT_ALPN)
-            .await
-            .map_err(|e| TransportError::Connect(Box::new(e)))?;
+        // A direct dial to an explicit address is the reconnect/catch-up carrier.
+        // It FAILS when `to` is a stale PeerAddr (a peer that restarted onto a new
+        // ephemeral port / EndpointId), which is exactly the H1 failure mode — so
+        // log the attempt and its outcome to localize reconnect breakage.
+        tracing::debug!(endpoint = %addr.id, bytes = payload.len(), "direct dial: attempting");
+        let connection = match self.endpoint.connect(addr, DIRECT_ALPN).await {
+            Ok(connection) => connection,
+            Err(e) => {
+                tracing::debug!(error = %e, "direct dial: failed to connect");
+                return Err(TransportError::Connect(Box::new(e)));
+            }
+        };
         let (mut send, mut recv) = connection
             .open_bi()
             .await
@@ -586,6 +620,7 @@ impl IrohTransport {
             .await
             .map_err(|e| TransportError::Connect(Box::new(e)))?;
         connection.close(0u32.into(), b"done");
+        tracing::debug!("direct dial: delivered");
         Ok(())
     }
 
@@ -806,6 +841,60 @@ mod tests {
             TransportError::NotJoined(got) => assert_eq!(got, general),
             other => panic!("expected NotJoined, got {other:?}"),
         }
+        Ok(())
+    }
+
+    /// REPRO (H1): the iroh endpoint key is the *transport identity*. When
+    /// [`IrohTransport::spawn`] is given `None` (exactly what `harmony-app` passes
+    /// — see `crates/app/src/main.rs`, `IrohTransport::spawn(net, None)`), each
+    /// spawn calls `SecretKey::generate()`, so the `EndpointId` (= the Ed25519
+    /// public key derived from that secret) is DIFFERENT every launch. That is why
+    /// a restarted peer is undiscoverable to its old peers: they know its previous
+    /// `EndpointId`, and the connection string it published is now stale. This test
+    /// fails the moment that instability is removed, documenting the bug.
+    #[tokio::test]
+    async fn endpoint_id_is_ephemeral_when_secret_key_is_none(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        // Two independent launches with no persisted key — the app's current path.
+        let first = IrohTransport::spawn(NetMode::Local, None).await?;
+        let first_id = first.local_peer_addr().endpoint_pubkey;
+        first.shutdown().await;
+
+        let second = IrohTransport::spawn(NetMode::Local, None).await?;
+        let second_id = second.local_peer_addr().endpoint_pubkey;
+        second.shutdown().await;
+
+        assert_ne!(
+            first_id, second_id,
+            "with secret_key=None the EndpointId is regenerated each launch — a \
+             restarted peer is no longer addressable under its previous identity"
+        );
+        Ok(())
+    }
+
+    /// The fix shape (for the diagnosis, not yet wired into the app): persisting
+    /// the endpoint secret and feeding it back as `Some(bytes)` yields a STABLE
+    /// `EndpointId` across launches — so discovery / a published connection string
+    /// keep resolving to the same peer after a restart. This proves the remedy is
+    /// purely about key persistence, with no change to the transport surface.
+    #[tokio::test]
+    async fn endpoint_id_is_stable_when_secret_key_is_persisted(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let secret = [7u8; 32];
+
+        let first = IrohTransport::spawn(NetMode::Local, Some(secret)).await?;
+        let first_id = first.local_peer_addr().endpoint_pubkey;
+        first.shutdown().await;
+
+        let second = IrohTransport::spawn(NetMode::Local, Some(secret)).await?;
+        let second_id = second.local_peer_addr().endpoint_pubkey;
+        second.shutdown().await;
+
+        assert_eq!(
+            first_id, second_id,
+            "the same persisted endpoint secret must yield the same EndpointId \
+             across restarts (EndpointId is the deterministic Ed25519 public key)"
+        );
         Ok(())
     }
 

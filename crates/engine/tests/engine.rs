@@ -433,6 +433,94 @@ fn restart_revives_group_state_and_keeps_decrypting() {
     assert_eq!(b.engine.history(&ch).expect("history").len(), 2);
 }
 
+/// A peer that SENT before a restart must still send decryptably AFTER it.
+///
+/// `send_text` advances the MLS sender ratchet (a secret-tree generation the
+/// receiver consumes once and then refuses to re-accept, for forward secrecy).
+/// That advance must be persisted: if only COMMITS persist group state, a restart
+/// reloads the ratchet from the last commit and REWINDS it, so the next send
+/// reuses an already-consumed generation. The receiver then rejects it with MLS's
+/// `SecretReuseError` ("ciphertext generation out of bounds") and silently drops
+/// every message from the reconnected peer — the reported disconnect/reconnect
+/// "can no longer send" symptom. This is the deterministic guard for that.
+#[test]
+fn restart_after_send_does_not_rewind_the_sender_ratchet() {
+    let ch = channel();
+    let mut a = node("alice");
+    let mut b = node("bob");
+    found_and_add(&mut a, &mut b, &ch, 1_000);
+
+    // B sends BEFORE restarting — advancing B's sender ratchet; A consumes that
+    // generation. (No commit happens here, so without the fix this advance is lost.)
+    let sent = b.engine.send_text(&ch, "b-before", 5_000).expect("send");
+    let got = deliver_all(&sent, &mut a, &b.id, 5_000);
+    assert_eq!(received(&got), Some((&b.id, "b-before")));
+
+    // Restart B from its durable store alone.
+    let b_id = b.id.clone();
+    let (keystore, store) = b.engine.into_parts();
+    let mut b = Node {
+        engine: Engine::new(keystore, store, config()).expect("rebuild"),
+        id: b_id,
+    };
+
+    // B sends AGAIN. With the ratchet correctly persisted this uses a FRESH
+    // generation and A decrypts it; with the rewind bug it reuses "b-before"'s
+    // generation and A rejects it as undecryptable (no MessageReceived).
+    let sent = b.engine.send_text(&ch, "b-after", 6_000).expect("send");
+    let got = deliver_all(&sent, &mut a, &b.id, 6_000);
+    assert_eq!(
+        received(&got),
+        Some((&b.id, "b-after")),
+        "A must decrypt the reconnected peer's message (sender ratchet not rewound)"
+    );
+}
+
+/// `send_text` tags its outbound frame with the message id (so the async shell can
+/// report that send's outcome), and `delete_message` removes a locally-held message
+/// from the log and announces it — the durable half of discarding a failed send.
+#[test]
+fn send_tags_origin_and_delete_message_removes_it() {
+    let ch = channel();
+    let mut a = node("alice");
+    a.engine.create_channel(&ch).expect("create");
+
+    let step = a
+        .engine
+        .send_text(&ch, "to-be-deleted", 1_000)
+        .expect("send");
+    assert_eq!(step.outbound.len(), 1, "exactly one broadcast frame");
+    let id = step.outbound[0]
+        .origin
+        .clone()
+        .expect("a chat send tags its frame with the message id");
+    assert_eq!(a.engine.history(&ch).expect("history").len(), 1);
+
+    let deleted = a.engine.delete_message(&ch, &id).expect("delete");
+    assert!(
+        matches!(
+            deleted.events.as_slice(),
+            [EngineEvent::MessageDeleted { channel, message }] if channel == &ch && message == &id
+        ),
+        "delete announces exactly the removed message"
+    );
+    assert!(
+        a.engine.history(&ch).expect("history").is_empty(),
+        "the message is gone from the durable log"
+    );
+
+    // Deleting an already-absent id is a harmless no-op (still announces).
+    let again = a
+        .engine
+        .delete_message(&ch, &id)
+        .expect("idempotent delete");
+    assert!(matches!(
+        again.events.as_slice(),
+        [EngineEvent::MessageDeleted { .. }]
+    ));
+    assert!(a.engine.history(&ch).expect("history").is_empty());
+}
+
 // === 7. Identity binding ===
 
 #[test]

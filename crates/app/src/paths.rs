@@ -52,6 +52,21 @@ pub fn store_path() -> Option<PathBuf> {
     data_dir().map(|dir| dir.join("store.redb"))
 }
 
+/// The persisted iroh **endpoint** (transport) secret key path. Kept separate
+/// from `keystore.json` on purpose — this is the transport key, not the messaging
+/// identity (see CLAUDE.md "two keys, kept separate"). Persisting it keeps the
+/// `EndpointId` stable across restarts so a reopened peer stays addressable.
+pub fn endpoint_key_path() -> Option<PathBuf> {
+    data_dir().map(|dir| dir.join("endpoint_key"))
+}
+
+/// The per-channel bootstrap-peers sidecar path (UI-adjacent, NOT the protocol
+/// store). Lets the app re-dial a channel's inviter on restart without the user
+/// re-pasting a connection string.
+pub fn peers_path() -> Option<PathBuf> {
+    data_dir().map(|dir| dir.join("peers.json"))
+}
+
 /// The UI-settings JSON path.
 pub fn settings_path() -> Option<PathBuf> {
     data_dir().map(|dir| dir.join("settings.json"))

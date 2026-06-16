@@ -9,6 +9,10 @@ publish.workspace = true
 [dependencies]
 harmony-core-types.workspace = true
 thiserror.workspace = true
+# Debug-level instrumentation of the connection lifecycle (endpoint id at bind,
+# neighbor-up / topic-joined, direct dials). Off unless the env filter enables
+# `harmony_transport=debug`; never on the hot frame path.
+tracing.workspace = true
 
 # iroh / iroh-gossip are pinned EXACT: iroh is at 1.0 and iroh-gossip tracks it
 # on its own (0.x) cadence, so the two only interoperate on a matched pair.
