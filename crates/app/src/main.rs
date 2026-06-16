@@ -278,7 +278,9 @@ async fn run_event_pump(mut ui: Ui, session: Session) {
                 tracing::warn!(channel = ?ch, error = %e, "could not reconnect channel on restart");
             }
             if let Ok(history) = session.handle.history(ch.clone()).await {
-                ui.messages.write().insert(ch.clone(), history);
+                ui.messages
+                    .write()
+                    .insert(ch.clone(), sort_for_display(history));
             }
             refresh_epoch(ui, &session.handle, ch).await;
         }
@@ -371,7 +373,9 @@ async fn run_event_pump(mut ui: Ui, session: Session) {
             EngineEvent::ChannelJoined(channel) => {
                 ensure_channel_listed(ui, &channel);
                 if let Ok(history) = session.handle.history(channel.clone()).await {
-                    ui.messages.write().insert(channel.clone(), history);
+                    ui.messages
+                        .write()
+                        .insert(channel.clone(), sort_for_display(history));
                 }
                 refresh_epoch(ui, &session.handle, &channel).await;
                 if ui.selected.peek().is_none() {
@@ -441,16 +445,40 @@ async fn refresh_epoch(mut ui: Ui, handle: &RunnerHandle, channel: &ChannelId) {
     }
 }
 
-/// Total order for display: logical (Lamport) time, then message id as the
-/// deterministic tie-break — the same order the store uses. De-duplicates by id
-/// so a message present in both history and the live stream appears once.
+/// The DISPLAY order key: wall-clock time first (so the visible HH:MM timestamps
+/// read top-to-bottom in order), then the Lamport logical clock, then the
+/// content-addressed id — the last two are deterministic tie-breaks so every peer
+/// renders concurrent / same-millisecond messages in the identical order.
+///
+/// This is a display-only choice: the protocol/store keep the causal (logical)
+/// order for catch-up determinism, but a freshly-joined peer that sends before it
+/// has observed others' high logical clocks would otherwise sort its message
+/// *above* older ones. `wall_clock_ms` is carried in every message, so this order
+/// is the same on every client.
+fn display_key(message: &Message) -> (u64, u64, [u8; 32]) {
+    (
+        message.time.wall_clock_ms,
+        message.time.logical,
+        message.id.0,
+    )
+}
+
+/// Insert `message` into `list` keeping it in [`display_key`] order. De-duplicates
+/// by id so a message present in both history and the live stream appears once.
 fn insert_message(list: &mut Vec<Message>, message: Message) {
     if list.iter().any(|m| m.id == message.id) {
         return;
     }
-    let key = (message.time.logical, message.id.0);
-    let pos = list.partition_point(|m| (m.time.logical, m.id.0) < key);
+    let key = display_key(&message);
+    let pos = list.partition_point(|m| display_key(m) < key);
     list.insert(pos, message);
+}
+
+/// Re-sort a history slice (loaded from the store in logical order) into the
+/// display order, so live inserts and loaded history use one consistent order.
+fn sort_for_display(mut history: Vec<Message>) -> Vec<Message> {
+    history.sort_by_key(display_key);
+    history
 }
 
 // ============================================================================
@@ -531,6 +559,10 @@ fn Gate() -> Element {
                         placeholder: "username",
                         value: "{username}",
                         autofocus: true,
+                        autocomplete: "off",
+                        "autocorrect": "off",
+                        "autocapitalize": "off",
+                        spellcheck: false,
                         oninput: move |e| username.set(e.value()),
                         onkeydown: move |e| if e.key() == Key::Enter { submit.call(()); },
                     }
@@ -705,6 +737,25 @@ struct Line {
 #[component]
 fn Feed() -> Element {
     let ui = use_context::<Ui>();
+
+    // Auto-scroll the feed to the bottom on any message change or channel switch.
+    // This hook must run every render, so it precedes the early returns below.
+    // Reading the signals inside subscribes the effect to them; `requestAnimationFrame`
+    // scrolls after layout. If no feed is mounted the JS is a no-op.
+    let messages = ui.messages;
+    let selected = ui.selected;
+    use_effect(move || {
+        let _ = selected.read();
+        let _ = messages.read();
+        spawn(async move {
+            let _ = document::eval(
+                "requestAnimationFrame(() => { const f = document.querySelector('.feed'); \
+                 if (f) f.scrollTop = f.scrollHeight; })",
+            )
+            .await;
+        });
+    });
+
     let Some(session) = ui.session.read().clone() else {
         return rsx! {};
     };
@@ -869,6 +920,10 @@ fn Composer(channel: ChannelId) -> Element {
                 r#type: "text",
                 placeholder: "Message #{channel.0}",
                 value: "{draft}",
+                autocomplete: "off",
+                "autocorrect": "off",
+                "autocapitalize": "off",
+                spellcheck: false,
                 oninput: move |e| draft.set(e.value()),
                 onkeydown: move |e| if e.key() == Key::Enter { send.call(()); },
             }
@@ -960,6 +1015,10 @@ fn SettingsPanel() -> Element {
                         r#type: "text",
                         placeholder: "{session.username}",
                         value: "{settings.display_name}",
+                        autocomplete: "off",
+                        "autocorrect": "off",
+                        "autocapitalize": "off",
+                        spellcheck: false,
                         oninput: move |e| {
                             let mut next = ui.settings.peek().clone();
                             next.display_name = e.value();
@@ -990,6 +1049,10 @@ fn SettingsPanel() -> Element {
                         r#type: "text",
                         placeholder: "What you're up to (optional)",
                         value: "{settings.status}",
+                        autocomplete: "off",
+                        "autocorrect": "off",
+                        "autocapitalize": "off",
+                        spellcheck: false,
                         oninput: move |e| {
                             let mut next = ui.settings.peek().clone();
                             next.status = e.value();
@@ -1182,12 +1245,20 @@ fn AddChannelModal() -> Element {
                     placeholder: "channel name (e.g. general)",
                     value: "{name}",
                     autofocus: true,
+                    autocomplete: "off",
+                    "autocorrect": "off",
+                    "autocapitalize": "off",
+                    spellcheck: false,
                     oninput: move |e| name.set(e.value()),
                 }
                 if tab() == 1 {
                     textarea {
                         placeholder: "paste a peer's connection string",
                         value: "{conn}",
+                        autocomplete: "off",
+                        "autocorrect": "off",
+                        "autocapitalize": "off",
+                        spellcheck: false,
                         oninput: move |e| conn.set(e.value()),
                     }
                 }
@@ -1292,10 +1363,75 @@ fn group_messages(
     groups
 }
 
-/// Format a wall-clock millisecond timestamp as local `HH:MM` (display only —
-/// ordering is by logical clock, never this).
+/// Format a wall-clock millisecond timestamp as local `HH:MM`. This is also the
+/// primary feed sort key (see [`display_key`]), so the displayed times read in
+/// order; the logical clock + id are deterministic tie-breaks beneath it.
 fn fmt_time(wall_clock_ms: u64) -> String {
     chrono::DateTime::from_timestamp_millis(wall_clock_ms as i64)
         .map(|dt| dt.with_timezone(&chrono::Local).format("%H:%M").to_string())
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use harmony_core_types::{Content, IdentityId, SendTime};
+
+    fn msg(wall_ms: u64, logical: u64, id: u8, text: &str) -> Message {
+        Message {
+            id: MessageId([id; 32]),
+            channel: ChannelId("general".to_string()),
+            author: IdentityId([0; 32]),
+            time: SendTime {
+                logical,
+                wall_clock_ms: wall_ms,
+            },
+            content: Content::Text(text.to_string()),
+        }
+    }
+
+    fn texts(list: &[Message]) -> Vec<&str> {
+        list.iter()
+            .map(|m| match &m.content {
+                Content::Text(t) => t.as_str(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn display_order_is_wall_clock_first() {
+        // A late-joining peer (low Lamport clock) sends with a CURRENT wall clock; it
+        // must sort AFTER older messages despite its lower logical time — the exact
+        // "third user connects and sends" out-of-order the fix targets.
+        let old_a = msg(1_000, 5, 1, "old-a");
+        let old_b = msg(1_500, 6, 2, "old-b");
+        let new_c = msg(2_000, 1, 3, "new-c"); // joiner behind on the logical clock
+
+        // Scrambled arrival order through the incremental insert.
+        let mut list = Vec::new();
+        insert_message(&mut list, new_c.clone());
+        insert_message(&mut list, old_a.clone());
+        insert_message(&mut list, old_b.clone());
+        assert_eq!(texts(&list), vec!["old-a", "old-b", "new-c"]);
+
+        // The bulk history sort yields the identical order.
+        let sorted = sort_for_display(vec![new_c, old_b, old_a]);
+        assert_eq!(texts(&sorted), vec!["old-a", "old-b", "new-c"]);
+    }
+
+    #[test]
+    fn same_wall_clock_breaks_ties_by_logical_then_id() {
+        let a = msg(1_000, 2, 9, "a");
+        let b = msg(1_000, 1, 8, "b"); // lower logical -> first
+        assert_eq!(texts(&sort_for_display(vec![a, b])), vec!["b", "a"]);
+    }
+
+    #[test]
+    fn insert_message_dedups_by_id() {
+        let m = msg(1_000, 1, 7, "hi");
+        let mut list = Vec::new();
+        insert_message(&mut list, m.clone());
+        insert_message(&mut list, m);
+        assert_eq!(list.len(), 1, "a message present twice appears once");
+    }
 }
