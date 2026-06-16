@@ -15,6 +15,12 @@
 //!   pub-sub broadcast tree on top of it. Subscribing to a topic yields a
 //!   sender + a stream of inbound messages, which we fan into a single
 //!   [`Transport::subscribe`] receiver tagged by channel.
+//! - Alongside the broadcast overlay, a **direct, addressed** channel
+//!   ([`IrohTransport::send_direct`] / [`IrohTransport::subscribe_direct`]) ships
+//!   one opaque blob to one endpoint over its own ALPN. Broadcast cannot address a
+//!   single peer (nor reach a non-member that is off the overlay), which
+//!   out-of-band key exchange and rejoin catch-up both need; the higher layer
+//!   carries those over this channel. Still opaque bytes plus addressing.
 //!
 //! # Two keys, kept separate (read this before touching identity)
 //! The iroh endpoint keypair is a **transport-layer** key. It is NOT the
@@ -44,8 +50,8 @@ use bytes::Bytes;
 use futures_lite::StreamExt;
 use harmony_core_types::ChannelId;
 use iroh::address_lookup::MemoryLookup;
-use iroh::endpoint::presets;
-use iroh::protocol::Router;
+use iroh::endpoint::{presets, Connection};
+use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh::{Endpoint, EndpointAddr, PublicKey, RelayMode, RelayUrl, SecretKey};
 use iroh_gossip::api::{Event, GossipSender};
 use iroh_gossip::net::Gossip;
@@ -63,6 +69,74 @@ const INBOUND_CAPACITY: usize = 1024;
 /// ever colliding with other BLAKE3 uses in the workspace (e.g. message ids in
 /// `core-types`). Bump the version suffix if the derivation ever changes.
 const TOPIC_DOMAIN: &[u8] = b"harmony-channel-topic:v1\0";
+
+/// ALPN for the **direct, addressed** point-to-point delivery channel (see
+/// [`IrohTransport::send_direct`]).
+///
+/// Gossip ([`Transport::broadcast`]) reaches a channel's whole overlay; it
+/// cannot address a single peer, and a peer that is not yet a channel member is
+/// not even on the overlay. Out-of-band key exchange — a joiner publishing a
+/// KeyPackage to an existing member, and that member returning a Welcome — needs
+/// exactly that: one opaque blob delivered to one addressed endpoint. This is the
+/// smallest real mechanism for it: a one-shot QUIC stream over its own ALPN,
+/// disjoint from gossip's. Transport stays opaque — it never interprets the blob.
+const DIRECT_ALPN: &[u8] = b"harmony/direct/0";
+
+/// Upper bound on a single direct payload (a KeyPackage / Welcome is a few KB).
+/// Caps `read_to_end` so a peer cannot make us buffer unboundedly.
+const MAX_DIRECT_BYTES: usize = 1024 * 1024;
+
+/// Single ack byte the receiver writes back so the sender knows its payload
+/// reached the inbox before the connection is torn down (prevents truncation).
+const DIRECT_ACK: &[u8] = &[1];
+
+/// An inbound, directly-addressed opaque blob, tagged with the transport-level
+/// sender that delivered it over [`DIRECT_ALPN`].
+///
+/// As with [`IncomingFrame::sender`], `sender` is the raw iroh endpoint
+/// public-key bytes — a transport id, NOT a messaging [`IdentityId`]. Do not
+/// treat it as authentication; the payload (and any reply-to address inside it)
+/// is what the higher layer routes on.
+///
+/// [`IdentityId`]: harmony_core_types::IdentityId
+#[derive(Clone, Debug)]
+pub struct DirectFrame {
+    /// Raw iroh endpoint public-key bytes of the sender.
+    pub sender: [u8; 32],
+    /// The opaque payload, exactly as sent.
+    pub payload: Vec<u8>,
+}
+
+/// [`ProtocolHandler`] for [`DIRECT_ALPN`]: accepts one bidirectional stream per
+/// connection, reads the whole payload, fans it into the shared direct-inbox
+/// channel, then acks so the sender can close cleanly.
+#[derive(Debug, Clone)]
+struct DirectProtocol {
+    inbox: mpsc::Sender<DirectFrame>,
+}
+
+impl ProtocolHandler for DirectProtocol {
+    async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
+        let sender = *connection.remote_id().as_bytes();
+        let (mut send, mut recv) = connection
+            .accept_bi()
+            .await
+            .map_err(AcceptError::from_err)?;
+        let payload = recv
+            .read_to_end(MAX_DIRECT_BYTES)
+            .await
+            .map_err(AcceptError::from_err)?;
+        // Consumer gone -> drop the frame; nothing else to do.
+        let _ = self.inbox.send(DirectFrame { sender, payload }).await;
+        send.write_all(DIRECT_ACK)
+            .await
+            .map_err(AcceptError::from_err)?;
+        send.finish().map_err(AcceptError::from_err)?;
+        // Let the peer read the ack and close before we drop the connection.
+        connection.closed().await;
+        Ok(())
+    }
+}
 
 /// A library error wrapped behind one of [`TransportError`]'s typed categories.
 ///
@@ -195,14 +269,18 @@ struct ChannelState {
 pub struct IrohTransport {
     endpoint: Endpoint,
     gossip: Gossip,
-    /// Kept alive so the accept loop keeps running; dropping it stops accepting
-    /// inbound gossip connections.
-    _router: Router,
+    /// Kept alive so the accept loop keeps running (dropping it stops accepting
+    /// inbound gossip / direct connections); also driven by [`Self::shutdown`]
+    /// for a graceful teardown.
+    router: Router,
     /// Manual address book: bootstrap peers are added here so gossip can resolve
     /// their endpoint ids to dialable addresses (no discovery service yet).
     lookup: MemoryLookup,
     inbound_tx: mpsc::Sender<IncomingFrame>,
     inbound_rx: Mutex<Option<mpsc::Receiver<IncomingFrame>>>,
+    /// Receiver half of the direct-inbox channel (see [`Self::subscribe_direct`]).
+    /// Single-consumer, handed out once, exactly like [`Self::subscribe`].
+    direct_rx: Mutex<Option<mpsc::Receiver<DirectFrame>>>,
     channels: Mutex<HashMap<ChannelId, ChannelState>>,
 }
 
@@ -242,8 +320,13 @@ impl IrohTransport {
             .add(lookup.clone());
 
         let gossip = Gossip::builder().spawn(endpoint.clone());
+
+        // The direct-delivery inbox: its protocol handler fans accepted blobs
+        // into a single receiver, mirroring the gossip inbound channel.
+        let (direct_tx, direct_rx) = mpsc::channel(INBOUND_CAPACITY);
         let router = Router::builder(endpoint.clone())
             .accept(iroh_gossip::ALPN, gossip.clone())
+            .accept(DIRECT_ALPN, DirectProtocol { inbox: direct_tx })
             .spawn();
 
         let (inbound_tx, inbound_rx) = mpsc::channel(INBOUND_CAPACITY);
@@ -251,10 +334,11 @@ impl IrohTransport {
         Ok(Self {
             endpoint,
             gossip,
-            _router: router,
+            router,
             lookup,
             inbound_tx,
             inbound_rx: Mutex::new(Some(inbound_rx)),
+            direct_rx: Mutex::new(Some(direct_rx)),
             channels: Mutex::new(HashMap::new()),
         })
     }
@@ -358,6 +442,66 @@ impl IrohTransport {
             .await
             .map_err(|e| TransportError::Gossip(Box::new(e)))?;
         Ok(())
+    }
+
+    /// Take the single aggregate stream of directly-addressed inbound blobs (see
+    /// [`Self::send_direct`]).
+    ///
+    /// Single-consumer, exactly like [`Transport::subscribe`]: handed out once;
+    /// a second call returns an already-closed receiver rather than panicking.
+    pub fn subscribe_direct(&self) -> mpsc::Receiver<DirectFrame> {
+        match lock(&self.direct_rx).take() {
+            Some(receiver) => receiver,
+            None => {
+                let (_closed, receiver) = mpsc::channel(1);
+                receiver
+            }
+        }
+    }
+
+    /// Deliver one opaque blob directly to a single addressed peer, out of band
+    /// from any channel overlay.
+    ///
+    /// Dials `to` over [`DIRECT_ALPN`] using the addresses carried in its
+    /// [`PeerAddr`] (no dependency on the gossip address book — fully
+    /// self-contained), writes `payload` on one bidirectional stream, and waits
+    /// for the receiver's ack so the payload is known-delivered to its inbox
+    /// before the connection is closed. The peer reads it from
+    /// [`Self::subscribe_direct`].
+    ///
+    /// This is the runner's transport for [`harmony_core_types`]-opaque key
+    /// material (KeyPackages / Welcomes). Transport never interprets `payload`.
+    pub async fn send_direct(&self, to: &PeerAddr, payload: Vec<u8>) -> Result<(), TransportError> {
+        let addr = to.to_endpoint_addr()?;
+        let connection = self
+            .endpoint
+            .connect(addr, DIRECT_ALPN)
+            .await
+            .map_err(|e| TransportError::Connect(Box::new(e)))?;
+        let (mut send, mut recv) = connection
+            .open_bi()
+            .await
+            .map_err(|e| TransportError::Connect(Box::new(e)))?;
+        send.write_all(&payload)
+            .await
+            .map_err(|e| TransportError::Connect(Box::new(e)))?;
+        send.finish()
+            .map_err(|e| TransportError::Connect(Box::new(e)))?;
+        // Block on the ack so we don't tear the stream down before the receiver
+        // has the bytes.
+        let _ack = recv
+            .read_to_end(DIRECT_ACK.len())
+            .await
+            .map_err(|e| TransportError::Connect(Box::new(e)))?;
+        connection.close(0u32.into(), b"done");
+        Ok(())
+    }
+
+    /// Gracefully tear the transport down: stop the accept loop and close the
+    /// endpoint. Idempotent — safe to call more than once.
+    pub async fn shutdown(&self) {
+        let _ = self.router.shutdown().await;
+        self.endpoint.close().await;
     }
 }
 
@@ -472,6 +616,33 @@ mod tests {
         assert_eq!(
             frame.sender, alice_addr.endpoint_pubkey,
             "frame not tagged with the sender's endpoint key"
+        );
+        Ok(())
+    }
+
+    /// A directly-addressed blob reaches exactly the addressed peer's direct
+    /// inbox, tagged with the sender's endpoint key, with no gossip topic joined
+    /// at all.
+    #[tokio::test]
+    async fn direct_round_trip() -> Result<(), Box<dyn std::error::Error>> {
+        let alice = IrohTransport::spawn(None).await?;
+        let bob = IrohTransport::spawn(None).await?;
+
+        let alice_addr = alice.local_peer_addr();
+        let bob_addr = bob.local_peer_addr();
+
+        let mut bob_direct = bob.subscribe_direct();
+
+        let payload = b"opaque-key-package".to_vec();
+        timeout(TEST_TIMEOUT, alice.send_direct(&bob_addr, payload.clone())).await??;
+
+        let frame = timeout(TEST_TIMEOUT, bob_direct.recv())
+            .await?
+            .ok_or("direct inbox closed before a blob arrived")?;
+        assert_eq!(frame.payload, payload, "direct payload not preserved");
+        assert_eq!(
+            frame.sender, alice_addr.endpoint_pubkey,
+            "direct blob not tagged with the sender's endpoint key"
         );
         Ok(())
     }

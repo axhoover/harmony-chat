@@ -30,6 +30,7 @@ harmony-transport  = { path = "crates/transport" }
 harmony-relay      = { path = "crates/relay" }
 harmony-store      = { path = "crates/store" }
 harmony-engine     = { path = "crates/engine" }
+harmony-runner     = { path = "crates/runner" }
 
 # --- heavy / fast-moving integrations ---
 # Add these PER CRATE with `cargo add` so you pin the real current versions.

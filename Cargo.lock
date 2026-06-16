@@ -1364,6 +1364,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "harmony-runner"
+version = "0.0.1"
+dependencies = [
+ "harmony-core-types",
+ "harmony-engine",
+ "harmony-identity",
+ "harmony-store",
+ "harmony-transport",
+ "postcard",
+ "serde",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "harmony-store"
 version = "0.0.1"
 dependencies = [

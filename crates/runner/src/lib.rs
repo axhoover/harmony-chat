@@ -1,0 +1,924 @@
+//! The async **runner**: the impure shell that drives the sans-io
+//! [`harmony_engine::Engine`] over a real [`harmony_transport::IrohTransport`].
+//!
+//! # The runner owns ZERO protocol logic
+//! All crypto / relay / ordering decisions stay in the engine. The runner only:
+//! - owns the real clock ([`now_ms`]) and the single tick cadence,
+//! - moves opaque bytes between the transport and the engine,
+//! - delivers out-of-band [`KeyExchange`] artifacts to their addressed peer, and
+//! - pumps [`EngineEvent`]s to a consumer.
+//!
+//! If the runner ever made a crypto/relay/ordering decision, that would be a bug.
+//!
+//! # One engine owner, no locks
+//! A single [`tokio`] task owns the engine by value and runs a `select!` loop
+//! over: inbound channel frames, inbound direct (key-exchange / catch-up) blobs,
+//! commands from [`RunnerHandle`]s, the tick timer, and self-scheduled work.
+//! Commands arrive over an mpsc and reply over a oneshot, so the engine never
+//! needs a lock. A single bad inbound frame is logged and skipped — it never
+//! crashes the task.
+//!
+//! # Draining an [`EngineStep`]: all three arms, centrally
+//! EVERY [`EngineStep`] the engine produces — from an inbound frame, a command,
+//! or a tick — flows through ONE [`LoopState::drain`] helper that dispatches the
+//! three arms:
+//! - `events`   -> the handle's event stream (the GUI consumes these later).
+//! - `outbound` -> [`harmony_transport::Transport::broadcast`] VERBATIM. Each is
+//!   already relay-framed (the `TAG_LIVE` / `TAG_RELAY` byte is INSIDE the bytes);
+//!   the runner never adds/strips the tag and never inspects frame contents.
+//! - `key_exchange` -> addressed out-of-band delivery (see below).
+//!
+//! # KeyExchange delivery (this milestone's one new wire mechanism)
+//! KeyPackages and Welcomes cannot ride a channel broadcast: a KeyPackage's
+//! recipient is choosing whether to admit a newcomer, and a Welcome's recipient
+//! is not a channel member yet, so neither is reachable on the overlay. The
+//! transport gained a direct, addressed delivery primitive
+//! ([`IrohTransport::send_direct`] / [`IrohTransport::subscribe_direct`]) — a
+//! one-shot QUIC stream over its own ALPN. The runner wraps each artifact in a
+//! [`KxEnvelope`] (carrying the sender's reply-to [`PeerAddr`]) and routes it:
+//! - A joiner sends its KeyPackage to its FIRST bootstrap peer (the inviter).
+//!   Picking exactly one inviter avoids several members racing to add the joiner.
+//! - The inviter, on receiving a KeyPackage, records the joiner's reply address,
+//!   calls [`Engine::add_member`], and — once that commit finalizes and the
+//!   engine releases the held Welcome — sends the Welcome back to that address.
+//!
+//! The engine never names a recipient on a [`KeyExchange`] ("the deliverer knows
+//! its target out of band"), so the runner keeps that small per-channel routing
+//! context. The single-concurrent-commit scope (the engine rejects a second
+//! in-flight commit per channel) means at most one pending invitee per channel,
+//! so the mapping is unambiguous. See `tests/runner.rs`.
+//!
+//! # Catch-up delivery and connectivity
+//! Catch-up (PULL of missed frames on rejoin) also rides the direct channel. A
+//! freshly (re)joined endpoint is not promptly integrated into an existing gossip
+//! mesh — empirically its broadcasts may not reach established members for a long
+//! time, and theirs may not reach it (only anti-entropy re-floods get through).
+//! Broadcasting the catch-up request and hoping for a broadcast reply is
+//! therefore unreliable exactly when it matters most. So the runner sends the
+//! relay-framed catch-up REQUEST point-to-point to the channel's bootstrap peers,
+//! and each answers with the relay-framed BATCH straight back over its own direct
+//! connection (see [`KxArtifact`]). The frames are the same opaque bytes the
+//! engine already produces/consumes — only the carrier is chosen for reliability.
+//!
+//! On every join / rejoin the runner schedules catch-up with a few spaced
+//! attempts (idempotent), so a transient drop — or a message that lands during
+//! the window — is still pulled. Because direct delivery dials explicit addresses,
+//! it does NOT wait on [`IrohTransport::wait_joined`]; only the broadcast fallback
+//! (used when there are no bootstrap peers) waits for a gossip neighbor first.
+//!
+//! A restarted member (revived by [`Engine::new`] over its persisted store) is
+//! already in the group, so [`RunnerHandle::join_channel`] just reconnects the
+//! transport and schedules the same catch-up — no key-package / welcome dance.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use harmony_core_types::{ChannelId, IdentityId, Message};
+use harmony_engine::{Engine, EngineEvent, EngineStep, KeyExchange};
+use harmony_store::{GroupStateStore, MessageLog, RelayMarkStore};
+use harmony_transport::{
+    DirectFrame, IncomingFrame, IrohTransport, PeerAddr, Transport, TransportError,
+};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::{JoinHandle, JoinSet};
+use tracing::Instrument;
+
+/// Default cadence for the engine's `tick` — the ONLY background timer in the
+/// system. ~1s comfortably finalizes uncontested commits and prunes the relay
+/// without busy-spinning.
+const DEFAULT_TICK_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Default bound on awaiting transport connectivity before a catch-up request.
+const DEFAULT_CONNECTIVITY_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Default number of catch-up requests fired (spaced) after a (re)join. Catch-up
+/// is idempotent; a few attempts ride over a request/response dropped by
+/// best-effort gossip while the freshly-joined mesh is still warming up.
+const DEFAULT_CATCH_UP_ATTEMPTS: u32 = 4;
+
+/// Default spacing between those catch-up attempts.
+const DEFAULT_CATCH_UP_INTERVAL: Duration = Duration::from_millis(400);
+
+/// Default mpsc depth for commands and the event stream.
+const DEFAULT_BUFFER: usize = 1024;
+
+/// Trait alias for the durable stores the engine is generic over, plus the
+/// `Send + 'static` the runner's task needs.
+pub trait RunnerStore: MessageLog + GroupStateStore + RelayMarkStore + Send + 'static {}
+impl<S> RunnerStore for S where S: MessageLog + GroupStateStore + RelayMarkStore + Send + 'static {}
+
+/// Tunables for the runner shell (distinct from [`harmony_engine::EngineConfig`],
+/// which the caller bakes into the [`Engine`] it hands to [`Runner::spawn`]).
+#[derive(Clone, Debug)]
+pub struct RunnerConfig {
+    /// How often to call [`Engine::tick`] (real wall-clock cadence).
+    pub tick_interval: Duration,
+    /// How long to wait for a channel's first neighbor before giving up on a
+    /// connectivity-gated catch-up.
+    pub connectivity_timeout: Duration,
+    /// How many catch-up requests to fire (spaced by [`Self::catch_up_interval`])
+    /// after a (re)join. `>= 1`; extra attempts ride over gossip drops.
+    pub catch_up_attempts: u32,
+    /// Spacing between catch-up attempts.
+    pub catch_up_interval: Duration,
+    /// Depth of the command mpsc.
+    pub command_buffer: usize,
+    /// Depth of the event stream mpsc.
+    pub event_buffer: usize,
+}
+
+impl Default for RunnerConfig {
+    fn default() -> Self {
+        Self {
+            tick_interval: DEFAULT_TICK_INTERVAL,
+            connectivity_timeout: DEFAULT_CONNECTIVITY_TIMEOUT,
+            catch_up_attempts: DEFAULT_CATCH_UP_ATTEMPTS,
+            catch_up_interval: DEFAULT_CATCH_UP_INTERVAL,
+            command_buffer: DEFAULT_BUFFER,
+            event_buffer: DEFAULT_BUFFER,
+        }
+    }
+}
+
+/// Typed runner errors. Wraps the source error of every layer it drives; the
+/// loop never panics, and closed channels surface as [`RunnerError::Send`] /
+/// [`RunnerError::Recv`] rather than an unwrap.
+#[derive(Debug, Error)]
+pub enum RunnerError {
+    #[error("transport error: {0}")]
+    Transport(#[from] TransportError),
+    #[error("engine error: {0}")]
+    Engine(#[from] harmony_engine::EngineError),
+    #[error("runner task has stopped (command channel closed)")]
+    Send,
+    #[error("runner dropped the reply before answering")]
+    Recv,
+    #[error("runner task join error: {0}")]
+    Join(String),
+    #[error("cannot join channel {0:?}: no bootstrap peer to invite us")]
+    NoInviter(ChannelId),
+}
+
+/// Out-of-band envelope carried inside a [`DirectFrame`]'s payload: an opaque
+/// [`KeyExchange`] artifact plus the sender's reply-to address.
+///
+/// The `from` address lets an inviter dial the joiner back with a Welcome (and
+/// is harmlessly present on a Welcome too). Serialized with postcard.
+#[derive(Debug, Serialize, Deserialize)]
+struct KxEnvelope {
+    /// Where to reach the sender for a reply (e.g. the inviter's Welcome).
+    from: PeerAddr,
+    artifact: KxArtifact,
+}
+
+/// The artifact inside a [`KxEnvelope`]. The first two mirror [`KeyExchange`]
+/// (owning their bytes for the wire); the last two carry relay-control frames
+/// point-to-point.
+///
+/// # Why catch-up rides the direct channel
+/// A relay catch-up is normally a gossip broadcast. But a freshly (re)joined
+/// endpoint is not promptly integrated into an existing gossip mesh — its
+/// broadcasts may not reach established members for a while, and theirs may not
+/// reach it (only anti-entropy re-floods get through). That is fatal for a peer
+/// whose whole reason to rejoin is to PULL what it missed. So the runner also
+/// delivers catch-up point-to-point over [`IrohTransport::send_direct`], which
+/// dials explicit addresses and does not depend on mesh health: the rejoining
+/// peer sends a [`Self::CatchUpRequest`] to its bootstrap peers, and each answers
+/// with a [`Self::CatchUpBatch`] straight back. The frames are the SAME opaque
+/// relay-framed bytes the engine already produces/consumes; the runner just
+/// chooses a reliable carrier for them.
+#[derive(Debug, Serialize, Deserialize)]
+enum KxArtifact {
+    KeyPackage {
+        channel: ChannelId,
+        bytes: Vec<u8>,
+    },
+    Welcome {
+        channel: ChannelId,
+        bytes: Vec<u8>,
+    },
+    /// A relay-framed catch-up REQUEST, addressed to a member. The receiver feeds
+    /// `frame` to the engine and sends the resulting batch back to the envelope's
+    /// `from` address.
+    CatchUpRequest {
+        channel: ChannelId,
+        frame: Vec<u8>,
+    },
+    /// A relay-framed catch-up BATCH, addressed back to the requester, replayed
+    /// in order by the engine.
+    CatchUpBatch {
+        channel: ChannelId,
+        frame: Vec<u8>,
+    },
+}
+
+/// Commands sent from a [`RunnerHandle`] to the engine-owning task.
+enum Command {
+    CreateChannel {
+        channel: ChannelId,
+        reply: oneshot::Sender<Result<(), RunnerError>>,
+    },
+    JoinChannel {
+        channel: ChannelId,
+        bootstrap: Vec<PeerAddr>,
+        reply: oneshot::Sender<Result<(), RunnerError>>,
+    },
+    SendText {
+        channel: ChannelId,
+        text: String,
+        reply: oneshot::Sender<Result<(), RunnerError>>,
+    },
+    AddMember {
+        channel: ChannelId,
+        key_package: Vec<u8>,
+        reply: oneshot::Sender<Result<(), RunnerError>>,
+    },
+    RemoveMember {
+        channel: ChannelId,
+        identity: IdentityId,
+        reply: oneshot::Sender<Result<(), RunnerError>>,
+    },
+    SelfUpdate {
+        channel: ChannelId,
+        reply: oneshot::Sender<Result<(), RunnerError>>,
+    },
+    History {
+        channel: ChannelId,
+        reply: oneshot::Sender<Result<Vec<Message>, RunnerError>>,
+    },
+    Epoch {
+        channel: ChannelId,
+        reply: oneshot::Sender<Option<u64>>,
+    },
+    Shutdown,
+}
+
+/// Work the loop schedules for itself once an external precondition (e.g.
+/// connectivity) is met. Kept on a SEPARATE channel from [`Command`] so that the
+/// loop's own internal sender does not keep the external command channel alive:
+/// when every [`RunnerHandle`] drops, the command channel closes and the loop
+/// exits.
+enum Internal {
+    /// Connectivity for `channel` is up; issue a catch-up request now.
+    CatchUp(ChannelId),
+}
+
+/// A cheap, cloneable async handle to a running [`Runner`]. The GUI drives the
+/// engine entirely through this; every method maps a command onto the loop and,
+/// where a result is expected, awaits a oneshot reply.
+#[derive(Clone)]
+pub struct RunnerHandle {
+    commands: mpsc::Sender<Command>,
+    /// This peer's transport address, captured once at spawn (static after bind).
+    local_addr: PeerAddr,
+    /// The single event-stream receiver, handed out once by [`Self::events`].
+    events: Arc<Mutex<Option<mpsc::Receiver<EngineEvent>>>>,
+}
+
+impl RunnerHandle {
+    /// This peer's transport [`PeerAddr`], to hand to others out of band so they
+    /// can bootstrap to us.
+    pub fn local_peer_addr(&self) -> PeerAddr {
+        self.local_addr.clone()
+    }
+
+    /// Take the stream of [`EngineEvent`]s. Single-consumer: returns `Some` the
+    /// first time and `None` after (hold on to the first receiver).
+    pub fn events(&self) -> Option<mpsc::Receiver<EngineEvent>> {
+        self.events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+
+    /// Found a brand-new channel (we are its sole member) and subscribe its
+    /// overlay so others can reach us.
+    pub async fn create_channel(&self, channel: ChannelId) -> Result<(), RunnerError> {
+        self.request(|reply| Command::CreateChannel { channel, reply })
+            .await?
+    }
+
+    /// Join `channel`, bootstrapping the overlay to `bootstrap`. If we are
+    /// already a member (e.g. a restart revived us from the persisted store) this
+    /// just reconnects and schedules catch-up; otherwise it publishes a
+    /// KeyPackage to the first bootstrap peer and the Welcome it sends back
+    /// completes the join.
+    pub async fn join_channel(
+        &self,
+        channel: ChannelId,
+        bootstrap: Vec<PeerAddr>,
+    ) -> Result<(), RunnerError> {
+        self.request(|reply| Command::JoinChannel {
+            channel,
+            bootstrap,
+            reply,
+        })
+        .await?
+    }
+
+    /// Send text to a channel.
+    pub async fn send_text(&self, channel: ChannelId, text: String) -> Result<(), RunnerError> {
+        self.request(|reply| Command::SendText {
+            channel,
+            text,
+            reply,
+        })
+        .await?
+    }
+
+    /// Add a member from their published KeyPackage bytes (host-driven; the
+    /// inviter normally does this automatically on receiving a KeyPackage).
+    pub async fn add_member(
+        &self,
+        channel: ChannelId,
+        key_package: Vec<u8>,
+    ) -> Result<(), RunnerError> {
+        self.request(|reply| Command::AddMember {
+            channel,
+            key_package,
+            reply,
+        })
+        .await?
+    }
+
+    /// Remove a member by identity.
+    pub async fn remove_member(
+        &self,
+        channel: ChannelId,
+        identity: IdentityId,
+    ) -> Result<(), RunnerError> {
+        self.request(|reply| Command::RemoveMember {
+            channel,
+            identity,
+            reply,
+        })
+        .await?
+    }
+
+    /// Rotate our own leaf key in `channel` (a commit, like membership changes).
+    pub async fn self_update(&self, channel: ChannelId) -> Result<(), RunnerError> {
+        self.request(|reply| Command::SelfUpdate { channel, reply })
+            .await?
+    }
+
+    /// The decrypted, totally-ordered message history for `channel`.
+    pub async fn history(&self, channel: ChannelId) -> Result<Vec<Message>, RunnerError> {
+        self.request(|reply| Command::History { channel, reply })
+            .await?
+    }
+
+    /// The current MLS epoch for `channel`, or `None` if not an active member.
+    pub async fn epoch(&self, channel: ChannelId) -> Result<Option<u64>, RunnerError> {
+        self.request(|reply| Command::Epoch { channel, reply })
+            .await
+    }
+
+    /// Stop the runner task. Idempotent: a second call (after the task is gone)
+    /// is a no-op, never a panic or an error.
+    pub async fn shutdown(&self) {
+        let _ = self.commands.send(Command::Shutdown).await;
+    }
+
+    /// Send a result-bearing command and await its oneshot reply, mapping closed
+    /// channels onto typed errors.
+    async fn request<T>(
+        &self,
+        make: impl FnOnce(oneshot::Sender<T>) -> Command,
+    ) -> Result<T, RunnerError> {
+        let (tx, rx) = oneshot::channel();
+        self.commands
+            .send(make(tx))
+            .await
+            .map_err(|_| RunnerError::Send)?;
+        rx.await.map_err(|_| RunnerError::Recv)
+    }
+}
+
+/// Spawns the engine-owning task and returns a [`RunnerHandle`] to drive it.
+pub struct Runner;
+
+impl Runner {
+    /// Spawn the runner: take ownership of `engine` and `transport`, start the
+    /// `select!` loop on a tokio task, and return a cheap handle plus the task's
+    /// [`JoinHandle`] (await it after [`RunnerHandle::shutdown`] for a clean
+    /// teardown).
+    pub fn spawn<S: RunnerStore>(
+        engine: Engine<S>,
+        transport: IrohTransport,
+        config: RunnerConfig,
+    ) -> (RunnerHandle, JoinHandle<()>) {
+        let transport = Arc::new(transport);
+        let local_addr = transport.local_peer_addr();
+
+        // Single-consumer receivers, taken once here.
+        let inbound = transport.subscribe();
+        let direct = transport.subscribe_direct();
+
+        let (command_tx, command_rx) = mpsc::channel(config.command_buffer);
+        let (internal_tx, internal_rx) = mpsc::channel(config.command_buffer);
+        let (event_tx, event_rx) = mpsc::channel(config.event_buffer);
+
+        let state = LoopState {
+            transport: Arc::clone(&transport),
+            events: event_tx,
+            internal_tx,
+            welcome_dest: HashMap::new(),
+            keypackage_dest: HashMap::new(),
+            catch_up_peers: HashMap::new(),
+            tasks: JoinSet::new(),
+            connectivity_timeout: config.connectivity_timeout,
+            catch_up_attempts: config.catch_up_attempts.max(1),
+            catch_up_interval: config.catch_up_interval,
+            local_addr: local_addr.clone(),
+        };
+
+        let peer: String = local_addr
+            .endpoint_pubkey
+            .iter()
+            .take(3)
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let span = tracing::info_span!("runner", peer = %peer);
+        let join = tokio::spawn(
+            run_loop(
+                engine,
+                state,
+                command_rx,
+                inbound,
+                direct,
+                internal_rx,
+                config.tick_interval,
+            )
+            .instrument(span),
+        );
+
+        let handle = RunnerHandle {
+            commands: command_tx,
+            local_addr,
+            events: Arc::new(Mutex::new(Some(event_rx))),
+        };
+        (handle, join)
+    }
+}
+
+/// Everything the loop touches besides the engine and its input streams. Kept in
+/// one struct so the per-event handlers can be `&mut self` methods that borrow
+/// the engine separately (avoiding partial-borrow churn in the `select!`).
+struct LoopState {
+    transport: Arc<IrohTransport>,
+    events: mpsc::Sender<EngineEvent>,
+    internal_tx: mpsc::Sender<Internal>,
+    /// Per-channel: where to send the Welcome once our add-commit finalizes (the
+    /// invitee's reply address, learned from their KeyPackage envelope).
+    welcome_dest: HashMap<ChannelId, PeerAddr>,
+    /// Per-channel: where to send the KeyPackage we are about to publish (the
+    /// inviter, i.e. the first bootstrap peer of a join).
+    keypackage_dest: HashMap<ChannelId, PeerAddr>,
+    /// Per-channel: the bootstrap peers to request catch-up from point-to-point
+    /// (see [`KxArtifact`]). Recorded on (re)join.
+    catch_up_peers: HashMap<ChannelId, Vec<PeerAddr>>,
+    /// Detached helper tasks (connectivity-gated catch-up waiters, direct sends).
+    /// Owned here so shutdown can abort them — no leaks.
+    tasks: JoinSet<()>,
+    connectivity_timeout: Duration,
+    catch_up_attempts: u32,
+    catch_up_interval: Duration,
+    local_addr: PeerAddr,
+}
+
+/// Real wall clock as milliseconds since the Unix epoch — the impure time source
+/// fed INTO every engine call so the engine itself stays deterministic.
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// The one tokio task. Owns the engine by value; `select!`s over every input and
+/// routes each to a handler that ends in [`LoopState::drain`].
+async fn run_loop<S: RunnerStore>(
+    mut engine: Engine<S>,
+    mut state: LoopState,
+    mut commands: mpsc::Receiver<Command>,
+    mut inbound: mpsc::Receiver<IncomingFrame>,
+    mut direct: mpsc::Receiver<DirectFrame>,
+    mut internal: mpsc::Receiver<Internal>,
+    tick_interval: Duration,
+) {
+    let mut ticker = tokio::time::interval(tick_interval);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    loop {
+        tokio::select! {
+            command = commands.recv() => match command {
+                None => break, // every handle dropped
+                Some(Command::Shutdown) => break,
+                Some(command) => state.on_command(&mut engine, command).await,
+            },
+            // `Some(..)` guard: a `None` (closed) stream simply disables this
+            // branch rather than looping hot; the command channel drives exit.
+            Some(frame) = inbound.recv() => state.on_inbound(&mut engine, frame).await,
+            Some(blob) = direct.recv() => state.on_direct(&mut engine, blob).await,
+            Some(work) = internal.recv() => state.on_internal(&mut engine, work).await,
+            _ = ticker.tick() => state.on_tick(&mut engine).await,
+        }
+    }
+
+    // Clean teardown: abort detached helpers, then close the transport.
+    state.tasks.shutdown().await;
+    state.transport.shutdown().await;
+}
+
+impl LoopState {
+    // === Input handlers (each ends in `drain`) ===
+
+    async fn on_command<S: RunnerStore>(&mut self, engine: &mut Engine<S>, command: Command) {
+        match command {
+            Command::CreateChannel { channel, reply } => {
+                let _ = reply.send(self.do_create(engine, channel).await);
+            }
+            Command::JoinChannel {
+                channel,
+                bootstrap,
+                reply,
+            } => {
+                let _ = reply.send(self.do_join(engine, channel, bootstrap).await);
+            }
+            Command::SendText {
+                channel,
+                text,
+                reply,
+            } => {
+                let result = match engine.send_text(&channel, &text, now_ms()) {
+                    Ok(step) => {
+                        self.drain(step).await;
+                        Ok(())
+                    }
+                    Err(e) => Err(RunnerError::Engine(e)),
+                };
+                let _ = reply.send(result);
+            }
+            Command::AddMember {
+                channel,
+                key_package,
+                reply,
+            } => {
+                let result = match engine.add_member(&channel, &key_package, now_ms()) {
+                    Ok(step) => {
+                        self.drain(step).await;
+                        Ok(())
+                    }
+                    Err(e) => Err(RunnerError::Engine(e)),
+                };
+                let _ = reply.send(result);
+            }
+            Command::RemoveMember {
+                channel,
+                identity,
+                reply,
+            } => {
+                let result = match engine.remove_member(&channel, &identity, now_ms()) {
+                    Ok(step) => {
+                        self.drain(step).await;
+                        Ok(())
+                    }
+                    Err(e) => Err(RunnerError::Engine(e)),
+                };
+                let _ = reply.send(result);
+            }
+            Command::SelfUpdate { channel, reply } => {
+                let result = match engine.self_update(&channel, now_ms()) {
+                    Ok(step) => {
+                        self.drain(step).await;
+                        Ok(())
+                    }
+                    Err(e) => Err(RunnerError::Engine(e)),
+                };
+                let _ = reply.send(result);
+            }
+            Command::History { channel, reply } => {
+                let _ = reply.send(engine.history(&channel).map_err(RunnerError::Engine));
+            }
+            Command::Epoch { channel, reply } => {
+                let _ = reply.send(engine.epoch(&channel));
+            }
+            // Exit is handled by the select loop; never dispatched here.
+            Command::Shutdown => {}
+        }
+    }
+
+    async fn on_inbound<S: RunnerStore>(&mut self, engine: &mut Engine<S>, frame: IncomingFrame) {
+        // The transport sender is an untrusted endpoint id, never the author; the
+        // engine ignores this hint (authorship comes from MLS). We pass it
+        // through unchanged so the contract is explicit.
+        let hint = IdentityId(frame.sender);
+        match engine.handle_inbound(&frame.channel, &hint, &frame.bytes, now_ms()) {
+            Ok(step) => self.drain(step).await,
+            Err(e) => {
+                tracing::warn!(error = %e, channel = ?frame.channel, "skipped a bad inbound frame");
+            }
+        }
+    }
+
+    async fn on_direct<S: RunnerStore>(&mut self, engine: &mut Engine<S>, blob: DirectFrame) {
+        // Untrusted transport hint, ignored by the engine (see `on_inbound`).
+        let hint = IdentityId(blob.sender);
+        let envelope: KxEnvelope = match postcard::from_bytes(&blob.payload) {
+            Ok(e) => e,
+            Err(e) => {
+                tracing::warn!(error = %e, "undecodable direct envelope; skipped");
+                return;
+            }
+        };
+        let KxEnvelope { from, artifact } = envelope;
+        match artifact {
+            KxArtifact::KeyPackage { channel, bytes } => {
+                // A newcomer wants in. Remember where to return the Welcome, then
+                // add them; the engine releases the Welcome later (on finalize),
+                // which `drain` routes back to this address.
+                self.welcome_dest.insert(channel.clone(), from);
+                match engine.add_member(&channel, &bytes, now_ms()) {
+                    Ok(step) => self.drain(step).await,
+                    Err(e) => {
+                        self.welcome_dest.remove(&channel);
+                        tracing::warn!(error = %e, channel = ?channel, "could not add member from key package");
+                    }
+                }
+            }
+            KxArtifact::Welcome { channel, bytes } => {
+                match engine.join_from_welcome(&channel, &bytes) {
+                    Ok(step) => {
+                        self.drain(step).await;
+                        // The inline catch-up request from `join_from_welcome`
+                        // rides gossip and may not reach an existing member; the
+                        // scheduled one delivers point-to-point. Both idempotent.
+                        self.schedule_catch_up(channel);
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, channel = ?channel, "could not join from welcome");
+                    }
+                }
+            }
+            KxArtifact::CatchUpRequest { channel, frame } => {
+                // A (re)joining peer is pulling history from us. Feed its request
+                // to the engine and send the resulting batch STRAIGHT BACK to it
+                // (not via broadcast), so the answer does not depend on the mesh.
+                match engine.handle_inbound(&channel, &hint, &frame, now_ms()) {
+                    Ok(step) => {
+                        self.drain_events(step.events);
+                        for out in step.outbound {
+                            self.direct_send(
+                                from.clone(),
+                                KxArtifact::CatchUpBatch {
+                                    channel: out.channel,
+                                    frame: out.frame,
+                                },
+                            );
+                        }
+                        for kx in step.key_exchange {
+                            self.deliver_key_exchange(kx);
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, channel = ?channel, "could not answer catch-up request");
+                    }
+                }
+            }
+            KxArtifact::CatchUpBatch { channel, frame } => {
+                // The answer to our catch-up: replay it in order through the engine.
+                match engine.handle_inbound(&channel, &hint, &frame, now_ms()) {
+                    Ok(step) => self.drain(step).await,
+                    Err(e) => {
+                        tracing::warn!(error = %e, channel = ?channel, "could not apply catch-up batch");
+                    }
+                }
+            }
+        }
+    }
+
+    async fn on_internal<S: RunnerStore>(&mut self, engine: &mut Engine<S>, work: Internal) {
+        match work {
+            Internal::CatchUp(channel) => match engine.request_catch_up(&channel) {
+                Ok(step) => {
+                    let peers = self
+                        .catch_up_peers
+                        .get(&channel)
+                        .cloned()
+                        .unwrap_or_default();
+                    if peers.is_empty() {
+                        // No recorded bootstrap (e.g. a founder): fall back to the
+                        // broadcast path.
+                        self.drain(step).await;
+                    } else {
+                        // Deliver the request point-to-point to each bootstrap
+                        // peer; each answers directly. The request's only effect is
+                        // the outbound frame(s); there are no events to surface.
+                        for out in step.outbound {
+                            for peer in &peers {
+                                self.direct_send(
+                                    peer.clone(),
+                                    KxArtifact::CatchUpRequest {
+                                        channel: out.channel.clone(),
+                                        frame: out.frame.clone(),
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, channel = ?channel, "catch-up request failed");
+                }
+            },
+        }
+    }
+
+    async fn on_tick<S: RunnerStore>(&mut self, engine: &mut Engine<S>) {
+        // Reap finished helper tasks without blocking (keeps the JoinSet small).
+        while self.tasks.try_join_next().is_some() {}
+        match engine.tick(now_ms()) {
+            Ok(step) => self.drain(step).await,
+            Err(e) => tracing::warn!(error = %e, "tick failed"),
+        }
+    }
+
+    // === Command helpers ===
+
+    async fn do_create<S: RunnerStore>(
+        &mut self,
+        engine: &mut Engine<S>,
+        channel: ChannelId,
+    ) -> Result<(), RunnerError> {
+        // Subscribe the overlay (we are the founder: no bootstrap peers) so we
+        // can receive joiners' traffic and serve catch-up.
+        self.transport.join_channel(&channel, &[]).await?;
+        let step = engine.create_channel(&channel)?;
+        self.drain(step).await;
+        Ok(())
+    }
+
+    async fn do_join<S: RunnerStore>(
+        &mut self,
+        engine: &mut Engine<S>,
+        channel: ChannelId,
+        bootstrap: Vec<PeerAddr>,
+    ) -> Result<(), RunnerError> {
+        self.transport.join_channel(&channel, &bootstrap).await?;
+
+        // Remember the bootstrap peers so catch-up can be requested point-to-point
+        // (a freshly-joined endpoint's gossip broadcasts may not reach existing
+        // members for a while; direct delivery does not depend on the mesh).
+        if !bootstrap.is_empty() {
+            self.catch_up_peers
+                .insert(channel.clone(), bootstrap.clone());
+        }
+
+        // Already a member (e.g. a restart revived us): just reconnect and pull
+        // anything we missed once connectivity exists. No key-package dance.
+        if engine.epoch(&channel).is_some() {
+            self.schedule_catch_up(channel);
+            return Ok(());
+        }
+
+        // Fresh join: the FIRST bootstrap peer is our inviter. Sending the
+        // KeyPackage to exactly one peer avoids several members racing to add us.
+        let inviter = bootstrap
+            .into_iter()
+            .next()
+            .ok_or_else(|| RunnerError::NoInviter(channel.clone()))?;
+        self.keypackage_dest.insert(channel.clone(), inviter);
+        let step = engine.publish_key_package(&channel)?;
+        self.drain(step).await;
+        Ok(())
+    }
+
+    /// Schedule catch-up for `channel`, re-firing a few times so a transient drop
+    /// does not strand a rejoining peer. Runs as a detached helper that pokes the
+    /// loop over the internal channel; replays are idempotent.
+    ///
+    /// # Connectivity ordering
+    /// When we have bootstrap peers, catch-up is delivered POINT-TO-POINT (see
+    /// [`KxArtifact`]): it dials the bootstrap addresses directly and so does NOT
+    /// depend on the gossip mesh — which is exactly why we do not wait on
+    /// [`IrohTransport::wait_joined`] here (the rejoining peer's mesh may take a
+    /// while to integrate, and blocking on it would defeat the purpose). When
+    /// there are no bootstrap peers, catch-up falls back to a gossip BROADCAST, so
+    /// we first wait for a neighbor (bounded by `connectivity_timeout`) — the
+    /// ordering the milestone sketch calls for.
+    fn schedule_catch_up(&mut self, channel: ChannelId) {
+        let direct = self.catch_up_peers.contains_key(&channel);
+        let transport = Arc::clone(&self.transport);
+        let internal = self.internal_tx.clone();
+        let timeout = self.connectivity_timeout;
+        let attempts = self.catch_up_attempts;
+        let interval = self.catch_up_interval;
+        self.tasks.spawn(async move {
+            if !direct {
+                // Broadcast fallback: a gossip request needs a neighbor first.
+                match tokio::time::timeout(timeout, transport.wait_joined(&channel)).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        tracing::warn!(error = %e, channel = ?channel, "wait_joined failed; skipping catch-up");
+                        return;
+                    }
+                    Err(_) => {
+                        tracing::warn!(channel = ?channel, "connectivity timed out before catch-up");
+                        return;
+                    }
+                }
+            }
+            for attempt in 0..attempts {
+                if attempt > 0 {
+                    tokio::time::sleep(interval).await;
+                }
+                if internal.send(Internal::CatchUp(channel.clone())).await.is_err() {
+                    break; // loop is gone
+                }
+            }
+        });
+    }
+
+    // === The one shared drain: all three EngineStep arms ===
+
+    /// Dispatch every arm of an [`EngineStep`]: events to the stream, outbound
+    /// frames to the overlay verbatim, key-exchange artifacts to their addressed
+    /// peer. This is the SINGLE place effects leave the engine.
+    async fn drain(&mut self, step: EngineStep) {
+        self.drain_events(step.events);
+
+        for out in step.outbound {
+            // Already relay-framed; broadcast VERBATIM, in order.
+            if let Err(e) = self.transport.broadcast(&out.channel, out.frame).await {
+                tracing::warn!(error = %e, channel = ?out.channel, "broadcast failed");
+            }
+        }
+
+        for artifact in step.key_exchange {
+            self.deliver_key_exchange(artifact);
+        }
+    }
+
+    /// Forward engine events to the consumer stream. Never blocks the protocol
+    /// loop on a slow/absent UI: `try_send` and drop on a full buffer (the durable
+    /// log is the source of truth); a closed stream (no consumer) is ignored.
+    fn drain_events(&mut self, events: Vec<EngineEvent>) {
+        for event in events {
+            match self.events.try_send(event) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    tracing::warn!("event buffer full; dropped an engine event");
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {}
+            }
+        }
+    }
+
+    /// Route one [`KeyExchange`] artifact to its addressed peer. The destination
+    /// comes from the runner's small routing context (the engine never names a
+    /// recipient).
+    fn deliver_key_exchange(&mut self, artifact: KeyExchange) {
+        match artifact {
+            KeyExchange::KeyPackage { channel, bytes } => {
+                match self.keypackage_dest.remove(&channel) {
+                    Some(dest) => self.direct_send(dest, KxArtifact::KeyPackage { channel, bytes }),
+                    None => {
+                        tracing::warn!(channel = ?channel, "no inviter recorded for key package; cannot route");
+                    }
+                }
+            }
+            KeyExchange::Welcome { channel, bytes } => match self.welcome_dest.remove(&channel) {
+                Some(dest) => self.direct_send(dest, KxArtifact::Welcome { channel, bytes }),
+                None => {
+                    tracing::warn!(channel = ?channel, "no invitee recorded for welcome; cannot route");
+                }
+            },
+        }
+    }
+
+    /// Wrap `artifact` in an envelope (with our reply-to address) and send it to
+    /// `dest` over the transport's direct channel. Spawned detached so a dial
+    /// never stalls the loop.
+    fn direct_send(&mut self, dest: PeerAddr, artifact: KxArtifact) {
+        let envelope = KxEnvelope {
+            from: self.local_addr.clone(),
+            artifact,
+        };
+        let payload = match postcard::to_allocvec(&envelope) {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!(error = %e, "failed to encode direct envelope");
+                return;
+            }
+        };
+        let transport = Arc::clone(&self.transport);
+        self.tasks.spawn(async move {
+            if let Err(e) = transport.send_direct(&dest, payload).await {
+                tracing::warn!(error = %e, "failed to deliver direct artifact");
+            }
+        });
+    }
+}
