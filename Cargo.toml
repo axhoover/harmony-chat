@@ -45,6 +45,14 @@ panic         = "deny"
 todo          = "warn"
 unimplemented = "warn"
 
+# For Releases
+[profile.release]
+lto           = true
+codegen-units = 1
+strip         = true
+# panic = "abort"   # optional: smaller/faster, but changes unwinding — verify no dep
+                    # relies on catch_unwind, and that it doesn't affect your tests.
+
 # --- heavy / fast-moving integrations ---
 # Add these PER CRATE with `cargo add` so you pin the real current versions.
 # See CLAUDE.md "Dependency policy". DO NOT guess versions for these:

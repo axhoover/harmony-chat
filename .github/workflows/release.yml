@@ -1,0 +1,81 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write        # required to create the Release and upload assets
+
+env:
+  CARGO_TERM_COLOR: always
+  DIOXUS_CLI_VERSION: "0.7.X"   # pin EXACT; must match the dioxus 0.7.x crate in Cargo.toml
+
+jobs:
+  # Gate: never ship a tag that doesn't pass tests.
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustc --version
+      - uses: Swatinem/rust-cache@v2
+      - name: GUI system deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libgtk-3-dev libwebkit2gtk-4.1-dev libxdo-dev \
+            libayatana-appindicator3-dev librsvg2-dev
+      - run: cargo test --workspace --locked
+
+  bundle:
+    needs: verify
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            platform: linux
+            package_types: "deb,appimage"
+            artifacts: |
+              target/dx/**/*.deb
+              target/dx/**/*.AppImage
+          - os: macos-14            # Apple Silicon (arm64)
+            platform: macos
+            package_types: "dmg"
+            artifacts: |
+              target/dx/**/*.dmg
+          - os: windows-latest
+            platform: windows
+            package_types: "msi"
+            artifacts: |
+              target/dx/**/*.msi
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustc --version
+      - uses: Swatinem/rust-cache@v2
+
+      - name: GUI system deps (Linux only)
+        if: matrix.platform == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libgtk-3-dev libwebkit2gtk-4.1-dev libxdo-dev \
+            libayatana-appindicator3-dev librsvg2-dev libfuse2
+
+      - name: Install Dioxus CLI (pinned, prebuilt)
+        uses: cargo-bins/cargo-binstall@main
+      - run: cargo binstall -y dioxus-cli@${{ env.DIOXUS_CLI_VERSION }}
+        # Fallback if no prebuilt exists for the runner:
+        # cargo install dioxus-cli@${{ env.DIOXUS_CLI_VERSION }} --locked
+
+      - name: Bundle (optimized)
+        run: dx bundle --release --platform desktop --package-types ${{ matrix.package_types }} --package harmony-app
+
+      - name: Upload to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          draft: true
+          prerelease: true
+          files: ${{ matrix.artifacts }}
+          fail_on_unmatched_files: true
