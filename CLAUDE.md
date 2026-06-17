@@ -667,6 +667,101 @@ engine/runner assembly that feeds these into `handle_media_inbound` / dispatches
   bidirectional, send-before-connect, frame-too-large survival, disconnect, golden
   framing, bounded in-flight, single-consumer inbox).
 
+## Runner media assembly (`harmony-runner`, milestone `runner-media-assembly`)
+The runner now wires the MEDIA plane end to end: it dispatches the engine's
+`EngineStep.media` over the transport's attested per-frame-stream carrier, feeds inbound
+frames back into the engine with the AUTHENTICATED sender, manages per-call media
+connections across the connectivity lifecycle, and enforces the ACTIVE nonce-safety
+invariant. After this, media frames move end to end through the REAL stack
+(engine → attested QUIC stream → engine → event); only capture/codec/playback remain
+(DEFERRED.md #43/#57). The runner stays the DUMB dispatcher — all protocol logic is in
+the engine; NO `media-core`/`media-sframe`/openmls INTERNAL type crosses into it (it
+shuttles opaque frame bytes + `ChannelId`/`IdentityId`/`TrackId` only).
+
+- **No fragmentation (engine sizing).** `EngineConfig.media_max_datagram_payload` (NEW
+  field, default `MEDIA_MAX_DATAGRAM_PAYLOAD` = 1 MB) sizes `media-core`'s
+  `max_datagram_payload`. Deliberately LARGE: the carrier rides one WHOLE frame per QUIC
+  uni stream (the MoQ pattern), so `media-core` never fragments — one `send_media` => one
+  `OutboundMedia` => one stream. MUST stay `<=` the transport's `MAX_MEDIA_FRAME_BYTES`
+  (1 MiB). Fragmentation-specific engine tests set it small (`config_fragmenting()`); a
+  64 KB screen keyframe rides one stream in production.
+
+- **Minimal call concept (the LIGHTER path; full call UI/signalling is out of scope).**
+  `RunnerHandle::start_call(channel)` / `end_call(channel)` / `send_media(channel, track,
+  payload, keyframe)`; `RunnerError::MediaRekeying(ChannelId)` is a SOFT, transient send
+  refusal (below). `start_call` marks the channel media-active (`LoopState.media_channels`),
+  registers the DEFAULT SHARED TRACK LAYOUT (`CALL_VOICE_TRACK` = `TrackId(0)`,
+  `CALL_SCREEN_TRACK` = `TrackId(1)` — the negotiation stand-in, DEFERRED #42; every peer
+  registers the SAME layout so a sender's track kind matches receivers' expectations, since
+  `media-core`'s track-kind namespace is call-global), and dials every current other member.
+  `TrackId`/`TrackKind` re-exported as `MediaTrackId`/`MediaTrackKind`. The app keeps only
+  the existing trace/no-op `MediaFrame`/`MediaLoss` arms (no playback/capture).
+
+- **Outbound dispatch (`dispatch_media`, mirrors `dispatch_*_effect`).** `drain` gained a
+  `for out in step.media { self.dispatch_media(out) }` lane after `file_io`. `dispatch_media`
+  sends the SAME opaque (already-SFrame-encrypted) datagram to each `recipient` via
+  `transport.send_media_frame` as a DETACHED, fire-and-forget task (real-time — a slow/failed
+  send must never block the `select!` loop). A recipient without an attested connection yet
+  (`NoMediaConnection`) drops the frame (still establishing; media is loss-tolerant) — trace,
+  not an error.
+
+- **Per-call connection lifecycle.** A media connection must be attested before frames flow.
+  `media_connect_members` resolves each member `IdentityId -> PeerAddr` from the learned-peer
+  address book — which holds addresses with NO identity binding (the endpoint key is distinct
+  from the messaging identity, items 14/17) — so it tries EVERY learned candidate and lets
+  `connect_media`'s attestation accept the one that proves the expected identity and reject the
+  rest. The address hint is thus SELF-ASSERTED / liveness-only; ATTESTATION is what makes it
+  safe (a wrong/stale/spoofed address closes with `MediaIdentityMismatch` => a benign "member
+  unreachable for media", never a media leak). Connections are reconciled with the live MLS
+  roster every `tick` (`sync_all_media_connections`: a `MembershipChanged` event carries no
+  identity, so the runner diffs `media_peers` vs `members()` — dial added, `disconnect_media`
+  departed) and re-established on `Internal::ConnectivityUp` for a media-active channel (a
+  reconnect may have dropped the connection; `connect_media` re-attests + replaces).
+  TRANSPORT-only re-establish NEVER advances the MLS epoch, so reconnect never triggers the
+  nonce-safety re-key. `end_call`/`leave_channel` drop tracks + `disconnect_media` every peer.
+  Per-direction TWO-connection model (A dials B to SEND; receiving is automatic via the
+  transport accept loop once B dials A) — both peers `start_call`.
+
+- **Inbound (`subscribe_media` -> `handle_media_inbound`).** A `MediaInbound { sender, frame }`
+  receiver is taken once at spawn and routed into the `select!`. The carrier already
+  AUTHENTICATED `sender` (RFC 9605 §7.2 via attestation), so the runner passes it straight
+  through; the engine's own §7.2 binding check then rejects a sender not in the channel roster
+  (a soft `Warning`, never an abort). CHANNEL ATTRIBUTION: a `MediaInbound` carries sender +
+  frame but NO channel (the carrier ships opaque frames). The runner attributes it to the
+  media-active channel where `sender` is a MEMBER (`attribute_media_channel`) — unambiguous for
+  the single-concurrent-call mode; several concurrent media calls would need an on-wire channel
+  tag (a transport follow-up; we never guess by trial-decrypting every channel, and pick
+  deterministically if several match). Media timers are serviced by a precise `select!` branch
+  (`next_media_deadline` from `Engine::media_poll_timeout` over the media-active channels, via
+  `sleep_until_opt`) so a due voice frame releases promptly between the coarse periodic ticks;
+  `on_media_tick` = `engine.tick` + drain.
+
+- **ACTIVE nonce-safety — finally ENFORCED (DEFERRED.md #51/#58 DONE).** A channel revived
+  from the persisted store at RESTART resumes at an MLS epoch under which media may already
+  have been sent; the fresh in-memory `SframeProtector` resets its CTR to 0, so reusing that
+  epoch's `base_key` would replay a `(key, nonce)` pair — catastrophic for GCM authenticity
+  (Böck et al., WOOT 2016). At STARTUP the runner records every revived channel's epoch in
+  `media_rekey_pending`; `ensure_media_ready` (called from `start_call` and every `send_media`)
+  GATES sending until that epoch ADVANCES (a fresh epoch => fresh exporter secret => fresh
+  `base_key` => CTR 0 safe), forcing exactly ONE `self_update` (guarded by `has_pending_commit`)
+  and returning `MediaRekeying` until it finalizes. The trigger is PROCESS RESTART, NOT transient
+  reconnect (reconnect keeps the running protector's CTR — `ConnectivityUp` is deliberately the
+  WRONG hook and does not populate the pending set). Lazy (forced on the first call after a
+  restart, not blanket at startup) so a restart with no call never churns the epoch — same
+  safety, less cost. The engine's own `MediaKeysStale` guard does NOT cover this (the persisted
+  epoch is "current" from the engine's view), so the runner gate is REQUIRED.
+
+- **Tests (6 loopback, real transport + attestation + SFrame; SCREEN frames for deterministic
+  on-receipt delivery; helpers SEND CONTINUOUSLY until a frame arrives, mirroring a real call
+  over an async-establishing connection).** End-to-end frame (authenticated sender + identical
+  payload through the full stack); 64 KB whole-frame (no fragmentation); non-member sender
+  dropped (binding/attribution) while a real member's frames still flow; member added mid-call
+  receives frames (roster-diff dial); active nonce-safety on restart (`send_media` refused with
+  `MediaRekeying` until exactly one forced epoch advance, then allowed); media burst does not
+  block the loop (detached dispatch — a normal `send_text` still round-trips). Existing
+  engine/runner/transport suites stay green (the two engine fragmentation tests now opt into a
+  small MTU).
+
 ## Markdown + emoji rendering (`harmony-app`, DISPLAY-ONLY)
 A pure VIEW-TIME feature. **Zero protocol change:** messages stay on the wire as
 plain `Content::Text`; we reinterpret that text only when rendering.

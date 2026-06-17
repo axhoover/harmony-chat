@@ -87,7 +87,7 @@
 //! already in the group, so [`RunnerHandle::join_channel`] just reconnects the
 //! transport and schedules the same catch-up — no key-package / welcome dance.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Cursor;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -97,12 +97,27 @@ use harmony_core_types::{
     ProfileRecord, AVATAR_TARGET_DIM, MAX_AVATAR_BYTES,
 };
 use harmony_engine::{
-    Engine, EngineEvent, EngineStep, FileEffect, KeyExchange, PeerHint, ProfileEffect,
+    Engine, EngineEvent, EngineStep, FileEffect, KeyExchange, OutboundMedia, PeerHint,
+    ProfileEffect, TrackId, TrackKind,
 };
 use harmony_store::{ChannelPeerStore, GroupStateStore, MessageLog, ProfileStore, RelayMarkStore};
 use harmony_transport::{
-    DirectFrame, IncomingFrame, IrohTransport, PeerAddr, Transport, TransportError,
+    DirectFrame, IncomingFrame, IrohTransport, MediaInbound, PeerAddr, Transport, TransportError,
 };
+
+/// Re-exported media-plane track types so a host can drive [`RunnerHandle::send_media`]
+/// without depending on `harmony-media-core` directly.
+pub use harmony_engine::{TrackId as MediaTrackId, TrackKind as MediaTrackKind};
+
+/// The default shared call track layout — the negotiation stand-in (DEFERRED.md #42).
+/// `media-core`'s track-kind namespace is call-GLOBAL (a peer can only RECEIVE a kind
+/// it has itself registered), so every peer registers this SAME layout on
+/// [`RunnerHandle::start_call`], letting a sender's track kind match what receivers
+/// expect. Real per-sender negotiated track descriptions are deferred. Public so a
+/// host (and tests) can name the track to [`RunnerHandle::send_media`].
+pub const CALL_VOICE_TRACK: TrackId = TrackId(0);
+/// See [`CALL_VOICE_TRACK`]. Screen frames are emitted on receipt (no jitter buffer).
+pub const CALL_SCREEN_TRACK: TrackId = TrackId(1);
 use image::{imageops::FilterType, ImageFormat};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -323,6 +338,13 @@ pub enum RunnerError {
     Image(String),
     #[error("file attachment error: {0}")]
     File(String),
+    /// A SOFT, transient refusal: a channel resumed from a persisted store at restart
+    /// must advance its MLS epoch once before media may be sent (the ACTIVE
+    /// nonce-safety invariant — a fresh epoch => fresh `base_key` => SFrame CTR=0 is
+    /// safe again; DEFERRED.md #51/#58). The runner forces that one epoch advance; the
+    /// caller simply retries the send once it completes (no frame was emitted).
+    #[error("media call keys are re-keying after restart on channel {0:?}; retry shortly")]
+    MediaRekeying(ChannelId),
 }
 
 // === Display-only view-model (the GUI boundary, milestone 1B) ===
@@ -554,6 +576,29 @@ enum Command {
     },
     SelfUpdate {
         channel: ChannelId,
+        reply: oneshot::Sender<Result<(), RunnerError>>,
+    },
+    /// Start a media call on `channel`: mark it media-active, register the default
+    /// shared track layout, force the post-restart epoch advance if needed, and dial
+    /// + attest a media connection to every current other member.
+    StartCall {
+        channel: ChannelId,
+        reply: oneshot::Sender<Result<(), RunnerError>>,
+    },
+    /// End the media call on `channel`: drop its tracks and tear down every media
+    /// connection. Idempotent.
+    EndCall {
+        channel: ChannelId,
+        reply: oneshot::Sender<Result<(), RunnerError>>,
+    },
+    /// Send one encoded media frame on `track` of `channel` (SFrame-protected by the
+    /// engine, fanned out over the attested media connections). Gated by the active
+    /// nonce-safety re-key after a restart ([`RunnerError::MediaRekeying`]).
+    SendMedia {
+        channel: ChannelId,
+        track: TrackId,
+        payload: Vec<u8>,
+        keyframe: bool,
         reply: oneshot::Sender<Result<(), RunnerError>>,
     },
     History {
@@ -864,6 +909,46 @@ impl RunnerHandle {
             .await?
     }
 
+    /// Start a media call on `channel`: the runner marks it media-active, registers the
+    /// default shared track layout (voice + screen), forces the post-restart epoch
+    /// advance if needed, and dials + attests a media connection to every current other
+    /// member. Frames sent via [`Self::send_media`] then fan out over those
+    /// connections. [`RunnerError::Engine`] (`NotJoined`) if we are not an active member.
+    pub async fn start_call(&self, channel: ChannelId) -> Result<(), RunnerError> {
+        self.request(|reply| Command::StartCall { channel, reply })
+            .await?
+    }
+
+    /// End the media call on `channel`: drop its local tracks and tear down every media
+    /// connection. Idempotent (a no-op if no call is active).
+    pub async fn end_call(&self, channel: ChannelId) -> Result<(), RunnerError> {
+        self.request(|reply| Command::EndCall { channel, reply })
+            .await?
+    }
+
+    /// Send one encoded media frame on `track` of `channel`. `keyframe` marks an
+    /// independently-decodable frame. Fire-and-forget at the transport (real-time): a
+    /// recipient without an attested connection yet simply misses the frame.
+    /// [`RunnerError::MediaRekeying`] is a SOFT refusal during the post-restart epoch
+    /// advance — retry shortly. The standard tracks are [`MediaTrackId`] `0` (voice)
+    /// and `1` (screen).
+    pub async fn send_media(
+        &self,
+        channel: ChannelId,
+        track: TrackId,
+        payload: Vec<u8>,
+        keyframe: bool,
+    ) -> Result<(), RunnerError> {
+        self.request(|reply| Command::SendMedia {
+            channel,
+            track,
+            payload,
+            keyframe,
+            reply,
+        })
+        .await?
+    }
+
     /// The decrypted, totally-ordered message history for `channel`.
     pub async fn history(&self, channel: ChannelId) -> Result<Vec<Message>, RunnerError> {
         self.request(|reply| Command::History { channel, reply })
@@ -1114,6 +1199,7 @@ impl Runner {
         // Single-consumer receivers, taken once here.
         let inbound = transport.subscribe();
         let direct = transport.subscribe_direct();
+        let media = transport.subscribe_media();
 
         let (command_tx, command_rx) = mpsc::channel(config.command_buffer);
         let (internal_tx, internal_rx) = mpsc::channel(config.command_buffer);
@@ -1138,6 +1224,9 @@ impl Runner {
             last_beat_ms: HashMap::new(),
             last_self_msg_ms: HashMap::new(),
             last_protect_refresh_ms: 0,
+            media_channels: HashSet::new(),
+            media_peers: HashMap::new(),
+            media_rekey_pending: HashMap::new(),
         };
 
         let peer: String = local_addr
@@ -1154,6 +1243,7 @@ impl Runner {
                 command_rx,
                 inbound,
                 direct,
+                media,
                 internal_rx,
                 config.tick_interval,
             )
@@ -1215,6 +1305,20 @@ struct LoopState {
     last_self_msg_ms: HashMap<ChannelId, u64>,
     /// `now_ms` of the last blob GC keep-set push to the transport (throttle anchor).
     last_protect_refresh_ms: u64,
+    /// Channels with an ACTIVE local media call (set by [`Self::do_start_call`], cleared
+    /// by [`Self::do_end_call`] / leave). Drives outbound dispatch, inbound channel
+    /// attribution, and which channels get media connections established.
+    media_channels: HashSet<ChannelId>,
+    /// Per-media-active-channel: the OTHER members we have dialed a media connection to.
+    /// Diffed against the live roster each tick (and on reconnect) so a new member is
+    /// connected and a departed one is `disconnect_media`'d. Excludes self.
+    media_peers: HashMap<ChannelId, HashSet<IdentityId>>,
+    /// ACTIVE nonce-safety gate (DEFERRED.md #51/#58): channels revived from the
+    /// persisted store at STARTUP, mapped to their persisted MLS epoch. Media MUST NOT
+    /// be sent on such a channel until its epoch advances past this (a fresh epoch =>
+    /// fresh `base_key` => SFrame CTR=0 safe). Cleared once the epoch has advanced;
+    /// populated ONLY at startup (a restart), never on reconnect.
+    media_rekey_pending: HashMap<ChannelId, u64>,
 }
 
 /// Real wall clock as milliseconds since the Unix epoch — the impure time source
@@ -1226,14 +1330,27 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// Sleep until `deadline`, or park forever if `None`. The media-poll branch of the
+/// `select!` uses this so it fires exactly when a media-active channel next needs
+/// `tick` servicing (a due voice frame / loss / GC; see
+/// [`LoopState::next_media_deadline`]) and otherwise never wakes the loop.
+async fn sleep_until_opt(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending::<()>().await,
+    }
+}
+
 /// The one tokio task. Owns the engine by value; `select!`s over every input and
 /// routes each to a handler that ends in [`LoopState::drain`].
+#[allow(clippy::too_many_arguments)]
 async fn run_loop<S: RunnerStore>(
     mut engine: Engine<S>,
     mut state: LoopState,
     mut commands: mpsc::Receiver<Command>,
     mut inbound: mpsc::Receiver<IncomingFrame>,
     mut direct: mpsc::Receiver<DirectFrame>,
+    mut media: mpsc::Receiver<MediaInbound>,
     mut internal: mpsc::Receiver<Internal>,
     tick_interval: Duration,
 ) {
@@ -1256,7 +1373,24 @@ async fn run_loop<S: RunnerStore>(
     // interval out), so revived files/avatars are protected from the first sweep.
     state.refresh_protected_blobs(&engine);
 
+    // ACTIVE nonce-safety (DEFERRED.md #51/#58): every channel revived from the
+    // persisted store resumed at a possibly-already-used MLS epoch. Mark each so media
+    // send is gated until its epoch advances (a fresh epoch => fresh base_key => SFrame
+    // CTR=0 is safe). The advance itself is forced lazily, on the first call after
+    // restart — NOT here and NOT on reconnect (which leaves the running protector's
+    // in-memory CTR intact). See [`LoopState::ensure_media_ready`].
+    for channel in engine.active_channels() {
+        if let Some(epoch) = engine.epoch(&channel) {
+            state.media_rekey_pending.insert(channel, epoch);
+        }
+    }
+
     loop {
+        // The earliest instant any media-active channel next needs servicing (a due
+        // voice frame, a due loss, or a GC). Recomputed each iteration; `None` (no
+        // call) parks the branch on `pending()`. This drives `tick` precisely from
+        // `media_poll_timeout` between the coarse periodic ticks.
+        let media_deadline = state.next_media_deadline(&engine);
         tokio::select! {
             command = commands.recv() => match command {
                 None => break, // every handle dropped
@@ -1267,9 +1401,11 @@ async fn run_loop<S: RunnerStore>(
             // branch rather than looping hot; the command channel drives exit.
             Some(frame) = inbound.recv() => state.on_inbound(&mut engine, frame).await,
             Some(blob) = direct.recv() => state.on_direct(&mut engine, blob).await,
+            Some(inbound_media) = media.recv() => state.on_media_inbound(&mut engine, inbound_media).await,
             Some(work) = internal.recv() => state.on_internal(&mut engine, work).await,
             _ = ticker.tick() => state.on_tick(&mut engine).await,
             _ = presence_ticker.tick() => state.on_presence_tick(&mut engine).await,
+            _ = sleep_until_opt(media_deadline) => state.on_media_tick(&mut engine).await,
         }
     }
 
@@ -1374,6 +1510,25 @@ impl LoopState {
                     }
                     Err(e) => Err(RunnerError::Engine(e)),
                 };
+                let _ = reply.send(result);
+            }
+            Command::StartCall { channel, reply } => {
+                let _ = reply.send(self.do_start_call(engine, channel).await);
+            }
+            Command::EndCall { channel, reply } => {
+                self.do_end_call(engine, channel);
+                let _ = reply.send(Ok(()));
+            }
+            Command::SendMedia {
+                channel,
+                track,
+                payload,
+                keyframe,
+                reply,
+            } => {
+                let result = self
+                    .do_send_media(engine, channel, track, payload, keyframe)
+                    .await;
                 let _ = reply.send(result);
             }
             Command::History { channel, reply } => {
@@ -1582,6 +1737,66 @@ impl LoopState {
         }
     }
 
+    /// Feed one inbound media frame from the attested carrier into the engine. The
+    /// carrier already authenticated `sender` (RFC 9605 §7.2 binding via attestation),
+    /// so the runner trusts it verbatim and passes it straight through — the engine's
+    /// own §7.2 check then rejects a sender that is not in the channel's roster.
+    ///
+    /// CHANNEL ATTRIBUTION: a [`MediaInbound`] carries sender + frame but NO channel
+    /// (the carrier ships opaque frames). We attribute it to the media-active channel
+    /// where `sender` is a member. With a single concurrent call this is unambiguous;
+    /// concurrent calls on multiple channels would need an on-wire channel tag (a
+    /// transport follow-up, DEFERRED). We never guess by trial-decrypting every channel.
+    async fn on_media_inbound<S: RunnerStore>(
+        &mut self,
+        engine: &mut Engine<S>,
+        inbound: MediaInbound,
+    ) {
+        let MediaInbound { sender, frame } = inbound;
+        let channel = match self.attribute_media_channel(engine, &sender) {
+            Some(channel) => channel,
+            None => {
+                tracing::trace!(
+                    "inbound media frame from a sender with no media-active channel; dropped"
+                );
+                return;
+            }
+        };
+        match engine.handle_media_inbound(&channel, sender, &frame, now_ms()) {
+            Ok(step) => self.drain(step).await,
+            Err(e) => {
+                tracing::warn!(error = %e, channel = ?channel, "media inbound rejected");
+            }
+        }
+    }
+
+    /// Attribute an inbound media frame (whose `sender` the carrier authenticated) to a
+    /// media-active channel: the one where `sender` is a member. Returns `None` when no
+    /// media-active channel has `sender` as a member (e.g. a stray frame after we ended
+    /// our call). If several match (concurrent calls — not the intended single-call
+    /// mode), picks the smallest channel id deterministically and warns.
+    fn attribute_media_channel<S: RunnerStore>(
+        &self,
+        engine: &Engine<S>,
+        sender: &IdentityId,
+    ) -> Option<ChannelId> {
+        let matches: Vec<ChannelId> = self
+            .media_channels
+            .iter()
+            .filter(|channel| engine.is_member(channel, sender))
+            .cloned()
+            .collect();
+        if matches.len() > 1 {
+            tracing::warn!(
+                "inbound media sender is in {} concurrent media-active channels; \
+                 attributing deterministically (needs an on-wire channel tag)",
+                matches.len()
+            );
+        }
+        // Deterministic pick among matches (the single-call mode has exactly one).
+        matches.into_iter().min_by(|a, b| a.0.cmp(&b.0))
+    }
+
     async fn on_internal<S: RunnerStore>(&mut self, engine: &mut Engine<S>, work: Internal) {
         match work {
             Internal::CatchUp(channel) => match engine.request_catch_up(&channel) {
@@ -1678,6 +1893,23 @@ impl LoopState {
                 // We just (re)connected to this channel's overlay: announce we are
                 // online right away rather than waiting for the periodic sweep.
                 self.beat_channel(engine, &channel, true).await;
+                // If a call is active here, the media connection(s) may have dropped
+                // with the overlay — re-dial + re-attest every current other member.
+                // `connect_media` replaces a live connection, so this is safe to repeat.
+                // It is TRANSPORT-only (no MLS commit), so it NEVER advances the epoch:
+                // reconnect must not trigger the post-restart nonce-safety re-key (that
+                // is a process-RESTART concern, DEFERRED.md #58).
+                if self.media_channels.contains(&channel) {
+                    let me = engine.identity().clone();
+                    let members: Vec<IdentityId> = engine
+                        .members(&channel)
+                        .into_iter()
+                        .filter(|m| *m != me)
+                        .collect();
+                    self.media_connect_members(&channel, members.iter().cloned());
+                    self.media_peers
+                        .insert(channel.clone(), members.into_iter().collect());
+                }
             }
         }
     }
@@ -1692,6 +1924,10 @@ impl LoopState {
         // A finalized membership commit (above) frees the next queued add per
         // channel — issue it now so serialized joiners drain one tick at a time.
         self.pump_all_invites(engine).await;
+        // Keep each active call's media connections in step with its live roster: dial
+        // a newly-added member, `disconnect_media` a departed one (a membership change
+        // surfaces as an event but carries no identity, so we diff the roster here).
+        self.sync_all_media_connections(engine);
         // Periodically refresh the blob GC keep-set so an expired file (just swept
         // above) drops out and its bytes are reclaimed on the store's next GC.
         let now = now_ms();
@@ -1863,6 +2099,9 @@ impl LoopState {
     ) -> Result<(), RunnerError> {
         // Stop receiving/broadcasting on the overlay.
         self.transport.leave_channel(&channel).await;
+        // Tear down any active call on this channel (drop tracks, disconnect peers).
+        self.do_end_call(engine, channel.clone());
+        self.media_rekey_pending.remove(&channel);
         // Forget every per-channel routing entry (catch-up peers, invite routing).
         self.catch_up_peers.remove(&channel);
         self.welcome_dest.remove(&channel);
@@ -2325,6 +2564,273 @@ impl LoopState {
         }
     }
 
+    // === Media plane: call lifecycle, dispatch, inbound, nonce-safety ===
+
+    /// Start a media call on `channel`: mark it media-active, register the default
+    /// shared track layout (the negotiation stand-in — every peer registers the SAME
+    /// layout so a sender's track kind matches receivers' expectations), force the
+    /// post-restart nonce-safety epoch advance if this channel was resumed at restart,
+    /// then dial + attest a media connection to every current other member. Member
+    /// addresses come from the learned-peer book and are SELF-ASSERTED / liveness-only;
+    /// [`IrohTransport::connect_media`] attests each, so a wrong/stale address is a
+    /// benign "member unreachable for media", never a security event.
+    /// [`EngineError::NotJoined`] if we are not an active member of `channel`.
+    async fn do_start_call<S: RunnerStore>(
+        &mut self,
+        engine: &mut Engine<S>,
+        channel: ChannelId,
+    ) -> Result<(), RunnerError> {
+        if engine.epoch(&channel).is_none() {
+            return Err(RunnerError::Engine(harmony_engine::EngineError::NotJoined(
+                channel,
+            )));
+        }
+        self.media_channels.insert(channel.clone());
+        // Register the shared call layout so frames can be both sent and received
+        // (media-core's track-kind namespace is call-global).
+        if let Err(e) = engine.add_local_track(&channel, CALL_VOICE_TRACK, TrackKind::Voice) {
+            tracing::warn!(error = %e, ?channel, "could not register voice track");
+        }
+        if let Err(e) = engine.add_local_track(&channel, CALL_SCREEN_TRACK, TrackKind::Screen) {
+            tracing::warn!(error = %e, ?channel, "could not register screen track");
+        }
+        // Force the post-restart epoch advance early (best-effort) so the send gate
+        // opens before the first frame; `do_send_media` re-checks it regardless.
+        let _ = self.ensure_media_ready(engine, &channel).await;
+        // Dial every current other member (receiving is automatic via the transport's
+        // accept loop once that member dials us).
+        let me = engine.identity().clone();
+        let members: Vec<IdentityId> = engine
+            .members(&channel)
+            .into_iter()
+            .filter(|m| *m != me)
+            .collect();
+        self.media_connect_members(&channel, members.iter().cloned());
+        self.media_peers
+            .insert(channel, members.into_iter().collect());
+        Ok(())
+    }
+
+    /// End the media call on `channel`: drop its local tracks and `disconnect_media`
+    /// every peer we connected to (detached). Idempotent — a no-op if no call is active.
+    fn do_end_call<S: RunnerStore>(&mut self, engine: &mut Engine<S>, channel: ChannelId) {
+        if self.media_channels.remove(&channel) {
+            if let Err(e) = engine.remove_local_track(&channel, CALL_VOICE_TRACK) {
+                tracing::debug!(error = %e, ?channel, "could not remove voice track");
+            }
+            if let Err(e) = engine.remove_local_track(&channel, CALL_SCREEN_TRACK) {
+                tracing::debug!(error = %e, ?channel, "could not remove screen track");
+            }
+        }
+        if let Some(peers) = self.media_peers.remove(&channel) {
+            for member in peers {
+                let transport = Arc::clone(&self.transport);
+                self.tasks
+                    .spawn(async move { transport.disconnect_media(member).await });
+            }
+        }
+    }
+
+    /// Send one media frame: gate on the post-restart nonce-safety re-key, then ask the
+    /// engine to SFrame-protect + fragment + fan it out, and dispatch the resulting
+    /// `EngineStep.media` over the attested carrier. Returns
+    /// [`RunnerError::MediaRekeying`] (a soft, transient refusal — nothing emitted)
+    /// while the channel still needs its post-restart epoch advance.
+    async fn do_send_media<S: RunnerStore>(
+        &mut self,
+        engine: &mut Engine<S>,
+        channel: ChannelId,
+        track: TrackId,
+        payload: Vec<u8>,
+        keyframe: bool,
+    ) -> Result<(), RunnerError> {
+        if !self.ensure_media_ready(engine, &channel).await {
+            return Err(RunnerError::MediaRekeying(channel));
+        }
+        match engine.send_media(&channel, track, &payload, keyframe, now_ms()) {
+            Ok(step) => {
+                self.drain(step).await;
+                Ok(())
+            }
+            Err(e) => Err(RunnerError::Engine(e)),
+        }
+    }
+
+    /// ACTIVE nonce-safety gate (DEFERRED.md #51/#58). A channel revived from a
+    /// persisted store at restart resumes at an MLS epoch under which media may already
+    /// have been sent; reusing that epoch's `base_key` with the fresh protector's CTR
+    /// reset to 0 would repeat a `(key, nonce)` pair — catastrophic for GCM authenticity
+    /// (Böck et al., WOOT 2016). So media MUST NOT be sent until the epoch advances (a
+    /// fresh epoch => fresh exporter secret => fresh `base_key` => CTR 0 safe again).
+    ///
+    /// Returns `true` when `channel` is clear to send. For a channel still pending its
+    /// post-restart advance it forces ONE `self_update` (if no commit is already in
+    /// flight) and returns `false`; the caller refuses the frame and retries once the
+    /// epoch moves. Only a genuine restart populates the pending set — reconnect does
+    /// not (it keeps the running protector's in-memory CTR), so this never fires on
+    /// `ConnectivityUp`.
+    async fn ensure_media_ready<S: RunnerStore>(
+        &mut self,
+        engine: &mut Engine<S>,
+        channel: &ChannelId,
+    ) -> bool {
+        let pending_epoch = match self.media_rekey_pending.get(channel) {
+            Some(epoch) => *epoch,
+            // Fresh this session: the protector started at CTR=0 on a fresh epoch.
+            None => return true,
+        };
+        match engine.epoch(channel) {
+            // Epoch advanced since restart (our forced self_update, OR any foreign
+            // commit) => base_key changed => CTR=0 is safe. Clear the gate.
+            Some(now) if now > pending_epoch => {
+                self.media_rekey_pending.remove(channel);
+                true
+            }
+            // Still at the persisted epoch: force exactly one advance and refuse for now.
+            _ => {
+                if !engine.has_pending_commit(channel) {
+                    match engine.self_update(channel, now_ms()) {
+                        Ok(step) => self.drain(step).await,
+                        Err(e) => {
+                            tracing::warn!(error = %e, ?channel, "post-restart media re-key self_update failed");
+                        }
+                    }
+                }
+                false
+            }
+        }
+    }
+
+    /// Establish (dial + attest) a media connection to each of `members` for `channel`.
+    /// The learned-peer book holds addresses WITHOUT an identity binding (the endpoint
+    /// key is distinct from the messaging identity, items 14/17), so we try every
+    /// learned candidate and let [`IrohTransport::connect_media`]'s attestation accept
+    /// the one that proves the expected identity and reject the rest (a benign liveness
+    /// miss). Detached + fire-and-forget so a slow handshake never blocks the loop.
+    fn media_connect_members(
+        &mut self,
+        channel: &ChannelId,
+        members: impl Iterator<Item = IdentityId>,
+    ) {
+        let candidates = self
+            .catch_up_peers
+            .get(channel)
+            .cloned()
+            .unwrap_or_default();
+        if candidates.is_empty() {
+            // No learned address for this channel yet: unreachable for media until one
+            // is learned (a later reconnect / direct envelope fills the book).
+            return;
+        }
+        for member in members {
+            let transport = Arc::clone(&self.transport);
+            let candidates = candidates.clone();
+            self.tasks.spawn(async move {
+                for addr in candidates {
+                    match transport.connect_media(&addr, member.clone()).await {
+                        Ok(()) => return, // attested as the expected member
+                        Err(e) => {
+                            tracing::trace!(error = %e, "media dial candidate failed; trying next");
+                        }
+                    }
+                }
+                tracing::debug!("no reachable, attesting media address for a call member");
+            });
+        }
+    }
+
+    /// Reconcile each media-active channel's transport connections with its live MLS
+    /// roster: dial a newly-added member, `disconnect_media` a departed one, and tear a
+    /// call down entirely if the channel is no longer active (left). Called every tick —
+    /// a membership change surfaces as an event that carries no identity, so the runner
+    /// diffs the roster here instead. Steady state (no change) does no work.
+    fn sync_all_media_connections<S: RunnerStore>(&mut self, engine: &Engine<S>) {
+        let me = engine.identity().clone();
+        let channels: Vec<ChannelId> = self.media_channels.iter().cloned().collect();
+        for channel in channels {
+            // Channel no longer active (we left it): drop the call.
+            if engine.epoch(&channel).is_none() {
+                self.media_channels.remove(&channel);
+                if let Some(peers) = self.media_peers.remove(&channel) {
+                    for member in peers {
+                        let transport = Arc::clone(&self.transport);
+                        self.tasks
+                            .spawn(async move { transport.disconnect_media(member).await });
+                    }
+                }
+                continue;
+            }
+            let current: HashSet<IdentityId> = engine
+                .members(&channel)
+                .into_iter()
+                .filter(|m| *m != me)
+                .collect();
+            let previous = self.media_peers.get(&channel).cloned().unwrap_or_default();
+            let added: Vec<IdentityId> = current.difference(&previous).cloned().collect();
+            if !added.is_empty() {
+                self.media_connect_members(&channel, added.into_iter());
+            }
+            for member in previous.difference(&current).cloned() {
+                let transport = Arc::clone(&self.transport);
+                self.tasks
+                    .spawn(async move { transport.disconnect_media(member).await });
+            }
+            self.media_peers.insert(channel, current);
+        }
+    }
+
+    /// Dispatch one [`OutboundMedia`] over the attested media carrier: send the SAME
+    /// opaque (already-SFrame-encrypted) frame to each recipient identity as a detached,
+    /// fire-and-forget task (real-time — a failed/slow send must never block the loop).
+    /// A recipient with no attested connection yet
+    /// ([`TransportError::NoMediaConnection`]) drops the frame (the connection is still
+    /// being established; media is loss-tolerant) — logged at trace, never an error.
+    fn dispatch_media(&mut self, out: OutboundMedia) {
+        let OutboundMedia {
+            recipients,
+            datagram,
+        } = out;
+        for recipient in recipients {
+            let transport = Arc::clone(&self.transport);
+            let frame = datagram.clone();
+            self.tasks.spawn(async move {
+                if let Err(e) = transport.send_media_frame(recipient, frame).await {
+                    tracing::trace!(error = %e, "media frame send dropped");
+                }
+            });
+        }
+    }
+
+    /// The earliest tokio instant any media-active channel next needs `tick` servicing
+    /// (a due voice frame, a due loss, or an incomplete-frame GC), or `None` if no call
+    /// is active / nothing is pending. Drives the media-poll branch of the select loop
+    /// so voice playout releases promptly between the coarse periodic ticks.
+    fn next_media_deadline<S: RunnerStore>(
+        &self,
+        engine: &Engine<S>,
+    ) -> Option<tokio::time::Instant> {
+        let now = now_ms();
+        let mut earliest: Option<u64> = None;
+        for channel in &self.media_channels {
+            if let Some(at) = engine.media_poll_timeout(channel) {
+                earliest = Some(earliest.map_or(at, |e| e.min(at)));
+            }
+        }
+        earliest
+            .map(|at| tokio::time::Instant::now() + Duration::from_millis(at.saturating_sub(now)))
+    }
+
+    /// A media-poll deadline came due: tick the engine (releases due voice frames,
+    /// declares due losses, GCs stale partials across channels) and drain the result.
+    /// Identical to the periodic tick for media purposes — the deadline just fires it
+    /// sooner than the coarse interval when voice playout is due.
+    async fn on_media_tick<S: RunnerStore>(&mut self, engine: &mut Engine<S>) {
+        match engine.tick(now_ms()) {
+            Ok(step) => self.drain(step).await,
+            Err(e) => tracing::warn!(error = %e, "media tick failed"),
+        }
+    }
+
     /// Recompute and publish the blob GC keep-set (every file hash referenced by a
     /// live message + every avatar hash) to the transport, so the durable store's GC
     /// protects exactly those and reclaims the rest. Cheap call; the SCAN is in
@@ -2678,6 +3184,11 @@ impl LoopState {
 
         for effect in step.file_io {
             self.dispatch_file_effect(effect);
+        }
+
+        // Media-plane: fan each outbound media datagram out over the attested carrier.
+        for out in step.media {
+            self.dispatch_media(out);
         }
     }
 

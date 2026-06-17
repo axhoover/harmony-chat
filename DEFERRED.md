@@ -213,8 +213,15 @@ The bridge derives the per-epoch SFrame `base_key` from the MLS exporter, implem
 PURE/offline library: it does not own the live group, advance epochs, or move bytes.
 These are the wiring/hardening pieces deliberately left to later milestones:
 
-51. **Force an MLS epoch advance BEFORE sending media on any PROCESS RESTART / state
-    reload — the ACTIVE half of the nonce-safety invariant.** `media-keys` enforces only
+51. ~~**Force an MLS epoch advance BEFORE sending media on any PROCESS RESTART / state
+    reload — the ACTIVE half of the nonce-safety invariant.**~~ DONE (milestone
+    `runner-media-assembly`). At startup the runner records every revived channel's
+    epoch in `media_rekey_pending`; `ensure_media_ready` (on `start_call` / every
+    `send_media`) GATES sending until that epoch advances, forcing exactly ONE
+    `self_update` and returning `RunnerError::MediaRekeying` until it finalizes — so
+    CTR=0 only ever rides a FRESH `base_key`. The trigger is PROCESS RESTART, NOT
+    transient reconnect (`ConnectivityUp` does not populate the pending set). The
+    original note follows. `media-keys` enforces only
     the PASSIVE half (`MlsBaseKeyProvider::insert_epoch` refuses to redefine an epoch's
     `base_key`), and the engine-call-keys milestone inherits it (the engine-owned provider
     keeps that guard). But the SFrame encryptor resets its CTR to 0 per `(epoch, kid)`, so
@@ -302,7 +309,15 @@ through it as opaque bytes; what remains is the TRANSPORT carrier + the impure s
     ATTESTED `sender`; drive `Engine::tick` from `Engine::media_poll_timeout`; set the engine
     `MediaConfig.max_datagram_payload` LARGE (no fragmentation); and the ACTIVE nonce-safety
     (force an MLS epoch advance on PROCESS RESTART, not transient reconnect — #58) gating
-    `send_media`.
+    `send_media`. UPDATE 3 (milestone `runner-media-assembly`): **DONE.** The runner now
+    dispatches `EngineStep.media` via `send_media_frame` (`dispatch_media`, fire-and-forget),
+    feeds `subscribe_media` -> `handle_media_inbound` with the attested `sender` (channel
+    attributed by sender membership — single-active-call mode), establishes/​tears down per-call
+    media connections over the connectivity lifecycle (`start_call`/`end_call`, per-tick roster
+    diff, `ConnectivityUp` re-establish), drives `tick` from `media_poll_timeout`, sets
+    `EngineConfig.media_max_datagram_payload` = 1 MB, and enforces the ACTIVE nonce-safety gate
+    (#51/#58). The media plane is now END-TO-END functional — only capture/codec/playback
+    (#43/#57) remain. See CLAUDE.md "Runner media assembly".
 
 56. ~~**`media-core` `MediaEngine` integration fed by `call_keys`.**~~ DONE (milestone
     `engine-media-lane`). The per-channel `MediaEngine` now OWNS the engine's
@@ -318,21 +333,26 @@ through it as opaque bytes; what remains is the TRANSPORT carrier + the impure s
     mid-rekey straggler drops — #41/#53), and the carrier (#55) + capture/codec (#57) are
     still unbuilt.
 
-57. **Capture / codec / playback impure shell.** Opus + a screen codec, mic/screen
-    capture, device selection, and playback live in the runner shell (DEFERRED #43), not
-    the pure cores. The app currently logs `MediaFrame`/`MediaLoss` at trace — there is no
-    playback / PLC / call UI yet.
+57. **Capture / codec / playback impure shell — now the LAST unbuilt media piece.** With the
+    carrier (#55) and runner assembly (`runner-media-assembly`) landed, the media plane is
+    END-TO-END functional: real SFrame-encrypted frames move engine → attested QUIC stream →
+    engine → event. What remains is the impure capture/codec/playback shell — Opus + a screen
+    codec, mic/screen capture, device selection, and playback — which lives in the runner shell
+    (DEFERRED #43), not the pure cores. The app still logs `MediaFrame`/`MediaLoss` at trace;
+    there is no playback / PLC / call UI yet, and `start_call`/`send_media` carry no real media
+    payload until capture/codec exist (tests drive synthetic payloads). Per-track context
+    allocation (#54) and the on-wire epoch/generation marker (#41/#53) remain too.
 
-58. **ACTIVE nonce-safety wired to PROCESS RESTART (not transient reconnect).** The
-    engine-media-lane milestone added the PASSIVE/send-side half: `send_media`'s staleness
-    guard refuses to encrypt when the media epoch lags the MLS epoch (`MediaKeysStale`), and
-    the provider still refuses to redefine an epoch's `base_key` (#51). The ACTIVE half
-    remains: force a `self_update` epoch advance on engine/runner STARTUP that resumes a
-    persisted group into a possibly-already-used epoch, BEFORE enabling media send — so
-    CTR=0 only ever rides a FRESH key. Do NOT hook it to `Internal::ConnectivityUp`
-    (reconnect keeps the running protector's in-memory CTR — wrong trigger). Cross-reference
-    the on-wire epoch/generation marker (#53), which is what lets a mid-rekey straggler
-    decode instead of dropping.
+58. ~~**ACTIVE nonce-safety wired to PROCESS RESTART (not transient reconnect).**~~ DONE
+    (milestone `runner-media-assembly`). The engine-media-lane milestone added the
+    PASSIVE/send-side half (`MediaKeysStale` + the provider redefine-guard); the runner now
+    adds the ACTIVE half: at startup it marks every revived channel pending in
+    `media_rekey_pending`, and `ensure_media_ready` forces ONE `self_update` and refuses
+    `send_media` (`MediaRekeying`) until the epoch advances — so CTR=0 only ever rides a
+    FRESH key. It is keyed to PROCESS RESTART (the startup revival), NOT
+    `Internal::ConnectivityUp` (reconnect keeps the running protector's CTR — the wrong
+    trigger, deliberately not hooked). Still cross-references the on-wire epoch/generation
+    marker (#53), which is what would let a mid-rekey straggler decode instead of dropping.
 
 ## Endpoint↔Identity attestation follow-ups (`harmony-attestation`, milestone `harmony-attestation`)
 The PURE protocol + `VerifiedBindings` store + the identity-crate `AttestationSigner` landed
@@ -341,8 +361,13 @@ The PURE protocol + `VerifiedBindings` store + the identity-crate `AttestationSi
 sans-io library: it runs no connections and moves no bytes. The wiring is deliberately left to
 the datagram milestone:
 
-59. **LIVE attestation wiring — TRANSPORT half DONE (milestone `transport-media-carrier`);
-    engine/runner feed REMAINS.** The transport now runs the `AttestationHandshake` on EACH
+59. ~~**LIVE attestation wiring.**~~ DONE. TRANSPORT half landed in
+    `transport-media-carrier`; the engine/runner FEED landed in `runner-media-assembly`: the
+    runner feeds `subscribe_media`'s ATTESTED `sender` straight into
+    `Engine::handle_media_inbound` (the engine's §7.2 binding then drops a non-roster sender)
+    and routes `OutboundMedia` recipients over the cached attested media connections — it never
+    trusts a self-asserted media `sender` (the carrier's attestation is the anchor). Original
+    note follows. The transport now runs the `AttestationHandshake` on EACH
     media connection BEFORE any frame: over a `MEDIA_ALPN` control bi stream (NOT the direct
     ALPN — media attestation rides the media connection), shuttling
     `HandshakeOut::Challenge`/`Attestation` as length-prefixed postcard bytes, feeding the

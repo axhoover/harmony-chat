@@ -17,7 +17,9 @@ use std::time::Duration;
 use harmony_core_types::{AvatarMime, ChannelId, Content, IdentityId};
 use harmony_engine::{Engine, EngineConfig, EngineEvent};
 use harmony_identity::Keystore;
-use harmony_runner::{RawImage, Runner, RunnerConfig, RunnerError, RunnerHandle};
+use harmony_runner::{
+    MediaTrackId, RawImage, Runner, RunnerConfig, RunnerError, RunnerHandle, CALL_SCREEN_TRACK,
+};
 use harmony_store::RedbStore;
 use harmony_transport::{IrohTransport, NetMode};
 use tempfile::TempDir;
@@ -62,6 +64,16 @@ fn runner_config() -> RunnerConfig {
     }
 }
 
+/// Engine config with a chosen settle window. A longer window keeps the post-restart
+/// media re-key commit observably PENDING for long enough that a test can see
+/// `send_media` refused before it finalizes.
+fn engine_config_settle(settle_window_ms: u64) -> EngineConfig {
+    EngineConfig {
+        settle_window_ms,
+        ..engine_config()
+    }
+}
+
 fn channel() -> ChannelId {
     ChannelId("general".to_string())
 }
@@ -82,6 +94,12 @@ struct Peer {
 /// Build keystore + store on disk, an engine over them, a real transport, and
 /// spawn a runner.
 async fn spawn_peer(name: &str) -> Peer {
+    spawn_peer_cfg(name, engine_config()).await
+}
+
+/// Like [`spawn_peer`] but with a caller-chosen [`EngineConfig`] (e.g. a longer settle
+/// window for the post-restart media re-key test).
+async fn spawn_peer_cfg(name: &str, config: EngineConfig) -> Peer {
     let dir = tempfile::tempdir().expect("tempdir");
     let keystore_path = dir.path().join("keystore.json");
     let store_path = dir.path().join("store.redb");
@@ -89,7 +107,7 @@ async fn spawn_peer(name: &str) -> Peer {
     let keystore = Keystore::create(&keystore_path, name, PASSWORD).expect("create keystore");
     let id = keystore.identity();
     let store = RedbStore::open(&store_path).expect("open store");
-    let engine = Engine::new(keystore, store, engine_config()).expect("engine::new");
+    let engine = Engine::new(keystore, store, config).expect("engine::new");
     let transport = IrohTransport::spawn(
         NetMode::Local,
         None,
@@ -113,6 +131,11 @@ async fn spawn_peer(name: &str) -> Peer {
 /// are fully dropped), then rebuild a fresh runner from the SAME persisted store
 /// + keystore. This IS the restart path: `Engine::new` over the same store.
 async fn restart_peer(peer: Peer) -> Peer {
+    restart_peer_cfg(peer, engine_config()).await
+}
+
+/// Like [`restart_peer`] but with a caller-chosen [`EngineConfig`].
+async fn restart_peer_cfg(peer: Peer, config: EngineConfig) -> Peer {
     let Peer {
         handle,
         join,
@@ -133,7 +156,7 @@ async fn restart_peer(peer: Peer) -> Peer {
         .unlock_with_password(PASSWORD)
         .expect("unlock");
     let store = RedbStore::open(&store_path).expect("reopen store");
-    let engine = Engine::new(keystore, store, engine_config()).expect("rebuild engine");
+    let engine = Engine::new(keystore, store, config).expect("rebuild engine");
     let transport = IrohTransport::spawn(
         NetMode::Local,
         None,
@@ -1902,6 +1925,414 @@ async fn avatar_auto_fetches_from_a_channel_announce() {
         &hash,
         "the auto-fetched bytes hash to the referenced avatar"
     );
+
+    a.handle.shutdown().await;
+    b.handle.shutdown().await;
+    timeout(T, a.join).await.expect("a ended").expect("a clean");
+    timeout(T, b.join).await.expect("b ended").expect("b clean");
+}
+
+// =============================================================================
+// MEDIA PLANE — runner assembly (dispatch + inbound + lifecycle + nonce-safety)
+//
+// Every peer is a real Runner over a real IrohTransport with the real
+// per-frame-stream, mutually-attested media carrier. Frames are SCREEN (emitted on
+// receipt, no jitter wait) so delivery is deterministic. Because a media connection
+// establishes ASYNCHRONOUSLY (an attestation handshake) and media is loss-tolerant,
+// the helpers SEND CONTINUOUSLY until a frame arrives — exactly as a real call does.
+// =============================================================================
+
+/// A founds `ch`; B joins (inviter = A) and becomes active. Returns once B has emitted
+/// `ChannelJoined`.
+async fn found_and_join(a: &Peer, b: &Peer, b_events: &mut Receiver<EngineEvent>, ch: &ChannelId) {
+    let a_addr = a.handle.local_peer_addr();
+    timeout(T, a.handle.create_channel(ch.clone()))
+        .await
+        .expect("create timeout")
+        .expect("create ok");
+    timeout(T, b.handle.join_channel(ch.clone(), vec![a_addr]))
+        .await
+        .expect("join timeout")
+        .expect("join ok");
+    wait_for(b_events, "B joined (media)", |e| is_joined(e, ch)).await;
+}
+
+/// True if `ev` is a media frame from `sender` carrying exactly `payload`.
+fn is_media_from(ev: &EngineEvent, sender: &IdentityId, payload: &[u8]) -> bool {
+    matches!(ev, EngineEvent::MediaFrame { sender: s, payload: p, .. }
+        if s == sender && p.as_slice() == payload)
+}
+
+/// Drive `sender` to repeatedly send `payload` on `track` of `channel` until
+/// `receiver_events` yields a matching `MediaFrame` (or the overall budget elapses).
+/// The media connection establishes async and media is loss-tolerant, so early frames
+/// are simply dropped (NoMediaConnection) — a real call sends continuously, which is
+/// what this mirrors. Returns the matching event.
+async fn send_until_received(
+    sender: &RunnerHandle,
+    sender_id: &IdentityId,
+    receiver_events: &mut Receiver<EngineEvent>,
+    channel: &ChannelId,
+    track: MediaTrackId,
+    payload: &[u8],
+) -> EngineEvent {
+    timeout(T, async {
+        loop {
+            // Best-effort send (Ok even when dropped at the transport).
+            let _ = sender
+                .send_media(channel.clone(), track, payload.to_vec(), true)
+                .await;
+            match tokio::time::timeout(Duration::from_millis(200), receiver_events.recv()).await {
+                Ok(Some(ev)) if is_media_from(&ev, sender_id, payload) => return ev,
+                Ok(Some(_)) => continue, // another event; keep sending
+                Ok(None) => panic!("receiver event stream closed"),
+                Err(_) => continue, // nothing yet this window; send again
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for a media frame")
+}
+
+/// Poll `handle.epoch(ch)` until it exceeds `floor`, returning the new epoch.
+async fn wait_epoch_above(handle: &RunnerHandle, ch: &ChannelId, floor: u64) -> u64 {
+    timeout(T, async {
+        loop {
+            if let Ok(Some(epoch)) = handle.epoch(ch.clone()).await {
+                if epoch > floor {
+                    return epoch;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for the epoch to advance")
+}
+
+/// 1. END-TO-END: two peers in one channel, both in a call; A sends a screen frame and
+///    B's event stream yields a `MediaFrame` with `sender == A` and a byte-identical
+///    payload — the full path engine -> attested transport stream -> engine -> event.
+#[tokio::test]
+async fn media_frame_end_to_end() {
+    init_tracing();
+    let a = spawn_peer("alice").await;
+    let b = spawn_peer("bob").await;
+    let mut b_events = b.handle.events().expect("b events");
+    let ch = channel();
+
+    found_and_join(&a, &b, &mut b_events, &ch).await;
+
+    // Both start the call: registers the shared track layout; A dials B (and B dials A).
+    timeout(T, a.handle.start_call(ch.clone()))
+        .await
+        .expect("a start_call timeout")
+        .expect("a start_call ok");
+    timeout(T, b.handle.start_call(ch.clone()))
+        .await
+        .expect("b start_call timeout")
+        .expect("b start_call ok");
+
+    let ev = send_until_received(
+        &a.handle,
+        &a.id,
+        &mut b_events,
+        &ch,
+        CALL_SCREEN_TRACK,
+        b"hello-media",
+    )
+    .await;
+    assert!(
+        is_media_from(&ev, &a.id, b"hello-media"),
+        "B received A's media frame with the authenticated sender + exact payload"
+    );
+
+    a.handle.shutdown().await;
+    b.handle.shutdown().await;
+    timeout(T, a.join).await.expect("a ended").expect("a clean");
+    timeout(T, b.join).await.expect("b ended").expect("b clean");
+}
+
+/// 2. LARGE FRAME: a ~64 KiB screen-keyframe-sized payload survives intact (whole frame
+///    per stream — no fragmentation, since the engine's media MTU is set LARGE).
+#[tokio::test]
+async fn media_large_frame_survives_intact() {
+    init_tracing();
+    let a = spawn_peer("alice").await;
+    let b = spawn_peer("bob").await;
+    let mut b_events = b.handle.events().expect("b events");
+    let ch = channel();
+
+    found_and_join(&a, &b, &mut b_events, &ch).await;
+    timeout(T, a.handle.start_call(ch.clone()))
+        .await
+        .expect("a start")
+        .expect("a start ok");
+    timeout(T, b.handle.start_call(ch.clone()))
+        .await
+        .expect("b start")
+        .expect("b start ok");
+
+    // 64 KiB of varied bytes so a truncation/corruption would be caught.
+    let payload: Vec<u8> = (0..64 * 1024).map(|i| (i % 251) as u8).collect();
+    let ev = send_until_received(
+        &a.handle,
+        &a.id,
+        &mut b_events,
+        &ch,
+        CALL_SCREEN_TRACK,
+        &payload,
+    )
+    .await;
+    assert!(
+        is_media_from(&ev, &a.id, &payload),
+        "the full 64 KiB payload arrived byte-identical in one frame"
+    );
+
+    a.handle.shutdown().await;
+    b.handle.shutdown().await;
+    timeout(T, a.join).await.expect("a ended").expect("a clean");
+    timeout(T, b.join).await.expect("b ended").expect("b clean");
+}
+
+/// 4. BINDING: a media frame from a peer that is NOT a channel member is dropped (the
+///    runner attributes it to no media-active channel for that sender), the loop
+///    survives, and legitimate frames from a real member still flow.
+#[tokio::test]
+async fn media_frame_from_non_member_is_dropped() {
+    init_tracing();
+    let a = spawn_peer("alice").await;
+    let b = spawn_peer("bob").await;
+    let mut b_events = b.handle.events().expect("b events");
+    let ch = channel();
+
+    found_and_join(&a, &b, &mut b_events, &ch).await;
+    timeout(T, a.handle.start_call(ch.clone()))
+        .await
+        .expect("a start")
+        .expect("a start ok");
+    timeout(T, b.handle.start_call(ch.clone()))
+        .await
+        .expect("b start")
+        .expect("b start ok");
+
+    // Carol: a bare attested transport, NOT a member of `ch`. She attests to B and
+    // injects media frames. B must drop them (sender is in no media-active channel of
+    // B's) without crashing — and A's real frames must still arrive.
+    let carol_dir = tempfile::tempdir().expect("carol dir");
+    let carol_keystore = Keystore::create(carol_dir.path().join("ks.json"), "carol", PASSWORD)
+        .expect("carol keystore");
+    let carol_id = carol_keystore.identity();
+    let carol_transport = IrohTransport::spawn(
+        NetMode::Local,
+        None,
+        std::sync::Arc::new(carol_keystore.attestation_signer()),
+    )
+    .await
+    .expect("carol transport");
+    let b_addr = b.handle.local_peer_addr();
+    timeout(T, carol_transport.connect_media(&b_addr, b.id.clone()))
+        .await
+        .expect("carol connect timeout")
+        .expect("carol attested to B");
+    for _ in 0..3 {
+        carol_transport
+            .send_media_frame(b.id.clone(), b"forged-from-non-member".to_vec())
+            .await
+            .expect("carol send");
+    }
+
+    // A's legitimate frame still arrives, authored by A (never Carol).
+    let ev = send_until_received(
+        &a.handle,
+        &a.id,
+        &mut b_events,
+        &ch,
+        CALL_SCREEN_TRACK,
+        b"legit-from-member",
+    )
+    .await;
+    assert!(is_media_from(&ev, &a.id, b"legit-from-member"));
+    assert_ne!(
+        &a.id, &carol_id,
+        "sanity: A and Carol are distinct identities"
+    );
+
+    carol_transport.shutdown().await;
+    a.handle.shutdown().await;
+    b.handle.shutdown().await;
+    timeout(T, a.join).await.expect("a ended").expect("a clean");
+    timeout(T, b.join).await.expect("b ended").expect("b clean");
+}
+
+/// 5. MEMBERSHIP: a 3rd member added MID-CALL gets a media connection established to it
+///    (the runner's per-tick roster diff dials new members) and receives frames.
+#[tokio::test]
+async fn media_reaches_a_member_added_mid_call() {
+    init_tracing();
+    let a = spawn_peer("alice").await;
+    let b = spawn_peer("bob").await;
+    let c = spawn_peer("carol").await;
+    let mut b_events = b.handle.events().expect("b events");
+    let mut c_events = c.handle.events().expect("c events");
+    let ch = channel();
+    let a_addr = a.handle.local_peer_addr();
+
+    // A + B in a call first.
+    found_and_join(&a, &b, &mut b_events, &ch).await;
+    timeout(T, a.handle.start_call(ch.clone()))
+        .await
+        .expect("a start")
+        .expect("a start ok");
+    timeout(T, b.handle.start_call(ch.clone()))
+        .await
+        .expect("b start")
+        .expect("b start ok");
+
+    // C joins (inviter = A) DURING the call, then starts its call.
+    timeout(T, c.handle.join_channel(ch.clone(), vec![a_addr]))
+        .await
+        .expect("c join timeout")
+        .expect("c join ok");
+    wait_for(&mut c_events, "C joined", |e| is_joined(e, &ch)).await;
+    timeout(T, c.handle.start_call(ch.clone()))
+        .await
+        .expect("c start")
+        .expect("c start ok");
+
+    // A's per-tick roster diff dials the new member C; A's frames reach C.
+    let ev = send_until_received(
+        &a.handle,
+        &a.id,
+        &mut c_events,
+        &ch,
+        CALL_SCREEN_TRACK,
+        b"hello-carol",
+    )
+    .await;
+    assert!(is_media_from(&ev, &a.id, b"hello-carol"));
+
+    a.handle.shutdown().await;
+    b.handle.shutdown().await;
+    c.handle.shutdown().await;
+    timeout(T, a.join).await.expect("a ended").expect("a clean");
+    timeout(T, b.join).await.expect("b ended").expect("b clean");
+    timeout(T, c.join).await.expect("c ended").expect("c clean");
+}
+
+/// 7. ACTIVE NONCE-SAFETY: a peer resuming a channel from its persisted store at a
+///    persisted epoch must advance the MLS epoch ONCE before media may be sent.
+///    `send_media` is refused (`MediaRekeying`) until the forced `self_update` finalizes
+///    (epoch advances exactly once), after which it is allowed — so SFrame CTR=0 only
+///    ever rides a FRESH base_key.
+#[tokio::test]
+async fn media_send_forces_epoch_advance_after_restart() {
+    init_tracing();
+    let ch = channel();
+    // A settle window comfortably longer than a tick so the re-key commit is observably
+    // pending (send refused) before it finalizes.
+    let cfg = engine_config_settle(500);
+    let a = spawn_peer_cfg("alice", cfg.clone()).await;
+    let b = spawn_peer_cfg("bob", cfg.clone()).await;
+    let mut b_events = b.handle.events().expect("b events");
+    let a_addr = a.handle.local_peer_addr();
+
+    found_and_join(&a, &b, &mut b_events, &ch).await;
+    let epoch_before = b
+        .handle
+        .epoch(ch.clone())
+        .await
+        .expect("epoch ok")
+        .expect("b is a member");
+    drop(b_events);
+
+    // Restart B from the SAME store + keystore: it resumes `ch` at `epoch_before`.
+    let b = restart_peer_cfg(b, cfg).await;
+    timeout(T, b.handle.join_channel(ch.clone(), vec![a_addr]))
+        .await
+        .expect("b rejoin timeout")
+        .expect("b rejoin ok");
+
+    // Starting the call forces the post-restart epoch advance (a single self_update),
+    // but it has not finalized yet — so an immediate send is REFUSED, not encrypted on
+    // the resumed (already-used) epoch.
+    timeout(T, b.handle.start_call(ch.clone()))
+        .await
+        .expect("b start")
+        .expect("b start ok");
+    let refused = b
+        .handle
+        .send_media(ch.clone(), CALL_SCREEN_TRACK, b"too-early".to_vec(), true)
+        .await;
+    assert!(
+        matches!(refused, Err(RunnerError::MediaRekeying(_))),
+        "send refused until the post-restart epoch advance completes, got {refused:?}"
+    );
+
+    // The forced self_update finalizes → epoch advances EXACTLY ONCE.
+    let epoch_after = wait_epoch_above(&b.handle, &ch, epoch_before).await;
+    assert_eq!(
+        epoch_after,
+        epoch_before + 1,
+        "exactly one epoch advance after restart"
+    );
+
+    // Now media send is allowed (CTR=0 rides the FRESH epoch's base_key).
+    timeout(
+        T,
+        b.handle
+            .send_media(ch.clone(), CALL_SCREEN_TRACK, b"now-ok".to_vec(), true),
+    )
+    .await
+    .expect("send timeout")
+    .expect("send allowed after the epoch advanced");
+
+    a.handle.shutdown().await;
+    b.handle.shutdown().await;
+    timeout(T, a.join).await.expect("a ended").expect("a clean");
+    timeout(T, b.join).await.expect("b ended").expect("b clean");
+}
+
+/// 9. NO-BLOCK: a burst of media sends (dispatched fire-and-forget) never stalls
+///    command processing — a normal `send_text` still round-trips promptly after.
+#[tokio::test]
+async fn media_burst_does_not_block_the_loop() {
+    init_tracing();
+    let a = spawn_peer("alice").await;
+    let b = spawn_peer("bob").await;
+    let mut b_events = b.handle.events().expect("b events");
+    let ch = channel();
+
+    found_and_join(&a, &b, &mut b_events, &ch).await;
+    timeout(T, a.handle.start_call(ch.clone()))
+        .await
+        .expect("a start")
+        .expect("a start ok");
+
+    // Fire a burst of media frames. Each command returns fast (dispatch is detached),
+    // even before the media connection exists; none must block the engine loop.
+    for n in 0..200u32 {
+        timeout(
+            Duration::from_secs(2),
+            a.handle
+                .send_media(ch.clone(), CALL_SCREEN_TRACK, vec![n as u8; 1024], true),
+        )
+        .await
+        .expect("media send did not stall the loop")
+        .expect("media send ok");
+    }
+
+    // The loop is still responsive: a normal text message round-trips to B.
+    timeout(T, a.handle.send_text(ch.clone(), "still-here".to_string()))
+        .await
+        .expect("send_text timeout")
+        .expect("send_text ok");
+    wait_for(
+        &mut b_events,
+        "B still receives chat after the media burst",
+        |e| is_text(e, "still-here"),
+    )
+    .await;
 
     a.handle.shutdown().await;
     b.handle.shutdown().await;

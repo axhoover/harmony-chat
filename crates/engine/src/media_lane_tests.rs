@@ -55,6 +55,18 @@ fn config() -> EngineConfig {
     }
 }
 
+/// Like [`config`] but with a SMALL media datagram payload so `media-core`'s
+/// fragmentation/reassembly path is exercised. Production keeps the large default
+/// ([`EngineConfig::media_max_datagram_payload`] = 1 MB), which rides one whole frame
+/// per transport stream and never fragments — so only fragmentation-specific tests
+/// opt into this small MTU.
+fn config_fragmenting() -> EngineConfig {
+    EngineConfig {
+        media_max_datagram_payload: 1_100,
+        ..config()
+    }
+}
+
 const VOICE: TrackId = TrackId(1);
 const SCREEN: TrackId = TrackId(2);
 
@@ -214,8 +226,9 @@ fn lane_round_trip_two_members() {
 #[test]
 fn multi_fragment_reassembles_to_one_frame() {
     let ch = channel();
-    let mut a = node("alice");
-    let mut b = node("bob");
+    // Small MTU so the 3 KB payload actually fragments (production never does).
+    let mut a = node_with("alice", config_fragmenting());
+    let mut b = node_with("bob", config_fragmenting());
     found_and_add(&mut a, &mut b, &ch, 1_000);
     // SCREEN so the reassembled frame is emitted immediately on the last fragment.
     for n in [&mut a, &mut b] {
@@ -469,8 +482,10 @@ fn voice_drop_old_and_loss_surface_through_events() {
 #[test]
 fn tick_releases_voice_and_gcs_incomplete() {
     let ch = channel();
-    let mut a = node("alice");
-    let mut b = node("bob");
+    // Small MTU so part (b)'s 3 KB screen frame fragments (so an incomplete partial
+    // can be GC'd); production never fragments.
+    let mut a = node_with("alice", config_fragmenting());
+    let mut b = node_with("bob", config_fragmenting());
     found_and_add(&mut a, &mut b, &ch, 1_000);
     register_voice(&mut [&mut a, &mut b], &ch);
     for n in [&mut a, &mut b] {

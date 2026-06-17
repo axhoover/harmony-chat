@@ -111,6 +111,14 @@ pub struct EngineConfig {
     /// it MUST be identical across every peer in a call. Also bounds how many recent
     /// epochs' base keys the provider caches (`2^E`). Default: 8 (a 256-epoch window).
     pub call_epoch_bits: u32,
+    /// Max bytes of one outbound media datagram payload (the `media-core`
+    /// [`MediaConfig::max_datagram_payload`]). Default: [`MEDIA_MAX_DATAGRAM_PAYLOAD`]
+    /// (1 MB), deliberately LARGE so `media-core` never fragments — the transport
+    /// carrier rides one whole frame per QUIC uni stream (the MoQ pattern), so one
+    /// frame => one [`OutboundMedia`] => one stream. MUST stay `<=` the transport's
+    /// `MAX_MEDIA_FRAME_BYTES` wire cap. Tests that exercise `media-core`'s
+    /// fragmentation/reassembly set this small.
+    pub media_max_datagram_payload: usize,
 }
 
 impl Default for EngineConfig {
@@ -123,6 +131,8 @@ impl Default for EngineConfig {
             // RFC 9605 §4.5 default suite; a per-deployment constant (see field doc).
             call_cipher_suite: CipherSuite::Aes128GcmSha256Tag128,
             call_epoch_bits: 8,
+            // LARGE: no fragmentation; whole frame per transport stream (see field doc).
+            media_max_datagram_payload: MEDIA_MAX_DATAGRAM_PAYLOAD,
         }
     }
 }
@@ -476,11 +486,13 @@ const RECENT_MESSAGE_MS: u64 = 5 * 60_000;
 const EXPIRY_SWEEP_INTERVAL_MS: u64 = 30_000;
 
 /// Max bytes of one outbound media datagram payload, handed to every per-channel
-/// [`MediaEngine`]. A safe constant that leaves headroom under a typical ~1200-byte
-/// QUIC datagram minus `media-core`'s 12-byte fragmentation header; the FRAME/runner
-/// milestone (DEFERRED.md #40/#55) will set it from the transport's real
-/// `max_datagram_size` once the datagram carrier exists.
-const MEDIA_MAX_DATAGRAM_PAYLOAD: usize = 1100;
+/// [`MediaEngine`]. Deliberately LARGE: the transport carrier rides one whole media
+/// frame per QUIC uni stream (the MoQ pattern, DEFERRED.md #55), so `media-core` must
+/// NOT fragment — each frame becomes exactly one [`OutboundMedia`] unit => one stream.
+/// This value MUST stay `<=` the transport's `MAX_MEDIA_FRAME_BYTES` (1 MiB) wire cap,
+/// with headroom for the 12-byte fragmentation header `media-core` prepends. 1 MB
+/// (just under the 1 MiB cap) covers a full screen keyframe without fragmenting.
+const MEDIA_MAX_DATAGRAM_PAYLOAD: usize = 1_000_000;
 
 /// Voice jitter-buffer target playout delay (ms): a received voice frame is held
 /// this long after arrival before release, smoothing jitter. A documented starting
@@ -491,11 +503,13 @@ const MEDIA_VOICE_TARGET_DELAY_MS: u64 = 80;
 /// first fragment arrived. A documented default.
 const MEDIA_INCOMPLETE_FRAME_DEADLINE_MS: u64 = 1_000;
 
-/// The [`MediaConfig`] every per-channel [`MediaEngine`] is built with (see the
-/// `MEDIA_*` constants). Fixed for the engine's lifetime this milestone.
-fn media_config() -> MediaConfig {
+/// The [`MediaConfig`] every per-channel [`MediaEngine`] is built with: the
+/// `max_datagram_payload` comes from [`EngineConfig::media_max_datagram_payload`]
+/// (LARGE in production for whole-frame-per-stream, small in fragmentation tests);
+/// the jitter/GC defaults are the `MEDIA_*` constants.
+fn media_config(max_datagram_payload: usize) -> MediaConfig {
     MediaConfig {
-        max_datagram_payload: MEDIA_MAX_DATAGRAM_PAYLOAD,
+        max_datagram_payload,
         voice_target_delay_ms: MEDIA_VOICE_TARGET_DELAY_MS,
         incomplete_frame_deadline_ms: MEDIA_INCOMPLETE_FRAME_DEADLINE_MS,
     }
@@ -602,12 +616,13 @@ struct CallKeys {
 impl CallKeys {
     /// A fresh call-key state for `suite`/`e_bits` with no base keys yet — the caller
     /// runs [`derive_call_keys`] for the initial epoch immediately after. `me` is this
-    /// peer's identity, handed to the owned [`MediaEngine`] as its local [`PeerId`].
-    fn new(suite: CipherSuite, e_bits: u32, me: IdentityId) -> Self {
+    /// peer's identity, handed to the owned [`MediaEngine`] as its local [`PeerId`];
+    /// `max_datagram_payload` sizes its fragmentation (see [`media_config`]).
+    fn new(suite: CipherSuite, e_bits: u32, me: IdentityId, max_datagram_payload: usize) -> Self {
         let protector = SframeProtector::new(suite, MlsBaseKeyProvider::new(suite, e_bits));
         // local_kid Kid(0) is a placeholder; derive_call_keys re-stamps it for the
         // initial epoch before any send.
-        let media = MediaEngine::new(me, Kid(0), media_config(), protector);
+        let media = MediaEngine::new(me, Kid(0), media_config(max_datagram_payload), protector);
         Self {
             suite,
             e_bits,
@@ -791,8 +806,12 @@ where
             // and sending media at the SAME epoch would replay CTR=0 under the same
             // base_key — the runner MUST force an epoch advance before any media send
             // on restart (the ACTIVE nonce-safety half, DEFERRED.md #51).
-            let mut call_keys =
-                CallKeys::new(config.call_cipher_suite, config.call_epoch_bits, me.clone());
+            let mut call_keys = CallKeys::new(
+                config.call_cipher_suite,
+                config.call_epoch_bits,
+                me.clone(),
+                config.media_max_datagram_payload,
+            );
             let _ = derive_call_keys(&group, &mut call_keys, &me);
             channels.insert(
                 channel,
@@ -1162,6 +1181,7 @@ where
                     self.config.call_cipher_suite,
                     self.config.call_epoch_bits,
                     self.me.clone(),
+                    self.config.media_max_datagram_payload,
                 ),
             })),
         );
@@ -1227,6 +1247,7 @@ where
                     self.config.call_cipher_suite,
                     self.config.call_epoch_bits,
                     self.me.clone(),
+                    self.config.media_max_datagram_payload,
                 ),
             })),
         );
