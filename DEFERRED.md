@@ -97,3 +97,58 @@ File sending shipped, reusing the avatar blob rail. Only `FileRef` METADATA (`ha
 37. **Provider resolution + spoke↔spoke fetch.** A receiver fetches a file from a provider resolved by `resolve_provider(author)` — the first learned peer on a shared channel — exactly as avatars do. This works when the AUTHOR is reachable (the author serves its own blob); it does NOT cover fetching a file whose author is offline from a third peer (fetched blobs are not re-served), and `first_learned_peer` may pick a non-author peer that lacks the blob (the fetch then fails gracefully → the Download button stays). Same identity↔endpoint-mapping gap as items 14/17. "Keep until everyone has acked" reduces to "keep for the lifetime" because there are no per-message delivery acks (item 4).
 
 38. **Inline media via a base64 data URI is heavy (so previewing is capped well below the send cap).** Images and videos render from a `data:{mime};base64,…` URI built in the GUI, and the held bytes are cloned per render — heavy. So inline preview is gated at `INLINE_RENDER_MAX_BYTES` (16 MiB) while the send cap (`MAX_FILE_BYTES`) is 150 MiB: a file between the two transfers fine but shows "too large to display" + a native Save (no giant data URI). A 16 MiB preview is still a ~21 MB string per render; a real implementation would stream from a local file / custom asset protocol and memoize, after which the preview gate could rise. Also: a fetched 150 MiB file buffers fully in memory (transport `get_bytes`) and, if previewed, again in the GUI's `file_bytes` map. Revisit alongside a streaming media path.
+
+## Voice/video calls — media plane (`harmony-media-core`, milestone `media-core`)
+The FIRST milestone toward calls landed the PURE, sans-io media-plane engine
+(`harmony-media-core`): SFrame framing behind an injected `FrameProtector` trait,
+MTU-bounded fragmentation/reassembly with a 12-byte LE header, a voice jitter buffer
+(drop-old + loss signal), a "latest complete frame" screen buffer, per-call
+roster/epoch state, and identical-ciphertext mesh fan-out. It is the message plane's
+`engine` analogue (no I/O, no clock, no codec, no real crypto, no network/MLS types;
+deterministic, panic-free; deps = `core-types` + `thiserror`). 12 deterministic
+offline acceptance tests + a `FakeProtector`. Everything below is explicitly NOT in
+this milestone (later milestones build up the rest of the call stack):
+
+39. **Real SFrame (RFC 9605) AEAD — the headline next step.** This milestone uses an
+    AEAD-SHAPED `FakeProtector` only. The real `FrameProtector` impl is undecided:
+    the `sframe` crate (ring backend) vs a hand-rolled AES-CTR-HMAC. NOTE the
+    backend conflict — `sframe`'s ring/OpenSSL backend fights the project's pure
+    RustCrypto stack, and SFrame ciphersuites pull in AES regardless. It must be keyed
+    from the **MLS exporter secret** (RFC 9420 §8.5) so media keys derive from the
+    same group the message plane already maintains — which also retires the placeholder
+    `Kid` model (see item 41).
+
+40. **iroh QUIC-datagram transport for the media plane.** `media-core` emits/consumes
+    opaque datagrams; nothing carries them yet. The transport milestone must verify
+    iroh re-exports Quinn's RFC 9221 unreliable-datagram API (with an ALPN/stream
+    fallback if not), wire `OutboundMedia` fan-out to per-recipient datagram sends, and
+    feed inbound datagrams + an authenticated `sender` (the iroh endpoint id ↔ media
+    `PeerId` mapping — same identity↔transport gap as message-plane items 14/17) into
+    `handle_inbound`. The shell also owns the path-MTU → `max_datagram_payload` value.
+
+41. **Epoch/KID model is a placeholder; no per-frame epoch on the wire.** `add_peer`
+    carries a `Kid`, and `protect`/`unprotect` key off the engine's CURRENT epoch (the
+    header carries none). So a host must advance every participant's epoch in lockstep,
+    and an epoch change can strand a mid-reassembly partial (it later fails `unprotect`
+    and drops — graceful, but a spurious loss). The real KID ↔ `(sender, epoch)` map and
+    an on-wire epoch/key-generation marker (so mixed-epoch frames decode during a
+    rekey) come with the SFrame/MLS-exporter work (item 39).
+
+42. **Call setup / teardown / negotiation rides the message plane (unbuilt).** There
+    is no call signalling: who is in the call, when it starts/ends, and the track
+    layout are fed into `media-core` externally. In particular the **track-kind
+    namespace is call-global** (`add_local_track` defines a `TrackId`'s wire kind for
+    everyone; a peer can only RECEIVE a kind it has itself registered). Negotiated,
+    per-sender track descriptions — and the whole "ring / join / leave a call" flow on
+    the `AppPayload` rail — are a later milestone.
+
+43. **Opus codec + mic/screen capture + playback live in the SHELL.** `media-core`
+    deals in opaque encoded frames. Encode/decode (Opus for voice, a video codec for
+    screen), capture, device selection, and playback are all out of the pure core.
+
+44. **Quality + resilience: congestion control, DSP, NACK, adaptive jitter, PLC.** No
+    bandwidth estimation / congestion control; no AEC/AGC/noise-suppression (the real
+    quality gap vs Discord); no NACK retransmit for dropped screen-keyframe fragments;
+    the jitter buffer is fixed-delay (not adaptive) and emits a `Loss` for the shell to
+    run Opus PLC, but the PLC itself is shell-side and unbuilt. `frame_seq` is `u32`
+    and wraps without special handling (a multi-day continuous stream concern only).

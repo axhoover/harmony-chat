@@ -1,0 +1,25 @@
+[package]
+name = "harmony-media-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+# The real-time MEDIA plane core: a synchronous, sans-io send/receive pipeline for
+# a harmony-chat voice/video call. It is the media-plane analogue of
+# `harmony-engine` (the message plane) and shares its discipline: NO I/O, NO async,
+# NO real clock (time enters as a caller-supplied `now_ms`), NO real crypto (the
+# SFrame AEAD is injected behind the `FrameProtector` trait), and NO network type.
+# It depends ONLY on `harmony-core-types` for the shared `IdentityId` and on
+# `thiserror` for typed errors. See CLAUDE.md ("Two-plane model").
+[dependencies]
+harmony-core-types.workspace = true
+thiserror.workspace = true
+
+[features]
+# Exposes the deterministic, AEAD-SHAPED fake `FrameProtector` to OTHER crates'
+# tests (e.g. a future media-runner integration suite). It is NOT real crypto and
+# must never be enabled in a production build. This crate's own unit tests use it
+# unconditionally via `#[cfg(test)]`.
+test-util = []

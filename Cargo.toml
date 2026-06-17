@@ -30,6 +30,7 @@ harmony-transport  = { path = "crates/transport" }
 harmony-relay      = { path = "crates/relay" }
 harmony-store      = { path = "crates/store" }
 harmony-engine     = { path = "crates/engine" }
+harmony-media-core = { path = "crates/media-core" }
 harmony-runner     = { path = "crates/runner" }
 
 # --- heavy / fast-moving integrations ---

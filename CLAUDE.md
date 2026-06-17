@@ -21,7 +21,10 @@ serverless group chat written in Rust. Read this before making changes.
 - `relay`       — commit-conflict RESOLVER (milestone 1, done) + store-and-forward
                   (milestone 2; every online peer = partial Delivery Service).
 - `store`       — durable, ordered message log + persisted MLS state (redb/sqlite).
-- `engine`      — headless client core that wires it all together.
+- `engine`      — headless client core that wires it all together (MESSAGE plane).
+- `media-core`  — headless real-time MEDIA plane core (voice/screen). Sans-io like
+                  `engine`: no I/O, no clock, no codec, no real crypto. SEPARATE from
+                  and PARALLEL to the message plane. See "Two-plane model" below.
 - `app`         — egui/eframe UI. Thin: it drives `engine`, holds no protocol logic.
 - `xtask`       — dev task runner.
 
@@ -61,6 +64,90 @@ two online peers -> persistence -> store-and-forward for offline peers ->
 multiple channels -> UI polish. Do not start voice/video/file/emoji features
 until text channels are correct. Flag, don't silently work around, anything that
 touches the three hard problems above.
+
+## Two-plane model + the media plane (`harmony-media-core`, milestone `media-core`)
+Voice/video calls ride a SECOND plane, separate from and parallel to everything
+above. The MESSAGE plane (`engine` + gossip + store-and-forward + MLS) carries chat,
+membership, and profiles. The MEDIA plane (`media-core`) carries real-time
+voice/screen frames over (eventually) iroh QUIC datagrams. `media-core` is the
+message plane's `engine` ANALOGUE and shares its discipline:
+- **Sans-io / pure.** No sockets, no codec, no capture, no file access, no async, no
+  real clock (time enters ONLY as a caller-supplied `now_ms`), no randomness.
+- **No real crypto.** The SFrame AEAD is INJECTED behind the `FrameProtector` trait;
+  `media-core` only frames and routes already-encrypted bytes.
+- **Touches NEITHER the message plane NOR the network.** It names no MLS / gossip /
+  store / iroh type. It consumes opaque inbound datagram bytes + `now_ms` and emits
+  opaque outbound datagrams, ready plaintext frames, and timer requests.
+- Deps: `harmony-core-types` (reuses `IdentityId` as `PeerId`) + `thiserror` only.
+  Lib denies the panic family (`unwrap`/`expect`/`panic`/indexing) and forbids
+  `unsafe`. Determinism: all OUTPUT ordering is BTree-ordered (no `HashMap` iteration).
+
+- **Public API (poll-based, quinn/rustls style — as SHIPPED).**
+  `MediaEngine<P: FrameProtector>` is GENERIC over the injected protector and takes it
+  in `new(local: PeerId, local_kid: Kid, cfg: MediaConfig, protector: P)` (the only
+  deviation from the handoff's 3-arg sketch — the protector must be injected). Control
+  is fed externally (NO call setup/negotiation here — that rides the message plane
+  later): `set_epoch`, `add_peer(peer, kid)` / `remove_peer`, `add_local_track(track,
+  kind)` / `remove_local_track`. Send: `send_frame(track, payload, keyframe, now_ms)`.
+  Receive: `handle_inbound(sender, datagram, now_ms)` (sender comes from the
+  authenticated transport). Time: `handle_timeout(now_ms)` + `poll_timeout() ->
+  Option<u64>`. Drain outputs after every call: `poll_outbound() ->
+  Option<OutboundMedia { recipients: Vec<PeerId>, datagram }>` and `poll_event() ->
+  Option<MediaEvent>` (`Frame { sender, track, frame_seq, keyframe, payload }` |
+  `Loss { sender, track, missing_seq }`). `stats() -> MediaStats` exposes silent-drop
+  counters (`incomplete_dropped`, `late_dropped`). `Kid(u64)`, `TrackId(u8)`,
+  `TrackKind { Voice, Screen }`. Typed errors: `MediaCoreError` (`MalformedDatagram`,
+  `Reassembly`, `Fragmentation`, `UnknownTrack`, `UnknownPeer`, `Protect`,
+  `RosterEmpty`) and `ProtectError`.
+
+- **`FrameProtector` seam (the ONLY crypto, injected).** `protect(epoch, kid,
+  plaintext) -> Vec<u8>` / `unprotect(epoch, sender_kid, ciphertext) -> Vec<u8>`.
+  Order of operations on SEND: `protect` the WHOLE encoded frame -> fragment the
+  ciphertext under the MTU -> prepend the header per fragment. Send uses the LOCAL
+  kid; receive uses the SENDER's kid (looked up from the roster — `add_peer` carries
+  it). The current epoch (not a per-frame value — the header carries none yet) keys
+  both directions, so a host must advance every participant's epoch together. The
+  test-only `FakeProtector` (behind `#[cfg(test)]` / `feature = "test-util"`) is an
+  AEAD-SHAPED stub (XOR keystream + a deterministic tag over `(epoch, kid, plaintext)`)
+  — NOT real crypto; it exercises the failure path (wrong epoch/kid -> tag mismatch).
+
+- **Wire format (fixed 12-byte LE header, then one SFrame-ciphertext fragment).**
+  `[0]=version 0x01; [1]=track_id; [2]=flags (bit0=keyframe, bit1=frame_end, rest
+  reserved=0); [3]=reserved 0; [4..6]=frag_count u16 LE (>=1); [6..8]=frag_index u16
+  LE (<frag_count); [8..12]=frame_seq u32 LE (per-(sender,track) monotonic); [12..]=
+  payload`. The `sender` is NOT in the header — it comes from the authenticated
+  transport. Reassembly keys on `(sender, track_id, frame_seq)`; usable fragment
+  payload = `max_datagram_payload - 12`. Decoding never panics / never indexes OOB
+  (array destructuring + checked slices); reserved bits are ignored on read.
+
+- **Receive policies.** VOICE (`TrackKind::Voice`) is a jitter buffer: a decrypted
+  frame is held until `arrival + voice_target_delay_ms`, then released in `frame_seq`
+  order. DROP-OLD: a frame whose playout position has already passed is discarded, not
+  released late. A gap that comes due emits `MediaEvent::Loss` (shell-side PLC) and
+  playout continues. SCREEN (`TrackKind::Screen`) is "latest complete frame": a
+  completed frame is emitted immediately, a newer keyframe supersedes older
+  still-incomplete frames, and a fragment for an already-emitted/older frame is
+  ignored. BOTH GC in-progress frames older than `incomplete_frame_deadline_ms` on
+  `handle_timeout`.
+
+- **Mesh fan-out.** One `send_frame` => the SAME ciphertext fragment to every current
+  peer (one `OutboundMedia` per fragment, `recipients` = the whole sorted roster). The
+  engine NEVER re-encrypts per recipient — SFrame is symmetric within the epoch, and
+  that bandwidth win is the point.
+
+- **Track-kind namespace (a documented simplification).** A `TrackId`'s `TrackKind`
+  is call-GLOBAL: `add_local_track` teaches both "I send this track" and "this track
+  id is voice/screen on the wire", and inbound frames look up their kind by track id.
+  So a peer can only receive a kind it has itself registered. Negotiated per-sender
+  track descriptions are DEFERRED (DEFERRED.md); the call agrees a shared layout.
+
+- **Security boundary.** ONLY the whole-frame SFrame AEAD authenticates media. The
+  12-byte fragmentation header is NOT end-to-end authenticated, so tampering a
+  fragment makes the AEAD fail and the frame drop — header tampering by a relaying
+  peer is a LIVENESS attack only, already out of the project threat model
+  (suppression/reordering == liveness). The transport (iroh QUIC) encrypts the header
+  hop-by-hop on the wire. Real SFrame (RFC 9605) keyed from the MLS exporter secret,
+  and the QUIC-datagram transport, are later milestones (DEFERRED.md).
 
 ## Markdown + emoji rendering (`harmony-app`, DISPLAY-ONLY)
 A pure VIEW-TIME feature. **Zero protocol change:** messages stay on the wire as

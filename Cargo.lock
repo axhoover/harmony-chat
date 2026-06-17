@@ -2897,6 +2897,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "harmony-media-core"
+version = "0.0.1"
+dependencies = [
+ "harmony-core-types",
+ "thiserror 2.0.18",
+]
+
+[[package]]
 name = "harmony-ordering"
 version = "0.0.1"
 dependencies = [

@@ -13,7 +13,7 @@ use thiserror::Error;
 /// NOTE: distinct from the passkey used to unlock the local keystore. The
 /// passkey only gates access to this key; it is not the key itself. See
 /// `harmony-identity`.
-#[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct IdentityId(pub [u8; 32]);
 
 impl core::fmt::Debug for IdentityId {
