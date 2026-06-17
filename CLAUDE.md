@@ -25,6 +25,9 @@ serverless group chat written in Rust. Read this before making changes.
 - `media-core`  — headless real-time MEDIA plane core (voice/screen). Sans-io like
                   `engine`: no I/O, no clock, no codec, no real crypto. SEPARATE from
                   and PARALLEL to the message plane. See "Two-plane model" below.
+- `media-sframe`— REAL SFrame (RFC 9605) AEAD over RustCrypto, plus a drop-in
+                  `FrameProtector` for `media-core`. The ONLY media-plane crate that
+                  does crypto; `media-core` is UNCHANGED. See "Real SFrame" below.
 - `app`         — egui/eframe UI. Thin: it drives `engine`, holds no protocol logic.
 - `xtask`       — dev task runner.
 
@@ -148,6 +151,76 @@ message plane's `engine` ANALOGUE and shares its discipline:
   (suppression/reordering == liveness). The transport (iroh QUIC) encrypts the header
   hop-by-hop on the wire. Real SFrame (RFC 9605) keyed from the MLS exporter secret,
   and the QUIC-datagram transport, are later milestones (DEFERRED.md).
+
+## Real SFrame AEAD (`harmony-media-sframe`, milestone `media-sframe`)
+The real crypto the media plane's `FakeProtector` stood in for: a PURE, hand-rolled
+SFrame (RFC 9605) over RustCrypto, validated BYTE-FOR-BYTE against the RFC's own
+Appendix C test vectors. `media-core` is **UNCHANGED** — this is a pure additive crate
+that implements `media-core`'s existing `FrameProtector` trait (which, with `Kid`, was
+already `pub`). It is the ONLY media-plane crate that does cryptography.
+
+- **Discipline.** `#![forbid(unsafe_code)]` + the panic-family denies. No network, no
+  real clock, NO randomness on the core path (AES-CTR starts at counter 0 and is fully
+  deterministic). Key material (`base_key`, derived `sframe_key`/`sframe_salt`) is
+  zeroized on drop (`zeroize::Zeroizing`). Deps (EXACT pins, matching the lock): `aes
+  =0.8.4`, `ctr =0.9.2`, `aes-gcm =0.10.3` (default-features off, `["aes","alloc"]`),
+  `hmac =0.12.1`, `sha2 =0.10.9`, `hkdf =0.12.4`, `subtle =2.6.1`, `zeroize =1.9.0` +
+  `harmony-media-core` + `thiserror`. NO OpenMLS / iroh / async here.
+
+- **Cipher suites (all five, RFC §4.5 Table 1).** `CipherSuite` =
+  `Aes128CtrHmacSha256Tag{80,64,32}` (0x0001–0x0003), `Aes128GcmSha256Tag128` (0x0004),
+  `Aes256GcmSha512Tag128` (0x0005). The suite is a CONSTRUCTION-time constant (all peers
+  share it; NOT on the wire — decrypt takes it as a parameter). Protector **default =
+  0x0004** (`AES_128_GCM_SHA256_128`). `id()`/`from_id()`/`nh/nka/nk/nn/nt()`.
+
+- **Key schedule (RFC §4.4.2, byte-exact).** `sframe_secret = HKDF-Extract(salt = "",
+  IKM = base_key)` (empty salt = `Hkdf::new(None, base_key)`, i.e. `Hash.Nh` zero bytes
+  per RFC 5869); then `sframe_key`/`sframe_salt = HKDF-Expand(sframe_secret, "SFrame 1.0
+  Secret key "/"... salt " ++ KID_be8 ++ suite_be2, Nk/Nn)`. The labels keep the trailing
+  space; KID is the FULL 8-byte big-endian integer (NOT the compact header form); suite
+  is 2 bytes BE. Hash is SHA-256 for suites 0x0001–0x0004, SHA-512 for 0x0005.
+
+- **Header codec (RFC §4.3).** Config byte `X|K(3)|Y|C(3)`; a value `0..=7` rides the
+  field with its flag clear, else the flag is set, the field holds `byte_len - 1`, and
+  the value is appended big-endian (min bytes), KID first then CTR. Panic-free decode
+  (checked `.get`, fold-based BE).
+
+- **AEAD.** `nonce = sframe_salt XOR be(CTR, 12)`. AAD = the on-wire header bytes (see
+  empty-metadata decision). GCM suites call AES-GCM directly (tag appended). The
+  CTR-HMAC synthetic AEAD (RFC §4.5.1) is encrypt-then-MAC: `enc_key=key[..16]`,
+  `auth_key=key[16..48]`, `initial_counter = nonce ++ 0x00000000`, ct = AES-128-CTR,
+  `tag = trunc(HMAC-SHA256(auth_key, be(len aad,8)‖be(len ct,8)‖be(Nt,8)‖nonce‖aad‖ct),
+  Nt)`. Decrypt compares the tag in CONSTANT TIME (`subtle::ConstantTimeEq`) and only
+  decrypts after auth (RFC §4.4.4).
+
+- **DECISION — empty metadata / AAD.** The `FrameProtector` path passes empty SFrame
+  `metadata`, so the AEAD AAD is EXACTLY the SFrame header bytes. (The low-level
+  `sframe_encrypt`/`_decrypt` take a `metadata: &[u8]` so the Appendix C.3 vectors,
+  which use non-empty metadata, validate; the protector just always passes `&[]`.)
+
+- **DECISION — CTR ownership (RFC §4.4.1, §7.4).** `SframeProtector` OWNS the send-side
+  counter per `(epoch, kid)` behind a `Mutex<BTreeMap>` starting at 0, post-incremented
+  each `protect` (lock poisoning → typed `CounterLockPoisoned`, never unwrap). So each
+  `(KID, CTR)` is used exactly once and key+nonce never repeat. The RECEIVE side has NO
+  CTR state — the CTR comes from the header.
+
+- **DECISION — sender↔KID binding (RFC §7.2 rationale).** SFrame has no per-sender
+  authentication; the iroh transport authenticates the sender, which is what makes the
+  KID trustworthy. So `unprotect(epoch, sender_kid, ct)` requires the header's KID to
+  equal the roster's expected `sender_kid` BEFORE any key use (typed `KidMismatch`).
+  This blocks member A from stamping member B's KID.
+
+- **Public API.** Low-level stateless (map 1:1 onto C.2/C.3): `sframe_encrypt(suite,
+  base_key, kid, ctr, metadata, pt) -> header‖ct`, `sframe_decrypt(suite, base_key,
+  metadata, ct) -> SframeOpen{kid,ctr,plaintext}`, `encode_header`/`decode_header`.
+  Injected `BaseKeyProvider::base_key(epoch, kid) -> Option<&[u8]>` (MLS-exporter
+  population is DEFERRED) + an `InMemoryBaseKeys` helper. `SframeProtector::new(suite,
+  keys)` implements `media-core::FrameProtector`; typed `seal`/`open` expose the
+  `SframeError` surface (`ShortInput`, `MalformedHeader`, `UnknownSuite`,
+  `MissingBaseKey`, `AuthFailure`, `KidMismatch`, `CounterLockPoisoned`, …), mapped onto
+  `ProtectError` for the trait. 12 deterministic offline acceptance tests (C.1 header,
+  C.2 AEAD, C.3 SFrame, key schedule, GCM/CTR-HMAC tamper, CTR advance, binding,
+  wrong-key, determinism, + a `MediaEngine`-with-`SframeProtector` interop frame).
 
 ## Markdown + emoji rendering (`harmony-app`, DISPLAY-ONLY)
 A pure VIEW-TIME feature. **Zero protocol change:** messages stay on the wire as

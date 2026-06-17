@@ -2905,6 +2905,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "harmony-media-sframe"
+version = "0.0.1"
+dependencies = [
+ "aes",
+ "aes-gcm",
+ "ctr",
+ "harmony-core-types",
+ "harmony-media-core",
+ "hkdf",
+ "hmac",
+ "sha2 0.10.9",
+ "subtle",
+ "thiserror 2.0.18",
+ "zeroize",
+]
+
+[[package]]
 name = "harmony-ordering"
 version = "0.0.1"
 dependencies = [

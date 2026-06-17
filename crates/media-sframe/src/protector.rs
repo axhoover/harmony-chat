@@ -1,0 +1,148 @@
+//! The drop-in [`FrameProtector`] for `harmony-media-core`, plus the injected
+//! [`BaseKeyProvider`] seam.
+//!
+//! [`SframeProtector`] owns the SEND-side counter (RFC 9605 §4.4.1: the encryptor
+//! owns the CTR; each `(KID, CTR)` is used exactly once) behind a `Mutex`. The
+//! RECEIVE side has no CTR state — the CTR comes from the header — but enforces the
+//! sender↔KID binding (RFC §7.2) before any key use.
+
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+
+use harmony_media_core::{FrameProtector, Kid, ProtectError};
+use zeroize::Zeroizing;
+
+use crate::{
+    error::SframeError,
+    header::decode_header,
+    sframe::{sframe_decrypt, sframe_encrypt, SframeOpen},
+    CipherSuite,
+};
+
+/// Supplies the SFrame `base_key` for an `(epoch, kid)`. Populating this from the
+/// MLS exporter secret is a later milestone (DEFERRED.md); this trait keeps OpenMLS
+/// out of `media-sframe`.
+pub trait BaseKeyProvider {
+    /// The base key for `(epoch, kid)`, or `None` if none is provisioned.
+    fn base_key(&self, epoch: u64, kid: Kid) -> Option<&[u8]>;
+}
+
+/// A simple in-memory [`BaseKeyProvider`] keyed by `(epoch, kid)`. Base-key bytes
+/// are held in [`Zeroizing`] so they are wiped on drop. Useful for tests and for a
+/// shell that derives keys itself.
+#[derive(Default)]
+pub struct InMemoryBaseKeys {
+    keys: BTreeMap<(u64, u64), Zeroizing<Vec<u8>>>,
+}
+
+impl InMemoryBaseKeys {
+    pub fn new() -> Self {
+        Self {
+            keys: BTreeMap::new(),
+        }
+    }
+
+    /// Provision (or replace) the base key for `(epoch, kid)`.
+    pub fn insert(&mut self, epoch: u64, kid: Kid, base_key: impl Into<Vec<u8>>) {
+        self.keys
+            .insert((epoch, kid.0), Zeroizing::new(base_key.into()));
+    }
+}
+
+impl BaseKeyProvider for InMemoryBaseKeys {
+    fn base_key(&self, epoch: u64, kid: Kid) -> Option<&[u8]> {
+        self.keys.get(&(epoch, kid.0)).map(|k| k.as_slice())
+    }
+}
+
+/// A real SFrame [`FrameProtector`] over [`crate::sframe`]. Generic over the
+/// injected [`BaseKeyProvider`] and parameterized by a construction-time
+/// [`CipherSuite`] (shared by all peers in the call).
+pub struct SframeProtector<K: BaseKeyProvider> {
+    suite: CipherSuite,
+    keys: K,
+    /// Send-side next-CTR per `(epoch, kid)`, starting at 0 and post-incremented.
+    enc_ctr: Mutex<BTreeMap<(u64, u64), u64>>,
+}
+
+impl<K: BaseKeyProvider> SframeProtector<K> {
+    /// Build a protector for `suite`, sourcing base keys from `keys`.
+    pub fn new(suite: CipherSuite, keys: K) -> Self {
+        Self {
+            suite,
+            keys,
+            enc_ctr: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    /// The cipher suite this protector encrypts/decrypts with.
+    pub fn suite(&self) -> CipherSuite {
+        self.suite
+    }
+
+    /// Typed SFrame seal: look up the base key, take the next CTR for `(epoch,
+    /// kid)`, and encrypt with empty metadata. The full SFrame ciphertext
+    /// (`header ++ ciphertext`) is returned.
+    pub fn seal(&self, epoch: u64, kid: u64, plaintext: &[u8]) -> Result<Vec<u8>, SframeError> {
+        // Look up the key before consuming a counter, so a missing key wastes none.
+        let base = self
+            .keys
+            .base_key(epoch, Kid(kid))
+            .ok_or(SframeError::MissingBaseKey)?;
+        let ctr = self.next_ctr(epoch, kid)?;
+        sframe_encrypt(self.suite, base, kid, ctr, &[], plaintext)
+    }
+
+    /// Typed SFrame open with the sender↔KID binding check. `sender_kid` is the KID
+    /// the transport-authenticated sender is expected to use; the header's KID must
+    /// equal it (RFC §7.2) BEFORE any key lookup.
+    pub fn open(
+        &self,
+        epoch: u64,
+        sender_kid: u64,
+        ciphertext: &[u8],
+    ) -> Result<SframeOpen, SframeError> {
+        let (header_kid, _ctr, _len) = decode_header(ciphertext)?;
+        if header_kid != sender_kid {
+            return Err(SframeError::KidMismatch {
+                header_kid,
+                expected: sender_kid,
+            });
+        }
+        let base = self
+            .keys
+            .base_key(epoch, Kid(sender_kid))
+            .ok_or(SframeError::MissingBaseKey)?;
+        sframe_decrypt(self.suite, base, &[], ciphertext)
+    }
+
+    /// Take and post-increment the send counter for `(epoch, kid)`.
+    fn next_ctr(&self, epoch: u64, kid: u64) -> Result<u64, SframeError> {
+        let mut guard = self
+            .enc_ctr
+            .lock()
+            .map_err(|_| SframeError::CounterLockPoisoned)?;
+        let slot = guard.entry((epoch, kid)).or_insert(0);
+        let ctr = *slot;
+        *slot = slot.wrapping_add(1);
+        Ok(ctr)
+    }
+}
+
+impl<K: BaseKeyProvider> FrameProtector for SframeProtector<K> {
+    fn protect(&self, epoch: u64, kid: Kid, plaintext: &[u8]) -> Result<Vec<u8>, ProtectError> {
+        self.seal(epoch, kid.0, plaintext)
+            .map_err(ProtectError::from)
+    }
+
+    fn unprotect(
+        &self,
+        epoch: u64,
+        sender_kid: Kid,
+        ciphertext: &[u8],
+    ) -> Result<Vec<u8>, ProtectError> {
+        self.open(epoch, sender_kid.0, ciphertext)
+            .map(|open| open.plaintext)
+            .map_err(ProtectError::from)
+    }
+}

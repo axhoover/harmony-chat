@@ -109,14 +109,15 @@ deterministic, panic-free; deps = `core-types` + `thiserror`). 12 deterministic
 offline acceptance tests + a `FakeProtector`. Everything below is explicitly NOT in
 this milestone (later milestones build up the rest of the call stack):
 
-39. **Real SFrame (RFC 9605) AEAD — the headline next step.** This milestone uses an
-    AEAD-SHAPED `FakeProtector` only. The real `FrameProtector` impl is undecided:
-    the `sframe` crate (ring backend) vs a hand-rolled AES-CTR-HMAC. NOTE the
-    backend conflict — `sframe`'s ring/OpenSSL backend fights the project's pure
-    RustCrypto stack, and SFrame ciphersuites pull in AES regardless. It must be keyed
-    from the **MLS exporter secret** (RFC 9420 §8.5) so media keys derive from the
-    same group the message plane already maintains — which also retires the placeholder
-    `Kid` model (see item 41).
+39. ~~**Real SFrame (RFC 9605) AEAD — the headline next step.**~~ DONE (milestone
+    `media-sframe`, `harmony-media-sframe`). The hand-rolled AES-CTR-HMAC path was
+    chosen over the `sframe` crate (its ring/OpenSSL backend fights the project's pure
+    RustCrypto stack). All five RFC §4.5 suites, the §4.4.2 key schedule, §4.3 header,
+    GCM + §4.5.1 CTR-HMAC AEAD; validated byte-for-byte against the RFC's Appendix C
+    vectors; constant-time tag compare (`subtle`); key material zeroized. Drops into
+    `media-core` via its existing `FrameProtector` trait (media-core UNCHANGED). STILL
+    keyed from an INJECTED `BaseKeyProvider` — populating `base_key` from the **MLS
+    exporter secret** (which retires the placeholder `Kid` model, item 41) is item 45.
 
 40. **iroh QUIC-datagram transport for the media plane.** `media-core` emits/consumes
     opaque datagrams; nothing carries them yet. The transport milestone must verify
@@ -152,3 +153,54 @@ this milestone (later milestones build up the rest of the call stack):
     the jitter buffer is fixed-delay (not adaptive) and emits a `Loss` for the shell to
     run Opus PLC, but the PLC itself is shell-side and unbuilt. `frame_seq` is `u32`
     and wraps without special handling (a multi-day continuous stream concern only).
+
+## Real SFrame keying + hardening (`harmony-media-sframe`, milestone `media-sframe`)
+The real SFrame AEAD landed (item 39, DONE): all five RFC 9605 suites, the key
+schedule, header codec, GCM + CTR-HMAC AEAD, constant-time tag compare, key zeroizing,
+and a drop-in `FrameProtector` for `media-core` — validated byte-for-byte against the
+RFC's Appendix C vectors. The `base_key` is still INJECTED behind `BaseKeyProvider`;
+everything below is the remaining keying/hardening, explicitly NOT in this milestone:
+
+45. **MLS-exporter `base_key` population — the headline next step (closes item 41).**
+    `media-sframe` consumes an opaque `base_key` from a `BaseKeyProvider`; nothing
+    derives it from the group yet. The real source is the **MLS exporter secret** (RFC
+    9420 §8.5 / RFC 9605 §5.2): `base_key = MLS-Exporter("SFrame 1.0 Base Key", "",
+    AEAD.Nk)`, with the MLS KID structure `KID = (context << (S+E)) + (sender_index <<
+    E) + (epoch mod 2^E)`. Build this in `crypto` (it already owns OpenMLS), feeding a
+    `BaseKeyProvider` impl — keeping OpenMLS OUT of `media-sframe`. This also retires
+    the placeholder `Kid` model (item 41): the per-participant KID stops being a
+    hand-assigned label and becomes the MLS sender-index/epoch encoding, and an on-wire
+    epoch/key-generation marker (so mixed-epoch frames decode during a rekey) comes with
+    it. The media-plane epoch (`set_epoch`) must then be driven from the MLS epoch.
+
+46. **Per-track KID + per-track cipher suite (bandwidth optimization).** The protector
+    fixes ONE construction-time suite for the whole call. RFC §4.5 explicitly allows a
+    cheaper suite per stream (e.g. `AES_128_CTR_HMAC_SHA256_64` for voice, `…_GCM_128`
+    for screen) to trade tag overhead for bandwidth. Needs the negotiated per-sender
+    track descriptions (item 42) so peers agree which suite keys which track.
+
+47. **Anti-replay window (RFC §7.4, §9.3).** There is currently NO replay protection:
+    a captured `(KID, CTR)` ciphertext re-injected by a relaying peer decrypts again
+    (the receive side is stateless w.r.t. CTR — it reads the CTR from the header). Out
+    of the project threat model today (suppression/replay == liveness), but a real
+    deployment wants a per-`(sender, kid)` sliding CTR window that rejects already-seen
+    or too-old counters. The frame-plane `frame_seq` de-dup is NOT this (different layer,
+    not authenticated as the SFrame CTR is).
+
+48. **The §5.1 sender-keys / hash-ratchet keying scheme is NOT used.** RFC 9605 §5.1
+    describes a sender-managed key ratchet (`base_key[i+1] = HKDF-Expand(HKDF-Extract("",
+    base_key[i]), …)`) as an alternative to MLS keying. The project chose the MLS-exporter
+    path (item 45); the ratchet scheme is deliberately unbuilt. Revisit only if a
+    non-MLS media-keying mode is ever wanted.
+
+49. **Epoch low-order-bit (E) compaction.** The MLS KID structure (item 45) folds only
+    `epoch mod 2^E` into the KID so the wire KID stays small while still distinguishing
+    recent epochs; choosing `E` (and the reuse/rekey-window tradeoff it implies) is part
+    of the MLS-keying design, not this milestone.
+
+50. **Verify zeroization coverage.** Derived `sframe_key`/`sframe_salt` and stored
+    `base_key` bytes are wrapped in `zeroize::Zeroizing`, but this has NOT been audited
+    for completeness — intermediate `Vec`s inside the RustCrypto primitives (HKDF PRK,
+    HMAC/AES key schedules, the `aes-gcm` cipher state) are not under our control and may
+    leave copies on the stack/heap. A real key-hygiene pass (and a decision on whether to
+    care, given the keys are ephemeral per-epoch) is deferred.

@@ -1,0 +1,38 @@
+[package]
+name = "harmony-media-sframe"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+# A PURE, hand-rolled implementation of SFrame (RFC 9605) over RustCrypto
+# primitives, plus a `FrameProtector` impl that drops into `harmony-media-core`
+# with NO changes to that crate. Fully offline, deterministic, and validated
+# against the RFC's own Appendix C test vectors. It is the REAL crypto the media
+# plane's `FakeProtector` stands in for. See CLAUDE.md ("Real SFrame").
+#
+# Discipline: `#![forbid(unsafe_code)]` + the panic-family denies; no network, no
+# real clock, no randomness on the core path (AES-CTR starts at 0 and is
+# deterministic). Key material is zeroized on drop.
+[dependencies]
+harmony-media-core.workspace = true
+thiserror.workspace = true
+
+# RustCrypto, pinned EXACT to the versions already resolved in Cargo.lock. The
+# CTR-HMAC suites use aes + ctr + hmac + sha2; the GCM suites use aes-gcm; the key
+# schedule uses hkdf; tag comparison is constant-time via subtle.
+aes = "=0.8.4"
+ctr = "=0.9.2"
+aes-gcm = { version = "=0.10.3", default-features = false, features = ["aes", "alloc"] }
+hmac = "=0.12.1"
+sha2 = "=0.10.9"
+hkdf = "=0.12.4"
+subtle = "=2.6.1"
+zeroize = "=1.9.0"
+
+[dev-dependencies]
+# The interop test instantiates `MediaEngine` with a real `SframeProtector`; the
+# Appendix C vectors are transcribed in `src/test_vectors.rs` (no hex/extra deps).
+harmony-media-core = { workspace = true }
+harmony-core-types = { workspace = true }
