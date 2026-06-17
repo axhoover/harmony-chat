@@ -8,6 +8,14 @@ publish.workspace = true
 
 [dependencies]
 harmony-core-types.workspace = true
+# The media carrier mutually ATTESTS each connection (binding the transport
+# `EndpointId` to the messaging `IdentityId`) before carrying any frame. This is a
+# PURE, sans-io protocol crate — the only thing that crosses between it and the
+# iroh/noq layer is `[u8; 32]`/`[u8; 64]` raw bytes (NEVER an iroh/noq key or
+# signature type), which keeps transport off whatever `ed25519-dalek` major
+# iroh/noq pull (the workspace currently resolves both 2.x and 3.x). The real
+# signer is injected as a trait object; `harmony-identity` provides it.
+harmony-attestation.workspace = true
 thiserror.workspace = true
 # Debug-level instrumentation of the connection lifecycle (endpoint id at bind,
 # neighbor-up / topic-joined, direct dials). Off unless the env filter enables
@@ -42,3 +50,13 @@ tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "sync
 futures-lite = "2"
 serde = { workspace = true, features = ["derive"] }
 iroh-blobs = "=0.103.0"
+
+[dev-dependencies]
+# A fixed-key `AttestationSigner` for the loopback media tests, mirroring
+# `harmony-identity`'s real signer (keys are built from fixed seeds via
+# `SigningKey::from_bytes`, so no RNG is needed). Pinned to the SAME `=2.2.0` as
+# `harmony-attestation` / `harmony-identity` so the workspace resolves one 2.x
+# dalek for the attestation surface. Test-only — production injects the real
+# `harmony-identity` signer as a trait object, so non-test transport names no
+# dalek type.
+ed25519-dalek = "=2.2.0"

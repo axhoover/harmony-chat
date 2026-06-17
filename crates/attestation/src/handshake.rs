@@ -68,7 +68,11 @@ impl AttestationHandshake {
     /// Respond to the peer's challenge by attesting our own endpoint id under it.
     /// Idempotent in effect — re-emitting our attestation is harmless — but a
     /// well-behaved transport calls it once per connection.
-    pub fn on_peer_challenge<S: AttestationSigner>(
+    // `S: ?Sized` so the transport can drive the handshake with an injected
+    // `&dyn AttestationSigner` trait object (its signer is held as
+    // `Arc<dyn AttestationSigner + Send + Sync>`), not only a concrete signer. A
+    // strict generalization — every existing concrete-`S` caller still resolves.
+    pub fn on_peer_challenge<S: AttestationSigner + ?Sized>(
         &mut self,
         peer_challenge: [u8; CHALLENGE_LEN],
         local_endpoint_id: [u8; ENDPOINT_ID_LEN],

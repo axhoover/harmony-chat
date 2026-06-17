@@ -86,9 +86,13 @@ async fn spawn_peer(name: &str) -> Peer {
     let id = keystore.identity();
     let store = RedbStore::open(&store_path).expect("open store");
     let engine = Engine::new(keystore, store, engine_config()).expect("engine::new");
-    let transport = IrohTransport::spawn(NetMode::Local, None)
-        .await
-        .expect("spawn transport");
+    let transport = IrohTransport::spawn(
+        NetMode::Local,
+        None,
+        std::sync::Arc::new(engine.keystore().attestation_signer()),
+    )
+    .await
+    .expect("spawn transport");
     let (handle, join) = Runner::spawn(engine, transport, runner_config());
 
     Peer {
@@ -126,9 +130,13 @@ async fn restart_peer(peer: Peer) -> Peer {
         .expect("unlock");
     let store = RedbStore::open(&store_path).expect("reopen store");
     let engine = Engine::new(keystore, store, engine_config()).expect("rebuild engine");
-    let transport = IrohTransport::spawn(NetMode::Local, None)
-        .await
-        .expect("respawn transport");
+    let transport = IrohTransport::spawn(
+        NetMode::Local,
+        None,
+        std::sync::Arc::new(engine.keystore().attestation_signer()),
+    )
+    .await
+    .expect("respawn transport");
     let (handle, join) = Runner::spawn(engine, transport, runner_config());
 
     Peer {
@@ -353,9 +361,13 @@ async fn offline_catch_up_capstone() {
         .expect("unlock c");
     let store = RedbStore::open(&c_store).expect("reopen c store");
     let engine = Engine::new(keystore, store, engine_config()).expect("rebuild c");
-    let transport = IrohTransport::spawn(NetMode::Local, None)
-        .await
-        .expect("respawn c transport");
+    let transport = IrohTransport::spawn(
+        NetMode::Local,
+        None,
+        std::sync::Arc::new(engine.keystore().attestation_signer()),
+    )
+    .await
+    .expect("respawn c transport");
     let (c_handle, c_join) = Runner::spawn(engine, transport, runner_config());
     let mut c_events = c_handle.events().expect("c2 events");
 
@@ -1727,9 +1739,13 @@ async fn own_avatar_is_reserved_from_disk_after_restart() {
     let a_id = keystore.identity();
     let store = RedbStore::open(&store_path).expect("open store");
     let engine = Engine::new(keystore, store, engine_config()).expect("engine");
-    let transport = IrohTransport::spawn(NetMode::Local, None)
-        .await
-        .expect("transport");
+    let transport = IrohTransport::spawn(
+        NetMode::Local,
+        None,
+        std::sync::Arc::new(engine.keystore().attestation_signer()),
+    )
+    .await
+    .expect("transport");
     let (handle, join) = Runner::spawn(engine, transport, config.clone());
 
     let image = make_test_png(220, 180, 23);
@@ -1765,9 +1781,13 @@ async fn own_avatar_is_reserved_from_disk_after_restart() {
         .expect("unlock");
     let store = RedbStore::open(&store_path).expect("reopen store");
     let engine = Engine::new(keystore, store, engine_config()).expect("rebuild engine");
-    let transport = IrohTransport::spawn(NetMode::Local, None)
-        .await
-        .expect("respawn transport");
+    let transport = IrohTransport::spawn(
+        NetMode::Local,
+        None,
+        std::sync::Arc::new(engine.keystore().attestation_signer()),
+    )
+    .await
+    .expect("respawn transport");
     let a_addr = transport.local_peer_addr();
     let (handle, join) = Runner::spawn(engine, transport, config);
 

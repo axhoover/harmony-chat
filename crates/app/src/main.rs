@@ -387,9 +387,15 @@ async fn build_session(kind: BuildKind, ttl_ms: u64) -> Result<Session, String> 
     // Durable on-disk blob store under <data_dir>/blobs so served file attachments
     // (and avatars) survive a restart and persist for their lifetime.
     let blobs_dir = paths::data_dir().map(|dir| dir.join("blobs"));
-    let transport = IrohTransport::spawn_with_blobs(net, Some(endpoint_secret), blobs_dir)
-        .await
-        .map_err(|e| format!("transport: {e}"))?;
+    // The media carrier mutually attests each connection. The signer is carved out
+    // of the unlocked keystore (the engine owns the keystore; this copies only the
+    // long-term key + identity) and injected as a `'static` trait object — only
+    // `[u8; 32]`/`[u8; 64]` bytes ever cross into transport's dalek-free surface.
+    let attestation_signer = std::sync::Arc::new(engine.keystore().attestation_signer());
+    let transport =
+        IrohTransport::spawn_with_blobs(net, Some(endpoint_secret), blobs_dir, attestation_signer)
+            .await
+            .map_err(|e| format!("transport: {e}"))?;
     let local_addr = transport.local_peer_addr();
     // Persist our own normalized avatar bytes here so they survive a restart that
     // wipes the in-memory blob store (the runner re-serves them on launch — stopgap

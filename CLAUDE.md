@@ -585,6 +585,88 @@ milestone is the pure protocol + store + the identity-crate signer.
 - **Caveat (added to DEFERRED.md "unaudited crypto").** Standard challenge-response /
   channel-binding construction, but bespoke and UNAUDITED — review before real use.
 
+## Transport media carrier (`harmony-transport`, milestone `transport-media-carrier`)
+The real-time MEDIA rail on the transport: a persistent per-peer connection over a
+new `MEDIA_ALPN`, mutually ATTESTED on setup (binding `EndpointId <-> IdentityId`),
+carrying ONE unidirectional QUIC stream PER MEDIA FRAME (the MoQ pattern iroh
+recommends for real-time media). Frames are opaque bytes; the receiver yields each
+tagged with the AUTHENTICATED sender `IdentityId`. This is the LIVE half of
+`harmony-attestation` (closes the transport part of DEFERRED #59) and the carrier
+half of the frame milestone (DEFERRED #55). Loopback-tested. `transport` gains a dep
+on `harmony-attestation` ONLY; it depends on NEITHER `engine` NOR `media-core`. The
+engine/runner assembly that feeds these into `handle_media_inbound` / dispatches
+`EngineStep.media` is the SEPARATE next milestone (DEFERRED #55).
+
+- **`MEDIA_ALPN = b"harmony/media/0"`; persistent attested connection lifecycle.**
+  Unlike the one-shot `DIRECT_ALPN`, the `MediaProtocol` handler is LONG-LIVED: it
+  attests the connection ONCE (accepter role), then loops `accept_uni() ->
+  read_to_end(MAX_MEDIA_FRAME_BYTES) -> emit MediaInbound { sender, frame }` for the
+  connection's whole life, and `forget_endpoint`s the binding when the connection
+  closes. An oversize/malformed single frame `stop()`s THAT stream and continues (a
+  liveness loss, not fatal). `MAX_MEDIA_FRAME_BYTES = 1 MiB` is the wire cap (whole
+  frame per stream => NO MTU fragmentation; the runner milestone sets the engine
+  `MediaConfig.max_datagram_payload` LARGE so `media-core` never fragments, #55).
+
+- **Per-direction TWO-connection model (documented simplification).** One connection
+  per DIRECTION: the dialer SENDS uni frames, the accepter RECEIVES. For A<->B media
+  both ways, A dials B (A->B) and B dials A (B->A); mutual attestation runs on EACH
+  connection regardless of direction. Collapsing to one bidirectional connection per
+  pair (with simultaneous-dial dedup) is DEFERRED.
+
+- **Mutual attestation on setup (over ONE control bi stream, BEFORE any frame).**
+  `run_attestation` drives `harmony-attestation`'s `AttestationHandshake` over a
+  single bi control stream opened FIRST (dialer `open_bi`, accepter `accept_bi`; the
+  dialer's first write unblocks the accepter). Both sides prove AND verify:
+  `start -> Challenge`, `on_peer_challenge -> Attestation` (signed over OUR endpoint
+  id + the peer's challenge), `on_peer_attestation` (verified against the connection's
+  authenticated `remote_id()` + the challenge WE chose). Wire framing: length-prefixed
+  (4-byte BE length) postcard messages, pinned by a golden test. The challenge source
+  is `EndpointChallenges` — fresh 32 bytes from iroh's CSPRNG (`SecretKey::generate()`
+  bytes), so NO extra RNG dep. On `is_complete()` the binding is recorded in a
+  transport-owned `Arc<Mutex<VerifiedBindings>>`; on ANY `AttestError`/stream error the
+  connection is CLOSED and nothing is recorded. The injected signer is
+  `Arc<dyn AttestationSigner + Send + Sync>` (`DynSigner`) — the real impl is
+  `harmony-identity`'s `Keystore::attestation_signer()` (an owned `KeystoreAttestationSigner`
+  carved out of the keystore so it is `'static`-shareable without owning the keystore,
+  which the engine owns). `on_peer_challenge<S>` was relaxed to `S: ?Sized` so the
+  trait object drives it.
+
+- **VerifiedBindings population + the sender resolution it backs.** A binding is
+  recorded ONLY from a successful handshake and is valid for the CONNECTION's life
+  (a transport-key rotation needs re-attestation). The accepter resolves the frame's
+  `sender: IdentityId` from `run_attestation`'s return (== `identity_for(remote_id())`,
+  RFC 9605 §7.2) — so `MediaInbound.sender` is AUTHENTICATED, not a self-asserted
+  claim. `disconnect_media` and the accept-loop exit both `forget_endpoint`.
+
+- **Opaque-frame / whole-stream carrier + bounded in-flight.** `send_media_frame(to,
+  frame)` resolves the cached connection (by recipient `IdentityId`), `open_uni`s,
+  writes the WHOLE frame, `finish`es — FIRE-AND-FORGET (no remote-delivery await; it
+  is real-time). Retained send streams are bounded per peer
+  (`MEDIA_MAX_INFLIGHT_STREAMS = 64`): exceeding the cap `reset`s the OLDEST (crude
+  FIFO backpressure; that frame may be lost — acceptable). `connect_media(to, expected)`
+  dials+attests and verifies the attested identity == `expected` (else closes +
+  `MediaIdentityMismatch` — a wrong/stale/spoofed address is liveness-only, never a
+  media leak). `subscribe_media()` is single-consumer (mirrors `subscribe`).
+
+- **The dalek bytes-only boundary (load-bearing).** `harmony-attestation` pins
+  `ed25519-dalek =2.2.0`; iroh/noq pull a DIFFERENT dalek major (the workspace resolves
+  both 2.x and 3.0-rc). ONLY `[u8; 32]`/`[u8; 64]` raw bytes cross between transport and
+  attestation — NEVER an iroh/noq or dalek key/signature type. `remote_id().as_bytes()`
+  is the `[u8; 32]` fed to attestation. The test signer is `ed25519-dalek =2.2.0`, a
+  DEV-dependency only (production injects the trait object, so non-test transport names
+  no dalek type).
+
+- **Surface.** `connect_media(&PeerAddr, IdentityId) -> Result<(), _>`,
+  `send_media_frame(IdentityId, Vec<u8>) -> Result<(), _>`, `subscribe_media() ->
+  mpsc::Receiver<MediaInbound>`, `disconnect_media(IdentityId)`. `MediaInbound { sender:
+  IdentityId, frame: Vec<u8> }`. `spawn`/`spawn_with_blobs` gained an
+  `attestation_signer: DynSigner` parameter (all call sites updated). New
+  `TransportError`: `MediaAttestation(String)`, `MediaIdentityMismatch`,
+  `NoMediaConnection`, `MediaFrameTooLarge`. 11 loopback tests (attested round-trip,
+  multi-frame + 64 KB intact, identity mismatch, garbled-handshake survival,
+  bidirectional, send-before-connect, frame-too-large survival, disconnect, golden
+  framing, bounded in-flight, single-consumer inbox).
+
 ## Markdown + emoji rendering (`harmony-app`, DISPLAY-ONLY)
 A pure VIEW-TIME feature. **Zero protocol change:** messages stay on the wire as
 plain `Content::Text`; we reinterpret that text only when rendering.

@@ -288,7 +288,21 @@ through it as opaque bytes; what remains is the TRANSPORT carrier + the impure s
     `EndpointId <-> IdentityId` binding. What remains is the LIVE WIRING (#59): run the
     handshake before media is trusted and resolve `sender` via `VerifiedBindings::identity_for`
     instead of any self-asserted claim. The "do not ship until proven" bar is now "do not ship
-    until #59 lands."
+    until #59 lands." UPDATE 2 (milestone `transport-media-carrier`): the CARRIER is now BUILT
+    and #59's TRANSPORT half is DONE. NOTE the carrier is per-frame QUIC STREAMS (the MoQ
+    pattern), NOT RFC 9221 datagrams (#40 is effectively SUPERSEDED for media — whole frame per
+    uni stream => no fragmentation). The transport now exposes `connect_media(PeerAddr,
+    IdentityId)` / `send_media_frame(IdentityId, Vec<u8>)` / `subscribe_media() ->
+    mpsc::Receiver<MediaInbound>` / `disconnect_media`, each connection mutually attested and
+    `MediaInbound.sender` AUTHENTICATED. The RUNNER dispatch is what remains: on call start,
+    resolve each call peer's `IdentityId -> PeerAddr` (learned-peer book; the address hint is
+    self-asserted/liveness-only — attestation makes it safe) and `connect_media`; dispatch
+    `EngineStep.media`'s `OutboundMedia.recipients` via `send_media_frame`; feed
+    `subscribe_media` -> `Engine::handle_media_inbound(channel, sender, frame, now_ms)` with the
+    ATTESTED `sender`; drive `Engine::tick` from `Engine::media_poll_timeout`; set the engine
+    `MediaConfig.max_datagram_payload` LARGE (no fragmentation); and the ACTIVE nonce-safety
+    (force an MLS epoch advance on PROCESS RESTART, not transient reconnect — #58) gating
+    `send_media`.
 
 56. ~~**`media-core` `MediaEngine` integration fed by `call_keys`.**~~ DONE (milestone
     `engine-media-lane`). The per-channel `MediaEngine` now OWNS the engine's
@@ -327,18 +341,25 @@ The PURE protocol + `VerifiedBindings` store + the identity-crate `AttestationSi
 sans-io library: it runs no connections and moves no bytes. The wiring is deliberately left to
 the datagram milestone:
 
-59. **LIVE attestation wiring (impure; pairs with the DATAGRAM milestone #55).** On each
-    direct/media connection, run the `AttestationHandshake` over the existing direct ALPN
-    BEFORE media is trusted (shuttle `HandshakeOut::Challenge`/`Attestation` as opaque bytes,
-    feed the connection's authenticated `remote_id()` in as the peer endpoint id, draw the
-    challenge from a real CSPRNG `ChallengeSource`). Populate a LIVE `VerifiedBindings` from
-    successful handshakes; gate `Engine::handle_media_inbound` on a verified binding (map the
-    datagram's `remote_id()` → `sender: IdentityId` via `identity_for`, drop on a miss); route
-    `OutboundMedia` recipients (`IdentityId`) → endpoint via `endpoint_for`; `forget_endpoint`
-    on disconnect. **HARD FLAG:** this REPLACES trust in the self-asserted `KxEnvelope`
-    reply-to for MEDIA-identity purposes — the learned-peer book's `IdentityId`↔endpoint
-    association becomes AUTHENTICATED only via attestation, not via a peer's own claim. This is
-    the live half of #55's "do not ship until proven" bar.
+59. **LIVE attestation wiring — TRANSPORT half DONE (milestone `transport-media-carrier`);
+    engine/runner feed REMAINS.** The transport now runs the `AttestationHandshake` on EACH
+    media connection BEFORE any frame: over a `MEDIA_ALPN` control bi stream (NOT the direct
+    ALPN — media attestation rides the media connection), shuttling
+    `HandshakeOut::Challenge`/`Attestation` as length-prefixed postcard bytes, feeding the
+    connection's authenticated `remote_id()` in as the peer endpoint id, and drawing the
+    challenge from a real CSPRNG (`EndpointChallenges`, iroh's RNG). It populates a LIVE
+    transport-owned `VerifiedBindings` from successful handshakes, tags each `MediaInbound` with
+    the attested `sender` (== `identity_for(remote_id())`), and `forget_endpoint`s on
+    disconnect / accept-loop exit. `connect_media` additionally checks the attested identity ==
+    expected (`MediaIdentityMismatch` on a wrong/stale/spoofed address). What REMAINS is the
+    ENGINE/RUNNER feed (part of #55's runner dispatch): gate `Engine::handle_media_inbound` on
+    the attested `sender` (the carrier already hands the runner the attested identity, so the
+    runner passes it straight through — drop on a non-roster sender), and route `OutboundMedia`
+    recipients via the cached media connections. **HARD FLAG (still live):** this REPLACES trust
+    in the self-asserted `KxEnvelope` reply-to for MEDIA-identity purposes — the
+    `IdentityId`↔endpoint association is AUTHENTICATED only via attestation, and the runner must
+    NOT trust a self-asserted media `sender`. The carrier already guarantees this; the runner
+    must not undo it.
 
 60. **Per-connection validity / re-attestation on rotation.** The binding is valid for the
     CONNECTION's life ONLY: an endpoint-key rotation (reconnect on a new transport key, e.g.
@@ -352,3 +373,34 @@ the datagram milestone:
     message layout, a second factor, a longer challenge) needs a negotiated version, since a v1
     verifier silently fails a v2 attestation (the signed bytes differ). Bump the domain token
     and add negotiation when the construction next changes.
+
+## Transport media carrier follow-ups (`harmony-transport`, milestone `transport-media-carrier`)
+The per-frame-stream, mutually-attested media carrier landed (`MEDIA_ALPN`,
+`connect_media`/`send_media_frame`/`subscribe_media`/`disconnect_media`, the live
+`VerifiedBindings`). Explicit OPTIMIZATIONS / simplifications left for later (NOT now):
+
+62. **Voice → QUIC-datagram hybrid.** Every frame currently rides its own uni STREAM (great
+    for screen keyframes — whole frame, no fragmentation). Small, frequent voice packets could
+    instead ride RFC 9221 unreliable datagrams (lower per-frame overhead than stream setup),
+    keeping streams for screen. A possible later tuning, NOT this design.
+
+63. **Seq/track-aware stale-stream reset.** The bounded-in-flight FIFO (`MEDIA_MAX_INFLIGHT_STREAMS`)
+    resets the OLDEST stream blindly. A smarter policy would reset a SUPERSEDED frame's stream
+    (e.g. an older screen frame once a newer keyframe is queued) — but the transport must not
+    parse ciphertext, so this needs an OPAQUE staleness/seq hint passed on `send_media_frame`
+    that the transport can act on without reading the frame.
+
+64. **Collapse to ONE bidirectional connection per pair.** Today A<->B media uses TWO
+    connections (A dials B, B dials A), one per direction. Collapsing to a single bidirectional
+    connection per pair needs simultaneous-dial dedup (both peers dial at call start; pick one
+    connection deterministically, e.g. lower `EndpointId` wins) and re-attestation only once.
+
+65. **Congestion control beyond crude in-flight bounding.** The only backpressure is the
+    per-peer in-flight stream cap (reset oldest). No bandwidth estimation, no adaptive bitrate,
+    no pacing — a real call wants congestion control (and ties into the DSP/codec shell, #44).
+
+66. **Re-attestation on reconnect (the runner's job, pairs with #60).** A media connection's
+    binding is per-connection; an `internet`-mode endpoint-key rotation (IP/port change → new
+    `EndpointId`) needs `connect_media` re-run (fresh handshake) and `disconnect_media` of the
+    dead one. The carrier supports this (`record` permits identity→new-endpoint rebind); the
+    runner must DRIVE it on reconnect, not carry a stale media connection.

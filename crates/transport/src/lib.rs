@@ -56,7 +56,7 @@
 //! - No store-and-forward, no offline buffering, no engine wiring. This crate
 //!   only ships frames between peers that are online together.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -64,9 +64,13 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use futures_lite::StreamExt;
-use harmony_core_types::ChannelId;
+use harmony_attestation::{
+    Attestation, AttestationHandshake, AttestationSigner, ChallengeSource, HandshakeOut,
+    VerifiedBindings, CHALLENGE_LEN,
+};
+use harmony_core_types::{ChannelId, IdentityId};
 use iroh::address_lookup::MemoryLookup;
-use iroh::endpoint::{presets, Connection};
+use iroh::endpoint::{presets, Connection, RecvStream, SendStream};
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh::{Endpoint, EndpointAddr, PublicKey, RelayMode, RelayUrl, SecretKey};
 use iroh_blobs::api::Store;
@@ -133,6 +137,39 @@ const MAX_PROFILE_BYTES: usize = 64 * 1024;
 /// The first run is one interval after open, giving the host time to publish the
 /// initial keep-set before anything could be swept.
 const BLOB_GC_INTERVAL: Duration = Duration::from_secs(60);
+
+/// ALPN for the **real-time media carrier** (see [`IrohTransport::connect_media`]).
+///
+/// Unlike [`DIRECT_ALPN`] (one-shot request/response) this is a LONG-LIVED,
+/// mutually-ATTESTED per-peer connection that carries one unidirectional QUIC
+/// stream PER MEDIA FRAME — the MoQ pattern iroh recommends for real-time media.
+/// Each whole (already-SFrame-encrypted) frame is one stream, so there is no
+/// MTU fragmentation: write the frame, finish, done. The connection's accept
+/// handler ([`MediaProtocol`]) runs the attestation handshake first and then
+/// receives frames for the connection's whole life, tagging each with the
+/// AUTHENTICATED sender [`IdentityId`].
+const MEDIA_ALPN: &[u8] = b"harmony/media/0";
+
+/// Upper bound on a single media frame on the wire. Bounds the receive-side
+/// `read_to_end` so a peer cannot make us buffer unboundedly, and is checked on
+/// send so we never open a stream for an oversize frame. A frame is a whole
+/// encoded (SFrame) media unit — a voice packet is tiny; a screen keyframe is the
+/// large end — so this is sized generously above a keyframe. (The engine-side
+/// `MediaConfig.max_datagram_payload` is set LARGE so `media-core` never fragments
+/// — that wiring is the runner-assembly milestone, DEFERRED.md #55.)
+const MAX_MEDIA_FRAME_BYTES: usize = 1024 * 1024;
+
+/// Per-peer cap on retained in-flight media send streams (crude FIFO
+/// backpressure). When a [`IrohTransport::send_media_frame`] would exceed this,
+/// the OLDEST stream is reset rather than letting unsent streams grow unboundedly
+/// — the reset frame may be lost, which is acceptable for real-time media (it is
+/// what bounds memory when frames are produced faster than the link drains).
+const MEDIA_MAX_INFLIGHT_STREAMS: usize = 64;
+
+/// Upper bound on one attestation-handshake control message (a 32-byte challenge
+/// or a ~97-byte postcard [`Attestation`]). Bounds the framed control-stream reads
+/// so a peer cannot make us buffer unboundedly during setup.
+const MAX_HANDSHAKE_MSG_BYTES: usize = 1024;
 
 /// An inbound, directly-addressed opaque blob, tagged with the transport-level
 /// sender that delivered it over [`DIRECT_ALPN`].
@@ -225,6 +262,264 @@ impl ProtocolHandler for ProfileProtocol {
     }
 }
 
+// === Real-time media carrier (MEDIA_ALPN) ===
+
+/// The injected attestation signer, held as a `'static` trait object so one
+/// signer is shared across the [`MEDIA_ALPN`] handler and every media dial. The
+/// real impl is `harmony-identity`'s keystore-derived signer; ONLY `[u8; 32]` /
+/// `[u8; 64]` bytes ever cross between this crate and that dalek-backed signer
+/// (NEVER an iroh/noq key or signature type), so transport stays off whatever
+/// `ed25519-dalek` major iroh/noq resolve.
+pub type DynSigner = Arc<dyn AttestationSigner + Send + Sync>;
+
+/// An inbound media frame, tagged with the AUTHENTICATED sender identity.
+///
+/// Unlike [`IncomingFrame::sender`] / [`DirectFrame::sender`] (raw, self-asserted
+/// transport ids), `sender` here is the messaging [`IdentityId`] PROVEN by the
+/// connection's mutual attestation handshake — the `EndpointId` ↔ `IdentityId`
+/// binding (RFC 9605 §7.2) that `Engine::handle_media_inbound` needs to enforce
+/// its per-sender SFrame check. A frame is only ever emitted on an attested
+/// connection, so this identity is trustworthy, not a claim.
+///
+/// [`IdentityId`]: harmony_core_types::IdentityId
+#[derive(Clone, Debug)]
+pub struct MediaInbound {
+    /// The attested messaging identity of the frame's sender.
+    pub sender: IdentityId,
+    /// The opaque (already-encrypted) frame payload, exactly as sent.
+    pub frame: Vec<u8>,
+}
+
+/// A live, attested OUTBOUND media connection to one peer (we send, the peer
+/// receives), plus its bounded in-flight send streams.
+struct MediaConn {
+    /// The dialed QUIC connection (one DIRECTION).
+    connection: Connection,
+    /// The peer's authenticated endpoint id, kept so [`IrohTransport::disconnect_media`]
+    /// can forget the binding on teardown.
+    endpoint_id: [u8; 32],
+    /// Retained send streams, oldest first; trimmed to [`MEDIA_MAX_INFLIGHT_STREAMS`]
+    /// on each send (oldest reset). Bounds memory under faster-than-link production.
+    inflight: VecDeque<SendStream>,
+}
+
+/// A [`ChallengeSource`] that mints fresh, unpredictable 32-byte challenges from
+/// iroh's CSPRNG (the bytes of a freshly generated endpoint secret), so the media
+/// carrier needs no separate RNG dependency. Each value is independent and
+/// non-repeating — exactly the freshness the attestation replay guard relies on.
+struct EndpointChallenges;
+
+impl ChallengeSource for EndpointChallenges {
+    fn fresh_challenge(&mut self) -> [u8; CHALLENGE_LEN] {
+        SecretKey::generate().to_bytes()
+    }
+}
+
+/// Frame one attestation control message: a 4-byte big-endian length prefix then
+/// the payload. Pure and deterministic — pinned by the golden handshake test.
+fn frame_message(payload: &[u8]) -> Result<Vec<u8>, TransportError> {
+    let len = u32::try_from(payload.len()).map_err(|_| TransportError::MediaFrameTooLarge)?;
+    let mut out = Vec::with_capacity(4 + payload.len());
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(payload);
+    Ok(out)
+}
+
+/// Write one length-prefixed control message to the handshake stream.
+async fn write_framed(send: &mut SendStream, payload: &[u8]) -> Result<(), TransportError> {
+    let framed = frame_message(payload)?;
+    send.write_all(&framed)
+        .await
+        .map_err(|e| TransportError::MediaAttestation(e.to_string()))
+}
+
+/// Read one length-prefixed control message, bounded by `max` bytes.
+async fn read_framed(recv: &mut RecvStream, max: usize) -> Result<Vec<u8>, TransportError> {
+    let mut len_buf = [0u8; 4];
+    recv.read_exact(&mut len_buf)
+        .await
+        .map_err(|e| TransportError::MediaAttestation(e.to_string()))?;
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len > max {
+        return Err(TransportError::MediaAttestation(format!(
+            "control message too large: {len} > {max}"
+        )));
+    }
+    let mut buf = vec![0u8; len];
+    recv.read_exact(&mut buf)
+        .await
+        .map_err(|e| TransportError::MediaAttestation(e.to_string()))?;
+    Ok(buf)
+}
+
+/// Run the MUTUAL attestation handshake over a single control bi stream and
+/// return the peer's AUTHENTICATED identity, recording the binding in `bindings`.
+///
+/// Both sides prove AND verify: each draws a fresh challenge, signs its OWN
+/// endpoint id under the peer's challenge, and verifies the peer's attestation
+/// against the connection's authenticated `remote_id()` and the challenge it
+/// chose. The dialer OPENS the control stream (its first write unblocks the
+/// accepter's `accept_bi`); the accepter ACCEPTS it. On ANY failure the binding is
+/// NOT recorded and the error bubbles — the caller closes the connection.
+async fn run_attestation(
+    connection: &Connection,
+    is_dialer: bool,
+    local_endpoint_id: [u8; 32],
+    signer: &DynSigner,
+    bindings: &Arc<Mutex<VerifiedBindings>>,
+) -> Result<IdentityId, TransportError> {
+    let peer_endpoint_id = *connection.remote_id().as_bytes();
+
+    let (mut send, mut recv) = if is_dialer {
+        connection
+            .open_bi()
+            .await
+            .map_err(|e| TransportError::MediaAttestation(e.to_string()))?
+    } else {
+        connection
+            .accept_bi()
+            .await
+            .map_err(|e| TransportError::MediaAttestation(e.to_string()))?
+    };
+
+    // 1. Our fresh challenge.
+    let mut challenges = EndpointChallenges;
+    let (mut handshake, out) = AttestationHandshake::start(&mut challenges);
+    let my_challenge = match out {
+        HandshakeOut::Challenge(challenge) => challenge,
+        HandshakeOut::Attestation(_) => {
+            return Err(TransportError::MediaAttestation(
+                "handshake start did not yield a challenge".to_string(),
+            ))
+        }
+    };
+    write_framed(&mut send, &my_challenge).await?;
+
+    // 2. Peer's challenge -> sign our OWN endpoint id under it.
+    let peer_challenge_bytes = read_framed(&mut recv, MAX_HANDSHAKE_MSG_BYTES).await?;
+    let peer_challenge: [u8; CHALLENGE_LEN] = peer_challenge_bytes
+        .as_slice()
+        .try_into()
+        .map_err(|_| TransportError::MediaAttestation("malformed peer challenge".to_string()))?;
+    // `signer.as_ref()` is the `&dyn AttestationSigner` trait object the handshake's
+    // `?Sized` generic accepts (an `Arc<dyn _>` is not itself `AttestationSigner`).
+    let attestation =
+        match handshake.on_peer_challenge(peer_challenge, local_endpoint_id, signer.as_ref()) {
+            HandshakeOut::Attestation(attestation) => attestation,
+            HandshakeOut::Challenge(_) => {
+                return Err(TransportError::MediaAttestation(
+                    "on_peer_challenge did not yield an attestation".to_string(),
+                ))
+            }
+        };
+    let attestation_bytes = attestation
+        .to_bytes()
+        .map_err(|e| TransportError::MediaAttestation(e.to_string()))?;
+    write_framed(&mut send, &attestation_bytes).await?;
+    let _ = send.finish();
+
+    // 3. Peer's attestation -> verify against its authenticated endpoint + OUR challenge.
+    let peer_attestation_bytes = read_framed(&mut recv, MAX_HANDSHAKE_MSG_BYTES).await?;
+    let peer_attestation = Attestation::from_bytes(&peer_attestation_bytes)
+        .map_err(|e| TransportError::MediaAttestation(e.to_string()))?;
+    let identity = handshake
+        .on_peer_attestation(&peer_attestation, peer_endpoint_id)
+        .map_err(|e| TransportError::MediaAttestation(e.to_string()))?;
+    if !handshake.is_complete() {
+        return Err(TransportError::MediaAttestation(
+            "handshake did not complete".to_string(),
+        ));
+    }
+
+    // Record the authenticated binding (the conflict guard lives inside `record`).
+    lock(bindings)
+        .record(peer_endpoint_id, identity.clone())
+        .map_err(|e| TransportError::MediaAttestation(e.to_string()))?;
+    Ok(identity)
+}
+
+/// [`ProtocolHandler`] for [`MEDIA_ALPN`]: a LONG-LIVED handler (unlike the
+/// one-shot [`DirectProtocol`]) that attests the connection ONCE, then receives
+/// one media frame per unidirectional stream for the connection's whole life,
+/// tagging each with the attested sender identity.
+#[derive(Clone)]
+struct MediaProtocol {
+    inbox: mpsc::Sender<MediaInbound>,
+    signer: DynSigner,
+    bindings: Arc<Mutex<VerifiedBindings>>,
+    local_endpoint_id: [u8; 32],
+}
+
+// `ProtocolHandler` requires `Debug`, but the injected signer is a trait object
+// that is not `Debug` — so hand-roll one that elides it (never logs key material).
+impl std::fmt::Debug for MediaProtocol {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MediaProtocol")
+            .field("local_endpoint_id", &self.local_endpoint_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ProtocolHandler for MediaProtocol {
+    async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
+        let peer_endpoint_id = *connection.remote_id().as_bytes();
+
+        // 1. Mutual attestation (accepter role). This records the authenticated
+        //    binding; the returned identity IS `VerifiedBindings::identity_for(
+        //    remote_id())` (RFC 9605 §7.2 — what the inbound rail authenticates the
+        //    sender by). On ANY failure: close, record nothing, carry no media.
+        let sender = match run_attestation(
+            &connection,
+            false,
+            self.local_endpoint_id,
+            &self.signer,
+            &self.bindings,
+        )
+        .await
+        {
+            Ok(identity) => identity,
+            Err(error) => {
+                connection.close(0u32.into(), b"attestation failed");
+                return Err(AcceptError::from_err(error));
+            }
+        };
+
+        // 2. One frame per uni stream, tagged with the attested sender, until the
+        //    connection closes.
+        loop {
+            let mut stream = match connection.accept_uni().await {
+                Ok(stream) => stream,
+                Err(_) => break, // connection closed / errored
+            };
+            match stream.read_to_end(MAX_MEDIA_FRAME_BYTES).await {
+                Ok(frame) => {
+                    // Consumer gone -> stop receiving; nothing more to do.
+                    if self
+                        .inbox
+                        .send(MediaInbound {
+                            sender: sender.clone(),
+                            frame,
+                        })
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                // Oversize / malformed single frame: drop THIS stream and keep the
+                // connection (one bad frame is a liveness loss, not fatal).
+                Err(_) => {
+                    let _ = stream.stop(0u32.into());
+                }
+            }
+        }
+
+        // 3. Connection gone -> forget the binding (per-connection validity).
+        lock(&self.bindings).forget_endpoint(peer_endpoint_id);
+        Ok(())
+    }
+}
+
 /// A library error wrapped behind one of [`TransportError`]'s typed categories.
 ///
 /// We box the underlying iroh/gossip error as a `dyn Error` source rather than
@@ -270,6 +565,23 @@ pub enum TransportError {
     /// A direct profile-record pull failed (dial / stream / oversize response).
     #[error("profile request error: {0}")]
     Profile(String),
+    /// Mutual attestation failed while setting up a media connection (a handshake
+    /// stream error, a malformed/invalid attestation, or a binding conflict). The
+    /// connection is closed and no binding is recorded — no media is carried.
+    #[error("media attestation failed: {0}")]
+    MediaAttestation(String),
+    /// A media connection attested successfully, but the peer's AUTHENTICATED
+    /// identity was not the one we meant to call (a wrong / stale / spoofed
+    /// address). The connection is closed — a liveness failure, never a media leak.
+    #[error("media connection identity mismatch")]
+    MediaIdentityMismatch,
+    /// A media frame was addressed to an identity we hold no attested connection
+    /// to. Call [`IrohTransport::connect_media`] first.
+    #[error("no attested media connection to the target identity")]
+    NoMediaConnection,
+    /// A media frame exceeded [`MAX_MEDIA_FRAME_BYTES`] and was not sent.
+    #[error("media frame too large")]
+    MediaFrameTooLarge,
     /// An underlying I/O error.
     #[error("transport io error")]
     Io(#[from] std::io::Error),
@@ -457,6 +769,23 @@ pub struct IrohTransport {
     /// Records we answer profile pulls with (see [`ProfileProtocol`]). Shared with
     /// the handler in the router.
     served_profiles: ServedProfiles,
+    /// The injected attestation signer (the keystore-derived real signer), used by
+    /// BOTH the [`MEDIA_ALPN`] accept handler and every [`Self::connect_media`] dial
+    /// to prove our identity for a media connection.
+    attestation_signer: DynSigner,
+    /// Our own transport endpoint id, captured at bind. The handshake signs over
+    /// it (the peer reconstructs the signed message from its `remote_id()`).
+    local_endpoint_id: [u8; 32],
+    /// Authenticated `EndpointId` ↔ `IdentityId` bindings produced by media
+    /// handshakes. Shared with the [`MediaProtocol`] handler; the inbound rail
+    /// resolves a frame's `sender` from it, the outbound teardown forgets from it.
+    verified_bindings: Arc<Mutex<VerifiedBindings>>,
+    /// Live attested OUTBOUND media connections, keyed by recipient identity (see
+    /// [`Self::connect_media`] / [`Self::send_media_frame`]).
+    media_connections: Mutex<HashMap<IdentityId, MediaConn>>,
+    /// Receiver half of the media inbox (see [`Self::subscribe_media`]).
+    /// Single-consumer, handed out once, exactly like [`Self::subscribe`].
+    media_inbox_rx: Mutex<Option<mpsc::Receiver<MediaInbound>>>,
 }
 
 impl IrohTransport {
@@ -495,8 +824,9 @@ impl IrohTransport {
     pub async fn spawn(
         mode: NetMode,
         secret_key: Option<[u8; 32]>,
+        attestation_signer: DynSigner,
     ) -> Result<Self, TransportError> {
-        Self::spawn_with_blobs(mode, secret_key, None).await
+        Self::spawn_with_blobs(mode, secret_key, None, attestation_signer).await
     }
 
     /// Like [`Self::spawn`], but `blobs_dir` selects the blob store backing:
@@ -507,6 +837,7 @@ impl IrohTransport {
         mode: NetMode,
         secret_key: Option<[u8; 32]>,
         blobs_dir: Option<std::path::PathBuf>,
+        attestation_signer: DynSigner,
     ) -> Result<Self, TransportError> {
         let secret_key_provided = secret_key.is_some();
         let secret_key = match secret_key {
@@ -555,6 +886,14 @@ impl IrohTransport {
         // into a single receiver, mirroring the gossip inbound channel.
         let (direct_tx, direct_rx) = mpsc::channel(INBOUND_CAPACITY);
 
+        // The media inbox + the authenticated-binding store, shared with the
+        // long-lived MEDIA_ALPN handler. Our own endpoint id is captured here for
+        // the handshake (we sign over it; the peer reconstructs from remote_id()).
+        let (media_inbox_tx, media_inbox_rx) = mpsc::channel(INBOUND_CAPACITY);
+        let verified_bindings: Arc<Mutex<VerifiedBindings>> =
+            Arc::new(Mutex::new(VerifiedBindings::new()));
+        let local_endpoint_id = *endpoint.id().as_bytes();
+
         // Content-addressed blob store + its protocol (avatars + files ride this),
         // and the profile-pull responder. Both register their own ALPN on the same
         // router, alongside gossip and the direct channel. The store is durable
@@ -600,6 +939,15 @@ impl IrohTransport {
                     records: Arc::clone(&served_profiles),
                 },
             )
+            .accept(
+                MEDIA_ALPN,
+                MediaProtocol {
+                    inbox: media_inbox_tx,
+                    signer: Arc::clone(&attestation_signer),
+                    bindings: Arc::clone(&verified_bindings),
+                    local_endpoint_id,
+                },
+            )
             .spawn();
 
         let (inbound_tx, inbound_rx) = mpsc::channel(INBOUND_CAPACITY);
@@ -627,6 +975,11 @@ impl IrohTransport {
             blobs,
             protected_blobs,
             served_profiles,
+            attestation_signer,
+            local_endpoint_id,
+            verified_bindings,
+            media_connections: Mutex::new(HashMap::new()),
+            media_inbox_rx: Mutex::new(Some(media_inbox_rx)),
         })
     }
 
@@ -1052,6 +1405,158 @@ impl IrohTransport {
         }
     }
 
+    // === Real-time media carrier (MEDIA_ALPN) ===
+
+    /// Dial `to` over [`MEDIA_ALPN`], run the MUTUAL attestation handshake, verify
+    /// the attested identity is `expected`, and cache the connection for sending.
+    ///
+    /// The dialed connection is ONE DIRECTION: we will SEND media frames over it;
+    /// the peer receives. (For both directions each peer dials the other — see the
+    /// crate docs.) The handshake binds the connection's authenticated `EndpointId`
+    /// to a messaging `IdentityId`; on ANY attestation failure the connection is
+    /// closed and nothing is recorded. If the attested identity is not `expected`
+    /// (a wrong / stale / spoofed address), the connection is closed and
+    /// [`TransportError::MediaIdentityMismatch`] is returned — never a media leak.
+    pub async fn connect_media(
+        &self,
+        to: &PeerAddr,
+        expected: IdentityId,
+    ) -> Result<(), TransportError> {
+        let addr = to.to_endpoint_addr()?;
+        let connection = self
+            .endpoint
+            .connect(addr, MEDIA_ALPN)
+            .await
+            .map_err(|e| TransportError::Connect(Box::new(e)))?;
+        let endpoint_id = *connection.remote_id().as_bytes();
+
+        // Mutually attest BEFORE any frame moves. On failure: close, record nothing.
+        let verified = match run_attestation(
+            &connection,
+            true,
+            self.local_endpoint_id,
+            &self.attestation_signer,
+            &self.verified_bindings,
+        )
+        .await
+        {
+            Ok(identity) => identity,
+            Err(error) => {
+                connection.close(0u32.into(), b"attestation failed");
+                return Err(error);
+            }
+        };
+
+        // The attested identity MUST be who we meant to call.
+        if verified != expected {
+            connection.close(0u32.into(), b"identity mismatch");
+            lock(&self.verified_bindings).forget_endpoint(endpoint_id);
+            return Err(TransportError::MediaIdentityMismatch);
+        }
+
+        // Cache the connection keyed by recipient identity. Replacing an existing
+        // one (a reconnect re-attests) closes the old.
+        let replaced = lock(&self.media_connections).insert(
+            expected,
+            MediaConn {
+                connection,
+                endpoint_id,
+                inflight: VecDeque::new(),
+            },
+        );
+        if let Some(old) = replaced {
+            old.connection.close(0u32.into(), b"reconnect");
+        }
+        Ok(())
+    }
+
+    /// Send one opaque (already-encrypted) media frame to `to` over its attested
+    /// connection: open one unidirectional stream, write the WHOLE frame, finish.
+    ///
+    /// Fire-and-forget — we do NOT await remote delivery (real-time). The whole
+    /// frame rides one stream, so there is no MTU fragmentation. In-flight streams
+    /// are bounded per peer ([`MEDIA_MAX_INFLIGHT_STREAMS`]): when the cap is
+    /// exceeded the OLDEST stream is reset (crude FIFO backpressure; that frame may
+    /// be lost). Errors with [`TransportError::NoMediaConnection`] if `to` has no
+    /// attested connection, or [`TransportError::MediaFrameTooLarge`] if the frame
+    /// exceeds [`MAX_MEDIA_FRAME_BYTES`].
+    pub async fn send_media_frame(
+        &self,
+        to: IdentityId,
+        frame: Vec<u8>,
+    ) -> Result<(), TransportError> {
+        if frame.len() > MAX_MEDIA_FRAME_BYTES {
+            return Err(TransportError::MediaFrameTooLarge);
+        }
+        // Resolve the cached connection, cloning the handle out so we never hold the
+        // lock across an await.
+        let connection = lock(&self.media_connections)
+            .get(&to)
+            .map(|conn| conn.connection.clone())
+            .ok_or(TransportError::NoMediaConnection)?;
+
+        let mut stream = connection
+            .open_uni()
+            .await
+            .map_err(|e| TransportError::Connect(Box::new(e)))?;
+        stream
+            .write_all(&frame)
+            .await
+            .map_err(|e| TransportError::Connect(Box::new(e)))?;
+        stream
+            .finish()
+            .map_err(|e| TransportError::Connect(Box::new(e)))?;
+
+        // Retain this stream and trim the oldest beyond the cap (bounded in-flight).
+        let mut conns = lock(&self.media_connections);
+        if let Some(conn) = conns.get_mut(&to) {
+            conn.inflight.push_back(stream);
+            while conn.inflight.len() > MEDIA_MAX_INFLIGHT_STREAMS {
+                if let Some(mut old) = conn.inflight.pop_front() {
+                    let _ = old.reset(0u32.into());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Take the single aggregate stream of inbound media frames, each tagged with
+    /// the AUTHENTICATED sender identity (see [`MediaInbound`]).
+    ///
+    /// Single-consumer, exactly like [`Transport::subscribe`]: handed out once; a
+    /// second call returns an already-closed receiver rather than panicking.
+    pub fn subscribe_media(&self) -> mpsc::Receiver<MediaInbound> {
+        match lock(&self.media_inbox_rx).take() {
+            Some(receiver) => receiver,
+            None => {
+                let (_closed, receiver) = mpsc::channel(1);
+                receiver
+            }
+        }
+    }
+
+    /// Tear down the attested media connection to `to`: close it and forget its
+    /// binding. The peer's accept loop ends cleanly when the connection closes.
+    /// Subsequent [`Self::send_media_frame`] to `to` returns
+    /// [`TransportError::NoMediaConnection`]. Idempotent.
+    pub async fn disconnect_media(&self, to: IdentityId) {
+        let removed = lock(&self.media_connections).remove(&to);
+        if let Some(conn) = removed {
+            conn.connection.close(0u32.into(), b"disconnect");
+            lock(&self.verified_bindings).forget_endpoint(conn.endpoint_id);
+        }
+    }
+
+    /// Test-only: number of retained in-flight media send streams to `to` (the
+    /// bounded-backpressure invariant). Reachable from the in-crate test module.
+    #[cfg(test)]
+    fn media_inflight_len(&self, to: &IdentityId) -> usize {
+        lock(&self.media_connections)
+            .get(to)
+            .map(|conn| conn.inflight.len())
+            .unwrap_or(0)
+    }
+
     /// Gracefully tear the transport down: stop the accept loop and close the
     /// endpoint. Idempotent — safe to call more than once.
     pub async fn shutdown(&self) {
@@ -1130,12 +1635,74 @@ mod tests {
         ChannelId(name.to_string())
     }
 
+    // --- Attestation test fixtures (fixed-key signers; deterministic) ---
+    use ed25519_dalek::{Signer as _, SigningKey};
+    use harmony_attestation::encode_message;
+
+    /// A fixed-key, deterministic [`AttestationSigner`] over the seed `[seed; 32]`,
+    /// mirroring `harmony-identity`'s real signer — it signs ONLY the domain-tagged
+    /// attestation message, never arbitrary bytes.
+    struct FixedSigner {
+        key: SigningKey,
+        id: IdentityId,
+    }
+
+    impl FixedSigner {
+        fn new(seed: u8) -> Self {
+            let key = SigningKey::from_bytes(&[seed; 32]);
+            let id = IdentityId(key.verifying_key().to_bytes());
+            Self { key, id }
+        }
+    }
+
+    impl AttestationSigner for FixedSigner {
+        fn attest(&self, endpoint_id: [u8; 32], challenge: [u8; 32]) -> Attestation {
+            let message = encode_message(endpoint_id, challenge);
+            Attestation {
+                identity_id: self.id.0,
+                signature: self.key.sign(&message).to_bytes(),
+            }
+        }
+        fn identity(&self) -> IdentityId {
+            self.id.clone()
+        }
+    }
+
+    /// A signer that produces a STRUCTURALLY-valid but cryptographically-INVALID
+    /// attestation (a zero signature under a real identity key), so a verifier
+    /// rejects it — the "garbled handshake" peer.
+    struct BadSigner {
+        id: IdentityId,
+    }
+
+    impl AttestationSigner for BadSigner {
+        fn attest(&self, _endpoint_id: [u8; 32], _challenge: [u8; 32]) -> Attestation {
+            Attestation {
+                identity_id: self.id.0,
+                signature: [0u8; 64],
+            }
+        }
+        fn identity(&self) -> IdentityId {
+            self.id.clone()
+        }
+    }
+
+    /// A real (good) injected signer over seed `[seed; 32]`.
+    fn signer(seed: u8) -> DynSigner {
+        Arc::new(FixedSigner::new(seed))
+    }
+
+    /// The `IdentityId` a [`signer`] over `seed` attests for.
+    fn signer_identity(seed: u8) -> IdentityId {
+        FixedSigner::new(seed).id
+    }
+
     /// Two in-process endpoints, manually bootstrapped to each other, round-trip
     /// an opaque frame over channel "general".
     #[tokio::test]
     async fn two_endpoint_round_trip() -> Result<(), Box<dyn std::error::Error>> {
-        let alice = IrohTransport::spawn(NetMode::Local, None).await?;
-        let bob = IrohTransport::spawn(NetMode::Local, None).await?;
+        let alice = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
+        let bob = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
 
         let alice_addr = alice.local_peer_addr();
         let bob_addr = bob.local_peer_addr();
@@ -1180,8 +1747,8 @@ mod tests {
     /// at all.
     #[tokio::test]
     async fn direct_round_trip() -> Result<(), Box<dyn std::error::Error>> {
-        let alice = IrohTransport::spawn(NetMode::Local, None).await?;
-        let bob = IrohTransport::spawn(NetMode::Local, None).await?;
+        let alice = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
+        let bob = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
 
         let alice_addr = alice.local_peer_addr();
         let bob_addr = bob.local_peer_addr();
@@ -1206,8 +1773,8 @@ mod tests {
     /// receiver, which is scoped to "general".
     #[tokio::test]
     async fn channel_isolation() -> Result<(), Box<dyn std::error::Error>> {
-        let alice = IrohTransport::spawn(NetMode::Local, None).await?;
-        let bob = IrohTransport::spawn(NetMode::Local, None).await?;
+        let alice = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
+        let bob = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
 
         let alice_addr = alice.local_peer_addr();
         let bob_addr = bob.local_peer_addr();
@@ -1257,7 +1824,7 @@ mod tests {
     /// Broadcasting on a never-joined channel surfaces NotJoined, never panics.
     #[tokio::test]
     async fn broadcast_without_join_is_not_joined() -> Result<(), Box<dyn std::error::Error>> {
-        let alice = IrohTransport::spawn(NetMode::Local, None).await?;
+        let alice = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
         let general = channel("general");
 
         let err = alice
@@ -1284,11 +1851,11 @@ mod tests {
     async fn endpoint_id_is_ephemeral_when_secret_key_is_none(
     ) -> Result<(), Box<dyn std::error::Error>> {
         // Two independent launches with no persisted key — the app's current path.
-        let first = IrohTransport::spawn(NetMode::Local, None).await?;
+        let first = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
         let first_id = first.local_peer_addr().endpoint_pubkey;
         first.shutdown().await;
 
-        let second = IrohTransport::spawn(NetMode::Local, None).await?;
+        let second = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
         let second_id = second.local_peer_addr().endpoint_pubkey;
         second.shutdown().await;
 
@@ -1310,11 +1877,11 @@ mod tests {
     ) -> Result<(), Box<dyn std::error::Error>> {
         let secret = [7u8; 32];
 
-        let first = IrohTransport::spawn(NetMode::Local, Some(secret)).await?;
+        let first = IrohTransport::spawn(NetMode::Local, Some(secret), signer(1)).await?;
         let first_id = first.local_peer_addr().endpoint_pubkey;
         first.shutdown().await;
 
-        let second = IrohTransport::spawn(NetMode::Local, Some(secret)).await?;
+        let second = IrohTransport::spawn(NetMode::Local, Some(secret), signer(1)).await?;
         let second_id = second.local_peer_addr().endpoint_pubkey;
         second.shutdown().await;
 
@@ -1333,8 +1900,8 @@ mod tests {
     #[tokio::test]
     async fn connection_status_tracks_neighbor_up_and_down(
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let alice = IrohTransport::spawn(NetMode::Local, None).await?;
-        let bob = IrohTransport::spawn(NetMode::Local, None).await?;
+        let alice = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
+        let bob = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
         let alice_addr = alice.local_peer_addr();
         let bob_addr = bob.local_peer_addr();
         let general = channel("general");
@@ -1365,8 +1932,8 @@ mod tests {
     /// byte-identical and their BLAKE3 equals the returned content hash.
     #[tokio::test]
     async fn serve_then_fetch_blob_round_trips() -> Result<(), Box<dyn std::error::Error>> {
-        let alice = IrohTransport::spawn(NetMode::Local, None).await?;
-        let bob = IrohTransport::spawn(NetMode::Local, None).await?;
+        let alice = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
+        let bob = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
         let alice_addr = alice.local_peer_addr();
 
         let payload = b"normalized-avatar-bytes".repeat(10);
@@ -1392,8 +1959,8 @@ mod tests {
     /// the larger file cap is honoured and the bytes round-trip byte-identically.
     #[tokio::test]
     async fn serve_then_fetch_file_round_trips() -> Result<(), Box<dyn std::error::Error>> {
-        let alice = IrohTransport::spawn(NetMode::Local, None).await?;
-        let bob = IrohTransport::spawn(NetMode::Local, None).await?;
+        let alice = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
+        let bob = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
         let alice_addr = alice.local_peer_addr();
 
         // ~512 KiB — well over the avatar cap, well under the file cap.
@@ -1410,8 +1977,8 @@ mod tests {
     /// fetch_file rejects a commitment over the file cap up front, never streaming.
     #[tokio::test]
     async fn fetch_file_rejects_oversize_commitment() -> Result<(), Box<dyn std::error::Error>> {
-        let bob = IrohTransport::spawn(NetMode::Local, None).await?;
-        let alice = IrohTransport::spawn(NetMode::Local, None).await?;
+        let bob = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
+        let alice = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
         let result = bob
             .fetch_file(
                 &alice.local_peer_addr(),
@@ -1427,8 +1994,8 @@ mod tests {
     /// or panic.
     #[tokio::test]
     async fn fetch_unknown_blob_is_typed_error() -> Result<(), Box<dyn std::error::Error>> {
-        let alice = IrohTransport::spawn(NetMode::Local, None).await?;
-        let bob = IrohTransport::spawn(NetMode::Local, None).await?;
+        let alice = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
+        let bob = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
         let alice_addr = alice.local_peer_addr();
 
         let result = timeout(TEST_TIMEOUT, bob.fetch_blob(&alice_addr, [9u8; 32], 16)).await?;
@@ -1443,8 +2010,8 @@ mod tests {
     /// with [`TransportError::BlobLength`].
     #[tokio::test]
     async fn fetch_blob_rejects_wrong_expected_len() -> Result<(), Box<dyn std::error::Error>> {
-        let alice = IrohTransport::spawn(NetMode::Local, None).await?;
-        let bob = IrohTransport::spawn(NetMode::Local, None).await?;
+        let alice = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
+        let bob = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
         let alice_addr = alice.local_peer_addr();
 
         let payload = b"some-bytes".to_vec();
@@ -1463,8 +2030,8 @@ mod tests {
     #[tokio::test]
     async fn profile_pull_round_trips_and_unknown_is_none() -> Result<(), Box<dyn std::error::Error>>
     {
-        let alice = IrohTransport::spawn(NetMode::Local, None).await?;
-        let bob = IrohTransport::spawn(NetMode::Local, None).await?;
+        let alice = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
+        let bob = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
         let alice_addr = alice.local_peer_addr();
 
         let id = [3u8; 32];
@@ -1492,5 +2059,356 @@ mod tests {
             b.as_bytes(),
             "different name -> different topic"
         );
+    }
+
+    // =========================================================================
+    // Real-time media carrier (MEDIA_ALPN) — loopback, real attestation.
+    // Alice = signer(1), Bob = signer(2), Carol = signer(3).
+    // =========================================================================
+
+    /// 1. Attested round-trip: a frame Alice sends arrives at Bob tagged with
+    ///    Alice's ATTESTED identity (proving the binding works).
+    #[tokio::test]
+    async fn media_attested_round_trip() -> Result<(), Box<dyn std::error::Error>> {
+        let alice = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
+        let bob = IrohTransport::spawn(NetMode::Local, None, signer(2)).await?;
+        let bob_addr = bob.local_peer_addr();
+        let alice_id = signer_identity(1);
+        let bob_id = signer_identity(2);
+
+        let mut bob_media = bob.subscribe_media();
+        timeout(TEST_TIMEOUT, alice.connect_media(&bob_addr, bob_id.clone())).await??;
+
+        let payload = b"opaque-sframe-ciphertext".to_vec();
+        timeout(
+            TEST_TIMEOUT,
+            alice.send_media_frame(bob_id.clone(), payload.clone()),
+        )
+        .await??;
+
+        let inbound = timeout(TEST_TIMEOUT, bob_media.recv())
+            .await?
+            .ok_or("media inbox closed before a frame arrived")?;
+        assert_eq!(
+            inbound.sender, alice_id,
+            "frame tagged with the ATTESTED sender identity, not a raw transport id"
+        );
+        assert_eq!(inbound.frame, payload, "frame bytes preserved exactly");
+        Ok(())
+    }
+
+    /// 2. Multiple frames on one connection all arrive whole, including a ~64 KB
+    ///    screen-keyframe-sized frame (one stream per frame -> no fragmentation).
+    ///    Cross-stream order is not guaranteed by QUIC, so assert the SET arrives.
+    #[tokio::test]
+    async fn media_multi_frame_and_large_frame_intact() -> Result<(), Box<dyn std::error::Error>> {
+        let alice = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
+        let bob = IrohTransport::spawn(NetMode::Local, None, signer(2)).await?;
+        let bob_addr = bob.local_peer_addr();
+        let bob_id = signer_identity(2);
+
+        let mut bob_media = bob.subscribe_media();
+        timeout(TEST_TIMEOUT, alice.connect_media(&bob_addr, bob_id.clone())).await??;
+
+        let frames: Vec<Vec<u8>> = vec![
+            b"frame-a".to_vec(),
+            b"frame-b".to_vec(),
+            b"frame-c".to_vec(),
+            vec![0x5a; 64 * 1024], // ~64 KB simulated screen keyframe
+        ];
+        for frame in &frames {
+            timeout(
+                TEST_TIMEOUT,
+                alice.send_media_frame(bob_id.clone(), frame.clone()),
+            )
+            .await??;
+        }
+
+        let mut received: Vec<Vec<u8>> = Vec::new();
+        for _ in 0..frames.len() {
+            let inbound = timeout(TEST_TIMEOUT, bob_media.recv())
+                .await?
+                .ok_or("media inbox closed before all frames arrived")?;
+            received.push(inbound.frame);
+        }
+        for frame in &frames {
+            assert!(
+                received.contains(frame),
+                "every sent frame arrives whole (large frame intact, no fragmentation)"
+            );
+        }
+        Ok(())
+    }
+
+    /// 3. Dialing the right address but the WRONG expected identity is rejected
+    ///    with MediaIdentityMismatch; no connection is cached.
+    #[tokio::test]
+    async fn media_identity_mismatch_is_rejected() -> Result<(), Box<dyn std::error::Error>> {
+        let alice = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
+        let bob = IrohTransport::spawn(NetMode::Local, None, signer(2)).await?;
+        let bob_addr = bob.local_peer_addr();
+        let wrong = signer_identity(3); // not Bob's identity (2)
+
+        let err = timeout(TEST_TIMEOUT, alice.connect_media(&bob_addr, wrong.clone()))
+            .await?
+            .expect_err("a wrong expected identity must be rejected");
+        assert!(
+            matches!(err, TransportError::MediaIdentityMismatch),
+            "expected MediaIdentityMismatch, got {err:?}"
+        );
+
+        // No connection was cached for the (mismatched) identity.
+        let send_err = alice
+            .send_media_frame(wrong, b"x".to_vec())
+            .await
+            .expect_err("no connection should have been cached");
+        assert!(matches!(send_err, TransportError::NoMediaConnection));
+        Ok(())
+    }
+
+    /// 4. A peer that garbles the handshake (invalid attestation) is rejected:
+    ///    connect_media errors, no frame is ever delivered, and the transport keeps
+    ///    running (it can still attest a good peer afterwards).
+    #[tokio::test]
+    async fn media_attestation_failure_closes_and_survives(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let alice = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
+        // Bob's signer produces an invalid attestation.
+        let bob_bad: DynSigner = Arc::new(BadSigner {
+            id: signer_identity(2),
+        });
+        let bob = IrohTransport::spawn(NetMode::Local, None, bob_bad).await?;
+        let bob_addr = bob.local_peer_addr();
+
+        let mut bob_media = bob.subscribe_media();
+        let err = timeout(
+            TEST_TIMEOUT,
+            alice.connect_media(&bob_addr, signer_identity(2)),
+        )
+        .await?
+        .expect_err("a garbled handshake must fail");
+        assert!(
+            matches!(err, TransportError::MediaAttestation(_)),
+            "expected MediaAttestation, got {err:?}"
+        );
+
+        // No MediaInbound is ever emitted on Bob's side.
+        let nothing = timeout(Duration::from_millis(300), bob_media.recv()).await;
+        assert!(
+            nothing.is_err(),
+            "no media frame should reach a rejected peer"
+        );
+
+        // Alice's transport keeps running: it can still attest a good peer.
+        let carol = IrohTransport::spawn(NetMode::Local, None, signer(3)).await?;
+        timeout(
+            TEST_TIMEOUT,
+            alice.connect_media(&carol.local_peer_addr(), signer_identity(3)),
+        )
+        .await??;
+        Ok(())
+    }
+
+    /// 5. Bidirectional: each peer dials the other over its OWN connection; both
+    ///    directions deliver with the correct attested sender.
+    #[tokio::test]
+    async fn media_bidirectional_attested() -> Result<(), Box<dyn std::error::Error>> {
+        let alice = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
+        let bob = IrohTransport::spawn(NetMode::Local, None, signer(2)).await?;
+        let alice_id = signer_identity(1);
+        let bob_id = signer_identity(2);
+        let alice_addr = alice.local_peer_addr();
+        let bob_addr = bob.local_peer_addr();
+
+        let mut alice_media = alice.subscribe_media();
+        let mut bob_media = bob.subscribe_media();
+
+        timeout(TEST_TIMEOUT, alice.connect_media(&bob_addr, bob_id.clone())).await??;
+        timeout(
+            TEST_TIMEOUT,
+            bob.connect_media(&alice_addr, alice_id.clone()),
+        )
+        .await??;
+
+        timeout(
+            TEST_TIMEOUT,
+            alice.send_media_frame(bob_id.clone(), b"a->b".to_vec()),
+        )
+        .await??;
+        timeout(
+            TEST_TIMEOUT,
+            bob.send_media_frame(alice_id.clone(), b"b->a".to_vec()),
+        )
+        .await??;
+
+        let at_bob = timeout(TEST_TIMEOUT, bob_media.recv())
+            .await?
+            .ok_or("bob received nothing")?;
+        assert_eq!(at_bob.sender, alice_id);
+        assert_eq!(at_bob.frame, b"a->b");
+
+        let at_alice = timeout(TEST_TIMEOUT, alice_media.recv())
+            .await?
+            .ok_or("alice received nothing")?;
+        assert_eq!(at_alice.sender, bob_id);
+        assert_eq!(at_alice.frame, b"b->a");
+        Ok(())
+    }
+
+    /// 6. Sending to an identity with no attested connection is a typed
+    ///    NoMediaConnection, never a panic.
+    #[tokio::test]
+    async fn media_send_before_connect_is_typed_error() -> Result<(), Box<dyn std::error::Error>> {
+        let alice = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
+        let err = alice
+            .send_media_frame(signer_identity(2), b"no-conn".to_vec())
+            .await
+            .expect_err("send without connect must fail");
+        assert!(
+            matches!(err, TransportError::NoMediaConnection),
+            "expected NoMediaConnection, got {err:?}"
+        );
+        Ok(())
+    }
+
+    /// 7. An over-cap frame is rejected with MediaFrameTooLarge and the connection
+    ///    survives (a subsequent normal frame still arrives).
+    #[tokio::test]
+    async fn media_frame_too_large_is_rejected_and_survives(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let alice = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
+        let bob = IrohTransport::spawn(NetMode::Local, None, signer(2)).await?;
+        let bob_addr = bob.local_peer_addr();
+        let bob_id = signer_identity(2);
+
+        let mut bob_media = bob.subscribe_media();
+        timeout(TEST_TIMEOUT, alice.connect_media(&bob_addr, bob_id.clone())).await??;
+
+        let too_big = vec![0u8; MAX_MEDIA_FRAME_BYTES + 1];
+        let err = alice
+            .send_media_frame(bob_id.clone(), too_big)
+            .await
+            .expect_err("an over-cap frame must be rejected");
+        assert!(
+            matches!(err, TransportError::MediaFrameTooLarge),
+            "expected MediaFrameTooLarge, got {err:?}"
+        );
+
+        // The connection is unaffected: a normal frame still arrives.
+        let ok = b"still-works".to_vec();
+        timeout(TEST_TIMEOUT, alice.send_media_frame(bob_id, ok.clone())).await??;
+        let inbound = timeout(TEST_TIMEOUT, bob_media.recv())
+            .await?
+            .ok_or("connection did not survive the oversize rejection")?;
+        assert_eq!(inbound.frame, ok);
+        Ok(())
+    }
+
+    /// 8. disconnect_media closes the connection; subsequent sends are
+    ///    NoMediaConnection.
+    #[tokio::test]
+    async fn media_disconnect_forgets_connection() -> Result<(), Box<dyn std::error::Error>> {
+        let alice = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
+        let bob = IrohTransport::spawn(NetMode::Local, None, signer(2)).await?;
+        let bob_addr = bob.local_peer_addr();
+        let bob_id = signer_identity(2);
+
+        let mut bob_media = bob.subscribe_media();
+        timeout(TEST_TIMEOUT, alice.connect_media(&bob_addr, bob_id.clone())).await??;
+        timeout(
+            TEST_TIMEOUT,
+            alice.send_media_frame(bob_id.clone(), b"pre-disconnect".to_vec()),
+        )
+        .await??;
+        let _ = timeout(TEST_TIMEOUT, bob_media.recv()).await?;
+
+        alice.disconnect_media(bob_id.clone()).await;
+
+        let err = alice
+            .send_media_frame(bob_id, b"after".to_vec())
+            .await
+            .expect_err("send after disconnect must fail");
+        assert!(
+            matches!(err, TransportError::NoMediaConnection),
+            "expected NoMediaConnection after disconnect, got {err:?}"
+        );
+        Ok(())
+    }
+
+    /// 9. Golden: the control-stream message framing encodes to EXACT bytes (pins
+    ///    the wire format — a 4-byte big-endian length prefix then the payload).
+    #[test]
+    fn media_handshake_framing_is_golden() -> Result<(), Box<dyn std::error::Error>> {
+        // A 32-byte challenge frames to [00 00 00 20] ++ the 32 bytes.
+        let challenge = [0xABu8; CHALLENGE_LEN];
+        let mut expected_challenge = vec![0, 0, 0, 32];
+        expected_challenge.extend_from_slice(&challenge);
+        assert_eq!(frame_message(&challenge)?, expected_challenge);
+
+        // A fixed attestation frames to [00 00 00 61] ++ its 97 postcard bytes
+        // (identity_id 32 raw, then 0x40 length-prefix + the 64 signature bytes).
+        let att = Attestation {
+            identity_id: [0x11u8; 32],
+            signature: [0x22u8; 64],
+        };
+        let body = att.to_bytes()?;
+        let mut expected_att = vec![0, 0, 0, 97];
+        expected_att.extend_from_slice(&[0x11u8; 32]);
+        expected_att.push(0x40);
+        expected_att.extend_from_slice(&[0x22u8; 64]);
+        assert_eq!(frame_message(&body)?, expected_att);
+        Ok(())
+    }
+
+    /// 10. Bounded in-flight: sending past the per-peer cap resets the oldest
+    ///     stream rather than growing unboundedly (the cap holds; reset frames may
+    ///     be lost — acceptable backpressure).
+    #[tokio::test]
+    async fn media_in_flight_streams_are_bounded() -> Result<(), Box<dyn std::error::Error>> {
+        let alice = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
+        let bob = IrohTransport::spawn(NetMode::Local, None, signer(2)).await?;
+        let bob_addr = bob.local_peer_addr();
+        let bob_id = signer_identity(2);
+
+        let mut bob_media = bob.subscribe_media();
+        timeout(TEST_TIMEOUT, alice.connect_media(&bob_addr, bob_id.clone())).await??;
+
+        // Send well past the cap.
+        let total = MEDIA_MAX_INFLIGHT_STREAMS + 10;
+        for i in 0..total {
+            timeout(
+                TEST_TIMEOUT,
+                alice.send_media_frame(bob_id.clone(), vec![i as u8; 8]),
+            )
+            .await??;
+        }
+
+        // The retained in-flight set never exceeds the cap.
+        assert_eq!(
+            alice.media_inflight_len(&bob_id),
+            MEDIA_MAX_INFLIGHT_STREAMS,
+            "in-flight streams must be bounded by the cap"
+        );
+
+        // The connection is still alive: at least one frame is delivered.
+        let inbound = timeout(TEST_TIMEOUT, bob_media.recv())
+            .await?
+            .ok_or("no frame delivered under backpressure")?;
+        assert_eq!(inbound.frame.len(), 8);
+        Ok(())
+    }
+
+    /// 11. The media inbox is single-consumer, exactly like `subscribe`: a second
+    ///     `subscribe_media` returns an already-closed receiver, never panicking.
+    #[tokio::test]
+    async fn media_subscribe_is_single_consumer() -> Result<(), Box<dyn std::error::Error>> {
+        let alice = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
+        let _first = alice.subscribe_media();
+        let mut second = alice.subscribe_media();
+        assert!(
+            second.recv().await.is_none(),
+            "a second subscribe_media yields a closed receiver"
+        );
+        Ok(())
     }
 }
