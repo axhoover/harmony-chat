@@ -27,6 +27,7 @@ fn msg(channel: &ChannelId, author: u8, logical: u64, id: [u8; 32]) -> Message {
             wall_clock_ms: 0,
         },
         content: Content::Text(format!("logical={logical}")),
+        lifetime_ms: None,
     }
 }
 
@@ -411,4 +412,95 @@ fn per_channel_deletes_purge_one_channel_and_spare_others() {
         Some(&b"peers"[..])
     );
     assert!(reopened.history(&ch).expect("history").is_empty());
+}
+
+// === Auto-deletion (lifetime) ===
+
+/// A message with an explicit wall-clock stamp and auto-deletion window.
+fn expiring(channel: &ChannelId, id: u8, wall_ms: u64, lifetime_ms: Option<u64>) -> Message {
+    Message {
+        id: MessageId([id; 32]),
+        channel: channel.clone(),
+        author: IdentityId([1; 32]),
+        time: SendTime {
+            logical: u64::from(id),
+            wall_clock_ms: wall_ms,
+        },
+        content: Content::Text(format!("m{id}")),
+        lifetime_ms,
+    }
+}
+
+/// `delete_expired` removes only messages past their window, returns each removed
+/// `(channel, id)`, and leaves live + forever messages intact. Runs on both stores.
+#[test]
+fn delete_expired_removes_only_past_deadline() {
+    let ch = channel();
+    let forever = expiring(&ch, 1, 1_000, None);
+    let live = expiring(&ch, 2, 1_000, Some(10_000)); // expires at 11_000
+    let expired = expiring(&ch, 3, 1_000, Some(2_000)); // expires at 3_000
+
+    let mut mem = MemoryStore::new();
+    let (_dir, mut redb) = temp_store();
+    for store in [&mut mem as &mut dyn MessageLog, &mut redb] {
+        store.append(forever.clone()).expect("append forever");
+        store.append(live.clone()).expect("append live");
+        store.append(expired.clone()).expect("append expired");
+
+        // At now=5_000 only the 2_000-lifetime message is past its deadline.
+        let removed = store.delete_expired(5_000).expect("sweep");
+        assert_eq!(removed, vec![(ch.clone(), MessageId([3; 32]))]);
+
+        let remaining = ids(&store.history(&ch).expect("history"));
+        assert_eq!(remaining, vec![[1; 32], [2; 32]]);
+
+        // Idempotent: nothing else expired yet -> empty, no change.
+        assert!(store.delete_expired(5_000).expect("sweep again").is_empty());
+
+        // Later, the 10_000-lifetime message also expires; forever survives.
+        let removed = store.delete_expired(20_000).expect("late sweep");
+        assert_eq!(removed, vec![(ch.clone(), MessageId([2; 32]))]);
+        assert_eq!(ids(&store.history(&ch).expect("history")), vec![[1; 32]]);
+    }
+}
+
+/// A row written before `lifetime_ms` existed (the pre-feature postcard layout)
+/// decodes transparently to a `Message` with `lifetime_ms: None`; a current-layout
+/// row round-trips exactly. Pins the migration's try-new-then-legacy order.
+#[test]
+fn decode_message_upgrades_legacy_rows() {
+    /// Mirror of the pre-`lifetime_ms` on-disk layout (field order must match).
+    #[derive(serde::Serialize)]
+    struct OldShape {
+        id: MessageId,
+        channel: ChannelId,
+        author: IdentityId,
+        time: SendTime,
+        content: Content,
+    }
+
+    let ch = channel();
+    let old = OldShape {
+        id: MessageId([7; 32]),
+        channel: ch.clone(),
+        author: IdentityId([1; 32]),
+        time: SendTime {
+            logical: 7,
+            wall_clock_ms: 1_234,
+        },
+        content: Content::Text("legacy".to_string()),
+    };
+    let legacy_bytes = postcard::to_allocvec(&old).expect("encode old");
+    let decoded = decode_message(&legacy_bytes).expect("decode legacy");
+    assert_eq!(decoded.id, MessageId([7; 32]));
+    assert_eq!(decoded.time.wall_clock_ms, 1_234);
+    assert_eq!(decoded.lifetime_ms, None);
+
+    // A current-layout row (with the field) round-trips unchanged.
+    let mut current = expiring(&ch, 9, 1_000, Some(5_000));
+    current.content = Content::Text("current".to_string());
+    let current_bytes = postcard::to_allocvec(&current).expect("encode current");
+    let back = decode_message(&current_bytes).expect("decode current");
+    assert_eq!(back.id, current.id);
+    assert_eq!(back.lifetime_ms, Some(5_000));
 }

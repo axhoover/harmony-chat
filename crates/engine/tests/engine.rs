@@ -8,8 +8,8 @@
 //! is provable without spinning up iroh or a window.
 
 use harmony_core_types::{
-    AppPayload, AvatarMime, AvatarRef, ChannelId, Content, IdentityId, Message, ProfileRecord,
-    MAX_AVATAR_BYTES,
+    AppPayload, AvatarMime, AvatarRef, ChannelId, Content, IdentityId, Message, MessageId,
+    ProfileRecord, MAX_AVATAR_BYTES,
 };
 use harmony_engine::{
     CommitIntent, Engine, EngineConfig, EngineError, EngineEvent, EngineStep, KeyExchange,
@@ -1592,4 +1592,103 @@ fn leave_channel_clears_presence() {
 
     a.engine.leave_channel(&ch).expect("leave");
     assert!(a.engine.presence(&ch).is_empty());
+}
+
+// === Message auto-deletion (feature 1) ===
+
+/// The id of the first `MessageReceived` in a step (our own local echo).
+fn first_received_id(step: &EngineStep) -> MessageId {
+    step.events
+        .iter()
+        .find_map(|e| match e {
+            EngineEvent::MessageReceived(m) => Some(m.id.clone()),
+            _ => None,
+        })
+        .expect("a MessageReceived event")
+}
+
+/// Every `MessageDeleted` id carried by a step.
+fn deleted_ids(step: &EngineStep) -> Vec<MessageId> {
+    step.events
+        .iter()
+        .filter_map(|e| match e {
+            EngineEvent::MessageDeleted { message, .. } => Some(message.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A message past its lifetime is swept from the log by `tick`, emitting
+/// `MessageDeleted`. (Our OWN message: every peer runs the same sweep over its copy.)
+#[test]
+fn auto_delete_sweeps_expired_message() {
+    let ch = channel();
+    let mut a = node("alice");
+    let mut b = node("bob");
+    found_and_add(&mut a, &mut b, &ch, 1_000);
+
+    // Lives only 1s (sent at wall 10_000 -> expires at 11_000).
+    let sent = a
+        .engine
+        .send_text_with_lifetime(&ch, "self destruct", Some(1_000), 10_000)
+        .expect("send");
+    let id = first_received_id(&sent);
+    assert_eq!(a.engine.history(&ch).expect("history").len(), 1);
+
+    // A tick past both the expiry and the sweep-throttle interval purges it.
+    let step = a.engine.tick(50_000).expect("tick");
+    assert_eq!(deleted_ids(&step), vec![id]);
+    assert!(a.engine.history(&ch).expect("history").is_empty());
+}
+
+/// A `None` (forever) lifetime is never swept, no matter how far the clock runs.
+#[test]
+fn forever_message_is_never_swept() {
+    let ch = channel();
+    let mut a = node("alice");
+    let mut b = node("bob");
+    found_and_add(&mut a, &mut b, &ch, 1_000);
+
+    a.engine
+        .send_text_with_lifetime(&ch, "permanent", None, 10_000)
+        .expect("send");
+    let step = a.engine.tick(10_000_000).expect("tick far future");
+    assert!(deleted_ids(&step).is_empty());
+    assert_eq!(a.engine.history(&ch).expect("history").len(), 1);
+}
+
+/// A message that has already expired by the time it reaches a peer is dropped:
+/// never logged, surfaced, or relayed onward.
+#[test]
+fn expired_inbound_message_is_dropped() {
+    let ch = channel();
+    let mut a = node("alice");
+    let mut b = node("bob");
+    found_and_add(&mut a, &mut b, &ch, 1_000);
+
+    // Sent at wall 5_000, lifetime 1s -> expires at 6_000; reaches B at 10_000.
+    let sent = a
+        .engine
+        .send_text_with_lifetime(&ch, "ephemeral", Some(1_000), 5_000)
+        .expect("send");
+    let got = deliver_all(&sent, &mut b, &a.id, 10_000);
+    assert!(received(&got).is_none());
+    assert!(b.engine.history(&ch).expect("history").is_empty());
+}
+
+/// A message still within its lifetime delivers and logs normally.
+#[test]
+fn message_within_lifetime_is_delivered() {
+    let ch = channel();
+    let mut a = node("alice");
+    let mut b = node("bob");
+    found_and_add(&mut a, &mut b, &ch, 1_000);
+
+    let sent = a
+        .engine
+        .send_text_with_lifetime(&ch, "still good", Some(1_000_000), 5_000)
+        .expect("send");
+    let got = deliver_all(&sent, &mut b, &a.id, 6_000);
+    assert_eq!(received(&got), Some((&a.id, "still good")));
+    assert_eq!(b.engine.history(&ch).expect("history").len(), 1);
 }

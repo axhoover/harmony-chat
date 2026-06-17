@@ -24,8 +24,11 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use harmony_core_types::{ChannelId, IdentityId, Message, MessageId, ProfileRecord};
+use harmony_core_types::{
+    ChannelId, Content, IdentityId, Message, MessageId, ProfileRecord, SendTime,
+};
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
+use serde::Deserialize;
 use thiserror::Error;
 
 /// Errors surfaced at the persistence boundary.
@@ -80,6 +83,13 @@ pub trait MessageLog {
     /// Used when LEAVING a channel (see `Engine::leave_channel`) — the local copy of
     /// the channel's history is deleted; this never touches other peers' logs.
     fn clear_channel(&mut self, channel: &ChannelId) -> Result<(), StoreError>;
+
+    /// Remove every message whose auto-deletion window has elapsed by `now_ms`
+    /// (see [`Message::is_expired`]), across ALL channels, returning the
+    /// `(channel, id)` of each removed message so the caller can surface a deletion
+    /// to the UI. Idempotent: nothing expired is a no-op returning an empty vec.
+    /// One scan; the caller throttles how often it runs.
+    fn delete_expired(&mut self, now_ms: u64) -> Result<Vec<(ChannelId, MessageId)>, StoreError>;
 }
 
 /// Durable per-channel store-and-forward high-water marks for `harmony-relay`.
@@ -212,6 +222,46 @@ fn channel_bounds(channel: &str) -> (Vec<u8>, Vec<u8>) {
     )
 }
 
+// === Stored-message decode + legacy migration ===
+//
+// `Message` gained a trailing `lifetime_ms` field. Postcard is a sequential,
+// non-self-describing format, so a row written before the field lacks it and a
+// straight `Message` decode of those bytes hits EOF. We therefore try the CURRENT
+// layout first (which consumes the trailing field for new rows) and fall back to
+// the PRE-LIFETIME layout (`LegacyMessage`), defaulting `lifetime_ms` to `None`
+// (keep forever). New rows always re-fail the legacy path's "no trailing bytes"
+// expectation, so the order is what makes this unambiguous; never the reverse.
+
+/// The pre-`lifetime_ms` shape of [`Message`], for decoding rows written before
+/// the auto-delete feature. Field order MUST match the old struct exactly.
+#[derive(Deserialize)]
+struct LegacyMessage {
+    id: MessageId,
+    channel: ChannelId,
+    author: IdentityId,
+    time: SendTime,
+    content: Content,
+}
+
+/// Decode a stored message value, transparently upgrading a pre-`lifetime_ms` row
+/// to a `Message` with `lifetime_ms: None`. Current-layout rows decode directly.
+fn decode_message(bytes: &[u8]) -> Result<Message, StoreError> {
+    match postcard::from_bytes::<Message>(bytes) {
+        Ok(message) => Ok(message),
+        Err(_) => {
+            let legacy: LegacyMessage = postcard::from_bytes(bytes).map_err(serialization)?;
+            Ok(Message {
+                id: legacy.id,
+                channel: legacy.channel,
+                author: legacy.author,
+                time: legacy.time,
+                content: legacy.content,
+                lifetime_ms: None,
+            })
+        }
+    }
+}
+
 // === redb-backed store ===
 
 const MESSAGES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("messages");
@@ -290,8 +340,7 @@ impl MessageLog for RedbStore {
             .map_err(backend)?
         {
             let (_key, value) = entry.map_err(backend)?;
-            let message: Message = postcard::from_bytes(value.value()).map_err(serialization)?;
-            out.push(message);
+            out.push(decode_message(value.value())?);
         }
         Ok(out)
     }
@@ -309,7 +358,7 @@ impl MessageLog for RedbStore {
                 .map_err(backend)?
             {
                 let (key, value) = entry.map_err(backend)?;
-                let m: Message = postcard::from_bytes(value.value()).map_err(serialization)?;
+                let m = decode_message(value.value())?;
                 if m.id == *message {
                     victim = Some(key.value().to_vec());
                     break;
@@ -346,6 +395,34 @@ impl MessageLog for RedbStore {
         }
         txn.commit().map_err(backend)?;
         Ok(())
+    }
+
+    fn delete_expired(&mut self, now_ms: u64) -> Result<Vec<(ChannelId, MessageId)>, StoreError> {
+        let txn = self.db.begin_write().map_err(backend)?;
+        let mut removed = Vec::new();
+        {
+            let mut table = txn.open_table(MESSAGES).map_err(backend)?;
+            // Decode every row to evaluate expiry; collect victims (the iterator
+            // borrows the table immutably) before removing.
+            let mut victims: Vec<Vec<u8>> = Vec::new();
+            for entry in table.iter().map_err(backend)? {
+                let (key, value) = entry.map_err(backend)?;
+                let message = decode_message(value.value())?;
+                if message.is_expired(now_ms) {
+                    victims.push(key.value().to_vec());
+                    removed.push((message.channel, message.id));
+                }
+            }
+            for key in &victims {
+                table.remove(key.as_slice()).map_err(backend)?;
+            }
+        }
+        if removed.is_empty() {
+            txn.abort().map_err(backend)?;
+        } else {
+            txn.commit().map_err(backend)?;
+        }
+        Ok(removed)
     }
 }
 
@@ -587,6 +664,19 @@ impl MessageLog for MemoryStore {
             self.messages.remove(&key);
         }
         Ok(())
+    }
+
+    fn delete_expired(&mut self, now_ms: u64) -> Result<Vec<(ChannelId, MessageId)>, StoreError> {
+        let mut removed = Vec::new();
+        self.messages.retain(|_key, message| {
+            if message.is_expired(now_ms) {
+                removed.push((message.channel.clone(), message.id.clone()));
+                false
+            } else {
+                true
+            }
+        });
+        Ok(removed)
     }
 }
 

@@ -19,6 +19,50 @@ pub const DEFAULT_TTL_MS: u64 = 3 * 24 * 60 * 60 * 1000;
 /// Default local message colour (the dark-purple accent).
 pub const DEFAULT_COLOR: &str = "#6D28D9";
 
+// === Message auto-deletion (disappearing messages) ===
+
+const ONE_HOUR_MS: u64 = 60 * 60 * 1000;
+const ONE_DAY_MS: u64 = 24 * ONE_HOUR_MS;
+const ONE_WEEK_MS: u64 = 7 * ONE_DAY_MS;
+const THIRTY_DAYS_MS: u64 = 30 * ONE_DAY_MS;
+const ONE_YEAR_MS: u64 = 365 * ONE_DAY_MS;
+
+/// Default per-message auto-deletion window: 1 year. `None` would mean "forever";
+/// we default to a finite window so messages do not accumulate indefinitely, while
+/// still being long enough not to surprise anyone.
+pub const DEFAULT_MESSAGE_LIFETIME_MS: Option<u64> = Some(ONE_YEAR_MS);
+
+/// The auto-deletion presets offered in Settings: `(option key, human label,
+/// lifetime)`. The key is the stable `<select>` value; order is the dropdown order.
+pub const MESSAGE_LIFETIME_PRESETS: &[(&str, &str, Option<u64>)] = &[
+    ("forever", "Forever", None),
+    ("1h", "1 hour", Some(ONE_HOUR_MS)),
+    ("1d", "1 day", Some(ONE_DAY_MS)),
+    ("1w", "1 week", Some(ONE_WEEK_MS)),
+    ("30d", "30 days", Some(THIRTY_DAYS_MS)),
+    ("1y", "1 year", Some(ONE_YEAR_MS)),
+];
+
+/// The preset `<select>` key for a stored lifetime, or `"1y"` if it matches no
+/// preset (e.g. a hand-edited settings file).
+pub fn lifetime_key(lifetime_ms: Option<u64>) -> &'static str {
+    MESSAGE_LIFETIME_PRESETS
+        .iter()
+        .find(|(_, _, v)| *v == lifetime_ms)
+        .map(|(k, _, _)| *k)
+        .unwrap_or("1y")
+}
+
+/// The lifetime for a preset key, defaulting to [`DEFAULT_MESSAGE_LIFETIME_MS`]
+/// for an unknown key.
+pub fn lifetime_from_key(key: &str) -> Option<u64> {
+    MESSAGE_LIFETIME_PRESETS
+        .iter()
+        .find(|(k, _, _)| *k == key)
+        .map(|(_, _, v)| *v)
+        .unwrap_or(DEFAULT_MESSAGE_LIFETIME_MS)
+}
+
 /// Which palette the UI renders. `System` follows the OS light/dark appearance
 /// live: it maps to a distinct `data-theme="system"` whose CSS variables are
 /// driven by the webview's own `prefers-color-scheme` media query (see
@@ -81,6 +125,10 @@ pub struct Settings {
     pub message_color: String,
     /// Short free-text status, broadcast with our profile (may be empty).
     pub status: String,
+    /// Auto-deletion window applied to OUR sent messages (`None` = keep forever);
+    /// sent with each message so every peer deletes it on the same schedule. See
+    /// [`MESSAGE_LIFETIME_PRESETS`].
+    pub message_lifetime_ms: Option<u64>,
     /// Whether the user's custom stylesheet (stored separately at
     /// [`crate::paths::custom_css_path`]) is layered over the bundled theme. The CSS
     /// text itself is NOT kept here — only this on/off switch.
@@ -100,6 +148,7 @@ impl Default for Settings {
             display_name: String::new(),
             message_color: DEFAULT_COLOR.to_string(),
             status: String::new(),
+            message_lifetime_ms: DEFAULT_MESSAGE_LIFETIME_MS,
             custom_css_enabled: false,
             channel_order: Vec::new(),
         }
@@ -204,6 +253,7 @@ mod tests {
             display_name: "alice".to_string(),
             message_color: "#abcdef".to_string(),
             status: "away".to_string(),
+            message_lifetime_ms: Some(86_400_000),
             custom_css_enabled: true,
             channel_order: vec!["general".to_string(), "random".to_string()],
         };

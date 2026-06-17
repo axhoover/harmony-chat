@@ -1385,9 +1385,15 @@ fn Composer(channel: ChannelId) -> Element {
         let Some(channel) = ui.selected.peek().clone() else {
             return;
         };
+        // Apply the user's auto-deletion preference to every message they send.
+        let lifetime = ui.settings.peek().message_lifetime_ms;
         draft.set(String::new());
         spawn(async move {
-            if let Err(e) = session.handle.send_text(channel, text).await {
+            if let Err(e) = session
+                .handle
+                .send_text_with_lifetime(channel, text, lifetime)
+                .await
+            {
                 tracing::warn!("send failed: {e}");
             }
         });
@@ -1833,6 +1839,25 @@ fn SettingsPanel() -> Element {
                                 });
                             }
                         },
+                    }
+                }
+                div { class: "settings-row",
+                    label {
+                        "Auto-delete my messages"
+                        div { class: "settings-hint",
+                            "Messages you send disappear for everyone after this long. The choice rides with each message."
+                        }
+                    }
+                    select {
+                        value: crate::settings::lifetime_key(settings.message_lifetime_ms),
+                        onchange: move |e| {
+                            let mut next = ui.settings.peek().clone();
+                            next.message_lifetime_ms = crate::settings::lifetime_from_key(&e.value());
+                            apply.call(next);
+                        },
+                        for (key , label , _) in crate::settings::MESSAGE_LIFETIME_PRESETS {
+                            option { value: "{key}", "{label}" }
+                        }
                     }
                 }
             }
@@ -2369,6 +2394,7 @@ mod tests {
                 wall_clock_ms: wall_ms,
             },
             content: Content::Text(text.to_string()),
+            lifetime_ms: None,
         }
     }
 

@@ -355,6 +355,13 @@ const PRESENCE_STALE_MS: u64 = 11 * 60_000;
 /// long gone); only fresh traffic implies the sender is here now.
 const RECENT_MESSAGE_MS: u64 = 5 * 60_000;
 
+/// Minimum gap (ms) between auto-deletion sweeps of the message log in
+/// [`Engine::tick`]. The host ticks far more often than this; the sweep is an
+/// O(log size) scan, so we throttle it. Bounds how long an expired message can
+/// linger past its deadline before it is purged (the display path filters expired
+/// messages immediately regardless).
+const EXPIRY_SWEEP_INTERVAL_MS: u64 = 30_000;
+
 /// Per-channel behind-detection bookkeeping: the highest target epoch we have
 /// already issued a catch-up for, and when. Drives the idempotent / rate-limited
 /// re-issue rule (see [`Engine::should_flag_behind`]).
@@ -439,6 +446,9 @@ pub struct Engine<S> {
     /// ephemeral: a restart starts empty and re-learns presence from live beats.
     /// Never persisted, never buffered for catch-up (see [`PresenceBeat`]).
     presence: HashMap<ChannelId, HashMap<IdentityId, PresenceState>>,
+    /// `now_ms` of the last auto-deletion sweep, so [`Engine::tick`] throttles it
+    /// to [`EXPIRY_SWEEP_INTERVAL_MS`] rather than scanning the log every tick.
+    last_expiry_sweep_ms: u64,
     config: EngineConfig,
 }
 
@@ -495,6 +505,7 @@ where
             available_avatars: HashSet::new(),
             avatar_owners: HashMap::new(),
             presence: HashMap::new(),
+            last_expiry_sweep_ms: 0,
             config,
         })
     }
@@ -790,13 +801,28 @@ where
         Ok(broadcast_live(channel, &commit))
     }
 
-    /// Send text to a channel: tick Lamport, build a content-addressed
-    /// [`Message`], encrypt it, LOCAL-ECHO it into our own log, buffer it for
-    /// store-and-forward, and emit the live [`Outbound`].
+    /// Send text to a channel, kept forever (no auto-deletion). Shorthand for
+    /// [`Self::send_text_with_lifetime`] with `lifetime_ms = None`.
     pub fn send_text(
         &mut self,
         channel: &ChannelId,
         text: &str,
+        now_ms: u64,
+    ) -> Result<EngineStep, EngineError> {
+        self.send_text_with_lifetime(channel, text, None, now_ms)
+    }
+
+    /// Send text to a channel with an author-chosen auto-deletion window: tick
+    /// Lamport, build a content-addressed [`Message`] stamped with `lifetime_ms`
+    /// (`None` = keep forever), encrypt it, LOCAL-ECHO it into our own log, buffer
+    /// it for store-and-forward, and emit the live [`Outbound`]. Every peer (and we
+    /// ourselves) deletes the message once the window elapses — see the
+    /// [`Engine::tick`] expiry sweep and the receive-path expiry drop.
+    pub fn send_text_with_lifetime(
+        &mut self,
+        channel: &ChannelId,
+        text: &str,
+        lifetime_ms: Option<u64>,
         now_ms: u64,
     ) -> Result<EngineStep, EngineError> {
         // Don't tick the clock for a channel we cannot send to.
@@ -815,6 +841,7 @@ where
                 wall_clock_ms: now_ms,
             },
             content,
+            lifetime_ms,
         };
 
         let plaintext = encode_payload(&AppPayload::Chat(message.clone()))?;
@@ -1208,6 +1235,20 @@ where
                 online: false,
             });
         }
+
+        // Sweep auto-deleted (expired) messages from the durable log, throttled so
+        // we do not scan every tick. Each removed message surfaces as a
+        // `MessageDeleted` so the UI drops it from the feed. This deletes OUR copy
+        // (and every peer runs the same sweep over its own copy); there is no
+        // retraction protocol — expiry converges because every peer holds the same
+        // author-stamped lifetime.
+        if now_ms.saturating_sub(self.last_expiry_sweep_ms) >= EXPIRY_SWEEP_INTERVAL_MS {
+            self.last_expiry_sweep_ms = now_ms;
+            for (channel, message) in self.store.delete_expired(now_ms)? {
+                step.events
+                    .push(EngineEvent::MessageDeleted { channel, message });
+            }
+        }
         Ok(step)
     }
 
@@ -1402,6 +1443,13 @@ where
                                     message.author, sender
                                 ),
                             });
+                            return Ok(());
+                        }
+                        // Already past its auto-deletion window on arrival (a live
+                        // frame whose lifetime elapsed before it reached us, or a
+                        // catch-up replay of an expired message): never log, surface,
+                        // or relay it onward. The sender ratchet already advanced above.
+                        if message.is_expired(now_ms) {
                             return Ok(());
                         }
                         self.store.append(message.clone())?;

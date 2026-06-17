@@ -460,6 +460,8 @@ enum Command {
     SendText {
         channel: ChannelId,
         text: String,
+        /// Author-chosen auto-deletion window (`None` = keep forever).
+        lifetime_ms: Option<u64>,
         reply: oneshot::Sender<Result<(), RunnerError>>,
     },
     AddMember {
@@ -678,11 +680,24 @@ impl RunnerHandle {
             .await?
     }
 
-    /// Send text to a channel.
+    /// Send text to a channel, kept forever (no auto-deletion).
     pub async fn send_text(&self, channel: ChannelId, text: String) -> Result<(), RunnerError> {
+        self.send_text_with_lifetime(channel, text, None).await
+    }
+
+    /// Send text with an author-chosen auto-deletion window (`lifetime_ms`): every
+    /// peer (and we ourselves) deletes the message once the window elapses. `None`
+    /// keeps it forever. The cap/validation is none beyond what the engine applies.
+    pub async fn send_text_with_lifetime(
+        &self,
+        channel: ChannelId,
+        text: String,
+        lifetime_ms: Option<u64>,
+    ) -> Result<(), RunnerError> {
         self.request(|reply| Command::SendText {
             channel,
             text,
+            lifetime_ms,
             reply,
         })
         .await?
@@ -1163,10 +1178,12 @@ impl LoopState {
             Command::SendText {
                 channel,
                 text,
+                lifetime_ms,
                 reply,
             } => {
                 let now = now_ms();
-                let result = match engine.send_text(&channel, &text, now) {
+                let result = match engine.send_text_with_lifetime(&channel, &text, lifetime_ms, now)
+                {
                     Ok(step) => {
                         // A sent message announces our liveness, so it defers the
                         // next periodic heartbeat on this channel.
@@ -1217,7 +1234,16 @@ impl LoopState {
                 let _ = reply.send(result);
             }
             Command::History { channel, reply } => {
-                let _ = reply.send(engine.history(&channel).map_err(RunnerError::Engine));
+                // Filter out already-expired messages for display: the engine's
+                // durable sweep is throttled, so a message past its lifetime may
+                // still be in the log between sweeps — never show it.
+                let now = now_ms();
+                let history = engine.history(&channel).map(|msgs| {
+                    msgs.into_iter()
+                        .filter(|m| !m.is_expired(now))
+                        .collect::<Vec<_>>()
+                });
+                let _ = reply.send(history.map_err(RunnerError::Engine));
             }
             Command::Epoch { channel, reply } => {
                 let _ = reply.send(engine.epoch(&channel));

@@ -77,6 +77,13 @@ pub enum Content {
 }
 
 /// A message as it lives in the local log, after decryption.
+///
+/// `lifetime_ms` is the author-chosen auto-deletion window (disappearing
+/// messages): `None` means keep forever, `Some(ms)` means every peer deletes this
+/// message once `ms` have elapsed since [`SendTime::wall_clock_ms`]. It is NOT part
+/// of the content-addressed [`MessageId`] (which hashes only author/channel/logical
+/// /content), so a message's identity does not depend on its lifetime; only its
+/// author can send it (author == MLS sender), so no one else can re-stamp it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Message {
     pub id: MessageId,
@@ -84,6 +91,27 @@ pub struct Message {
     pub author: IdentityId,
     pub time: SendTime,
     pub content: Content,
+    /// Auto-deletion window in ms since [`SendTime::wall_clock_ms`]; `None` = keep
+    /// forever. MUST stay the LAST field so its postcard encoding only appends to
+    /// the pre-lifetime layout (see the store's legacy-decode migration).
+    pub lifetime_ms: Option<u64>,
+}
+
+impl Message {
+    /// The wall-clock ms at which this message auto-deletes, or `None` if it is
+    /// kept forever. Saturating so a huge lifetime never overflows.
+    pub fn expires_at(&self) -> Option<u64> {
+        self.lifetime_ms
+            .map(|ms| self.time.wall_clock_ms.saturating_add(ms))
+    }
+
+    /// Whether this message's auto-deletion window has elapsed by `now_ms`. A
+    /// `None` (forever) lifetime never expires. Expiry is evaluated against each
+    /// peer's own clock using the author's stamp + lifetime; clock skew shifts it
+    /// by the skew, negligible at the hour/day/year granularity this feature uses.
+    pub fn is_expired(&self, now_ms: u64) -> bool {
+        matches!(self.expires_at(), Some(at) if now_ms >= at)
+    }
 }
 
 /// Content-addressed message id (e.g. BLAKE3 of the canonical encoding).
