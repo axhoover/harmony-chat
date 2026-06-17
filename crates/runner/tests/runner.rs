@@ -34,6 +34,7 @@ fn engine_config() -> EngineConfig {
         settle_window_ms: 50,
         ttl_ms: 600_000,
         relay_enabled: true,
+        ..EngineConfig::default()
     }
 }
 

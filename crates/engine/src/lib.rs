@@ -37,7 +37,7 @@
 //! single-concurrent-commit + no-suppression scope (see CLAUDE.md); deciding the
 //! window from real network timing is async-runner policy, the next milestone.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use harmony_core_types::{
     AppPayload, AvatarRef, ChannelId, Content, FileRef, IdentityId, Message, MessageId,
@@ -48,6 +48,24 @@ use harmony_crypto::{
     PendingMember, SignatureKeyPair,
 };
 use harmony_identity::{verify_profile, Keystore};
+// The MLS-exporter -> SFrame `base_key` bridge (`harmony-media-keys`) + the real
+// SFrame AEAD (`harmony-media-sframe`). The engine derives each epoch's `base_key`
+// into an engine-owned `SframeProtector` and recomputes the §5.2 KIDs from live
+// leaf indices. `CipherSuite` is re-exported below for `EngineConfig`.
+use harmony_media_keys::{
+    derive_base_key, mls_kid, MediaKeysError, MlsBaseKeyProvider, MlsEpochExporter,
+};
+use harmony_media_sframe::{CipherSuite, Kid, SframeProtector};
+
+/// The SFrame cipher suite selector for media calls, re-exported so a host can name
+/// it when overriding [`EngineConfig::call_cipher_suite`].
+pub use harmony_media_sframe::CipherSuite as CallCipherSuite;
+
+// In-crate unit tests for the engine-side SFrame call-key wiring. They live HERE
+// (not in `tests/engine.rs`) because the dormant `call_keys` read surface is
+// `pub(crate)` — an external integration-test crate cannot name it.
+#[cfg(test)]
+mod call_keys_tests;
 use harmony_ordering::LamportClock;
 use harmony_relay::{
     decode_frame, frame_live, frame_relay, resolve_epoch, FrameKind, InboundFrame, Outcome, Relay,
@@ -70,6 +88,16 @@ pub struct EngineConfig {
     /// Whether this peer buffers & serves replays for others (it still tracks its
     /// own catch-up cursor either way). See [`Relay::relay_enabled`].
     pub relay_enabled: bool,
+    /// The SFrame cipher suite used to key media calls (RFC 9605 §4.5). It is NOT
+    /// carried on the wire (SFrame decrypt takes the suite as a parameter), so it
+    /// MUST be identical across every peer in a call. Drives the exported `base_key`
+    /// length ([`CipherSuite::nk`]). Default: `AES_128_GCM_SHA256_128` (0x0004).
+    pub call_cipher_suite: CipherSuite,
+    /// The epoch reorder-window width `E` (bits) of the RFC 9605 §5.2 KID structure
+    /// (`epoch mod 2^E` is folded into every KID). Because it shapes the on-wire KID
+    /// it MUST be identical across every peer in a call. Also bounds how many recent
+    /// epochs' base keys the provider caches (`2^E`). Default: 8 (a 256-epoch window).
+    pub call_epoch_bits: u32,
 }
 
 impl Default for EngineConfig {
@@ -79,6 +107,9 @@ impl Default for EngineConfig {
             settle_window_ms: 30_000,
             ttl_ms: DEFAULT_TTL_MS,
             relay_enabled: true,
+            // RFC 9605 §4.5 default suite; a per-deployment constant (see field doc).
+            call_cipher_suite: CipherSuite::Aes128GcmSha256Tag128,
+            call_epoch_bits: 8,
         }
     }
 }
@@ -340,6 +371,8 @@ pub enum EngineError {
     Store(#[from] StoreError),
     #[error("commit-conflict resolution failed: {0}")]
     Resolver(#[from] RelayError),
+    #[error("media key bridge error: {0}")]
+    MediaKeys(#[from] MediaKeysError),
     #[error("store-and-forward error: {0}")]
     StoreForward(#[from] StoreForwardError),
     #[error("transport frame error: {0}")]
@@ -433,10 +466,99 @@ struct PendingCommit {
     welcome: Option<Vec<u8>>,
 }
 
-/// An active membership in a channel, plus any commit we have in flight for it.
+/// An active membership in a channel, plus any commit we have in flight for it and
+/// its SFrame call-key state (derived from the MLS key schedule; dormant until the
+/// media-frame milestone — see [`CallKeys`]).
 struct ActiveChannel {
     group: ChannelGroup,
     pending: Option<PendingCommit>,
+    /// Per-channel SFrame call keys, kept current with the MLS epoch. Built when the
+    /// channel becomes active and re-derived at every epoch-establishing transition.
+    call_keys: CallKeys,
+}
+
+/// Per-channel SFrame call-key state, bridged from the MLS key schedule (RFC 9605
+/// §5.2 via `harmony-media-keys`). The engine OWNS the [`SframeProtector`] (its
+/// per-`(epoch, kid)` send counter and its `MlsBaseKeyProvider` base-key cache live
+/// here for the channel's whole life), and recomputes the local + per-member KIDs
+/// from live leaf indices on each epoch advance.
+///
+/// DORMANT this milestone: keys are derived and kept current, but NO media frames
+/// move and nothing consumes them in non-test code yet — the carrier (datagram
+/// transport + `media-core` integration) is the next milestone (DEFERRED.md). The
+/// dormant read surface is [`Engine::call_keys`].
+struct CallKeys {
+    /// The call cipher suite ([`EngineConfig::call_cipher_suite`]); sizes the
+    /// exported `base_key` and the protector's AEAD.
+    suite: CipherSuite,
+    /// The §5.2 epoch reorder-window width ([`EngineConfig::call_epoch_bits`]); folded
+    /// into every KID and bounds the provider's epoch cache.
+    e_bits: u32,
+    /// The engine-owned protector: persistent send-CTR + the owned base-key provider
+    /// we push each new epoch's `base_key` into via `provider_mut().insert_epoch`.
+    protector: SframeProtector<MlsBaseKeyProvider>,
+    /// Our own KID at the current epoch — what the future frame path will `protect`
+    /// outbound media with. Only read by the dormant [`Engine::call_keys`] accessor.
+    #[allow(dead_code)]
+    local_kid: Kid,
+    /// Each current member's expected KID at the current epoch — what the future
+    /// frame path will pass as `sender_kid` to `unprotect` (the RFC §7.2 binding
+    /// check). Includes ourselves (harmless; `peer_kids[me] == local_kid`).
+    peer_kids: BTreeMap<IdentityId, Kid>,
+}
+
+impl CallKeys {
+    /// A fresh call-key state for `suite`/`e_bits` with no base keys yet — the caller
+    /// runs [`derive_call_keys`] for the initial epoch immediately after.
+    fn new(suite: CipherSuite, e_bits: u32) -> Self {
+        Self {
+            suite,
+            e_bits,
+            protector: SframeProtector::new(suite, MlsBaseKeyProvider::new(suite, e_bits)),
+            local_kid: Kid(0),
+            peer_kids: BTreeMap::new(),
+        }
+    }
+}
+
+/// (Re)derive a channel's SFrame call keys for the group's CURRENT MLS epoch and
+/// refresh the local + per-member KIDs from live leaf indices (RFC 9605 §5.2). Run
+/// at every epoch-establishing transition (create / join / own-commit finalize /
+/// foreign-commit apply / restart revival).
+///
+/// Idempotent at a stable epoch: re-inserting the same epoch's (byte-identical)
+/// `base_key` is a no-op `Ok` in the provider; the KIDs recompute to the same values.
+/// Leaf indices are stable across epochs — only each KID's epoch field changes.
+///
+/// PURE w.r.t. the message plane: it reads the group and mutates only `call_keys`,
+/// never the store / relay / clock. A derivation failure (an inactive group, the
+/// nonce-safety redefine-guard, a KID-field overflow) bubbles as a typed
+/// [`EngineError`]; the caller decides whether to surface it (it never corrupts
+/// message-plane state, which is already committed by the time this runs).
+fn derive_call_keys(group: &ChannelGroup, call_keys: &mut CallKeys) -> Result<(), EngineError> {
+    let epoch = group.current_epoch();
+    // §5.2 base_key = MLS-Exporter("SFrame 1.0 Base Key", "", AEAD.Nk). The SFrame
+    // label lives entirely in `harmony-media-keys`; the engine never names it.
+    let base_key = derive_base_key(&MlsEpochExporter::new(group), call_keys.suite)?;
+    // Push it into the owned provider; the provider's passive nonce-safety guard
+    // refuses to redefine an epoch's base_key with different bytes.
+    call_keys
+        .protector
+        .provider_mut()
+        .insert_epoch(epoch, base_key)?;
+
+    // Recompute KIDs from live membership. `group_size` sizes the §5.2 sender-index
+    // field; `context` is 0 (one logical stream per sender this milestone).
+    let gsize = group.group_size();
+    call_keys.local_kid = mls_kid(group.own_leaf_index(), epoch, 0, gsize, call_keys.e_bits)?;
+    call_keys.peer_kids.clear();
+    for member in group.members() {
+        if let Some(leaf) = group.leaf_index_of(&member) {
+            let kid = mls_kid(leaf, epoch, 0, gsize, call_keys.e_bits)?;
+            call_keys.peer_kids.insert(member, kid);
+        }
+    }
+    Ok(())
 }
 
 /// Per-channel state: either we have published a KeyPackage and await a Welcome,
@@ -521,11 +643,21 @@ where
             for message in store.history(&channel)? {
                 clock.observe(message.time.logical);
             }
+            // Derive call keys for the revived epoch. Best-effort: there is no
+            // `EngineStep` to surface a Warning into during construction, and the
+            // state is dormant, so a failure simply leaves this channel's keys to be
+            // (re)derived at the next epoch advance. NOTE: resuming a persisted group
+            // and sending media at the SAME epoch would replay CTR=0 under the same
+            // base_key — the runner MUST force an epoch advance before any media send
+            // on restart (the ACTIVE nonce-safety half, DEFERRED.md #51).
+            let mut call_keys = CallKeys::new(config.call_cipher_suite, config.call_epoch_bits);
+            let _ = derive_call_keys(&group, &mut call_keys);
             channels.insert(
                 channel,
                 ChannelEntry::Active(Box::new(ActiveChannel {
                     group,
                     pending: None,
+                    call_keys,
                 })),
             );
         }
@@ -569,6 +701,37 @@ where
     pub fn epoch(&self, channel: &ChannelId) -> Option<u64> {
         match self.channels.get(channel) {
             Some(ChannelEntry::Active(a)) => Some(a.group.epoch()),
+            _ => None,
+        }
+    }
+
+    /// DORMANT read surface for the future media-frame milestone: the engine-owned
+    /// SFrame protector (persistent send-CTR + the per-epoch `base_key` cache), our
+    /// local KID, and the per-member expected-KID map at the channel's current MLS
+    /// epoch — or `None` if `channel` is not active.
+    ///
+    /// The frame milestone will `protect` outbound media with `local_kid` and
+    /// `unprotect` inbound media passing `peer_kids[sender]` as the expected
+    /// `sender_kid` (the RFC 9605 §7.2 binding check). `pub(crate)` for now — no
+    /// non-test caller exists yet (hence `#[allow(dead_code)]`); widen when the
+    /// carrier is built (DEFERRED.md). Returning a borrow of the engine-owned
+    /// provider (not an `Arc`/owned copy) is what keeps `BaseKeyProvider::base_key`'s
+    /// `-> Option<&[u8]>` signature clean (DEFERRED.md #52, resolved engine-side).
+    #[allow(dead_code)]
+    pub(crate) fn call_keys(
+        &self,
+        channel: &ChannelId,
+    ) -> Option<(
+        &SframeProtector<MlsBaseKeyProvider>,
+        Kid,
+        &BTreeMap<IdentityId, Kid>,
+    )> {
+        match self.channels.get(channel) {
+            Some(ChannelEntry::Active(a)) => Some((
+                &a.call_keys.protector,
+                a.call_keys.local_kid,
+                &a.call_keys.peer_kids,
+            )),
             _ => None,
         }
     }
@@ -697,11 +860,17 @@ where
             ChannelEntry::Active(Box::new(ActiveChannel {
                 group,
                 pending: None,
+                call_keys: CallKeys::new(
+                    self.config.call_cipher_suite,
+                    self.config.call_epoch_bits,
+                ),
             })),
         );
         let mut step = EngineStep::default();
         step.events
             .push(EngineEvent::ChannelJoined(channel.clone()));
+        // Derive call keys for the initial (sole-member) epoch.
+        self.refresh_call_keys(channel, &mut step);
         // No announce here: the founder is the sole member, so there is no one to
         // tell, and a frame encrypted at this epoch is undecryptable by any future
         // joiner anyway. Our profile propagates via `set_profile` and the
@@ -755,11 +924,17 @@ where
             ChannelEntry::Active(Box::new(ActiveChannel {
                 group,
                 pending: None,
+                call_keys: CallKeys::new(
+                    self.config.call_cipher_suite,
+                    self.config.call_epoch_bits,
+                ),
             })),
         );
         let mut step = EngineStep::default();
         step.events
             .push(EngineEvent::ChannelJoined(channel.clone()));
+        // Derive call keys for the just-joined epoch (membership now includes us).
+        self.refresh_call_keys(channel, &mut step);
         self.push_catch_up_request(channel, &mut step)?;
         // Announce-on-join: tell the channel who we are (no-op until a profile is
         // set). Buffered for store-and-forward so a LATER joiner can pull it from
@@ -1752,6 +1927,9 @@ where
                 self.relay
                     .observe(channel, &committer, now_ms, FrameKind::Commit, mls);
                 self.persist_group(channel)?;
+                // Epoch advanced (foreign commit applied): re-key the call plane and
+                // recompute KIDs from the new membership.
+                self.refresh_call_keys(channel, step);
                 step.events.push(EngineEvent::MembershipChanged {
                     channel: channel.clone(),
                 });
@@ -1771,6 +1949,8 @@ where
                 self.relay
                     .observe(channel, &self.me, now_ms, FrameKind::Commit, commit_bytes);
                 self.persist_group(channel)?;
+                // Epoch advanced (our commit won): re-key the call plane.
+                self.refresh_call_keys(channel, step);
                 step.events.push(EngineEvent::CommitFinalized {
                     channel: channel.clone(),
                 });
@@ -1792,6 +1972,9 @@ where
                 self.relay
                     .observe(channel, &committer, now_ms, FrameKind::Commit, mls);
                 self.persist_group(channel)?;
+                // Epoch advanced (to the winner, though our commit lost): re-key the
+                // call plane so we hold the new epoch's base_key + KIDs too.
+                self.refresh_call_keys(channel, step);
                 step.events.push(EngineEvent::CommitRejected {
                     channel: channel.clone(),
                     intent,
@@ -1829,6 +2012,8 @@ where
         self.relay
             .observe(channel, &self.me, now_ms, FrameKind::Commit, commit_bytes);
         self.persist_group(channel)?;
+        // Epoch advanced (uncontested commit finalized): re-key the call plane.
+        self.refresh_call_keys(channel, step);
         step.events.push(EngineEvent::CommitFinalized {
             channel: channel.clone(),
         });
@@ -1846,6 +2031,23 @@ where
         // member) can decrypt them.
         self.flush_pending_sends(channel, now_ms, step)?;
         Ok(())
+    }
+
+    /// (Re)derive `channel`'s SFrame call keys for the current MLS epoch (see
+    /// [`derive_call_keys`]). BEST-EFFORT: a derivation failure is surfaced as an
+    /// [`EngineEvent::Warning`] and otherwise ignored — the message plane is the
+    /// source of truth and its state is already committed by the time this runs, so a
+    /// dormant-call-key hiccup must never abort `handle_inbound` / `tick` / a channel
+    /// op. A no-op for a non-active channel. Disjoint field borrows let us read
+    /// `a.group` while mutating `a.call_keys`.
+    fn refresh_call_keys(&mut self, channel: &ChannelId, step: &mut EngineStep) {
+        if let Some(ChannelEntry::Active(a)) = self.channels.get_mut(channel) {
+            if let Err(e) = derive_call_keys(&a.group, &mut a.call_keys) {
+                step.events.push(EngineEvent::Warning(format!(
+                    "SFrame call-key derivation failed for channel {channel:?}: {e}"
+                )));
+            }
+        }
     }
 
     /// Snapshot a channel's MLS group state and persist it durably.

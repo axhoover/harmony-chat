@@ -24,6 +24,8 @@ fn config() -> EngineConfig {
         settle_window_ms: 1_000,
         ttl_ms: 60_000,
         relay_enabled: true,
+        // Call-key fields keep their documented defaults (GCM-128, E=8).
+        ..EngineConfig::default()
     }
 }
 

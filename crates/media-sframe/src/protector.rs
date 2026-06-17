@@ -80,6 +80,28 @@ impl<K: BaseKeyProvider> SframeProtector<K> {
         self.suite
     }
 
+    /// Shared access to the injected base-key provider (introspection / tests).
+    pub fn provider(&self) -> &K {
+        &self.keys
+    }
+
+    /// Mutable access to the injected base-key provider, so a shell that OWNS the
+    /// provider (e.g. the engine's per-channel call-key state) can push new-epoch
+    /// base keys into it as the MLS epoch advances.
+    ///
+    /// This is the engine-owned-provider seam (DEFERRED.md #52): the handoff sketched
+    /// a `SframeProtector<MlsBaseKeyProvider>::insert_epoch` passthrough, but that
+    /// concrete-type method would force `harmony-media-sframe` to name
+    /// `MlsBaseKeyProvider` and thus depend on `harmony-media-keys` — a dependency
+    /// CYCLE (media-keys already depends on media-sframe). A generic `provider_mut`
+    /// keeps this crate provider-agnostic and OpenMLS/media-keys-free; the caller
+    /// (which depends on both) does `protector.provider_mut().insert_epoch(..)`,
+    /// preserving the provider's own nonce-safety redefine-guard. The send-side CTR
+    /// state in [`Self::enc_ctr`] is independent and untouched here.
+    pub fn provider_mut(&mut self) -> &mut K {
+        &mut self.keys
+    }
+
     /// Typed SFrame seal: look up the base key, take the next CTR for `(epoch,
     /// kid)`, and encrypt with empty metadata. The full SFrame ciphertext
     /// (`header ++ ciphertext`) is returned.

@@ -312,6 +312,85 @@ panic-family denies; no async, no network; secret material is `Zeroizing` end to
   normal (non-ignored) test; `openmls` is a TEST-ONLY dev-dependency of `media-keys` (the
   production surface keeps OpenMLS out of the crate).
 
+## Engine-side call-key wiring (`harmony-engine`, milestone `engine-call-keys`)
+Wires the MLS key schedule into per-channel SFrame call-key state, ENGINE-SIDE. On
+every epoch-establishing transition the engine derives the epoch `base_key` (RFC 9605
+§5.2) into an engine-OWNED `SframeProtector` and recomputes the local KID + per-peer
+expected-KID map from live leaf indices. **NO media frames move yet** — this is the
+"keys are ready, carrier not yet built" end state. The runner is UNCHANGED; the
+runner<->engine boundary is untouched. The engine now depends on `harmony-media-keys`
++ `harmony-media-sframe` (it already depended on `harmony-crypto`); NO OpenMLS type
+crosses the engine's public surface (Part A already guarantees this via opaque bytes),
+and the only NEW public surface is two `EngineConfig` fields.
+
+- **Per-channel call-key state (`CallKeys`, a field on the private `ActiveChannel`).**
+  Holds `suite: CipherSuite`, `e_bits: u32`, `protector: SframeProtector<MlsBaseKeyProvider>`
+  (the engine OWNS it — its per-`(epoch,kid)` send CTR and its base-key cache live for
+  the channel's whole life), `local_kid: Kid` (for the future `protect`), and
+  `peer_kids: BTreeMap<IdentityId, Kid>` (each member's expected KID for the future
+  `unprotect` §7.2 binding check; INCLUDES self, harmless). Built (empty) when a channel
+  becomes active, then derived for the initial epoch. DROPPED entirely on
+  `leave_channel` (no stale keys). DORMANT this milestone: derived + kept current, but
+  nothing in non-test code consumes it.
+
+- **Config constants (in `EngineConfig`; MUST be identical across all peers).**
+  `call_cipher_suite: CipherSuite` (default `Aes128GcmSha256Tag128` = 0x0004; NOT on the
+  wire, so a per-deployment constant; sizes the exported `base_key` via `nk()`) and
+  `call_epoch_bits: u32` (the §5.2 epoch reorder-window width `E`, default 8 => a
+  256-epoch window; folded into every KID so it shapes the wire). `context` is always 0
+  (one logical stream per sender; per-track `context` is DEFERRED #54). `CipherSuite` is
+  re-exported from the engine as `CallCipherSuite`.
+
+- **Derivation hook points (the `derive_call_keys` free fn, run at EVERY epoch advance).**
+  `current_epoch` -> `base_key = derive_base_key(MlsEpochExporter::new(group), suite)`
+  (the SFrame label lives in `media-keys`, never the engine) -> `provider_mut().insert_epoch`
+  -> recompute `local_kid = mls_kid(own_leaf_index, epoch, 0, group_size, e_bits)` and
+  `peer_kids` from `members()`/`leaf_index_of`. Called from: `create_channel`,
+  `join_from_welcome`, `Engine::new` revival (restart), and in `process_live` /
+  `finalize_pending` for `LiveAction::Applied` (foreign commit), `::Won` + uncontested
+  finalize (own commit), and `::Lost` (epoch still advanced to the winner). Wrapped by
+  the `refresh_call_keys(&mut self, …)` helper, which is **BEST-EFFORT**: a derivation
+  failure surfaces as an `EngineEvent::Warning` and NEVER aborts the message-plane path
+  (its state is already committed) — leaf indices are stable across epochs, so only each
+  KID's epoch field changes. `Engine::new` derives best-effort with no step to warn into
+  (dormant; re-derives on the next advance). Derivation errors are the typed
+  `EngineError::MediaKeys(#[from] MediaKeysError)`. App frames advance only the ratchet,
+  not the epoch — they do NOT re-key.
+
+- **Dormant read surface.** `pub(crate) fn call_keys(&self, channel) ->
+  Option<(&SframeProtector<MlsBaseKeyProvider>, Kid /*local*/, &BTreeMap<IdentityId, Kid>)>`
+  (`#[allow(dead_code)]` — no non-test caller yet). The frame milestone widens it. Tests
+  for it are IN-CRATE (`src/call_keys_tests.rs`) because `pub(crate)` is unreachable from
+  the `tests/` integration crate.
+
+- **media-sframe additive (no OpenMLS/media-keys dep added).** `SframeProtector<K>` gained
+  generic `provider(&self) -> &K` / `provider_mut(&mut self) -> &mut K`. This RESOLVES
+  DEFERRED #52 engine-side: the handoff sketched a `SframeProtector<MlsBaseKeyProvider>::
+  insert_epoch` passthrough, but a concrete-type method would force `media-sframe` to name
+  `MlsBaseKeyProvider` => a dependency CYCLE (media-keys already depends on media-sframe).
+  The generic `provider_mut` keeps `media-sframe` provider-agnostic; the engine (which
+  depends on both) does `protector.provider_mut().insert_epoch(epoch, base_key)`,
+  preserving the provider's passive nonce-safety redefine-guard. `protect`/`unprotect`
+  stay on `&self` (interior-mut CTR) — the engine OWNS the provider, so
+  `BaseKeyProvider::base_key`'s `-> Option<&[u8]>` borrow stays clean; NO `Arc<RwLock>`.
+
+- **NONCE-SAFETY: only the PASSIVE half is here.** The provider still refuses to redefine
+  an epoch's `base_key` with different bytes. The ACTIVE half — forcing an MLS epoch
+  advance so CTR=0 only ever rides a FRESH key — belongs to the FRAME milestone and MUST
+  be wired to PROCESS RESTART / state reload, **NOT** transient reconnect (a reconnect
+  leaves the running protector's in-memory CTR intact, so `Internal::ConnectivityUp` is
+  the WRONG hook). See DEFERRED.md #51.
+
+- **Tests (11, in-crate, deterministic + offline; non-ignored despite real-MLS RNG).**
+  Initial epoch (base_key len == `nk`, `local_kid`); own commit advances + re-keys, prior
+  epoch retained; membership add maps `peer_kids` + the binding invariant
+  (`A.peer_kids[B] == B.local_kid`); foreign-commit convergence to a byte-identical
+  `base_key`; cross-member round-trip both directions; binding rejection (wrong/stale
+  sender_kid); window eviction (`E=2`) -> evicted-epoch decrypt is `MissingBaseKey`;
+  `leave_channel` drops state; suite-length (GCM-128 -> 16, CTR-HMAC -> 48; asserted on
+  the cached length since `FakeExporter` is private to `media-keys`); public-surface
+  boundary; KID-layout determinism.
+
 ## Markdown + emoji rendering (`harmony-app`, DISPLAY-ONLY)
 A pure VIEW-TIME feature. **Zero protocol change:** messages stay on the wire as
 plain `Content::Text`; we reinterpret that text only when rendering.

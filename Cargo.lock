@@ -2870,12 +2870,15 @@ dependencies = [
  "harmony-core-types",
  "harmony-crypto",
  "harmony-identity",
+ "harmony-media-keys",
+ "harmony-media-sframe",
  "harmony-ordering",
  "harmony-relay",
  "harmony-store",
  "postcard",
  "tempfile",
  "thiserror 2.0.18",
+ "zeroize",
 ]
 
 [[package]]

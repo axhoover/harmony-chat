@@ -213,27 +213,35 @@ The bridge derives the per-epoch SFrame `base_key` from the MLS exporter, implem
 PURE/offline library: it does not own the live group, advance epochs, or move bytes.
 These are the wiring/hardening pieces deliberately left to later milestones:
 
-51. **RUNNER must advance the MLS epoch BEFORE sending media on any restart / reconnect /
-    state reload — the ACTIVE half of the nonce-safety invariant.** `media-keys` enforces
-    only the PASSIVE half (`MlsBaseKeyProvider::insert_epoch` refuses to redefine an
-    epoch's `base_key`). But the SFrame encryptor resets its CTR to 0 per `(epoch, kid)`,
-    so if a process restarts / reloads a persisted group and resumes sending at the SAME
-    MLS epoch with the SAME `base_key`, it replays `(key, nonce)` pairs from 0 — catastrophic
-    for GCM authenticity (Böck et al., WOOT 2016). The runner MUST force an MLS epoch advance
-    (e.g. a `self_update` commit) before emitting any media frame after such an event, so a
-    fresh epoch => fresh `base_key` => CTR 0 is safe again. This is a HARD requirement, not
-    implemented here. (Anti-replay on the receive side is separately item 47.)
+51. **Force an MLS epoch advance BEFORE sending media on any PROCESS RESTART / state
+    reload — the ACTIVE half of the nonce-safety invariant.** `media-keys` enforces only
+    the PASSIVE half (`MlsBaseKeyProvider::insert_epoch` refuses to redefine an epoch's
+    `base_key`), and the engine-call-keys milestone inherits it (the engine-owned provider
+    keeps that guard). But the SFrame encryptor resets its CTR to 0 per `(epoch, kid)`, so
+    if a process restarts / reloads a persisted group and resumes sending at the SAME MLS
+    epoch with the SAME `base_key`, it replays `(key, nonce)` pairs from 0 — catastrophic
+    for GCM authenticity (Böck et al., WOOT 2016). Before emitting any media frame after
+    such an event the runner/engine MUST force an MLS epoch advance (e.g. a `self_update`
+    commit), so a fresh epoch => fresh `base_key` => CTR 0 is safe again. CRITICAL
+    SUBTLETY: the trigger is PROCESS RESTART / state reload, **NOT** transient reconnect —
+    a reconnect leaves the running `SframeProtector`'s in-memory CTR intact, so
+    `Internal::ConnectivityUp` is the WRONG hook; the correct one is engine/runner startup
+    resuming a persisted group into an epoch at which media may already have been sent.
+    Belongs to the FRAME milestone (it is meaningless until frames actually move). HARD
+    requirement, NOT implemented yet. (Anti-replay on the receive side is separately item 47.)
 
-52. **Runner -> engine plumbing to push new-epoch `base_key`s into the provider.** Nothing
-    yet feeds `insert_epoch` as the MLS epoch advances, nor drives `media-core::set_epoch`
-    from the MLS epoch (the media-plane epoch is still hand-set — DEFERRED #41). Design
-    tension to resolve THERE, not in `media-keys`: `BaseKeyProvider::base_key` returns
-    `Option<&[u8]>` (a BORROW), which fits an OWNED provider mutated via an opaque
-    forwarding path on the engine (PREFERRED — the engine owns the `SframeProtector`'s
-    provider and the runner forwards new base_keys to it); an `Arc<RwLock<…>>`-SHARED
-    provider would instead force the trait to return owned/`Arc`'d bytes (a signature
-    change rippling into `media-sframe`). Pick the owned-forwarding model unless a
-    concrete need forces sharing.
+52. ~~**Engine-owned provider + new-epoch `base_key` push.**~~ RESOLVED engine-side
+    (milestone `engine-call-keys`). The engine OWNS each channel's `SframeProtector` (in
+    `CallKeys` on `ActiveChannel`) and pushes the new `base_key` into it via
+    `provider_mut().insert_epoch` on EVERY epoch advance (create / join / own-commit
+    finalize / foreign-commit apply / restart revival) — no runner involvement for base
+    keys. The owned-forwarding model was chosen over `Arc<RwLock<…>>`: `media-sframe` gained
+    a generic `provider_mut`/`provider` (NOT a concrete `SframeProtector<MlsBaseKeyProvider>::
+    insert_epoch`, which would cycle media-sframe -> media-keys), so `BaseKeyProvider::
+    base_key`'s `-> Option<&[u8]>` borrow stays clean. STILL DEFERRED to the FRAME milestone:
+    driving `media-core::set_epoch` from the MLS epoch and the media-effect lane that
+    actually moves frames (see "Frame milestone" below) — `media-core`'s epoch is still
+    hand-set (DEFERRED #41).
 
 53. **On-wire epoch / key-generation marker (mixed-epoch decode during a rekey).** The
     provider looks up `base_key` by the FULL epoch `media-core` supplies; it deliberately
@@ -244,10 +252,38 @@ These are the wiring/hardening pieces deliberately left to later milestones:
     carries none today — DEFERRED #41). Until then a mid-rekey straggler fails `unprotect`
     and drops (graceful, a spurious loss).
 
-54. **Per-track KID `context` allocation + updating per-peer KIDs on epoch change.** The
-    §5.2 KID `context` field is always 0 here (one logical stream per sender); allocating a
-    distinct `context` per track (so a sender's voice and screen get distinct KIDs/keys)
-    needs the negotiated per-sender track descriptions (DEFERRED #42/#46). Separately, when
-    the MLS epoch advances the engine must recompute every peer's `Kid` (the epoch low-bits
-    field changes) and re-`add_peer` them into `media-core` — that orchestration is the
-    engine/runner's, not the bridge's.
+54. **Per-track KID `context` allocation + re-`add_peer` into `media-core` on epoch
+    change.** The §5.2 KID `context` field is always 0 (one logical stream per sender);
+    allocating a distinct `context` per track (so a sender's voice and screen get distinct
+    KIDs/keys) needs the negotiated per-sender track descriptions (DEFERRED #42/#46).
+    Recomputing every peer's `Kid` when the MLS epoch advances is now DONE engine-side
+    (milestone `engine-call-keys`: `derive_call_keys` refreshes `local_kid` + `peer_kids`
+    on every advance); the remaining piece is feeding those refreshed KIDs into a live
+    `media-core` call via `set_epoch` + re-`add_peer` — which only exists once frames move
+    (FRAME milestone below).
+
+## Frame milestone (`harmony-engine` + `harmony-transport`, all blocked on #40 datagram transport)
+The engine-call-keys milestone left the keys ready and the carrier unbuilt. The FRAME
+milestone wires the carrier; everything here is deliberately NOT built yet:
+
+55. **Media-effect lane in `EngineStep` + drain dispatch.** Add a media lane mirroring
+    `dispatch_profile_effect` / `dispatch_file_effect`, sending `media-core`'s
+    `OutboundMedia` over a NEW `harmony-transport` QUIC-datagram API (#40), and feeding
+    inbound datagrams + an authenticated `sender` back into the engine.
+
+56. **`media-core` `MediaEngine` integration fed by `call_keys`.** Construct a per-call
+    `MediaEngine` whose injected `FrameProtector` is the engine-owned `SframeProtector`
+    surfaced by `Engine::call_keys` (widen it from `pub(crate)`), drive its `set_epoch`
+    from the MLS epoch, and `add_peer(peer, peer_kids[peer])` / `remove_peer` from live
+    membership (closing the hand-set epoch of #41 and re-`add_peer` of #54).
+
+57. **Capture / codec / playback impure shell.** Opus + a screen codec, mic/screen
+    capture, device selection, and playback live in the runner shell (DEFERRED #43), not
+    the pure cores.
+
+58. **ACTIVE nonce-safety wired to PROCESS RESTART (not transient reconnect).** Implement
+    item 51 here: force a `self_update` epoch advance on engine/runner startup that resumes
+    a persisted group into a possibly-already-used epoch, BEFORE enabling media send. Do
+    NOT hook it to `Internal::ConnectivityUp` (reconnect keeps the in-memory CTR — wrong
+    trigger). Cross-reference the on-wire epoch/generation marker (#53), which is what lets
+    a mid-rekey straggler decode instead of dropping.
