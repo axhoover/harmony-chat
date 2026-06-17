@@ -28,6 +28,12 @@ serverless group chat written in Rust. Read this before making changes.
 - `media-sframe`— REAL SFrame (RFC 9605) AEAD over RustCrypto, plus a drop-in
                   `FrameProtector` for `media-core`. The ONLY media-plane crate that
                   does crypto; `media-core` is UNCHANGED. See "Real SFrame" below.
+- `media-keys`  — the MLS-exporter -> SFrame `base_key` BRIDGE. The ONLY crate that
+                  touches BOTH `crypto` (OpenMLS) and `media-sframe` (SFrame): it
+                  derives the per-epoch `base_key` (RFC 9605 §5.2), implements the
+                  §5.2 KID structure, and provides a cached `BaseKeyProvider`. No
+                  OpenMLS type reaches `media-sframe`; no SFrame label reaches
+                  `crypto`. See "MLS-exporter media key bridge" below.
 - `app`         — egui/eframe UI. Thin: it drives `engine`, holds no protocol logic.
 - `xtask`       — dev task runner.
 
@@ -221,6 +227,90 @@ already `pub`). It is the ONLY media-plane crate that does cryptography.
   `ProtectError` for the trait. 12 deterministic offline acceptance tests (C.1 header,
   C.2 AEAD, C.3 SFrame, key schedule, GCM/CTR-HMAC tamper, CTR advance, binding,
   wrong-key, determinism, + a `MediaEngine`-with-`SframeProtector` interop frame).
+
+## MLS-exporter media key bridge (`harmony-media-keys`, milestone `media-keys`)
+The bridge that turns an MLS group's key schedule into SFrame media keys (closes the
+"`base_key` is injected" gap, DEFERRED.md #45). It is the ONLY crate that touches BOTH
+`harmony-crypto` (OpenMLS) and `harmony-media-sframe` (SFrame); each side stays
+ignorant of the other. Deps: `harmony-crypto` + `harmony-media-sframe` +
+`harmony-media-core` + `zeroize` + `thiserror`. `#![forbid(unsafe_code)]` + the
+panic-family denies; no async, no network; secret material is `Zeroizing` end to end.
+
+- **Part A — additive `harmony-crypto` surface (no OpenMLS type crosses out).** New
+  `ChannelGroup` methods return OPAQUE values only: `export_secret(label: &[u8],
+  context: &[u8], length: usize) -> Result<Zeroizing<Vec<u8>>, CryptoError>`
+  (the caller owns the label/context meaning; non-UTF-8 label -> typed error),
+  `current_epoch() -> u64`, `own_leaf_index() -> u32`, `leaf_index_of(&IdentityId) ->
+  Option<u32>`, `group_size() -> u32`. `crypto` learns NOTHING about SFrame (no SFrame
+  label/type there). The private `LeafNodeIndex` helper was renamed `leaf_node_index_of`;
+  the public `leaf_index_of` is the `u32` form. Existing crypto tests unchanged + green.
+
+- **PINNED OpenMLS exporter (verified against openmls-0.8.1 source).** The real method is
+  `MlsGroup::export_secret<C: OpenMlsCrypto>(&self, crypto: &C, label: &str, context:
+  &[u8], key_length: usize) -> Result<Vec<u8>, ExportSecretError>` (RFC 9420 §8.5;
+  `src/group/mls_group/exporting.rs`). Note: label is `&str` (we accept `&[u8]` and
+  reject non-UTF-8), the FIRST arg is the crypto provider (we pass `self.provider.crypto()`),
+  it errors `KeyLengthTooLong` for `length > u16::MAX` and `GroupStateError(UseAfterEviction)`
+  if the group is inactive. We wrap the returned `Vec<u8>` in `Zeroizing`.
+
+- **Part B — `harmony-media-keys`.**
+  - **Exporter seam (injectable, deterministic tests).** `trait EpochExporter { fn
+    export(&self, label: &[u8], context: &[u8], length: usize) ->
+    Result<Zeroizing<Vec<u8>>, ExportError>; }`. `MlsEpochExporter<'a>` wraps
+    `&ChannelGroup` and forwards to `export_secret` (flattening `CryptoError` to a
+    string so no OpenMLS/crypto type leaks). A `#[cfg(test)]` `FakeExporter` returns
+    fixed bytes and RECORDS each `(label, context, length)`.
+  - **`base_key` derivation (RFC 9605 §5.2).** `derive_base_key(exporter, suite) ->
+    Result<Zeroizing<Vec<u8>>, MediaKeysError>` calls `export(b"SFrame 1.0 Base Key",
+    b"", suite.nk())`. `SFRAME_BASE_KEY_LABEL` is the ONLY SFrame-specific string in the
+    bridge — it lives here, NOT in `crypto`.
+  - **§5.2 KID structure (PURE integer codec).** `KID = (context << (S+E)) +
+    (sender_index << E) + (epoch mod (1 << E))`, `E` = epoch reorder-window bits (app
+    constant), `S` = `s_bits_for(group_size)` = smallest `S` with `group_size <= 2^S`,
+    `context` defaults to 0. `s_bits_for`, `encode_kid`, `mls_kid` are FALLIBLE
+    (`Result`, NOT the bare integers the handoff sketched) so `BadGroupSize` (size 0)
+    and `KidFieldOverflow` (a field wider than its width, or widths > 64 bits) are
+    typed errors, never panics — the only panic-free way to satisfy the acceptance
+    tests. `decode_kid` is total/infallible and recovers only the low-`E` epoch bits.
+    Validated against RFC 9605 Figure 9 golden vectors (E=4,S=6: ep14/idx3->0x3e,
+    ep16/idx2/ctx2->0x820, ep17/idx51->0x331, …).
+  - **One `base_key` per epoch (per §5.2).** `MlsBaseKeyProvider::new(suite, e_bits)`
+    caches `BTreeMap<epoch, Zeroizing<Vec<u8>>>` and implements
+    `media-sframe::BaseKeyProvider`. `base_key(epoch, _kid)` looks up by the FULL epoch
+    ALONE (`media-core`'s `set_epoch` value); per-sender keying happens downstream in
+    `media-sframe::derive_key_salt(KID, base_key)`. Resolving an epoch from a KID's
+    low-`E` bits is deliberately NOT done — across a rollover an evicted epoch and its
+    replacement share those bits, so a low-bit match could return a wrong-epoch key;
+    that needs an on-wire epoch/generation marker (DEFERRED.md #41). A miss is an honest
+    `None` (caller treats as `MissingBaseKey`, buffer-or-drop per RFC §4.4.4).
+  - **Window eviction (§5.2 reorder window).** `insert_epoch` keeps at most the newest
+    `1 << e_bits` epochs AND drops any other cached epoch sharing the new epoch's low-`E`
+    bits (the rollover rule). `BTreeMap` keeps it deterministic.
+
+- **NONCE-SAFETY INVARIANT (document + enforce).** `media-sframe`'s encryptor resets CTR
+  to 0 per `(epoch, kid)`. That is safe ONLY because each fresh MLS epoch yields a fresh
+  exporter secret -> fresh `base_key` -> fresh `sframe_key`, so CTR=0 never recurs under a
+  key that already used it (GCM nonce reuse is catastrophic for authenticity — Böck et
+  al., WOOT 2016, https://eprint.iacr.org/2016/475). THIS milestone enforces the PASSIVE
+  half: `insert_epoch` refuses to redefine an epoch's `base_key` with DIFFERENT bytes
+  (`EpochKeyConflict`); an identical re-insert is a no-op `Ok`. The ACTIVE half — forcing
+  an MLS epoch advance on any process restart / reconnect / state reload BEFORE sending
+  media — is a RUNNER responsibility (DEFERRED.md), NOT implemented here.
+
+- **Errors.** `ExportError { Mls(String) }` (narrow exporter-seam error). `MediaKeysError
+  { Export(#[from] ExportError), EpochKeyConflict, BadGroupSize, KidFieldOverflow }`.
+
+- **Tests (10, deterministic + offline; 1-8 & 10 pure, 9 real-OpenMLS).** §5.2 KID golden
+  vectors + round-trip; `s_bits_for` + `BadGroupSize`; `KidFieldOverflow`; `derive_base_key`
+  inputs (label/empty-context/nk) for GCM-128 (nk=16) and CTR-HMAC (nk=48); insert guard;
+  window eviction; `base_key` hit/miss; end-to-end through a REAL `SframeProtector` for two
+  synthetic senders (distinct sender_index -> distinct KID -> distinct sframe_key, both
+  decrypt, binding rejects a mismatched KID); determinism. TEST 9 (real OpenMLS) builds a
+  2-member group, asserts both members derive the SAME `base_key` at a shared epoch, computes
+  KIDs from real leaf indices, and round-trips a frame — it mints RANDOM Ed25519 signers (so
+  key BYTES vary per run) but every assertion is on a deterministic OUTCOME, so it is a
+  normal (non-ignored) test; `openmls` is a TEST-ONLY dev-dependency of `media-keys` (the
+  production surface keeps OpenMLS out of the crate).
 
 ## Markdown + emoji rendering (`harmony-app`, DISPLAY-ONLY)
 A pure VIEW-TIME feature. **Zero protocol change:** messages stay on the wire as

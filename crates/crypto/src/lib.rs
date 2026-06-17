@@ -43,6 +43,7 @@ use openmls::prelude::{
 pub use openmls_basic_credential::SignatureKeyPair;
 use openmls_rust_crypto::OpenMlsRustCrypto;
 use thiserror::Error;
+use zeroize::Zeroizing;
 
 /// The mandatory-to-implement ciphersuite. Ed25519 signatures match our
 /// long-term identity key type (see `harmony-identity` / `core-types`).
@@ -312,6 +313,67 @@ impl ChannelGroup {
         self.group.epoch().as_u64()
     }
 
+    // === Media-plane key bridge (RFC 9420 §8.5 exporter + membership indices) ===
+    //
+    // These additive accessors expose the MLS exporter and membership layout as
+    // OPAQUE values so `harmony-media-keys` can derive the SFrame `base_key`
+    // (RFC 9605 §5.2) and the §5.2 KID structure WITHOUT any OpenMLS type
+    // crossing the crate boundary. This crate stays SFrame-agnostic: it knows
+    // nothing of SFrame labels, KIDs, or cipher suites — the caller owns the
+    // meaning of `label`/`context`/`length`.
+
+    /// The RFC 9420 §8.5 MLS exporter for the CURRENT epoch.
+    ///
+    /// `label`/`context`/`length` are passed straight through to OpenMLS's
+    /// [`MlsGroup::export_secret`]; their meaning is the caller's (e.g.
+    /// `harmony-media-keys` passes the SFrame "SFrame 1.0 Base Key" label). The
+    /// pinned openmls-0.8.1 method takes the crypto provider, a `&str` label, a
+    /// `&[u8]` context, and a `usize` key length and returns `Vec<u8>`; we accept
+    /// a `&[u8]` label (rejecting non-UTF-8 rather than panicking) and return the
+    /// bytes wrapped in [`Zeroizing`] so exported key material is wiped on drop.
+    ///
+    /// Errors: a non-UTF-8 `label`, a `length` OpenMLS rejects as too long, or a
+    /// group that is no longer active all surface as a typed [`CryptoError`].
+    pub fn export_secret(
+        &self,
+        label: &[u8],
+        context: &[u8],
+        length: usize,
+    ) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
+        let label = core::str::from_utf8(label)
+            .map_err(|_| CryptoError::Mls("export_secret label is not valid UTF-8".into()))?;
+        let secret = self
+            .group
+            .export_secret(self.provider.crypto(), label, context, length)
+            .map_err(CryptoError::mls)?;
+        Ok(Zeroizing::new(secret))
+    }
+
+    /// The full MLS epoch as a `u64` (same value as [`Self::epoch`]; named to
+    /// match the media-plane bridge's `current_epoch` vocabulary).
+    pub fn current_epoch(&self) -> u64 {
+        self.group.epoch().as_u64()
+    }
+
+    /// Our own leaf index in the ratchet tree, as a plain `u32` (no MLS type).
+    /// Combined with [`Self::current_epoch`] and [`Self::group_size`] this is the
+    /// input to the RFC 9605 §5.2 SFrame KID structure.
+    pub fn own_leaf_index(&self) -> u32 {
+        self.group.own_leaf_index().u32()
+    }
+
+    /// The leaf index of `id` (its BasicCredential is in the ratchet tree), as a
+    /// plain `u32`, or `None` if `id` is not a current member.
+    pub fn leaf_index_of(&self, id: &IdentityId) -> Option<u32> {
+        self.leaf_node_index_of(id).map(|i| i.u32())
+    }
+
+    /// The number of current members (always `>= 1` for a group we belong to).
+    /// The §5.2 KID structure sizes its sender-index field from this.
+    pub fn group_size(&self) -> u32 {
+        self.group.members().count() as u32
+    }
+
     /// Whether `identity` is currently a member of this group (its BasicCredential
     /// appears in the ratchet tree). The credential identity bytes ARE the
     /// [`IdentityId`] (see [`Self::leaf_index_of`]).
@@ -320,7 +382,7 @@ impl ChannelGroup {
     /// re-adding an existing member fails MLS's duplicate-signature-key check, so
     /// the add must be skipped for one that is already present.
     pub fn is_member(&self, identity: &IdentityId) -> bool {
-        self.leaf_index_of(identity).is_some()
+        self.leaf_node_index_of(identity).is_some()
     }
 
     /// The current roster: the harmony [`IdentityId`] of every active member, read
@@ -386,7 +448,7 @@ impl ChannelGroup {
         identity: &IdentityId,
     ) -> Result<Vec<u8>, CryptoError> {
         let index = self
-            .leaf_index_of(identity)
+            .leaf_node_index_of(identity)
             .ok_or_else(|| CryptoError::NotAMember(self.channel.clone()))?;
         let (commit, _welcome, _group_info) = self
             .group
@@ -592,9 +654,11 @@ impl ChannelGroup {
         })
     }
 
-    /// Find a member's leaf index by their harmony identity (the BasicCredential
-    /// identity bytes ARE the [`IdentityId`]).
-    fn leaf_index_of(&self, identity: &IdentityId) -> Option<LeafNodeIndex> {
+    /// Find a member's MLS leaf index by their harmony identity (the
+    /// BasicCredential identity bytes ARE the [`IdentityId`]). Returns the raw
+    /// OpenMLS [`LeafNodeIndex`] for internal use; the public, MLS-type-free
+    /// `u32` accessor is [`Self::leaf_index_of`].
+    fn leaf_node_index_of(&self, identity: &IdentityId) -> Option<LeafNodeIndex> {
         self.group.members().find_map(|m| {
             if m.credential.serialized_content() == identity.0 {
                 Some(m.index)

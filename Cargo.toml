@@ -31,6 +31,8 @@ harmony-relay      = { path = "crates/relay" }
 harmony-store      = { path = "crates/store" }
 harmony-engine     = { path = "crates/engine" }
 harmony-media-core = { path = "crates/media-core" }
+harmony-media-sframe = { path = "crates/media-sframe" }
+harmony-media-keys = { path = "crates/media-keys" }
 harmony-runner     = { path = "crates/runner" }
 
 # --- heavy / fast-moving integrations ---

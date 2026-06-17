@@ -161,17 +161,19 @@ and a drop-in `FrameProtector` for `media-core` — validated byte-for-byte agai
 RFC's Appendix C vectors. The `base_key` is still INJECTED behind `BaseKeyProvider`;
 everything below is the remaining keying/hardening, explicitly NOT in this milestone:
 
-45. **MLS-exporter `base_key` population — the headline next step (closes item 41).**
-    `media-sframe` consumes an opaque `base_key` from a `BaseKeyProvider`; nothing
-    derives it from the group yet. The real source is the **MLS exporter secret** (RFC
-    9420 §8.5 / RFC 9605 §5.2): `base_key = MLS-Exporter("SFrame 1.0 Base Key", "",
-    AEAD.Nk)`, with the MLS KID structure `KID = (context << (S+E)) + (sender_index <<
-    E) + (epoch mod 2^E)`. Build this in `crypto` (it already owns OpenMLS), feeding a
-    `BaseKeyProvider` impl — keeping OpenMLS OUT of `media-sframe`. This also retires
-    the placeholder `Kid` model (item 41): the per-participant KID stops being a
-    hand-assigned label and becomes the MLS sender-index/epoch encoding, and an on-wire
-    epoch/key-generation marker (so mixed-epoch frames decode during a rekey) comes with
-    it. The media-plane epoch (`set_epoch`) must then be driven from the MLS epoch.
+45. ~~**MLS-exporter `base_key` population — the headline next step (closes item 41).**~~
+    DONE (milestone `media-keys`, `harmony-media-keys`). The bridge derives `base_key =
+    MLS-Exporter("SFrame 1.0 Base Key", "", AEAD.Nk)` (RFC 9420 §8.5 / RFC 9605 §5.2) and
+    implements the §5.2 KID structure `KID = (context << (S+E)) + (sender_index << E) +
+    (epoch mod 2^E)`, feeding a cached `MlsBaseKeyProvider: BaseKeyProvider`. It lives in a
+    NEW crate (not in `crypto`): `crypto` gained only an opaque additive surface
+    (`export_secret` returning `Zeroizing<Vec<u8>>`, `current_epoch`, `own_leaf_index`,
+    `leaf_index_of`, `group_size`) and learns NOTHING of SFrame; `media-sframe` gains NO
+    OpenMLS dep; `media-keys` is the only crate touching both. The per-participant KID is
+    now the MLS sender-index/epoch encoding (retiring the hand-assigned label of item 41).
+    STILL deferred from this milestone (see "Media key bridge follow-ups" below): the
+    on-wire epoch/key-generation marker, driving `set_epoch` from the MLS epoch, and the
+    runner->engine plumbing that pushes new-epoch base_keys into the provider.
 
 46. **Per-track KID + per-track cipher suite (bandwidth optimization).** The protector
     fixes ONE construction-time suite for the whole call. RFC §4.5 explicitly allows a
@@ -204,3 +206,48 @@ everything below is the remaining keying/hardening, explicitly NOT in this miles
     HMAC/AES key schedules, the `aes-gcm` cipher state) are not under our control and may
     leave copies on the stack/heap. A real key-hygiene pass (and a decision on whether to
     care, given the keys are ephemeral per-epoch) is deferred.
+
+## Media key bridge follow-ups (`harmony-media-keys`, milestone `media-keys`)
+The bridge derives the per-epoch SFrame `base_key` from the MLS exporter, implements the
+§5.2 KID structure, and provides a cached `MlsBaseKeyProvider` (item 45, DONE). It is a
+PURE/offline library: it does not own the live group, advance epochs, or move bytes.
+These are the wiring/hardening pieces deliberately left to later milestones:
+
+51. **RUNNER must advance the MLS epoch BEFORE sending media on any restart / reconnect /
+    state reload — the ACTIVE half of the nonce-safety invariant.** `media-keys` enforces
+    only the PASSIVE half (`MlsBaseKeyProvider::insert_epoch` refuses to redefine an
+    epoch's `base_key`). But the SFrame encryptor resets its CTR to 0 per `(epoch, kid)`,
+    so if a process restarts / reloads a persisted group and resumes sending at the SAME
+    MLS epoch with the SAME `base_key`, it replays `(key, nonce)` pairs from 0 — catastrophic
+    for GCM authenticity (Böck et al., WOOT 2016). The runner MUST force an MLS epoch advance
+    (e.g. a `self_update` commit) before emitting any media frame after such an event, so a
+    fresh epoch => fresh `base_key` => CTR 0 is safe again. This is a HARD requirement, not
+    implemented here. (Anti-replay on the receive side is separately item 47.)
+
+52. **Runner -> engine plumbing to push new-epoch `base_key`s into the provider.** Nothing
+    yet feeds `insert_epoch` as the MLS epoch advances, nor drives `media-core::set_epoch`
+    from the MLS epoch (the media-plane epoch is still hand-set — DEFERRED #41). Design
+    tension to resolve THERE, not in `media-keys`: `BaseKeyProvider::base_key` returns
+    `Option<&[u8]>` (a BORROW), which fits an OWNED provider mutated via an opaque
+    forwarding path on the engine (PREFERRED — the engine owns the `SframeProtector`'s
+    provider and the runner forwards new base_keys to it); an `Arc<RwLock<…>>`-SHARED
+    provider would instead force the trait to return owned/`Arc`'d bytes (a signature
+    change rippling into `media-sframe`). Pick the owned-forwarding model unless a
+    concrete need forces sharing.
+
+53. **On-wire epoch / key-generation marker (mixed-epoch decode during a rekey).** The
+    provider looks up `base_key` by the FULL epoch `media-core` supplies; it deliberately
+    does NOT resolve an epoch from a KID's low-`E` bits (across a rollover an evicted epoch
+    and its replacement share those bits, so a low-bit match could return a wrong-epoch
+    key). Decoding a frame produced at epoch E while the receiver has advanced to E+1
+    therefore needs a per-frame epoch/generation marker on the wire (the media-plane header
+    carries none today — DEFERRED #41). Until then a mid-rekey straggler fails `unprotect`
+    and drops (graceful, a spurious loss).
+
+54. **Per-track KID `context` allocation + updating per-peer KIDs on epoch change.** The
+    §5.2 KID `context` field is always 0 here (one logical stream per sender); allocating a
+    distinct `context` per track (so a sender's voice and screen get distinct KIDs/keys)
+    needs the negotiated per-sender track descriptions (DEFERRED #42/#46). Separately, when
+    the MLS epoch advances the engine must recompute every peer's `Kid` (the epoch low-bits
+    field changes) and re-`add_peer` them into `media-core` — that orchestration is the
+    engine/runner's, not the bridge's.

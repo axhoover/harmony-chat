@@ -12,6 +12,10 @@ openmls = "=0.8.1"
 openmls_basic_credential = "=0.5.0"
 openmls_rust_crypto = "=0.5.1"
 thiserror.workspace = true
+# Exported MLS secrets (RFC 9420 §8.5) cross the boundary wrapped in `Zeroizing`
+# so the media-plane SFrame key bridge (`harmony-media-keys`) never copies raw
+# group key material into a long-lived buffer. Pinned EXACT to the lock.
+zeroize = "=1.9.0"
 # TODO(integration): `cargo add openmls openmls_rust_crypto`.
 # If you switch the channel model to Signal Sender Keys instead of MLS, this is
 # the ONLY crate that should need to change. See CLAUDE.md.
