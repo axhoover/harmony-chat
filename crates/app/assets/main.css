@@ -607,6 +607,142 @@ select:focus {
   background: var(--surface-2, rgba(255, 255, 255, 0.05));
 }
 
+/* ===================== File attachments ===================== */
+.file-link {
+  display: inline-block;
+  max-width: 360px;
+}
+
+.file-image {
+  max-width: 360px;
+  max-height: 320px;
+  border-radius: 10px;
+  display: block;
+}
+
+.file-video {
+  max-width: 360px;
+  max-height: 320px;
+  border-radius: 10px;
+  display: block;
+  background: #000;
+}
+
+/* A card for non-media files and the not-yet-fetched placeholder. */
+.file-card {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 12px;
+  border: 1px solid var(--border, #3a3a42);
+  border-radius: 10px;
+  background: var(--surface, rgba(255, 255, 255, 0.03));
+  color: var(--text, #e8e8ea);
+  text-decoration: none;
+  max-width: 360px;
+}
+
+.file-card.pending {
+  border-style: dashed;
+}
+
+.file-icon {
+  font-size: 22px;
+  line-height: 1;
+}
+
+.file-meta {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.file-name {
+  font-size: 14px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.file-size {
+  font-size: 12px;
+  color: var(--text-muted, #8b8b93);
+}
+
+.file-dl {
+  margin-left: auto;
+  font-size: 13px;
+  color: var(--accent, #7c3aed);
+  white-space: nowrap;
+}
+
+.file-dl.btn {
+  border: 1px solid var(--accent, #7c3aed);
+  border-radius: 6px;
+  padding: 3px 10px;
+  background: transparent;
+  cursor: pointer;
+}
+
+.file-dl.btn:hover {
+  background: var(--accent-soft, rgba(124, 58, 237, 0.15));
+}
+
+.file-dl.loading {
+  color: var(--text-muted, #8b8b93);
+}
+
+/* Transient notice toast (e.g. file-too-large), bottom-centred over the feed. */
+.toast {
+  position: fixed;
+  bottom: 24px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 50;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  max-width: 520px;
+  padding: 10px 14px;
+  border: 1px solid var(--border, #3a3a42);
+  border-radius: 10px;
+  background: var(--surface, #1e1e24);
+  color: var(--text, #e8e8ea);
+  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.35);
+}
+
+.toast-msg {
+  font-size: 14px;
+}
+
+.toast-close {
+  border: none;
+  background: transparent;
+  color: var(--text-muted, #8b8b93);
+  cursor: pointer;
+  font-size: 13px;
+  line-height: 1;
+}
+
+.toast-close:hover {
+  color: var(--text, #e8e8ea);
+}
+
+/* Composer attach button (the paperclip left of the input). */
+.composer-attach {
+  font-size: 20px;
+  line-height: 1;
+  padding: 0 8px;
+  background: transparent;
+  border: none;
+  cursor: pointer;
+  color: var(--text-muted, #8b8b93);
+}
+
+.composer-attach:hover {
+  color: var(--text, #e8e8ea);
+}
+
 /* ===================== Markdown render ===================== */
 /* The message body is a typed markdown subtree (no HTML strings; see
    render/markdown.rs). It keeps the .msg-text class so the sending/failed

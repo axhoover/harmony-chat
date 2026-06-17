@@ -40,8 +40,8 @@
 use std::collections::{HashMap, HashSet};
 
 use harmony_core_types::{
-    AppPayload, AvatarRef, ChannelId, Content, IdentityId, Message, MessageId, PresenceBeat,
-    ProfileRecord, SendTime,
+    AppPayload, AvatarRef, ChannelId, Content, FileRef, IdentityId, Message, MessageId,
+    PresenceBeat, ProfileRecord, SendTime,
 };
 use harmony_crypto::{
     frame_meta, identity_in_key_package, signer_from_identity, ChannelGroup, CryptoError, Incoming,
@@ -102,6 +102,10 @@ pub struct EngineStep {
     /// "make our record servable". The runner dispatches each to `harmony-transport`
     /// (see [`ProfileEffect`]). Empty for every non-profile call.
     pub profile_io: Vec<ProfileEffect>,
+    /// File-attachment side effects: on-demand blob fetches for a received
+    /// [`Content::File`]. The runner dispatches each to `harmony-transport` (see
+    /// [`FileEffect`]). Empty for every non-file call.
+    pub file_io: Vec<FileEffect>,
 }
 
 /// An opaque, already-relay-framed frame to broadcast on a channel overlay.
@@ -181,6 +185,18 @@ pub enum ProfileEffect {
         provider: PeerHint,
         avatar: AvatarRef,
     },
+}
+
+/// File-attachment effects: on-demand blob fetches the runner performs against
+/// `harmony-transport`. Distinct from [`ProfileEffect`] only so the file path is
+/// self-contained. CORE INVARIANT (as for avatars): the file BYTES never propagate;
+/// they move only via this fetch, keyed by [`FileRef::hash`].
+#[derive(Clone, Debug)]
+pub enum FileEffect {
+    /// Fetch the file bytes referenced by `file` from `provider`. The runner calls
+    /// `fetch_file` and feeds the result into [`Engine::on_file_fetched`] or
+    /// [`Engine::on_file_fetch_failed`].
+    FetchFile { provider: PeerHint, file: FileRef },
 }
 
 /// Events the engine surfaces up to the UI.
@@ -279,6 +295,16 @@ pub enum EngineEvent {
         identity: IdentityId,
         hash: [u8; 32],
     },
+    /// The file bytes for `hash` are now available locally (fetched + verified:
+    /// BLAKE3 == the [`FileRef`] hash). The UI can now render/download the
+    /// attachment of any [`Content::File`] message referencing `hash`. The engine
+    /// never holds the bytes — the UI reads them from the blob store by hash.
+    FileAvailable { hash: [u8; 32] },
+    /// A file fetch for `hash` could not be completed (provider unreachable — the
+    /// sender is likely offline — timed out, or the bytes failed verification). A
+    /// SOFT signal: the UI clears the in-flight "downloading" state and offers a
+    /// retry. NOT a hard error; the cached metadata/placeholder is unchanged.
+    FileUnavailable { hash: [u8; 32], reason: String },
     /// An out-of-band profile-record pull for `identity` could not be fulfilled
     /// (the provider was unreachable, or held no record). RUNNER-emitted (the
     /// engine core never originates it): a SOFT signal so a profile card can show a
@@ -322,6 +348,8 @@ pub enum EngineError {
     Serialization(String),
     #[error("invalid profile: {0}")]
     InvalidProfile(String),
+    #[error("invalid file: {0}")]
+    InvalidFile(String),
     #[error("not joined to channel {0:?}")]
     NotJoined(ChannelId),
     #[error("already have channel {0:?}")]
@@ -454,6 +482,11 @@ pub struct Engine<S> {
     /// at the new epoch — once the commit finalizes, so they are never encrypted to an
     /// epoch a peer is about to supersede. See [`Engine::dispatch_send`].
     pending_sends: HashMap<ChannelId, Vec<Message>>,
+    /// File content hashes whose BYTES we hold locally (a file we sent + any we have
+    /// fetched + verified this session). Avoids re-fetching a file we already have.
+    /// In-memory only: a restart starts empty and re-fetches on demand (the durable
+    /// blob store, not this set, is the byte cache).
+    available_files: HashSet<[u8; 32]>,
     config: EngineConfig,
 }
 
@@ -512,6 +545,7 @@ where
             presence: HashMap::new(),
             last_expiry_sweep_ms: 0,
             pending_sends: HashMap::new(),
+            available_files: HashSet::new(),
             config,
         })
     }
@@ -962,6 +996,112 @@ where
             self.dispatch_send(channel, message, now_ms, &mut step)?;
         }
         Ok(step)
+    }
+
+    /// Send a file attachment: only the [`FileRef`] metadata travels on the wire
+    /// (and is logged) — the bytes were already served as a blob by the runner and
+    /// move out of band on demand. Validates the ref (caps), builds a
+    /// [`Content::File`] [`Message`] stamped with `lifetime_ms`, local-echoes it, and
+    /// dispatches it (queued behind a pending commit, same as text — see
+    /// [`Self::dispatch_send`]). Records the file hash as locally available so we
+    /// never try to fetch our own file. Returns [`EngineError::InvalidFile`] (and
+    /// changes nothing) if the ref is invalid.
+    pub fn send_file(
+        &mut self,
+        channel: &ChannelId,
+        file: FileRef,
+        lifetime_ms: Option<u64>,
+        now_ms: u64,
+    ) -> Result<EngineStep, EngineError> {
+        if !matches!(self.channels.get(channel), Some(ChannelEntry::Active(_))) {
+            return Err(EngineError::NotJoined(channel.clone()));
+        }
+        file.validate()
+            .map_err(|e| EngineError::InvalidFile(e.to_string()))?;
+        let logical = self.clock.tick();
+        let content = Content::File(file.clone());
+        let id = message_id(&self.me, channel, logical, &content)?;
+        let message = Message {
+            id,
+            channel: channel.clone(),
+            author: self.me.clone(),
+            time: SendTime {
+                logical,
+                wall_clock_ms: now_ms,
+            },
+            content,
+            lifetime_ms,
+        };
+        // We hold our own file's bytes already; never fetch them.
+        self.available_files.insert(file.hash);
+        self.store.append(message.clone())?;
+        let mut step = EngineStep::default();
+        step.events
+            .push(EngineEvent::MessageReceived(message.clone()));
+        self.dispatch_send(channel, message, now_ms, &mut step)?;
+        Ok(step)
+    }
+
+    /// Intent: if `message` on `channel` is a [`Content::File`] whose BYTES we do not
+    /// hold locally, emit a [`FileEffect::FetchFile`] to pull them from `peer`. Pure:
+    /// no state change. The host calls this on receiving a file message (auto-fetch
+    /// when the author is reachable) and on a click-to-fetch. A no-op if the message
+    /// is unknown, is not a file, or we already hold the bytes.
+    pub fn fetch_file_if_missing(
+        &mut self,
+        channel: &ChannelId,
+        message: &MessageId,
+        peer: PeerHint,
+    ) -> Result<EngineStep, EngineError> {
+        let mut step = EngineStep::default();
+        let file = self
+            .store
+            .history(channel)?
+            .into_iter()
+            .find(|m| &m.id == message)
+            .and_then(|m| match m.content {
+                Content::File(file) => Some(file),
+                _ => None,
+            });
+        if let Some(file) = file {
+            if !self.available_files.contains(&file.hash) {
+                step.file_io.push(FileEffect::FetchFile {
+                    provider: peer,
+                    file,
+                });
+            }
+        }
+        Ok(step)
+    }
+
+    /// Ingest file bytes a fetch produced for `hash`. Re-validates BLAKE3(bytes) ==
+    /// `hash` (the length was already enforced by the transport's `fetch_file`
+    /// against the [`FileRef`] size). On success marks the file locally available and
+    /// emits [`EngineEvent::FileAvailable`]; on a hash mismatch drops the bytes with a
+    /// diagnostic [`EngineEvent::Warning`] and changes nothing. Never panics.
+    pub fn on_file_fetched(&mut self, hash: [u8; 32], bytes: &[u8]) -> EngineStep {
+        let mut step = EngineStep::default();
+        if blake3::hash(bytes).as_bytes() != &hash {
+            step.events.push(EngineEvent::Warning(
+                "fetched file bytes failed hash verification; discarded".to_string(),
+            ));
+            return step;
+        }
+        self.available_files.insert(hash);
+        step.events.push(EngineEvent::FileAvailable { hash });
+        step
+    }
+
+    /// A blob fetch for a file failed (provider unreachable / sender offline, a
+    /// timeout, an unknown hash, or a length/hash mismatch). Surfaces a soft
+    /// [`EngineEvent::FileUnavailable`] so the UI can clear its "downloading" state
+    /// and offer a retry; no state change here. The host MAY retry (a click-to-fetch);
+    /// the engine never auto-retries.
+    pub fn on_file_fetch_failed(&mut self, hash: [u8; 32], reason: String) -> EngineStep {
+        let mut step = EngineStep::default();
+        step.events
+            .push(EngineEvent::FileUnavailable { hash, reason });
+        step
     }
 
     /// Delete a locally-held message from the durable log by id.

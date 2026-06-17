@@ -93,10 +93,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use harmony_core_types::{
-    AvatarMime, AvatarRef, ChannelId, IdentityId, Message, MessageId, ProfileRecord,
-    AVATAR_TARGET_DIM, MAX_AVATAR_BYTES,
+    AvatarMime, AvatarRef, ChannelId, Content, FileRef, IdentityId, Message, MessageId,
+    ProfileRecord, AVATAR_TARGET_DIM, MAX_AVATAR_BYTES,
 };
-use harmony_engine::{Engine, EngineEvent, EngineStep, KeyExchange, PeerHint, ProfileEffect};
+use harmony_engine::{
+    Engine, EngineEvent, EngineStep, FileEffect, KeyExchange, PeerHint, ProfileEffect,
+};
 use harmony_store::{ChannelPeerStore, GroupStateStore, MessageLog, ProfileStore, RelayMarkStore};
 use harmony_transport::{
     DirectFrame, IncomingFrame, IrohTransport, PeerAddr, Transport, TransportError,
@@ -147,6 +149,12 @@ const PRESENCE_CHECK_INTERVAL: Duration = Duration::from_secs(60);
 /// a peer came online (the reply handshake). Coalesces the burst when several peers
 /// appear at once, while still replying within a few seconds.
 const PRESENCE_REPLY_DEBOUNCE_MS: u64 = 4_000;
+
+/// How long a file blob fetch may run before we give up and report it failed.
+/// Bounds a dial to an OFFLINE sender (iroh's own dial timeout is much longer), so
+/// the UI shows "couldn't download · try again" promptly instead of hanging on
+/// "downloading…", and a stuck dial does not linger against the shared endpoint.
+const FILE_FETCH_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Hard cap on the RAW (encoded) bytes of an uploaded image we will even attempt
 /// to decode — a guard against decode bombs applied BEFORE the bytes reach the
@@ -307,6 +315,8 @@ pub enum RunnerError {
     NoInviter(ChannelId),
     #[error("avatar image normalization error: {0}")]
     Image(String),
+    #[error("file attachment error: {0}")]
+    File(String),
 }
 
 // === Display-only view-model (the GUI boundary, milestone 1B) ===
@@ -349,6 +359,47 @@ pub struct ProfileView {
 pub struct RawImage {
     pub bytes: Vec<u8>,
     pub mime_hint: Option<String>,
+}
+
+/// A raw file the GUI staged to send as an attachment: the bytes plus the original
+/// file name. The runner serves the bytes as a blob and derives the MIME from the
+/// name's extension (see [`mime_for_name`]); only the resulting [`FileRef`] metadata
+/// is broadcast.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawFile {
+    pub bytes: Vec<u8>,
+    pub name: String,
+}
+
+/// Best-effort MIME type from a file name's extension, for inline rendering. Covers
+/// the common image/video types plus a few documents; unknown extensions get the
+/// generic binary type. The exact string only drives the receiver's render choice
+/// (`image/*`/`video/*` render inline) and the data-URI content type.
+fn mime_for_name(name: &str) -> String {
+    let ext = name
+        .rsplit('.')
+        .next()
+        .filter(|e| !e.eq_ignore_ascii_case(name))
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let mime = match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "bmp" => "image/bmp",
+        "mp4" | "m4v" => "video/mp4",
+        "webm" => "video/webm",
+        "mov" => "video/quicktime",
+        "ogg" | "ogv" => "video/ogg",
+        "pdf" => "application/pdf",
+        "txt" | "log" | "md" => "text/plain",
+        "json" => "application/json",
+        "zip" => "application/zip",
+        _ => "application/octet-stream",
+    };
+    mime.to_string()
 }
 
 /// The result of [`RunnerHandle::open_peer_profile`]: the cached [`ProfileView`]
@@ -463,6 +514,27 @@ enum Command {
         /// Author-chosen auto-deletion window (`None` = keep forever).
         lifetime_ms: Option<u64>,
         reply: oneshot::Sender<Result<(), RunnerError>>,
+    },
+    /// Send a file attachment: serve the bytes as a blob, then broadcast a
+    /// [`Content::File`] message carrying only the [`FileRef`] metadata.
+    SendFile {
+        channel: ChannelId,
+        file: RawFile,
+        lifetime_ms: Option<u64>,
+        reply: oneshot::Sender<Result<(), RunnerError>>,
+    },
+    /// Fetch (on click) the bytes of the file attached to `message` — used when the
+    /// auto-fetch on receipt could not resolve a provider (sender was offline).
+    FetchFile {
+        channel: ChannelId,
+        message: MessageId,
+        reply: oneshot::Sender<Result<(), RunnerError>>,
+    },
+    /// Read a file blob's bytes from the LOCAL store (for rendering/download), or
+    /// `None` if we do not hold them yet.
+    FileBytes {
+        hash: [u8; 32],
+        reply: oneshot::Sender<Option<Vec<u8>>>,
     },
     AddMember {
         channel: ChannelId,
@@ -603,6 +675,11 @@ enum Internal {
     AvatarFetched { hash: [u8; 32], bytes: Vec<u8> },
     /// An avatar fetch for `hash` failed; let the engine surface a diagnostic.
     AvatarFetchFailed { hash: [u8; 32], reason: String },
+    /// File bytes for `hash` were fetched + transport-verified; feed them to the
+    /// engine for its own hash re-verification.
+    FileFetched { hash: [u8; 32], bytes: Vec<u8> },
+    /// A file fetch for `hash` failed; let the engine surface a diagnostic.
+    FileFetchFailed { hash: [u8; 32], reason: String },
     /// A profile-record pull for `identity` failed (provider unreachable, or it held
     /// no record). Surfaced as a SOFT [`EngineEvent::ProfileRefreshFailed`] so the
     /// profile card can show a "couldn't refresh" affordance — never a hard error.
@@ -701,6 +778,49 @@ impl RunnerHandle {
             reply,
         })
         .await?
+    }
+
+    /// Send a file attachment with an auto-deletion window: the runner serves the
+    /// bytes as a blob and broadcasts a `Content::File` message carrying only the
+    /// metadata. Receivers fetch the bytes on demand. Returns the engine's typed
+    /// error if the file is invalid (e.g. over the size cap).
+    pub async fn send_file(
+        &self,
+        channel: ChannelId,
+        file: RawFile,
+        lifetime_ms: Option<u64>,
+    ) -> Result<(), RunnerError> {
+        self.request(|reply| Command::SendFile {
+            channel,
+            file,
+            lifetime_ms,
+            reply,
+        })
+        .await?
+    }
+
+    /// Fetch (on click) the bytes of the file attached to `message` — for when the
+    /// sender was offline at receipt time. Resolves a provider from shared-channel
+    /// membership; a no-op if none is reachable. Bytes arriving emit
+    /// `EngineEvent::FileAvailable`.
+    pub async fn fetch_file(
+        &self,
+        channel: ChannelId,
+        message: MessageId,
+    ) -> Result<(), RunnerError> {
+        self.request(|reply| Command::FetchFile {
+            channel,
+            message,
+            reply,
+        })
+        .await?
+    }
+
+    /// Read a file blob's bytes from the LOCAL store (for rendering/download), or
+    /// `None` if we do not hold them yet.
+    pub async fn file_bytes(&self, hash: [u8; 32]) -> Result<Option<Vec<u8>>, RunnerError> {
+        self.request(|reply| Command::FileBytes { hash, reply })
+            .await
     }
 
     /// Add a member from their published KeyPackage bytes (host-driven; the
@@ -1188,6 +1308,24 @@ impl LoopState {
                 };
                 let _ = reply.send(result);
             }
+            Command::SendFile {
+                channel,
+                file,
+                lifetime_ms,
+                reply,
+            } => {
+                let _ = reply.send(self.do_send_file(engine, channel, file, lifetime_ms).await);
+            }
+            Command::FetchFile {
+                channel,
+                message,
+                reply,
+            } => {
+                let _ = reply.send(self.do_fetch_file(engine, channel, message).await);
+            }
+            Command::FileBytes { hash, reply } => {
+                let _ = reply.send(self.transport.read_blob(hash).await);
+            }
             Command::AddMember {
                 channel,
                 key_package,
@@ -1331,6 +1469,9 @@ impl LoopState {
                 // An in-channel profile announce caches the avatar ref but does not
                 // fetch bytes; pull them now so the avatar appears without a click.
                 self.auto_fetch_avatars(engine, &step);
+                // A file message just arrived live: fetch its bytes from the author
+                // (the sender is presumably online — exactly when to auto-pull).
+                self.auto_fetch_files(engine, &step);
                 // A peer that just came online (via a beat OR a fresh message) should
                 // learn us back: reply with our own beat (debounced).
                 self.reply_to_new_presence(engine, &step).await;
@@ -1503,6 +1644,14 @@ impl LoopState {
             }
             Internal::AvatarFetchFailed { hash, reason } => {
                 let step = engine.on_avatar_fetch_failed(hash, reason);
+                self.drain(step).await;
+            }
+            Internal::FileFetched { hash, bytes } => {
+                let step = engine.on_file_fetched(hash, &bytes);
+                self.drain(step).await;
+            }
+            Internal::FileFetchFailed { hash, reason } => {
+                let step = engine.on_file_fetch_failed(hash, reason);
                 self.drain(step).await;
             }
             Internal::ProfileRefreshFailed { identity, reason } => {
@@ -1703,6 +1852,69 @@ impl LoopState {
         Ok(())
     }
 
+    /// Serve a staged file as a (pinned, durable) blob, then send a `Content::File`
+    /// message carrying only its [`FileRef`]. Blob work happens HERE (the impure
+    /// shell); the engine only ever sees the metadata. The size cap is checked up
+    /// front so we never serve an oversize blob.
+    async fn do_send_file<S: RunnerStore>(
+        &mut self,
+        engine: &mut Engine<S>,
+        channel: ChannelId,
+        file: RawFile,
+        lifetime_ms: Option<u64>,
+    ) -> Result<(), RunnerError> {
+        let size = file.bytes.len() as u64;
+        if size == 0 || size > harmony_core_types::MAX_FILE_BYTES {
+            return Err(RunnerError::File(format!(
+                "file is {size} bytes (must be 1..={})",
+                harmony_core_types::MAX_FILE_BYTES
+            )));
+        }
+        let mime = mime_for_name(&file.name);
+        // Serve (and pin) the bytes; the engine only ever sees the resulting ref.
+        let hash = self.transport.serve_blob(file.bytes).await?;
+        let file_ref = FileRef {
+            hash,
+            size,
+            name: file.name,
+            mime,
+        };
+        let now = now_ms();
+        match engine.send_file(&channel, file_ref, lifetime_ms, now) {
+            Ok(step) => {
+                // A sent file announces our liveness too (defers the next beat).
+                self.last_self_msg_ms.insert(channel.clone(), now);
+                self.drain(step).await;
+                Ok(())
+            }
+            Err(e) => Err(RunnerError::Engine(e)),
+        }
+    }
+
+    /// Click-to-fetch the bytes of the file attached to `message`: resolve a provider
+    /// from the message AUTHOR's shared-channel membership (the author serves the
+    /// blob), then ask the engine to emit the fetch. A no-op if the message is
+    /// unknown, already held, or no provider is reachable.
+    async fn do_fetch_file<S: RunnerStore>(
+        &mut self,
+        engine: &mut Engine<S>,
+        channel: ChannelId,
+        message: MessageId,
+    ) -> Result<(), RunnerError> {
+        let author = engine
+            .history(&channel)?
+            .into_iter()
+            .find(|m| m.id == message)
+            .map(|m| m.author);
+        if let Some(author) = author {
+            if let Some(peer) = self.resolve_provider(engine, &author) {
+                let step = engine.fetch_file_if_missing(&channel, &message, encode_peer(&peer))?;
+                self.drain(step).await;
+            }
+        }
+        Ok(())
+    }
+
     /// Apply a profile change, normalizing + serving the avatar image first when one
     /// is supplied. Image work happens HERE (the impure shell), never the engine;
     /// the engine receives only the resulting [`AvatarRef`].
@@ -1845,6 +2057,43 @@ impl LoopState {
                 let step = engine.fetch_avatar_if_missing(&identity, encode_peer(&peer));
                 for effect in step.profile_io {
                     self.dispatch_profile_effect(effect);
+                }
+            }
+        }
+    }
+
+    /// For every file message just RECEIVED LIVE in `step`, fetch its bytes from a
+    /// provider resolved from the author's shared-channel membership, IF we do not
+    /// already hold them. Mirrors [`Self::auto_fetch_avatars`]. Catch-up (history)
+    /// files are deliberately NOT auto-fetched — the user clicks the placeholder to
+    /// pull an old (possibly large) file on demand. Dispatches only the blob-fetch
+    /// effects; the bytes rejoin via the internal channel and emit `FileAvailable`.
+    fn auto_fetch_files<S: RunnerStore>(&mut self, engine: &mut Engine<S>, step: &EngineStep) {
+        let me = engine.identity().clone();
+        let files: Vec<(ChannelId, MessageId, IdentityId)> = step
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                EngineEvent::MessageReceived(message) => match &message.content {
+                    Content::File(_) if message.author != me => Some((
+                        message.channel.clone(),
+                        message.id.clone(),
+                        message.author.clone(),
+                    )),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        for (channel, message, author) in files {
+            if let Some(peer) = self.resolve_provider(engine, &author) {
+                match engine.fetch_file_if_missing(&channel, &message, encode_peer(&peer)) {
+                    Ok(step) => {
+                        for effect in step.file_io {
+                            self.dispatch_file_effect(effect);
+                        }
+                    }
+                    Err(e) => tracing::warn!(error = %e, "auto file fetch failed"),
                 }
             }
         }
@@ -2003,6 +2252,46 @@ impl LoopState {
                         Err(e) => Internal::AvatarFetchFailed {
                             hash: avatar.hash,
                             reason: e.to_string(),
+                        },
+                    };
+                    let _ = internal.send(outcome).await;
+                });
+            }
+        }
+    }
+
+    /// Dispatch one [`FileEffect`] to the transport: fetch the file bytes from the
+    /// provider as a detached task, feeding the verified result (or failure) back via
+    /// the internal channel. Mirrors the avatar [`FileEffect::FetchFile`] path.
+    fn dispatch_file_effect(&mut self, effect: FileEffect) {
+        match effect {
+            FileEffect::FetchFile { provider, file } => {
+                let Some(addr) = decode_peer(&provider) else {
+                    tracing::warn!("undecodable peer hint for file fetch; skipped");
+                    return;
+                };
+                let transport = Arc::clone(&self.transport);
+                let internal = self.internal_tx.clone();
+                self.tasks.spawn(async move {
+                    // Bound the fetch: dialing an offline sender otherwise hangs far
+                    // longer than a user will wait, and pins endpoint resources.
+                    let outcome = match tokio::time::timeout(
+                        FILE_FETCH_TIMEOUT,
+                        transport.fetch_file(&addr, file.hash, file.size),
+                    )
+                    .await
+                    {
+                        Ok(Ok(bytes)) => Internal::FileFetched {
+                            hash: file.hash,
+                            bytes,
+                        },
+                        Ok(Err(e)) => Internal::FileFetchFailed {
+                            hash: file.hash,
+                            reason: e.to_string(),
+                        },
+                        Err(_) => Internal::FileFetchFailed {
+                            hash: file.hash,
+                            reason: "timed out (sender may be offline)".to_string(),
                         },
                     };
                     let _ = internal.send(outcome).await;
@@ -2351,6 +2640,10 @@ impl LoopState {
 
         for effect in step.profile_io {
             self.dispatch_profile_effect(effect);
+        }
+
+        for effect in step.file_io {
+            self.dispatch_file_effect(effect);
         }
     }
 

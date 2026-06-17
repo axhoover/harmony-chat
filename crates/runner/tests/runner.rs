@@ -189,6 +189,7 @@ fn text_of(ev: &EngineEvent) -> Option<(&harmony_core_types::IdentityId, &str)> 
     match ev {
         EngineEvent::MessageReceived(m) => match &m.content {
             Content::Text(t) => Some((&m.author, t.as_str())),
+            Content::File(_) => None,
         },
         _ => None,
     }
@@ -400,6 +401,7 @@ async fn offline_catch_up_capstone() {
         h.iter()
             .map(|m| match &m.content {
                 Content::Text(t) => t.clone(),
+                Content::File(f) => f.name.clone(),
             })
             .collect()
     };
@@ -481,6 +483,7 @@ async fn restart_continuity() {
         .iter()
         .map(|m| match &m.content {
             Content::Text(t) => t.clone(),
+            Content::File(f) => f.name.clone(),
         })
         .collect();
     assert_eq!(texts.len(), 2, "the log survived the restart: {texts:?}");
@@ -598,6 +601,7 @@ async fn reconnect_after_restart_pulls_offline_messages() {
         .iter()
         .map(|m| match &m.content {
             Content::Text(t) => t.clone(),
+            Content::File(f) => f.name.clone(),
         })
         .collect();
     assert_eq!(
@@ -1102,6 +1106,7 @@ async fn reconnect_member_issues_no_add() {
         .iter()
         .map(|m| match &m.content {
             Content::Text(t) => t.clone(),
+            Content::File(f) => f.name.clone(),
         })
         .collect();
     assert_eq!(

@@ -8,12 +8,12 @@
 //! is provable without spinning up iroh or a window.
 
 use harmony_core_types::{
-    AppPayload, AvatarMime, AvatarRef, ChannelId, Content, IdentityId, Message, MessageId,
+    AppPayload, AvatarMime, AvatarRef, ChannelId, Content, FileRef, IdentityId, Message, MessageId,
     ProfileRecord, MAX_AVATAR_BYTES,
 };
 use harmony_engine::{
-    CommitIntent, Engine, EngineConfig, EngineError, EngineEvent, EngineStep, KeyExchange,
-    Outbound, PeerHint, ProfileEffect,
+    CommitIntent, Engine, EngineConfig, EngineError, EngineEvent, EngineStep, FileEffect,
+    KeyExchange, Outbound, PeerHint, ProfileEffect,
 };
 use harmony_identity::Keystore;
 use harmony_store::MemoryStore;
@@ -70,6 +70,7 @@ fn absorb(acc: &mut EngineStep, step: EngineStep) {
     acc.outbound.extend(step.outbound);
     acc.key_exchange.extend(step.key_exchange);
     acc.profile_io.extend(step.profile_io);
+    acc.file_io.extend(step.file_io);
 }
 
 fn first_key_package(step: &EngineStep) -> Vec<u8> {
@@ -1805,4 +1806,152 @@ fn delete_while_queued_is_not_flushed() {
         "a deleted queued send must not flush"
     );
     assert!(a.engine.history(&ch).expect("history").is_empty());
+}
+
+// === File attachments (feature 4) ===
+
+/// Whether a step carries a `MessageReceived` whose content is a file with `hash`.
+fn received_file(step: &EngineStep, hash: &[u8; 32]) -> bool {
+    step.events.iter().any(|e| {
+        matches!(e, EngineEvent::MessageReceived(m)
+            if matches!(&m.content, Content::File(f) if &f.hash == hash))
+    })
+}
+
+/// The id of the first file message in a node's history for `ch`.
+fn first_file_id(node: &Node, ch: &ChannelId) -> MessageId {
+    node.engine
+        .history(ch)
+        .expect("history")
+        .into_iter()
+        .find(|m| matches!(m.content, Content::File(_)))
+        .map(|m| m.id)
+        .expect("a file message in history")
+}
+
+/// Sending a file broadcasts ONLY its metadata; the receiver logs the file message
+/// (bytes are NOT carried — they are fetched on demand).
+#[test]
+fn send_file_delivers_metadata_only() {
+    let ch = channel();
+    let mut a = node("alice");
+    let mut b = node("bob");
+    found_and_add(&mut a, &mut b, &ch, 1_000);
+
+    let bytes = b"the actual file bytes".to_vec();
+    let hash = *blake3::hash(&bytes).as_bytes();
+    let file = FileRef {
+        hash,
+        size: bytes.len() as u64,
+        name: "pic.png".to_string(),
+        mime: "image/png".to_string(),
+    };
+    let sent = a
+        .engine
+        .send_file(&ch, file, None, 5_000)
+        .expect("send file");
+    // Local echo is a File message; it goes out as a normal tagged outbound.
+    assert!(received_file(&sent, &hash));
+    assert!(sent.outbound.iter().any(|o| o.origin.is_some()));
+
+    // B receives the file METADATA and logs it.
+    let got = deliver_all(&sent, &mut b, &a.id, 5_000);
+    assert!(received_file(&got, &hash));
+    assert!(b
+        .engine
+        .history(&ch)
+        .expect("history")
+        .iter()
+        .any(|m| matches!(&m.content, Content::File(f) if f.hash == hash)));
+}
+
+/// `fetch_file_if_missing` emits a fetch until the bytes are held; `on_file_fetched`
+/// (good bytes) marks them available and emits `FileAvailable`, after which the
+/// fetch is a no-op. A hash mismatch is rejected with no `FileAvailable`.
+#[test]
+fn file_fetch_lifecycle() {
+    let ch = channel();
+    let mut a = node("alice");
+    let mut b = node("bob");
+    found_and_add(&mut a, &mut b, &ch, 1_000);
+
+    let bytes = b"hello file contents over here".to_vec();
+    let hash = *blake3::hash(&bytes).as_bytes();
+    let file = FileRef {
+        hash,
+        size: bytes.len() as u64,
+        name: "doc.bin".to_string(),
+        mime: String::new(),
+    };
+    let sent = a
+        .engine
+        .send_file(&ch, file, None, 5_000)
+        .expect("send file");
+    deliver_all(&sent, &mut b, &a.id, 5_000);
+    let msg = first_file_id(&b, &ch);
+    let hint = PeerHint(vec![1, 2, 3]);
+
+    // B holds no bytes yet -> a fetch is emitted.
+    let s1 = b
+        .engine
+        .fetch_file_if_missing(&ch, &msg, hint.clone())
+        .expect("fetch-if-missing");
+    assert!(s1
+        .file_io
+        .iter()
+        .any(|e| matches!(e, FileEffect::FetchFile { file, .. } if file.hash == hash)));
+
+    // The bytes arrive and verify -> FileAvailable.
+    let s2 = b.engine.on_file_fetched(hash, &bytes);
+    assert!(s2
+        .events
+        .iter()
+        .any(|e| matches!(e, EngineEvent::FileAvailable { hash: h } if *h == hash)));
+
+    // Now we hold them -> a further fetch-if-missing is a no-op.
+    let s3 = b
+        .engine
+        .fetch_file_if_missing(&ch, &msg, hint)
+        .expect("fetch-if-missing again");
+    assert!(s3.file_io.is_empty());
+
+    // The sender already holds its own file: it never emits a fetch for it.
+    let a_msg = first_file_id(&a, &ch);
+    let sa = a
+        .engine
+        .fetch_file_if_missing(&ch, &a_msg, PeerHint(vec![9]))
+        .expect("sender fetch-if-missing");
+    assert!(sa.file_io.is_empty());
+}
+
+/// `on_file_fetched` rejects bytes whose BLAKE3 does not match the requested hash.
+#[test]
+fn on_file_fetched_rejects_a_hash_mismatch() {
+    let mut a = node("alice");
+    // No channel needed: this is a pure verification path.
+    let step = a
+        .engine
+        .on_file_fetched([0u8; 32], b"these bytes do not hash to zero");
+    assert!(step
+        .events
+        .iter()
+        .all(|e| !matches!(e, EngineEvent::FileAvailable { .. })));
+    assert!(step
+        .events
+        .iter()
+        .any(|e| matches!(e, EngineEvent::Warning(_))));
+}
+
+/// A failed fetch surfaces a soft `FileUnavailable` (carrying the hash) so the UI
+/// can clear its "downloading" state and offer a retry — not a hard error.
+#[test]
+fn on_file_fetch_failed_surfaces_file_unavailable() {
+    let mut a = node("alice");
+    let step = a
+        .engine
+        .on_file_fetch_failed([5u8; 32], "timed out (sender may be offline)".to_string());
+    assert!(step.events.iter().any(|e| matches!(
+        e,
+        EngineEvent::FileUnavailable { hash, .. } if *hash == [5u8; 32]
+    )));
 }

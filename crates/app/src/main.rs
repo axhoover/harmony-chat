@@ -35,10 +35,14 @@ use std::collections::HashMap;
 use dioxus::desktop::{Config, LogicalSize, WindowBuilder};
 use dioxus::prelude::*;
 
-use harmony_core_types::{ChannelId, Content, IdentityId, Message, MessageId};
+use harmony_core_types::{
+    ChannelId, Content, FileRef, IdentityId, Message, MessageId, MAX_FILE_BYTES,
+};
 use harmony_engine::{Engine, EngineConfig, EngineEvent};
 use harmony_identity::Keystore;
-use harmony_runner::{AvatarImage, ProfileView, RawImage, Runner, RunnerConfig, RunnerHandle};
+use harmony_runner::{
+    AvatarImage, ProfileView, RawFile, RawImage, Runner, RunnerConfig, RunnerHandle,
+};
 use harmony_store::RedbStore;
 use harmony_transport::{IrohTransport, NetMode, PeerAddr};
 
@@ -142,6 +146,15 @@ enum SendStatus {
     Failed,
 }
 
+/// Fetch state of a file attachment whose bytes we do not yet hold locally.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FileFetchState {
+    /// A fetch is in flight (the spinner).
+    Fetching,
+    /// The last fetch failed (sender likely offline) — offer a retry.
+    Failed,
+}
+
 /// All app state, as `Copy` signal handles, shared through context.
 #[derive(Clone, Copy)]
 struct Ui {
@@ -166,6 +179,19 @@ struct Ui {
     /// Drives the presence dots in the members sidebar; seeded on select and
     /// updated live from `EngineEvent::PresenceChanged`. Absent = unknown.
     presence: Signal<HashMap<ChannelId, HashMap<IdentityId, bool>>>,
+    /// Locally-held file-attachment bytes, keyed by content hash — the endpoint of a
+    /// fetch/serve, rendered as a self-contained data URI (never re-propagated).
+    /// Loaded when a `FileAvailable` arrives or when a received file's bytes are
+    /// already on disk. Absent = not held yet (show a placeholder / download button).
+    file_bytes: Signal<HashMap<[u8; 32], Vec<u8>>>,
+    /// Per-file-hash fetch state (in flight / failed) for files whose bytes we do
+    /// NOT yet hold. Drives the placeholder: a spinner while fetching, a "couldn't
+    /// download · try again" affordance on failure. Absent (and no bytes) = offer a
+    /// plain Download. Cleared once the bytes arrive (`file_bytes`).
+    file_state: Signal<HashMap<[u8; 32], FileFetchState>>,
+    /// A transient notice toast (e.g. "file too large"), or `None`. Auto-dismisses
+    /// after a few seconds and is closeable. See [`show_notice`].
+    notice: Signal<Option<String>>,
     /// Send status for OUR OWN messages, keyed by id. Absent = settled/normal.
     send_status: Signal<HashMap<MessageId, SendStatus>>,
     /// Live per-channel connectivity (true = ≥1 connected peer). Drives the
@@ -206,6 +232,9 @@ fn App() -> Element {
         profiles: use_signal(HashMap::new),
         members: use_signal(HashMap::new),
         presence: use_signal(HashMap::new),
+        file_bytes: use_signal(HashMap::new),
+        file_state: use_signal(HashMap::new),
+        notice: use_signal(|| None),
         send_status: use_signal(HashMap::new),
         connections: use_signal(HashMap::new),
         show_settings: use_signal(|| false),
@@ -355,7 +384,10 @@ async fn build_session(kind: BuildKind, ttl_ms: u64) -> Result<Session, String> 
             endpoint_key::load_or_create(path).map_err(|e| format!("endpoint key: {e}"))
         })?;
     tracing::info!(mode = ?net, "starting transport");
-    let transport = IrohTransport::spawn(net, Some(endpoint_secret))
+    // Durable on-disk blob store under <data_dir>/blobs so served file attachments
+    // (and avatars) survive a restart and persist for their lifetime.
+    let blobs_dir = paths::data_dir().map(|dir| dir.join("blobs"));
+    let transport = IrohTransport::spawn_with_blobs(net, Some(endpoint_secret), blobs_dir)
         .await
         .map_err(|e| format!("transport: {e}"))?;
     let local_addr = transport.local_peer_addr();
@@ -448,6 +480,13 @@ async fn run_event_pump(mut ui: Ui, session: Session) {
                 let channel = message.channel.clone();
                 let id = message.id.clone();
                 let is_own = message.author == session.me;
+                // A file message: try to load its bytes now (our own send already
+                // holds them; a previously-fetched file is on disk). If absent, the
+                // runner's live auto-fetch will deliver `FileAvailable` later.
+                let file_hash = match &message.content {
+                    Content::File(file) => Some(file.hash),
+                    Content::Text(_) => None,
+                };
                 // Distinguish a FRESH local send from a re-receive (catch-up of our
                 // own old message already in the log) so only fresh sends go grey.
                 let already_present = ui
@@ -463,6 +502,10 @@ async fn run_event_pump(mut ui: Ui, session: Session) {
                     // Greyed "sending…" until the runner confirms it reached a live
                     // overlay (MessageSent) or could not (MessageSendFailed).
                     ui.send_status.write().insert(id, SendStatus::Sending);
+                }
+                if let Some(hash) = file_hash {
+                    let handle = session.handle.clone();
+                    spawn(async move { load_file_bytes(ui, &handle, hash).await });
                 }
                 ensure_channel_listed(ui, &channel);
             }
@@ -545,6 +588,17 @@ async fn run_event_pump(mut ui: Ui, session: Session) {
             EngineEvent::AvatarUpdated { identity, .. } => {
                 refresh_profile_view(ui, &session.handle, &identity).await;
                 clear_card_fetching(ui, &identity);
+            }
+            // File bytes are now available locally (auto-fetched on receipt, or a
+            // click-to-fetch completed): load them so the attachment renders in place.
+            EngineEvent::FileAvailable { hash } => {
+                load_file_bytes(ui, &session.handle, hash).await;
+            }
+            // A file fetch failed (sender offline / timed out): drop the "downloading"
+            // state to a "couldn't download · try again" affordance.
+            EngineEvent::FileUnavailable { hash, reason } => {
+                tracing::debug!(%reason, "file fetch failed");
+                ui.file_state.write().insert(hash, FileFetchState::Failed);
             }
             // Soft: an out-of-band refresh could not be fulfilled (offline/unknown
             // peer). Keep the cached view; the card shows a subtle "couldn't refresh".
@@ -650,6 +704,30 @@ async fn refresh_members(mut ui: Ui, handle: &RunnerHandle, channel: &ChannelId)
     if let Ok(roster) = handle.members(channel.clone()).await {
         ui.members.write().insert(channel.clone(), roster);
     }
+}
+
+/// Load a file's bytes from the runner into the UI's `file_bytes` map (best
+/// effort) so the attachment renders, and clear any in-flight fetch flag. `None`
+/// (not held locally) leaves the placeholder/download affordance in place.
+/// Show a transient notice toast and auto-dismiss it after a few seconds (it is
+/// also closeable). A later notice replaces this one; the timer only clears the
+/// message it set, so it never wipes a newer toast early.
+fn show_notice(mut ui: Ui, message: String) {
+    ui.notice.set(Some(message.clone()));
+    spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+        if ui.notice.peek().as_deref() == Some(message.as_str()) {
+            ui.notice.set(None);
+        }
+    });
+}
+
+async fn load_file_bytes(mut ui: Ui, handle: &RunnerHandle, hash: [u8; 32]) {
+    if let Ok(Some(bytes)) = handle.file_bytes(hash).await {
+        ui.file_bytes.write().insert(hash, bytes);
+    }
+    // Clear any in-flight/failed state now that we (may) hold the bytes.
+    ui.file_state.write().remove(&hash);
 }
 
 /// Seed the per-member presence snapshot for `channel` from the runner (best
@@ -917,6 +995,31 @@ fn Shell() -> Element {
         if ui.leave_confirm.read().is_some() {
             LeaveModal {}
         }
+        if ui.notice.read().is_some() {
+            Toast {}
+        }
+    }
+}
+
+/// A transient bottom-centred notice (e.g. a too-large-file warning). Reads the
+/// `notice` signal; clicking ✕ dismisses it (it also auto-dismisses — see
+/// [`show_notice`]).
+#[component]
+fn Toast() -> Element {
+    let ui = use_context::<Ui>();
+    let Some(message) = ui.notice.read().clone() else {
+        return rsx! {};
+    };
+    rsx! {
+        div { class: "toast",
+            span { class: "toast-msg", "{message}" }
+            button {
+                class: "toast-close",
+                title: "Dismiss",
+                onclick: move |_| ui.notice.clone().set(None),
+                "✕"
+            }
+        }
     }
 }
 
@@ -1093,12 +1196,19 @@ struct Group {
     lines: Vec<Line>,
 }
 
+/// What a rendered line carries: chat text (markdown) or a file attachment.
+#[derive(Clone, PartialEq)]
+enum LineBody {
+    Text(String),
+    File(FileRef),
+}
+
 /// One rendered message line, plus the state the feed needs to style it and (for a
 /// failed own send) offer resend/delete.
 struct Line {
     id: MessageId,
     time: String,
-    text: String,
+    body: LineBody,
     /// `Some` only for OUR OWN unsettled messages; `None` = a peer's, or a settled
     /// own send (rendered as normal text).
     send: Option<SendStatus>,
@@ -1198,7 +1308,7 @@ fn Feed() -> Element {
                                             key: "{line.id.0:?}",
                                             channel: channel.clone(),
                                             id: line.id.clone(),
-                                            text: line.text.clone(),
+                                            body: line.body.clone(),
                                             send: line.send,
                                         }
                                     }
@@ -1310,7 +1420,7 @@ fn Members() -> Element {
 /// greyed "sending…" while a send is in flight; a "not sent" note with Resend /
 /// Delete actions for a failed own send.
 #[component]
-fn MsgLine(channel: ChannelId, id: MessageId, text: String, send: Option<SendStatus>) -> Element {
+fn MsgLine(channel: ChannelId, id: MessageId, body: LineBody, send: Option<SendStatus>) -> Element {
     let ui = use_context::<Ui>();
     let line_class = match send {
         Some(SendStatus::Sending) => "msg-line sending",
@@ -1319,7 +1429,12 @@ fn MsgLine(channel: ChannelId, id: MessageId, text: String, send: Option<SendSta
     };
     rsx! {
         div { class: "{line_class}",
-            render::Markdown { text }
+            match body {
+                LineBody::Text(text) => rsx! { render::Markdown { text } },
+                LineBody::File(file) => rsx! {
+                    FileAttachment { channel: channel.clone(), id: id.clone(), file }
+                },
+            }
             match send {
                 Some(SendStatus::Sending) => rsx! {
                     span { class: "msg-tag", "sending…" }
@@ -1369,6 +1484,157 @@ fn MsgLine(channel: ChannelId, id: MessageId, text: String, send: Option<SendSta
     }
 }
 
+/// A file attachment in the feed. If we hold the bytes locally (`file_bytes`),
+/// render them inline — an image, a video, or a download card for other types
+/// (all from a self-contained data URI, no network). Otherwise show a placeholder
+/// Largest file we render INLINE (image/video) via a base64 `data:` URI. Above
+/// this, a held file shows "too large to display" + a native Save instead, since a
+/// data URI of it would be enormous (see DEFERRED.md #38). Currently equals the
+/// send cap (`MAX_FILE_BYTES`), so it never triggers until the send cap is raised.
+const INLINE_RENDER_MAX_BYTES: u64 = MAX_FILE_BYTES;
+
+/// Save a held file's bytes to a user-chosen path via the native save dialog. Reads
+/// the bytes from the runner (NOT a data URI), so it scales to large files; result
+/// surfaces as a notice toast.
+fn save_file_to_disk(ui: Ui, hash: [u8; 32], name: String) {
+    let Some(session) = ui.session.peek().clone() else {
+        return;
+    };
+    spawn(async move {
+        let bytes = match session.handle.file_bytes(hash).await {
+            Ok(Some(bytes)) => bytes,
+            _ => {
+                show_notice(ui, "File is no longer available.".to_string());
+                return;
+            }
+        };
+        let Some(handle) = rfd::AsyncFileDialog::new()
+            .set_file_name(&name)
+            .set_title("Save file")
+            .save_file()
+            .await
+        else {
+            return; // cancelled
+        };
+        match handle.write(&bytes).await {
+            Ok(()) => show_notice(ui, format!("Saved {}", handle.file_name())),
+            Err(e) => show_notice(ui, format!("Could not save: {e}")),
+        }
+    });
+}
+
+/// card: a spinner while a click-to-fetch is in flight, else a Download button that
+/// asks the runner to pull the bytes from the sender (auto-fetch already tried on
+/// live receipt; this covers a sender who was offline then).
+#[component]
+fn FileAttachment(channel: ChannelId, id: MessageId, file: FileRef) -> Element {
+    let ui = use_context::<Ui>();
+    let hash = file.hash;
+    let have_bytes = ui.file_bytes.read().contains_key(&hash);
+    let state = ui.file_state.read().get(&hash).copied();
+    let size = profile::human_size(file.size);
+    let icon = if file.is_image() {
+        "🖼"
+    } else if file.is_video() {
+        "🎞"
+    } else {
+        "📄"
+    };
+
+    if have_bytes {
+        // Too large to render inline (a base64 data URI of this would be huge): keep
+        // the bytes downloadable via a native Save dialog instead of previewing.
+        // INLINE_RENDER_MAX_BYTES currently equals the send cap, so this never fires
+        // until the send cap is raised above it.
+        if file.size > INLINE_RENDER_MAX_BYTES {
+            let save_name = file.name.clone();
+            return rsx! {
+                div { class: "file-card",
+                    span { class: "file-icon", "{icon}" }
+                    span { class: "file-meta",
+                        span { class: "file-name", "{file.name}" }
+                        span { class: "file-size", "{size} · too large to display" }
+                    }
+                    button {
+                        class: "file-dl btn",
+                        onclick: move |_| save_file_to_disk(ui, hash, save_name.clone()),
+                        "Save…"
+                    }
+                }
+            };
+        }
+        // Small enough to preview: build the data URI from the held bytes.
+        let bytes = ui.file_bytes.read().get(&hash).cloned().unwrap_or_default();
+        let uri = profile::file_data_uri(&file.mime, &bytes);
+        if file.is_image() {
+            return rsx! {
+                a { class: "file-link", href: "{uri}", download: "{file.name}", title: "{file.name}",
+                    img { class: "file-image", src: "{uri}", alt: "{file.name}" }
+                }
+            };
+        }
+        if file.is_video() {
+            return rsx! {
+                video { class: "file-video", controls: true, src: "{uri}" }
+            };
+        }
+        return rsx! {
+            a { class: "file-card", href: "{uri}", download: "{file.name}", title: "Download",
+                span { class: "file-icon", "{icon}" }
+                span { class: "file-meta",
+                    span { class: "file-name", "{file.name}" }
+                    span { class: "file-size", "{size}" }
+                }
+                span { class: "file-dl", "Download" }
+            }
+        };
+    }
+
+    // Click-to-fetch: mark this file fetching and ask the runner to pull it (shared
+    // by the initial Download and the post-failure Try again).
+    let fetch_label = match state {
+        Some(FileFetchState::Failed) => "Try again",
+        _ => "Download",
+    };
+
+    rsx! {
+        div { class: "file-card pending",
+            span { class: "file-icon", "{icon}" }
+            span { class: "file-meta",
+                span { class: "file-name", "{file.name}" }
+                match state {
+                    Some(FileFetchState::Failed) => rsx! {
+                        span { class: "file-size error", "Couldn't download — the sender may be offline." }
+                    },
+                    _ => rsx! {
+                        span { class: "file-size", "{size}" }
+                    },
+                }
+            }
+            if state == Some(FileFetchState::Fetching) {
+                span { class: "file-dl loading", "Downloading…" }
+            } else {
+                button {
+                    class: "file-dl btn",
+                    onclick: move |_| {
+                        let Some(session) = ui.session.peek().clone() else {
+                            return;
+                        };
+                        ui.file_state.clone().write().insert(hash, FileFetchState::Fetching);
+                        let (ch, mid) = (channel.clone(), id.clone());
+                        spawn(async move {
+                            if let Err(e) = session.handle.fetch_file(ch, mid).await {
+                                tracing::warn!("fetch_file failed: {e}");
+                            }
+                        });
+                    },
+                    "{fetch_label}"
+                }
+            }
+        }
+    }
+}
+
 #[component]
 fn Composer(channel: ChannelId) -> Element {
     let ui = use_context::<Ui>();
@@ -1399,12 +1665,62 @@ fn Composer(channel: ChannelId) -> Element {
         });
     });
 
+    // Open a native picker, read the chosen file, and send it as an attachment. The
+    // runner serves the bytes as a blob and broadcasts only the metadata; the user's
+    // auto-deletion preference rides with it. Errors become a log line, never a panic.
+    let attach = use_callback(move |_: ()| {
+        let Some(session) = ui.session.peek().clone() else {
+            return;
+        };
+        let Some(channel) = ui.selected.peek().clone() else {
+            return;
+        };
+        let lifetime = ui.settings.peek().message_lifetime_ms;
+        spawn(async move {
+            let Some(file) = rfd::AsyncFileDialog::new()
+                .set_title("Attach a file")
+                .pick_file()
+                .await
+            else {
+                return; // user cancelled
+            };
+            let name = file.file_name();
+            let bytes = file.read().await;
+            // Fail gracefully on an oversize file BEFORE serving it: a friendly toast
+            // with the limit, no upload attempted. (The runner/engine re-check as a
+            // backstop.)
+            let len = bytes.len() as u64;
+            if len > MAX_FILE_BYTES {
+                show_notice(
+                    ui,
+                    format!(
+                        "“{name}” is too large ({}). Max upload size is {}.",
+                        profile::human_size(len),
+                        profile::human_size(MAX_FILE_BYTES),
+                    ),
+                );
+                return;
+            }
+            let raw = RawFile { bytes, name };
+            if let Err(e) = session.handle.send_file(channel, raw, lifetime).await {
+                tracing::warn!("send_file failed: {e}");
+                show_notice(ui, "Couldn't send that file.".to_string());
+            }
+        });
+    });
+
     // Grow the textarea with its content (newline count), capped so it never eats
     // the feed. A rough line count is enough; wrapped long lines aren't measured.
     let rows = draft.read().split('\n').count().clamp(1, 6);
 
     rsx! {
         div { class: "composer",
+            button {
+                class: "composer-attach",
+                title: "Attach a file",
+                onclick: move |_| attach.call(()),
+                "📎"
+            }
             textarea {
                 class: "composer-input",
                 placeholder: "Message #{channel.0}  (Shift+Enter for a new line)",
@@ -2317,7 +2633,10 @@ fn group_messages(
     let mut current_author: Option<IdentityId> = None;
 
     for message in list {
-        let Content::Text(text) = &message.content;
+        let body = match &message.content {
+            Content::Text(text) => LineBody::Text(text.clone()),
+            Content::File(file) => LineBody::File(file.clone()),
+        };
         // Send status applies only to our own messages; a peer's is always normal.
         let send = if &message.author == me {
             send_status.get(&message.id).copied()
@@ -2327,7 +2646,7 @@ fn group_messages(
         let line = Line {
             id: message.id.clone(),
             time: fmt_time(message.time.wall_clock_ms),
-            text: text.clone(),
+            body,
             send,
         };
 
@@ -2402,6 +2721,7 @@ mod tests {
         list.iter()
             .map(|m| match &m.content {
                 Content::Text(t) => t.as_str(),
+                Content::File(f) => f.name.as_str(),
             })
             .collect()
     }

@@ -26,6 +26,33 @@ pub fn avatar_data_uri(mime: AvatarMime, bytes: &[u8]) -> String {
     format!("data:{};base64,{}", mime.media_type(), b64)
 }
 
+/// Build a `data:{mime};base64,{b64}` URI an `<img>`/`<video>` renders a file
+/// attachment from. Same self-contained, no-network rationale as
+/// [`avatar_data_uri`]: the bytes are the endpoint of an explicit blob fetch and
+/// are never re-propagated. `mime` empty falls back to a generic binary type.
+pub fn file_data_uri(mime: &str, bytes: &[u8]) -> String {
+    let mime = if mime.is_empty() {
+        "application/octet-stream"
+    } else {
+        mime
+    };
+    let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+    format!("data:{mime};base64,{b64}")
+}
+
+/// A human-readable byte size (e.g. `820 B`, `12.3 KB`, `4.1 MB`) for a file card.
+pub fn human_size(bytes: u64) -> String {
+    const KB: u64 = 1024;
+    const MB: u64 = 1024 * KB;
+    if bytes >= MB {
+        format!("{:.1} MB", bytes as f64 / MB as f64)
+    } else if bytes >= KB {
+        format!("{:.1} KB", bytes as f64 / KB as f64)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 /// A short, human-distinguishable label for a remote identity: the first three
 /// bytes of its [`IdentityId`] as hex (e.g. `"3af0a1"`). Stable per person.
 pub fn short_label(id: &IdentityId) -> String {

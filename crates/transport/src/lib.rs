@@ -68,6 +68,8 @@ use iroh::address_lookup::MemoryLookup;
 use iroh::endpoint::{presets, Connection};
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh::{Endpoint, EndpointAddr, PublicKey, RelayMode, RelayUrl, SecretKey};
+use iroh_blobs::api::Store;
+use iroh_blobs::store::fs::FsStore;
 use iroh_blobs::store::mem::MemStore;
 use iroh_blobs::{BlobsProtocol, Hash};
 use iroh_gossip::api::{Event, GossipSender};
@@ -401,6 +403,25 @@ struct ChannelState {
     task: tokio::task::AbortHandle,
 }
 
+/// The content-addressed blob backing store. Durable on-disk ([`FsStore`]) in
+/// production, so served files/avatars survive restart and persist for their
+/// lifetime; in-memory ([`MemStore`]) for tests and loopback. Both `Deref` to the
+/// same `iroh_blobs` [`Store`], so every blob op is written once against that.
+enum BlobStore {
+    Mem(MemStore),
+    Fs(FsStore),
+}
+
+impl std::ops::Deref for BlobStore {
+    type Target = Store;
+    fn deref(&self) -> &Store {
+        match self {
+            BlobStore::Mem(store) => store,
+            BlobStore::Fs(store) => store,
+        }
+    }
+}
+
 /// iroh-backed [`Transport`].
 ///
 /// Holds the endpoint, the gossip handle, and a [`Router`] that accepts inbound
@@ -422,9 +443,9 @@ pub struct IrohTransport {
     /// Single-consumer, handed out once, exactly like [`Self::subscribe`].
     direct_rx: Mutex<Option<mpsc::Receiver<DirectFrame>>>,
     channels: Mutex<HashMap<ChannelId, ChannelState>>,
-    /// Content-addressed blob store (avatars, later files). Served over
+    /// Content-addressed blob store (avatars + file attachments). Served over
     /// [`iroh_blobs::ALPN`] via the [`BlobsProtocol`] registered on [`Self::router`].
-    blobs: MemStore,
+    blobs: BlobStore,
     /// Records we answer profile pulls with (see [`ProfileProtocol`]). Shared with
     /// the handler in the router.
     served_profiles: ServedProfiles,
@@ -459,9 +480,25 @@ impl IrohTransport {
     ///
     /// In both modes a [`MemoryLookup`] is registered afterwards so the manual
     /// [`PeerAddr`] (connection-string) bootstrap path keeps working.
+    ///
+    /// Uses an IN-MEMORY blob store (served avatars/files do not survive restart).
+    /// Production passes a directory via [`Self::spawn_with_blobs`] for a durable
+    /// on-disk store.
     pub async fn spawn(
         mode: NetMode,
         secret_key: Option<[u8; 32]>,
+    ) -> Result<Self, TransportError> {
+        Self::spawn_with_blobs(mode, secret_key, None).await
+    }
+
+    /// Like [`Self::spawn`], but `blobs_dir` selects the blob store backing:
+    /// `Some(dir)` uses a durable on-disk [`FsStore`] under `dir` (created if
+    /// absent) so served file attachments and avatars persist across restart for
+    /// their lifetime; `None` uses an in-memory store (tests / loopback).
+    pub async fn spawn_with_blobs(
+        mode: NetMode,
+        secret_key: Option<[u8; 32]>,
+        blobs_dir: Option<std::path::PathBuf>,
     ) -> Result<Self, TransportError> {
         let secret_key_provided = secret_key.is_some();
         let secret_key = match secret_key {
@@ -510,10 +547,20 @@ impl IrohTransport {
         // into a single receiver, mirroring the gossip inbound channel.
         let (direct_tx, direct_rx) = mpsc::channel(INBOUND_CAPACITY);
 
-        // Content-addressed blob store + its protocol (avatars ride this), and the
-        // profile-pull responder. Both register their own ALPN on the same router,
-        // alongside gossip and the direct channel.
-        let blobs = MemStore::new();
+        // Content-addressed blob store + its protocol (avatars + files ride this),
+        // and the profile-pull responder. Both register their own ALPN on the same
+        // router, alongside gossip and the direct channel. The store is durable
+        // on-disk when a directory is given, else in-memory.
+        let blobs = match blobs_dir {
+            Some(dir) => {
+                std::fs::create_dir_all(&dir).map_err(|e| TransportError::Blob(e.to_string()))?;
+                let store = FsStore::load(&dir)
+                    .await
+                    .map_err(|e| TransportError::Blob(e.to_string()))?;
+                BlobStore::Fs(store)
+            }
+            None => BlobStore::Mem(MemStore::new()),
+        };
         let blobs_protocol = BlobsProtocol::new(&blobs, None);
         let served_profiles: ServedProfiles = Arc::new(Mutex::new(HashMap::new()));
         let router = Router::builder(endpoint.clone())
@@ -852,7 +899,60 @@ impl IrohTransport {
         Ok(bytes.to_vec())
     }
 
-    /// Read a blob's bytes from the LOCAL store (an avatar we serve or have
+    /// Fetch a FILE blob `hash` from `provider`. Like [`Self::fetch_blob`] but
+    /// capped at [`MAX_FILE_BYTES`](harmony_core_types::MAX_FILE_BYTES) (not the
+    /// smaller avatar cap), for general attachments. `expected_len` is the
+    /// [`FileRef`](harmony_core_types::FileRef)'s committed size; it is rejected up
+    /// front if it exceeds the cap, and the fetched bytes are rejected on a
+    /// length-or-hash mismatch. iroh-blobs bao-verifies the stream against `hash` as
+    /// it arrives, so we never buffer more than the hash's true preimage. Fetched
+    /// blobs are left UNtagged (a collectable cache).
+    pub async fn fetch_file(
+        &self,
+        provider: &PeerAddr,
+        hash: [u8; 32],
+        expected_len: u64,
+    ) -> Result<Vec<u8>, TransportError> {
+        // Bound the commitment up front; BlobLength's fields are u32, and the cap is
+        // well under u32::MAX, so the saturating conversion only matters past it.
+        let report_len = u32::try_from(expected_len).unwrap_or(u32::MAX);
+        if expected_len > harmony_core_types::MAX_FILE_BYTES {
+            return Err(TransportError::BlobLength {
+                expected: report_len,
+                got: 0,
+            });
+        }
+        let addr = provider.to_endpoint_addr()?;
+        let hash = Hash::from(hash);
+        let connection = self
+            .endpoint
+            .connect(addr, iroh_blobs::ALPN)
+            .await
+            .map_err(|e| TransportError::Blob(e.to_string()))?;
+        self.blobs
+            .remote()
+            .fetch(connection, hash)
+            .await
+            .map_err(|e| TransportError::Blob(e.to_string()))?;
+        let bytes = self
+            .blobs
+            .blobs()
+            .get_bytes(hash)
+            .await
+            .map_err(|e| TransportError::Blob(e.to_string()))?;
+        if bytes.len() as u64 != expected_len {
+            return Err(TransportError::BlobLength {
+                expected: report_len,
+                got: u32::try_from(bytes.len()).unwrap_or(u32::MAX),
+            });
+        }
+        if Hash::new(&bytes) != hash {
+            return Err(TransportError::BlobHash);
+        }
+        Ok(bytes.to_vec())
+    }
+
+    /// Read a blob's bytes from the LOCAL store (an avatar/file we serve or have
     /// fetched), or `None` if we do not hold it. Does not touch the network.
     pub async fn read_blob(&self, hash: [u8; 32]) -> Option<Vec<u8>> {
         self.blobs
@@ -1241,6 +1341,41 @@ mod tests {
             &hash,
             "fetched bytes hash to the requested hash"
         );
+        Ok(())
+    }
+
+    /// serve_blob a file-sized payload on one endpoint, fetch_file from a second:
+    /// the larger file cap is honoured and the bytes round-trip byte-identically.
+    #[tokio::test]
+    async fn serve_then_fetch_file_round_trips() -> Result<(), Box<dyn std::error::Error>> {
+        let alice = IrohTransport::spawn(NetMode::Local, None).await?;
+        let bob = IrohTransport::spawn(NetMode::Local, None).await?;
+        let alice_addr = alice.local_peer_addr();
+
+        // ~512 KiB — well over the avatar cap, well under the file cap.
+        let payload = b"file-attachment-bytes".repeat(25_000);
+        let hash = alice.serve_blob(payload.clone()).await?;
+
+        let len = payload.len() as u64;
+        let fetched = timeout(TEST_TIMEOUT, bob.fetch_file(&alice_addr, hash, len)).await??;
+        assert_eq!(fetched, payload, "fetched file bytes are byte-identical");
+        assert_eq!(blake3::hash(&fetched).as_bytes(), &hash);
+        Ok(())
+    }
+
+    /// fetch_file rejects a commitment over the file cap up front, never streaming.
+    #[tokio::test]
+    async fn fetch_file_rejects_oversize_commitment() -> Result<(), Box<dyn std::error::Error>> {
+        let bob = IrohTransport::spawn(NetMode::Local, None).await?;
+        let alice = IrohTransport::spawn(NetMode::Local, None).await?;
+        let result = bob
+            .fetch_file(
+                &alice.local_peer_addr(),
+                [7u8; 32],
+                harmony_core_types::MAX_FILE_BYTES + 1,
+            )
+            .await;
+        assert!(matches!(result, Err(TransportError::BlobLength { .. })));
         Ok(())
     }
 

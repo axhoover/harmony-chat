@@ -73,7 +73,91 @@ pub struct SendTime {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Content {
     Text(String),
-    // Roadmap: Markdown, custom Emoji, FileRef(blob hash), ... see README.
+    /// A file attachment: only this METADATA ([`FileRef`]) travels on the wire (and
+    /// is logged); the bytes move out of band via an explicit, on-demand blob fetch
+    /// keyed by [`FileRef::hash`] — exactly like an avatar (see [`AvatarRef`]).
+    File(FileRef),
+}
+
+/// Maximum file size we will serve or fetch, in bytes (16 MiB). A guard against
+/// oversize abuse and webview render limits; the propagation cost is unaffected
+/// because only the [`FileRef`] metadata is ever broadcast.
+pub const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
+/// Maximum file-name length in UTF-8 bytes (display + download hint only).
+pub const MAX_FILE_NAME_BYTES: usize = 255;
+/// Maximum declared MIME-type length in UTF-8 bytes.
+pub const MAX_MIME_BYTES: usize = 127;
+
+/// A content-addressed reference to a file attachment — the ONLY file artifact that
+/// propagates (inside a [`Content::File`] chat message). It names the bytes without
+/// carrying them; the bytes move only via an explicit blob fetch keyed by
+/// [`hash`](Self::hash). Putting file bytes onto any propagation path is a bug, the
+/// same invariant as [`AvatarRef`].
+///
+/// `hash` is the BLAKE3 of the file bytes (matches iroh-blobs' content hash);
+/// `size` is their exact length (a fetch rejects a mismatch); `name` is the original
+/// filename (display + download); `mime` is the IANA media type for rendering
+/// (`image/*` and `video/*` render inline), or empty if unknown.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct FileRef {
+    pub hash: [u8; 32],
+    pub size: u64,
+    pub name: String,
+    pub mime: String,
+}
+
+impl FileRef {
+    /// Whether this file should render as an inline image (`image/*`).
+    pub fn is_image(&self) -> bool {
+        self.mime.starts_with("image/")
+    }
+
+    /// Whether this file should render as an inline video (`video/*`).
+    pub fn is_video(&self) -> bool {
+        self.mime.starts_with("video/")
+    }
+
+    /// Validate the author-controlled fields against the documented caps. Pure and
+    /// panic-free; the first violation wins. The size cap is the real abuse guard;
+    /// the name/mime ceilings only bound wire/log size and reject control chars.
+    pub fn validate(&self) -> Result<(), FileError> {
+        if self.size == 0 {
+            return Err(FileError::Empty);
+        }
+        if self.size > MAX_FILE_BYTES {
+            return Err(FileError::TooLarge);
+        }
+        if self.name.trim().is_empty() {
+            return Err(FileError::NameEmpty);
+        }
+        if self.name.len() > MAX_FILE_NAME_BYTES {
+            return Err(FileError::NameTooLong);
+        }
+        if self.mime.len() > MAX_MIME_BYTES {
+            return Err(FileError::MimeTooLong);
+        }
+        if self.name.chars().any(char::is_control) || self.mime.chars().any(char::is_control) {
+            return Err(FileError::ControlChar);
+        }
+        Ok(())
+    }
+}
+
+/// Typed reasons a [`FileRef`] fails validation. Pure; never panics.
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+pub enum FileError {
+    #[error("file is empty")]
+    Empty,
+    #[error("file exceeds the 16 MiB cap")]
+    TooLarge,
+    #[error("file name is empty")]
+    NameEmpty,
+    #[error("file name exceeds 255 UTF-8 bytes")]
+    NameTooLong,
+    #[error("mime type exceeds 127 UTF-8 bytes")]
+    MimeTooLong,
+    #[error("file name or mime contains a control character")]
+    ControlChar,
 }
 
 /// A message as it lives in the local log, after decryption.
@@ -650,5 +734,60 @@ mod tests {
             mime: AvatarMime::Png,
         });
         assert!(rec.validate().is_ok());
+    }
+
+    // === File attachments (feature 4) ===
+
+    fn file_ref() -> FileRef {
+        FileRef {
+            hash: [3u8; 32],
+            size: 1_024,
+            name: "photo.png".to_string(),
+            mime: "image/png".to_string(),
+        }
+    }
+
+    #[test]
+    fn file_ref_validates_and_round_trips() {
+        let f = file_ref();
+        assert!(f.validate().is_ok());
+        assert!(f.is_image());
+        assert!(!f.is_video());
+        let bytes = postcard::to_allocvec(&f).expect("serialize");
+        let back: FileRef = postcard::from_bytes(&bytes).expect("deserialize");
+        assert_eq!(f, back);
+
+        // File content round-trips through postcard (the wire encoding of a message).
+        let content = Content::File(f.clone());
+        let cbytes = postcard::to_allocvec(&content).expect("serialize content");
+        assert!(matches!(
+            postcard::from_bytes::<Content>(&cbytes),
+            Ok(Content::File(g)) if g == f
+        ));
+    }
+
+    #[test]
+    fn file_ref_rejects_invalid_fields() {
+        let mut f = file_ref();
+        f.size = 0;
+        assert_eq!(f.validate(), Err(FileError::Empty));
+
+        let mut f = file_ref();
+        f.size = MAX_FILE_BYTES + 1;
+        assert_eq!(f.validate(), Err(FileError::TooLarge));
+
+        let mut f = file_ref();
+        f.name = "  ".to_string();
+        assert_eq!(f.validate(), Err(FileError::NameEmpty));
+
+        let mut f = file_ref();
+        f.name = "bad\nname.png".to_string();
+        assert_eq!(f.validate(), Err(FileError::ControlChar));
+
+        // A video mime is detected for rendering.
+        let mut f = file_ref();
+        f.mime = "video/mp4".to_string();
+        assert!(f.is_video());
+        assert!(!f.is_image());
     }
 }
