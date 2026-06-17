@@ -79,10 +79,12 @@ pub enum Content {
     File(FileRef),
 }
 
-/// Maximum file size we will serve or fetch, in bytes (16 MiB). A guard against
-/// oversize abuse and webview render limits; the propagation cost is unaffected
-/// because only the [`FileRef`] metadata is ever broadcast.
-pub const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
+/// Maximum file size we will serve or fetch, in bytes (150 MiB). A guard against
+/// oversize abuse; the propagation cost is unaffected because only the [`FileRef`]
+/// metadata is ever broadcast. Fits a `u32`, so transport length checks are exact.
+/// (Inline preview is gated separately and much smaller — large files download
+/// rather than render; see the app's render threshold.)
+pub const MAX_FILE_BYTES: u64 = 150 * 1024 * 1024;
 /// Maximum file-name length in UTF-8 bytes (display + download hint only).
 pub const MAX_FILE_NAME_BYTES: usize = 255;
 /// Maximum declared MIME-type length in UTF-8 bytes.
@@ -148,7 +150,7 @@ impl FileRef {
 pub enum FileError {
     #[error("file is empty")]
     Empty,
-    #[error("file exceeds the 16 MiB cap")]
+    #[error("file exceeds the maximum upload size")]
     TooLarge,
     #[error("file name is empty")]
     NameEmpty,

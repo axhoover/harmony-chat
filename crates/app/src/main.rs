@@ -1488,10 +1488,11 @@ fn MsgLine(channel: ChannelId, id: MessageId, body: LineBody, send: Option<SendS
 /// render them inline — an image, a video, or a download card for other types
 /// (all from a self-contained data URI, no network). Otherwise show a placeholder
 /// Largest file we render INLINE (image/video) via a base64 `data:` URI. Above
-/// this, a held file shows "too large to display" + a native Save instead, since a
-/// data URI of it would be enormous (see DEFERRED.md #38). Currently equals the
-/// send cap (`MAX_FILE_BYTES`), so it never triggers until the send cap is raised.
-const INLINE_RENDER_MAX_BYTES: u64 = MAX_FILE_BYTES;
+/// this — but still within the `MAX_FILE_BYTES` send cap — a held file shows "too
+/// large to display" + a native Save instead, since a data URI of it would be
+/// enormous and lag the webview (see DEFERRED.md #38). Much smaller than the send
+/// cap on purpose: big files transfer fine but download rather than preview.
+const INLINE_RENDER_MAX_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Save a held file's bytes to a user-chosen path via the native save dialog. Reads
 /// the bytes from the runner (NOT a data URI), so it scales to large files; result
