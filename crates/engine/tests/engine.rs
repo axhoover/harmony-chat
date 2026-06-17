@@ -1411,3 +1411,185 @@ fn leave_channel_purges_local_state_and_spares_others() {
         .iter()
         .any(|e| matches!(e, EngineEvent::ChannelLeft(_))));
 }
+
+// === Presence heartbeats (feature 3b) ===
+
+/// Every `(identity, online)` carried by a step's `PresenceChanged` events.
+fn presence_changes(step: &EngineStep) -> Vec<(IdentityId, bool)> {
+    step.events
+        .iter()
+        .filter_map(|e| match e {
+            EngineEvent::PresenceChanged {
+                identity, online, ..
+            } => Some((identity.clone(), *online)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The cached online flag for `who` in `node`'s presence snapshot of `ch`.
+fn presence_of(node: &Node, ch: &ChannelId, who: &IdentityId) -> Option<bool> {
+    node.engine
+        .presence(ch)
+        .into_iter()
+        .find(|(id, _)| id == who)
+        .map(|(_, online)| online)
+}
+
+/// A heartbeat marks the sender online on the receiver; a goodbye marks it
+/// offline. The beat is authenticated to its MLS sender and is NEVER logged.
+#[test]
+fn presence_beat_marks_online_then_goodbye_offline() {
+    let ch = channel();
+    let mut a = node("alice");
+    let mut b = node("bob");
+    found_and_add(&mut a, &mut b, &ch, 1_000);
+
+    // B beats online; A learns B is online.
+    let beat = b.engine.send_presence(&ch, true, 5_000).expect("beat");
+    // A heartbeat is a live broadcast with no user-visible origin to track.
+    assert!(beat.outbound.iter().all(|o| o.origin.is_none()));
+    let at_a = deliver_all(&beat, &mut a, &b.id, 5_000);
+    assert_eq!(presence_changes(&at_a), vec![(b.id.clone(), true)]);
+    assert_eq!(presence_of(&a, &ch, &b.id), Some(true));
+
+    // Presence is ephemeral: receiving a beat appends nothing to the log.
+    assert!(a.engine.history(&ch).expect("history").is_empty());
+    assert!(received(&at_a).is_none());
+
+    // B says goodbye; A flips B offline.
+    let bye = b.engine.send_presence(&ch, false, 6_000).expect("bye");
+    let at_a = deliver_all(&bye, &mut a, &b.id, 6_000);
+    assert_eq!(presence_changes(&at_a), vec![(b.id.clone(), false)]);
+    assert_eq!(presence_of(&a, &ch, &b.id), Some(false));
+}
+
+/// A duplicate beat in the same state is idempotent — no redundant event fires.
+#[test]
+fn presence_repeat_in_same_state_emits_no_event() {
+    let ch = channel();
+    let mut a = node("alice");
+    let mut b = node("bob");
+    found_and_add(&mut a, &mut b, &ch, 1_000);
+
+    let beat = b.engine.send_presence(&ch, true, 5_000).expect("beat");
+    let at_a = deliver_all(&beat, &mut a, &b.id, 5_000);
+    assert_eq!(presence_changes(&at_a), vec![(b.id.clone(), true)]);
+
+    // A second online beat does not re-announce (state unchanged).
+    let beat2 = b.engine.send_presence(&ch, true, 60_000).expect("beat2");
+    let at_a = deliver_all(&beat2, &mut a, &b.id, 60_000);
+    assert!(presence_changes(&at_a).is_empty());
+    assert_eq!(presence_of(&a, &ch, &b.id), Some(true));
+}
+
+/// The `tick` staleness sweep flips a member offline once its last beat ages past
+/// the freshness window, even without a goodbye.
+#[test]
+fn presence_staleness_sweep_flips_offline() {
+    let ch = channel();
+    let mut a = node("alice");
+    let mut b = node("bob");
+    found_and_add(&mut a, &mut b, &ch, 1_000);
+
+    let beat = b.engine.send_presence(&ch, true, 5_000).expect("beat");
+    deliver_all(&beat, &mut a, &b.id, 5_000);
+    assert_eq!(presence_of(&a, &ch, &b.id), Some(true));
+
+    // A tick well within the window does not flip B.
+    let early = a.engine.tick(60_000).expect("tick early");
+    assert!(presence_changes(&early).is_empty());
+    assert_eq!(presence_of(&a, &ch, &b.id), Some(true));
+
+    // A tick past the freshness window (11 min) sweeps B offline.
+    let late = a.engine.tick(5_000 + 12 * 60_000).expect("tick late");
+    assert_eq!(presence_changes(&late), vec![(b.id.clone(), false)]);
+    assert_eq!(presence_of(&a, &ch, &b.id), Some(false));
+
+    // Idempotent: a further tick does not re-announce the already-offline member.
+    let again = a.engine.tick(5_000 + 13 * 60_000).expect("tick again");
+    assert!(presence_changes(&again).is_empty());
+}
+
+/// A FRESH chat message marks its sender online without any explicit beat (a
+/// chatty member never needs a heartbeat).
+#[test]
+fn recent_message_marks_sender_online() {
+    let ch = channel();
+    let mut a = node("alice");
+    let mut b = node("bob");
+    found_and_add(&mut a, &mut b, &ch, 1_000);
+
+    // B has not beaten; A does not know B's presence yet.
+    assert_eq!(presence_of(&a, &ch, &b.id), None);
+
+    // B sends a message stamped now; A receives it now -> B is marked online.
+    let sent = b.engine.send_text(&ch, "hi alice", 5_000).expect("send");
+    let at_a = deliver_all(&sent, &mut a, &b.id, 5_000);
+    assert!(at_a
+        .events
+        .iter()
+        .any(|e| matches!(e, EngineEvent::PresenceChanged { online: true, .. })));
+    assert_eq!(presence_of(&a, &ch, &b.id), Some(true));
+}
+
+/// A redelivered/catch-up message older than the recency window does NOT mark its
+/// sender online (the sender may be long gone).
+#[test]
+fn stale_message_does_not_mark_sender_online() {
+    let ch = channel();
+    let mut a = node("alice");
+    let mut b = node("bob");
+    found_and_add(&mut a, &mut b, &ch, 1_000);
+
+    // B's message is stamped at 5_000 but only reaches A 10 minutes later.
+    let sent = b.engine.send_text(&ch, "old news", 5_000).expect("send");
+    let at_a = deliver_all(&sent, &mut a, &b.id, 5_000 + 10 * 60_000);
+
+    // The message is still received and logged, but presence is untouched.
+    assert!(received(&at_a).is_some());
+    assert!(at_a
+        .events
+        .iter()
+        .all(|e| !matches!(e, EngineEvent::PresenceChanged { .. })));
+    assert_eq!(presence_of(&a, &ch, &b.id), None);
+}
+
+/// A late-arriving, older-stamped beat never overrides a newer presence state
+/// (the `sent_ms` reorder guard).
+#[test]
+fn presence_reorder_guard_ignores_older_beat() {
+    let ch = channel();
+    let mut a = node("alice");
+    let mut b = node("bob");
+    found_and_add(&mut a, &mut b, &ch, 1_000);
+
+    // A newer online beat (stamped 2000) is delivered first.
+    let newer = b.engine.send_presence(&ch, true, 2_000).expect("newer");
+    // An older goodbye (stamped 1000) is produced after but is reordered behind it.
+    let older = b.engine.send_presence(&ch, false, 1_000).expect("older");
+
+    deliver_all(&newer, &mut a, &b.id, 5_000);
+    assert_eq!(presence_of(&a, &ch, &b.id), Some(true));
+
+    // The stale goodbye must not flip B offline (its sent_ms is older).
+    let at_a = deliver_all(&older, &mut a, &b.id, 5_100);
+    assert!(presence_changes(&at_a).is_empty());
+    assert_eq!(presence_of(&a, &ch, &b.id), Some(true));
+}
+
+/// Leaving a channel purges its presence state.
+#[test]
+fn leave_channel_clears_presence() {
+    let ch = channel();
+    let mut a = node("alice");
+    let mut b = node("bob");
+    found_and_add(&mut a, &mut b, &ch, 1_000);
+
+    let beat = b.engine.send_presence(&ch, true, 5_000).expect("beat");
+    deliver_all(&beat, &mut a, &b.id, 5_000);
+    assert_eq!(presence_of(&a, &ch, &b.id), Some(true));
+
+    a.engine.leave_channel(&ch).expect("leave");
+    assert!(a.engine.presence(&ch).is_empty());
+}

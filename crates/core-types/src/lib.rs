@@ -118,6 +118,36 @@ pub enum AppPayload {
     /// A self-verifying profile announcement (last-writer-wins, signed by the
     /// announcing identity). Updates the profile cache; never logged as chat.
     Profile(ProfileRecord),
+    /// An ephemeral presence heartbeat (see [`PresenceBeat`]). Drives the
+    /// per-member online/offline indicator. NEVER logged and NEVER buffered for
+    /// store-and-forward — presence is meaningless once stale.
+    Presence(PresenceBeat),
+}
+
+/// An ephemeral presence heartbeat one member broadcasts on a channel: "I am
+/// online" (sent periodically) or "I am going offline" (a best-effort goodbye on
+/// a clean quit/logout). It rides the MLS app rail like chat, so it is
+/// authenticated to its sender (no separate identity↔transport mapping needed)
+/// and confidential to the channel membership — but, unlike chat, it is NEVER
+/// written to the message log and NEVER observed by the store-and-forward relay.
+///
+/// Liveness is also inferred from ABSENCE: a member whose last beat is older than
+/// the receiver's freshness window is treated as offline even without a goodbye.
+///
+/// NOTE (cost): because this rides the MLS application ratchet, every beat
+/// consumes one of the sender's application generations. A peer offline long
+/// enough to miss very many of a chatty sender's beats may exceed OpenMLS's
+/// forward-ratchet window when later catching up that sender's chat. Beats are
+/// infrequent, so the bound is large; an unsigned out-of-band presence rail would
+/// avoid it entirely (see DEFERRED.md).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PresenceBeat {
+    /// Whether the sender is online. `false` is the best-effort goodbye.
+    pub online: bool,
+    /// The sender's wall-clock millis when it emitted the beat. A presence-ONLY
+    /// ordering tiebreak (so a late-arriving older beat cannot override a newer
+    /// state); never a message-ordering authority.
+    pub sent_ms: u64,
 }
 
 // === Avatar references & profile field caps (milestone 1A) ===

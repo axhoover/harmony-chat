@@ -158,6 +158,14 @@ struct Ui {
     /// Known peer profiles, keyed by identity. Drives author name/colour in the
     /// feed; a missing entry falls back to the deterministic identity-derived look.
     profiles: Signal<HashMap<IdentityId, ProfileView>>,
+    /// Per-channel MLS roster (every active member's identity, including our own).
+    /// Drives the right-hand members sidebar; refreshed on select + membership
+    /// changes. Each id is paired with `profiles` for its display look.
+    members: Signal<HashMap<ChannelId, Vec<IdentityId>>>,
+    /// Per-channel, per-member online presence (true = a fresh heartbeat seen).
+    /// Drives the presence dots in the members sidebar; seeded on select and
+    /// updated live from `EngineEvent::PresenceChanged`. Absent = unknown.
+    presence: Signal<HashMap<ChannelId, HashMap<IdentityId, bool>>>,
     /// Send status for OUR OWN messages, keyed by id. Absent = settled/normal.
     send_status: Signal<HashMap<MessageId, SendStatus>>,
     /// Live per-channel connectivity (true = ≥1 connected peer). Drives the
@@ -196,6 +204,8 @@ fn App() -> Element {
         messages: use_signal(HashMap::new),
         epochs: use_signal(HashMap::new),
         profiles: use_signal(HashMap::new),
+        members: use_signal(HashMap::new),
+        presence: use_signal(HashMap::new),
         send_status: use_signal(HashMap::new),
         connections: use_signal(HashMap::new),
         show_settings: use_signal(|| false),
@@ -482,6 +492,7 @@ async fn run_event_pump(mut ui: Ui, session: Session) {
                         .insert(channel.clone(), sort_for_display(history));
                 }
                 refresh_epoch(ui, &session.handle, &channel).await;
+                refresh_members(ui, &session.handle, &channel).await;
                 if ui.selected.peek().is_none() {
                     ui.selected.set(Some(channel));
                 }
@@ -492,6 +503,8 @@ async fn run_event_pump(mut ui: Ui, session: Session) {
                 ui.channels.write().retain(|c| c != &channel);
                 ui.messages.write().remove(&channel);
                 ui.epochs.write().remove(&channel);
+                ui.members.write().remove(&channel);
+                ui.presence.write().remove(&channel);
                 ui.connections.write().remove(&channel);
                 if ui.selected.peek().as_ref() == Some(&channel) {
                     let next = ui.channels.peek().first().cloned();
@@ -501,6 +514,7 @@ async fn run_event_pump(mut ui: Ui, session: Session) {
             EngineEvent::MembershipChanged { channel }
             | EngineEvent::CommitFinalized { channel } => {
                 refresh_epoch(ui, &session.handle, &channel).await;
+                refresh_members(ui, &session.handle, &channel).await;
             }
             EngineEvent::CommitRejected { channel, .. } => {
                 // Rollback != intent: the engine never auto-retries. We just
@@ -545,6 +559,17 @@ async fn run_event_pump(mut ui: Ui, session: Session) {
             }
             EngineEvent::ConnectionChanged { channel, connected } => {
                 ui.connections.write().insert(channel, connected);
+            }
+            EngineEvent::PresenceChanged {
+                channel,
+                identity,
+                online,
+            } => {
+                ui.presence
+                    .write()
+                    .entry(channel)
+                    .or_default()
+                    .insert(identity, online);
             }
             EngineEvent::Dropped { channel, reason } => {
                 tracing::warn!(?channel, %reason, "engine dropped a frame");
@@ -616,6 +641,23 @@ fn apply_channel_order(mut channels: Vec<ChannelId>, order: &[String]) -> Vec<Ch
 async fn refresh_epoch(mut ui: Ui, handle: &RunnerHandle, channel: &ChannelId) {
     if let Ok(Some(epoch)) = handle.epoch(channel.clone()).await {
         ui.epochs.write().insert(channel.clone(), epoch);
+    }
+}
+
+/// Refresh the cached roster for `channel` from the runner (best effort). Drives
+/// the members sidebar; called on channel select and on any membership change.
+async fn refresh_members(mut ui: Ui, handle: &RunnerHandle, channel: &ChannelId) {
+    if let Ok(roster) = handle.members(channel.clone()).await {
+        ui.members.write().insert(channel.clone(), roster);
+    }
+}
+
+/// Seed the per-member presence snapshot for `channel` from the runner (best
+/// effort). Live changes thereafter arrive via `EngineEvent::PresenceChanged`.
+async fn refresh_presence(mut ui: Ui, handle: &RunnerHandle, channel: &ChannelId) {
+    if let Ok(snapshot) = handle.presence(channel.clone()).await {
+        let map = snapshot.into_iter().collect();
+        ui.presence.write().insert(channel.clone(), map);
     }
 }
 
@@ -838,14 +880,26 @@ fn Gate() -> Element {
 #[component]
 fn Shell() -> Element {
     let ui = use_context::<Ui>();
+    let show_settings = *ui.show_settings.read();
+    // The members sidebar shows only when viewing a channel (not Settings); the
+    // grid collapses its column to zero otherwise (see `.shell` / `.with-members`).
+    let with_members = !show_settings && ui.selected.read().is_some();
+    let shell_class = if with_members {
+        "shell with-members"
+    } else {
+        "shell"
+    };
     rsx! {
-        div { class: "shell",
+        div { class: "{shell_class}",
             Rail {}
             TopBar {}
-            if *ui.show_settings.read() {
+            if show_settings {
                 SettingsPanel {}
             } else {
                 Feed {}
+            }
+            if with_members {
+                Members {}
             }
         }
         if *ui.modal.read() == Modal::AddChannel {
@@ -999,6 +1053,16 @@ fn conn_indicator(connected: Option<bool>) -> (&'static str, &'static str) {
     }
 }
 
+/// Map a member's known presence to a CSS dot class + tooltip. `None` = no
+/// heartbeat heard yet this session (rendered as a faint "unknown" dot).
+fn member_presence(online: Option<bool>) -> (&'static str, &'static str) {
+    match online {
+        Some(true) => ("member-presence online", "online"),
+        Some(false) => ("member-presence offline", "offline"),
+        None => ("member-presence unknown", "unknown"),
+    }
+}
+
 /// A round avatar: the held image rendered from a self-contained base64 data URI
 /// (the webview makes no network request), or a fallback circle filled with the
 /// profile colour showing the display-name initial when no bytes are held.
@@ -1145,6 +1209,99 @@ fn Feed() -> Element {
                 }
             }
             Composer { channel }
+        }
+    }
+}
+
+/// The right-hand members sidebar: every active member of the selected channel,
+/// each with their propagated name/colour/avatar (or the deterministic fallback
+/// look), and a presence dot. Clicking a member opens their profile card. The
+/// roster refreshes whenever the selected channel changes; membership-change
+/// events refresh it via the event pump.
+#[component]
+fn Members() -> Element {
+    let ui = use_context::<Ui>();
+
+    // Pull the roster + presence snapshot whenever the selected channel changes
+    // (covers click, programmatic select, and restart). This hook runs every
+    // render, so it precedes the early returns below.
+    use_effect(move || {
+        let sel = ui.selected.read().clone();
+        if let (Some(channel), Some(session)) = (sel, ui.session.peek().clone()) {
+            spawn(async move {
+                refresh_members(ui, &session.handle, &channel).await;
+                refresh_presence(ui, &session.handle, &channel).await;
+            });
+        }
+    });
+
+    let Some(channel) = ui.selected.read().clone() else {
+        return rsx! {};
+    };
+    let Some(session) = ui.session.read().clone() else {
+        return rsx! {};
+    };
+    let roster = ui.members.read().get(&channel).cloned().unwrap_or_default();
+    let profiles = ui.profiles.read().clone();
+    let presence = ui
+        .presence
+        .read()
+        .get(&channel)
+        .cloned()
+        .unwrap_or_default();
+    let settings = ui.settings.read().clone();
+    let my_name = local_display_name(&settings, &session.username);
+    let count = roster.len();
+
+    rsx! {
+        div { class: "members",
+            div { class: "members-header", "Members — {count}" }
+            div { class: "members-list",
+                for identity in roster.iter() {
+                    {
+                        let is_me = identity == &session.me;
+                        let (name, color) = if is_me {
+                            (my_name.clone(), settings.message_color.clone())
+                        } else if let Some(p) = profiles.get(identity) {
+                            (p.display_name.clone(), p.color.clone())
+                        } else {
+                            (
+                                profile::short_label(identity),
+                                profile::color_for_identity(identity),
+                            )
+                        };
+                        let initial = profile::avatar_initial(&name, identity);
+                        let avatar = profiles.get(identity).and_then(|p| p.avatar.clone());
+                        let on_click = identity.clone();
+                        // Our own row is always online; for others, use the last
+                        // heartbeat (absent = unknown until the first beat arrives).
+                        let online = if is_me {
+                            Some(true)
+                        } else {
+                            presence.get(identity).copied()
+                        };
+                        let (dot_class, dot_title) = member_presence(online);
+                        rsx! {
+                            div {
+                                key: "{identity.0:?}",
+                                class: "member-row",
+                                title: "View profile",
+                                onclick: move |_| open_profile_card(ui, on_click.clone()),
+                                AvatarCircle {
+                                    color: color.clone(),
+                                    initial,
+                                    avatar,
+                                }
+                                span { class: "member-name", style: "color:{color}", "{name}" }
+                                if is_me {
+                                    span { class: "member-you", "you" }
+                                }
+                                span { class: "{dot_class}", title: "{dot_title}" }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }

@@ -47,6 +47,10 @@ fn runner_config() -> RunnerConfig {
         catch_up_interval: Duration::from_millis(300),
         // Short so a no-peer send is reported failed quickly in tests.
         send_ack_timeout: Duration::from_secs(2),
+        // Long so periodic presence beats don't fire mid-test (a goodbye still
+        // fires once on shutdown). The first tick is immediate but a no-op until a
+        // channel exists.
+        presence_interval: Duration::from_secs(3600),
         command_buffer: 256,
         event_buffer: 1024,
         avatar_dir: None,

@@ -40,8 +40,8 @@
 use std::collections::{HashMap, HashSet};
 
 use harmony_core_types::{
-    AppPayload, AvatarRef, ChannelId, Content, IdentityId, Message, MessageId, ProfileRecord,
-    SendTime,
+    AppPayload, AvatarRef, ChannelId, Content, IdentityId, Message, MessageId, PresenceBeat,
+    ProfileRecord, SendTime,
 };
 use harmony_crypto::{
     frame_meta, identity_in_key_package, signer_from_identity, ChannelGroup, CryptoError, Incoming,
@@ -218,6 +218,17 @@ pub enum EngineEvent {
     /// RUNNER-emitted (only the transport shell knows the mesh state); drives the
     /// per-channel online/offline indicator. NOT per-member presence.
     ConnectionChanged { channel: ChannelId, connected: bool },
+    /// A specific member's PER-MEMBER presence on `channel` changed: `online` is
+    /// true when we have a fresh heartbeat from them, false when they sent a
+    /// goodbye OR their last beat aged past the freshness window. Engine-emitted
+    /// from an inbound [`PresenceBeat`] (authenticated to `identity` by MLS) or the
+    /// [`Engine::tick`] staleness sweep. Drives the members-sidebar dots. Distinct
+    /// from [`Self::ConnectionChanged`], which is OUR OWN overlay connectivity.
+    PresenceChanged {
+        channel: ChannelId,
+        identity: IdentityId,
+        online: bool,
+    },
     /// We founded or joined `channel` (it is now active).
     ChannelJoined(ChannelId),
     /// We LEFT `channel`: all local state for it (membership, history, relay
@@ -331,6 +342,19 @@ pub enum EngineError {
 /// how often the ENGINE re-flags the same gap.
 const BEHIND_REQUEST_COOLDOWN_MS: u64 = 5_000;
 
+/// How long (ms) after a member's last liveness signal (a presence beat OR a
+/// recent chat message) we keep treating them as online. Must exceed the runner's
+/// ~5-minute heartbeat cadence with slack for a dropped beat, so a member who is
+/// merely quiet (not gone) does not flap offline. A member who sends an explicit
+/// goodbye goes offline immediately, independent of this.
+const PRESENCE_STALE_MS: u64 = 11 * 60_000;
+
+/// How recent (ms) an inbound chat message's wall-clock stamp must be for it to
+/// count as a liveness signal that marks its sender online. A redelivered or
+/// catch-up message older than this updates presence for nobody (the sender may be
+/// long gone); only fresh traffic implies the sender is here now.
+const RECENT_MESSAGE_MS: u64 = 5 * 60_000;
+
 /// Per-channel behind-detection bookkeeping: the highest target epoch we have
 /// already issued a catch-up for, and when. Drives the idempotent / rate-limited
 /// re-issue rule (see [`Engine::should_flag_behind`]).
@@ -347,6 +371,17 @@ struct BehindMark {
 struct AnnounceMark {
     version: u64,
     roster: HashSet<IdentityId>,
+}
+
+/// One member's last-known presence on a channel: the latest beat's `online`
+/// flag, the sender's `sent_ms` (reorder guard — an older-stamped beat never
+/// overrides a newer state), and `last_seen_ms` (our local arrival time of the
+/// most recent beat, the staleness-sweep anchor).
+#[derive(Clone, Copy)]
+struct PresenceState {
+    online: bool,
+    sent_ms: u64,
+    last_seen_ms: u64,
 }
 
 /// A locally-issued, staged-but-unmerged commit awaiting finalization.
@@ -400,6 +435,10 @@ pub struct Engine<S> {
     /// Maps an avatar hash to the identity whose accepted record references it, so a
     /// completed fetch can resolve the owner (to re-check size and emit the event).
     avatar_owners: HashMap<[u8; 32], IdentityId>,
+    /// Per-channel, per-member presence (last heartbeat). In-memory only and
+    /// ephemeral: a restart starts empty and re-learns presence from live beats.
+    /// Never persisted, never buffered for catch-up (see [`PresenceBeat`]).
+    presence: HashMap<ChannelId, HashMap<IdentityId, PresenceState>>,
     config: EngineConfig,
 }
 
@@ -455,6 +494,7 @@ where
             announced: HashMap::new(),
             available_avatars: HashSet::new(),
             avatar_owners: HashMap::new(),
+            presence: HashMap::new(),
             config,
         })
     }
@@ -830,6 +870,108 @@ where
         Ok(step)
     }
 
+    /// Broadcast an ephemeral presence beat on `channel`: `online` true for a
+    /// periodic heartbeat, false for a clean-quit goodbye. Encrypts an
+    /// [`AppPayload::Presence`] app frame and emits a single live [`Outbound`] with
+    /// NO `origin` (so it carries no send-outcome tracking). It is NOT logged and
+    /// NOT observed by the relay — presence is ephemeral and meaningless once stale.
+    ///
+    /// A no-op (empty step) for a channel we are not an active member of, so the
+    /// runner can beat every active channel without pre-checking membership.
+    ///
+    /// COST: `encrypt_app` advances our MLS application ratchet, so we persist the
+    /// group state (same rule as [`Self::send_text`]) to avoid a restart rewinding
+    /// it. Each beat therefore costs one ratchet generation + one state snapshot;
+    /// see [`PresenceBeat`] for the catch-up interaction this implies.
+    pub fn send_presence(
+        &mut self,
+        channel: &ChannelId,
+        online: bool,
+        now_ms: u64,
+    ) -> Result<EngineStep, EngineError> {
+        let beat = PresenceBeat {
+            online,
+            sent_ms: now_ms,
+        };
+        let plaintext = encode_payload(&AppPayload::Presence(beat))?;
+        let mls = {
+            let active = match self.channels.get_mut(channel) {
+                Some(ChannelEntry::Active(a)) => a,
+                _ => return Ok(EngineStep::default()),
+            };
+            active.group.encrypt_app(&self.signer, &plaintext)?
+        };
+        // Ratchet advanced; persist it. NOT appended to the log, NOT relay-observed.
+        self.persist_group(channel)?;
+        Ok(broadcast_live(channel, &mls))
+    }
+
+    /// A snapshot of `channel`'s per-member presence: `(identity, online)` for every
+    /// member we have heard a beat from this session. A member we have not heard
+    /// from is absent (the UI renders it as unknown). Read-only; ephemeral.
+    pub fn presence(&self, channel: &ChannelId) -> Vec<(IdentityId, bool)> {
+        self.presence
+            .get(channel)
+            .map(|members| {
+                members
+                    .iter()
+                    .map(|(id, state)| (id.clone(), state.online))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Apply a liveness signal from `sender` on `channel`: a presence beat
+    /// (`online` is the beat's flag) OR a recent chat message (`online = true`).
+    /// Updates the live presence map — reorder-guarded by `stamp_ms` (the sender's
+    /// wall-clock stamp), so a late older-stamped signal never overrides a newer
+    /// state — and emits [`EngineEvent::PresenceChanged`] when the resulting online
+    /// state flips or the member is newly seen. Pure in-memory; never logs.
+    fn apply_presence(
+        &mut self,
+        channel: &ChannelId,
+        sender: &IdentityId,
+        online: bool,
+        stamp_ms: u64,
+        now_ms: u64,
+        step: &mut EngineStep,
+    ) {
+        let members = self.presence.entry(channel.clone()).or_default();
+        let changed = match members.get_mut(sender) {
+            Some(state) => {
+                // Any signal proves liveness now; only a newer-stamped one may flip
+                // the online flag.
+                state.last_seen_ms = state.last_seen_ms.max(now_ms);
+                if stamp_ms >= state.sent_ms {
+                    let flipped = state.online != online;
+                    state.online = online;
+                    state.sent_ms = stamp_ms;
+                    flipped
+                } else {
+                    false
+                }
+            }
+            None => {
+                members.insert(
+                    sender.clone(),
+                    PresenceState {
+                        online,
+                        sent_ms: stamp_ms,
+                        last_seen_ms: now_ms,
+                    },
+                );
+                true
+            }
+        };
+        if changed {
+            step.events.push(EngineEvent::PresenceChanged {
+                channel: channel.clone(),
+                identity: sender.clone(),
+                online,
+            });
+        }
+    }
+
     /// Leave `channel`, purging ALL local state for it: in-memory membership (any
     /// active group or pending join), the relay's buffers/cursor, and every durable
     /// per-channel record — group-state snapshot, message history, relay mark, and
@@ -851,6 +993,7 @@ where
         self.channels.remove(channel);
         self.behind.remove(channel);
         self.announced.remove(channel);
+        self.presence.remove(channel);
         // Drop the relay's in-memory state (buffer, ack marks, catch-up cursor).
         self.relay.forget_channel(channel);
         // Purge the durable per-channel records. Each delete is idempotent.
@@ -1039,6 +1182,32 @@ where
             })
             .collect();
         self.relay.prune(now_ms, &rosters);
+
+        // Sweep stale presence: a member whose last beat aged past the freshness
+        // window flips offline (a silent death with no goodbye). Collect first so we
+        // do not hold a borrow of `self.presence` while pushing events.
+        let mut stale: Vec<(ChannelId, IdentityId)> = Vec::new();
+        for (channel, members) in &self.presence {
+            for (identity, state) in members {
+                if state.online && now_ms.saturating_sub(state.last_seen_ms) > PRESENCE_STALE_MS {
+                    stale.push((channel.clone(), identity.clone()));
+                }
+            }
+        }
+        for (channel, identity) in stale {
+            if let Some(state) = self
+                .presence
+                .get_mut(&channel)
+                .and_then(|m| m.get_mut(&identity))
+            {
+                state.online = false;
+            }
+            step.events.push(EngineEvent::PresenceChanged {
+                channel,
+                identity,
+                online: false,
+            });
+        }
         Ok(step)
     }
 
@@ -1239,10 +1408,36 @@ where
                         self.relay
                             .observe(channel, &sender, now_ms, FrameKind::App, mls);
                         self.clock.observe(message.time.logical);
+                        // A FRESH message is itself a liveness signal: mark its
+                        // sender online (so a chatty member never needs an explicit
+                        // beat). A redelivered/catch-up message older than the recency
+                        // window does NOT — its sender may be long gone. Captured
+                        // before the message is moved into the event.
+                        let recent =
+                            now_ms.saturating_sub(message.time.wall_clock_ms) <= RECENT_MESSAGE_MS;
+                        let stamp = message.time.wall_clock_ms;
                         step.events.push(EngineEvent::MessageReceived(message));
+                        if recent {
+                            self.apply_presence(channel, &sender, true, stamp, now_ms, step);
+                        }
                     }
                     AppPayload::Profile(record) => {
                         self.handle_profile_record(channel, record, &sender, step)?;
+                    }
+                    AppPayload::Presence(beat) => {
+                        // Ephemeral: update the live presence map and surface any
+                        // change. NEVER logged, NEVER relay-observed (so catch-up
+                        // never replays a stale beat). `sender` is MLS-authenticated,
+                        // so presence binds to identity without a transport mapping.
+                        // The receive ratchet already advanced + persisted above.
+                        self.apply_presence(
+                            channel,
+                            &sender,
+                            beat.online,
+                            beat.sent_ms,
+                            now_ms,
+                            step,
+                        );
                     }
                 }
             }

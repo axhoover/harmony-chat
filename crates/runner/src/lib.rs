@@ -132,6 +132,22 @@ const DEFAULT_SEND_ACK_TIMEOUT: Duration = Duration::from_secs(5);
 /// Default mpsc depth for commands and the event stream.
 const DEFAULT_BUFFER: usize = 1024;
 
+/// Default minimum gap since our last activity (a sent message OR a sent beat) on
+/// a channel before the periodic sweep sends another heartbeat there: a message
+/// already proves we are online, so we only ping a channel we have been quiet on.
+/// Must stay comfortably under the engine's presence freshness window.
+const DEFAULT_PRESENCE_INTERVAL: Duration = Duration::from_secs(5 * 60);
+
+/// How often the periodic presence sweep RUNS (it only actually beats a channel
+/// whose last activity is older than [`RunnerConfig::presence_interval`]). A fine
+/// cadence so a quiet channel is pinged promptly once it crosses that gap.
+const PRESENCE_CHECK_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Minimum gap between presence beats we send on a channel in RESPONSE to learning
+/// a peer came online (the reply handshake). Coalesces the burst when several peers
+/// appear at once, while still replying within a few seconds.
+const PRESENCE_REPLY_DEBOUNCE_MS: u64 = 4_000;
+
 /// Hard cap on the RAW (encoded) bytes of an uploaded image we will even attempt
 /// to decode — a guard against decode bombs applied BEFORE the bytes reach the
 /// decoder. The decoded + re-encoded result is separately bounded by
@@ -239,6 +255,12 @@ pub struct RunnerConfig {
     /// How long a `send_text` may take to reach a live overlay (gain a gossip
     /// neighbor) before it is surfaced as [`EngineEvent::MessageSendFailed`].
     pub send_ack_timeout: Duration,
+    /// Minimum gap since our last activity on a channel (a sent message or a sent
+    /// beat) before the periodic sweep heartbeats it again — so a channel we are
+    /// actively chatting on is not pinged redundantly. Keep well under the engine's
+    /// presence freshness window. Event-driven beats (reconnect, reply handshake)
+    /// are NOT bound by this.
+    pub presence_interval: Duration,
     /// Depth of the command mpsc.
     pub command_buffer: usize,
     /// Depth of the event stream mpsc.
@@ -258,6 +280,7 @@ impl Default for RunnerConfig {
             catch_up_attempts: DEFAULT_CATCH_UP_ATTEMPTS,
             catch_up_interval: DEFAULT_CATCH_UP_INTERVAL,
             send_ack_timeout: DEFAULT_SEND_ACK_TIMEOUT,
+            presence_interval: DEFAULT_PRESENCE_INTERVAL,
             command_buffer: DEFAULT_BUFFER,
             event_buffer: DEFAULT_BUFFER,
             avatar_dir: None,
@@ -466,6 +489,20 @@ enum Command {
     Channels {
         reply: oneshot::Sender<Vec<ChannelId>>,
     },
+    /// Read the current MLS roster of `channel` (every active member's identity,
+    /// or empty if we are not a member). Drives the members sidebar. A pure engine
+    /// read; produces no effects.
+    Members {
+        channel: ChannelId,
+        reply: oneshot::Sender<Vec<IdentityId>>,
+    },
+    /// Read a snapshot of `channel`'s per-member presence (`(identity, online)` for
+    /// every member we have heard a beat from). Seeds the members-sidebar dots on
+    /// channel select; live changes arrive via [`EngineEvent::PresenceChanged`].
+    Presence {
+        channel: ChannelId,
+        reply: oneshot::Sender<Vec<(IdentityId, bool)>>,
+    },
     /// Update the store-and-forward TTL backstop (ms) at runtime, plumbing to the
     /// engine's relay. A pure control knob; produces no effects.
     SetTtl {
@@ -571,6 +608,10 @@ enum Internal {
         identity: IdentityId,
         reason: String,
     },
+    /// `channel`'s overlay just gained connectivity (we have a gossip neighbour).
+    /// Reported by the connection watcher so the loop can announce our presence
+    /// immediately on (re)connect, instead of waiting for the periodic sweep.
+    ConnectivityUp(ChannelId),
 }
 
 /// A cheap, cloneable async handle to a running [`Runner`]. The GUI drives the
@@ -699,6 +740,25 @@ impl RunnerHandle {
     /// already a member without re-joining).
     pub async fn channels(&self) -> Result<Vec<ChannelId>, RunnerError> {
         self.request(|reply| Command::Channels { reply }).await
+    }
+
+    /// The current MLS roster of `channel`: every active member's [`IdentityId`]
+    /// (including our own), or an empty vec if we are not a member. Drives the
+    /// members sidebar; pair each id with the cached profile for its display look.
+    pub async fn members(&self, channel: ChannelId) -> Result<Vec<IdentityId>, RunnerError> {
+        self.request(|reply| Command::Members { channel, reply })
+            .await
+    }
+
+    /// A snapshot of `channel`'s per-member presence (`(identity, online)`). Seeds
+    /// the members-sidebar dots on select; live changes arrive as
+    /// [`EngineEvent::PresenceChanged`] on the event stream.
+    pub async fn presence(
+        &self,
+        channel: ChannelId,
+    ) -> Result<Vec<(IdentityId, bool)>, RunnerError> {
+        self.request(|reply| Command::Presence { channel, reply })
+            .await
     }
 
     /// Update the store-and-forward TTL backstop (ms) at runtime; plumbs to the
@@ -934,6 +994,9 @@ impl Runner {
             send_ack_timeout: config.send_ack_timeout,
             local_addr: local_addr.clone(),
             avatar_dir: config.avatar_dir,
+            presence_interval: config.presence_interval,
+            last_beat_ms: HashMap::new(),
+            last_self_msg_ms: HashMap::new(),
         };
 
         let peer: String = local_addr
@@ -1005,6 +1068,16 @@ struct LoopState {
     /// Where our OWN normalized avatar bytes are persisted for cross-restart
     /// re-serve (see [`Self::reserve_own_avatar`]). `None` disables the shim.
     avatar_dir: Option<std::path::PathBuf>,
+    /// Minimum gap since last activity before the periodic sweep re-beats a channel
+    /// (see [`Self::on_presence_tick`]).
+    presence_interval: Duration,
+    /// Per-channel wall-clock ms of the last presence beat WE sent there. Drives the
+    /// periodic throttle (with [`Self::last_self_msg_ms`]) and the reply-handshake
+    /// debounce.
+    last_beat_ms: HashMap<ChannelId, u64>,
+    /// Per-channel wall-clock ms of the last chat message WE sent there. A message
+    /// announces our liveness, so it defers the next periodic heartbeat.
+    last_self_msg_ms: HashMap<ChannelId, u64>,
 }
 
 /// Real wall clock as milliseconds since the Unix epoch — the impure time source
@@ -1030,6 +1103,12 @@ async fn run_loop<S: RunnerStore>(
     let mut ticker = tokio::time::interval(tick_interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+    // Periodic presence sweep, on its own interval. The first tick fires
+    // immediately (tokio's default), announcing us online on any already-active
+    // channel as soon as the loop runs (e.g. channels revived after a restart).
+    let mut presence_ticker = tokio::time::interval(PRESENCE_CHECK_INTERVAL);
+    presence_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
     // Restore our own profile to the in-memory transport state a restart wiped:
     // re-publish the persisted record to the profile responder (so peers can pull it
     // before any edit) and re-serve its avatar bytes from disk. BEFORE serving any
@@ -1050,9 +1129,14 @@ async fn run_loop<S: RunnerStore>(
             Some(blob) = direct.recv() => state.on_direct(&mut engine, blob).await,
             Some(work) = internal.recv() => state.on_internal(&mut engine, work).await,
             _ = ticker.tick() => state.on_tick(&mut engine).await,
+            _ = presence_ticker.tick() => state.on_presence_tick(&mut engine).await,
         }
     }
 
+    // Best-effort goodbye: tell every channel we are going offline BEFORE we tear
+    // the transport down, so peers flip our dot immediately instead of waiting for
+    // the staleness sweep.
+    state.broadcast_goodbye(&mut engine).await;
     // Clean teardown: abort detached helpers, then close the transport.
     state.tasks.shutdown().await;
     state.transport.shutdown().await;
@@ -1081,8 +1165,12 @@ impl LoopState {
                 text,
                 reply,
             } => {
-                let result = match engine.send_text(&channel, &text, now_ms()) {
+                let now = now_ms();
+                let result = match engine.send_text(&channel, &text, now) {
                     Ok(step) => {
+                        // A sent message announces our liveness, so it defers the
+                        // next periodic heartbeat on this channel.
+                        self.last_self_msg_ms.insert(channel.clone(), now);
                         self.drain(step).await;
                         Ok(())
                     }
@@ -1136,6 +1224,12 @@ impl LoopState {
             }
             Command::Channels { reply } => {
                 let _ = reply.send(engine.active_channels());
+            }
+            Command::Members { channel, reply } => {
+                let _ = reply.send(engine.members(&channel));
+            }
+            Command::Presence { channel, reply } => {
+                let _ = reply.send(engine.presence(&channel));
             }
             Command::SetTtl { ttl_ms, reply } => {
                 engine.set_ttl_ms(ttl_ms);
@@ -1218,6 +1312,9 @@ impl LoopState {
                 // An in-channel profile announce caches the avatar ref but does not
                 // fetch bytes; pull them now so the avatar appears without a click.
                 self.auto_fetch_avatars(engine, &step);
+                // A peer that just came online (via a beat OR a fresh message) should
+                // learn us back: reply with our own beat (debounced).
+                self.reply_to_new_presence(engine, &step).await;
                 self.drain(step).await;
             }
             Err(e) => {
@@ -1393,6 +1490,11 @@ impl LoopState {
                 // Soft: the cached view stays; the GUI just shows "couldn't refresh".
                 self.drain_events(vec![EngineEvent::ProfileRefreshFailed { identity, reason }]);
             }
+            Internal::ConnectivityUp(channel) => {
+                // We just (re)connected to this channel's overlay: announce we are
+                // online right away rather than waiting for the periodic sweep.
+                self.beat_channel(engine, &channel, true).await;
+            }
         }
     }
 
@@ -1406,6 +1508,90 @@ impl LoopState {
         // A finalized membership commit (above) frees the next queued add per
         // channel — issue it now so serialized joiners drain one tick at a time.
         self.pump_all_invites(engine).await;
+    }
+
+    /// Broadcast one presence beat on `channel` and record that we announced there
+    /// (so the periodic sweep and reply debounce see it). The engine emits an
+    /// `origin`-less live [`Outbound`] (no send-outcome tracking); a beat that
+    /// cannot reach the overlay is simply lost — fine for an ephemeral signal.
+    async fn beat_channel<S: RunnerStore>(
+        &mut self,
+        engine: &mut Engine<S>,
+        channel: &ChannelId,
+        online: bool,
+    ) {
+        let now = now_ms();
+        match engine.send_presence(channel, online, now) {
+            Ok(step) => {
+                // Only an "online" beat counts as an activity timestamp; a goodbye is
+                // a teardown signal.
+                if online {
+                    self.last_beat_ms.insert(channel.clone(), now);
+                }
+                self.drain(step).await;
+            }
+            Err(e) => tracing::warn!(error = %e, ?channel, "presence beat failed"),
+        }
+    }
+
+    /// Periodic presence sweep: heartbeat each active channel we have NOT announced
+    /// on (a sent message or beat) within [`Self::presence_interval`]. A channel we
+    /// are actively chatting on is skipped — the messages already prove we are here.
+    async fn on_presence_tick<S: RunnerStore>(&mut self, engine: &mut Engine<S>) {
+        let now = now_ms();
+        let gap = self.presence_interval.as_millis() as u64;
+        for channel in engine.active_channels() {
+            let last = self
+                .last_beat_ms
+                .get(&channel)
+                .copied()
+                .unwrap_or(0)
+                .max(self.last_self_msg_ms.get(&channel).copied().unwrap_or(0));
+            if now.saturating_sub(last) >= gap {
+                self.beat_channel(engine, &channel, true).await;
+            }
+        }
+    }
+
+    /// Broadcast a clean-quit goodbye (offline beat) on every active channel.
+    async fn broadcast_goodbye<S: RunnerStore>(&mut self, engine: &mut Engine<S>) {
+        for channel in engine.active_channels() {
+            self.beat_channel(engine, &channel, false).await;
+        }
+    }
+
+    /// The reply half of the presence handshake: for every channel where `step`
+    /// reports a peer that just came ONLINE, announce ourselves back (so the
+    /// newcomer learns us promptly) — debounced per channel so a burst of peers
+    /// appearing at once coalesces into a single reply. A no-op if we are offline on
+    /// the channel (the beat is simply lost). Engine-driven beats here are NOT bound
+    /// by the periodic gap; this is what makes presence snappy on (re)connect.
+    async fn reply_to_new_presence<S: RunnerStore>(
+        &mut self,
+        engine: &mut Engine<S>,
+        step: &EngineStep,
+    ) {
+        let now = now_ms();
+        // Distinct channels with a peer that flipped online this step.
+        let mut channels: Vec<ChannelId> = Vec::new();
+        for event in &step.events {
+            if let EngineEvent::PresenceChanged {
+                channel,
+                online: true,
+                ..
+            } = event
+            {
+                if !channels.contains(channel) {
+                    channels.push(channel.clone());
+                }
+            }
+        }
+        for channel in channels {
+            let last = self.last_beat_ms.get(&channel).copied().unwrap_or(0);
+            if now.saturating_sub(last) >= PRESENCE_REPLY_DEBOUNCE_MS {
+                self.beat_channel(engine, &channel, true).await;
+            }
+        }
     }
 
     // === Command helpers ===
@@ -1890,6 +2076,7 @@ impl LoopState {
             return;
         };
         let events = self.events.clone();
+        let internal = self.internal_tx.clone();
         self.tasks.spawn(async move {
             let mut last = *status.borrow_and_update();
             if events
@@ -1902,6 +2089,12 @@ impl LoopState {
             {
                 return;
             }
+            // If we are already connected, announce presence at once.
+            if last {
+                let _ = internal
+                    .send(Internal::ConnectivityUp(channel.clone()))
+                    .await;
+            }
             while status.changed().await.is_ok() {
                 let connected = *status.borrow_and_update();
                 if connected != last {
@@ -1913,6 +2106,15 @@ impl LoopState {
                         })
                         .await
                         .is_err()
+                    {
+                        break;
+                    }
+                    // Each fresh connect (re)announces our presence promptly.
+                    if connected
+                        && internal
+                            .send(Internal::ConnectivityUp(channel.clone()))
+                            .await
+                            .is_err()
                     {
                         break;
                     }

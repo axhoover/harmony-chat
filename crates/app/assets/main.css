@@ -212,12 +212,94 @@ select:focus {
 
 .shell {
   display: grid;
-  grid-template-columns: 240px 1fr;
+  grid-template-columns: 240px 1fr 0;
   grid-template-rows: 52px 1fr;
   grid-template-areas:
-    "rail topbar"
-    "rail feed";
+    "rail topbar  topbar"
+    "rail feed    members";
   height: 100vh;
+}
+
+/* Reserve the members column only when a channel is open (not in Settings). */
+.shell.with-members {
+  grid-template-columns: 240px 1fr 220px;
+}
+
+/* Right-hand members sidebar */
+.members {
+  grid-area: members;
+  background: var(--surface);
+  border-left: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.members-header {
+  padding: 14px 14px 8px;
+  color: var(--text-muted);
+  font-size: 12px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+
+.members-list {
+  flex: 1;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 0 6px 10px;
+}
+
+.member-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  cursor: pointer;
+}
+
+.member-row:hover {
+  background: var(--accent-soft);
+}
+
+.member-name {
+  font-size: 14px;
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.member-you {
+  margin-left: 4px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+/* A small presence dot on a member row (online/offline/unknown), pinned right. */
+.member-presence {
+  margin-left: auto;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  flex: 0 0 auto;
+}
+
+.member-presence.online {
+  background: var(--ok, #3ba55d);
+}
+
+.member-presence.offline {
+  background: var(--text-muted);
+  opacity: 0.5;
+}
+
+.member-presence.unknown {
+  background: var(--text-muted);
+  opacity: 0.25;
 }
 
 /* Left rail */
