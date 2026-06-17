@@ -1692,3 +1692,117 @@ fn message_within_lifetime_is_delivered() {
     assert_eq!(received(&got), Some((&a.id, "still good")));
     assert_eq!(b.engine.history(&ch).expect("history").len(), 1);
 }
+
+// === Deferred sends across a pending commit + re-encrypting resend (feature 2) ===
+
+/// A message sent WHILE a local commit is pending is held back (local-echoed but
+/// not put on the wire at the soon-superseded epoch), then flushed at the new epoch
+/// once the commit finalizes — so it reaches the just-added member instead of being
+/// silently eaten.
+#[test]
+fn send_during_pending_add_flushes_at_new_epoch() {
+    let ch = channel();
+    let mut a = node("alice");
+    let mut b = node("bob");
+
+    // A founds; B publishes a key package; A begins adding B (commit pending @ ep 0).
+    a.engine.create_channel(&ch).expect("create");
+    let published = b.engine.publish_key_package(&ch).expect("publish kp");
+    let kp = first_key_package(&published);
+    a.engine.add_member(&ch, &kp, 1_000).expect("add b");
+    assert!(a.engine.has_pending_commit(&ch));
+
+    // A sends while the commit is pending: it must be QUEUED, not on the wire.
+    let queued = a
+        .engine
+        .send_text(&ch, "during the add", 2_000)
+        .expect("send");
+    assert!(
+        queued.outbound.is_empty(),
+        "a send during a pending commit must not go out at the soon-dead epoch"
+    );
+    // It is still local-echoed immediately (shown + logged).
+    assert_eq!(received(&queued), Some((&a.id, "during the add")));
+
+    // Finalize the add: the Welcome releases AND the queued send flushes at epoch 1.
+    let fin = a.engine.tick(1_000 + 5_000).expect("tick finalize");
+    assert_eq!(a.engine.epoch(&ch), Some(1));
+    assert!(
+        fin.outbound.iter().any(|o| o.origin.is_some()),
+        "the queued send must flush as a tagged outbound at the new epoch"
+    );
+
+    // B joins from the released Welcome (now at epoch 1).
+    let welcome = first_welcome(&fin);
+    b.engine
+        .join_from_welcome(&ch, &welcome, 6_000)
+        .expect("b joins");
+    assert_eq!(b.engine.epoch(&ch), Some(1));
+
+    // Deliver A's flushed frame to B: B decrypts "during the add" at epoch 1 —
+    // exactly the message that, sent at epoch 0, B could never have decrypted.
+    let got = deliver_all(&fin, &mut b, &a.id, 7_000);
+    assert_eq!(received(&got), Some((&a.id, "during the add")));
+    assert_eq!(b.engine.history(&ch).expect("history").len(), 1);
+}
+
+/// Resend re-encrypts at the channel's CURRENT epoch, so a message resent after an
+/// epoch change is decryptable — unlike replaying its stale original bytes.
+#[test]
+fn resend_re_encrypts_at_the_current_epoch() {
+    let ch = channel();
+    let mut a = node("alice");
+    let mut b = node("bob");
+    found_and_add(&mut a, &mut b, &ch, 1_000); // both at epoch 1
+
+    let sent = a.engine.send_text(&ch, "msg", 5_000).expect("send");
+    let id = first_received_id(&sent);
+    deliver_all(&sent, &mut b, &a.id, 5_000); // B has "msg" at epoch 1
+
+    // Advance BOTH to epoch 2 via an uncontested self-update.
+    let upd = a.engine.self_update(&ch, 6_000).expect("self update");
+    deliver_all(&upd, &mut b, &a.id, 6_000); // B applies the commit -> epoch 2
+    a.engine.tick(6_000 + 5_000).expect("finalize update"); // A merges -> epoch 2
+    assert_eq!(a.engine.epoch(&ch), Some(2));
+    assert_eq!(b.engine.epoch(&ch), Some(2));
+
+    // Resend with no commit pending: re-encrypts at epoch 2.
+    let re = a.engine.resend(&ch, &id, 12_000).expect("resend");
+    assert!(re.outbound.iter().any(|o| o.origin == Some(id.clone())));
+
+    // B (at epoch 2) decrypts the re-encrypted frame. Stale epoch-1 bytes would not.
+    let got = deliver_all(&re, &mut b, &a.id, 12_000);
+    assert_eq!(received(&got), Some((&a.id, "msg")));
+}
+
+/// Deleting a still-queued message (discarded before its pending commit finalized)
+/// drops it from the flush — it never goes on the wire.
+#[test]
+fn delete_while_queued_is_not_flushed() {
+    let ch = channel();
+    let mut a = node("alice");
+    let mut b = node("bob");
+
+    a.engine.create_channel(&ch).expect("create");
+    let kp = first_key_package(&b.engine.publish_key_package(&ch).expect("kp"));
+    a.engine.add_member(&ch, &kp, 1_000).expect("add b");
+
+    let queued = a.engine.send_text(&ch, "oops", 2_000).expect("send");
+    let id = first_received_id(&queued);
+    assert!(queued.outbound.is_empty());
+
+    // Discard it while still queued.
+    let del = a.engine.delete_message(&ch, &id).expect("delete");
+    assert!(del
+        .events
+        .iter()
+        .any(|e| matches!(e, EngineEvent::MessageDeleted { .. })));
+
+    // Finalizing the add must NOT resurrect the deleted message.
+    let fin = a.engine.tick(1_000 + 5_000).expect("tick finalize");
+    assert!(
+        fin.outbound.iter().all(|o| o.origin.is_none()),
+        "a deleted queued send must not flush"
+    );
+    assert!(a.engine.history(&ch).expect("history").is_empty());
+}

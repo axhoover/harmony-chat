@@ -1001,7 +1001,6 @@ impl Runner {
             pending_invites: HashMap::new(),
             keypackage_dest: HashMap::new(),
             catch_up_peers: HashMap::new(),
-            pending_frames: HashMap::new(),
             tasks: JoinSet::new(),
             connectivity_timeout: config.connectivity_timeout,
             catch_up_attempts: config.catch_up_attempts.max(1),
@@ -1066,12 +1065,6 @@ struct LoopState {
     /// Per-channel: the bootstrap peers to request catch-up from point-to-point
     /// (see [`KxArtifact`]). Recorded on (re)join.
     catch_up_peers: HashMap<ChannelId, Vec<PeerAddr>>,
-    /// Retained frames for our own sends, keyed by message id, kept so a resend
-    /// re-broadcasts the EXACT SAME bytes (no new MLS generation, no duplicate id).
-    /// Inserted when a send is broadcast; dropped once it reaches a live overlay
-    /// ([`Internal::SendOutcome`] ok) or the user deletes it. A failed send's frame
-    /// is retained for resend.
-    pending_frames: HashMap<MessageId, (ChannelId, Vec<u8>)>,
     /// Detached helper tasks (connectivity-gated catch-up waiters, direct sends).
     /// Owned here so shutdown can abort them — no leaks.
     tasks: JoinSet<()>,
@@ -1314,7 +1307,7 @@ impl LoopState {
                 message,
                 reply,
             } => {
-                let _ = reply.send(self.do_resend(channel, message).await);
+                let _ = reply.send(self.do_resend(engine, channel, message).await);
             }
             Command::Delete {
                 channel,
@@ -1482,11 +1475,11 @@ impl LoopState {
                 reason,
             } => {
                 let event = if ok {
-                    // Reached a live overlay: no resend needed, release the frame.
-                    self.pending_frames.remove(&message);
+                    // Reached a live overlay.
                     EngineEvent::MessageSent { channel, message }
                 } else {
-                    // Keep the retained frame so the user can resend the same bytes.
+                    // Surfaced as failed; a resend re-encrypts from the log (the
+                    // message is still there) at the current epoch.
                     tracing::debug!(channel = ?channel, "send failed to reach a live overlay");
                     EngineEvent::MessageSendFailed {
                         channel,
@@ -1698,14 +1691,13 @@ impl LoopState {
     ) -> Result<(), RunnerError> {
         // Stop receiving/broadcasting on the overlay.
         self.transport.leave_channel(&channel).await;
-        // Forget every per-channel routing entry (catch-up peers, invite routing,
-        // and any retained unsent frames for this channel).
+        // Forget every per-channel routing entry (catch-up peers, invite routing).
         self.catch_up_peers.remove(&channel);
         self.welcome_dest.remove(&channel);
         self.keypackage_dest.remove(&channel);
         self.pending_invites.remove(&channel);
-        self.pending_frames.retain(|_, (ch, _)| ch != &channel);
-        // Purge the engine's local state for the channel; emits ChannelLeft.
+        // Purge the engine's local state for the channel; emits ChannelLeft (the
+        // engine also drops any messages still queued behind a pending commit).
         let step = engine.leave_channel(&channel)?;
         self.drain(step).await;
         Ok(())
@@ -2341,12 +2333,6 @@ impl LoopState {
         for out in step.outbound {
             let channel = out.channel;
             let origin = out.origin;
-            // For a user-visible send, retain the frame (so a resend re-broadcasts
-            // the SAME bytes) before we hand ownership to the transport.
-            if let Some(message) = &origin {
-                self.pending_frames
-                    .insert(message.clone(), (channel.clone(), out.frame.clone()));
-            }
             // Already relay-framed; broadcast VERBATIM, in order.
             let result = self.transport.broadcast(&channel, out.frame).await;
             if let Err(e) = &result {
@@ -2402,34 +2388,35 @@ impl LoopState {
         });
     }
 
-    /// Re-broadcast a failed message's retained frame and re-run confirmation. A
-    /// no-op (still `Ok`) if nothing is retained for `message`.
-    async fn do_resend(
+    /// Re-send a failed message by asking the engine to RE-ENCRYPT it at the
+    /// channel's current epoch (not replay stale bytes — an epoch change since the
+    /// original send would have made those undecryptable). The resulting outbound
+    /// is broadcast + re-confirmed via [`Self::drain`]. A no-op if the message is no
+    /// longer in the log.
+    async fn do_resend<S: RunnerStore>(
         &mut self,
+        engine: &mut Engine<S>,
         channel: ChannelId,
         message: MessageId,
     ) -> Result<(), RunnerError> {
-        let frame = match self.pending_frames.get(&message) {
-            Some((_, frame)) => frame.clone(),
-            None => return Ok(()),
-        };
-        let result = self.transport.broadcast(&channel, frame).await;
-        if let Err(e) = &result {
-            tracing::warn!(error = %e, channel = ?channel, "resend broadcast failed");
+        match engine.resend(&channel, &message, now_ms()) {
+            Ok(step) => {
+                self.drain(step).await;
+                Ok(())
+            }
+            Err(e) => Err(RunnerError::Engine(e)),
         }
-        self.confirm_send(channel, message, result.is_ok());
-        Ok(())
     }
 
-    /// Discard a (failed) message: drop its retained frame and remove it from the
-    /// durable log via the engine (which emits [`EngineEvent::MessageDeleted`]).
+    /// Discard a (failed) message: remove it from the durable log via the engine
+    /// (which emits [`EngineEvent::MessageDeleted`] and drops it from any pending
+    /// send queue).
     async fn do_delete<S: RunnerStore>(
         &mut self,
         engine: &mut Engine<S>,
         channel: ChannelId,
         message: MessageId,
     ) -> Result<(), RunnerError> {
-        self.pending_frames.remove(&message);
         match engine.delete_message(&channel, &message) {
             Ok(step) => {
                 self.drain(step).await;

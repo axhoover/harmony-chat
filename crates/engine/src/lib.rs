@@ -449,6 +449,11 @@ pub struct Engine<S> {
     /// `now_ms` of the last auto-deletion sweep, so [`Engine::tick`] throttles it
     /// to [`EXPIRY_SWEEP_INTERVAL_MS`] rather than scanning the log every tick.
     last_expiry_sweep_ms: u64,
+    /// Per-channel queue of our own messages that were sent while a local commit was
+    /// in flight: held back (already local-echoed + logged) and flushed — re-encrypted
+    /// at the new epoch — once the commit finalizes, so they are never encrypted to an
+    /// epoch a peer is about to supersede. See [`Engine::dispatch_send`].
+    pending_sends: HashMap<ChannelId, Vec<Message>>,
     config: EngineConfig,
 }
 
@@ -506,6 +511,7 @@ where
             avatar_owners: HashMap::new(),
             presence: HashMap::new(),
             last_expiry_sweep_ms: 0,
+            pending_sends: HashMap::new(),
             config,
         })
     }
@@ -844,7 +850,51 @@ where
             lifetime_ms,
         };
 
-        let plaintext = encode_payload(&AppPayload::Chat(message.clone()))?;
+        // Local echo into our own log immediately (the UI shows it at once).
+        self.store.append(message.clone())?;
+        let mut step = EngineStep::default();
+        step.events
+            .push(EngineEvent::MessageReceived(message.clone()));
+        // Encrypt + broadcast now, OR defer if a commit is in flight (see
+        // `dispatch_send` — never encrypt at an epoch we are about to supersede).
+        self.dispatch_send(channel, message, now_ms, &mut step)?;
+        Ok(step)
+    }
+
+    /// Encrypt `message` at the channel's CURRENT epoch and emit the live
+    /// [`Outbound`] (tagged with its id so the runner reports the send outcome) —
+    /// UNLESS a local commit is in flight, in which case the message is QUEUED to be
+    /// flushed (re-encrypted) once that commit finalizes/resolves and the epoch
+    /// advances.
+    ///
+    /// Why defer: an app frame is encrypted to a specific epoch. If we encrypt at
+    /// epoch E while our own add/remove/update commit is pending, a peer that
+    /// applies the commit first jumps to E+1 and DROPS our E-frame as stale — the
+    /// message is silently eaten, yet our overlay neighbour count made it look sent.
+    /// Deferring until the epoch settles (then sending at E+1, the epoch every peer —
+    /// including a just-added member — converges to) closes that window. This does
+    /// NOT touch the store or emit a local echo; the caller already did.
+    fn dispatch_send(
+        &mut self,
+        channel: &ChannelId,
+        message: Message,
+        now_ms: u64,
+        step: &mut EngineStep,
+    ) -> Result<(), EngineError> {
+        let pending = matches!(
+            self.channels.get(channel),
+            Some(ChannelEntry::Active(a)) if a.pending.is_some()
+        );
+        if pending {
+            self.pending_sends
+                .entry(channel.clone())
+                .or_default()
+                .push(message);
+            return Ok(());
+        }
+
+        let origin = message.id.clone();
+        let plaintext = encode_payload(&AppPayload::Chat(message))?;
         let mls = {
             let active = match self.channels.get_mut(channel) {
                 Some(ChannelEntry::Active(a)) => a,
@@ -852,9 +902,7 @@ where
             };
             active.group.encrypt_app(&self.signer, &plaintext)?
         };
-
-        // Local echo + buffer so we can serve this frame to catch-up peers.
-        self.store.append(message.clone())?;
+        // Buffer so we can serve this frame to catch-up peers.
         self.relay
             .observe(channel, &self.me, now_ms, FrameKind::App, mls.clone());
         // `encrypt_app` advanced our MLS sender ratchet. Persist it NOW: only
@@ -862,17 +910,57 @@ where
         // next send would reuse an already-consumed generation (SecretReuseError on
         // every receiver). See `persist_group`.
         self.persist_group(channel)?;
-
-        let mut step = EngineStep::default();
-        let origin = message.id.clone();
-        step.events.push(EngineEvent::MessageReceived(message));
         step.outbound.push(Outbound {
             channel: channel.clone(),
             frame: frame_live(&mls),
-            // Tag the frame with this message's id so the runner can report its
-            // send outcome (sent onto a live overlay vs. failed) back to the UI.
             origin: Some(origin),
         });
+        Ok(())
+    }
+
+    /// Flush every message queued for `channel` while a commit was pending,
+    /// re-encrypting each at the channel's NOW-CURRENT (post-merge) epoch. Called
+    /// from every epoch-advancing path (commit finalize / conflict win/loss / a
+    /// foreign commit applied). A no-op if nothing was queued. The messages are
+    /// already in the log (local-echoed at send time); this only puts them on the
+    /// wire, now at an epoch peers can decrypt.
+    fn flush_pending_sends(
+        &mut self,
+        channel: &ChannelId,
+        now_ms: u64,
+        step: &mut EngineStep,
+    ) -> Result<(), EngineError> {
+        if let Some(queued) = self.pending_sends.remove(channel) {
+            for message in queued {
+                // `pending` is now None (the commit just merged), so this takes the
+                // live-send path and encrypts at the new epoch.
+                self.dispatch_send(channel, message, now_ms, step)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Re-send a previously-sent message (typically one the UI flagged as failed):
+    /// look it up in the log by id and dispatch it at the channel's CURRENT epoch
+    /// (re-encrypting — NOT replaying stale bytes, which a later epoch change would
+    /// have made undecryptable). If a commit is in flight it is re-queued like a
+    /// fresh send. A no-op (empty step) if the message is not in the log. Does not
+    /// re-echo (the UI already shows it).
+    pub fn resend(
+        &mut self,
+        channel: &ChannelId,
+        message: &MessageId,
+        now_ms: u64,
+    ) -> Result<EngineStep, EngineError> {
+        let mut step = EngineStep::default();
+        let found = self
+            .store
+            .history(channel)?
+            .into_iter()
+            .find(|m| &m.id == message);
+        if let Some(message) = found {
+            self.dispatch_send(channel, message, now_ms, &mut step)?;
+        }
         Ok(step)
     }
 
@@ -889,6 +977,11 @@ where
         message: &MessageId,
     ) -> Result<EngineStep, EngineError> {
         self.store.remove(channel, message)?;
+        // If it was still queued behind a pending commit (deleted before it ever
+        // went out), drop it from the queue so the flush does not resurrect it.
+        if let Some(queued) = self.pending_sends.get_mut(channel) {
+            queued.retain(|m| &m.id != message);
+        }
         let mut step = EngineStep::default();
         step.events.push(EngineEvent::MessageDeleted {
             channel: channel.clone(),
@@ -1021,6 +1114,7 @@ where
         self.behind.remove(channel);
         self.announced.remove(channel);
         self.presence.remove(channel);
+        self.pending_sends.remove(channel);
         // Drop the relay's in-memory state (buffer, ack marks, catch-up cursor).
         self.relay.forget_channel(channel);
         // Purge the durable per-channel records. Each delete is idempotent.
@@ -1499,6 +1593,9 @@ where
                 // A new member may have just joined: re-announce so they learn us
                 // (deduped — only fires when the roster actually grew).
                 self.maybe_announce(channel, now_ms, step)?;
+                // The epoch advanced: flush any sends we held back while a commit
+                // was in flight, now at the new epoch.
+                self.flush_pending_sends(channel, now_ms, step)?;
             }
             LiveAction::Won {
                 commit_bytes,
@@ -1521,6 +1618,8 @@ where
                 // Our add finalized: re-announce so the new member learns us
                 // (deduped — only fires when the roster actually grew).
                 self.maybe_announce(channel, now_ms, step)?;
+                // The epoch advanced: flush any sends held back while pending.
+                self.flush_pending_sends(channel, now_ms, step)?;
             }
             LiveAction::Lost { committer, intent } => {
                 // `mls` IS the winning foreign commit (crypto returns the inbound
@@ -1532,6 +1631,11 @@ where
                     channel: channel.clone(),
                     intent,
                 });
+                // Our commit lost, but the epoch still advanced (to the winner): flush
+                // any sends held back while it was pending, at the new epoch. The
+                // engine does not auto-re-originate the rolled-back INTENT, but our
+                // queued chat sends are not the intent and must not be stranded.
+                self.flush_pending_sends(channel, now_ms, step)?;
             }
         }
         Ok(())
@@ -1572,6 +1676,10 @@ where
         // An uncontested add just finalized: re-announce so the new member learns
         // us (deduped — only fires when the roster actually grew).
         self.maybe_announce(channel, now_ms, step)?;
+        // The epoch advanced: flush any sends held back while this commit was in
+        // flight, now re-encrypted at the new epoch so every peer (and the new
+        // member) can decrypt them.
+        self.flush_pending_sends(channel, now_ms, step)?;
         Ok(())
     }
 
