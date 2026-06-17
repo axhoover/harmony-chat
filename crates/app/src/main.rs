@@ -628,6 +628,26 @@ async fn run_event_pump(mut ui: Ui, session: Session) {
             EngineEvent::Dropped { channel, reason } => {
                 tracing::warn!(?channel, %reason, "engine dropped a frame");
             }
+            // Media-plane frames/losses: the engine media lane decrypts and surfaces
+            // these, but there is NO codec / playback / call UI yet (DEFERRED.md
+            // #43/#57). Log at trace so the plumbing is observable; rendering arrives
+            // with the capture/codec shell.
+            EngineEvent::MediaFrame {
+                channel,
+                track,
+                frame_seq,
+                ..
+            } => {
+                tracing::trace!(?channel, ?track, frame_seq, "media frame (no playback yet)");
+            }
+            EngineEvent::MediaLoss {
+                channel,
+                track,
+                missing_seq,
+                ..
+            } => {
+                tracing::trace!(?channel, ?track, missing_seq, "media loss (no PLC yet)");
+            }
             // `Warning` is the engine's NON-FATAL anomaly channel (un-joined frame,
             // stale commit, undecryptable replay) — expected churn during join /
             // warmup. Log at debug so it does not alarm; visible via RUST_LOG.

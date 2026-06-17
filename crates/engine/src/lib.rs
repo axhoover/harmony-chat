@@ -49,9 +49,12 @@ use harmony_crypto::{
 };
 use harmony_identity::{verify_profile, Keystore};
 // The MLS-exporter -> SFrame `base_key` bridge (`harmony-media-keys`) + the real
-// SFrame AEAD (`harmony-media-sframe`). The engine derives each epoch's `base_key`
-// into an engine-owned `SframeProtector` and recomputes the §5.2 KIDs from live
-// leaf indices. `CipherSuite` is re-exported below for `EngineConfig`.
+// SFrame AEAD (`harmony-media-sframe`) + the sans-io media plane
+// (`harmony-media-core`). The engine derives each epoch's `base_key` into an
+// engine-owned `SframeProtector`, injects it into a per-channel `MediaEngine`, and
+// frames/routes opaque media datagrams through the `EngineStep.media` lane.
+// `CipherSuite` is re-exported below for `EngineConfig`.
+use harmony_media_core::{MediaConfig, MediaCoreError, MediaEngine, MediaEvent};
 use harmony_media_keys::{
     derive_base_key, mls_kid, MediaKeysError, MlsBaseKeyProvider, MlsEpochExporter,
 };
@@ -61,11 +64,21 @@ use harmony_media_sframe::{CipherSuite, Kid, SframeProtector};
 /// it when overriding [`EngineConfig::call_cipher_suite`].
 pub use harmony_media_sframe::CipherSuite as CallCipherSuite;
 
+/// Media-plane public types re-exported for the runner (the carrier shell): a media
+/// track id, its wire kind, and an outbound media datagram + its recipients. These
+/// carry ONLY opaque bytes + [`IdentityId`]s — no `media-core` internal type leaks.
+pub use harmony_media_core::{OutboundMedia, TrackId, TrackKind};
+
 // In-crate unit tests for the engine-side SFrame call-key wiring. They live HERE
 // (not in `tests/engine.rs`) because the dormant `call_keys` read surface is
 // `pub(crate)` — an external integration-test crate cannot name it.
 #[cfg(test)]
 mod call_keys_tests;
+// In-crate unit tests for the engine media lane (`media-core` integration). In-crate
+// because they exercise the `pub(crate)` `call_keys` read surface and a `#[cfg(test)]`
+// staleness hook the external `tests/engine.rs` crate cannot name.
+#[cfg(test)]
+mod media_lane_tests;
 use harmony_ordering::LamportClock;
 use harmony_relay::{
     decode_frame, frame_live, frame_relay, resolve_epoch, FrameKind, InboundFrame, Outcome, Relay,
@@ -137,6 +150,14 @@ pub struct EngineStep {
     /// [`Content::File`]. The runner dispatches each to `harmony-transport` (see
     /// [`FileEffect`]). Empty for every non-file call.
     pub file_io: Vec<FileEffect>,
+    /// Media-plane datagrams to fan out: one [`OutboundMedia`] per fragment, each
+    /// carrying its recipient [`IdentityId`]s + opaque, already-SFrame-encrypted
+    /// datagram bytes. Produced by [`Engine::send_media`] (and drained by
+    /// [`Engine::tick`] / [`Engine::handle_media_inbound`], though those normally
+    /// emit none). INTENTIONALLY UNCONSUMED by the runner this milestone — the
+    /// datagram-transport carrier that dispatches it is DEFERRED.md #40/#55. Empty
+    /// for every non-media call.
+    pub media: Vec<OutboundMedia>,
 }
 
 /// An opaque, already-relay-framed frame to broadcast on a channel overlay.
@@ -345,6 +366,30 @@ pub enum EngineEvent {
         identity: IdentityId,
         reason: String,
     },
+    /// A decrypted, fully reassembled MEDIA frame from `sender` on `channel` — the
+    /// media-plane analogue of [`Self::MessageReceived`]. `payload` is the opaque
+    /// encoded media (Opus / screen codec) the shell decodes and renders; the engine
+    /// never interprets it. Surfaced by [`Engine::handle_media_inbound`] (a screen
+    /// frame, released immediately) or [`Engine::tick`] (a voice frame whose jitter
+    /// playout instant arrived).
+    MediaFrame {
+        channel: ChannelId,
+        sender: IdentityId,
+        track: TrackId,
+        frame_seq: u32,
+        keyframe: bool,
+        payload: Vec<u8>,
+    },
+    /// A voice gap on `channel` from `sender`: `missing_seq` never arrived before its
+    /// playout instant. The shell MAY run packet-loss concealment for that slot;
+    /// playout continues with later frames. Surfaced from the jitter buffer via
+    /// [`Engine::tick`] / [`Engine::handle_media_inbound`].
+    MediaLoss {
+        channel: ChannelId,
+        sender: IdentityId,
+        track: TrackId,
+        missing_seq: u32,
+    },
     /// A non-fatal anomaly (a frame for an un-joined channel, a stale commit, an
     /// undecryptable replayed frame). Surfaced rather than silently swallowed.
     Warning(String),
@@ -373,6 +418,13 @@ pub enum EngineError {
     Resolver(#[from] RelayError),
     #[error("media key bridge error: {0}")]
     MediaKeys(#[from] MediaKeysError),
+    #[error("media plane error: {0}")]
+    MediaCore(#[from] MediaCoreError),
+    #[error(
+        "media call keys are stale for channel {0:?}: the media epoch lags the MLS \
+         epoch and could not be refreshed; refused to encrypt on a superseded epoch"
+    )]
+    MediaKeysStale(ChannelId),
     #[error("store-and-forward error: {0}")]
     StoreForward(#[from] StoreForwardError),
     #[error("transport frame error: {0}")]
@@ -422,6 +474,38 @@ const RECENT_MESSAGE_MS: u64 = 5 * 60_000;
 /// linger past its deadline before it is purged (the display path filters expired
 /// messages immediately regardless).
 const EXPIRY_SWEEP_INTERVAL_MS: u64 = 30_000;
+
+/// Max bytes of one outbound media datagram payload, handed to every per-channel
+/// [`MediaEngine`]. A safe constant that leaves headroom under a typical ~1200-byte
+/// QUIC datagram minus `media-core`'s 12-byte fragmentation header; the FRAME/runner
+/// milestone (DEFERRED.md #40/#55) will set it from the transport's real
+/// `max_datagram_size` once the datagram carrier exists.
+const MEDIA_MAX_DATAGRAM_PAYLOAD: usize = 1100;
+
+/// Voice jitter-buffer target playout delay (ms): a received voice frame is held
+/// this long after arrival before release, smoothing jitter. A documented starting
+/// default; the runner will later tune it (adaptive jitter is DEFERRED.md #44).
+const MEDIA_VOICE_TARGET_DELAY_MS: u64 = 80;
+
+/// Drop an in-progress (partially reassembled) media frame this long (ms) after its
+/// first fragment arrived. A documented default.
+const MEDIA_INCOMPLETE_FRAME_DEADLINE_MS: u64 = 1_000;
+
+/// The [`MediaConfig`] every per-channel [`MediaEngine`] is built with (see the
+/// `MEDIA_*` constants). Fixed for the engine's lifetime this milestone.
+fn media_config() -> MediaConfig {
+    MediaConfig {
+        max_datagram_payload: MEDIA_MAX_DATAGRAM_PAYLOAD,
+        voice_target_delay_ms: MEDIA_VOICE_TARGET_DELAY_MS,
+        incomplete_frame_deadline_ms: MEDIA_INCOMPLETE_FRAME_DEADLINE_MS,
+    }
+}
+
+/// The concrete per-channel media-plane engine: `media-core`'s [`MediaEngine`]
+/// injected with the engine-owned [`SframeProtector`] (whose base keys come from the
+/// MLS-derived [`MlsBaseKeyProvider`]). The engine OWNS this for the channel's life,
+/// so its send-side CTR and base-key cache persist across sends.
+type CallMediaEngine = MediaEngine<SframeProtector<MlsBaseKeyProvider>>;
 
 /// Per-channel behind-detection bookkeeping: the highest target epoch we have
 /// already issued a catch-up for, and when. Drives the idempotent / rate-limited
@@ -477,16 +561,20 @@ struct ActiveChannel {
     call_keys: CallKeys,
 }
 
-/// Per-channel SFrame call-key state, bridged from the MLS key schedule (RFC 9605
-/// §5.2 via `harmony-media-keys`). The engine OWNS the [`SframeProtector`] (its
-/// per-`(epoch, kid)` send counter and its `MlsBaseKeyProvider` base-key cache live
-/// here for the channel's whole life), and recomputes the local + per-member KIDs
-/// from live leaf indices on each epoch advance.
+/// Per-channel SFrame call-key state + the media-plane engine, bridged from the MLS
+/// key schedule (RFC 9605 §5.2 via `harmony-media-keys`).
 ///
-/// DORMANT this milestone: keys are derived and kept current, but NO media frames
-/// move and nothing consumes them in non-test code yet — the carrier (datagram
-/// transport + `media-core` integration) is the next milestone (DEFERRED.md). The
-/// dormant read surface is [`Engine::call_keys`].
+/// PROTECTOR OWNERSHIP (the central design choice — DEFERRED.md #56). `MediaEngine`
+/// takes its [`FrameProtector`] BY VALUE, so the per-channel [`MediaEngine`] is the
+/// HOME of the engine-owned [`SframeProtector`]: its per-`(epoch, kid)` send counter
+/// and its [`MlsBaseKeyProvider`] base-key cache live there for the channel's whole
+/// life (so the CTR never rewinds across sends). On an epoch advance we push the new
+/// `base_key` into that owned provider via
+/// `media.protector_mut().provider_mut().insert_epoch(..)` — a media-core passthrough
+/// (`protector_mut`) chosen over a concrete `MediaEngine::insert_epoch`, which could
+/// not stay generic without `media-core` naming `MlsBaseKeyProvider` and cycling back
+/// to `media-keys`. `media-core`'s [`MediaEngine::local_kid`]/`set_local_kid` carry the
+/// local KID, so it is NOT duplicated here; we keep only `peer_kids`.
 struct CallKeys {
     /// The call cipher suite ([`EngineConfig::call_cipher_suite`]); sizes the
     /// exported `base_key` and the protector's AEAD.
@@ -494,70 +582,123 @@ struct CallKeys {
     /// The §5.2 epoch reorder-window width ([`EngineConfig::call_epoch_bits`]); folded
     /// into every KID and bounds the provider's epoch cache.
     e_bits: u32,
-    /// The engine-owned protector: persistent send-CTR + the owned base-key provider
-    /// we push each new epoch's `base_key` into via `provider_mut().insert_epoch`.
-    protector: SframeProtector<MlsBaseKeyProvider>,
-    /// Our own KID at the current epoch — what the future frame path will `protect`
-    /// outbound media with. Only read by the dormant [`Engine::call_keys`] accessor.
-    #[allow(dead_code)]
-    local_kid: Kid,
-    /// Each current member's expected KID at the current epoch — what the future
-    /// frame path will pass as `sender_kid` to `unprotect` (the RFC §7.2 binding
-    /// check). Includes ourselves (harmless; `peer_kids[me] == local_kid`).
+    /// The per-channel media-plane engine. Owns the [`SframeProtector`] and the local
+    /// KID; we drive its `set_epoch` / `set_local_kid` / `add_peer` / `remove_peer`
+    /// from the MLS epoch + membership on every advance (see [`derive_call_keys`]).
+    media: CallMediaEngine,
+    /// Each current member's expected KID at the current epoch — passed as
+    /// `sender_kid` to `unprotect` (the RFC §7.2 binding check) on the receive path.
+    /// Includes ourselves (harmless; `peer_kids[me] == media.local_kid()`). Also the
+    /// authoritative roster snapshot we diff against to sync the media roster on an
+    /// epoch advance (members come and go ⇒ their KIDs also change each epoch).
     peer_kids: BTreeMap<IdentityId, Kid>,
+    /// TEST-ONLY: force [`derive_call_keys`] to fail, so the deterministic
+    /// `media_lane_tests` can drive the staleness guard (a real OpenMLS group never
+    /// fails to export). Never set in non-test code.
+    #[cfg(test)]
+    fail_derivation: bool,
 }
 
 impl CallKeys {
     /// A fresh call-key state for `suite`/`e_bits` with no base keys yet — the caller
-    /// runs [`derive_call_keys`] for the initial epoch immediately after.
-    fn new(suite: CipherSuite, e_bits: u32) -> Self {
+    /// runs [`derive_call_keys`] for the initial epoch immediately after. `me` is this
+    /// peer's identity, handed to the owned [`MediaEngine`] as its local [`PeerId`].
+    fn new(suite: CipherSuite, e_bits: u32, me: IdentityId) -> Self {
+        let protector = SframeProtector::new(suite, MlsBaseKeyProvider::new(suite, e_bits));
+        // local_kid Kid(0) is a placeholder; derive_call_keys re-stamps it for the
+        // initial epoch before any send.
+        let media = MediaEngine::new(me, Kid(0), media_config(), protector);
         Self {
             suite,
             e_bits,
-            protector: SframeProtector::new(suite, MlsBaseKeyProvider::new(suite, e_bits)),
-            local_kid: Kid(0),
+            media,
             peer_kids: BTreeMap::new(),
+            #[cfg(test)]
+            fail_derivation: false,
         }
     }
 }
 
-/// (Re)derive a channel's SFrame call keys for the group's CURRENT MLS epoch and
-/// refresh the local + per-member KIDs from live leaf indices (RFC 9605 §5.2). Run
+/// (Re)derive a channel's SFrame call keys for the group's CURRENT MLS epoch, refresh
+/// the local + per-member KIDs from live leaf indices (RFC 9605 §5.2), and drive the
+/// per-channel [`MediaEngine`] into lockstep (its epoch, local KID, and roster). Run
 /// at every epoch-establishing transition (create / join / own-commit finalize /
 /// foreign-commit apply / restart revival).
 ///
 /// Idempotent at a stable epoch: re-inserting the same epoch's (byte-identical)
 /// `base_key` is a no-op `Ok` in the provider; the KIDs recompute to the same values.
-/// Leaf indices are stable across epochs — only each KID's epoch field changes.
+/// Leaf indices are stable across epochs — only each KID's epoch field changes (so
+/// every member is re-`add_peer`ed with its new-epoch KID, and the local KID is
+/// re-stamped).
 ///
 /// PURE w.r.t. the message plane: it reads the group and mutates only `call_keys`,
 /// never the store / relay / clock. A derivation failure (an inactive group, the
 /// nonce-safety redefine-guard, a KID-field overflow) bubbles as a typed
 /// [`EngineError`]; the caller decides whether to surface it (it never corrupts
-/// message-plane state, which is already committed by the time this runs).
-fn derive_call_keys(group: &ChannelGroup, call_keys: &mut CallKeys) -> Result<(), EngineError> {
+/// message-plane state, which is already committed by the time this runs). On such a
+/// failure the [`MediaEngine`]'s epoch is left UNTOUCHED (behind the MLS epoch),
+/// which is exactly what [`Engine::send_media`]'s staleness guard detects.
+fn derive_call_keys(
+    group: &ChannelGroup,
+    call_keys: &mut CallKeys,
+    me: &IdentityId,
+) -> Result<(), EngineError> {
+    // TEST-ONLY staleness injection (a real OpenMLS group never fails to export).
+    #[cfg(test)]
+    if call_keys.fail_derivation {
+        return Err(MediaKeysError::BadGroupSize.into());
+    }
     let epoch = group.current_epoch();
     // §5.2 base_key = MLS-Exporter("SFrame 1.0 Base Key", "", AEAD.Nk). The SFrame
     // label lives entirely in `harmony-media-keys`; the engine never names it.
     let base_key = derive_base_key(&MlsEpochExporter::new(group), call_keys.suite)?;
     // Push it into the owned provider; the provider's passive nonce-safety guard
-    // refuses to redefine an epoch's base_key with different bytes.
+    // refuses to redefine an epoch's base_key with different bytes. Done BEFORE any
+    // media-engine epoch move so a failure leaves the media epoch lagging (staleness).
     call_keys
-        .protector
+        .media
+        .protector_mut()
         .provider_mut()
         .insert_epoch(epoch, base_key)?;
 
     // Recompute KIDs from live membership. `group_size` sizes the §5.2 sender-index
     // field; `context` is 0 (one logical stream per sender this milestone).
     let gsize = group.group_size();
-    call_keys.local_kid = mls_kid(group.own_leaf_index(), epoch, 0, gsize, call_keys.e_bits)?;
-    call_keys.peer_kids.clear();
+    let local_kid = mls_kid(group.own_leaf_index(), epoch, 0, gsize, call_keys.e_bits)?;
+    let mut new_peer_kids: BTreeMap<IdentityId, Kid> = BTreeMap::new();
     for member in group.members() {
         if let Some(leaf) = group.leaf_index_of(&member) {
             let kid = mls_kid(leaf, epoch, 0, gsize, call_keys.e_bits)?;
-            call_keys.peer_kids.insert(member, kid);
+            new_peer_kids.insert(member, kid);
         }
     }
+
+    // Drive the owned media engine into lockstep with the MLS epoch + membership.
+    // All KIDs (local + per-member) fold the new epoch's low bits, so EVERY member is
+    // re-keyed. The base_key is already inserted above; set the epoch the media engine
+    // protects/unprotects at, re-stamp our local KID, then sync the roster (which
+    // EXCLUDES self — `send_frame` fans out to the roster, and we never send to
+    // ourselves). A member that left the group is removed; everyone else is re-added
+    // with their new-epoch KID (a re-add just re-keys; in-flight reassembly survives,
+    // though a mid-rekey straggler from the prior epoch will fail `unprotect` and drop
+    // — DEFERRED.md #41/#53).
+    call_keys.media.set_epoch(epoch);
+    call_keys.media.set_local_kid(local_kid);
+    let removed: Vec<IdentityId> = call_keys
+        .peer_kids
+        .keys()
+        .filter(|old| *old != me && !new_peer_kids.contains_key(*old))
+        .cloned()
+        .collect();
+    for old in removed {
+        call_keys.media.remove_peer(old);
+    }
+    for (member, kid) in &new_peer_kids {
+        if member != me {
+            call_keys.media.add_peer(member.clone(), *kid);
+        }
+    }
+    call_keys.peer_kids = new_peer_kids;
     Ok(())
 }
 
@@ -650,8 +791,9 @@ where
             // and sending media at the SAME epoch would replay CTR=0 under the same
             // base_key — the runner MUST force an epoch advance before any media send
             // on restart (the ACTIVE nonce-safety half, DEFERRED.md #51).
-            let mut call_keys = CallKeys::new(config.call_cipher_suite, config.call_epoch_bits);
-            let _ = derive_call_keys(&group, &mut call_keys);
+            let mut call_keys =
+                CallKeys::new(config.call_cipher_suite, config.call_epoch_bits, me.clone());
+            let _ = derive_call_keys(&group, &mut call_keys, &me);
             channels.insert(
                 channel,
                 ChannelEntry::Active(Box::new(ActiveChannel {
@@ -705,17 +847,17 @@ where
         }
     }
 
-    /// DORMANT read surface for the future media-frame milestone: the engine-owned
-    /// SFrame protector (persistent send-CTR + the per-epoch `base_key` cache), our
-    /// local KID, and the per-member expected-KID map at the channel's current MLS
-    /// epoch — or `None` if `channel` is not active.
+    /// In-crate read surface onto a channel's call-key state: the engine-owned SFrame
+    /// protector (persistent send-CTR + the per-epoch `base_key` cache, reached
+    /// through the per-channel [`MediaEngine`]), our local KID, and the per-member
+    /// expected-KID map at the channel's current MLS epoch — or `None` if `channel`
+    /// is not active.
     ///
-    /// The frame milestone will `protect` outbound media with `local_kid` and
-    /// `unprotect` inbound media passing `peer_kids[sender]` as the expected
-    /// `sender_kid` (the RFC 9605 §7.2 binding check). `pub(crate)` for now — no
-    /// non-test caller exists yet (hence `#[allow(dead_code)]`); widen when the
-    /// carrier is built (DEFERRED.md). Returning a borrow of the engine-owned
-    /// provider (not an `Arc`/owned copy) is what keeps `BaseKeyProvider::base_key`'s
+    /// The PUBLIC media surface ([`Engine::send_media`] / [`Engine::handle_media_inbound`])
+    /// is what production uses; this accessor stays `pub(crate)` for the deterministic
+    /// in-crate tests that assert the binding / window / round-trip at the protector
+    /// level (hence `#[allow(dead_code)]`). Returning a borrow of the engine-owned
+    /// provider (not an `Arc`/owned copy) keeps `BaseKeyProvider::base_key`'s
     /// `-> Option<&[u8]>` signature clean (DEFERRED.md #52, resolved engine-side).
     #[allow(dead_code)]
     pub(crate) fn call_keys(
@@ -728,10 +870,166 @@ where
     )> {
         match self.channels.get(channel) {
             Some(ChannelEntry::Active(a)) => Some((
-                &a.call_keys.protector,
-                a.call_keys.local_kid,
+                a.call_keys.media.protector(),
+                a.call_keys.media.local_kid(),
                 &a.call_keys.peer_kids,
             )),
+            _ => None,
+        }
+    }
+
+    /// TEST-ONLY: arm/disarm forced call-key derivation failure on `channel`, so the
+    /// deterministic media-lane tests can manufacture a lagged media epoch (a real
+    /// OpenMLS group never fails to export, so the staleness guard is otherwise
+    /// untestable). A no-op for an inactive channel.
+    #[cfg(test)]
+    pub(crate) fn test_fail_call_key_derivation(&mut self, channel: &ChannelId, fail: bool) {
+        if let Some(ChannelEntry::Active(a)) = self.channels.get_mut(channel) {
+            a.call_keys.fail_derivation = fail;
+        }
+    }
+
+    // === Media plane (the second, parallel plane — see CLAUDE.md "Two-plane model") ===
+    //
+    // These wire `media-core`'s per-channel `MediaEngine` (fed by the call-key
+    // protector) into the engine. Everything is OPAQUE bytes + injected `now_ms`: NO
+    // transport, NO codec, NO capture here. The runner's `EngineStep.media` lane is
+    // intentionally UNCONSUMED until the datagram carrier lands (DEFERRED.md #40/#55).
+
+    /// Register a local media `track` (and, per `media-core`'s call-global namespace,
+    /// its wire [`TrackKind`]) on `channel`. A peer can only RECEIVE a track kind it
+    /// has itself registered, so every participant registers the agreed layout. A
+    /// passthrough to the per-channel [`MediaEngine`]; [`EngineError::NotJoined`] for a
+    /// channel we are not an active member of.
+    pub fn add_local_track(
+        &mut self,
+        channel: &ChannelId,
+        track: TrackId,
+        kind: TrackKind,
+    ) -> Result<(), EngineError> {
+        match self.channels.get_mut(channel) {
+            Some(ChannelEntry::Active(a)) => {
+                a.call_keys.media.add_local_track(track, kind);
+                Ok(())
+            }
+            _ => Err(EngineError::NotJoined(channel.clone())),
+        }
+    }
+
+    /// Stop sending a local `track` on `channel` (the monotonic `frame_seq` is
+    /// retained so a later re-add never reuses sequence numbers). [`EngineError::NotJoined`]
+    /// if inactive.
+    pub fn remove_local_track(
+        &mut self,
+        channel: &ChannelId,
+        track: TrackId,
+    ) -> Result<(), EngineError> {
+        match self.channels.get_mut(channel) {
+            Some(ChannelEntry::Active(a)) => {
+                a.call_keys.media.remove_local_track(track);
+                Ok(())
+            }
+            _ => Err(EngineError::NotJoined(channel.clone())),
+        }
+    }
+
+    /// Send one encoded media `payload` on `track` of `channel`: SFrame-`protect` the
+    /// whole frame at the current call epoch, fragment it under the MTU, and return an
+    /// [`EngineStep`] whose `media` lane carries one [`OutboundMedia`] per fragment
+    /// (the SAME ciphertext fanned out to every other member — SFrame is symmetric
+    /// within the epoch). `keyframe` marks an independently-decodable frame.
+    ///
+    /// STALENESS GUARD (DEFERRED.md #51/#58): media MUST NOT be encrypted under a
+    /// superseded epoch. If the per-channel [`MediaEngine`]'s epoch lags the MLS
+    /// `current_epoch` (a prior best-effort [`Self::refresh_call_keys`] warned and
+    /// lagged), we attempt ONE fresh derivation; if it still lags we return
+    /// [`EngineError::MediaKeysStale`] and emit NOTHING (never panic, never send on
+    /// stale keys). [`EngineError::NotJoined`] for an inactive channel; a
+    /// [`MediaCoreError`] (e.g. an empty roster, or an over-MTU config) bubbles as
+    /// [`EngineError::MediaCore`].
+    pub fn send_media(
+        &mut self,
+        channel: &ChannelId,
+        track: TrackId,
+        payload: &[u8],
+        keyframe: bool,
+        now_ms: u64,
+    ) -> Result<EngineStep, EngineError> {
+        // Is the media epoch behind the MLS epoch? (Read first; the borrow of
+        // `self.channels` is released before the best-effort refresh below.)
+        let lagging = match self.channels.get(channel) {
+            Some(ChannelEntry::Active(a)) => a.call_keys.media.epoch() != a.group.current_epoch(),
+            _ => return Err(EngineError::NotJoined(channel.clone())),
+        };
+        let mut step = EngineStep::default();
+        if lagging {
+            // Cheap: re-derive at the current epoch (best-effort; may heal the lag).
+            self.refresh_call_keys(channel, &mut step);
+        }
+        let active = match self.channels.get_mut(channel) {
+            Some(ChannelEntry::Active(a)) => a,
+            _ => return Err(EngineError::NotJoined(channel.clone())),
+        };
+        if active.call_keys.media.epoch() != active.group.current_epoch() {
+            // Still stale after the refresh attempt: refuse to encrypt on the
+            // superseded epoch and emit nothing (the step, incl. any refresh warning,
+            // is discarded with the error).
+            return Err(EngineError::MediaKeysStale(channel.clone()));
+        }
+        active
+            .call_keys
+            .media
+            .send_frame(track, payload, keyframe, now_ms)?;
+        drain_media(channel, &mut active.call_keys.media, &mut step);
+        Ok(step)
+    }
+
+    /// Feed one authenticated inbound media `datagram` from `sender` on `channel` into
+    /// the per-channel [`MediaEngine`]: reassemble, and (when a frame completes)
+    /// `unprotect` and deliver it. `sender` is the transport-AUTHENTICATED identity —
+    /// the protector enforces that the datagram's SFrame KID matches the KID expected
+    /// for `sender` (the RFC 9605 §7.2 binding), so a forged / wrong-KID / non-roster
+    /// / malformed datagram yields NO [`EngineEvent::MediaFrame`] and a soft
+    /// [`EngineEvent::Warning`] — never an abort. Completed frames surface as
+    /// [`EngineEvent::MediaFrame`] (screen: immediately; voice: once its jitter
+    /// playout instant arrives, possibly only on a later [`Self::tick`]); voice gaps
+    /// surface as [`EngineEvent::MediaLoss`]. [`EngineError::NotJoined`] for an
+    /// inactive channel.
+    pub fn handle_media_inbound(
+        &mut self,
+        channel: &ChannelId,
+        sender: IdentityId,
+        datagram: &[u8],
+        now_ms: u64,
+    ) -> Result<EngineStep, EngineError> {
+        let mut step = EngineStep::default();
+        let active = match self.channels.get_mut(channel) {
+            Some(ChannelEntry::Active(a)) => a,
+            _ => return Err(EngineError::NotJoined(channel.clone())),
+        };
+        if let Err(e) = active
+            .call_keys
+            .media
+            .handle_inbound(sender, datagram, now_ms)
+        {
+            // Drop the frame, keep the engine usable (the binding/AEAD doing its job,
+            // a malformed datagram, or an unknown peer). A LIVENESS event, not fatal.
+            step.events.push(EngineEvent::Warning(format!(
+                "dropped an inbound media datagram on channel {channel:?}: {e}"
+            )));
+            return Ok(step);
+        }
+        drain_media(channel, &mut active.call_keys.media, &mut step);
+        Ok(step)
+    }
+
+    /// The next `now_ms` at which [`Self::tick`] would do media work on `channel`
+    /// (release a due voice frame, declare a due voice loss, or GC a stale partial),
+    /// or `None` if nothing is pending / the channel is inactive. The runner consults
+    /// this to schedule its next `tick` precisely (the carrier milestone).
+    pub fn media_poll_timeout(&self, channel: &ChannelId) -> Option<u64> {
+        match self.channels.get(channel) {
+            Some(ChannelEntry::Active(a)) => a.call_keys.media.poll_timeout(),
             _ => None,
         }
     }
@@ -863,6 +1161,7 @@ where
                 call_keys: CallKeys::new(
                     self.config.call_cipher_suite,
                     self.config.call_epoch_bits,
+                    self.me.clone(),
                 ),
             })),
         );
@@ -927,6 +1226,7 @@ where
                 call_keys: CallKeys::new(
                     self.config.call_cipher_suite,
                     self.config.call_epoch_bits,
+                    self.me.clone(),
                 ),
             })),
         );
@@ -1683,6 +1983,25 @@ where
                     .push(EngineEvent::MessageDeleted { channel, message });
             }
         }
+
+        // Drive each active channel's media-plane timers: release voice frames whose
+        // jitter playout instant has arrived (and declare due losses), and GC stale
+        // partial frames. The resulting MediaFrame/MediaLoss events drain onto the
+        // step; timeouts never produce outbound datagrams. `handle_timeout` is
+        // infallible in practice — a surprise error degrades to a Warning, never a
+        // failed tick.
+        for (channel, entry) in self.channels.iter_mut() {
+            if let ChannelEntry::Active(a) = entry {
+                let media = &mut a.call_keys.media;
+                if let Err(e) = media.handle_timeout(now_ms) {
+                    step.events.push(EngineEvent::Warning(format!(
+                        "media timeout failed for channel {channel:?}: {e}"
+                    )));
+                    continue;
+                }
+                drain_media(channel, media, &mut step);
+            }
+        }
         Ok(step)
     }
 
@@ -2041,8 +2360,9 @@ where
     /// op. A no-op for a non-active channel. Disjoint field borrows let us read
     /// `a.group` while mutating `a.call_keys`.
     fn refresh_call_keys(&mut self, channel: &ChannelId, step: &mut EngineStep) {
+        let me = self.me.clone();
         if let Some(ChannelEntry::Active(a)) = self.channels.get_mut(channel) {
-            if let Err(e) = derive_call_keys(&a.group, &mut a.call_keys) {
+            if let Err(e) = derive_call_keys(&a.group, &mut a.call_keys, &me) {
                 step.events.push(EngineEvent::Warning(format!(
                     "SFrame call-key derivation failed for channel {channel:?}: {e}"
                 )));
@@ -2374,6 +2694,49 @@ enum LiveAction {
         committer: IdentityId,
         intent: CommitIntent,
     },
+}
+
+/// Drain a per-channel [`MediaEngine`]'s outputs into `step`: outbound datagrams onto
+/// the `media` lane, and surfaced frames/losses onto `events` (stamped with
+/// `channel`). Called after every `send_frame` / `handle_inbound` / `handle_timeout`.
+fn drain_media(channel: &ChannelId, media: &mut CallMediaEngine, step: &mut EngineStep) {
+    while let Some(out) = media.poll_outbound() {
+        step.media.push(out);
+    }
+    while let Some(ev) = media.poll_event() {
+        step.events.push(media_event_to_engine(channel, ev));
+    }
+}
+
+/// Stamp a `media-core` [`MediaEvent`] (per-`(sender, track)`) with its `channel` to
+/// build the engine-level [`EngineEvent`]. Pure mapping — opaque bytes + Id types only.
+fn media_event_to_engine(channel: &ChannelId, ev: MediaEvent) -> EngineEvent {
+    match ev {
+        MediaEvent::Frame {
+            sender,
+            track,
+            frame_seq,
+            keyframe,
+            payload,
+        } => EngineEvent::MediaFrame {
+            channel: channel.clone(),
+            sender,
+            track,
+            frame_seq,
+            keyframe,
+            payload,
+        },
+        MediaEvent::Loss {
+            sender,
+            track,
+            missing_seq,
+        } => EngineEvent::MediaLoss {
+            channel: channel.clone(),
+            sender,
+            track,
+            missing_seq,
+        },
+    }
 }
 
 /// One-line helper: an [`EngineStep`] that broadcasts a live MLS frame.

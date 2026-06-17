@@ -262,28 +262,53 @@ These are the wiring/hardening pieces deliberately left to later milestones:
     `media-core` call via `set_epoch` + re-`add_peer` — which only exists once frames move
     (FRAME milestone below).
 
-## Frame milestone (`harmony-engine` + `harmony-transport`, all blocked on #40 datagram transport)
-The engine-call-keys milestone left the keys ready and the carrier unbuilt. The FRAME
-milestone wires the carrier; everything here is deliberately NOT built yet:
+## Frame milestone (`harmony-engine` + `harmony-transport`, blocked on #40 datagram transport)
+The engine-call-keys milestone left the keys ready and the carrier unbuilt. The
+engine-media-lane milestone (#56, DONE) wired `media-core` INTO the engine so frames move
+through it as opaque bytes; what remains is the TRANSPORT carrier + the impure shell.
 
-55. **Media-effect lane in `EngineStep` + drain dispatch.** Add a media lane mirroring
-    `dispatch_profile_effect` / `dispatch_file_effect`, sending `media-core`'s
-    `OutboundMedia` over a NEW `harmony-transport` QUIC-datagram API (#40), and feeding
-    inbound datagrams + an authenticated `sender` back into the engine.
+55. **RUNNER dispatch of `EngineStep.media` over a transport datagram API (the ENGINE
+    half is DONE).** The engine now produces an `EngineStep.media: Vec<OutboundMedia>` lane
+    (and drains `media-core`'s events/outbound into the step), but the runner does NOT yet
+    consume it. The runner milestone adds a media dispatch mirroring
+    `dispatch_profile_effect` / `dispatch_file_effect`: send each `OutboundMedia` over the
+    NEW `harmony-transport` QUIC-datagram API (#40), mapping its `recipients` (`IdentityId`)
+    → `PeerAddr` via the learned-peer address book, and feed inbound datagrams + an
+    authenticated `sender` (NodeId → IdentityId) into `Engine::handle_media_inbound`, plus
+    drive `Engine::tick` from `Engine::media_poll_timeout`. **HARD FLAG:** that
+    NodeId↔IdentityId mapping is the transport-layer ANCHOR of the whole sender-binding
+    security property (RFC 9605 §7.2, enforced in `unprotect`) — it MUST be AUTHENTICATED,
+    not a self-asserted claim. Verify whether iroh's `EndpointId`/`NodeId` IS the identity
+    Ed25519 key or a SEPARATE transport key needing a signed/handshake-established binding
+    (same identity↔transport gap as message-plane items 14/17/40); if separate, a forged
+    `sender` would defeat the binding. Do NOT ship the runner dispatch until this is proven.
 
-56. **`media-core` `MediaEngine` integration fed by `call_keys`.** Construct a per-call
-    `MediaEngine` whose injected `FrameProtector` is the engine-owned `SframeProtector`
-    surfaced by `Engine::call_keys` (widen it from `pub(crate)`), drive its `set_epoch`
-    from the MLS epoch, and `add_peer(peer, peer_kids[peer])` / `remove_peer` from live
-    membership (closing the hand-set epoch of #41 and re-`add_peer` of #54).
+56. ~~**`media-core` `MediaEngine` integration fed by `call_keys`.**~~ DONE (milestone
+    `engine-media-lane`). The per-channel `MediaEngine` now OWNS the engine's
+    `SframeProtector` (it takes the protector by value — so `CallKeys` holds the
+    `MediaEngine`, not a bare protector; `media-core` gained additive `protector`/
+    `protector_mut`/`local_kid`/`set_local_kid` accessors rather than the sketched
+    `insert_epoch`, to stay generic and avoid a media-core→media-keys cycle).
+    `derive_call_keys` drives `set_epoch` from the MLS epoch and re-`add_peer` /
+    `remove_peer` (with each member's new-epoch KID) from live membership on every advance
+    (closing the hand-set epoch of #41 and the re-`add_peer` of #54, ENGINE-side).
+    `send_media` / `handle_media_inbound` move opaque frames, with a staleness guard
+    (`MediaKeysStale`) refusing a superseded-epoch send. Still single-epoch on the wire (a
+    mid-rekey straggler drops — #41/#53), and the carrier (#55) + capture/codec (#57) are
+    still unbuilt.
 
 57. **Capture / codec / playback impure shell.** Opus + a screen codec, mic/screen
     capture, device selection, and playback live in the runner shell (DEFERRED #43), not
-    the pure cores.
+    the pure cores. The app currently logs `MediaFrame`/`MediaLoss` at trace — there is no
+    playback / PLC / call UI yet.
 
-58. **ACTIVE nonce-safety wired to PROCESS RESTART (not transient reconnect).** Implement
-    item 51 here: force a `self_update` epoch advance on engine/runner startup that resumes
-    a persisted group into a possibly-already-used epoch, BEFORE enabling media send. Do
-    NOT hook it to `Internal::ConnectivityUp` (reconnect keeps the in-memory CTR — wrong
-    trigger). Cross-reference the on-wire epoch/generation marker (#53), which is what lets
-    a mid-rekey straggler decode instead of dropping.
+58. **ACTIVE nonce-safety wired to PROCESS RESTART (not transient reconnect).** The
+    engine-media-lane milestone added the PASSIVE/send-side half: `send_media`'s staleness
+    guard refuses to encrypt when the media epoch lags the MLS epoch (`MediaKeysStale`), and
+    the provider still refuses to redefine an epoch's `base_key` (#51). The ACTIVE half
+    remains: force a `self_update` epoch advance on engine/runner STARTUP that resumes a
+    persisted group into a possibly-already-used epoch, BEFORE enabling media send — so
+    CTR=0 only ever rides a FRESH key. Do NOT hook it to `Internal::ConnectivityUp`
+    (reconnect keeps the running protector's in-memory CTR — wrong trigger). Cross-reference
+    the on-wire epoch/generation marker (#53), which is what lets a mid-rekey straggler
+    decode instead of dropping.

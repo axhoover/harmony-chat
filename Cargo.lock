@@ -2870,6 +2870,7 @@ dependencies = [
  "harmony-core-types",
  "harmony-crypto",
  "harmony-identity",
+ "harmony-media-core",
  "harmony-media-keys",
  "harmony-media-sframe",
  "harmony-ordering",

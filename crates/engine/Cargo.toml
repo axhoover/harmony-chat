@@ -24,11 +24,14 @@ harmony-identity.workspace = true
 harmony-crypto.workspace = true
 harmony-relay.workspace = true
 harmony-store.workspace = true
-# Media-plane key bridge: the engine derives each MLS epoch's SFrame `base_key`
+# Media-plane integration: the engine derives each MLS epoch's SFrame `base_key`
 # (via `harmony-media-keys`) into an engine-OWNED `SframeProtector`
-# (`harmony-media-sframe`). No OpenMLS type crosses the engine's public surface;
-# the per-channel call-key state is DORMANT until the media-frame milestone (no
-# frames move yet — DEFERRED.md).
+# (`harmony-media-sframe`), which it injects into a per-channel `MediaEngine`
+# (`harmony-media-core`, the sans-io media plane). The engine frames/routes opaque,
+# already-SFrame-encrypted media datagrams via a new `EngineStep.media` lane; no
+# OpenMLS / media-core / media-sframe INTERNAL type crosses the engine's public
+# surface (only opaque bytes + Id/Track types). See CLAUDE.md "Engine media lane".
+harmony-media-core.workspace = true
 harmony-media-keys.workspace = true
 harmony-media-sframe.workspace = true
 # Exported MLS secrets / derived SFrame base keys are held in `Zeroizing` end to

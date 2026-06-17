@@ -107,7 +107,13 @@ message plane's `engine` ANALOGUE and shares its discipline:
   counters (`incomplete_dropped`, `late_dropped`). `Kid(u64)`, `TrackId(u8)`,
   `TrackKind { Voice, Screen }`. Typed errors: `MediaCoreError` (`MalformedDatagram`,
   `Reassembly`, `Fragmentation`, `UnknownTrack`, `UnknownPeer`, `Protect`,
-  `RosterEmpty`) and `ProtectError`.
+  `RosterEmpty`) and `ProtectError`. ADDITIVE accessors (milestone `engine-media-lane`,
+  so a host that OWNS the injected protector can re-key it as the epoch advances):
+  `protector(&self) -> &P` / `protector_mut(&mut self) -> &mut P` (the engine does
+  `media.protector_mut().provider_mut().insert_epoch(..)`) and `local_kid(&self) -> Kid`
+  / `set_local_kid(&mut self, Kid)` (the §5.2 KID changes every epoch). Chosen over a
+  concrete `insert_epoch` passthrough, which would force `media-core` to name
+  `MlsBaseKeyProvider` and cycle back to `media-keys`.
 
 - **`FrameProtector` seam (the ONLY crypto, injected).** `protect(epoch, kid,
   plaintext) -> Vec<u8>` / `unprotect(epoch, sender_kid, ciphertext) -> Vec<u8>`.
@@ -390,6 +396,90 @@ and the only NEW public surface is two `EngineConfig` fields.
   `leave_channel` drops state; suite-length (GCM-128 -> 16, CTR-HMAC -> 48; asserted on
   the cached length since `FakeExporter` is private to `media-keys`); public-surface
   boundary; KID-layout determinism.
+
+## Engine media lane (`harmony-engine`, milestone `engine-media-lane`)
+Wires `media-core`'s `MediaEngine` into `harmony-engine` as the per-channel MEDIA-PLANE
+sans-io core, fed by the call-key `SframeProtector` from the previous milestone. Frames
+now MOVE through the engine (decoupled from `engine-call-keys`' dormant keys), but still
+as OPAQUE bytes + injected `now_ms`: **NO transport, NO datagram I/O, NO Opus, NO
+capture.** Fully deterministic + offline. The runner is UNCHANGED except for a new,
+intentionally-UNCONSUMED `EngineStep.media` lane (dispatch is the runner milestone,
+DEFERRED.md #55). NO OpenMLS / `media-core` / `media-sframe` INTERNAL type crosses the
+engine's public surface — only opaque bytes + `ChannelId`/`IdentityId`/`TrackId`.
+
+- **Protector ownership (the central design choice; DEFERRED.md #56 resolved).**
+  `MediaEngine::new` takes its `FrameProtector` BY VALUE, so the per-channel `MediaEngine`
+  is now the HOME of the engine-owned `SframeProtector`. `CallKeys` (on `ActiveChannel`)
+  holds `media: MediaEngine<SframeProtector<MlsBaseKeyProvider>>` + `peer_kids` + `suite`
+  + `e_bits` (the bare `protector`/`local_kid` fields are GONE — the local KID lives
+  inside `MediaEngine`). The protector's per-`(epoch,kid)` send CTR and its base-key cache
+  thus persist for the channel's whole life (the CTR never rewinds across sends). On an
+  epoch advance the new `base_key` is pushed in via
+  `media.protector_mut().provider_mut().insert_epoch(epoch, base_key)`.
+- **Additive `media-core` accessors (chosen over the handoff's `MediaEngine::insert_epoch`
+  sketch).** `MediaEngine<P>` gained `protector(&self) -> &P` / `protector_mut(&mut self)
+  -> &mut P` and `local_kid(&self) -> Kid` / `set_local_kid(&mut self, Kid)`. A concrete
+  `insert_epoch` passthrough could NOT stay generic without `media-core` naming
+  `MlsBaseKeyProvider` and cycling back to `media-keys` (which already depends on
+  `media-core`); the generic `protector_mut` mirrors `SframeProtector::provider_mut` and
+  keeps `media-core` sans-io / crypto-agnostic. `set_local_kid` is REQUIRED because the
+  §5.2 KID folds the epoch's low bits, so the local KID changes every epoch.
+- **Lifecycle = the call-key hooks, EXTENDED (`derive_call_keys` now also drives the media
+  engine).** At every epoch-establishing transition (create / join / own-commit finalize /
+  foreign-commit apply / restart revival) `derive_call_keys` derives `base_key`, inserts
+  it, recomputes `local_kid` + `peer_kids` from live leaf indices, then drives the owned
+  `MediaEngine` into lockstep: `set_epoch(epoch)`, `set_local_kid(local_kid)`, and a roster
+  re-sync (diff `peer_kids` old↔new → `remove_peer` for departed members, `add_peer` for
+  everyone EXCEPT self with their new-epoch KID — every member is re-keyed each epoch since
+  all KIDs fold the epoch). The roster EXCLUDES self (`send_frame` fans out to the roster
+  and we never send to ourselves). `leave_channel` drops `CallKeys` entirely (no retained
+  protector/CTR). `derive_call_keys` stays BEST-EFFORT (a failure warns and leaves the
+  media epoch LAGGING — exactly what the staleness guard catches).
+- **MediaConfig constants (engine-level, fixed this milestone).**
+  `MEDIA_MAX_DATAGRAM_PAYLOAD = 1100` (headroom under a ~1200 B QUIC datagram minus
+  `media-core`'s 12 B header; the runner milestone will set it from the real
+  `max_datagram_size`, #40/#55), `MEDIA_VOICE_TARGET_DELAY_MS = 80`,
+  `MEDIA_INCOMPLETE_FRAME_DEADLINE_MS = 1000` (documented defaults). Built by `media_config()`.
+- **New public surface.** `send_media(channel, track, payload, keyframe, now_ms) ->
+  EngineStep` (SFrame-`protect` the whole frame, fragment, fan out), `handle_media_inbound(
+  channel, sender, datagram, now_ms) -> EngineStep` (reassemble + `unprotect` + deliver),
+  `add_local_track`/`remove_local_track(channel, track[, kind])`, and
+  `media_poll_timeout(channel) -> Option<u64>` (when the runner should next `tick`).
+  `EngineStep` gains `media: Vec<OutboundMedia>` (recipients = `Vec<IdentityId>` + opaque
+  datagram bytes). `EngineEvent` gains `MediaFrame { channel, sender, track, frame_seq,
+  keyframe, payload }` and `MediaLoss { channel, sender, track, missing_seq }`.
+  `OutboundMedia` / `TrackId` / `TrackKind` are re-exported from the engine. `EngineError`
+  gains `MediaCore(#[from] MediaCoreError)` and `MediaKeysStale(ChannelId)`. `Engine::tick`
+  drives every active channel's `handle_timeout` + drains its events/outbound (so a voice
+  frame whose jitter playout instant arrives is released on a tick).
+- **Staleness guard (the ACTIVE nonce-safety precursor; DEFERRED.md #51/#58).** `send_media`
+  MUST NOT encrypt under a superseded epoch. If the media epoch != `group.current_epoch()`
+  (a prior best-effort derive lagged), it attempts ONE fresh `refresh_call_keys`; if still
+  behind it returns `EngineError::MediaKeysStale` and emits NOTHING — never panics, never
+  sends on stale keys. (The remaining ACTIVE half — forcing an MLS epoch advance on PROCESS
+  RESTART before any send — is the runner's, #58.)
+- **Binding (asserted end-to-end).** `handle_media_inbound` passes the authenticated
+  `sender` down; the protector's `unprotect` rejects any frame whose SFrame KID != the
+  KID expected for that sender (`peer_kids`, RFC 9605 §7.2). A forged / wrong-KID /
+  non-roster / malformed datagram yields NO `MediaFrame` and a soft `EngineEvent::Warning`
+  (a LIVENESS drop), never an abort.
+- **Mid-rekey straggler (accepted, DEFERRED.md #41/#53).** The lane is single-epoch
+  (`media-core` keys off its CURRENT epoch; the wire header carries none), so a frame
+  produced at epoch E fed to a receiver already at E+1 fails `unprotect` and drops
+  gracefully. The OLD epoch's `base_key` is still RETAINED in the provider window
+  (provable at the protector level) — only the lane can't select it without an on-wire
+  epoch marker (#53).
+- **Tests (11, in-crate, deterministic + offline; real crypto, real-MLS RNG so
+  non-ignored).** Lane round-trip; multi-fragment reassembly (3 KB → ≥3 datagrams);
+  binding rejection (non-roster + wrong-KID) through the lane; epoch change mid-call
+  (new-epoch frame decrypts, old-epoch `base_key` retained in-window); membership
+  add/remove updates `OutboundMedia.recipients`; voice drop-old + loss-on-gap surfaced as
+  events; `tick` releases due voice + GCs stale incomplete frames; staleness guard (a
+  `#[cfg(test)]` forced-derive-failure hook manufactures the lag a real OpenMLS group never
+  produces); `leave_channel` makes `send_media`/`handle_media_inbound` typed `NotJoined`
+  no-ops; determinism (structural outcome identical across runs — KEYS are random, so raw
+  ciphertext is not asserted); boundary (only opaque bytes + Id/Track types). In-crate
+  because they reach the `pub(crate)` `call_keys` accessor + the test hook.
 
 ## Markdown + emoji rendering (`harmony-app`, DISPLAY-ONLY)
 A pure VIEW-TIME feature. **Zero protocol change:** messages stay on the wire as

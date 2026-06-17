@@ -79,6 +79,40 @@ impl<P: FrameProtector> MediaEngine<P> {
         &self.local
     }
 
+    /// This peer's current SFrame key id (the value `send_frame` `protect`s with).
+    /// Set at construction; update it with [`Self::set_local_kid`] when the call
+    /// epoch advances (the RFC 9605 §5.2 KID folds the epoch's low bits).
+    pub fn local_kid(&self) -> Kid {
+        self.local_kid
+    }
+
+    /// Re-stamp this peer's SFrame key id. The host calls this alongside
+    /// [`Self::set_epoch`] on every epoch advance, since the §5.2 KID changes with
+    /// the epoch. The send-side CTR is keyed by `(epoch, kid)`, so the fresh
+    /// `(epoch, kid)` pair gets its own counter — existing counters are untouched.
+    pub fn set_local_kid(&mut self, kid: Kid) {
+        self.local_kid = kid;
+    }
+
+    /// Shared access to the injected protector (introspection / tests).
+    pub fn protector(&self) -> &P {
+        &self.protector
+    }
+
+    /// Mutable access to the injected protector, so a host that OWNS the protector
+    /// (e.g. the message-plane engine's per-channel call-key state) can push
+    /// new-epoch base keys into its provider as the MLS epoch advances — e.g.
+    /// `media.protector_mut().provider_mut().insert_epoch(epoch, base_key)`.
+    ///
+    /// This mirrors `SframeProtector::provider_mut` and its dependency-cycle
+    /// rationale (DEFERRED.md #52): keeping [`MediaEngine`] GENERIC over `P` avoids
+    /// naming any concrete protector/provider type here, so `media-core` stays
+    /// sans-io and crypto-agnostic. The receive/send paths are unaffected — they
+    /// only ever call the [`FrameProtector`] trait methods on `&self.protector`.
+    pub fn protector_mut(&mut self) -> &mut P {
+        &mut self.protector
+    }
+
     /// Cumulative drop counters (see [`MediaStats`]).
     pub fn stats(&self) -> MediaStats {
         self.stats
