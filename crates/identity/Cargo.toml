@@ -8,6 +8,10 @@ publish.workspace = true
 
 [dependencies]
 harmony-core-types.workspace = true
+# The keystore is the real `AttestationSigner`: it signs the domain-tagged
+# attestation message with the long-term key. This is the ONLY new signing
+# surface added — it can sign nothing but a domain-tagged attestation.
+harmony-attestation.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

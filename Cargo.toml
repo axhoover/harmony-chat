@@ -23,6 +23,7 @@ tokio = { version = "1.52.3", default-features = false }
 
 # --- internal crates ---
 harmony-core-types = { path = "crates/core-types" }
+harmony-attestation = { path = "crates/attestation" }
 harmony-identity   = { path = "crates/identity" }
 harmony-crypto     = { path = "crates/crypto" }
 harmony-ordering   = { path = "crates/ordering" }

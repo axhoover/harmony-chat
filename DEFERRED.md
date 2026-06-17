@@ -3,7 +3,7 @@ These are the deferred items, roughly in order of how much they'd bite. None blo
 
 ## Security / correctness
 
-1. Unaudited crypto, top to bottom. OpenMLS itself is reference-quality, but your envelope encryption, the identity↔MLS binding, the conflict resolver, and the relay framing are all bespoke and unreviewed. Nothing here has had an adversarial eye. This is the headline caveat.
+1. Unaudited crypto, top to bottom. OpenMLS itself is reference-quality, but your envelope encryption, the identity↔MLS binding, the conflict resolver, the relay framing, the media-plane SFrame/key-bridge, and the endpoint↔identity attestation (`harmony-attestation` — a standard challenge-response / channel-binding construction, but bespoke) are all bespoke and unreviewed. Nothing here has had an adversarial eye. This is the headline caveat.
 2. Plaintext MLS handshakes leak membership metadata. You chose PURE_PLAINTEXT_WIRE_FORMAT_POLICY so commit epochs are visible (it's what makes conflict detection clean). The cost: any relaying peer sees who joined/left which channel and when, even though it can't read messages. The TODO to encrypt handshakes once ordering carries epoch metadata is the fix.
 3. The lurker catch-up gap. A peer that joins, never sends, and goes offline can't catch up beyond the 3-day TTL — implicit-ack GC prunes a sole originator's buffer immediately. Decide whether "lurkers miss history" is acceptable product behavior; if not, this needs explicit acks or a different GC rule.
 4. Suppression and malicious reordering are explicitly out of the threat model. A buffering peer that silently withholds frames costs only liveness today, but there's no detection. Fine for trusted-ish groups, not for adversarial ones.
@@ -282,6 +282,13 @@ through it as opaque bytes; what remains is the TRANSPORT carrier + the impure s
     Ed25519 key or a SEPARATE transport key needing a signed/handshake-established binding
     (same identity↔transport gap as message-plane items 14/17/40); if separate, a forged
     `sender` would defeat the binding. Do NOT ship the runner dispatch until this is proven.
+    UPDATE: that gap is now resolved at the PROTOCOL level — the investigation confirmed the
+    iroh `EndpointId` is a SEPARATE transport key from the `IdentityId`, and
+    `harmony-attestation` (milestone `harmony-attestation`, PURE) produces the authenticated
+    `EndpointId <-> IdentityId` binding. What remains is the LIVE WIRING (#59): run the
+    handshake before media is trusted and resolve `sender` via `VerifiedBindings::identity_for`
+    instead of any self-asserted claim. The "do not ship until proven" bar is now "do not ship
+    until #59 lands."
 
 56. ~~**`media-core` `MediaEngine` integration fed by `call_keys`.**~~ DONE (milestone
     `engine-media-lane`). The per-channel `MediaEngine` now OWNS the engine's
@@ -312,3 +319,36 @@ through it as opaque bytes; what remains is the TRANSPORT carrier + the impure s
     (reconnect keeps the running protector's in-memory CTR — wrong trigger). Cross-reference
     the on-wire epoch/generation marker (#53), which is what lets a mid-rekey straggler
     decode instead of dropping.
+
+## Endpoint↔Identity attestation follow-ups (`harmony-attestation`, milestone `harmony-attestation`)
+The PURE protocol + `VerifiedBindings` store + the identity-crate `AttestationSigner` landed
+(domain-separated Ed25519 challenge-response binding a transport `EndpointId` to an
+`IdentityId`, closing the RFC 9605 §7.2 sender-auth gap at the protocol level). It is a
+sans-io library: it runs no connections and moves no bytes. The wiring is deliberately left to
+the datagram milestone:
+
+59. **LIVE attestation wiring (impure; pairs with the DATAGRAM milestone #55).** On each
+    direct/media connection, run the `AttestationHandshake` over the existing direct ALPN
+    BEFORE media is trusted (shuttle `HandshakeOut::Challenge`/`Attestation` as opaque bytes,
+    feed the connection's authenticated `remote_id()` in as the peer endpoint id, draw the
+    challenge from a real CSPRNG `ChallengeSource`). Populate a LIVE `VerifiedBindings` from
+    successful handshakes; gate `Engine::handle_media_inbound` on a verified binding (map the
+    datagram's `remote_id()` → `sender: IdentityId` via `identity_for`, drop on a miss); route
+    `OutboundMedia` recipients (`IdentityId`) → endpoint via `endpoint_for`; `forget_endpoint`
+    on disconnect. **HARD FLAG:** this REPLACES trust in the self-asserted `KxEnvelope`
+    reply-to for MEDIA-identity purposes — the learned-peer book's `IdentityId`↔endpoint
+    association becomes AUTHENTICATED only via attestation, not via a peer's own claim. This is
+    the live half of #55's "do not ship until proven" bar.
+
+60. **Per-connection validity / re-attestation on rotation.** The binding is valid for the
+    CONNECTION's life ONLY: an endpoint-key rotation (reconnect on a new transport key, e.g.
+    `internet`-mode dial-by-`EndpointId` after an IP/port change) requires a FRESH handshake.
+    `VerifiedBindings::record` already permits an identity to re-bind to a new endpoint (it
+    drops the old one), but the runner must actually RE-RUN the handshake on reconnect and
+    `forget_endpoint` the dead one — do not carry a stale binding across a transport-key change.
+
+61. **Attestation message versioning / negotiation.** `ATTEST_DOMAIN` carries a `v1` token but
+    there is no version negotiation: both peers assume v1. A future scheme change (different
+    message layout, a second factor, a longer challenge) needs a negotiated version, since a v1
+    verifier silently fails a v2 attestation (the signed bytes differ). Bump the domain token
+    and add negotiation when the construction next changes.

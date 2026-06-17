@@ -27,6 +27,7 @@
 //! On any auth failure the keystore returns a typed [`IdentityError`] and
 //! releases nothing.
 
+mod attest;
 mod crypto;
 mod error;
 mod format;

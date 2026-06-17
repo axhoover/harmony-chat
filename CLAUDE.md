@@ -34,6 +34,12 @@ serverless group chat written in Rust. Read this before making changes.
                   §5.2 KID structure, and provides a cached `BaseKeyProvider`. No
                   OpenMLS type reaches `media-sframe`; no SFrame label reaches
                   `crypto`. See "MLS-exporter media key bridge" below.
+- `attestation` — PURE, sans-io protocol binding a transport `EndpointId` to an
+                  `IdentityId` (domain-separated Ed25519 challenge-response). Closes
+                  the media plane's sender-auth gap (RFC 9605 §7.2). Names NO
+                  transport/iroh/MLS/media type (`EndpointId` is an opaque `[u8;32]`);
+                  the real signer lives in `identity`. See "Endpoint↔Identity
+                  attestation" below.
 - `app`         — egui/eframe UI. Thin: it drives `engine`, holds no protocol logic.
 - `xtask`       — dev task runner.
 
@@ -480,6 +486,104 @@ engine's public surface — only opaque bytes + `ChannelId`/`IdentityId`/`TrackI
   no-ops; determinism (structural outcome identical across runs — KEYS are random, so raw
   ciphertext is not asserted); boundary (only opaque bytes + Id/Track types). In-crate
   because they reach the `pub(crate)` `call_keys` accessor + the test hook.
+
+## Endpoint↔Identity attestation (`harmony-attestation`, milestone `harmony-attestation`)
+A PURE, sans-io protocol that produces an AUTHENTICATED `EndpointId <-> IdentityId`
+binding. It closes the media plane's sender-authentication gap (RFC 9605 §7.2): SFrame
+has no per-sender auth, and `handle_media_inbound`'s binding check TRUSTS the `sender:
+IdentityId` it is handed — but the only value the transport authenticates is the
+connection's `EndpointId`, a SEPARATE Ed25519 key from the messaging `IdentityId` (iroh
+endpoint key vs. MLS credential), and nothing binds them. This crate is the binding.
+LIVE wiring is DEFERRED (pairs with the datagram milestone, DEFERRED.md #55); this
+milestone is the pure protocol + store + the identity-crate signer.
+
+- **Discipline.** `#![forbid(unsafe_code)]` + the panic-family denies; no transport/iroh,
+  no network, no clock, NO real RNG on the core path. `EndpointId` is an opaque `[u8;32]`
+  (it IS the endpoint ed25519 pubkey, but the crate names no transport type). Deps:
+  `harmony-core-types` (`IdentityId`) + `ed25519-dalek =2.2.0` (verify only — same pin as
+  `identity`, so the workspace resolves one dalek) + `serde` + `postcard =1.1.3` +
+  `thiserror`. All output ordering is `BTreeMap`-deterministic.
+
+- **Protocol (golden-tested encoding).** Signed message
+  `M = ATTEST_DOMAIN || endpoint_id (32) || challenge (32)` — a fixed 95-byte raw
+  concatenation (no TLS framing). `ATTEST_DOMAIN = b"harmony-endpoint-attestation-v1"`
+  (31 bytes; carries the `v1` token). `endpoint_id` is the PROVER's own endpoint id (the
+  verifier reconstructs `M` from the connection's authenticated `remote_id()`);
+  `challenge` is 32 fresh bytes chosen by the VERIFIER. The domain is a fixed constant,
+  NOT an `encode_message` parameter — it can never be chosen per call.
+
+- **Artifact (opaque postcard bytes across boundaries).** `Attestation { identity_id:
+  [u8;32], signature: [u8;64] }` — and DELIBERATELY NOT the endpoint or challenge; the
+  verifier supplies its `remote_id()` and its own challenge when checking. `to_bytes`/
+  `from_bytes` (postcard; `MalformedArtifact` on bad input, never a panic). The 64-byte
+  signature uses the `sig64` serde glue (serde derives arrays only to len 32).
+
+- **Verify (pure).** `verify(att, endpoint_id, challenge) -> Result<IdentityId,
+  AttestError>`: `VerifyingKey::from_bytes` (malformed/non-canonical point ->
+  `MalformedKey`) -> reconstruct `M` -> `verify_strict` (REQUIRED over `verify`: rejects
+  non-canonical `R` and small-order `A`, RFC 8032). Properties: **channel binding** (the
+  endpoint is the connection's authenticated `remote_id()`, so a peer can't claim an
+  identity for a connection whose transport key it lacks); **freshness/replay** (the
+  verifier-chosen challenge fails a replayed/stale attestation); **possession** (the sig
+  must verify under the claimed identity). Because the artifact echoes NEITHER endpoint
+  NOR challenge, wrong-endpoint and stale-challenge are cryptographically indistinguishable
+  from a wrong-key/tampered sig — all collapse to `BadSignature` (documented decision; the
+  handoff's sketched `EndpointMismatch`/`StaleChallenge` variants are intentionally NOT
+  separate, since splitting them would require echoing the fields and weakening the
+  binding). `AttestError = { MalformedKey, BadSignature, MalformedArtifact, IdentityConflict }`.
+
+- **Cross-protocol domain separation (verified against openmls 0.8.1).** The `IdentityId`
+  key is ALSO the MLS signature key, so attestation messages MUST be disjoint from MLS's
+  signed-content space. MLS signs `tls_serialize(SignContent { label = "MLS 1.0 " + Label,
+  content })` (`src/ciphersuite/signature.rs::SignContent::new`, `const LABEL_PREFIX =
+  "MLS 1.0 "` in `src/ciphersuite/mod.rs`): every MLS-signed byte string carries the
+  literal `"MLS 1.0 "` right after a TLS length prefix. `ATTEST_DOMAIN` contains NO
+  `"MLS 1.0 "` substring and sits at offset 0 with no length framing, so no MLS
+  `SignContent` serialization can equal a valid attestation `M`. Asserted by the
+  `cross_protocol_domain_separation` test (incl. a real signature over an MLS-style
+  message failing to verify as an attestation).
+
+- **Sans-io mutual handshake (pure state machine).** `AttestationHandshake` runs a MUTUAL
+  exchange (both sides prove AND verify): `start(&mut ChallengeSource) -> (Self,
+  HandshakeOut::Challenge)`; `on_peer_challenge(peer_challenge, local_endpoint_id, &signer)
+  -> HandshakeOut::Attestation` (signs OUR endpoint under the peer's challenge);
+  `on_peer_attestation(&att, peer_endpoint_id) -> Result<IdentityId, _>` (verifies against
+  the challenge WE chose); `is_complete()` once we have verified the peer AND sent our
+  attestation. No I/O, no clock — the transport shuttles `HandshakeOut` as opaque bytes
+  and feeds `remote_id()` in.
+
+- **Seams (injectable; real impls outside the pure crate).** `trait AttestationSigner {
+  attest(endpoint_id, challenge) -> Attestation; identity() -> IdentityId; }` — the ONLY
+  signing surface; it builds the domain-tagged `M` INTERNALLY (no "sign arbitrary bytes"
+  method). The REAL impl is `harmony-identity`'s `Keystore` (`crates/identity/src/attest.rs`):
+  it signs `encode_message(..)` with the long-term key, so the long-term key can sign
+  NOTHING but a domain-tagged attestation through this surface (no general `sign(bytes)`
+  added). `trait ChallengeSource { fresh_challenge() -> [u8;32]; }` — the real CSPRNG impl
+  lives in the (deferred) shell; the pure crate names no RNG and ships only `#[cfg(test)]`
+  fakes (fixed-key signer, seeded challenge).
+
+- **`VerifiedBindings` (the surface the datagram rail consumes).** Bidirectional,
+  `BTreeMap`-backed: `record(endpoint, identity)` (CONFLICT GUARD — a DIFFERENT identity
+  for an already-bound endpoint -> `IdentityConflict`, map UNCHANGED, mirroring the
+  `media-keys` insert guard; identical re-record is a no-op; an identity rotating to a NEW
+  endpoint drops its old one, keeping a clean bijection), `identity_for(endpoint)` (inbound:
+  `remote_id()` -> `sender: IdentityId` for `handle_media_inbound`), `endpoint_for(&identity)`
+  (outbound: route `OutboundMedia` recipients), `forget_endpoint(endpoint)` (on disconnect).
+  A LIVE store is populated ONLY from successful handshakes.
+
+- **Per-connection property + limit.** The binding is valid for the CONNECTION's life only:
+  an endpoint-key rotation (reconnect on a new transport key) requires RE-attestation.
+
+- **Tests (13, deterministic + offline; fixed keys + fake challenges).** Golden encoding;
+  round-trip; endpoint mismatch; stale challenge; identity possession; malformed key (no
+  panic); tampered + non-canonical sig; cross-protocol separation; mutual handshake; replay;
+  `VerifiedBindings` record/lookup/conflict/rotation/forget; determinism + postcard
+  round-trip; malformed artifact. Test 13 (the signer oracle) lives IN `harmony-identity`
+  (`attest.rs`): the keystore attests, it verifies, and the SAME signature does NOT verify
+  over the un-prefixed bytes — proving the signer only ever signs domain-tagged content.
+
+- **Caveat (added to DEFERRED.md "unaudited crypto").** Standard challenge-response /
+  channel-binding construction, but bespoke and UNAUDITED — review before real use.
 
 ## Markdown + emoji rendering (`harmony-app`, DISPLAY-ONLY)
 A pure VIEW-TIME feature. **Zero protocol change:** messages stay on the wire as
