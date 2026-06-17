@@ -56,10 +56,11 @@
 //! - No store-and-forward, no offline buffering, no engine wiring. This crate
 //!   only ships frames between peers that are online together.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use bytes::Bytes;
 use futures_lite::StreamExt;
@@ -69,8 +70,10 @@ use iroh::endpoint::{presets, Connection};
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh::{Endpoint, EndpointAddr, PublicKey, RelayMode, RelayUrl, SecretKey};
 use iroh_blobs::api::Store;
+use iroh_blobs::store::fs::options::Options;
 use iroh_blobs::store::fs::FsStore;
 use iroh_blobs::store::mem::MemStore;
+use iroh_blobs::store::{GcConfig, ProtectCb, ProtectOutcome};
 use iroh_blobs::{BlobsProtocol, Hash};
 use iroh_gossip::api::{Event, GossipSender};
 use iroh_gossip::net::Gossip;
@@ -125,12 +128,11 @@ const PROFILE_ALPN: &[u8] = b"harmony/profile/0";
 /// under a KiB; this is a generous cap that bounds `read_to_end`.
 const MAX_PROFILE_BYTES: usize = 64 * 1024;
 
-/// Tag-name prefix for blobs we SERVE (our own avatar). A blob added via
-/// [`IrohTransport::serve_blob`] is pinned under the tag `OWN_BLOB_TAG_PREFIX ‖
-/// hash` so it is never garbage-collected while it is ours to offer. Blobs we
-/// FETCH from peers ([`IrohTransport::fetch_blob`]) are deliberately left
-/// UNtagged, so they are collectable cache under the store's GC/TTL backstop.
-const OWN_BLOB_TAG_PREFIX: &[u8] = b"harmony-own-blob:";
+/// How often the on-disk blob store runs garbage collection. Each run reaps every
+/// blob NOT in the protected keep-set (see [`IrohTransport::set_protected_blobs`]).
+/// The first run is one interval after open, giving the host time to publish the
+/// initial keep-set before anything could be swept.
+const BLOB_GC_INTERVAL: Duration = Duration::from_secs(60);
 
 /// An inbound, directly-addressed opaque blob, tagged with the transport-level
 /// sender that delivered it over [`DIRECT_ALPN`].
@@ -446,6 +448,12 @@ pub struct IrohTransport {
     /// Content-addressed blob store (avatars + file attachments). Served over
     /// [`iroh_blobs::ALPN`] via the [`BlobsProtocol`] registered on [`Self::router`].
     blobs: BlobStore,
+    /// The set of blob hashes the on-disk GC must KEEP — files referenced by a live
+    /// message + avatars (the host recomputes it and calls [`Self::set_protected_blobs`]).
+    /// The `FsStore` GC reaps every blob NOT in this set on each cycle, so an expired
+    /// file's bytes are reclaimed once it drops out. Empty / unused for `MemStore`
+    /// (no GC). Read by the GC protect-callback configured in [`Self::spawn_with_blobs`].
+    protected_blobs: Arc<Mutex<HashSet<Hash>>>,
     /// Records we answer profile pulls with (see [`ProfileProtocol`]). Shared with
     /// the handler in the router.
     served_profiles: ServedProfiles,
@@ -551,10 +559,29 @@ impl IrohTransport {
         // and the profile-pull responder. Both register their own ALPN on the same
         // router, alongside gossip and the direct channel. The store is durable
         // on-disk when a directory is given, else in-memory.
+        // The GC keep-set. The on-disk store's GC protect-callback reads this each
+        // run; the host keeps it current (referenced files + avatars). Unused by the
+        // in-memory store (it has no GC).
+        let protected_blobs: Arc<Mutex<HashSet<Hash>>> = Arc::new(Mutex::new(HashSet::new()));
         let blobs = match blobs_dir {
             Some(dir) => {
                 std::fs::create_dir_all(&dir).map_err(|e| TransportError::Blob(e.to_string()))?;
-                let store = FsStore::load(&dir)
+                // GC protect-callback: snapshot the keep-set synchronously (no lock
+                // across an await), then add those hashes to GC's live set.
+                let keep = Arc::clone(&protected_blobs);
+                let add_protected: ProtectCb = Arc::new(move |live: &mut HashSet<Hash>| {
+                    let snapshot: Vec<Hash> = lock(&keep).iter().copied().collect();
+                    Box::pin(async move {
+                        live.extend(snapshot);
+                        ProtectOutcome::Continue
+                    })
+                });
+                let mut options = Options::new(&dir);
+                options.gc = Some(GcConfig {
+                    interval: BLOB_GC_INTERVAL,
+                    add_protected: Some(add_protected),
+                });
+                let store = FsStore::load_with_opts(dir.join("blobs.db"), options)
                     .await
                     .map_err(|e| TransportError::Blob(e.to_string()))?;
                 BlobStore::Fs(store)
@@ -598,6 +625,7 @@ impl IrohTransport {
             direct_rx: Mutex::new(Some(direct_rx)),
             channels: Mutex::new(HashMap::new()),
             blobs,
+            protected_blobs,
             served_profiles,
         })
     }
@@ -822,27 +850,43 @@ impl IrohTransport {
 
     // === Content-addressed blobs (avatars; the file-transfer primitive) ===
 
-    /// Add `bytes` to the local blob store and PIN them, returning the BLAKE3 hash
-    /// (the content address). The pin (an own-blob tag) keeps the blob from being
-    /// garbage-collected for as long as we serve it — use this for OUR OWN avatar.
+    /// Add `bytes` to the local blob store, returning the BLAKE3 hash (the content
+    /// address). The blob is added WITHOUT a persistent tag; on the durable
+    /// (`FsStore`) backend it is kept alive by the GC keep-set, which the host
+    /// maintains to cover every blob still referenced by a live message or profile
+    /// (see [`Self::set_protected_blobs`]) — so when its referencing message
+    /// expires it is reclaimed automatically. (A `MemStore` has no GC and keeps it.)
     ///
     /// The returned hash is iroh's content hash, which IS the BLAKE3 of `bytes`, so
-    /// it matches an [`AvatarRef::hash`] computed independently with `blake3`.
+    /// it matches an [`AvatarRef::hash`] / [`FileRef::hash`] computed independently
+    /// with `blake3`.
     ///
     /// [`AvatarRef::hash`]: harmony_core_types::AvatarRef::hash
+    /// [`FileRef::hash`]: harmony_core_types::FileRef::hash
     pub async fn serve_blob(&self, bytes: Vec<u8>) -> Result<[u8; 32], TransportError> {
-        let hash = Hash::new(&bytes);
-        let mut tag_name = Vec::with_capacity(OWN_BLOB_TAG_PREFIX.len() + 32);
-        tag_name.extend_from_slice(OWN_BLOB_TAG_PREFIX);
-        tag_name.extend_from_slice(hash.as_bytes());
-        let haf = self
+        // Import via a temp tag (protects during the add), then drop it: the blob
+        // stays in the store, untagged, kept alive only by the GC keep-set.
+        let tag = self
             .blobs
             .blobs()
             .add_bytes(bytes)
-            .with_named_tag(tag_name)
+            .temp_tag()
             .await
             .map_err(|e| TransportError::Blob(e.to_string()))?;
-        Ok(*haf.hash.as_bytes())
+        let hash = *tag.hash().as_bytes();
+        drop(tag);
+        Ok(hash)
+    }
+
+    /// Replace the GC keep-set: the blob hashes the durable store's garbage
+    /// collector must PROTECT on its next run. Everything else is reclaimed. The
+    /// host recomputes this (files referenced by a live message + avatars) and calls
+    /// it whenever that set changes. A no-op in effect on the in-memory backend
+    /// (which never runs GC), but always recorded.
+    pub fn set_protected_blobs(&self, hashes: HashSet<[u8; 32]>) {
+        let mut guard = lock(&self.protected_blobs);
+        guard.clear();
+        guard.extend(hashes.into_iter().map(Hash::from));
     }
 
     /// Fetch the blob `hash` from a single `provider`, returning its bytes.

@@ -642,6 +642,31 @@ where
         self.store.list_profiles().unwrap_or_default()
     }
 
+    /// Every blob hash we must KEEP locally: the file referenced by any live message
+    /// (across all active channels) plus every cached avatar. The host hands this to
+    /// the transport's blob GC as the protect-set — so a file whose message has
+    /// EXPIRED (and is therefore no longer in the log) drops out and its bytes are
+    /// reclaimed, while a file still referenced by a live message stays. Read-only;
+    /// a store read error skips that source rather than failing.
+    pub fn referenced_blob_hashes(&self) -> HashSet<[u8; 32]> {
+        let mut keep = HashSet::new();
+        for channel in self.active_channels() {
+            if let Ok(history) = self.store.history(&channel) {
+                for message in history {
+                    if let Content::File(file) = message.content {
+                        keep.insert(file.hash);
+                    }
+                }
+            }
+        }
+        for profile in self.store.list_profiles().unwrap_or_default() {
+            if let Some(avatar) = profile.avatar {
+                keep.insert(avatar.hash);
+            }
+        }
+        keep
+    }
+
     /// Update the store-and-forward TTL backstop (ms) at runtime, plumbing to the
     /// [`Relay`]. Affects only how long *future*-buffered frames are retained; the
     /// engine makes no relay/ordering decision here — it forwards the host's

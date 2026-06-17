@@ -1620,9 +1620,17 @@ fn FileAttachment(channel: ChannelId, id: MessageId, file: FileRef) -> Element {
                         let Some(session) = ui.session.peek().clone() else {
                             return;
                         };
-                        ui.file_state.clone().write().insert(hash, FileFetchState::Fetching);
                         let (ch, mid) = (channel.clone(), id.clone());
                         spawn(async move {
+                            // Already on disk (e.g. after a cache clear)? Re-load it
+                            // locally — no network fetch, even if the sender is offline.
+                            if let Ok(Some(bytes)) = session.handle.file_bytes(hash).await {
+                                ui.file_bytes.clone().write().insert(hash, bytes);
+                                ui.file_state.clone().write().remove(&hash);
+                                return;
+                            }
+                            // Not held locally: pull it from the sender.
+                            ui.file_state.clone().write().insert(hash, FileFetchState::Fetching);
                             if let Err(e) = session.handle.fetch_file(ch, mid).await {
                                 tracing::warn!("fetch_file failed: {e}");
                             }
@@ -2174,6 +2182,30 @@ fn SettingsPanel() -> Element {
                         for (key , label , _) in crate::settings::MESSAGE_LIFETIME_PRESETS {
                             option { value: "{key}", "{label}" }
                         }
+                    }
+                }
+            }
+
+            // --- Storage ---
+            div { class: "settings-section",
+                h3 { "Storage" }
+                p { class: "settings-hint",
+                    "Downloaded images and files are cached on disk and reclaimed automatically when their message expires. Use this to drop the in-memory cache now and let storage be reclaimed shortly — files still on disk reload on demand."
+                }
+                div { class: "settings-row",
+                    label { "Cached files" }
+                    button {
+                        class: "btn-ghost",
+                        onclick: move |_| {
+                            ui.file_bytes.clone().write().clear();
+                            ui.file_state.clone().write().clear();
+                            show_notice(
+                                ui,
+                                "Cached files cleared. Stored copies are reclaimed automatically."
+                                    .to_string(),
+                            );
+                        },
+                        "Clear cached files"
                     }
                 }
             }

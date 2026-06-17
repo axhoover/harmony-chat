@@ -156,6 +156,12 @@ const PRESENCE_REPLY_DEBOUNCE_MS: u64 = 4_000;
 /// "downloading…", and a stuck dial does not linger against the shared endpoint.
 const FILE_FETCH_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// Minimum gap between periodic recomputes of the blob GC keep-set (the hashes the
+/// transport must protect: files referenced by a live message + avatars). It scans
+/// the log, so it is throttled; event-driven refreshes (after a send / a fetch
+/// completing) cover newly-added blobs promptly between ticks.
+const PROTECT_REFRESH_INTERVAL_MS: u64 = 10_000;
+
 /// Hard cap on the RAW (encoded) bytes of an uploaded image we will even attempt
 /// to decode — a guard against decode bombs applied BEFORE the bytes reach the
 /// decoder. The decoded + re-encoded result is separately bounded by
@@ -1131,6 +1137,7 @@ impl Runner {
             presence_interval: config.presence_interval,
             last_beat_ms: HashMap::new(),
             last_self_msg_ms: HashMap::new(),
+            last_protect_refresh_ms: 0,
         };
 
         let peer: String = local_addr
@@ -1206,6 +1213,8 @@ struct LoopState {
     /// Per-channel wall-clock ms of the last chat message WE sent there. A message
     /// announces our liveness, so it defers the next periodic heartbeat.
     last_self_msg_ms: HashMap<ChannelId, u64>,
+    /// `now_ms` of the last blob GC keep-set push to the transport (throttle anchor).
+    last_protect_refresh_ms: u64,
 }
 
 /// Real wall clock as milliseconds since the Unix epoch — the impure time source
@@ -1243,6 +1252,9 @@ async fn run_loop<S: RunnerStore>(
     // request. Read the engine synchronously so the await holds no `&Engine` borrow.
     let own_profile = engine.own_profile();
     state.restore_own_profile(own_profile).await;
+    // Publish the initial blob GC keep-set BEFORE the store's first GC run (one
+    // interval out), so revived files/avatars are protected from the first sweep.
+    state.refresh_protected_blobs(&engine);
 
     loop {
         tokio::select! {
@@ -1641,6 +1653,8 @@ impl LoopState {
             Internal::AvatarFetched { hash, bytes } => {
                 let step = engine.on_avatar_fetched(hash, &bytes);
                 self.drain(step).await;
+                // The freshly-fetched avatar is referenced (a cached profile); keep it.
+                self.refresh_protected_blobs(engine);
             }
             Internal::AvatarFetchFailed { hash, reason } => {
                 let step = engine.on_avatar_fetch_failed(hash, reason);
@@ -1649,6 +1663,8 @@ impl LoopState {
             Internal::FileFetched { hash, bytes } => {
                 let step = engine.on_file_fetched(hash, &bytes);
                 self.drain(step).await;
+                // Protect the freshly-fetched file before the next GC could sweep it.
+                self.refresh_protected_blobs(engine);
             }
             Internal::FileFetchFailed { hash, reason } => {
                 let step = engine.on_file_fetch_failed(hash, reason);
@@ -1676,6 +1692,13 @@ impl LoopState {
         // A finalized membership commit (above) frees the next queued add per
         // channel — issue it now so serialized joiners drain one tick at a time.
         self.pump_all_invites(engine).await;
+        // Periodically refresh the blob GC keep-set so an expired file (just swept
+        // above) drops out and its bytes are reclaimed on the store's next GC.
+        let now = now_ms();
+        if now.saturating_sub(self.last_protect_refresh_ms) >= PROTECT_REFRESH_INTERVAL_MS {
+            self.last_protect_refresh_ms = now;
+            self.refresh_protected_blobs(engine);
+        }
     }
 
     /// Broadcast one presence beat on `channel` and record that we announced there
@@ -1885,6 +1908,8 @@ impl LoopState {
                 // A sent file announces our liveness too (defers the next beat).
                 self.last_self_msg_ms.insert(channel.clone(), now);
                 self.drain(step).await;
+                // Protect the just-served blob before the next GC could sweep it.
+                self.refresh_protected_blobs(engine);
                 Ok(())
             }
             Err(e) => Err(RunnerError::Engine(e)),
@@ -2298,6 +2323,15 @@ impl LoopState {
                 });
             }
         }
+    }
+
+    /// Recompute and publish the blob GC keep-set (every file hash referenced by a
+    /// live message + every avatar hash) to the transport, so the durable store's GC
+    /// protects exactly those and reclaims the rest. Cheap call; the SCAN is in
+    /// `Engine::referenced_blob_hashes`, so callers throttle the periodic case.
+    fn refresh_protected_blobs<S: RunnerStore>(&self, engine: &Engine<S>) {
+        self.transport
+            .set_protected_blobs(engine.referenced_blob_hashes());
     }
 
     // === Learned-peer address book (durable reconnect bootstrap) ===

@@ -1955,3 +1955,54 @@ fn on_file_fetch_failed_surfaces_file_unavailable() {
         EngineEvent::FileUnavailable { hash, .. } if *hash == [5u8; 32]
     )));
 }
+
+/// The blob GC keep-set tracks file hashes (from live messages) + avatar hashes
+/// (from profiles), and an expired file's hash drops out once it is swept — so its
+/// bytes become reclaimable while avatars and live files stay protected.
+#[test]
+fn referenced_blob_hashes_drops_expired_files() {
+    let ch = channel();
+    let mut a = node("alice");
+    let mut b = node("bob");
+    found_and_add(&mut a, &mut b, &ch, 1_000);
+
+    // An avatar (via our own profile) and a short-lived file both contribute.
+    let avatar_hash = [4u8; 32];
+    a.engine
+        .set_profile(
+            "alice",
+            "#101010",
+            "",
+            Some(AvatarRef {
+                hash: avatar_hash,
+                size: 10,
+                mime: AvatarMime::Png,
+            }),
+            2_000,
+        )
+        .expect("set profile");
+    let file_hash = [5u8; 32];
+    let file = FileRef {
+        hash: file_hash,
+        size: 100,
+        name: "p.png".to_string(),
+        mime: "image/png".to_string(),
+    };
+    // Sent at wall 3_000, lifetime 1s -> expires at 4_000.
+    a.engine
+        .send_file(&ch, file, Some(1_000), 3_000)
+        .expect("send file");
+
+    let keep = a.engine.referenced_blob_hashes();
+    assert!(keep.contains(&avatar_hash));
+    assert!(keep.contains(&file_hash));
+
+    // Past expiry + sweep, the file's hash drops out; the avatar stays.
+    a.engine.tick(50_000).expect("tick sweep");
+    let keep = a.engine.referenced_blob_hashes();
+    assert!(keep.contains(&avatar_hash), "avatar still referenced");
+    assert!(
+        !keep.contains(&file_hash),
+        "an expired file is no longer referenced (reclaimable)"
+    );
+}
