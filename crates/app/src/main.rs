@@ -415,6 +415,26 @@ async fn build_session(kind: BuildKind, ttl_ms: u64) -> Result<Session, String> 
     })
 }
 
+/// Permanently delete the ENTIRE on-disk data directory for this device — the
+/// identity keystore, the durable message store, settings, the endpoint key, and
+/// all served/fetched blobs (avatars + file attachments). This is the "reset
+/// account" escape hatch on the unlock gate; it is only reachable BEFORE a session
+/// exists, so nothing holds the store/blob files open. The blocking filesystem
+/// walk runs on a blocking task to keep the UI poller free. A missing directory is
+/// success (nothing to reset). Returns an already-stringified error for display.
+async fn wipe_data_dir() -> Result<(), String> {
+    let Some(dir) = paths::data_dir() else {
+        return Err("No data directory available on this platform".to_string());
+    };
+    tokio::task::spawn_blocking(move || match std::fs::remove_dir_all(&dir) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("could not delete {}: {e}", dir.display())),
+    })
+    .await
+    .map_err(|e| format!("reset task failed: {e}"))?
+}
+
 /// The ONE consumer of the engine's event stream. Repopulates state from the
 /// durable log on start (rail + history + epochs — important after a restart),
 /// then folds each live [`EngineEvent`] into signals forever.
@@ -873,13 +893,21 @@ fn sort_for_display(mut history: Vec<Message>) -> Vec<Message> {
 #[component]
 fn Gate() -> Element {
     let ui = use_context::<Ui>();
-    // First run iff no keystore exists yet. Computed once; it does not change
-    // while this screen is shown.
-    let is_create = use_signal(|| !paths::keystore_path().map(|p| p.exists()).unwrap_or(false));
+    // First run iff no keystore exists yet. Computed once on mount; a successful
+    // "reset account" flips it back to true (the keystore is gone), returning the
+    // gate to create mode without a process restart.
+    let mut is_create = use_signal(|| !paths::keystore_path().map(|p| p.exists()).unwrap_or(false));
     let mut username = use_signal(String::new);
     let mut password = use_signal(String::new);
     let mut error = use_signal(String::new);
     let mut busy = use_signal(|| false);
+
+    // "Reset account" confirmation flow (local to the gate). The destructive wipe
+    // is gated behind typing DELETE, mirroring the typed-confirmation pattern.
+    let mut show_reset = use_signal(|| false);
+    let mut confirm_text = use_signal(String::new);
+    let mut reset_error = use_signal(String::new);
+    let mut resetting = use_signal(|| false);
 
     let submit = use_callback(move |_: ()| {
         if busy() {
@@ -922,6 +950,42 @@ fn Gate() -> Element {
                 Err(message) => {
                     error.set(message);
                     busy.set(false);
+                }
+            }
+        });
+    });
+
+    // Wipe ALL local data, then return the gate to first-run create mode and reset
+    // in-memory state to match the now-empty disk. Requires the typed "DELETE"
+    // confirmation; a no-op while already running.
+    let do_reset = use_callback(move |_: ()| {
+        if resetting() {
+            return;
+        }
+        if confirm_text.peek().trim() != "DELETE" {
+            reset_error.set("Type DELETE to confirm.".to_string());
+            return;
+        }
+        reset_error.set(String::new());
+        resetting.set(true);
+        spawn(async move {
+            match wipe_data_dir().await {
+                Ok(()) => {
+                    // The disk is empty now — drop the in-memory settings/CSS so the
+                    // UI matches it, and flip the gate back to create mode.
+                    ui.settings.clone().set(Settings::default());
+                    ui.custom_css.clone().set(String::new());
+                    is_create.set(true);
+                    username.set(String::new());
+                    password.set(String::new());
+                    error.set(String::new());
+                    confirm_text.set(String::new());
+                    show_reset.set(false);
+                    resetting.set(false);
+                }
+                Err(message) => {
+                    reset_error.set(message);
+                    resetting.set(false);
                 }
             }
         });
@@ -970,6 +1034,69 @@ fn Gate() -> Element {
                         "Create identity"
                     } else {
                         "Unlock"
+                    }
+                }
+            }
+            // Bottom-left escape hatch: wipe every trace of this account from the
+            // device. Only offered when an account exists to reset (the unlock
+            // screen) — it also rescues a keystore that can no longer be unlocked.
+            // Hidden mid-unlock so a wipe can't race the keystore/store open.
+            if !is_create() && !busy() {
+                button {
+                    class: "gate-reset",
+                    title: "Delete all local data on this device",
+                    onclick: move |_| {
+                        confirm_text.set(String::new());
+                        reset_error.set(String::new());
+                        show_reset.set(true);
+                    },
+                    "Reset account"
+                }
+            }
+        }
+        if show_reset() {
+            div {
+                class: "modal-scrim",
+                onclick: move |_| if !resetting() { show_reset.set(false); },
+                div { class: "modal", onclick: move |e| e.stop_propagation(),
+                    h3 { "Reset account?" }
+                    p { class: "settings-hint",
+                        "This permanently deletes EVERYTHING stored on this device: your identity keystore, every channel and all message history, your settings, and downloaded files. It cannot be undone and your messages cannot be recovered without a backup. Other members of your channels are not affected."
+                    }
+                    input {
+                        r#type: "text",
+                        placeholder: "Type DELETE to confirm",
+                        value: "{confirm_text}",
+                        autofocus: true,
+                        autocomplete: "off",
+                        "autocorrect": "off",
+                        "autocapitalize": "off",
+                        spellcheck: false,
+                        oninput: move |e| confirm_text.set(e.value()),
+                        onkeydown: move |e| if e.key() == Key::Enter { do_reset.call(()); },
+                    }
+                    div { class: "modal-error", "{reset_error}" }
+                    div { class: "modal-actions",
+                        button {
+                            class: "btn-ghost",
+                            disabled: resetting(),
+                            onclick: move |_| {
+                                confirm_text.set(String::new());
+                                reset_error.set(String::new());
+                                show_reset.set(false);
+                            },
+                            "Cancel"
+                        }
+                        button {
+                            class: "btn-danger",
+                            disabled: resetting() || confirm_text.read().trim() != "DELETE",
+                            onclick: move |_| do_reset.call(()),
+                            if resetting() {
+                                "Deleting…"
+                            } else {
+                                "Delete everything"
+                            }
+                        }
                     }
                 }
             }

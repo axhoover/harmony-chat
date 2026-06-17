@@ -208,6 +208,24 @@ select:focus {
   text-decoration: underline;
 }
 
+/* Bottom-left escape hatch on the unlock gate: wipe all local data. Deliberately
+   subtle (it is destructive), turning danger-coloured on hover. */
+.gate-reset {
+  position: fixed;
+  left: 20px;
+  bottom: 16px;
+  font-size: 12px;
+  color: var(--text-muted);
+  padding: 6px 10px;
+  border-radius: 8px;
+  transition: color 0.15s ease, background 0.15s ease;
+}
+
+.gate-reset:hover {
+  color: var(--danger);
+  background: var(--surface-2);
+}
+
 /* ===================== Main three-pane shell ===================== */
 
 .shell {
