@@ -17,3 +17,6 @@ thiserror.workspace = true
 # Round-trip + stable-signing-input golden tests for the wire types use the
 # workspace's pinned serialization format.
 postcard = { version = "=1.1.3", features = ["use-std"] }
+
+[lints]
+workspace = true

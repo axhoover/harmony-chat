@@ -32,3 +32,6 @@ thiserror.workspace = true
 # supplies `IdentityId` for the test credentials.
 openmls = "=0.8.1"
 harmony-core-types.workspace = true
+
+[lints]
+workspace = true

@@ -60,3 +60,6 @@ iroh-blobs = "=0.103.0"
 # `harmony-identity` signer as a trait object, so non-test transport names no
 # dalek type.
 ed25519-dalek = "=2.2.0"
+
+[lints]
+workspace = true

@@ -36,6 +36,15 @@ harmony-media-sframe = { path = "crates/media-sframe" }
 harmony-media-keys = { path = "crates/media-keys" }
 harmony-runner     = { path = "crates/runner" }
 
+# GitHub tests
+[workspace.lints.clippy]
+unwrap_used   = "deny"
+expect_used   = "deny"
+panic         = "deny"
+# optional — surfaces stubs you meant to come back to:
+todo          = "warn"
+unimplemented = "warn"
+
 # --- heavy / fast-moving integrations ---
 # Add these PER CRATE with `cargo add` so you pin the real current versions.
 # See CLAUDE.md "Dependency policy". DO NOT guess versions for these:

@@ -1,3 +1,7 @@
+// Integration tests are test-only code; clippy's allow-*-in-tests does not reach
+// `tests/` (rust-clippy#13981), so opt this file out of the panic-family denies.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 //! REAL multi-peer end-to-end tests for `harmony-runner`.
 //!
 //! Every peer is a real [`Runner`] over a real [`IrohTransport`] (offline iroh

@@ -50,3 +50,6 @@ tracing-subscriber.workspace = true
 image = { version = "=0.25.10", default-features = false, features = ["png"] }
 postcard = { version = "=1.1.3", features = ["use-std"] }
 blake3 = "=1.8.5"
+
+[lints]
+workspace = true

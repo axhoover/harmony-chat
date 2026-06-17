@@ -19,3 +19,6 @@ zeroize = "=1.9.0"
 # TODO(integration): `cargo add openmls openmls_rust_crypto`.
 # If you switch the channel model to Signal Sender Keys instead of MLS, this is
 # the ONLY crate that should need to change. See CLAUDE.md.
+
+[lints]
+workspace = true

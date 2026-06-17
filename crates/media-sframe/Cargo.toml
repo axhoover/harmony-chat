@@ -36,3 +36,6 @@ zeroize = "=1.9.0"
 # Appendix C vectors are transcribed in `src/test_vectors.rs` (no hex/extra deps).
 harmony-media-core = { workspace = true }
 harmony-core-types = { workspace = true }
+
+[lints]
+workspace = true

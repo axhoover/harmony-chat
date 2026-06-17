@@ -1,3 +1,7 @@
+// Integration tests are test-only code; clippy's allow-*-in-tests does not reach
+// `tests/` (rust-clippy#13981), so opt this file out of the panic-family denies.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 //! Integration tests for the commit-conflict resolver.
 //!
 //! Deterministic and fully in-memory: we wire up real `harmony-crypto`

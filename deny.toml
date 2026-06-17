@@ -1,0 +1,28 @@
+[advisories]
+version = 2
+yanked  = "deny"
+ignore  = []          # only add "RUSTSEC-YYYY-NNNN" entries with a written justification
+
+[licenses]
+version              = 2
+confidence-threshold = 0.93
+allow = [
+  "MIT",
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "ISC",
+  "Unicode-3.0",
+  "Zlib",
+]
+
+[bans]
+multiple-versions = "warn"   # tighten to "deny" once the tree is dedup'd
+wildcards         = "deny"   # enforces "pin exact versions"
+highlight         = "all"
+
+[sources]
+unknown-registry = "deny"
+unknown-git      = "deny"
+allow-registry   = ["https://github.com/rust-lang/crates.io-index"]

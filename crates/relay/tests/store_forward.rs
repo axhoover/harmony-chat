@@ -1,3 +1,7 @@
+// Integration tests are test-only code; clippy's allow-*-in-tests does not reach
+// `tests/` (rust-clippy#13981), so opt this file out of the panic-family denies.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 //! Integration tests for MILESTONE TWO: store-and-forward for offline peers.
 //!
 //! Deterministic and fully offline. Most tests drive the [`Relay`] buffer with

@@ -1,3 +1,7 @@
+// Integration tests are test-only code; clippy's allow-*-in-tests does not reach
+// `tests/` (rust-clippy#13981), so opt this file out of the panic-family denies.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 //! Deterministic, in-memory integration tests for `harmony-engine`.
 //!
 //! No async, no network, no real clock: every test wires up two or three engines

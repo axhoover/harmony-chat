@@ -23,3 +23,6 @@ thiserror.workspace = true
 # must never be enabled in a production build. This crate's own unit tests use it
 # unconditionally via `#[cfg(test)]`.
 test-util = []
+
+[lints]
+workspace = true
