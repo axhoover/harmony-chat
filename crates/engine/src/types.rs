@@ -39,7 +39,7 @@ pub struct EngineStep {
     /// datagram bytes. Produced by [`Engine::send_media`] (and drained by
     /// [`Engine::tick`] / [`Engine::handle_media_inbound`], though those normally
     /// emit none). INTENTIONALLY UNCONSUMED by the runner this milestone — the
-    /// datagram-transport carrier that dispatches it is DEFERRED.md #40/#55. Empty
+    /// datagram-transport carrier that dispatches it is DEFERRED.md. Empty
     /// for every non-media call.
     pub media: Vec<OutboundMedia>,
 }
@@ -145,7 +145,7 @@ pub enum EngineEvent {
     /// least one connected neighbour). Emitted by the RUNNER, not the engine core —
     /// only the transport shell knows whether a frame reached the overlay. Lets the
     /// UI clear a message's "sending…" state. NOT a delivery/read receipt: gossip is
-    /// best-effort and there is no per-message ack (see DEFERRED.md #4).
+    /// best-effort and there is no per-message ack (see DEFERRED.md).
     MessageSent {
         channel: ChannelId,
         message: MessageId,

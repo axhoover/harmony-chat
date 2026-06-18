@@ -1,7 +1,7 @@
 //! The headless client core: a synchronous, **sans-io** decision/state machine
 //! that wires identity + crypto + relay + store + ordering into one client.
 //!
-//! # Sans-io / effect-returning (milestone one)
+//! # Sans-io / effect-returning
 //! The core never performs I/O of its own. Every method MUTATES engine state and
 //! RETURNS an [`EngineStep`] of effects:
 //! - [`EngineStep::events`] — things to surface to the UI ([`EngineEvent`]).

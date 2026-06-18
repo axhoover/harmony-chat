@@ -131,7 +131,7 @@ pub(crate) const MEDIA_ALPN: &[u8] = b"harmony/media/0";
 /// encoded (SFrame) media unit — a voice packet is tiny; a screen keyframe is the
 /// large end — so this is sized generously above a keyframe. (The engine-side
 /// `MediaConfig.max_datagram_payload` is set LARGE so `media-core` never fragments
-/// — that wiring is the runner-assembly milestone, DEFERRED.md #55.)
+/// — that wiring is the runner-assembly milestone, DEFERRED.md.)
 pub(crate) const MAX_MEDIA_FRAME_BYTES: usize = 1024 * 1024;
 
 /// Per-peer cap on retained in-flight media send streams (crude FIFO

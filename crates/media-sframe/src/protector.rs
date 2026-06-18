@@ -89,7 +89,7 @@ impl<K: BaseKeyProvider> SframeProtector<K> {
     /// provider (e.g. the engine's per-channel call-key state) can push new-epoch
     /// base keys into it as the MLS epoch advances.
     ///
-    /// This is the engine-owned-provider seam (DEFERRED.md #52): the handoff sketched
+    /// This is the engine-owned-provider seam (DEFERRED.md): the handoff sketched
     /// a `SframeProtector<MlsBaseKeyProvider>::insert_epoch` passthrough, but that
     /// concrete-type method would force `harmony-media-sframe` to name
     /// `MlsBaseKeyProvider` and thus depend on `harmony-media-keys` — a dependency

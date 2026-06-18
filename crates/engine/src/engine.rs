@@ -64,7 +64,7 @@ const EXPIRY_SWEEP_INTERVAL_MS: u64 = 30_000;
 
 /// Max bytes of one outbound media datagram payload, handed to every per-channel
 /// [`MediaEngine`]. Deliberately LARGE: the transport carrier rides one whole media
-/// frame per QUIC uni stream (the MoQ pattern, DEFERRED.md #55), so `media-core` must
+/// frame per QUIC uni stream (the MoQ pattern, DEFERRED.md), so `media-core` must
 /// NOT fragment — each frame becomes exactly one [`OutboundMedia`] unit => one stream.
 /// This value MUST stay `<=` the transport's `MAX_MEDIA_FRAME_BYTES` (1 MiB) wire cap,
 /// with headroom for the 12-byte fragmentation header `media-core` prepends. 1 MB
@@ -73,7 +73,7 @@ pub(crate) const MEDIA_MAX_DATAGRAM_PAYLOAD: usize = 1_000_000;
 
 /// Voice jitter-buffer target playout delay (ms): a received voice frame is held
 /// this long after arrival before release, smoothing jitter. A documented starting
-/// default; the runner will later tune it (adaptive jitter is DEFERRED.md #44).
+/// default; the runner will later tune it (adaptive jitter is DEFERRED.md).
 const MEDIA_VOICE_TARGET_DELAY_MS: u64 = 80;
 
 /// Drop an in-progress (partially reassembled) media frame this long (ms) after its
@@ -155,7 +155,7 @@ struct ActiveChannel {
 /// Per-channel SFrame call-key state + the media-plane engine, bridged from the MLS
 /// key schedule (RFC 9605 §5.2 via `harmony-media-keys`).
 ///
-/// PROTECTOR OWNERSHIP (the central design choice — DEFERRED.md #56). `MediaEngine`
+/// PROTECTOR OWNERSHIP (the central design choice — DEFERRED.md). `MediaEngine`
 /// takes its [`FrameProtector`] BY VALUE, so the per-channel [`MediaEngine`] is the
 /// HOME of the engine-owned [`SframeProtector`]: its per-`(epoch, kid)` send counter
 /// and its [`MlsBaseKeyProvider`] base-key cache live there for the channel's whole
@@ -273,7 +273,7 @@ fn derive_call_keys(
     // ourselves). A member that left the group is removed; everyone else is re-added
     // with their new-epoch KID (a re-add just re-keys; in-flight reassembly survives,
     // though a mid-rekey straggler from the prior epoch will fail `unprotect` and drop
-    // — DEFERRED.md #41/#53).
+    // — DEFERRED.md).
     call_keys.media.set_epoch(epoch);
     call_keys.media.set_local_kid(local_kid);
     let removed: Vec<IdentityId> = call_keys
@@ -382,7 +382,7 @@ where
             // (re)derived at the next epoch advance. NOTE: resuming a persisted group
             // and sending media at the SAME epoch would replay CTR=0 under the same
             // base_key — the runner MUST force an epoch advance before any media send
-            // on restart (the ACTIVE nonce-safety half, DEFERRED.md #51).
+            // on restart (the ACTIVE nonce-safety half, DEFERRED.md).
             let mut call_keys = CallKeys::new(
                 config.call_cipher_suite,
                 config.call_epoch_bits,
@@ -454,7 +454,7 @@ where
     /// in-crate tests that assert the binding / window / round-trip at the protector
     /// level (hence `#[allow(dead_code)]`). Returning a borrow of the engine-owned
     /// provider (not an `Arc`/owned copy) keeps `BaseKeyProvider::base_key`'s
-    /// `-> Option<&[u8]>` signature clean (DEFERRED.md #52, resolved engine-side).
+    /// `-> Option<&[u8]>` signature clean (DEFERRED.md, resolved engine-side).
     #[allow(dead_code)]
     pub(crate) fn call_keys(
         &self,
@@ -490,7 +490,7 @@ where
     // These wire `media-core`'s per-channel `MediaEngine` (fed by the call-key
     // protector) into the engine. Everything is OPAQUE bytes + injected `now_ms`: NO
     // transport, NO codec, NO capture here. The runner's `EngineStep.media` lane is
-    // intentionally UNCONSUMED until the datagram carrier lands (DEFERRED.md #40/#55).
+    // intentionally UNCONSUMED until the datagram carrier lands (DEFERRED.md).
 
     /// Register a local media `track` (and, per `media-core`'s call-global namespace,
     /// its wire [`TrackKind`]) on `channel`. A peer can only RECEIVE a track kind it
@@ -535,7 +535,7 @@ where
     /// (the SAME ciphertext fanned out to every other member — SFrame is symmetric
     /// within the epoch). `keyframe` marks an independently-decodable frame.
     ///
-    /// STALENESS GUARD (DEFERRED.md #51/#58): media MUST NOT be encrypted under a
+    /// STALENESS GUARD (DEFERRED.md): media MUST NOT be encrypted under a
     /// superseded epoch. If the per-channel [`MediaEngine`]'s epoch lags the MLS
     /// `current_epoch` (a prior best-effort [`Self::refresh_call_keys`] warned and
     /// lagged), we attempt ONE fresh derivation; if it still lags we return
@@ -2065,7 +2065,7 @@ where
         Ok(())
     }
 
-    // === Out-of-channel profile pull + avatar fetch (milestone 1A) ===
+    // === Out-of-channel profile pull + avatar fetch ===
 
     /// Verify + validate + last-writer-wins check for an inbound record WITHOUT
     /// mutating state. Pure CPU: domain-separated signature (binds to the record's

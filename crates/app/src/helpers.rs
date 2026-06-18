@@ -176,7 +176,7 @@ pub(crate) fn clear_card_fetching(mut ui: Ui, identity: &IdentityId) {
 }
 
 // ============================================================================
-// Voice call controls (milestone media-live) — the GUI only drives the handle.
+// Voice call controls — the GUI only drives the handle.
 // ============================================================================
 
 /// Start a voice call on `channel`: ask the runner to start it (dial + attest the

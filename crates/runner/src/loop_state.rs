@@ -21,7 +21,7 @@ use harmony_transport::{
 
 use crate::*;
 
-/// Per-call audio I/O for ONE media-active channel (milestone runner-media-loop).
+/// Per-call audio I/O for ONE media-active channel.
 /// Present ONLY when a [`MediaBackend`] was injected; with no backend the runner's
 /// `media_io` map stays empty and no capture/playback loop runs.
 ///
@@ -41,7 +41,7 @@ pub(crate) struct MediaCallIo {
     sink: Box<dyn AudioSink + Send>,
 }
 
-/// Local audio self-monitor ("hear myself") state (milestone media-live). Pulls mic
+/// Local audio self-monitor ("hear myself") state. Pulls mic
 /// PCM, encodes, decodes, and plays it back LOCALLY — NO network — so a user can
 /// confirm their real mic + codec + speaker work before joining a call. One
 /// [`OpusVoiceCodec`] suffices (its encoder/decoder states are independent). Built
@@ -106,7 +106,7 @@ pub(crate) struct LoopState {
     /// Diffed against the live roster each tick (and on reconnect) so a new member is
     /// connected and a departed one is `disconnect_media`'d. Excludes self.
     pub(crate) media_peers: HashMap<ChannelId, HashSet<IdentityId>>,
-    /// ACTIVE nonce-safety gate (DEFERRED.md #51/#58): channels revived from the
+    /// ACTIVE nonce-safety gate (DEFERRED.md): channels revived from the
     /// persisted store at STARTUP, mapped to their persisted MLS epoch. Media MUST NOT
     /// be sent on such a channel until its epoch advances past this (a fresh epoch =>
     /// fresh `base_key` => SFrame CTR=0 safe). Cleared once the epoch has advanced;
@@ -125,7 +125,7 @@ pub(crate) struct LoopState {
     /// [`Self::media_backend`]; serviced in [`Self::on_capture_tick`], bypassing the
     /// network entirely. See [`SelfTestIo`].
     pub(crate) self_test: Option<SelfTestIo>,
-    /// Per-media-active-channel observability counters (milestone media-live). Inserted
+    /// Per-media-active-channel observability counters. Inserted
     /// by [`Self::do_start_call`], dropped on `end_call` / leave, surfaced via
     /// [`RunnerHandle::call_stats`], and logged as an INFO heartbeat on [`Self::on_tick`].
     pub(crate) call_stats: BTreeMap<ChannelId, CallStats>,
@@ -192,7 +192,7 @@ pub(crate) async fn run_loop<S: RunnerStore>(
     // interval out), so revived files/avatars are protected from the first sweep.
     state.refresh_protected_blobs(&engine);
 
-    // ACTIVE nonce-safety (DEFERRED.md #51/#58): every channel revived from the
+    // ACTIVE nonce-safety (DEFERRED.md): every channel revived from the
     // persisted store resumed at a possibly-already-used MLS epoch. Mark each so media
     // send is gated until its epoch advances (a fresh epoch => fresh base_key => SFrame
     // CTR=0 is safe). The advance itself is forced lazily, on the first call after
@@ -731,7 +731,7 @@ impl LoopState {
                 // `connect_media` replaces a live connection, so this is safe to repeat.
                 // It is TRANSPORT-only (no MLS commit), so it NEVER advances the epoch:
                 // reconnect must not trigger the post-restart nonce-safety re-key (that
-                // is a process-RESTART concern, DEFERRED.md #58).
+                // is a process-RESTART concern, DEFERRED.md).
                 if self.media_channels.contains(&channel) {
                     let me = engine.identity().clone();
                     let members: Vec<IdentityId> = engine
@@ -1053,7 +1053,7 @@ impl LoopState {
                 let hash = self.transport.serve_blob(bytes.clone()).await?;
                 // Persist the normalized bytes keyed by their content hash, so a
                 // restart can re-serve them after the in-memory blob store is wiped
-                // (stopgap pending FsStore, DEFERRED.md #24). Best-effort: a write
+                // (stopgap pending FsStore, DEFERRED.md). Best-effort: a write
                 // failure is logged, never fatal.
                 self.persist_own_avatar(&hash, &bytes);
                 Some(AvatarRef { hash, size, mime })
@@ -1214,7 +1214,7 @@ impl LoopState {
         }
     }
 
-    // === Own-avatar re-serve shim (stopgap pending FsStore, DEFERRED.md #24) ===
+    // === Own-avatar re-serve shim (stopgap pending FsStore, DEFERRED.md) ===
 
     /// The on-disk path our own normalized avatar bytes for `hash` are persisted at,
     /// or `None` if no `avatar_dir` is configured.
@@ -1565,7 +1565,7 @@ impl LoopState {
         }
     }
 
-    /// ACTIVE nonce-safety gate (DEFERRED.md #51/#58). A channel revived from a
+    /// ACTIVE nonce-safety gate (DEFERRED.md). A channel revived from a
     /// persisted store at restart resumes at an MLS epoch under which media may already
     /// have been sent; reusing that epoch's `base_key` with the fresh protector's CTR
     /// reset to 0 would repeat a `(key, nonce)` pair — catastrophic for GCM authenticity
@@ -1742,7 +1742,7 @@ impl LoopState {
         }
     }
 
-    /// The 20 ms voice CAPTURE tick (milestone runner-media-loop): for each
+    /// The 20 ms voice CAPTURE tick: for each
     /// media-active channel with an audio backend, pull one mic frame, Opus-encode it,
     /// and ship it on [`CALL_VOICE_TRACK`] via the same `send_media` -> `drain` path the
     /// explicit send uses. A no-op (immediate return) when no call has an audio backend,
@@ -2285,7 +2285,7 @@ impl LoopState {
                 self.schedule_catch_up(channel.clone());
             }
         }
-        // Media-plane playback (milestone runner-media-loop): decode inbound voice
+        // Media-plane playback: decode inbound voice
         // frames into the call's audio sink BEFORE the events are forwarded. The events
         // are still forwarded afterward (a future "who's talking" indicator uses them).
         // A no-op when no call has an audio backend.

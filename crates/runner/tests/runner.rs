@@ -1308,7 +1308,7 @@ fn is_profile(ev: &EngineEvent, who: &IdentityId, name: &str) -> bool {
 /// We first exchange a chat message each way so the gossip overlay is established
 /// in both directions before announcing. (Reliably delivering a profile to a
 /// brand-new, not-yet-meshed joiner is the same store-and-forward "lurker gap"
-/// that bounds chat history — DEFERRED.md #3 — and is covered deterministically
+/// that bounds chat history — DEFERRED.md — and is covered deterministically
 /// by the engine's late-joiner test, not asserted over best-effort gossip here.)
 #[tokio::test]
 async fn profile_propagates_over_the_wire() {
@@ -1610,7 +1610,7 @@ async fn profile_and_avatar_pull_round_trip() {
 }
 
 // =============================================================================
-// PROFILE UI VIEW-MODEL (milestone 1B)
+// PROFILE UI VIEW-MODEL
 // =============================================================================
 
 /// Acceptance #1: `set_own_profile` rejects an over-cap name with the core-types
@@ -2348,7 +2348,7 @@ async fn media_burst_does_not_block_the_loop() {
 }
 
 // =============================================================================
-// MEDIA LOOP (milestone runner-media-loop): the runner's voice capture/playback
+// MEDIA LOOP: the runner's voice capture/playback
 // loops, driven by a SYNTHETIC audio backend over the REAL send_media -> SFrame ->
 // attested QUIC stream -> MediaFrame -> decode -> sink stack. Voice frames ride the
 // jitter buffer (released on `tick`), so the helpers poll the observed sink over a
@@ -2655,7 +2655,7 @@ async fn no_media_backend_explicit_send_still_round_trips() {
     timeout(T, b.join).await.expect("b ended").expect("b clean");
 }
 
-/// 4. SELF-MONITOR ("hear myself", milestone media-live). With NO call/channel, the
+/// 4. SELF-MONITOR ("hear myself"). With NO call/channel, the
 ///    runner's self-test pulls the mic (a tone), encodes+decodes it, and plays it
 ///    straight back into the SAME backend's sink — proving real mic+codec+speaker on
 ///    one machine with zero network.
@@ -2701,7 +2701,7 @@ async fn audio_self_test_plays_mic_back_locally() {
     timeout(T, a.join).await.expect("a ended").expect("a clean");
 }
 
-/// 5. CALL STATS (milestone media-live). During a live call the per-call counters
+/// 5. CALL STATS. During a live call the per-call counters
 ///    climb in both directions: A's `frames_sent` (its tone capture loop) and B's
 ///    `frames_recv` (decoded inbound voice). `call_stats` is `None` once the call ends.
 #[tokio::test]

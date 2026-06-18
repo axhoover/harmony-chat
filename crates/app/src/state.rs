@@ -146,7 +146,7 @@ pub(crate) struct Ui {
     /// The channel currently being dragged in the rail to reorder, if any.
     pub(crate) drag_channel: Signal<Option<ChannelId>>,
     /// Channels with an ACTIVE local voice call (we pressed Call). Drives the
-    /// Call/End toggle + "in call" indicator in the channel header (milestone media-live).
+    /// Call/End toggle + "in call" indicator in the channel header.
     pub(crate) calls: Signal<HashSet<ChannelId>>,
     /// Per-channel in-session UNREAD count: messages that arrived live while this
     /// channel was not selected. Incremented in the event pump, cleared to 0 when the

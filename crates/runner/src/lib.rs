@@ -104,12 +104,12 @@ use harmony_transport::{IrohTransport, PeerAddr, Transport, TransportError};
 /// without depending on `harmony-media-core` directly.
 pub use harmony_engine::{TrackId as MediaTrackId, TrackKind as MediaTrackKind};
 
-/// Re-exported audio device seam (milestone runner-media-loop) so a host can
+/// Re-exported audio device seam so a host can
 /// implement [`MediaBackend`] — its real cpal capture/playback backends (M3) — without
 /// depending on `harmony-media-io` directly.
 pub use harmony_media_io::{AudioSink, AudioSource};
 
-/// The default shared call track layout — the negotiation stand-in (DEFERRED.md #42).
+/// The default shared call track layout — the negotiation stand-in (DEFERRED.md).
 /// `media-core`'s track-kind namespace is call-GLOBAL (a peer can only RECEIVE a kind
 /// it has itself registered), so every peer registers this SAME layout on
 /// [`RunnerHandle::start_call`], letting a sender's track kind match what receivers
@@ -120,7 +120,7 @@ pub const CALL_VOICE_TRACK: TrackId = TrackId(0);
 pub const CALL_SCREEN_TRACK: TrackId = TrackId(1);
 
 /// The audio device backend the runner's voice capture/playback loops sit behind
-/// (milestone runner-media-loop). It mirrors the transport's `DynSigner` injection
+///. It mirrors the transport's `DynSigner` injection
 /// pattern — supplied at [`Runner::spawn_with_media`], NOT carried on the
 /// `Clone + Debug` [`RunnerConfig`].
 ///
@@ -200,7 +200,7 @@ pub(crate) const FILE_FETCH_TIMEOUT: Duration = Duration::from_secs(20);
 /// completing) cover newly-added blobs promptly between ticks.
 pub(crate) const PROTECT_REFRESH_INTERVAL_MS: u64 = 10_000;
 
-/// Minimum gap between per-call observability heartbeat logs (milestone media-live).
+/// Minimum gap between per-call observability heartbeat logs.
 /// ~2 s gives a readable rate of sent/recv counters during a live call without
 /// flooding the log.
 pub(crate) const CALL_STATS_LOG_INTERVAL_MS: u64 = 2_000;
@@ -325,7 +325,7 @@ pub struct RunnerConfig {
     /// Where to persist our OWN normalized avatar bytes, keyed by hex hash, so they
     /// can be re-served after a restart wipes the in-memory blob store. `None`
     /// disables the shim (no persistence, no re-serve). STOPGAP pending the durable
-    /// `FsStore` (DEFERRED.md #24); see [`LoopState::reserve_own_avatar`].
+    /// `FsStore` (DEFERRED.md); see [`LoopState::reserve_own_avatar`].
     pub avatar_dir: Option<std::path::PathBuf>,
 }
 
@@ -369,13 +369,13 @@ pub enum RunnerError {
     /// A SOFT, transient refusal: a channel resumed from a persisted store at restart
     /// must advance its MLS epoch once before media may be sent (the ACTIVE
     /// nonce-safety invariant — a fresh epoch => fresh `base_key` => SFrame CTR=0 is
-    /// safe again; DEFERRED.md #51/#58). The runner forces that one epoch advance; the
+    /// safe again; DEFERRED.md). The runner forces that one epoch advance; the
     /// caller simply retries the send once it completes (no frame was emitted).
     #[error("media call keys are re-keying after restart on channel {0:?}; retry shortly")]
     MediaRekeying(ChannelId),
 }
 
-// === Display-only view-model (the GUI boundary, milestone 1B) ===
+// === Display-only view-model (the GUI boundary) ===
 //
 // These types are what the GUI sees instead of a `ProfileRecord`. They carry ONLY
 // render-relevant data — there is, by construction, NO signature, version,
@@ -1268,7 +1268,7 @@ impl Runner {
     }
 
     /// Like [`Self::spawn`], but with an optional injected audio device
-    /// [`MediaBackend`] (milestone runner-media-loop). When `media_backend` is `Some`,
+    /// [`MediaBackend`]. When `media_backend` is `Some`,
     /// [`RunnerHandle::start_call`] wires its `capture`/`playback` into a per-call
     /// encode->[`RunnerHandle::send_media`] / [`EngineEvent::MediaFrame`]->decode->play
     /// loop; `None` is exactly [`Self::spawn`]. Mirrors the transport's `DynSigner`

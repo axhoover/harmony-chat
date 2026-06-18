@@ -314,16 +314,16 @@ async fn build_session(
     let local_addr = transport.local_peer_addr();
     // Persist our own normalized avatar bytes here so they survive a restart that
     // wipes the in-memory blob store (the runner re-serves them on launch — stopgap
-    // pending FsStore, DEFERRED.md #24).
+    // pending FsStore, DEFERRED.md).
     let runner_config = RunnerConfig {
         avatar_dir: paths::data_dir().map(|dir| dir.join("avatars")),
         ..RunnerConfig::default()
     };
-    // Real microphone/speaker backend (milestone media-live). The shared `muted`
+    // Real microphone/speaker backend. The shared `muted`
     // flag is owned by the session so the Mute button can flip it without a runner
     // round-trip; the backend reads it on each capture. The shared `devices`
     // selection is read at each call start, so a Settings change applies next call
-    // (milestone media-live-robustness).
+    //.
     let muted = Arc::new(AtomicBool::new(false));
     let devices = Arc::new(Mutex::new(device_selection));
     let backend = Arc::new(CpalBackend::new(Arc::clone(&muted), Arc::clone(&devices)));
@@ -1117,7 +1117,7 @@ fn TopBar() -> Element {
     }
 }
 
-/// Voice-call controls in the channel header (milestone media-live): a Call button
+/// Voice-call controls in the channel header: a Call button
 /// when idle, or an "in call" indicator + Mute + End when a call is active. Thin —
 /// it only drives the [`RunnerHandle`] via the [`start_call`]/[`end_call`]/
 /// [`toggle_mute`] helpers; no protocol logic.
@@ -1549,7 +1549,7 @@ fn MsgLine(channel: ChannelId, id: MessageId, body: LineBody, send: Option<SendS
 /// Largest file we render INLINE (image/video) via a base64 `data:` URI. Above
 /// this — but still within the `MAX_FILE_BYTES` send cap — a held file shows "too
 /// large to display" + a native Save instead, since a data URI of it would be
-/// enormous and lag the webview (see DEFERRED.md #38). Much smaller than the send
+/// enormous and lag the webview (see DEFERRED.md). Much smaller than the send
 /// cap on purpose: big files transfer fine but download rather than preview.
 const INLINE_RENDER_MAX_BYTES: u64 = 16 * 1024 * 1024;
 
