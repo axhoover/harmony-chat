@@ -1,0 +1,175 @@
+//! In-memory store for headless engine tests; no I/O. Same total order and
+//! idempotency semantics as [`RedbStore`](crate::RedbStore), without disk.
+
+use std::collections::BTreeMap;
+
+use harmony_core_types::{ChannelId, IdentityId, Message, MessageId, ProfileRecord};
+
+use crate::{
+    channel_bounds, message_key, ChannelPeerStore, GroupStateStore, MessageLog, ProfileStore,
+    RelayMarkStore, StoreError,
+};
+
+/// In-memory implementation of every persistence trait, for tests.
+#[derive(Default)]
+pub struct MemoryStore {
+    /// Keyed by the same order-preserving byte key as `RedbStore`, so a
+    /// `BTreeMap` yields the `(logical, MessageId)` total order directly.
+    messages: BTreeMap<Vec<u8>, Message>,
+    group_state: BTreeMap<String, Vec<u8>>,
+    relay_marks: BTreeMap<String, u64>,
+    profiles: BTreeMap<[u8; 32], ProfileRecord>,
+    channel_peers: BTreeMap<String, Vec<u8>>,
+}
+
+impl MemoryStore {
+    /// A fresh, empty in-memory store.
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl MessageLog for MemoryStore {
+    fn append(&mut self, message: Message) -> Result<(), StoreError> {
+        let key = message_key(&message.channel.0, message.time.logical, &message.id.0);
+        // Idempotent: keep the first insertion, ignore redeliveries.
+        self.messages.entry(key).or_insert(message);
+        Ok(())
+    }
+
+    fn history(&self, channel: &ChannelId) -> Result<Vec<Message>, StoreError> {
+        let (lo, hi) = channel_bounds(&channel.0);
+        Ok(self
+            .messages
+            .range(lo..=hi)
+            .map(|(_key, message)| message.clone())
+            .collect())
+    }
+
+    fn remove(&mut self, channel: &ChannelId, message: &MessageId) -> Result<(), StoreError> {
+        let (lo, hi) = channel_bounds(&channel.0);
+        let key = self
+            .messages
+            .range(lo..=hi)
+            .find(|(_, m)| m.id == *message)
+            .map(|(key, _)| key.clone());
+        if let Some(key) = key {
+            self.messages.remove(&key);
+        }
+        Ok(())
+    }
+
+    fn clear_channel(&mut self, channel: &ChannelId) -> Result<(), StoreError> {
+        let (lo, hi) = channel_bounds(&channel.0);
+        let keys: Vec<Vec<u8>> = self
+            .messages
+            .range(lo..=hi)
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in keys {
+            self.messages.remove(&key);
+        }
+        Ok(())
+    }
+
+    fn delete_expired(&mut self, now_ms: u64) -> Result<Vec<(ChannelId, MessageId)>, StoreError> {
+        let mut removed = Vec::new();
+        self.messages.retain(|_key, message| {
+            if message.is_expired(now_ms) {
+                removed.push((message.channel.clone(), message.id.clone()));
+                false
+            } else {
+                true
+            }
+        });
+        Ok(removed)
+    }
+}
+
+impl GroupStateStore for MemoryStore {
+    fn save_state(&mut self, channel: &ChannelId, blob: &[u8]) -> Result<(), StoreError> {
+        self.group_state.insert(channel.0.clone(), blob.to_vec());
+        Ok(())
+    }
+
+    fn load_state(&self, channel: &ChannelId) -> Result<Vec<u8>, StoreError> {
+        self.group_state
+            .get(&channel.0)
+            .cloned()
+            .ok_or_else(|| StoreError::NotFound(channel.clone()))
+    }
+
+    fn list_channels(&self) -> Result<Vec<ChannelId>, StoreError> {
+        Ok(self
+            .group_state
+            .keys()
+            .map(|k| ChannelId(k.clone()))
+            .collect())
+    }
+
+    fn delete_state(&mut self, channel: &ChannelId) -> Result<(), StoreError> {
+        self.group_state.remove(&channel.0);
+        Ok(())
+    }
+}
+
+impl ChannelPeerStore for MemoryStore {
+    fn save_peers(&mut self, channel: &ChannelId, blob: &[u8]) -> Result<(), StoreError> {
+        self.channel_peers.insert(channel.0.clone(), blob.to_vec());
+        Ok(())
+    }
+
+    fn load_peers(&self, channel: &ChannelId) -> Result<Option<Vec<u8>>, StoreError> {
+        Ok(self.channel_peers.get(&channel.0).cloned())
+    }
+
+    fn delete_peers(&mut self, channel: &ChannelId) -> Result<(), StoreError> {
+        self.channel_peers.remove(&channel.0);
+        Ok(())
+    }
+}
+
+impl RelayMarkStore for MemoryStore {
+    fn save_mark(&mut self, channel: &ChannelId, mark: u64) -> Result<(), StoreError> {
+        self.relay_marks.insert(channel.0.clone(), mark);
+        Ok(())
+    }
+
+    fn load_mark(&self, channel: &ChannelId) -> Result<u64, StoreError> {
+        Ok(self.relay_marks.get(&channel.0).copied().unwrap_or(0))
+    }
+
+    fn list_marks(&self) -> Result<Vec<(ChannelId, u64)>, StoreError> {
+        Ok(self
+            .relay_marks
+            .iter()
+            .map(|(k, v)| (ChannelId(k.clone()), *v))
+            .collect())
+    }
+
+    fn delete_mark(&mut self, channel: &ChannelId) -> Result<(), StoreError> {
+        self.relay_marks.remove(&channel.0);
+        Ok(())
+    }
+}
+
+impl ProfileStore for MemoryStore {
+    fn upsert_profile(&mut self, record: ProfileRecord) -> Result<(), StoreError> {
+        // Last-writer-wins: keep the existing record unless the new one is newer.
+        match self.profiles.get(&record.identity.0) {
+            Some(current) if record.version <= current.version => {}
+            _ => {
+                self.profiles.insert(record.identity.0, record);
+            }
+        }
+        Ok(())
+    }
+
+    fn get_profile(&self, identity: &IdentityId) -> Result<Option<ProfileRecord>, StoreError> {
+        Ok(self.profiles.get(&identity.0).cloned())
+    }
+
+    fn list_profiles(&self) -> Result<Vec<ProfileRecord>, StoreError> {
+        Ok(self.profiles.values().cloned().collect())
+    }
+}
