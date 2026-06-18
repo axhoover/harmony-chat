@@ -3,7 +3,7 @@
 //! handlers. The runner's command surface, config, and view-models live in `lib.rs`;
 //! this module is the impure machine they drive.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -14,7 +14,7 @@ use harmony_engine::{
     Engine, EngineEvent, EngineStep, FileEffect, KeyExchange, OutboundMedia, ProfileEffect,
     TrackId, TrackKind,
 };
-use harmony_media_io::{mix_into, OpusVoiceCodec, VoiceCodec, FRAME_MS, FRAME_SAMPLES};
+use harmony_media_io::{mix_gained, OpusVoiceCodec, VoiceCodec, FRAME_MS, FRAME_SAMPLES};
 use harmony_transport::{
     DirectFrame, IncomingFrame, IrohTransport, MediaInbound, PeerAddr, Transport,
 };
@@ -171,6 +171,18 @@ pub(crate) struct LoopState {
     /// by [`Self::do_start_call`] ONLY when [`Self::media_backend`] is `Some`; an entry is
     /// dropped (stopping its capture/playback) on `end_call` / leave.
     pub(crate) media_io: BTreeMap<ChannelId, MediaCallIo>,
+    /// Per-identity PLAYBACK gain (milestone call-ui), set via
+    /// [`RunnerHandle::set_volume`]. GLOBAL across channels; an absent entry means unity
+    /// ([`DEFAULT_VOLUME`]). Applied at the mix in [`Self::on_mix_tick`] — a purely
+    /// local, listening-side preference that never touches capture, the wire, or any
+    /// peer. `0.0` locally mutes that speaker; `~2.0` boosts.
+    pub(crate) volumes: BTreeMap<IdentityId, f32>,
+    /// Per-channel, per-sender debounced ACTIVE-SPEAKER state (milestone call-ui),
+    /// driven from the PRE-gain decoded energy each [`Self::on_mix_tick`]. A flip emits
+    /// [`EngineEvent::SpeakingChanged`] (never per tick). An entry is created on the
+    /// first frame from a sender and pruned when their staging is dropped (roster shrink
+    /// / `end_call`). Empty without an audio backend (no PCM exists to measure).
+    pub(crate) speaking: BTreeMap<ChannelId, BTreeMap<IdentityId, VadState>>,
     /// The local audio self-monitor ("hear myself"), or `None` when off. Built from
     /// [`Self::media_backend`]; serviced in [`Self::on_capture_tick`], bypassing the
     /// network entirely. See [`SelfTestIo`].
@@ -190,6 +202,69 @@ pub(crate) fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+// === Active-speaker detection (milestone call-ui) ===
+//
+// A pure, debounced voice-activity decision over the PRE-gain decoded energy of each
+// remote sender's frame, run once per mix tick in `on_mix_tick`. It surfaces "who is
+// talking" without flooding the UI: state flips to SPEAKING the instant energy crosses
+// the threshold, and back to SILENT only after a hold window of continuous sub-threshold
+// audio — so it does not flicker in the gaps between words.
+
+/// RMS energy threshold (on the i16 sample scale, 0..32767) above which a decoded voice
+/// frame counts as speech. Comfortably above the codec's near-silence floor (silence
+/// round-trips to RMS < ~100) yet well below normal speech (RMS in the high hundreds to
+/// thousands), so background hiss does not register but real talking does.
+pub(crate) const SPEAKING_RMS_THRESHOLD: f32 = 500.0;
+
+/// How long (ms) energy must stay below [`SPEAKING_RMS_THRESHOLD`] before a speaker is
+/// declared SILENT again. ~250 ms spans the natural gaps between words/syllables, so the
+/// indicator holds steady through a sentence instead of strobing. (12–13 mix ticks at the
+/// 20 ms pump cadence.)
+pub(crate) const SPEAKING_HOLD_MS: u64 = 250;
+
+/// Per-sender debounced active-speaker state. `Default` is "silent, never heard loud".
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct VadState {
+    /// Whether this sender currently counts as speaking.
+    pub(crate) speaking: bool,
+    /// Wall-clock ms of the last frame whose energy was at/above threshold; the anchor
+    /// for the silent-hold window. `0` until the first loud frame.
+    pub(crate) last_loud_ms: u64,
+}
+
+/// RMS (root-mean-square) energy of a decoded PCM frame on the i16 scale. `0.0` for an
+/// empty frame. Accumulates squares in `f64` so a full 960-sample peak frame never
+/// overflows (960 · 32767² ≈ 1e12, far inside f64's exact-integer range).
+pub(crate) fn frame_rms(frame: &[i16]) -> f32 {
+    if frame.is_empty() {
+        return 0.0;
+    }
+    let sumsq: f64 = frame.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
+    (sumsq / frame.len() as f64).sqrt() as f32
+}
+
+/// Pure, debounced VAD step: given the prior `state`, this slot's frame `energy` (RMS),
+/// and `now_ms`, return the next state and whether `speaking` FLIPPED. A frame at/above
+/// [`SPEAKING_RMS_THRESHOLD`] flips to (or holds) speaking and refreshes the loud anchor;
+/// a sub-threshold frame keeps speaking only until [`SPEAKING_HOLD_MS`] has elapsed since
+/// the last loud frame, then drops to silent. Deterministic — no clock, no I/O — so it is
+/// unit-tested against a synthetic energy sequence.
+pub(crate) fn speaking_next(state: VadState, energy: f32, now_ms: u64) -> (VadState, bool) {
+    let loud = energy >= SPEAKING_RMS_THRESHOLD;
+    let mut next = state;
+    if loud {
+        next.last_loud_ms = now_ms;
+    }
+    next.speaking = if loud {
+        true
+    } else {
+        // Hold the speaking state through brief gaps; drop it once the silence persists.
+        state.speaking && now_ms.saturating_sub(next.last_loud_ms) < SPEAKING_HOLD_MS
+    };
+    let changed = next.speaking != state.speaking;
+    (next, changed)
 }
 
 /// Sleep until `deadline`, or park forever if `None`. The media-poll branch of the
@@ -451,6 +526,21 @@ impl LoopState {
             }
             Command::SetTtl { ttl_ms, reply } => {
                 engine.set_ttl_ms(ttl_ms);
+                let _ = reply.send(());
+            }
+            Command::SetVolume {
+                identity,
+                gain,
+                reply,
+            } => {
+                // Local playback preference only; clamp out negatives. Unity is the
+                // implicit default, so store unity as an absence to keep the map small.
+                let gain = gain.max(0.0);
+                if (gain - DEFAULT_VOLUME).abs() < f32::EPSILON {
+                    self.volumes.remove(&identity);
+                } else {
+                    self.volumes.insert(identity, gain);
+                }
                 let _ = reply.send(());
             }
             Command::SetProfile {
@@ -1581,6 +1671,9 @@ impl LoopState {
         // no backend was wired. `do_leave` reaches this via [`Self::do_end_call`].
         self.media_io.remove(&channel);
         self.call_stats.remove(&channel);
+        // Drop active-speaker tracking for the channel (no flip events needed — the UI
+        // clears the channel's speaking set on end_call / leave).
+        self.speaking.remove(&channel);
     }
 
     /// Broadcast a voice-call presence transition ([`CallEvent`]) on the message plane
@@ -1718,12 +1811,16 @@ impl LoopState {
     fn sync_all_media_connections<S: RunnerStore>(&mut self, engine: &Engine<S>) {
         let me = engine.identity().clone();
         let channels: Vec<ChannelId> = self.media_channels.iter().cloned().collect();
+        let mut speaking_events: Vec<EngineEvent> = Vec::new();
         for channel in channels {
             // Channel no longer active (we left it): drop the call.
             if engine.epoch(&channel).is_none() {
                 self.media_channels.remove(&channel);
                 self.media_io.remove(&channel);
                 self.call_stats.remove(&channel);
+                // Drop the channel's active-speaker tracking wholesale (the UI clears
+                // its own per-channel set on ChannelLeft / end_call).
+                self.speaking.remove(&channel);
                 if let Some(peers) = self.media_peers.remove(&channel) {
                     for member in peers {
                         let transport = Arc::clone(&self.transport);
@@ -1751,12 +1848,26 @@ impl LoopState {
                     io.decoders.remove(&member);
                     io.staged.remove(&member);
                 }
+                // Drop its VAD state too; if it was mid-speech, flip the indicator off
+                // so the UI does not leave a departed member glowing (milestone call-ui).
+                if let Some(vad) = self.speaking.get_mut(&channel) {
+                    if let Some(prev) = vad.remove(&member) {
+                        if prev.speaking {
+                            speaking_events.push(EngineEvent::SpeakingChanged {
+                                channel: channel.clone(),
+                                identity: member.clone(),
+                                speaking: false,
+                            });
+                        }
+                    }
+                }
                 let transport = Arc::clone(&self.transport);
                 self.tasks
                     .spawn(async move { transport.disconnect_media(member).await });
             }
             self.media_peers.insert(channel, current);
         }
+        self.drain_events(speaking_events);
     }
 
     /// Dispatch one [`OutboundMedia`] over the attested media carrier: send the SAME
@@ -2030,25 +2141,73 @@ impl LoopState {
     /// which is irregular and unaligned across senders. A fixed mix clock with the
     /// staging FIFOs absorbing the misalignment is what lets 3+ speakers combine into one
     /// coherent output. Synchronous (no `await`); reuses one stack mix buffer.
+    ///
+    /// Two playback-side, LOCAL features ride this pump (milestone call-ui), neither of
+    /// which touches capture, the wire, or any peer:
+    /// - PER-USER VOLUME: each popped frame is scaled by its sender's
+    ///   [`Self::volumes`] gain via [`mix_gained`] before the saturating sum, so a
+    ///   sender sounds louder/quieter (or muted at `0.0`) to THIS listener only.
+    /// - ACTIVE-SPEAKER VAD: each sender's PRE-gain frame energy drives a debounced
+    ///   [`speaking_next`] decision; a FLIP emits [`EngineEvent::SpeakingChanged`]. The
+    ///   energy is pre-gain on purpose — "is talking" reflects reality even if you have
+    ///   turned that person down to 0. A sender with nothing staged this slot ticks at
+    ///   energy 0, so its hold window can expire and flip it back to silent.
     fn on_mix_tick(&mut self) {
         if self.media_io.is_empty() {
             return;
         }
-        for io in self.media_io.values_mut() {
-            // Pop one frame per sender that has audio staged this slot.
-            let frames: Vec<Vec<i16>> = io
-                .staged
-                .values_mut()
-                .filter_map(|fifo| fifo.pop_front())
-                .collect();
-            if frames.is_empty() {
+        let now = now_ms();
+        let mut speaking_events: Vec<EngineEvent> = Vec::new();
+        for (channel, io) in self.media_io.iter_mut() {
+            // Pop one frame per sender that has audio staged this slot, keyed by sender
+            // (so gain + VAD can be attributed; an empty FIFO yields nothing).
+            let mut popped: Vec<(IdentityId, Vec<i16>)> = Vec::new();
+            for (sender, fifo) in io.staged.iter_mut() {
+                if let Some(frame) = fifo.pop_front() {
+                    popped.push((sender.clone(), frame));
+                }
+            }
+
+            // Active-speaker VAD over the PRE-gain energy. Tick every sender we currently
+            // track (a frame this slot OR a live VadState): a frame-less sender ticks at
+            // energy 0, which lets a held "speaking" state expire to silent.
+            let vad = self.speaking.entry(channel.clone()).or_default();
+            let mut senders: BTreeSet<IdentityId> = popped.iter().map(|(s, _)| s.clone()).collect();
+            senders.extend(vad.keys().cloned());
+            for sender in senders {
+                let energy = popped
+                    .iter()
+                    .find(|(s, _)| s == &sender)
+                    .map_or(0.0, |(_, f)| frame_rms(f));
+                let prev = vad.get(&sender).copied().unwrap_or_default();
+                let (next, changed) = speaking_next(prev, energy, now);
+                vad.insert(sender.clone(), next);
+                if changed {
+                    speaking_events.push(EngineEvent::SpeakingChanged {
+                        channel: channel.clone(),
+                        identity: sender,
+                        speaking: next.speaking,
+                    });
+                }
+            }
+
+            if popped.is_empty() {
                 continue; // every sender silent this slot — play nothing (as before the mixer)
             }
-            let refs: Vec<&[i16]> = frames.iter().map(Vec::as_slice).collect();
+            // Scale each sender's frame by its local playback gain, then saturating-sum.
+            let gained: Vec<(&[i16], f32)> = popped
+                .iter()
+                .map(|(sender, frame)| {
+                    let gain = self.volumes.get(sender).copied().unwrap_or(DEFAULT_VOLUME);
+                    (frame.as_slice(), gain)
+                })
+                .collect();
             let mut out = [0i16; FRAME_SAMPLES];
-            mix_into(&mut out, &refs);
+            mix_gained(&mut out, &gained);
             io.sink.play_frame(&out);
         }
+        // Emit only the flips (never per tick), after the media_io/speaking borrows end.
+        self.drain_events(speaking_events);
     }
 
     /// Recompute and publish the blob GC keep-set (every file hash referenced by a
@@ -2547,5 +2706,74 @@ impl LoopState {
                 tracing::warn!(error = %e, "failed to deliver direct artifact");
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `frame_rms` is 0 for silence/empty and tracks amplitude for a constant signal.
+    #[test]
+    fn frame_rms_matches_amplitude() {
+        assert_eq!(frame_rms(&[]), 0.0);
+        assert_eq!(frame_rms(&[0i16; 960]), 0.0);
+        // A constant |x| = 1000 frame has RMS exactly 1000.
+        let flat = [1000i16; 960];
+        assert!((frame_rms(&flat) - 1000.0).abs() < 1.0);
+        // Below vs. above the speaking threshold.
+        assert!(frame_rms(&[100i16; 960]) < SPEAKING_RMS_THRESHOLD);
+        assert!(frame_rms(&[2000i16; 960]) > SPEAKING_RMS_THRESHOLD);
+    }
+
+    /// The debounced VAD: it flips to SPEAKING the moment energy crosses the threshold,
+    /// holds through brief sub-threshold gaps, and flips back to SILENT only after the
+    /// hold window of continuous quiet — emitting `changed` ONLY on the two flips.
+    #[test]
+    fn speaking_next_debounces_with_a_hold_window() {
+        let loud = SPEAKING_RMS_THRESHOLD + 100.0;
+        let quiet = SPEAKING_RMS_THRESHOLD - 100.0;
+        let mut st = VadState::default();
+        let mut now = 1_000u64;
+
+        // Silent input keeps it silent — no flip.
+        let (next, changed) = speaking_next(st, quiet, now);
+        assert!(!next.speaking && !changed, "stays silent on quiet");
+        st = next;
+
+        // First loud frame flips it to speaking (the only flip on the way up).
+        now += 20;
+        let (next, changed) = speaking_next(st, loud, now);
+        assert!(next.speaking && changed, "flips to speaking on loud");
+        st = next;
+
+        // Continued loud audio holds speaking, no further flips.
+        for _ in 0..5 {
+            now += 20;
+            let (next, changed) = speaking_next(st, loud, now);
+            assert!(next.speaking && !changed, "holds speaking, no repeat event");
+            st = next;
+        }
+
+        // A brief quiet gap WITHIN the hold window does NOT drop it (no flicker).
+        let loud_anchor = st.last_loud_ms;
+        now = loud_anchor + SPEAKING_HOLD_MS - 20;
+        let (next, changed) = speaking_next(st, quiet, now);
+        assert!(
+            next.speaking && !changed,
+            "brief sub-threshold gap is held, not flipped"
+        );
+        st = next;
+
+        // Once the silence persists past the hold window, it flips back to silent (once).
+        now = loud_anchor + SPEAKING_HOLD_MS + 1;
+        let (next, changed) = speaking_next(st, quiet, now);
+        assert!(!next.speaking && changed, "flips to silent after the hold");
+        st = next;
+
+        // And then stays silent without re-emitting.
+        now += 20;
+        let (next, changed) = speaking_next(st, quiet, now);
+        assert!(!next.speaking && !changed, "stays silent, no repeat event");
     }
 }

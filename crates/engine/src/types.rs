@@ -274,6 +274,18 @@ pub enum EngineEvent {
         track: TrackId,
         missing_seq: u32,
     },
+    /// A call participant's ACTIVE-SPEAKER state on `channel` flipped: `speaking` is
+    /// true when `identity`'s decoded voice crossed the energy threshold, false after
+    /// a short hold window of silence. RUNNER-emitted from the playback mix pump — the
+    /// engine never sees PCM, so this is computed shell-side on the PRE-gain decoded
+    /// frame (it reflects whether they are really talking, independent of the local
+    /// listener's per-user volume). Emitted ONLY on a flip (debounced), never per tick,
+    /// so it cannot flood the event stream. Drives the call UI's speaking indicator.
+    SpeakingChanged {
+        channel: ChannelId,
+        identity: IdentityId,
+        speaking: bool,
+    },
     /// A non-fatal anomaly (a frame for an un-joined channel, a stale commit, an
     /// undecryptable replayed frame). Surfaced rather than silently swallowed.
     Warning(String),

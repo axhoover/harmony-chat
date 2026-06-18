@@ -311,15 +311,18 @@ rather than renumbered. Shipped-feature design rationale lives in
 
 ## Group-voice mixer follow-ups (`media-io` / `harmony-runner`)
 
-78. **Per-speaker gain + perceptual limiting / AGC on the mix (clip avoidance).** The N-party mixer
-    (item 68) is a flat SATURATING sum: each remote speaker is mixed at unity, and the i32→i16 clamp
-    catches overflow at the rails. With several simultaneously LOUD speakers that clamp is audible
-    clipping. A real group mixer wants per-speaker gain (and/or normalization) plus a perceptual
-    limiter / AGC stage ahead of the clamp so the combined level stays off the rails. Ties into the
-    AEC/AGC DSP work (item 69). Not a bug in v1 — the saturating sum is the intended floor.
-79. **Active-speaker detection + per-speaker playout UI.** The mixer combines every remote sender
-    into one output with no notion of WHO is talking: there is no per-speaker energy/VAD signal
-    surfaced, so the GUI cannot show a "who's speaking" indicator, per-speaker mute/volume, or
-    speaker-ordered tiles. `play_media_events` already sees per-sender decoded PCM, so a VAD/energy
-    tap there is the natural seam; the engine's `MediaFrame` events also carry the authenticated
-    sender. Deferred until a group-call UI needs it.
+78. **Perceptual limiting / AGC on the mix (clip avoidance) — STILL DEFERRED.** Per-speaker GAIN
+    now ships (call-ui milestone): the mixer is `media-io::mix_gained`, each remote speaker scaled
+    by a runner-owned per-user volume before the saturating i32→i16 sum (manual per-person balance,
+    `RunnerHandle::set_volume`). What remains deferred is the AUTOMATIC stage — a perceptual limiter
+    / normalization / AGC ahead of the clamp so several simultaneously LOUD speakers stay off the
+    rails without the user hand-balancing. The flat saturating sum (at unity, or whatever gain the
+    user set) is still the floor, and per-user volume covers the manual case. Ties into the AEC/AGC
+    DSP work (item 69).
+79. **DONE (speaking indicator + per-speaker volume).** Active-speaker detection ships: the runner's
+    mix pump (`on_mix_tick`) taps each remote sender's PRE-gain decoded energy, runs a pure debounced
+    VAD (`speaking_next`, ~500 RMS threshold + ~250 ms silent-hold), and emits
+    `EngineEvent::SpeakingChanged { channel, identity, speaking }` on a FLIP only. The GUI surfaces it
+    as a speaking ring on a reusable `Participant` tile in a `CallView`, alongside a per-user volume
+    slider (item 78's gain). Still deferred: speaker-ORDERED tiles (auto-reordering by who's talking),
+    and feeding the same "speaking" signal into a video-tile highlight when the video milestone lands.

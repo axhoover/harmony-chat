@@ -8,6 +8,7 @@
 //! never corrupts the file. Both take an explicit path, so the round-trip is
 //! unit-tested in a tempdir with no dependency on the real data directory.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -61,6 +62,32 @@ pub fn lifetime_from_key(key: &str) -> Option<u64> {
         .find(|(k, _, _)| *k == key)
         .map(|(_, _, v)| *v)
         .unwrap_or(DEFAULT_MESSAGE_LIFETIME_MS)
+}
+
+// === Per-user playback volume (the call-ui mixer gain) ===
+
+/// The default per-user playback volume as a percent: 100% = the sender is heard
+/// unchanged. Absent from [`Settings::volumes`] means this.
+pub const DEFAULT_VOLUME_PERCENT: u32 = 100;
+
+/// The maximum per-user playback volume the slider offers: 200% (a 2× boost). 0% is a
+/// local mute of that person; the runner clamps the mixer gain the same way.
+pub const MAX_VOLUME_PERCENT: u32 = 200;
+
+/// Convert a stored mixer `gain` (1.0 = unchanged) to a 0..=200 slider/label percent.
+/// Pure + total: rounds and clamps into range so a hand-edited settings file can never
+/// drive the slider out of bounds.
+pub fn gain_to_percent(gain: f32) -> u32 {
+    if gain.is_nan() || gain <= 0.0 {
+        return 0;
+    }
+    (gain * 100.0).round().clamp(0.0, MAX_VOLUME_PERCENT as f32) as u32
+}
+
+/// Convert a 0..=200 slider `percent` back to a mixer gain (the runner's
+/// `set_volume` unit). Pure + total: clamps `percent` into range first.
+pub fn percent_to_gain(percent: u32) -> f32 {
+    percent.min(MAX_VOLUME_PERCENT) as f32 / 100.0
 }
 
 /// Which palette the UI renders. `System` follows the OS light/dark appearance
@@ -147,7 +174,10 @@ impl CallIndicatorStyle {
 
 /// Persisted UI preferences. `#[serde(default)]` on every field means an older
 /// or partial file still loads, with missing keys filled from [`Default`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Not `Eq`: the per-user `volumes` are `f32` (which is only `PartialEq`). Equality is
+/// still meaningful for change detection / tests via `PartialEq`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub theme: Theme,
@@ -183,6 +213,12 @@ pub struct Settings {
     /// How a channel's active voice call is shown in the rail (icon / icon+count /
     /// none). Default [`CallIndicatorStyle::IconOnly`].
     pub call_indicator: CallIndicatorStyle,
+    /// Per-user PLAYBACK volume (the call-ui mixer gain), keyed by identity hex. `1.0` /
+    /// absent = unchanged, `0.0` = local mute, up to `2.0` = boost. A LOCAL listening
+    /// preference: seeded to the runner via `set_volume` on call start and updated as the
+    /// user drags a participant's slider, so per-person balance sticks per-machine across
+    /// calls. Never sent on the wire. A `BTreeMap` for stable serialization.
+    pub volumes: BTreeMap<String, f32>,
 }
 
 impl Default for Settings {
@@ -199,6 +235,7 @@ impl Default for Settings {
             input_device: None,
             output_device: None,
             call_indicator: CallIndicatorStyle::IconOnly,
+            volumes: BTreeMap::new(),
         }
     }
 }
@@ -307,6 +344,7 @@ mod tests {
             input_device: Some("Built-in Microphone".to_string()),
             output_device: None,
             call_indicator: CallIndicatorStyle::IconCount,
+            volumes: BTreeMap::from([("ab12".to_string(), 0.0), ("cd34".to_string(), 1.5)]),
         };
         save(&path, &original).expect("save");
         assert_eq!(load(&path), original);
@@ -325,6 +363,29 @@ mod tests {
         assert_eq!(s.output_device, None);
         // A file predating the call indicator preference defaults to icon-only.
         assert_eq!(s.call_indicator, CallIndicatorStyle::IconOnly);
+        // A file predating per-user volumes loads with an empty map (all unity).
+        assert!(s.volumes.is_empty());
+    }
+
+    #[test]
+    fn volume_percent_round_trips_and_clamps() {
+        // Exact conversions both ways at the key points.
+        assert_eq!(gain_to_percent(1.0), DEFAULT_VOLUME_PERCENT);
+        assert_eq!(gain_to_percent(0.0), 0);
+        assert_eq!(gain_to_percent(2.0), MAX_VOLUME_PERCENT);
+        assert_eq!(gain_to_percent(0.5), 50);
+        assert_eq!(percent_to_gain(100), 1.0);
+        assert_eq!(percent_to_gain(0), 0.0);
+        assert_eq!(percent_to_gain(200), 2.0);
+        // Out-of-range / degenerate inputs are clamped, never panic.
+        assert_eq!(gain_to_percent(-1.0), 0);
+        assert_eq!(gain_to_percent(f32::NAN), 0);
+        assert_eq!(gain_to_percent(99.0), MAX_VOLUME_PERCENT);
+        assert_eq!(percent_to_gain(500), 2.0);
+        // Percent -> gain -> percent is stable across the slider range.
+        for p in [0u32, 25, 50, 100, 150, 200] {
+            assert_eq!(gain_to_percent(percent_to_gain(p)), p);
+        }
     }
 
     #[test]

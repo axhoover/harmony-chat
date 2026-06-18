@@ -63,6 +63,32 @@ pub fn short_label(id: &IdentityId) -> String {
     s
 }
 
+/// Full lowercase-hex of an [`IdentityId`] (64 chars) — the STABLE key for
+/// per-identity persisted preferences (e.g. the call-ui per-user volume map). Pure;
+/// the inverse of [`identity_from_hex`].
+pub fn identity_hex(id: &IdentityId) -> String {
+    let mut s = String::with_capacity(64);
+    for b in id.0 {
+        s.push_str(&format!("{b:02x}"));
+    }
+    s
+}
+
+/// Parse a 64-char lowercase/uppercase hex string back into an [`IdentityId`].
+/// `None` for any string that is not exactly 32 bytes of valid hex (e.g. a
+/// hand-edited settings file), so a bad key is simply ignored rather than panicking.
+pub fn identity_from_hex(hex: &str) -> Option<IdentityId> {
+    if hex.len() != 64 {
+        return None;
+    }
+    let mut bytes = [0u8; 32];
+    for (i, slot) in bytes.iter_mut().enumerate() {
+        let pair = hex.get(i * 2..i * 2 + 2)?;
+        *slot = u8::from_str_radix(pair, 16).ok()?;
+    }
+    Some(IdentityId(bytes))
+}
+
 /// The single avatar/initial glyph to show in a message header circle. Uses the
 /// first alphanumeric character of `display_name` (uppercased) when there is one,
 /// otherwise the first hex digit of the identity — so the circle is never blank.
@@ -164,6 +190,17 @@ mod tests {
     fn short_label_is_six_hex_chars() {
         let label = short_label(&IdentityId([0xab; 32]));
         assert_eq!(label, "ababab");
+    }
+
+    #[test]
+    fn identity_hex_round_trips() {
+        let id = IdentityId([0xab; 32]);
+        let hex = identity_hex(&id);
+        assert_eq!(hex.len(), 64);
+        assert_eq!(identity_from_hex(&hex), Some(id));
+        // Malformed keys parse to None (never panic): wrong length, non-hex.
+        assert_eq!(identity_from_hex("abc"), None);
+        assert_eq!(identity_from_hex(&"zz".repeat(32)), None);
     }
 
     #[test]

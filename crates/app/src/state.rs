@@ -157,6 +157,11 @@ pub(crate) struct Ui {
     /// non-empty set means a call is live; its size is the participant count. Drives
     /// the rail's active-call indicator (style per [`CallIndicatorStyle`]).
     pub(crate) call_participants: Signal<HashMap<ChannelId, BTreeSet<IdentityId>>>,
+    /// Per-channel set of identities currently SPEAKING in the call, updated live from
+    /// `EngineEvent::SpeakingChanged` (debounced runner-side VAD). Drives the call
+    /// view's per-participant speaking ring. Cleared for a channel on end_call / leave.
+    /// A purely local signal — speaking is computed by this client, never propagated.
+    pub(crate) speaking: Signal<HashMap<ChannelId, HashSet<IdentityId>>>,
     /// UI mirror of the session's mute flag, so the Mute button re-renders on toggle.
     /// The authoritative flag is `Session::muted` (read by the cpal backend).
     pub(crate) muted: Signal<bool>,

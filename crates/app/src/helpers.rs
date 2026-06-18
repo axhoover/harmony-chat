@@ -12,7 +12,7 @@ use harmony_media_cpal::DeviceSelection;
 use harmony_runner::RunnerHandle;
 
 use crate::state::*;
-use crate::{paths, settings};
+use crate::{paths, profile, settings};
 
 /// Add `channel` to the rail if it is not already there.
 pub(crate) fn ensure_channel_listed(mut ui: Ui, channel: &ChannelId) {
@@ -199,18 +199,59 @@ pub(crate) async fn start_call(mut ui: Ui, channel: &ChannelId) {
             // A fresh call begins unmuted (keep the flag and the UI mirror in step).
             session.muted.store(false, Ordering::Relaxed);
             ui.muted.set(false);
+            // Seed this machine's saved per-user volumes into the runner's mixer so the
+            // balance the user set in a prior call applies from the first frame. Purely
+            // local; absent/unity entries are simply not stored, so this is a no-op for
+            // a user who never adjusted anyone.
+            let volumes = ui.settings.peek().volumes.clone();
+            for (hex, gain) in volumes {
+                if let Some(identity) = profile::identity_from_hex(&hex) {
+                    let _ = session.handle.set_volume(identity, gain).await;
+                }
+            }
         }
         Err(e) => show_notice(ui, format!("Couldn't start the call: {e}")),
     }
 }
 
 /// End the voice call on `channel`: tear it down in the runner and clear the local
-/// in-call marker. Idempotent.
+/// in-call + speaking markers. Idempotent.
 pub(crate) async fn end_call(mut ui: Ui, channel: &ChannelId) {
     if let Some(session) = ui.session.peek().clone() {
         let _ = session.handle.end_call(channel.clone()).await;
     }
     ui.calls.write().remove(channel);
+    ui.speaking.write().remove(channel);
+}
+
+/// Set a call participant's LOCAL playback volume from a slider `percent` (0..=200):
+/// apply it to the runner's mixer and persist it keyed by identity hex, so the balance
+/// sticks across calls on this machine. A purely local listening preference — it never
+/// touches capture, the wire, or any peer. Unity (100%) is the implicit default, so it
+/// is stored as a REMOVAL to keep the settings file small.
+pub(crate) fn set_participant_volume(mut ui: Ui, identity: IdentityId, percent: u32) {
+    let gain = settings::percent_to_gain(percent);
+    let hex = profile::identity_hex(&identity);
+    let mut next = ui.settings.peek().clone();
+    if percent == settings::DEFAULT_VOLUME_PERCENT {
+        next.volumes.remove(&hex);
+    } else {
+        next.volumes.insert(hex, gain);
+    }
+    ui.settings.set(next.clone());
+    if let Some(path) = paths::settings_path() {
+        if let Err(e) = settings::save(&path, &next) {
+            tracing::warn!("could not save volume: {e}");
+        }
+    }
+    // Apply to the live mixer (the runner owns the authoritative gain state).
+    if let Some(session) = ui.session.peek().clone() {
+        spawn(async move {
+            if let Err(e) = session.handle.set_volume(identity, gain).await {
+                tracing::warn!("set_volume failed: {e}");
+            }
+        });
+    }
 }
 
 /// Toggle the microphone mute flag. Flips the shared atomic the cpal backend reads

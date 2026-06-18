@@ -47,7 +47,7 @@ use harmony_runner::{AvatarImage, ProfileView, RawFile, RawImage, Runner, Runner
 use harmony_store::RedbStore;
 use harmony_transport::{IrohTransport, NetMode};
 
-use settings::{CallIndicatorStyle, Settings, Theme};
+use settings::{CallIndicatorStyle, Settings, Theme, DEFAULT_VOLUME_PERCENT, MAX_VOLUME_PERCENT};
 
 /// The bundled stylesheet (palette + layout). `asset!` embeds it; the desktop
 /// renderer serves it over its asset protocol for both `cargo run` and `dx serve`.
@@ -153,6 +153,7 @@ fn App() -> Element {
         calls: use_signal(HashSet::new),
         unread: use_signal(HashMap::new),
         call_participants: use_signal(HashMap::new),
+        speaking: use_signal(HashMap::new),
         muted: use_signal(|| false),
         self_test: use_signal(|| false),
     };
@@ -525,6 +526,7 @@ async fn run_event_pump(mut ui: Ui, session: Session) {
                 ui.calls.write().remove(&channel);
                 ui.unread.write().remove(&channel);
                 ui.call_participants.write().remove(&channel);
+                ui.speaking.write().remove(&channel);
                 if ui.selected.peek().as_ref() == Some(&channel) {
                     let next = ui.channels.peek().first().cloned();
                     if let Some(next) = next {
@@ -614,6 +616,23 @@ async fn run_event_pump(mut ui: Ui, session: Session) {
                     .entry(channel)
                     .or_default()
                     .insert(identity, online);
+            }
+            // A call participant started/stopped talking (runner-side debounced VAD).
+            // Drives the call view's speaking ring; purely local (never propagated).
+            EngineEvent::SpeakingChanged {
+                channel,
+                identity,
+                speaking,
+            } => {
+                let mut map = ui.speaking.write();
+                if speaking {
+                    map.entry(channel).or_default().insert(identity);
+                } else if let Some(set) = map.get_mut(&channel) {
+                    set.remove(&identity);
+                    if set.is_empty() {
+                        map.remove(&channel);
+                    }
+                }
             }
             EngineEvent::Dropped { channel, reason } => {
                 tracing::warn!(?channel, %reason, "engine dropped a frame");
@@ -1218,6 +1237,182 @@ fn AvatarCircle(color: String, initial: char, avatar: Option<AvatarImage>) -> El
     }
 }
 
+/// A REUSABLE call-participant tile (milestone call-ui): avatar + name, a SPEAKING ring
+/// when `speaking`, and the per-participant control — a 0–200% volume slider (0 == local
+/// mute) plus a quick mute toggle for a REMOTE participant, or the mic-mute control for
+/// OURSELVES.
+///
+/// This is the SCAFFOLD the later video milestone extends: a video surface slots into
+/// `.participant-media` (today just the avatar) and the parent container becomes a grid —
+/// the prop shape here does not change. Volume + speaking are LOCAL: this component only
+/// drives the runner via [`set_participant_volume`] / [`toggle_mute`]; no protocol logic.
+#[component]
+fn Participant(
+    identity: IdentityId,
+    name: String,
+    color: String,
+    initial: char,
+    avatar: Option<AvatarImage>,
+    is_self: bool,
+    speaking: bool,
+    volume_percent: u32,
+    muted: bool,
+) -> Element {
+    let ui = use_context::<Ui>();
+    let tile_class = if speaking {
+        "participant speaking"
+    } else {
+        "participant"
+    };
+    // Our own tile: the mic mute control (mirrors the header CallControls labels).
+    let (self_mute_class, self_mute_title, self_mute_label) = if muted {
+        ("call-btn call-mute muted", "Unmute microphone", "🔇 Muted")
+    } else {
+        ("call-btn call-mute", "Mute microphone", "🎙 Mute")
+    };
+    // A remote tile: the quick mute toggle snaps to 0% / restores to 100%.
+    let muted_local = volume_percent == 0;
+    let (rmute_glyph, rmute_title, rmute_target) = if muted_local {
+        ("🔇", "Unmute (restore to 100%)", DEFAULT_VOLUME_PERCENT)
+    } else {
+        ("🔊", "Mute for me", 0u32)
+    };
+
+    rsx! {
+        div { class: "{tile_class}",
+            // The video surface slots in here later; today it is just the avatar.
+            div { class: "participant-media",
+                AvatarCircle { color: color.clone(), initial, avatar }
+            }
+            div { class: "participant-name", style: "color:{color}", "{name}" }
+            if is_self {
+                button {
+                    class: "{self_mute_class}",
+                    title: "{self_mute_title}",
+                    onclick: move |_| toggle_mute(ui),
+                    "{self_mute_label}"
+                }
+            } else {
+                div { class: "participant-controls",
+                    {
+                        let mute_id = identity.clone();
+                        rsx! {
+                            button {
+                                class: "participant-mute",
+                                title: "{rmute_title}",
+                                onclick: move |_| set_participant_volume(ui, mute_id.clone(), rmute_target),
+                                "{rmute_glyph}"
+                            }
+                        }
+                    }
+                    {
+                        let slider_id = identity.clone();
+                        rsx! {
+                            input {
+                                class: "participant-volume",
+                                r#type: "range",
+                                min: "0",
+                                max: "{MAX_VOLUME_PERCENT}",
+                                step: "5",
+                                value: "{volume_percent}",
+                                title: "Volume for me: {volume_percent}%",
+                                oninput: move |e| {
+                                    if let Ok(p) = e.value().parse::<u32>() {
+                                        set_participant_volume(ui, slider_id.clone(), p);
+                                    }
+                                },
+                            }
+                        }
+                    }
+                    span { class: "participant-volume-label mono", "{volume_percent}%" }
+                }
+            }
+        }
+    }
+}
+
+/// The in-call participant view (milestone call-ui): a grid of reusable [`Participant`]
+/// tiles, one per identity currently IN `channel`'s call (folded from the propagated
+/// [`CallEvent`] stream), shown above the message feed while WE are in that call. Pairs
+/// each participant with the cached profile for its look, the live `speaking` set for its
+/// ring, and the persisted per-user volume for its slider. Discord-like: see who's in,
+/// who's talking, and balance each person. The later video milestone swaps the tile's
+/// media slot for a video surface and this list for a responsive grid.
+#[component]
+fn CallView(channel: ChannelId) -> Element {
+    let ui = use_context::<Ui>();
+    let Some(session) = ui.session.read().clone() else {
+        return rsx! {};
+    };
+    let participants = ui
+        .call_participants
+        .read()
+        .get(&channel)
+        .cloned()
+        .unwrap_or_default();
+    if participants.is_empty() {
+        return rsx! {};
+    }
+    let profiles = ui.profiles.read().clone();
+    let speaking = ui
+        .speaking
+        .read()
+        .get(&channel)
+        .cloned()
+        .unwrap_or_default();
+    let settings = ui.settings.read().clone();
+    let my_name = local_display_name(&settings, &session.username);
+    let muted = *ui.muted.read();
+    let count = participants.len();
+
+    rsx! {
+        div { class: "call-view",
+            div { class: "call-view-header",
+                span { class: "call-indicator", "● in call" }
+                span { class: "call-view-count", "{count} in call" }
+            }
+            div { class: "call-grid",
+                for identity in participants.iter() {
+                    {
+                        let is_self = identity == &session.me;
+                        let (name, color) = if is_self {
+                            (my_name.clone(), settings.message_color.clone())
+                        } else if let Some(p) = profiles.get(identity) {
+                            (p.display_name.clone(), p.color.clone())
+                        } else {
+                            (
+                                profile::short_label(identity),
+                                profile::color_for_identity(identity),
+                            )
+                        };
+                        let initial = profile::avatar_initial(&name, identity);
+                        let avatar = profiles.get(identity).and_then(|p| p.avatar.clone());
+                        let is_speaking = speaking.contains(identity);
+                        let percent = settings
+                            .volumes
+                            .get(&profile::identity_hex(identity))
+                            .map_or(DEFAULT_VOLUME_PERCENT, |g| settings::gain_to_percent(*g));
+                        rsx! {
+                            Participant {
+                                key: "{identity.0:?}",
+                                identity: identity.clone(),
+                                name,
+                                color,
+                                initial,
+                                avatar,
+                                is_self,
+                                speaking: is_speaking,
+                                volume_percent: percent,
+                                muted,
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// A header + run of consecutive lines from one author (Discord-style grouping).
 struct Group {
     /// The author — clicking the header opens their profile card.
@@ -1315,9 +1510,15 @@ fn Feed() -> Element {
         &ui.profiles.read(),
         &ui.send_status.read(),
     );
+    // The call participant view sits above the feed while we are in this channel's call
+    // (per-user volume + active-speaker indicators); it renders nothing otherwise.
+    let in_call = ui.calls.read().contains(&channel);
 
     rsx! {
         div { class: "feed-wrap",
+            if in_call {
+                CallView { channel: channel.clone() }
+            }
             div { class: "feed",
                 if items.is_empty() {
                     div { class: "feed-empty", "No messages yet. Say hello." }

@@ -213,6 +213,11 @@ pub(crate) const CALL_STATS_LOG_INTERVAL_MS: u64 = 2_000;
 /// keep added latency low. See [`crate::loop_state::LoopState::on_mix_tick`].
 pub(crate) const VOICE_STAGING_CAP: usize = 8;
 
+/// Default per-user playback gain when none is set: unity (the sender is heard
+/// unchanged). A [`RunnerHandle::set_volume`] of `0.0` locally mutes that speaker;
+/// `~2.0` boosts. See [`crate::loop_state::LoopState::volumes`].
+pub(crate) const DEFAULT_VOLUME: f32 = 1.0;
+
 /// Hard cap on the RAW (encoded) bytes of an uploaded image we will even attempt
 /// to decode — a guard against decode bombs applied BEFORE the bytes reach the
 /// decoder. The decoded + re-encoded result is separately bounded by
@@ -685,6 +690,15 @@ pub(crate) enum Command {
         ttl_ms: u64,
         reply: oneshot::Sender<()>,
     },
+    /// Set the local PLAYBACK gain for one sender's voice (`0.0` = locally mute,
+    /// `1.0` = unchanged, `~2.0` = boost). A purely local listening preference applied
+    /// at the mix; it never touches capture, the wire, or any peer. Global across
+    /// channels (keyed by identity). Produces no effects.
+    SetVolume {
+        identity: IdentityId,
+        gain: f32,
+        reply: oneshot::Sender<()>,
+    },
     /// Set our own display profile (bumps version, persists, announces to all
     /// joined channels, re-publishes the record to the profile responder). When
     /// `avatar_image` is `Some`, the runner normalizes + serves it as a blob and
@@ -1068,6 +1082,21 @@ impl RunnerHandle {
             .await
     }
 
+    /// Set the local PLAYBACK volume (mixer gain) for `identity`'s voice: `0.0` locally
+    /// mutes that person, `1.0` leaves them unchanged, `~2.0` boosts. A LOCAL listening
+    /// preference applied when this peer mixes the call audio — it scales only how loud
+    /// `identity` sounds to US, never their capture, the wire, or anyone else's mix.
+    /// Global across channels (keyed by identity); absent/default is unity. Negative
+    /// values are clamped to `0.0`.
+    pub async fn set_volume(&self, identity: IdentityId, gain: f32) -> Result<(), RunnerError> {
+        self.request(|reply| Command::SetVolume {
+            identity,
+            gain,
+            reply,
+        })
+        .await
+    }
+
     /// Set (and broadcast) our own display profile: persists it locally, bumping
     /// our profile version, and announces it to every joined channel so peers
     /// learn our name/colour/status.
@@ -1323,6 +1352,8 @@ impl Runner {
             media_rekey_pending: HashMap::new(),
             media_backend,
             media_io: BTreeMap::new(),
+            volumes: BTreeMap::new(),
+            speaking: BTreeMap::new(),
             self_test: None,
             call_stats: BTreeMap::new(),
             last_stats_log_ms: 0,

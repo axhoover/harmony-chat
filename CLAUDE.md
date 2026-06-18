@@ -172,15 +172,34 @@ MUST preserve:
 - **Sans-io cores stay pure** (see Coding standards). `crypto` surfaces commit conflicts; it
   never guesses an order — `relay` resolves them deterministically by hash.
 - **N-party voice mixes on PLAYBACK, in the SHELL.** Capture/send was already N-ready (one mic
-  fans out to the whole MLS roster). Playback is the mixer: `media-io::mix` (a pure saturating
-  i32→i16 sum) plus, in `runner`, a per-sender PCM STAGING FIFO and a fixed ~20 ms MIX-PUMP
-  (`on_mix_tick`) that pops one decoded frame per remote sender, mixes them, and plays ONE
-  combined frame. Mixing MUST stay shell-side: `media-core` deals only in opaque encoded frames
-  and never sees PCM, so mixing happens AFTER decode. Keep the per-sender `OpusVoiceCodec`
-  decoders (Opus is stateful per stream); mix only the decoded PCM. The pump is a dedicated
-  clock, decoupled from media-core's per-sender jitter-buffer release timing (the staging FIFO
-  absorbs the misalignment). Saturating sum is v1 — perceptual limiting/AGC for many loud
-  speakers is deferred (DEFERRED.md). Self-test is single-stream and bypasses the mixer.
+  fans out to the whole MLS roster). Playback is the mixer: `media-io::mix_gained` (a pure
+  per-stream gain → saturating i32→i16 sum; `mix`/`mix_into` stay for the no-gain/test paths)
+  plus, in `runner`, a per-sender PCM STAGING FIFO and a fixed ~20 ms MIX-PUMP (`on_mix_tick`)
+  that pops one decoded frame per remote sender, mixes them, and plays ONE combined frame. The
+  playback path is now **stage → gain+mix → sink**. Mixing MUST stay shell-side: `media-core`
+  deals only in opaque encoded frames and never sees PCM, so mixing happens AFTER decode. Keep
+  the per-sender `OpusVoiceCodec` decoders (Opus is stateful per stream); mix only the decoded
+  PCM. The pump is a dedicated clock, decoupled from media-core's per-sender jitter-buffer
+  release timing (the staging FIFO absorbs the misalignment). Saturating sum is v1 — perceptual
+  limiting/AGC for many loud speakers is deferred (DEFERRED.md). Self-test is single-stream and
+  bypasses the mixer.
+- **Call-UI features are PLAYBACK-side and LOCAL** (milestone call-ui): they never touch
+  capture, the wire, the engine's decrypt, or any peer. Two ride the mix pump:
+  - **Per-user volume** is RUNNER-OWNED (a `volumes: BTreeMap<IdentityId, f32>`, set via
+    `RunnerHandle::set_volume` → `Command::SetVolume`, mirroring `set_ttl`/`set_profile` — NOT a
+    shared `Arc`). GLOBAL across channels; absent/`1.0` = unchanged, `0.0` = locally mute that
+    speaker, `~2.0` = boost. Applied AT THE MIX (`mix_gained`) so it scales how loud a sender is
+    to THIS listener only. The app persists it per-identity-hex in `Settings.volumes` and seeds
+    it via `set_volume` on call start.
+  - **Active-speaker detection** is computed RUNNER-SIDE on the PRE-gain decoded energy (so "is
+    talking" reflects reality even if you turned that person down to 0): a pure debounced VAD
+    (`speaking_next`, ~500 RMS threshold + ~250 ms silent-hold) flips a per-sender state and the
+    RUNNER emits `EngineEvent::SpeakingChanged { channel, identity, speaking }` ONLY on a flip
+    (never per tick — a per-tick event would flood the UI channel). The engine never sees PCM.
+  The GUI's `CallView` lists the call's participants as a REUSABLE `Participant` component
+  (avatar + name, a speaking ring, and per-user volume slider / self mic-mute). `Participant` is
+  explicitly the SCAFFOLD the later video milestone extends: a video surface slots into its
+  media area and the container becomes a grid — the prop shape does not change.
 
 ## Commit-conflict resolver (`harmony-relay`)
 Only COMMITS conflict (add_member / remove_member / self_update each advance the

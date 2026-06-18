@@ -2833,6 +2833,50 @@ async fn wait_for_mixed_frames(buf: &SharedFrames, hz_a: f32, hz_b: f32, want: u
     .expect("timed out waiting for playback frames carrying BOTH remote tones (the mix)")
 }
 
+/// True if ONE frame carries `hz_a` well above the noise floor while `hz_b` is essentially
+/// ABSENT — its power only a small fraction of A's (mere spectral leakage, not a present
+/// tone). This is the post-mute case: C set B's local volume to 0, so only A survives the
+/// mix. A both-tones frame fails it (B's power ≈ A's), so it observes the mute, not history.
+fn frame_carries_a_without_b(frame: &[i16], hz_a: f32, hz_b: f32) -> bool {
+    const CONTROL_HZ: f32 = 1500.0;
+    const RATIO: f64 = 20.0;
+    let noise = goertzel(frame, CONTROL_HZ).max(1.0);
+    let pa = goertzel(frame, hz_a);
+    let pb = goertzel(frame, hz_b);
+    pa > RATIO * noise && pb < pa / 8.0
+}
+
+/// Poll `buf` for frames recorded AT OR AFTER index `from` that carry only A (not B),
+/// until `want` of them accumulate. Skipping the first `from` frames ignores everything
+/// mixed while B was still audible, so this measures the EFFECT of muting B, not the
+/// pre-mute history.
+async fn wait_for_a_only_frames(
+    buf: &SharedFrames,
+    hz_a: f32,
+    hz_b: f32,
+    from: usize,
+    want: usize,
+) -> usize {
+    timeout(T, async {
+        loop {
+            {
+                let frames = buf.lock().expect("sink lock");
+                let count = frames
+                    .iter()
+                    .skip(from)
+                    .filter(|f| frame_carries_a_without_b(f, hz_a, hz_b))
+                    .count();
+                if count >= want {
+                    return count;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for playback frames carrying ONLY A after muting B")
+}
+
 /// 6. N-PARTY MIX. A (440 Hz) and B (660 Hz) both transmit; C (silent mic) listens.
 ///    C's sink accumulates frames carrying BOTH tones simultaneously — the saturating
 ///    sum of two remote speakers — which a single decode-and-play-each path could not
@@ -2897,6 +2941,95 @@ async fn three_party_voice_mixes_both_speakers() {
         frames_rms(&frames) > 200.0,
         "the mixed output carries energy, not silence: {}",
         frames_rms(&frames)
+    );
+
+    a.handle.shutdown().await;
+    b.handle.shutdown().await;
+    c.handle.shutdown().await;
+    timeout(T, a.join).await.expect("a ended").expect("a clean");
+    timeout(T, b.join).await.expect("b ended").expect("b clean");
+    timeout(T, c.join).await.expect("c ended").expect("c clean");
+}
+
+/// 7. CALL-UI (active-speaker + per-user volume). The same 3-party call as test 6, but
+///    now C exercises the milestone call-ui features on the LISTENER side:
+///    (a) C emits `SpeakingChanged{A, true}` once A's decoded voice crosses the VAD
+///        threshold (active-speaker detection, computed on the PRE-gain energy);
+///    (b) C sets B's LOCAL volume to 0.0, after which B drops out of C's mixed output
+///        entirely — C now plays frames carrying ONLY A's tone — while A is unaffected.
+///    Both are local, playback-side: they never touch capture, the wire, or A/B.
+#[tokio::test]
+async fn three_party_call_ui_speaking_and_local_volume() {
+    init_tracing();
+    const HZ_A: f32 = 440.0;
+    const HZ_B: f32 = 660.0;
+    let a_played: SharedFrames = Arc::new(Mutex::new(Vec::new()));
+    let b_played: SharedFrames = Arc::new(Mutex::new(Vec::new()));
+    let c_played: SharedFrames = Arc::new(Mutex::new(Vec::new()));
+    let a = spawn_peer_with_media("alice", tone_backend_hz(HZ_A, Arc::clone(&a_played))).await;
+    let b = spawn_peer_with_media("bob", tone_backend_hz(HZ_B, Arc::clone(&b_played))).await;
+    let c = spawn_peer_with_media("carol", listen_backend(Arc::clone(&c_played))).await;
+    let mut b_events = b.handle.events().expect("b events");
+    let mut c_events = c.handle.events().expect("c events");
+    let ch = channel();
+
+    // A founds; B joins (inviter = A); C joins (inviter = A, seeds B so B learns C's
+    // address for media) — identical bring-up to the mixer test.
+    let a_addr = a.handle.local_peer_addr();
+    let b_addr = b.handle.local_peer_addr();
+    timeout(T, a.handle.create_channel(ch.clone()))
+        .await
+        .expect("create timeout")
+        .expect("create ok");
+    timeout(T, b.handle.join_channel(ch.clone(), vec![a_addr.clone()]))
+        .await
+        .expect("b join timeout")
+        .expect("b join ok");
+    wait_for(&mut b_events, "B joined (call-ui)", |e| is_joined(e, &ch)).await;
+    timeout(T, c.handle.join_channel(ch.clone(), vec![a_addr, b_addr]))
+        .await
+        .expect("c join timeout")
+        .expect("c join ok");
+    wait_for(&mut c_events, "C joined (call-ui)", |e| is_joined(e, &ch)).await;
+
+    for peer in [&a, &b, &c] {
+        timeout(T, peer.handle.start_call(ch.clone()))
+            .await
+            .expect("start timeout")
+            .expect("start ok");
+    }
+
+    // (a) C's runner detects A talking and emits SpeakingChanged{A, true}. Computed on C
+    //     from A's decoded PRE-gain energy — A never sends this; the engine never sees PCM.
+    let ev = wait_for(&mut c_events, "C flags A as speaking", |e| {
+        matches!(e, EngineEvent::SpeakingChanged { identity, speaking, channel }
+            if identity == &a.id && *speaking && channel == &ch)
+    })
+    .await;
+    assert!(
+        matches!(ev, EngineEvent::SpeakingChanged { ref identity, speaking: true, .. }
+            if identity == &a.id),
+        "C surfaced A as an active speaker"
+    );
+
+    // Confirm the mix really carries BOTH tones first (so the mute below is what removes
+    // B, not B never having been audible).
+    wait_for_mixed_frames(&c_played, HZ_A, HZ_B, 10).await;
+
+    // (b) C locally mutes B. A purely local, listener-side preference — A and B are
+    //     untouched and keep transmitting.
+    timeout(T, c.handle.set_volume(b.id.clone(), 0.0))
+        .await
+        .expect("set_volume timeout")
+        .expect("set_volume ok");
+
+    // Baseline: ignore everything mixed before the mute took effect, then require many
+    // fresh frames that carry ONLY A — B has dropped out of C's mix.
+    let from = c_played.lock().expect("lock").len();
+    let a_only = wait_for_a_only_frames(&c_played, HZ_A, HZ_B, from, 10).await;
+    assert!(
+        a_only >= 10,
+        "after muting B, C plays frames carrying only A's tone: {a_only}"
     );
 
     a.handle.shutdown().await;

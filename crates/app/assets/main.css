@@ -534,6 +534,108 @@ select:focus {
   margin-right: 4px;
 }
 
+/* === In-call participant view (milestone call-ui) ===
+   A banner above the feed while in a call: a header + a wrap of participant tiles.
+   The video milestone turns `.call-grid` into a responsive grid of video surfaces. */
+.call-view {
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+  padding: 10px 16px 12px;
+  flex: 0 0 auto;
+}
+
+.call-view-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.call-view-count {
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.call-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+/* One participant tile. `.participant-media` is the slot a video surface fills later;
+   today it holds the avatar. The speaking ring is a glow on the media slot. */
+.participant {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  width: 132px;
+  padding: 10px 8px;
+  border-radius: 10px;
+  background: var(--surface-2, var(--surface));
+  border: 1px solid var(--border);
+}
+
+.participant-media {
+  position: relative;
+  border-radius: 50%;
+  /* A transparent ring by default so the speaking state only swaps its colour
+     (no layout shift between speaking/silent). */
+  box-shadow: 0 0 0 3px transparent;
+  transition: box-shadow 120ms ease-in-out;
+}
+
+.participant.speaking .participant-media {
+  box-shadow: 0 0 0 3px var(--success, #3fb950);
+}
+
+.participant-name {
+  font-size: 13px;
+  font-weight: 500;
+  max-width: 100%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.participant-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+}
+
+.participant-volume {
+  flex: 1;
+  min-width: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.participant-volume-label {
+  font-size: 11px;
+  color: var(--text-muted);
+  min-width: 34px;
+  text-align: right;
+}
+
+.participant-mute {
+  font: inherit;
+  font-size: 13px;
+  line-height: 1;
+  padding: 2px 4px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  cursor: pointer;
+  flex: 0 0 auto;
+}
+
+.participant-mute:hover {
+  border-color: var(--accent);
+}
+
 /* A toggle-style ghost button in its "on" state (e.g. audio self-test). */
 .btn-ghost.active {
   border-color: var(--accent, #4c7dff);

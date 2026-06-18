@@ -49,7 +49,7 @@ mod tests;
 pub use codec::{OpusVoiceCodec, VoiceCodec};
 pub use device::{AudioSink, AudioSource};
 pub use error::MediaIoError;
-pub use mix::{mix, mix_into};
+pub use mix::{mix, mix_gained, mix_into};
 
 #[cfg(any(test, feature = "test-util"))]
 pub use device::{frames_rms, RecordingSink, ToneSource};

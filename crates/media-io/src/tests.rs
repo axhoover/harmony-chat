@@ -14,8 +14,8 @@
 )]
 
 use crate::{
-    frames_rms, mix, mix_into, AudioSink, AudioSource, MediaIoError, OpusVoiceCodec, RecordingSink,
-    ToneSource, VoiceCodec, FRAME_SAMPLES,
+    frames_rms, mix, mix_gained, mix_into, AudioSink, AudioSource, MediaIoError, OpusVoiceCodec,
+    RecordingSink, ToneSource, VoiceCodec, FRAME_SAMPLES,
 };
 
 const TONE_HZ: f32 = 440.0;
@@ -305,4 +305,71 @@ fn mix_into_overwrites_and_handles_ragged_lengths() {
     let mut small = [0i16; 3];
     mix_into(&mut small, &[&long]);
     assert_eq!(small, [1, 1, 1]);
+}
+
+// =============================================================================
+// PER-LISTENER GAIN MIXER (milestone call-ui): mix_gained — pure, offline.
+// =============================================================================
+
+// 15. Unity gain == mix_into: every stream at 1.0 is the plain saturating sum.
+#[test]
+fn mix_gained_unity_is_plain_sum() {
+    let a = [1i16, 2, 3, 4];
+    let b = [10i16, 20, 30, 40];
+    let mut out = [0i16; 4];
+    mix_gained(&mut out, &[(&a[..], 1.0), (&b[..], 1.0)]);
+    assert_eq!(out, [11, 22, 33, 44]);
+}
+
+// 16. Per-stream scaling: 0.5 halves, 2.0 doubles, 0.0 silences that one stream —
+//     each gain applies to its OWN stream before the sum.
+#[test]
+fn mix_gained_scales_each_stream() {
+    let half = [100i16, 200, -300, 400];
+    let mut out = [0i16; 4];
+    mix_gained(&mut out, &[(&half[..], 0.5)]);
+    assert_eq!(out, [50, 100, -150, 200], "0.5 halves the stream");
+
+    let dbl = [100i16, -200, 300, -400];
+    mix_gained(&mut out, &[(&dbl[..], 2.0)]);
+    assert_eq!(out, [200, -400, 600, -800], "2.0 doubles the stream");
+
+    // A 0.0-gain stream contributes nothing; the unity stream passes through.
+    let loud = [1000i16, 2000, 3000, 4000];
+    let muted = [9000i16, 9000, 9000, 9000];
+    mix_gained(&mut out, &[(&loud[..], 1.0), (&muted[..], 0.0)]);
+    assert_eq!(out, loud, "a 0.0-gain stream is locally muted");
+}
+
+// 17. A boosted stream saturates ON ITS OWN at the rails (no per-stream overflow),
+//     and the combined sum still clamps to the i16 range — never wraps.
+#[test]
+fn mix_gained_saturates_at_the_rails() {
+    // 2.0 * 20000 = 40000 > i16::MAX => clamps to the positive rail per stream.
+    let near = [20_000i16, -20_000, 0, 0];
+    let mut out = [0i16; 4];
+    mix_gained(&mut out, &[(&near[..], 2.0)]);
+    assert_eq!(
+        out,
+        [i16::MAX, i16::MIN, 0, 0],
+        "a boosted stream clamps to the rails, never wraps"
+    );
+
+    // Two unity peaks sum past the rail => the combined sum clamps too.
+    let peak = [i16::MAX; 4];
+    mix_gained(&mut out, &[(&peak[..], 1.0), (&peak[..], 1.0)]);
+    assert_eq!(out, [i16::MAX; 4], "the combined sum saturates at i16::MAX");
+}
+
+// 18. Overwrite + ragged lengths + empty input: same contract as mix_into.
+#[test]
+fn mix_gained_overwrites_and_handles_edges() {
+    let mut out = [7i16; 4]; // pre-filled to prove OVERWRITE, not accumulate
+    mix_gained(&mut out, &[]);
+    assert_eq!(out, [0i16; 4], "no frames => silence, buffer overwritten");
+
+    let a = [4i16, 8, 12, 16];
+    let b = [10i16, 20]; // shorter: silence past its end
+    mix_gained(&mut out, &[(&a[..], 0.5), (&b[..], 1.0)]);
+    assert_eq!(out, [12, 24, 6, 8]);
 }

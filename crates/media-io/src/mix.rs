@@ -44,3 +44,34 @@ pub fn mix_into(out: &mut [i16], frames: &[&[i16]]) {
         *slot = acc.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
     }
 }
+
+/// Saturating-sum `frames` into `out`, each scaled FIRST by its per-frame `gain`.
+///
+/// The per-listener mixer for milestone call-ui: `gain` is a PLAYBACK-side, LOCAL
+/// preference for one sender (0.0 = locally mute that speaker, 1.0 = unchanged,
+/// ~2.0 = boost), so the same wire audio sounds different only to this listener. Each
+/// `(frame, gain)` is scaled in `f32` and rounded+clamped back to `i16` BEFORE the
+/// `i32`-accumulated saturating sum — so a boosted stream clamps to the rails on its
+/// own (no wrap) and the combined sum still saturates at the rails, exactly like
+/// [`mix_into`]. With every gain `1.0` this is bit-identical to [`mix_into`].
+///
+/// Semantics otherwise match [`mix_into`]: every `out` slot is OVERWRITTEN; an input
+/// shorter than `out` contributes silence past its end; one longer is truncated; no
+/// frames => silence. Allocation-free — the mix pump reuses one fixed-size `out`.
+pub fn mix_gained(out: &mut [i16], frames: &[(&[i16], f32)]) {
+    const MIN: f32 = i16::MIN as f32;
+    const MAX: f32 = i16::MAX as f32;
+    for (i, slot) in out.iter_mut().enumerate() {
+        let mut acc: i32 = 0;
+        for (frame, gain) in frames {
+            if let Some(&sample) = frame.get(i) {
+                // Scale in f32, round to nearest, then clamp this stream to the i16
+                // range so a >1.0 gain saturates on its own rather than overflowing
+                // the per-stream contribution.
+                let scaled = (f32::from(sample) * gain).round().clamp(MIN, MAX);
+                acc += scaled as i32;
+            }
+        }
+        *slot = acc.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+    }
+}
