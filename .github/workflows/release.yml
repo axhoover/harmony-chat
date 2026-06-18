@@ -9,7 +9,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  DIOXUS_CLI_VERSION: "0.7.X"   # pin EXACT; must match the dioxus 0.7.x crate in Cargo.toml
+  DIOXUS_CLI_VERSION: "0.7.9"
 
 jobs:
   # Gate: never ship a tag that doesn't pass tests.
@@ -65,9 +65,8 @@ jobs:
 
       - name: Install Dioxus CLI (pinned, prebuilt)
         uses: cargo-bins/cargo-binstall@main
-      - run: cargo binstall -y dioxus-cli@${{ env.DIOXUS_CLI_VERSION }}
-        # Fallback if no prebuilt exists for the runner:
-        # cargo install dioxus-cli@${{ env.DIOXUS_CLI_VERSION }} --locked
+      - run: cargo binstall -y --locked dioxus-cli@${{ env.DIOXUS_CLI_VERSION }}
+      - run: dx --version    # fail now if the CLI isn't actually usable
 
       - name: Bundle (optimized)
         run: dx bundle --release --platform desktop --package-types ${{ matrix.package_types }} --package harmony-app
