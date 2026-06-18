@@ -9,7 +9,8 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  DIOXUS_CLI_VERSION: "0.7.9"   # must equal the dioxus crate version in Cargo.toml
+  DIOXUS_CLI_VERSION: "0.7.9"
+  CMAKE_POLICY_VERSION_MINIMUM: "3.5"
 
 jobs:
   verify:
@@ -34,7 +35,7 @@ jobs:
               target/dx/**/*.deb
               target/dx/**/*.AppImage
               THIRD-PARTY-LICENSES.html
-          - os: macos-14            # Apple Silicon (arm64)
+          - os: macos-14
             platform: macos
             bundle_args: "--package-types dmg"
             artifacts: |
@@ -54,8 +55,6 @@ jobs:
         if: matrix.platform == 'linux'
         uses: ./.github/actions/linux-deps
 
-      # macOS: binstall's prebuilt dx is linked to Intel-Homebrew openssl@3 and aborts
-      # on arm64 runners, so build from source. Linux/Windows prebuilts are fine.
       - name: Install Dioxus CLI from source (macOS)
         if: matrix.platform == 'macos'
         run: cargo install --locked dioxus-cli@${{ env.DIOXUS_CLI_VERSION }}
@@ -69,8 +68,8 @@ jobs:
 
       - run: dx --version
 
-      # TEMPORARY: surfaces the real MSVC compiler error that `dx bundle` hides.
-      # Remove once the Windows crypto build is fixed.
+      # TEMPORARY: surfaces hidden compiler/build-script errors dx swallows.
+      # Remove once Windows is green.
       - name: (diagnostic) compile app for Windows
         if: matrix.platform == 'windows'
         run: cargo build --release --locked -p harmony-app
