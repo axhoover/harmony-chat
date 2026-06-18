@@ -2642,62 +2642,6 @@ fn SettingsPopup() -> Element {
             }
             }
 
-            // --- Custom CSS (display-only; layered over the bundled theme) ---
-            div { id: "settings-advanced", class: "settings-anchor",
-            div { class: "settings-section",
-                h3 { "Custom CSS" }
-                p { class: "settings-hint",
-                    "Advanced: layer your own stylesheet over the built-in theme. Download the default theme as a starting point, edit it, and import it back. Bad rules can break the layout — use Clear to revert."
-                }
-                div { class: "settings-row",
-                    label {
-                        "Enable custom CSS"
-                        div { class: "settings-hint", "Apply your imported stylesheet." }
-                    }
-                    input {
-                        r#type: "checkbox",
-                        checked: settings.custom_css_enabled,
-                        disabled: !has_custom_css,
-                        onchange: move |e| {
-                            let mut next = ui.settings.peek().clone();
-                            next.custom_css_enabled = e.checked();
-                            apply.call(next);
-                        },
-                    }
-                }
-                div { class: "settings-row",
-                    label { "Stylesheet" }
-                    div { class: "css-actions",
-                        button {
-                            class: "btn-ghost",
-                            onclick: move |_| import_css.call(()),
-                            "Import CSS file…"
-                        }
-                        button {
-                            class: "btn-ghost",
-                            onclick: move |_| download_css.call(true),
-                            "Download default theme"
-                        }
-                        if has_custom_css {
-                            button {
-                                class: "btn-ghost",
-                                onclick: move |_| download_css.call(false),
-                                "Download current"
-                            }
-                            button {
-                                class: "btn-ghost",
-                                onclick: move |_| clear_css.call(()),
-                                "Clear"
-                            }
-                        }
-                    }
-                }
-                if !css_note.read().is_empty() {
-                    div { class: "settings-hint", "{css_note}" }
-                }
-            }
-            }
-
             // --- Profile (broadcast to peers via set_profile) ---
             div { id: "settings-profile", class: "settings-anchor",
             div { class: "settings-section",
@@ -2811,6 +2755,80 @@ fn SettingsPopup() -> Element {
             }
             }
 
+            // --- Audio ---
+            div { id: "settings-audio", class: "settings-anchor",
+            {
+                let self_test_on = *ui.self_test.read();
+                // Device lists are enumerated ONCE per open (see `device_lists`), not
+                // re-probed on every contiguous-pane re-render.
+                let (inputs, outputs) = device_lists.read().clone();
+                let input_value = settings.input_device.clone().unwrap_or_default();
+                let output_value = settings.output_device.clone().unwrap_or_default();
+                rsx! {
+                    div { class: "settings-section",
+                        h3 { "Audio" }
+                        p { class: "settings-hint",
+                            "Self-test plays your microphone straight back through your speaker (no network) so you can confirm your devices and the voice codec work. Use headphones, and turn it off before joining a call (both share the one device)."
+                        }
+                        div { class: "settings-row",
+                            label { "Audio self-test" }
+                            button {
+                                class: if self_test_on { "btn-ghost active" } else { "btn-ghost" },
+                                onclick: move |_| toggle_self_test(ui),
+                                if self_test_on { "Stop self-test" } else { "Start self-test" }
+                            }
+                        }
+                        div { class: "settings-row",
+                            label {
+                                "Microphone"
+                                div { class: "settings-hint", "Applies to your next call." }
+                            }
+                            select {
+                                value: "{input_value}",
+                                onchange: move |e| {
+                                    let v = e.value();
+                                    let selected = if v.is_empty() { None } else { Some(v) };
+                                    if let Some(session) = ui.session.peek().clone() {
+                                        update_device_selection(&session.devices, true, selected.clone());
+                                    }
+                                    let mut next = ui.settings.peek().clone();
+                                    next.input_device = selected;
+                                    apply.call(next);
+                                },
+                                option { value: "", selected: input_value.is_empty(), "System default" }
+                                for name in inputs {
+                                    option { value: "{name}", selected: name == input_value, "{name}" }
+                                }
+                            }
+                        }
+                        div { class: "settings-row",
+                            label {
+                                "Speaker"
+                                div { class: "settings-hint", "Use a separate mic + headphones to avoid echo." }
+                            }
+                            select {
+                                value: "{output_value}",
+                                onchange: move |e| {
+                                    let v = e.value();
+                                    let selected = if v.is_empty() { None } else { Some(v) };
+                                    if let Some(session) = ui.session.peek().clone() {
+                                        update_device_selection(&session.devices, false, selected.clone());
+                                    }
+                                    let mut next = ui.settings.peek().clone();
+                                    next.output_device = selected;
+                                    apply.call(next);
+                                },
+                                option { value: "", selected: output_value.is_empty(), "System default" }
+                                for name in outputs {
+                                    option { value: "{name}", selected: name == output_value, "{name}" }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            }
+
             // --- Delivery ---
             div { id: "settings-delivery", class: "settings-anchor",
             div { class: "settings-section",
@@ -2894,76 +2912,58 @@ fn SettingsPopup() -> Element {
             }
             }
 
-            // --- Audio ---
-            div { id: "settings-audio", class: "settings-anchor",
-            {
-                let self_test_on = *ui.self_test.read();
-                // Device lists are enumerated ONCE per open (see `device_lists`), not
-                // re-probed on every contiguous-pane re-render.
-                let (inputs, outputs) = device_lists.read().clone();
-                let input_value = settings.input_device.clone().unwrap_or_default();
-                let output_value = settings.output_device.clone().unwrap_or_default();
-                rsx! {
-                    div { class: "settings-section",
-                        h3 { "Audio" }
-                        p { class: "settings-hint",
-                            "Self-test plays your microphone straight back through your speaker (no network) so you can confirm your devices and the voice codec work. Use headphones, and turn it off before joining a call (both share the one device)."
+            // --- Custom CSS (display-only; layered over the bundled theme) ---
+            div { id: "settings-advanced", class: "settings-anchor",
+            div { class: "settings-section",
+                h3 { "Custom CSS" }
+                p { class: "settings-hint",
+                    "Advanced: layer your own stylesheet over the built-in theme. Download the default theme as a starting point, edit it, and import it back. Bad rules can break the layout — use Clear to revert."
+                }
+                div { class: "settings-row",
+                    label {
+                        "Enable custom CSS"
+                        div { class: "settings-hint", "Apply your imported stylesheet." }
+                    }
+                    input {
+                        r#type: "checkbox",
+                        checked: settings.custom_css_enabled,
+                        disabled: !has_custom_css,
+                        onchange: move |e| {
+                            let mut next = ui.settings.peek().clone();
+                            next.custom_css_enabled = e.checked();
+                            apply.call(next);
+                        },
+                    }
+                }
+                div { class: "settings-row",
+                    label { "Stylesheet" }
+                    div { class: "css-actions",
+                        button {
+                            class: "btn-ghost",
+                            onclick: move |_| import_css.call(()),
+                            "Import CSS file…"
                         }
-                        div { class: "settings-row",
-                            label { "Audio self-test" }
+                        button {
+                            class: "btn-ghost",
+                            onclick: move |_| download_css.call(true),
+                            "Download default theme"
+                        }
+                        if has_custom_css {
                             button {
-                                class: if self_test_on { "btn-ghost active" } else { "btn-ghost" },
-                                onclick: move |_| toggle_self_test(ui),
-                                if self_test_on { "Stop self-test" } else { "Start self-test" }
+                                class: "btn-ghost",
+                                onclick: move |_| download_css.call(false),
+                                "Download current"
                             }
-                        }
-                        div { class: "settings-row",
-                            label {
-                                "Microphone"
-                                div { class: "settings-hint", "Applies to your next call." }
-                            }
-                            select {
-                                value: "{input_value}",
-                                onchange: move |e| {
-                                    let v = e.value();
-                                    let selected = if v.is_empty() { None } else { Some(v) };
-                                    if let Some(session) = ui.session.peek().clone() {
-                                        update_device_selection(&session.devices, true, selected.clone());
-                                    }
-                                    let mut next = ui.settings.peek().clone();
-                                    next.input_device = selected;
-                                    apply.call(next);
-                                },
-                                option { value: "", selected: input_value.is_empty(), "System default" }
-                                for name in inputs {
-                                    option { value: "{name}", selected: name == input_value, "{name}" }
-                                }
-                            }
-                        }
-                        div { class: "settings-row",
-                            label {
-                                "Speaker"
-                                div { class: "settings-hint", "Use a separate mic + headphones to avoid echo." }
-                            }
-                            select {
-                                value: "{output_value}",
-                                onchange: move |e| {
-                                    let v = e.value();
-                                    let selected = if v.is_empty() { None } else { Some(v) };
-                                    if let Some(session) = ui.session.peek().clone() {
-                                        update_device_selection(&session.devices, false, selected.clone());
-                                    }
-                                    let mut next = ui.settings.peek().clone();
-                                    next.output_device = selected;
-                                    apply.call(next);
-                                },
-                                option { value: "", selected: output_value.is_empty(), "System default" }
-                                for name in outputs {
-                                    option { value: "{name}", selected: name == output_value, "{name}" }
-                                }
+                            button {
+                                class: "btn-ghost",
+                                onclick: move |_| clear_css.call(()),
+                                "Clear"
                             }
                         }
                     }
+                }
+                if !css_note.read().is_empty() {
+                    div { class: "settings-hint", "{css_note}" }
                 }
             }
             }

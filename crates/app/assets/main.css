@@ -1412,6 +1412,11 @@ select:focus {
 
 .settings-content {
   overflow-y: auto;
+  /* Vertical scrolling only — never a side-to-side scrollbar. `min-width: 0` lets the
+     grid track actually shrink to the column so wide content (e.g. the connection
+     string) wraps/clips instead of widening the pane. */
+  overflow-x: hidden;
+  min-width: 0;
   padding: 8px 28px 24px;
 }
 
