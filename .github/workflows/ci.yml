@@ -25,21 +25,33 @@ jobs:
       - run: cargo fmt --all --check
 
   clippy:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - run: rustc --version
+      - run: rustc --version            # auto-installs pinned toolchain + components via rust-toolchain.toml
       - uses: Swatinem/rust-cache@v2
-      - uses: ./.github/actions/linux-deps
+      # Linux needs apt GUI/audio dev headers; macOS + Windows have a native webview
+      # and build libopus VENDORED from source via cmake (preinstalled on the runners).
+      - if: runner.os == 'Linux'
+        uses: ./.github/actions/linux-deps
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
   test:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - run: rustc --version
       - uses: Swatinem/rust-cache@v2
-      - uses: ./.github/actions/linux-deps
+      - if: runner.os == 'Linux'
+        uses: ./.github/actions/linux-deps
       - run: cargo test --workspace --locked
 
   deny:

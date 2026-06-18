@@ -85,6 +85,53 @@ Shell / tooling:
   the API is still moving (note `NodeId` -> `EndpointId`).
 - This is an application: **commit `Cargo.lock`.**
 
+## Platform support (cross-OS)
+All wire protocol and cores are OS-agnostic; only the impure shell (`app`, `runner`,
+`media-cpal`) touches the OS. Status per target:
+- **macOS — reference / fully tested.** Two-person + cross-OS voice works live (cpal→CoreAudio,
+  real SFrame over attested QUIC). The device path is hand-tested here.
+- **Windows — CI-built; real audio human-tested via the Part D checklist below.** cpal→WASAPI
+  (shared-mode default is f32, covered by `media-cpal/src/convert.rs`). No build blockers known.
+- **Linux — CI-built + unit-tested only; real-device audio is DEFERRED** (no test machine; see
+  DEFERRED.md). cpal→ALSA compiles and unit tests pass in CI, but no one has driven a live call.
+
+CI matrix (`.github/workflows/ci.yml`): `clippy` and `test` run on a `matrix.os` of
+`[ubuntu-latest, windows-latest, macos-latest]` (`fail-fast: false`); `fmt` and `deny` stay on
+`ubuntu-latest` only (OS-independent). Linux installs GTK/WebKit + ALSA/opus headers via the
+`./.github/actions/linux-deps` composite (gated `if: runner.os == 'Linux'`); macOS/Windows need
+no apt.
+
+**libopus is built VENDORED from source** on macOS/Windows: `opus =0.3.1` → `audiopus_sys 0.2.2`
+tries `pkg-config` first, then falls back to compiling the bundled libopus via the `cmake` crate.
+cmake + a C/C++ toolchain are preinstalled on the GitHub macOS/Windows runners, so no system
+libopus is needed there. Linux uses the system `libopus-dev`. If a vendored build ever fails, fix
+the cmake/toolchain discovery — do NOT swap the `opus` crate (pinned `=0.3.1`).
+
+The bundled libopus ships a `CMakeLists.txt` with a pre-3.5 `cmake_minimum_required`, which CMake
+4.x (on the runners + recent Homebrew/winget) hard-errors on. `.cargo/config.toml` sets
+`CMAKE_POLICY_VERSION_MINIMUM = "3.5"` to shim it — needed for ANY macOS/Windows build without a
+system libopus (CI and local), so keep it.
+
+### Per-OS manual audio checklist (Part D — CI has no devices; a human must run this)
+Real-device audio cannot be CI-verified. After CI is green, a human runs this on the target OS:
+
+**Windows:**
+1. Grant mic access: Settings → Privacy & security → Microphone → enable **"Let desktop apps
+   access your microphone"** (the Windows analogue of macOS TCC). Without it, capture is silent.
+2. Two instances on one box: separate `HARMONY_DATA_DIR` each, same channel, both Call → audio
+   both ways. (Native-rate device open lets them share one device; we never force 48 kHz.)
+3. **Cross-OS interop (headline):** one macOS + one Windows instance in the SAME call over
+   `HARMONY_NET=internet`. Wire protocol is identical, so it exercises both audio backends at once.
+4. Device picker: WASAPI devices listed in Settings → Audio, selectable, and the choice sticks
+   across a restart.
+5. Device-change recovery: unplug / switch the output device mid-call → capture/playback recover
+   within ~1 s (error-callback → rebuild flag → re-resolve, in `media-cpal` device/source/sink).
+6. **Use headphones** — there is no AEC yet (DEFERRED.md item 69); speakers loop back through the mic.
+
+**Linux:** real-device audio is DEFERRED (no test machine). Leave it CI-built + unit-tested only;
+do NOT claim it works. When a machine is available, mirror the Windows checklist (ALSA/PulseAudio
+device names will be noisy — see DEFERRED.md).
+
 ## Scope discipline
 The original build-order spec (identity+unlock → one MLS channel → persistence →
 store-and-forward → multiple channels → UI → media plane) is complete. The discipline
