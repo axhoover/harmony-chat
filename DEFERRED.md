@@ -279,3 +279,28 @@ rather than renumbered. Shipped-feature design rationale lives in
     `PresenceChanged{online:false}`). An authoritative count needs media-plane presence. Separately, the
     rail's UNREAD badge is in-session only (no persisted per-channel last-read marker), and only the
     call-opening/closing feed lines surface (interior join/leave are silent).
+
+## Cross-OS / platform bring-up (`cross-os` milestone)
+
+75. **Linux real-device audio is UNTESTED (the headline cross-OS gap).** CI now builds and
+    unit-tests the whole workspace — including `media-cpal`→ALSA — on `ubuntu-latest`, but no one has
+    driven a LIVE call on Linux (no test machine available). The code path is OS-agnostic and should
+    work (cpal→ALSA, native-rate open + `rubato` resample, the device-change rebuild loop), but that
+    is reasoning, not evidence. Do NOT claim Linux audio works. Bring-up = run the Part D manual
+    checklist (CLAUDE.md) on a real Linux box: capture/playback both ways, device picker, mid-call
+    device-change recovery, and macOS↔Linux interop over `HARMONY_NET=internet`. Supersedes the
+    Linux half of item 73(b).
+76. **ALSA device-enumeration noise (Linux picker clutter).** `input_devices()` / `output_devices()`
+    (`media-cpal/src/device.rs`) return MANY virtual ALSA entries on Linux — `default`, `sysdefault`,
+    `pulse`, `pipewire`, `hw:N,M`, … — so the Settings → Audio picker will be cluttered and
+    confusing. Deferred deliberately: deduping exact-duplicate NAMES is safe, but hard-filtering by
+    guesswork (e.g. dropping `hw:*` or keeping only `default`) is NOT, because Linux audio is
+    untested here (item 75) and the "right" entry varies by sound server. Revisit with item 75's
+    real-device bring-up so any filter can be validated against actual playback.
+77. **Windows runtime audio is CI-BUILT but not yet human-tested.** The matrix proves Windows
+    COMPILES + unit-tests green (cpal→WASAPI, vendored libopus), but real capture/playback rests on
+    the Part D manual checklist (CLAUDE.md), which a human must run: the mic-privacy gate ("Let
+    desktop apps access your microphone"), the WASAPI device picker + mid-call device-change
+    recovery, and the macOS↔Windows interop call. No Windows-specific runtime bug is recorded here
+    yet ONLY because no human run has happened — record any found against this item. Supersedes the
+    Windows half of item 73(b).
