@@ -2921,6 +2921,7 @@ dependencies = [
  "harmony-runner",
  "harmony-store",
  "harmony-transport",
+ "image",
  "open",
  "postcard",
  "pulldown-cmark",

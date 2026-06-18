@@ -1,7 +1,0 @@
-[application]
-name = "harmony"
-
-[bundle]
-identifier = "chat.harmony.app"   # reverse-DNS; set your own
-publisher  = "harmony"
-icon       = ["assets/icon.png"]  # supply a real icon

@@ -1,0 +1,10 @@
+[application]
+name = "harmony"
+
+# Bundle metadata for `dx bundle --package harmony-app` (paths are relative to
+# this file). icon paths feed the .app/.dmg/.deb/.msi artifacts; dx generates the
+# per-platform formats (.icns/.ico/...) from the high-res PNGs (1024² master first).
+[bundle]
+identifier = "chat.harmony.app"   # reverse-DNS; set your own
+publisher  = "harmony"
+icon       = ["assets/icon-1024.png", "assets/icon-512.png", "assets/icon.svg"]

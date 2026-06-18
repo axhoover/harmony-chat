@@ -60,6 +60,30 @@ const CSS: Asset = asset!("/assets/main.css");
 /// theme CSS" — a starting template they can edit and re-import as custom CSS.
 const DEFAULT_CSS_TEXT: &str = include_str!("../assets/main.css");
 
+/// The app icon, embedded at compile time. The 512² PNG is plenty for an OS
+/// window/taskbar icon (the 1024² master + the `.svg` are kept for `dx bundle`,
+/// which generates the platform formats — see `Dioxus.toml`).
+const ICON_PNG: &[u8] = include_bytes!("../assets/icon-512.png");
+
+/// Decode [`ICON_PNG`] into a window icon. Best-effort: a bad/undecodable icon
+/// must never abort launch (house rule: no `unwrap`/`expect`/`panic` here), so a
+/// failure logs and the window simply launches without an icon.
+fn window_icon() -> Option<dioxus::desktop::tao::window::Icon> {
+    match image::load_from_memory(ICON_PNG) {
+        Ok(img) => {
+            let rgba = img.to_rgba8();
+            let (w, h) = rgba.dimensions();
+            dioxus::desktop::tao::window::Icon::from_rgba(rgba.into_raw(), w, h)
+                .map_err(|e| tracing::warn!("invalid window icon: {e}"))
+                .ok()
+        }
+        Err(e) => {
+            tracing::warn!("could not decode window icon: {e}");
+            None
+        }
+    }
+}
+
 fn main() {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -77,6 +101,7 @@ fn main() {
 
     let window = WindowBuilder::new()
         .with_title("harmony")
+        .with_window_icon(window_icon())
         .with_inner_size(LogicalSize::new(1100.0, 720.0))
         .with_min_inner_size(LogicalSize::new(760.0, 480.0));
 
