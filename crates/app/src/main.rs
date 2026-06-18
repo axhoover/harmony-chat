@@ -762,9 +762,11 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                     .or_default()
                     .insert(sender, screen::now_ms());
                 let js = format!("window.harmonyScreen&&window.harmonyScreen.push('{hex}',{id})");
-                spawn(async move {
-                    let _ = document::eval(&js).await;
-                });
+                // Await INLINE (do NOT `spawn`): the pump processes events in order, and
+                // awaiting here keeps the per-frame pushes ORDERED into the webview. Spawning
+                // each push as its own task let them race — frames hit the SourceBuffer out of
+                // order, which is what made playback jump/backtrack. The eval is tiny + fast.
+                let _ = document::eval(&js).await;
             }
             // `Warning` is the engine's NON-FATAL anomaly channel (un-joined frame,
             // stale commit, undecryptable replay) — expected churn during join /

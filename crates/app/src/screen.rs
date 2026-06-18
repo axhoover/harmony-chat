@@ -125,14 +125,29 @@ pub(crate) const SCREEN_MANAGER_JS: &str = r#"
   if (window.harmonyScreen) return;
   const MIME = 'video/mp4; codecs="avc1.42C01E"';
   const QMAX = 8; // bound per-sender append backlog (latest-wins)
-  const mgr = {}; // hex -> { el, ms, sb, queue }
+  const mgr = {}; // hex -> { el, ms, sb, queue, initialized }
+
+  // Offset of the first media box (moof/styp) in a segment, i.e. where the init
+  // (ftyp+moov) ends. 0 if the segment is already media-only / no moof found.
+  function mediaStart(bytes) {
+    const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    let off = 0;
+    while (off + 8 <= bytes.length) {
+      const size = dv.getUint32(off);
+      const fourcc = String.fromCharCode(bytes[off+4], bytes[off+5], bytes[off+6], bytes[off+7]);
+      if (fourcc === "moof" || fourcc === "styp") return off;
+      if (size < 8) break;
+      off += size;
+    }
+    return 0;
+  }
 
   function ensure(hex) {
     const el = document.getElementById("harmony-screen-" + hex);
     if (!el) return null;
     let st = mgr[hex];
     if (st && st.el === el && st.ms && st.ms.readyState !== "closed") return st;
-    st = { el, ms: null, sb: null, queue: [] };
+    st = { el, ms: null, sb: null, queue: [], initialized: false, lastId: 0 };
     mgr[hex] = st;
     // Double-click the video to toggle true OS fullscreen (a real user gesture, so the
     // webview allows requestFullscreen). Discord-style.
@@ -165,10 +180,24 @@ pub(crate) const SCREEN_MANAGER_JS: &str = r#"
     fetch("/harmony-screen/frame/" + id)
       .then((r) => (r.ok ? r.arrayBuffer() : null))
       .then((buf) => {
-        if (buf) {
-          try { st.sb.appendBuffer(new Uint8Array(buf)); } catch (e) { pump(st); return; }
-          const p = st.el.play(); if (p && p.catch) p.catch(() => {});
-        } else { pump(st); }
+        if (!buf) { pump(st); return; }
+        // Each frame is a self-contained segment (init + media). Append the init ONCE; for
+        // every later frame, strip the redundant ftyp+moov and append only the media
+        // (moof+mdat). Re-appending the init each frame re-initializes the SourceBuffer and,
+        // in sequence mode, resets its timeline — which makes playback jump/flash/backtrack.
+        let bytes = new Uint8Array(buf);
+        const ms_off = mediaStart(bytes);
+        const hasInit = ms_off > 0;
+        if (st.initialized) {
+          if (hasInit) bytes = bytes.subarray(ms_off); // strip the redundant init
+        } else if (hasInit) {
+          st.initialized = true; // first append carries the init
+        } else {
+          pump(st); // media-only but not yet initialized -> cannot decode; skip
+          return;
+        }
+        try { st.sb.appendBuffer(bytes); } catch (e) { pump(st); return; }
+        const p = st.el.play(); if (p && p.catch) p.catch(() => {});
       })
       .catch(() => pump(st));
   }
@@ -177,6 +206,11 @@ pub(crate) const SCREEN_MANAGER_JS: &str = r#"
     push: (hex, id) => {
       const st = ensure(hex);
       if (!st) return;
+      // The store assigns ids in receive (capture/seq) order, so dropping any id that is
+      // not strictly greater than the last keeps playback MONOTONIC — belt-and-suspenders
+      // against an out-of-order push (the per-frame pushes are awaited in order upstream).
+      if (id <= st.lastId) return;
+      st.lastId = id;
       st.queue.push(id);
       if (st.queue.length > QMAX) st.queue.splice(0, st.queue.length - QMAX);
       pump(st);
