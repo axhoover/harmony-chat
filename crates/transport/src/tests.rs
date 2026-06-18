@@ -1,0 +1,792 @@
+//! Loopback integration tests (real iroh + attestation + SFrame carrier). No
+//! deterministic core here — this exercises the live transport over loopback.
+
+use super::*;
+use crate::protocols::frame_message;
+use harmony_attestation::{Attestation, AttestationSigner, CHALLENGE_LEN};
+use harmony_core_types::IdentityId;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::time::timeout;
+
+/// Generous wall-clock budget for real-network handshakes in-process. Long
+/// enough not to be flaky in CI, short enough that a hang fails loudly.
+const TEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn channel(name: &str) -> ChannelId {
+    ChannelId(name.to_string())
+}
+
+// --- Attestation test fixtures (fixed-key signers; deterministic) ---
+use ed25519_dalek::{Signer as _, SigningKey};
+use harmony_attestation::encode_message;
+
+/// A fixed-key, deterministic [`AttestationSigner`] over the seed `[seed; 32]`,
+/// mirroring `harmony-identity`'s real signer — it signs ONLY the domain-tagged
+/// attestation message, never arbitrary bytes.
+struct FixedSigner {
+    key: SigningKey,
+    id: IdentityId,
+}
+
+impl FixedSigner {
+    fn new(seed: u8) -> Self {
+        let key = SigningKey::from_bytes(&[seed; 32]);
+        let id = IdentityId(key.verifying_key().to_bytes());
+        Self { key, id }
+    }
+}
+
+impl AttestationSigner for FixedSigner {
+    fn attest(&self, endpoint_id: [u8; 32], challenge: [u8; 32]) -> Attestation {
+        let message = encode_message(endpoint_id, challenge);
+        Attestation {
+            identity_id: self.id.0,
+            signature: self.key.sign(&message).to_bytes(),
+        }
+    }
+    fn identity(&self) -> IdentityId {
+        self.id.clone()
+    }
+}
+
+/// A signer that produces a STRUCTURALLY-valid but cryptographically-INVALID
+/// attestation (a zero signature under a real identity key), so a verifier
+/// rejects it — the "garbled handshake" peer.
+struct BadSigner {
+    id: IdentityId,
+}
+
+impl AttestationSigner for BadSigner {
+    fn attest(&self, _endpoint_id: [u8; 32], _challenge: [u8; 32]) -> Attestation {
+        Attestation {
+            identity_id: self.id.0,
+            signature: [0u8; 64],
+        }
+    }
+    fn identity(&self) -> IdentityId {
+        self.id.clone()
+    }
+}
+
+/// A real (good) injected signer over seed `[seed; 32]`.
+fn signer(seed: u8) -> DynSigner {
+    Arc::new(FixedSigner::new(seed))
+}
+
+/// The `IdentityId` a [`signer`] over `seed` attests for.
+fn signer_identity(seed: u8) -> IdentityId {
+    FixedSigner::new(seed).id
+}
+
+/// Two in-process endpoints, manually bootstrapped to each other, round-trip
+/// an opaque frame over channel "general".
+#[tokio::test]
+async fn two_endpoint_round_trip() -> Result<(), Box<dyn std::error::Error>> {
+    let alice = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
+    let bob = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
+
+    let alice_addr = alice.local_peer_addr();
+    let bob_addr = bob.local_peer_addr();
+
+    let general = channel("general");
+
+    // Each joins, seeding the other as bootstrap. join_channel is
+    // non-blocking, so both subscriptions register before either connects.
+    alice
+        .join_channel(&general, std::slice::from_ref(&bob_addr))
+        .await?;
+    bob.join_channel(&general, std::slice::from_ref(&alice_addr))
+        .await?;
+
+    let mut bob_inbox = bob.subscribe();
+
+    // Await connectivity on both sides before broadcasting (no sleeps).
+    timeout(TEST_TIMEOUT, alice.wait_joined(&general)).await??;
+    timeout(TEST_TIMEOUT, bob.wait_joined(&general)).await??;
+
+    let payload = b"opaque-mls-ciphertext".to_vec();
+    alice.broadcast(&general, payload.clone()).await?;
+
+    let frame = timeout(TEST_TIMEOUT, bob_inbox.recv())
+        .await?
+        .ok_or("inbound channel closed before a frame arrived")?;
+
+    assert_eq!(frame.channel, general, "frame tagged with wrong channel");
+    assert_eq!(
+        frame.bytes, payload,
+        "frame bytes were not preserved exactly"
+    );
+    assert_eq!(
+        frame.sender, alice_addr.endpoint_pubkey,
+        "frame not tagged with the sender's endpoint key"
+    );
+    Ok(())
+}
+
+/// A directly-addressed blob reaches exactly the addressed peer's direct
+/// inbox, tagged with the sender's endpoint key, with no gossip topic joined
+/// at all.
+#[tokio::test]
+async fn direct_round_trip() -> Result<(), Box<dyn std::error::Error>> {
+    let alice = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
+    let bob = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
+
+    let alice_addr = alice.local_peer_addr();
+    let bob_addr = bob.local_peer_addr();
+
+    let mut bob_direct = bob.subscribe_direct();
+
+    let payload = b"opaque-key-package".to_vec();
+    timeout(TEST_TIMEOUT, alice.send_direct(&bob_addr, payload.clone())).await??;
+
+    let frame = timeout(TEST_TIMEOUT, bob_direct.recv())
+        .await?
+        .ok_or("direct inbox closed before a blob arrived")?;
+    assert_eq!(frame.payload, payload, "direct payload not preserved");
+    assert_eq!(
+        frame.sender, alice_addr.endpoint_pubkey,
+        "direct blob not tagged with the sender's endpoint key"
+    );
+    Ok(())
+}
+
+/// A frame broadcast on a channel B never joined must not reach B's
+/// receiver, which is scoped to "general".
+#[tokio::test]
+async fn channel_isolation() -> Result<(), Box<dyn std::error::Error>> {
+    let alice = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
+    let bob = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
+
+    let alice_addr = alice.local_peer_addr();
+    let bob_addr = bob.local_peer_addr();
+
+    let general = channel("general");
+    let random = channel("random");
+
+    // Both share "general"; only Alice also joins "random".
+    alice
+        .join_channel(&general, std::slice::from_ref(&bob_addr))
+        .await?;
+    bob.join_channel(&general, std::slice::from_ref(&alice_addr))
+        .await?;
+    alice
+        .join_channel(&random, std::slice::from_ref(&bob_addr))
+        .await?;
+
+    let mut bob_inbox = bob.subscribe();
+
+    timeout(TEST_TIMEOUT, alice.wait_joined(&general)).await??;
+    timeout(TEST_TIMEOUT, bob.wait_joined(&general)).await??;
+
+    let leaked = b"should-stay-on-random".to_vec();
+    let expected = b"belongs-on-general".to_vec();
+
+    // Broadcast the isolated frame first, then a control frame on the shared
+    // channel. Bob receives the control frame; the "random" frame must never
+    // appear, because Bob is not subscribed to that topic at all.
+    alice.broadcast(&random, leaked.clone()).await?;
+    alice.broadcast(&general, expected.clone()).await?;
+
+    loop {
+        let frame = timeout(TEST_TIMEOUT, bob_inbox.recv())
+            .await?
+            .ok_or("inbound channel closed before the control frame arrived")?;
+        assert_ne!(
+            frame.bytes, leaked,
+            "a frame from an unjoined channel leaked to the general receiver"
+        );
+        if frame.channel == general && frame.bytes == expected {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Broadcasting on a never-joined channel surfaces NotJoined, never panics.
+#[tokio::test]
+async fn broadcast_without_join_is_not_joined() -> Result<(), Box<dyn std::error::Error>> {
+    let alice = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
+    let general = channel("general");
+
+    let err = alice
+        .broadcast(&general, b"no-topic-here".to_vec())
+        .await
+        .expect_err("broadcast on an unjoined channel must fail");
+
+    match err {
+        TransportError::NotJoined(got) => assert_eq!(got, general),
+        other => panic!("expected NotJoined, got {other:?}"),
+    }
+    Ok(())
+}
+
+/// REPRO (H1): the iroh endpoint key is the *transport identity*. When
+/// [`IrohTransport::spawn`] is given `None` (exactly what `harmony-app` passes
+/// — see `crates/app/src/main.rs`, `IrohTransport::spawn(net, None)`), each
+/// spawn calls `SecretKey::generate()`, so the `EndpointId` (= the Ed25519
+/// public key derived from that secret) is DIFFERENT every launch. That is why
+/// a restarted peer is undiscoverable to its old peers: they know its previous
+/// `EndpointId`, and the connection string it published is now stale. This test
+/// fails the moment that instability is removed, documenting the bug.
+#[tokio::test]
+async fn endpoint_id_is_ephemeral_when_secret_key_is_none() -> Result<(), Box<dyn std::error::Error>>
+{
+    // Two independent launches with no persisted key — the app's current path.
+    let first = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
+    let first_id = first.local_peer_addr().endpoint_pubkey;
+    first.shutdown().await;
+
+    let second = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
+    let second_id = second.local_peer_addr().endpoint_pubkey;
+    second.shutdown().await;
+
+    assert_ne!(
+        first_id, second_id,
+        "with secret_key=None the EndpointId is regenerated each launch — a \
+             restarted peer is no longer addressable under its previous identity"
+    );
+    Ok(())
+}
+
+/// The fix shape (for the diagnosis, not yet wired into the app): persisting
+/// the endpoint secret and feeding it back as `Some(bytes)` yields a STABLE
+/// `EndpointId` across launches — so discovery / a published connection string
+/// keep resolving to the same peer after a restart. This proves the remedy is
+/// purely about key persistence, with no change to the transport surface.
+#[tokio::test]
+async fn endpoint_id_is_stable_when_secret_key_is_persisted(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let secret = [7u8; 32];
+
+    let first = IrohTransport::spawn(NetMode::Local, Some(secret), signer(1)).await?;
+    let first_id = first.local_peer_addr().endpoint_pubkey;
+    first.shutdown().await;
+
+    let second = IrohTransport::spawn(NetMode::Local, Some(secret), signer(1)).await?;
+    let second_id = second.local_peer_addr().endpoint_pubkey;
+    second.shutdown().await;
+
+    assert_eq!(
+        first_id, second_id,
+        "the same persisted endpoint secret must yield the same EndpointId \
+             across restarts (EndpointId is the deterministic Ed25519 public key)"
+    );
+    Ok(())
+}
+
+/// The per-channel connectivity watch reflects CURRENT neighbor presence: it
+/// goes `false -> true` when a neighbor appears and `true -> false` when the
+/// only neighbor leaves (it does NOT latch). This backs the live connection
+/// indicator.
+#[tokio::test]
+async fn connection_status_tracks_neighbor_up_and_down() -> Result<(), Box<dyn std::error::Error>> {
+    let alice = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
+    let bob = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
+    let alice_addr = alice.local_peer_addr();
+    let bob_addr = bob.local_peer_addr();
+    let general = channel("general");
+
+    alice
+        .join_channel(&general, std::slice::from_ref(&bob_addr))
+        .await?;
+    bob.join_channel(&general, std::slice::from_ref(&alice_addr))
+        .await?;
+
+    let mut status = alice
+        .connection_status(&general)
+        .ok_or("a joined channel exposes connection status")?;
+
+    // Up: a neighbor appears.
+    timeout(TEST_TIMEOUT, status.wait_for(|c| *c)).await??;
+
+    // Down: Bob leaves; Alice's only neighbor goes away, so the watch resets to
+    // false — proving the watch is current, not latched.
+    bob.shutdown().await;
+    drop(bob);
+    timeout(TEST_TIMEOUT, status.wait_for(|c| !*c)).await??;
+
+    Ok(())
+}
+
+/// serve_blob on one endpoint, fetch_blob from a second: the bytes come back
+/// byte-identical and their BLAKE3 equals the returned content hash.
+#[tokio::test]
+async fn serve_then_fetch_blob_round_trips() -> Result<(), Box<dyn std::error::Error>> {
+    let alice = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
+    let bob = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
+    let alice_addr = alice.local_peer_addr();
+
+    let payload = b"normalized-avatar-bytes".repeat(10);
+    let hash = alice.serve_blob(payload.clone()).await?;
+    assert_eq!(
+        &hash,
+        blake3::hash(&payload).as_bytes(),
+        "serve_blob returns the BLAKE3 content hash"
+    );
+
+    let len = payload.len() as u32;
+    let fetched = timeout(TEST_TIMEOUT, bob.fetch_blob(&alice_addr, hash, len)).await??;
+    assert_eq!(fetched, payload, "fetched bytes are byte-identical");
+    assert_eq!(
+        blake3::hash(&fetched).as_bytes(),
+        &hash,
+        "fetched bytes hash to the requested hash"
+    );
+    Ok(())
+}
+
+/// serve_blob a file-sized payload on one endpoint, fetch_file from a second:
+/// the larger file cap is honoured and the bytes round-trip byte-identically.
+#[tokio::test]
+async fn serve_then_fetch_file_round_trips() -> Result<(), Box<dyn std::error::Error>> {
+    let alice = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
+    let bob = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
+    let alice_addr = alice.local_peer_addr();
+
+    // ~512 KiB — well over the avatar cap, well under the file cap.
+    let payload = b"file-attachment-bytes".repeat(25_000);
+    let hash = alice.serve_blob(payload.clone()).await?;
+
+    let len = payload.len() as u64;
+    let fetched = timeout(TEST_TIMEOUT, bob.fetch_file(&alice_addr, hash, len)).await??;
+    assert_eq!(fetched, payload, "fetched file bytes are byte-identical");
+    assert_eq!(blake3::hash(&fetched).as_bytes(), &hash);
+    Ok(())
+}
+
+/// fetch_file rejects a commitment over the file cap up front, never streaming.
+#[tokio::test]
+async fn fetch_file_rejects_oversize_commitment() -> Result<(), Box<dyn std::error::Error>> {
+    let bob = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
+    let alice = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
+    let result = bob
+        .fetch_file(
+            &alice.local_peer_addr(),
+            [7u8; 32],
+            harmony_core_types::MAX_FILE_BYTES + 1,
+        )
+        .await;
+    assert!(matches!(result, Err(TransportError::BlobLength { .. })));
+    Ok(())
+}
+
+/// fetch_blob of a hash no provider holds returns a typed error, never a hang
+/// or panic.
+#[tokio::test]
+async fn fetch_unknown_blob_is_typed_error() -> Result<(), Box<dyn std::error::Error>> {
+    let alice = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
+    let bob = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
+    let alice_addr = alice.local_peer_addr();
+
+    let result = timeout(TEST_TIMEOUT, bob.fetch_blob(&alice_addr, [9u8; 32], 16)).await?;
+    assert!(
+        matches!(result, Err(TransportError::Blob(_))),
+        "unknown hash must be a typed Blob error, got {result:?}"
+    );
+    Ok(())
+}
+
+/// fetch_blob whose expected length disagrees with the served blob is rejected
+/// with [`TransportError::BlobLength`].
+#[tokio::test]
+async fn fetch_blob_rejects_wrong_expected_len() -> Result<(), Box<dyn std::error::Error>> {
+    let alice = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
+    let bob = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
+    let alice_addr = alice.local_peer_addr();
+
+    let payload = b"some-bytes".to_vec();
+    let hash = alice.serve_blob(payload.clone()).await?;
+    let wrong = payload.len() as u32 + 1;
+    let result = timeout(TEST_TIMEOUT, bob.fetch_blob(&alice_addr, hash, wrong)).await?;
+    assert!(
+        matches!(result, Err(TransportError::BlobLength { .. })),
+        "a length mismatch must be rejected, got {result:?}"
+    );
+    Ok(())
+}
+
+/// A profile pull returns the published record bytes for a known identity and
+/// `None` for an unknown one — and never carries avatar bytes.
+#[tokio::test]
+async fn profile_pull_round_trips_and_unknown_is_none() -> Result<(), Box<dyn std::error::Error>> {
+    let alice = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
+    let bob = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
+    let alice_addr = alice.local_peer_addr();
+
+    let id = [3u8; 32];
+    let record = b"opaque-postcard-profile-record".to_vec();
+    alice.publish_profile_record(id, record.clone());
+
+    let got = timeout(TEST_TIMEOUT, bob.fetch_profile(&alice_addr, id)).await??;
+    assert_eq!(got, Some(record), "published record is returned verbatim");
+
+    let none = timeout(TEST_TIMEOUT, bob.fetch_profile(&alice_addr, [4u8; 32])).await??;
+    assert_eq!(none, None, "an unknown identity yields None");
+    Ok(())
+}
+
+/// The topic derivation is deterministic per channel name and distinct
+/// across names — no network needed.
+#[test]
+fn topic_derivation_is_deterministic_and_distinct() {
+    let a1 = channel_topic(&channel("general"));
+    let a2 = channel_topic(&channel("general"));
+    let b = channel_topic(&channel("random"));
+    assert_eq!(a1.as_bytes(), a2.as_bytes(), "same name -> same topic");
+    assert_ne!(
+        a1.as_bytes(),
+        b.as_bytes(),
+        "different name -> different topic"
+    );
+}
+
+// =========================================================================
+// Real-time media carrier (MEDIA_ALPN) — loopback, real attestation.
+// Alice = signer(1), Bob = signer(2), Carol = signer(3).
+// =========================================================================
+
+/// 1. Attested round-trip: a frame Alice sends arrives at Bob tagged with
+///    Alice's ATTESTED identity (proving the binding works).
+#[tokio::test]
+async fn media_attested_round_trip() -> Result<(), Box<dyn std::error::Error>> {
+    let alice = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
+    let bob = IrohTransport::spawn(NetMode::Local, None, signer(2)).await?;
+    let bob_addr = bob.local_peer_addr();
+    let alice_id = signer_identity(1);
+    let bob_id = signer_identity(2);
+
+    let mut bob_media = bob.subscribe_media();
+    timeout(TEST_TIMEOUT, alice.connect_media(&bob_addr, bob_id.clone())).await??;
+
+    let payload = b"opaque-sframe-ciphertext".to_vec();
+    timeout(
+        TEST_TIMEOUT,
+        alice.send_media_frame(bob_id.clone(), payload.clone()),
+    )
+    .await??;
+
+    let inbound = timeout(TEST_TIMEOUT, bob_media.recv())
+        .await?
+        .ok_or("media inbox closed before a frame arrived")?;
+    assert_eq!(
+        inbound.sender, alice_id,
+        "frame tagged with the ATTESTED sender identity, not a raw transport id"
+    );
+    assert_eq!(inbound.frame, payload, "frame bytes preserved exactly");
+    Ok(())
+}
+
+/// 2. Multiple frames on one connection all arrive whole, including a ~64 KB
+///    screen-keyframe-sized frame (one stream per frame -> no fragmentation).
+///    Cross-stream order is not guaranteed by QUIC, so assert the SET arrives.
+#[tokio::test]
+async fn media_multi_frame_and_large_frame_intact() -> Result<(), Box<dyn std::error::Error>> {
+    let alice = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
+    let bob = IrohTransport::spawn(NetMode::Local, None, signer(2)).await?;
+    let bob_addr = bob.local_peer_addr();
+    let bob_id = signer_identity(2);
+
+    let mut bob_media = bob.subscribe_media();
+    timeout(TEST_TIMEOUT, alice.connect_media(&bob_addr, bob_id.clone())).await??;
+
+    let frames: Vec<Vec<u8>> = vec![
+        b"frame-a".to_vec(),
+        b"frame-b".to_vec(),
+        b"frame-c".to_vec(),
+        vec![0x5a; 64 * 1024], // ~64 KB simulated screen keyframe
+    ];
+    for frame in &frames {
+        timeout(
+            TEST_TIMEOUT,
+            alice.send_media_frame(bob_id.clone(), frame.clone()),
+        )
+        .await??;
+    }
+
+    let mut received: Vec<Vec<u8>> = Vec::new();
+    for _ in 0..frames.len() {
+        let inbound = timeout(TEST_TIMEOUT, bob_media.recv())
+            .await?
+            .ok_or("media inbox closed before all frames arrived")?;
+        received.push(inbound.frame);
+    }
+    for frame in &frames {
+        assert!(
+            received.contains(frame),
+            "every sent frame arrives whole (large frame intact, no fragmentation)"
+        );
+    }
+    Ok(())
+}
+
+/// 3. Dialing the right address but the WRONG expected identity is rejected
+///    with MediaIdentityMismatch; no connection is cached.
+#[tokio::test]
+async fn media_identity_mismatch_is_rejected() -> Result<(), Box<dyn std::error::Error>> {
+    let alice = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
+    let bob = IrohTransport::spawn(NetMode::Local, None, signer(2)).await?;
+    let bob_addr = bob.local_peer_addr();
+    let wrong = signer_identity(3); // not Bob's identity (2)
+
+    let err = timeout(TEST_TIMEOUT, alice.connect_media(&bob_addr, wrong.clone()))
+        .await?
+        .expect_err("a wrong expected identity must be rejected");
+    assert!(
+        matches!(err, TransportError::MediaIdentityMismatch),
+        "expected MediaIdentityMismatch, got {err:?}"
+    );
+
+    // No connection was cached for the (mismatched) identity.
+    let send_err = alice
+        .send_media_frame(wrong, b"x".to_vec())
+        .await
+        .expect_err("no connection should have been cached");
+    assert!(matches!(send_err, TransportError::NoMediaConnection));
+    Ok(())
+}
+
+/// 4. A peer that garbles the handshake (invalid attestation) is rejected:
+///    connect_media errors, no frame is ever delivered, and the transport keeps
+///    running (it can still attest a good peer afterwards).
+#[tokio::test]
+async fn media_attestation_failure_closes_and_survives() -> Result<(), Box<dyn std::error::Error>> {
+    let alice = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
+    // Bob's signer produces an invalid attestation.
+    let bob_bad: DynSigner = Arc::new(BadSigner {
+        id: signer_identity(2),
+    });
+    let bob = IrohTransport::spawn(NetMode::Local, None, bob_bad).await?;
+    let bob_addr = bob.local_peer_addr();
+
+    let mut bob_media = bob.subscribe_media();
+    let err = timeout(
+        TEST_TIMEOUT,
+        alice.connect_media(&bob_addr, signer_identity(2)),
+    )
+    .await?
+    .expect_err("a garbled handshake must fail");
+    assert!(
+        matches!(err, TransportError::MediaAttestation(_)),
+        "expected MediaAttestation, got {err:?}"
+    );
+
+    // No MediaInbound is ever emitted on Bob's side.
+    let nothing = timeout(Duration::from_millis(300), bob_media.recv()).await;
+    assert!(
+        nothing.is_err(),
+        "no media frame should reach a rejected peer"
+    );
+
+    // Alice's transport keeps running: it can still attest a good peer.
+    let carol = IrohTransport::spawn(NetMode::Local, None, signer(3)).await?;
+    timeout(
+        TEST_TIMEOUT,
+        alice.connect_media(&carol.local_peer_addr(), signer_identity(3)),
+    )
+    .await??;
+    Ok(())
+}
+
+/// 5. Bidirectional: each peer dials the other over its OWN connection; both
+///    directions deliver with the correct attested sender.
+#[tokio::test]
+async fn media_bidirectional_attested() -> Result<(), Box<dyn std::error::Error>> {
+    let alice = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
+    let bob = IrohTransport::spawn(NetMode::Local, None, signer(2)).await?;
+    let alice_id = signer_identity(1);
+    let bob_id = signer_identity(2);
+    let alice_addr = alice.local_peer_addr();
+    let bob_addr = bob.local_peer_addr();
+
+    let mut alice_media = alice.subscribe_media();
+    let mut bob_media = bob.subscribe_media();
+
+    timeout(TEST_TIMEOUT, alice.connect_media(&bob_addr, bob_id.clone())).await??;
+    timeout(
+        TEST_TIMEOUT,
+        bob.connect_media(&alice_addr, alice_id.clone()),
+    )
+    .await??;
+
+    timeout(
+        TEST_TIMEOUT,
+        alice.send_media_frame(bob_id.clone(), b"a->b".to_vec()),
+    )
+    .await??;
+    timeout(
+        TEST_TIMEOUT,
+        bob.send_media_frame(alice_id.clone(), b"b->a".to_vec()),
+    )
+    .await??;
+
+    let at_bob = timeout(TEST_TIMEOUT, bob_media.recv())
+        .await?
+        .ok_or("bob received nothing")?;
+    assert_eq!(at_bob.sender, alice_id);
+    assert_eq!(at_bob.frame, b"a->b");
+
+    let at_alice = timeout(TEST_TIMEOUT, alice_media.recv())
+        .await?
+        .ok_or("alice received nothing")?;
+    assert_eq!(at_alice.sender, bob_id);
+    assert_eq!(at_alice.frame, b"b->a");
+    Ok(())
+}
+
+/// 6. Sending to an identity with no attested connection is a typed
+///    NoMediaConnection, never a panic.
+#[tokio::test]
+async fn media_send_before_connect_is_typed_error() -> Result<(), Box<dyn std::error::Error>> {
+    let alice = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
+    let err = alice
+        .send_media_frame(signer_identity(2), b"no-conn".to_vec())
+        .await
+        .expect_err("send without connect must fail");
+    assert!(
+        matches!(err, TransportError::NoMediaConnection),
+        "expected NoMediaConnection, got {err:?}"
+    );
+    Ok(())
+}
+
+/// 7. An over-cap frame is rejected with MediaFrameTooLarge and the connection
+///    survives (a subsequent normal frame still arrives).
+#[tokio::test]
+async fn media_frame_too_large_is_rejected_and_survives() -> Result<(), Box<dyn std::error::Error>>
+{
+    let alice = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
+    let bob = IrohTransport::spawn(NetMode::Local, None, signer(2)).await?;
+    let bob_addr = bob.local_peer_addr();
+    let bob_id = signer_identity(2);
+
+    let mut bob_media = bob.subscribe_media();
+    timeout(TEST_TIMEOUT, alice.connect_media(&bob_addr, bob_id.clone())).await??;
+
+    let too_big = vec![0u8; MAX_MEDIA_FRAME_BYTES + 1];
+    let err = alice
+        .send_media_frame(bob_id.clone(), too_big)
+        .await
+        .expect_err("an over-cap frame must be rejected");
+    assert!(
+        matches!(err, TransportError::MediaFrameTooLarge),
+        "expected MediaFrameTooLarge, got {err:?}"
+    );
+
+    // The connection is unaffected: a normal frame still arrives.
+    let ok = b"still-works".to_vec();
+    timeout(TEST_TIMEOUT, alice.send_media_frame(bob_id, ok.clone())).await??;
+    let inbound = timeout(TEST_TIMEOUT, bob_media.recv())
+        .await?
+        .ok_or("connection did not survive the oversize rejection")?;
+    assert_eq!(inbound.frame, ok);
+    Ok(())
+}
+
+/// 8. disconnect_media closes the connection; subsequent sends are
+///    NoMediaConnection.
+#[tokio::test]
+async fn media_disconnect_forgets_connection() -> Result<(), Box<dyn std::error::Error>> {
+    let alice = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
+    let bob = IrohTransport::spawn(NetMode::Local, None, signer(2)).await?;
+    let bob_addr = bob.local_peer_addr();
+    let bob_id = signer_identity(2);
+
+    let mut bob_media = bob.subscribe_media();
+    timeout(TEST_TIMEOUT, alice.connect_media(&bob_addr, bob_id.clone())).await??;
+    timeout(
+        TEST_TIMEOUT,
+        alice.send_media_frame(bob_id.clone(), b"pre-disconnect".to_vec()),
+    )
+    .await??;
+    let _ = timeout(TEST_TIMEOUT, bob_media.recv()).await?;
+
+    alice.disconnect_media(bob_id.clone()).await;
+
+    let err = alice
+        .send_media_frame(bob_id, b"after".to_vec())
+        .await
+        .expect_err("send after disconnect must fail");
+    assert!(
+        matches!(err, TransportError::NoMediaConnection),
+        "expected NoMediaConnection after disconnect, got {err:?}"
+    );
+    Ok(())
+}
+
+/// 9. Golden: the control-stream message framing encodes to EXACT bytes (pins
+///    the wire format — a 4-byte big-endian length prefix then the payload).
+#[test]
+fn media_handshake_framing_is_golden() -> Result<(), Box<dyn std::error::Error>> {
+    // A 32-byte challenge frames to [00 00 00 20] ++ the 32 bytes.
+    let challenge = [0xABu8; CHALLENGE_LEN];
+    let mut expected_challenge = vec![0, 0, 0, 32];
+    expected_challenge.extend_from_slice(&challenge);
+    assert_eq!(frame_message(&challenge)?, expected_challenge);
+
+    // A fixed attestation frames to [00 00 00 61] ++ its 97 postcard bytes
+    // (identity_id 32 raw, then 0x40 length-prefix + the 64 signature bytes).
+    let att = Attestation {
+        identity_id: [0x11u8; 32],
+        signature: [0x22u8; 64],
+    };
+    let body = att.to_bytes()?;
+    let mut expected_att = vec![0, 0, 0, 97];
+    expected_att.extend_from_slice(&[0x11u8; 32]);
+    expected_att.push(0x40);
+    expected_att.extend_from_slice(&[0x22u8; 64]);
+    assert_eq!(frame_message(&body)?, expected_att);
+    Ok(())
+}
+
+/// 10. Bounded in-flight: sending past the per-peer cap resets the oldest
+///     stream rather than growing unboundedly (the cap holds; reset frames may
+///     be lost — acceptable backpressure).
+#[tokio::test]
+async fn media_in_flight_streams_are_bounded() -> Result<(), Box<dyn std::error::Error>> {
+    let alice = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
+    let bob = IrohTransport::spawn(NetMode::Local, None, signer(2)).await?;
+    let bob_addr = bob.local_peer_addr();
+    let bob_id = signer_identity(2);
+
+    let mut bob_media = bob.subscribe_media();
+    timeout(TEST_TIMEOUT, alice.connect_media(&bob_addr, bob_id.clone())).await??;
+
+    // Send well past the cap.
+    let total = MEDIA_MAX_INFLIGHT_STREAMS + 10;
+    for i in 0..total {
+        timeout(
+            TEST_TIMEOUT,
+            alice.send_media_frame(bob_id.clone(), vec![i as u8; 8]),
+        )
+        .await??;
+    }
+
+    // The retained in-flight set never exceeds the cap.
+    assert_eq!(
+        alice.media_inflight_len(&bob_id),
+        MEDIA_MAX_INFLIGHT_STREAMS,
+        "in-flight streams must be bounded by the cap"
+    );
+
+    // The connection is still alive: at least one frame is delivered.
+    let inbound = timeout(TEST_TIMEOUT, bob_media.recv())
+        .await?
+        .ok_or("no frame delivered under backpressure")?;
+    assert_eq!(inbound.frame.len(), 8);
+    Ok(())
+}
+
+/// 11. The media inbox is single-consumer, exactly like `subscribe`: a second
+///     `subscribe_media` returns an already-closed receiver, never panicking.
+#[tokio::test]
+async fn media_subscribe_is_single_consumer() -> Result<(), Box<dyn std::error::Error>> {
+    let alice = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
+    let _first = alice.subscribe_media();
+    let mut second = alice.subscribe_media();
+    assert!(
+        second.recv().await.is_none(),
+        "a second subscribe_media yields a closed receiver"
+    );
+    Ok(())
+}

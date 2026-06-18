@@ -61,5 +61,6 @@ strip         = true
 #   iroh, iroh-gossip, iroh-blobs   -> crates/transport  (1.0-rc, pin EXACT)
 #   openmls, openmls_rust_crypto    -> crates/crypto
 #   webauthn-rs / passkey           -> crates/identity
-#   redb (or rusqlite)              -> crates/store
-#   eframe, egui                    -> crates/app
+#   redb                            -> crates/store
+#   dioxus, dioxus-desktop          -> crates/app
+#   cpal, opus                      -> crates/media-cpal, crates/media-io

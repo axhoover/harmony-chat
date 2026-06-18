@@ -5,9 +5,9 @@
 //! whoever created the link). The recipient pastes it into the Join box and the
 //! app calls `RunnerHandle::join_channel(channel, [inviter])`. This is a pure
 //! UI-level convenience: NO protocol change, and it respects the load-bearing
-//! "exactly one inviter" routing (DEFERRED.md #5) — the joiner uses the single
+//! "exactly one inviter" routing (DEFERRED.md) — the joiner uses the single
 //! embedded address as its bootstrap, exactly like a manual connection-string join.
-//! The inviter must be online when the invite is redeemed (DEFERRED.md #8).
+//! The inviter must be online when the invite is redeemed (DEFERRED.md).
 //!
 //! Wire form: `harmony://join/<base64>` where the base64 (URL-safe, no padding) is
 //! `postcard(Invite)`. The `harmony://join/` scheme is chosen so the SAME string

@@ -78,7 +78,7 @@ pub const DEFAULT_TTL_MS: u64 = 3 * MS_PER_DAY;
 
 /// Errors from the store-and-forward layer.
 ///
-/// Distinct from the resolver's `RelayError` (milestone one) — these only cover
+/// Distinct from the resolver's `RelayError` — these only cover
 /// the catch-up path.
 #[derive(Debug, Error)]
 pub enum StoreForwardError {

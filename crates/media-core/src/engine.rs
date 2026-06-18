@@ -105,7 +105,7 @@ impl<P: FrameProtector> MediaEngine<P> {
     /// `media.protector_mut().provider_mut().insert_epoch(epoch, base_key)`.
     ///
     /// This mirrors `SframeProtector::provider_mut` and its dependency-cycle
-    /// rationale (DEFERRED.md #52): keeping [`MediaEngine`] GENERIC over `P` avoids
+    /// rationale (DEFERRED.md): keeping [`MediaEngine`] GENERIC over `P` avoids
     /// naming any concrete protector/provider type here, so `media-core` stays
     /// sans-io and crypto-agnostic. The receive/send paths are unaffected — they
     /// only ever call the [`FrameProtector`] trait methods on `&self.protector`.

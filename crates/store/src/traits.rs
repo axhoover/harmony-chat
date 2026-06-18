@@ -1,0 +1,130 @@
+//! The persistence traits. Each has a `RedbStore` (durable) and a `MemoryStore`
+//! (in-memory test fake) implementation in sibling modules.
+
+use harmony_core_types::{ChannelId, IdentityId, Message, MessageId, ProfileRecord};
+
+use crate::StoreError;
+
+/// Append-only, totally-ordered message log.
+///
+/// `&mut self` on writes lets in-memory fakes mutate without interior
+/// mutability; the redb impl is internally transactional and does not need it,
+/// but keeps the signature uniform.
+pub trait MessageLog {
+    /// Append a message. Idempotent: appending an already-present [`MessageId`]
+    /// is a silent no-op (store-and-forward will redeliver), never an error or a
+    /// duplicate.
+    fn append(&mut self, message: Message) -> Result<(), StoreError>;
+
+    /// All messages for `channel`, in the total order
+    /// `(logical timestamp, MessageId bytes)`.
+    fn history(&self, channel: &ChannelId) -> Result<Vec<Message>, StoreError>;
+
+    /// Remove a single message by id from `channel`, if present. Idempotent: a
+    /// missing id is a silent no-op. Used to discard a FAILED local send (see
+    /// `Engine::delete_message`) — there is no retraction of messages others hold.
+    fn remove(&mut self, channel: &ChannelId, message: &MessageId) -> Result<(), StoreError>;
+
+    /// Remove ALL messages for `channel`. Idempotent: an empty channel is a no-op.
+    /// Used when LEAVING a channel (see `Engine::leave_channel`) — the local copy of
+    /// the channel's history is deleted; this never touches other peers' logs.
+    fn clear_channel(&mut self, channel: &ChannelId) -> Result<(), StoreError>;
+
+    /// Remove every message whose auto-deletion window has elapsed by `now_ms`
+    /// (see [`Message::is_expired`]), across ALL channels, returning the
+    /// `(channel, id)` of each removed message so the caller can surface a deletion
+    /// to the UI. Idempotent: nothing expired is a no-op returning an empty vec.
+    /// One scan; the caller throttles how often it runs.
+    fn delete_expired(&mut self, now_ms: u64) -> Result<Vec<(ChannelId, MessageId)>, StoreError>;
+}
+
+/// Durable per-channel store-and-forward high-water marks for `harmony-relay`.
+///
+/// The mark is the *catch-up cursor*: the highest buffering-peer sequence number
+/// this node has already applied for a channel. On rejoin the relay asks for
+/// "everything after my mark", so persisting it means a restarted peer does NOT
+/// re-request a channel's entire history. The opaque per-channel frame buffers
+/// themselves are intentionally NOT persisted (memory-only in the relay). The
+/// mark is per-(this peer, channel); it never conflates progress across channels.
+pub trait RelayMarkStore {
+    /// Persist (overwriting any prior value) the catch-up mark for `channel`.
+    /// One atomic write. Idempotent re-writes of the same value are fine.
+    fn save_mark(&mut self, channel: &ChannelId, mark: u64) -> Result<(), StoreError>;
+
+    /// Load the catch-up mark for `channel`, or `0` if none was ever saved
+    /// (`0` == "caught up to nothing", i.e. request from the very beginning).
+    fn load_mark(&self, channel: &ChannelId) -> Result<u64, StoreError>;
+
+    /// Every `(channel, mark)` pair currently persisted. Used by the relay to
+    /// warm its in-memory cursor cache at startup.
+    fn list_marks(&self) -> Result<Vec<(ChannelId, u64)>, StoreError>;
+
+    /// Delete `channel`'s catch-up mark. Idempotent: a missing mark is a no-op.
+    /// Used when leaving a channel so a re-join later starts catch-up afresh.
+    fn delete_mark(&mut self, channel: &ChannelId) -> Result<(), StoreError>;
+}
+
+/// Durable storage for opaque MLS group-state snapshot blobs, keyed by channel.
+///
+/// The blob is produced and consumed by `harmony-crypto`; this crate never
+/// interprets it.
+pub trait GroupStateStore {
+    /// Persist (overwriting any prior snapshot) the group-state blob for
+    /// `channel`. One atomic write.
+    fn save_state(&mut self, channel: &ChannelId, blob: &[u8]) -> Result<(), StoreError>;
+
+    /// Load the most recently saved group-state blob for `channel`, or
+    /// [`StoreError::NotFound`] if none was ever saved.
+    fn load_state(&self, channel: &ChannelId) -> Result<Vec<u8>, StoreError>;
+
+    /// Every channel that currently has a saved group state.
+    fn list_channels(&self) -> Result<Vec<ChannelId>, StoreError>;
+
+    /// Delete `channel`'s group-state snapshot. Idempotent: absent state is a
+    /// no-op. After this, `list_channels` no longer reports the channel, so a
+    /// restarted peer does not revive (and re-subscribe to) it — the durable
+    /// signal that we have LEFT.
+    fn delete_state(&mut self, channel: &ChannelId) -> Result<(), StoreError>;
+}
+
+/// Durable storage for a per-channel **bootstrap-peers** blob, keyed by channel.
+///
+/// The runner persists the dialable addresses (`PeerAddr`s) it has learned for a
+/// channel so a restarted peer — including a founder, which has no join-time
+/// inviter — can re-dial known members and re-form the gossip mesh. The blob is
+/// opaque here (the runner postcard-encodes a `Vec<PeerAddr>`); this crate never
+/// interprets it, exactly like [`GroupStateStore`].
+pub trait ChannelPeerStore {
+    /// Persist (overwriting any prior blob) the learned-peers blob for `channel`.
+    /// One atomic write.
+    fn save_peers(&mut self, channel: &ChannelId, blob: &[u8]) -> Result<(), StoreError>;
+
+    /// Load the learned-peers blob for `channel`, or `None` if none was saved.
+    fn load_peers(&self, channel: &ChannelId) -> Result<Option<Vec<u8>>, StoreError>;
+
+    /// Delete `channel`'s learned-peers blob. Idempotent: absent is a no-op. Used
+    /// when leaving so we stop re-dialing a channel we are no longer in.
+    fn delete_peers(&mut self, channel: &ChannelId) -> Result<(), StoreError>;
+}
+
+/// Durable, last-writer-wins cache of peers' display [`ProfileRecord`]s, keyed by
+/// [`IdentityId`].
+///
+/// The persistent half of profile propagation: the engine verifies a received
+/// record (author == MLS sender, valid signature) and then upserts it here, so a
+/// restarted peer still renders known names/colours WITHOUT waiting for a fresh
+/// announce (`Engine::new` reads back through this trait). Opaque to the relay/MLS
+/// layers.
+pub trait ProfileStore {
+    /// Insert or update a profile, last-writer-wins: the record is stored only if
+    /// no record exists for its identity yet, or its [`ProfileRecord::version`] is
+    /// strictly greater than the stored one. A stale (lower-or-equal version)
+    /// record is a silent no-op. One atomic write.
+    fn upsert_profile(&mut self, record: ProfileRecord) -> Result<(), StoreError>;
+
+    /// The cached profile for `identity`, or `None` if none is known.
+    fn get_profile(&self, identity: &IdentityId) -> Result<Option<ProfileRecord>, StoreError>;
+
+    /// Every cached profile (for warming a UI's initial paint).
+    fn list_profiles(&self) -> Result<Vec<ProfileRecord>, StoreError>;
+}

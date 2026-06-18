@@ -28,7 +28,7 @@
 //!   `FakeProtector`). The M2 runner loop tests drive the codec with them.
 //!
 //! Real cpal audio devices and the runner encode/decode loop are the NEXT milestones
-//! (DEFERRED.md #57 / #43).
+//! (DEFERRED.md / #43).
 
 #![forbid(unsafe_code)]
 #![deny(

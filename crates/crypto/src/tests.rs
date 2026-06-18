@@ -5,6 +5,7 @@
 //! eventually will — so we can prove ordering/conflict behavior with no I/O.
 
 use super::*;
+use harmony_core_types::{ChannelId, IdentityId};
 use openmls::prelude::SignatureScheme;
 
 /// A test peer: a harmony identity plus the caller-provided MLS signer. In

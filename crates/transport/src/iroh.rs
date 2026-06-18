@@ -1,0 +1,936 @@
+//! The iroh-backed `Transport` implementation: the endpoint, gossip overlay,
+//! blob store, attested media carrier, and the per-channel state behind them.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::future::Future;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::{Arc, Mutex};
+
+use bytes::Bytes;
+use futures_lite::StreamExt;
+use harmony_attestation::VerifiedBindings;
+use harmony_core_types::{ChannelId, IdentityId};
+use iroh::address_lookup::MemoryLookup;
+use iroh::endpoint::presets;
+use iroh::protocol::Router;
+use iroh::{Endpoint, RelayMode, SecretKey};
+use iroh_blobs::api::Store;
+use iroh_blobs::store::fs::options::Options;
+use iroh_blobs::store::fs::FsStore;
+use iroh_blobs::store::mem::MemStore;
+use iroh_blobs::store::{GcConfig, ProtectCb, ProtectOutcome};
+use iroh_blobs::{BlobsProtocol, Hash};
+use iroh_gossip::api::{Event, GossipSender};
+use iroh_gossip::net::Gossip;
+use iroh_mdns_address_lookup::MdnsAddressLookup;
+use tokio::sync::{mpsc, watch};
+
+use crate::config::{IncomingFrame, NetMode, PeerAddr, Transport};
+use crate::error::TransportError;
+use crate::protocols::{
+    run_attestation, DirectFrame, DirectProtocol, DynSigner, MediaConn, MediaInbound,
+    MediaProtocol, ProfileProtocol, ServedProfiles,
+};
+use crate::{
+    channel_topic, lock, BLOB_GC_INTERVAL, DIRECT_ACK, DIRECT_ALPN, INBOUND_CAPACITY,
+    MAX_MEDIA_FRAME_BYTES, MAX_PROFILE_BYTES, MEDIA_ALPN, MEDIA_MAX_INFLIGHT_STREAMS, PROFILE_ALPN,
+};
+
+/// Per-channel state we keep after joining its gossip topic.
+struct ChannelState {
+    /// Sender half of the gossip topic, used by [`Transport::broadcast`].
+    sender: GossipSender,
+    /// Flips to `true` once the topic has at least one neighbor. Lets callers
+    /// await connectivity (see [`IrohTransport::wait_joined`]) instead of
+    /// sleeping before a first broadcast.
+    joined: watch::Receiver<bool>,
+    /// Abort handle for the spawned task draining this topic's gossip stream. Held
+    /// so a re-subscribe (reconnect) and [`IrohTransport::leave_channel`] can stop
+    /// the old task — dropping it together with `sender` releases BOTH halves of the
+    /// gossip topic, unsubscribing it. Without this the draining task (which owns
+    /// the receiver half) would outlive a removed entry.
+    task: tokio::task::AbortHandle,
+}
+
+/// The content-addressed blob backing store. Durable on-disk ([`FsStore`]) in
+/// production, so served files/avatars survive restart and persist for their
+/// lifetime; in-memory ([`MemStore`]) for tests and loopback. Both `Deref` to the
+/// same `iroh_blobs` [`Store`], so every blob op is written once against that.
+enum BlobStore {
+    Mem(MemStore),
+    Fs(FsStore),
+}
+
+impl std::ops::Deref for BlobStore {
+    type Target = Store;
+    fn deref(&self) -> &Store {
+        match self {
+            BlobStore::Mem(store) => store,
+            BlobStore::Fs(store) => store,
+        }
+    }
+}
+
+/// iroh-backed [`Transport`].
+///
+/// Holds the endpoint, the gossip handle, and a [`Router`] that accepts inbound
+/// gossip connections. Each joined channel runs a background task that drains
+/// that topic's gossip stream into the shared inbound channel.
+pub struct IrohTransport {
+    endpoint: Endpoint,
+    gossip: Gossip,
+    /// Kept alive so the accept loop keeps running (dropping it stops accepting
+    /// inbound gossip / direct connections); also driven by [`Self::shutdown`]
+    /// for a graceful teardown.
+    router: Router,
+    /// Manual address book: bootstrap peers are added here so gossip can resolve
+    /// their endpoint ids to dialable addresses (no discovery service yet).
+    lookup: MemoryLookup,
+    inbound_tx: mpsc::Sender<IncomingFrame>,
+    inbound_rx: Mutex<Option<mpsc::Receiver<IncomingFrame>>>,
+    /// Receiver half of the direct-inbox channel (see [`Self::subscribe_direct`]).
+    /// Single-consumer, handed out once, exactly like [`Self::subscribe`].
+    direct_rx: Mutex<Option<mpsc::Receiver<DirectFrame>>>,
+    channels: Mutex<HashMap<ChannelId, ChannelState>>,
+    /// Content-addressed blob store (avatars + file attachments). Served over
+    /// [`iroh_blobs::ALPN`] via the [`BlobsProtocol`] registered on [`Self::router`].
+    blobs: BlobStore,
+    /// The set of blob hashes the on-disk GC must KEEP — files referenced by a live
+    /// message + avatars (the host recomputes it and calls [`Self::set_protected_blobs`]).
+    /// The `FsStore` GC reaps every blob NOT in this set on each cycle, so an expired
+    /// file's bytes are reclaimed once it drops out. Empty / unused for `MemStore`
+    /// (no GC). Read by the GC protect-callback configured in [`Self::spawn_with_blobs`].
+    protected_blobs: Arc<Mutex<HashSet<Hash>>>,
+    /// Records we answer profile pulls with (see [`ProfileProtocol`]). Shared with
+    /// the handler in the router.
+    served_profiles: ServedProfiles,
+    /// The injected attestation signer (the keystore-derived real signer), used by
+    /// BOTH the [`MEDIA_ALPN`] accept handler and every [`Self::connect_media`] dial
+    /// to prove our identity for a media connection.
+    attestation_signer: DynSigner,
+    /// Our own transport endpoint id, captured at bind. The handshake signs over
+    /// it (the peer reconstructs the signed message from its `remote_id()`).
+    local_endpoint_id: [u8; 32],
+    /// Authenticated `EndpointId` ↔ `IdentityId` bindings produced by media
+    /// handshakes. Shared with the [`MediaProtocol`] handler; the inbound rail
+    /// resolves a frame's `sender` from it, the outbound teardown forgets from it.
+    verified_bindings: Arc<Mutex<VerifiedBindings>>,
+    /// Live attested OUTBOUND media connections, keyed by recipient identity (see
+    /// [`Self::connect_media`] / [`Self::send_media_frame`]).
+    media_connections: Mutex<HashMap<IdentityId, MediaConn>>,
+    /// Receiver half of the media inbox (see [`Self::subscribe_media`]).
+    /// Single-consumer, handed out once, exactly like [`Self::subscribe`].
+    media_inbox_rx: Mutex<Option<mpsc::Receiver<MediaInbound>>>,
+}
+
+impl IrohTransport {
+    /// Generate a fresh random endpoint (transport) secret key as raw bytes.
+    ///
+    /// The caller persists these and feeds them back to [`Self::spawn`] as
+    /// `Some(..)` so the [`EndpointId`] stays STABLE across restarts (it is the
+    /// deterministic Ed25519 public key of this secret). Kept here because this
+    /// crate owns the key type; callers never construct an iroh `SecretKey`. This
+    /// is the transport key, NOT the messaging identity (see crate docs).
+    ///
+    /// [`EndpointId`]: iroh::EndpointId
+    pub fn generate_endpoint_secret() -> [u8; 32] {
+        SecretKey::generate().to_bytes()
+    }
+
+    /// Build the endpoint + gossip and start accepting connections.
+    ///
+    /// `mode` selects the connectivity preset (see [`NetMode`]). `secret_key` is
+    /// the iroh **endpoint** (transport) secret key as raw bytes; pass `None` for
+    /// an ephemeral key. This is NOT the messaging identity key (see crate docs).
+    ///
+    /// - [`NetMode::Local`]: bind IPv4 loopback only, relays disabled, no
+    ///   discovery — a zero-internet same-machine path that also keeps tests
+    ///   offline.
+    /// - [`NetMode::Internet`]: bind all interfaces (the iroh default), enable
+    ///   the n0 public relays, and add mDNS + DNS/pkarr discovery on top of the
+    ///   `presets::N0` defaults.
+    ///
+    /// In both modes a [`MemoryLookup`] is registered afterwards so the manual
+    /// [`PeerAddr`] (connection-string) bootstrap path keeps working.
+    ///
+    /// Uses an IN-MEMORY blob store (served avatars/files do not survive restart).
+    /// Production passes a directory via [`Self::spawn_with_blobs`] for a durable
+    /// on-disk store.
+    pub async fn spawn(
+        mode: NetMode,
+        secret_key: Option<[u8; 32]>,
+        attestation_signer: DynSigner,
+    ) -> Result<Self, TransportError> {
+        Self::spawn_with_blobs(mode, secret_key, None, attestation_signer).await
+    }
+
+    /// Like [`Self::spawn`], but `blobs_dir` selects the blob store backing:
+    /// `Some(dir)` uses a durable on-disk [`FsStore`] under `dir` (created if
+    /// absent) so served file attachments and avatars persist across restart for
+    /// their lifetime; `None` uses an in-memory store (tests / loopback).
+    pub async fn spawn_with_blobs(
+        mode: NetMode,
+        secret_key: Option<[u8; 32]>,
+        blobs_dir: Option<std::path::PathBuf>,
+        attestation_signer: DynSigner,
+    ) -> Result<Self, TransportError> {
+        let secret_key_provided = secret_key.is_some();
+        let secret_key = match secret_key {
+            Some(bytes) => SecretKey::from_bytes(&bytes),
+            None => SecretKey::generate(),
+        };
+
+        let endpoint = match mode {
+            // Loopback only, relays off, no discovery. `clear_ip_transports`
+            // drops the builder's default `0.0.0.0` + `[::]` unspecified sockets
+            // so the ONLY bound socket is loopback — nothing touches the network.
+            NetMode::Local => Endpoint::builder(presets::Minimal)
+                .secret_key(secret_key)
+                .relay_mode(RelayMode::Disabled)
+                .clear_ip_transports()
+                .bind_addr((Ipv4Addr::LOCALHOST, 0))
+                .map_err(|e| TransportError::Bind(Box::new(e)))?
+                .bind()
+                .await
+                .map_err(|e| TransportError::Bind(Box::new(e)))?,
+            // `presets::N0` already binds all interfaces, enables the n0 public
+            // relays (`default_relay_mode`), and wires DNS/pkarr address lookup
+            // for dial-by-EndpointId. We add mDNS so same-LAN peers also find
+            // each other directly.
+            NetMode::Internet => Endpoint::builder(presets::N0)
+                .secret_key(secret_key)
+                .address_lookup(MdnsAddressLookup::builder())
+                .bind()
+                .await
+                .map_err(|e| TransportError::Bind(Box::new(e)))?,
+        };
+
+        // Register a manual address book on the endpoint and keep a handle so
+        // join_channel can teach it about bootstrap peers later. This is the
+        // connection-string fallback, present in BOTH modes alongside whatever
+        // discovery the mode enabled.
+        let lookup = MemoryLookup::new();
+        endpoint
+            .address_lookup()
+            .map_err(|e| TransportError::Bind(Box::new(e)))?
+            .add(lookup.clone());
+
+        let gossip = Gossip::builder().spawn(endpoint.clone());
+
+        // The direct-delivery inbox: its protocol handler fans accepted blobs
+        // into a single receiver, mirroring the gossip inbound channel.
+        let (direct_tx, direct_rx) = mpsc::channel(INBOUND_CAPACITY);
+
+        // The media inbox + the authenticated-binding store, shared with the
+        // long-lived MEDIA_ALPN handler. Our own endpoint id is captured here for
+        // the handshake (we sign over it; the peer reconstructs from remote_id()).
+        let (media_inbox_tx, media_inbox_rx) = mpsc::channel(INBOUND_CAPACITY);
+        let verified_bindings: Arc<Mutex<VerifiedBindings>> =
+            Arc::new(Mutex::new(VerifiedBindings::new()));
+        let local_endpoint_id = *endpoint.id().as_bytes();
+
+        // Content-addressed blob store + its protocol (avatars + files ride this),
+        // and the profile-pull responder. Both register their own ALPN on the same
+        // router, alongside gossip and the direct channel. The store is durable
+        // on-disk when a directory is given, else in-memory.
+        // The GC keep-set. The on-disk store's GC protect-callback reads this each
+        // run; the host keeps it current (referenced files + avatars). Unused by the
+        // in-memory store (it has no GC).
+        let protected_blobs: Arc<Mutex<HashSet<Hash>>> = Arc::new(Mutex::new(HashSet::new()));
+        let blobs = match blobs_dir {
+            Some(dir) => {
+                std::fs::create_dir_all(&dir).map_err(|e| TransportError::Blob(e.to_string()))?;
+                // GC protect-callback: snapshot the keep-set synchronously (no lock
+                // across an await), then add those hashes to GC's live set.
+                let keep = Arc::clone(&protected_blobs);
+                let add_protected: ProtectCb = Arc::new(move |live: &mut HashSet<Hash>| {
+                    let snapshot: Vec<Hash> = lock(&keep).iter().copied().collect();
+                    Box::pin(async move {
+                        live.extend(snapshot);
+                        ProtectOutcome::Continue
+                    })
+                });
+                let mut options = Options::new(&dir);
+                options.gc = Some(GcConfig {
+                    interval: BLOB_GC_INTERVAL,
+                    add_protected: Some(add_protected),
+                });
+                let store = FsStore::load_with_opts(dir.join("blobs.db"), options)
+                    .await
+                    .map_err(|e| TransportError::Blob(e.to_string()))?;
+                BlobStore::Fs(store)
+            }
+            None => BlobStore::Mem(MemStore::new()),
+        };
+        let blobs_protocol = BlobsProtocol::new(&blobs, None);
+        let served_profiles: ServedProfiles = Arc::new(Mutex::new(HashMap::new()));
+        let router = Router::builder(endpoint.clone())
+            .accept(iroh_gossip::ALPN, gossip.clone())
+            .accept(DIRECT_ALPN, DirectProtocol { inbox: direct_tx })
+            .accept(iroh_blobs::ALPN, blobs_protocol)
+            .accept(
+                PROFILE_ALPN,
+                ProfileProtocol {
+                    records: Arc::clone(&served_profiles),
+                },
+            )
+            .accept(
+                MEDIA_ALPN,
+                MediaProtocol {
+                    inbox: media_inbox_tx,
+                    signer: Arc::clone(&attestation_signer),
+                    bindings: Arc::clone(&verified_bindings),
+                    local_endpoint_id,
+                },
+            )
+            .spawn();
+
+        let (inbound_tx, inbound_rx) = mpsc::channel(INBOUND_CAPACITY);
+
+        // The local EndpointId at bind. This is the transport identity other peers
+        // address us by; with an ephemeral secret key it CHANGES every launch, so a
+        // restarted peer is undiscoverable under its old id (see the reconnect
+        // diagnosis). Logging it makes that instability visible across restarts.
+        tracing::debug!(
+            endpoint_id = %endpoint.id(),
+            ?mode,
+            persisted_key = secret_key_provided,
+            "transport endpoint bound"
+        );
+
+        Ok(Self {
+            endpoint,
+            gossip,
+            router,
+            lookup,
+            inbound_tx,
+            inbound_rx: Mutex::new(Some(inbound_rx)),
+            direct_rx: Mutex::new(Some(direct_rx)),
+            channels: Mutex::new(HashMap::new()),
+            blobs,
+            protected_blobs,
+            served_profiles,
+            attestation_signer,
+            local_endpoint_id,
+            verified_bindings,
+            media_connections: Mutex::new(HashMap::new()),
+            media_inbox_rx: Mutex::new(Some(media_inbox_rx)),
+        })
+    }
+
+    /// This endpoint's address, to hand to other peers out of band so they can
+    /// bootstrap to us.
+    ///
+    /// Direct addresses come from the bound sockets, with any *unspecified*
+    /// wildcard (`0.0.0.0` / `[::]`) dropped — in [`NetMode::Internet`] the
+    /// sockets bind the wildcard, which is not dialable — and merged with the
+    /// real addresses iroh has discovered for us (LAN / public IPs, populated as
+    /// net-report runs). The home-relay url is included when one exists, so even
+    /// before direct addresses are known the peer is reachable via relay.
+    pub fn local_peer_addr(&self) -> PeerAddr {
+        let endpoint_addr = self.endpoint.addr();
+        let mut direct_addrs: Vec<SocketAddr> = self
+            .endpoint
+            .bound_sockets()
+            .into_iter()
+            .filter(|socket| !socket.ip().is_unspecified())
+            .collect();
+        for addr in endpoint_addr.ip_addrs() {
+            if !direct_addrs.contains(addr) {
+                direct_addrs.push(*addr);
+            }
+        }
+        let relay_url = endpoint_addr.relay_urls().next().map(|url| url.to_string());
+        PeerAddr {
+            endpoint_pubkey: *self.endpoint.id().as_bytes(),
+            direct_addrs,
+            relay_url,
+        }
+    }
+
+    /// Join a channel's gossip topic, seeding the swarm with `bootstrap_peers`.
+    ///
+    /// Returns as soon as the subscription is registered; it does NOT block on
+    /// connectivity (the first peer of a channel has no one to connect to). Use
+    /// [`Self::wait_joined`] to await a neighbor before the first broadcast.
+    pub async fn join_channel(
+        &self,
+        channel: &ChannelId,
+        bootstrap_peers: &[PeerAddr],
+    ) -> Result<(), TransportError> {
+        let topic = channel_topic(channel);
+
+        // Teach our address book about each bootstrap peer, and collect their
+        // endpoint ids to seed the gossip swarm.
+        let mut bootstrap_ids = Vec::with_capacity(bootstrap_peers.len());
+        for peer in bootstrap_peers {
+            let addr = peer.to_endpoint_addr()?;
+            bootstrap_ids.push(addr.id);
+            self.lookup.add_endpoint_info(addr);
+        }
+
+        let topic = self
+            .gossip
+            .subscribe(topic, bootstrap_ids)
+            .await
+            .map_err(|e| TransportError::Gossip(Box::new(e)))?;
+        let (sender, mut receiver) = topic.split();
+
+        let (joined_tx, joined_rx) = watch::channel(false);
+        let inbound_tx = self.inbound_tx.clone();
+        let channel_id = channel.clone();
+
+        // Drain this topic's gossip stream into the shared inbound channel,
+        // tracking connectivity as we go.
+        let task = tokio::spawn(async move {
+            while let Some(event) = receiver.next().await {
+                let event = match event {
+                    Ok(event) => event,
+                    // The topic was closed (transport shutting down); stop.
+                    Err(_) => break,
+                };
+
+                // Reflect CURRENT connectivity (NOT latched): true with >=1 gossip
+                // neighbor, false at 0. Drives both `wait_joined` and the live
+                // per-channel connection indicator (`connection_status`). Only emit
+                // on an actual transition so watchers are not woken spuriously.
+                let connected = receiver.neighbors().next().is_some();
+                if *joined_tx.borrow() != connected {
+                    tracing::debug!(
+                        channel = ?channel_id,
+                        connected,
+                        "gossip topic connectivity changed"
+                    );
+                    let _ = joined_tx.send(connected);
+                }
+
+                if let Event::Received(message) = event {
+                    let frame = IncomingFrame {
+                        channel: channel_id.clone(),
+                        sender: *message.delivered_from.as_bytes(),
+                        bytes: message.content.to_vec(),
+                    };
+                    // Consumer gone -> nothing more to do for this topic.
+                    if inbound_tx.send(frame).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+
+        // Replace any prior subscription for this channel (a reconnect re-subscribes
+        // the same topic): abort the old draining task so it does not linger holding
+        // a stale receiver, then install the new state. Dropping the old `sender`
+        // (via `insert`) plus aborting the old task releases both halves of the old
+        // topic.
+        let mut channels = lock(&self.channels);
+        if let Some(old) = channels.insert(
+            channel.clone(),
+            ChannelState {
+                sender,
+                joined: joined_rx,
+                task: task.abort_handle(),
+            },
+        ) {
+            old.task.abort();
+        }
+        Ok(())
+    }
+
+    /// Leave `channel`'s overlay: stop draining its gossip stream and drop our
+    /// ability to broadcast to it. Aborting the draining task drops the receiver
+    /// half and removing the [`ChannelState`] drops the sender half, so the gossip
+    /// topic is released (unsubscribed). Idempotent: leaving a channel we never
+    /// joined is a no-op. Local only — peers are not notified.
+    pub async fn leave_channel(&self, channel: &ChannelId) {
+        if let Some(state) = lock(&self.channels).remove(channel) {
+            state.task.abort();
+        }
+    }
+
+    /// Await until `channel` has at least one neighbor (initial connectivity).
+    ///
+    /// Resolves immediately if already connected. Errors with
+    /// [`TransportError::NotJoined`] if the channel was never joined. Callers
+    /// should wrap this in their own timeout.
+    pub async fn wait_joined(&self, channel: &ChannelId) -> Result<(), TransportError> {
+        let mut joined = lock(&self.channels)
+            .get(channel)
+            .map(|state| state.joined.clone())
+            .ok_or_else(|| TransportError::NotJoined(channel.clone()))?;
+        joined
+            .wait_for(|connected| *connected)
+            .await
+            .map_err(|e| TransportError::Gossip(Box::new(e)))?;
+        Ok(())
+    }
+
+    /// A [`watch::Receiver`] of `channel`'s LIVE connectivity (true with >=1 gossip
+    /// neighbor, false at 0), for a per-channel online/offline indicator. `None` if
+    /// the channel was never joined. The current value is readable immediately and
+    /// `changed()` resolves on each transition.
+    pub fn connection_status(&self, channel: &ChannelId) -> Option<watch::Receiver<bool>> {
+        lock(&self.channels)
+            .get(channel)
+            .map(|state| state.joined.clone())
+    }
+
+    /// Take the single aggregate stream of directly-addressed inbound blobs (see
+    /// [`Self::send_direct`]).
+    ///
+    /// Single-consumer, exactly like [`Transport::subscribe`]: handed out once;
+    /// a second call returns an already-closed receiver rather than panicking.
+    pub fn subscribe_direct(&self) -> mpsc::Receiver<DirectFrame> {
+        match lock(&self.direct_rx).take() {
+            Some(receiver) => receiver,
+            None => {
+                let (_closed, receiver) = mpsc::channel(1);
+                receiver
+            }
+        }
+    }
+
+    /// Deliver one opaque blob directly to a single addressed peer, out of band
+    /// from any channel overlay.
+    ///
+    /// Dials `to` over [`DIRECT_ALPN`] using the addresses carried in its
+    /// [`PeerAddr`] (no dependency on the gossip address book — fully
+    /// self-contained), writes `payload` on one bidirectional stream, and waits
+    /// for the receiver's ack so the payload is known-delivered to its inbox
+    /// before the connection is closed. The peer reads it from
+    /// [`Self::subscribe_direct`].
+    ///
+    /// This is the runner's transport for [`harmony_core_types`]-opaque key
+    /// material (KeyPackages / Welcomes). Transport never interprets `payload`.
+    pub async fn send_direct(&self, to: &PeerAddr, payload: Vec<u8>) -> Result<(), TransportError> {
+        let addr = to.to_endpoint_addr()?;
+        // A direct dial to an explicit address is the reconnect/catch-up carrier.
+        // It FAILS when `to` is a stale PeerAddr (a peer that restarted onto a new
+        // ephemeral port / EndpointId), which is exactly the H1 failure mode — so
+        // log the attempt and its outcome to localize reconnect breakage.
+        tracing::debug!(endpoint = %addr.id, bytes = payload.len(), "direct dial: attempting");
+        let connection = match self.endpoint.connect(addr, DIRECT_ALPN).await {
+            Ok(connection) => connection,
+            Err(e) => {
+                tracing::debug!(error = %e, "direct dial: failed to connect");
+                return Err(TransportError::Connect(Box::new(e)));
+            }
+        };
+        let (mut send, mut recv) = connection
+            .open_bi()
+            .await
+            .map_err(|e| TransportError::Connect(Box::new(e)))?;
+        send.write_all(&payload)
+            .await
+            .map_err(|e| TransportError::Connect(Box::new(e)))?;
+        send.finish()
+            .map_err(|e| TransportError::Connect(Box::new(e)))?;
+        // Block on the ack so we don't tear the stream down before the receiver
+        // has the bytes.
+        let _ack = recv
+            .read_to_end(DIRECT_ACK.len())
+            .await
+            .map_err(|e| TransportError::Connect(Box::new(e)))?;
+        connection.close(0u32.into(), b"done");
+        tracing::debug!("direct dial: delivered");
+        Ok(())
+    }
+
+    // === Content-addressed blobs (avatars; the file-transfer primitive) ===
+
+    /// Add `bytes` to the local blob store, returning the BLAKE3 hash (the content
+    /// address). The blob is added WITHOUT a persistent tag; on the durable
+    /// (`FsStore`) backend it is kept alive by the GC keep-set, which the host
+    /// maintains to cover every blob still referenced by a live message or profile
+    /// (see [`Self::set_protected_blobs`]) — so when its referencing message
+    /// expires it is reclaimed automatically. (A `MemStore` has no GC and keeps it.)
+    ///
+    /// The returned hash is iroh's content hash, which IS the BLAKE3 of `bytes`, so
+    /// it matches an [`AvatarRef::hash`] / [`FileRef::hash`] computed independently
+    /// with `blake3`.
+    ///
+    /// [`AvatarRef::hash`]: harmony_core_types::AvatarRef::hash
+    /// [`FileRef::hash`]: harmony_core_types::FileRef::hash
+    pub async fn serve_blob(&self, bytes: Vec<u8>) -> Result<[u8; 32], TransportError> {
+        // Import via a temp tag (protects during the add), then drop it: the blob
+        // stays in the store, untagged, kept alive only by the GC keep-set.
+        let tag = self
+            .blobs
+            .blobs()
+            .add_bytes(bytes)
+            .temp_tag()
+            .await
+            .map_err(|e| TransportError::Blob(e.to_string()))?;
+        let hash = *tag.hash().as_bytes();
+        drop(tag);
+        Ok(hash)
+    }
+
+    /// Replace the GC keep-set: the blob hashes the durable store's garbage
+    /// collector must PROTECT on its next run. Everything else is reclaimed. The
+    /// host recomputes this (files referenced by a live message + avatars) and calls
+    /// it whenever that set changes. A no-op in effect on the in-memory backend
+    /// (which never runs GC), but always recorded.
+    pub fn set_protected_blobs(&self, hashes: HashSet<[u8; 32]>) {
+        let mut guard = lock(&self.protected_blobs);
+        guard.clear();
+        guard.extend(hashes.into_iter().map(Hash::from));
+    }
+
+    /// Fetch the blob `hash` from a single `provider`, returning its bytes.
+    ///
+    /// `expected_len` is the length the caller already committed to (an
+    /// [`AvatarRef::size`]); this is rejected up front if it exceeds the avatar cap,
+    /// and the fetched bytes are rejected if their length differs. iroh-blobs
+    /// bao-verifies the streamed content against `hash` as it arrives, so we never
+    /// accept bytes that do not hash to what we asked for — bounding the buffered
+    /// size to the hash's true preimage even before the length re-check. An unknown
+    /// hash (the provider lacks it) surfaces as a typed [`TransportError::Blob`],
+    /// never a panic. Fetched blobs are left UNtagged (collectable cache).
+    ///
+    /// [`AvatarRef::size`]: harmony_core_types::AvatarRef::size
+    pub async fn fetch_blob(
+        &self,
+        provider: &PeerAddr,
+        hash: [u8; 32],
+        expected_len: u32,
+    ) -> Result<Vec<u8>, TransportError> {
+        if u64::from(expected_len) > u64::from(harmony_core_types::MAX_AVATAR_BYTES) {
+            return Err(TransportError::BlobLength {
+                expected: expected_len,
+                got: 0,
+            });
+        }
+        let addr = provider.to_endpoint_addr()?;
+        let hash = Hash::from(hash);
+        let connection = self
+            .endpoint
+            .connect(addr, iroh_blobs::ALPN)
+            .await
+            .map_err(|e| TransportError::Blob(e.to_string()))?;
+        self.blobs
+            .remote()
+            .fetch(connection, hash)
+            .await
+            .map_err(|e| TransportError::Blob(e.to_string()))?;
+        let bytes = self
+            .blobs
+            .blobs()
+            .get_bytes(hash)
+            .await
+            .map_err(|e| TransportError::Blob(e.to_string()))?;
+        if bytes.len() as u64 != u64::from(expected_len) {
+            return Err(TransportError::BlobLength {
+                expected: expected_len,
+                got: u32::try_from(bytes.len()).unwrap_or(u32::MAX),
+            });
+        }
+        if Hash::new(&bytes) != hash {
+            return Err(TransportError::BlobHash);
+        }
+        Ok(bytes.to_vec())
+    }
+
+    /// Fetch a FILE blob `hash` from `provider`. Like [`Self::fetch_blob`] but
+    /// capped at [`MAX_FILE_BYTES`](harmony_core_types::MAX_FILE_BYTES) (not the
+    /// smaller avatar cap), for general attachments. `expected_len` is the
+    /// [`FileRef`](harmony_core_types::FileRef)'s committed size; it is rejected up
+    /// front if it exceeds the cap, and the fetched bytes are rejected on a
+    /// length-or-hash mismatch. iroh-blobs bao-verifies the stream against `hash` as
+    /// it arrives, so we never buffer more than the hash's true preimage. Fetched
+    /// blobs are left UNtagged (a collectable cache).
+    pub async fn fetch_file(
+        &self,
+        provider: &PeerAddr,
+        hash: [u8; 32],
+        expected_len: u64,
+    ) -> Result<Vec<u8>, TransportError> {
+        // Bound the commitment up front; BlobLength's fields are u32, and the cap is
+        // well under u32::MAX, so the saturating conversion only matters past it.
+        let report_len = u32::try_from(expected_len).unwrap_or(u32::MAX);
+        if expected_len > harmony_core_types::MAX_FILE_BYTES {
+            return Err(TransportError::BlobLength {
+                expected: report_len,
+                got: 0,
+            });
+        }
+        let addr = provider.to_endpoint_addr()?;
+        let hash = Hash::from(hash);
+        let connection = self
+            .endpoint
+            .connect(addr, iroh_blobs::ALPN)
+            .await
+            .map_err(|e| TransportError::Blob(e.to_string()))?;
+        self.blobs
+            .remote()
+            .fetch(connection, hash)
+            .await
+            .map_err(|e| TransportError::Blob(e.to_string()))?;
+        let bytes = self
+            .blobs
+            .blobs()
+            .get_bytes(hash)
+            .await
+            .map_err(|e| TransportError::Blob(e.to_string()))?;
+        if bytes.len() as u64 != expected_len {
+            return Err(TransportError::BlobLength {
+                expected: report_len,
+                got: u32::try_from(bytes.len()).unwrap_or(u32::MAX),
+            });
+        }
+        if Hash::new(&bytes) != hash {
+            return Err(TransportError::BlobHash);
+        }
+        Ok(bytes.to_vec())
+    }
+
+    /// Read a blob's bytes from the LOCAL store (an avatar/file we serve or have
+    /// fetched), or `None` if we do not hold it. Does not touch the network.
+    pub async fn read_blob(&self, hash: [u8; 32]) -> Option<Vec<u8>> {
+        self.blobs
+            .blobs()
+            .get_bytes(Hash::from(hash))
+            .await
+            .ok()
+            .map(|bytes| bytes.to_vec())
+    }
+
+    // === Profile-record pull (out-of-channel, by IdentityId) ===
+
+    /// Make `record_bytes` (opaque postcard `ProfileRecord` bytes) the answer this
+    /// endpoint serves for profile pulls of `identity`. Overwrites any previous
+    /// record for that identity. NEVER pass avatar bytes here (CORE INVARIANT) —
+    /// only the record, which references the avatar by hash.
+    pub fn publish_profile_record(&self, identity: [u8; 32], record_bytes: Vec<u8>) {
+        lock(&self.served_profiles).insert(identity, record_bytes);
+    }
+
+    /// Pull `identity`'s latest record directly from `provider` over
+    /// [`PROFILE_ALPN`]. Returns the opaque record bytes, or `None` if the provider
+    /// has no record for that identity. Transport does not parse the bytes; the
+    /// response carries the RECORD ONLY, never avatar bytes.
+    pub async fn fetch_profile(
+        &self,
+        provider: &PeerAddr,
+        identity: [u8; 32],
+    ) -> Result<Option<Vec<u8>>, TransportError> {
+        let addr = provider.to_endpoint_addr()?;
+        let connection = self
+            .endpoint
+            .connect(addr, PROFILE_ALPN)
+            .await
+            .map_err(|e| TransportError::Profile(e.to_string()))?;
+        let (mut send, mut recv) = connection
+            .open_bi()
+            .await
+            .map_err(|e| TransportError::Profile(e.to_string()))?;
+        send.write_all(&identity)
+            .await
+            .map_err(|e| TransportError::Profile(e.to_string()))?;
+        send.finish()
+            .map_err(|e| TransportError::Profile(e.to_string()))?;
+        let response = recv
+            .read_to_end(MAX_PROFILE_BYTES)
+            .await
+            .map_err(|e| TransportError::Profile(e.to_string()))?;
+        connection.close(0u32.into(), b"done");
+        match response.split_first() {
+            Some((1, body)) => Ok(Some(body.to_vec())),
+            _ => Ok(None),
+        }
+    }
+
+    // === Real-time media carrier (MEDIA_ALPN) ===
+
+    /// Dial `to` over [`MEDIA_ALPN`], run the MUTUAL attestation handshake, verify
+    /// the attested identity is `expected`, and cache the connection for sending.
+    ///
+    /// The dialed connection is ONE DIRECTION: we will SEND media frames over it;
+    /// the peer receives. (For both directions each peer dials the other — see the
+    /// crate docs.) The handshake binds the connection's authenticated `EndpointId`
+    /// to a messaging `IdentityId`; on ANY attestation failure the connection is
+    /// closed and nothing is recorded. If the attested identity is not `expected`
+    /// (a wrong / stale / spoofed address), the connection is closed and
+    /// [`TransportError::MediaIdentityMismatch`] is returned — never a media leak.
+    pub async fn connect_media(
+        &self,
+        to: &PeerAddr,
+        expected: IdentityId,
+    ) -> Result<(), TransportError> {
+        let addr = to.to_endpoint_addr()?;
+        let connection = self
+            .endpoint
+            .connect(addr, MEDIA_ALPN)
+            .await
+            .map_err(|e| TransportError::Connect(Box::new(e)))?;
+        let endpoint_id = *connection.remote_id().as_bytes();
+
+        // Mutually attest BEFORE any frame moves. On failure: close, record nothing.
+        let verified = match run_attestation(
+            &connection,
+            true,
+            self.local_endpoint_id,
+            &self.attestation_signer,
+            &self.verified_bindings,
+        )
+        .await
+        {
+            Ok(identity) => identity,
+            Err(error) => {
+                connection.close(0u32.into(), b"attestation failed");
+                return Err(error);
+            }
+        };
+
+        // The attested identity MUST be who we meant to call.
+        if verified != expected {
+            connection.close(0u32.into(), b"identity mismatch");
+            lock(&self.verified_bindings).forget_endpoint(endpoint_id);
+            return Err(TransportError::MediaIdentityMismatch);
+        }
+
+        // Cache the connection keyed by recipient identity. Replacing an existing
+        // one (a reconnect re-attests) closes the old.
+        let replaced = lock(&self.media_connections).insert(
+            expected,
+            MediaConn {
+                connection,
+                endpoint_id,
+                inflight: VecDeque::new(),
+            },
+        );
+        if let Some(old) = replaced {
+            old.connection.close(0u32.into(), b"reconnect");
+        }
+        Ok(())
+    }
+
+    /// Send one opaque (already-encrypted) media frame to `to` over its attested
+    /// connection: open one unidirectional stream, write the WHOLE frame, finish.
+    ///
+    /// Fire-and-forget — we do NOT await remote delivery (real-time). The whole
+    /// frame rides one stream, so there is no MTU fragmentation. In-flight streams
+    /// are bounded per peer ([`MEDIA_MAX_INFLIGHT_STREAMS`]): when the cap is
+    /// exceeded the OLDEST stream is reset (crude FIFO backpressure; that frame may
+    /// be lost). Errors with [`TransportError::NoMediaConnection`] if `to` has no
+    /// attested connection, or [`TransportError::MediaFrameTooLarge`] if the frame
+    /// exceeds [`MAX_MEDIA_FRAME_BYTES`].
+    pub async fn send_media_frame(
+        &self,
+        to: IdentityId,
+        frame: Vec<u8>,
+    ) -> Result<(), TransportError> {
+        if frame.len() > MAX_MEDIA_FRAME_BYTES {
+            return Err(TransportError::MediaFrameTooLarge);
+        }
+        // Resolve the cached connection, cloning the handle out so we never hold the
+        // lock across an await.
+        let connection = lock(&self.media_connections)
+            .get(&to)
+            .map(|conn| conn.connection.clone())
+            .ok_or(TransportError::NoMediaConnection)?;
+
+        let mut stream = connection
+            .open_uni()
+            .await
+            .map_err(|e| TransportError::Connect(Box::new(e)))?;
+        stream
+            .write_all(&frame)
+            .await
+            .map_err(|e| TransportError::Connect(Box::new(e)))?;
+        stream
+            .finish()
+            .map_err(|e| TransportError::Connect(Box::new(e)))?;
+
+        // Retain this stream and trim the oldest beyond the cap (bounded in-flight).
+        let mut conns = lock(&self.media_connections);
+        if let Some(conn) = conns.get_mut(&to) {
+            conn.inflight.push_back(stream);
+            while conn.inflight.len() > MEDIA_MAX_INFLIGHT_STREAMS {
+                if let Some(mut old) = conn.inflight.pop_front() {
+                    let _ = old.reset(0u32.into());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Take the single aggregate stream of inbound media frames, each tagged with
+    /// the AUTHENTICATED sender identity (see [`MediaInbound`]).
+    ///
+    /// Single-consumer, exactly like [`Transport::subscribe`]: handed out once; a
+    /// second call returns an already-closed receiver rather than panicking.
+    pub fn subscribe_media(&self) -> mpsc::Receiver<MediaInbound> {
+        match lock(&self.media_inbox_rx).take() {
+            Some(receiver) => receiver,
+            None => {
+                let (_closed, receiver) = mpsc::channel(1);
+                receiver
+            }
+        }
+    }
+
+    /// Tear down the attested media connection to `to`: close it and forget its
+    /// binding. The peer's accept loop ends cleanly when the connection closes.
+    /// Subsequent [`Self::send_media_frame`] to `to` returns
+    /// [`TransportError::NoMediaConnection`]. Idempotent.
+    pub async fn disconnect_media(&self, to: IdentityId) {
+        let removed = lock(&self.media_connections).remove(&to);
+        if let Some(conn) = removed {
+            conn.connection.close(0u32.into(), b"disconnect");
+            lock(&self.verified_bindings).forget_endpoint(conn.endpoint_id);
+        }
+    }
+
+    /// Test-only: number of retained in-flight media send streams to `to` (the
+    /// bounded-backpressure invariant). Reachable from the in-crate test module.
+    #[cfg(test)]
+    pub(crate) fn media_inflight_len(&self, to: &IdentityId) -> usize {
+        lock(&self.media_connections)
+            .get(to)
+            .map(|conn| conn.inflight.len())
+            .unwrap_or(0)
+    }
+
+    /// Gracefully tear the transport down: stop the accept loop and close the
+    /// endpoint. Idempotent — safe to call more than once.
+    pub async fn shutdown(&self) {
+        let _ = self.router.shutdown().await;
+        self.endpoint.close().await;
+    }
+}
+
+impl Transport for IrohTransport {
+    fn broadcast(
+        &self,
+        channel: &ChannelId,
+        frame: Vec<u8>,
+    ) -> impl Future<Output = Result<(), TransportError>> + Send {
+        // Resolve the sender synchronously so we never hold the lock across an
+        // await, and so the returned future owns everything it needs (Send).
+        let channel = channel.clone();
+        let sender = lock(&self.channels)
+            .get(&channel)
+            .map(|state| state.sender.clone());
+        async move {
+            let sender = sender.ok_or(TransportError::NotJoined(channel))?;
+            sender
+                .broadcast(Bytes::from(frame))
+                .await
+                .map_err(|e| TransportError::Gossip(Box::new(e)))?;
+            Ok(())
+        }
+    }
+
+    fn subscribe(&self) -> mpsc::Receiver<IncomingFrame> {
+        match lock(&self.inbound_rx).take() {
+            Some(receiver) => receiver,
+            None => {
+                // Already taken: return an immediately-closed receiver rather
+                // than panicking. Single-consumer is documented on the trait.
+                let (_closed, receiver) = mpsc::channel(1);
+                receiver
+            }
+        }
+    }
+}

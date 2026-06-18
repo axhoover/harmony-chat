@@ -1,0 +1,138 @@
+//! Messages, their content, and the MLS application-frame payload.
+
+use serde::{Deserialize, Serialize};
+
+use crate::{hex_short, FileRef, ProfileRecord};
+
+/// A logical send time. We do NOT trust wall-clock ordering across peers:
+/// `logical` (a Lamport timestamp from `harmony-ordering`) is the authority,
+/// `wall_clock_ms` is for display only.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct SendTime {
+    pub logical: u64,
+    pub wall_clock_ms: u64,
+}
+
+/// Application-level message content, before encryption.
+///
+/// `Call` rides the SAME ordered, encrypted message rail as chat so call presence
+/// propagates (online + store-and-forward) without a separate plane: each peer folds
+/// the [`CallEvent`] stream to derive who is in a channel's call and to render the
+/// grey "started a call" / "Call ended" status lines.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum Content {
+    Text(String),
+    /// A file attachment: only this METADATA ([`FileRef`]) travels on the wire (and
+    /// is logged); the bytes move out of band via an explicit, on-demand blob fetch
+    /// keyed by [`FileRef::hash`] — exactly like an avatar.
+    File(FileRef),
+    /// A voice-call presence signal (the author joined or left the channel's call).
+    /// MUST stay the LAST variant: the postcard variant index is part of the
+    /// content-addressed [`MessageId`] and of stored rows, so `Text`=0 / `File`=1
+    /// can never be renumbered.
+    Call(CallEvent),
+}
+
+/// A voice-call presence transition, carried in a [`Content::Call`] message. The
+/// author is the [`Message`] author, so "X started a call" needs no extra field.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub enum CallEvent {
+    /// The author joined (or opened) the channel's call.
+    Join,
+    /// The author left the channel's call.
+    Leave,
+}
+
+/// A message as it lives in the local log, after decryption.
+///
+/// `lifetime_ms` is the author-chosen auto-deletion window (disappearing
+/// messages): `None` means keep forever, `Some(ms)` means every peer deletes this
+/// message once `ms` have elapsed since [`SendTime::wall_clock_ms`]. It is NOT part
+/// of the content-addressed [`MessageId`] (which hashes only author/channel/logical
+/// /content), so a message's identity does not depend on its lifetime; only its
+/// author can send it (author == MLS sender), so no one else can re-stamp it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Message {
+    pub id: MessageId,
+    pub channel: crate::ChannelId,
+    pub author: crate::IdentityId,
+    pub time: SendTime,
+    pub content: Content,
+    /// Auto-deletion window in ms since [`SendTime::wall_clock_ms`]; `None` = keep
+    /// forever. MUST stay the LAST field so its postcard encoding only appends to
+    /// the pre-lifetime layout (see the store's legacy-decode migration).
+    pub lifetime_ms: Option<u64>,
+}
+
+impl Message {
+    /// The wall-clock ms at which this message auto-deletes, or `None` if it is
+    /// kept forever. Saturating so a huge lifetime never overflows.
+    pub fn expires_at(&self) -> Option<u64> {
+        self.lifetime_ms
+            .map(|ms| self.time.wall_clock_ms.saturating_add(ms))
+    }
+
+    /// Whether this message's auto-deletion window has elapsed by `now_ms`. A
+    /// `None` (forever) lifetime never expires. Expiry is evaluated against each
+    /// peer's own clock using the author's stamp + lifetime; clock skew shifts it
+    /// by the skew, negligible at the hour/day/year granularity this feature uses.
+    pub fn is_expired(&self, now_ms: u64) -> bool {
+        matches!(self.expires_at(), Some(at) if now_ms >= at)
+    }
+}
+
+/// Content-addressed message id (e.g. BLAKE3 of the canonical encoding).
+#[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct MessageId(pub [u8; 32]);
+
+impl core::fmt::Debug for MessageId {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "MessageId({})", hex_short(&self.0))
+    }
+}
+
+/// What an MLS *application* frame carries, once decrypted.
+///
+/// An app frame carries one `AppPayload`, of which chat is the first variant and
+/// self-verifying signed records (a [`ProfileRecord`]) plus ephemeral presence are
+/// the rest. The encrypted-and-framed wire form is owned by `harmony-engine` (which
+/// versions it with a leading format byte so new variants can be added without
+/// breaking old peers); this type is just the in-memory shape that gets
+/// (de)serialized. Only chat is logged; a [`ProfileRecord`] updates the profile
+/// cache and presence drives the online indicator.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum AppPayload {
+    /// A chat message (the existing path): logged and surfaced to the UI.
+    Chat(Message),
+    /// A self-verifying profile announcement (last-writer-wins, signed by the
+    /// announcing identity). Updates the profile cache; never logged as chat.
+    Profile(ProfileRecord),
+    /// An ephemeral presence heartbeat (see [`PresenceBeat`]). Drives the
+    /// per-member online/offline indicator. NEVER logged and NEVER buffered for
+    /// store-and-forward — presence is meaningless once stale.
+    Presence(PresenceBeat),
+}
+
+/// An ephemeral presence heartbeat one member broadcasts on a channel: "I am
+/// online" (sent periodically) or "I am going offline" (a best-effort goodbye on
+/// a clean quit/logout). It rides the MLS app rail like chat, so it is
+/// authenticated to its sender (no separate identity↔transport mapping needed)
+/// and confidential to the channel membership — but, unlike chat, it is NEVER
+/// written to the message log and NEVER observed by the store-and-forward relay.
+///
+/// Liveness is also inferred from ABSENCE: a member whose last beat is older than
+/// the receiver's freshness window is treated as offline even without a goodbye.
+///
+/// NOTE (cost): because this rides the MLS application ratchet, every beat consumes
+/// one of the sender's application generations. A peer offline long enough to miss
+/// very many of a chatty sender's beats may exceed OpenMLS's forward-ratchet window
+/// when later catching up that sender's chat (see DEFERRED.md).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PresenceBeat {
+    /// Whether the sender is online. `false` is the best-effort goodbye.
+    pub online: bool,
+    /// The sender's wall-clock millis when it emitted the beat. A presence-ONLY
+    /// ordering tiebreak (so a late-arriving older beat cannot override a newer
+    /// state); never a message-ordering authority.
+    pub sent_ms: u64,
+}

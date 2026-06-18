@@ -1,0 +1,580 @@
+//! The active-membership types: a [`PendingMember`] (pre-join key material) and a
+//! [`ChannelGroup`] (one live MLS group == one channel), plus the inbound-frame
+//! classification ([`Incoming`] / [`FrameMeta`]).
+
+use harmony_core_types::{ChannelId, IdentityId};
+use openmls::prelude::tls_codec::{Deserialize as _, Serialize as _};
+use openmls::prelude::{
+    ContentType, GroupId, KeyPackage, LeafNodeIndex, LeafNodeParameters, MlsGroup,
+    MlsGroupCreateConfig, MlsGroupJoinConfig, MlsMessageBodyIn, MlsMessageIn, MlsMessageOut,
+    OpenMlsProvider, ProcessedMessageContent, ProtocolMessage, ProtocolVersion, StagedWelcome,
+    Welcome, PURE_PLAINTEXT_WIRE_FORMAT_POLICY,
+};
+use openmls_basic_credential::SignatureKeyPair;
+use openmls_rust_crypto::OpenMlsRustCrypto;
+use zeroize::Zeroizing;
+
+use crate::error::{classify_process_error, CryptoError};
+use crate::wire::{credential_with_key, decode_kv, encode_kv, identity_from_credential};
+use crate::CIPHERSUITE;
+
+/// The result of feeding one inbound frame to [`ChannelGroup::process_incoming`].
+///
+/// Every variant carries the MLS-**authenticated** originator's [`IdentityId`]
+/// (the `sender` / `committer`): the harmony identity in the signer's
+/// BasicCredential, verified by MLS during processing. This is NOT the transport
+/// neighbor that relayed the frame — it is the cryptographic author. The engine
+/// uses it to (a) set the store-and-forward `observe` origin to the true
+/// originator and (b) reject an application [`harmony_core_types::Message`] whose
+/// self-declared `author` does not match the authenticated `sender`.
+#[derive(Debug)]
+pub enum Incoming {
+    /// A decrypted application payload, ready to hand to the engine, plus the
+    /// MLS-authenticated `sender` that produced it.
+    Application {
+        plaintext: Vec<u8>,
+        /// The authenticated originator (BasicCredential identity == IdentityId).
+        sender: IdentityId,
+    },
+    /// A handshake (Commit) was applied and group membership/state changed, plus
+    /// the MLS-authenticated `committer` whose Commit was applied.
+    MembershipChanged {
+        /// The authenticated committer (BasicCredential identity == IdentityId).
+        committer: IdentityId,
+    },
+    /// A foreign Commit arrived for the SAME epoch while our OWN Commit is still
+    /// pending: a concurrent-commit collision. We do NOT apply the foreign Commit
+    /// (state is left intact at the base epoch) and instead hand the resolution
+    /// layer (`harmony-relay`) the foreign Commit's exact wire bytes so it can run
+    /// the tie-break and decide which Commit wins.
+    ///
+    /// `foreign_commit` is the verbatim inbound frame, suitable to feed straight
+    /// back into [`ChannelGroup::process_incoming`] once our pending commit has
+    /// been discarded (if the resolver decides the foreign Commit won). It is
+    /// byte-identical on every peer, so every peer converges on the same winner.
+    ///
+    /// Distinct from [`CryptoError::CommitConflict`], which is reserved for a
+    /// *stale* / wrong-epoch Commit (one with NO local pending commit to contend).
+    Conflict {
+        foreign_commit: Vec<u8>,
+        /// The authenticated committer of the foreign (competing) Commit.
+        committer: IdentityId,
+    },
+}
+
+/// Cleartext framing metadata read from an inbound MLS frame WITHOUT decrypting
+/// it or touching group state.
+///
+/// Every MLS message carries its sender epoch and content type in the CLEARTEXT
+/// framing header (RFC 9420 §6). [`frame_meta`] deserializes just that header. The
+/// engine uses it to tell a "we are BEHIND" frame (epoch ahead of ours -> trigger
+/// catch-up) from a genuinely STALE one (epoch behind ours -> drop) BEFORE it
+/// commits to a full [`ChannelGroup::process_incoming`], so a peer stranded on an
+/// old epoch can recover instead of silently dropping every undecryptable frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameMeta {
+    /// The frame's sender epoch (the group epoch it was produced at). For a commit
+    /// this is the epoch it advances FROM (apply it at this epoch -> epoch + 1).
+    pub epoch: u64,
+    /// Whether this frame is a handshake Commit (advances the epoch) rather than
+    /// an application message or a bare proposal.
+    pub is_commit: bool,
+}
+
+/// Read an inbound frame's [`FrameMeta`] (epoch + commit-ness) from its cleartext
+/// framing header, without decrypting the payload or mutating any group state.
+///
+/// Returns an error for bytes that are not a deserializable channel
+/// [`ProtocolMessage`] (e.g. a Welcome / KeyPackage, which never ride a channel
+/// broadcast). The caller treats that as "cannot pre-classify" and falls back to
+/// the full [`ChannelGroup::process_incoming`].
+pub fn frame_meta(frame: &[u8]) -> Result<FrameMeta, CryptoError> {
+    let message = MlsMessageIn::tls_deserialize_exact(frame).map_err(CryptoError::mls)?;
+    let protocol: ProtocolMessage = message
+        .try_into_protocol_message()
+        .map_err(CryptoError::mls)?;
+    Ok(FrameMeta {
+        epoch: protocol.epoch().as_u64(),
+        is_commit: matches!(protocol.content_type(), ContentType::Commit),
+    })
+}
+
+/// Local key material for a member who has not yet joined a channel.
+///
+/// In MLS a client publishes a KeyPackage *before* any group exists for it, and
+/// the KeyPackage's private keys are stored in the provider that must later
+/// process the Welcome. So "publish a key package" and "join from a welcome" live
+/// here rather than on [`ChannelGroup`] (which represents an *active* membership).
+/// [`PendingMember::join_from_welcome`] consumes this and yields a live
+/// [`ChannelGroup`] backed by the same provider.
+pub struct PendingMember {
+    channel: ChannelId,
+    provider: OpenMlsRustCrypto,
+}
+
+impl PendingMember {
+    /// Create local key material for joining `channel`.
+    pub fn new(channel: &ChannelId) -> Self {
+        Self {
+            channel: channel.clone(),
+            provider: OpenMlsRustCrypto::default(),
+        }
+    }
+
+    /// Generate and publish a KeyPackage so others can add us to the channel.
+    ///
+    /// Returns opaque serialized bytes (a TLS-serialized `MlsMessage`). The
+    /// corresponding private keys are retained in this `PendingMember`'s provider
+    /// for a later [`Self::join_from_welcome`].
+    pub fn publish_key_package(
+        &self,
+        signer: &SignatureKeyPair,
+        identity: &IdentityId,
+    ) -> Result<Vec<u8>, CryptoError> {
+        let bundle = KeyPackage::builder()
+            .build(
+                CIPHERSUITE,
+                &self.provider,
+                signer,
+                credential_with_key(signer, identity),
+            )
+            .map_err(CryptoError::mls)?;
+        // Wrap in an `MlsMessage` so it deserializes symmetrically with the
+        // other frames crossing the boundary.
+        MlsMessageOut::from(bundle.key_package().clone())
+            .tls_serialize_detached()
+            .map_err(CryptoError::mls)
+    }
+
+    /// Join the channel from a Welcome produced by [`ChannelGroup::add_member`].
+    ///
+    /// Consumes `self`; the resulting [`ChannelGroup`] reuses this member's
+    /// provider (which holds the KeyPackage private keys needed to decrypt the
+    /// Welcome).
+    pub fn join_from_welcome(self, welcome_bytes: &[u8]) -> Result<ChannelGroup, CryptoError> {
+        let welcome: Welcome = match MlsMessageIn::tls_deserialize_exact(welcome_bytes)
+            .map_err(CryptoError::mls)?
+            .extract()
+        {
+            MlsMessageBodyIn::Welcome(w) => w,
+            _ => return Err(CryptoError::Mls("expected a Welcome message".into())),
+        };
+        let staged = StagedWelcome::new_from_welcome(
+            &self.provider,
+            &join_config(),
+            welcome,
+            // Ratchet tree travels inside the Welcome (use_ratchet_tree_extension).
+            None,
+        )
+        .map_err(CryptoError::mls)?;
+        let group = staged
+            .into_group(&self.provider)
+            .map_err(CryptoError::mls)?;
+        Ok(ChannelGroup {
+            channel: self.channel,
+            group,
+            provider: self.provider,
+        })
+    }
+}
+
+/// A single MLS group corresponding to one public channel: an active membership.
+pub struct ChannelGroup {
+    channel: ChannelId,
+    group: MlsGroup,
+    provider: OpenMlsRustCrypto,
+}
+
+impl ChannelGroup {
+    /// Create a brand-new channel (MLS group) with us as the sole member.
+    ///
+    /// The group id is derived from the [`ChannelId`] so every peer that talks
+    /// about the same channel agrees on the same MLS group id.
+    pub fn create(
+        channel: &ChannelId,
+        signer: &SignatureKeyPair,
+        identity: &IdentityId,
+    ) -> Result<Self, CryptoError> {
+        let provider = OpenMlsRustCrypto::default();
+        let group = MlsGroup::new_with_group_id(
+            &provider,
+            signer,
+            &create_config(),
+            GroupId::from_slice(channel.0.as_bytes()),
+            credential_with_key(signer, identity),
+        )
+        .map_err(CryptoError::mls)?;
+        Ok(Self {
+            channel: channel.clone(),
+            group,
+            provider,
+        })
+    }
+
+    /// The channel this group serves.
+    pub fn channel(&self) -> &ChannelId {
+        &self.channel
+    }
+
+    /// Current MLS epoch. Tests and the ordering layer use this to confirm two
+    /// members are in lock-step.
+    pub fn epoch(&self) -> u64 {
+        self.group.epoch().as_u64()
+    }
+
+    // === Media-plane key bridge (RFC 9420 §8.5 exporter + membership indices) ===
+    //
+    // These additive accessors expose the MLS exporter and membership layout as
+    // OPAQUE values so `harmony-media-keys` can derive the SFrame `base_key`
+    // (RFC 9605 §5.2) and the §5.2 KID structure WITHOUT any OpenMLS type crossing
+    // the crate boundary. This crate stays SFrame-agnostic: it knows nothing of
+    // SFrame labels, KIDs, or cipher suites — the caller owns the meaning of
+    // `label`/`context`/`length`.
+
+    /// The RFC 9420 §8.5 MLS exporter for the CURRENT epoch.
+    ///
+    /// `label`/`context`/`length` are passed straight through to OpenMLS's
+    /// `MlsGroup::export_secret`; their meaning is the caller's (e.g.
+    /// `harmony-media-keys` passes the SFrame "SFrame 1.0 Base Key" label). We
+    /// accept a `&[u8]` label (rejecting non-UTF-8 rather than panicking) and
+    /// return the bytes wrapped in [`Zeroizing`] so exported key material is wiped
+    /// on drop. A non-UTF-8 `label`, a `length` OpenMLS rejects, or an inactive
+    /// group all surface as a typed [`CryptoError`].
+    pub fn export_secret(
+        &self,
+        label: &[u8],
+        context: &[u8],
+        length: usize,
+    ) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
+        let label = core::str::from_utf8(label)
+            .map_err(|_| CryptoError::Mls("export_secret label is not valid UTF-8".into()))?;
+        let secret = self
+            .group
+            .export_secret(self.provider.crypto(), label, context, length)
+            .map_err(CryptoError::mls)?;
+        Ok(Zeroizing::new(secret))
+    }
+
+    /// The full MLS epoch as a `u64` (same value as [`Self::epoch`]; named to
+    /// match the media-plane bridge's `current_epoch` vocabulary).
+    pub fn current_epoch(&self) -> u64 {
+        self.group.epoch().as_u64()
+    }
+
+    /// Our own leaf index in the ratchet tree, as a plain `u32` (no MLS type).
+    /// Combined with [`Self::current_epoch`] and [`Self::group_size`] this is the
+    /// input to the RFC 9605 §5.2 SFrame KID structure.
+    pub fn own_leaf_index(&self) -> u32 {
+        self.group.own_leaf_index().u32()
+    }
+
+    /// The leaf index of `id` (its BasicCredential is in the ratchet tree), as a
+    /// plain `u32`, or `None` if `id` is not a current member.
+    pub fn leaf_index_of(&self, id: &IdentityId) -> Option<u32> {
+        self.leaf_node_index_of(id).map(|i| i.u32())
+    }
+
+    /// The number of current members (always `>= 1` for a group we belong to).
+    /// The §5.2 KID structure sizes its sender-index field from this.
+    pub fn group_size(&self) -> u32 {
+        self.group.members().count() as u32
+    }
+
+    /// Whether `identity` is currently a member of this group (its BasicCredential
+    /// appears in the ratchet tree).
+    ///
+    /// The engine uses this to tell a RECONNECTING member apart from a NEW joiner:
+    /// re-adding an existing member fails MLS's duplicate-signature-key check, so
+    /// the add must be skipped for one that is already present.
+    pub fn is_member(&self, identity: &IdentityId) -> bool {
+        self.leaf_node_index_of(identity).is_some()
+    }
+
+    /// The current roster: the harmony [`IdentityId`] of every active member, read
+    /// from the ratchet tree. Returned as plain identities (no MLS types) so a
+    /// non-crypto layer can consume it without depending on OpenMLS. A member whose
+    /// credential is not one of ours (not 32 bytes) is skipped, not a panic.
+    pub fn members(&self) -> Vec<IdentityId> {
+        self.group
+            .members()
+            .filter_map(|m| identity_from_credential(&m.credential).ok())
+            .collect()
+    }
+
+    /// Add a member from their published KeyPackage bytes.
+    ///
+    /// Like [`Self::self_update`], this stages a *pending* Commit and does NOT
+    /// merge it: a membership Commit advances the epoch and therefore races against
+    /// every other Commit in the same epoch. The committer applies it only once the
+    /// resolution layer confirms it won its epoch (via [`Self::merge_pending`]); if
+    /// it loses, [`Self::discard_pending_commit`] rolls it back. Returns
+    /// `(commit_bytes, welcome_bytes)` to broadcast: the Commit to existing members,
+    /// the Welcome to the new member.
+    ///
+    /// The returned Welcome already describes the post-Commit (new) epoch, so it
+    /// stays valid whether or not we later merge — send it to the new member only
+    /// after this Commit has won and been merged.
+    pub fn add_member(
+        &mut self,
+        signer: &SignatureKeyPair,
+        key_package_bytes: &[u8],
+    ) -> Result<(Vec<u8>, Vec<u8>), CryptoError> {
+        let key_package = match MlsMessageIn::tls_deserialize_exact(key_package_bytes)
+            .map_err(CryptoError::mls)?
+            .extract()
+        {
+            MlsMessageBodyIn::KeyPackage(kp) => kp
+                .validate(self.provider.crypto(), ProtocolVersion::Mls10)
+                .map_err(CryptoError::mls)?,
+            _ => return Err(CryptoError::Mls("expected a KeyPackage message".into())),
+        };
+
+        let (commit, welcome, _group_info) = self
+            .group
+            .add_members(&self.provider, signer, core::slice::from_ref(&key_package))
+            .map_err(CryptoError::mls)?;
+
+        let commit_bytes = commit.tls_serialize_detached().map_err(CryptoError::mls)?;
+        let welcome_bytes = welcome.tls_serialize_detached().map_err(CryptoError::mls)?;
+        Ok((commit_bytes, welcome_bytes))
+    }
+
+    /// Remove a member identified by their harmony [`IdentityId`].
+    ///
+    /// Like [`Self::add_member`], this stages a *pending* Commit and does NOT merge
+    /// it — a removal advances the epoch and races against concurrent Commits.
+    /// Apply it with [`Self::merge_pending`] once it has won, or roll it back with
+    /// [`Self::discard_pending_commit`] if it lost. Returns the Commit bytes.
+    pub fn remove_member(
+        &mut self,
+        signer: &SignatureKeyPair,
+        identity: &IdentityId,
+    ) -> Result<Vec<u8>, CryptoError> {
+        let index = self
+            .leaf_node_index_of(identity)
+            .ok_or_else(|| CryptoError::NotAMember(self.channel.clone()))?;
+        let (commit, _welcome, _group_info) = self
+            .group
+            .remove_members(&self.provider, signer, &[index])
+            .map_err(CryptoError::mls)?;
+        commit.tls_serialize_detached().map_err(CryptoError::mls)
+    }
+
+    /// Rotate our own leaf key (a self-update Commit).
+    ///
+    /// Unlike add/remove, this stages a *pending* commit and does NOT merge it: a
+    /// self-update is the canonical way concurrent commits collide, and the
+    /// committer should only apply it once the ordering layer confirms it won the
+    /// epoch (via [`Self::merge_pending`]). Returns the Commit to broadcast.
+    pub fn self_update(&mut self, signer: &SignatureKeyPair) -> Result<Vec<u8>, CryptoError> {
+        let bundle = self
+            .group
+            .self_update(&self.provider, signer, LeafNodeParameters::default())
+            .map_err(CryptoError::mls)?;
+        bundle
+            .into_commit()
+            .tls_serialize_detached()
+            .map_err(CryptoError::mls)
+    }
+
+    /// Apply our own pending Commit (the committer-side counterpart to
+    /// [`Self::process_incoming`]). Call this once the resolution layer confirms
+    /// our staged Commit — a `self_update`, `add_member`, or `remove_member` — won
+    /// its epoch. No-op if nothing is pending.
+    pub fn merge_pending(&mut self) -> Result<(), CryptoError> {
+        self.group
+            .merge_pending_commit(&self.provider)
+            .map_err(CryptoError::mls)
+    }
+
+    /// Whether we currently hold a staged-but-unmerged local Commit.
+    ///
+    /// The resolution layer uses this to know whether a local Commit is in flight
+    /// for the contested epoch (and therefore whether an inbound foreign Commit is
+    /// a concurrent collision vs. a clean apply).
+    pub fn has_pending_commit(&self) -> bool {
+        self.group.pending_commit().is_some()
+    }
+
+    /// Discard our staged local Commit, returning the group to its base-epoch (E)
+    /// state with no pending Commit.
+    ///
+    /// This is the rollback half of conflict resolution: when the resolution layer
+    /// determines our pending Commit LOST its epoch, it discards the Commit (this
+    /// call) and then applies the winning foreign Commit via
+    /// [`Self::process_incoming`]. It rolls back the failed *Commit*, never the
+    /// caller's *intent*. No-op if nothing is pending.
+    pub fn discard_pending_commit(&mut self) -> Result<(), CryptoError> {
+        self.group
+            .clear_pending_commit(self.provider.storage())
+            .map_err(CryptoError::mls)
+    }
+
+    /// Encrypt application bytes for the whole channel. Returns an opaque frame.
+    pub fn encrypt_app(
+        &mut self,
+        signer: &SignatureKeyPair,
+        plaintext: &[u8],
+    ) -> Result<Vec<u8>, CryptoError> {
+        self.group
+            .create_message(&self.provider, signer, plaintext)
+            .map_err(CryptoError::mls)?
+            .tls_serialize_detached()
+            .map_err(CryptoError::mls)
+    }
+
+    /// Process one inbound frame: an application message or a handshake Commit.
+    ///
+    /// Succeeds (applying a Commit, or returning a decrypted payload) only if we
+    /// are a member and our state can absorb it. The two outcomes the resolution
+    /// layer cares about:
+    /// - a foreign Commit for the SAME epoch arrives while our OWN Commit is
+    ///   pending: a concurrent collision. We leave state intact and return
+    ///   [`Incoming::Conflict`] carrying the foreign Commit's wire bytes (NOT an
+    ///   error) so the resolver can run its tie-break.
+    /// - a wrong/old-epoch Commit with NO local pending Commit (a stale replay, or
+    ///   a Commit for an epoch we already passed) -> [`CryptoError::CommitConflict`].
+    ///
+    /// Other typed errors: we were evicted -> [`CryptoError::NotAMember`]; app
+    /// ciphertext we cannot decrypt -> [`CryptoError::DecryptFailed`].
+    pub fn process_incoming(&mut self, frame: &[u8]) -> Result<Incoming, CryptoError> {
+        let message = MlsMessageIn::tls_deserialize_exact(frame).map_err(CryptoError::mls)?;
+        let protocol: ProtocolMessage = message
+            .try_into_protocol_message()
+            .map_err(CryptoError::mls)?;
+
+        // If our own commit is still in flight, a foreign commit at the same epoch
+        // is a concurrent collision: applying it would strand our pending commit.
+        // Detect it before we mutate anything.
+        let had_pending = self.group.pending_commit().is_some();
+
+        let processed = match self.group.process_message(&self.provider, protocol) {
+            Ok(processed) => processed,
+            Err(e) => return Err(classify_process_error(e, &self.channel)),
+        };
+
+        // The MLS-authenticated originator: the BasicCredential identity bytes ARE
+        // the harmony IdentityId. Extract it before `into_content` consumes the
+        // processed message, so every outcome can carry the verified author.
+        let originator = identity_from_credential(processed.credential())?;
+
+        match processed.into_content() {
+            ProcessedMessageContent::ApplicationMessage(app) => Ok(Incoming::Application {
+                plaintext: app.into_bytes(),
+                sender: originator,
+            }),
+            ProcessedMessageContent::StagedCommitMessage(staged) => {
+                if had_pending {
+                    // Our own pending commit would be made stale by merging this
+                    // one: a same-epoch concurrent collision. Don't merge; leave
+                    // state intact at the base epoch and hand the resolution layer
+                    // the foreign commit's exact wire bytes. (We drop `staged`.)
+                    let _ = staged;
+                    return Ok(Incoming::Conflict {
+                        foreign_commit: frame.to_vec(),
+                        committer: originator,
+                    });
+                }
+                self.group
+                    .merge_staged_commit(&self.provider, *staged)
+                    .map_err(CryptoError::mls)?;
+                Ok(Incoming::MembershipChanged {
+                    committer: originator,
+                })
+            }
+            // We only ever emit full Commits; a bare proposal is unexpected. Don't
+            // guess -- surface it.
+            ProcessedMessageContent::ProposalMessage(_)
+            | ProcessedMessageContent::ExternalJoinProposalMessage(_) => Err(CryptoError::Mls(
+                "unexpected standalone proposal (propose-and-commit is the ordering layer's job)"
+                    .into(),
+            )),
+        }
+    }
+
+    /// Serialize this group's *entire* provider storage as one opaque snapshot
+    /// blob, for durable persistence by `harmony-store`.
+    ///
+    /// PERSISTENCE PATH (A): the pinned `openmls_rust_crypto` provider keeps all MLS
+    /// state in an in-memory `MemoryStorage` whose backing `values` map is public;
+    /// we snapshot it verbatim ([`encode_kv`](crate::wire)). `harmony-store` stores
+    /// the bytes durably and NEVER inspects them. Round-trips with [`Self::load_state`].
+    pub fn save_state(&self) -> Result<Vec<u8>, CryptoError> {
+        let values = self
+            .provider
+            .storage()
+            .values
+            .read()
+            .map_err(|_| CryptoError::Mls("provider storage lock poisoned".into()))?;
+        Ok(encode_kv(&values))
+    }
+
+    /// Reconstruct a [`ChannelGroup`] from a snapshot produced by [`Self::save_state`].
+    ///
+    /// Revives a fresh provider's storage from the blob, then re-loads the
+    /// `MlsGroup` by its (channel-derived) group id. After this the group can
+    /// decrypt messages encrypted *before* the snapshot was taken. `channel` must be
+    /// the same channel the snapshot was taken for.
+    ///
+    /// Returns [`CryptoError::NotAMember`] if the snapshot does not contain a
+    /// loadable group for `channel`; framing errors surface as [`CryptoError::Mls`].
+    pub fn load_state(channel: &ChannelId, bytes: &[u8]) -> Result<Self, CryptoError> {
+        let provider = OpenMlsRustCrypto::default();
+        let decoded = decode_kv(bytes)?;
+        {
+            let mut values = provider
+                .storage()
+                .values
+                .write()
+                .map_err(|_| CryptoError::Mls("provider storage lock poisoned".into()))?;
+            *values = decoded;
+        }
+        let group_id = GroupId::from_slice(channel.0.as_bytes());
+        let group = MlsGroup::load(provider.storage(), &group_id)
+            .map_err(CryptoError::mls)?
+            .ok_or_else(|| CryptoError::NotAMember(channel.clone()))?;
+        Ok(Self {
+            channel: channel.clone(),
+            group,
+            provider,
+        })
+    }
+
+    /// Find a member's MLS leaf index by their harmony identity (the BasicCredential
+    /// identity bytes ARE the [`IdentityId`]). Returns the raw OpenMLS
+    /// [`LeafNodeIndex`] for internal use; the public `u32` accessor is
+    /// [`Self::leaf_index_of`].
+    fn leaf_node_index_of(&self, identity: &IdentityId) -> Option<LeafNodeIndex> {
+        self.group.members().find_map(|m| {
+            if m.credential.serialized_content() == identity.0 {
+                Some(m.index)
+            } else {
+                None
+            }
+        })
+    }
+}
+
+/// Group-creation config. Handshake messages are sent as plaintext
+/// (`PURE_PLAINTEXT`) so the ordering layer can read Commit epochs and detect
+/// concurrent commits; application messages are always encrypted regardless.
+/// `use_ratchet_tree_extension` lets joiners reconstruct the tree from the Welcome
+/// alone (no out-of-band transfer).
+///
+/// TODO(privacy): production may prefer encrypted handshakes once the ordering
+/// layer carries epoch metadata out of band.
+fn create_config() -> MlsGroupCreateConfig {
+    MlsGroupCreateConfig::builder()
+        .ciphersuite(CIPHERSUITE)
+        .use_ratchet_tree_extension(true)
+        .wire_format_policy(PURE_PLAINTEXT_WIRE_FORMAT_POLICY)
+        .build()
+}
+
+/// Join config, matching [`create_config`].
+fn join_config() -> MlsGroupJoinConfig {
+    MlsGroupJoinConfig::builder()
+        .use_ratchet_tree_extension(true)
+        .wire_format_policy(PURE_PLAINTEXT_WIRE_FORMAT_POLICY)
+        .build()
+}

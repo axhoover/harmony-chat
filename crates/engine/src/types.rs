@@ -1,0 +1,332 @@
+//! The engine's public surface: the effect step it returns and the events,
+//! key-exchange artifacts, effect lanes, and error type it carries.
+
+use harmony_core_types::{
+    AvatarRef, ChannelId, FileRef, IdentityId, Message, MessageId, ProfileRecord,
+};
+use harmony_crypto::CryptoError;
+use harmony_media_core::{MediaCoreError, OutboundMedia, TrackId};
+use harmony_media_keys::MediaKeysError;
+use harmony_relay::{RelayError, StoreForwardError, WireError};
+use harmony_store::StoreError;
+use thiserror::Error;
+
+/// Effects produced by one engine call: UI events, channel broadcasts, and
+/// addressed key material. The async driver dispatches each lane; tests route
+/// them by hand.
+///
+/// `key_exchange` is the one extension beyond the `{events, outbound}` sketch:
+/// KeyPackages and Welcomes are addressed, out-of-band artifacts (the recipient
+/// is not yet a channel member, so they cannot ride a channel broadcast), and a
+/// Welcome is released only once the add-commit behind it is finalized — so it
+/// must surface as a distinct lane rather than as a UI event or a channel frame.
+#[derive(Debug, Default)]
+pub struct EngineStep {
+    pub events: Vec<EngineEvent>,
+    pub outbound: Vec<Outbound>,
+    pub key_exchange: Vec<KeyExchange>,
+    /// Profile / avatar side effects that ride NEITHER a channel broadcast NOR the
+    /// key-exchange lane: an out-of-channel profile-record pull, a blob fetch, and
+    /// "make our record servable". The runner dispatches each to `harmony-transport`
+    /// (see [`ProfileEffect`]). Empty for every non-profile call.
+    pub profile_io: Vec<ProfileEffect>,
+    /// File-attachment side effects: on-demand blob fetches for a received
+    /// [`Content::File`]. The runner dispatches each to `harmony-transport` (see
+    /// [`FileEffect`]). Empty for every non-file call.
+    pub file_io: Vec<FileEffect>,
+    /// Media-plane datagrams to fan out: one [`OutboundMedia`] per fragment, each
+    /// carrying its recipient [`IdentityId`]s + opaque, already-SFrame-encrypted
+    /// datagram bytes. Produced by [`Engine::send_media`] (and drained by
+    /// [`Engine::tick`] / [`Engine::handle_media_inbound`], though those normally
+    /// emit none). INTENTIONALLY UNCONSUMED by the runner this milestone — the
+    /// datagram-transport carrier that dispatches it is DEFERRED.md. Empty
+    /// for every non-media call.
+    pub media: Vec<OutboundMedia>,
+}
+
+/// An opaque, already-relay-framed frame to broadcast on a channel overlay.
+#[derive(Clone, Debug)]
+pub struct Outbound {
+    pub channel: ChannelId,
+    /// Relay-framed bytes (a `TAG_LIVE` MLS frame or a `TAG_RELAY` control
+    /// message); feed verbatim into a peer's [`Engine::handle_inbound`].
+    pub frame: Vec<u8>,
+    /// The id of the user-visible chat message this frame carries, if any.
+    /// `Some` ONLY for a local [`Engine::send_text`], so the runner can report
+    /// that message's send outcome ([`EngineEvent::MessageSent`] /
+    /// [`EngineEvent::MessageSendFailed`]) back to the UI. `None` for relay,
+    /// commit, profile-announce, and catch-up frames — they carry no single
+    /// message whose "sending…" state the user is watching.
+    pub origin: Option<MessageId>,
+}
+
+impl Outbound {
+    /// A broadcast frame with no user-visible origin message (relay / commit /
+    /// profile-announce / catch-up).
+    pub(crate) fn broadcast(channel: ChannelId, frame: Vec<u8>) -> Self {
+        Self {
+            channel,
+            frame,
+            origin: None,
+        }
+    }
+}
+
+/// Addressed key material that does not ride a channel broadcast.
+#[derive(Clone, Debug)]
+pub enum KeyExchange {
+    /// A KeyPackage we published so a peer can add us to `channel`. The async
+    /// runner advertises it (directory / direct send); a peer feeds `bytes` into
+    /// [`Engine::add_member`].
+    KeyPackage { channel: ChannelId, bytes: Vec<u8> },
+    /// A Welcome inviting a new member to `channel`, released once our add-commit
+    /// finalized. Deliver `bytes` to the invitee's [`Engine::join_from_welcome`].
+    /// We do not surface the invitee id — the crypto layer does not expose it; the
+    /// deliverer knows its target out of band.
+    Welcome { channel: ChannelId, bytes: Vec<u8> },
+}
+
+/// Opaque transport addressing for ONE peer, threaded through the engine without
+/// interpretation. The engine depends on neither iroh nor `harmony-transport`, so
+/// it cannot hold a `PeerAddr`; the runner encodes a `PeerAddr` into these bytes
+/// when it issues a [`Engine::refresh_profile`] and decodes them back when it
+/// handles the matching [`ProfileEffect`]. To the engine they are just bytes it
+/// receives and echoes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeerHint(pub Vec<u8>);
+
+/// Profile / avatar effects: out-of-channel pulls and content-addressed blob I/O
+/// the runner performs against `harmony-transport`. Distinct from [`Outbound`]
+/// (channel broadcast) and [`KeyExchange`] (addressed key material).
+///
+/// CORE INVARIANT: none of these ever carries avatar BYTES. A record carries an
+/// [`AvatarRef`] (hash/size/mime); the bytes move only via [`Self::FetchAvatar`]
+/// -> `fetch_blob`.
+#[derive(Clone, Debug)]
+pub enum ProfileEffect {
+    /// Make our latest signed record answerable to profile pulls. The runner
+    /// registers `record` (postcard) under our [`IdentityId`] on the transport's
+    /// profile responder. Re-emitted whenever our profile changes.
+    PublishOwnProfileRecord { record: ProfileRecord },
+    /// Pull `identity`'s latest record directly from `peer`. The runner fetches the
+    /// opaque record bytes and feeds them into [`Engine::on_profile_record_received`].
+    RequestProfileRecord {
+        identity: IdentityId,
+        peer: PeerHint,
+    },
+    /// Fetch the avatar bytes referenced by `avatar` from `provider`. The runner
+    /// calls `fetch_blob` and feeds the result into [`Engine::on_avatar_fetched`]
+    /// or [`Engine::on_avatar_fetch_failed`].
+    FetchAvatar {
+        provider: PeerHint,
+        avatar: AvatarRef,
+    },
+}
+
+/// File-attachment effects: on-demand blob fetches the runner performs against
+/// `harmony-transport`. Distinct from [`ProfileEffect`] only so the file path is
+/// self-contained. CORE INVARIANT (as for avatars): the file BYTES never propagate;
+/// they move only via this fetch, keyed by [`FileRef::hash`].
+#[derive(Clone, Debug)]
+pub enum FileEffect {
+    /// Fetch the file bytes referenced by `file` from `provider`. The runner calls
+    /// `fetch_file` and feeds the result into [`Engine::on_file_fetched`] or
+    /// [`Engine::on_file_fetch_failed`].
+    FetchFile { provider: PeerHint, file: FileRef },
+}
+
+/// Events the engine surfaces up to the UI.
+#[derive(Debug)]
+pub enum EngineEvent {
+    /// A decrypted, author-verified message was appended to the log (a peer's
+    /// message OR our own local echo).
+    MessageReceived(Message),
+    /// One of OUR messages was handed to a LIVE channel overlay (broadcast with at
+    /// least one connected neighbour). Emitted by the RUNNER, not the engine core —
+    /// only the transport shell knows whether a frame reached the overlay. Lets the
+    /// UI clear a message's "sending…" state. NOT a delivery/read receipt: gossip is
+    /// best-effort and there is no per-message ack (see DEFERRED.md).
+    MessageSent {
+        channel: ChannelId,
+        message: MessageId,
+    },
+    /// One of OUR messages could NOT be put on a live overlay (no connected peer
+    /// within the send window, or the broadcast errored). RUNNER-emitted. The UI
+    /// marks it failed and offers resend/delete; the runner retains the frame so a
+    /// resend re-broadcasts the SAME bytes (no new MLS generation, no duplicate id).
+    MessageSendFailed {
+        channel: ChannelId,
+        message: MessageId,
+        reason: String,
+    },
+    /// A locally-held message was removed from the durable log (a user discarding a
+    /// failed send). Engine-emitted from [`Engine::delete_message`]; the UI drops it.
+    MessageDeleted {
+        channel: ChannelId,
+        message: MessageId,
+    },
+    /// This client's live connectivity to `channel`'s overlay changed: `connected`
+    /// is true when at least one gossip neighbour is present, false when none are.
+    /// RUNNER-emitted (only the transport shell knows the mesh state); drives the
+    /// per-channel online/offline indicator. NOT per-member presence.
+    ConnectionChanged { channel: ChannelId, connected: bool },
+    /// A specific member's PER-MEMBER presence on `channel` changed: `online` is
+    /// true when we have a fresh heartbeat from them, false when they sent a
+    /// goodbye OR their last beat aged past the freshness window. Engine-emitted
+    /// from an inbound [`PresenceBeat`] (authenticated to `identity` by MLS) or the
+    /// [`Engine::tick`] staleness sweep. Drives the members-sidebar dots. Distinct
+    /// from [`Self::ConnectionChanged`], which is OUR OWN overlay connectivity.
+    PresenceChanged {
+        channel: ChannelId,
+        identity: IdentityId,
+        online: bool,
+    },
+    /// We founded or joined `channel` (it is now active).
+    ChannelJoined(ChannelId),
+    /// We LEFT `channel`: all local state for it (membership, history, relay
+    /// buffers/marks, learned peers) has been purged. A LOCAL action — other
+    /// members are not notified (see `Engine::leave_channel`). The UI drops it.
+    ChannelLeft(ChannelId),
+    /// A foreign membership/self-update commit was applied; membership changed.
+    MembershipChanged { channel: ChannelId },
+    /// A locally-issued commit was finalized (won its epoch / settled uncontested)
+    /// and merged.
+    CommitFinalized { channel: ChannelId },
+    /// A locally-issued commit LOST its epoch and was rolled back. The `intent`
+    /// is returned so the host MAY re-originate it on the new epoch; the engine
+    /// never auto-retries (see CLAUDE.md "rollback != intent").
+    CommitRejected {
+        channel: ChannelId,
+        intent: CommitIntent,
+    },
+    /// An inbound frame's CLEARTEXT epoch is AHEAD of our local epoch: we missed a
+    /// commit and are stranded on a stale epoch. NOT a stale/wrong-epoch drop — the
+    /// engine has flagged this so the host pulls the gap (the runner routes a
+    /// catch-up request over the reliable direct channel). Rate-limited so a burst
+    /// of future-epoch frames does not spam catch-up.
+    BehindDetected {
+        channel: ChannelId,
+        /// The epoch the incoming frame was produced at; we must reach at least it.
+        target_epoch: u64,
+    },
+    /// A frame was authenticated by MLS but its self-declared author did not match
+    /// the authenticated sender; it was dropped (not stored, not buffered).
+    Dropped { channel: ChannelId, reason: String },
+    /// A verified, newer [`ProfileRecord`] for `identity` was accepted into the
+    /// profile cache (last-writer-wins). Carries the display fields so the UI can
+    /// update its name/colour map without re-reading the store. Emitted for our
+    /// OWN profile on [`Engine::set_profile`] too, so the local view stays in sync.
+    ProfileUpdated {
+        identity: IdentityId,
+        display_name: String,
+        color: String,
+        status: String,
+    },
+    /// The avatar bytes referenced by an accepted profile are now available locally
+    /// (fetched and verified: BLAKE3 == ref hash, length == ref size). The UI can
+    /// now render `identity`'s avatar from the blob store by `hash`. Distinct from
+    /// [`Self::ProfileUpdated`], which fires when the RECORD (and its [`AvatarRef`])
+    /// is accepted — the bytes may still be pending a fetch at that point.
+    AvatarUpdated {
+        identity: IdentityId,
+        hash: [u8; 32],
+    },
+    /// The file bytes for `hash` are now available locally (fetched + verified:
+    /// BLAKE3 == the [`FileRef`] hash). The UI can now render/download the
+    /// attachment of any [`Content::File`] message referencing `hash`. The engine
+    /// never holds the bytes — the UI reads them from the blob store by hash.
+    FileAvailable { hash: [u8; 32] },
+    /// A file fetch for `hash` could not be completed (provider unreachable — the
+    /// sender is likely offline — timed out, or the bytes failed verification). A
+    /// SOFT signal: the UI clears the in-flight "downloading" state and offers a
+    /// retry. NOT a hard error; the cached metadata/placeholder is unchanged.
+    FileUnavailable { hash: [u8; 32], reason: String },
+    /// An out-of-band profile-record pull for `identity` could not be fulfilled
+    /// (the provider was unreachable, or held no record). RUNNER-emitted (the
+    /// engine core never originates it): a SOFT signal so a profile card can show a
+    /// "couldn't refresh" affordance while keeping its cached view. NOT a hard
+    /// error — the cached profile is unchanged.
+    ProfileRefreshFailed {
+        identity: IdentityId,
+        reason: String,
+    },
+    /// A decrypted, fully reassembled MEDIA frame from `sender` on `channel` — the
+    /// media-plane analogue of [`Self::MessageReceived`]. `payload` is the opaque
+    /// encoded media (Opus / screen codec) the shell decodes and renders; the engine
+    /// never interprets it. Surfaced by [`Engine::handle_media_inbound`] (a screen
+    /// frame, released immediately) or [`Engine::tick`] (a voice frame whose jitter
+    /// playout instant arrived).
+    MediaFrame {
+        channel: ChannelId,
+        sender: IdentityId,
+        track: TrackId,
+        frame_seq: u32,
+        keyframe: bool,
+        payload: Vec<u8>,
+    },
+    /// A voice gap on `channel` from `sender`: `missing_seq` never arrived before its
+    /// playout instant. The shell MAY run packet-loss concealment for that slot;
+    /// playout continues with later frames. Surfaced from the jitter buffer via
+    /// [`Engine::tick`] / [`Engine::handle_media_inbound`].
+    MediaLoss {
+        channel: ChannelId,
+        sender: IdentityId,
+        track: TrackId,
+        missing_seq: u32,
+    },
+    /// A non-fatal anomaly (a frame for an un-joined channel, a stale commit, an
+    /// undecryptable replayed frame). Surfaced rather than silently swallowed.
+    Warning(String),
+}
+
+/// What a locally-issued, still-pending commit was FOR. Returned in
+/// [`EngineEvent::CommitRejected`] so the host can choose to re-originate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CommitIntent {
+    /// Add the member described by these published KeyPackage bytes.
+    AddMember { key_package: Vec<u8> },
+    /// Remove the member with this identity.
+    RemoveMember { identity: IdentityId },
+    /// Rotate our own leaf key.
+    SelfUpdate,
+}
+
+/// Typed engine errors, wrapping the source errors of every layer it drives.
+#[derive(Debug, Error)]
+pub enum EngineError {
+    #[error("crypto error: {0}")]
+    Crypto(#[from] CryptoError),
+    #[error("persistence error: {0}")]
+    Store(#[from] StoreError),
+    #[error("commit-conflict resolution failed: {0}")]
+    Resolver(#[from] RelayError),
+    #[error("media key bridge error: {0}")]
+    MediaKeys(#[from] MediaKeysError),
+    #[error("media plane error: {0}")]
+    MediaCore(#[from] MediaCoreError),
+    #[error(
+        "media call keys are stale for channel {0:?}: the media epoch lags the MLS \
+         epoch and could not be refreshed; refused to encrypt on a superseded epoch"
+    )]
+    MediaKeysStale(ChannelId),
+    #[error("store-and-forward error: {0}")]
+    StoreForward(#[from] StoreForwardError),
+    #[error("transport frame error: {0}")]
+    Wire(#[from] WireError),
+    #[error("message serialization error: {0}")]
+    Serialization(String),
+    #[error("invalid profile: {0}")]
+    InvalidProfile(String),
+    #[error("invalid file: {0}")]
+    InvalidFile(String),
+    #[error("not joined to channel {0:?}")]
+    NotJoined(ChannelId),
+    #[error("already have channel {0:?}")]
+    AlreadyJoined(ChannelId),
+    #[error("no pending key package for channel {0:?}")]
+    NotJoining(ChannelId),
+    #[error("a commit is already in flight for channel {0:?}; finalize or resolve it first")]
+    CommitInFlight(ChannelId),
+    #[error("engine state inconsistency: {0}")]
+    Inconsistent(&'static str),
+}
