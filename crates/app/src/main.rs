@@ -877,6 +877,13 @@ async fn start_call(mut ui: Ui, channel: &ChannelId) {
     let Some(session) = ui.session.peek().clone() else {
         return;
     };
+    // A call shares the one audio device with the self-test monitor; stop it first so it
+    // cannot echo into the call (defends the case of starting a call without first closing
+    // Settings — the normal close path is already covered by Shell's auto-stop effect).
+    if *ui.self_test.peek() {
+        ui.self_test.set(false);
+        let _ = session.handle.stop_self_test().await;
+    }
     match session.handle.start_call(channel.clone()).await {
         Ok(()) => {
             ui.calls.write().insert(channel.clone());
@@ -1257,6 +1264,26 @@ fn Gate() -> Element {
 #[component]
 fn Shell() -> Element {
     let ui = use_context::<Ui>();
+    // Auto-stop the local audio self-test whenever the user leaves Settings (ANY close
+    // path — this watches `show_settings` rather than a single button). The self-test is
+    // a deliberate local mic->speaker echo; it must not keep running once the audio panel
+    // is gone, or it leaks an echo into a call that shares the one device. Idempotent: the
+    // next run sees `self_test == false` and no-ops, and it never re-triggers itself
+    // (`self_test` is peeked, only `show_settings` is a dependency).
+    use_effect(move || {
+        let mut ui = ui;
+        let open = *ui.show_settings.read();
+        if !open && *ui.self_test.peek() {
+            ui.self_test.set(false);
+            if let Some(session) = ui.session.peek().clone() {
+                spawn(async move {
+                    if let Err(e) = session.handle.stop_self_test().await {
+                        tracing::warn!("auto-stop self-test on settings close failed: {e}");
+                    }
+                });
+            }
+        }
+    });
     let show_settings = *ui.show_settings.read();
     // The members sidebar shows only when viewing a channel (not Settings); the
     // grid collapses its column to zero otherwise (see `.shell` / `.with-members`).
@@ -2602,9 +2629,9 @@ fn SettingsPanel() -> Element {
                                     next.input_device = selected;
                                     apply.call(next);
                                 },
-                                option { value: "", "System default" }
+                                option { value: "", selected: input_value.is_empty(), "System default" }
                                 for name in inputs {
-                                    option { value: "{name}", "{name}" }
+                                    option { value: "{name}", selected: name == input_value, "{name}" }
                                 }
                             }
                         }
@@ -2625,9 +2652,9 @@ fn SettingsPanel() -> Element {
                                     next.output_device = selected;
                                     apply.call(next);
                                 },
-                                option { value: "", "System default" }
+                                option { value: "", selected: output_value.is_empty(), "System default" }
                                 for name in outputs {
-                                    option { value: "{name}", "{name}" }
+                                    option { value: "{name}", selected: name == output_value, "{name}" }
                                 }
                             }
                         }

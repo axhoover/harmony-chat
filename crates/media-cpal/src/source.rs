@@ -310,44 +310,19 @@ fn build_input_stream(
     Ok((stream, info, consumer))
 }
 
-/// Choose an input config we can convert. PREFER 48 kHz (the codec rate — a passthrough,
-/// no resampling) at the fewest channels; otherwise take the device default and let the
-/// runner-thread resampler convert its native rate to 48 kHz.
+/// Choose the input config: the device's NATIVE (default) config. We deliberately do NOT
+/// force 48 kHz — the runner-thread resampler adapts the native rate to 48 kHz, so we never
+/// request a nominal sample-rate CHANGE. Forcing 48 kHz on a device a SECOND process already
+/// holds at another rate (two app instances on one Mac) makes CoreAudio time out ("Sample rate
+/// update timed out"); opening at the native rate shares the device cleanly. An unhandled native
+/// format degrades gracefully via [`build_input_stream`]'s `UnsupportedFormat` arm.
 fn choose_input_config(device: &cpal::Device) -> Result<SupportedStreamConfig, MediaCpalError> {
-    let mut best: Option<SupportedStreamConfig> = None;
-    if let Ok(ranges) = device.supported_input_configs() {
-        for range in ranges {
-            if !handled(range.sample_format()) {
-                continue;
-            }
-            if let Some(cfg) = range.try_with_sample_rate(cpal::SAMPLE_RATE_48K) {
-                let take = match &best {
-                    Some(current) => cfg.channels() < current.channels(),
-                    None => true,
-                };
-                if take {
-                    best = Some(cfg);
-                }
-            }
-        }
-    }
-    if let Some(cfg) = best {
-        return Ok(cfg);
-    }
-    let default = device
+    let config = device
         .default_input_config()
         .map_err(|e| MediaCpalError::Config("input", e.to_string()))?;
     tracing::info!(
-        sample_rate = default.sample_rate(),
-        "input device does not offer 48 kHz; resampling its native rate to 48 kHz"
+        sample_rate = config.sample_rate(),
+        "opening input device at its native rate (resampling to 48 kHz as needed)"
     );
-    Ok(default)
-}
-
-/// Whether we have a conversion for this device sample format.
-fn handled(format: SampleFormat) -> bool {
-    matches!(
-        format,
-        SampleFormat::F32 | SampleFormat::I16 | SampleFormat::U16
-    )
+    Ok(config)
 }
