@@ -107,6 +107,11 @@ cmake + a C/C++ toolchain are preinstalled on the GitHub macOS/Windows runners, 
 libopus is needed there. Linux uses the system `libopus-dev`. If a vendored build ever fails, fix
 the cmake/toolchain discovery — do NOT swap the `opus` crate (pinned `=0.3.1`).
 
+The bundled libopus ships a `CMakeLists.txt` with a pre-3.5 `cmake_minimum_required`, which CMake
+4.x (on the runners + recent Homebrew/winget) hard-errors on. `.cargo/config.toml` sets
+`CMAKE_POLICY_VERSION_MINIMUM = "3.5"` to shim it — needed for ANY macOS/Windows build without a
+system libopus (CI and local), so keep it.
+
 ### Per-OS manual audio checklist (Part D — CI has no devices; a human must run this)
 Real-device audio cannot be CI-verified. After CI is green, a human runs this on the target OS:
 

@@ -1,2 +1,12 @@
 [alias]
 xtask = "run -p xtask --"
+
+[env]
+# The vendored libopus that `audiopus_sys` (via `opus =0.3.1`) compiles when no
+# system libopus is found — i.e. on macOS/Windows — ships a CMakeLists.txt whose
+# `cmake_minimum_required` predates 3.5. CMake 4.x (now on the GitHub runners and
+# recent Homebrew/winget installs) removed that compatibility and hard-errors at
+# configure time. This shim tells CMake to assume a 3.5 policy floor, which is the
+# upstream-blessed workaround. Honored as an env var by CMake; harmless on Linux
+# (system libopus => cmake never runs for opus). Not `force`d, so a local override wins.
+CMAKE_POLICY_VERSION_MINIMUM = "3.5"
