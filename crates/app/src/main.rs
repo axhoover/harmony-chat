@@ -353,15 +353,11 @@ async fn build_session(
     let backend = Arc::new(CpalBackend::new(Arc::clone(&muted), Arc::clone(&devices)));
     // Screen-share capture backend (milestone screen-share): injected only where capture is
     // supported (macOS ScreenCaptureKit in M1); `None` elsewhere disables sharing + hides the
-    // Share control. The shared `share_source` (entire screen / chosen window) is set by the
-    // picker just before a share starts; the backend reads it at share start and the runner
-    // reads the capture's dimensions from it.
-    let share_source = Arc::new(Mutex::new(harmony_screen::ShareSourceId::default()));
+    // Share control. Captures the ENTIRE screen; the runner reads the capture's dimensions
+    // at share start.
     let screen_backend: Option<harmony_runner::DynScreenBackend> = if screen::SCREEN_SHARE_SUPPORTED
     {
-        Some(Arc::new(screen::AppScreenBackend::new(Arc::clone(
-            &share_source,
-        ))))
+        Some(Arc::new(screen::AppScreenBackend))
     } else {
         None
     };
@@ -381,7 +377,6 @@ async fn build_session(
         local_addr,
         muted,
         devices,
-        share_source,
     })
 }
 
@@ -1057,9 +1052,6 @@ fn Shell() -> Element {
         if *ui.modal.read() == Modal::AddChannel {
             AddChannelModal {}
         }
-        if *ui.modal.read() == Modal::ShareScreen {
-            SharePickerModal {}
-        }
         if ui.profile_card.read().is_some() {
             ProfileCardPanel {}
         }
@@ -1312,12 +1304,13 @@ fn CallControls(channel: ChannelId) -> Element {
                 class: "{share_class}",
                 title: "{share_title}",
                 onclick: move |_| {
+                    let ch = ch_share.clone();
                     if sharing {
-                        let ch = ch_share.clone();
                         spawn(async move { stop_screen_share(ui, &ch).await });
                     } else {
-                        // Open the source picker (entire screen / a window); it starts the share.
-                        ui.modal.clone().set(Modal::ShareScreen);
+                        // Share the entire screen directly (first time triggers the macOS
+                        // screen-recording prompt). Per-window selection is deferred.
+                        spawn(async move { start_screen_share(ui, &ch).await });
                     }
                 },
                 "{share_label}"
@@ -3260,60 +3253,6 @@ fn AddChannelModal() -> Element {
                             "Create"
                         }
                     }
-                }
-            }
-        }
-    }
-}
-
-/// The screen-share SOURCE picker (milestone screen-share): a modal listing "Entire Screen"
-/// plus each shareable window, opened when Share is pressed. Picking one publishes the
-/// selection and starts the share on the current channel. macOS-only (the Share control is
-/// hidden elsewhere); enumeration happens once when the modal opens.
-#[component]
-fn SharePickerModal() -> Element {
-    let ui = use_context::<Ui>();
-    let close = move |_| ui.modal.clone().set(Modal::None);
-    // Enumerate the capture sources once when the picker opens (a ScreenCaptureKit call).
-    let sources = use_hook(screen::available_sources);
-    let Some(channel) = ui.selected.read().clone() else {
-        return rsx! {};
-    };
-
-    rsx! {
-        div { class: "modal-scrim", onclick: close,
-            div { class: "modal share-picker", onclick: move |e| e.stop_propagation(),
-                h3 { "Share your screen" }
-                if sources.is_empty() {
-                    div { class: "modal-error",
-                        "No capture sources available. Grant Screen Recording permission in System Settings → Privacy & Security, then reopen this."
-                    }
-                }
-                div { class: "share-source-list",
-                    for source in sources.iter() {
-                        {
-                            let id = source.id;
-                            let ch = channel.clone();
-                            let label = source.label.clone();
-                            let entire = matches!(id, harmony_screen::ShareSourceId::EntireScreen);
-                            rsx! {
-                                button {
-                                    key: "{label}",
-                                    class: "share-source-item",
-                                    onclick: move |_| {
-                                        let ch = ch.clone();
-                                        spawn(async move { start_screen_share(ui, &ch, id).await });
-                                        ui.modal.clone().set(Modal::None);
-                                    },
-                                    span { class: "share-source-icon", { if entire { "🖥" } else { "🪟" } } }
-                                    span { class: "share-source-label", "{label}" }
-                                }
-                            }
-                        }
-                    }
-                }
-                div { class: "modal-actions",
-                    button { class: "btn-ghost", onclick: close, "Cancel" }
                 }
             }
         }

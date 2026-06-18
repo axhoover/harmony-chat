@@ -664,47 +664,6 @@ select:focus {
   margin-left: auto;
 }
 
-/* === Screen-share source picker (milestone screen-share) === */
-.share-source-list {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  max-height: 320px;
-  overflow-y: auto;
-  margin: 8px 0;
-}
-
-.share-source-item {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  width: 100%;
-  text-align: left;
-  font: inherit;
-  font-size: 14px;
-  padding: 8px 10px;
-  border-radius: 8px;
-  border: 1px solid var(--border);
-  background: var(--surface-2, var(--surface));
-  color: var(--text);
-  cursor: pointer;
-}
-
-.share-source-item:hover {
-  border-color: var(--accent, #4c7dff);
-}
-
-.share-source-icon {
-  font-size: 16px;
-  line-height: 1;
-}
-
-.share-source-label {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 .participant-name {
   font-size: 13px;
   font-weight: 500;

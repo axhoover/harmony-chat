@@ -11,7 +11,6 @@ use dioxus::prelude::*;
 use harmony_core_types::{ChannelId, IdentityId, Message, MessageId};
 use harmony_media_cpal::DeviceSelection;
 use harmony_runner::{ProfileView, RunnerHandle};
-use harmony_screen::ShareSourceId;
 use harmony_transport::PeerAddr;
 
 use crate::settings::Settings;
@@ -32,11 +31,6 @@ pub(crate) struct Session {
     /// Settings device dropdowns update it (and persist); the backend reads it at each
     /// call start, so a change applies to the NEXT call (mid-call hot-swap is deferred).
     pub(crate) devices: Arc<Mutex<DeviceSelection>>,
-    /// The shared screen-share source selection (entire screen or a chosen window) wired
-    /// into the screen `AppScreenBackend`. The share picker sets it just before
-    /// `start_screen_share`; the backend reads it at share start. `None` backend (non-macOS)
-    /// ignores it. Mirrors `devices`.
-    pub(crate) share_source: Arc<Mutex<ShareSourceId>>,
 }
 
 /// Which modal overlay (if any) is open.
@@ -44,9 +38,6 @@ pub(crate) struct Session {
 pub(crate) enum Modal {
     None,
     AddChannel,
-    /// The screen-share source picker (milestone screen-share). Operates on the currently
-    /// selected channel; pick a window or the whole screen, then sharing starts.
-    ShareScreen,
 }
 
 /// An open right-click context menu on a channel in the rail: which channel and

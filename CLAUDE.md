@@ -161,9 +161,9 @@ device names will be noisy — see DEFERRED.md).
    screen-recording prompt (System Settings → Privacy & Security → Screen Recording — the
    analogue of the mic TCC gate). Grant it (you may need to relaunch). Until granted, no frames flow.
 2. Two instances in one channel + call (separate `HARMONY_DATA_DIR` each). On instance A press
-   **🖥 Share** → a SOURCE PICKER lists "Entire Screen" + each open window; pick one. A's OWN tile
-   shows a self-PREVIEW of what it's sharing; on B's call view A's tile switches from avatar to a
-   live `<video>` within ~1 s, ~12 fps.
+   **🖥 Share** → it shares the ENTIRE screen (per-window selection is deferred — DEFERRED.md #86).
+   A's OWN tile shows a self-PREVIEW of what it's sharing; on B's call view A's tile switches from
+   avatar to a live `<video>` within ~1 s, ~12 fps.
 3. **Self-feedback:** A's own tile rings (speaking indicator) when A talks — confirms the mic is
    live, even with no remote peer.
 4. **Watcher controls:** on B, hover A's video → **⤢ Expand** blows it up and hides the other
@@ -257,13 +257,14 @@ MUST preserve:
   `mode="sequence"` — the WEBVIEW decodes H.264; nothing in Rust does. Capture is macOS-only (the
   Share control hides elsewhere); the cross-platform `<video>` path means non-macOS peers can still
   VIEW a share. Inter-frame deltas + keyframe-on-loss are M2 (`screen-deltas`, DEFERRED.md).
-  Enhancements layered on M1, all LOCAL: a SOURCE PICKER (entire screen / a chosen window, via
-  `SCContentFilter::with_window`; the selection is shared like the audio device selection); a
-  self-PREVIEW (the runner emits a local `ScreenFrame` for our own segments) + a self mic speaking
-  ring (a per-channel `self_vad` over our captured PCM, kept separate from the remote VAD); and
-  watcher EXPAND (an app-state theater mode — CSS enlarges the focused tile + hides the rest) plus
-  double-click OS fullscreen (JS `requestFullscreen`). A separate-OS-window pop-out, multi-display
-  picking, and desktop-audio capture are deferred (DEFERRED.md items 81/85/86).
+  Enhancements layered on M1, all LOCAL: a self-PREVIEW (the runner emits a local `ScreenFrame`
+  for our own segments) + a self mic speaking ring (a per-channel `self_vad` over our captured PCM,
+  kept separate from the remote VAD); and watcher EXPAND (an app-state theater mode — CSS enlarges
+  the focused tile + hides the rest) plus double-click OS fullscreen (JS `requestFullscreen`).
+  Sharing is ENTIRE-SCREEN: a hand-rolled per-window picker was tried and reverted (closing its
+  modal cancelled the spawned share task — a Dioxus scope footgun), so per-window selection is
+  deferred to the SYSTEM `SCContentSharingPicker`. Separate-OS-window pop-out, multi-display, and
+  desktop-audio capture are also deferred (DEFERRED.md items 81/85/86).
 
 ## Commit-conflict resolver (`harmony-relay`)
 Only COMMITS conflict (add_member / remove_member / self_update each advance the

@@ -230,22 +230,14 @@ pub(crate) async fn end_call(mut ui: Ui, channel: &ChannelId) {
     }
 }
 
-/// Start sharing `source` (entire screen / a chosen window) on `channel` (milestone
-/// screen-share): publish the selection to the shared backend slot, then ask the runner to
+/// Start sharing our ENTIRE SCREEN on `channel` (milestone screen-share): ask the runner to
 /// begin (capture → all-intra H.264 → fMP4 on [`harmony_runner::CALL_SCREEN_TRACK`]). First
 /// capture triggers the macOS screen-recording permission prompt. Mirrors `ui.sharing`.
-pub(crate) async fn start_screen_share(
-    mut ui: Ui,
-    channel: &ChannelId,
-    source: harmony_screen::ShareSourceId,
-) {
+/// (Per-window selection via the system `SCContentSharingPicker` is deferred — DEFERRED.md.)
+pub(crate) async fn start_screen_share(mut ui: Ui, channel: &ChannelId) {
     let Some(session) = ui.session.peek().clone() else {
         return;
     };
-    // Publish the chosen source so the backend captures it at share start.
-    if let Ok(mut sel) = session.share_source.lock() {
-        *sel = source;
-    }
     match session.handle.start_screen_share(channel.clone()).await {
         Ok(()) => {
             ui.sharing.write().insert(channel.clone());

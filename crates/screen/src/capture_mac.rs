@@ -108,15 +108,12 @@ impl MacScreenCapture {
                 (filter, dims.0, dims.1)
             }
         };
-        // SCK scales the source into exactly width x height (BGRA) on the GPU.
-        // `scales_to_fit` keeps the delivered buffer at the configured size so the handler's
-        // copy never has to cope with a surprise size.
+        // SCK scales the source into width x height (BGRA) on the GPU.
         let config = SCStreamConfiguration::new()
             .with_width(width)
             .with_height(height)
             .with_pixel_format(SckPixelFormat::BGRA)
             .with_fps(fps.max(1))
-            .with_scales_to_fit(true)
             .with_shows_cursor(true);
 
         let latest = Arc::new(Mutex::new(None));

@@ -376,16 +376,20 @@ rather than renumbered. Shipped-feature design rationale lives in
     screen (scap-style audio was deliberately avoided for the cpal link conflict); a shared tab's audio
     would need its own path — see item 86.
 86. **Screen-share enhancements: shipped + still-deferred bits.** SHIPPED (M1.5, all macOS / local):
-    a SOURCE PICKER (share the entire screen OR a chosen window via `SCContentFilter::with_window`,
-    `ShareSourceId` selection shared like the audio device selection); a self-PREVIEW (the runner emits a
-    local `ScreenFrame` for our own segments so the sharer sees what they share) + a self mic SPEAKING
-    ring (`self_vad` over our captured PCM, separate from the remote VAD — feedback the mic is live); and
-    watcher EXPAND/THEATER (`focused_share` app-state; CSS enlarges the focused tile + hides the rest)
-    plus double-click OS FULLSCREEN (JS `requestFullscreen`). STILL DEFERRED: **(a)** desktop / system
+    a self-PREVIEW (the runner emits a local `ScreenFrame` for our own segments so the sharer sees what
+    they share) + a self mic SPEAKING ring (`self_vad` over our captured PCM, separate from the remote
+    VAD — feedback the mic is live); and watcher EXPAND/THEATER (`focused_share` app-state; CSS enlarges
+    the focused tile + hides the rest) plus double-click OS FULLSCREEN (JS `requestFullscreen`). STILL
+    DEFERRED: **(a)** PER-WINDOW / per-app selection — `harmony-screen` already has the capture half
+    (`ShareSourceId::Window` + `SCContentFilter::with_window` + `list_sources()`), but a hand-rolled
+    picker MODAL was tried and reverted (closing the modal cancelled the spawned share task — a Dioxus
+    scope footgun; and a bespoke list is clunky vs. the OS UI). Use the SYSTEM `SCContentSharingPicker`
+    (macOS 14+, hover-a-window-and-click) instead, or, if keeping a custom modal, start the share from a
+    PERSISTENT scope (not the modal's) so closing it can't cancel the task. **(b)** desktop / system
     audio — ScreenCaptureKit can capture it (`with_captures_audio`), but ROUTING it into the call needs
     a real cross-cutting change (mix system audio into the outgoing Opus, or a second audio track that is
-    SFrame-keyed + decoded + mixed on the far side); **(b)** a separate-OS-window POP-OUT of the share (a
+    SFrame-keyed + decoded + mixed on the far side); **(c)** a separate-OS-window POP-OUT of the share (a
     second `dioxus-desktop`/wry webview window — non-trivial; in-app expand + true fullscreen cover the
-    core need); **(c)** MULTI-DISPLAY selection in the picker (today "Entire Screen" = the primary
-    display only; window selection is full); **(d)** WINDOW-RESIZE mid-share (the capture/encoder
-    resolution is fixed at share start; resizing the shared window does not re-fit — restart the share).
+    core need); **(d)** MULTI-DISPLAY selection (today "Entire Screen" = the primary display only);
+    **(e)** WINDOW-RESIZE mid-share (the capture/encoder resolution is fixed at share start; resizing the
+    shared window does not re-fit — restart the share).
