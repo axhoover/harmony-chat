@@ -333,15 +333,22 @@ through it as opaque bytes; what remains is the TRANSPORT carrier + the impure s
     mid-rekey straggler drops — #41/#53), and the carrier (#55) + capture/codec (#57) are
     still unbuilt.
 
-57. **Capture / codec / playback impure shell — now the LAST unbuilt media piece.** With the
+57. **Capture / codec / playback impure shell — the VOICE CODEC half is now built.** With the
     carrier (#55) and runner assembly (`runner-media-assembly`) landed, the media plane is
     END-TO-END functional: real SFrame-encrypted frames move engine → attested QUIC stream →
-    engine → event. What remains is the impure capture/codec/playback shell — Opus + a screen
-    codec, mic/screen capture, device selection, and playback — which lives in the runner shell
-    (DEFERRED #43), not the pure cores. The app still logs `MediaFrame`/`MediaLoss` at trace;
-    there is no playback / PLC / call UI yet, and `start_call`/`send_media` carry no real media
-    payload until capture/codec exist (tests drive synthetic payloads). Per-track context
-    allocation (#54) and the on-wire epoch/generation marker (#41/#53) remain too.
+    engine → event. The PURE, OFFLINE part of the shell now exists: the milestone `media-io`
+    crate `harmony-media-io` turns PCM (`&[i16]`) <-> opaque Opus bytes (`Vec<u8>`) via a
+    stateful `VoiceCodec` (`OpusVoiceCodec` = real libopus, 48 kHz/mono/VoIP @ 24 kbps,
+    encode/decode/PLC-conceal), defines the `AudioSource`/`AudioSink` device seam, and ships
+    deterministic synthetic backends (`ToneSource`/`RecordingSink`, behind `test-util`) — 9
+    offline outcome-tests, no real devices. NOT fully done — STILL UNBUILT: real cpal audio
+    capture/playback + device selection (M3); the RUNNER encode/decode LOOP that wires
+    `VoiceCodec`/`AudioSource`/`AudioSink` between capture and `send_media` and between
+    `MediaFrame` and playback (M2 — until then `start_call`/`send_media` carry synthetic
+    payloads and the app still logs `MediaFrame`/`MediaLoss` at trace, no playback/call UI);
+    AEC/AGC/noise-suppression; and the SCREEN video codec. The shell ultimately rides the
+    runner (DEFERRED #43). Per-track context allocation (#54) and the on-wire epoch/generation
+    marker (#41/#53) remain too.
 
 58. ~~**ACTIVE nonce-safety wired to PROCESS RESTART (not transient reconnect).**~~ DONE
     (milestone `runner-media-assembly`). The engine-media-lane milestone added the

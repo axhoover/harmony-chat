@@ -65,7 +65,10 @@ serverless group chat written in Rust. Read this before making changes.
   `Transport` / `MessageLog` traits.
 - Keep heavy deps (iroh, OpenMLS, webauthn) OUT of `core-types`.
 - Run before every commit: `cargo fmt`, `cargo clippy --workspace -- -D warnings`,
-  `cargo test --workspace`.
+  `cargo test --workspace`, and `cargo deny check advisories bans sources licenses`
+  (the exact set CI runs via `EmbarkStudios/cargo-deny-action`; needs
+  `cargo install cargo-deny --locked`). Adding a new dependency can introduce a new
+  license/advisory that passes the other three but fails CI — catch it locally.
 
 ## Dependency policy
 - Add the fast-moving crates with `cargo add` so versions are real, not guessed.
@@ -761,6 +764,78 @@ shuttles opaque frame bytes + `ChannelId`/`IdentityId`/`TrackId` only).
   block the loop (detached dispatch — a normal `send_text` still round-trips). Existing
   engine/runner/transport suites stay green (the two engine fragmentation tests now opt into a
   small MTU).
+
+## Voice codec + audio I/O (`harmony-media-io`, milestone `media-io`)
+The FIRST impure capture/codec/playback SHELL of the media plane — deliberately tiny
+and fully OFFLINE. The media plane is already end-to-end functional through OPAQUE
+BYTES (runner `send_media(channel, track, Vec<u8>, keyframe)` -> SFrame -> attested
+QUIC stream -> `EngineEvent::MediaFrame { …, payload: Vec<u8> }`); the ONLY missing
+piece below that `Vec<u8>` was capture/codec/playback (DEFERRED #43/#57). This crate
+turns PCM <-> opaque Opus bytes and defines the device-capture/playback SEAM behind
+traits, with DETERMINISTIC SYNTHETIC backends (the same injection pattern `media-core`
+used for `FrameProtector` / `FakeProtector`). It touches NOTHING else: no runner,
+engine, app, transport, or media-plane crate changed this milestone.
+
+- **Crate boundary / discipline.** `crates/media-io` = `harmony-media-io`. Sans-io and
+  SYNCHRONOUS (no async, no network, no real clock — a tone generator's phase is a pure
+  function of an internal sample index). It names NO harmony domain type — it deals only
+  in raw PCM (`&[i16]`) and opaque packet bytes (`Vec<u8>`) — so it has NO
+  `harmony-core-types` dep. `#![forbid(unsafe_code)]` + the panic-family denies
+  (`unwrap`/`expect`/`panic`/`indexing_slicing`); typed `MediaIoError` bubbled with `?`.
+  Deps (EXACT pins): `opus =0.3.1` (SpaceManiac/opus-rs — safe libopus bindings; pulls a
+  C `audiopus_sys`/`cmake` libopus build, which is EXPECTED and fine: no production-grade
+  pure-Rust Opus encoder exists, and the pure-RustCrypto rule is about CRYPTO only) +
+  `thiserror`. cargo-deny stays green with NO `deny.toml` change (libopus is BSD-3-Clause,
+  already allow-listed; cmake/audiopus_sys/pkg-config are MIT/Apache).
+
+- **Audio format (fixed constants, each documented).** `SAMPLE_RATE_HZ = 48_000` (Opus
+  operates internally at 48 kHz), `CHANNELS = 1` (mono voice; stereo deferred — exposed as
+  a plain `usize`, NOT `opus::Channels`, so no `opus` type crosses the public surface),
+  `FRAME_MS = 20`, `FRAME_SAMPLES = 960` (= `48_000 * 20 / 1000`, the WebRTC/Discord 20 ms
+  frame; encode/decode operate on EXACTLY this), `MAX_PACKET_BYTES = 1500` (per-frame cap /
+  encode scratch size), `VOICE_BITRATE_BPS = 24_000` (a common Discord/WebRTC voice point).
+
+- **`VoiceCodec` seam (the M2-loop-generic trait).** `encode(&mut self, pcm: &[i16]) ->
+  Result<Vec<u8>>` (`pcm.len()` MUST == `FRAME_SAMPLES`, else typed `FrameSize`, never OOB);
+  `decode(&mut self, packet: &[u8], out: &mut [i16]) -> Result<usize>` (`out.len()` MUST be
+  >= `FRAME_SAMPLES`, else `OutputTooSmall`; a malformed packet -> `Codec`); `conceal(&mut
+  self, out: &mut [i16]) -> Result<usize>` (PLC for the `MediaLoss` slot, via libopus
+  empty-packet decode). Encoder/decoder are STATEFUL (inter-frame prediction) -> `&mut self`.
+  `OpusVoiceCodec { enc, dec }` is the production impl (48k/Mono/Voip @ 24 kbps); every
+  `opus::Error` is flattened to `MediaIoError::Codec(String)` (no `opus` type on the public
+  surface). It is `Send` (libopus state pointers; opus `Encoder`/`Decoder` are `Send`) but
+  NOT `Sync` — give each direction/stream its own codec.
+
+- **Device seam (`AudioSource`/`AudioSink`; real cpal impls are M3, NOT here).**
+  `AudioSource::next_frame(&mut self) -> Option<Vec<i16>>` (next `FRAME_SAMPLES`-long frame,
+  or `None` when exhausted/stopped — the poll shape matches sans-io; M3's cpal impl drains a
+  capture ring). `AudioSink::play_frame(&mut self, pcm: &[i16])` (consume one decoded frame;
+  M3 pushes a playback ring). The traits ship now; the real backends are a later milestone.
+
+- **Synthetic backends + `test-util` feature.** Behind `#[cfg(any(test, feature =
+  "test-util"))]` (NOT `#[cfg(test)]`-only — the M2 runner-loop tests need them):
+  `ToneSource { freq_hz, amplitude, frames_remaining, sample_index }` impl `AudioSource`
+  (deterministic CONTINUOUS-phase sine for a fixed frame count, then `None`; pure index math,
+  bit-identical across runs), `RecordingSink { frames }` impl `AudioSink` (appends each frame
+  in order; `frames()`/`frame_count()`/`rms()` helpers), and a `frames_rms` free fn. Mirrors
+  `media-core`'s `FakeProtector`/`test-util`.
+
+- **Errors.** `MediaIoError = { Codec(String), FrameSize { expected, got }, OutputTooSmall {
+  needed, got } }` — no panics anywhere.
+
+- **Tests (9, deterministic + offline; assert OUTCOME not golden Opus bytes — Opus output is
+  build/version-specific, so round-trip QUALITY like `media-keys`).** Tone round-trip energy
+  preserved (frame count + RMS in a generous band, NOT silence); silence -> ~silence; encode
+  determinism (two fresh encoders, same PCM -> byte-identical — guards OUR wrapper, the one
+  legit byte-exact assertion); wrong-length encode -> `FrameSize`; too-small decode out ->
+  `OutputTooSmall`; garbage packet -> `Codec`; `conceal` -> full frame, never errors; full
+  synthetic pipeline (`ToneSource -> encode -> decode -> RecordingSink`) reproduces the tone
+  through the `AudioSource`/`AudioSink` trait objects (the M2 loop in miniature).
+
+- **NEXT (M2/M3, DEFERRED #57/#43).** Real cpal audio devices + device selection (M3); the
+  runner encode/decode loop wiring `VoiceCodec`/`AudioSource`/`AudioSink` between capture and
+  `send_media` / between `MediaFrame` and playback (M2); AEC/AGC/noise-suppression; the screen
+  video codec. The app still logs `MediaFrame`/`MediaLoss` at trace; no playback/call UI yet.
 
 ## Markdown + emoji rendering (`harmony-app`, DISPLAY-ONLY)
 A pure VIEW-TIME feature. **Zero protocol change:** messages stay on the wire as

@@ -34,6 +34,7 @@ harmony-engine     = { path = "crates/engine" }
 harmony-media-core = { path = "crates/media-core" }
 harmony-media-sframe = { path = "crates/media-sframe" }
 harmony-media-keys = { path = "crates/media-keys" }
+harmony-media-io   = { path = "crates/media-io" }
 harmony-runner     = { path = "crates/runner" }
 
 # GitHub tests
