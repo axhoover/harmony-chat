@@ -43,7 +43,8 @@ Media plane (SEPARATE from and PARALLEL to the message plane):
                   `IdentityId` (domain-separated Ed25519 challenge-response). Closes the
                   media plane's sender-auth gap (RFC 9605 §7.2). Names NO transport/iroh/
                   MLS/media type; the real signer lives in `identity`.
-- `media-io`    — Opus voice codec + the `AudioSource`/`AudioSink` device seam. Sans-io.
+- `media-io`    — Opus voice codec + the `AudioSource`/`AudioSink` device seam + the pure
+                  N-party PCM `mix` (saturating sum). Sans-io.
 - `media-cpal`  — REAL `cpal` microphone/speaker backend (impure). Implements `runner`'s `MediaBackend`.
 
 Shell / tooling:
@@ -89,7 +90,8 @@ Shell / tooling:
 All wire protocol and cores are OS-agnostic; only the impure shell (`app`, `runner`,
 `media-cpal`) touches the OS. Status per target:
 - **macOS — reference / fully tested.** Two-person + cross-OS voice works live (cpal→CoreAudio,
-  real SFrame over attested QUIC). The device path is hand-tested here.
+  real SFrame over attested QUIC). N-party (3+) group voice now MIXES on playback (below).
+  The device path is hand-tested here.
 - **Windows — CI-built; real audio human-tested via the Part D checklist below.** cpal→WASAPI
   (shared-mode default is f32, covered by `media-cpal/src/convert.rs`). No build blockers known.
 - **Linux — CI-built + unit-tested only; real-device audio is DEFERRED** (no test machine; see
@@ -169,6 +171,16 @@ MUST preserve:
   avatar/file bytes on the propagation path (gossip, store-and-forward, a record) is a bug.
 - **Sans-io cores stay pure** (see Coding standards). `crypto` surfaces commit conflicts; it
   never guesses an order — `relay` resolves them deterministically by hash.
+- **N-party voice mixes on PLAYBACK, in the SHELL.** Capture/send was already N-ready (one mic
+  fans out to the whole MLS roster). Playback is the mixer: `media-io::mix` (a pure saturating
+  i32→i16 sum) plus, in `runner`, a per-sender PCM STAGING FIFO and a fixed ~20 ms MIX-PUMP
+  (`on_mix_tick`) that pops one decoded frame per remote sender, mixes them, and plays ONE
+  combined frame. Mixing MUST stay shell-side: `media-core` deals only in opaque encoded frames
+  and never sees PCM, so mixing happens AFTER decode. Keep the per-sender `OpusVoiceCodec`
+  decoders (Opus is stateful per stream); mix only the decoded PCM. The pump is a dedicated
+  clock, decoupled from media-core's per-sender jitter-buffer release timing (the staging FIFO
+  absorbs the misalignment). Saturating sum is v1 — perceptual limiting/AGC for many loud
+  speakers is deferred (DEFERRED.md). Self-test is single-stream and bypasses the mixer.
 
 ## Commit-conflict resolver (`harmony-relay`)
 Only COMMITS conflict (add_member / remove_member / self_update each advance the

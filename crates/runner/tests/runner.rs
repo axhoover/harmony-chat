@@ -2402,8 +2402,14 @@ impl MediaBackend for TestBackend {
 /// A backend whose mic plays a 440 Hz tone for ~20 minutes of frames (far past any test
 /// budget) and whose speaker records into `played`.
 fn tone_backend(played: SharedFrames) -> DynMediaBackend {
+    tone_backend_hz(440.0, played)
+}
+
+/// Like [`tone_backend`] but at a caller-chosen frequency — so a multi-speaker test can
+/// give each sender a DISTINCT tone and verify both survive the mixer in one output.
+fn tone_backend_hz(hz: f32, played: SharedFrames) -> DynMediaBackend {
     Arc::new(TestBackend {
-        tone_hz: Some(440.0),
+        tone_hz: Some(hz),
         tone_frames: 60_000,
         played,
     })
@@ -2768,4 +2774,135 @@ async fn wait_for_call_stats(
     })
     .await
     .expect("timed out waiting for call stats")
+}
+
+// =============================================================================
+// N-PARTY MIXER (milestone media-mixer): 3 peers in one call. A and B each transmit
+// a DISTINCT tone; C listens. C's playback sink must carry frames containing BOTH
+// tones at once — proving the runner mixes 2+ remote speakers into one output rather
+// than interleaving them (the old per-sender direct-to-sink behaviour, which would
+// produce single-tone frames and fail this test).
+// =============================================================================
+
+/// Goertzel power of `freq_hz` in `samples` at the 48 kHz codec rate. Only used for
+/// RELATIVE comparison (tone vs. a control frequency), so the constant scaling is
+/// irrelevant; never negative.
+fn goertzel(samples: &[i16], freq_hz: f32) -> f64 {
+    let w = 2.0 * std::f64::consts::PI * f64::from(freq_hz) / 48_000.0;
+    let coeff = 2.0 * w.cos();
+    let (mut s1, mut s2) = (0.0f64, 0.0f64);
+    for &x in samples {
+        let s = f64::from(x) + coeff * s1 - s2;
+        s2 = s1;
+        s1 = s;
+    }
+    (s1 * s1 + s2 * s2 - coeff * s1 * s2).max(0.0)
+}
+
+/// True if ONE 20 ms frame carries BOTH `hz_a` and `hz_b` well above the noise floor
+/// (a control frequency at which neither pure tone — nor, absent clipping, any
+/// harmonic — has energy). A single-tone frame (the un-mixed/interleaved case) fails:
+/// its absent tone sits at the noise floor.
+fn frame_carries_both_tones(frame: &[i16], hz_a: f32, hz_b: f32) -> bool {
+    const CONTROL_HZ: f32 = 1500.0;
+    const RATIO: f64 = 20.0;
+    let noise = goertzel(frame, CONTROL_HZ).max(1.0);
+    goertzel(frame, hz_a) > RATIO * noise && goertzel(frame, hz_b) > RATIO * noise
+}
+
+/// Poll `buf` until at least `want` recorded frames each carry BOTH tones at once (or
+/// the budget elapses), returning how many did. Early frames (before both senders'
+/// media connections are up) are single-tone and simply skipped.
+async fn wait_for_mixed_frames(buf: &SharedFrames, hz_a: f32, hz_b: f32, want: usize) -> usize {
+    timeout(T, async {
+        loop {
+            {
+                let frames = buf.lock().expect("sink lock");
+                let both = frames
+                    .iter()
+                    .filter(|f| frame_carries_both_tones(f, hz_a, hz_b))
+                    .count();
+                if both >= want {
+                    return both;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for playback frames carrying BOTH remote tones (the mix)")
+}
+
+/// 6. N-PARTY MIX. A (440 Hz) and B (660 Hz) both transmit; C (silent mic) listens.
+///    C's sink accumulates frames carrying BOTH tones simultaneously — the saturating
+///    sum of two remote speakers — which a single decode-and-play-each path could not
+///    produce.
+#[tokio::test]
+async fn three_party_voice_mixes_both_speakers() {
+    init_tracing();
+    const HZ_A: f32 = 440.0;
+    const HZ_B: f32 = 660.0;
+    let a_played: SharedFrames = Arc::new(Mutex::new(Vec::new()));
+    let b_played: SharedFrames = Arc::new(Mutex::new(Vec::new()));
+    let c_played: SharedFrames = Arc::new(Mutex::new(Vec::new()));
+    let a = spawn_peer_with_media("alice", tone_backend_hz(HZ_A, Arc::clone(&a_played))).await;
+    let b = spawn_peer_with_media("bob", tone_backend_hz(HZ_B, Arc::clone(&b_played))).await;
+    // C's mic is silent (listen-only); its speaker records the mixed output.
+    let c = spawn_peer_with_media("carol", listen_backend(Arc::clone(&c_played))).await;
+    let mut b_events = b.handle.events().expect("b events");
+    let mut c_events = c.handle.events().expect("c events");
+    let ch = channel();
+
+    // A founds; B joins (inviter = A); C joins (inviter = A, also seeds B as a bootstrap
+    // so B learns C's address from C's catch-up request and can dial it for media).
+    let a_addr = a.handle.local_peer_addr();
+    let b_addr = b.handle.local_peer_addr();
+    timeout(T, a.handle.create_channel(ch.clone()))
+        .await
+        .expect("create timeout")
+        .expect("create ok");
+    timeout(T, b.handle.join_channel(ch.clone(), vec![a_addr.clone()]))
+        .await
+        .expect("b join timeout")
+        .expect("b join ok");
+    wait_for(&mut b_events, "B joined (mixer)", |e| is_joined(e, &ch)).await;
+    timeout(T, c.handle.join_channel(ch.clone(), vec![a_addr, b_addr]))
+        .await
+        .expect("c join timeout")
+        .expect("c join ok");
+    wait_for(&mut c_events, "C joined (mixer)", |e| is_joined(e, &ch)).await;
+
+    // All three enter the call: A and B fan their tones out to the roster (incl. C).
+    for peer in [&a, &b, &c] {
+        timeout(T, peer.handle.start_call(ch.clone()))
+            .await
+            .expect("start timeout")
+            .expect("start ok");
+    }
+
+    // C's sink carries frames with BOTH tones at once: the mixer combined A and B.
+    let mixed = wait_for_mixed_frames(&c_played, HZ_A, HZ_B, 10).await;
+    assert!(
+        mixed >= 10,
+        "C should hear many frames carrying both remote tones (the mix): {mixed}"
+    );
+
+    // Sanity: every played frame is one whole 20 ms frame, and the output is energetic.
+    let frames = c_played.lock().expect("lock").clone();
+    assert!(
+        frames.iter().all(|f| f.len() == 960),
+        "every mixed frame is one whole 20 ms frame (960 samples)"
+    );
+    assert!(
+        frames_rms(&frames) > 200.0,
+        "the mixed output carries energy, not silence: {}",
+        frames_rms(&frames)
+    );
+
+    a.handle.shutdown().await;
+    b.handle.shutdown().await;
+    c.handle.shutdown().await;
+    timeout(T, a.join).await.expect("a ended").expect("a clean");
+    timeout(T, b.join).await.expect("b ended").expect("b clean");
+    timeout(T, c.join).await.expect("c ended").expect("c clean");
 }

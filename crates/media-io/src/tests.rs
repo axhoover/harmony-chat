@@ -14,8 +14,8 @@
 )]
 
 use crate::{
-    frames_rms, AudioSink, AudioSource, MediaIoError, OpusVoiceCodec, RecordingSink, ToneSource,
-    VoiceCodec, FRAME_SAMPLES,
+    frames_rms, mix, mix_into, AudioSink, AudioSource, MediaIoError, OpusVoiceCodec, RecordingSink,
+    ToneSource, VoiceCodec, FRAME_SAMPLES,
 };
 
 const TONE_HZ: f32 = 440.0;
@@ -237,4 +237,72 @@ fn full_synthetic_pipeline_reproduces_tone() {
         "pipeline output should carry the tone, not silence: {}",
         sink.rms()
     );
+}
+
+// =============================================================================
+// N-party PCM MIXER (milestone media-mixer): pure, offline.
+// =============================================================================
+
+// 10. Sum correctness: the mix is the per-sample sum across all streams.
+#[test]
+fn mix_is_a_per_sample_sum() {
+    let a = [1i16, 2, 3, 4];
+    let b = [10i16, 20, 30, 40];
+    let c = [100i16, -200, 300, -400];
+    assert_eq!(mix(&[&a, &b, &c]), vec![111, -178, 333, -356]);
+}
+
+// 11. Single-stream identity: mixing one frame returns it unchanged.
+#[test]
+fn mix_single_stream_is_identity() {
+    let frame = ToneSource::new(TONE_HZ, TONE_AMP, 1).next_frame().unwrap();
+    assert_eq!(mix(&[&frame]), frame);
+}
+
+// 12. Saturation at BOTH bounds: simultaneous loud speakers clamp, never wrap.
+#[test]
+fn mix_saturates_at_the_i16_bounds() {
+    // Three near-peak positive samples sum past i16::MAX => clamp, not wrap.
+    let loud = [i16::MAX; 4];
+    assert_eq!(mix(&[&loud, &loud, &loud]), vec![i16::MAX; 4]);
+    // Symmetric for the negative rail.
+    let quiet = [i16::MIN; 4];
+    assert_eq!(mix(&[&quiet, &quiet, &quiet]), vec![i16::MIN; 4]);
+    // A mixed case that overshoots exactly one rail.
+    let near = [30_000i16, -30_000, 0, 0];
+    assert_eq!(
+        mix(&[&near, &near]),
+        vec![i16::MAX, i16::MIN, 0, 0],
+        "60000 clamps to i16::MAX; -60000 clamps to i16::MIN"
+    );
+}
+
+// 13. Empty input => silence. mix yields an empty Vec; mix_into zeroes its buffer.
+#[test]
+fn mix_empty_input_is_silence() {
+    assert_eq!(mix(&[]), Vec::<i16>::new());
+
+    let mut out = [7i16; 4]; // pre-filled to prove mix_into OVERWRITES, not accumulates
+    mix_into(&mut out, &[]);
+    assert_eq!(
+        out, [0i16; 4],
+        "no frames => silence, and the buffer is overwritten"
+    );
+}
+
+// 14. mix_into overwrites the whole buffer (a reused mix-pump buffer never leaks the
+//     previous tick's tail) and tolerates ragged input lengths.
+#[test]
+fn mix_into_overwrites_and_handles_ragged_lengths() {
+    let mut out = [9i16; 4];
+    let a = [1i16, 2, 3, 4];
+    let b = [10i16, 20]; // shorter: contributes silence past its end
+    mix_into(&mut out, &[&a, &b]);
+    assert_eq!(out, [11, 22, 3, 4]);
+
+    // An input LONGER than out is truncated to out.len() (no panic, no OOB).
+    let long = [1i16, 1, 1, 1, 1, 1];
+    let mut small = [0i16; 3];
+    mix_into(&mut small, &[&long]);
+    assert_eq!(small, [1, 1, 1]);
 }

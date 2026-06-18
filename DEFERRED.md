@@ -252,9 +252,13 @@ rather than renumbered. Shipped-feature design rationale lives in
 
 67. **Screen / video codec (the remaining half of item 57).** Only voice is live. A screen-share track
     exists on the wire but has no capture/encode/decode/render path. Item 57 stays open until this lands.
-68. **N-party PCM mixer (group voice).** The runner decodes one decoder per remote sender and plays each
-    straight to the sink — fine for 2-person. With 3+ speakers the streams interleave-garble the one
-    output; a group call needs a PCM mixer (sum + limit per playout slot) + per-sender gain.
+68. **DONE (voice).** N-party PCM mixer for group voice: `media-io::mix` (a pure saturating i32→i16
+    sum) + a runner per-sender PCM staging FIFO and a fixed ~20 ms mix pump (`on_mix_tick`) combine
+    3+ remote speakers into ONE playout frame, instead of playing each decoder straight to the sink
+    (which interleave-garbled them). Capture/send was already N-ready (one mic fans out to the
+    roster). v1 is the saturating sum only; per-speaker GAIN + perceptual limiting / AGC (item 78)
+    and active-speaker detection / per-speaker UI (item 79) are the deferred refinements.
+    Screen/video mixing stays out (item 67).
 69. **AEC / AGC / noise-suppression (the real quality gap vs Discord).** Bring-up assumes HEADPHONES —
     without them the far end loops back through the mic. A DSP stage between capture/encode and
     decode/playback is the headline quality follow-up (ties into items 44/65).
@@ -304,3 +308,18 @@ rather than renumbered. Shipped-feature design rationale lives in
     recovery, and the macOS↔Windows interop call. No Windows-specific runtime bug is recorded here
     yet ONLY because no human run has happened — record any found against this item. Supersedes the
     Windows half of item 73(b).
+
+## Group-voice mixer follow-ups (`media-io` / `harmony-runner`)
+
+78. **Per-speaker gain + perceptual limiting / AGC on the mix (clip avoidance).** The N-party mixer
+    (item 68) is a flat SATURATING sum: each remote speaker is mixed at unity, and the i32→i16 clamp
+    catches overflow at the rails. With several simultaneously LOUD speakers that clamp is audible
+    clipping. A real group mixer wants per-speaker gain (and/or normalization) plus a perceptual
+    limiter / AGC stage ahead of the clamp so the combined level stays off the rails. Ties into the
+    AEC/AGC DSP work (item 69). Not a bug in v1 — the saturating sum is the intended floor.
+79. **Active-speaker detection + per-speaker playout UI.** The mixer combines every remote sender
+    into one output with no notion of WHO is talking: there is no per-speaker energy/VAD signal
+    surfaced, so the GUI cannot show a "who's speaking" indicator, per-speaker mute/volume, or
+    speaker-ordered tiles. `play_media_events` already sees per-sender decoded PCM, so a VAD/energy
+    tap there is the natural seam; the engine's `MediaFrame` events also carry the authenticated
+    sender. Deferred until a group-call UI needs it.

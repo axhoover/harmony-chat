@@ -14,7 +14,7 @@ use harmony_engine::{
     Engine, EngineEvent, EngineStep, FileEffect, KeyExchange, OutboundMedia, ProfileEffect,
     TrackId, TrackKind,
 };
-use harmony_media_io::{OpusVoiceCodec, VoiceCodec, FRAME_MS, FRAME_SAMPLES};
+use harmony_media_io::{mix_into, OpusVoiceCodec, VoiceCodec, FRAME_MS, FRAME_SAMPLES};
 use harmony_transport::{
     DirectFrame, IncomingFrame, IrohTransport, MediaInbound, PeerAddr, Transport,
 };
@@ -35,10 +35,60 @@ pub(crate) struct MediaCallIo {
     encoder: OpusVoiceCodec,
     /// Per-remote-sender decoders, created on first frame (Opus is stateful per stream).
     decoders: BTreeMap<IdentityId, OpusVoiceCodec>,
+    /// Per-remote-sender decoded-PCM STAGING FIFO (milestone media-mixer). Instead of
+    /// playing each decoded/concealed frame straight to the sink — which interleaves and
+    /// garbles 2+ simultaneous speakers — [`LoopState::play_media_events`] pushes the
+    /// frame here, and the mix pump ([`LoopState::on_mix_tick`]) pops ONE per sender each
+    /// ~20 ms, saturating-sums them, and plays the single combined frame. A short bounded
+    /// FIFO (drop-oldest past [`VOICE_STAGING_CAP`]) absorbs the small misalignment
+    /// between media-core's per-sender release timing and the fixed mix cadence; it never
+    /// blocks. A departed sender's entry is pruned on roster shrink (see
+    /// [`LoopState::sync_all_media_connections`]).
+    staged: BTreeMap<IdentityId, VecDeque<Vec<i16>>>,
     /// The injected capture source (the mic). Polled once per 20 ms capture tick.
     source: Box<dyn AudioSource + Send>,
-    /// The injected playback sink (the speaker). Fed each decoded inbound voice frame.
+    /// The injected playback sink (the speaker). Fed ONE mixed frame per mix-pump tick.
     sink: Box<dyn AudioSink + Send>,
+}
+
+impl MediaCallIo {
+    /// Get-or-create the per-`sender` Opus decoder (lazily, Opus being stateful per
+    /// stream). `None` only if libopus construction failed (logged) — the frame is
+    /// then dropped. Takes the `decoders` field directly (not `&mut self`) so the
+    /// caller can borrow the disjoint `staged` field afterward.
+    fn ensure_decoder<'a>(
+        decoders: &'a mut BTreeMap<IdentityId, OpusVoiceCodec>,
+        sender: &IdentityId,
+    ) -> Option<&'a mut OpusVoiceCodec> {
+        if !decoders.contains_key(sender) {
+            match OpusVoiceCodec::new() {
+                Ok(dec) => {
+                    decoders.insert(sender.clone(), dec);
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "voice decoder init failed; frame dropped");
+                    return None;
+                }
+            }
+        }
+        decoders.get_mut(sender)
+    }
+
+    /// Push one decoded/concealed frame onto `sender`'s staging FIFO, dropping the
+    /// OLDEST frame first if the shallow [`VOICE_STAGING_CAP`] bound is hit (a late
+    /// frame, never a block). Takes the `staged` field directly so it composes with a
+    /// disjoint `decoders` borrow at the call site.
+    fn push_staged(
+        staged: &mut BTreeMap<IdentityId, VecDeque<Vec<i16>>>,
+        sender: &IdentityId,
+        frame: &[i16],
+    ) {
+        let fifo = staged.entry(sender.clone()).or_default();
+        if fifo.len() >= VOICE_STAGING_CAP {
+            fifo.pop_front();
+        }
+        fifo.push_back(frame.to_vec());
+    }
 }
 
 /// Local audio self-monitor ("hear myself") state. Pulls mic
@@ -182,6 +232,16 @@ pub(crate) async fn run_loop<S: RunnerStore>(
     let mut capture_ticker = tokio::time::interval(Duration::from_millis(FRAME_MS as u64));
     capture_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+    // The voice MIX-PUMP cadence: one mixed playout frame per 20 ms tick (milestone
+    // media-mixer). A fixed, regular clock — decoupled from media-core's irregular
+    // per-sender release timing — pops one staged frame per remote sender, mixes them,
+    // and plays ONE combined frame. Runs unconditionally but [`LoopState::on_mix_tick`]
+    // returns immediately when no call has an audio backend (`media_io` empty), so a
+    // no-backend runner pays nothing. Separate from `capture_ticker` so capture and
+    // playout pace independently.
+    let mut mix_ticker = tokio::time::interval(Duration::from_millis(FRAME_MS as u64));
+    mix_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
     // Restore our own profile to the in-memory transport state a restart wiped:
     // re-publish the persisted record to the profile responder (so peers can pull it
     // before any edit) and re-serve its avatar bytes from disk. BEFORE serving any
@@ -225,6 +285,7 @@ pub(crate) async fn run_loop<S: RunnerStore>(
             _ = ticker.tick() => state.on_tick(&mut engine).await,
             _ = presence_ticker.tick() => state.on_presence_tick(&mut engine).await,
             _ = capture_ticker.tick() => state.on_capture_tick(&mut engine).await,
+            _ = mix_ticker.tick() => state.on_mix_tick(),
             _ = sleep_until_opt(media_deadline) => state.on_media_tick(&mut engine).await,
         }
     }
@@ -1470,6 +1531,7 @@ impl LoopState {
                         MediaCallIo {
                             encoder,
                             decoders: BTreeMap::new(),
+                            staged: BTreeMap::new(),
                             source: backend.capture(),
                             sink: backend.playback(),
                         },
@@ -1682,6 +1744,13 @@ impl LoopState {
                 self.media_connect_members(&channel, added.into_iter());
             }
             for member in previous.difference(&current).cloned() {
+                // A departed speaker stops contributing to the mix and stops leaking
+                // memory: drop its per-sender decoder + staging FIFO (milestone
+                // media-mixer). Its already-staged frames are discarded, not played out.
+                if let Some(io) = self.media_io.get_mut(&channel) {
+                    io.decoders.remove(&member);
+                    io.staged.remove(&member);
+                }
                 let transport = Arc::clone(&self.transport);
                 self.tasks
                     .spawn(async move { transport.disconnect_media(member).await });
@@ -1847,18 +1916,24 @@ impl LoopState {
         }
     }
 
-    /// Decode inbound VOICE frames/losses into the matching call's audio sink (milestone
-    /// runner-media-loop). Called from [`Self::drain`] BEFORE events are forwarded; the
-    /// events are still forwarded afterward (unchanged). A no-op when no call has an
-    /// audio backend (`media_io` empty). Decode/conceal errors warn and drop the frame (a
-    /// liveness loss, never an abort).
+    /// Decode inbound VOICE frames/losses and STAGE the resulting PCM per sender for the
+    /// mix pump (milestone media-mixer). Called from [`Self::drain`] BEFORE events are
+    /// forwarded; the events are still forwarded afterward (unchanged). A no-op when no
+    /// call has an audio backend (`media_io` empty). Decode/conceal errors warn and drop
+    /// the frame (a liveness loss, never an abort).
+    ///
+    /// This does NOT play to the sink directly — doing so would interleave 2+ simultaneous
+    /// speakers and garble the output. Instead it pushes each decoded frame onto the
+    /// sender's staging FIFO; [`Self::on_mix_tick`] pops one per sender each ~20 ms and
+    /// plays a single mixed frame. (Synchronous, no `await` — no `media_io` borrow is held
+    /// across a suspend point, matching the loop's borrow discipline.)
     ///
     /// - [`EngineEvent::MediaFrame`] on [`CALL_VOICE_TRACK`]: get-or-create the
     ///   per-`sender` decoder (Opus is stateful per stream), decode into an exactly
-    ///   [`FRAME_SAMPLES`]-long buffer, and play the written samples.
+    ///   [`FRAME_SAMPLES`]-long buffer, and stage the written samples.
     /// - [`EngineEvent::MediaLoss`] on [`CALL_VOICE_TRACK`]: run Opus PLC (`conceal`) for
-    ///   the gap — but ONLY if a decoder already exists (a loss before any frame has no
-    ///   stream state to conceal against, so it is a no-op).
+    ///   the gap and stage the concealed frame — but ONLY if a decoder already exists (a
+    ///   loss before any frame has no stream state to conceal against, so it is a no-op).
     fn play_media_events(&mut self, events: &[EngineEvent]) {
         if self.media_io.is_empty() {
             return;
@@ -1872,44 +1947,31 @@ impl LoopState {
                     payload,
                     ..
                 } if *track == CALL_VOICE_TRACK => {
-                    // All `media_io` use is in this block, returning whether the frame
-                    // decoded — so the `call_stats` update below borrows a disjoint field.
-                    let decoded = {
-                        let io = match self.media_io.get_mut(channel) {
-                            Some(io) => io,
-                            None => continue,
-                        };
-                        // Lazily create the per-sender decoder (construction is fallible).
-                        if !io.decoders.contains_key(sender) {
-                            match OpusVoiceCodec::new() {
-                                Ok(dec) => {
-                                    io.decoders.insert(sender.clone(), dec);
+                    let io = match self.media_io.get_mut(channel) {
+                        Some(io) => io,
+                        None => continue,
+                    };
+                    // Decode into an exactly-`FRAME_SAMPLES` buffer (libopus treats
+                    // `out.len()` as the max frame size), then stage the PCM. The decoder
+                    // borrow ends at `.decode(..)`, so `push_staged` can take the disjoint
+                    // `io.staged` field afterward. `decoded` gates the stats update below.
+                    let decoded = match MediaCallIo::ensure_decoder(&mut io.decoders, sender) {
+                        Some(decoder) => {
+                            let mut out = [0i16; FRAME_SAMPLES];
+                            match decoder.decode(payload, &mut out) {
+                                Ok(n) => {
+                                    if let Some(frame) = out.get(..n) {
+                                        MediaCallIo::push_staged(&mut io.staged, sender, frame);
+                                    }
+                                    true
                                 }
                                 Err(e) => {
-                                    tracing::warn!(error = %e, "voice decoder init failed; frame dropped");
-                                    continue;
+                                    tracing::warn!(error = %e, "voice decode failed; frame dropped");
+                                    false
                                 }
                             }
                         }
-                        let decoder = match io.decoders.get_mut(sender) {
-                            Some(dec) => dec,
-                            None => continue, // just inserted; unreachable
-                        };
-                        // libopus treats `out.len()` as the max frame size, so decode into
-                        // an EXACTLY-`FRAME_SAMPLES` buffer (not a larger reused one).
-                        let mut out = [0i16; FRAME_SAMPLES];
-                        match decoder.decode(payload, &mut out) {
-                            Ok(n) => {
-                                if let Some(frame) = out.get(..n) {
-                                    io.sink.play_frame(frame);
-                                }
-                                true
-                            }
-                            Err(e) => {
-                                tracing::warn!(error = %e, "voice decode failed; frame dropped");
-                                false
-                            }
-                        }
+                        None => false, // decoder init failed (logged in `ensure_decoder`)
                     };
                     if let Some(stats) = self.call_stats.get_mut(channel) {
                         if decoded {
@@ -1935,27 +1997,57 @@ impl LoopState {
                         continue;
                     }
                     let mut out = [0i16; FRAME_SAMPLES];
-                    let written = {
-                        let decoder = match io.decoders.get_mut(sender) {
-                            Some(dec) => dec,
-                            None => continue,
-                        };
-                        match decoder.conceal(&mut out) {
+                    let written = match io.decoders.get_mut(sender) {
+                        Some(decoder) => match decoder.conceal(&mut out) {
                             Ok(n) => Some(n),
                             Err(e) => {
                                 tracing::warn!(error = %e, "voice conceal failed; loss slot dropped");
                                 None
                             }
-                        }
+                        },
+                        None => continue,
                     };
                     if let Some(n) = written {
                         if let Some(frame) = out.get(..n) {
-                            io.sink.play_frame(frame);
+                            MediaCallIo::push_staged(&mut io.staged, sender, frame);
                         }
                     }
                 }
                 _ => {}
             }
+        }
+    }
+
+    /// The ~20 ms voice MIX PUMP (milestone media-mixer): for each media-active call,
+    /// pop ONE staged frame from every remote sender, saturating-sum them into a single
+    /// frame, and play it ONCE. A sender with nothing staged this slot contributes
+    /// silence (it is simply absent from the sum) — correct. When EVERY sender is silent
+    /// the pump plays nothing, matching the pre-mixer behaviour (the sink is never fed a
+    /// steady stream of silence frames).
+    ///
+    /// Driven by a dedicated, regular ticker rather than per media-tick: media-core
+    /// releases frames on its own per-sender, jitter-driven cadence (`on_media_tick`),
+    /// which is irregular and unaligned across senders. A fixed mix clock with the
+    /// staging FIFOs absorbing the misalignment is what lets 3+ speakers combine into one
+    /// coherent output. Synchronous (no `await`); reuses one stack mix buffer.
+    fn on_mix_tick(&mut self) {
+        if self.media_io.is_empty() {
+            return;
+        }
+        for io in self.media_io.values_mut() {
+            // Pop one frame per sender that has audio staged this slot.
+            let frames: Vec<Vec<i16>> = io
+                .staged
+                .values_mut()
+                .filter_map(|fifo| fifo.pop_front())
+                .collect();
+            if frames.is_empty() {
+                continue; // every sender silent this slot — play nothing (as before the mixer)
+            }
+            let refs: Vec<&[i16]> = frames.iter().map(Vec::as_slice).collect();
+            let mut out = [0i16; FRAME_SAMPLES];
+            mix_into(&mut out, &refs);
+            io.sink.play_frame(&out);
         }
     }
 

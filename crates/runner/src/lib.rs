@@ -205,6 +205,14 @@ pub(crate) const PROTECT_REFRESH_INTERVAL_MS: u64 = 10_000;
 /// flooding the log.
 pub(crate) const CALL_STATS_LOG_INTERVAL_MS: u64 = 2_000;
 
+/// Depth of each per-sender voice STAGING FIFO feeding the N-party mix pump
+/// (milestone media-mixer). The pump pops one frame per sender per ~20 ms while
+/// media-core releases ~one decoded frame per sender per ~20 ms, so in steady state
+/// a FIFO holds 0–1 frames; this shallow bound (8 frames ≈ 160 ms) only caps a
+/// transient burst, dropping the OLDEST on overflow (a late frame, never a block) to
+/// keep added latency low. See [`crate::loop_state::LoopState::on_mix_tick`].
+pub(crate) const VOICE_STAGING_CAP: usize = 8;
+
 /// Hard cap on the RAW (encoded) bytes of an uploaded image we will even attempt
 /// to decode — a guard against decode bombs applied BEFORE the bytes reach the
 /// decoder. The decoded + re-encoded result is separately bounded by
