@@ -1,0 +1,80 @@
+//! The crypto-boundary error type + the OpenMLS-error classifier.
+
+use harmony_core_types::ChannelId;
+use openmls::group::MlsGroupStateError;
+use openmls::prelude::{ProcessMessageError, ValidationError};
+use thiserror::Error;
+
+/// Errors surfaced at the crypto boundary.
+///
+/// A same-epoch collision against our OWN pending Commit is NOT an error: it is
+/// returned as [`Incoming::Conflict`](crate::Incoming::Conflict) (with the foreign
+/// wire bytes) so the resolver can tie-break. [`CryptoError::CommitConflict`] is
+/// reserved for the remaining stale case — a Commit for the wrong/old epoch with
+/// nothing of ours pending to contend it (e.g. a replay, or a Commit for an epoch we
+/// already moved past) -> OpenMLS [`ValidationError::WrongEpoch`]. Never silently
+/// dropped.
+#[derive(Debug, Error)]
+pub enum CryptoError {
+    /// We are not (or no longer) a member of this channel, or the target of an
+    /// operation is not a member.
+    #[error("not a member of channel {0:?}")]
+    NotAMember(ChannelId),
+    /// A stale / wrong-epoch Commit with no local pending Commit to contend it
+    /// (a replay, or a Commit for an epoch we already passed). A *live*
+    /// same-epoch collision against our own pending Commit is NOT this error —
+    /// it is [`Incoming::Conflict`](crate::Incoming::Conflict). This crate leaves
+    /// local group state intact and untouched either way.
+    #[error("commit conflict: stale or wrong-epoch commit; resolution required")]
+    CommitConflict,
+    /// An application message could not be decrypted (bad ciphertext, missing
+    /// epoch secrets, ...). Distinct from a commit conflict.
+    #[error("decryption failed")]
+    DecryptFailed,
+    /// Any other OpenMLS error, wrapped as a string so raw MLS types never
+    /// leak across the boundary.
+    #[error("mls error: {0}")]
+    Mls(String),
+}
+
+impl CryptoError {
+    pub(crate) fn mls(e: impl core::fmt::Display) -> Self {
+        CryptoError::Mls(e.to_string())
+    }
+}
+
+/// Map an OpenMLS processing error onto a typed [`CryptoError`].
+///
+/// The conflict mapping is the important one: a Commit for an epoch we have
+/// already moved past is a stale commit that lost a concurrent race, so it maps
+/// to [`CryptoError::CommitConflict`] rather than being dropped.
+pub(crate) fn classify_process_error<S: core::fmt::Display>(
+    e: ProcessMessageError<S>,
+    channel: &ChannelId,
+) -> CryptoError {
+    match e {
+        // A handshake message whose epoch != our epoch: under our plaintext
+        // handshake policy this is the signature of a concurrent commit that
+        // already lost (we advanced past it, or it targets an epoch we never
+        // reached).
+        ProcessMessageError::ValidationError(ValidationError::WrongEpoch) => {
+            CryptoError::CommitConflict
+        }
+        // We were removed from the group, or otherwise can't operate on it.
+        ProcessMessageError::GroupStateError(MlsGroupStateError::UseAfterEviction) => {
+            CryptoError::NotAMember(channel.clone())
+        }
+        // Application ciphertext we cannot open (corrupt, or epoch secrets gone),
+        // or our OWN application frame replayed back to us during catch-up (its
+        // single-use decryption key was consumed when we sent it — RFC 9420's
+        // deletion schedule). All are a benign skip, never fatal: the frame is
+        // already in our own log, and catch-up replay must stay idempotent so a
+        // behind peer that re-pulls from seq 0 can recover.
+        ProcessMessageError::ValidationError(ValidationError::UnableToDecrypt(_))
+        | ProcessMessageError::ValidationError(ValidationError::NoPastEpochData)
+        | ProcessMessageError::ValidationError(ValidationError::CannotDecryptOwnMessage) => {
+            CryptoError::DecryptFailed
+        }
+        other => CryptoError::mls(other),
+    }
+}
