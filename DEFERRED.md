@@ -501,3 +501,17 @@ LIVE on macOS (headphones). These are the call-quality / scale gaps deliberately
     IS recovered — the device thread rebuilds, falling back to default — but a deliberate picker
     change is not). (b) The backend is macOS-first; while cpal is cross-platform, the device path
     is only validated on macOS (the bring-up checklist) — Linux/Windows want their own bring-up.
+
+74. **Channel call-presence is approximate + in-session unread (UI milestone).** Active-call
+    state and the participant count are folded app-side from the propagated `Content::Call`
+    Join/Leave signals (runner emits Join on `start_call`, Leave on `end_call`/leave). This is
+    accurate for the normal path but APPROXIMATE: a peer that crashes without sending a Leave
+    would linger in the count — mitigated (not eliminated) by evicting an identity from every
+    call set on a `PresenceChanged{online:false}`. A truly authoritative count would need
+    media-plane presence (heartbeats on the attested carrier) rather than message-plane signals.
+    Separately, the rail's UNREAD badge is IN-SESSION only — it resets on restart because no
+    per-channel last-read marker is persisted (the store has no read-state). Persisting a
+    last-read logical clock / message id per channel would survive restarts; deferred. The grey
+    "started a call" / "Call ended" feed lines are derived from the same fold, so only the
+    call-OPENING join and call-CLOSING leave surface (interior join/leave are silent — the chosen
+    start/end verbosity). Per-joiner "X joined the call" lines are deferred.

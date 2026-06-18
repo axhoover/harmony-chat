@@ -12,8 +12,8 @@
 //! is provable without spinning up iroh or a window.
 
 use harmony_core_types::{
-    AppPayload, AvatarMime, AvatarRef, ChannelId, Content, FileRef, IdentityId, Message, MessageId,
-    ProfileRecord, MAX_AVATAR_BYTES,
+    AppPayload, AvatarMime, AvatarRef, CallEvent, ChannelId, Content, FileRef, IdentityId, Message,
+    MessageId, ProfileRecord, MAX_AVATAR_BYTES,
 };
 use harmony_engine::{
     CommitIntent, Engine, EngineConfig, EngineError, EngineEvent, EngineStep, FileEffect,
@@ -201,6 +201,48 @@ fn two_party_happy_path() {
     assert_eq!(history.len(), 1);
     assert_eq!(history[0].author, a.id);
     assert!(matches!(&history[0].content, Content::Text(t) if t == "hello bob"));
+}
+
+/// A call presence signal ([`Content::Call`]) rides the SAME rail as chat: it
+/// local-echoes on the sender, propagates to the peer with the authenticated author,
+/// and lands in the durable log — so every peer can fold who is in a call.
+#[test]
+fn call_event_propagates_like_chat() {
+    let ch = channel();
+    let mut a = node("alice");
+    let mut b = node("bob");
+    found_and_add(&mut a, &mut b, &ch, 1_000);
+
+    // A "joins the call": the local echo is a Content::Call(Join) authored by A.
+    let sent = a
+        .engine
+        .send_call_event(&ch, CallEvent::Join, 5_000)
+        .expect("send call join");
+    let echoed = sent.events.iter().find_map(|e| match e {
+        EngineEvent::MessageReceived(m) => Some(m),
+        _ => None,
+    });
+    let echoed = echoed.expect("local echo");
+    assert_eq!(echoed.author, a.id);
+    assert!(matches!(echoed.content, Content::Call(CallEvent::Join)));
+
+    // B receives it with the MLS-verified author and the same content.
+    let got = deliver_all(&sent, &mut b, &a.id, 5_000);
+    let got = got
+        .events
+        .iter()
+        .find_map(|e| match e {
+            EngineEvent::MessageReceived(m) => Some(m),
+            _ => None,
+        })
+        .expect("delivered");
+    assert_eq!(got.author, a.id);
+    assert!(matches!(got.content, Content::Call(CallEvent::Join)));
+
+    // B's durable log holds exactly the one call event.
+    let history = b.engine.history(&ch).expect("history");
+    assert_eq!(history.len(), 1);
+    assert!(matches!(history[0].content, Content::Call(CallEvent::Join)));
 }
 
 // === 2. Conflict convergence ===

@@ -109,6 +109,42 @@ impl Theme {
     }
 }
 
+/// How a channel's active-call status appears in the rail. A user preference: some
+/// people want the participant count, some only want to know a call is live, some
+/// want no indicator at all. New users — and legacy settings files that predate the
+/// field — default to [`CallIndicatorStyle::IconOnly`] via [`Settings::default`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CallIndicatorStyle {
+    /// No active-call indicator in the rail.
+    None,
+    /// A call icon when a call is active, with no participant count (the default).
+    #[default]
+    IconOnly,
+    /// A call icon plus the number of participants currently in the call.
+    IconCount,
+}
+
+impl CallIndicatorStyle {
+    /// The `<select>` option value identifying this style.
+    pub fn select_value(self) -> &'static str {
+        match self {
+            CallIndicatorStyle::None => "none",
+            CallIndicatorStyle::IconOnly => "icon",
+            CallIndicatorStyle::IconCount => "count",
+        }
+    }
+
+    /// Parse a `<select>` value back into a style, defaulting to `IconOnly`.
+    pub fn from_select(value: &str) -> Self {
+        match value {
+            "none" => CallIndicatorStyle::None,
+            "count" => CallIndicatorStyle::IconCount,
+            _ => CallIndicatorStyle::IconOnly,
+        }
+    }
+}
+
 /// Persisted UI preferences. `#[serde(default)]` on every field means an older
 /// or partial file still loads, with missing keys filled from [`Default`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -144,6 +180,9 @@ pub struct Settings {
     /// Chosen playback (speaker) device by name; `None` = the system default. See
     /// [`Settings::input_device`].
     pub output_device: Option<String>,
+    /// How a channel's active voice call is shown in the rail (icon / icon+count /
+    /// none). Default [`CallIndicatorStyle::IconOnly`].
+    pub call_indicator: CallIndicatorStyle,
 }
 
 impl Default for Settings {
@@ -159,6 +198,7 @@ impl Default for Settings {
             channel_order: Vec::new(),
             input_device: None,
             output_device: None,
+            call_indicator: CallIndicatorStyle::IconOnly,
         }
     }
 }
@@ -266,6 +306,7 @@ mod tests {
             channel_order: vec!["general".to_string(), "random".to_string()],
             input_device: Some("Built-in Microphone".to_string()),
             output_device: None,
+            call_indicator: CallIndicatorStyle::IconCount,
         };
         save(&path, &original).expect("save");
         assert_eq!(load(&path), original);
@@ -282,6 +323,8 @@ mod tests {
         assert_eq!(s.display_name, "carol");
         assert_eq!(s.input_device, None);
         assert_eq!(s.output_device, None);
+        // A file predating the call indicator preference defaults to icon-only.
+        assert_eq!(s.call_indicator, CallIndicatorStyle::IconOnly);
     }
 
     #[test]
@@ -318,6 +361,23 @@ mod tests {
         assert_eq!(s.display_name, "bob");
         assert_eq!(s.ttl_ms, DEFAULT_TTL_MS); // missing -> default
         assert_eq!(s.theme, Theme::System);
+    }
+
+    #[test]
+    fn call_indicator_select_round_trip() {
+        for style in [
+            CallIndicatorStyle::None,
+            CallIndicatorStyle::IconOnly,
+            CallIndicatorStyle::IconCount,
+        ] {
+            assert_eq!(CallIndicatorStyle::from_select(style.select_value()), style);
+        }
+        // Default (new users) is icon-only; an unknown value falls back to it.
+        assert_eq!(CallIndicatorStyle::default(), CallIndicatorStyle::IconOnly);
+        assert_eq!(
+            CallIndicatorStyle::from_select("nonsense"),
+            CallIndicatorStyle::IconOnly
+        );
     }
 
     #[test]

@@ -93,7 +93,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use harmony_core_types::{
-    AvatarMime, AvatarRef, ChannelId, Content, FileRef, IdentityId, Message, MessageId,
+    AvatarMime, AvatarRef, CallEvent, ChannelId, Content, FileRef, IdentityId, Message, MessageId,
     ProfileRecord, AVATAR_TARGET_DIM, MAX_AVATAR_BYTES,
 };
 use harmony_engine::{
@@ -1691,7 +1691,7 @@ impl LoopState {
                 let _ = reply.send(self.do_start_call(engine, channel).await);
             }
             Command::EndCall { channel, reply } => {
-                self.do_end_call(engine, channel);
+                self.do_end_call(engine, channel).await;
                 let _ = reply.send(Ok(()));
             }
             Command::SendMedia {
@@ -2306,7 +2306,7 @@ impl LoopState {
         // Stop receiving/broadcasting on the overlay.
         self.transport.leave_channel(&channel).await;
         // Tear down any active call on this channel (drop tracks, disconnect peers).
-        self.do_end_call(engine, channel.clone());
+        self.do_end_call(engine, channel.clone()).await;
         self.media_rekey_pending.remove(&channel);
         // Forget every per-channel routing entry (catch-up peers, invite routing).
         self.catch_up_peers.remove(&channel);
@@ -2837,15 +2837,25 @@ impl LoopState {
         }
         self.call_stats
             .insert(channel.clone(), CallStats::default());
+        // Announce our presence in the call on the message plane (best-effort) so
+        // every peer learns a call is active and who is in it (see
+        // [`Self::emit_call_event`]). The local echo also updates our own indicator.
+        self.emit_call_event(engine, &channel, CallEvent::Join)
+            .await;
         self.media_peers
             .insert(channel, members.into_iter().collect());
         Ok(())
     }
 
-    /// End the media call on `channel`: drop its local tracks and `disconnect_media`
-    /// every peer we connected to (detached). Idempotent — a no-op if no call is active.
-    fn do_end_call<S: RunnerStore>(&mut self, engine: &mut Engine<S>, channel: ChannelId) {
+    /// End the media call on `channel`: announce our departure on the message plane,
+    /// drop its local tracks, and `disconnect_media` every peer we connected to
+    /// (detached). Idempotent — a no-op if no call is active.
+    async fn do_end_call<S: RunnerStore>(&mut self, engine: &mut Engine<S>, channel: ChannelId) {
         if self.media_channels.remove(&channel) {
+            // Broadcast the Leave BEFORE tearing down (the channel is still joined here,
+            // and on `do_leave` the MLS leave happens after this returns).
+            self.emit_call_event(engine, &channel, CallEvent::Leave)
+                .await;
             if let Err(e) = engine.remove_local_track(&channel, CALL_VOICE_TRACK) {
                 tracing::debug!(error = %e, ?channel, "could not remove voice track");
             }
@@ -2864,6 +2874,25 @@ impl LoopState {
         // no backend was wired. `do_leave` reaches this via [`Self::do_end_call`].
         self.media_io.remove(&channel);
         self.call_stats.remove(&channel);
+    }
+
+    /// Broadcast a voice-call presence transition ([`CallEvent`]) on the message plane
+    /// (best-effort). Rides the ordered, encrypted chat rail so peers — online and,
+    /// via store-and-forward, offline — learn who is in the call; the app folds these
+    /// into the active-call indicator + the grey "started a call" / "Call ended" lines.
+    /// A send failure only costs the status line (a liveness loss), never the call.
+    async fn emit_call_event<S: RunnerStore>(
+        &mut self,
+        engine: &mut Engine<S>,
+        channel: &ChannelId,
+        kind: CallEvent,
+    ) {
+        match engine.send_call_event(channel, kind, now_ms()) {
+            Ok(step) => self.drain(step).await,
+            Err(e) => {
+                tracing::warn!(error = %e, ?channel, ?kind, "could not broadcast call event")
+            }
+        }
     }
 
     /// Send one media frame: gate on the post-restart nonce-safety re-key, then ask the

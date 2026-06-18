@@ -30,7 +30,7 @@ mod profile;
 mod render;
 mod settings;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -38,7 +38,7 @@ use dioxus::desktop::{Config, LogicalSize, WindowBuilder};
 use dioxus::prelude::*;
 
 use harmony_core_types::{
-    ChannelId, Content, FileRef, IdentityId, Message, MessageId, MAX_FILE_BYTES,
+    CallEvent, ChannelId, Content, FileRef, IdentityId, Message, MessageId, MAX_FILE_BYTES,
 };
 use harmony_engine::{Engine, EngineConfig, EngineEvent};
 use harmony_identity::Keystore;
@@ -49,7 +49,7 @@ use harmony_runner::{
 use harmony_store::RedbStore;
 use harmony_transport::{IrohTransport, NetMode, PeerAddr};
 
-use settings::{Settings, Theme};
+use settings::{CallIndicatorStyle, Settings, Theme};
 
 /// The bundled stylesheet (palette + layout). `asset!` embeds it; the desktop
 /// renderer serves it over its asset protocol for both `cargo run` and `dx serve`.
@@ -247,6 +247,15 @@ struct Ui {
     /// Channels with an ACTIVE local voice call (we pressed Call). Drives the
     /// Call/End toggle + "in call" indicator in the channel header (milestone media-live).
     calls: Signal<HashSet<ChannelId>>,
+    /// Per-channel in-session UNREAD count: messages that arrived live while this
+    /// channel was not selected. Incremented in the event pump, cleared to 0 when the
+    /// channel is opened (see [`select_channel`]). In-session only (not persisted).
+    unread: Signal<HashMap<ChannelId, u32>>,
+    /// Per-channel set of identities currently IN the channel's voice call, folded
+    /// from the propagated [`CallEvent`] stream (`Join` inserts, `Leave` removes). A
+    /// non-empty set means a call is live; its size is the participant count. Drives
+    /// the rail's active-call indicator (style per [`CallIndicatorStyle`]).
+    call_participants: Signal<HashMap<ChannelId, BTreeSet<IdentityId>>>,
     /// UI mirror of the session's mute flag, so the Mute button re-renders on toggle.
     /// The authoritative flag is `Session::muted` (read by the cpal backend).
     muted: Signal<bool>,
@@ -288,6 +297,8 @@ fn App() -> Element {
         leave_confirm: use_signal(|| None),
         drag_channel: use_signal(|| None),
         calls: use_signal(HashSet::new),
+        unread: use_signal(HashMap::new),
+        call_participants: use_signal(HashMap::new),
         muted: use_signal(|| false),
         self_test: use_signal(|| false),
     };
@@ -522,7 +533,7 @@ async fn run_event_pump(mut ui: Ui, session: Session) {
         }
         if ui.selected.peek().is_none() {
             if let Some(first) = channels.first() {
-                ui.selected.set(Some(first.clone()));
+                select_channel(ui, first.clone());
             }
         }
         ui.channels.set(channels);
@@ -565,14 +576,23 @@ async fn run_event_pump(mut ui: Ui, session: Session) {
             EngineEvent::MessageReceived(message) => {
                 let channel = message.channel.clone();
                 let id = message.id.clone();
-                let is_own = message.author == session.me;
+                let author = message.author.clone();
+                let is_own = author == session.me;
+                // Classify the content once (the message is moved into the log below).
+                // A call signal folds into the participant set; a file loads its bytes;
+                // a chat message (text/file) can go grey ("sending…") and count as unread.
+                let call_kind = match &message.content {
+                    Content::Call(kind) => Some(*kind),
+                    _ => None,
+                };
                 // A file message: try to load its bytes now (our own send already
                 // holds them; a previously-fetched file is on disk). If absent, the
                 // runner's live auto-fetch will deliver `FileAvailable` later.
                 let file_hash = match &message.content {
                     Content::File(file) => Some(file.hash),
-                    Content::Text(_) => None,
+                    _ => None,
                 };
+                let is_chat = matches!(message.content, Content::Text(_) | Content::File(_));
                 // Distinguish a FRESH local send from a re-receive (catch-up of our
                 // own old message already in the log) so only fresh sends go grey.
                 let already_present = ui
@@ -584,10 +604,22 @@ async fn run_event_pump(mut ui: Ui, session: Session) {
                     let mut map = ui.messages.write();
                     insert_message(map.entry(channel.clone()).or_default(), message);
                 }
-                if is_own && !already_present {
+                // Fold a call presence signal into the per-channel participant set
+                // (drives the rail's active-call indicator + count).
+                if let Some(kind) = call_kind {
+                    fold_call_event(ui, &channel, &author, kind);
+                }
+                if is_own && is_chat && !already_present {
                     // Greyed "sending…" until the runner confirms it reached a live
                     // overlay (MessageSent) or could not (MessageSendFailed).
                     ui.send_status.write().insert(id, SendStatus::Sending);
+                }
+                // A live chat message from someone else, in a channel we are not
+                // viewing, is UNREAD until opened. The startup repopulation and
+                // `ChannelJoined` load history DIRECTLY (not via this arm), so backfill
+                // never marks unread — only live frames do. Call signals never count.
+                if is_chat && !is_own && ui.selected.peek().as_ref() != Some(&channel) {
+                    *ui.unread.write().entry(channel.clone()).or_insert(0) += 1;
                 }
                 if let Some(hash) = file_hash {
                     let handle = session.handle.clone();
@@ -623,7 +655,7 @@ async fn run_event_pump(mut ui: Ui, session: Session) {
                 refresh_epoch(ui, &session.handle, &channel).await;
                 refresh_members(ui, &session.handle, &channel).await;
                 if ui.selected.peek().is_none() {
-                    ui.selected.set(Some(channel));
+                    select_channel(ui, channel);
                 }
             }
             EngineEvent::ChannelLeft(channel) => {
@@ -637,9 +669,15 @@ async fn run_event_pump(mut ui: Ui, session: Session) {
                 ui.connections.write().remove(&channel);
                 // The runner ends any active call on leave; clear the local marker too.
                 ui.calls.write().remove(&channel);
+                ui.unread.write().remove(&channel);
+                ui.call_participants.write().remove(&channel);
                 if ui.selected.peek().as_ref() == Some(&channel) {
                     let next = ui.channels.peek().first().cloned();
-                    ui.selected.set(next);
+                    if let Some(next) = next {
+                        select_channel(ui, next);
+                    } else {
+                        ui.selected.set(None);
+                    }
                 }
             }
             EngineEvent::MembershipChanged { channel }
@@ -707,6 +745,16 @@ async fn run_event_pump(mut ui: Ui, session: Session) {
                 identity,
                 online,
             } => {
+                // A peer that drops offline can no longer be in a call (it may have
+                // crashed without sending a Leave). Evict it from every call set so a
+                // phantom participant does not linger in the indicator count.
+                if !online {
+                    let mut map = ui.call_participants.write();
+                    for set in map.values_mut() {
+                        set.remove(&identity);
+                    }
+                    map.retain(|_, set| !set.is_empty());
+                }
                 ui.presence
                     .write()
                     .entry(channel)
@@ -748,6 +796,37 @@ async fn run_event_pump(mut ui: Ui, session: Session) {
 fn ensure_channel_listed(mut ui: Ui, channel: &ChannelId) {
     if !ui.channels.peek().contains(channel) {
         ui.channels.write().push(channel.clone());
+    }
+}
+
+/// Select `channel` for viewing: switch to it, clear its unread count, and leave
+/// Settings. The single place a channel becomes the active view, so opening a
+/// channel always marks it read.
+fn select_channel(mut ui: Ui, channel: ChannelId) {
+    ui.unread.write().remove(&channel);
+    ui.selected.set(Some(channel));
+    ui.show_settings.set(false);
+}
+
+/// Fold a propagated [`CallEvent`] into the per-channel call-participant set: `Join`
+/// adds the author, `Leave` removes them; an empty set drops the key (no active call).
+/// This is how every peer learns who is in a channel's call from the message rail.
+fn fold_call_event(mut ui: Ui, channel: &ChannelId, author: &IdentityId, kind: CallEvent) {
+    let mut map = ui.call_participants.write();
+    match kind {
+        CallEvent::Join => {
+            map.entry(channel.clone())
+                .or_default()
+                .insert(author.clone());
+        }
+        CallEvent::Leave => {
+            if let Some(set) = map.get_mut(channel) {
+                set.remove(author);
+                if set.is_empty() {
+                    map.remove(channel);
+                }
+            }
+        }
     }
 }
 
@@ -1285,9 +1364,10 @@ fn Shell() -> Element {
         }
     });
     let show_settings = *ui.show_settings.read();
-    // The members sidebar shows only when viewing a channel (not Settings); the
-    // grid collapses its column to zero otherwise (see `.shell` / `.with-members`).
-    let with_members = !show_settings && ui.selected.read().is_some();
+    // Settings is now a floating popup OVER the chat (not a Feed swap), so the chat +
+    // members sidebar stay mounted behind it. The members column shows whenever a
+    // channel is selected; the grid collapses it to zero otherwise (see `.shell`).
+    let with_members = ui.selected.read().is_some();
     let shell_class = if with_members {
         "shell with-members"
     } else {
@@ -1297,14 +1377,13 @@ fn Shell() -> Element {
         div { class: "{shell_class}",
             Rail {}
             TopBar {}
-            if show_settings {
-                SettingsPanel {}
-            } else {
-                Feed {}
-            }
+            Feed {}
             if with_members {
                 Members {}
             }
+        }
+        if show_settings {
+            SettingsPopup {}
         }
         if *ui.modal.read() == Modal::AddChannel {
             AddChannelModal {}
@@ -1355,6 +1434,9 @@ fn Rail() -> Element {
     let channels = ui.channels.read().clone();
     let selected = ui.selected.read().clone();
     let connections = ui.connections.read().clone();
+    let unread = ui.unread.read().clone();
+    let call_participants = ui.call_participants.read().clone();
+    let call_indicator = ui.settings.read().call_indicator;
 
     rsx! {
         div { class: "rail",
@@ -1379,6 +1461,15 @@ fn Rail() -> Element {
                         let drag_src = channel.clone();
                         let drop_target = channel.clone();
                         let dragging = ui.drag_channel.read().as_ref() == Some(channel);
+                        // Unread is cleared the moment a channel is selected, so the
+                        // open channel never shows a badge even before the signal settles.
+                        let unread_count = if is_selected {
+                            0
+                        } else {
+                            unread.get(channel).copied().unwrap_or(0)
+                        };
+                        // A non-empty participant set => a live call; its size is the count.
+                        let call_count = call_participants.get(channel).map_or(0, |s| s.len());
                         let mut item_class = String::from("rail-item");
                         if is_selected {
                             item_class.push_str(" selected");
@@ -1386,17 +1477,23 @@ fn Rail() -> Element {
                         if dragging {
                             item_class.push_str(" dragging");
                         }
+                        if unread_count > 0 {
+                            item_class.push_str(" unread");
+                        }
                         let (dot_class, dot_title) = conn_indicator(connections.get(channel).copied());
+                        let call_chip = call_chip_text(call_indicator, call_count);
+                        let unread_label = if unread_count > 99 {
+                            "99+".to_string()
+                        } else {
+                            unread_count.to_string()
+                        };
                         rsx! {
                             button {
                                 key: "{channel.0}",
                                 class: "{item_class}",
                                 // Drag to reorder; the order persists (see `reorder_channels`).
                                 draggable: true,
-                                onclick: move |_| {
-                                    ui.selected.clone().set(Some(this.clone()));
-                                    ui.show_settings.clone().set(false);
-                                },
+                                onclick: move |_| select_channel(ui, this.clone()),
                                 // Right-click: open the channel context menu (e.g. to
                                 // create an invite link) anchored at the cursor.
                                 oncontextmenu: move |e| {
@@ -1422,6 +1519,16 @@ fn Rail() -> Element {
                                 span { class: "{dot_class}", title: "{dot_title}" }
                                 span { class: "rail-hash", "#" }
                                 span { class: "rail-name", title: "{channel.0}", "{channel.0}" }
+                                if let Some(chip) = call_chip {
+                                    span { class: "rail-call", title: "Voice call in progress", "{chip}" }
+                                }
+                                if unread_count > 0 {
+                                    span {
+                                        class: "rail-unread",
+                                        title: "{unread_count} unread",
+                                        "{unread_label}"
+                                    }
+                                }
                             }
                         }
                     }
@@ -1525,6 +1632,20 @@ fn CallControls(channel: ChannelId) -> Element {
     }
 }
 
+/// The rail's active-call chip text for a channel, honoring the user's
+/// [`CallIndicatorStyle`] preference. `None` => render nothing (no call, or the user
+/// disabled the indicator); `Some("📞")` for icon-only; `Some("📞 3")` for icon+count.
+fn call_chip_text(style: CallIndicatorStyle, count: usize) -> Option<String> {
+    if count == 0 {
+        return None;
+    }
+    match style {
+        CallIndicatorStyle::None => None,
+        CallIndicatorStyle::IconOnly => Some("📞".to_string()),
+        CallIndicatorStyle::IconCount => Some(format!("📞 {count}")),
+    }
+}
+
 /// Map a channel's known connectivity to a CSS dot class + human label.
 /// `None` = not yet known (just opened / connecting).
 fn conn_indicator(connected: Option<bool>) -> (&'static str, &'static str) {
@@ -1593,6 +1714,21 @@ struct Line {
     send: Option<SendStatus>,
 }
 
+/// A standalone, centered status line in the feed (e.g. "alice started a call",
+/// "Call ended"), derived from the folded [`CallEvent`] stream. It breaks author
+/// grouping and renders grey.
+struct SystemLine {
+    time: String,
+    text: String,
+}
+
+/// One item in the rendered feed: a run of one author's chat lines, or a standalone
+/// system status line interleaved at its timeline position.
+enum FeedItem {
+    Group(Group),
+    System(SystemLine),
+}
+
 #[component]
 fn Feed() -> Element {
     let ui = use_context::<Ui>();
@@ -1634,7 +1770,7 @@ fn Feed() -> Element {
         .get(&channel)
         .cloned()
         .unwrap_or_default();
-    let groups = group_messages(
+    let items = build_feed(
         &list,
         &session.me,
         &my_name,
@@ -1647,48 +1783,56 @@ fn Feed() -> Element {
     rsx! {
         div { class: "feed-wrap",
             div { class: "feed",
-                if groups.is_empty() {
+                if items.is_empty() {
                     div { class: "feed-empty", "No messages yet. Say hello." }
                 }
-                for (i, group) in groups.iter().enumerate() {
-                    {
-                        let on_avatar = group.identity.clone();
-                        let on_name = group.identity.clone();
-                        rsx! {
-                            div { key: "{i}", class: "msg-group",
-                                div {
-                                    class: "avatar-click",
-                                    title: "View profile",
-                                    onclick: move |_| open_profile_card(ui, on_avatar.clone()),
-                                    AvatarCircle {
-                                        color: group.color.clone(),
-                                        initial: group.initial,
-                                        avatar: group.avatar.clone(),
-                                    }
-                                }
-                                div { class: "msg-body",
-                                    div { class: "msg-head",
-                                        span {
-                                            class: "msg-author clickable",
-                                            style: "color:{group.color}",
-                                            title: "{group.status}",
-                                            onclick: move |_| open_profile_card(ui, on_name.clone()),
-                                            "{group.name}"
-                                        }
-                                        if !group.status.is_empty() {
-                                            span { class: "msg-status", "{group.status}" }
-                                        }
-                                        if let Some(line) = group.lines.first() {
-                                            span { class: "msg-time mono", "{line.time}" }
+                for (i, item) in items.iter().enumerate() {
+                    match item {
+                        FeedItem::System(line) => rsx! {
+                            div { key: "{i}", class: "msg-system",
+                                span { class: "msg-system-text", "{line.text}" }
+                                span { class: "msg-time mono", "{line.time}" }
+                            }
+                        },
+                        FeedItem::Group(group) => {
+                            let on_avatar = group.identity.clone();
+                            let on_name = group.identity.clone();
+                            rsx! {
+                                div { key: "{i}", class: "msg-group",
+                                    div {
+                                        class: "avatar-click",
+                                        title: "View profile",
+                                        onclick: move |_| open_profile_card(ui, on_avatar.clone()),
+                                        AvatarCircle {
+                                            color: group.color.clone(),
+                                            initial: group.initial,
+                                            avatar: group.avatar.clone(),
                                         }
                                     }
-                                    for line in group.lines.iter() {
-                                        MsgLine {
-                                            key: "{line.id.0:?}",
-                                            channel: channel.clone(),
-                                            id: line.id.clone(),
-                                            body: line.body.clone(),
-                                            send: line.send,
+                                    div { class: "msg-body",
+                                        div { class: "msg-head",
+                                            span {
+                                                class: "msg-author clickable",
+                                                style: "color:{group.color}",
+                                                title: "{group.status}",
+                                                onclick: move |_| open_profile_card(ui, on_name.clone()),
+                                                "{group.name}"
+                                            }
+                                            if !group.status.is_empty() {
+                                                span { class: "msg-status", "{group.status}" }
+                                            }
+                                            if let Some(line) = group.lines.first() {
+                                                span { class: "msg-time mono", "{line.time}" }
+                                            }
+                                        }
+                                        for line in group.lines.iter() {
+                                            MsgLine {
+                                                key: "{line.id.0:?}",
+                                                channel: channel.clone(),
+                                                id: line.id.clone(),
+                                                body: line.body.clone(),
+                                                send: line.send,
+                                            }
                                         }
                                     }
                                 }
@@ -2133,11 +2277,67 @@ fn Composer(channel: ChannelId) -> Element {
 }
 
 // ============================================================================
-// Settings panel
+// Settings popup
 // ============================================================================
 
+/// The settings categories, in nav order. Each maps to one content section; only
+/// the active one renders. The popup highlights the active item.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SettingsCategory {
+    Appearance,
+    Profile,
+    Audio,
+    Delivery,
+    Storage,
+    Advanced,
+    Connection,
+}
+
+impl SettingsCategory {
+    /// Stable anchor-id suffix: each section's DOM id is `settings-{key}`, used both
+    /// to scroll a clicked category into view and to recover the active category
+    /// from the scroll-spy listener.
+    fn key(self) -> &'static str {
+        match self {
+            SettingsCategory::Appearance => "appearance",
+            SettingsCategory::Profile => "profile",
+            SettingsCategory::Audio => "audio",
+            SettingsCategory::Delivery => "delivery",
+            SettingsCategory::Storage => "storage",
+            SettingsCategory::Advanced => "advanced",
+            SettingsCategory::Connection => "connection",
+        }
+    }
+
+    /// Recover a category from a section DOM id (`settings-{key}`), for scroll-spy.
+    fn from_anchor(id: &str) -> Option<Self> {
+        let key = id.strip_prefix("settings-")?;
+        SETTINGS_CATEGORIES
+            .iter()
+            .find(|(c, _)| c.key() == key)
+            .map(|(c, _)| *c)
+    }
+}
+
+/// Nav order + labels for the settings popup's category list.
+const SETTINGS_CATEGORIES: &[(SettingsCategory, &str)] = &[
+    (SettingsCategory::Appearance, "Appearance"),
+    (SettingsCategory::Profile, "Profile"),
+    (SettingsCategory::Audio, "Audio"),
+    (SettingsCategory::Delivery, "Delivery"),
+    (SettingsCategory::Storage, "Storage"),
+    (SettingsCategory::Advanced, "Advanced"),
+    (SettingsCategory::Connection, "Connection"),
+];
+
+/// The Settings popup: a centered modal over the dimmed chat (scrim click or the X
+/// closes it). All sections render CONTIGUOUSLY in one scrollable pane; the left
+/// category nav scrolls a clicked section into view, and a scroll-spy listener
+/// highlights whichever section is currently in view — so the user can click OR
+/// scroll. All protocol/persistence logic stays in the callbacks — the GUI only
+/// renders and routes.
 #[component]
-fn SettingsPanel() -> Element {
+fn SettingsPopup() -> Element {
     let ui = use_context::<Ui>();
     let Some(session) = ui.session.read().clone() else {
         return rsx! {};
@@ -2322,12 +2522,88 @@ fn SettingsPanel() -> Element {
 
     let ttl_days = settings.ttl_ms as f64 / 86_400_000.0;
     let has_custom_css = !ui.custom_css.read().is_empty();
+    // Which category the nav highlights — driven by a click OR the scroll-spy below.
+    let mut category = use_signal(|| SettingsCategory::Appearance);
+    let cat = *category.read();
+    // Enumerate audio devices ONCE per open (not per render): every section now
+    // renders contiguously, so an unrelated re-render — a profile keystroke, a
+    // scroll-spy tick — must not re-probe the OS device list.
+    let device_lists = use_signal(|| (input_devices(), output_devices()));
+
+    // Scroll-spy: attach a scroll listener to the content pane that reports the id of
+    // the section currently in view, so the nav highlight follows free scrolling (not
+    // just clicks). Defensive: if the DOM is not ready or the channel closes it simply
+    // no-ops. Set the category only on a CHANGE to avoid churn on every scroll pixel.
+    use_future(move || async move {
+        let mut eval = document::eval(
+            "requestAnimationFrame(() => { \
+               const c = document.querySelector('.settings-content'); \
+               if (!c) return; \
+               const report = () => { \
+                 const top = c.getBoundingClientRect().top; \
+                 const secs = c.querySelectorAll('.settings-anchor'); \
+                 let active = null; \
+                 for (const s of secs) { \
+                   if (s.getBoundingClientRect().bottom > top + 80) { active = s.id; break; } \
+                 } \
+                 if (!active && secs.length) active = secs[secs.length - 1].id; \
+                 if (active) dioxus.send(active); \
+               }; \
+               c.addEventListener('scroll', report); \
+               report(); \
+             });",
+        );
+        while let Ok(id) = eval.recv::<String>().await {
+            if let Some(next) = SettingsCategory::from_anchor(&id) {
+                if *category.peek() != next {
+                    category.set(next);
+                }
+            }
+        }
+    });
 
     rsx! {
-        div { class: "settings",
-            h2 { "Settings" }
+        div {
+            class: "modal-scrim",
+            onclick: move |_| ui.show_settings.clone().set(false),
+            div {
+                class: "modal settings-modal",
+                onclick: move |e| e.stop_propagation(),
+                div { class: "settings-modal-head",
+                    h2 { "Settings" }
+                    button {
+                        class: "settings-close",
+                        title: "Close settings",
+                        onclick: move |_| ui.show_settings.clone().set(false),
+                        "✕"
+                    }
+                }
+                div { class: "settings-modal-body",
+                    nav { class: "settings-nav",
+                        for (item , label) in SETTINGS_CATEGORIES.iter().copied() {
+                            button {
+                                key: "{label}",
+                                class: if cat == item { "settings-nav-item active" } else { "settings-nav-item" },
+                                onclick: move |_| {
+                                    // Highlight immediately, then smooth-scroll the section into view.
+                                    category.set(item);
+                                    let anchor = item.key();
+                                    spawn(async move {
+                                        let js = format!(
+                                            "document.getElementById('settings-{anchor}')\
+                                             ?.scrollIntoView({{behavior:'smooth',block:'start'}});"
+                                        );
+                                        let _ = document::eval(&js).await;
+                                    });
+                                },
+                                "{label}"
+                            }
+                        }
+                    }
+                    div { class: "settings-content",
 
             // --- Appearance ---
+            div { id: "settings-appearance", class: "settings-anchor",
             div { class: "settings-section",
                 h3 { "Appearance" }
                 div { class: "settings-row",
@@ -2344,9 +2620,30 @@ fn SettingsPanel() -> Element {
                         option { value: "system", "System (follow OS)" }
                     }
                 }
+                div { class: "settings-row",
+                    label {
+                        "Channel call indicator"
+                        div { class: "settings-hint",
+                            "How an active voice call shows on a channel in the sidebar."
+                        }
+                    }
+                    select {
+                        value: settings.call_indicator.select_value(),
+                        onchange: move |e| {
+                            let mut next = ui.settings.peek().clone();
+                            next.call_indicator = CallIndicatorStyle::from_select(&e.value());
+                            apply.call(next);
+                        },
+                        option { value: "icon", "Icon only" }
+                        option { value: "count", "Icon + participant count" }
+                        option { value: "none", "No indicator" }
+                    }
+                }
+            }
             }
 
             // --- Custom CSS (display-only; layered over the bundled theme) ---
+            div { id: "settings-advanced", class: "settings-anchor",
             div { class: "settings-section",
                 h3 { "Custom CSS" }
                 p { class: "settings-hint",
@@ -2399,8 +2696,10 @@ fn SettingsPanel() -> Element {
                     div { class: "settings-hint", "{css_note}" }
                 }
             }
+            }
 
             // --- Profile (broadcast to peers via set_profile) ---
+            div { id: "settings-profile", class: "settings-anchor",
             div { class: "settings-section",
                 h3 { "Profile" }
                 p { class: "settings-hint",
@@ -2510,8 +2809,10 @@ fn SettingsPanel() -> Element {
                     button { class: "btn-ghost", disabled: true, "Manage…" }
                 }
             }
+            }
 
             // --- Delivery ---
+            div { id: "settings-delivery", class: "settings-anchor",
             div { class: "settings-section",
                 h3 { "Delivery" }
                 div { class: "settings-row",
@@ -2565,8 +2866,10 @@ fn SettingsPanel() -> Element {
                     }
                 }
             }
+            }
 
             // --- Storage ---
+            div { id: "settings-storage", class: "settings-anchor",
             div { class: "settings-section",
                 h3 { "Storage" }
                 p { class: "settings-hint",
@@ -2589,13 +2892,15 @@ fn SettingsPanel() -> Element {
                     }
                 }
             }
+            }
 
             // --- Audio ---
+            div { id: "settings-audio", class: "settings-anchor",
             {
                 let self_test_on = *ui.self_test.read();
-                // Enumerate devices for the pickers (cheap; this panel is opened rarely).
-                let inputs = input_devices();
-                let outputs = output_devices();
+                // Device lists are enumerated ONCE per open (see `device_lists`), not
+                // re-probed on every contiguous-pane re-render.
+                let (inputs, outputs) = device_lists.read().clone();
                 let input_value = settings.input_device.clone().unwrap_or_default();
                 let output_value = settings.output_device.clone().unwrap_or_default();
                 rsx! {
@@ -2661,8 +2966,10 @@ fn SettingsPanel() -> Element {
                     }
                 }
             }
+            }
 
             // --- Connectivity ---
+            div { id: "settings-connection", class: "settings-anchor",
             div { class: "settings-section",
                 h3 { "Your connection string" }
                 p { class: "settings-hint",
@@ -2687,11 +2994,10 @@ fn SettingsPanel() -> Element {
                     }
                 }
             }
+            }
 
-            button {
-                class: "btn-ghost",
-                onclick: move |_| ui.show_settings.clone().set(false),
-                "← Back to chat"
+                    }
+                }
             }
         }
     }
@@ -2779,8 +3085,7 @@ fn AddChannelModal() -> Element {
                     // No peer persistence here: the runner durably remembers every
                     // member address it learns and re-dials them on reconnect.
                     let _ = bootstrap;
-                    ui.selected.set(Some(channel));
-                    ui.show_settings.set(false);
+                    select_channel(ui, channel);
                     ui.modal.set(Modal::None);
                 }
                 Err(e) => {
@@ -3099,12 +3404,19 @@ fn local_display_name(settings: &Settings, username: &str) -> String {
     }
 }
 
-/// Group consecutive messages by author into render-ready blocks, resolving each
-/// author's name + colour + status. The LOCAL user uses their own settings (so
-/// their chosen name/colour show immediately, ahead of any round-trip). A REMOTE
-/// user uses their propagated [`ProfileView`] if known, else falls back to the
-/// deterministic identity-derived label + colour.
-fn group_messages(
+/// Build the rendered feed from the channel's sorted messages: runs of an author's
+/// chat lines ([`FeedItem::Group`]) interleaved with standalone call-status lines
+/// ([`FeedItem::System`]). Consecutive same-author chat messages group Discord-style;
+/// the LOCAL user uses their own settings (name/colour show immediately, ahead of any
+/// round-trip), a REMOTE user their propagated [`ProfileView`] if known, else the
+/// deterministic identity-derived look.
+///
+/// Call signals fold a running participant set so ONLY the call-OPENING join
+/// ("X started a call") and the call-CLOSING leave ("Call ended") surface a grey line
+/// — interior joins/leaves stay silent (matching the chosen start/end verbosity). The
+/// fold is over the same ordered log every peer holds, so the lines are deterministic
+/// and identical across peers.
+fn build_feed(
     list: &[Message],
     me: &IdentityId,
     my_name: &str,
@@ -3112,14 +3424,54 @@ fn group_messages(
     my_status: &str,
     profiles: &HashMap<IdentityId, ProfileView>,
     send_status: &HashMap<MessageId, SendStatus>,
-) -> Vec<Group> {
-    let mut groups: Vec<Group> = Vec::new();
+) -> Vec<FeedItem> {
+    let mut items: Vec<FeedItem> = Vec::new();
     let mut current_author: Option<IdentityId> = None;
+    // Running set of who is in the call, to detect the open/close transitions.
+    let mut in_call: BTreeSet<IdentityId> = BTreeSet::new();
+
+    let name_of = |author: &IdentityId| -> String {
+        if author == me {
+            my_name.to_string()
+        } else if let Some(p) = profiles.get(author) {
+            p.display_name.clone()
+        } else {
+            profile::short_label(author)
+        }
+    };
 
     for message in list {
+        // A call signal renders as a standalone grey status line (and breaks author
+        // grouping), but only at a transition: the join that OPENS the call, or the
+        // leave that CLOSES it. The set fold stays correct even for silent interior ones.
+        if let Content::Call(kind) = &message.content {
+            let text = match kind {
+                CallEvent::Join => {
+                    let was_empty = in_call.is_empty();
+                    in_call.insert(message.author.clone());
+                    was_empty.then(|| format!("{} started a call", name_of(&message.author)))
+                }
+                CallEvent::Leave => {
+                    let was_active = !in_call.is_empty();
+                    in_call.remove(&message.author);
+                    (was_active && in_call.is_empty()).then(|| "Call ended".to_string())
+                }
+            };
+            if let Some(text) = text {
+                items.push(FeedItem::System(SystemLine {
+                    time: fmt_time(message.time.wall_clock_ms),
+                    text,
+                }));
+                current_author = None;
+            }
+            continue;
+        }
+
         let body = match &message.content {
             Content::Text(text) => LineBody::Text(text.clone()),
             Content::File(file) => LineBody::File(file.clone()),
+            // Handled above; keep the match total without re-emitting.
+            Content::Call(_) => continue,
         };
         // Send status applies only to our own messages; a peer's is always normal.
         let send = if &message.author == me {
@@ -3135,7 +3487,7 @@ fn group_messages(
         };
 
         if current_author.as_ref() == Some(&message.author) {
-            if let Some(group) = groups.last_mut() {
+            if let Some(FeedItem::Group(group)) = items.last_mut() {
                 group.lines.push(line);
                 continue;
             }
@@ -3159,7 +3511,7 @@ fn group_messages(
         // Avatar bytes come from the propagated profile view for ANY author,
         // including ourselves (own avatar round-trips back through the cache).
         let avatar = profiles.get(&message.author).and_then(|p| p.avatar.clone());
-        groups.push(Group {
+        items.push(FeedItem::Group(Group {
             identity: message.author.clone(),
             initial: profile::avatar_initial(&name, &message.author),
             name,
@@ -3167,10 +3519,10 @@ fn group_messages(
             status,
             avatar,
             lines: vec![line],
-        });
+        }));
         current_author = Some(message.author.clone());
     }
-    groups
+    items
 }
 
 /// Format a wall-clock millisecond timestamp as local `HH:MM`. This is also the
@@ -3185,7 +3537,7 @@ fn fmt_time(wall_clock_ms: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use harmony_core_types::{Content, IdentityId, SendTime};
+    use harmony_core_types::{CallEvent, Content, IdentityId, SendTime};
 
     fn msg(wall_ms: u64, logical: u64, id: u8, text: &str) -> Message {
         Message {
@@ -3201,11 +3553,66 @@ mod tests {
         }
     }
 
+    fn call_msg(wall_ms: u64, logical: u64, id: u8, author: u8, kind: CallEvent) -> Message {
+        Message {
+            id: MessageId([id; 32]),
+            channel: ChannelId("general".to_string()),
+            author: IdentityId([author; 32]),
+            time: SendTime {
+                logical,
+                wall_clock_ms: wall_ms,
+            },
+            content: Content::Call(kind),
+            lifetime_ms: None,
+        }
+    }
+
+    /// `build_feed` surfaces ONLY the call-opening and call-closing transitions as
+    /// grey system lines (per the chosen start/end verbosity); interior joins/leaves
+    /// stay silent but still fold the participant set so the close is detected
+    /// correctly. A chat message between them renders as a normal author group.
+    #[test]
+    fn build_feed_marks_call_start_and_end_only() {
+        let me = IdentityId([9; 32]);
+        let profiles = HashMap::new();
+        let send_status = HashMap::new();
+        let list = vec![
+            call_msg(1_000, 1, 10, 1, CallEvent::Join), // opens the call -> "started"
+            call_msg(1_100, 2, 11, 2, CallEvent::Join), // interior join -> silent
+            msg(1_200, 3, 12, "hi"),                    // one author group
+            call_msg(1_300, 4, 13, 1, CallEvent::Leave), // call still active -> silent
+            call_msg(1_400, 5, 14, 2, CallEvent::Leave), // closes the call -> "ended"
+        ];
+        let items = build_feed(&list, &me, "me", "#fff", "", &profiles, &send_status);
+
+        let systems: Vec<&str> = items
+            .iter()
+            .filter_map(|i| match i {
+                FeedItem::System(s) => Some(s.text.as_str()),
+                FeedItem::Group(_) => None,
+            })
+            .collect();
+        assert_eq!(
+            systems.len(),
+            2,
+            "only the open + close transitions surface"
+        );
+        assert!(systems[0].ends_with("started a call"));
+        assert_eq!(systems[1], "Call ended");
+
+        let groups = items
+            .iter()
+            .filter(|i| matches!(i, FeedItem::Group(_)))
+            .count();
+        assert_eq!(groups, 1, "the single chat message is one author group");
+    }
+
     fn texts(list: &[Message]) -> Vec<&str> {
         list.iter()
             .map(|m| match &m.content {
                 Content::Text(t) => t.as_str(),
                 Content::File(f) => f.name.as_str(),
+                Content::Call(_) => "<call>",
             })
             .collect()
     }

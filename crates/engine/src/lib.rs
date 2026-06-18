@@ -40,7 +40,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use harmony_core_types::{
-    AppPayload, AvatarRef, ChannelId, Content, FileRef, IdentityId, Message, MessageId,
+    AppPayload, AvatarRef, CallEvent, ChannelId, Content, FileRef, IdentityId, Message, MessageId,
     PresenceBeat, ProfileRecord, SendTime,
 };
 use harmony_crypto::{
@@ -1386,12 +1386,45 @@ where
         lifetime_ms: Option<u64>,
         now_ms: u64,
     ) -> Result<EngineStep, EngineError> {
+        self.send_content(
+            channel,
+            Content::Text(text.to_string()),
+            lifetime_ms,
+            now_ms,
+        )
+    }
+
+    /// Send a voice-call presence signal ([`Content::Call`]) on `channel`. Rides the
+    /// SAME ordered, encrypted rail as chat (local-echo + store-and-forward), so call
+    /// presence converges for offline peers too. Kept forever (`lifetime_ms = None`):
+    /// it is a small status record, and the app folds the Join/Leave stream to derive
+    /// who is in the call and to render the "started a call" / "Call ended" lines.
+    pub fn send_call_event(
+        &mut self,
+        channel: &ChannelId,
+        kind: CallEvent,
+        now_ms: u64,
+    ) -> Result<EngineStep, EngineError> {
+        self.send_content(channel, Content::Call(kind), None, now_ms)
+    }
+
+    /// Shared send body for any [`Content`]: tick Lamport, build a content-addressed
+    /// [`Message`] stamped with `lifetime_ms`, local-echo it into our own log, and
+    /// dispatch it (broadcast now, or defer past a pending commit — see
+    /// [`Engine::dispatch_send`]). See [`Engine::send_text_with_lifetime`] for the
+    /// disappearing-message semantics.
+    fn send_content(
+        &mut self,
+        channel: &ChannelId,
+        content: Content,
+        lifetime_ms: Option<u64>,
+        now_ms: u64,
+    ) -> Result<EngineStep, EngineError> {
         // Don't tick the clock for a channel we cannot send to.
         if !matches!(self.channels.get(channel), Some(ChannelEntry::Active(_))) {
             return Err(EngineError::NotJoined(channel.clone()));
         }
         let logical = self.clock.tick();
-        let content = Content::Text(text.to_string());
         let id = message_id(&self.me, channel, logical, &content)?;
         let message = Message {
             id,

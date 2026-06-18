@@ -70,6 +70,11 @@ pub struct SendTime {
 }
 
 /// Application-level message content, before encryption.
+///
+/// `Call` rides the SAME ordered, encrypted message rail as chat so call presence
+/// propagates (online + store-and-forward) without a separate plane: each peer folds
+/// the [`CallEvent`] stream to derive who is in a channel's call and to render the
+/// grey "started a call" / "Call ended" status lines.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Content {
     Text(String),
@@ -77,6 +82,21 @@ pub enum Content {
     /// is logged); the bytes move out of band via an explicit, on-demand blob fetch
     /// keyed by [`FileRef::hash`] — exactly like an avatar (see [`AvatarRef`]).
     File(FileRef),
+    /// A voice-call presence signal (the author joined or left the channel's call).
+    /// MUST stay the LAST variant: the postcard variant index is part of the
+    /// content-addressed [`MessageId`] and of stored rows, so `Text`=0 / `File`=1
+    /// can never be renumbered.
+    Call(CallEvent),
+}
+
+/// A voice-call presence transition, carried in a [`Content::Call`] message. The
+/// author is the [`Message`] author, so "X started a call" needs no extra field.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub enum CallEvent {
+    /// The author joined (or opened) the channel's call.
+    Join,
+    /// The author left the channel's call.
+    Leave,
 }
 
 /// Maximum file size we will serve or fetch, in bytes (150 MiB). A guard against
@@ -766,6 +786,40 @@ mod tests {
             postcard::from_bytes::<Content>(&cbytes),
             Ok(Content::File(g)) if g == f
         ));
+    }
+
+    /// The `Content` variant ORDER is load-bearing: the postcard variant index is
+    /// part of the content-addressed `MessageId` and of stored rows, so `Text`=0 /
+    /// `File`=1 / `Call`=2 must never be renumbered. This pins them.
+    #[test]
+    fn content_variant_indices_are_stable() {
+        assert_eq!(
+            postcard::to_allocvec(&Content::Text(String::new())).unwrap()[0],
+            0
+        );
+        assert_eq!(
+            postcard::to_allocvec(&Content::File(file_ref())).unwrap()[0],
+            1
+        );
+        assert_eq!(
+            postcard::to_allocvec(&Content::Call(CallEvent::Join)).unwrap()[0],
+            2
+        );
+    }
+
+    /// A call event round-trips through postcard (its wire encoding inside a message),
+    /// and `Join`/`Leave` are distinct.
+    #[test]
+    fn call_event_round_trips() {
+        for kind in [CallEvent::Join, CallEvent::Leave] {
+            let content = Content::Call(kind);
+            let bytes = postcard::to_allocvec(&content).expect("serialize");
+            assert!(matches!(
+                postcard::from_bytes::<Content>(&bytes),
+                Ok(Content::Call(k)) if k == kind
+            ));
+        }
+        assert_ne!(CallEvent::Join, CallEvent::Leave);
     }
 
     #[test]

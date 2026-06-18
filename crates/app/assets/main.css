@@ -1279,3 +1279,161 @@ select:focus {
   font-size: 12px;
   font-style: italic;
 }
+
+/* ===================== Rail status indicators ===================== */
+
+/* An unread channel's name reads slightly stronger so the badge is not the only cue. */
+.rail-item.unread .rail-name {
+  color: var(--text);
+  font-weight: 600;
+}
+
+/* Live-call chip on a channel row (📞 or 📞 N). Sits before the unread badge. */
+.rail-call {
+  font-size: 12px;
+  line-height: 1;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+/* Unread count pill on a channel row. */
+.rail-unread {
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 9px;
+  background: var(--accent);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 18px;
+  text-align: center;
+  flex-shrink: 0;
+}
+
+/* ===================== Feed system line ===================== */
+
+/* A centered, grey status line in the feed (e.g. "alice started a call"). */
+.msg-system {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 6px 0;
+  color: var(--text-muted);
+  font-size: 12px;
+  font-style: italic;
+}
+
+.msg-system-text {
+  opacity: 0.9;
+}
+
+/* ===================== Settings popup ===================== */
+
+/* A wide settings modal: a header (title + close) over a two-column body
+   (category nav | content). Reuses `.modal-scrim` / `.modal`. */
+.modal.settings-modal {
+  width: 880px;
+  max-width: 94vw;
+  height: 80vh;
+  padding: 0;
+  gap: 0;
+  overflow: hidden;
+}
+
+.settings-modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 18px 24px;
+  border-bottom: 1px solid var(--border);
+}
+
+.settings-modal-head h2 {
+  margin: 0;
+  font-size: 18px;
+}
+
+/* A generous hit area for the close control (the glyph stays modest, the clickable
+   box is larger and easy to hit). */
+.settings-close {
+  width: 40px;
+  height: 40px;
+  margin: -4px -8px -4px 0;
+  border-radius: 10px;
+  color: var(--text-muted);
+  font-size: 17px;
+  line-height: 1;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.settings-close:hover {
+  background: var(--surface-2);
+  color: var(--text);
+}
+
+.settings-modal-body {
+  display: grid;
+  grid-template-columns: 180px 1fr;
+  min-height: 0;
+  flex: 1;
+}
+
+.settings-nav {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 12px;
+  border-right: 1px solid var(--border);
+  overflow-y: auto;
+  background: var(--surface-2);
+}
+
+.settings-nav-item {
+  text-align: left;
+  padding: 8px 12px;
+  border-radius: 8px;
+  color: var(--text-muted);
+  font-weight: 500;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.settings-nav-item:hover {
+  background: var(--surface);
+  color: var(--text);
+}
+
+.settings-nav-item.active {
+  background: var(--accent-soft);
+  color: var(--text);
+}
+
+.settings-content {
+  overflow-y: auto;
+  padding: 8px 28px 24px;
+}
+
+/* Each category section is an anchor for click-to-scroll + scroll-spy. A small
+   scroll-margin keeps the heading off the very top edge when scrolled into view. */
+.settings-anchor {
+  scroll-margin-top: 12px;
+}
+
+/* Sections stack contiguously with a divider between them; the pane fills the width
+   (no max-width cap), and the last section drops its divider. */
+.settings-content .settings-section {
+  max-width: none;
+  margin: 0;
+  padding: 16px 0 28px;
+  border-bottom: 1px solid var(--border);
+}
+
+.settings-anchor:last-child .settings-section {
+  border-bottom: none;
+}
+
+.settings-content .settings-section h3 {
+  margin-top: 0;
+}
