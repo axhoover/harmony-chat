@@ -161,6 +161,7 @@ fn App() -> Element {
         self_test: use_signal(|| false),
         sharing: use_signal(HashSet::new),
         screen_sharers: use_signal(HashMap::new),
+        focused_share: use_signal(|| None),
     };
     use_context_provider(|| ui);
 
@@ -350,12 +351,17 @@ async fn build_session(
     let muted = Arc::new(AtomicBool::new(false));
     let devices = Arc::new(Mutex::new(device_selection));
     let backend = Arc::new(CpalBackend::new(Arc::clone(&muted), Arc::clone(&devices)));
-    // Screen-share capture backend (milestone screen-share): injected only where capture
-    // is supported (macOS ScreenCaptureKit in M1); `None` elsewhere disables sharing, and
-    // the Share control is hidden. The runner reads the capture's dimensions at share start.
+    // Screen-share capture backend (milestone screen-share): injected only where capture is
+    // supported (macOS ScreenCaptureKit in M1); `None` elsewhere disables sharing + hides the
+    // Share control. The shared `share_source` (entire screen / chosen window) is set by the
+    // picker just before a share starts; the backend reads it at share start and the runner
+    // reads the capture's dimensions from it.
+    let share_source = Arc::new(Mutex::new(harmony_screen::ShareSourceId::default()));
     let screen_backend: Option<harmony_runner::DynScreenBackend> = if screen::SCREEN_SHARE_SUPPORTED
     {
-        Some(Arc::new(screen::AppScreenBackend))
+        Some(Arc::new(screen::AppScreenBackend::new(Arc::clone(
+            &share_source,
+        ))))
     } else {
         None
     };
@@ -375,6 +381,7 @@ async fn build_session(
         local_addr,
         muted,
         devices,
+        share_source,
     })
 }
 
@@ -591,6 +598,9 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 ui.speaking.write().remove(&channel);
                 ui.sharing.write().remove(&channel);
                 ui.screen_sharers.write().remove(&channel);
+                if ui.focused_share.peek().as_ref().map(|(c, _)| c) == Some(&channel) {
+                    ui.focused_share.set(None);
+                }
                 if ui.selected.peek().as_ref() == Some(&channel) {
                     let next = ui.channels.peek().first().cloned();
                     if let Some(next) = next {
@@ -1037,6 +1047,9 @@ fn Shell() -> Element {
         if *ui.modal.read() == Modal::AddChannel {
             AddChannelModal {}
         }
+        if *ui.modal.read() == Modal::ShareScreen {
+            SharePickerModal {}
+        }
         if ui.profile_card.read().is_some() {
             ProfileCardPanel {}
         }
@@ -1289,8 +1302,13 @@ fn CallControls(channel: ChannelId) -> Element {
                 class: "{share_class}",
                 title: "{share_title}",
                 onclick: move |_| {
-                    let ch = ch_share.clone();
-                    spawn(async move { toggle_screen_share(ui, &ch).await });
+                    if sharing {
+                        let ch = ch_share.clone();
+                        spawn(async move { stop_screen_share(ui, &ch).await });
+                    } else {
+                        // Open the source picker (entire screen / a window); it starts the share.
+                        ui.modal.clone().set(Modal::ShareScreen);
+                    }
                 },
                 "{share_label}"
             }
@@ -1369,6 +1387,7 @@ fn AvatarCircle(color: String, initial: char, avatar: Option<AvatarImage>) -> El
 /// drives the runner via the volume helpers / [`toggle_mute`]; no protocol logic.
 #[component]
 fn Participant(
+    channel: ChannelId,
     identity: IdentityId,
     name: String,
     color: String,
@@ -1378,10 +1397,13 @@ fn Participant(
     speaking: bool,
     volume_percent: u32,
     muted: bool,
-    /// Whether this REMOTE participant is currently screen-sharing (milestone
-    /// screen-share). When true the media slot shows a `<video>` (fed by the JS Media
-    /// Source manager) instead of the avatar. Always false for our own tile.
+    /// Whether this participant is currently screen-sharing (milestone screen-share). When
+    /// true the media slot shows a `<video>` (fed by the JS Media Source manager) instead of
+    /// the avatar — including OUR OWN tile (a local self-preview of what we are sharing).
     sharing: bool,
+    /// Whether this (remote) sharer is the one EXPANDED into the theater view; adds the
+    /// `focused` class so CSS blows the tile up. Always false for our own tile.
+    focused: bool,
 ) -> Element {
     let ui = use_context::<Ui>();
     let tile_class = if speaking {
@@ -1393,20 +1415,38 @@ fn Participant(
     // The <video> element id the JS manager targets for this sender's screen stream.
     let screen_hex = profile::identity_hex(&identity);
 
-    // Our own tile: the mic mute control (mirrors the header CallControls labels). No
-    // per-user volume for yourself, so no menu.
+    // Our own tile: a self-preview <video> while WE share (so we can see what we are
+    // sharing), plus the mic mute control. The speaking ring on this tile is our OWN mic
+    // VAD — live feedback the mic is working. No per-user volume for yourself, so no menu.
     if is_self {
         let (self_mute_class, self_mute_title, self_mute_label) = if muted {
             ("call-btn call-mute muted", "Unmute microphone", "🔇 Muted")
         } else {
             ("call-btn call-mute", "Mute microphone", "🎙 Mute")
         };
+        let self_class = if sharing {
+            format!("{tile_class} sharing")
+        } else {
+            tile_class.to_string()
+        };
         return rsx! {
-            div { class: "{tile_class}",
+            div { class: "{self_class}",
                 div { class: "participant-media",
-                    AvatarCircle { color: color.clone(), initial, avatar }
+                    if sharing {
+                        video {
+                            class: "participant-screen",
+                            id: "harmony-screen-{screen_hex}",
+                            autoplay: true,
+                            muted: true,
+                            playsinline: true,
+                        }
+                    } else {
+                        AvatarCircle { color: color.clone(), initial, avatar }
+                    }
                 }
-                div { class: "participant-name", style: "color:{color}", "{name}" }
+                div { class: "participant-name", style: "color:{color}",
+                    if sharing { "{name} (you · sharing)" } else { "{name}" }
+                }
                 button {
                     class: "{self_mute_class}",
                     title: "{self_mute_title}",
@@ -1422,14 +1462,19 @@ fn Participant(
     // to give the screen `<video>` room.
     let click_id = identity.clone();
     let ctx_id = identity.clone();
-    let remote_class = if sharing {
-        format!("{tile_class} participant-clickable sharing")
-    } else {
-        format!("{tile_class} participant-clickable")
-    };
+    let expand_id = identity.clone();
+    let expand_ch = channel.clone();
+    let mut classes = String::from(tile_class);
+    classes.push_str(" participant-clickable");
+    if sharing {
+        classes.push_str(" sharing");
+    }
+    if focused {
+        classes.push_str(" focused");
+    }
     rsx! {
         div {
-            class: "{remote_class}",
+            class: "{classes}",
             title: "Click to adjust volume or mute",
             onclick: move |e| {
                 let p = e.client_coordinates();
@@ -1450,6 +1495,19 @@ fn Participant(
                         autoplay: true,
                         muted: true,
                         playsinline: true,
+                    }
+                    // Expand/minimize into the theater view (double-click the video for true
+                    // OS fullscreen). `stop_propagation` so it doesn't open the volume menu.
+                    button {
+                        class: "screen-expand-btn",
+                        title: if focused { "Minimize (double-click video for fullscreen)" } else { "Expand (double-click video for fullscreen)" },
+                        onclick: move |e| {
+                            e.stop_propagation();
+                            let mut fs = ui.focused_share;
+                            let toggled = fs.read().as_ref().map(|(_, id)| id == &expand_id).unwrap_or(false);
+                            if toggled { fs.set(None); } else { fs.set(Some((expand_ch.clone(), expand_id.clone()))); }
+                        },
+                        if focused { "🗕" } else { "⤢" }
                     }
                 } else {
                     AvatarCircle { color: color.clone(), initial, avatar }
@@ -1619,15 +1677,36 @@ fn CallView(channel: ChannelId) -> Element {
         .get(&channel)
         .map(|m| m.keys().cloned().collect::<HashSet<_>>())
         .unwrap_or_default();
+    // The expanded (theater) sharer for THIS channel, if still actively sharing. A stale
+    // focus (sharer stopped / left) self-corrects to the normal grid.
+    let focused_id = ui
+        .focused_share
+        .read()
+        .clone()
+        .filter(|(ch, id)| ch == &channel && sharers.contains(id))
+        .map(|(_, id)| id);
     let count = participants.len();
+    let grid_class = if focused_id.is_some() {
+        "call-grid theater"
+    } else {
+        "call-grid"
+    };
 
     rsx! {
         div { class: "call-view",
             div { class: "call-view-header",
                 span { class: "call-indicator", "● in call" }
                 span { class: "call-view-count", "{count} in call" }
+                if focused_id.is_some() {
+                    button {
+                        class: "call-btn call-unexpand",
+                        title: "Back to the participant grid",
+                        onclick: move |_| ui.focused_share.clone().set(None),
+                        "🗗 Minimize"
+                    }
+                }
             }
-            div { class: "call-grid",
+            div { class: "{grid_class}",
                 for identity in participants.iter() {
                     {
                         let is_self = identity == &session.me;
@@ -1644,9 +1723,10 @@ fn CallView(channel: ChannelId) -> Element {
                         let initial = profile::avatar_initial(&name, identity);
                         let avatar = profiles.get(identity).and_then(|p| p.avatar.clone());
                         let is_speaking = speaking.contains(identity);
-                        // Remote tiles show a <video> when that sender is sharing; our own
-                        // tile never does (we don't receive our own frames).
-                        let is_sharing = !is_self && sharers.contains(identity);
+                        // A tile shows a <video> when that participant is sharing — including
+                        // our own (the runner emits a local self-preview frame for us).
+                        let is_sharing = sharers.contains(identity);
+                        let is_focused = focused_id.as_ref() == Some(identity);
                         let percent = settings
                             .volumes
                             .get(&profile::identity_hex(identity))
@@ -1654,6 +1734,7 @@ fn CallView(channel: ChannelId) -> Element {
                         rsx! {
                             Participant {
                                 key: "{identity.0:?}",
+                                channel: channel.clone(),
                                 identity: identity.clone(),
                                 name,
                                 color,
@@ -1664,6 +1745,7 @@ fn CallView(channel: ChannelId) -> Element {
                                 volume_percent: percent,
                                 muted,
                                 sharing: is_sharing,
+                                focused: is_focused,
                             }
                         }
                     }
@@ -3168,6 +3250,60 @@ fn AddChannelModal() -> Element {
                             "Create"
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+/// The screen-share SOURCE picker (milestone screen-share): a modal listing "Entire Screen"
+/// plus each shareable window, opened when Share is pressed. Picking one publishes the
+/// selection and starts the share on the current channel. macOS-only (the Share control is
+/// hidden elsewhere); enumeration happens once when the modal opens.
+#[component]
+fn SharePickerModal() -> Element {
+    let ui = use_context::<Ui>();
+    let close = move |_| ui.modal.clone().set(Modal::None);
+    // Enumerate the capture sources once when the picker opens (a ScreenCaptureKit call).
+    let sources = use_hook(screen::available_sources);
+    let Some(channel) = ui.selected.read().clone() else {
+        return rsx! {};
+    };
+
+    rsx! {
+        div { class: "modal-scrim", onclick: close,
+            div { class: "modal share-picker", onclick: move |e| e.stop_propagation(),
+                h3 { "Share your screen" }
+                if sources.is_empty() {
+                    div { class: "modal-error",
+                        "No capture sources available. Grant Screen Recording permission in System Settings → Privacy & Security, then reopen this."
+                    }
+                }
+                div { class: "share-source-list",
+                    for source in sources.iter() {
+                        {
+                            let id = source.id;
+                            let ch = channel.clone();
+                            let label = source.label.clone();
+                            let entire = matches!(id, harmony_screen::ShareSourceId::EntireScreen);
+                            rsx! {
+                                button {
+                                    key: "{label}",
+                                    class: "share-source-item",
+                                    onclick: move |_| {
+                                        let ch = ch.clone();
+                                        spawn(async move { start_screen_share(ui, &ch, id).await });
+                                        ui.modal.clone().set(Modal::None);
+                                    },
+                                    span { class: "share-source-icon", { if entire { "🖥" } else { "🪟" } } }
+                                    span { class: "share-source-label", "{label}" }
+                                }
+                            }
+                        }
+                    }
+                }
+                div { class: "modal-actions",
+                    button { class: "btn-ghost", onclick: close, "Cancel" }
                 }
             }
         }

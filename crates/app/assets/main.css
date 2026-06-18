@@ -617,6 +617,94 @@ select:focus {
   object-fit: contain;
 }
 
+/* Expand/minimize button, revealed on hover over a shared video (top-right corner).
+   Double-clicking the video itself goes true OS fullscreen (handled in the JS manager). */
+.screen-expand-btn {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  font: inherit;
+  font-size: 12px;
+  line-height: 1;
+  padding: 3px 6px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: rgba(0, 0, 0, 0.55);
+  color: #fff;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 120ms ease-in-out;
+}
+
+.participant-media:hover .screen-expand-btn,
+.participant.focused .screen-expand-btn {
+  opacity: 1;
+}
+
+/* Theater (expand) mode: one share blown up, the other tiles hidden — when watching a
+   screen you don't need the other faces. Double-click the video for OS fullscreen. */
+.call-grid.theater .participant:not(.focused) {
+  display: none;
+}
+
+.call-grid.theater .participant.focused {
+  width: 100%;
+  max-width: 100%;
+}
+
+.call-grid.theater .participant.focused .participant-screen {
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  max-height: 72vh;
+  object-fit: contain;
+}
+
+/* The "minimize" control in the call-view header while expanded. */
+.call-unexpand {
+  margin-left: auto;
+}
+
+/* === Screen-share source picker (milestone screen-share) === */
+.share-source-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 320px;
+  overflow-y: auto;
+  margin: 8px 0;
+}
+
+.share-source-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  text-align: left;
+  font: inherit;
+  font-size: 14px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface-2, var(--surface));
+  color: var(--text);
+  cursor: pointer;
+}
+
+.share-source-item:hover {
+  border-color: var(--accent, #4c7dff);
+}
+
+.share-source-icon {
+  font-size: 16px;
+  line-height: 1;
+}
+
+.share-source-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .participant-name {
   font-size: 13px;
   font-weight: 500;

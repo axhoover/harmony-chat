@@ -38,6 +38,7 @@ mod error;
 mod frame;
 mod mux;
 mod pipeline;
+mod sources;
 
 #[cfg(target_os = "macos")]
 mod capture_mac;
@@ -48,6 +49,7 @@ pub use error::ScreenError;
 pub use frame::{PixelFormat, RawFrame};
 pub use mux::Fmp4Muxer;
 pub use pipeline::ScreenEncoder;
+pub use sources::{ShareSource, ShareSourceId};
 
 #[cfg(target_os = "macos")]
-pub use capture_mac::MacScreenCapture;
+pub use capture_mac::{list_sources, MacScreenCapture};

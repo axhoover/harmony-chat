@@ -198,6 +198,12 @@ pub(crate) struct LoopState {
     /// first frame from a sender and pruned when their staging is dropped (roster shrink
     /// / `end_call`). Empty without an audio backend (no PCM exists to measure).
     pub(crate) speaking: BTreeMap<ChannelId, BTreeMap<IdentityId, VadState>>,
+    /// Per-channel debounced SELF active-speaker state, driven from our OWN captured mic
+    /// energy each [`Self::on_capture_tick`] (so the user gets feedback their mic is live).
+    /// Kept SEPARATE from [`Self::speaking`] (which on_mix_tick owns for remote senders) so
+    /// the two VADs never fight over our identity. A flip emits a self
+    /// [`EngineEvent::SpeakingChanged`]; pruned on `end_call` / leave.
+    pub(crate) self_vad: BTreeMap<ChannelId, VadState>,
     /// The local audio self-monitor ("hear myself"), or `None` when off. Built from
     /// [`Self::media_backend`]; serviced in [`Self::on_capture_tick`], bypassing the
     /// network entirely. See [`SelfTestIo`].
@@ -1745,6 +1751,7 @@ impl LoopState {
         // Drop active-speaker tracking for the channel (no flip events needed — the UI
         // clears the channel's speaking set on end_call / leave).
         self.speaking.remove(&channel);
+        self.self_vad.remove(&channel);
     }
 
     /// Broadcast a voice-call presence transition ([`CallEvent`]) on the message plane
@@ -1925,6 +1932,7 @@ impl LoopState {
             }
         }
         // Phase 2: gate + send + drain. No `screen_io` borrow held across these `await`s.
+        let me = engine.identity().clone();
         for (channel, segment) in segments {
             // Same post-restart nonce-safety gate as voice: a closed gate drops this frame.
             if !self.ensure_media_ready(engine, &channel).await {
@@ -1932,7 +1940,20 @@ impl LoopState {
             }
             // Every screen frame is an independently-decodable keyframe (all-intra, M1).
             match engine.send_media(&channel, CALL_SCREEN_TRACK, &segment, true, now_ms()) {
-                Ok(step) => self.drain(step).await,
+                Ok(step) => {
+                    self.drain(step).await;
+                    // Local SELF-PREVIEW: render our own screen in our own tile so the sharer
+                    // can see what they are sharing. We do not receive our own frames over the
+                    // wire, so the runner emits a local `ScreenFrame` for ourselves (sender =
+                    // us) — the same GUI path a remote viewer uses. Moves `segment` (no clone).
+                    self.drain_events(vec![EngineEvent::ScreenFrame {
+                        channel: channel.clone(),
+                        sender: me.clone(),
+                        frame_seq: 0,
+                        keyframe: true,
+                        data: segment,
+                    }]);
+                }
                 Err(e) => tracing::warn!(error = %e, ?channel, "screen send_media failed"),
             }
         }
@@ -1995,6 +2016,7 @@ impl LoopState {
                 // Drop the channel's active-speaker tracking wholesale (the UI clears
                 // its own per-channel set on ChannelLeft / end_call).
                 self.speaking.remove(&channel);
+                self.self_vad.remove(&channel);
                 if let Some(peers) = self.media_peers.remove(&channel) {
                     for member in peers {
                         let transport = Arc::clone(&self.transport);
@@ -2114,14 +2136,22 @@ impl LoopState {
         if self.media_io.is_empty() {
             return;
         }
-        // Phase 1: pull one frame per media-active channel and encode it. Only borrows
-        // `media_io` (no `await`), so no engine/`self` borrow is held across a suspend.
+        // Phase 1: pull one frame per media-active channel and encode it, recording our OWN
+        // mic energy per channel (for the self speaking indicator below). Only borrows
+        // `media_io` (no `await`), so no engine/`self` borrow is held across a suspend. A
+        // channel with no frame this tick records energy 0 so a held self-speaking state can
+        // expire (muted mic yields silence => energy 0 => not speaking, no special-casing).
         let mut encoded: Vec<(ChannelId, Vec<u8>)> = Vec::new();
+        let mut mic_energy: Vec<(ChannelId, f32)> = Vec::new();
         for (channel, io) in self.media_io.iter_mut() {
             let pcm = match io.source.next_frame() {
                 Some(pcm) => pcm,
-                None => continue, // mic produced nothing this tick (silence/exhausted)
+                None => {
+                    mic_energy.push((channel.clone(), 0.0));
+                    continue; // mic produced nothing this tick (silence/exhausted)
+                }
             };
+            mic_energy.push((channel.clone(), frame_rms(&pcm)));
             match io.encoder.encode(&pcm) {
                 Ok(bytes) => encoded.push((channel.clone(), bytes)),
                 Err(e) => {
@@ -2129,6 +2159,26 @@ impl LoopState {
                 }
             }
         }
+        // Phase 1b: SELF active-speaker VAD over our own mic energy — gives the user feedback
+        // their mic is live (a speaking ring on their OWN tile). Debounced exactly like the
+        // remote VAD; a flip emits a self `SpeakingChanged`. Kept in `self_vad` (separate from
+        // the remote `speaking` map) so on_mix_tick never fights it. No `media_io` borrow held.
+        let me = engine.identity().clone();
+        let now = now_ms();
+        let mut self_speaking_events: Vec<EngineEvent> = Vec::new();
+        for (channel, energy) in &mic_energy {
+            let prev = self.self_vad.get(channel).copied().unwrap_or_default();
+            let (next, changed) = speaking_next(prev, *energy, now);
+            self.self_vad.insert(channel.clone(), next);
+            if changed {
+                self_speaking_events.push(EngineEvent::SpeakingChanged {
+                    channel: channel.clone(),
+                    identity: me.clone(),
+                    speaking: next.speaking,
+                });
+            }
+        }
+        self.drain_events(self_speaking_events);
         // Phase 2: gate + send + drain. No `media_io` borrow held across these `await`s.
         for (channel, bytes) in encoded {
             // Same post-restart nonce-safety gate the explicit send uses: a closed gate

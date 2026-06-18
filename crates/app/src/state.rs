@@ -11,6 +11,7 @@ use dioxus::prelude::*;
 use harmony_core_types::{ChannelId, IdentityId, Message, MessageId};
 use harmony_media_cpal::DeviceSelection;
 use harmony_runner::{ProfileView, RunnerHandle};
+use harmony_screen::ShareSourceId;
 use harmony_transport::PeerAddr;
 
 use crate::settings::Settings;
@@ -31,6 +32,11 @@ pub(crate) struct Session {
     /// Settings device dropdowns update it (and persist); the backend reads it at each
     /// call start, so a change applies to the NEXT call (mid-call hot-swap is deferred).
     pub(crate) devices: Arc<Mutex<DeviceSelection>>,
+    /// The shared screen-share source selection (entire screen or a chosen window) wired
+    /// into the screen `AppScreenBackend`. The share picker sets it just before
+    /// `start_screen_share`; the backend reads it at share start. `None` backend (non-macOS)
+    /// ignores it. Mirrors `devices`.
+    pub(crate) share_source: Arc<Mutex<ShareSourceId>>,
 }
 
 /// Which modal overlay (if any) is open.
@@ -38,6 +44,9 @@ pub(crate) struct Session {
 pub(crate) enum Modal {
     None,
     AddChannel,
+    /// The screen-share source picker (milestone screen-share). Operates on the currently
+    /// selected channel; pick a window or the whole screen, then sharing starts.
+    ShareScreen,
 }
 
 /// An open right-click context menu on a channel in the rail: which channel and
@@ -189,4 +198,10 @@ pub(crate) struct Ui {
     /// inserts/refreshes on each `ScreenFrame` and a periodic prune drops senders idle
     /// past the timeout (an implicit "stopped sharing"), as does roster removal.
     pub(crate) screen_sharers: Signal<HashMap<ChannelId, HashMap<IdentityId, u64>>>,
+    /// The (channel, sharer) currently EXPANDED into the theater view (milestone
+    /// screen-share): one share blown up large with the other participant tiles hidden
+    /// (Discord-style — when watching a screen you don't need the other faces). `None` =
+    /// the normal grid. Double-clicking the video goes true OS fullscreen (handled in JS);
+    /// this is the in-app expand. Cleared on end-call / leave / the sharer stopping.
+    pub(crate) focused_share: Signal<Option<(ChannelId, IdentityId)>>,
 }

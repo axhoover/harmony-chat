@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex};
 
 use dioxus::desktop::{wry, AssetRequest, RequestAsyncResponder};
 use harmony_runner::{ScreenBackend, ScreenCapture};
+use harmony_screen::ShareSourceId;
 
 /// Output height cap for the macOS capture (aspect preserved, downscaled by SCK). 720p
 /// keeps an all-intra frame well under the carrier's ~1 MB cap and the inline encode cheap.
@@ -86,6 +87,24 @@ impl ScreenStore {
     }
 }
 
+/// The capture sources the share picker offers (entire screen + each window). macOS
+/// enumerates them via ScreenCaptureKit; elsewhere there is none (capture is macOS-only,
+/// and the picker is gated on [`SCREEN_SHARE_SUPPORTED`] anyway, so this is just for the
+/// type to resolve cross-platform).
+pub(crate) fn available_sources() -> Vec<harmony_screen::ShareSource> {
+    #[cfg(target_os = "macos")]
+    {
+        harmony_screen::list_sources().unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "could not list screen-share sources");
+            Vec::new()
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Vec::new()
+    }
+}
+
 /// Serve a `/harmony-screen/frame/<id>` request from the [`ScreenStore`] — the custom
 /// protocol handler body. Responds with the segment bytes as `video/mp4` (taken once), or
 /// 404 if the id was already fetched / evicted / malformed. Avoids the panic family: a
@@ -133,6 +152,14 @@ pub(crate) const SCREEN_MANAGER_JS: &str = r#"
     if (st && st.el === el && st.ms && st.ms.readyState !== "closed") return st;
     st = { el, ms: null, sb: null, queue: [] };
     mgr[hex] = st;
+    // Double-click the video to toggle true OS fullscreen (a real user gesture, so the
+    // webview allows requestFullscreen). Discord-style.
+    el.ondblclick = () => {
+      try {
+        if (document.fullscreenElement) { document.exitFullscreen(); }
+        else if (el.requestFullscreen) { el.requestFullscreen().catch(() => {}); }
+      } catch (e) {}
+    };
     if (typeof MediaSource === "undefined" || !MediaSource.isTypeSupported(MIME)) return st;
     const ms = new MediaSource();
     st.ms = ms;
@@ -177,16 +204,29 @@ pub(crate) const SCREEN_MANAGER_JS: &str = r#"
 "#;
 
 /// The app's [`ScreenBackend`]: hands the runner a macOS ScreenCaptureKit capture of the
-/// primary display (downscaled to [`SCREEN_MAX_HEIGHT`]). On non-macOS it yields a
-/// never-producing source — but the app only INJECTS this backend (and shows the Share
-/// control) on macOS, so that arm is unreachable in practice (cross-OS capture is M2/deferred).
-pub(crate) struct AppScreenBackend;
+/// currently-selected [`ShareSourceId`] (entire screen or a chosen window), downscaled to
+/// [`SCREEN_MAX_HEIGHT`]. The selection is shared with the picker UI behind an `Arc<Mutex>`
+/// and read at each share start (mirroring the audio device selection). On non-macOS it
+/// yields a never-producing source — but the app only INJECTS this backend (and shows the
+/// Share control) on macOS, so that arm is unreachable in practice (cross-OS capture deferred).
+pub(crate) struct AppScreenBackend {
+    source: Arc<Mutex<ShareSourceId>>,
+}
+
+impl AppScreenBackend {
+    pub(crate) fn new(source: Arc<Mutex<ShareSourceId>>) -> Self {
+        Self { source }
+    }
+}
 
 impl ScreenBackend for AppScreenBackend {
     fn capture(&self) -> Box<dyn ScreenCapture + Send> {
+        let source = *self.source.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = source; // (used only on macOS below)
         #[cfg(target_os = "macos")]
         {
             match harmony_screen::MacScreenCapture::new(
+                source,
                 SCREEN_MAX_HEIGHT,
                 harmony_runner::SCREEN_SHARE_FPS,
             ) {

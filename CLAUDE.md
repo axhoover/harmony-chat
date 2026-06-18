@@ -161,12 +161,17 @@ device names will be noisy — see DEFERRED.md).
    screen-recording prompt (System Settings → Privacy & Security → Screen Recording — the
    analogue of the mic TCC gate). Grant it (you may need to relaunch). Until granted, no frames flow.
 2. Two instances in one channel + call (separate `HARMONY_DATA_DIR` each). On instance A press
-   **🖥 Share**; on B's call view A's tile should switch from avatar to a live `<video>` of A's
-   screen within ~1 s, updating at ~12 fps.
-3. **Stop:** press **🖥 Stop sharing** on A; A's tile on B reverts to the avatar within ~2 s
+   **🖥 Share** → a SOURCE PICKER lists "Entire Screen" + each open window; pick one. A's OWN tile
+   shows a self-PREVIEW of what it's sharing; on B's call view A's tile switches from avatar to a
+   live `<video>` within ~1 s, ~12 fps.
+3. **Self-feedback:** A's own tile rings (speaking indicator) when A talks — confirms the mic is
+   live, even with no remote peer.
+4. **Watcher controls:** on B, hover A's video → **⤢ Expand** blows it up and hides the other
+   tiles (Minimize returns); **double-click** the video for true OS fullscreen.
+5. **Stop:** press **🖥 Stop sharing** on A; A's tile on B reverts to the avatar within ~2 s
    (the idle-timeout — there is no explicit stop signal in M1).
-4. End-call / leave / A going offline also drops A's video tile.
-5. **Cross-OS view:** a Windows/Linux peer (no capture support) still SEES a macOS peer's share
+6. End-call / leave / A going offline also drops A's video tile.
+7. **Cross-OS view:** a Windows/Linux peer (no capture support) still SEES a macOS peer's share
    (render is the cross-platform `<video>`/MSE path); it just cannot originate one (the Share
    control is hidden where capture is unsupported).
 
@@ -252,6 +257,13 @@ MUST preserve:
   `mode="sequence"` — the WEBVIEW decodes H.264; nothing in Rust does. Capture is macOS-only (the
   Share control hides elsewhere); the cross-platform `<video>` path means non-macOS peers can still
   VIEW a share. Inter-frame deltas + keyframe-on-loss are M2 (`screen-deltas`, DEFERRED.md).
+  Enhancements layered on M1, all LOCAL: a SOURCE PICKER (entire screen / a chosen window, via
+  `SCContentFilter::with_window`; the selection is shared like the audio device selection); a
+  self-PREVIEW (the runner emits a local `ScreenFrame` for our own segments) + a self mic speaking
+  ring (a per-channel `self_vad` over our captured PCM, kept separate from the remote VAD); and
+  watcher EXPAND (an app-state theater mode — CSS enlarges the focused tile + hides the rest) plus
+  double-click OS fullscreen (JS `requestFullscreen`). A separate-OS-window pop-out, multi-display
+  picking, and desktop-audio capture are deferred (DEFERRED.md items 81/85/86).
 
 ## Commit-conflict resolver (`harmony-relay`)
 Only COMMITS conflict (add_member / remove_member / self_update each advance the

@@ -24,6 +24,42 @@ use screencapturekit::prelude::{
 use crate::capture::ScreenCapture;
 use crate::error::ScreenError;
 use crate::frame::{PixelFormat, RawFrame};
+use crate::sources::{ShareSource, ShareSourceId};
+
+/// Enumerate the pickable capture sources: "Entire Screen" plus each normal on-screen
+/// window (labelled "App — Title"). macOS-only. Returns [`ScreenError::Capture`] if
+/// ScreenCaptureKit refuses (e.g. screen-recording permission not yet granted).
+pub fn list_sources() -> Result<Vec<ShareSource>, ScreenError> {
+    let content = SCShareableContent::get().map_err(|e| ScreenError::Capture(e.to_string()))?;
+    let mut sources = vec![ShareSource {
+        id: ShareSourceId::EntireScreen,
+        label: "Entire Screen".to_string(),
+    }];
+    for window in content.windows() {
+        // Only normal, on-screen, titled windows (layer 0 skips menubar/dock/overlays).
+        if !window.is_on_screen() || window.window_layer() != 0 {
+            continue;
+        }
+        let title = window.title().unwrap_or_default();
+        if title.trim().is_empty() {
+            continue;
+        }
+        let app = window
+            .owning_application()
+            .map(|a| a.application_name())
+            .unwrap_or_default();
+        let label = if app.is_empty() {
+            title
+        } else {
+            format!("{app} — {title}")
+        };
+        sources.push(ShareSource {
+            id: ShareSourceId::Window(window.window_id()),
+            label,
+        });
+    }
+    Ok(sources)
+}
 
 /// Real macOS screen capture of the primary display. Holds the live `SCStream` (stopped on
 /// drop) and a latest-frame slot the output handler writes and [`Self::next_frame`] drains.
@@ -35,23 +71,43 @@ pub struct MacScreenCapture {
 }
 
 impl MacScreenCapture {
-    /// Start capturing the primary display as BGRA at `fps`, downscaled (GPU-side, by
-    /// ScreenCaptureKit) so its HEIGHT is at most `max_height` while preserving aspect;
-    /// both output dimensions are forced even (H.264 4:2:0). Capping the resolution keeps
-    /// an all-intra frame under the carrier's ~1 MB cap and the inline encode cheap.
-    /// Returns [`ScreenError::Capture`] if no display is available or ScreenCaptureKit
-    /// refuses (e.g. screen-recording permission not yet granted).
-    pub fn new(max_height: u32, fps: u32) -> Result<Self, ScreenError> {
+    /// Start capturing `source` (the entire primary display, or one window) as BGRA at
+    /// `fps`, downscaled (GPU-side, by ScreenCaptureKit) so its HEIGHT is at most
+    /// `max_height` while preserving aspect; both output dimensions are forced even (H.264
+    /// 4:2:0). Capping the resolution keeps an all-intra frame under the carrier's ~1 MB cap
+    /// and the inline encode cheap. Returns [`ScreenError::Capture`] if the source is gone
+    /// or ScreenCaptureKit refuses (e.g. screen-recording permission not yet granted).
+    pub fn new(source: ShareSourceId, max_height: u32, fps: u32) -> Result<Self, ScreenError> {
         let content = SCShareableContent::get().map_err(|e| ScreenError::Capture(e.to_string()))?;
-        let displays = content.displays();
-        let display = displays
-            .first()
-            .ok_or_else(|| ScreenError::Capture("no display available".into()))?;
-        let (width, height) = target_dimensions(display.width(), display.height(), max_height);
-        let filter = SCContentFilter::create()
-            .with_display(display)
-            .with_excluding_windows(&[])
-            .build();
+        let (filter, width, height) = match source {
+            ShareSourceId::EntireScreen => {
+                let displays = content.displays();
+                let display = displays
+                    .first()
+                    .ok_or_else(|| ScreenError::Capture("no display available".into()))?;
+                let dims = target_dimensions(display.width(), display.height(), max_height);
+                let filter = SCContentFilter::create()
+                    .with_display(display)
+                    .with_excluding_windows(&[])
+                    .build();
+                (filter, dims.0, dims.1)
+            }
+            ShareSourceId::Window(id) => {
+                let windows = content.windows();
+                let window = windows
+                    .iter()
+                    .find(|w| w.window_id() == id)
+                    .ok_or_else(|| ScreenError::Capture("the chosen window is gone".into()))?;
+                let frame = window.frame();
+                let dims = target_dimensions(
+                    frame.size.width as u32,
+                    frame.size.height as u32,
+                    max_height,
+                );
+                let filter = SCContentFilter::create().with_window(window).build();
+                (filter, dims.0, dims.1)
+            }
+        };
         // SCK downscales to width x height on the GPU and hands us BGRA.
         let config = SCStreamConfiguration::new()
             .with_width(width)

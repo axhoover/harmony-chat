@@ -1430,6 +1430,7 @@ impl Runner {
             media_io: BTreeMap::new(),
             volumes: BTreeMap::new(),
             speaking: BTreeMap::new(),
+            self_vad: BTreeMap::new(),
             self_test: None,
             screen_backend,
             screen_io: BTreeMap::new(),
