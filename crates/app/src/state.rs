@@ -1,0 +1,165 @@
+//! The shared GUI state types: the live `Session` and the `Ui` signal bundle the
+//! components read and write via `use_context`, plus the small modal/card/status
+//! enums. One canonical home so every component sees the same context types.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
+
+use dioxus::prelude::*;
+
+use harmony_core_types::{ChannelId, IdentityId, Message, MessageId};
+use harmony_media_cpal::DeviceSelection;
+use harmony_runner::{ProfileView, RunnerHandle};
+use harmony_transport::PeerAddr;
+
+use crate::settings::Settings;
+
+/// A live, unlocked session: the handle the UI drives, plus a little local
+/// display context. `RunnerHandle` keeps the runner task alive as long as it
+/// lives (every handle dropping closes the command channel and stops the loop).
+#[derive(Clone)]
+pub(crate) struct Session {
+    pub(crate) handle: RunnerHandle,
+    pub(crate) me: IdentityId,
+    pub(crate) username: String,
+    pub(crate) local_addr: PeerAddr,
+    /// The shared mute flag wired into the injected [`CpalBackend`] (raised = mic
+    /// gated). The Mute button flips this atomic directly — no runner round-trip.
+    pub(crate) muted: Arc<AtomicBool>,
+    /// The shared input/output device selection wired into the [`CpalBackend`]. The
+    /// Settings device dropdowns update it (and persist); the backend reads it at each
+    /// call start, so a change applies to the NEXT call (mid-call hot-swap is deferred).
+    pub(crate) devices: Arc<Mutex<DeviceSelection>>,
+}
+
+/// Which modal overlay (if any) is open.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Modal {
+    None,
+    AddChannel,
+}
+
+/// An open right-click context menu on a channel in the rail: which channel and
+/// where (viewport client coords) to anchor the menu.
+#[derive(Clone, PartialEq)]
+pub(crate) struct ChannelMenu {
+    pub(crate) channel: ChannelId,
+    pub(crate) x: f64,
+    pub(crate) y: f64,
+}
+
+/// The generated invite link being shown for sharing (channel name + the
+/// `harmony://join/…` link to copy).
+#[derive(Clone, PartialEq)]
+pub(crate) struct InvitePrompt {
+    pub(crate) channel: ChannelId,
+    pub(crate) link: String,
+}
+
+/// The open click-to-view peer profile card. The card RENDERS from the live
+/// `profiles` map (so it updates in place as `ProfileUpdated` / `AvatarUpdated`
+/// arrive); this just holds whose card it is and the transient refresh state.
+#[derive(Clone, PartialEq)]
+pub(crate) struct ProfileCard {
+    pub(crate) identity: IdentityId,
+    /// A refresh is in flight (a provider was resolvable) — show a spinner on the
+    /// avatar region until a profile/avatar update or a refresh-failure clears it.
+    pub(crate) fetching: bool,
+    /// The last refresh could not be fulfilled (offline / unknown peer). Shows a
+    /// subtle "couldn't refresh" affordance; the cached view is still rendered.
+    pub(crate) refresh_failed: bool,
+}
+
+/// UI delivery state for one of OUR OWN messages. Absent from the map = settled
+/// (a peer's message, or an own send the runner confirmed reached a live overlay).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SendStatus {
+    /// Broadcast, awaiting confirmation it reached a live overlay — rendered greyed.
+    Sending,
+    /// Could not reach any connected peer (e.g. severed after reconnect). Rendered
+    /// with a "failed" affordance plus Resend / Delete actions.
+    Failed,
+}
+
+/// Fetch state of a file attachment whose bytes we do not yet hold locally.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FileFetchState {
+    /// A fetch is in flight (the spinner).
+    Fetching,
+    /// The last fetch failed (sender likely offline) — offer a retry.
+    Failed,
+}
+
+/// All app state, as `Copy` signal handles, shared through context.
+#[derive(Clone, Copy)]
+pub(crate) struct Ui {
+    pub(crate) settings: Signal<Settings>,
+    /// The user's custom stylesheet text (display-only; layered over the bundled
+    /// theme when `settings.custom_css_enabled`). Empty = none. Persisted separately
+    /// at [`paths::custom_css_path`], loaded once on start.
+    pub(crate) custom_css: Signal<String>,
+    pub(crate) session: Signal<Option<Session>>,
+    pub(crate) selected: Signal<Option<ChannelId>>,
+    pub(crate) channels: Signal<Vec<ChannelId>>,
+    pub(crate) messages: Signal<HashMap<ChannelId, Vec<Message>>>,
+    pub(crate) epochs: Signal<HashMap<ChannelId, u64>>,
+    /// Known peer profiles, keyed by identity. Drives author name/colour in the
+    /// feed; a missing entry falls back to the deterministic identity-derived look.
+    pub(crate) profiles: Signal<HashMap<IdentityId, ProfileView>>,
+    /// Per-channel MLS roster (every active member's identity, including our own).
+    /// Drives the right-hand members sidebar; refreshed on select + membership
+    /// changes. Each id is paired with `profiles` for its display look.
+    pub(crate) members: Signal<HashMap<ChannelId, Vec<IdentityId>>>,
+    /// Per-channel, per-member online presence (true = a fresh heartbeat seen).
+    /// Drives the presence dots in the members sidebar; seeded on select and
+    /// updated live from `EngineEvent::PresenceChanged`. Absent = unknown.
+    pub(crate) presence: Signal<HashMap<ChannelId, HashMap<IdentityId, bool>>>,
+    /// Locally-held file-attachment bytes, keyed by content hash — the endpoint of a
+    /// fetch/serve, rendered as a self-contained data URI (never re-propagated).
+    /// Loaded when a `FileAvailable` arrives or when a received file's bytes are
+    /// already on disk. Absent = not held yet (show a placeholder / download button).
+    pub(crate) file_bytes: Signal<HashMap<[u8; 32], Vec<u8>>>,
+    /// Per-file-hash fetch state (in flight / failed) for files whose bytes we do
+    /// NOT yet hold. Drives the placeholder: a spinner while fetching, a "couldn't
+    /// download · try again" affordance on failure. Absent (and no bytes) = offer a
+    /// plain Download. Cleared once the bytes arrive (`file_bytes`).
+    pub(crate) file_state: Signal<HashMap<[u8; 32], FileFetchState>>,
+    /// A transient notice toast (e.g. "file too large"), or `None`. Auto-dismisses
+    /// after a few seconds and is closeable. See [`show_notice`].
+    pub(crate) notice: Signal<Option<String>>,
+    /// Send status for OUR OWN messages, keyed by id. Absent = settled/normal.
+    pub(crate) send_status: Signal<HashMap<MessageId, SendStatus>>,
+    /// Live per-channel connectivity (true = ≥1 connected peer). Drives the
+    /// online/offline indicator. Absent = unknown/connecting.
+    pub(crate) connections: Signal<HashMap<ChannelId, bool>>,
+    pub(crate) show_settings: Signal<bool>,
+    pub(crate) modal: Signal<Modal>,
+    /// The open click-to-view peer profile card, if any.
+    pub(crate) profile_card: Signal<Option<ProfileCard>>,
+    /// The open right-click channel context menu, if any.
+    pub(crate) channel_menu: Signal<Option<ChannelMenu>>,
+    /// A generated invite link being shown for sharing, if any.
+    pub(crate) invite: Signal<Option<InvitePrompt>>,
+    /// A channel awaiting a leave confirmation, if any (the confirm modal is open).
+    pub(crate) leave_confirm: Signal<Option<ChannelId>>,
+    /// The channel currently being dragged in the rail to reorder, if any.
+    pub(crate) drag_channel: Signal<Option<ChannelId>>,
+    /// Channels with an ACTIVE local voice call (we pressed Call). Drives the
+    /// Call/End toggle + "in call" indicator in the channel header (milestone media-live).
+    pub(crate) calls: Signal<HashSet<ChannelId>>,
+    /// Per-channel in-session UNREAD count: messages that arrived live while this
+    /// channel was not selected. Incremented in the event pump, cleared to 0 when the
+    /// channel is opened (see [`select_channel`]). In-session only (not persisted).
+    pub(crate) unread: Signal<HashMap<ChannelId, u32>>,
+    /// Per-channel set of identities currently IN the channel's voice call, folded
+    /// from the propagated [`CallEvent`] stream (`Join` inserts, `Leave` removes). A
+    /// non-empty set means a call is live; its size is the participant count. Drives
+    /// the rail's active-call indicator (style per [`CallIndicatorStyle`]).
+    pub(crate) call_participants: Signal<HashMap<ChannelId, BTreeSet<IdentityId>>>,
+    /// UI mirror of the session's mute flag, so the Mute button re-renders on toggle.
+    /// The authoritative flag is `Session::muted` (read by the cpal backend).
+    pub(crate) muted: Signal<bool>,
+    /// Whether the local audio self-test ("hear myself") is running.
+    pub(crate) self_test: Signal<bool>,
+}
