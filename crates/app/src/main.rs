@@ -147,6 +147,7 @@ fn App() -> Element {
         modal: use_signal(|| Modal::None),
         profile_card: use_signal(|| None),
         channel_menu: use_signal(|| None),
+        user_menu: use_signal(|| None),
         invite: use_signal(|| None),
         leave_confirm: use_signal(|| None),
         drag_channel: use_signal(|| None),
@@ -949,6 +950,9 @@ fn Shell() -> Element {
         if ui.channel_menu.read().is_some() {
             ChannelMenuOverlay {}
         }
+        if ui.user_menu.read().is_some() {
+            UserMenuOverlay {}
+        }
         if ui.invite.read().is_some() {
             InviteModal {}
         }
@@ -1237,15 +1241,16 @@ fn AvatarCircle(color: String, initial: char, avatar: Option<AvatarImage>) -> El
     }
 }
 
-/// A REUSABLE call-participant tile (milestone call-ui): avatar + name, a SPEAKING ring
-/// when `speaking`, and the per-participant control — a 0–200% volume slider (0 == local
-/// mute) plus a quick mute toggle for a REMOTE participant, or the mic-mute control for
-/// OURSELVES.
+/// A REUSABLE call-participant tile (milestone call-ui): avatar + name and a SPEAKING
+/// ring when `speaking`. For OURSELVES it carries the mic-mute control; for a REMOTE
+/// participant the WHOLE tile opens the per-user menu ([`UserMenuOverlay`]) — a roomy
+/// volume slider + mute, Discord-style — on left- OR right-click, and a 🔇 badge shows
+/// when that person is locally muted.
 ///
 /// This is the SCAFFOLD the later video milestone extends: a video surface slots into
 /// `.participant-media` (today just the avatar) and the parent container becomes a grid —
 /// the prop shape here does not change. Volume + speaking are LOCAL: this component only
-/// drives the runner via [`set_participant_volume`] / [`toggle_mute`]; no protocol logic.
+/// drives the runner via the volume helpers / [`toggle_mute`]; no protocol logic.
 #[component]
 fn Participant(
     identity: IdentityId,
@@ -1264,67 +1269,171 @@ fn Participant(
     } else {
         "participant"
     };
-    // Our own tile: the mic mute control (mirrors the header CallControls labels).
-    let (self_mute_class, self_mute_title, self_mute_label) = if muted {
-        ("call-btn call-mute muted", "Unmute microphone", "🔇 Muted")
-    } else {
-        ("call-btn call-mute", "Mute microphone", "🎙 Mute")
-    };
-    // A remote tile: the quick mute toggle snaps to 0% / restores to 100%.
     let muted_local = volume_percent == 0;
-    let (rmute_glyph, rmute_title, rmute_target) = if muted_local {
-        ("🔇", "Unmute (restore to 100%)", DEFAULT_VOLUME_PERCENT)
-    } else {
-        ("🔊", "Mute for me", 0u32)
-    };
 
-    rsx! {
-        div { class: "{tile_class}",
-            // The video surface slots in here later; today it is just the avatar.
-            div { class: "participant-media",
-                AvatarCircle { color: color.clone(), initial, avatar }
-            }
-            div { class: "participant-name", style: "color:{color}", "{name}" }
-            if is_self {
+    // Our own tile: the mic mute control (mirrors the header CallControls labels). No
+    // per-user volume for yourself, so no menu.
+    if is_self {
+        let (self_mute_class, self_mute_title, self_mute_label) = if muted {
+            ("call-btn call-mute muted", "Unmute microphone", "🔇 Muted")
+        } else {
+            ("call-btn call-mute", "Mute microphone", "🎙 Mute")
+        };
+        return rsx! {
+            div { class: "{tile_class}",
+                div { class: "participant-media",
+                    AvatarCircle { color: color.clone(), initial, avatar }
+                }
+                div { class: "participant-name", style: "color:{color}", "{name}" }
                 button {
                     class: "{self_mute_class}",
                     title: "{self_mute_title}",
                     onclick: move |_| toggle_mute(ui),
                     "{self_mute_label}"
                 }
-            } else {
-                div { class: "participant-controls",
-                    {
-                        let mute_id = identity.clone();
-                        rsx! {
-                            button {
-                                class: "participant-mute",
-                                title: "{rmute_title}",
-                                onclick: move |_| set_participant_volume(ui, mute_id.clone(), rmute_target),
-                                "{rmute_glyph}"
-                            }
+            }
+        };
+    }
+
+    // A remote tile: clicking anywhere on it opens the per-user menu (volume + mute)
+    // anchored at the cursor — left- or right-click both work.
+    let click_id = identity.clone();
+    let ctx_id = identity.clone();
+    rsx! {
+        div {
+            class: "{tile_class} participant-clickable",
+            title: "Click to adjust volume or mute",
+            onclick: move |e| {
+                let p = e.client_coordinates();
+                ui.user_menu.clone().set(Some(UserMenu { identity: click_id.clone(), x: p.x, y: p.y }));
+            },
+            oncontextmenu: move |e| {
+                e.prevent_default();
+                let p = e.client_coordinates();
+                ui.user_menu.clone().set(Some(UserMenu { identity: ctx_id.clone(), x: p.x, y: p.y }));
+            },
+            div { class: "participant-media",
+                AvatarCircle { color: color.clone(), initial, avatar }
+                if muted_local {
+                    span { class: "participant-muted-badge", title: "Muted for you", "🔇" }
+                }
+            }
+            div { class: "participant-name", style: "color:{color}", "{name}" }
+            // A compact state hint, only when the volume is non-default (muted or adjusted),
+            // so an untouched tile stays clean.
+            if muted_local {
+                span { class: "participant-volume-label mono", "muted" }
+            } else if volume_percent != DEFAULT_VOLUME_PERCENT {
+                span { class: "participant-volume-label mono", "{volume_percent}%" }
+            }
+        }
+    }
+}
+
+/// The per-user context menu (milestone call-ui): a scrim + a roomy popup anchored at the
+/// cursor, opened by clicking a [`Participant`] tile or right-clicking a members-sidebar
+/// row. Discord-style local controls — view profile, a mute toggle, and a WIDE playback
+/// volume slider (much easier to drag than the old inline tile slider). All LOCAL: the
+/// volume only changes how loud this person sounds to US (`oninput` previews live,
+/// `onchange` persists once), never propagated. For OURSELVES it offers the mic mute.
+#[component]
+fn UserMenuOverlay() -> Element {
+    let ui = use_context::<Ui>();
+    let Some(menu) = ui.user_menu.read().clone() else {
+        return rsx! {};
+    };
+    let Some(session) = ui.session.read().clone() else {
+        return rsx! {};
+    };
+    let identity = menu.identity.clone();
+    let is_self = identity == session.me;
+    let (x, y) = (menu.x, menu.y);
+    let close = move |_| ui.user_menu.clone().set(None);
+
+    // Display look: our own name/colour from settings, else the cached profile, else the
+    // deterministic identity-derived fallback.
+    let settings = ui.settings.read().clone();
+    let (name, color) = if is_self {
+        (
+            local_display_name(&settings, &session.username),
+            settings.message_color.clone(),
+        )
+    } else if let Some(p) = ui.profiles.read().get(&identity) {
+        (p.display_name.clone(), p.color.clone())
+    } else {
+        (
+            profile::short_label(&identity),
+            profile::color_for_identity(&identity),
+        )
+    };
+    // Current local volume for this person (default 100%).
+    let percent = settings
+        .volumes
+        .get(&profile::identity_hex(&identity))
+        .map_or(DEFAULT_VOLUME_PERCENT, |g| settings::gain_to_percent(*g));
+    let muted_local = percent == 0;
+    let muted_mic = *ui.muted.read();
+
+    let profile_id = identity.clone();
+    let mute_id = identity.clone();
+    let slider_id = identity.clone();
+
+    rsx! {
+        div {
+            class: "context-menu-scrim",
+            onclick: close,
+            oncontextmenu: move |e| { e.prevent_default(); ui.user_menu.clone().set(None); },
+            div {
+                class: "context-menu user-menu",
+                style: "left: max(8px, min({x}px, calc(100vw - 280px))); top: max(8px, min({y}px, calc(100vh - 220px)))",
+                // Keep the menu open while interacting (slider drag, mute toggle).
+                onclick: move |e| e.stop_propagation(),
+                div { class: "context-menu-label", style: "color:{color}", "{name}" }
+                button {
+                    class: "context-menu-item",
+                    onclick: move |_| {
+                        open_profile_card(ui, profile_id.clone());
+                        ui.user_menu.clone().set(None);
+                    },
+                    "View profile"
+                }
+                if is_self {
+                    button {
+                        class: "context-menu-item",
+                        onclick: move |_| toggle_mute(ui),
+                        if muted_mic { "🔇 Unmute microphone" } else { "🎙 Mute microphone" }
+                    }
+                } else {
+                    button {
+                        class: "context-menu-item",
+                        onclick: move |_| {
+                            let target = if muted_local { DEFAULT_VOLUME_PERCENT } else { 0 };
+                            set_participant_volume(ui, mute_id.clone(), target);
+                        },
+                        if muted_local { "🔊 Unmute for me" } else { "🔇 Mute for me" }
+                    }
+                    div { class: "user-menu-volume",
+                        div { class: "user-menu-volume-head",
+                            span { "Volume" }
+                            span { class: "mono", "{percent}%" }
+                        }
+                        input {
+                            class: "user-menu-slider",
+                            r#type: "range",
+                            min: "0",
+                            max: "{MAX_VOLUME_PERCENT}",
+                            step: "5",
+                            value: "{percent}",
+                            // Live preview while dragging (no disk write per pixel)...
+                            oninput: move |e| {
+                                if let Ok(p) = e.value().parse::<u32>() {
+                                    apply_participant_volume(ui, slider_id.clone(), p);
+                                }
+                            },
+                            // ...persist once on release.
+                            onchange: move |_| persist_settings(ui),
                         }
                     }
-                    {
-                        let slider_id = identity.clone();
-                        rsx! {
-                            input {
-                                class: "participant-volume",
-                                r#type: "range",
-                                min: "0",
-                                max: "{MAX_VOLUME_PERCENT}",
-                                step: "5",
-                                value: "{volume_percent}",
-                                title: "Volume for me: {volume_percent}%",
-                                oninput: move |e| {
-                                    if let Ok(p) = e.value().parse::<u32>() {
-                                        set_participant_volume(ui, slider_id.clone(), p);
-                                    }
-                                },
-                            }
-                        }
-                    }
-                    span { class: "participant-volume-label mono", "{volume_percent}%" }
                 }
             }
         }
@@ -1643,6 +1752,7 @@ fn Members() -> Element {
                         let initial = profile::avatar_initial(&name, identity);
                         let avatar = profiles.get(identity).and_then(|p| p.avatar.clone());
                         let on_click = identity.clone();
+                        let on_ctx = identity.clone();
                         // Our own row is always online; for others, use the last
                         // heartbeat (absent = unknown until the first beat arrives).
                         let online = if is_me {
@@ -1655,8 +1765,19 @@ fn Members() -> Element {
                             div {
                                 key: "{identity.0:?}",
                                 class: "member-row",
-                                title: "View profile",
+                                title: "Click to view profile · right-click for volume/mute",
                                 onclick: move |_| open_profile_card(ui, on_click.clone()),
+                                // Right-click opens the per-user menu (volume + mute),
+                                // anchored at the cursor — Discord-style.
+                                oncontextmenu: move |e| {
+                                    e.prevent_default();
+                                    let p = e.client_coordinates();
+                                    ui.user_menu.clone().set(Some(UserMenu {
+                                        identity: on_ctx.clone(),
+                                        x: p.x,
+                                        y: p.y,
+                                    }));
+                                },
                                 AvatarCircle {
                                     color: color.clone(),
                                     initial,

@@ -598,42 +598,56 @@ select:focus {
   text-overflow: ellipsis;
 }
 
-.participant-controls {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  width: 100%;
+/* A remote tile is clickable (opens the per-user menu); give it the affordance. */
+.participant-clickable {
+  cursor: pointer;
 }
 
-.participant-volume {
-  flex: 1;
-  min-width: 0;
-  accent-color: var(--accent);
-  cursor: pointer;
+.participant-clickable:hover {
+  border-color: var(--accent);
+}
+
+/* A small "muted for you" badge pinned to the avatar's corner. */
+.participant-muted-badge {
+  position: absolute;
+  right: -2px;
+  bottom: -2px;
+  font-size: 12px;
+  line-height: 1;
+  background: var(--surface);
+  border-radius: 50%;
+  padding: 1px;
 }
 
 .participant-volume-label {
   font-size: 11px;
   color: var(--text-muted);
-  min-width: 34px;
-  text-align: right;
 }
 
-.participant-mute {
-  font: inherit;
-  font-size: 13px;
-  line-height: 1;
-  padding: 2px 4px;
-  border-radius: 6px;
-  border: 1px solid var(--border);
-  background: var(--surface);
-  color: var(--text);
+/* === Per-user context menu (the Discord-style volume + mute popup) === */
+.user-menu {
+  min-width: 240px;
+  max-width: 280px;
+}
+
+.user-menu-volume {
+  padding: 8px 10px 6px;
+}
+
+.user-menu-volume-head {
+  display: flex;
+  justify-content: space-between;
+  font-size: 12px;
+  color: var(--text-muted);
+  margin-bottom: 6px;
+}
+
+/* A full-width, comfortably-tall slider — the whole point of moving volume here. */
+.user-menu-slider {
+  width: 100%;
+  height: 20px;
+  accent-color: var(--accent);
   cursor: pointer;
-  flex: 0 0 auto;
-}
-
-.participant-mute:hover {
-  border-color: var(--accent);
 }
 
 /* A toggle-style ghost button in its "on" state (e.g. audio self-test). */

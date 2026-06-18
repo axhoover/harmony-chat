@@ -224,12 +224,13 @@ pub(crate) async fn end_call(mut ui: Ui, channel: &ChannelId) {
     ui.speaking.write().remove(channel);
 }
 
-/// Set a call participant's LOCAL playback volume from a slider `percent` (0..=200):
-/// apply it to the runner's mixer and persist it keyed by identity hex, so the balance
-/// sticks across calls on this machine. A purely local listening preference — it never
-/// touches capture, the wire, or any peer. Unity (100%) is the implicit default, so it
-/// is stored as a REMOVAL to keep the settings file small.
-pub(crate) fn set_participant_volume(mut ui: Ui, identity: IdentityId, percent: u32) {
+/// Apply a participant's LOCAL playback volume from a slider `percent` (0..=200) to the
+/// live mixer + the in-memory settings signal, WITHOUT writing the file. Used on a slider
+/// drag (`oninput`) for instant audio + label feedback; pair with [`persist_settings`] on
+/// commit (`onchange`) so the file is written once per adjustment, not once per pixel. A
+/// purely local listening preference — it never touches capture, the wire, or any peer.
+/// Unity (100%) is the implicit default, so it is stored as a REMOVAL to keep the map small.
+pub(crate) fn apply_participant_volume(mut ui: Ui, identity: IdentityId, percent: u32) {
     let gain = settings::percent_to_gain(percent);
     let hex = profile::identity_hex(&identity);
     let mut next = ui.settings.peek().clone();
@@ -238,12 +239,7 @@ pub(crate) fn set_participant_volume(mut ui: Ui, identity: IdentityId, percent: 
     } else {
         next.volumes.insert(hex, gain);
     }
-    ui.settings.set(next.clone());
-    if let Some(path) = paths::settings_path() {
-        if let Err(e) = settings::save(&path, &next) {
-            tracing::warn!("could not save volume: {e}");
-        }
-    }
+    ui.settings.set(next);
     // Apply to the live mixer (the runner owns the authoritative gain state).
     if let Some(session) = ui.session.peek().clone() {
         spawn(async move {
@@ -252,6 +248,25 @@ pub(crate) fn set_participant_volume(mut ui: Ui, identity: IdentityId, percent: 
             }
         });
     }
+}
+
+/// Write the current settings (including the volumes map) to disk. Called on a slider
+/// COMMIT (`onchange`) and after a single-click mute toggle — so a drag writes the file
+/// once, not on every `oninput`.
+pub(crate) fn persist_settings(ui: Ui) {
+    let snapshot = ui.settings.peek().clone();
+    if let Some(path) = paths::settings_path() {
+        if let Err(e) = settings::save(&path, &snapshot) {
+            tracing::warn!("could not save settings: {e}");
+        }
+    }
+}
+
+/// Set a participant's LOCAL playback volume AND persist it immediately — the one-shot
+/// path for a click (e.g. the menu's Mute/Unmute toggle), as opposed to a drag.
+pub(crate) fn set_participant_volume(ui: Ui, identity: IdentityId, percent: u32) {
+    apply_participant_volume(ui, identity, percent);
+    persist_settings(ui);
 }
 
 /// Toggle the microphone mute flag. Flips the shared atomic the cpal backend reads

@@ -49,6 +49,17 @@ pub(crate) struct ChannelMenu {
     pub(crate) y: f64,
 }
 
+/// An open context menu on a person (a call participant tile or a members-sidebar
+/// row): whose menu and where (viewport client coords) to anchor it. The menu hosts
+/// the Discord-style per-user controls — view profile, a local mute toggle, and a
+/// roomy playback-volume slider (all LOCAL; volume never propagates).
+#[derive(Clone, PartialEq)]
+pub(crate) struct UserMenu {
+    pub(crate) identity: IdentityId,
+    pub(crate) x: f64,
+    pub(crate) y: f64,
+}
+
 /// The generated invite link being shown for sharing (channel name + the
 /// `harmony://join/…` link to copy).
 #[derive(Clone, PartialEq)]
@@ -139,6 +150,8 @@ pub(crate) struct Ui {
     pub(crate) profile_card: Signal<Option<ProfileCard>>,
     /// The open right-click channel context menu, if any.
     pub(crate) channel_menu: Signal<Option<ChannelMenu>>,
+    /// The open per-user context menu (call participant / member row), if any.
+    pub(crate) user_menu: Signal<Option<UserMenu>>,
     /// A generated invite link being shown for sharing, if any.
     pub(crate) invite: Signal<Option<InvitePrompt>>,
     /// A channel awaiting a leave confirmation, if any (the confirm modal is open).
