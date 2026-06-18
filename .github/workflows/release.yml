@@ -79,3 +79,8 @@ jobs:
           prerelease: true
           files: ${{ matrix.artifacts }}
           fail_on_unmatched_files: true
+      
+      - name: Generate third-party attribution
+        run: |
+          cargo install --locked cargo-about
+          cargo about generate about.hbs > THIRD-PARTY-LICENSES.html

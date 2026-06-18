@@ -1,10 +1,12 @@
 [advisories]
-version = 2
-yanked  = "deny"
-ignore  = []          # only add "RUSTSEC-YYYY-NNNN" entries with a written justification
+version = 2                    # now a no-op in recent cargo-deny, harmless to keep
+yanked = "deny"
+unmaintained = "workspace"     # only fail on unmaintained crates we depend on DIRECTLY;
+                               # transitive (GTK3 stack, paste, proc-macro-error, …) is upstream's
+ignore = []
 
 [licenses]
-version              = 2
+version = 2
 confidence-threshold = 0.93
 allow = [
   "MIT",
@@ -15,14 +17,19 @@ allow = [
   "ISC",
   "Unicode-3.0",
   "Zlib",
+  "Unlicense",            # async_io_stream, pharos, ws_stream_wasm (iroh-relay)
+  "MPL-2.0",              # hpke-rs (openmls), cssparser/selectors (wry), attohttpc (iroh), option-ext
+  "NCSA",                 # libfuzzer-sys via image -> ravif -> rav1e
+  "CDLA-Permissive-2.0",  # CA root bundle: webpki-roots / webpki-root-certs
 ]
 
 [bans]
-multiple-versions = "warn"   # tighten to "deny" once the tree is dedup'd
-wildcards         = "deny"   # enforces "pin exact versions"
-highlight         = "all"
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true    # exempt internal path crates (publish=false); externals still must pin
+highlight = "all"
 
 [sources]
 unknown-registry = "deny"
-unknown-git      = "deny"
-allow-registry   = ["https://github.com/rust-lang/crates.io-index"]
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
