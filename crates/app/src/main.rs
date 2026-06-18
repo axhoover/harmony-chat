@@ -30,7 +30,9 @@ mod profile;
 mod render;
 mod settings;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use dioxus::desktop::{Config, LogicalSize, WindowBuilder};
 use dioxus::prelude::*;
@@ -40,6 +42,7 @@ use harmony_core_types::{
 };
 use harmony_engine::{Engine, EngineConfig, EngineEvent};
 use harmony_identity::Keystore;
+use harmony_media_cpal::CpalBackend;
 use harmony_runner::{
     AvatarImage, ProfileView, RawFile, RawImage, Runner, RunnerConfig, RunnerHandle,
 };
@@ -95,6 +98,9 @@ struct Session {
     me: IdentityId,
     username: String,
     local_addr: PeerAddr,
+    /// The shared mute flag wired into the injected [`CpalBackend`] (raised = mic
+    /// gated). The Mute button flips this atomic directly — no runner round-trip.
+    muted: Arc<AtomicBool>,
 }
 
 /// Which modal overlay (if any) is open.
@@ -209,6 +215,14 @@ struct Ui {
     leave_confirm: Signal<Option<ChannelId>>,
     /// The channel currently being dragged in the rail to reorder, if any.
     drag_channel: Signal<Option<ChannelId>>,
+    /// Channels with an ACTIVE local voice call (we pressed Call). Drives the
+    /// Call/End toggle + "in call" indicator in the channel header (milestone media-live).
+    calls: Signal<HashSet<ChannelId>>,
+    /// UI mirror of the session's mute flag, so the Mute button re-renders on toggle.
+    /// The authoritative flag is `Session::muted` (read by the cpal backend).
+    muted: Signal<bool>,
+    /// Whether the local audio self-test ("hear myself") is running.
+    self_test: Signal<bool>,
 }
 
 #[component]
@@ -244,6 +258,9 @@ fn App() -> Element {
         invite: use_signal(|| None),
         leave_confirm: use_signal(|| None),
         drag_channel: use_signal(|| None),
+        calls: use_signal(HashSet::new),
+        muted: use_signal(|| false),
+        self_test: use_signal(|| false),
     };
     use_context_provider(|| ui);
 
@@ -404,14 +421,20 @@ async fn build_session(kind: BuildKind, ttl_ms: u64) -> Result<Session, String> 
         avatar_dir: paths::data_dir().map(|dir| dir.join("avatars")),
         ..RunnerConfig::default()
     };
+    // Real microphone/speaker backend (milestone media-live). The shared `muted`
+    // flag is owned by the session so the Mute button can flip it without a runner
+    // round-trip; the backend reads it on each capture.
+    let muted = Arc::new(AtomicBool::new(false));
+    let backend = Arc::new(CpalBackend::new(Arc::clone(&muted)));
     // The JoinHandle is dropped (it detaches, does NOT abort); the runner stays
     // alive because `handle` lives in the session.
-    let (handle, _join) = Runner::spawn(engine, transport, runner_config);
+    let (handle, _join) = Runner::spawn_with_media(engine, transport, runner_config, Some(backend));
     Ok(Session {
         handle,
         me,
         username,
         local_addr,
+        muted,
     })
 }
 
@@ -575,6 +598,8 @@ async fn run_event_pump(mut ui: Ui, session: Session) {
                 ui.members.write().remove(&channel);
                 ui.presence.write().remove(&channel);
                 ui.connections.write().remove(&channel);
+                // The runner ends any active call on leave; clear the local marker too.
+                ui.calls.write().remove(&channel);
                 if ui.selected.peek().as_ref() == Some(&channel) {
                     let next = ui.channels.peek().first().cloned();
                     ui.selected.set(next);
@@ -802,6 +827,68 @@ fn clear_card_fetching(mut ui: Ui, identity: &IdentityId) {
             card.refresh_failed = false;
         }
     }
+}
+
+// ============================================================================
+// Voice call controls (milestone media-live) — the GUI only drives the handle.
+// ============================================================================
+
+/// Start a voice call on `channel`: ask the runner to start it (dial + attest the
+/// other members), then mark it in-call locally and ensure we begin unmuted. A
+/// failure surfaces as a toast; no protocol logic lives here.
+async fn start_call(mut ui: Ui, channel: &ChannelId) {
+    let Some(session) = ui.session.peek().clone() else {
+        return;
+    };
+    match session.handle.start_call(channel.clone()).await {
+        Ok(()) => {
+            ui.calls.write().insert(channel.clone());
+            // A fresh call begins unmuted (keep the flag and the UI mirror in step).
+            session.muted.store(false, Ordering::Relaxed);
+            ui.muted.set(false);
+        }
+        Err(e) => show_notice(ui, format!("Couldn't start the call: {e}")),
+    }
+}
+
+/// End the voice call on `channel`: tear it down in the runner and clear the local
+/// in-call marker. Idempotent.
+async fn end_call(mut ui: Ui, channel: &ChannelId) {
+    if let Some(session) = ui.session.peek().clone() {
+        let _ = session.handle.end_call(channel.clone()).await;
+    }
+    ui.calls.write().remove(channel);
+}
+
+/// Toggle the microphone mute flag. Flips the shared atomic the cpal backend reads
+/// (no runner round-trip) and the UI mirror that re-renders the button.
+fn toggle_mute(mut ui: Ui) {
+    let Some(session) = ui.session.peek().clone() else {
+        return;
+    };
+    let next = !session.muted.load(Ordering::Relaxed);
+    session.muted.store(next, Ordering::Relaxed);
+    ui.muted.set(next);
+}
+
+/// Toggle the local audio self-test ("hear myself"): start/stop the runner's local
+/// mic->codec->speaker monitor (NO network) and mirror the on/off state for the UI.
+fn toggle_self_test(mut ui: Ui) {
+    let Some(session) = ui.session.peek().clone() else {
+        return;
+    };
+    let next = !*ui.self_test.peek();
+    ui.self_test.set(next);
+    spawn(async move {
+        let result = if next {
+            session.handle.start_self_test().await
+        } else {
+            session.handle.stop_self_test().await
+        };
+        if let Err(e) = result {
+            tracing::warn!("self-test toggle failed: {e}");
+        }
+    });
 }
 
 /// Open the click-to-view profile card for `identity`: show it IMMEDIATELY (the
@@ -1292,9 +1379,62 @@ fn TopBar() -> Element {
                 } else {
                     span { class: "topbar-epoch", "connecting…" }
                 }
+                div { class: "topbar-spacer" }
+                CallControls { channel }
             } else {
                 span { class: "topbar-epoch", "no channel selected" }
             }
+        }
+    }
+}
+
+/// Voice-call controls in the channel header (milestone media-live): a Call button
+/// when idle, or an "in call" indicator + Mute + End when a call is active. Thin —
+/// it only drives the [`RunnerHandle`] via the [`start_call`]/[`end_call`]/
+/// [`toggle_mute`] helpers; no protocol logic.
+#[component]
+fn CallControls(channel: ChannelId) -> Element {
+    let ui = use_context::<Ui>();
+    let in_call = ui.calls.read().contains(&channel);
+    let muted = *ui.muted.read();
+
+    if !in_call {
+        let ch = channel.clone();
+        return rsx! {
+            button {
+                class: "call-btn call-start",
+                title: "Start a voice call (use headphones)",
+                onclick: move |_| {
+                    let ch = ch.clone();
+                    spawn(async move { start_call(ui, &ch).await });
+                },
+                "📞 Call"
+            }
+        };
+    }
+
+    let ch_end = channel.clone();
+    let (mute_class, mute_label, mute_title) = if muted {
+        ("call-btn call-mute muted", "🔇 Unmute", "Unmute microphone")
+    } else {
+        ("call-btn call-mute", "🎙 Mute", "Mute microphone")
+    };
+    rsx! {
+        span { class: "call-indicator", title: "Voice call active", "● in call" }
+        button {
+            class: "{mute_class}",
+            title: "{mute_title}",
+            onclick: move |_| toggle_mute(ui),
+            "{mute_label}"
+        }
+        button {
+            class: "call-btn call-end",
+            title: "End the voice call",
+            onclick: move |_| {
+                let ch = ch_end.clone();
+                spawn(async move { end_call(ui, &ch).await });
+            },
+            "End"
         }
     }
 }
@@ -2360,6 +2500,27 @@ fn SettingsPanel() -> Element {
                             );
                         },
                         "Clear cached files"
+                    }
+                }
+            }
+
+            // --- Audio ---
+            {
+                let self_test_on = *ui.self_test.read();
+                rsx! {
+                    div { class: "settings-section",
+                        h3 { "Audio" }
+                        p { class: "settings-hint",
+                            "Self-test plays your microphone straight back through your speaker (no network) so you can confirm your devices and the voice codec work. Use headphones, and turn it off before joining a call (both share the one device)."
+                        }
+                        div { class: "settings-row",
+                            label { "Audio self-test" }
+                            button {
+                                class: if self_test_on { "btn-ghost active" } else { "btn-ghost" },
+                                onclick: move |_| toggle_self_test(ui),
+                                if self_test_on { "Stop self-test" } else { "Start self-test" }
+                            }
+                        }
                     }
                 }
             }

@@ -19,6 +19,10 @@ harmony-store.workspace = true
 harmony-engine.workspace = true
 harmony-runner.workspace = true
 harmony-transport.workspace = true
+# Real microphone/speaker backend (milestone media-live). The app builds a
+# `CpalBackend` with a shared mute flag and injects it via `spawn_with_media`; the
+# codec/loop stay in the runner. The Mute flag is a plain `std::sync::Arc<AtomicBool>`.
+harmony-media-cpal.workspace = true
 
 # Dioxus 0.7 desktop (native webview). Pinned EXACT: the 0.7 API is precise and
 # we verified every call against this version's source. The `desktop` feature

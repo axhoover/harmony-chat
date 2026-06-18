@@ -1,0 +1,28 @@
+[package]
+name = "harmony-media-cpal"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+# Real cross-platform audio device I/O. Pinned EXACT (the 0.x API moves); verified
+# against the 0.18.1 source (SampleRate=u32, build_*_stream takes a 4th timeout arg,
+# Stream is !Send -> the dedicated-thread pattern in source.rs/sink.rs).
+cpal = "=0.18.1"
+# Wait-free SPSC ring buffer between the cpal callback thread and the runner-facing
+# source/sink (Producer/Consumer are both Send; the !Send Stream stays on its thread).
+rtrb = "=0.3.4"
+# The codec + device seam (AudioSource/AudioSink, the 48k/mono/20ms constants).
+harmony-media-io.workspace = true
+# We implement `harmony_runner::MediaBackend` for `CpalBackend` so the app can pass
+# `Arc::new(CpalBackend::new(..))` straight to `Runner::spawn_with_media` (the orphan
+# rule forbids the app impl'ing runner's trait for our type). The heavy transitive
+# deps are already in the app's tree; this adds none new to the final binary.
+harmony-runner.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

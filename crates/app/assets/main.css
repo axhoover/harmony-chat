@@ -490,6 +490,56 @@ select:focus {
   opacity: 0.5;
 }
 
+/* Push the voice-call controls to the right edge of the topbar. */
+.topbar-spacer {
+  flex: 1 1 auto;
+}
+
+/* Voice call controls (milestone media-live). */
+.call-btn {
+  font: inherit;
+  font-size: 13px;
+  padding: 5px 12px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--surface-2, var(--surface));
+  color: var(--text);
+  cursor: pointer;
+}
+
+.call-btn:hover {
+  border-color: var(--accent, #4c7dff);
+}
+
+.call-start {
+  border-color: var(--success, #3fb950);
+  color: var(--success, #3fb950);
+}
+
+.call-end {
+  border-color: var(--danger, #e5534b);
+  color: var(--danger, #e5534b);
+}
+
+.call-mute.muted {
+  background: var(--danger, #e5534b);
+  border-color: var(--danger, #e5534b);
+  color: #fff;
+}
+
+.call-indicator {
+  color: var(--success, #3fb950);
+  font-size: 12px;
+  font-weight: 600;
+  margin-right: 4px;
+}
+
+/* A toggle-style ghost button in its "on" state (e.g. audio self-test). */
+.btn-ghost.active {
+  border-color: var(--accent, #4c7dff);
+  color: var(--accent, #4c7dff);
+}
+
 /* Center feed */
 .feed-wrap {
   grid-area: feed;

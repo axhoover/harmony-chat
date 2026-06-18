@@ -910,6 +910,94 @@ already `Ord`) so the per-call I/O map can be a deterministic `BTreeMap`.
   multi-sender PCM mixing; the app Call UI + live two-process bring-up; AEC/AGC/noise-suppression;
   the screen video codec.
 
+## Live audio (`harmony-media-cpal` + app call UI, milestone `media-live`)
+The REAL device backend (cpal microphone/speaker) + the in-app voice Call/Mute/self-test UI
++ a documented two-process bring-up. After this, two people on macOS with HEADPHONES hold a
+LIVE two-way voice call. NO engine/media-core/media-sframe/media-keys change. TARGET: macOS
+first; **2-person voice only** (exactly one remote sender per sink => NO PCM mixer).
+
+- **New crate `harmony-media-cpal` (the impure device half).** Deps (EXACT pins, verified
+  against source): `cpal =0.18.1`, `rtrb =0.3.4` (wait-free SPSC ring), `harmony-media-io`,
+  `harmony-runner` (to impl its `MediaBackend` — the orphan rule forbids the app doing it),
+  `thiserror`, `tracing`. `#![forbid(unsafe_code)]` + the panic-family denies in OUR code
+  (cpal uses `unsafe` internally; ours does not). It IS impure (real device I/O on OS threads)
+  — that is the point. cpal 0.18 API points VERIFIED & used: `SampleRate`/`ChannelCount` are
+  plain `u32`/`u16` (not newtypes), `build_{input,output}_stream` take a 4th `timeout:
+  Option<Duration>` arg, `SupportedStreamConfigRange::try_with_sample_rate`, `cpal::SAMPLE_RATE_48K`.
+
+- **THE `cpal::Stream` is `!Send` constraint (the #1 trap, handled).** cpal deliberately makes
+  `Stream` `!Send`, so it can NEVER be a field of the value crossing into the async runner
+  (`MediaBackend::capture/playback` return `Box<dyn …+Send>`). PATTERN: each `CpalAudioSource`/
+  `CpalAudioSink` spawns a DEDICATED `std::thread` that builds the stream, `play()`s it, and
+  PARKS — the `Stream` lives ONLY on that thread. The runner-facing value holds ONLY the Send
+  `rtrb` ring end + a stop `Arc<AtomicBool>` + the `JoinHandle`; on `Drop` it sets stop, unparks,
+  and joins (the thread drops the stream, stopping the device). `new()` blocks on a `std::mpsc`
+  until the thread reports the stream came up (or a typed `MediaCpalError`).
+
+- **`CpalAudioSource` (mic) / `CpalAudioSink` (speaker).** Source: opens the DEFAULT input at
+  48 kHz, prefers the fewest channels, DOWNMIXES to mono + converts the device format (f32/i16/
+  u16) to `i16` in the callback, pushes into a ~0.5 s ring (overflow => drop); `next_frame`
+  pops exactly `FRAME_SAMPLES` (960) or `None`. Sink: DEFAULT output at 48 kHz, `play_frame`
+  pushes mono `i16` (full ring => drop a late frame); the output callback pops one mono sample
+  per frame, UPMIXES (duplicates) across channels, and writes SILENCE on underrun — never
+  blocks, never panics. NON-48 kHz device => loud warn + DEGRADE to its default rate (resampling
+  is deferred, audio will be wrong-pitched). The pure conversion + ring-pump logic (`convert`/
+  `pump`) is unit-tested headlessly (f32<->i16 round-trip/clip, u16<->i16, stereo downmix, mono
+  upmix, `FRAME_SAMPLES` chunking, overflow=drop, underrun=silence). MANUAL: the real-device
+  path has NO automated test (CI has no audio); it is validated by the bring-up checklist below.
+
+- **`CpalBackend: harmony_runner::MediaBackend` (+ mute).** `new(muted: Arc<AtomicBool>)`;
+  `capture()` hands the source a clone of `muted` (raised => the source drains its backlog and
+  yields `None`, gating the mic with NO runner round-trip — the app's Mute button flips the
+  atomic). A device-open failure DEGRADES to a silent null source/sink (logged), so a call never
+  fails outright over an unavailable device.
+
+- **Runner additions (small, additive).** SELF-MONITOR ("hear myself", NO network):
+  `RunnerHandle::start_self_test()/stop_self_test()` build a `SelfTestIo { source, sink, codec }`
+  from the injected backend (no-op + warn with no backend), serviced IN `on_capture_tick`
+  (pull mic -> encode -> decode -> play LOCALLY) so a user can prove real mic+codec+speaker on
+  one machine. It contends with a live call for the one device, so it is meant for use while NOT
+  in a call (documented). CALL STATS: per-call `CallStats { frames_sent/recv, bytes_sent/recv,
+  decode_errors }` (a plain `Copy` struct — no media-internal type crosses), counted in
+  `on_capture_tick` (sent) + `play_media_events` (recv/errors), read via
+  `RunnerHandle::call_stats(channel)`, and logged as an INFO heartbeat ~every 2 s while any call
+  is active. Inserted on `start_call`, dropped on `end_call`/leave. Two synthetic-backend
+  loopback tests cover both (self-monitor energy round-trip; sent/recv counters climb both ways).
+
+- **App (the GUI only drives the handle).** Builds `CpalBackend::new(muted)` with a session-owned
+  `Arc<AtomicBool>` and injects it via `Runner::spawn_with_media` (replacing the old `spawn`).
+  Channel-header `CallControls`: a 📞 Call button when idle; an "● in call" indicator + Mute
+  toggle (flips the shared atomic + a UI mirror) + End when active. Settings → Audio: an "Audio
+  self-test" toggle. The `MediaFrame`/`MediaLoss` event arms stay trace-only (no decoded PCM in
+  the GUI; the runner owns playback). App dep added: `harmony-media-cpal` only (the Mute flag is
+  a plain `std::sync::Arc<AtomicBool>`; no `harmony-media-io` dep needed in the GUI).
+
+- **Constraints (this milestone; see DEFERRED.md follow-ups).** macOS-first; 2-person voice only
+  (a 3rd concurrent speaker would interleave-garble one sink — the mixer is deferred); DEFAULT
+  device only (no picker); 48 kHz REQUIRED (no resampling); HEADPHONES assumed (no AEC/AGC/NS).
+  Clock drift between two machines slowly under/overruns the playback ring (silence/drop) —
+  acceptable for bring-up, adaptive resampling deferred.
+
+- **Manual live bring-up checklist (the acceptance evidence for the device path — CI has no
+  audio, so this is human-run on macOS with HEADPHONES on both ends).**
+  1. SELF-TEST (one instance): launch (`cargo run -p harmony-app`), unlock, open Settings →
+     Audio → "Start self-test", speak — you hear yourself at ~one-frame latency. Validates real
+     mic + Opus + speaker with ZERO network. Stop it before step 2 (it shares the one device).
+  2. TWO-WAY CALL (two instances, `HARMONY_NET=internet`, SEPARATE data dirs so keystores/stores
+     don't collide: `HARMONY_DATA_DIR=/tmp/harmony-a cargo run -p harmony-app` and `…-b` in a
+     second terminal): A creates a channel, shares its invite link; B joins via the link. Both
+     press 📞 Call. With
+     headphones on both, confirm two-way voice. Watch the `harmony_runner` INFO "call stats"
+     heartbeat (~2 s): `frames_sent`/`frames_recv` climbing on BOTH sides, `decode_errors` ~0.
+  3. MUTE / END: Mute on A → B hears silence; Unmute → resumes. End on A → audio stops + media
+     connections tear down; End on B too. Re-Call works.
+  4. Note any drift/underrun/permission issues. macOS prompts for mic permission on first capture
+     (expected); grant it. If a device isn't 48 kHz the log warns and audio is wrong-pitched (#71).
+
+- **WHAT REMAINS (DEFERRED.md #57 + new items).** N-party PCM mixer (group calls); AEC/AGC/
+  noise-suppression; device-selection UI; non-48 kHz resampling; adaptive jitter / clock-drift
+  handling; the SCREEN video codec. #57 stays OPEN until screen ships.
+
 ## Markdown + emoji rendering (`harmony-app`, DISPLAY-ONLY)
 A pure VIEW-TIME feature. **Zero protocol change:** messages stay on the wire as
 plain `Content::Text`; we reinterpret that text only when rendering.

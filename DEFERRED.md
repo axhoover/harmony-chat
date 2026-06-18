@@ -333,29 +333,32 @@ through it as opaque bytes; what remains is the TRANSPORT carrier + the impure s
     mid-rekey straggler drops — #41/#53), and the carrier (#55) + capture/codec (#57) are
     still unbuilt.
 
-57. **Capture / codec / playback impure shell — the VOICE CODEC + RUNNER LOOP halves are now
-    built (M1 + M2).** With the carrier (#55) and runner assembly (`runner-media-assembly`)
-    landed, the media plane is END-TO-END functional: real SFrame-encrypted frames move engine →
-    attested QUIC stream → engine → event. M1 (milestone `media-io`, crate `harmony-media-io`)
-    turns PCM (`&[i16]`) <-> opaque Opus bytes (`Vec<u8>`) via a stateful `VoiceCodec`
-    (`OpusVoiceCodec` = real libopus, 48 kHz/mono/VoIP @ 24 kbps, encode/decode/PLC-conceal),
-    defines the `AudioSource`/`AudioSink` device seam, and ships deterministic synthetic backends
-    (`ToneSource`/`RecordingSink`, behind `test-util`) — 9 offline outcome-tests, no real
-    devices. M2 (milestone `runner-media-loop`) WIRED that codec into the runner behind an
-    injected `MediaBackend`/`DynMediaBackend` seam (`Runner::spawn_with_media`, `None` =
-    unchanged `Runner::spawn`): a 20 ms capture tick pulls mic PCM -> Opus-encode -> `send_media`
-    on `CALL_VOICE_TRACK`, and inbound `MediaFrame`/`MediaLoss` are decoded/concealed into the
-    call's playback sink (intercepted in `drain`, then still forwarded). Per-call `media_io`
-    holds one encoder + per-sender decoders + the injected source/sink, built on `start_call`
-    and dropped on `end_call`/leave. Proven end to end OFFLINE by 4 loopback tests (a tone
-    survives the full real stack with the authenticated sender intact; teardown stops audio; the
-    no-backend default still round-trips). NOT fully done — STILL UNBUILT (M3): real cpal audio
-    capture/playback + device selection; multi-sender PCM MIXING (M2 is decode-per-sender ->
-    sink, no mixer); the app Call UI + live two-process bring-up (the app still uses
-    `Runner::spawn` and logs `MediaFrame`/`MediaLoss` at trace, no playback/call UI);
-    AEC/AGC/noise-suppression; and the SCREEN video codec. The shell ultimately rides the
-    runner (DEFERRED #43). Per-track context allocation (#54) and the on-wire epoch/generation
-    marker (#41/#53) remain too.
+57. **Capture / codec / playback impure shell — VOICE is now LIVE end to end (M1 + M2 + M3).**
+    With the carrier (#55) and runner assembly (`runner-media-assembly`) landed, the media plane
+    is END-TO-END functional: real SFrame-encrypted frames move engine → attested QUIC stream →
+    engine → event. M1 (milestone `media-io`, crate `harmony-media-io`) turns PCM (`&[i16]`) <->
+    opaque Opus bytes (`Vec<u8>`) via a stateful `VoiceCodec` (`OpusVoiceCodec` = real libopus,
+    48 kHz/mono/VoIP @ 24 kbps, encode/decode/PLC-conceal), defines the `AudioSource`/`AudioSink`
+    device seam, and ships deterministic synthetic backends (`ToneSource`/`RecordingSink`, behind
+    `test-util`). M2 (milestone `runner-media-loop`) WIRED that codec into the runner behind an
+    injected `MediaBackend`/`DynMediaBackend` seam (`Runner::spawn_with_media`, `None` = unchanged
+    `Runner::spawn`): a 20 ms capture tick pulls mic PCM -> Opus-encode -> `send_media` on
+    `CALL_VOICE_TRACK`, and inbound `MediaFrame`/`MediaLoss` are decoded/concealed into the call's
+    playback sink. ~~M3 — real cpal audio capture/playback + the app Call UI + live two-process
+    bring-up.~~ DONE (milestone `media-live`): the new crate `harmony-media-cpal` provides REAL
+    default-mic/speaker backends (`CpalBackend: MediaBackend`) — the `cpal::Stream` is `!Send`, so
+    each source/sink runs the stream on a DEDICATED `std::thread` and hands the runner only a Send
+    `rtrb` ring end + stop flag + `JoinHandle`; format/downmix/upmix conversion + ring pumping are
+    unit-tested headlessly, the device path by the manual bring-up checklist (CI has no audio). The
+    runner gained a local self-monitor (`start/stop_self_test`, "hear myself", no network) and
+    per-call `CallStats` (frames/bytes sent+recv, decode_errors) + an INFO heartbeat. The app
+    injects `CpalBackend` with a shared mute `Arc<AtomicBool>` and adds a channel-header
+    Call/Mute/End control + a Settings audio self-test toggle. Two-person voice is now LIVE on
+    macOS with headphones. STILL UNBUILT (so #57 stays OPEN): the SCREEN video codec (#67), plus
+    the call-quality/scale follow-ups split out below — N-party PCM MIXING (#68), AEC/AGC/
+    noise-suppression (#69), device-selection UI (#70), non-48 kHz resampling (#71), and adaptive
+    jitter / clock-drift handling (#72). The shell ultimately rides the runner (DEFERRED #43).
+    Per-track context allocation (#54) and the on-wire epoch/generation marker (#41/#53) remain.
 
 58. ~~**ACTIVE nonce-safety wired to PROCESS RESTART (not transient reconnect).**~~ DONE
     (milestone `runner-media-assembly`). The engine-media-lane milestone added the
@@ -443,3 +446,42 @@ The per-frame-stream, mutually-attested media carrier landed (`MEDIA_ALPN`,
     `EndpointId`) needs `connect_media` re-run (fresh handshake) and `disconnect_media` of the
     dead one. The carrier supports this (`record` permits identity→new-endpoint rebind); the
     runner must DRIVE it on reconnect, not carry a stale media connection.
+
+## Live audio follow-ups (`harmony-media-cpal` + runner/app, milestone `media-live`)
+Real cpal mic/speaker backends + the in-app Call/Mute/self-test UI landed; two-person voice is
+LIVE on macOS (headphones). These are the call-quality / scale gaps deliberately left for later
+(they are why #57 stays OPEN until at least the screen codec ships):
+
+67. **Screen / video codec (the remaining half of #57).** Only VOICE is live. A screen-share
+    track (`CALL_SCREEN_TRACK` exists on the wire, used by tests) has no capture/encode/decode
+    path. The media plane already carries a "latest complete frame" screen receive policy and
+    whole-frame QUIC streams sized for keyframes; what is missing is a real video codec
+    (capture + encode + decode + render) in the shell. #57 stays open until this lands.
+
+68. **N-party PCM mixer (group voice).** The runner decodes ONE decoder per remote sender and
+    plays each straight to the sink — fine for 2-person (exactly one remote stream). With 3+
+    speakers the streams interleave-garble the one output. A group call needs a PCM mixer
+    (sum + limit the decoded mono streams per playout slot) before the sink, plus per-sender
+    gain / a talker indicator. Until then a call is 2-person; a 3rd speaker is undefined.
+
+69. **AEC / AGC / noise-suppression (the real quality gap vs Discord).** The bring-up assumes
+    HEADPHONES because there is no acoustic echo cancellation, automatic gain control, or noise
+    suppression. Without headphones the far end's audio loops back through the mic. A DSP stage
+    (e.g. a `sonora`/webrtc-audio-processing-style pipeline) between capture and encode — and
+    decode and playback — is the headline quality follow-up. Ties into #44/#65.
+
+70. **Device-selection UI (default device only).** `CpalBackend` opens the DEFAULT input/output
+    device; there is no picker, no enumeration, and no live device-change handling (unplugging a
+    headset is not detected). cpal can enumerate devices + supported configs; the app needs a
+    Settings audio-device dropdown and the runner a way to rebuild the backend on selection.
+
+71. **Non-48 kHz resampling.** The pipeline REQUIRES 48 kHz; `CpalAudioSource`/`Sink` warn and
+    DEGRADE (build at the device default rate) if the device cannot do 48 kHz, which yields
+    wrong-pitched audio. A real resampler (e.g. `rubato`) between the device rate and the codec's
+    48 kHz would fix this and is needed for hardware that is 44.1 kHz-only.
+
+72. **Adaptive jitter buffer / clock-drift handling.** The voice jitter buffer is fixed-delay
+    (`MEDIA_VOICE_TARGET_DELAY_MS`), and two machines' audio clocks drift, so over a long call
+    the playback ring slowly under/overruns (a silence/drop). cpal exposes no rate control here;
+    a proper fix tracks the fill level and resamples (or drops/duplicates) to hold latency. Crude
+    overflow=drop / underrun=silence is the current floor — acceptable for bring-up, logged.

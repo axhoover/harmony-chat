@@ -20,8 +20,8 @@ use harmony_engine::{Engine, EngineConfig, EngineEvent};
 use harmony_identity::Keystore;
 use harmony_media_io::{frames_rms, AudioSink, AudioSource, ToneSource};
 use harmony_runner::{
-    DynMediaBackend, MediaBackend, MediaTrackId, RawImage, Runner, RunnerConfig, RunnerError,
-    RunnerHandle, CALL_SCREEN_TRACK, CALL_VOICE_TRACK,
+    CallStats, DynMediaBackend, MediaBackend, MediaTrackId, RawImage, Runner, RunnerConfig,
+    RunnerError, RunnerHandle, CALL_SCREEN_TRACK, CALL_VOICE_TRACK,
 };
 use harmony_store::RedbStore;
 use harmony_transport::{IrohTransport, NetMode};
@@ -2649,4 +2649,119 @@ async fn no_media_backend_explicit_send_still_round_trips() {
     b.handle.shutdown().await;
     timeout(T, a.join).await.expect("a ended").expect("a clean");
     timeout(T, b.join).await.expect("b ended").expect("b clean");
+}
+
+/// 4. SELF-MONITOR ("hear myself", milestone media-live). With NO call/channel, the
+///    runner's self-test pulls the mic (a tone), encodes+decodes it, and plays it
+///    straight back into the SAME backend's sink — proving real mic+codec+speaker on
+///    one machine with zero network.
+#[tokio::test]
+async fn audio_self_test_plays_mic_back_locally() {
+    init_tracing();
+    let played: SharedFrames = Arc::new(Mutex::new(Vec::new()));
+    // A tone backend: capture() is a 440 Hz tone, playback() records into `played`.
+    let a = spawn_peer_with_media("alice", tone_backend(Arc::clone(&played))).await;
+
+    // No channel, no call — just the local monitor.
+    timeout(T, a.handle.start_self_test())
+        .await
+        .expect("self-test start timeout")
+        .expect("self-test start ok");
+
+    // The self-test loop reproduces the tone locally; the sink fills with energy.
+    let frames = wait_for_frames(&played, 8).await;
+    assert!(
+        frames.iter().all(|f| f.len() == 960),
+        "every self-monitored frame is one whole 20 ms Opus frame"
+    );
+    assert!(
+        frames_rms(&frames) > 200.0,
+        "the self-monitored tone carries energy (real mic+codec+speaker)"
+    );
+
+    // Stopping it freezes playback.
+    timeout(T, a.handle.stop_self_test())
+        .await
+        .expect("self-test stop timeout")
+        .expect("self-test stop ok");
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let baseline = played.lock().expect("lock").len();
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(
+        played.lock().expect("lock").len(),
+        baseline,
+        "no further audio after stop_self_test"
+    );
+
+    a.handle.shutdown().await;
+    timeout(T, a.join).await.expect("a ended").expect("a clean");
+}
+
+/// 5. CALL STATS (milestone media-live). During a live call the per-call counters
+///    climb in both directions: A's `frames_sent` (its tone capture loop) and B's
+///    `frames_recv` (decoded inbound voice). `call_stats` is `None` once the call ends.
+#[tokio::test]
+async fn call_stats_track_sent_and_received() {
+    init_tracing();
+    let a_played: SharedFrames = Arc::new(Mutex::new(Vec::new()));
+    let b_played: SharedFrames = Arc::new(Mutex::new(Vec::new()));
+    let a = spawn_peer_with_media("alice", tone_backend(Arc::clone(&a_played))).await;
+    let b = spawn_peer_with_media("bob", listen_backend(Arc::clone(&b_played))).await;
+    let mut b_events = b.handle.events().expect("b events");
+    let ch = channel();
+
+    found_and_join(&a, &b, &mut b_events, &ch).await;
+    timeout(T, a.handle.start_call(ch.clone()))
+        .await
+        .expect("a start")
+        .expect("a start ok");
+    timeout(T, b.handle.start_call(ch.clone()))
+        .await
+        .expect("b start")
+        .expect("b start ok");
+
+    // A is sending its captured tone: A.frames_sent climbs.
+    let a_sent = wait_for_call_stats(&a.handle, &ch, |s| s.frames_sent > 0).await;
+    assert!(a_sent.bytes_sent > 0, "A counts bytes sent: {a_sent:?}");
+    // B is decoding inbound voice: B.frames_recv climbs (decode_errors stay ~0).
+    let b_recv = wait_for_call_stats(&b.handle, &ch, |s| s.frames_recv > 0).await;
+    assert!(b_recv.bytes_recv > 0, "B counts bytes received: {b_recv:?}");
+    assert_eq!(b_recv.decode_errors, 0, "no decode errors: {b_recv:?}");
+
+    // After ending the call, stats for the channel are gone.
+    timeout(T, a.handle.end_call(ch.clone()))
+        .await
+        .expect("a end")
+        .expect("a end ok");
+    assert_eq!(
+        a.handle.call_stats(ch.clone()).await.expect("call_stats"),
+        None,
+        "no stats once the call ended"
+    );
+
+    a.handle.shutdown().await;
+    b.handle.shutdown().await;
+    timeout(T, a.join).await.expect("a ended").expect("a clean");
+    timeout(T, b.join).await.expect("b ended").expect("b clean");
+}
+
+/// Poll `call_stats(channel)` until `pred` holds (or the budget elapses), returning
+/// the satisfying snapshot. Mirrors `wait_for_frames`' poll-over-a-budget style.
+async fn wait_for_call_stats(
+    handle: &RunnerHandle,
+    channel: &ChannelId,
+    pred: impl Fn(&CallStats) -> bool,
+) -> CallStats {
+    timeout(T, async {
+        loop {
+            if let Ok(Some(stats)) = handle.call_stats(channel.clone()).await {
+                if pred(&stats) {
+                    return stats;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for call stats")
 }

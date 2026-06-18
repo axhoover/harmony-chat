@@ -206,6 +206,11 @@ const FILE_FETCH_TIMEOUT: Duration = Duration::from_secs(20);
 /// completing) cover newly-added blobs promptly between ticks.
 const PROTECT_REFRESH_INTERVAL_MS: u64 = 10_000;
 
+/// Minimum gap between per-call observability heartbeat logs (milestone media-live).
+/// ~2 s gives a readable rate of sent/recv counters during a live call without
+/// flooding the log.
+const CALL_STATS_LOG_INTERVAL_MS: u64 = 2_000;
+
 /// Hard cap on the RAW (encoded) bytes of an uploaded image we will even attempt
 /// to decode — a guard against decode bombs applied BEFORE the bytes reach the
 /// decoder. The decoded + re-encoded result is separately bounded by
@@ -630,6 +635,21 @@ enum Command {
         keyframe: bool,
         reply: oneshot::Sender<Result<(), RunnerError>>,
     },
+    /// Start the local audio self-monitor ("hear myself"): mic -> encode -> decode ->
+    /// speaker, NO network. A no-op (warn) if no media backend is configured.
+    StartSelfTest {
+        reply: oneshot::Sender<()>,
+    },
+    /// Stop the local audio self-monitor.
+    StopSelfTest {
+        reply: oneshot::Sender<()>,
+    },
+    /// Read a snapshot of `channel`'s per-call observability counters, or `None` if
+    /// no call is active there.
+    CallStats {
+        channel: ChannelId,
+        reply: oneshot::Sender<Option<CallStats>>,
+    },
     History {
         channel: ChannelId,
         reply: oneshot::Sender<Result<Vec<Message>, RunnerError>>,
@@ -978,6 +998,29 @@ impl RunnerHandle {
         .await?
     }
 
+    /// Start the local audio self-monitor ("hear myself"): the runner pulls mic PCM,
+    /// encodes then decodes it, and plays it straight back — entirely LOCAL, NO
+    /// network. Lets a user confirm their real microphone, codec, and speaker work
+    /// before joining a call. A no-op (logged) if no audio backend is configured.
+    ///
+    /// Intended for use while NOT in a call: the self-test and a live call both open
+    /// the one default mic/speaker and would contend. Stop it before calling.
+    pub async fn start_self_test(&self) -> Result<(), RunnerError> {
+        self.request(|reply| Command::StartSelfTest { reply }).await
+    }
+
+    /// Stop the local audio self-monitor. Idempotent.
+    pub async fn stop_self_test(&self) -> Result<(), RunnerError> {
+        self.request(|reply| Command::StopSelfTest { reply }).await
+    }
+
+    /// A snapshot of `channel`'s per-call observability counters (frames/bytes sent &
+    /// received, decode errors), or `None` if no call is active there.
+    pub async fn call_stats(&self, channel: ChannelId) -> Result<Option<CallStats>, RunnerError> {
+        self.request(|reply| Command::CallStats { channel, reply })
+            .await
+    }
+
     /// The decrypted, totally-ordered message history for `channel`.
     pub async fn history(&self, channel: ChannelId) -> Result<Vec<Message>, RunnerError> {
         self.request(|reply| Command::History { channel, reply })
@@ -1278,6 +1321,9 @@ impl Runner {
             media_rekey_pending: HashMap::new(),
             media_backend,
             media_io: BTreeMap::new(),
+            self_test: None,
+            call_stats: BTreeMap::new(),
+            last_stats_log_ms: 0,
         };
 
         let peer: String = local_addr
@@ -1328,6 +1374,37 @@ struct MediaCallIo {
     source: Box<dyn AudioSource + Send>,
     /// The injected playback sink (the speaker). Fed each decoded inbound voice frame.
     sink: Box<dyn AudioSink + Send>,
+}
+
+/// Local audio self-monitor ("hear myself") state (milestone media-live). Pulls mic
+/// PCM, encodes, decodes, and plays it back LOCALLY — NO network — so a user can
+/// confirm their real mic + codec + speaker work before joining a call. One
+/// [`OpusVoiceCodec`] suffices (its encoder/decoder states are independent). Built
+/// from the injected [`MediaBackend`]; absent when self-test is off or no backend.
+/// It contends with a real call for the single device, so it is meant to be used
+/// while NOT in a call (documented on [`RunnerHandle::start_self_test`]).
+struct SelfTestIo {
+    source: Box<dyn AudioSource + Send>,
+    sink: Box<dyn AudioSink + Send>,
+    codec: OpusVoiceCodec,
+}
+
+/// Per-call observability counters (milestone media-live), exposed by
+/// [`RunnerHandle::call_stats`]. A plain `Copy` struct — no media-internal type
+/// crosses the boundary. `sent` is counted as the capture loop encodes+ships a mic
+/// frame; `recv`/`decode_errors` as inbound voice frames are decoded for playback.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CallStats {
+    /// Voice frames captured, encoded, and dispatched by the capture loop.
+    pub frames_sent: u64,
+    /// Voice frames received and decoded for playback.
+    pub frames_recv: u64,
+    /// Total encoded bytes sent (sum of Opus packet sizes).
+    pub bytes_sent: u64,
+    /// Total encoded bytes received.
+    pub bytes_recv: u64,
+    /// Inbound voice frames that failed to decode (dropped).
+    pub decode_errors: u64,
 }
 
 /// Everything the loop touches besides the engine and its input streams. Kept in
@@ -1399,6 +1476,16 @@ struct LoopState {
     /// by [`Self::do_start_call`] ONLY when [`Self::media_backend`] is `Some`; an entry is
     /// dropped (stopping its capture/playback) on `end_call` / leave.
     media_io: BTreeMap<ChannelId, MediaCallIo>,
+    /// The local audio self-monitor ("hear myself"), or `None` when off. Built from
+    /// [`Self::media_backend`]; serviced in [`Self::on_capture_tick`], bypassing the
+    /// network entirely. See [`SelfTestIo`].
+    self_test: Option<SelfTestIo>,
+    /// Per-media-active-channel observability counters (milestone media-live). Inserted
+    /// by [`Self::do_start_call`], dropped on `end_call` / leave, surfaced via
+    /// [`RunnerHandle::call_stats`], and logged as an INFO heartbeat on [`Self::on_tick`].
+    call_stats: BTreeMap<ChannelId, CallStats>,
+    /// `now_ms` of the last call-stats heartbeat log (throttle anchor, ~2 s cadence).
+    last_stats_log_ms: u64,
 }
 
 /// Real wall clock as milliseconds since the Unix epoch — the impure time source
@@ -1618,6 +1705,19 @@ impl LoopState {
                     .do_send_media(engine, channel, track, payload, keyframe)
                     .await;
                 let _ = reply.send(result);
+            }
+            Command::StartSelfTest { reply } => {
+                self.do_start_self_test();
+                let _ = reply.send(());
+            }
+            Command::StopSelfTest { reply } => {
+                if self.self_test.take().is_some() {
+                    tracing::info!("audio self-test stopped");
+                }
+                let _ = reply.send(());
+            }
+            Command::CallStats { channel, reply } => {
+                let _ = reply.send(self.call_stats.get(&channel).copied());
             }
             Command::History { channel, reply } => {
                 // Filter out already-expired messages for display: the engine's
@@ -2022,6 +2122,24 @@ impl LoopState {
         if now.saturating_sub(self.last_protect_refresh_ms) >= PROTECT_REFRESH_INTERVAL_MS {
             self.last_protect_refresh_ms = now;
             self.refresh_protected_blobs(engine);
+        }
+        // Call-stats heartbeat (~every 2 s while any call is active): a one-line INFO
+        // per active call so the manual bring-up can watch sent/recv climb both ways.
+        if !self.call_stats.is_empty()
+            && now.saturating_sub(self.last_stats_log_ms) >= CALL_STATS_LOG_INTERVAL_MS
+        {
+            self.last_stats_log_ms = now;
+            for (channel, stats) in &self.call_stats {
+                tracing::info!(
+                    ?channel,
+                    frames_sent = stats.frames_sent,
+                    frames_recv = stats.frames_recv,
+                    bytes_sent = stats.bytes_sent,
+                    bytes_recv = stats.bytes_recv,
+                    decode_errors = stats.decode_errors,
+                    "call stats"
+                );
+            }
         }
     }
 
@@ -2717,6 +2835,8 @@ impl LoopState {
                 }
             }
         }
+        self.call_stats
+            .insert(channel.clone(), CallStats::default());
         self.media_peers
             .insert(channel, members.into_iter().collect());
         Ok(())
@@ -2743,6 +2863,7 @@ impl LoopState {
         // Drop the audio device loop (stops capture + playback for this call). No-op when
         // no backend was wired. `do_leave` reaches this via [`Self::do_end_call`].
         self.media_io.remove(&channel);
+        self.call_stats.remove(&channel);
     }
 
     /// Send one media frame: gate on the post-restart nonce-safety re-key, then ask the
@@ -2866,6 +2987,7 @@ impl LoopState {
             if engine.epoch(&channel).is_none() {
                 self.media_channels.remove(&channel);
                 self.media_io.remove(&channel);
+                self.call_stats.remove(&channel);
                 if let Some(peers) = self.media_peers.remove(&channel) {
                     for member in peers {
                         let transport = Arc::clone(&self.transport);
@@ -2958,6 +3080,9 @@ impl LoopState {
     /// frame encoded during the brief post-restart re-key window is simply dropped (the
     /// gate is closed) — voice is loss-tolerant. Voice frames are NEVER keyframes.
     async fn on_capture_tick<S: RunnerStore>(&mut self, engine: &mut Engine<S>) {
+        // The local self-monitor runs first and independently of any call (it bypasses
+        // the network), so it works even with no media-active channel.
+        self.service_self_test();
         if self.media_io.is_empty() {
             return;
         }
@@ -2983,12 +3108,68 @@ impl LoopState {
             if !self.ensure_media_ready(engine, &channel).await {
                 continue;
             }
+            let len = bytes.len() as u64;
             match engine.send_media(&channel, CALL_VOICE_TRACK, &bytes, false, now_ms()) {
-                Ok(step) => self.drain(step).await,
+                Ok(step) => {
+                    if let Some(stats) = self.call_stats.get_mut(&channel) {
+                        stats.frames_sent += 1;
+                        stats.bytes_sent += len;
+                    }
+                    self.drain(step).await;
+                }
                 Err(e) => {
                     tracing::warn!(error = %e, ?channel, "captured voice send_media failed")
                 }
             }
+        }
+    }
+
+    /// Service the local audio self-monitor: pull one mic frame, encode then decode it,
+    /// and play it straight back — entirely LOCAL, NO network. A no-op when self-test
+    /// is off or the mic produced nothing this tick. Encode/decode errors warn + drop.
+    fn service_self_test(&mut self) {
+        let Some(st) = self.self_test.as_mut() else {
+            return;
+        };
+        let Some(pcm) = st.source.next_frame() else {
+            return;
+        };
+        let packet = match st.codec.encode(&pcm) {
+            Ok(packet) => packet,
+            Err(e) => {
+                tracing::warn!(error = %e, "self-test encode failed");
+                return;
+            }
+        };
+        let mut out = [0i16; FRAME_SAMPLES];
+        match st.codec.decode(&packet, &mut out) {
+            Ok(n) => {
+                if let Some(frame) = out.get(..n) {
+                    st.sink.play_frame(frame);
+                }
+            }
+            Err(e) => tracing::warn!(error = %e, "self-test decode failed"),
+        }
+    }
+
+    /// Build the self-monitor from the injected backend (a fresh mic source + speaker
+    /// sink + codec). A no-op (warn) if no backend is configured or the codec fails to
+    /// initialize. Replaces any existing self-test (its old devices are dropped).
+    fn do_start_self_test(&mut self) {
+        let Some(backend) = self.media_backend.clone() else {
+            tracing::warn!("audio self-test requested but no media backend is configured");
+            return;
+        };
+        match OpusVoiceCodec::new() {
+            Ok(codec) => {
+                self.self_test = Some(SelfTestIo {
+                    source: backend.capture(),
+                    sink: backend.playback(),
+                    codec,
+                });
+                tracing::info!("audio self-test started (hear yourself; no network)");
+            }
+            Err(e) => tracing::warn!(error = %e, "self-test codec init failed"),
         }
     }
 
@@ -3017,41 +3198,51 @@ impl LoopState {
                     payload,
                     ..
                 } if *track == CALL_VOICE_TRACK => {
-                    let io = match self.media_io.get_mut(channel) {
-                        Some(io) => io,
-                        None => continue,
-                    };
-                    // Lazily create the per-sender decoder (construction is fallible).
-                    if !io.decoders.contains_key(sender) {
-                        match OpusVoiceCodec::new() {
-                            Ok(dec) => {
-                                io.decoders.insert(sender.clone(), dec);
-                            }
-                            Err(e) => {
-                                tracing::warn!(error = %e, "voice decoder init failed; frame dropped");
-                                continue;
+                    // All `media_io` use is in this block, returning whether the frame
+                    // decoded — so the `call_stats` update below borrows a disjoint field.
+                    let decoded = {
+                        let io = match self.media_io.get_mut(channel) {
+                            Some(io) => io,
+                            None => continue,
+                        };
+                        // Lazily create the per-sender decoder (construction is fallible).
+                        if !io.decoders.contains_key(sender) {
+                            match OpusVoiceCodec::new() {
+                                Ok(dec) => {
+                                    io.decoders.insert(sender.clone(), dec);
+                                }
+                                Err(e) => {
+                                    tracing::warn!(error = %e, "voice decoder init failed; frame dropped");
+                                    continue;
+                                }
                             }
                         }
-                    }
-                    // libopus treats `out.len()` as the max frame size, so decode into an
-                    // EXACTLY-`FRAME_SAMPLES` buffer (not a larger reused one).
-                    let mut out = [0i16; FRAME_SAMPLES];
-                    let written = {
                         let decoder = match io.decoders.get_mut(sender) {
                             Some(dec) => dec,
                             None => continue, // just inserted; unreachable
                         };
+                        // libopus treats `out.len()` as the max frame size, so decode into
+                        // an EXACTLY-`FRAME_SAMPLES` buffer (not a larger reused one).
+                        let mut out = [0i16; FRAME_SAMPLES];
                         match decoder.decode(payload, &mut out) {
-                            Ok(n) => Some(n),
+                            Ok(n) => {
+                                if let Some(frame) = out.get(..n) {
+                                    io.sink.play_frame(frame);
+                                }
+                                true
+                            }
                             Err(e) => {
                                 tracing::warn!(error = %e, "voice decode failed; frame dropped");
-                                None
+                                false
                             }
                         }
                     };
-                    if let Some(n) = written {
-                        if let Some(frame) = out.get(..n) {
-                            io.sink.play_frame(frame);
+                    if let Some(stats) = self.call_stats.get_mut(channel) {
+                        if decoded {
+                            stats.frames_recv += 1;
+                            stats.bytes_recv += payload.len() as u64;
+                        } else {
+                            stats.decode_errors += 1;
                         }
                     }
                 }
