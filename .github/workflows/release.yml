@@ -73,7 +73,8 @@ jobs:
         uses: cargo-bins/cargo-binstall@main
       - name: binstall dx (Linux/Windows)
         if: matrix.platform != 'macos'
-        run: cargo binstall -y --locked dioxus-cli@${{ env.DIOXUS_CLI_VERSION }}
+        run: |
+          cargo binstall -y --locked dioxus-cli@${{ env.DIOXUS_CLI_VERSION }} || cargo install --locked dioxus-cli@${{ env.DIOXUS_CLI_VERSION }}
 
       - run: dx --version
 
