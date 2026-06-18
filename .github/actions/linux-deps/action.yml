@@ -1,0 +1,12 @@
+# .github/actions/linux-deps/action.yml
+name: Linux system deps
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y \
+          libgtk-3-dev libwebkit2gtk-4.1-dev libxdo-dev \
+          libayatana-appindicator3-dev librsvg2-dev \
+          libasound2-dev libopus-dev pkg-config
