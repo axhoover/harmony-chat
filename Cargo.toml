@@ -36,6 +36,7 @@ harmony-media-sframe = { path = "crates/media-sframe" }
 harmony-media-keys = { path = "crates/media-keys" }
 harmony-media-io   = { path = "crates/media-io" }
 harmony-media-cpal = { path = "crates/media-cpal" }
+harmony-screen     = { path = "crates/screen" }
 harmony-runner     = { path = "crates/runner" }
 
 # GitHub tests

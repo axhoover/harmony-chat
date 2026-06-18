@@ -25,6 +25,12 @@ harmony-store.workspace = true
 # drive injected `AudioSource`/`AudioSink` backends. Production never enables
 # `test-util`; the integration test does (see [dev-dependencies]).
 harmony-media-io.workspace = true
+# The screen-share sender pipeline (milestone screen-share): the runner's screen-capture
+# loop pulls frames from an injected `ScreenCapture`, encodes+muxes them to fMP4 segments
+# via `ScreenEncoder`, and ships them on `CALL_SCREEN_TRACK` through the same `send_media`
+# path voice uses. Only the seam (trait + encoder) is named here; the real macOS capture
+# backend lives in the app. Codec/mux are cross-platform; capture is macOS-gated in-crate.
+harmony-screen.workspace = true
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "sync", "time"] }
 tracing.workspace = true
 thiserror.workspace = true

@@ -180,4 +180,13 @@ pub(crate) struct Ui {
     pub(crate) muted: Signal<bool>,
     /// Whether the local audio self-test ("hear myself") is running.
     pub(crate) self_test: Signal<bool>,
+    /// Channels WE are currently SCREEN-sharing on (milestone screen-share). Drives the
+    /// Share/Stop toggle in the call controls. A local marker mirroring
+    /// `RunnerHandle::start_screen_share`/`stop_screen_share`.
+    pub(crate) sharing: Signal<HashSet<ChannelId>>,
+    /// Per-channel, per-sender LAST-FRAME wall-clock ms for inbound screen shares. A
+    /// sender present here (and recent) is rendering a `<video>` tile; the event pump
+    /// inserts/refreshes on each `ScreenFrame` and a periodic prune drops senders idle
+    /// past the timeout (an implicit "stopped sharing"), as does roster removal.
+    pub(crate) screen_sharers: Signal<HashMap<ChannelId, HashMap<IdentityId, u64>>>,
 }

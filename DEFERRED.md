@@ -55,8 +55,9 @@ rather than renumbered. Shipped-feature design rationale lives in
     key is persisted, so connection strings survive a restart and the runner auto-reconnects its
     learned peers (`ChannelPeerStore`). Still deferred: a discovery / key-package directory for
     offline first contact, and `local`-mode reconnect (no discovery there).
-15. **Unbuilt UI: an emoji-shortcode insertion PICKER and screen share.** (Rendering, profile
-    pictures, the member list + presence, and file/image/video attachments all shipped.)
+15. **Unbuilt UI: an emoji-shortcode insertion PICKER.** (Rendering, profile pictures, the member
+    list + presence, file/image/video attachments, and now SCREEN SHARE (M1, macOS — items
+    67/80-84) all shipped.)
 16. **GUI is not integration-tested.** Only the pure bits are unit-tested (settings round-trip,
     colour-from-identity, connection-string codec); the rendering/wiring is validated by building
     + launching (consistent with item 9).
@@ -212,10 +213,11 @@ rather than renumbered. Shipped-feature design rationale lives in
     feeds inbound frames back with the authenticated sender. (`runner-media-assembly`.)
 56. **DONE** — `media-core`'s `MediaEngine` integrated into the engine, fed by the call keys; frames
     move as opaque bytes with a superseded-epoch staleness guard. (`engine-media-lane`.)
-57. **Capture / codec / playback shell — VOICE is live end to end; SCREEN is not.** Real
-    SFrame-encrypted frames move engine → attested QUIC stream → engine → event, decoded/played via
-    real cpal devices. Stays OPEN until the screen video codec (item 67) and the call-quality/scale
-    follow-ups (items 68/69/72/73) land.
+57. **Capture / codec / playback shell — VOICE and SCREEN (M1) are live end to end.** Real
+    SFrame-encrypted frames move engine → attested QUIC stream → engine → event; voice is
+    decoded/played via real cpal devices, screen is rendered via `<video>`/MSE (item 67). Stays
+    OPEN for the screen-share follow-ups (items 80-84) and the call-quality/scale follow-ups
+    (items 68/69/72/73).
 58. **DONE** — ACTIVE nonce-safety wired to PROCESS RESTART (not transient reconnect). (Same as item 51.)
 59. **DONE** — LIVE attestation wiring: the carrier runs the handshake before any frame and tags each
     inbound frame with the authenticated sender; the engine's §7.2 binding drops a non-roster sender.
@@ -250,8 +252,14 @@ rather than renumbered. Shipped-feature design rationale lives in
 
 ## Live audio follow-ups (`harmony-media-cpal`)
 
-67. **Screen / video codec (the remaining half of item 57).** Only voice is live. A screen-share track
-    exists on the wire but has no capture/encode/decode/render path. Item 57 stays open until this lands.
+67. **DONE (M1, macOS)** — screen share: macOS ScreenCaptureKit capture → ALL-INTRA H.264 (openh264,
+    vendored) → hand-rolled fragmented-MP4 muxer (one self-contained `ftyp+moov+moof+mdat` segment per
+    frame) → shipped on the existing `CALL_SCREEN_TRACK` → rendered on the receiver via a native
+    `<video>` + Media Source Extensions (the webview decodes H.264; nothing in Rust). New `harmony-screen`
+    crate + runner `ScreenBackend`/`spawn_with_screen` + a `SCREEN_SHARE_FPS` capture loop + a runner-emitted
+    `EngineEvent::ScreenFrame` + an app custom-protocol/JS-MediaSource render path. ALL-INTRA keeps
+    media-core's "latest complete frame" policy correct with NO media-core change. (See ARCHITECTURE.md /
+    CLAUDE.md.) What remains is items 80-84.
 68. **DONE (voice).** N-party PCM mixer for group voice: `media-io::mix` (a pure saturating i32→i16
     sum) + a runner per-sender PCM staging FIFO and a fixed ~20 ms mix pump (`on_mix_tick`) combine
     3+ remote speakers into ONE playout frame, instead of playing each decoder straight to the sink
@@ -326,3 +334,44 @@ rather than renumbered. Shipped-feature design rationale lives in
     as a speaking ring on a reusable `Participant` tile in a `CallView`, alongside a per-user volume
     slider (item 78's gain). Still deferred: speaker-ORDERED tiles (auto-reordering by who's talking),
     and feeding the same "speaking" signal into a video-tile highlight when the video milestone lands.
+
+## Screen-share follow-ups (`harmony-screen` / `harmony-runner` / `harmony-app`) — M1 shipped (item 67)
+
+80. **M2 `screen-deltas`: inter-frame compression + in-order delivery + keyframe-on-loss.** M1 is
+    ALL-INTRA (every frame an independent keyframe) — simple and loss-robust, but bandwidth-heavy.
+    Inter-frame (P-frame) coding needs THREE things together: (a) the encoder emits a GOP with deltas;
+    (b) media-core gains an IN-ORDER screen delivery mode (today's "latest complete frame" would drop
+    the reference frames a delta depends on); (c) a keyframe-on-loss / keyframe-on-join handshake (a
+    receiver that missed a reference, or joined mid-GOP, must request/await the next IDR). This is the
+    next milestone; it is deliberately NOT started in M1 because it requires the media-core change M1
+    avoids. Per-track cipher suite (item 46) and per-track KID context (item 54) pair naturally here.
+81. **Cross-OS screen capture (Windows WGC / Linux PipeWire).** Capture is macOS-only (ScreenCaptureKit);
+    the codec (openh264) + muxer + the `<video>`/MSE render are already cross-platform, so a non-macOS
+    peer can VIEW a share but not ORIGINATE one (the Share control hides where unsupported). Add a
+    Windows backend (Windows.Graphics.Capture / WGC) and a Linux backend (PipeWire portal) behind the
+    same `ScreenCapture` trait. Each is its own permission + device story (and, like audio, can't be
+    CI-verified — they'll want a Part D manual checklist).
+82. **Webcam / camera video.** Only the SCREEN track carries video in M1. A camera track wants its own
+    capture seam (a `CameraCapture` alongside `ScreenCapture`), a track-kind, negotiated track
+    descriptions (item 42), and likely inter-frame coding (item 80) since camera content compresses
+    poorly all-intra. The `Participant` media slot + `<video>`/MSE render path already generalize.
+83. **Multi-sharer compositing / layout.** M1 renders each sharer's `<video>` in its own participant
+    tile (the grid already supports N tiles). A "focus the active share" / picture-in-picture / spotlight
+    layout, and any compositing of multiple simultaneous shares, is deferred — as is a polished
+    full-screen / pop-out viewer.
+84. **Adaptive bitrate + congestion control for video (ties into items 44/65).** The screen encoder is a
+    FIXED bitrate/fps/resolution cap (`EncodeConfig`, ~720p @ 12 fps @ 2.5 Mbps) chosen to stay under the
+    ~1 MB/frame carrier cap; there is no bandwidth estimation, no adaptive bitrate, no pacing, and no
+    backpressure beyond the carrier's crude in-flight stream bound. A real deployment wants the encoder
+    to track available bandwidth and adapt resolution/fps/quality.
+85. **Screen-share start/stop is IMPLICIT (idle-timeout), and the inline encode runs on the loop thread.**
+    (a) There is no explicit on-wire "started/stopped sharing" signal in M1: a viewer shows a sharer's
+    `<video>` on the FIRST `ScreenFrame` and hides it after a ~2 s idle timeout (or on roster removal /
+    end-call). A dropped final frame just means the tile lingers up to the timeout. An explicit signal
+    (a `CallEvent` variant, or a marker frame) would make stop instant and let the UI label "X is
+    sharing" before the first frame. (b) The H.264 encode runs INLINE on the runner's single loop task
+    (mirroring the Opus path); at the M1 fps/resolution cap that is tolerable, but a large display at
+    higher fps could jank the 20 ms voice cadence — offload the encode to a dedicated thread (the
+    `media-cpal` `!Send`-stream pattern) if it bites. (c) No SYSTEM-AUDIO capture accompanies the
+    screen (scap-style audio was deliberately avoided for the cpal link conflict); a shared tab's audio
+    would need its own path.

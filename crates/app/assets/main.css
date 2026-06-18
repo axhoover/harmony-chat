@@ -527,6 +527,13 @@ select:focus {
   color: #fff;
 }
 
+/* Screen-share toggle (milestone screen-share); highlighted while actively sharing. */
+.call-screen.sharing {
+  background: var(--accent, #4c7dff);
+  border-color: var(--accent, #4c7dff);
+  color: #fff;
+}
+
 .call-indicator {
   color: var(--success, #3fb950);
   font-size: 12px;
@@ -587,6 +594,27 @@ select:focus {
 
 .participant.speaking .participant-media {
   box-shadow: 0 0 0 3px var(--success, #3fb950);
+}
+
+/* A screen-sharing tile is wider and its media slot is a 16:9 video surface rather than a
+   circular avatar (milestone screen-share). The <video> is fed by the JS Media Source
+   manager via the `harmony-screen` custom protocol. */
+.participant.sharing {
+  width: 280px;
+}
+
+.participant.sharing .participant-media {
+  border-radius: 8px;
+  width: 100%;
+}
+
+.participant-screen {
+  display: block;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  border-radius: 8px;
+  background: #000;
+  object-fit: contain;
 }
 
 .participant-name {

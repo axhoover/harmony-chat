@@ -1,0 +1,218 @@
+//! Screen-share RENDER plumbing, app side (milestone screen-share, M1).
+//!
+//! Inbound screen frames arrive as [`harmony_engine::EngineEvent::ScreenFrame`] carrying a
+//! self-contained fragmented-MP4 segment. Getting those (potentially ~MB) bytes to the
+//! webview cheaply — NOT base64-per-frame through the eval channel — uses a custom
+//! protocol: the event pump drops each segment into a small id-keyed [`ScreenStore`] and
+//! fires a TINY eval (`window.harmonyScreen.push(senderHex, id)`); the JS manager then
+//! `fetch`es the bytes over the `harmony-screen` asset protocol and `appendBuffer`s them to
+//! that sender's `<video>` `SourceBuffer` (in `mode = "sequence"`, so reordered/dropped
+//! frames never stall the timeline). The webview decodes the H.264; nothing in Rust does.
+//!
+//! The whole render path was validated against the real WKWebView by the milestone's
+//! gate-zero spikes (including this exact muxer's output).
+
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+
+use dioxus::desktop::{wry, AssetRequest, RequestAsyncResponder};
+use harmony_runner::{ScreenBackend, ScreenCapture};
+
+/// Output height cap for the macOS capture (aspect preserved, downscaled by SCK). 720p
+/// keeps an all-intra frame well under the carrier's ~1 MB cap and the inline encode cheap.
+pub(crate) const SCREEN_MAX_HEIGHT: u32 = 720;
+
+/// Whether this build can SEND a screen share (capture is macOS-only in M1). The Share
+/// control is shown only when true; cross-OS capture is deferred (DEFERRED.md).
+pub(crate) const SCREEN_SHARE_SUPPORTED: bool = cfg!(target_os = "macos");
+
+/// How long since a sender's last screen frame before its `<video>` tile is hidden
+/// (an implicit "stopped sharing"). A few share-frames of grace so a brief stall does
+/// not flap the tile.
+pub(crate) const SCREEN_IDLE_TIMEOUT_MS: u64 = 2000;
+
+/// Wall-clock milliseconds since the Unix epoch (the app's local time source for the
+/// screen-sharer idle prune). Saturates to 0 on a pre-epoch clock.
+pub(crate) fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Max buffered screen segments (across all senders) before the oldest is evicted —
+/// a couple of seconds at the share rate. Bounds memory if the webview lags on fetches.
+const SCREEN_STORE_CAP: usize = 96;
+
+/// A bounded, id-keyed store of fMP4 screen segments awaiting fetch by the webview. The
+/// event pump [`Self::push`]es each inbound segment (getting an id it hands to JS); the
+/// custom-protocol asset handler [`Self::take`]s the bytes when the `<video>` fetches them.
+/// `Clone` shares the one `Arc`; held by both the pump and the asset handler.
+#[derive(Clone)]
+pub(crate) struct ScreenStore(Arc<Mutex<Inner>>);
+
+struct Inner {
+    next_id: u64,
+    frames: VecDeque<(u64, Vec<u8>)>,
+}
+
+impl ScreenStore {
+    pub(crate) fn new() -> Self {
+        Self(Arc::new(Mutex::new(Inner {
+            next_id: 1,
+            frames: VecDeque::new(),
+        })))
+    }
+
+    /// Store `bytes`, returning their fetch id. Evicts the oldest segment past the cap
+    /// (the webview fell behind; latest-frame-wins makes dropping an old one safe).
+    pub(crate) fn push(&self, bytes: Vec<u8>) -> u64 {
+        let mut g = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let id = g.next_id;
+        g.next_id = g.next_id.wrapping_add(1);
+        g.frames.push_back((id, bytes));
+        while g.frames.len() > SCREEN_STORE_CAP {
+            g.frames.pop_front();
+        }
+        id
+    }
+
+    /// Remove and return the bytes for `id` (fetched exactly once by the webview), or
+    /// `None` if it was evicted / already taken / unknown.
+    pub(crate) fn take(&self, id: u64) -> Option<Vec<u8>> {
+        let mut g = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let pos = g.frames.iter().position(|(fid, _)| *fid == id)?;
+        g.frames.remove(pos).map(|(_, bytes)| bytes)
+    }
+}
+
+/// Serve a `/harmony-screen/frame/<id>` request from the [`ScreenStore`] — the custom
+/// protocol handler body. Responds with the segment bytes as `video/mp4` (taken once), or
+/// 404 if the id was already fetched / evicted / malformed. Avoids the panic family: a
+/// (practically impossible) response-builder error simply drops the responder.
+pub(crate) fn serve(store: &ScreenStore, request: &AssetRequest, responder: RequestAsyncResponder) {
+    let id = request
+        .uri()
+        .path()
+        .rsplit('/')
+        .next()
+        .and_then(|s| s.parse::<u64>().ok());
+    let resp = match id.and_then(|id| store.take(id)) {
+        Some(bytes) => wry::http::Response::builder()
+            .header("Content-Type", "video/mp4")
+            .body(bytes)
+            .ok(),
+        None => wry::http::Response::builder()
+            .status(404)
+            .body(Vec::new())
+            .ok(),
+    };
+    if let Some(resp) = resp {
+        responder.respond(resp);
+    }
+}
+
+/// The one-time JS that defines `window.harmonyScreen`, the per-sender Media Source manager.
+/// The SourceBuffer mime — Constrained-Baseline H.264 in fMP4 (`avc1.42C01E`) — is embedded
+/// in the script below; it was validated as `isTypeSupported` AND decodable for this exact
+/// encoder/muxer output by the milestone's gate-zero spike against the real WKWebView.
+/// `push(hex, id)` finds that sender's `<video id="harmony-screen-<hex>">`, lazily attaches a
+/// MediaSource + sequence-mode SourceBuffer, fetches segment `id` over the custom protocol,
+/// and appends it. Re-attaches if Dioxus recreated the element. Idempotent (guards re-injection).
+pub(crate) const SCREEN_MANAGER_JS: &str = r#"
+(() => {
+  if (window.harmonyScreen) return;
+  const MIME = 'video/mp4; codecs="avc1.42C01E"';
+  const QMAX = 8; // bound per-sender append backlog (latest-wins)
+  const mgr = {}; // hex -> { el, ms, sb, queue }
+
+  function ensure(hex) {
+    const el = document.getElementById("harmony-screen-" + hex);
+    if (!el) return null;
+    let st = mgr[hex];
+    if (st && st.el === el && st.ms && st.ms.readyState !== "closed") return st;
+    st = { el, ms: null, sb: null, queue: [] };
+    mgr[hex] = st;
+    if (typeof MediaSource === "undefined" || !MediaSource.isTypeSupported(MIME)) return st;
+    const ms = new MediaSource();
+    st.ms = ms;
+    el.muted = true;
+    el.src = URL.createObjectURL(ms);
+    ms.addEventListener("sourceopen", () => {
+      try {
+        const sb = ms.addSourceBuffer(MIME);
+        try { sb.mode = "sequence"; } catch (e) {}
+        sb.addEventListener("updateend", () => pump(st));
+        st.sb = sb;
+        pump(st);
+      } catch (e) {}
+    });
+    return st;
+  }
+
+  function pump(st) {
+    if (!st.sb || st.sb.updating || st.queue.length === 0) return;
+    const id = st.queue.shift();
+    fetch("/harmony-screen/frame/" + id)
+      .then((r) => (r.ok ? r.arrayBuffer() : null))
+      .then((buf) => {
+        if (buf) {
+          try { st.sb.appendBuffer(new Uint8Array(buf)); } catch (e) { pump(st); return; }
+          const p = st.el.play(); if (p && p.catch) p.catch(() => {});
+        } else { pump(st); }
+      })
+      .catch(() => pump(st));
+  }
+
+  window.harmonyScreen = {
+    push: (hex, id) => {
+      const st = ensure(hex);
+      if (!st) return;
+      st.queue.push(id);
+      if (st.queue.length > QMAX) st.queue.splice(0, st.queue.length - QMAX);
+      pump(st);
+    },
+  };
+})();
+"#;
+
+/// The app's [`ScreenBackend`]: hands the runner a macOS ScreenCaptureKit capture of the
+/// primary display (downscaled to [`SCREEN_MAX_HEIGHT`]). On non-macOS it yields a
+/// never-producing source — but the app only INJECTS this backend (and shows the Share
+/// control) on macOS, so that arm is unreachable in practice (cross-OS capture is M2/deferred).
+pub(crate) struct AppScreenBackend;
+
+impl ScreenBackend for AppScreenBackend {
+    fn capture(&self) -> Box<dyn ScreenCapture + Send> {
+        #[cfg(target_os = "macos")]
+        {
+            match harmony_screen::MacScreenCapture::new(
+                SCREEN_MAX_HEIGHT,
+                harmony_runner::SCREEN_SHARE_FPS,
+            ) {
+                Ok(capture) => Box::new(capture),
+                Err(e) => {
+                    tracing::error!(error = %e, "screen capture unavailable; sharing nothing");
+                    Box::new(NullScreenCapture)
+                }
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Box::new(NullScreenCapture)
+        }
+    }
+}
+
+/// A capture that never yields a frame — the macOS-capture-unavailable fallback, so a
+/// share attempt degrades to "no frames" rather than failing the call.
+struct NullScreenCapture;
+
+impl ScreenCapture for NullScreenCapture {
+    fn next_frame(&mut self) -> Option<harmony_screen::RawFrame> {
+        None
+    }
+    fn dimensions(&self) -> (u32, u32) {
+        (1280, 720)
+    }
+}

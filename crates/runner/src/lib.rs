@@ -141,6 +141,32 @@ pub trait MediaBackend: Send + Sync {
 /// runner behaves exactly as before (the app today, all existing tests).
 pub type DynMediaBackend = Arc<dyn MediaBackend>;
 
+/// Re-exported screen-capture seam so a host can implement [`ScreenBackend`] (its real
+/// macOS ScreenCaptureKit backend) without depending on `harmony-screen` directly.
+pub use harmony_screen::ScreenCapture;
+
+/// The screen-capture backend the runner's screen-SHARE loop sits behind (milestone
+/// screen-share). Mirrors [`MediaBackend`]: supplied at [`Runner::spawn_with_screen`],
+/// NOT on the `Clone + Debug` [`RunnerConfig`]. `capture()` returns a fresh
+/// [`ScreenCapture`] (already configured for its display + resolution) each time a share
+/// starts; the runner reads its `dimensions()` to size the H.264 encoder/muxer and pulls
+/// one frame per [`SCREEN_SHARE_FPS`] tick to encode + ship on [`CALL_SCREEN_TRACK`].
+pub trait ScreenBackend: Send + Sync {
+    /// A fresh screen-capture source for a starting share.
+    fn capture(&self) -> Box<dyn ScreenCapture + Send>;
+}
+
+/// A shareable [`ScreenBackend`] — injected (optionally) at [`Runner::spawn_with_screen`].
+/// `None` means no screen-share loop runs and [`RunnerHandle::start_screen_share`] is a
+/// no-op warn (existing behavior unchanged; all current tests stay green).
+pub type DynScreenBackend = Arc<dyn ScreenBackend>;
+
+/// Frame rate of the screen-share capture/encode loop (frames/sec). Modest by design
+/// (M1): low enough that an all-intra H.264 frame stays well under the carrier's
+/// ~1 MB/frame cap and the inline encode does not starve the 20 ms voice cadence, smooth
+/// enough for a shared screen. The app configures its capture backend at this same rate.
+pub const SCREEN_SHARE_FPS: u32 = 12;
+
 use image::{imageops::FilterType, ImageFormat};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -386,6 +412,10 @@ pub enum RunnerError {
     /// caller simply retries the send once it completes (no frame was emitted).
     #[error("media call keys are re-keying after restart on channel {0:?}; retry shortly")]
     MediaRekeying(ChannelId),
+    /// Screen share could not start: no [`ScreenBackend`] was injected, the channel has no
+    /// active call, or the H.264/fMP4 encoder failed to initialize.
+    #[error("screen share unavailable: {0}")]
+    Screen(String),
 }
 
 // === Display-only view-model (the GUI boundary) ===
@@ -641,6 +671,20 @@ pub(crate) enum Command {
         payload: Vec<u8>,
         keyframe: bool,
         reply: oneshot::Sender<Result<(), RunnerError>>,
+    },
+    /// Begin sharing this peer's screen on `channel`'s call: pull frames from the injected
+    /// [`ScreenBackend`], all-intra H.264 + fMP4 each, and ship them on
+    /// [`CALL_SCREEN_TRACK`]. Requires an active call on `channel` and a screen backend;
+    /// otherwise a no-op warn. Idempotent (re-starting replaces the prior capture).
+    StartScreenShare {
+        channel: ChannelId,
+        reply: oneshot::Sender<Result<(), RunnerError>>,
+    },
+    /// Stop sharing this peer's screen on `channel`: drop the capture + encoder (the macOS
+    /// stream stops on drop). Idempotent.
+    StopScreenShare {
+        channel: ChannelId,
+        reply: oneshot::Sender<()>,
     },
     /// Start the local audio self-monitor ("hear myself"): mic -> encode -> decode ->
     /// speaker, NO network. A no-op (warn) if no media backend is configured.
@@ -1014,6 +1058,22 @@ impl RunnerHandle {
         .await?
     }
 
+    /// Start sharing this peer's screen on `channel` (milestone screen-share). The call
+    /// must already be active on `channel` and a [`ScreenBackend`] must have been injected
+    /// at [`Runner::spawn_with_screen`]; otherwise this returns an error / is a no-op warn.
+    /// Frames are captured at [`SCREEN_SHARE_FPS`], all-intra H.264 + fMP4 encoded, and
+    /// shipped on [`CALL_SCREEN_TRACK`]. Idempotent — re-starting replaces the capture.
+    pub async fn start_screen_share(&self, channel: ChannelId) -> Result<(), RunnerError> {
+        self.request(|reply| Command::StartScreenShare { channel, reply })
+            .await?
+    }
+
+    /// Stop sharing this peer's screen on `channel`. Idempotent (a no-op if not sharing).
+    pub async fn stop_screen_share(&self, channel: ChannelId) -> Result<(), RunnerError> {
+        self.request(|reply| Command::StopScreenShare { channel, reply })
+            .await
+    }
+
     /// Start the local audio self-monitor ("hear myself"): the runner pulls mic PCM,
     /// encodes then decodes it, and plays it straight back — entirely LOCAL, NO
     /// network. Lets a user confirm their real microphone, codec, and speaker work
@@ -1316,6 +1376,22 @@ impl Runner {
         config: RunnerConfig,
         media_backend: Option<DynMediaBackend>,
     ) -> (RunnerHandle, JoinHandle<()>) {
+        Self::spawn_with_screen(engine, transport, config, media_backend, None)
+    }
+
+    /// Like [`Self::spawn_with_media`], but ALSO takes an optional injected
+    /// [`ScreenBackend`] (milestone screen-share). When `screen_backend` is `Some`,
+    /// [`RunnerHandle::start_screen_share`] wires its `capture` into a per-share
+    /// capture->encode->[`RunnerHandle::send_media`] loop on [`CALL_SCREEN_TRACK`]; `None`
+    /// is exactly [`Self::spawn_with_media`]. Both backends are injected here (not on the
+    /// `Clone + Debug` [`RunnerConfig`]); the app uses this to attach mic+speaker AND screen.
+    pub fn spawn_with_screen<S: RunnerStore>(
+        engine: Engine<S>,
+        transport: IrohTransport,
+        config: RunnerConfig,
+        media_backend: Option<DynMediaBackend>,
+        screen_backend: Option<DynScreenBackend>,
+    ) -> (RunnerHandle, JoinHandle<()>) {
         let transport = Arc::new(transport);
         let local_addr = transport.local_peer_addr();
 
@@ -1355,6 +1431,8 @@ impl Runner {
             volumes: BTreeMap::new(),
             speaking: BTreeMap::new(),
             self_test: None,
+            screen_backend,
+            screen_io: BTreeMap::new(),
             call_stats: BTreeMap::new(),
             last_stats_log_ms: 0,
         };

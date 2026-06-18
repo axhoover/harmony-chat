@@ -1,0 +1,27 @@
+[package]
+name = "harmony-screen"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+# H.264 codec: idiomatic bindings over Cisco's OpenH264, built VENDORED from source
+# (the `source` default feature). Pinned EXACT — it's a fast-moving native-build crate.
+# Cross-platform: openh264-sys2 0.9.x compiles the C/C++ with `cc` and needs NO nasm/cmake
+# (it skips the x86 asm), so it builds clean on the CI matrix without extra toolchain.
+openh264 = "=0.9.3"
+thiserror.workspace = true
+tracing.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# Real macOS screen capture via Apple's ScreenCaptureKit. Chosen over `scap` because scap
+# hard-depends on `cpal` (system-audio capture), which collides with `harmony-media-cpal`'s
+# cpal on the `alsa` native-library link (cargo forbids two `links="alsa"` crates). This
+# crate is pure Apple-framework bindings — no cpal — so it composes cleanly. macOS-only;
+# the capture path is MANUAL-tested (no display in CI). Pinned EXACT (fast-moving bindings).
+screencapturekit = "=7.0.1"
+
+[lints]
+workspace = true

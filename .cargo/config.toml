@@ -10,3 +10,15 @@ xtask = "run -p xtask --"
 # upstream-blessed workaround. Honored as an env var by CMake; harmless on Linux
 # (system libopus => cmake never runs for opus). Not `force`d, so a local override wins.
 CMAKE_POLICY_VERSION_MINIMUM = "3.5"
+
+# `harmony-screen`'s macOS capture links `screencapturekit`, whose Swift bridge references
+# the Swift standard library as `@rpath/libswiftCore.dylib`. The system Swift runtime lives
+# at /usr/lib/swift (served from the dyld shared cache); add it as an rpath so ANY binary
+# linking harmony-screen — its own test binary AND the `harmony` app — can load it at launch.
+# Target-scoped to macOS (both arches); a no-op on Linux/Windows. Without it those binaries
+# abort at startup with `Library not loaded: @rpath/libswiftCore.dylib`.
+[target.x86_64-apple-darwin]
+rustflags = ["-C", "link-arg=-Wl,-rpath,/usr/lib/swift"]
+
+[target.aarch64-apple-darwin]
+rustflags = ["-C", "link-arg=-Wl,-rpath,/usr/lib/swift"]

@@ -34,7 +34,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
-use dioxus::desktop::{Config, LogicalSize, WindowBuilder};
+use dioxus::desktop::{use_asset_handler, Config, LogicalSize, WindowBuilder};
 use dioxus::prelude::*;
 
 use harmony_core_types::{
@@ -113,8 +113,10 @@ fn main() {
 // ============================================================================
 
 mod helpers;
+mod screen;
 mod state;
 use crate::helpers::*;
+use crate::screen::ScreenStore;
 use crate::state::*;
 
 #[component]
@@ -157,8 +159,27 @@ fn App() -> Element {
         speaking: use_signal(HashMap::new),
         muted: use_signal(|| false),
         self_test: use_signal(|| false),
+        sharing: use_signal(HashSet::new),
+        screen_sharers: use_signal(HashMap::new),
     };
     use_context_provider(|| ui);
+
+    // Screen-share render plumbing (milestone screen-share): one frame store, shared
+    // between the event pump (which `push`es each inbound fMP4 segment) and the custom
+    // protocol handler below (which serves the bytes the webview fetches). Created once.
+    let screen_store = use_hook(ScreenStore::new);
+    {
+        let store = screen_store.clone();
+        // `harmony-screen://…/frame/<id>` -> the segment bytes. The JS manager
+        // `fetch`es these and appends them to the sharer's <video> SourceBuffer.
+        use_asset_handler("harmony-screen", move |request, responder| {
+            screen::serve(&store, &request, responder);
+        });
+    }
+    // Inject the per-sender Media Source manager once (defines `window.harmonyScreen`).
+    use_future(|| async move {
+        let _ = document::eval(screen::SCREEN_MANAGER_JS).await;
+    });
 
     // Start the single events pump exactly once, when a session first appears.
     // `use_effect` re-runs when `session` changes; the guard makes it idempotent.
@@ -168,7 +189,7 @@ fn App() -> Element {
         if ui.session.read().is_some() && !pump_started() {
             pump_started.set(true);
             if let Some(session) = ui.session.peek().clone() {
-                spawn(run_event_pump(ui, session));
+                spawn(run_event_pump(ui, session, screen_store.clone()));
             }
         }
     });
@@ -329,9 +350,24 @@ async fn build_session(
     let muted = Arc::new(AtomicBool::new(false));
     let devices = Arc::new(Mutex::new(device_selection));
     let backend = Arc::new(CpalBackend::new(Arc::clone(&muted), Arc::clone(&devices)));
+    // Screen-share capture backend (milestone screen-share): injected only where capture
+    // is supported (macOS ScreenCaptureKit in M1); `None` elsewhere disables sharing, and
+    // the Share control is hidden. The runner reads the capture's dimensions at share start.
+    let screen_backend: Option<harmony_runner::DynScreenBackend> = if screen::SCREEN_SHARE_SUPPORTED
+    {
+        Some(Arc::new(screen::AppScreenBackend))
+    } else {
+        None
+    };
     // The JoinHandle is dropped (it detaches, does NOT abort); the runner stays
     // alive because `handle` lives in the session.
-    let (handle, _join) = Runner::spawn_with_media(engine, transport, runner_config, Some(backend));
+    let (handle, _join) = Runner::spawn_with_screen(
+        engine,
+        transport,
+        runner_config,
+        Some(backend),
+        screen_backend,
+    );
     Ok(Session {
         handle,
         me,
@@ -365,7 +401,32 @@ async fn wipe_data_dir() -> Result<(), String> {
 /// The ONE consumer of the engine's event stream. Repopulates state from the
 /// durable log on start (rail + history + epochs — important after a restart),
 /// then folds each live [`EngineEvent`] into signals forever.
-async fn run_event_pump(mut ui: Ui, session: Session) {
+async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
+    // Idle-prune inbound screen sharers: a sender whose frames stop (they pressed Stop, or
+    // their connection lapsed) is dropped from `screen_sharers` after the timeout, hiding
+    // its <video> tile. Cheap: only writes the signal when a stale entry actually exists,
+    // so a quiet call does not re-render every tick. (Implicit-stop; explicit start/stop
+    // signaling is a deferred refinement — see the report.)
+    spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+            let now = screen::now_ms();
+            let stale = ui.screen_sharers.peek().values().any(|senders| {
+                senders
+                    .values()
+                    .any(|&last| now.saturating_sub(last) >= screen::SCREEN_IDLE_TIMEOUT_MS)
+            });
+            if stale {
+                let mut map = ui.screen_sharers.write();
+                for senders in map.values_mut() {
+                    senders.retain(|_, &mut last| {
+                        now.saturating_sub(last) < screen::SCREEN_IDLE_TIMEOUT_MS
+                    });
+                }
+                map.retain(|_, senders| !senders.is_empty());
+            }
+        }
+    });
     // Repopulate channels we are already a member of (restart path) and — crucial
     // for reconnect — RE-SUBSCRIBE each one's transport overlay. On restart the
     // engine is revived from the durable store (already a member), but the freshly
@@ -528,6 +589,8 @@ async fn run_event_pump(mut ui: Ui, session: Session) {
                 ui.unread.write().remove(&channel);
                 ui.call_participants.write().remove(&channel);
                 ui.speaking.write().remove(&channel);
+                ui.sharing.write().remove(&channel);
+                ui.screen_sharers.write().remove(&channel);
                 if ui.selected.peek().as_ref() == Some(&channel) {
                     let next = ui.channels.peek().first().cloned();
                     if let Some(next) = next {
@@ -611,6 +674,13 @@ async fn run_event_pump(mut ui: Ui, session: Session) {
                         set.remove(&identity);
                     }
                     map.retain(|_, set| !set.is_empty());
+                    // An offline peer can no longer be screen-sharing either — hide its
+                    // <video> immediately rather than wait for the idle prune.
+                    let mut sharers = ui.screen_sharers.write();
+                    for senders in sharers.values_mut() {
+                        senders.remove(&identity);
+                    }
+                    sharers.retain(|_, senders| !senders.is_empty());
                 }
                 ui.presence
                     .write()
@@ -657,6 +727,29 @@ async fn run_event_pump(mut ui: Ui, session: Session) {
                 ..
             } => {
                 tracing::trace!(?channel, ?track, missing_seq, "media loss (no PLC yet)");
+            }
+            // An inbound SCREEN-share segment (milestone screen-share): stash the fMP4
+            // bytes in the store (the webview fetches them over the custom protocol) and
+            // nudge the JS Media Source manager to fetch + append for this sender. Mark the
+            // sender actively sharing so its <video> tile shows (idle-pruned when frames
+            // stop). The bytes never travel through the eval channel.
+            EngineEvent::ScreenFrame {
+                channel,
+                sender,
+                data,
+                ..
+            } => {
+                let id = screen.push(data);
+                let hex = profile::identity_hex(&sender);
+                ui.screen_sharers
+                    .write()
+                    .entry(channel)
+                    .or_default()
+                    .insert(sender, screen::now_ms());
+                let js = format!("window.harmonyScreen&&window.harmonyScreen.push('{hex}',{id})");
+                spawn(async move {
+                    let _ = document::eval(&js).await;
+                });
             }
             // `Warning` is the engine's NON-FATAL anomaly channel (un-joined frame,
             // stale commit, undecryptable replay) — expected churn during join /
@@ -1166,10 +1259,22 @@ fn CallControls(channel: ChannelId) -> Element {
     }
 
     let ch_end = channel.clone();
+    let ch_share = channel.clone();
     let (mute_class, mute_label, mute_title) = if muted {
         ("call-btn call-mute muted", "🔇 Unmute", "Unmute microphone")
     } else {
         ("call-btn call-mute", "🎙 Mute", "Mute microphone")
+    };
+    // Screen-share toggle (milestone screen-share) — shown only where capture is supported.
+    let sharing = ui.sharing.read().contains(&channel);
+    let (share_class, share_label, share_title) = if sharing {
+        (
+            "call-btn call-screen sharing",
+            "🖥 Stop sharing",
+            "Stop sharing your screen",
+        )
+    } else {
+        ("call-btn call-screen", "🖥 Share", "Share your screen")
     };
     rsx! {
         span { class: "call-indicator", title: "Voice call active", "● in call" }
@@ -1178,6 +1283,17 @@ fn CallControls(channel: ChannelId) -> Element {
             title: "{mute_title}",
             onclick: move |_| toggle_mute(ui),
             "{mute_label}"
+        }
+        if screen::SCREEN_SHARE_SUPPORTED {
+            button {
+                class: "{share_class}",
+                title: "{share_title}",
+                onclick: move |_| {
+                    let ch = ch_share.clone();
+                    spawn(async move { toggle_screen_share(ui, &ch).await });
+                },
+                "{share_label}"
+            }
         }
         button {
             class: "call-btn call-end",
@@ -1262,6 +1378,10 @@ fn Participant(
     speaking: bool,
     volume_percent: u32,
     muted: bool,
+    /// Whether this REMOTE participant is currently screen-sharing (milestone
+    /// screen-share). When true the media slot shows a `<video>` (fed by the JS Media
+    /// Source manager) instead of the avatar. Always false for our own tile.
+    sharing: bool,
 ) -> Element {
     let ui = use_context::<Ui>();
     let tile_class = if speaking {
@@ -1270,6 +1390,8 @@ fn Participant(
         "participant"
     };
     let muted_local = volume_percent == 0;
+    // The <video> element id the JS manager targets for this sender's screen stream.
+    let screen_hex = profile::identity_hex(&identity);
 
     // Our own tile: the mic mute control (mirrors the header CallControls labels). No
     // per-user volume for yourself, so no menu.
@@ -1296,12 +1418,18 @@ fn Participant(
     }
 
     // A remote tile: clicking anywhere on it opens the per-user menu (volume + mute)
-    // anchored at the cursor — left- or right-click both work.
+    // anchored at the cursor — left- or right-click both work. A `sharing` tile is wider
+    // to give the screen `<video>` room.
     let click_id = identity.clone();
     let ctx_id = identity.clone();
+    let remote_class = if sharing {
+        format!("{tile_class} participant-clickable sharing")
+    } else {
+        format!("{tile_class} participant-clickable")
+    };
     rsx! {
         div {
-            class: "{tile_class} participant-clickable",
+            class: "{remote_class}",
             title: "Click to adjust volume or mute",
             onclick: move |e| {
                 let p = e.client_coordinates();
@@ -1313,7 +1441,19 @@ fn Participant(
                 ui.user_menu.clone().set(Some(UserMenu { identity: ctx_id.clone(), x: p.x, y: p.y }));
             },
             div { class: "participant-media",
-                AvatarCircle { color: color.clone(), initial, avatar }
+                if sharing {
+                    // Screen-share surface: the JS Media Source manager attaches a
+                    // MediaSource here (by id) and appends inbound fMP4 segments.
+                    video {
+                        class: "participant-screen",
+                        id: "harmony-screen-{screen_hex}",
+                        autoplay: true,
+                        muted: true,
+                        playsinline: true,
+                    }
+                } else {
+                    AvatarCircle { color: color.clone(), initial, avatar }
+                }
                 if muted_local {
                     span { class: "participant-muted-badge", title: "Muted for you", "🔇" }
                 }
@@ -1472,6 +1612,13 @@ fn CallView(channel: ChannelId) -> Element {
     let settings = ui.settings.read().clone();
     let my_name = local_display_name(&settings, &session.username);
     let muted = *ui.muted.read();
+    // Who is currently screen-sharing in this channel (idle-pruned in the event pump).
+    let sharers = ui
+        .screen_sharers
+        .read()
+        .get(&channel)
+        .map(|m| m.keys().cloned().collect::<HashSet<_>>())
+        .unwrap_or_default();
     let count = participants.len();
 
     rsx! {
@@ -1497,6 +1644,9 @@ fn CallView(channel: ChannelId) -> Element {
                         let initial = profile::avatar_initial(&name, identity);
                         let avatar = profiles.get(identity).and_then(|p| p.avatar.clone());
                         let is_speaking = speaking.contains(identity);
+                        // Remote tiles show a <video> when that sender is sharing; our own
+                        // tile never does (we don't receive our own frames).
+                        let is_sharing = !is_self && sharers.contains(identity);
                         let percent = settings
                             .volumes
                             .get(&profile::identity_hex(identity))
@@ -1513,6 +1663,7 @@ fn CallView(channel: ChannelId) -> Element {
                                 speaking: is_speaking,
                                 volume_percent: percent,
                                 muted,
+                                sharing: is_sharing,
                             }
                         }
                     }

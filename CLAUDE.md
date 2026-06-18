@@ -46,6 +46,16 @@ Media plane (SEPARATE from and PARALLEL to the message plane):
 - `media-io`    — Opus voice codec + the `AudioSource`/`AudioSink` device seam + the pure
                   N-party PCM `mix` (saturating sum). Sans-io.
 - `media-cpal`  — REAL `cpal` microphone/speaker backend (impure). Implements `runner`'s `MediaBackend`.
+- `screen`      — `harmony-screen`: the impure SENDER-side SCREEN-SHARE shell (milestone
+                  screen-share, M1). macOS ScreenCaptureKit capture → ALL-INTRA H.264
+                  (openh264, vendored Cisco source) → a hand-rolled fragmented-MP4 muxer →
+                  one self-contained MSE-appendable segment per frame, shipped on
+                  `CALL_SCREEN_TRACK` via the existing `send_media`. The codec + muxer are
+                  cross-platform; only the `ScreenCaptureKit` capture is macOS-gated (no
+                  cpal — it would collide with `media-cpal`'s `alsa` link). The receiver
+                  renders via a native `<video>` + Media Source Extensions (the WEBVIEW
+                  decodes H.264; nothing in Rust does). Implements `runner`'s `ScreenBackend`.
+                  Names NO MLS/gossip/iroh/SFrame type; raw frames in, opaque segment bytes out.
 
 Shell / tooling:
 - `app`         — Dioxus (`dioxus-desktop`) GUI. Thin: it drives `runner`, holds no protocol logic.
@@ -91,7 +101,9 @@ All wire protocol and cores are OS-agnostic; only the impure shell (`app`, `runn
 `media-cpal`) touches the OS. Status per target:
 - **macOS — reference / fully tested.** Two-person + cross-OS voice works live (cpal→CoreAudio,
   real SFrame over attested QUIC). N-party (3+) group voice now MIXES on playback (below).
-  The device path is hand-tested here.
+  The device path is hand-tested here. **Screen share (M1) is macOS-only** (ScreenCaptureKit
+  capture); the encode/mux/render pipeline is validated end to end, the live capture path is
+  hand-tested via the Part D screen-share checklist below.
 - **Windows — CI-built; real audio human-tested via the Part D checklist below.** cpal→WASAPI
   (shared-mode default is f32, covered by `media-cpal/src/convert.rs`). No build blockers known.
 - **Linux — CI-built + unit-tested only; real-device audio is DEFERRED** (no test machine; see
@@ -114,6 +126,16 @@ The bundled libopus ships a `CMakeLists.txt` with a pre-3.5 `cmake_minimum_requi
 `CMAKE_POLICY_VERSION_MINIMUM = "3.5"` to shim it — needed for ANY macOS/Windows build without a
 system libopus (CI and local), so keep it.
 
+**`harmony-screen` build story (screen-share milestone).** `openh264 =0.9.3` builds Cisco's
+OpenH264 VENDORED from source (`openh264-sys2`'s `cc` build) and — unlike libopus — needs NO nasm
+or cmake (it skips the x86 assembly), so it compiles clean on all three CI runners with no extra
+toolchain. Capture is `screencapturekit =7.0.1` (Apple-framework bindings, macOS-only, no cpal — so
+it does NOT collide with `media-cpal`'s `alsa` link the way `scap` would). `screencapturekit`'s
+Swift bridge references `@rpath/libswiftCore.dylib`; `.cargo/config.toml` adds `/usr/lib/swift` as
+an rpath for both macOS triples so any binary linking `harmony-screen` (its tests AND the `harmony`
+app) loads the system Swift runtime at launch. If `harmony-screen` ever fails to RUN on macOS with
+`Library not loaded: @rpath/libswiftCore.dylib`, that rpath is the fix — keep it.
+
 ### Per-OS manual audio checklist (Part D — CI has no devices; a human must run this)
 Real-device audio cannot be CI-verified. After CI is green, a human runs this on the target OS:
 
@@ -133,6 +155,20 @@ Real-device audio cannot be CI-verified. After CI is green, a human runs this on
 **Linux:** real-device audio is DEFERRED (no test machine). Leave it CI-built + unit-tested only;
 do NOT claim it works. When a machine is available, mirror the Windows checklist (ALSA/PulseAudio
 device names will be noisy — see DEFERRED.md).
+
+**Screen share (macOS, M1 — CI has no display, a human must run this):**
+1. **Screen-recording permission:** the FIRST time you press Share, macOS shows its
+   screen-recording prompt (System Settings → Privacy & Security → Screen Recording — the
+   analogue of the mic TCC gate). Grant it (you may need to relaunch). Until granted, no frames flow.
+2. Two instances in one channel + call (separate `HARMONY_DATA_DIR` each). On instance A press
+   **🖥 Share**; on B's call view A's tile should switch from avatar to a live `<video>` of A's
+   screen within ~1 s, updating at ~12 fps.
+3. **Stop:** press **🖥 Stop sharing** on A; A's tile on B reverts to the avatar within ~2 s
+   (the idle-timeout — there is no explicit stop signal in M1).
+4. End-call / leave / A going offline also drops A's video tile.
+5. **Cross-OS view:** a Windows/Linux peer (no capture support) still SEES a macOS peer's share
+   (render is the cross-platform `<video>`/MSE path); it just cannot originate one (the Share
+   control is hidden where capture is unsupported).
 
 ## Scope discipline
 The original build-order spec (identity+unlock → one MLS channel → persistence →
@@ -200,6 +236,22 @@ MUST preserve:
   (avatar + name, a speaking ring, and per-user volume slider / self mic-mute). `Participant` is
   explicitly the SCAFFOLD the later video milestone extends: a video surface slots into its
   media area and the container becomes a grid — the prop shape does not change.
+- **Screen share rides the EXISTING screen track, all-intra, rendered via `<video>`/MSE**
+  (milestone screen-share, M1). The wire/track/keying/carrier are UNCHANGED: a frame is captured
+  (`harmony-screen`, macOS ScreenCaptureKit), encoded ALL-INTRA H.264 (openh264), muxed to ONE
+  self-contained fragmented-MP4 segment (`ftyp+moov+moof+mdat` — a hand-rolled muxer), and shipped
+  on `CALL_SCREEN_TRACK` via the same `send_media` path voice uses. ALL-INTRA is load-bearing: it
+  keeps media-core's "latest complete frame" screen policy correct (a dropped/reordered frame just
+  skips — no reference chain) AND lets any single frame self-initialize the receiver, so there is
+  NO separate init-segment delivery and NO media-core change. The runner drives a `SCREEN_SHARE_FPS`
+  capture→encode→send loop behind an injected `ScreenBackend` (`spawn_with_screen`), gated on the
+  SAME `ensure_media_ready` nonce-safety check as voice, and translates each inbound screen-track
+  `MediaFrame` into a runner-emitted `EngineEvent::ScreenFrame` (the heavy bytes move ONCE; the
+  engine never interprets them). The GUI feeds those segments to a per-sender `<video>` in
+  `Participant`'s media slot via a `harmony-screen` custom protocol + a JS Media Source manager in
+  `mode="sequence"` — the WEBVIEW decodes H.264; nothing in Rust does. Capture is macOS-only (the
+  Share control hides elsewhere); the cross-platform `<video>` path means non-macOS peers can still
+  VIEW a share. Inter-frame deltas + keyframe-on-loss are M2 (`screen-deltas`, DEFERRED.md).
 
 ## Commit-conflict resolver (`harmony-relay`)
 Only COMMITS conflict (add_member / remove_member / self_update each advance the

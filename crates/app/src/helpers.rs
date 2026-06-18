@@ -215,13 +215,38 @@ pub(crate) async fn start_call(mut ui: Ui, channel: &ChannelId) {
 }
 
 /// End the voice call on `channel`: tear it down in the runner and clear the local
-/// in-call + speaking markers. Idempotent.
+/// in-call + speaking + screen-share markers. Idempotent.
 pub(crate) async fn end_call(mut ui: Ui, channel: &ChannelId) {
     if let Some(session) = ui.session.peek().clone() {
         let _ = session.handle.end_call(channel.clone()).await;
     }
     ui.calls.write().remove(channel);
     ui.speaking.write().remove(channel);
+    // The runner stops any screen share on end_call; clear the local markers too.
+    ui.sharing.write().remove(channel);
+    ui.screen_sharers.write().remove(channel);
+}
+
+/// Toggle screen sharing on `channel` (milestone screen-share): start it (capture →
+/// all-intra H.264 → fMP4 on [`harmony_runner::CALL_SCREEN_TRACK`]) if not sharing, else
+/// stop it. Drives the runner via `start_screen_share`/`stop_screen_share` and mirrors the
+/// state in `ui.sharing` for the toggle. First capture triggers the macOS screen-recording
+/// permission prompt. No protocol logic here.
+pub(crate) async fn toggle_screen_share(mut ui: Ui, channel: &ChannelId) {
+    let Some(session) = ui.session.peek().clone() else {
+        return;
+    };
+    if ui.sharing.peek().contains(channel) {
+        let _ = session.handle.stop_screen_share(channel.clone()).await;
+        ui.sharing.write().remove(channel);
+    } else {
+        match session.handle.start_screen_share(channel.clone()).await {
+            Ok(()) => {
+                ui.sharing.write().insert(channel.clone());
+            }
+            Err(e) => show_notice(ui, format!("Couldn't share screen: {e}")),
+        }
+    }
 }
 
 /// Apply a participant's LOCAL playback volume from a slider `percent` (0..=200) to the

@@ -301,11 +301,28 @@ so each source/sink runs the stream on a dedicated `std::thread` and hands the r
 `Send` `rtrb` ring end + stop flag; format/downmix/upmix conversion and ring-pumping are
 unit-tested headlessly (CI has no audio devices). Implements the runner's `MediaBackend`.
 
-### `runner` — media assembly + capture/playback loop
+### `media-screen` (`harmony-screen`) — the sender-side screen-share shell
+The impure SCREEN half (milestone screen-share, M1), the screen analogue of `media-io`+`media-cpal`:
+a `ScreenCapture` seam (real macOS `MacScreenCapture` over ScreenCaptureKit — downscaled GPU-side to
+≤720p BGRA — plus a deterministic `SyntheticScreenCapture` test pattern for offline tests), an
+ALL-INTRA H.264 encoder (`openh264`, every frame a forced IDR), and a hand-rolled fragmented-MP4
+muxer that turns each frame's Annex-B NALs into ONE self-contained MSE segment (`ftyp+moov+moof+mdat`).
+ALL-INTRA + self-contained-per-frame is the load-bearing M1 choice: any single frame both
+(re)initializes and decodes, so the existing media-plane "latest complete frame" delivery (newer-seq
+wins; reorder/loss harmless) needs NO change, and there is no init-segment-delivery or late-joiner
+handshake. Cross-platform except the capture (macOS-only; no `cpal`, so it does not collide with
+`media-cpal`'s `alsa` link). Names no MLS/gossip/iroh/SFrame type; raw frames in, opaque fMP4 bytes
+out. The receiver decodes nothing in Rust — it renders via `<video>` + Media Source Extensions.
+
+### `runner` — media assembly + capture/playback loop (+ screen-share loop)
 Dispatches `EngineStep.media` over the attested carrier, feeds inbound frames back with the
 authenticated sender, reconciles per-call media connections with the live MLS roster, and
 runs the 20 ms capture→encode→send and receive→decode→playback loops behind an injected
-`MediaBackend`. **NONCE-SAFETY (active half):** on process restart a revived channel resumes
+`MediaBackend`. For screen share it runs a parallel `SCREEN_SHARE_FPS` capture→encode→`send_media`
+loop behind an injected `ScreenBackend` (`spawn_with_screen`), on the SAME `CALL_SCREEN_TRACK` +
+`ensure_media_ready` nonce-safety gate as voice, and translates each inbound screen-track
+`MediaFrame` into a runner-emitted `EngineEvent::ScreenFrame` for the GUI (the heavy fMP4 bytes
+move once; the engine never interprets them). **NONCE-SAFETY (active half):** on process restart a revived channel resumes
 at an MLS epoch under which media may already have been sent, and a fresh `SframeProtector`
 resets its CTR to 0 — so the runner gates the first send until the epoch advances (one forced
 `self_update`), guaranteeing CTR=0 only ever rides a fresh `base_key`. The trigger is process

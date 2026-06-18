@@ -1966,8 +1966,20 @@ async fn found_and_join(a: &Peer, b: &Peer, b_events: &mut Receiver<EngineEvent>
 
 /// True if `ev` is a media frame from `sender` carrying exactly `payload`.
 fn is_media_from(ev: &EngineEvent, sender: &IdentityId, payload: &[u8]) -> bool {
-    matches!(ev, EngineEvent::MediaFrame { sender: s, payload: p, .. }
-        if s == sender && p.as_slice() == payload)
+    // A frame on the screen track surfaces as a runner-translated `ScreenFrame` (its bytes
+    // in `data`); voice (and any other) frames stay `MediaFrame` (bytes in `payload`).
+    // These round-trip tests drive the SCREEN track, so accept either shape.
+    match ev {
+        EngineEvent::MediaFrame {
+            sender: s,
+            payload: p,
+            ..
+        } => s == sender && p.as_slice() == payload,
+        EngineEvent::ScreenFrame {
+            sender: s, data, ..
+        } => s == sender && data.as_slice() == payload,
+        _ => false,
+    }
 }
 
 /// Drive `sender` to repeatedly send `payload` on `track` of `channel` until

@@ -15,6 +15,7 @@ use harmony_engine::{
     TrackId, TrackKind,
 };
 use harmony_media_io::{mix_gained, OpusVoiceCodec, VoiceCodec, FRAME_MS, FRAME_SAMPLES};
+use harmony_screen::{EncodeConfig, ScreenCapture, ScreenEncoder};
 use harmony_transport::{
     DirectFrame, IncomingFrame, IrohTransport, MediaInbound, PeerAddr, Transport,
 };
@@ -89,6 +90,20 @@ impl MediaCallIo {
         }
         fifo.push_back(frame.to_vec());
     }
+}
+
+/// Per-channel SCREEN-SHARE sender state (milestone screen-share): the injected capture
+/// source + the H.264/fMP4 [`ScreenEncoder`] built from its dimensions. Present ONLY while
+/// THIS peer is sharing its screen on the channel (between
+/// [`RunnerHandle::start_screen_share`] and `stop`); dropping it stops capture (the macOS
+/// `SCStream` stops on drop). Independent of [`MediaCallIo`] — screen share has no audio,
+/// no decoders, no mixer; the receiver decodes via `<video>`/MSE, not in Rust.
+pub(crate) struct ScreenShareIo {
+    /// The injected screen-capture source (real macOS or synthetic). Polled once per
+    /// screen-share tick for the latest frame.
+    capture: Box<dyn ScreenCapture + Send>,
+    /// All-intra H.264 + fMP4 muxer, sized to `capture.dimensions()` at share start.
+    encoder: ScreenEncoder,
 }
 
 /// Local audio self-monitor ("hear myself") state. Pulls mic
@@ -187,6 +202,14 @@ pub(crate) struct LoopState {
     /// [`Self::media_backend`]; serviced in [`Self::on_capture_tick`], bypassing the
     /// network entirely. See [`SelfTestIo`].
     pub(crate) self_test: Option<SelfTestIo>,
+    /// The injected screen-capture backend, or `None` (no screen-share loop). When `Some`,
+    /// [`Self::do_start_screen_share`] builds a [`ScreenShareIo`] and the screen-share tick
+    /// runs; when `None` (the default) `screen_io` stays empty and behavior is unchanged.
+    pub(crate) screen_backend: Option<DynScreenBackend>,
+    /// Per-channel screen-share sender state for channels WE are currently sharing on.
+    /// Inserted by [`Self::do_start_screen_share`], dropped (stopping capture) on
+    /// `stop_screen_share` / `end_call` / leave. Empty without a screen backend.
+    pub(crate) screen_io: BTreeMap<ChannelId, ScreenShareIo>,
     /// Per-media-active-channel observability counters. Inserted
     /// by [`Self::do_start_call`], dropped on `end_call` / leave, surfaced via
     /// [`RunnerHandle::call_stats`], and logged as an INFO heartbeat on [`Self::on_tick`].
@@ -267,6 +290,35 @@ pub(crate) fn speaking_next(state: VadState, energy: f32, now_ms: u64) -> (VadSt
     (next, changed)
 }
 
+/// Translate inbound SCREEN-track [`EngineEvent::MediaFrame`]s into the GUI-facing
+/// [`EngineEvent::ScreenFrame`] (milestone screen-share), passing every other event
+/// through unchanged. Consuming the vec by value lets the (potentially ~MB) fMP4 `payload`
+/// MOVE into `ScreenFrame.data` rather than be cloned. Voice [`EngineEvent::MediaFrame`]s
+/// (on [`CALL_VOICE_TRACK`]) are left as-is — they were already staged for playback by
+/// [`LoopState::play_media_events`] and are forwarded as before.
+pub(crate) fn map_screen_frames(events: Vec<EngineEvent>) -> Vec<EngineEvent> {
+    events
+        .into_iter()
+        .map(|event| match event {
+            EngineEvent::MediaFrame {
+                channel,
+                sender,
+                track,
+                frame_seq,
+                keyframe,
+                payload,
+            } if track == CALL_SCREEN_TRACK => EngineEvent::ScreenFrame {
+                channel,
+                sender,
+                frame_seq,
+                keyframe,
+                data: payload,
+            },
+            other => other,
+        })
+        .collect()
+}
+
 /// Sleep until `deadline`, or park forever if `None`. The media-poll branch of the
 /// `select!` uses this so it fires exactly when a media-active channel next needs
 /// `tick` servicing (a due voice frame / loss / GC; see
@@ -317,6 +369,15 @@ pub(crate) async fn run_loop<S: RunnerStore>(
     let mut mix_ticker = tokio::time::interval(Duration::from_millis(FRAME_MS as u64));
     mix_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+    // The screen-share capture/encode cadence (milestone screen-share): one frame per
+    // SCREEN_SHARE_FPS tick. Runs unconditionally but [`LoopState::on_screen_tick`]
+    // returns immediately when no channel is sharing (`screen_io` empty), so a runner
+    // with no screen backend (and any call that is not sharing) pays nothing.
+    let mut screen_ticker = tokio::time::interval(Duration::from_millis(
+        (1000 / SCREEN_SHARE_FPS.max(1)) as u64,
+    ));
+    screen_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
     // Restore our own profile to the in-memory transport state a restart wiped:
     // re-publish the persisted record to the profile responder (so peers can pull it
     // before any edit) and re-serve its avatar bytes from disk. BEFORE serving any
@@ -361,6 +422,7 @@ pub(crate) async fn run_loop<S: RunnerStore>(
             _ = presence_ticker.tick() => state.on_presence_tick(&mut engine).await,
             _ = capture_ticker.tick() => state.on_capture_tick(&mut engine).await,
             _ = mix_ticker.tick() => state.on_mix_tick(),
+            _ = screen_ticker.tick() => state.on_screen_tick(&mut engine).await,
             _ = sleep_until_opt(media_deadline) => state.on_media_tick(&mut engine).await,
         }
     }
@@ -486,6 +548,13 @@ impl LoopState {
                     .do_send_media(engine, channel, track, payload, keyframe)
                     .await;
                 let _ = reply.send(result);
+            }
+            Command::StartScreenShare { channel, reply } => {
+                let _ = reply.send(self.do_start_screen_share(engine, channel));
+            }
+            Command::StopScreenShare { channel, reply } => {
+                self.do_stop_screen_share(channel);
+                let _ = reply.send(());
             }
             Command::StartSelfTest { reply } => {
                 self.do_start_self_test();
@@ -1670,6 +1739,8 @@ impl LoopState {
         // Drop the audio device loop (stops capture + playback for this call). No-op when
         // no backend was wired. `do_leave` reaches this via [`Self::do_end_call`].
         self.media_io.remove(&channel);
+        // Stop any screen share on this channel too (its Drop stops the capture stream).
+        self.screen_io.remove(&channel);
         self.call_stats.remove(&channel);
         // Drop active-speaker tracking for the channel (no flip events needed — the UI
         // clears the channel's speaking set on end_call / leave).
@@ -1765,6 +1836,108 @@ impl LoopState {
         }
     }
 
+    /// Start sharing our screen on `channel` (milestone screen-share). Requires an active
+    /// call there (the screen track is registered at [`Self::do_start_call`]) and an
+    /// injected [`ScreenBackend`]. Builds the capture + an all-intra H.264/fMP4
+    /// [`ScreenEncoder`] sized to the capture's dimensions, and records the per-channel
+    /// [`ScreenShareIo`]; [`Self::on_screen_tick`] then captures, encodes, and ships frames.
+    /// Idempotent — a re-start drops and replaces any prior capture for the channel.
+    fn do_start_screen_share<S: RunnerStore>(
+        &mut self,
+        engine: &Engine<S>,
+        channel: ChannelId,
+    ) -> Result<(), RunnerError> {
+        let Some(backend) = self.screen_backend.clone() else {
+            tracing::warn!(
+                ?channel,
+                "screen share requested but no screen backend configured"
+            );
+            return Err(RunnerError::Screen("no screen backend configured".into()));
+        };
+        // Screen frames ride the call's attested media connections + registered screen
+        // track, so a call must be active first.
+        if !self.media_channels.contains(&channel) || engine.epoch(&channel).is_none() {
+            return Err(RunnerError::Screen(
+                "no active call on this channel; start the call first".into(),
+            ));
+        }
+        let capture = backend.capture();
+        let (w, h) = capture.dimensions();
+        let cfg = EncodeConfig {
+            fps: SCREEN_SHARE_FPS,
+            ..EncodeConfig::default()
+        };
+        match ScreenEncoder::new(w, h, cfg) {
+            Ok(encoder) => {
+                // Replacing any prior entry drops its capture (stops the old stream).
+                self.screen_io
+                    .insert(channel.clone(), ScreenShareIo { capture, encoder });
+                tracing::info!(
+                    ?channel,
+                    width = w,
+                    height = h,
+                    fps = SCREEN_SHARE_FPS,
+                    "screen share started"
+                );
+                Ok(())
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, ?channel, "screen encoder init failed; not sharing");
+                Err(RunnerError::Screen(e.to_string()))
+            }
+        }
+    }
+
+    /// Stop sharing our screen on `channel`: drop the [`ScreenShareIo`] (its `Drop` stops
+    /// the capture stream). Idempotent — a no-op if not sharing there.
+    fn do_stop_screen_share(&mut self, channel: ChannelId) {
+        if self.screen_io.remove(&channel).is_some() {
+            tracing::info!(?channel, "screen share stopped");
+        }
+    }
+
+    /// The screen-share CAPTURE tick (milestone screen-share): for each channel WE are
+    /// sharing on, pull the latest frame, encode it all-intra (H.264 → self-contained
+    /// fMP4 segment), and ship it on [`CALL_SCREEN_TRACK`] via the same `send_media` ->
+    /// `drain` path voice uses. A no-op (immediate return) when no channel is sharing.
+    ///
+    /// Borrow discipline mirrors [`Self::on_capture_tick`]: PULL + ENCODE first (touching
+    /// only `screen_io`, no `await`), then gate + send (touching `&mut self`/`&mut engine`
+    /// across `await`s) with no `screen_io` borrow held. The H.264 encode runs inline here
+    /// (like the Opus encode in the audio tick); the modest fps + resolution cap keep it
+    /// from starving the 20 ms voice cadence (offloading the encode is a deferred refinement).
+    async fn on_screen_tick<S: RunnerStore>(&mut self, engine: &mut Engine<S>) {
+        if self.screen_io.is_empty() {
+            return;
+        }
+        // Phase 1: pull + encode per sharing channel (no await, only `screen_io` borrowed).
+        let mut segments: Vec<(ChannelId, Vec<u8>)> = Vec::new();
+        for (channel, io) in self.screen_io.iter_mut() {
+            let Some(frame) = io.capture.next_frame() else {
+                continue; // no new frame this tick (screen unchanged / not ready)
+            };
+            match io.encoder.encode_frame(&frame) {
+                Ok(Some(segment)) => segments.push((channel.clone(), segment)),
+                Ok(None) => {} // encoder skipped this frame (rate control)
+                Err(e) => {
+                    tracing::warn!(error = %e, ?channel, "screen encode failed; frame dropped")
+                }
+            }
+        }
+        // Phase 2: gate + send + drain. No `screen_io` borrow held across these `await`s.
+        for (channel, segment) in segments {
+            // Same post-restart nonce-safety gate as voice: a closed gate drops this frame.
+            if !self.ensure_media_ready(engine, &channel).await {
+                continue;
+            }
+            // Every screen frame is an independently-decodable keyframe (all-intra, M1).
+            match engine.send_media(&channel, CALL_SCREEN_TRACK, &segment, true, now_ms()) {
+                Ok(step) => self.drain(step).await,
+                Err(e) => tracing::warn!(error = %e, ?channel, "screen send_media failed"),
+            }
+        }
+    }
+
     /// Establish (dial + attest) a media connection to each of `members` for `channel`.
     /// The learned-peer book holds addresses WITHOUT an identity binding (the endpoint
     /// key is distinct from the messaging identity, items 14/17), so we try every
@@ -1817,6 +1990,7 @@ impl LoopState {
             if engine.epoch(&channel).is_none() {
                 self.media_channels.remove(&channel);
                 self.media_io.remove(&channel);
+                self.screen_io.remove(&channel);
                 self.call_stats.remove(&channel);
                 // Drop the channel's active-speaker tracking wholesale (the UI clears
                 // its own per-channel set on ChannelLeft / end_call).
@@ -2541,7 +2715,12 @@ impl LoopState {
         // are still forwarded afterward (a future "who's talking" indicator uses them).
         // A no-op when no call has an audio backend.
         self.play_media_events(&step.events);
-        self.drain_events(step.events);
+        // Translate inbound SCREEN-track frames into the GUI-facing `ScreenFrame` event
+        // (the heavy fMP4 bytes move ONCE — into ScreenFrame — instead of being cloned
+        // into both a raw `MediaFrame` and this). Voice frames + everything else pass
+        // through unchanged. The engine never interprets these bytes (milestone screen-share).
+        let forward = map_screen_frames(step.events);
+        self.drain_events(forward);
 
         for out in step.outbound {
             let channel = out.channel;

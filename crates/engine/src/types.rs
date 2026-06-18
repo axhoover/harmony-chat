@@ -286,6 +286,23 @@ pub enum EngineEvent {
         identity: IdentityId,
         speaking: bool,
     },
+    /// A decrypted SCREEN-share frame from `sender` on `channel` — the screen-plane
+    /// analogue of a voice [`Self::MediaFrame`], but RUNNER-EMITTED: the runner
+    /// translates the inbound screen-track [`Self::MediaFrame`] into this so the GUI
+    /// gets a clean, screen-specific event (and the heavy bytes move ONCE, not cloned
+    /// into both a raw `MediaFrame` and this). `data` is a self-contained fragmented-MP4
+    /// segment (`ftyp+moov+moof+mdat`, all-intra H.264) ready to `appendBuffer` straight
+    /// to a `<video>`'s `SourceBuffer` (the webview decodes it; nothing in Rust does).
+    /// The engine never interprets these bytes — like [`Self::SpeakingChanged`], this is
+    /// a shell-side event the engine core never originates. `keyframe` is always true in
+    /// M1 (every screen frame is independently decodable).
+    ScreenFrame {
+        channel: ChannelId,
+        sender: IdentityId,
+        frame_seq: u32,
+        keyframe: bool,
+        data: Vec<u8>,
+    },
     /// A non-fatal anomaly (a frame for an un-joined channel, a stale commit, an
     /// undecryptable replayed frame). Surfaced rather than silently swallowed.
     Warning(String),

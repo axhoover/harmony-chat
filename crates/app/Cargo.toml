@@ -67,6 +67,12 @@ pulldown-cmark = { version = "=0.13.3", default-features = false }
 emojis = "=0.8.2"
 open = "=5.3.5"
 
+# Screen-share sender pipeline (milestone screen-share): the app builds a `ScreenBackend`
+# (macOS ScreenCaptureKit capture) and injects it via `spawn_with_screen`; the encode/mux
+# live in the crate, the runner drives the loop, and the app renders the resulting fMP4
+# segments via `<video>`/MSE. The render machinery (Part C) imports nothing protocol-y.
+harmony-screen.workspace = true
+
 [dev-dependencies]
 tempfile = "3.27.0"
 
