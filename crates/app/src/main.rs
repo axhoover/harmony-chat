@@ -91,7 +91,7 @@ fn main() {
                 // and the engine surfaces the meaningful outcome itself. Everything is
                 // overridable via RUST_LOG.
                 tracing_subscriber::EnvFilter::new(
-                    "harmony_app=info,harmony_runner=info,harmony_transport=info,warn,openmls=off",
+                    "harmony_app=info,harmony_runner=info,harmony_transport=info,harmony_screen=info,warn,openmls=off",
                 )
             }),
         )
@@ -749,8 +749,18 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 data,
                 ..
             } => {
+                let is_self = sender == session.me;
+                let len = data.len();
                 let id = screen.push(data);
                 let hex = profile::identity_hex(&sender);
+                // Diagnostic (throttled): confirm screen frames arrive at the GUI + we push
+                // them to the webview. First frame + every 60th. Visible by default.
+                static SCREEN_SEEN: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(0);
+                let n = SCREEN_SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if n == 0 || n.is_multiple_of(60) {
+                    tracing::info!(frame = n, is_self, bytes = len, %hex, "screen frame -> webview");
+                }
                 ui.screen_sharers
                     .write()
                     .entry(channel)

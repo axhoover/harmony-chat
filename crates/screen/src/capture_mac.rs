@@ -108,12 +108,15 @@ impl MacScreenCapture {
                 (filter, dims.0, dims.1)
             }
         };
-        // SCK downscales to width x height on the GPU and hands us BGRA.
+        // SCK scales the source into exactly width x height (BGRA) on the GPU.
+        // `scales_to_fit` keeps the delivered buffer at the configured size so the handler's
+        // copy never has to cope with a surprise size.
         let config = SCStreamConfiguration::new()
             .with_width(width)
             .with_height(height)
             .with_pixel_format(SckPixelFormat::BGRA)
             .with_fps(fps.max(1))
+            .with_scales_to_fit(true)
             .with_shows_cursor(true);
 
         let latest = Arc::new(Mutex::new(None));
@@ -123,12 +126,14 @@ impl MacScreenCapture {
                 width,
                 height,
                 latest: Arc::clone(&latest),
+                frames: std::sync::atomic::AtomicU64::new(0),
             },
             SCStreamOutputType::Screen,
         );
         stream
             .start_capture()
             .map_err(|e| ScreenError::Capture(e.to_string()))?;
+        tracing::info!(?source, width, height, fps, "screen capture started");
         Ok(Self {
             width,
             height,
@@ -159,9 +164,14 @@ impl Drop for MacScreenCapture {
 /// The ScreenCaptureKit output handler: copies each delivered BGRA frame into the shared
 /// latest slot. `Send + Sync` as the trait requires (dispatch queues call it off-thread).
 struct FrameSink {
+    /// The configured target size (what we asked SCK for). With `scales_to_fit`, the
+    /// delivered buffer matches it; we still read the buffer's ACTUAL size defensively.
     width: u32,
     height: u32,
     latest: Arc<Mutex<Option<RawFrame>>>,
+    /// Frames delivered so far — drives a throttled diagnostic log so a "no frames" /
+    /// size-mismatch bug is visible (the live capture path has no CI coverage).
+    frames: std::sync::atomic::AtomicU64,
 }
 
 impl SCStreamOutputTrait for FrameSink {
@@ -169,27 +179,58 @@ impl SCStreamOutputTrait for FrameSink {
         if of_type != SCStreamOutputType::Screen {
             return;
         }
+        // Only complete frames carry a pixel buffer; status/idle frames don't.
         let Some(pixels) = sample.image_buffer() else {
             return;
         };
         let Ok(guard) = pixels.lock_read_only() else {
+            tracing::warn!("screen frame: could not lock pixel buffer");
             return;
         };
-        let (w, h) = (self.width as usize, self.height as usize);
-        let row_bytes = w * 4;
+        // Use the buffer's ACTUAL dimensions (not the requested config) so a delivered size
+        // that differs never makes the row copy silently bail (which would yield zero
+        // frames). Both are forced even for H.264 4:2:0.
+        let bw = even(guard.width() as u32) as usize;
+        let bh = even(guard.height() as u32) as usize;
         let stride = guard.bytes_per_row();
         let src = guard.as_slice();
-        // Copy each row, dropping the stride padding => tightly packed BGRA. Bail on a
-        // short/unexpected buffer rather than risk a partial frame.
-        let mut data = Vec::with_capacity(w * h * 4);
-        for y in 0..h {
+        let row_bytes = bw * 4;
+        let count = self
+            .frames
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if count == 0 || count.is_multiple_of(120) {
+            tracing::info!(
+                frame = count,
+                buffer = format!("{}x{}", guard.width(), guard.height()),
+                config = format!("{}x{}", self.width, self.height),
+                stride,
+                src_len = src.len(),
+                "screen capture delivered a frame"
+            );
+        }
+        if bw == 0 || bh == 0 {
+            return;
+        }
+        // Copy each row, dropping the stride padding => tightly packed BGRA.
+        let mut data = Vec::with_capacity(bw * bh * 4);
+        for y in 0..bh {
             let start = y * stride;
             match src.get(start..start + row_bytes) {
                 Some(row) => data.extend_from_slice(row),
-                None => return,
+                None => {
+                    if count == 0 {
+                        tracing::warn!(
+                            row = y,
+                            need = start + row_bytes,
+                            have = src.len(),
+                            "screen frame: pixel buffer shorter than expected; dropping"
+                        );
+                    }
+                    return;
+                }
             }
         }
-        if let Ok(frame) = RawFrame::new(self.width, self.height, PixelFormat::Bgra, data) {
+        if let Ok(frame) = RawFrame::new(bw as u32, bh as u32, PixelFormat::Bgra, data) {
             if let Ok(mut slot) = self.latest.lock() {
                 *slot = Some(frame);
             }
