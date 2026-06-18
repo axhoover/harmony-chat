@@ -37,4 +37,10 @@ pub enum MediaCpalError {
     /// The device thread exited before reporting whether the stream came up.
     #[error("the {0} device thread exited before it was ready")]
     ThreadGone(&'static str),
+
+    /// Building or running the rubato sample-rate resampler failed (an invalid
+    /// ratio/chunk size, or a process error). Flattened to a string so no `rubato`
+    /// type crosses the public surface.
+    #[error("{0} resampler error: {1}")]
+    Resampler(&'static str, String),
 }

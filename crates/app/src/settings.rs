@@ -138,6 +138,12 @@ pub struct Settings {
     /// ones). Updated when the user drags to reorder. Stale names are harmless and
     /// pruned on the next save.
     pub channel_order: Vec<String>,
+    /// Chosen capture (microphone) device by name; `None` = the system default. Applied
+    /// to the shared `DeviceSelection` and takes effect on the NEXT call start.
+    pub input_device: Option<String>,
+    /// Chosen playback (speaker) device by name; `None` = the system default. See
+    /// [`Settings::input_device`].
+    pub output_device: Option<String>,
 }
 
 impl Default for Settings {
@@ -151,6 +157,8 @@ impl Default for Settings {
             message_lifetime_ms: DEFAULT_MESSAGE_LIFETIME_MS,
             custom_css_enabled: false,
             channel_order: Vec::new(),
+            input_device: None,
+            output_device: None,
         }
     }
 }
@@ -256,9 +264,24 @@ mod tests {
             message_lifetime_ms: Some(86_400_000),
             custom_css_enabled: true,
             channel_order: vec!["general".to_string(), "random".to_string()],
+            input_device: Some("Built-in Microphone".to_string()),
+            output_device: None,
         };
         save(&path, &original).expect("save");
         assert_eq!(load(&path), original);
+    }
+
+    #[test]
+    fn legacy_file_without_device_fields_loads() {
+        // A settings file from before the device picker lacks input/output_device;
+        // serde(default) fills them with None (the system default).
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, br#"{"display_name":"carol","theme":"dark"}"#).unwrap();
+        let s = load(&path);
+        assert_eq!(s.display_name, "carol");
+        assert_eq!(s.input_device, None);
+        assert_eq!(s.output_device, None);
     }
 
     #[test]

@@ -1,52 +1,68 @@
-//! [`CpalAudioSink`] — a real default-speaker [`AudioSink`].
+//! [`CpalAudioSink`] — a real speaker [`AudioSink`] with device-change recovery and
+//! 48 kHz→native resampling.
 //!
-//! Same `!Send` discipline as [`crate::source`]: a dedicated thread owns the
-//! `cpal::Stream`; the runner-facing value holds only the Send ring producer + a
-//! stop flag + the `JoinHandle`. `play_frame` pushes decoded mono PCM into the ring;
-//! the output callback pops one mono sample per frame and writes it across every
-//! channel (underrun = silence). A full ring drops the frame (a late frame).
+//! Same `!Send` discipline and rebuild loop as [`crate::source`]: a dedicated thread
+//! owns the `cpal::Stream` for its whole life and rebuilds it across device changes; the
+//! runner-facing value holds only the current ring producer, a channel of fresh
+//! producers (one per rebuild), the resampler, a stop flag, and the `JoinHandle`.
+//!
+//! `play_frame` takes a 960-sample 48 kHz mono frame and (at a non-48 kHz device)
+//! resamples it to the device's native rate on the runner thread before pushing it into
+//! the ring; the output callback pops native-rate mono and writes it across every
+//! channel (underrun = silence). A 48 kHz device is an exact passthrough.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::traits::{DeviceTrait, StreamTrait};
 use cpal::{SampleFormat, StreamConfig, SupportedStreamConfig};
 use harmony_media_io::AudioSink;
 use rtrb::{Consumer, Producer, RingBuffer};
 
 use crate::convert::{i16_to_f32, i16_to_u16};
+use crate::device::{
+    interruptible_sleep, next_backoff, park_until_stop_or_rebuild, resolve_output_device,
+    DeviceInfo, BACKOFF_BASE,
+};
 use crate::error::MediaCpalError;
 use crate::pump::playback_into;
-use crate::{park_until_stopped, RING_CAPACITY};
+use crate::resample::{needs_resampling, PlaybackResampler};
+use crate::ring_capacity;
 
-/// What [`build_output_stream`] reports back once the device is up.
-struct DeviceInfo {
-    channels: u16,
+/// A fresh playback ring handed from the device thread to the runner-facing sink on each
+/// (re)build, with the device's negotiated native sample rate.
+struct SinkHandoff {
+    ring: Producer<i16>,
     sample_rate: u32,
 }
 
-/// A real speaker playback sink. `play_frame` pushes decoded mono PCM into a
-/// lock-free ring the cpal output callback drains; a full ring drops the frame
-/// (overflow = a late frame, never a stall).
+/// A real speaker playback sink. `play_frame` pushes (resampled, if needed) decoded mono
+/// PCM into the current ring; a full ring drops the frame (a late frame, never a stall).
 pub struct CpalAudioSink {
-    tx: Producer<i16>,
+    /// New ring producers from the device thread (one per (re)build).
+    handoff_rx: std::sync::mpsc::Receiver<SinkHandoff>,
+    /// The current ring producer (the realtime callback drains its consumer end).
+    current: Option<Producer<i16>>,
+    /// `None` => 48 kHz passthrough (exact); `Some` => resample 48 kHz→native.
+    resampler: Option<PlaybackResampler>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl CpalAudioSink {
-    /// Open the default output device at 48 kHz and start playback. Blocks until the
-    /// device thread reports the stream came up (or failed).
-    pub fn new() -> Result<Self, MediaCpalError> {
-        let (ring_tx, ring_rx) = RingBuffer::<i16>::new(RING_CAPACITY);
+    /// Open the output device (`device` by name, else the system default) and start
+    /// playback. Blocks until the device thread reports the first stream came up (or
+    /// failed). After that, a device change is recovered automatically by the thread.
+    pub fn new(device: Option<String>) -> Result<Self, MediaCpalError> {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_thread = Arc::clone(&stop);
+        let (handoff_tx, handoff_rx) = std::sync::mpsc::channel();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
 
         let thread = std::thread::Builder::new()
             .name("harmony-speaker".to_string())
-            .spawn(move || run_output_thread(ring_rx, &stop_thread, &ready_tx))
+            .spawn(move || run_output_thread(device, &stop_thread, &handoff_tx, &ready_tx))
             .map_err(|e| MediaCpalError::Thread("output", e.to_string()))?;
 
         match ready_rx.recv() {
@@ -57,7 +73,9 @@ impl CpalAudioSink {
                     "cpal speaker playback started"
                 );
                 Ok(Self {
-                    tx: ring_tx,
+                    handoff_rx,
+                    current: None,
+                    resampler: None,
                     stop,
                     thread: Some(thread),
                 })
@@ -69,15 +87,55 @@ impl CpalAudioSink {
             Err(_) => Err(MediaCpalError::ThreadGone("output")),
         }
     }
+
+    /// Swap to a freshly (re)built ring, (re)building the resampler for its rate.
+    fn apply_handoff(&mut self, handoff: SinkHandoff) {
+        self.resampler = if needs_resampling(handoff.sample_rate) {
+            match PlaybackResampler::new(handoff.sample_rate) {
+                Ok(rs) => Some(rs),
+                Err(e) => {
+                    tracing::error!(
+                        error = %e,
+                        rate = handoff.sample_rate,
+                        "could not build playback resampler; played audio will be wrong-pitched"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        self.current = Some(handoff.ring);
+    }
+
+    /// Push every sample of `pcm` into the current ring, stopping early (dropping the
+    /// rest) if the ring is full — a late frame, never a block.
+    fn push_all(ring: &mut Producer<i16>, pcm: &[i16]) {
+        for &sample in pcm {
+            if ring.push(sample).is_err() {
+                break;
+            }
+        }
+    }
 }
 
 impl AudioSink for CpalAudioSink {
     fn play_frame(&mut self, pcm: &[i16]) {
-        for &sample in pcm {
-            // Overflow => drop the rest (the speaker drain fell behind); never block.
-            if self.tx.push(sample).is_err() {
-                break;
-            }
+        // Pick up the newest ring if the device (re)built since last call.
+        while let Ok(handoff) = self.handoff_rx.try_recv() {
+            self.apply_handoff(handoff);
+        }
+        let Some(ring) = self.current.as_mut() else {
+            return;
+        };
+        match self.resampler.as_mut() {
+            // 48 kHz passthrough: push the 960-sample frame untouched.
+            None => Self::push_all(ring, pcm),
+            // Resample 48 kHz→native, then push the native-rate result.
+            Some(resampler) => match resampler.process(pcm) {
+                Ok(native) => Self::push_all(ring, &native),
+                Err(e) => tracing::warn!(error = %e, "playback resample failed; dropping frame"),
+            },
         }
     }
 }
@@ -92,41 +150,85 @@ impl Drop for CpalAudioSink {
     }
 }
 
-/// The body of the dedicated output thread: build the stream (which it then OWNS),
-/// start it, report the outcome, and park until stopped.
+/// The dedicated output thread: build the stream (which it OWNS), report the first
+/// outcome, and loop rebuilding it across device changes until stopped.
 fn run_output_thread(
-    ring: Consumer<i16>,
+    device_name: Option<String>,
     stop: &AtomicBool,
+    handoff_tx: &std::sync::mpsc::Sender<SinkHandoff>,
     ready: &std::sync::mpsc::Sender<Result<DeviceInfo, MediaCpalError>>,
 ) {
-    let stream = match build_output_stream(ring) {
-        Ok((stream, info)) => match stream.play() {
-            Ok(()) => {
-                let _ = ready.send(Ok(info));
-                stream
-            }
-            Err(e) => {
-                let _ = ready.send(Err(MediaCpalError::PlayStream("output", e.to_string())));
-                return;
-            }
-        },
-        Err(e) => {
-            let _ = ready.send(Err(e));
+    let rebuild = Arc::new(AtomicBool::new(false));
+    let mut first = true;
+    let mut backoff = BACKOFF_BASE;
+    loop {
+        if stop.load(Ordering::Acquire) {
             return;
         }
-    };
-    park_until_stopped(stop);
-    drop(stream);
+        rebuild.store(false, Ordering::Release);
+        match build_output_stream(device_name.as_deref(), Arc::clone(&rebuild)) {
+            Ok((stream, info, producer)) => match stream.play() {
+                Ok(()) => {
+                    if handoff_tx
+                        .send(SinkHandoff {
+                            ring: producer,
+                            sample_rate: info.sample_rate,
+                        })
+                        .is_err()
+                    {
+                        return; // the runner-facing sink was dropped
+                    }
+                    if first {
+                        let _ = ready.send(Ok(info));
+                        first = false;
+                    } else {
+                        tracing::info!(
+                            channels = info.channels,
+                            sample_rate = info.sample_rate,
+                            "cpal speaker playback rebuilt after a device change"
+                        );
+                    }
+                    backoff = BACKOFF_BASE;
+                    park_until_stop_or_rebuild(stop, &rebuild);
+                    drop(stream); // stops the device
+                    if stop.load(Ordering::Acquire) {
+                        return;
+                    }
+                    tracing::warn!("cpal output device changed; rebuilding playback stream");
+                    interruptible_sleep(stop, BACKOFF_BASE);
+                }
+                Err(e) => {
+                    let err = MediaCpalError::PlayStream("output", e.to_string());
+                    if first {
+                        let _ = ready.send(Err(err));
+                        return;
+                    }
+                    tracing::warn!(error = %err, "cpal output restart failed; retrying");
+                    interruptible_sleep(stop, backoff);
+                    backoff = next_backoff(backoff);
+                }
+            },
+            Err(e) => {
+                if first {
+                    let _ = ready.send(Err(e));
+                    return;
+                }
+                tracing::warn!(error = %e, "cpal output device unavailable; retrying");
+                interruptible_sleep(stop, backoff);
+                backoff = next_backoff(backoff);
+            }
+        }
+    }
 }
 
-/// Build (but do not start) the output stream + report the negotiated layout.
+/// Build (but do not start) the output stream, returning it plus the negotiated layout
+/// and the runner-facing ring producer. `rebuild` is raised by the stream's error
+/// callback so the device thread knows to rebuild.
 fn build_output_stream(
-    mut ring: Consumer<i16>,
-) -> Result<(cpal::Stream, DeviceInfo), MediaCpalError> {
-    let host = cpal::default_host();
-    let device = host
-        .default_output_device()
-        .ok_or(MediaCpalError::NoDevice("output"))?;
+    device_name: Option<&str>,
+    rebuild: Arc<AtomicBool>,
+) -> Result<(cpal::Stream, DeviceInfo, Producer<i16>), MediaCpalError> {
+    let device = resolve_output_device(device_name).ok_or(MediaCpalError::NoDevice("output"))?;
     let supported = choose_output_config(&device)?;
     let sample_format = supported.sample_format();
     let config: StreamConfig = supported.config();
@@ -135,26 +237,32 @@ fn build_output_stream(
         channels: config.channels,
         sample_rate: config.sample_rate,
     };
-    let on_err = |e: cpal::Error| tracing::warn!(error = %e, "cpal output stream error");
+    let (producer, consumer) = RingBuffer::<i16>::new(ring_capacity(info.sample_rate));
+    let mut consumer: Consumer<i16> = consumer;
+    let on_err = move |e: cpal::Error| {
+        tracing::warn!(error = %e, "cpal output stream error; scheduling a rebuild");
+        rebuild.store(true, Ordering::Release);
+    };
 
-    // Only one match arm runs, so moving `ring` into each arm's closure is sound.
+    // Only one match arm runs (they are alternative paths), so moving `consumer` and
+    // `on_err` into each arm's closures is sound.
     let stream = match sample_format {
         SampleFormat::F32 => device.build_output_stream::<f32, _, _>(
             config,
-            move |data, _| playback_into(data, channels, &mut ring, 0.0, i16_to_f32),
+            move |data, _| playback_into(data, channels, &mut consumer, 0.0, i16_to_f32),
             on_err,
             None,
         ),
         SampleFormat::I16 => device.build_output_stream::<i16, _, _>(
             config,
-            move |data, _| playback_into(data, channels, &mut ring, 0, |s| s),
+            move |data, _| playback_into(data, channels, &mut consumer, 0, |s| s),
             on_err,
             None,
         ),
         SampleFormat::U16 => device.build_output_stream::<u16, _, _>(
             config,
             // Offset-binary silence is 32768, not 0.
-            move |data, _| playback_into(data, channels, &mut ring, 32768, i16_to_u16),
+            move |data, _| playback_into(data, channels, &mut consumer, 32768, i16_to_u16),
             on_err,
             None,
         ),
@@ -166,11 +274,12 @@ fn build_output_stream(
         }
     }
     .map_err(|e| MediaCpalError::BuildStream("output", e.to_string()))?;
-    Ok((stream, info))
+    Ok((stream, info, producer))
 }
 
-/// Choose a 48 kHz output config we can convert, preferring the fewest channels.
-/// Degrades to the device default (with a warning) if 48 kHz is unsupported.
+/// Choose an output config we can convert. PREFER 48 kHz (a passthrough, no resampling)
+/// at the fewest channels; otherwise take the device default and let the runner-thread
+/// resampler convert 48 kHz to its native rate.
 fn choose_output_config(device: &cpal::Device) -> Result<SupportedStreamConfig, MediaCpalError> {
     let mut best: Option<SupportedStreamConfig> = None;
     if let Ok(ranges) = device.supported_output_configs() {
@@ -195,10 +304,9 @@ fn choose_output_config(device: &cpal::Device) -> Result<SupportedStreamConfig, 
     let default = device
         .default_output_config()
         .map_err(|e| MediaCpalError::Config("output", e.to_string()))?;
-    tracing::error!(
+    tracing::info!(
         sample_rate = default.sample_rate(),
-        "output device does not support 48 kHz; resampling is unimplemented — \
-         played audio will be wrong-pitched (degraded)"
+        "output device does not offer 48 kHz; resampling 48 kHz to its native rate"
     );
     Ok(default)
 }

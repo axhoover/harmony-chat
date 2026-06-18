@@ -32,7 +32,7 @@ mod settings;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use dioxus::desktop::{Config, LogicalSize, WindowBuilder};
 use dioxus::prelude::*;
@@ -42,7 +42,7 @@ use harmony_core_types::{
 };
 use harmony_engine::{Engine, EngineConfig, EngineEvent};
 use harmony_identity::Keystore;
-use harmony_media_cpal::CpalBackend;
+use harmony_media_cpal::{input_devices, output_devices, CpalBackend, DeviceSelection};
 use harmony_runner::{
     AvatarImage, ProfileView, RawFile, RawImage, Runner, RunnerConfig, RunnerHandle,
 };
@@ -126,6 +126,10 @@ struct Session {
     /// The shared mute flag wired into the injected [`CpalBackend`] (raised = mic
     /// gated). The Mute button flips this atomic directly — no runner round-trip.
     muted: Arc<AtomicBool>,
+    /// The shared input/output device selection wired into the [`CpalBackend`]. The
+    /// Settings device dropdowns update it (and persist); the backend reads it at each
+    /// call start, so a change applies to the NEXT call (mid-call hot-swap is deferred).
+    devices: Arc<Mutex<DeviceSelection>>,
 }
 
 /// Which modal overlay (if any) is open.
@@ -385,7 +389,11 @@ enum BuildKind {
 /// store + engine construction (Argon2 is CPU-heavy) runs on `spawn_blocking`;
 /// the async transport/runner work runs on the shared runtime. Returns a calm,
 /// already-stringified error for display.
-async fn build_session(kind: BuildKind, ttl_ms: u64) -> Result<Session, String> {
+async fn build_session(
+    kind: BuildKind,
+    ttl_ms: u64,
+    device_selection: DeviceSelection,
+) -> Result<Session, String> {
     let (engine, me, username) = tokio::task::spawn_blocking(move || -> Result<_, String> {
         let keystore = match kind {
             BuildKind::Create {
@@ -448,9 +456,12 @@ async fn build_session(kind: BuildKind, ttl_ms: u64) -> Result<Session, String> 
     };
     // Real microphone/speaker backend (milestone media-live). The shared `muted`
     // flag is owned by the session so the Mute button can flip it without a runner
-    // round-trip; the backend reads it on each capture.
+    // round-trip; the backend reads it on each capture. The shared `devices`
+    // selection is read at each call start, so a Settings change applies next call
+    // (milestone media-live-robustness).
     let muted = Arc::new(AtomicBool::new(false));
-    let backend = Arc::new(CpalBackend::new(Arc::clone(&muted)));
+    let devices = Arc::new(Mutex::new(device_selection));
+    let backend = Arc::new(CpalBackend::new(Arc::clone(&muted), Arc::clone(&devices)));
     // The JoinHandle is dropped (it detaches, does NOT abort); the runner stays
     // alive because `handle` lives in the session.
     let (handle, _join) = Runner::spawn_with_media(engine, transport, runner_config, Some(backend));
@@ -460,6 +471,7 @@ async fn build_session(kind: BuildKind, ttl_ms: u64) -> Result<Session, String> 
         username,
         local_addr,
         muted,
+        devices,
     })
 }
 
@@ -916,6 +928,20 @@ fn toggle_self_test(mut ui: Ui) {
     });
 }
 
+/// Update the shared input/output device selection (read by the cpal backend at the
+/// next call start). Recovers a poisoned lock rather than panicking.
+fn update_device_selection(devices: &Mutex<DeviceSelection>, input: bool, value: Option<String>) {
+    let mut guard = match devices.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if input {
+        guard.input = value;
+    } else {
+        guard.output = value;
+    }
+}
+
 /// Open the click-to-view profile card for `identity`: show it IMMEDIATELY (the
 /// card renders from the cached `profiles` map), then ask the runner to refresh —
 /// it returns the cached view plus whether a provider was resolvable, so the card
@@ -1041,6 +1067,14 @@ fn Gate() -> Element {
             return;
         };
         let ttl_ms = ui.settings.peek().ttl_ms;
+        // Seed the shared device selection from saved Settings (None = system default).
+        let device_selection = {
+            let s = ui.settings.peek();
+            DeviceSelection {
+                input: s.input_device.clone(),
+                output: s.output_device.clone(),
+            }
+        };
         error.set(String::new());
         busy.set(true);
         let mut ui = ui;
@@ -1057,7 +1091,7 @@ fn Gate() -> Element {
                     password: password_value,
                 }
             };
-            match build_session(kind, ttl_ms).await {
+            match build_session(kind, ttl_ms, device_selection).await {
                 Ok(session) => ui.session.set(Some(session)),
                 Err(message) => {
                     error.set(message);
@@ -2532,6 +2566,11 @@ fn SettingsPanel() -> Element {
             // --- Audio ---
             {
                 let self_test_on = *ui.self_test.read();
+                // Enumerate devices for the pickers (cheap; this panel is opened rarely).
+                let inputs = input_devices();
+                let outputs = output_devices();
+                let input_value = settings.input_device.clone().unwrap_or_default();
+                let output_value = settings.output_device.clone().unwrap_or_default();
                 rsx! {
                     div { class: "settings-section",
                         h3 { "Audio" }
@@ -2544,6 +2583,52 @@ fn SettingsPanel() -> Element {
                                 class: if self_test_on { "btn-ghost active" } else { "btn-ghost" },
                                 onclick: move |_| toggle_self_test(ui),
                                 if self_test_on { "Stop self-test" } else { "Start self-test" }
+                            }
+                        }
+                        div { class: "settings-row",
+                            label {
+                                "Microphone"
+                                div { class: "settings-hint", "Applies to your next call." }
+                            }
+                            select {
+                                value: "{input_value}",
+                                onchange: move |e| {
+                                    let v = e.value();
+                                    let selected = if v.is_empty() { None } else { Some(v) };
+                                    if let Some(session) = ui.session.peek().clone() {
+                                        update_device_selection(&session.devices, true, selected.clone());
+                                    }
+                                    let mut next = ui.settings.peek().clone();
+                                    next.input_device = selected;
+                                    apply.call(next);
+                                },
+                                option { value: "", "System default" }
+                                for name in inputs {
+                                    option { value: "{name}", "{name}" }
+                                }
+                            }
+                        }
+                        div { class: "settings-row",
+                            label {
+                                "Speaker"
+                                div { class: "settings-hint", "Use a separate mic + headphones to avoid echo." }
+                            }
+                            select {
+                                value: "{output_value}",
+                                onchange: move |e| {
+                                    let v = e.value();
+                                    let selected = if v.is_empty() { None } else { Some(v) };
+                                    if let Some(session) = ui.session.peek().clone() {
+                                        update_device_selection(&session.devices, false, selected.clone());
+                                    }
+                                    let mut next = ui.settings.peek().clone();
+                                    next.output_device = selected;
+                                    apply.call(next);
+                                },
+                                option { value: "", "System default" }
+                                for name in outputs {
+                                    option { value: "{name}", "{name}" }
+                                }
                             }
                         }
                     }

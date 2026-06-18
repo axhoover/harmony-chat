@@ -995,8 +995,90 @@ first; **2-person voice only** (exactly one remote sender per sink => NO PCM mix
      (expected); grant it. If a device isn't 48 kHz the log warns and audio is wrong-pitched (#71).
 
 - **WHAT REMAINS (DEFERRED.md #57 + new items).** N-party PCM mixer (group calls); AEC/AGC/
-  noise-suppression; device-selection UI; non-48 kHz resampling; adaptive jitter / clock-drift
-  handling; the SCREEN video codec. #57 stays OPEN until screen ships.
+  noise-suppression; the SCREEN video codec; adaptive jitter / clock-drift handling; mid-call
+  device hot-swap; cross-OS. (Resampling #71, device-change recovery, and the device picker #70
+  are now DONE — see the robustness milestone below.) #57 stays OPEN until screen ships.
+
+## Device-layer robustness (`harmony-media-cpal` + app, milestone `media-live-robustness`)
+Hardens the brittle cpal device layer exposed during live testing: resamples ANY device rate
+to/from the codec's 48 kHz (no more wrong-pitched Bluetooth), rebuilds the stream on a device
+change (no more capture freeze after an A2DP↔HFP switch), and lets the user pick a separate
+mic + speaker (headphones break the echo path — still NO AEC). macOS-first; 2-person voice
+only. NO engine/transport/media-core/media-sframe change; the only non-media-cpal changes are
+the app's Settings device dropdowns + two serde `Settings` fields.
+
+- **Part A — native-rate ring + runner-thread resampling (`crates/media-cpal/src/resample.rs`).**
+  The realtime cpal callback stays trivial — it converts device format ↔ mono `i16` and
+  pushes/pops the ring at the device's NATIVE rate; `RING_CAPACITY` is now `ring_capacity(rate)`
+  = ~0.5 s at that rate (not a fixed 48 kHz count). Resampling runs on the RUNNER thread (alloc
+  is fine there) inside `CpalAudioSource::next_frame` / `CpalAudioSink::play_frame`, NEVER in the
+  callback. `rubato =3.0.0` (`default-features = false` drops the FFT resampler — realfft/rustfft/
+  num-complex — we use only the cheap polynomial `Async::new_poly` cubic). CAPTURE is a
+  FIXED-OUTPUT resampler (`FixedAsync::Output`, chunk_size = `FRAME_SAMPLES` 960): it emits
+  exactly 960 at 48 kHz per call and reports the varying native input it needs via
+  `input_frames_next()` — `next_frame` pops exactly that many native samples when the ring holds
+  them. PLAYBACK is FIXED-INPUT (`FixedAsync::Input`, chunk_size 960): 960 in → variable native
+  out (scratch sized to `output_frames_max()`). rubato works on `f32`; we convert `i16`↔`f32`
+  around it (mono = 1 channel, wrapped in `audioadapter`'s `InterleavedSlice`). **Passthrough at
+  48 kHz is EXACT**: `needs_resampling(rate)` is `false` at 48 kHz and the source/sink skip rubato
+  entirely (pop/push 960 directly). `max_resample_ratio_relative = 1.0` (FIXED ratio; no drift
+  correction — that is the deferred adaptive-jitter item). rubato 3.0 API points VERIFIED against
+  source: the 3.x reorg uses the `audioadapter` buffer traits (`rubato::audioadapter::{Adapter,
+  AdapterMut}`, `rubato::audioadapter_buffers::direct::InterleavedSlice`); `process_into_buffer`
+  recomputes `needed_input_size` each call (so `input_frames_next()` really does vary);
+  `Async<f32>: Send` (its `InnerResampler` supertrait is `Send`) so it crosses into `Box<dyn
+  AudioSource + Send>`. 6 pure offline tests (native→48k always 960; 48k→native length
+  ratio-correct; passthrough decision; sine energy round-trip; 16 kHz + 44.1 kHz handled;
+  wrong-length playback frame errors).
+
+- **Part B — device-change recovery (the rebuild loop; `source.rs`/`sink.rs`).** cpal's error
+  callback (device unplugged / Bluetooth profile switch) now raises a `rebuild: Arc<AtomicBool>`
+  instead of logging-and-dying. THE RING TRAP: rtrb is SPSC and the cpal callback OWNS its ring
+  end, so a rebuilt stream needs a FRESH ring. The device thread builds the ring and hands the
+  runner-facing end (`Consumer` for capture / `Producer` for playback) back over a
+  `std::sync::mpsc` channel on EACH (re)build, tagged with the negotiated `sample_rate`; the
+  runner-facing struct holds `current: Option<…>` + the `mpsc::Receiver` and `next_frame`/
+  `play_frame` first drain `try_recv()` to swap to the newest end (rebuilding the resampler when
+  the rate changed; stale buffered audio is dropped — the device changed) before reading. The
+  device thread loops: build ring → send the end → build+play stream (its `on_err` sets `rebuild`)
+  → `park_until_stop_or_rebuild` (200 ms steps) → on rebuild: drop the stream, RE-RESOLVE the
+  device (the selected one, falling back to default if gone), small backoff, loop. A persistent
+  failure (no device at all) retries on an exponential backoff capped at 2 s (`next_backoff`,
+  `interruptible_sleep` — never a hot spin); meanwhile `next_frame` is `None` / `play_frame` is a
+  no-op. This REPLACES the old build-once-park-until-stopped. The first build still blocks `new()`
+  via a `ready` channel (`Ok(DeviceInfo)`/`Err`); subsequent rebuilds are silent recovery.
+  MANUAL test only (CI has no devices) — in the bring-up checklist.
+
+- **Part C — device selection (`device.rs` + app).** `media-cpal` exposes
+  `input_devices()`/`output_devices() -> Vec<String>` (cpal 0.18 has NO `DeviceTrait::name` — the
+  name is `Display`, i.e. `device.to_string()`; VERIFIED against source). `CpalAudioSource::new` /
+  `CpalAudioSink::new` gained a `device: Option<String>` (open the named device by `to_string()`
+  match, else default — `resolve_input_device`/`resolve_output_device` via the pure, unit-tested
+  `device_name_matches`). `CpalBackend::new(muted, devices: Arc<Mutex<DeviceSelection>>)` where
+  `DeviceSelection { input: Option<String>, output: Option<String> }` (None = system default);
+  `capture()`/`playback()` read the CURRENT selection, so a Settings change takes effect on the
+  NEXT call (mid-call hot-swap deferred). Mirrors the existing shared-`muted` pattern. The app's
+  serde `Settings` gained `input_device`/`output_device: Option<String>` (`#[serde(default)]` —
+  a legacy file lacking them loads as `None`); the session owns the `Arc<Mutex<DeviceSelection>>`
+  (seeded from Settings at `build_session`, passed to `CpalBackend::new`), and Settings → Audio
+  has two device dropdowns ("System default" + the enumerated names) that update the shared
+  selection AND persist. The GUI stays thin (reads device names, writes the selection — no
+  audio/protocol logic).
+
+- **OUT OF SCOPE (still DEFERRED).** NO AEC/AGC/noise-suppression (#69 — headphones + device
+  separation is the feedback fix); NO 3+-party mixing (#68); NO video/screen (#67); NO clock-drift
+  / adaptive resampling (#72, fixed-ratio only); NO mid-call device hot-swap (selection applies on
+  the next call); cross-OS deferred.
+
+- **Manual bring-up checklist additions (human-run on macOS; CI has no audio).**
+  1. RESAMPLING: with a non-48 kHz device (Bluetooth headphones for OUT, built-in mic for IN),
+     hold a call — voice is correctly PITCHED (not chipmunk/slow), no feedback (separate
+     mic+speaker breaks the echo path).
+  2. DEVICE-CHANGE RECOVERY: mid-call, unplug/switch the output (or toggle a Bluetooth headset) —
+     audio resumes within ~1 s WITHOUT a restart (`frames_sent`/`recv` keep climbing; watch for
+     the "rebuilt after a device change" INFO log).
+  3. DEVICE SELECTION: Settings → Audio → pick a specific Microphone + Speaker; start a call and
+     confirm those devices are used (the selection applies on the NEXT call start).
 
 ## Markdown + emoji rendering (`harmony-app`, DISPLAY-ONLY)
 A pure VIEW-TIME feature. **Zero protocol change:** messages stay on the wire as

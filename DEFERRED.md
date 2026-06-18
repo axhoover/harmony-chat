@@ -356,9 +356,10 @@ through it as opaque bytes; what remains is the TRANSPORT carrier + the impure s
     Call/Mute/End control + a Settings audio self-test toggle. Two-person voice is now LIVE on
     macOS with headphones. STILL UNBUILT (so #57 stays OPEN): the SCREEN video codec (#67), plus
     the call-quality/scale follow-ups split out below — N-party PCM MIXING (#68), AEC/AGC/
-    noise-suppression (#69), device-selection UI (#70), non-48 kHz resampling (#71), and adaptive
-    jitter / clock-drift handling (#72). The shell ultimately rides the runner (DEFERRED #43).
-    Per-track context allocation (#54) and the on-wire epoch/generation marker (#41/#53) remain.
+    noise-suppression (#69), and adaptive jitter / clock-drift handling (#72). (Device selection
+    #70 + non-48 kHz resampling #71 + device-change recovery are DONE in `media-live-robustness`;
+    mid-call hot-swap + cross-OS remain, #73.) The shell ultimately rides the runner (DEFERRED
+    #43). Per-track context allocation (#54) and the on-wire epoch/generation marker (#41/#53) remain.
 
 58. ~~**ACTIVE nonce-safety wired to PROCESS RESTART (not transient reconnect).**~~ DONE
     (milestone `runner-media-assembly`). The engine-media-lane milestone added the
@@ -470,18 +471,33 @@ LIVE on macOS (headphones). These are the call-quality / scale gaps deliberately
     (e.g. a `sonora`/webrtc-audio-processing-style pipeline) between capture and encode — and
     decode and playback — is the headline quality follow-up. Ties into #44/#65.
 
-70. **Device-selection UI (default device only).** `CpalBackend` opens the DEFAULT input/output
-    device; there is no picker, no enumeration, and no live device-change handling (unplugging a
-    headset is not detected). cpal can enumerate devices + supported configs; the app needs a
-    Settings audio-device dropdown and the runner a way to rebuild the backend on selection.
+70. ~~**Device-selection UI (default device only).**~~ DONE (milestone `media-live-robustness`).
+    `media-cpal` exposes `input_devices()`/`output_devices()`, `CpalAudioSource`/`Sink` take a
+    `device: Option<String>` (open by name, else default), and `CpalBackend::new(muted, devices:
+    Arc<Mutex<DeviceSelection>>)` reads the CURRENT selection at each call start. The app's serde
+    `Settings` gained `input_device`/`output_device` (`#[serde(default)]`) and Settings → Audio
+    has two device dropdowns ("System default" + enumerated names) that update the shared selection
+    AND persist. Selection applies on the NEXT call start (mid-call hot-swap deferred — see #73).
 
-71. **Non-48 kHz resampling.** The pipeline REQUIRES 48 kHz; `CpalAudioSource`/`Sink` warn and
-    DEGRADE (build at the device default rate) if the device cannot do 48 kHz, which yields
-    wrong-pitched audio. A real resampler (e.g. `rubato`) between the device rate and the codec's
-    48 kHz would fix this and is needed for hardware that is 44.1 kHz-only.
+71. ~~**Non-48 kHz resampling.**~~ DONE (milestone `media-live-robustness`). `crates/media-cpal/
+    src/resample.rs` resamples each device's native rate to/from the codec's 48 kHz with `rubato`
+    (`=3.0.0`, `default-features = false` — the cheap polynomial cubic resampler) on the RUNNER
+    thread (the realtime callback + ring now carry native-rate samples); capture is fixed-OUTPUT
+    (exactly 960 at 48 kHz/call), playback fixed-INPUT (960 in → native out). A 48 kHz device is
+    an EXACT passthrough (rubato skipped). FIXED-ratio (no clock-drift correction — that is #72).
 
 72. **Adaptive jitter buffer / clock-drift handling.** The voice jitter buffer is fixed-delay
     (`MEDIA_VOICE_TARGET_DELAY_MS`), and two machines' audio clocks drift, so over a long call
-    the playback ring slowly under/overruns (a silence/drop). cpal exposes no rate control here;
-    a proper fix tracks the fill level and resamples (or drops/duplicates) to hold latency. Crude
-    overflow=drop / underrun=silence is the current floor — acceptable for bring-up, logged.
+    the playback ring slowly under/overruns (a silence/drop). The `media-live-robustness`
+    resampler is FIXED-ratio (it makes the device meet 48 kHz; it does NOT track ring fill), so
+    drift is still uncorrected. cpal exposes no rate control here; a proper fix tracks the fill
+    level and resamples (or drops/duplicates) to hold latency (rubato's async/drift resamplers).
+    Crude overflow=drop / underrun=silence is the current floor — acceptable for bring-up, logged.
+
+73. **Mid-call device hot-swap + cross-OS.** Two robustness gaps remain after
+    `media-live-robustness`. (a) A device SELECTION change (Settings) applies only on the NEXT
+    call start — the `CpalBackend` reads the selection at `capture()`/`playback()`, so an in-call
+    switch needs tearing down + rebuilding the live source/sink (a device that DISAPPEARS mid-call
+    IS recovered — the device thread rebuilds, falling back to default — but a deliberate picker
+    change is not). (b) The backend is macOS-first; while cpal is cross-platform, the device path
+    is only validated on macOS (the bring-up checklist) — Linux/Windows want their own bring-up.

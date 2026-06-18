@@ -23,6 +23,13 @@ harmony-media-io.workspace = true
 harmony-runner.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+# Sample-rate conversion between a device's native rate and the codec's fixed 48 kHz
+# (milestone media-live-robustness). Pinned EXACT (the 3.x API moved — it now uses the
+# `audioadapter` buffer traits; verified `Async::new_poly` + `FixedAsync::{Input,
+# Output}` + `Resampler::{input_frames_next,output_frames_next,process_into_buffer}`
+# against the 3.0.0 source). `default-features = false` drops the FFT resampler
+# (realfft/rustfft/num-complex) — we use only the cheap polynomial resampler for voice.
+rubato = { version = "=3.0.0", default-features = false }
 
 [lints]
 workspace = true
