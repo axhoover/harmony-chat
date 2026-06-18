@@ -12,13 +12,16 @@
 //! real events instead of sleeping.
 
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use harmony_core_types::{AvatarMime, ChannelId, Content, IdentityId};
 use harmony_engine::{Engine, EngineConfig, EngineEvent};
 use harmony_identity::Keystore;
+use harmony_media_io::{frames_rms, AudioSink, AudioSource, ToneSource};
 use harmony_runner::{
-    MediaTrackId, RawImage, Runner, RunnerConfig, RunnerError, RunnerHandle, CALL_SCREEN_TRACK,
+    DynMediaBackend, MediaBackend, MediaTrackId, RawImage, Runner, RunnerConfig, RunnerError,
+    RunnerHandle, CALL_SCREEN_TRACK, CALL_VOICE_TRACK,
 };
 use harmony_store::RedbStore;
 use harmony_transport::{IrohTransport, NetMode};
@@ -2333,6 +2336,314 @@ async fn media_burst_does_not_block_the_loop() {
         |e| is_text(e, "still-here"),
     )
     .await;
+
+    a.handle.shutdown().await;
+    b.handle.shutdown().await;
+    timeout(T, a.join).await.expect("a ended").expect("a clean");
+    timeout(T, b.join).await.expect("b ended").expect("b clean");
+}
+
+// =============================================================================
+// MEDIA LOOP (milestone runner-media-loop): the runner's voice capture/playback
+// loops, driven by a SYNTHETIC audio backend over the REAL send_media -> SFrame ->
+// attested QUIC stream -> MediaFrame -> decode -> sink stack. Voice frames ride the
+// jitter buffer (released on `tick`), so the helpers poll the observed sink over a
+// wall-time budget. Energy is asserted (Opus output is build-specific), not bytes.
+// =============================================================================
+
+/// A shared playback buffer the test reads while the runner owns the sink that fills it.
+type SharedFrames = Arc<Mutex<Vec<Vec<i16>>>>;
+
+/// An [`AudioSink`] that appends every played frame into a shared, test-observable buffer.
+struct SharedSink(SharedFrames);
+impl AudioSink for SharedSink {
+    fn play_frame(&mut self, pcm: &[i16]) {
+        if let Ok(mut frames) = self.0.lock() {
+            frames.push(pcm.to_vec());
+        }
+    }
+}
+
+/// A muted [`AudioSource`]: never yields a frame (a listen-only peer's mic).
+struct SilentSource;
+impl AudioSource for SilentSource {
+    fn next_frame(&mut self) -> Option<Vec<i16>> {
+        None
+    }
+}
+
+/// A test [`MediaBackend`]: `capture` is either a continuous tone or silence; `playback`
+/// records into the shared `played` buffer so the test can assert on the decoded audio.
+struct TestBackend {
+    /// `Some(freq_hz)` => a [`ToneSource`] mic; `None` => a silent (listen-only) mic.
+    tone_hz: Option<f32>,
+    /// How many 20 ms frames the tone lasts (pick it well over the test's tick budget).
+    tone_frames: usize,
+    /// Where this backend's playback frames land.
+    played: SharedFrames,
+}
+
+impl MediaBackend for TestBackend {
+    fn capture(&self) -> Box<dyn AudioSource + Send> {
+        match self.tone_hz {
+            Some(hz) => Box::new(ToneSource::new(hz, 8_000, self.tone_frames)),
+            None => Box::new(SilentSource),
+        }
+    }
+    fn playback(&self) -> Box<dyn AudioSink + Send> {
+        Box::new(SharedSink(Arc::clone(&self.played)))
+    }
+}
+
+/// A backend whose mic plays a 440 Hz tone for ~20 minutes of frames (far past any test
+/// budget) and whose speaker records into `played`.
+fn tone_backend(played: SharedFrames) -> DynMediaBackend {
+    Arc::new(TestBackend {
+        tone_hz: Some(440.0),
+        tone_frames: 60_000,
+        played,
+    })
+}
+
+/// A listen-only backend: silent mic, recording speaker.
+fn listen_backend(played: SharedFrames) -> DynMediaBackend {
+    Arc::new(TestBackend {
+        tone_hz: None,
+        tone_frames: 0,
+        played,
+    })
+}
+
+/// Spawn a peer whose runner is wired with `backend` (via [`Runner::spawn_with_media`]).
+async fn spawn_peer_with_media(name: &str, backend: DynMediaBackend) -> Peer {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let keystore_path = dir.path().join("keystore.json");
+    let store_path = dir.path().join("store.redb");
+
+    let keystore = Keystore::create(&keystore_path, name, PASSWORD).expect("create keystore");
+    let id = keystore.identity();
+    let store = RedbStore::open(&store_path).expect("open store");
+    let engine = Engine::new(keystore, store, engine_config()).expect("engine::new");
+    let transport = IrohTransport::spawn(
+        NetMode::Local,
+        None,
+        std::sync::Arc::new(engine.keystore().attestation_signer()),
+    )
+    .await
+    .expect("spawn transport");
+    let (handle, join) =
+        Runner::spawn_with_media(engine, transport, runner_config(), Some(backend));
+
+    Peer {
+        handle,
+        join,
+        id,
+        keystore_path,
+        store_path,
+        _dir: dir,
+    }
+}
+
+/// Poll `buf` until it holds at least `min` frames (or the budget elapses), returning a
+/// snapshot. Mirrors `send_until_received`'s "keep waiting over the async-establishing
+/// connection" style — the sender's capture loop emits continuously on its own.
+async fn wait_for_frames(buf: &SharedFrames, min: usize) -> Vec<Vec<i16>> {
+    timeout(T, async {
+        loop {
+            {
+                let frames = buf.lock().expect("sink lock");
+                if frames.len() >= min {
+                    return frames.clone();
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for played audio frames")
+}
+
+/// 1. HEADLINE — a captured tone survives the full stack. A captures a 440 Hz tone; B
+///    listens. B's playback sink accumulates decoded frames carrying the tone's energy
+///    (NOT silence), and B sees a voice `MediaFrame` whose authenticated sender is A.
+#[tokio::test]
+async fn voice_tone_survives_the_full_stack() {
+    init_tracing();
+    let a_played: SharedFrames = Arc::new(Mutex::new(Vec::new()));
+    let b_played: SharedFrames = Arc::new(Mutex::new(Vec::new()));
+    let a = spawn_peer_with_media("alice", tone_backend(Arc::clone(&a_played))).await;
+    let b = spawn_peer_with_media("bob", listen_backend(Arc::clone(&b_played))).await;
+    let mut b_events = b.handle.events().expect("b events");
+    let ch = channel();
+
+    found_and_join(&a, &b, &mut b_events, &ch).await;
+    timeout(T, a.handle.start_call(ch.clone()))
+        .await
+        .expect("a start")
+        .expect("a start ok");
+    timeout(T, b.handle.start_call(ch.clone()))
+        .await
+        .expect("b start")
+        .expect("b start ok");
+
+    // B receives A's captured tone as a VOICE MediaFrame; binding => sender is A.
+    let ev = wait_for(&mut b_events, "B receives a voice MediaFrame from A", |e| {
+        matches!(e, EngineEvent::MediaFrame { sender, track, .. }
+            if sender == &a.id && *track == CALL_VOICE_TRACK)
+    })
+    .await;
+    assert!(
+        matches!(ev, EngineEvent::MediaFrame { ref sender, track, .. }
+            if sender == &a.id && track == CALL_VOICE_TRACK),
+        "the authenticated sender of the decoded voice frame is A"
+    );
+
+    // B's speaker accumulated decoded tone frames whose energy is clearly not silence.
+    // Allow a short warmup ramp by averaging over several steady-state frames.
+    let frames = wait_for_frames(&b_played, 8).await;
+    assert!(
+        frames.iter().all(|f| f.len() == 960),
+        "every played frame is one whole 20 ms Opus frame (960 samples)"
+    );
+    let rms = frames_rms(&frames);
+    assert!(
+        rms > 200.0,
+        "decoded tone should carry energy, not silence: rms={rms}"
+    );
+
+    a.handle.shutdown().await;
+    b.handle.shutdown().await;
+    timeout(T, a.join).await.expect("a ended").expect("a clean");
+    timeout(T, b.join).await.expect("b ended").expect("b clean");
+}
+
+/// 2a. TEARDOWN (end_call) stops audio. Once tone flows, A `end_call`s; its capture loop
+///     is dropped, so after the jitter buffer drains no new frames reach B's sink.
+#[tokio::test]
+async fn ending_a_call_stops_captured_audio() {
+    init_tracing();
+    let a_played: SharedFrames = Arc::new(Mutex::new(Vec::new()));
+    let b_played: SharedFrames = Arc::new(Mutex::new(Vec::new()));
+    let a = spawn_peer_with_media("alice", tone_backend(Arc::clone(&a_played))).await;
+    let b = spawn_peer_with_media("bob", listen_backend(Arc::clone(&b_played))).await;
+    let mut b_events = b.handle.events().expect("b events");
+    let ch = channel();
+
+    found_and_join(&a, &b, &mut b_events, &ch).await;
+    timeout(T, a.handle.start_call(ch.clone()))
+        .await
+        .expect("a start")
+        .expect("a start ok");
+    timeout(T, b.handle.start_call(ch.clone()))
+        .await
+        .expect("b start")
+        .expect("b start ok");
+
+    // Audio is flowing.
+    wait_for_frames(&b_played, 5).await;
+
+    // A ends the call: capture stops (its MediaCallIo is dropped) and A disconnects.
+    timeout(T, a.handle.end_call(ch.clone()))
+        .await
+        .expect("end_call timeout")
+        .expect("end_call ok");
+
+    // Let any in-flight frames + the jitter buffer drain, then confirm playback froze:
+    // the count is stable across a window spanning many (~50) capture ticks.
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let baseline = b_played.lock().expect("lock").len();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let after = b_played.lock().expect("lock").len();
+    assert_eq!(
+        after, baseline,
+        "no further audio reaches B after A end_call (capture stopped)"
+    );
+
+    a.handle.shutdown().await;
+    b.handle.shutdown().await;
+    timeout(T, a.join).await.expect("a ended").expect("a clean");
+    timeout(T, b.join).await.expect("b ended").expect("b clean");
+}
+
+/// 2b. TEARDOWN (leave_channel) likewise stops audio (it routes through the same
+///     `do_end_call` path that drops the call's `MediaCallIo`).
+#[tokio::test]
+async fn leaving_a_channel_stops_captured_audio() {
+    init_tracing();
+    let a_played: SharedFrames = Arc::new(Mutex::new(Vec::new()));
+    let b_played: SharedFrames = Arc::new(Mutex::new(Vec::new()));
+    let a = spawn_peer_with_media("alice", tone_backend(Arc::clone(&a_played))).await;
+    let b = spawn_peer_with_media("bob", listen_backend(Arc::clone(&b_played))).await;
+    let mut b_events = b.handle.events().expect("b events");
+    let ch = channel();
+
+    found_and_join(&a, &b, &mut b_events, &ch).await;
+    timeout(T, a.handle.start_call(ch.clone()))
+        .await
+        .expect("a start")
+        .expect("a start ok");
+    timeout(T, b.handle.start_call(ch.clone()))
+        .await
+        .expect("b start")
+        .expect("b start ok");
+
+    wait_for_frames(&b_played, 5).await;
+
+    // A leaves the channel entirely: do_leave -> do_end_call drops the MediaCallIo.
+    timeout(T, a.handle.leave_channel(ch.clone()))
+        .await
+        .expect("leave timeout")
+        .expect("leave ok");
+
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let baseline = b_played.lock().expect("lock").len();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let after = b_played.lock().expect("lock").len();
+    assert_eq!(
+        after, baseline,
+        "no further audio reaches B after A leaves the channel"
+    );
+
+    a.handle.shutdown().await;
+    b.handle.shutdown().await;
+    timeout(T, a.join).await.expect("a ended").expect("a clean");
+    timeout(T, b.join).await.expect("b ended").expect("b clean");
+}
+
+/// 3. NO-BACKEND back-compat. A peer spawned via plain [`Runner::spawn`] (no backend)
+///    runs a call exactly as before: the capture loop is a no-op (no `media_io`), and an
+///    explicit caller-supplied `send_media` still round-trips end to end.
+#[tokio::test]
+async fn no_media_backend_explicit_send_still_round_trips() {
+    init_tracing();
+    // Plain spawn — no MediaBackend.
+    let a = spawn_peer("alice").await;
+    let b = spawn_peer("bob").await;
+    let mut b_events = b.handle.events().expect("b events");
+    let ch = channel();
+
+    found_and_join(&a, &b, &mut b_events, &ch).await;
+    timeout(T, a.handle.start_call(ch.clone()))
+        .await
+        .expect("a start")
+        .expect("a start ok");
+    timeout(T, b.handle.start_call(ch.clone()))
+        .await
+        .expect("b start")
+        .expect("b start ok");
+
+    // An explicit screen-track send (deterministic on-receipt delivery) still works,
+    // proving the new capture ticker did not disturb the no-backend default.
+    let ev = send_until_received(
+        &a.handle,
+        &a.id,
+        &mut b_events,
+        &ch,
+        CALL_SCREEN_TRACK,
+        b"explicit-no-backend",
+    )
+    .await;
+    assert!(is_media_from(&ev, &a.id, b"explicit-no-backend"));
 
     a.handle.shutdown().await;
     b.handle.shutdown().await;

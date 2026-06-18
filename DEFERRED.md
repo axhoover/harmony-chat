@@ -333,19 +333,26 @@ through it as opaque bytes; what remains is the TRANSPORT carrier + the impure s
     mid-rekey straggler drops — #41/#53), and the carrier (#55) + capture/codec (#57) are
     still unbuilt.
 
-57. **Capture / codec / playback impure shell — the VOICE CODEC half is now built.** With the
-    carrier (#55) and runner assembly (`runner-media-assembly`) landed, the media plane is
-    END-TO-END functional: real SFrame-encrypted frames move engine → attested QUIC stream →
-    engine → event. The PURE, OFFLINE part of the shell now exists: the milestone `media-io`
-    crate `harmony-media-io` turns PCM (`&[i16]`) <-> opaque Opus bytes (`Vec<u8>`) via a
-    stateful `VoiceCodec` (`OpusVoiceCodec` = real libopus, 48 kHz/mono/VoIP @ 24 kbps,
-    encode/decode/PLC-conceal), defines the `AudioSource`/`AudioSink` device seam, and ships
-    deterministic synthetic backends (`ToneSource`/`RecordingSink`, behind `test-util`) — 9
-    offline outcome-tests, no real devices. NOT fully done — STILL UNBUILT: real cpal audio
-    capture/playback + device selection (M3); the RUNNER encode/decode LOOP that wires
-    `VoiceCodec`/`AudioSource`/`AudioSink` between capture and `send_media` and between
-    `MediaFrame` and playback (M2 — until then `start_call`/`send_media` carry synthetic
-    payloads and the app still logs `MediaFrame`/`MediaLoss` at trace, no playback/call UI);
+57. **Capture / codec / playback impure shell — the VOICE CODEC + RUNNER LOOP halves are now
+    built (M1 + M2).** With the carrier (#55) and runner assembly (`runner-media-assembly`)
+    landed, the media plane is END-TO-END functional: real SFrame-encrypted frames move engine →
+    attested QUIC stream → engine → event. M1 (milestone `media-io`, crate `harmony-media-io`)
+    turns PCM (`&[i16]`) <-> opaque Opus bytes (`Vec<u8>`) via a stateful `VoiceCodec`
+    (`OpusVoiceCodec` = real libopus, 48 kHz/mono/VoIP @ 24 kbps, encode/decode/PLC-conceal),
+    defines the `AudioSource`/`AudioSink` device seam, and ships deterministic synthetic backends
+    (`ToneSource`/`RecordingSink`, behind `test-util`) — 9 offline outcome-tests, no real
+    devices. M2 (milestone `runner-media-loop`) WIRED that codec into the runner behind an
+    injected `MediaBackend`/`DynMediaBackend` seam (`Runner::spawn_with_media`, `None` =
+    unchanged `Runner::spawn`): a 20 ms capture tick pulls mic PCM -> Opus-encode -> `send_media`
+    on `CALL_VOICE_TRACK`, and inbound `MediaFrame`/`MediaLoss` are decoded/concealed into the
+    call's playback sink (intercepted in `drain`, then still forwarded). Per-call `media_io`
+    holds one encoder + per-sender decoders + the injected source/sink, built on `start_call`
+    and dropped on `end_call`/leave. Proven end to end OFFLINE by 4 loopback tests (a tone
+    survives the full real stack with the authenticated sender intact; teardown stops audio; the
+    no-backend default still round-trips). NOT fully done — STILL UNBUILT (M3): real cpal audio
+    capture/playback + device selection; multi-sender PCM MIXING (M2 is decode-per-sender ->
+    sink, no mixer); the app Call UI + live two-process bring-up (the app still uses
+    `Runner::spawn` and logs `MediaFrame`/`MediaLoss` at trace, no playback/call UI);
     AEC/AGC/noise-suppression; and the SCREEN video codec. The shell ultimately rides the
     runner (DEFERRED #43). Per-track context allocation (#54) and the on-wire epoch/generation
     marker (#41/#53) remain too.

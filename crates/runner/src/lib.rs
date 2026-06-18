@@ -87,7 +87,7 @@
 //! already in the group, so [`RunnerHandle::join_channel`] just reconnects the
 //! transport and schedules the same catch-up — no key-package / welcome dance.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::Cursor;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -100,6 +100,7 @@ use harmony_engine::{
     Engine, EngineEvent, EngineStep, FileEffect, KeyExchange, OutboundMedia, PeerHint,
     ProfileEffect, TrackId, TrackKind,
 };
+use harmony_media_io::{OpusVoiceCodec, VoiceCodec, FRAME_MS, FRAME_SAMPLES};
 use harmony_store::{ChannelPeerStore, GroupStateStore, MessageLog, ProfileStore, RelayMarkStore};
 use harmony_transport::{
     DirectFrame, IncomingFrame, IrohTransport, MediaInbound, PeerAddr, Transport, TransportError,
@@ -108,6 +109,11 @@ use harmony_transport::{
 /// Re-exported media-plane track types so a host can drive [`RunnerHandle::send_media`]
 /// without depending on `harmony-media-core` directly.
 pub use harmony_engine::{TrackId as MediaTrackId, TrackKind as MediaTrackKind};
+
+/// Re-exported audio device seam (milestone runner-media-loop) so a host can
+/// implement [`MediaBackend`] — its real cpal capture/playback backends (M3) — without
+/// depending on `harmony-media-io` directly.
+pub use harmony_media_io::{AudioSink, AudioSource};
 
 /// The default shared call track layout — the negotiation stand-in (DEFERRED.md #42).
 /// `media-core`'s track-kind namespace is call-GLOBAL (a peer can only RECEIVE a kind
@@ -118,6 +124,29 @@ pub use harmony_engine::{TrackId as MediaTrackId, TrackKind as MediaTrackKind};
 pub const CALL_VOICE_TRACK: TrackId = TrackId(0);
 /// See [`CALL_VOICE_TRACK`]. Screen frames are emitted on receipt (no jitter buffer).
 pub const CALL_SCREEN_TRACK: TrackId = TrackId(1);
+
+/// The audio device backend the runner's voice capture/playback loops sit behind
+/// (milestone runner-media-loop). It mirrors the transport's `DynSigner` injection
+/// pattern — supplied at [`Runner::spawn_with_media`], NOT carried on the
+/// `Clone + Debug` [`RunnerConfig`].
+///
+/// `capture` is the microphone seam (its frames are encoded and sent on
+/// [`CALL_VOICE_TRACK`]); `playback` is the speaker seam (decoded inbound voice is
+/// played into it). Each is called ONCE per [`RunnerHandle::start_call`], so an impl
+/// hands out a fresh source/sink per call. The real cpal-backed impl + device
+/// selection are the NEXT milestone (M3); only the seam + synthetic backends exist now.
+pub trait MediaBackend: Send + Sync {
+    /// A fresh capture source for a starting call (the microphone).
+    fn capture(&self) -> Box<dyn AudioSource + Send>;
+    /// A fresh playback sink for a starting call (the speaker).
+    fn playback(&self) -> Box<dyn AudioSink + Send>;
+}
+
+/// A shareable [`MediaBackend`] — injected (optionally) at [`Runner::spawn_with_media`].
+/// `None` (the [`Runner::spawn`] default) means no capture/playback loop runs and the
+/// runner behaves exactly as before (the app today, all existing tests).
+pub type DynMediaBackend = Arc<dyn MediaBackend>;
+
 use image::{imageops::FilterType, ImageFormat};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -1188,10 +1217,30 @@ impl Runner {
     /// `select!` loop on a tokio task, and return a cheap handle plus the task's
     /// [`JoinHandle`] (await it after [`RunnerHandle::shutdown`] for a clean
     /// teardown).
+    ///
+    /// No audio device backend: the voice capture/playback loop does not run, and a
+    /// call moves only frames the host explicitly supplies via
+    /// [`RunnerHandle::send_media`]. Use [`Self::spawn_with_media`] to attach a
+    /// [`MediaBackend`].
     pub fn spawn<S: RunnerStore>(
         engine: Engine<S>,
         transport: IrohTransport,
         config: RunnerConfig,
+    ) -> (RunnerHandle, JoinHandle<()>) {
+        Self::spawn_with_media(engine, transport, config, None)
+    }
+
+    /// Like [`Self::spawn`], but with an optional injected audio device
+    /// [`MediaBackend`] (milestone runner-media-loop). When `media_backend` is `Some`,
+    /// [`RunnerHandle::start_call`] wires its `capture`/`playback` into a per-call
+    /// encode->[`RunnerHandle::send_media`] / [`EngineEvent::MediaFrame`]->decode->play
+    /// loop; `None` is exactly [`Self::spawn`]. Mirrors the transport's `DynSigner`
+    /// injection — the backend is NOT on the `Clone + Debug` [`RunnerConfig`].
+    pub fn spawn_with_media<S: RunnerStore>(
+        engine: Engine<S>,
+        transport: IrohTransport,
+        config: RunnerConfig,
+        media_backend: Option<DynMediaBackend>,
     ) -> (RunnerHandle, JoinHandle<()>) {
         let transport = Arc::new(transport);
         let local_addr = transport.local_peer_addr();
@@ -1227,6 +1276,8 @@ impl Runner {
             media_channels: HashSet::new(),
             media_peers: HashMap::new(),
             media_rekey_pending: HashMap::new(),
+            media_backend,
+            media_io: BTreeMap::new(),
         };
 
         let peer: String = local_addr
@@ -1257,6 +1308,26 @@ impl Runner {
         };
         (handle, join)
     }
+}
+
+/// Per-call audio I/O for ONE media-active channel (milestone runner-media-loop).
+/// Present ONLY when a [`MediaBackend`] was injected; with no backend the runner's
+/// `media_io` map stays empty and no capture/playback loop runs.
+///
+/// One `encoder` per call (the local mic stream) and one `decoder` per remote
+/// `sender` — Opus carries inter-frame state, so each direction/stream needs its own
+/// codec (and `OpusVoiceCodec` is `Send` but NOT `Sync`). Decoders are created LAZILY
+/// on the first [`EngineEvent::MediaFrame`] from a sender. The `source`/`sink` are the
+/// injected device seam; dropping this whole struct (on `end_call` / leave) stops both.
+struct MediaCallIo {
+    /// The single local-mic encoder for this call.
+    encoder: OpusVoiceCodec,
+    /// Per-remote-sender decoders, created on first frame (Opus is stateful per stream).
+    decoders: BTreeMap<IdentityId, OpusVoiceCodec>,
+    /// The injected capture source (the mic). Polled once per 20 ms capture tick.
+    source: Box<dyn AudioSource + Send>,
+    /// The injected playback sink (the speaker). Fed each decoded inbound voice frame.
+    sink: Box<dyn AudioSink + Send>,
 }
 
 /// Everything the loop touches besides the engine and its input streams. Kept in
@@ -1319,6 +1390,15 @@ struct LoopState {
     /// fresh `base_key` => SFrame CTR=0 safe). Cleared once the epoch has advanced;
     /// populated ONLY at startup (a restart), never on reconnect.
     media_rekey_pending: HashMap<ChannelId, u64>,
+    /// The injected audio device backend, or `None` (no capture/playback loop). When
+    /// `Some`, [`Self::do_start_call`] builds a [`MediaCallIo`] per call and the 20 ms
+    /// capture tick + inbound-playback interception run; when `None` (the
+    /// [`Runner::spawn`] default) `media_io` stays empty and behavior is unchanged.
+    media_backend: Option<DynMediaBackend>,
+    /// Per-media-active-channel audio I/O (BTree for deterministic iteration). Populated
+    /// by [`Self::do_start_call`] ONLY when [`Self::media_backend`] is `Some`; an entry is
+    /// dropped (stopping its capture/playback) on `end_call` / leave.
+    media_io: BTreeMap<ChannelId, MediaCallIo>,
 }
 
 /// Real wall clock as milliseconds since the Unix epoch — the impure time source
@@ -1363,6 +1443,13 @@ async fn run_loop<S: RunnerStore>(
     let mut presence_ticker = tokio::time::interval(PRESENCE_CHECK_INTERVAL);
     presence_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+    // The voice capture cadence: one 20 ms frame per tick (milestone
+    // runner-media-loop). It runs unconditionally but [`LoopState::on_capture_tick`]
+    // returns immediately when no media call has an audio backend, so a no-backend
+    // runner (the app today, all existing tests) does no per-tick work.
+    let mut capture_ticker = tokio::time::interval(Duration::from_millis(FRAME_MS as u64));
+    capture_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
     // Restore our own profile to the in-memory transport state a restart wiped:
     // re-publish the persisted record to the profile responder (so peers can pull it
     // before any edit) and re-serve its avatar bytes from disk. BEFORE serving any
@@ -1405,6 +1492,7 @@ async fn run_loop<S: RunnerStore>(
             Some(work) = internal.recv() => state.on_internal(&mut engine, work).await,
             _ = ticker.tick() => state.on_tick(&mut engine).await,
             _ = presence_ticker.tick() => state.on_presence_tick(&mut engine).await,
+            _ = capture_ticker.tick() => state.on_capture_tick(&mut engine).await,
             _ = sleep_until_opt(media_deadline) => state.on_media_tick(&mut engine).await,
         }
     }
@@ -2224,7 +2312,7 @@ impl LoopState {
     /// synchronously and hands the result here, so this `.await`s without holding a
     /// `&Engine` borrow across it (which would make the loop future non-`Send`,
     /// since `Engine` is `Send` but not `Sync`).
-    async fn build_view(&self, record: Option<ProfileRecord>) -> Option<ProfileView> {
+    async fn build_view(&mut self, record: Option<ProfileRecord>) -> Option<ProfileView> {
         let record = record?;
         let avatar = match record.avatar {
             Some(reference) => {
@@ -2394,7 +2482,7 @@ impl LoopState {
     /// can pull it before we make any edit), then re-serve its avatar bytes from
     /// disk. Takes the OWNED record (read synchronously) so it does not hold a
     /// `&Engine` borrow across its `.await`s. A no-op if we have set no profile.
-    async fn restore_own_profile(&self, record: Option<ProfileRecord>) {
+    async fn restore_own_profile(&mut self, record: Option<ProfileRecord>) {
         let Some(record) = record else {
             return;
         };
@@ -2417,7 +2505,7 @@ impl LoopState {
     ///
     /// Takes the OWNED [`AvatarRef`] (the caller reads `own_profile()` synchronously)
     /// so this does not hold a `&Engine` borrow across its `.await`s.
-    async fn reserve_own_avatar(&self, reference: Option<AvatarRef>) {
+    async fn reserve_own_avatar(&mut self, reference: Option<AvatarRef>) {
         let Some(reference) = reference else {
             return;
         };
@@ -2606,6 +2694,29 @@ impl LoopState {
             .filter(|m| *m != me)
             .collect();
         self.media_connect_members(&channel, members.iter().cloned());
+        // Wire the audio device loop for this call, if a backend is injected. The codec
+        // is the real `OpusVoiceCodec` (deterministic, fine offline); only the DEVICE
+        // (source/sink) is injected. A codec-construction failure WARNS and leaves the
+        // call audio-less (never aborts the call). Cloning the `Arc` avoids holding a
+        // `&self.media_backend` borrow across the `&mut self.media_io` insert.
+        if let Some(backend) = self.media_backend.clone() {
+            match OpusVoiceCodec::new() {
+                Ok(encoder) => {
+                    self.media_io.insert(
+                        channel.clone(),
+                        MediaCallIo {
+                            encoder,
+                            decoders: BTreeMap::new(),
+                            source: backend.capture(),
+                            sink: backend.playback(),
+                        },
+                    );
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, ?channel, "voice codec init failed; call has no audio");
+                }
+            }
+        }
         self.media_peers
             .insert(channel, members.into_iter().collect());
         Ok(())
@@ -2629,6 +2740,9 @@ impl LoopState {
                     .spawn(async move { transport.disconnect_media(member).await });
             }
         }
+        // Drop the audio device loop (stops capture + playback for this call). No-op when
+        // no backend was wired. `do_leave` reaches this via [`Self::do_end_call`].
+        self.media_io.remove(&channel);
     }
 
     /// Send one media frame: gate on the post-restart nonce-safety re-key, then ask the
@@ -2751,6 +2865,7 @@ impl LoopState {
             // Channel no longer active (we left it): drop the call.
             if engine.epoch(&channel).is_none() {
                 self.media_channels.remove(&channel);
+                self.media_io.remove(&channel);
                 if let Some(peers) = self.media_peers.remove(&channel) {
                     for member in peers {
                         let transport = Arc::clone(&self.transport);
@@ -2828,6 +2943,154 @@ impl LoopState {
         match engine.tick(now_ms()) {
             Ok(step) => self.drain(step).await,
             Err(e) => tracing::warn!(error = %e, "media tick failed"),
+        }
+    }
+
+    /// The 20 ms voice CAPTURE tick (milestone runner-media-loop): for each
+    /// media-active channel with an audio backend, pull one mic frame, Opus-encode it,
+    /// and ship it on [`CALL_VOICE_TRACK`] via the same `send_media` -> `drain` path the
+    /// explicit send uses. A no-op (immediate return) when no call has an audio backend,
+    /// so a no-backend runner pays nothing here.
+    ///
+    /// Borrow discipline: encoding only touches `media_io`, but `ensure_media_ready` /
+    /// `engine.send_media` / `drain` need `&mut self`/`&mut engine` across `await`s, so
+    /// we PULL + ENCODE first (releasing the `media_io` borrow), then gate + send. A
+    /// frame encoded during the brief post-restart re-key window is simply dropped (the
+    /// gate is closed) — voice is loss-tolerant. Voice frames are NEVER keyframes.
+    async fn on_capture_tick<S: RunnerStore>(&mut self, engine: &mut Engine<S>) {
+        if self.media_io.is_empty() {
+            return;
+        }
+        // Phase 1: pull one frame per media-active channel and encode it. Only borrows
+        // `media_io` (no `await`), so no engine/`self` borrow is held across a suspend.
+        let mut encoded: Vec<(ChannelId, Vec<u8>)> = Vec::new();
+        for (channel, io) in self.media_io.iter_mut() {
+            let pcm = match io.source.next_frame() {
+                Some(pcm) => pcm,
+                None => continue, // mic produced nothing this tick (silence/exhausted)
+            };
+            match io.encoder.encode(&pcm) {
+                Ok(bytes) => encoded.push((channel.clone(), bytes)),
+                Err(e) => {
+                    tracing::warn!(error = %e, ?channel, "voice encode failed; frame dropped")
+                }
+            }
+        }
+        // Phase 2: gate + send + drain. No `media_io` borrow held across these `await`s.
+        for (channel, bytes) in encoded {
+            // Same post-restart nonce-safety gate the explicit send uses: a closed gate
+            // drops this frame (do not buffer) until the epoch advances.
+            if !self.ensure_media_ready(engine, &channel).await {
+                continue;
+            }
+            match engine.send_media(&channel, CALL_VOICE_TRACK, &bytes, false, now_ms()) {
+                Ok(step) => self.drain(step).await,
+                Err(e) => {
+                    tracing::warn!(error = %e, ?channel, "captured voice send_media failed")
+                }
+            }
+        }
+    }
+
+    /// Decode inbound VOICE frames/losses into the matching call's audio sink (milestone
+    /// runner-media-loop). Called from [`Self::drain`] BEFORE events are forwarded; the
+    /// events are still forwarded afterward (unchanged). A no-op when no call has an
+    /// audio backend (`media_io` empty). Decode/conceal errors warn and drop the frame (a
+    /// liveness loss, never an abort).
+    ///
+    /// - [`EngineEvent::MediaFrame`] on [`CALL_VOICE_TRACK`]: get-or-create the
+    ///   per-`sender` decoder (Opus is stateful per stream), decode into an exactly
+    ///   [`FRAME_SAMPLES`]-long buffer, and play the written samples.
+    /// - [`EngineEvent::MediaLoss`] on [`CALL_VOICE_TRACK`]: run Opus PLC (`conceal`) for
+    ///   the gap — but ONLY if a decoder already exists (a loss before any frame has no
+    ///   stream state to conceal against, so it is a no-op).
+    fn play_media_events(&mut self, events: &[EngineEvent]) {
+        if self.media_io.is_empty() {
+            return;
+        }
+        for event in events {
+            match event {
+                EngineEvent::MediaFrame {
+                    channel,
+                    sender,
+                    track,
+                    payload,
+                    ..
+                } if *track == CALL_VOICE_TRACK => {
+                    let io = match self.media_io.get_mut(channel) {
+                        Some(io) => io,
+                        None => continue,
+                    };
+                    // Lazily create the per-sender decoder (construction is fallible).
+                    if !io.decoders.contains_key(sender) {
+                        match OpusVoiceCodec::new() {
+                            Ok(dec) => {
+                                io.decoders.insert(sender.clone(), dec);
+                            }
+                            Err(e) => {
+                                tracing::warn!(error = %e, "voice decoder init failed; frame dropped");
+                                continue;
+                            }
+                        }
+                    }
+                    // libopus treats `out.len()` as the max frame size, so decode into an
+                    // EXACTLY-`FRAME_SAMPLES` buffer (not a larger reused one).
+                    let mut out = [0i16; FRAME_SAMPLES];
+                    let written = {
+                        let decoder = match io.decoders.get_mut(sender) {
+                            Some(dec) => dec,
+                            None => continue, // just inserted; unreachable
+                        };
+                        match decoder.decode(payload, &mut out) {
+                            Ok(n) => Some(n),
+                            Err(e) => {
+                                tracing::warn!(error = %e, "voice decode failed; frame dropped");
+                                None
+                            }
+                        }
+                    };
+                    if let Some(n) = written {
+                        if let Some(frame) = out.get(..n) {
+                            io.sink.play_frame(frame);
+                        }
+                    }
+                }
+                EngineEvent::MediaLoss {
+                    channel,
+                    sender,
+                    track,
+                    ..
+                } if *track == CALL_VOICE_TRACK => {
+                    let io = match self.media_io.get_mut(channel) {
+                        Some(io) => io,
+                        None => continue,
+                    };
+                    // A loss before any frame from this sender is a no-op (no PLC state).
+                    if !io.decoders.contains_key(sender) {
+                        continue;
+                    }
+                    let mut out = [0i16; FRAME_SAMPLES];
+                    let written = {
+                        let decoder = match io.decoders.get_mut(sender) {
+                            Some(dec) => dec,
+                            None => continue,
+                        };
+                        match decoder.conceal(&mut out) {
+                            Ok(n) => Some(n),
+                            Err(e) => {
+                                tracing::warn!(error = %e, "voice conceal failed; loss slot dropped");
+                                None
+                            }
+                        }
+                    };
+                    if let Some(n) = written {
+                        if let Some(frame) = out.get(..n) {
+                            io.sink.play_frame(frame);
+                        }
+                    }
+                }
+                _ => {}
+            }
         }
     }
 
@@ -3157,6 +3420,11 @@ impl LoopState {
                 self.schedule_catch_up(channel.clone());
             }
         }
+        // Media-plane playback (milestone runner-media-loop): decode inbound voice
+        // frames into the call's audio sink BEFORE the events are forwarded. The events
+        // are still forwarded afterward (a future "who's talking" indicator uses them).
+        // A no-op when no call has an audio backend.
+        self.play_media_events(&step.events);
         self.drain_events(step.events);
 
         for out in step.outbound {

@@ -3010,6 +3010,7 @@ dependencies = [
  "harmony-core-types",
  "harmony-engine",
  "harmony-identity",
+ "harmony-media-io",
  "harmony-store",
  "harmony-transport",
  "image",

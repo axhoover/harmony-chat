@@ -834,8 +834,81 @@ engine, app, transport, or media-plane crate changed this milestone.
 
 - **NEXT (M2/M3, DEFERRED #57/#43).** Real cpal audio devices + device selection (M3); the
   runner encode/decode loop wiring `VoiceCodec`/`AudioSource`/`AudioSink` between capture and
-  `send_media` / between `MediaFrame` and playback (M2); AEC/AGC/noise-suppression; the screen
-  video codec. The app still logs `MediaFrame`/`MediaLoss` at trace; no playback/call UI yet.
+  `send_media` / between `MediaFrame` and playback (M2 — DONE below); AEC/AGC/noise-suppression;
+  the screen video codec. The app still logs `MediaFrame`/`MediaLoss` at trace; no playback/call
+  UI yet.
+
+## Runner media loop (`harmony-runner`, milestone `runner-media-loop`)
+Wires the voice codec into the runner's capture/playback loops, driven by a SYNTHETIC,
+injected audio backend and proven END TO END through the REAL
+`send_media`->SFrame->attested QUIC stream->`MediaFrame` stack. Still fully OFFLINE: NO
+cpal / real devices / app changes (that is M3). Voice track ONLY (`CALL_VOICE_TRACK`).
+NO engine/transport/media-core/media-sframe changes; the only non-runner change is an
+additive `PartialOrd`/`Ord` derive on `core-types::ChannelId` (its inner `String` is
+already `Ord`) so the per-call I/O map can be a deterministic `BTreeMap`.
+
+- **Backend injection (mirrors the transport's `DynSigner`, NOT in `RunnerConfig`).** New
+  public `trait MediaBackend: Send + Sync { fn capture(&self) -> Box<dyn AudioSource +
+  Send>; fn playback(&self) -> Box<dyn AudioSink + Send>; }` and `pub type DynMediaBackend
+  = Arc<dyn MediaBackend>`; `AudioSource`/`AudioSink` are re-exported from
+  `harmony-media-io`. `Runner::spawn_with_media(engine, transport, config, media_backend:
+  Option<DynMediaBackend>)` is the new entry; the existing `Runner::spawn` delegates to it
+  with `None`, so EVERY current `spawn` call site (app + all tests) is unchanged. `None` =>
+  no capture/playback loop and byte-for-byte-unchanged behavior. The backend is kept OFF
+  the `Clone + Debug` `RunnerConfig` (it is neither).
+
+- **Per-call I/O state (`MediaCallIo` on `LoopState`).** `media_io: BTreeMap<ChannelId,
+  MediaCallIo>` where `MediaCallIo { encoder: OpusVoiceCodec, decoders: BTreeMap<IdentityId,
+  OpusVoiceCodec>, source: Box<dyn AudioSource + Send>, sink: Box<dyn AudioSink + Send> }`.
+  ONE encoder per call (the local mic), one decoder per REMOTE sender created LAZILY on its
+  first `MediaFrame` (Opus is stateful per stream; `OpusVoiceCodec` is `Send` but NOT `Sync`,
+  so each direction/stream gets its own). The codec is the REAL `OpusVoiceCodec` (deterministic
+  offline) — only the DEVICE (source/sink) is injected. `media_io[channel]` is built by
+  `do_start_call` ONLY when `media_backend.is_some()`; with no backend the map stays empty and
+  every loop below is a cheap no-op. A `OpusVoiceCodec::new()` failure WARNS and leaves the call
+  audio-less (never aborts `start_call`). NOTE: adding the non-`Sync` codec/device boxes made
+  `LoopState` non-`Sync`, so three startup-only `&self` async methods (`restore_own_profile`,
+  `reserve_own_avatar`, `build_view`) became `&mut self` (they are only ever called in `&mut`
+  contexts) — required for the spawned `run_loop` future to stay `Send`.
+
+- **Capture loop (20 ms cadence).** A `capture_ticker = interval(FRAME_MS)` adds a `select!`
+  branch `_ = capture_ticker.tick() => on_capture_tick`. `on_capture_tick` returns immediately
+  if `media_io` is empty (no-backend / no-call no-op). Otherwise, PER channel: pull ONE
+  `source.next_frame()`, `encoder.encode` it (phase 1, only borrows `media_io`), then gate +
+  send (phase 2, no `media_io` borrow held across the `await`): run the SAME
+  `ensure_media_ready` nonce-safety gate as the explicit send (a closed gate DROPS the frame —
+  voice is loss-tolerant, do not buffer), then `engine.send_media(channel, CALL_VOICE_TRACK,
+  &bytes, /*keyframe=*/false, now_ms())` -> `drain`. Voice frames are NEVER keyframes; an
+  `encode`/`send` error WARNS and drops that frame, never aborting the loop. Collect-then-send
+  is the documented borrow workaround (cannot hold `&mut media_io` across the send/drain await).
+
+- **Inbound playback (intercept in `drain`, THEN still forward).** Before `drain_events`,
+  `play_media_events(&step.events)` scans for VOICE-track events: a `MediaFrame` get-or-creates
+  the per-`sender` decoder, decodes into an EXACTLY-`FRAME_SAMPLES` (960) stack buffer (libopus
+  treats `out.len()` as the max frame size — NOT an oversized reused buffer), and
+  `sink.play_frame(&out[..n])`; a `MediaLoss` runs `decoder.conceal` (Opus PLC) -> `play_frame`,
+  but ONLY if a decoder already exists (a loss before any frame is a no-op). Decode/conceal
+  errors WARN and drop (a liveness loss). The events are STILL forwarded to the app afterward,
+  unchanged (a future "who's talking" indicator will use them). No real multi-sender PCM mixing
+  yet (decode-per-sender -> sink; a mixer is M3).
+
+- **Lifecycle.** `do_start_call` inserts `media_io[channel]` (when a backend is present) AFTER
+  the existing track-register + dial. `do_end_call` drops `media_io[channel]` (stopping that
+  call's capture + playback); `do_leave` reaches it via `do_end_call`, and the per-tick
+  `sync_all_media_connections` "channel left" branch drops it defensively too.
+
+- **Tests (4 loopback, real transport+attestation+SFrame+codec, SYNTHETIC devices, in
+  `tests/runner.rs`).** Headline — a 440 Hz tone captured by A's `ToneSource` arrives at B's
+  observable `SharedSink` as decoded frames with non-silent RMS (energy asserted, not Opus
+  bytes — build-specific) AND B sees a VOICE `MediaFrame` whose authenticated `sender` is A;
+  teardown via `end_call` and (separately) `leave_channel` both freeze B's playback (capture
+  stopped); and the no-backend path (plain `Runner::spawn`) still round-trips an explicit
+  `send_media`. `harmony-media-io` is a dev-dependency with `features = ["test-util"]` so
+  `ToneSource`/`frames_rms` reach the test.
+
+- **NEXT (M3, DEFERRED #57/#43).** Real cpal capture/playback backends + device selection;
+  multi-sender PCM mixing; the app Call UI + live two-process bring-up; AEC/AGC/noise-suppression;
+  the screen video codec.
 
 ## Markdown + emoji rendering (`harmony-app`, DISPLAY-ONLY)
 A pure VIEW-TIME feature. **Zero protocol change:** messages stay on the wire as

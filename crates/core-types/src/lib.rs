@@ -23,7 +23,7 @@ impl core::fmt::Debug for IdentityId {
 }
 
 /// A public channel everyone can join. Maps 1:1 to an MLS group (see CLAUDE.md).
-#[derive(Clone, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
 pub struct ChannelId(pub String);
 
 /// Maximum channel-name length, counted in Unicode scalar values (`chars()`), as

@@ -20,6 +20,11 @@ harmony-engine.workspace = true
 harmony-transport.workspace = true
 # Pulled in for the durable-store trait bounds the engine is generic over.
 harmony-store.workspace = true
+# The voice codec + device seam (milestone runner-media-loop): the runner's
+# capture/playback loops encode PCM <-> opaque Opus bytes via `OpusVoiceCodec` and
+# drive injected `AudioSource`/`AudioSink` backends. Production never enables
+# `test-util`; the integration test does (see [dev-dependencies]).
+harmony-media-io.workspace = true
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "sync", "time"] }
 tracing.workspace = true
 thiserror.workspace = true
@@ -43,6 +48,10 @@ image = { version = "=0.25.10", default-features = false, features = [
 [dev-dependencies]
 harmony-identity.workspace = true
 harmony-store.workspace = true
+# Enable the synthetic audio backends (`ToneSource`/`RecordingSink`) for the
+# runner-media-loop integration test. Feature unification turns this on for the
+# whole test build; production (the plain dependency above) never sees it.
+harmony-media-io = { workspace = true, features = ["test-util"] }
 tempfile = "3.27.0"
 tracing-subscriber.workspace = true
 # The profile+avatar capstone test builds a PNG, decodes the pulled record, and
