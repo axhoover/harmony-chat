@@ -37,9 +37,9 @@ jobs:
               THIRD-PARTY-LICENSES.html
           - os: macos-14
             platform: macos
-            bundle_args: "--package-types dmg"
+            bundle_args: "--package-types macos"     # .app, not .dmg — avoids flaky hdiutil
             artifacts: |
-              target/dx/**/*.dmg
+              Harmony-macos-aarch64.zip
           - os: windows-latest
             platform: windows
             bundle_args: "--package-types msi"
@@ -68,14 +68,15 @@ jobs:
 
       - run: dx --version
 
-      # TEMPORARY: surfaces hidden compiler/build-script errors dx swallows.
-      # Remove once Windows is green.
-      - name: (diagnostic) compile app for Windows
-        if: matrix.platform == 'windows'
-        run: cargo build --release --locked -p harmony-app
-
       - name: Bundle (optimized)
         run: dx bundle --release --platform desktop ${{ matrix.bundle_args }} --package harmony-app
+
+      - name: Zip .app (macOS)
+        if: matrix.platform == 'macos'
+        run: |
+          APP=$(find target/dx -name "*.app" -type d | head -1)
+          echo "Zipping: $APP"
+          ditto -c -k --keepParent "$APP" Harmony-macos-aarch64.zip
 
       - name: Generate third-party attribution (Linux only)
         if: matrix.platform == 'linux'
