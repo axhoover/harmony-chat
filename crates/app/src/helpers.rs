@@ -247,6 +247,28 @@ pub(crate) async fn start_screen_share(mut ui: Ui, channel: &ChannelId) {
     }
 }
 
+/// Toggle a sharer's `<video>` between fullscreen and normal (milestone screen-share). We
+/// drive fullscreen ourselves — a full-window CSS overlay (so the same `<video>` element /
+/// its MediaSource is reused) plus the OS window going fullscreen — because WKWebView blocks
+/// the JS Fullscreen API. Entering the same one again, or any [`exit_fullscreen`], leaves it.
+pub(crate) fn toggle_fullscreen_share(mut ui: Ui, identity: IdentityId) {
+    let already = ui.fullscreen_share.peek().as_ref() == Some(&identity);
+    if already {
+        exit_fullscreen(ui);
+    } else {
+        ui.fullscreen_share.set(Some(identity));
+        dioxus::desktop::window().set_fullscreen(true);
+    }
+}
+
+/// Leave fullscreen screen-share view: clear the overlay marker and un-fullscreen the window.
+pub(crate) fn exit_fullscreen(mut ui: Ui) {
+    if ui.fullscreen_share.peek().is_some() {
+        ui.fullscreen_share.set(None);
+        dioxus::desktop::window().set_fullscreen(false);
+    }
+}
+
 /// Stop sharing our screen on `channel`. Idempotent; clears the local marker + any expand.
 pub(crate) async fn stop_screen_share(mut ui: Ui, channel: &ChannelId) {
     if let Some(session) = ui.session.peek().clone() {

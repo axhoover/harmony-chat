@@ -149,14 +149,8 @@ pub(crate) const SCREEN_MANAGER_JS: &str = r#"
     if (st && st.el === el && st.ms && st.ms.readyState !== "closed") return st;
     st = { el, ms: null, sb: null, queue: [], initialized: false, lastId: 0 };
     mgr[hex] = st;
-    // Double-click the video to toggle true OS fullscreen (a real user gesture, so the
-    // webview allows requestFullscreen). Discord-style.
-    el.ondblclick = () => {
-      try {
-        if (document.fullscreenElement) { document.exitFullscreen(); }
-        else if (el.requestFullscreen) { el.requestFullscreen().catch(() => {}); }
-      } catch (e) {}
-    };
+    // (Fullscreen is driven by the app via a CSS overlay + OS window — not the JS Fullscreen
+    // API, which WKWebView blocks.)
     if (typeof MediaSource === "undefined" || !MediaSource.isTypeSupported(MIME)) return st;
     const ms = new MediaSource();
     st.ms = ms;
@@ -222,14 +216,6 @@ pub(crate) const SCREEN_MANAGER_JS: &str = r#"
   }
 
   window.harmonyScreen = {
-    // Request OS fullscreen for a sender's <video> (called from the per-user menu). Runs
-    // shortly after the menu click, so WebKit's transient user activation still applies.
-    fullscreen: (hex) => {
-      try {
-        const el = document.getElementById("harmony-screen-" + hex);
-        if (el && el.requestFullscreen) el.requestFullscreen().catch(() => {});
-      } catch (e) {}
-    },
     push: (hex, id) => {
       const st = ensure(hex);
       if (!st) return;

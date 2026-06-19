@@ -163,6 +163,7 @@ fn App() -> Element {
         screen_sharers: use_signal(HashMap::new),
         screen_last_seen: use_signal(HashMap::new),
         focused_share: use_signal(|| None),
+        fullscreen_share: use_signal(|| None),
     };
     use_context_provider(|| ui);
 
@@ -181,6 +182,20 @@ fn App() -> Element {
     // Inject the per-sender Media Source manager once (defines `window.harmonyScreen`).
     use_future(|| async move {
         let _ = document::eval(screen::SCREEN_MANAGER_JS).await;
+    });
+
+    // Drop out of fullscreen if the fullscreen'd sharer stops sharing / leaves (their tile
+    // — and its <video> — is gone, so a lingering fullscreen would show nothing). Re-runs on
+    // any `fullscreen_share` / `screen_sharers` change; one place covers all the exit cases.
+    use_effect(move || {
+        let target = ui.fullscreen_share.read().clone();
+        if let Some(id) = target {
+            let still = ui.screen_sharers.read().values().any(|s| s.contains(&id));
+            if !still {
+                ui.fullscreen_share.clone().set(None);
+                dioxus::desktop::window().set_fullscreen(false);
+            }
+        }
     });
 
     // Start the single events pump exactly once, when a session first appears.
@@ -1091,6 +1106,15 @@ fn Shell() -> Element {
         if ui.user_menu.read().is_some() {
             UserMenuOverlay {}
         }
+        // Exit-fullscreen control, shown over the full-window video overlay.
+        if ui.fullscreen_share.read().is_some() {
+            button {
+                class: "screen-fullscreen-exit",
+                title: "Exit fullscreen (or double-click the video)",
+                onclick: move |_| exit_fullscreen(ui),
+                "✕ Exit fullscreen"
+            }
+        }
         if ui.invite.read().is_some() {
             InviteModal {}
         }
@@ -1447,6 +1471,16 @@ fn Participant(
     let muted_local = volume_percent == 0;
     // The <video> element id the JS manager targets for this sender's screen stream.
     let screen_hex = profile::identity_hex(&identity);
+    // When this sharer is shown fullscreen, its (same) video element is lifted to a
+    // full-window overlay via the `fullscreen-video` class. Double-click toggles it.
+    let is_fullscreen = ui.fullscreen_share.read().as_ref() == Some(&identity);
+    let video_class = if is_fullscreen {
+        "participant-screen fullscreen-video"
+    } else {
+        "participant-screen"
+    };
+    let fs_self = identity.clone();
+    let fs_remote = identity.clone();
 
     // Our own tile: a self-preview <video> while WE share (so we can see what we are
     // sharing), plus the mic mute control. The speaking ring on this tile is our OWN mic
@@ -1467,13 +1501,14 @@ fn Participant(
                 div { class: "participant-media",
                     if sharing {
                         video {
-                            class: "participant-screen",
+                            class: "{video_class}",
                             id: "harmony-screen-{screen_hex}",
                             autoplay: true,
                             muted: true,
                             playsinline: true,
                             title: "Double-click for fullscreen",
                             onclick: move |e| e.stop_propagation(),
+                            ondoubleclick: move |_| toggle_fullscreen_share(ui, fs_self.clone()),
                         }
                     } else {
                         AvatarCircle { color: color.clone(), initial, avatar }
@@ -1527,13 +1562,14 @@ fn Participant(
                     // `stop_propagation` so clicking the video doesn't open the volume menu —
                     // which would otherwise swallow the double-click that goes fullscreen.
                     video {
-                        class: "participant-screen",
+                        class: "{video_class}",
                         id: "harmony-screen-{screen_hex}",
                         autoplay: true,
                         muted: true,
                         playsinline: true,
                         title: "Double-click for fullscreen",
                         onclick: move |e| e.stop_propagation(),
+                        ondoubleclick: move |_| toggle_fullscreen_share(ui, fs_remote.clone()),
                     }
                     // Expand/minimize into the theater view (double-click the video for true
                     // OS fullscreen). `stop_propagation` so it doesn't open the volume menu.
@@ -1612,8 +1648,8 @@ fn UserMenuOverlay() -> Element {
     let muted_mic = *ui.muted.read();
 
     // Whether this person is currently screen-sharing on the open channel — gates the
-    // Fullscreen menu item, and gives us the <video> id to fullscreen.
-    let fs_hex = profile::identity_hex(&identity);
+    // Fullscreen menu item.
+    let fs_id = identity.clone();
     let is_sharing = ui.selected.read().as_ref().is_some_and(|ch| {
         ui.screen_sharers
             .read()
@@ -1648,10 +1684,7 @@ fn UserMenuOverlay() -> Element {
                     button {
                         class: "context-menu-item",
                         onclick: move |_| {
-                            let js = format!(
-                                "window.harmonyScreen&&window.harmonyScreen.fullscreen('{fs_hex}')"
-                            );
-                            spawn(async move { let _ = document::eval(&js).await; });
+                            toggle_fullscreen_share(ui, fs_id.clone());
                             ui.user_menu.clone().set(None);
                         },
                         "⛶ Fullscreen"

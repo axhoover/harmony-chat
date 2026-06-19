@@ -199,4 +199,9 @@ pub(crate) struct Ui {
     /// the normal grid. Double-clicking the video goes true OS fullscreen (handled in JS);
     /// this is the in-app expand. Cleared on end-call / leave / the sharer stopping.
     pub(crate) focused_share: Signal<Option<(ChannelId, IdentityId)>>,
+    /// The sharer whose `<video>` is shown FULLSCREEN (milestone screen-share). `Some` ->
+    /// that tile's video is lifted to a full-window CSS overlay AND the OS window goes
+    /// fullscreen (we drive fullscreen ourselves — WKWebView blocks the JS Fullscreen API).
+    /// Cleared by the close button / double-click / Esc / the sharer stopping.
+    pub(crate) fullscreen_share: Signal<Option<IdentityId>>,
 }
