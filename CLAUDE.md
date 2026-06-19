@@ -89,6 +89,7 @@ Shell / tooling:
   (the exact set CI runs via `EmbarkStudios/cargo-deny-action`; needs
   `cargo install cargo-deny --locked`). Adding a new dependency can introduce a new
   license/advisory that passes the other three but fails CI — catch it locally.
+  Shortcut: `cargo xtask ci` runs this exact set fail-fast in one command.
 
 ## Dependency policy
 - Add the fast-moving crates with `cargo add` so versions are real, not guessed.
