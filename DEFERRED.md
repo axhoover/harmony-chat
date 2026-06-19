@@ -262,10 +262,18 @@ the cleartext-epoch trust boundary).
     — the first learned peer on a shared channel. Works when the author is reachable; does NOT cover
     fetching a file whose author is offline from a third peer (fetched blobs aren't re-served). Same
     identity↔endpoint gap as items 14/17.
-38. **Inline media via a base64 data URI is heavy.** Images/videos render from a `data:` URI cloned
-    per render, so inline preview is gated at 16 MiB while the send cap is 150 MiB (a file between
-    shows "too large to display" + a native Save). A real implementation streams from a local file /
-    custom asset protocol and memoizes.
+38. **DONE** — inline image/video render via the `harmony-file` custom asset protocol (app side,
+    `crates/app/src/file_asset.rs`): the `<img>`/`<video>` `src` is `/harmony-file/<b64-mime>/<hex>`
+    and the handler streams the blob bytes by hash from the local store with HTTP `Range` support
+    (200/206), removing both the per-render base64 `data:` clone AND the 16 MiB inline cap for
+    image/video, and letting large video stream/seek. Non-previewable types keep the gated data-URI
+    download card; avatars still use data URIs (tiny). Limits: v1 caches the whole file once per hash
+    (bounded ~64 MiB, evict-oldest) rather than a true ranged DISK read (follow-up if a single file
+    exceeds the budget — it is still served, just re-read when evicted); the runner-handle wiring,
+    image preview, and large-video stream/seek are human build-and-run verified (DEFERRED.md #16,
+    webview runtime). Mirrors the `harmony-screen` protocol. URL is a path (not a `harmony-file://`
+    scheme) because dioxus 0.7's `use_asset_handler` routes by first path segment on the `dioxus://`
+    origin, not a per-name wry scheme.
 
 ## Voice/video calls — media plane
 

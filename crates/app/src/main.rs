@@ -113,9 +113,11 @@ fn main() {
 // App-wide reactive state (a bundle of signals shared via context)
 // ============================================================================
 
+mod file_asset;
 mod helpers;
 mod screen;
 mod state;
+use crate::file_asset::FileAssets;
 use crate::helpers::*;
 use crate::screen::ScreenStore;
 use crate::state::*;
@@ -187,6 +189,30 @@ fn App() -> Element {
     use_future(|| async move {
         let _ = document::eval(screen::SCREEN_MANAGER_JS).await;
     });
+
+    // Inline-media (image/video) render plumbing (DEFERRED.md #38): one shared state,
+    // held by both this root and the custom protocol handler below, which streams blob
+    // bytes by hash (Range-capable). The runner handle it reads through is populated when
+    // a session unlocks (the effect below); the handler can't read a Dioxus signal.
+    let file_assets = use_hook(FileAssets::new);
+    {
+        let assets = file_assets.clone();
+        // `/harmony-file/<b64-mime>/<hex>` -> the blob bytes. An <img>/<video> `src`
+        // (see `file_asset::file_src`) loads these directly — no per-render base64.
+        use_asset_handler("harmony-file", move |request, responder| {
+            file_asset::serve(&assets, &request, responder);
+        });
+    }
+    // Give the handler the live session's runner handle once a session unlocks (covers
+    // every session-set path; idempotent). Re-runs when `session` changes.
+    {
+        let assets = file_assets.clone();
+        use_effect(move || {
+            if let Some(session) = ui.session.read().as_ref() {
+                assets.set_handle(session.handle.clone());
+            }
+        });
+    }
 
     // Drop out of fullscreen if the fullscreen'd sharer stops sharing / leaves (their tile
     // — and its <video> — is gone, so a lingering fullscreen would show nothing). Re-runs on
@@ -2463,13 +2489,14 @@ fn MsgLine(
 }
 
 /// A file attachment in the feed. If we hold the bytes locally (`file_bytes`),
-/// render them inline — an image, a video, or a download card for other types
-/// (all from a self-contained data URI, no network). Otherwise show a placeholder
-/// Largest file we render INLINE (image/video) via a base64 `data:` URI. Above
-/// this — but still within the `MAX_FILE_BYTES` send cap — a held file shows "too
-/// large to display" + a native Save instead, since a data URI of it would be
-/// enormous and lag the webview (see DEFERRED.md). Much smaller than the send
-/// cap on purpose: big files transfer fine but download rather than preview.
+/// render them inline — an image/video streamed by hash over the `harmony-file` asset
+/// protocol (no per-render base64; see `file_asset`), or a download card for other
+/// types. Otherwise show a placeholder
+/// Largest NON-PREVIEWABLE file we still offer as a base64 `data:` download card. Above
+/// this — but still within the `MAX_FILE_BYTES` send cap — a held file shows "too large
+/// to display" + a native Save instead, since a data URI of it would be enormous and lag
+/// the webview (see DEFERRED.md). Image/video no longer hit this gate — they stream via
+/// the `harmony-file` protocol (DEFERRED.md #38), so large media previews regardless.
 const INLINE_RENDER_MAX_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Save a held file's bytes to a user-chosen path via the native save dialog. Reads
@@ -2521,10 +2548,26 @@ fn FileAttachment(channel: ChannelId, id: MessageId, file: FileRef) -> Element {
     };
 
     if have_bytes {
-        // Too large to render inline (a base64 data URI of this would be huge): keep
-        // the bytes downloadable via a native Save dialog instead of previewing.
-        // INLINE_RENDER_MAX_BYTES currently equals the send cap, so this never fires
-        // until the send cap is raised above it.
+        // Image/video stream by hash over the `harmony-file` asset protocol — no
+        // per-render base64 clone, no inline-size cap, and a <video> can Range-seek
+        // (DEFERRED.md #38). `have_bytes` still gates it: a true `have_bytes` means the
+        // blob is in the local store, so the handler's read will find it.
+        if file.is_image() {
+            let src = file_asset::file_src(&hash, &file.mime);
+            return rsx! {
+                a { class: "file-link", href: "{src}", download: "{file.name}", title: "{file.name}",
+                    img { class: "file-image", src: "{src}", alt: "{file.name}" }
+                }
+            };
+        }
+        if file.is_video() {
+            return rsx! {
+                video { class: "file-video", controls: true, src: file_asset::file_src(&hash, &file.mime) }
+            };
+        }
+        // Non-previewable types: a base64 data-URI download card, still gated so we never
+        // build a huge data URI for a large file (native Save instead). With image/video
+        // off this path, the gate now only bounds the download-card data URI.
         if file.size > INLINE_RENDER_MAX_BYTES {
             let save_name = file.name.clone();
             return rsx! {
@@ -2542,21 +2585,8 @@ fn FileAttachment(channel: ChannelId, id: MessageId, file: FileRef) -> Element {
                 }
             };
         }
-        // Small enough to preview: build the data URI from the held bytes.
         let bytes = ui.file_bytes.read().get(&hash).cloned().unwrap_or_default();
         let uri = profile::file_data_uri(&file.mime, &bytes);
-        if file.is_image() {
-            return rsx! {
-                a { class: "file-link", href: "{uri}", download: "{file.name}", title: "{file.name}",
-                    img { class: "file-image", src: "{uri}", alt: "{file.name}" }
-                }
-            };
-        }
-        if file.is_video() {
-            return rsx! {
-                video { class: "file-video", controls: true, src: "{uri}" }
-            };
-        }
         return rsx! {
             a { class: "file-card", href: "{uri}", download: "{file.name}", title: "Download",
                 span { class: "file-icon", "{icon}" }
