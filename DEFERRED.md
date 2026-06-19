@@ -499,7 +499,7 @@ the cleartext-epoch trust boundary).
 
 ## Cross-version compatibility & in-app updates
 
-93. **Cross-version wire compatibility (mixed-version peers) — Compat-M1 DONE; M2/M3 remain.** The project
+93. **Cross-version wire compatibility (mixed-version peers) — Compat-M1 + M2 DONE; M3 remains.** The project
     is built as "everyone updates together" (`Cargo.lock` committed, no version negotiation), so two
     DIFFERENT app versions in one channel did NOT gracefully interoperate.
 
@@ -516,22 +516,43 @@ the cleartext-epoch trust boundary).
     blake3 over `postcard(Content)` — the envelope is a transport concern, the id a content concern).
     Engine-only (`crates/engine/src/engine.rs`); `core-types`/`store`/`relay`/`runner`/`app` untouched.
 
-    **STILL OPEN.** The PARTIAL hooks below only protect NEW-reads-OLD at the `Content` layer, never
-    OLD-reads-NEW:
-    - `Content` variants (`Text`/`File`/`Call`/`Mention`/`Reaction`) and `Message` fields (`lifetime_ms`)
-      are append-only, so a NEWER peer reads OLDER frames fine. But postcard is NOT self-describing, so
-      an OLDER peer hitting a NEWER enum variant (a future `Content` variant, `EmojiRef::Custom`) or a
-      trailing field it doesn't know still gets a hard `postcard::from_bytes` error → the body decode for
-      a KNOWN `kind` fails → `process_live` drops that frame. M1 only saves UNKNOWN TOP-LEVEL kinds; an
-      unknown `Content` VARIANT inside a known `KIND_CHAT` body is the **Compat-M2** headline.
-    - The `store` has a `LegacyMessage` truncated-trailing-field fallback for reading OLD rows; the WIRE
-      decode path has NO equivalent tolerance.
+    **DONE (Compat-M2, 2026-06-19) — the framed-content placeholder (the DUAL-PATH).** A FUTURE top-level
+    `Content` variant now degrades to a VISIBLE "unsupported message" placeholder on an older peer instead
+    of vanishing. SETTLED design = DUAL-PATH (chosen because reframing ALL chat would break Tier-0 text
+    interop with M1 peers): the CURRENT content set (`Text`/`File`/`Call`/`Mention`/`Reaction`) keeps
+    riding the LEGACY `KIND_CHAT`=0 body = `postcard(Message)` UNCHANGED (zero M1↔M2 regression). A future
+    variant instead rides a NEW framed kind `KIND_CHAT_EXT`=3 whose body is a length-delimited
+    `WireMessage { id, channel, author, time, lifetime_ms, content_kind: u32, content_body: Vec<u8> }`. An
+    older peer SKIPS kind 3 (M1's existing skip); an M2+ peer that doesn't know `content_kind` rebuilds the
+    message with `content = Content::Unknown { kind, raw }` (frozen index 5) and renders the placeholder.
+    KEY SIMPLIFIER: `Message.id` rides the wire HEADER and the receive path NEVER recomputes it, so an
+    unknown-content message keeps its real id/author/time/lifetime — **no `MessageId` change, no id-scheme
+    bump**, and author==MLS-sender binding still holds. `Content::Unknown` is LOCAL/DECODE-ONLY:
+    `encode_payload` refuses to wire-send it (`EngineError::UnsendableContent`); it is storable so the
+    placeholder persists in causal order. The append-only FRAMED-content registry
+    (`decode_framed_content`) is EMPTY in M2 — the machinery ships before any variant uses it (as M1
+    shipped its envelope first); a future variant adds its `content_kind` arm there + routes its send
+    through the framed path. Engine-only codec (`crates/engine/src/engine.rs`) + the new `Content::Unknown`
+    in `core-types` + the app's muted `.msg-unsupported` line; `relay`/`store` untouched (they forward
+    opaque ciphertext / log typed `Message`s).
+
+    **NESTED-ENUM BOUNDARY (honest limit of M2).** Framing is at the TOP-LEVEL `Content` variant ONLY. A
+    future NESTED variant added inside an EXISTING legacy variant — e.g. `EmojiRef::Custom` inside
+    `Content::Reaction` — makes `postcard(Message)` fail all-or-nothing on an older peer (the legacy
+    `KIND_CHAT` body can't length-delimit content), so THAT message DROPS (not a placeholder). To add such
+    a feature gracefully you must: introduce it as a NEW TOP-LEVEL `Content` variant on the framed path;
+    OR accept the per-message drop on older peers; OR bump (Tier-2, coordinated). This is why the
+    append-only `EmojiRef` enum (which today only has `Unicode`) cannot gain `Custom` for free — it rides
+    the nested path.
+
+    **STILL OPEN.** Remaining OLD-reads-NEW gaps:
+    - A trailing `Message` FIELD an older peer doesn't know still hard-errors the `KIND_CHAT` body decode
+      (the WIRE path has no truncated-trailing-field tolerance; the `store`'s `LegacyMessage` fallback
+      covers only OLD rows on disk). New per-message info should ride a framed `content_kind` or a new
+      top-level kind, not a trailing field.
+    - The NESTED-ENUM BOUNDARY above (a new variant inside an existing legacy `Content` variant drops).
     - Already-noted facets: #33 (auto-delete wire form not cross-version), #2 (plaintext handshakes),
       #61 (attestation carries a `v1` token but has no negotiation).
-    **Compat-M2** — mirror the M1 `AppEnvelope` pattern one layer DOWN at the `Content` level (a
-    `ContentEnvelope` so a NEW `Content` variant degrades to an "unsupported message" placeholder instead
-    of dropping the chat). DEFERRED because it touches the content-addressed `MessageId` and needs its own
-    fork decision (the placeholder's id/registry semantics) — do NOT start it as a wire-codec tweak.
     **Compat-M3** — a per-peer CAPABILITY / protocol-version exchange + a version-SKEW warning so a sender
     can avoid or down-convert a feature the receiver can't parse (ties into #61), and the user is told a
     peer is on an incompatible build. **Policy (settled in M1):** Tier-0 core (chat/profile/presence) MUST

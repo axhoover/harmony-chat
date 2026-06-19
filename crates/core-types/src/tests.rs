@@ -258,6 +258,32 @@ fn content_variant_indices_are_stable() {
         .unwrap()[0],
         4
     );
+    assert_eq!(
+        postcard::to_allocvec(&Content::Unknown {
+            kind: 7,
+            raw: vec![1, 2, 3],
+        })
+        .unwrap()[0],
+        5
+    );
+}
+
+/// `Content::Unknown` round-trips through postcard (the STORE path — it is the
+/// decode-only placeholder for an unsupported framed content kind, persisted in
+/// order so it survives a restart). It is NEVER wire-sent: `harmony-engine` refuses
+/// to encode it; this only pins that it serializes/deserializes for the log.
+#[test]
+fn unknown_content_round_trips_for_the_store() {
+    let content = Content::Unknown {
+        kind: 99,
+        raw: vec![0xde, 0xad, 0xbe, 0xef],
+    };
+    let bytes = postcard::to_allocvec(&content).expect("serialize");
+    let back: Content = postcard::from_bytes(&bytes).expect("deserialize");
+    assert!(matches!(
+        back,
+        Content::Unknown { kind, raw } if kind == 99 && raw == vec![0xde, 0xad, 0xbe, 0xef]
+    ));
 }
 
 /// A `Content::Reaction` (and the `EmojiRef` / `ReactionOp` it carries) round-trips

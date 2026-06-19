@@ -207,8 +207,29 @@ that still binds new work:
   version bump. `MessageId` is UNCHANGED — still blake3 over `postcard(Content)` (the envelope
   is a TRANSPORT concern, the id a CONTENT concern). This is ENGINE-ONLY
   (`crates/engine/src/engine.rs`); `relay` forwards opaque ciphertext and `store` logs typed
-  `Message`s, so neither decodes this envelope. Compat-M2 (Content-layer `ContentEnvelope`) and
-  M3 (version-skew warning) are deferred — see DEFERRED.md #93.
+  `Message`s, so neither decodes this envelope. Compat-M3 (version-skew warning) is deferred —
+  see DEFERRED.md #93.
+- **A NEW top-level `Content` variant MUST ride the FRAMED `KIND_CHAT_EXT`=3 path so older
+  peers render a placeholder, NOT drop (Compat-M2; DUAL-PATH).** The CURRENT content set
+  (`Text`/`File`/`Call`/`Mention`/`Reaction`) keeps riding the LEGACY `KIND_CHAT`=0 body =
+  `postcard(Message)` — UNCHANGED, so M1↔M2 chat has ZERO regression (reframing all chat would
+  break Tier-0 text interop, violating the compat contract). A FUTURE `Content` variant instead
+  sends on `KIND_CHAT_EXT`=3, whose body is a length-delimited `WireMessage { id, channel,
+  author, time, lifetime_ms, content_kind: u32, content_body: Vec<u8> }`: the STABLE header
+  decodes even when the content does not, and the postcard `Vec<u8>` prefix lets an older peer
+  walk PAST a `content_kind` it doesn't know and rebuild the message as
+  `Content::Unknown { kind, raw }` (index 5) — a visible "unsupported message" placeholder
+  instead of a silent loss. `Content::Unknown` is LOCAL/DECODE-ONLY: `encode_payload` refuses to
+  wire-send it (`EngineError::UnsendableContent`); it is storable so the placeholder persists in
+  order. `MessageId` is UNCHANGED — the header carries the real id and the receive path NEVER
+  recomputes it, so author==MLS-sender binding and content-addressing still hold. The
+  append-only FRAMED-content registry (`decode_framed_content`) is EMPTY in M2 (machinery ships
+  before any new variant uses it, exactly as M1 shipped its envelope); a future variant adds its
+  `content_kind` arm there AND routes its send through the framed path. **BOUNDARY:** framing is
+  at the TOP-LEVEL `Content` variant only — a new NESTED variant inside an EXISTING legacy
+  variant (e.g. `EmojiRef::Custom` inside `Reaction`) makes `postcard(Message)` fail
+  all-or-nothing on older peers, so that message DROPS (not placeholder). Add such a feature as a
+  NEW top-level framed variant, accept per-message drop, or bump (Tier-2). See DEFERRED.md #93.
 - **Reactions ride the `Content::Reaction` rail, folded APP-SIDE (M3).** A reaction is a
   logged `Content::Reaction(Reaction { target, emoji: EmojiRef, op: ReactionOp })` that
   rides `AppPayload::Chat(Message)` exactly like `Content::Call`, so it INHERITS the

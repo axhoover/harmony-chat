@@ -878,6 +878,14 @@ select:focus {
   padding-left: 8px;
 }
 
+/* A message whose CONTENT this build does not understand (a future message type,
+   decoded to the cross-version placeholder — Compat-M2). Muted + italic so it reads
+   as a non-actionable "you're behind" hint, distinct from real chat text. */
+.msg-unsupported {
+  color: var(--text-dim, #8b8b93);
+  font-style: italic;
+}
+
 /* Small inline status tag ("sending…" / "not sent"). */
 .msg-tag {
   font-size: 11px;

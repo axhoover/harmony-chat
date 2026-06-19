@@ -534,9 +534,16 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                     Content::File(file) => Some(file.hash),
                     _ => None,
                 };
+                // A `Content::Unknown` placeholder (an unsupported future message
+                // type) counts as a delivered chat for UNREAD purposes — you GOT a
+                // message and should see it (and the prompt to update) — but it is
+                // NOT a mention and NOT a reaction, so no mention/reaction logic runs.
                 let is_chat = matches!(
                     message.content,
-                    Content::Text(_) | Content::File(_) | Content::Mention { .. }
+                    Content::Text(_)
+                        | Content::File(_)
+                        | Content::Mention { .. }
+                        | Content::Unknown { .. }
                 );
                 // Distinguish a FRESH local send from a re-receive (catch-up of our
                 // own old message already in the log) so only fresh sends go grey.
@@ -2003,6 +2010,11 @@ struct Group {
 enum LineBody {
     Text(String, Vec<render::markdown::MentionTarget>),
     File(FileRef),
+    /// A message whose CONTENT this build does not understand (a
+    /// [`Content::Unknown`] placeholder from the cross-version framed path — Compat-M2,
+    /// DEFERRED.md #93). Rendered as a muted "unsupported message — update" line,
+    /// still attributed to its author so you see WHO sent it and know to update.
+    Unsupported,
 }
 
 /// One rendered message line, plus the state the feed needs to style it and (for a
@@ -2324,6 +2336,9 @@ fn MsgLine(
                 LineBody::Text(text, mentions) => rsx! { render::Markdown { text, mentions } },
                 LineBody::File(file) => rsx! {
                     FileAttachment { channel: channel.clone(), id: id.clone(), file }
+                },
+                LineBody::Unsupported => rsx! {
+                    span { class: "msg-unsupported", "Unsupported message — update Harmony to view" }
                 },
             }
             match send {
@@ -4377,6 +4392,10 @@ fn build_feed(
                     .collect();
                 LineBody::Text(text.clone(), targets)
             }
+            // A content kind this build does not understand (a future message type,
+            // decoded to the placeholder on the cross-version framed path): render a
+            // muted "unsupported message" line, still attributed to its author.
+            Content::Unknown { .. } => LineBody::Unsupported,
             // Handled above; keep the match total without re-emitting.
             Content::Call(_) | Content::Reaction(_) => continue,
         };
@@ -4526,6 +4545,7 @@ mod tests {
                 Content::Mention { text, .. } => text.as_str(),
                 Content::Call(_) => "<call>",
                 Content::Reaction(_) => "<reaction>",
+                Content::Unknown { .. } => "<unsupported>",
             })
             .collect()
     }

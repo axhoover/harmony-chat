@@ -377,6 +377,138 @@ fn unknown_app_kind_is_skipped_then_recovers() {
     );
 }
 
+/// Cross-version graceful PLACEHOLDER (Compat-M2; DEFERRED.md #93): a framed
+/// `KIND_CHAT_EXT` frame carrying an inner content kind THIS build does not
+/// understand does NOT vanish — it reconstructs as a `Content::Unknown` placeholder
+/// with its REAL header, is STORED in order, SURFACED as a `MessageReceived`, and
+/// FORWARDED (the original ciphertext) so a peer catching up later still receives it.
+#[test]
+fn framed_unknown_content_becomes_placeholder_and_forwards() {
+    let ch = channel();
+    let mut a = node("alice");
+    let mut b = node("bob");
+    let mut carol = node("carol");
+    found_and_add(&mut a, &mut b, &ch, 1_000); // A, B at epoch 1
+
+    // Add C as a member that can later catch up; all three end at epoch 2.
+    let kp_c = first_key_package(&carol.engine.publish_key_package(&ch).expect("kp c"));
+    let add_c = a.engine.add_member(&ch, &kp_c, 2_000).expect("add c");
+    deliver_all(&add_c, &mut b, &a.id, 2_000);
+    let finalized = a.engine.tick(4_000).expect("tick");
+    let welcome = first_welcome(&finalized);
+    carol
+        .engine
+        .join_from_welcome(&ch, &welcome, 4_000)
+        .expect("c joins");
+    assert_eq!(a.engine.epoch(&ch), Some(2));
+    assert_eq!(carol.engine.epoch(&ch), Some(2));
+
+    // A (acting as a FUTURE build) mints a framed message with an unknown inner
+    // content kind (77). The header is authored by A so the author==MLS-sender
+    // binding holds; its `content` is ignored (the framed body replaces it).
+    let header = Message {
+        id: MessageId([0x5a; 32]),
+        channel: ch.clone(),
+        author: a.id.clone(),
+        time: harmony_core_types::SendTime {
+            logical: 7,
+            wall_clock_ms: 8_000,
+        },
+        content: Content::Text(String::new()),
+        lifetime_ms: None,
+    };
+    let framed = a
+        .engine
+        .encrypt_framed_content_for_test(&header, 77, vec![1, 2, 3, 4])
+        .expect("mint framed");
+
+    // B receives it (C is "offline" and misses it).
+    let got = deliver_all(&one(framed), &mut b, &a.id, 8_000);
+    let surfaced = got
+        .events
+        .iter()
+        .find_map(|e| match e {
+            EngineEvent::MessageReceived(m) => Some(m),
+            _ => None,
+        })
+        .expect("a MessageReceived for the placeholder");
+    // The real header survived; the unsupported content folded to the placeholder.
+    assert_eq!(surfaced.id, header.id);
+    assert_eq!(surfaced.author, a.id);
+    assert!(
+        matches!(&surfaced.content, Content::Unknown { kind, raw } if *kind == 77 && raw == &[1, 2, 3, 4]),
+        "unsupported framed content surfaces as the placeholder"
+    );
+    assert!(
+        !got.events.iter().any(is_dropped),
+        "a placeholder is NOT a Dropped (the frame is authentic, just unsupported)"
+    );
+    assert!(
+        b.engine
+            .history(&ch)
+            .expect("history")
+            .iter()
+            .any(|m| m.id == header.id && matches!(m.content, Content::Unknown { .. })),
+        "the placeholder is stored in B's log"
+    );
+
+    // C returns and catches up from B: the placeholder was FORWARDED (B relay-observed
+    // the original ciphertext), so C reconstructs the SAME placeholder.
+    let request = carol
+        .engine
+        .request_catch_up(&ch)
+        .expect("catch-up request");
+    let batch = deliver_all(&request, &mut b, &carol.id, 9_000);
+    deliver_all(&batch, &mut carol, &b.id, 9_000);
+    assert!(
+        carol
+            .engine
+            .history(&ch)
+            .expect("history")
+            .iter()
+            .any(|m| m.id == header.id
+                && matches!(&m.content, Content::Unknown { kind, raw } if *kind == 77 && raw == &[1, 2, 3, 4])),
+        "the placeholder forwarded to a catching-up peer"
+    );
+}
+
+/// The author==MLS-sender binding rides the framed `KIND_CHAT_EXT` HEADER exactly as
+/// it does the legacy path: a framed frame whose header author != the authenticated
+/// sender is DROPPED (not stored, not surfaced) — a framed message cannot impersonate.
+#[test]
+fn framed_frame_with_forged_author_is_dropped() {
+    let ch = channel();
+    let mut a = node("alice");
+    let mut b = node("bob");
+    found_and_add(&mut a, &mut b, &ch, 1_000);
+
+    // A mints a framed frame whose header falsely claims B as the author.
+    let header = Message {
+        id: MessageId([0x11; 32]),
+        channel: ch.clone(),
+        author: b.id.clone(), // forged
+        time: harmony_core_types::SendTime {
+            logical: 3,
+            wall_clock_ms: 5_000,
+        },
+        content: Content::Text(String::new()),
+        lifetime_ms: None,
+    };
+    let framed = a
+        .engine
+        .encrypt_framed_content_for_test(&header, 55, vec![9, 9])
+        .expect("mint framed");
+    let out = deliver_all(&one(framed), &mut b, &a.id, 5_000);
+    assert!(
+        out.events.iter().any(is_dropped),
+        "a forged framed author is dropped"
+    );
+    assert!(
+        b.engine.history(&ch).expect("history").is_empty(),
+        "the forgery never reached the durable log"
+    );
+}
+
 /// A reaction ([`Content::Reaction`]) rides the SAME rail as chat: A's `send_reaction`
 /// carries its target/emoji/op to B with the MLS-verified author, and a frame whose
 /// self-declared author != MLS sender is dropped (the sender binding is

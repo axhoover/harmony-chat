@@ -356,6 +356,12 @@ pub enum EngineError {
     Wire(#[from] WireError),
     #[error("message serialization error: {0}")]
     Serialization(String),
+    #[error(
+        "refused to wire-send a decode-only Content::Unknown (framed content kind {0}); \
+         it is a LOCAL placeholder produced when decoding an unsupported framed message, \
+         never re-transmitted"
+    )]
+    UnsendableContent(u32),
     #[error("invalid profile: {0}")]
     InvalidProfile(String),
     #[error("invalid file: {0}")]

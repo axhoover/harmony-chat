@@ -48,11 +48,27 @@ pub enum Content {
     /// Remove removes; the last op per key wins) with NO conflict resolution. See
     /// [`Reaction`].
     Reaction(Reaction),
+    /// A placeholder for a framed content kind this build does NOT understand —
+    /// produced ONLY LOCALLY when DECODING an unsupported `KIND_CHAT_EXT` wire message
+    /// (Compat-M2 cross-version framing; DEFERRED.md #93), so a future message TYPE
+    /// renders as a visible "unsupported message" line instead of vanishing. `kind` is
+    /// the unknown framed `content_kind`; `raw` is its undecoded postcard body, kept so
+    /// the placeholder persists in causal order (it is storable like any `Content`).
+    ///
+    /// NEVER constructed on the send path and NEVER written to the wire: `harmony-engine`
+    /// refuses to encode it. A peer reconstructs it from the framed wire form's stable
+    /// header (id/author/time/lifetime survive intact), so it keeps its real identity and
+    /// the author==MLS-sender binding.
+    Unknown {
+        kind: u32,
+        raw: Vec<u8>,
+    },
 }
 
 // NOTE: the `Content` variant ORDER is FROZEN: each postcard variant index is part
 // of the content-addressed [`MessageId`] and of stored rows, so `Text`=0 / `File`=1
-// / `Call`=2 / `Mention`=3 / `Reaction`=4 can never be renumbered. Append new variants only.
+// / `Call`=2 / `Mention`=3 / `Reaction`=4 / `Unknown`=5 can never be renumbered.
+// Append new variants only.
 
 /// An abstract reference to an emoji in a [`Reaction`]. The glyph itself is the
 /// canonical aggregation key, so reactions key off `EmojiRef`, not a raw `String`.

@@ -1719,6 +1719,43 @@ where
         self.encrypt_plaintext_for_test(channel, &plaintext)
     }
 
+    /// Test-only: mint a live frame on the FRAMED chat-extension path
+    /// (`KIND_CHAT_EXT`; Compat-M2) with a synthetic `content_kind` + `content_body`,
+    /// MLS-authenticated as us. The ONLY way a test can forge a framed unknown-content
+    /// frame to exercise the receiver's [`Content::Unknown`] placeholder (the framed
+    /// wire form is private to this module). `header`'s id/channel/author/time/lifetime
+    /// ride the wire verbatim (its `content` is IGNORED — the framed body replaces it),
+    /// so a test can assert the header round-trips intact. The frame is encrypted on
+    /// `header.channel`. `#[doc(hidden)]`; production never calls it.
+    #[doc(hidden)]
+    pub fn encrypt_framed_content_for_test(
+        &mut self,
+        header: &Message,
+        content_kind: u32,
+        content_body: Vec<u8>,
+    ) -> Result<Outbound, EngineError> {
+        let wire = WireMessage {
+            id: header.id.clone(),
+            channel: header.channel.clone(),
+            author: header.author.clone(),
+            time: header.time,
+            lifetime_ms: header.lifetime_ms,
+            content_kind,
+            content_body,
+        };
+        let body =
+            postcard::to_allocvec(&wire).map_err(|e| EngineError::Serialization(e.to_string()))?;
+        let frame = postcard::to_allocvec(&AppEnvelope {
+            kind: KIND_CHAT_EXT,
+            body,
+        })
+        .map_err(|e| EngineError::Serialization(e.to_string()))?;
+        let mut plaintext = Vec::with_capacity(1 + frame.len());
+        plaintext.push(APP_PAYLOAD_V2);
+        plaintext.extend_from_slice(&frame);
+        self.encrypt_plaintext_for_test(&header.channel, &plaintext)
+    }
+
     /// Shared test-only helper: MLS-encrypt raw app-frame `plaintext` as us into a
     /// live broadcast [`Outbound`] on `channel`.
     fn encrypt_plaintext_for_test(
@@ -2692,6 +2729,39 @@ struct AppEnvelope {
     body: Vec<u8>,
 }
 
+/// The FRAMED wire form of a chat [`Message`] for the cross-version EXTENSION path
+/// (`KIND_CHAT_EXT`; Compat-M2, DEFERRED.md #93). It splits the message's STABLE
+/// HEADER from a LENGTH-DELIMITED `content_body`, where the legacy `KIND_CHAT` body
+/// (`postcard(Message)`) is all-or-nothing: a peer that does not recognise
+/// `content_kind` walks PAST the body (postcard's `Vec<u8>` length prefix does the
+/// skip) and rebuilds the message with [`Content::Unknown`] — a visible "unsupported
+/// message" placeholder rather than a silent drop.
+///
+/// The header (`id`/`channel`/`author`/`time`/`lifetime_ms`) carries exactly the
+/// non-content [`Message`] fields and decodes even when the content does not, so the
+/// reconstructed message keeps its REAL content-addressed id, author, time, and
+/// lifetime (no `MessageId` recompute — the receive path never re-hashes) and the
+/// author==MLS-sender binding still holds. Append fields to the END only, like any
+/// versioned wire struct (the new-info-rides-a-new-kind rule still governs the OUTER
+/// envelope).
+///
+/// In Compat-M2 nothing is ENCODED onto this path; a FUTURE top-level `Content`
+/// variant routes its send here and adds a `content_kind` arm to
+/// [`decode_framed_content`].
+#[derive(Debug, Serialize, Deserialize)]
+struct WireMessage {
+    id: MessageId,
+    channel: ChannelId,
+    author: IdentityId,
+    time: SendTime,
+    lifetime_ms: Option<u64>,
+    /// Append-only framed-content discriminant (see [`decode_framed_content`]).
+    content_kind: u32,
+    /// The postcard body of the inner `Content`, length-delimited so an unknown
+    /// `content_kind` is skippable.
+    content_body: Vec<u8>,
+}
+
 /// On-wire format tag for the app-frame payload encoding. The leading byte is the
 /// HARD version boundary: an unknown byte is a typed error (a peer speaking a
 /// framing we cannot length-parse, so we cannot safely skip within it). Within a
@@ -2705,6 +2775,13 @@ const APP_PAYLOAD_V2: u8 = 2; // current: `[V2] ‖ postcard(AppEnvelope{kind, b
 const KIND_CHAT: u32 = 0; // body = postcard(Message)
 const KIND_PROFILE: u32 = 1; // body = postcard(ProfileRecord)
 const KIND_PRESENCE: u32 = 2; // body = postcard(PresenceBeat)
+/// The FRAMED chat-extension path (Compat-M2; DEFERRED.md #93). body =
+/// postcard([`WireMessage`]) — a chat `Message` whose CONTENT is length-delimited, so
+/// a future top-level `Content` variant degrades to a [`Content::Unknown`] placeholder
+/// on an older peer instead of dropping. The CURRENT content set still rides
+/// `KIND_CHAT` (no regression); NOTHING is emitted on this kind in M2 (the machinery
+/// ships before any new variant uses it, exactly as `KIND_CHAT` etc. shipped in M1).
+const KIND_CHAT_EXT: u32 = 3;
 
 /// Canonical wire encoding of an [`AppPayload`] (the plaintext that is encrypted
 /// into an app frame): `[APP_PAYLOAD_V2] ‖ postcard(AppEnvelope{ kind, body })`,
@@ -2712,7 +2789,16 @@ const KIND_PRESENCE: u32 = 2; // body = postcard(PresenceBeat)
 /// always EMIT V2; the V1 flat form is only READ (see [`decode_payload`]).
 fn encode_payload(payload: &AppPayload) -> Result<Vec<u8>, EngineError> {
     let (kind, body) = match payload {
-        AppPayload::Chat(message) => (KIND_CHAT, postcard::to_allocvec(message)),
+        AppPayload::Chat(message) => {
+            // `Content::Unknown` is a DECODE-ONLY placeholder (produced locally when
+            // we meet an unsupported framed content kind); it must NEVER go on the
+            // wire — re-emitting its raw bytes under `KIND_CHAT` would corrupt the
+            // content-addressed id and defeat the placeholder contract.
+            if let Content::Unknown { kind, .. } = &message.content {
+                return Err(EngineError::UnsendableContent(*kind));
+            }
+            (KIND_CHAT, postcard::to_allocvec(message))
+        }
         AppPayload::Profile(record) => (KIND_PROFILE, postcard::to_allocvec(record)),
         AppPayload::Presence(beat) => (KIND_PRESENCE, postcard::to_allocvec(beat)),
     };
@@ -2762,11 +2848,56 @@ fn decode_envelope(envelope: &AppEnvelope) -> Result<Option<AppPayload>, EngineE
         KIND_CHAT => AppPayload::Chat(decode_body(&envelope.body)?),
         KIND_PROFILE => AppPayload::Profile(decode_body(&envelope.body)?),
         KIND_PRESENCE => AppPayload::Presence(decode_body(&envelope.body)?),
+        // The framed chat-extension path (Compat-M2). A MALFORMED `WireMessage` is a
+        // typed error like any known kind's bad body; but an unknown (or undecodable)
+        // INNER `content_kind` degrades to a `Content::Unknown` placeholder, NOT an
+        // error — that graceful degrade is the headline. The reconstructed message
+        // then flows through the SAME `process_live` Chat arm as any chat (author
+        // binding, store-append in order, relay-forward of the original ciphertext).
+        KIND_CHAT_EXT => {
+            let wire: WireMessage = decode_body(&envelope.body)?;
+            let content = decode_framed_content(wire.content_kind, wire.content_body);
+            AppPayload::Chat(Message {
+                id: wire.id,
+                channel: wire.channel,
+                author: wire.author,
+                time: wire.time,
+                content,
+                lifetime_ms: wire.lifetime_ms,
+            })
+        }
         // Understood-but-unsupported: a NEWER peer's kind we cannot interpret.
         // Skip it (graceful degrade) rather than dropping the whole frame.
         _ => return Ok(None),
     };
     Ok(Some(payload))
+}
+
+/// Map a framed `content_kind` + its length-delimited `content_body` (from a
+/// `KIND_CHAT_EXT` [`WireMessage`]) to a [`Content`]. This is the append-only
+/// FRAMED-content registry — and it is EMPTY in Compat-M2: the current content set
+/// rides the legacy `KIND_CHAT` path, so every `content_kind` is unknown here and
+/// folds to the [`Content::Unknown`] placeholder.
+///
+/// A FUTURE top-level `Content` variant adds an arm that postcard-decodes
+/// `content_body` into that variant; a body that FAILS to decode for a KNOWN kind
+/// ALSO folds to `Content::Unknown` (every undecodable framed content becomes the
+/// placeholder, never an error). `content_body` is consumed by value so the
+/// placeholder retains the exact raw bytes (storable, persists in order).
+fn decode_framed_content(content_kind: u32, content_body: Vec<u8>) -> Content {
+    // Kept as a `match` (the append-only registry shape) though it has only the
+    // catch-all in M2 — a FUTURE `content_kind` arm slots in WITHOUT restructuring:
+    //     KIND_CONTENT_POLL => match decode_body::<Poll>(&content_body) {
+    //         Ok(poll) => Content::Poll(poll),
+    //         Err(_) => Content::Unknown { kind: content_kind, raw: content_body },
+    //     },
+    #[allow(clippy::match_single_binding)]
+    match content_kind {
+        _ => Content::Unknown {
+            kind: content_kind,
+            raw: content_body,
+        },
+    }
 }
 
 /// Postcard-decode an envelope `body` into a known inner type; a malformed body is
@@ -2937,6 +3068,133 @@ mod payload_codec_tests {
         assert!(matches!(
             decode_payload(&[]),
             Err(EngineError::Serialization(_))
+        ));
+    }
+
+    // === Compat-M2: the framed chat-extension path (KIND_CHAT_EXT). ===
+
+    /// Hand-frame a `KIND_CHAT_EXT` plaintext from `header` + a synthetic
+    /// `content_kind`/`content_body` (the wire side of `encrypt_framed_content_for_test`,
+    /// without the MLS layer), so the pure codec can be exercised in-crate.
+    fn framed_plaintext(header: &Message, content_kind: u32, content_body: Vec<u8>) -> Vec<u8> {
+        let wire = WireMessage {
+            id: header.id.clone(),
+            channel: header.channel.clone(),
+            author: header.author.clone(),
+            time: header.time,
+            lifetime_ms: header.lifetime_ms,
+            content_kind,
+            content_body,
+        };
+        let body = postcard::to_allocvec(&wire).expect("encode wire message");
+        let frame = postcard::to_allocvec(&AppEnvelope {
+            kind: KIND_CHAT_EXT,
+            body,
+        })
+        .expect("encode envelope");
+        let mut bytes = vec![APP_PAYLOAD_V2];
+        bytes.extend_from_slice(&frame);
+        bytes
+    }
+
+    /// A framed frame whose INNER `content_kind` is unknown decodes to a
+    /// `Content::Unknown` placeholder (NOT an error, NOT a skip), and the STABLE
+    /// header (id/channel/author/time/lifetime) round-trips intact — so the message
+    /// keeps its real identity and the author-binding can still be checked.
+    #[test]
+    fn framed_unknown_content_decodes_to_placeholder_with_header_intact() {
+        let header = Message {
+            lifetime_ms: Some(60_000),
+            ..sample_message()
+        };
+        let body = vec![0xca, 0xfe, 0xba, 0xbe];
+        let bytes = framed_plaintext(&header, 99, body.clone());
+        match decode_payload(&bytes).expect("decode framed") {
+            Some(AppPayload::Chat(m)) => {
+                // Header survived verbatim (no MessageId recompute on the receive path).
+                assert_eq!(m.id, header.id);
+                assert_eq!(m.channel, header.channel);
+                assert_eq!(m.author, header.author);
+                assert_eq!(m.time, header.time);
+                assert_eq!(m.lifetime_ms, header.lifetime_ms);
+                // Unsupported content folded to the placeholder, retaining raw bytes.
+                assert!(matches!(
+                    m.content,
+                    Content::Unknown { kind, raw } if kind == 99 && raw == body
+                ));
+            }
+            other => panic!("expected Some(Chat) with Unknown content, got {other:?}"),
+        }
+    }
+
+    /// A MALFORMED `WireMessage` body for `KIND_CHAT_EXT` (vs an unknown INNER kind)
+    /// is a typed error — the envelope frame layer is still all-or-nothing; only the
+    /// length-delimited INNER content degrades gracefully.
+    #[test]
+    fn framed_garbage_wire_message_is_typed_error() {
+        let frame = postcard::to_allocvec(&AppEnvelope {
+            kind: KIND_CHAT_EXT,
+            body: vec![0xff, 0xff, 0xff],
+        })
+        .expect("encode envelope");
+        let mut bytes = vec![APP_PAYLOAD_V2];
+        bytes.extend_from_slice(&frame);
+        assert!(matches!(
+            decode_payload(&bytes),
+            Err(EngineError::Serialization(_))
+        ));
+    }
+
+    /// No regression: the CURRENT content set still rides the LEGACY `KIND_CHAT` path
+    /// (so a Compat-M1 peer interops), and decodes to its TYPED `Content` — never the
+    /// framed path, never `Content::Unknown`.
+    #[test]
+    fn current_content_rides_legacy_kind_chat() {
+        let cases = [
+            Content::Text("hi".to_string()),
+            Content::Mention {
+                text: "hey @bob".to_string(),
+                mentions: vec![IdentityId([4u8; 32])],
+            },
+            Content::Reaction(Reaction {
+                target: MessageId([1u8; 32]),
+                emoji: EmojiRef::Unicode("👍".to_string()),
+                op: ReactionOp::Add,
+            }),
+        ];
+        for content in cases {
+            let message = Message {
+                content: content.clone(),
+                ..sample_message()
+            };
+            let bytes = encode_payload(&AppPayload::Chat(message)).expect("encode");
+            // The wire KIND is the legacy chat kind (peek past the V2 version byte).
+            let envelope: AppEnvelope = postcard::from_bytes(&bytes[1..]).expect("envelope");
+            assert_eq!(envelope.kind, KIND_CHAT, "current content rides KIND_CHAT");
+            match decode_payload(&bytes).expect("decode") {
+                Some(AppPayload::Chat(m)) => assert!(
+                    !matches!(m.content, Content::Unknown { .. }),
+                    "a known content never decodes to the placeholder"
+                ),
+                other => panic!("expected Some(Chat), got {other:?}"),
+            }
+        }
+    }
+
+    /// `encode_payload` REFUSES to wire-send a `Content::Unknown` (it is a decode-only
+    /// placeholder) — a typed error, never silent re-transmission of raw bytes.
+    #[test]
+    fn unknown_content_is_unsendable() {
+        let message = Message {
+            content: Content::Unknown {
+                kind: 42,
+                raw: vec![0x01, 0x02],
+            },
+            ..sample_message()
+        };
+        assert!(matches!(
+            encode_payload(&AppPayload::Chat(message)),
+            Err(EngineError::UnsendableContent(42))
         ));
     }
 }
