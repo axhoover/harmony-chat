@@ -184,11 +184,15 @@ pub(crate) struct Ui {
     /// Share/Stop toggle in the call controls. A local marker mirroring
     /// `RunnerHandle::start_screen_share`/`stop_screen_share`.
     pub(crate) sharing: Signal<HashSet<ChannelId>>,
-    /// Per-channel, per-sender LAST-FRAME wall-clock ms for inbound screen shares. A
-    /// sender present here (and recent) is rendering a `<video>` tile; the event pump
-    /// inserts/refreshes on each `ScreenFrame` and a periodic prune drops senders idle
-    /// past the timeout (an implicit "stopped sharing"), as does roster removal.
-    pub(crate) screen_sharers: Signal<HashMap<ChannelId, HashMap<IdentityId, u64>>>,
+    /// Per-channel SET of identities currently screen-sharing (rendering a `<video>` tile).
+    /// READ by [`CallView`]; written ONLY when the set changes (a sharer added on its first
+    /// frame, removed by the idle prune / roster removal). Kept separate from the per-frame
+    /// timestamps below so an inbound frame (~12/s) does NOT re-render the call view.
+    pub(crate) screen_sharers: Signal<HashMap<ChannelId, HashSet<IdentityId>>>,
+    /// Per-channel, per-sender LAST-FRAME wall-clock ms — refreshed on every `ScreenFrame`
+    /// and read only by the idle-prune task (via `peek`). NOTHING renders from this, so the
+    /// per-frame write triggers no re-render (which would otherwise churn the `<video>`).
+    pub(crate) screen_last_seen: Signal<HashMap<ChannelId, HashMap<IdentityId, u64>>>,
     /// The (channel, sharer) currently EXPANDED into the theater view (milestone
     /// screen-share): one share blown up large with the other participant tiles hidden
     /// (Discord-style — when watching a screen you don't need the other faces). `None` =

@@ -166,12 +166,31 @@ pub(crate) const SCREEN_MANAGER_JS: &str = r#"
       try {
         const sb = ms.addSourceBuffer(MIME);
         try { sb.mode = "sequence"; } catch (e) {}
-        sb.addEventListener("updateend", () => pump(st));
+        sb.addEventListener("updateend", () => { syncLive(st); pump(st); });
         st.sb = sb;
         pump(st);
       } catch (e) {}
     });
     return st;
+  }
+
+  // Keep the playhead near the LIVE edge and bound the buffer. A live screen share should
+  // show the newest frame; if the playhead drifts behind (bursty capture + fixed per-frame
+  // durations), jump it forward, and evict the now-played buffer so memory + latency stay low.
+  function syncLive(st) {
+    try {
+      const sb = st.sb, el = st.el, b = sb.buffered;
+      if (!b.length) return;
+      const end = b.end(b.length - 1);
+      if (end - el.currentTime > 0.4) el.currentTime = Math.max(0, end - 0.05);
+      // Evict already-played buffer (bound memory/latency). Guarded so it only fires when
+      // there is actually old buffer to drop — a no-op remove still triggers updateend and
+      // would otherwise loop.
+      const cutoff = el.currentTime - 1.5;
+      if (!sb.updating && cutoff > 0 && b.start(0) + 0.05 < cutoff) {
+        try { sb.remove(0, cutoff); } catch (e) {}
+      }
+    } catch (e) {}
   }
 
   function pump(st) {

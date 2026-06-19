@@ -225,6 +225,7 @@ pub(crate) async fn end_call(mut ui: Ui, channel: &ChannelId) {
     // The runner stops any screen share on end_call; clear the local markers too.
     ui.sharing.write().remove(channel);
     ui.screen_sharers.write().remove(channel);
+    ui.screen_last_seen.write().remove(channel);
     if ui.focused_share.peek().as_ref().map(|(c, _)| c) == Some(channel) {
         ui.focused_share.set(None);
     }

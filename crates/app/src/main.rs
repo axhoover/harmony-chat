@@ -161,6 +161,7 @@ fn App() -> Element {
         self_test: use_signal(|| false),
         sharing: use_signal(HashSet::new),
         screen_sharers: use_signal(HashMap::new),
+        screen_last_seen: use_signal(HashMap::new),
         focused_share: use_signal(|| None),
     };
     use_context_provider(|| ui);
@@ -405,27 +406,31 @@ async fn wipe_data_dir() -> Result<(), String> {
 /// then folds each live [`EngineEvent`] into signals forever.
 async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
     // Idle-prune inbound screen sharers: a sender whose frames stop (they pressed Stop, or
-    // their connection lapsed) is dropped from `screen_sharers` after the timeout, hiding
-    // its <video> tile. Cheap: only writes the signal when a stale entry actually exists,
-    // so a quiet call does not re-render every tick. (Implicit-stop; explicit start/stop
-    // signaling is a deferred refinement — see the report.)
+    // their connection lapsed) is dropped after the timeout, hiding its <video> tile. Reads
+    // the per-frame `screen_last_seen` (which nothing renders from) and, only when something
+    // actually went stale, updates the rendered `screen_sharers` SET — so a steady share does
+    // NOT re-render the call view. (Implicit-stop; explicit start/stop is deferred.)
     spawn(async move {
         loop {
             tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
             let now = screen::now_ms();
-            let stale = ui.screen_sharers.peek().values().any(|senders| {
-                senders
-                    .values()
-                    .any(|&last| now.saturating_sub(last) >= screen::SCREEN_IDLE_TIMEOUT_MS)
-            });
-            if stale {
-                let mut map = ui.screen_sharers.write();
-                for senders in map.values_mut() {
+            // Prune the (non-rendered) last-seen map; collect who is still live per channel.
+            let mut live: HashMap<ChannelId, HashSet<IdentityId>> = HashMap::new();
+            {
+                let mut seen = ui.screen_last_seen.write();
+                for (channel, senders) in seen.iter_mut() {
                     senders.retain(|_, &mut last| {
                         now.saturating_sub(last) < screen::SCREEN_IDLE_TIMEOUT_MS
                     });
+                    if !senders.is_empty() {
+                        live.insert(channel.clone(), senders.keys().cloned().collect());
+                    }
                 }
-                map.retain(|_, senders| !senders.is_empty());
+                seen.retain(|_, senders| !senders.is_empty());
+            }
+            // Update the rendered SET only if it actually differs (avoid a needless re-render).
+            if *ui.screen_sharers.peek() != live {
+                ui.screen_sharers.set(live);
             }
         }
     });
@@ -593,6 +598,7 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 ui.speaking.write().remove(&channel);
                 ui.sharing.write().remove(&channel);
                 ui.screen_sharers.write().remove(&channel);
+                ui.screen_last_seen.write().remove(&channel);
                 if ui.focused_share.peek().as_ref().map(|(c, _)| c) == Some(&channel) {
                     ui.focused_share.set(None);
                 }
@@ -681,6 +687,13 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                     map.retain(|_, set| !set.is_empty());
                     // An offline peer can no longer be screen-sharing either — hide its
                     // <video> immediately rather than wait for the idle prune.
+                    {
+                        let mut seen = ui.screen_last_seen.write();
+                        for senders in seen.values_mut() {
+                            senders.remove(&identity);
+                        }
+                        seen.retain(|_, senders| !senders.is_empty());
+                    }
                     let mut sharers = ui.screen_sharers.write();
                     for senders in sharers.values_mut() {
                         senders.remove(&identity);
@@ -756,11 +769,26 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 if n == 0 || n.is_multiple_of(60) {
                     tracing::info!(frame = n, is_self, bytes = len, %hex, "screen frame -> webview");
                 }
-                ui.screen_sharers
+                // Refresh the (non-rendered) last-seen timestamp every frame; add to the
+                // rendered SET only on the FIRST frame from this sender (so steady frames
+                // don't re-render the call view and churn the <video>).
+                ui.screen_last_seen
                     .write()
-                    .entry(channel)
+                    .entry(channel.clone())
                     .or_default()
-                    .insert(sender, screen::now_ms());
+                    .insert(sender.clone(), screen::now_ms());
+                let already = ui
+                    .screen_sharers
+                    .peek()
+                    .get(&channel)
+                    .is_some_and(|s| s.contains(&sender));
+                if !already {
+                    ui.screen_sharers
+                        .write()
+                        .entry(channel)
+                        .or_default()
+                        .insert(sender);
+                }
                 let js = format!("window.harmonyScreen&&window.harmonyScreen.push('{hex}',{id})");
                 // Await INLINE (do NOT `spawn`): the pump processes events in order, and
                 // awaiting here keeps the per-frame pushes ORDERED into the webview. Spawning
@@ -1444,6 +1472,8 @@ fn Participant(
                             autoplay: true,
                             muted: true,
                             playsinline: true,
+                            title: "Double-click for fullscreen",
+                            onclick: move |e| e.stop_propagation(),
                         }
                     } else {
                         AvatarCircle { color: color.clone(), initial, avatar }
@@ -1494,12 +1524,16 @@ fn Participant(
                 if sharing {
                     // Screen-share surface: the JS Media Source manager attaches a
                     // MediaSource here (by id) and appends inbound fMP4 segments.
+                    // `stop_propagation` so clicking the video doesn't open the volume menu —
+                    // which would otherwise swallow the double-click that goes fullscreen.
                     video {
                         class: "participant-screen",
                         id: "harmony-screen-{screen_hex}",
                         autoplay: true,
                         muted: true,
                         playsinline: true,
+                        title: "Double-click for fullscreen",
+                        onclick: move |e| e.stop_propagation(),
                     }
                     // Expand/minimize into the theater view (double-click the video for true
                     // OS fullscreen). `stop_propagation` so it doesn't open the volume menu.
@@ -1680,7 +1714,7 @@ fn CallView(channel: ChannelId) -> Element {
         .screen_sharers
         .read()
         .get(&channel)
-        .map(|m| m.keys().cloned().collect::<HashSet<_>>())
+        .cloned()
         .unwrap_or_default();
     // The expanded (theater) sharer for THIS channel, if still actively sharing. A stale
     // focus (sharer stopped / left) self-corrects to the normal grid.
