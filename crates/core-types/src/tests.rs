@@ -92,6 +92,40 @@ fn avatar_extends_signing_input_only_when_present() {
     assert_ne!(some.signing_bytes(), none_bytes);
 }
 
+/// #25 (DEFERRED.md): the profile signing input is domain-separated AT OFFSET 0
+/// from BOTH the MLS `SignContent` space and the attestation domain, so the shared
+/// long-term Ed25519 key cannot be cross-protocol-confused. Regression guard on the
+/// load-bearing prefixes; the full argument is on `ProfileRecord::signing_bytes`.
+#[test]
+fn profile_signing_domain_separation() {
+    const PROFILE_DOMAIN: &[u8] = b"harmony-profile-record:v1";
+    // openmls 0.8.1 LABEL_PREFIX (RFC 9420 §5.1.2: SignContent label = "MLS 1.0 " + Label).
+    const MLS_LABEL_PREFIX: &[u8] = b"MLS 1.0 ";
+    // Mirrors harmony_attestation::ATTEST_DOMAIN (hard-coded to keep core-types dep-free;
+    // if either domain string ever changes, revisit this guard + the signing_bytes proof).
+    const ATTEST_DOMAIN: &[u8] = b"harmony-endpoint-attestation-v1";
+
+    let bytes = record().signing_bytes();
+
+    // (1) Domain-tagged at offset 0.
+    assert!(bytes.starts_with(PROFILE_DOMAIN));
+
+    // (2) vs MLS: an MLS-signed string begins with a short (<= 0x3F) length-prefix
+    //     then "MLS 1.0 ". This begins with 'h' (0x68 > 0x3F) and the raw domain,
+    //     so no MLS SignContent serialization can equal it.
+    assert_eq!(bytes[0], b'h');
+    assert!(bytes[0] > 0x3F);
+    assert!(!bytes[1..].starts_with(MLS_LABEL_PREFIX));
+    assert!(!PROFILE_DOMAIN
+        .windows(MLS_LABEL_PREFIX.len())
+        .any(|w| w == MLS_LABEL_PREFIX));
+
+    // (3) vs attestation: distinct domains, neither a prefix of the other.
+    assert_ne!(PROFILE_DOMAIN, ATTEST_DOMAIN);
+    assert!(!PROFILE_DOMAIN.starts_with(ATTEST_DOMAIN));
+    assert!(!ATTEST_DOMAIN.starts_with(PROFILE_DOMAIN));
+}
+
 #[test]
 fn signing_input_changes_with_every_signable_field() {
     let base = record().signing_bytes();

@@ -176,10 +176,18 @@ the cleartext-epoch trust boundary).
 
 ## Profile UI
 
-25. **Profile signing domain separation (do BEFORE the next record-version bump).**
-    `ProfileRecord::signing_bytes` is a hand-rolled prefix, and the same long-term key also signs
-    MLS `SignContent`. Migrate to explicit domain separation on the next version bump; in the
-    interim no collision is known but it's unproven — write the proof or the migration first.
+25. **PROOF WRITTEN (migration still deferred to the next record-version bump).** The
+    `ProfileRecord::signing_bytes` cross-protocol separation is now PROVEN + pinned, not just
+    asserted: a rigorous argument lives on `signing_bytes` (the `# Cross-protocol domain
+    separation` doc) + a `profile_signing_domain_separation` regression test. The output is
+    domain-tagged at OFFSET 0 by `b"harmony-profile-record:v1"` (first byte `0x68` `'h'` > `0x3F`,
+    no length prefix, no `"MLS 1.0 "`), so it is provably disjoint from MLS `SignContent`
+    (openmls 0.8.1 `LABEL_PREFIX = "MLS 1.0 "` after a short TLS/QUIC length prefix) and from the
+    attestation domain (`b"harmony-endpoint-attestation-v1"`, distinct + non-prefixing). The
+    same shared-key reasoning the attestation crate's `ATTEST_DOMAIN` doc uses. STILL DEFERRED:
+    migrating the hand-rolled prefix to a MORE explicit/structured scheme — done at the next
+    `ProfileRecord` version bump (changing the signing input now would invalidate every existing
+    signature = a cross-version break, exactly what the #93 compat work avoids).
 26. **Presence / online indicator in the profile card.** The card shows the cached profile + a
     transient "couldn't refresh" state, but no per-member online dot. Same work as items 17/19.
 27. **Replace the own-avatar re-serve shim with the durable blob store.** The runner persists OUR

@@ -170,6 +170,32 @@ impl ProfileRecord {
     /// field EXCEPT the signature, length-prefixed so no two distinct records can
     /// ever collide on the same byte string. Every peer encodes these identically,
     /// so a record signed on one machine verifies on every other and out of band.
+    ///
+    /// # Cross-protocol domain separation (DEFERRED.md #25)
+    /// The SAME long-term Ed25519 key signs THREE things — a profile record (these
+    /// bytes), an attestation challenge, and MLS `SignContent` — so a profile
+    /// signature must never be confusable with an MLS or attestation signature made
+    /// by the same key. Separation is anchored at OFFSET 0 by the fixed ASCII prefix
+    /// `b"harmony-profile-record:v1"`, which makes the three signing spaces disjoint:
+    /// - **vs MLS (RFC 9420 §5.1.2):** MLS signs `tls_serialize(SignContent { label,
+    ///   content })` where `label = "MLS 1.0 " + Label` (openmls 0.8.1
+    ///   `LABEL_PREFIX = "MLS 1.0 "`, the same constant the attestation crate's
+    ///   `ATTEST_DOMAIN` doc cites). Every MLS-signed byte string therefore begins
+    ///   with a short TLS/QUIC varint length prefix (`<= 0x3F` for openmls's short
+    ///   labels) immediately followed by the literal `"MLS 1.0 "`. This output begins
+    ///   with `0x68` (`'h'`) and the raw string `"harmony-profile-record:v1"` — no
+    ///   length prefix, no `"MLS 1.0 "` — so no MLS `SignContent` serialization can
+    ///   ever equal it (their first bytes already differ: `0x68 > 0x3F`).
+    /// - **vs attestation:** the attestation domain is `b"harmony-endpoint-attestation
+    ///   -v1"` (also a raw concatenation at offset 0); it is a distinct ASCII string
+    ///   and neither domain is a prefix of the other.
+    ///
+    /// This is the PROOF half of #25. The hand-rolled prefix is retained rather than
+    /// migrated to a more explicit scheme because changing this signing input would
+    /// invalidate every existing signature across versions (a cross-version break) —
+    /// so any such migration is deferred to the next `ProfileRecord` version bump,
+    /// where the format breaks anyway. The `profile_signing_domain_separation` test
+    /// pins the load-bearing prefixes.
     pub fn signing_bytes(&self) -> Vec<u8> {
         // Domain separator first, then fixed-width numerics and length-prefixed
         // strings. Mirrors the engine's content-addressing discipline.
