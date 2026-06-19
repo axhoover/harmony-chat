@@ -9,3 +9,5 @@ test.sh
 # Override a global ignore of *.lock (~/.gitignore_global) so it gets committed.
 !Cargo.lock
 THIRD-PARTY-LICENSES.html
+# Headless dispatch-runner logs (orchestration artifacts; see scripts/run-dispatch.sh).
+/.dispatch-runs
