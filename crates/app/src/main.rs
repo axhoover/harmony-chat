@@ -32,7 +32,7 @@ mod settings;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use dioxus::desktop::{use_asset_handler, Config, LogicalSize, WindowBuilder};
 use dioxus::prelude::*;
@@ -4200,17 +4200,30 @@ fn active_mention_query(draft: &str) -> Option<String> {
     Some(partial.to_string())
 }
 
-/// Filter `roster` to candidates whose display name starts with `query`
-/// (case-insensitive), capped at `cap`. An empty query lists everyone (capped).
+/// Filter `roster` to candidates whose display name CONTAINS `query`
+/// (case-insensitive, SUBSTRING), capped at `cap`. PREFIX matches are ranked
+/// before substring-only matches, with roster order preserved WITHIN each group.
+/// An empty query lists everyone (every name "starts with" `""`), capped. The
+/// roster is small, so a two-pass scan needs no precomputed index.
 fn filter_mention_candidates(
     roster: &[MentionCandidate],
     query: &str,
     cap: usize,
 ) -> Vec<MentionCandidate> {
     let q = query.to_lowercase();
-    roster
-        .iter()
-        .filter(|c| c.name.to_lowercase().starts_with(&q))
+    let mut prefix: Vec<&MentionCandidate> = Vec::new();
+    let mut substr: Vec<&MentionCandidate> = Vec::new();
+    for c in roster {
+        let name_lower = c.name.to_lowercase();
+        if name_lower.starts_with(&q) {
+            prefix.push(c);
+        } else if name_lower.contains(&q) {
+            substr.push(c);
+        }
+    }
+    prefix
+        .into_iter()
+        .chain(substr)
         .take(cap)
         .cloned()
         .collect()
@@ -4307,25 +4320,71 @@ fn active_emoji_query(draft: &str) -> Option<String> {
     Some(partial.to_string())
 }
 
-/// Emoji whose shortcode starts with `query` (case-insensitive), capped at `cap`,
-/// in the crate's stable `emojis::iter()` order (so PREFIX-ranked and
-/// deterministic). The matched shortcode labels the row; the glyph is what inserts.
+/// PRECOMPUTED `(shortcode_lowercased, glyph)` index over every emoji shortcode,
+/// built ONCE on first use. There are ~3700 emoji with several shortcodes each, so
+/// re-lowercasing them on every keystroke (the old path) was wasteful; this pays the
+/// lowercasing once. Order mirrors the crate's stable `emojis::iter()` →
+/// `shortcodes()` order, so matching off it stays deterministic.
+static EMOJI_INDEX: OnceLock<Vec<(String, String)>> = OnceLock::new();
+
+/// The lazily-built [`EMOJI_INDEX`].
+fn emoji_index() -> &'static [(String, String)] {
+    EMOJI_INDEX.get_or_init(|| {
+        emojis::iter()
+            .flat_map(|emoji| {
+                let glyph = emoji.as_str().to_string();
+                emoji
+                    .shortcodes()
+                    .map(move |s| (s.to_lowercase(), glyph.clone()))
+            })
+            .collect()
+    })
+}
+
+/// Emoji whose shortcode CONTAINS `query` (case-insensitive, SUBSTRING), capped at
+/// `cap`. PREFIX matches are ranked before substring-only ones; an emoji appears AT
+/// MOST ONCE even when several of its shortcodes match (DEDUPED by glyph), labelled
+/// by the first/best-ranked matching shortcode. Matches off the precomputed
+/// [`emoji_index`], so the per-keystroke cost is `contains` checks only — no
+/// re-lowercasing.
 fn filter_emoji_candidates(query: &str, cap: usize) -> Vec<EmojiCandidate> {
     let q = query.to_lowercase();
-    let mut out = Vec::new();
-    for emoji in emojis::iter() {
-        let Some(code) = emoji
-            .shortcodes()
-            .find(|s| s.to_lowercase().starts_with(&q))
-        else {
-            continue;
-        };
-        out.push(EmojiCandidate {
-            glyph: emoji.as_str().to_string(),
-            shortcode: code.to_string(),
-        });
+    let index = emoji_index();
+
+    // Pass 1 — prefix matches, deduped by glyph (the first matching shortcode in
+    // index order labels the row). Stop once `cap` of them are gathered.
+    let mut out: Vec<EmojiCandidate> = Vec::new();
+    let mut prefix_glyphs: HashSet<&str> = HashSet::new();
+    for (code, glyph) in index {
         if out.len() >= cap {
             break;
+        }
+        if code.starts_with(&q) && prefix_glyphs.insert(glyph.as_str()) {
+            out.push(EmojiCandidate {
+                glyph: glyph.clone(),
+                shortcode: code.clone(),
+            });
+        }
+    }
+
+    // Pass 2 — substring-only matches, ranked below the prefix block, for glyphs
+    // with NO prefix hit. Skipped entirely once the prefix block already fills `cap`
+    // (in which case `prefix_glyphs` may be partial, but we never consult it here).
+    if out.len() < cap {
+        let mut substr_glyphs: HashSet<&str> = HashSet::new();
+        for (code, glyph) in index {
+            if out.len() >= cap {
+                break;
+            }
+            if code.contains(&q)
+                && !prefix_glyphs.contains(glyph.as_str())
+                && substr_glyphs.insert(glyph.as_str())
+            {
+                out.push(EmojiCandidate {
+                    glyph: glyph.clone(),
+                    shortcode: code.clone(),
+                });
+            }
         }
     }
     out
@@ -4765,19 +4824,29 @@ mod tests {
     }
 
     #[test]
-    fn filter_mention_candidates_prefix_ci_and_cap() {
+    fn filter_mention_candidates_substring_ranked_ci_and_cap() {
         let roster = vec![
             cand("Alice", 1),
             cand("alphonse", 2),
             cand("Bob", 3),
             cand("alvin", 4),
+            cand("Val", 5), // contains "al" but does NOT start with it
         ];
-        // Case-insensitive prefix match.
+        // Case-insensitive: PREFIX matches first (roster order), then SUBSTRING-only.
         let got = filter_mention_candidates(&roster, "al", 8);
+        let names: Vec<&str> = got.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, vec!["Alice", "alphonse", "alvin", "Val"]);
+        // A SUBSTRING that is not a prefix of any name is still found.
+        let got = filter_mention_candidates(&roster, "ob", 8);
+        let names: Vec<&str> = got.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, vec!["Bob"]);
+        // The cap counts prefix + substring TOGETHER (the prefix block fills first, so
+        // the lower-ranked "Val" is dropped before any prefix match).
+        let got = filter_mention_candidates(&roster, "al", 3);
         let names: Vec<&str> = got.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, vec!["Alice", "alphonse", "alvin"]);
         // Empty query lists everyone (here under the cap).
-        assert_eq!(filter_mention_candidates(&roster, "", 8).len(), 4);
+        assert_eq!(filter_mention_candidates(&roster, "", 8).len(), 5);
         // The cap bounds the result.
         assert_eq!(filter_mention_candidates(&roster, "", 2).len(), 2);
         // No match -> empty.
@@ -4834,8 +4903,59 @@ mod tests {
         assert!(got.iter().all(|c| !c.glyph.is_empty()));
         // The cap bounds the result.
         assert!(filter_emoji_candidates("s", 3).len() <= 3);
-        // No shortcode starts with this -> empty.
+        // No shortcode contains this -> empty.
         assert!(filter_emoji_candidates("zzzzzz", EMOJI_MENU_CAP).is_empty());
+    }
+
+    #[test]
+    fn filter_emoji_candidates_substring_dedupe_and_ranking() {
+        // SUBSTRING (not prefix): "mile" sits INSIDE "smile"/"smiley" but starts no
+        // shortcode, yet it still matches.
+        let got = filter_emoji_candidates("mile", REACT_PICKER_CAP);
+        assert!(
+            !got.is_empty(),
+            "‘mile’ should match the smile family as a substring"
+        );
+        assert!(
+            got.iter().all(|c| c.shortcode.contains("mile")),
+            "every substring-only label contains the query: {:?}",
+            got.iter().map(|c| &c.shortcode).collect::<Vec<_>>()
+        );
+
+        // DEDUPE by glyph: with a cap above the match count, the result is exactly
+        // ONE row per DISTINCT glyph whose shortcode contains the query — so a broken
+        // dedupe (a multi-shortcode emoji listed twice) fails here. Cross-checked
+        // against the index so the test can't go stale against the emoji set.
+        let q = "smil";
+        let want: HashSet<&str> = emoji_index()
+            .iter()
+            .filter(|(code, _)| code.contains(q))
+            .map(|(_, glyph)| glyph.as_str())
+            .collect();
+        let got = filter_emoji_candidates(q, want.len() + 5);
+        let got_glyphs: HashSet<&str> = got.iter().map(|c| c.glyph.as_str()).collect();
+        assert_eq!(got.len(), got_glyphs.len(), "no duplicate glyphs");
+        assert_eq!(got_glyphs, want, "exactly the distinct matching glyphs");
+
+        // RANKING: pass-1 rows are labelled by a PREFIX shortcode and pass-2 rows by a
+        // contains-but-not-prefix one, so `starts_with(q)` cleanly splits the blocks —
+        // and every prefix row must precede every substring-only row.
+        let last_prefix = got.iter().rposition(|c| c.shortcode.starts_with(q));
+        let first_substr_only = got.iter().position(|c| !c.shortcode.starts_with(q));
+        if let (Some(lp), Some(fs)) = (last_prefix, first_substr_only) {
+            assert!(lp < fs, "prefix matches rank before substring-only matches");
+        }
+
+        // CASE-INSENSITIVE: an upper-cased query yields the same glyphs.
+        let upper: Vec<String> = filter_emoji_candidates("SMIL", want.len() + 5)
+            .into_iter()
+            .map(|c| c.glyph)
+            .collect();
+        let lower: Vec<String> = filter_emoji_candidates("smil", want.len() + 5)
+            .into_iter()
+            .map(|c| c.glyph)
+            .collect();
+        assert_eq!(upper, lower);
     }
 
     #[test]
