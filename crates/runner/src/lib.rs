@@ -641,6 +641,16 @@ pub(crate) enum Command {
         lifetime_ms: Option<u64>,
         reply: oneshot::Sender<Result<(), RunnerError>>,
     },
+    /// Send an @-mention message: the display `text` plus the EXACT identities the
+    /// author selected at compose time (a [`Content::Mention`]). Mirrors `SendText`;
+    /// receivers flag "you were mentioned" by membership in `mentions`.
+    SendMention {
+        channel: ChannelId,
+        text: String,
+        mentions: Vec<IdentityId>,
+        lifetime_ms: Option<u64>,
+        reply: oneshot::Sender<Result<(), RunnerError>>,
+    },
     /// Send a file attachment: serve the bytes as a blob, then broadcast a
     /// [`Content::File`] message carrying only the [`FileRef`] metadata.
     SendFile {
@@ -961,6 +971,27 @@ impl RunnerHandle {
         self.request(|reply| Command::SendText {
             channel,
             text,
+            lifetime_ms,
+            reply,
+        })
+        .await?
+    }
+
+    /// Send an @-mention message with an auto-deletion window: the display `text`
+    /// plus the EXACT identities the author selected from the composer autocomplete.
+    /// Mirrors [`Self::send_text_with_lifetime`] (a [`Content::Mention`] on the same
+    /// rail); the receiver flags "you were mentioned" by membership in `mentions`.
+    pub async fn send_mention(
+        &self,
+        channel: ChannelId,
+        text: String,
+        mentions: Vec<IdentityId>,
+        lifetime_ms: Option<u64>,
+    ) -> Result<(), RunnerError> {
+        self.request(|reply| Command::SendMention {
+            channel,
+            text,
+            mentions,
             lifetime_ms,
             reply,
         })

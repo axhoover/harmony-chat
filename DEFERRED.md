@@ -71,6 +71,34 @@ rather than renumbered. Shipped-feature design rationale lives in
     disabled; such input degrades to readable text), and per-message render-tree memoization if
     profiling later shows re-parse cost. (Inline images now ride the file-attachment rail.)
 
+## Structured @-mentions (`harmony-app` / `core-types`, milestone M1 of the messaging-UX phase)
+
+Shipped: a new `Content::Mention { text, mentions: Vec<IdentityId> }` wire variant (postcard index
+3, appended after Text/File/Call), captured at COMPOSE time from the autocomplete SELECTION (exact
+ids, never fuzzy name-matching), so "you were mentioned" is reliable even with duplicate display
+names. The receive path is unchanged (it rides `AppPayload::Chat(Message)` like any chat). Render
+resolves each id → CURRENT display name at view time and highlights `@Name`; a message mentioning
+US flags its line "mentioned you". The composer autocomplete (trailing-token detection, keyboard +
+mouse nav, prefix narrowing, insertion) is factored as REUSABLE pure helpers + menu for the emoji
+picker (M2) and reactions (M3) to extend.
+
+87. **Mention insertion is TRAILING-TOKEN ONLY (no caret tracking).** `active_mention_query` detects
+    an `@<partial>` only at the END of the draft; you cannot pop the autocomplete by editing in the
+    MIDDLE of an already-typed message (the menu won't open mid-string, and a multi-word display
+    name only narrows up to its first space). Mid-message insertion wants real caret/selection
+    tracking from the textarea (a `selectionStart` read), deferred.
+88. **A rename DESYNCS the highlight, never the notification.** The captured `IdentityId`s are
+    authoritative, so "mentioned you" stays correct forever. But the visual `@Name` highlight
+    resolves id → CURRENT name at display time and matches the LITERAL `@Name` text the author
+    typed; if that member later renames, the old `@OldName` text no longer matches their new name
+    and the highlight drops (the line is still flagged for the mentioned user via the id). Storing
+    the name→id span offsets on the wire would fix the highlight; deliberately not done in M1.
+89. **No persisted mentions inbox / badge.** "Mentioned you" is a live, per-line visual flag only —
+    there is no aggregated "your mentions" view, no per-channel mention badge/count, and no
+    notification that survives a restart (the flag re-derives from the log each render, so it
+    persists, but there is no dedicated unread-mentions surface). A mentions inbox + badge is future
+    work.
+
 ## User profiles + avatars
 
 19. **DONE** — presence is unsigned/ephemeral, not a signed record (delivered by item 17).

@@ -15,12 +15,18 @@ pub mod markdown;
 
 use dioxus::prelude::*;
 
-use markdown::{Block, Inline};
+use markdown::{Block, Inline, MentionTarget};
 
 /// Render a message body (plain wire text) as a typed markdown subtree.
+///
+/// `mentions` are the resolved @-mention targets (id -> current name) for this
+/// message; an empty vec (the common case — a plain `Content::Text`) skips the
+/// mention pass entirely. Resolving at render time means a rename desyncs the
+/// highlight but never the notification (the captured ids live on the wire).
 #[component]
-pub fn Markdown(text: String) -> Element {
-    let blocks = markdown::render(&text);
+pub fn Markdown(text: String, mentions: Vec<MentionTarget>) -> Element {
+    let mut blocks = markdown::render(&text);
+    markdown::apply_mentions(&mut blocks, &mentions);
     rsx! {
         div { class: "msg-text md",
             { render_blocks(&blocks) }
@@ -108,6 +114,12 @@ fn render_inline(inline: &Inline) -> Element {
                     { render_inlines(children) }
                 }
             }
+        }
+        // An @-mention: a highlighted chip. `.me` styles a mention of the local
+        // identity more prominently. The leading `@` is part of the chip.
+        Inline::Mention { name, me } => {
+            let class = if *me { "md-mention me" } else { "md-mention" };
+            rsx! { span { class: "{class}", "@{name}" } }
         }
         // Render both breaks as a real line break: chat users expect their newlines
         // (typed with Shift+Enter) preserved, not collapsed to a space. `.md-p` is

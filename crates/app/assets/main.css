@@ -868,6 +868,16 @@ select:focus {
   color: var(--danger, #e5534b);
 }
 
+/* A message that @-mentions YOU: a left accent bar + faint accent wash so the
+   ping stands out in the feed. */
+.msg-line.mentioned-me {
+  background: color-mix(in srgb, var(--accent, #7c3aed) 8%, transparent);
+  border-left: 3px solid var(--accent, #7c3aed);
+  border-radius: 4px;
+  margin-left: -11px;
+  padding-left: 8px;
+}
+
 /* Small inline status tag ("sending…" / "not sent"). */
 .msg-tag {
   font-size: 11px;
@@ -1122,6 +1132,21 @@ select:focus {
   filter: brightness(1.15);
 }
 
+/* @-mention chip (the whole `@Name` run). A subtle accent pill; `.me` (a mention
+   of the local identity) is stronger so you can spot being pinged at a glance. */
+.md-mention {
+  color: var(--accent, #7c3aed);
+  background: color-mix(in srgb, var(--accent, #7c3aed) 16%, transparent);
+  border-radius: 4px;
+  padding: 0 3px;
+  font-weight: 600;
+}
+
+.md-mention.me {
+  color: var(--accent-strong, #b794f6);
+  background: color-mix(in srgb, var(--accent, #7c3aed) 30%, transparent);
+}
+
 /* Composer */
 .composer {
   padding: 12px 24px 20px;
@@ -1129,6 +1154,52 @@ select:focus {
   gap: 10px;
   /* Keep the Send button pinned to the bottom as the textarea grows. */
   align-items: flex-end;
+  /* Anchor the @-mention autocomplete, which floats ABOVE the input. */
+  position: relative;
+}
+
+/* @-mention autocomplete: floats above the composer, left-aligned over the input.
+   `bottom: 100%` lifts it clear of the textarea; a max-height keeps a big roster
+   scrollable rather than overflowing the window. */
+.mention-menu {
+  position: absolute;
+  left: 24px;
+  right: 24px;
+  bottom: calc(100% - 4px);
+  max-height: 220px;
+  overflow-y: auto;
+  background: var(--surface, #1f1f25);
+  border: 1px solid var(--border, #3a3a42);
+  border-radius: 10px;
+  padding: 4px;
+  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.35);
+  z-index: 30;
+}
+
+.mention-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  cursor: pointer;
+}
+
+/* Keyboard- or hover-highlighted row. */
+.mention-item.active {
+  background: var(--surface-2, rgba(255, 255, 255, 0.08));
+}
+
+.mention-dot {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.mention-name {
+  color: var(--text);
+  font-size: 14px;
 }
 
 /* Multiline message box: grows with content (rows set in Rust), Enter sends and

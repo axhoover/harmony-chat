@@ -226,7 +226,7 @@ fn file_ref_validates_and_round_trips() {
 
 /// The `Content` variant ORDER is load-bearing: the postcard variant index is
 /// part of the content-addressed `MessageId` and of stored rows, so `Text`=0 /
-/// `File`=1 / `Call`=2 must never be renumbered. This pins them.
+/// `File`=1 / `Call`=2 / `Mention`=3 must never be renumbered. This pins them.
 #[test]
 fn content_variant_indices_are_stable() {
     assert_eq!(
@@ -241,6 +241,32 @@ fn content_variant_indices_are_stable() {
         postcard::to_allocvec(&Content::Call(CallEvent::Join)).unwrap()[0],
         2
     );
+    assert_eq!(
+        postcard::to_allocvec(&Content::Mention {
+            text: String::new(),
+            mentions: Vec::new(),
+        })
+        .unwrap()[0],
+        3
+    );
+}
+
+/// A `Content::Mention` round-trips through postcard (its wire encoding inside a
+/// message), preserving the exact captured id list and the typed text.
+#[test]
+fn mention_content_round_trips() {
+    let content = Content::Mention {
+        text: "hi @Ada and @Bob".to_string(),
+        mentions: vec![IdentityId([1u8; 32]), IdentityId([2u8; 32])],
+    };
+    let bytes = postcard::to_allocvec(&content).expect("serialize");
+    let back: Content = postcard::from_bytes(&bytes).expect("deserialize");
+    assert!(matches!(
+        back,
+        Content::Mention { text, mentions }
+            if text == "hi @Ada and @Bob"
+                && mentions == vec![IdentityId([1u8; 32]), IdentityId([2u8; 32])]
+    ));
 }
 
 /// A call event round-trips through postcard (its wire encoding inside a message),

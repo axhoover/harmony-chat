@@ -182,6 +182,13 @@ that still binds new work:
 - **Keep the crate boundaries above** — especially the two-plane separation and the
   one-way `media-keys` bridge (no OpenMLS type into `media-sframe`; no SFrame label
   into `crypto`).
+- **`Content` variant indices are FROZEN** — each postcard discriminant is part of the
+  content-addressed `MessageId` and of stored rows, so APPEND new variants only, never
+  reorder/renumber (`Text`=0 / `File`=1 / `Call`=2 / `Mention`=3). The messaging-UX
+  milestones extend `Content` this way (structured @-mentions shipped via
+  `Content::Mention { text, mentions: Vec<IdentityId> }`, captured exactly at compose
+  time; the receive path is unchanged because it rides `AppPayload::Chat(Message)` like
+  any chat — see DEFERRED.md for the trailing-token / rename-desync / no-inbox limits).
 - **Flag, don't silently work around,** anything that touches the three hard problems
   above or the invariants below.
 

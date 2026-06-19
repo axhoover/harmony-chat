@@ -48,6 +48,22 @@ pub enum Inline {
     SoftBreak,
     /// A hard line break (two trailing spaces or a trailing backslash).
     HardBreak,
+    /// An @-mention of a channel member, produced by the [`split_mentions`]
+    /// post-pass (NOT by pulldown-cmark). `name` is the member's CURRENT display
+    /// name (resolved at view time, so a rename desyncs the highlight but never the
+    /// underlying notification); `me` is set when the mention targets the local
+    /// identity (rendered more prominently).
+    Mention { name: String, me: bool },
+}
+
+/// A resolved mention target for the display-time [`split_mentions`] pass: a
+/// member's CURRENT display name plus whether it is the local identity (`is_me`).
+/// The caller resolves each captured `IdentityId` -> name just before rendering,
+/// so the highlight always reflects the latest known name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MentionTarget {
+    pub name: String,
+    pub is_me: bool,
 }
 
 /// A block (line-or-more) render node.
@@ -513,6 +529,128 @@ fn slice_starts_with_ci(s: &[char], pat: &str) -> bool {
     })
 }
 
+// ----------------------------------------------------------------------------
+// Mention post-pass (@-mentions)
+// ----------------------------------------------------------------------------
+
+/// Apply the @-mention pass across a whole block tree IN PLACE: every
+/// [`Inline::Text`] run is re-split on `@<name>` matches (see [`split_mentions`]).
+/// pulldown-cmark parsing is left UNTOUCHED — this only reinterprets the produced
+/// text runs, and never code (inline or block), which stays verbatim. A no-op when
+/// `targets` is empty (a plain message with no mentions).
+pub fn apply_mentions(blocks: &mut [Block], targets: &[MentionTarget]) {
+    if targets.is_empty() {
+        return;
+    }
+    for block in blocks {
+        apply_mentions_block(block, targets);
+    }
+}
+
+fn apply_mentions_block(block: &mut Block, targets: &[MentionTarget]) {
+    match block {
+        Block::Paragraph(inlines) | Block::Heading(inlines) => {
+            apply_mentions_inlines(inlines, targets)
+        }
+        // Code is verbatim: a `@name` inside a code block/span is NEVER a mention.
+        Block::CodeBlock { .. } => {}
+        Block::BlockQuote(inner) => apply_mentions(inner, targets),
+        Block::List { items, .. } => {
+            for item in items {
+                apply_mentions(item, targets);
+            }
+        }
+    }
+}
+
+fn apply_mentions_inlines(inlines: &mut Vec<Inline>, targets: &[MentionTarget]) {
+    let mut out: Vec<Inline> = Vec::with_capacity(inlines.len());
+    for inline in std::mem::take(inlines) {
+        match inline {
+            Inline::Text(t) => out.extend(split_mentions(&t, targets)),
+            Inline::Strong(mut c) => {
+                apply_mentions_inlines(&mut c, targets);
+                out.push(Inline::Strong(c));
+            }
+            Inline::Emphasis(mut c) => {
+                apply_mentions_inlines(&mut c, targets);
+                out.push(Inline::Emphasis(c));
+            }
+            Inline::Strike(mut c) => {
+                apply_mentions_inlines(&mut c, targets);
+                out.push(Inline::Strike(c));
+            }
+            Inline::Link { href, mut children } => {
+                apply_mentions_inlines(&mut children, targets);
+                out.push(Inline::Link { href, children });
+            }
+            // Code / Emoji / breaks / an already-split Mention pass through.
+            other => out.push(other),
+        }
+    }
+    *inlines = out;
+}
+
+/// Split one text run into [`Inline::Text`] and [`Inline::Mention`] nodes on
+/// `@<name>` matches. PURE and total. A match must begin at a WORD BOUNDARY (the
+/// `@` is at the start or preceded by a non-alphanumeric char, so `a@b.com` is not
+/// a mention) and uses LONGEST-MATCH across `targets` (so "Bob" never shadows a
+/// longer "Bobby"). The matched `name` comes from the target (the current display
+/// name), and `me` from its `is_me`. Returns a single `Text` when nothing matches.
+pub fn split_mentions(text: &str, targets: &[MentionTarget]) -> Vec<Inline> {
+    if targets.is_empty() {
+        return vec![Inline::Text(text.to_string())];
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut out: Vec<Inline> = Vec::new();
+    let mut buf = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let boundary = i == 0 || !chars[i - 1].is_alphanumeric();
+        if boundary && chars[i] == '@' {
+            if let Some(target) = longest_mention_at(&chars, i + 1, targets) {
+                if !buf.is_empty() {
+                    out.push(Inline::Text(std::mem::take(&mut buf)));
+                }
+                out.push(Inline::Mention {
+                    name: target.name.clone(),
+                    me: target.is_me,
+                });
+                // Advance past `@` + the matched name.
+                i += 1 + target.name.chars().count();
+                continue;
+            }
+        }
+        buf.push(chars[i]);
+        i += 1;
+    }
+    if !buf.is_empty() {
+        out.push(Inline::Text(buf));
+    }
+    out
+}
+
+/// The LONGEST target whose name matches `chars[start..]` exactly (by char), or
+/// `None`. Empty target names never match.
+fn longest_mention_at<'a>(
+    chars: &[char],
+    start: usize,
+    targets: &'a [MentionTarget],
+) -> Option<&'a MentionTarget> {
+    let mut best: Option<(&MentionTarget, usize)> = None;
+    for t in targets {
+        let name: Vec<char> = t.name.chars().collect();
+        if name.is_empty() || start + name.len() > chars.len() {
+            continue;
+        }
+        if chars[start..start + name.len()] == name[..] && best.is_none_or(|(_, n)| n < name.len())
+        {
+            best = Some((t, name.len()));
+        }
+    }
+    best.map(|(t, _)| t)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -819,6 +957,154 @@ mod tests {
         }
     }
 
+    // === Mention post-pass (@-mentions) ===
+
+    fn target(name: &str, is_me: bool) -> MentionTarget {
+        MentionTarget {
+            name: name.to_string(),
+            is_me,
+        }
+    }
+
+    /// A single `@name` at a word boundary becomes a Mention; surrounding text
+    /// splits cleanly around it, and `me` reflects the target.
+    #[test]
+    fn split_mentions_basic_match() {
+        let targets = [target("Ada", false)];
+        assert_eq!(
+            split_mentions("hi @Ada !", &targets),
+            vec![
+                Inline::Text("hi ".into()),
+                Inline::Mention {
+                    name: "Ada".into(),
+                    me: false,
+                },
+                Inline::Text(" !".into()),
+            ]
+        );
+        // `me` propagates from the target.
+        assert_eq!(
+            split_mentions("@Ada", &[target("Ada", true)]),
+            vec![Inline::Mention {
+                name: "Ada".into(),
+                me: true,
+            }]
+        );
+    }
+
+    /// No target, an unknown `@name`, or empty targets all degrade to plain text.
+    #[test]
+    fn split_mentions_no_match() {
+        assert_eq!(
+            split_mentions("hello world", &[target("Ada", false)]),
+            vec![Inline::Text("hello world".into())]
+        );
+        // A name that isn't a target stays literal.
+        assert_eq!(
+            split_mentions("hi @Bob", &[target("Ada", false)]),
+            vec![Inline::Text("hi @Bob".into())]
+        );
+        // Empty target set: no mention nodes at all.
+        assert_eq!(
+            split_mentions("hi @Ada", &[]),
+            vec![Inline::Text("hi @Ada".into())]
+        );
+    }
+
+    /// Longest-match: an overlapping shorter name never shadows a longer one,
+    /// regardless of target order.
+    #[test]
+    fn split_mentions_longest_match() {
+        let targets = [target("Bob", false), target("Bobby", true)];
+        assert_eq!(
+            split_mentions("yo @Bobby", &targets),
+            vec![
+                Inline::Text("yo ".into()),
+                Inline::Mention {
+                    name: "Bobby".into(),
+                    me: true,
+                },
+            ]
+        );
+        // Reversed order picks the same (longest) winner.
+        let rev = [target("Bobby", true), target("Bob", false)];
+        assert_eq!(
+            split_mentions("yo @Bobby", &rev),
+            vec![
+                Inline::Text("yo ".into()),
+                Inline::Mention {
+                    name: "Bobby".into(),
+                    me: true,
+                },
+            ]
+        );
+    }
+
+    /// The `@` must sit at a WORD BOUNDARY: an `@` glued onto a preceding
+    /// alphanumeric (e.g. an email) is never a mention.
+    #[test]
+    fn split_mentions_word_boundary() {
+        let targets = [target("b.com", false), target("Ada", false)];
+        // `a@b.com` — the `@` is preceded by `a`, so no mention.
+        assert_eq!(
+            split_mentions("mail a@b.com", &targets),
+            vec![Inline::Text("mail a@b.com".into())]
+        );
+        // Boundary after punctuation IS a mention.
+        assert_eq!(
+            split_mentions("(@Ada)", &targets),
+            vec![
+                Inline::Text("(".into()),
+                Inline::Mention {
+                    name: "Ada".into(),
+                    me: false,
+                },
+                Inline::Text(")".into()),
+            ]
+        );
+    }
+
+    /// The tree pass rewrites Text runs (including inside emphasis) but leaves code
+    /// verbatim — a `@name` inside inline code is never a mention.
+    #[test]
+    fn apply_mentions_walks_tree_but_not_code() {
+        let targets = [target("Ada", false)];
+        let mut blocks = render("**hi @Ada** `@Ada`");
+        apply_mentions(&mut blocks, &targets);
+        // The bold run contains a Mention; the code span stays literal text.
+        let flat = collect_text(&blocks);
+        assert!(
+            flat.contains("@Ada"),
+            "code span keeps the literal, got {flat:?}"
+        );
+        // Exactly one Mention node exists across the tree (from the bold run).
+        assert_eq!(count_mentions(&blocks), 1);
+    }
+
+    /// Count `Inline::Mention` nodes anywhere in a block tree (test helper).
+    fn count_mentions(blocks: &[Block]) -> usize {
+        fn in_inlines(inlines: &[Inline]) -> usize {
+            inlines
+                .iter()
+                .map(|i| match i {
+                    Inline::Mention { .. } => 1,
+                    Inline::Strong(c) | Inline::Emphasis(c) | Inline::Strike(c) => in_inlines(c),
+                    Inline::Link { children, .. } => in_inlines(children),
+                    _ => 0,
+                })
+                .sum()
+        }
+        blocks
+            .iter()
+            .map(|b| match b {
+                Block::Paragraph(i) | Block::Heading(i) => in_inlines(i),
+                Block::BlockQuote(inner) => count_mentions(inner),
+                Block::List { items, .. } => items.iter().map(|it| count_mentions(it)).sum(),
+                Block::CodeBlock { .. } => 0,
+            })
+            .sum()
+    }
+
     /// Recursively gather all literal text out of a block tree (test helper).
     fn collect_text(blocks: &[Block]) -> String {
         let mut out = String::new();
@@ -847,6 +1133,10 @@ mod tests {
                     collect_inline_text(c, out)
                 }
                 Inline::Link { children, .. } => collect_inline_text(children, out),
+                Inline::Mention { name, .. } => {
+                    out.push('@');
+                    out.push_str(name);
+                }
                 Inline::SoftBreak | Inline::HardBreak => out.push(' '),
             }
         }

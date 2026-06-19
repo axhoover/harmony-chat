@@ -27,11 +27,23 @@ pub enum Content {
     /// keyed by [`FileRef::hash`] — exactly like an avatar.
     File(FileRef),
     /// A voice-call presence signal (the author joined or left the channel's call).
-    /// MUST stay the LAST variant: the postcard variant index is part of the
-    /// content-addressed [`MessageId`] and of stored rows, so `Text`=0 / `File`=1
-    /// can never be renumbered.
     Call(CallEvent),
+    /// A chat message that @-mentions one or more members. `text` is the display
+    /// string the author typed (it contains the `@DisplayName` runs); `mentions`
+    /// is the EXACT set of [`IdentityId`]s the author selected from the composer
+    /// autocomplete, captured at compose time (no fuzzy name-matching). Receivers
+    /// flag "you were mentioned" by membership in `mentions`; the visual highlight
+    /// is resolved at display time (id -> current name), so a rename after send may
+    /// drop the HIGHLIGHT but never the NOTIFICATION.
+    Mention {
+        text: String,
+        mentions: Vec<crate::IdentityId>,
+    },
 }
+
+// NOTE: the `Content` variant ORDER is FROZEN: each postcard variant index is part
+// of the content-addressed [`MessageId`] and of stored rows, so `Text`=0 / `File`=1
+// / `Call`=2 / `Mention`=3 can never be renumbered. Append new variants only.
 
 /// A voice-call presence transition, carried in a [`Content::Call`] message. The
 /// author is the [`Message`] author, so "X started a call" needs no extra field.

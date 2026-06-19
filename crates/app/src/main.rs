@@ -531,7 +531,10 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                     Content::File(file) => Some(file.hash),
                     _ => None,
                 };
-                let is_chat = matches!(message.content, Content::Text(_) | Content::File(_));
+                let is_chat = matches!(
+                    message.content,
+                    Content::Text(_) | Content::File(_) | Content::Mention { .. }
+                );
                 // Distinguish a FRESH local send from a re-receive (catch-up of our
                 // own old message already in the log) so only fresh sends go grey.
                 let already_present = ui
@@ -1864,10 +1867,12 @@ struct Group {
     lines: Vec<Line>,
 }
 
-/// What a rendered line carries: chat text (markdown) or a file attachment.
+/// What a rendered line carries: chat text (markdown) or a file attachment. A
+/// text line also carries its resolved @-mention targets (empty for a plain
+/// `Content::Text`), so the markdown view can highlight `@Name` runs.
 #[derive(Clone, PartialEq)]
 enum LineBody {
-    Text(String),
+    Text(String, Vec<render::markdown::MentionTarget>),
     File(FileRef),
 }
 
@@ -1880,6 +1885,9 @@ struct Line {
     /// `Some` only for OUR OWN unsettled messages; `None` = a peer's, or a settled
     /// own send (rendered as normal text).
     send: Option<SendStatus>,
+    /// Set when this is an @-mention that targets the LOCAL identity — styled
+    /// "mentioned you". Display-derived (a rename can't change the captured ids).
+    mentions_me: bool,
 }
 
 /// A standalone, centered status line in the feed (e.g. "alice started a call",
@@ -2006,6 +2014,7 @@ fn Feed() -> Element {
                                                 id: line.id.clone(),
                                                 body: line.body.clone(),
                                                 send: line.send,
+                                                mentions_me: line.mentions_me,
                                             }
                                         }
                                     }
@@ -2129,17 +2138,24 @@ fn Members() -> Element {
 /// greyed "sending…" while a send is in flight; a "not sent" note with Resend /
 /// Delete actions for a failed own send.
 #[component]
-fn MsgLine(channel: ChannelId, id: MessageId, body: LineBody, send: Option<SendStatus>) -> Element {
+fn MsgLine(
+    channel: ChannelId,
+    id: MessageId,
+    body: LineBody,
+    send: Option<SendStatus>,
+    mentions_me: bool,
+) -> Element {
     let ui = use_context::<Ui>();
     let line_class = match send {
         Some(SendStatus::Sending) => "msg-line sending",
         Some(SendStatus::Failed) => "msg-line failed",
+        None if mentions_me => "msg-line mentioned-me",
         None => "msg-line",
     };
     rsx! {
         div { class: "{line_class}",
             match body {
-                LineBody::Text(text) => rsx! { render::Markdown { text } },
+                LineBody::Text(text, mentions) => rsx! { render::Markdown { text, mentions } },
                 LineBody::File(file) => rsx! {
                     FileAttachment { channel: channel.clone(), id: id.clone(), file }
                 },
@@ -2357,6 +2373,40 @@ fn FileAttachment(channel: ChannelId, id: MessageId, file: FileRef) -> Element {
 fn Composer(channel: ChannelId) -> Element {
     let ui = use_context::<Ui>();
     let mut draft = use_signal(String::new);
+    // @-mention autocomplete state, local to this composer. `menu_open` is only ever
+    // true with ≥1 candidate (an empty filter closes it), so the keyboard handler can
+    // assume a non-empty list. `inserted_mentions` records each (DisplayName, id) the
+    // user picked — the source of truth for the ids we attach on send.
+    let mut menu_open = use_signal(|| false);
+    let mut candidates = use_signal(Vec::<MentionCandidate>::new);
+    let mut selected_idx = use_signal(|| 0usize);
+    let mut inserted_mentions = use_signal(Vec::<(String, IdentityId)>::new);
+    // The roster source for autocomplete (the composer's own channel).
+    let roster_channel = channel.clone();
+
+    // Insert the highlighted candidate: replace the trailing `@<partial>` with
+    // `@DisplayName ` and remember the (name, id) pairing. Shared by click + Enter/Tab.
+    let select_mention = use_callback(move |idx: usize| {
+        let Some(cand) = candidates.peek().get(idx).cloned() else {
+            return;
+        };
+        let text = draft.peek().clone();
+        let Some(query) = active_mention_query(&text) else {
+            menu_open.set(false);
+            return;
+        };
+        // `text` ends with `@<query>`; drop those bytes, then append `@Name `.
+        let cut = text.len() - query.len() - 1;
+        let mut next = text[..cut].to_string();
+        next.push('@');
+        next.push_str(&cand.name);
+        next.push(' ');
+        draft.set(next);
+        inserted_mentions
+            .write()
+            .push((cand.name.clone(), cand.identity.clone()));
+        menu_open.set(false);
+    });
 
     let send = use_callback(move |_: ()| {
         let text = draft.peek().trim().to_string();
@@ -2371,13 +2421,26 @@ fn Composer(channel: ChannelId) -> Element {
         };
         // Apply the user's auto-deletion preference to every message they send.
         let lifetime = ui.settings.peek().message_lifetime_ms;
+        // The ids to attach: those whose `@DisplayName` survives in the final draft.
+        let inserted = inserted_mentions.peek().clone();
+        let mentions = resolve_mentions(&text, &inserted);
         draft.set(String::new());
+        inserted_mentions.write().clear();
+        menu_open.set(false);
         spawn(async move {
-            if let Err(e) = session
-                .handle
-                .send_text_with_lifetime(channel, text, lifetime)
-                .await
-            {
+            let result = if mentions.is_empty() {
+                // No mentions survived — the unchanged plain-text path.
+                session
+                    .handle
+                    .send_text_with_lifetime(channel, text, lifetime)
+                    .await
+            } else {
+                session
+                    .handle
+                    .send_mention(channel, text, mentions, lifetime)
+                    .await
+            };
+            if let Err(e) = result {
                 tracing::warn!("send failed: {e}");
             }
         });
@@ -2433,6 +2496,27 @@ fn Composer(channel: ChannelId) -> Element {
 
     rsx! {
         div { class: "composer",
+            // @-mention autocomplete: an absolutely-positioned list ABOVE the input
+            // (anchored by `.composer { position: relative }`). Only shown when open.
+            if menu_open() {
+                div { class: "mention-menu",
+                    for (i, cand) in candidates.read().iter().enumerate() {
+                        div {
+                            key: "{cand.identity.0:?}",
+                            class: if i == selected_idx() { "mention-item active" } else { "mention-item" },
+                            onmouseenter: move |_| selected_idx.set(i),
+                            // Select on mousedown (BEFORE the textarea blurs) and keep
+                            // focus + caret by preventing the default focus shift.
+                            onmousedown: move |e| {
+                                e.prevent_default();
+                                select_mention.call(i);
+                            },
+                            span { class: "mention-dot", style: "background:{cand.color}" }
+                            span { class: "mention-name", "{cand.name}" }
+                        }
+                    }
+                }
+            }
             button {
                 class: "composer-attach",
                 title: "Attach a file",
@@ -2448,9 +2532,60 @@ fn Composer(channel: ChannelId) -> Element {
                 "autocorrect": "off",
                 "autocapitalize": "off",
                 spellcheck: false,
-                oninput: move |e| draft.set(e.value()),
+                oninput: move |e| {
+                    let value = e.value();
+                    draft.set(value.clone());
+                    // Trailing-token @-mention detection: open/narrow the menu, or close
+                    // it when there is no active `@<partial>` (or it matches no one).
+                    match active_mention_query(&value) {
+                        Some(query) => {
+                            let roster = channel_roster_candidates(ui, &roster_channel);
+                            let filtered = filter_mention_candidates(
+                                &roster,
+                                &query,
+                                MENTION_MENU_CAP,
+                            );
+                            if filtered.is_empty() {
+                                menu_open.set(false);
+                            } else {
+                                candidates.set(filtered);
+                                selected_idx.set(0);
+                                menu_open.set(true);
+                            }
+                        }
+                        None => menu_open.set(false),
+                    }
+                },
                 onkeydown: move |e| {
-                    // Enter sends; Shift+Enter inserts a newline (default action).
+                    // When the autocomplete is open, it OWNS the navigation keys.
+                    if menu_open() {
+                        let n = candidates.peek().len();
+                        match e.key() {
+                            Key::ArrowDown => {
+                                e.prevent_default();
+                                if n > 0 {
+                                    selected_idx.set((selected_idx() + 1) % n);
+                                }
+                            }
+                            Key::ArrowUp => {
+                                e.prevent_default();
+                                if n > 0 {
+                                    selected_idx.set((selected_idx() + n - 1) % n);
+                                }
+                            }
+                            Key::Enter | Key::Tab => {
+                                e.prevent_default();
+                                select_mention.call(selected_idx());
+                            }
+                            Key::Escape => {
+                                e.prevent_default();
+                                menu_open.set(false);
+                            }
+                            _ => {}
+                        }
+                        return;
+                    }
+                    // Menu closed: Enter sends; Shift+Enter inserts a newline (default).
                     if e.key() == Key::Enter && !e.modifiers().shift() {
                         e.prevent_default();
                         send.call(());
@@ -3590,6 +3725,107 @@ fn local_display_name(settings: &Settings, username: &str) -> String {
     }
 }
 
+// ============================================================================
+// @-mention composer helpers (PURE — unit-tested; the autocomplete UI drives them)
+// ============================================================================
+
+/// Max members shown in the @-mention autocomplete at once (it narrows as you type).
+const MENTION_MENU_CAP: usize = 8;
+
+/// One candidate in the @-mention autocomplete: a member's id + current display
+/// name + colour (the colour tints the row's dot). Built from the channel roster.
+#[derive(Clone, PartialEq)]
+struct MentionCandidate {
+    identity: IdentityId,
+    name: String,
+    color: String,
+}
+
+/// The active `@<partial>` autocomplete query at the END of `draft`, or `None`.
+///
+/// v1 is TRAILING-TOKEN ONLY (no caret tracking — mid-message insertion is
+/// deferred, see DEFERRED.md): the `@` must be the last one typed, sit at a WORD
+/// BOUNDARY (start or after whitespace, so `a@b.com` never triggers), and be
+/// followed by no whitespace (a space closes the menu). `@` alone yields
+/// `Some("")` (list everyone).
+fn active_mention_query(draft: &str) -> Option<String> {
+    let at = draft.rfind('@')?;
+    // The char before '@' must be a word boundary (start or whitespace).
+    if !draft[..at]
+        .chars()
+        .next_back()
+        .is_none_or(|c| c.is_whitespace())
+    {
+        return None;
+    }
+    let partial = &draft[at + 1..];
+    if partial.chars().any(|c| c.is_whitespace()) {
+        return None;
+    }
+    Some(partial.to_string())
+}
+
+/// Filter `roster` to candidates whose display name starts with `query`
+/// (case-insensitive), capped at `cap`. An empty query lists everyone (capped).
+fn filter_mention_candidates(
+    roster: &[MentionCandidate],
+    query: &str,
+    cap: usize,
+) -> Vec<MentionCandidate> {
+    let q = query.to_lowercase();
+    roster
+        .iter()
+        .filter(|c| c.name.to_lowercase().starts_with(&q))
+        .take(cap)
+        .cloned()
+        .collect()
+}
+
+/// The id list to actually SEND, from the trimmed `draft` and the `(DisplayName,
+/// id)` pairs the user selected while composing. An id survives only if its
+/// `@DisplayName` token still appears in the draft (so deleting the text drops the
+/// mention); ids are de-duplicated and kept in selection order.
+fn resolve_mentions(draft: &str, inserted: &[(String, IdentityId)]) -> Vec<IdentityId> {
+    let mut out: Vec<IdentityId> = Vec::new();
+    for (name, id) in inserted {
+        if draft.contains(&format!("@{name}")) && !out.contains(id) {
+            out.push(id.clone());
+        }
+    }
+    out
+}
+
+/// Resolve a channel's MLS roster into @-mention autocomplete candidates (id +
+/// CURRENT display name + colour), using the live profile cache and our own local
+/// name/colour for our own id. Roster order is preserved. Reads via `peek` (an
+/// event-handler call, not a reactive read).
+fn channel_roster_candidates(ui: Ui, channel: &ChannelId) -> Vec<MentionCandidate> {
+    let Some(session) = ui.session.peek().clone() else {
+        return Vec::new();
+    };
+    let roster = ui.members.peek().get(channel).cloned().unwrap_or_default();
+    let profiles = ui.profiles.peek();
+    let settings = ui.settings.peek();
+    let my_name = local_display_name(&settings, &session.username);
+    roster
+        .iter()
+        .map(|id| {
+            let (name, color) = if id == &session.me {
+                (my_name.clone(), settings.message_color.clone())
+            } else if let Some(p) = profiles.get(id) {
+                (p.display_name.clone(), p.color.clone())
+            } else {
+                (profile::short_label(id), profile::color_for_identity(id))
+            };
+            MentionCandidate {
+                identity: id.clone(),
+                name,
+                color,
+            }
+        })
+        .collect()
+}
+
 /// Build the rendered feed from the channel's sorted messages: runs of an author's
 /// chat lines ([`FeedItem::Group`]) interleaved with standalone call-status lines
 /// ([`FeedItem::System`]). Consecutive same-author chat messages group Discord-style;
@@ -3653,9 +3889,27 @@ fn build_feed(
             continue;
         }
 
+        // Whether this message @-mentions US (the local identity). Computed from the
+        // CAPTURED ids, so it is reliable even with duplicate display names and
+        // unaffected by a later rename.
+        let mut mentions_me = false;
         let body = match &message.content {
-            Content::Text(text) => LineBody::Text(text.clone()),
+            Content::Text(text) => LineBody::Text(text.clone(), Vec::new()),
             Content::File(file) => LineBody::File(file.clone()),
+            // An @-mention: resolve each captured id to its CURRENT display name
+            // (is_me when it targets us). A rename after send desyncs the highlight
+            // but the notification (id membership) is unaffected — see DEFERRED.md.
+            Content::Mention { text, mentions } => {
+                mentions_me = mentions.iter().any(|id| id == me);
+                let targets = mentions
+                    .iter()
+                    .map(|id| render::markdown::MentionTarget {
+                        name: name_of(id),
+                        is_me: id == me,
+                    })
+                    .collect();
+                LineBody::Text(text.clone(), targets)
+            }
             // Handled above; keep the match total without re-emitting.
             Content::Call(_) => continue,
         };
@@ -3670,6 +3924,7 @@ fn build_feed(
             time: fmt_time(message.time.wall_clock_ms),
             body,
             send,
+            mentions_me,
         };
 
         if current_author.as_ref() == Some(&message.author) {
@@ -3798,6 +4053,7 @@ mod tests {
             .map(|m| match &m.content {
                 Content::Text(t) => t.as_str(),
                 Content::File(f) => f.name.as_str(),
+                Content::Mention { text, .. } => text.as_str(),
                 Content::Call(_) => "<call>",
             })
             .collect()
@@ -3868,5 +4124,68 @@ mod tests {
             apply_channel_order(chans(&["a", "b"]), &[]),
             chans(&["a", "b"])
         );
+    }
+
+    // === @-mention composer helpers ===
+
+    #[test]
+    fn active_mention_query_detects_trailing_token() {
+        // A trailing `@partial` at a word boundary is the active query.
+        assert_eq!(active_mention_query("hi @al"), Some("al".to_string()));
+        // A bare `@` lists everyone (empty query).
+        assert_eq!(active_mention_query("@"), Some(String::new()));
+        assert_eq!(active_mention_query("hi @"), Some(String::new()));
+        // A trailing space closes the menu (the token is no longer at the end).
+        assert_eq!(active_mention_query("hi @al "), None);
+        // An `@` glued onto a preceding word (e.g. an email) is NOT a mention.
+        assert_eq!(active_mention_query("a@b.com"), None);
+        // No `@` at all.
+        assert_eq!(active_mention_query("hello"), None);
+        // Only the LAST token counts: the trailing one wins.
+        assert_eq!(active_mention_query("@bob @al"), Some("al".to_string()));
+    }
+
+    fn cand(name: &str, id: u8) -> MentionCandidate {
+        MentionCandidate {
+            identity: IdentityId([id; 32]),
+            name: name.to_string(),
+            color: "#fff".to_string(),
+        }
+    }
+
+    #[test]
+    fn filter_mention_candidates_prefix_ci_and_cap() {
+        let roster = vec![
+            cand("Alice", 1),
+            cand("alphonse", 2),
+            cand("Bob", 3),
+            cand("alvin", 4),
+        ];
+        // Case-insensitive prefix match.
+        let got = filter_mention_candidates(&roster, "al", 8);
+        let names: Vec<&str> = got.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, vec!["Alice", "alphonse", "alvin"]);
+        // Empty query lists everyone (here under the cap).
+        assert_eq!(filter_mention_candidates(&roster, "", 8).len(), 4);
+        // The cap bounds the result.
+        assert_eq!(filter_mention_candidates(&roster, "", 2).len(), 2);
+        // No match -> empty.
+        assert!(filter_mention_candidates(&roster, "zz", 8).is_empty());
+    }
+
+    #[test]
+    fn resolve_mentions_drops_deleted_dedups_preserves_order() {
+        let inserted = vec![
+            ("Bob".to_string(), IdentityId([3; 32])),
+            ("Alice".to_string(), IdentityId([1; 32])),
+            ("Carol".to_string(), IdentityId([5; 32])), // will be "deleted"
+            ("Bob".to_string(), IdentityId([3; 32])),   // duplicate id
+        ];
+        // Draft keeps @Bob and @Alice but NOT @Carol.
+        let got = resolve_mentions("hey @Bob and @Alice", &inserted);
+        // Order preserved (Bob then Alice), Carol dropped, Bob de-duplicated.
+        assert_eq!(got, vec![IdentityId([3; 32]), IdentityId([1; 32])]);
+        // Nothing selected -> nothing sent.
+        assert!(resolve_mentions("plain text", &[]).is_empty());
     }
 }

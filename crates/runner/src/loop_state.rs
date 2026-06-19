@@ -515,6 +515,27 @@ impl LoopState {
                 };
                 let _ = reply.send(result);
             }
+            Command::SendMention {
+                channel,
+                text,
+                mentions,
+                lifetime_ms,
+                reply,
+            } => {
+                let now = now_ms();
+                let result = match engine.send_mention(&channel, &text, mentions, lifetime_ms, now)
+                {
+                    Ok(step) => {
+                        // Like any send, an @-mention announces our liveness, so it
+                        // defers the next periodic heartbeat on this channel.
+                        self.last_self_msg_ms.insert(channel.clone(), now);
+                        self.drain(step).await;
+                        Ok(())
+                    }
+                    Err(e) => Err(RunnerError::Engine(e)),
+                };
+                let _ = reply.send(result);
+            }
             Command::SendFile {
                 channel,
                 file,

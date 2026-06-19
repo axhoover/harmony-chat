@@ -1031,6 +1031,33 @@ where
         self.send_content(channel, Content::Call(kind), None, now_ms)
     }
 
+    /// Send an @-mention message ([`Content::Mention`]) on `channel`: the display
+    /// `text` plus the EXACT [`IdentityId`]s the author selected at compose time.
+    /// Rides the SAME path as [`Self::send_text_with_lifetime`] (local-echo +
+    /// store-and-forward + the disappearing-message window). The RECEIVE path needs
+    /// no change: a `Content::Mention` is just another `AppPayload::Chat(Message)`,
+    /// so the author==MLS-sender binding (see `process_live`), the expiry drop, store
+    /// append, and store-and-forward all apply unchanged — the engine never
+    /// interprets `mentions` (it is rendered/flagged entirely in the app).
+    pub fn send_mention(
+        &mut self,
+        channel: &ChannelId,
+        text: &str,
+        mentions: Vec<IdentityId>,
+        lifetime_ms: Option<u64>,
+        now_ms: u64,
+    ) -> Result<EngineStep, EngineError> {
+        self.send_content(
+            channel,
+            Content::Mention {
+                text: text.to_string(),
+                mentions,
+            },
+            lifetime_ms,
+            now_ms,
+        )
+    }
+
     /// Shared send body for any [`Content`]: tick Lamport, build a content-addressed
     /// [`Message`] stamped with `lifetime_ms`, local-echo it into our own log, and
     /// dispatch it (broadcast now, or defer past a pending commit — see

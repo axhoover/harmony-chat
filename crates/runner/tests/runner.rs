@@ -228,6 +228,7 @@ fn text_of(ev: &EngineEvent) -> Option<(&harmony_core_types::IdentityId, &str)> 
     match ev {
         EngineEvent::MessageReceived(m) => match &m.content {
             Content::Text(t) => Some((&m.author, t.as_str())),
+            Content::Mention { text, .. } => Some((&m.author, text.as_str())),
             Content::File(_) | Content::Call(_) => None,
         },
         _ => None,
@@ -445,6 +446,7 @@ async fn offline_catch_up_capstone() {
             .map(|m| match &m.content {
                 Content::Text(t) => t.clone(),
                 Content::File(f) => f.name.clone(),
+                Content::Mention { text, .. } => text.clone(),
                 Content::Call(_) => String::new(),
             })
             .collect()
@@ -528,6 +530,7 @@ async fn restart_continuity() {
         .map(|m| match &m.content {
             Content::Text(t) => t.clone(),
             Content::File(f) => f.name.clone(),
+            Content::Mention { text, .. } => text.clone(),
             Content::Call(_) => String::new(),
         })
         .collect();
@@ -647,6 +650,7 @@ async fn reconnect_after_restart_pulls_offline_messages() {
         .map(|m| match &m.content {
             Content::Text(t) => t.clone(),
             Content::File(f) => f.name.clone(),
+            Content::Mention { text, .. } => text.clone(),
             Content::Call(_) => String::new(),
         })
         .collect();
@@ -1153,6 +1157,7 @@ async fn reconnect_member_issues_no_add() {
         .map(|m| match &m.content {
             Content::Text(t) => t.clone(),
             Content::File(f) => f.name.clone(),
+            Content::Mention { text, .. } => text.clone(),
             Content::Call(_) => String::new(),
         })
         .collect();
