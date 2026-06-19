@@ -35,14 +35,14 @@ jobs:
               target/dx/**/*.deb
               target/dx/**/*.AppImage
               THIRD-PARTY-LICENSES.html
-          - os: macos-14            # Apple Silicon (arm64)
+          - os: macos-15            # Apple Silicon (arm64)
             platform: macos
             arch: aarch64
             label: apple-silicon
             bundle_args: "--package-types macos"
             artifacts: |
               Harmony-macos-apple-silicon.zip
-          - os: macos-13            # Intel (x86_64)
+          - os: macos-15-intel      # Intel (x86_64)
             platform: macos
             arch: x86_64
             label: intel
@@ -59,6 +59,13 @@ jobs:
       - uses: actions/checkout@v4
       - run: rustc --version
       - uses: Swatinem/rust-cache@v2
+
+      # macOS: screencapturekit -> apple-metal 0.8.x references macOS-26-only Metal symbols at
+      # COMPILE time, so the build needs the macOS 26 SDK. The macos-15 runners default to
+      # Xcode 16.x (macOS 15 SDK); select the also-installed Xcode 26. See ci.yml for details.
+      - name: Select Xcode 26 SDK (macOS)
+        if: matrix.platform == 'macos'
+        run: echo "DEVELOPER_DIR=$(ls -d /Applications/Xcode_26*.app | sort -V | tail -1)/Contents/Developer" >> "$GITHUB_ENV"
 
       - name: Linux system deps
         if: matrix.platform == 'linux'

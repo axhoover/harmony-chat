@@ -34,6 +34,13 @@ jobs:
       - uses: actions/checkout@v4
       - run: rustc --version            # auto-installs pinned toolchain + components via rust-toolchain.toml
       - uses: Swatinem/rust-cache@v2
+      # macOS: the screen-share path pulls in screencapturekit -> apple-metal 0.8.x, whose
+      # Swift bridge references macOS-26-only Metal symbols (MTLSamplerReductionMode, lodBias)
+      # at COMPILE time. They are runtime-gated behind `if #available(macOS 26.0, *)`, but the
+      # active SDK must still DEFINE them. The runner's default Xcode (16.x) ships the macOS 15
+      # SDK and lacks them; select the also-installed Xcode 26 (macOS 26 SDK) for the build.
+      - if: runner.os == 'macOS'
+        run: echo "DEVELOPER_DIR=$(ls -d /Applications/Xcode_26*.app | sort -V | tail -1)/Contents/Developer" >> "$GITHUB_ENV"
       # Linux needs apt GUI/audio dev headers; macOS + Windows have a native webview
       # and build libopus VENDORED from source via cmake (preinstalled on the runners).
       - if: runner.os == 'Linux'
@@ -50,6 +57,10 @@ jobs:
       - uses: actions/checkout@v4
       - run: rustc --version
       - uses: Swatinem/rust-cache@v2
+      # See the clippy job: apple-metal 0.8.x (via screencapturekit) needs the macOS 26 SDK to
+      # compile, so build under the installed Xcode 26 rather than the default Xcode 16.x.
+      - if: runner.os == 'macOS'
+        run: echo "DEVELOPER_DIR=$(ls -d /Applications/Xcode_26*.app | sort -V | tail -1)/Contents/Developer" >> "$GITHUB_ENV"
       - if: runner.os == 'Linux'
         uses: ./.github/actions/linux-deps
       - run: cargo test --workspace --locked
