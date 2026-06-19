@@ -31,8 +31,20 @@ rather than renumbered. Shipped-feature design rationale lives in
 6. **Multi-commit partition healing is unsolved (the documented boundary).** Two subgroups that
    each build several commits during a real partition won't reconcile — only single concurrent
    commits converge.
-7. **Gossip's ~4 KiB frame cap, no chunking.** Large *messages* still need framing you haven't
-   built; large *files* are already handled out-of-band via iroh-blobs (feature 4).
+7. **DONE (A3, blob-ify)** — Gossip's ~4 KiB frame cap. A chat message whose framed bytes would
+   exceed the cap can't be broadcast live, so an over-cap message now rides the SAME proven
+   iroh-blobs rail as a file (Discord-style): the app sends a long paste as a `message.txt`
+   attachment (`send_file`) instead of inline, with a subtle "Long message sent as a file."
+   notice, and the engine HARD-GUARDS the boundary — `send_content` rejects any content whose
+   postcard size exceeds `MAX_MESSAGE_CONTENT_BYTES` (3072, conservatively under ~4 KiB to leave
+   MLS + AppEnvelope + relay framing headroom) with `EngineError::MessageTooLarge`, consuming no
+   clock tick / ratchet generation / local echo. LIMITS: a long message becomes a download (no
+   inline-text-file rendering yet — a possible enhancement); a mention-heavy message that is
+   still over-cap loses its structured mentions (it goes out as a plain .txt). The considered
+   alternative — transport-level fragmentation/reassembly (A1) — was deliberately NOT taken: it
+   would add new protocol to the unaudited, security-sensitive transport for marginal benefit,
+   whereas A3 reuses the proven send_file / FileRef / on-demand-fetch path with ~zero new wire
+   surface. *files* were already handled out-of-band via iroh-blobs (feature 4).
 8. **No key-package directory.** Joining requires the inviter to be online at invite time;
    there's no offline "leave a key package for later" store.
 9. **Runner is network-tested only.** Its correctness rests on loopback integration tests, not a

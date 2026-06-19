@@ -404,6 +404,14 @@ fn call_event_round_trips() {
 }
 
 #[test]
+fn inline_message_cap_leaves_gossip_headroom() {
+    // The inline-broadcast cap (#7) must stay under iroh-gossip's ~4 KiB per-frame
+    // limit so MLS + AppEnvelope + relay framing overhead fits; over-cap content
+    // rides the blob rail instead.
+    const { assert!(MAX_MESSAGE_CONTENT_BYTES < 4096) };
+}
+
+#[test]
 fn file_ref_rejects_invalid_fields() {
     let mut f = file_ref();
     f.size = 0;

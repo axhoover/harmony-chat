@@ -14,7 +14,7 @@
 use harmony_core_types::{
     AppPayload, AvatarMime, AvatarRef, CallEvent, ChannelId, Content, EmojiRef, FileRef,
     IdentityId, Message, MessageId, ProfileRecord, Reaction, ReactionOp, VersionBeat,
-    MAX_AVATAR_BYTES,
+    MAX_AVATAR_BYTES, MAX_MESSAGE_CONTENT_BYTES,
 };
 use harmony_engine::{
     CommitIntent, Engine, EngineConfig, EngineError, EngineEvent, EngineStep, FileEffect,
@@ -108,6 +108,15 @@ fn received(step: &EngineStep) -> Option<(&IdentityId, &str)> {
             content: Content::Text(text),
             ..
         }) => Some((author, text.as_str())),
+        _ => None,
+    })
+}
+
+/// The logical (Lamport) timestamp of the first `MessageReceived` echo, used to
+/// prove a rejected send consumed no clock tick.
+fn received_logical(step: &EngineStep) -> Option<u64> {
+    step.events.iter().find_map(|e| match e {
+        EngineEvent::MessageReceived(m) => Some(m.time.logical),
         _ => None,
     })
 }
@@ -2557,6 +2566,71 @@ fn send_file_delivers_metadata_only() {
         .expect("history")
         .iter()
         .any(|m| matches!(&m.content, Content::File(f) if f.hash == hash)));
+}
+
+/// #7 hard guard: a `Content::Text` whose postcard size exceeds
+/// `MAX_MESSAGE_CONTENT_BYTES` is rejected with `EngineError::MessageTooLarge` and
+/// mutates NOTHING — no log append and no Lamport tick consumed (proven by the next
+/// valid send keeping a consecutive logical timestamp).
+#[test]
+fn oversize_message_is_rejected_without_mutating_state() {
+    let ch = channel();
+    let mut a = node("alice");
+    a.engine.create_channel(&ch).expect("create");
+
+    // A small send first: it takes the next Lamport tick and lands in the log.
+    let ok = a.engine.send_text(&ch, "hi", 1_000).expect("small send");
+    let first_logical = received_logical(&ok).expect("a received echo");
+    assert_eq!(a.engine.history(&ch).expect("history").len(), 1);
+
+    // A text just OVER the cap. postcard(Content::Text) = variant tag + length
+    // varint + the UTF-8 bytes, so MAX+1 bytes of payload is safely over the cap.
+    let huge = "x".repeat(MAX_MESSAGE_CONTENT_BYTES + 1);
+    let err = a
+        .engine
+        .send_text(&ch, &huge, 2_000)
+        .expect_err("oversize must be rejected");
+    assert!(
+        matches!(
+            err,
+            EngineError::MessageTooLarge { len, max }
+                if len > max && max == MAX_MESSAGE_CONTENT_BYTES
+        ),
+        "got {err:?}",
+    );
+
+    // Nothing changed: still exactly the one earlier message in the log.
+    assert_eq!(a.engine.history(&ch).expect("history").len(), 1);
+
+    // The Lamport clock did NOT advance for the rejected send: the next valid send
+    // is logical = first_logical + 1 (consecutive), not +2.
+    let ok2 = a
+        .engine
+        .send_text(&ch, "ok", 3_000)
+        .expect("post-reject send");
+    assert_eq!(received_logical(&ok2), Some(first_logical + 1));
+    assert_eq!(a.engine.history(&ch).expect("history").len(), 2);
+}
+
+/// #7 hard guard: a `Content::Text` whose full postcard size is just UNDER the cap
+/// is accepted and logged normally (the guard is an upper bound, not an off-by-one
+/// rejection of borderline-but-legal messages).
+#[test]
+fn near_cap_message_is_accepted() {
+    let ch = channel();
+    let mut a = node("alice");
+    a.engine.create_channel(&ch).expect("create");
+
+    // postcard(Content::Text(String)) overhead is the variant tag (1 byte) + a
+    // length varint (2 bytes for lengths in 128..16384); 8 bytes of slack keeps the
+    // full encoding safely <= the cap.
+    let body = "y".repeat(MAX_MESSAGE_CONTENT_BYTES - 8);
+    let ok = a
+        .engine
+        .send_text(&ch, &body, 1_000)
+        .expect("near-cap send is accepted");
+    assert!(received(&ok).is_some());
+    assert_eq!(a.engine.history(&ch).expect("history").len(), 1);
 }
 
 /// `fetch_file_if_missing` emits a fetch until the bytes are held; `on_file_fetched`

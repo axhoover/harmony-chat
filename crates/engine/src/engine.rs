@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use harmony_core_types::{
     AppPayload, AvatarRef, CallEvent, ChannelId, Content, EmojiRef, FileRef, IdentityId, Message,
     MessageId, PresenceBeat, ProfileRecord, Reaction, ReactionOp, SendTime, VersionBeat,
+    MAX_MESSAGE_CONTENT_BYTES,
 };
 use harmony_crypto::{
     frame_meta, identity_in_key_package, signer_from_identity, ChannelGroup, CryptoError, Incoming,
@@ -1192,6 +1193,21 @@ where
         // Don't tick the clock for a channel we cannot send to.
         if !matches!(self.channels.get(channel), Some(ChannelEntry::Active(_))) {
             return Err(EngineError::NotJoined(channel.clone()));
+        }
+        // #7 hard guard (defense in depth): refuse a content whose postcard size
+        // exceeds the inline gossip cap BEFORE consuming a Lamport tick, an MLS
+        // ratchet generation, or a local echo — so an oversize frame can never reach
+        // the ~4 KiB-capped overlay. The app proactively blob-ifies an over-cap paste
+        // (sends it as a `.txt`), but this closes #7 even for a rare mention-heavy
+        // message the app's text-length check might underestimate.
+        let content_len = postcard::to_allocvec(&content)
+            .map_err(|e| EngineError::Serialization(e.to_string()))?
+            .len();
+        if content_len > MAX_MESSAGE_CONTENT_BYTES {
+            return Err(EngineError::MessageTooLarge {
+                len: content_len,
+                max: MAX_MESSAGE_CONTENT_BYTES,
+            });
         }
         let logical = self.clock.tick();
         let id = message_id(&self.me, channel, logical, &content)?;

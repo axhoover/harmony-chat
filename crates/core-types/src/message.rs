@@ -4,6 +4,16 @@ use serde::{Deserialize, Serialize};
 
 use crate::{hex_short, FileRef, ProfileRecord};
 
+/// The maximum postcard-encoded size, in bytes, of a [`Content`] we will broadcast
+/// INLINE on the message plane. Kept CONSERVATIVELY under the ~4 KiB iroh-gossip
+/// per-message frame cap (DEFERRED.md #7) to leave headroom for MLS framing, the
+/// `AppEnvelope` wrapper, and relay framing overhead. A message whose content
+/// exceeds this is sent as a `.txt` file attachment on the proven blob rail instead
+/// (the bytes move out of band like any file) — handled app-side, with the engine
+/// hard-guarding via `EngineError::MessageTooLarge` so an oversize frame can never
+/// reach the capped overlay.
+pub const MAX_MESSAGE_CONTENT_BYTES: usize = 3072;
+
 /// A logical send time. We do NOT trust wall-clock ordering across peers:
 /// `logical` (a Lamport timestamp from `harmony-ordering`) is the authority,
 /// `wall_clock_ms` is for display only.

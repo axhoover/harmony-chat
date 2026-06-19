@@ -278,6 +278,13 @@ that still binds new work:
   frame — like `SpeakingChanged`). The app shows a NON-BLOCKING composer pill; the textarea + Send
   stay usable (a queued send rides the existing "sending…" path). Do NOT repurpose the `behind`
   rate-limit map for this — it is cleared on any successful frame and is NOT a durable behind signal.
+- **A message over `MAX_MESSAGE_CONTENT_BYTES` rides the BLOB rail, not gossip (#7).** Gossip
+  caps frames at ~4 KiB, so an over-cap chat message can't broadcast inline: the app sends a long
+  paste as a `message.txt` attachment via the EXISTING `send_file` path (Discord-style), and the
+  engine HARD-GUARDS it — `send_content` rejects any content whose postcard size exceeds
+  `MAX_MESSAGE_CONTENT_BYTES` (`core-types`, = 3072) with `EngineError::MessageTooLarge`, before
+  any clock tick / ratchet generation / local echo. No new transport protocol (transport-level
+  fragmentation was deliberately NOT taken). See DEFERRED.md #7.
 - **Flag, don't silently work around,** anything that touches the three hard problems
   above or the invariants below.
 

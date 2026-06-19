@@ -39,7 +39,7 @@ use dioxus::prelude::*;
 
 use harmony_core_types::{
     CallEvent, ChannelId, Content, EmojiRef, FileRef, IdentityId, Message, MessageId, ReactionOp,
-    MAX_FILE_BYTES,
+    MAX_FILE_BYTES, MAX_MESSAGE_CONTENT_BYTES,
 };
 use harmony_engine::{Engine, EngineConfig, EngineEvent};
 use harmony_identity::Keystore;
@@ -2675,6 +2675,35 @@ fn Composer(channel: ChannelId) -> Element {
         };
         // Apply the user's auto-deletion preference to every message they send.
         let lifetime = ui.settings.peek().message_lifetime_ms;
+
+        // #7: a message too large to broadcast inline (the engine hard-rejects it
+        // with `MessageTooLarge`, since gossip caps frames at ~4 KiB) rides the
+        // proven blob rail instead — sent as a `message.txt` attachment via the SAME
+        // `send_file` path the 📎 button uses. UTF-8 byte length is a close proxy for
+        // the content's postcard size (a plain string adds only a variant tag + a
+        // length varint), so we catch the over-cap paste here before it reaches the
+        // engine. A mention-heavy message that is somehow still over-cap degrades to
+        // a plain .txt (its structured mentions are NOT carried) — a rare, acceptable
+        // edge. The receiver renders it via the existing file download card.
+        if text.len() > MAX_MESSAGE_CONTENT_BYTES {
+            let raw = RawFile {
+                bytes: text.into_bytes(),
+                name: "message.txt".to_string(),
+            };
+            draft.set(String::new());
+            inserted_mentions.write().clear();
+            menu_open.set(false);
+            spawn(async move {
+                if let Err(e) = session.handle.send_file(channel, raw, lifetime).await {
+                    tracing::warn!("send_file (large message) failed: {e}");
+                    show_notice(ui, "Couldn't send that long message.".to_string());
+                } else {
+                    show_notice(ui, "Long message sent as a file.".to_string());
+                }
+            });
+            return;
+        }
+
         // The ids to attach: those whose `@DisplayName` survives in the final draft.
         let inserted = inserted_mentions.peek().clone();
         let mentions = resolve_mentions(&text, &inserted);

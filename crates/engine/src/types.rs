@@ -370,6 +370,11 @@ pub enum EngineError {
     #[error("message serialization error: {0}")]
     Serialization(String),
     #[error(
+        "message content is too large to broadcast inline: {len} bytes exceeds the \
+         {max}-byte gossip-frame cap; send it as a file attachment instead (#7)"
+    )]
+    MessageTooLarge { len: usize, max: usize },
+    #[error(
         "refused to wire-send a decode-only Content::Unknown (framed content kind {0}); \
          it is a LOCAL placeholder produced when decoding an unsupported framed message, \
          never re-transmitted"
