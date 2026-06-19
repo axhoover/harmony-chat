@@ -494,9 +494,12 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 tracing::warn!(channel = ?ch, error = %e, "could not reconnect channel on restart");
             }
             if let Ok(history) = session.handle.history(ch.clone()).await {
-                ui.messages
-                    .write()
-                    .insert(ch.clone(), sort_for_display(history));
+                let history = sort_for_display(history);
+                // Compute the persisted unread badge from the durable last-read marker
+                // (backfill does NOT increment; it recomputes), so a channel that gained
+                // messages since we last viewed it shows its badge after a restart.
+                seed_unread(ui, ch, &history, &session.me);
+                ui.messages.write().insert(ch.clone(), history);
             }
             refresh_epoch(ui, &session.handle, ch).await;
         }
@@ -547,6 +550,9 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 let id = message.id.clone();
                 let author = message.author.clone();
                 let is_own = author == session.me;
+                // The message's logical clock, kept before the message moves into the log —
+                // it advances the durable last-read watermark when this is the open channel.
+                let logical = message.time.logical;
                 // Classify the content once (the message is moved into the log below).
                 // A call signal folds into the participant set; a file loads its bytes;
                 // a chat message (text/file) can go grey ("sending…") and count as unread.
@@ -593,12 +599,18 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                     // overlay (MessageSent) or could not (MessageSendFailed).
                     ui.send_status.write().insert(id, SendStatus::Sending);
                 }
-                // A live chat message from someone else, in a channel we are not
-                // viewing, is UNREAD until opened. The startup repopulation and
-                // `ChannelJoined` load history DIRECTLY (not via this arm), so backfill
-                // never marks unread — only live frames do. Call signals never count.
-                if is_chat && !is_own && ui.selected.peek().as_ref() != Some(&channel) {
-                    *ui.unread.write().entry(channel.clone()).or_insert(0) += 1;
+                // A live chat message from someone else either marks the open channel READ
+                // (advance the durable watermark, so it stays read across a restart) or
+                // bumps the in-session unread badge for a channel we are not viewing. The
+                // startup repopulation and `ChannelJoined` seed the badge from the persisted
+                // marker instead (backfill recomputes, never increments). Call signals,
+                // reactions, and our own messages never count.
+                if is_chat && !is_own {
+                    if ui.selected.peek().as_ref() == Some(&channel) {
+                        mark_read(ui, &channel, logical);
+                    } else {
+                        *ui.unread.write().entry(channel.clone()).or_insert(0) += 1;
+                    }
                 }
                 if let Some(hash) = file_hash {
                     let handle = session.handle.clone();
@@ -627,9 +639,11 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
             EngineEvent::ChannelJoined(channel) => {
                 ensure_channel_listed(ui, &channel);
                 if let Ok(history) = session.handle.history(channel.clone()).await {
-                    ui.messages
-                        .write()
-                        .insert(channel.clone(), sort_for_display(history));
+                    let history = sort_for_display(history);
+                    // Seed the unread badge from the persisted marker (same backfill rule
+                    // as the startup repopulation above): recompute, never increment.
+                    seed_unread(ui, &channel, &history, &session.me);
+                    ui.messages.write().insert(channel.clone(), history);
                 }
                 refresh_epoch(ui, &session.handle, &channel).await;
                 refresh_members(ui, &session.handle, &channel).await;

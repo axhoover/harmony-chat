@@ -285,6 +285,13 @@ that still binds new work:
   `MAX_MESSAGE_CONTENT_BYTES` (`core-types`, = 3072) with `EngineError::MessageTooLarge`, before
   any clock tick / ratchet generation / local echo. No new transport protocol (transport-level
   fragmentation was deliberately NOT taken). See DEFERRED.md #7.
+- **Per-channel UNREAD persists APP-SIDE via a last-read watermark (#74).** Unread is a pure UI
+  concern, so the durable marker is a per-channel last-read Lamport LOGICAL clock in
+  `Settings.last_read` (NOT a protocol surface — no engine/runner/store/wire change). The rail badge
+  is recomputed on startup from the marker (`helpers::unread_after`, a pure tested helper: chat
+  `Text`/`File`/`Mention`, not-own, logical > marker), and the marker is advanced FORWARD-only when a
+  channel is VIEWED (opened, or a message arrives while it is selected). Live in-session increment for
+  a non-selected channel is unchanged. See DEFERRED.md #74.
 - **Flag, don't silently work around,** anything that touches the three hard problems
   above or the invariants below.
 

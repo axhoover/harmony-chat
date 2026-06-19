@@ -416,12 +416,18 @@ the cleartext-epoch trust boundary).
     start (an in-call switch needs tearing down + rebuilding the live source/sink; a device that
     DISAPPEARS mid-call IS recovered, but a deliberate picker change is not). (b) The device path is
     only validated on macOS — Linux/Windows want their own bring-up.
-74. **Channel call-presence is approximate + in-session unread.** Active-call state + participant count
-    are folded app-side from propagated `Content::Call` Join/Leave signals — accurate for the normal
-    path but approximate (a peer that crashes without a Leave lingers, mitigated by evicting on
-    `PresenceChanged{online:false}`). An authoritative count needs media-plane presence. Separately, the
-    rail's UNREAD badge is in-session only (no persisted per-channel last-read marker), and only the
-    call-opening/closing feed lines surface (interior join/leave are silent).
+74. **Channel call-presence is approximate** (the unread half is DONE — see below). Active-call state +
+    participant count are folded app-side from propagated `Content::Call` Join/Leave signals — accurate
+    for the normal path but approximate (a peer that crashes without a Leave lingers, mitigated by
+    evicting on `PresenceChanged{online:false}`). An authoritative count needs media-plane presence.
+    Only the call-opening/closing feed lines surface (interior join/leave are silent). These remain
+    deferred.
+    - **DONE — persisted per-channel unread.** The rail's UNREAD badge is now durable: a per-channel
+      last-read Lamport LOGICAL clock is persisted in `Settings.last_read` (app-only, no protocol
+      surface) and the badge is recomputed from it on startup via `helpers::unread_after`, so unread
+      survives a restart. The marker is advanced (a watermark, forward-only) when a channel is viewed —
+      opened, or a message arrives while it is selected. Receiver-side, in-session increment for a
+      non-selected channel is unchanged.
 
 ## Cross-OS / platform bring-up (`cross-os` milestone)
 

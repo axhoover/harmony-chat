@@ -7,7 +7,7 @@ use std::sync::Mutex;
 
 use dioxus::prelude::*;
 
-use harmony_core_types::{CallEvent, ChannelId, IdentityId, Message};
+use harmony_core_types::{CallEvent, ChannelId, Content, IdentityId, Message};
 use harmony_media_cpal::DeviceSelection;
 use harmony_runner::RunnerHandle;
 
@@ -21,13 +21,84 @@ pub(crate) fn ensure_channel_listed(mut ui: Ui, channel: &ChannelId) {
     }
 }
 
-/// Select `channel` for viewing: switch to it, clear its unread count, and leave
-/// Settings. The single place a channel becomes the active view, so opening a
-/// channel always marks it read.
+/// Select `channel` for viewing: switch to it, clear its unread count, advance the
+/// durable last-read watermark, and leave Settings. The single place a channel becomes
+/// the active view, so opening a channel always marks it read — both in-session (the
+/// `ui.unread` badge) and durably (`Settings.last_read`, so it stays read across a
+/// restart).
 pub(crate) fn select_channel(mut ui: Ui, channel: ChannelId) {
     ui.unread.write().remove(&channel);
+    // Advance the persisted watermark to the highest logical clock we have loaded for
+    // this channel (0 if empty). Opening a channel IS the mark-as-read event, so unread
+    // is recomputed from here — at 0 — after a restart.
+    let high = ui
+        .messages
+        .peek()
+        .get(&channel)
+        .map(|msgs| msgs.iter().map(|m| m.time.logical).max().unwrap_or(0))
+        .unwrap_or(0);
+    mark_read(ui, &channel, high);
     ui.selected.set(Some(channel));
     ui.show_settings.set(false);
+}
+
+/// Count the UNREAD chat messages in `messages` given a per-channel last-read
+/// watermark: a message counts when its content is CHAT (`Text` / `File` / `Mention` —
+/// NOT a `Call` signal, `Reaction`, or `Unknown` placeholder), it is NOT our own, and
+/// its Lamport LOGICAL clock is strictly ABOVE `last_read_logical` (a tie at `==` is
+/// already read). Pure + deterministic — the backfill path uses it to recompute unread
+/// from the persisted marker on startup, so a badge survives a restart.
+pub(crate) fn unread_after(messages: &[Message], last_read_logical: u64, me: &IdentityId) -> u32 {
+    messages
+        .iter()
+        .filter(|m| {
+            &m.author != me
+                && m.time.logical > last_read_logical
+                && matches!(
+                    m.content,
+                    Content::Text(_) | Content::File(_) | Content::Mention { .. }
+                )
+        })
+        .count() as u32
+}
+
+/// Advance the durable last-read watermark for `channel` to `logical` (FORWARD-only)
+/// and persist Settings. The mark-as-read primitive shared by [`select_channel`] and
+/// the "message arrived in the channel I am viewing" path. A no-op (no write) when the
+/// watermark would not move, so re-opening a channel with no new messages does not
+/// churn the file. Persisting on each advance is fine at chat scale; a save error is
+/// logged by [`persist_settings`], never fatal.
+pub(crate) fn mark_read(mut ui: Ui, channel: &ChannelId, logical: u64) {
+    let mut next = ui.settings.peek().clone();
+    let entry = next.last_read.entry(channel.0.clone()).or_insert(0);
+    if logical <= *entry {
+        return;
+    }
+    *entry = logical;
+    ui.settings.set(next);
+    persist_settings(ui);
+}
+
+/// Seed the rail unread badge for `channel` from a freshly-loaded `history` and the
+/// persisted last-read marker. The BACKFILL path (startup repopulation + `ChannelJoined`):
+/// unlike a live frame it does NOT increment — it recomputes the count from the durable
+/// watermark via [`unread_after`]. Writes the count when non-zero, else clears any stale
+/// entry (e.g. a re-join after the channel was read elsewhere).
+pub(crate) fn seed_unread(mut ui: Ui, channel: &ChannelId, history: &[Message], me: &IdentityId) {
+    let marker = ui
+        .settings
+        .peek()
+        .last_read
+        .get(&channel.0)
+        .copied()
+        .unwrap_or(0);
+    let count = unread_after(history, marker, me);
+    let mut map = ui.unread.write();
+    if count > 0 {
+        map.insert(channel.clone(), count);
+    } else {
+        map.remove(channel);
+    }
 }
 
 /// Fold a propagated [`CallEvent`] into the per-channel call-participant set: `Join`
@@ -454,4 +525,102 @@ pub(crate) fn insert_message(list: &mut Vec<Message>, message: Message) {
 pub(crate) fn sort_for_display(mut history: Vec<Message>) -> Vec<Message> {
     history.sort_by_key(display_key);
     history
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use harmony_core_types::{EmojiRef, FileRef, MessageId, Reaction, ReactionOp, SendTime};
+
+    const ME: [u8; 32] = [9; 32];
+    const OTHER: [u8; 32] = [1; 32];
+
+    fn message(logical: u64, id: u8, author: [u8; 32], content: Content) -> Message {
+        Message {
+            id: MessageId([id; 32]),
+            channel: ChannelId("general".to_string()),
+            author: IdentityId(author),
+            time: SendTime {
+                logical,
+                wall_clock_ms: logical * 1_000,
+            },
+            content,
+            lifetime_ms: None,
+        }
+    }
+
+    fn text(logical: u64, id: u8, author: [u8; 32]) -> Message {
+        message(logical, id, author, Content::Text("hi".to_string()))
+    }
+
+    #[test]
+    fn unread_after_empty_history_is_zero() {
+        assert_eq!(unread_after(&[], 0, &IdentityId(ME)), 0);
+    }
+
+    #[test]
+    fn unread_after_counts_only_others_chat_above_marker() {
+        let me = IdentityId(ME);
+        let history = vec![
+            text(1, 1, OTHER), // <= marker (2) -> read
+            text(2, 2, OTHER), // == marker -> read (ties are read)
+            text(3, 3, OTHER), // > marker -> UNREAD
+            text(4, 4, ME),    // our own -> never unread
+            text(5, 5, OTHER), // > marker -> UNREAD
+        ];
+        // Marker at logical 2: messages 1 and 2 are read, our own 4 never counts,
+        // leaving 3 and 5.
+        assert_eq!(unread_after(&history, 2, &me), 2);
+        // Marker at/above the max -> nothing unread.
+        assert_eq!(unread_after(&history, 5, &me), 0);
+        assert_eq!(unread_after(&history, 99, &me), 0);
+        // Marker at 0 -> every other-authored chat above 0 (all four but our own #4).
+        assert_eq!(unread_after(&history, 0, &me), 4);
+    }
+
+    #[test]
+    fn unread_after_chat_kinds_count_noise_does_not() {
+        let me = IdentityId(ME);
+        let file = FileRef {
+            hash: [7; 32],
+            size: 1,
+            name: "a.txt".to_string(),
+            mime: "text/plain".to_string(),
+        };
+        let history = vec![
+            text(1, 1, OTHER), // Text -> counts
+            message(
+                2,
+                2,
+                OTHER,
+                Content::Mention {
+                    text: "@me hi".to_string(),
+                    mentions: vec![me.clone()],
+                },
+            ), // Mention -> counts
+            message(3, 3, OTHER, Content::File(file)), // File -> counts
+            message(4, 4, OTHER, Content::Call(CallEvent::Join)), // Call -> excluded
+            message(
+                5,
+                5,
+                OTHER,
+                Content::Reaction(Reaction {
+                    target: MessageId([1; 32]),
+                    emoji: EmojiRef::Unicode("👍".to_string()),
+                    op: ReactionOp::Add,
+                }),
+            ), // Reaction -> excluded
+            message(
+                6,
+                6,
+                OTHER,
+                Content::Unknown {
+                    kind: 42,
+                    raw: vec![1, 2, 3],
+                },
+            ), // Unknown placeholder -> excluded
+        ];
+        // Only the three chat kinds (Text/Mention/File) from another author count.
+        assert_eq!(unread_after(&history, 0, &me), 3);
+    }
 }

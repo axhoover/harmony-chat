@@ -219,6 +219,14 @@ pub struct Settings {
     /// user drags a participant's slider, so per-person balance sticks per-machine across
     /// calls. Never sent on the wire. A `BTreeMap` for stable serialization.
     pub volumes: BTreeMap<String, f32>,
+    /// Per-channel last-READ Lamport LOGICAL clock, keyed by channel name (`ChannelId.0`).
+    /// The durable watermark behind the rail's unread badge: a channel's unread count is
+    /// the chat messages (not our own) whose logical clock is ABOVE this marker. Advanced
+    /// when the channel is viewed — opened, or a message arrives while it is selected — so
+    /// unread survives a restart (it is recomputed from this marker on startup). An absent
+    /// channel reads as `0` (everything unread). A pure UI concern, never on the wire; a
+    /// `BTreeMap` for stable serialization, like `volumes`.
+    pub last_read: BTreeMap<String, u64>,
 }
 
 impl Default for Settings {
@@ -236,6 +244,7 @@ impl Default for Settings {
             output_device: None,
             call_indicator: CallIndicatorStyle::IconOnly,
             volumes: BTreeMap::new(),
+            last_read: BTreeMap::new(),
         }
     }
 }
@@ -345,6 +354,7 @@ mod tests {
             output_device: None,
             call_indicator: CallIndicatorStyle::IconCount,
             volumes: BTreeMap::from([("ab12".to_string(), 0.0), ("cd34".to_string(), 1.5)]),
+            last_read: BTreeMap::from([("general".to_string(), 42), ("random".to_string(), 7)]),
         };
         save(&path, &original).expect("save");
         assert_eq!(load(&path), original);
@@ -365,6 +375,9 @@ mod tests {
         assert_eq!(s.call_indicator, CallIndicatorStyle::IconOnly);
         // A file predating per-user volumes loads with an empty map (all unity).
         assert!(s.volumes.is_empty());
+        // A file predating persisted unread loads with an empty last-read map (every
+        // channel reads as logical 0 -> everything unread until first viewed).
+        assert!(s.last_read.is_empty());
     }
 
     #[test]
