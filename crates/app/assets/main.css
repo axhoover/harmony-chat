@@ -874,8 +874,11 @@ select:focus {
   background: color-mix(in srgb, var(--accent, #7c3aed) 8%, transparent);
   border-left: 3px solid var(--accent, #7c3aed);
   border-radius: 4px;
-  margin-left: -11px;
-  padding-left: 8px;
+  /* Keep the accent bar clear of the avatar circle: extend only a few px into the
+     .msg-group gap (12px) rather than nearly all of it, so it no longer crowds the
+     avatar. padding-left keeps the text aligned with non-mentioned lines. */
+  margin-left: -6px;
+  padding-left: 6px;
 }
 
 /* A message whose CONTENT this build does not understand (a future message type,
@@ -933,17 +936,18 @@ select:focus {
    the row is hovered. Opens the react picker. */
 .react-btn {
   position: absolute;
-  top: -4px;
+  top: -6px;
   right: 0;
-  font-size: 13px;
+  font-size: 17px;
   line-height: 1;
-  padding: 2px 6px;
-  border-radius: 6px;
+  padding: 4px 9px;
+  border-radius: 8px;
   border: 1px solid var(--border);
   background: var(--surface-2);
   color: var(--text-muted);
   cursor: pointer;
-  opacity: 0;
+  /* Faintly visible at rest so it's discoverable, fully visible on row hover. */
+  opacity: 0.35;
   transition: opacity 0.1s ease;
 }
 
