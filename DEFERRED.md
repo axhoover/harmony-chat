@@ -193,9 +193,16 @@ rather than renumbered. Shipped-feature design rationale lives in
 50. **Verify zeroization coverage.** Derived keys and `base_key` are `Zeroizing`, but intermediate
     `Vec`s inside the RustCrypto primitives (HKDF PRK, AES/HMAC key schedules, GCM state) aren't under
     our control. A real key-hygiene pass is deferred (keys are ephemeral per-epoch).
-51. **DONE** — ACTIVE nonce-safety: the runner forces one MLS epoch advance on PROCESS RESTART before
-    the first media send (`ensure_media_ready`), so CTR=0 only ever rides a fresh `base_key`. (See
-    ARCHITECTURE.md; the active half of NONCE-SAFETY.)
+51. **DONE** — ACTIVE nonce-safety. The DEFAULT is now DURABLE COUNTER RESERVE-AHEAD
+    (`media-nonce-persist`): the runner persists the SFrame send counter per `(channel, epoch, kid)`
+    (a `MediaCounterStore` redb table) and on restart RESUMES it past every used value, so the first
+    call after launch starts INSTANTLY with no epoch advance and CTR=0 never recurs under the
+    unchanged `base_key`. Reserve-before-use: a block (`RESERVE_BLOCK` = 1024) is durably written
+    BEFORE any counter in it is emitted; a clean shutdown rewrites the EXACT current counter, so only
+    a CRASH wastes counters — bounded by `RESERVE_BLOCK` (≤ 1024 `u64` counters, negligible). The
+    forced one-MLS-epoch-advance (`ensure_media_ready`) is kept ONLY as the FALLBACK when the
+    reservation is unrestorable (a legacy DB, or no media sent at the revived epoch). (See
+    ARCHITECTURE.md / CLAUDE.md; the active half of NONCE-SAFETY.)
 52. **DONE** — engine-owned `SframeProtector` with the new-epoch `base_key` pushed in on every epoch
     advance. (`engine-call-keys`; see ARCHITECTURE.md.)
 53. **On-wire epoch / key-generation marker (mixed-epoch decode during a rekey).** The provider looks
@@ -218,7 +225,8 @@ rather than renumbered. Shipped-feature design rationale lives in
     decoded/played via real cpal devices, screen is rendered via `<video>`/MSE (item 67). Stays
     OPEN for the screen-share follow-ups (items 80-84) and the call-quality/scale follow-ups
     (items 68/69/72/73).
-58. **DONE** — ACTIVE nonce-safety wired to PROCESS RESTART (not transient reconnect). (Same as item 51.)
+58. **DONE** — ACTIVE nonce-safety wired to PROCESS RESTART (not transient reconnect): durable
+    counter reserve-ahead by default, the forced epoch advance as the fallback. (Same as item 51.)
 59. **DONE** — LIVE attestation wiring: the carrier runs the handshake before any frame and tags each
     inbound frame with the authenticated sender; the engine's §7.2 binding drops a non-roster sender.
     (`transport-media-carrier` + `runner-media-assembly`.)

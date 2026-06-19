@@ -26,7 +26,9 @@ use harmony_relay::{
     decode_frame, frame_live, frame_relay, resolve_epoch, FrameKind, InboundFrame, Outcome, Relay,
     RelayMsg,
 };
-use harmony_store::{ChannelPeerStore, GroupStateStore, MessageLog, ProfileStore, RelayMarkStore};
+use harmony_store::{
+    ChannelPeerStore, GroupStateStore, MediaCounterStore, MessageLog, ProfileStore, RelayMarkStore,
+};
 
 use crate::config::EngineConfig;
 use crate::types::{
@@ -347,7 +349,12 @@ pub struct Engine<S> {
 
 impl<S> Engine<S>
 where
-    S: MessageLog + GroupStateStore + RelayMarkStore + ProfileStore + ChannelPeerStore,
+    S: MessageLog
+        + GroupStateStore
+        + RelayMarkStore
+        + MediaCounterStore
+        + ProfileStore
+        + ChannelPeerStore,
 {
     /// Build an engine from an unlocked keystore and durable stores.
     ///
@@ -627,6 +634,45 @@ where
         match self.channels.get(channel) {
             Some(ChannelEntry::Active(a)) => a.call_keys.media.poll_timeout(),
             _ => None,
+        }
+    }
+
+    /// The current SFrame SEND-counter coordinates for `channel`: `(epoch, local_kid,
+    /// next_ctr)`, or `None` if the channel is inactive. `epoch`/`local_kid` are the
+    /// pair the next [`Self::send_media`] will protect under (the media engine's
+    /// current epoch + our re-stamped local KID); `next_ctr` is the counter that send
+    /// would emit.
+    ///
+    /// The runner reads this to drive DURABLE reserve-ahead persistence of the send
+    /// counter (CLAUDE.md NONCE-SAFETY, ACTIVE half): persisting a high-water `>=`
+    /// `next_ctr` BEFORE the counter is used means a restart can resume past every
+    /// used value, so the AES-CTR counter never restarts at 0 under a reused
+    /// `base_key`. No SFrame/OpenMLS type crosses here — [`Kid`] is the shared
+    /// media-core type.
+    pub fn media_send_ctr(&self, channel: &ChannelId) -> Option<(u64, Kid, u64)> {
+        match self.channels.get(channel) {
+            Some(ChannelEntry::Active(a)) => {
+                let epoch = a.call_keys.media.epoch();
+                let local_kid = a.call_keys.media.local_kid();
+                let ctr = a.call_keys.media.protector().current_ctr(epoch, local_kid);
+                Some((epoch, local_kid, ctr))
+            }
+            _ => None,
+        }
+    }
+
+    /// Resume the SFrame send counter for `channel` at a durably-restored reservation
+    /// `ctr`, monotonically (the protector's [`seed_ctr`](harmony_media_sframe::SframeProtector::seed_ctr)
+    /// never moves it BACKWARD). Applied ONLY when `(epoch, kid)` matches the channel's
+    /// CURRENT epoch + local KID: a reservation for a SUPERSEDED epoch is irrelevant —
+    /// a fresh epoch already has a fresh `base_key` and is CTR-0-safe — so a stale
+    /// restore is ignored rather than risking a wrong-epoch seed. A no-op for an
+    /// inactive channel.
+    pub fn seed_media_send_ctr(&mut self, channel: &ChannelId, epoch: u64, kid: Kid, ctr: u64) {
+        if let Some(ChannelEntry::Active(a)) = self.channels.get(channel) {
+            if a.call_keys.media.epoch() == epoch && a.call_keys.media.local_kid() == kid {
+                a.call_keys.media.protector().seed_ctr(epoch, kid, ctr);
+            }
         }
     }
 
@@ -1414,6 +1460,34 @@ where
     /// Load the persisted learned-peers blob for `channel`, or `None` if none.
     pub fn channel_peers(&self, channel: &ChannelId) -> Result<Option<Vec<u8>>, EngineError> {
         Ok(self.store.load_peers(channel)?)
+    }
+
+    /// Durably persist the SFrame send-counter reservation for `(channel, epoch, kid)`
+    /// (the ACTIVE nonce-safety half). A transactional pass-through to the
+    /// [`MediaCounterStore`]; the runner calls it BEFORE consuming the counters it
+    /// covers (reserve-before-use), and on clean shutdown to record the exact counter.
+    pub fn save_media_counter(
+        &mut self,
+        channel: &ChannelId,
+        epoch: u64,
+        kid: u64,
+        reserved: u64,
+    ) -> Result<(), EngineError> {
+        self.store
+            .save_media_counter(channel, epoch, kid, reserved)?;
+        Ok(())
+    }
+
+    /// Load the persisted send-counter reservation for `(channel, epoch, kid)`, or
+    /// `None` if none was ever saved (a fresh epoch, or a legacy DB) — the runner's
+    /// signal to fall back to the post-restart epoch advance.
+    pub fn load_media_counter(
+        &self,
+        channel: &ChannelId,
+        epoch: u64,
+        kid: u64,
+    ) -> Result<Option<u64>, EngineError> {
+        Ok(self.store.load_media_counter(channel, epoch, kid)?)
     }
 
     // === Profile propagation (the signed-record rail) ===

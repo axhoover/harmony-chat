@@ -2239,11 +2239,13 @@ async fn media_reaches_a_member_added_mid_call() {
     timeout(T, c.join).await.expect("c ended").expect("c clean");
 }
 
-/// 7. ACTIVE NONCE-SAFETY: a peer resuming a channel from its persisted store at a
-///    persisted epoch must advance the MLS epoch ONCE before media may be sent.
+/// 7. ACTIVE NONCE-SAFETY — FALLBACK path: a peer that resumes a channel WITHOUT a
+///    restorable send-counter reservation (here B never sent media before restarting, so
+///    nothing was persisted) must advance the MLS epoch ONCE before media may be sent.
 ///    `send_media` is refused (`MediaRekeying`) until the forced `self_update` finalizes
-///    (epoch advances exactly once), after which it is allowed — so SFrame CTR=0 only
-///    ever rides a FRESH base_key.
+///    (epoch advances exactly once), after which it is allowed — so SFrame CTR=0 only ever
+///    rides a FRESH base_key. (The instant-resume DEFAULT, when a reservation IS restored,
+///    is covered by `clean_restart_resumes_media_without_epoch_advance`.)
 #[tokio::test]
 async fn media_send_forces_epoch_advance_after_restart() {
     init_tracing();
@@ -2305,6 +2307,86 @@ async fn media_send_forces_epoch_advance_after_restart() {
     .await
     .expect("send timeout")
     .expect("send allowed after the epoch advanced");
+
+    a.handle.shutdown().await;
+    b.handle.shutdown().await;
+    timeout(T, a.join).await.expect("a ended").expect("a clean");
+    timeout(T, b.join).await.expect("b ended").expect("b clean");
+}
+
+/// 7b. ACTIVE NONCE-SAFETY — INSTANT-RESUME default (milestone media-nonce-persist): a
+///     peer that DID send media (so a durable send-counter reservation was persisted)
+///     resumes that counter on a clean restart and may send media IMMEDIATELY — NO forced
+///     epoch advance, NO `MediaRekeying` refusal. The resumed counter is past every value
+///     used pre-restart (it sent CTR 0; it resumes at >= 1), so CTR 0 never recurs under
+///     the unchanged `base_key`. This is the slow-start fix: the common case is now instant.
+#[tokio::test]
+async fn clean_restart_resumes_media_without_epoch_advance() {
+    init_tracing();
+    let ch = channel();
+    let cfg = engine_config_settle(500);
+    let a = spawn_peer_cfg("alice", cfg.clone()).await;
+    let b = spawn_peer_cfg("bob", cfg.clone()).await;
+    let mut b_events = b.handle.events().expect("b events");
+    let a_addr = a.handle.local_peer_addr();
+
+    found_and_join(&a, &b, &mut b_events, &ch).await;
+    let epoch_before = b
+        .handle
+        .epoch(ch.clone())
+        .await
+        .expect("epoch ok")
+        .expect("b is a member");
+
+    // B starts a call (registers tracks) and sends ONE media frame — this durably RESERVES
+    // the SFrame send counter at `epoch_before` (consuming CTR 0).
+    timeout(T, b.handle.start_call(ch.clone()))
+        .await
+        .expect("b start")
+        .expect("b start ok");
+    timeout(
+        T,
+        b.handle
+            .send_media(ch.clone(), CALL_SCREEN_TRACK, b"frame".to_vec(), true),
+    )
+    .await
+    .expect("send timeout")
+    .expect("first send ok (fresh session, no gate)");
+    drop(b_events);
+
+    // Clean restart: the reservation is persisted, so B RESUMES its counter on revival.
+    let b = restart_peer_cfg(b, cfg).await;
+    timeout(T, b.handle.join_channel(ch.clone(), vec![a_addr]))
+        .await
+        .expect("b rejoin timeout")
+        .expect("b rejoin ok");
+
+    // Start the call and send IMMEDIATELY: ALLOWED on the FIRST try — no rekey, because the
+    // resumed counter (>= 1) already rides past the used CTR 0 under the same base_key.
+    timeout(T, b.handle.start_call(ch.clone()))
+        .await
+        .expect("b start 2")
+        .expect("b start 2 ok");
+    timeout(
+        T,
+        b.handle
+            .send_media(ch.clone(), CALL_SCREEN_TRACK, b"now".to_vec(), true),
+    )
+    .await
+    .expect("send timeout")
+    .expect("media allowed instantly after a clean restart (no epoch advance)");
+
+    // And the epoch did NOT advance — no forced self_update fired (the slow path is skipped).
+    let epoch_now = b
+        .handle
+        .epoch(ch.clone())
+        .await
+        .expect("epoch ok")
+        .expect("b is a member");
+    assert_eq!(
+        epoch_now, epoch_before,
+        "instant resume must not advance the epoch"
+    );
 
     a.handle.shutdown().await;
     b.handle.shutdown().await;

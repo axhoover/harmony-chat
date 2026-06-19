@@ -50,9 +50,11 @@ pub use types::*;
 pub use harmony_media_sframe::CipherSuite as CallCipherSuite;
 
 /// Media-plane public types re-exported for the runner (the carrier shell): a media
-/// track id, its wire kind, and an outbound media datagram + its recipients. These
-/// carry ONLY opaque bytes + [`IdentityId`]s — no `media-core` internal type leaks.
-pub use harmony_media_core::{OutboundMedia, TrackId, TrackKind};
+/// track id, its wire kind, an outbound media datagram + its recipients, and the
+/// SFrame [`Kid`] (the RFC 9605 §5.2 sender key id, surfaced by [`Engine::media_send_ctr`]
+/// for durable send-counter persistence). These carry ONLY opaque bytes + ids /
+/// scalars — no `media-core` internal type leaks.
+pub use harmony_media_core::{Kid, OutboundMedia, TrackId, TrackKind};
 
 #[cfg(test)]
 mod call_keys_tests;

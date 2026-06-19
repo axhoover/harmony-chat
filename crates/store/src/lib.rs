@@ -59,6 +59,26 @@ pub(crate) fn channel_bounds(channel: &str) -> (Vec<u8>, Vec<u8>) {
     )
 }
 
+/// Composite key for the media send-counter reservation table:
+///
+/// ```text
+/// [channel_len: u32 BE][channel utf8][epoch: u64 BE][kid: u64 BE]
+/// ```
+///
+/// Same hand-built, channel-length-prefixed scheme as [`message_key`] (redb 4.x has
+/// no tuple-key impls). The length prefix keeps each channel's keys unambiguous even
+/// if a channel name contains arbitrary bytes; epoch+kid are big-endian only for a
+/// stable, total byte order (no range scan relies on it). Shared by both store impls.
+pub(crate) fn media_counter_key(channel: &str, epoch: u64, kid: u64) -> Vec<u8> {
+    let chan = channel.as_bytes();
+    let mut key = Vec::with_capacity(4 + chan.len() + 8 + 8);
+    key.extend_from_slice(&(chan.len() as u32).to_be_bytes());
+    key.extend_from_slice(chan);
+    key.extend_from_slice(&epoch.to_be_bytes());
+    key.extend_from_slice(&kid.to_be_bytes());
+    key
+}
+
 // === Stored-message decode + legacy migration ===
 //
 // `Message` gained a trailing `lifetime_ms` field. Postcard is a sequential,

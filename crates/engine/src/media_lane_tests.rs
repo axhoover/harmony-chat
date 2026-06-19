@@ -700,3 +700,120 @@ fn media_lane_surface_is_opaque_bytes_and_ids() {
     }
     assert!(saw_frame, "a MediaFrame surfaced for inspection");
 }
+
+// === Restart nonce-safety: durable send-counter reserve-ahead (media-nonce-persist) ===
+//
+// THE nonce-safety proof for the ACTIVE half's new default. A sends N media frames at a
+// fixed epoch (consuming SFrame send counters 0..N). The runner's reserve-ahead persists a
+// reservation R >= N. A "restarts" (`into_parts` -> `Engine::new`): its in-memory protector
+// counter resets to 0 at the SAME epoch + base_key, which WOULD replay a (key, nonce) pair
+// at CTR 0. Restoring from the durable reservation seeds the counter to R, so the resumed
+// CTR is >= R > every used CTR and NO used CTR is ever emitted again — letting the call
+// start INSTANTLY (no forced epoch advance) while staying nonce-safe.
+#[test]
+fn restart_resumes_send_counter_past_every_used_value() {
+    let ch = channel();
+    let mut a = node("alice");
+    let mut b = node("bob");
+    found_and_add(&mut a, &mut b, &ch, 1_000);
+    register_voice(&mut [&mut a, &mut b], &ch);
+
+    // A emits N frames -> consumes CTRs 0..N at (epoch, local_kid). Max USED CTR is N-1.
+    const N: u64 = 5;
+    for i in 0..N {
+        a.engine
+            .send_media(&ch, VOICE, b"voice", false, 10_000 + i)
+            .expect("send_media");
+    }
+    let (epoch, kid, live) = a.engine.media_send_ctr(&ch).expect("ctr");
+    assert_eq!(live, N, "next CTR is the count of frames sent");
+    let used_max = N - 1;
+
+    // Runner reserve-ahead: persist a reservation R >= live, durable BEFORE any reuse.
+    let reserved = live + 1024;
+    a.engine
+        .save_media_counter(&ch, epoch, kid.0, reserved)
+        .expect("persist reservation");
+
+    // RESTART A over the SAME store + keystore. The revived group is at the SAME epoch
+    // (same base_key); the fresh protector's CTR is back at 0 (the reuse hazard).
+    let (ks, store) = a.engine.into_parts();
+    let mut a2 = Engine::new(ks, store, config()).expect("revive engine");
+    // Local tracks are not persisted; re-register so the revived engine can send.
+    a2.add_local_track(&ch, VOICE, TrackKind::Voice)
+        .expect("re-register voice");
+
+    let (epoch2, kid2, fresh) = a2.media_send_ctr(&ch).expect("ctr after restart");
+    assert_eq!(epoch2, epoch, "revived at the same epoch (same base_key)");
+    assert_eq!(kid2, kid, "same leaf + epoch => same local KID");
+    assert_eq!(fresh, 0, "the fresh protector reset the in-memory CTR to 0");
+
+    // RESTORE from the durable reservation: seed the counter to R (>= every used CTR).
+    let restored = a2
+        .load_media_counter(&ch, epoch2, kid2.0)
+        .expect("load")
+        .expect("a reservation was persisted");
+    assert_eq!(restored, reserved);
+    a2.seed_media_send_ctr(&ch, epoch2, kid2, restored);
+
+    let (_, _, resumed) = a2.media_send_ctr(&ch).expect("ctr after restore");
+    assert_eq!(
+        resumed, reserved,
+        "resumed exactly at the durable reservation"
+    );
+    assert!(
+        resumed > used_max,
+        "the resumed CTR ({resumed}) is past every used CTR (<= {used_max}) => no reuse"
+    );
+
+    // Emit more frames post-restart and prove NONE reuses a pre-restart CTR (0..=used_max).
+    for i in 0..10 {
+        let (_, _, before) = a2.media_send_ctr(&ch).expect("ctr");
+        assert!(
+            before >= reserved && before > used_max,
+            "every post-restart CTR ({before}) stays >= the reservation and past used CTRs"
+        );
+        a2.send_media(&ch, VOICE, b"voice", false, 20_000 + i)
+            .expect("send after restore");
+    }
+    let (_, _, after) = a2.media_send_ctr(&ch).expect("ctr");
+    assert_eq!(
+        after,
+        reserved + 10,
+        "counter advanced contiguously from the reservation"
+    );
+}
+
+// seed_media_send_ctr is monotonic AND scoped to the CURRENT epoch: a reservation for a
+// SUPERSEDED epoch (or a backward value) never moves the live counter. Only the current
+// epoch's key matters on restore — a fresh epoch is already CTR-0-safe.
+#[test]
+fn seed_media_send_ctr_is_monotonic_and_current_epoch_only() {
+    let ch = channel();
+    let mut a = node("alice");
+    let mut b = node("bob");
+    found_and_add(&mut a, &mut b, &ch, 1_000);
+    register_voice(&mut [&mut a, &mut b], &ch);
+
+    let (epoch, kid, _) = a.engine.media_send_ctr(&ch).expect("ctr");
+    // A stale (older) epoch's reservation must NOT touch the live counter.
+    a.engine
+        .seed_media_send_ctr(&ch, epoch.wrapping_sub(1), kid, 9999);
+    assert_eq!(a.engine.media_send_ctr(&ch).expect("ctr").2, 0);
+
+    // A seed at the CURRENT epoch + kid takes (forward).
+    a.engine.seed_media_send_ctr(&ch, epoch, kid, 4242);
+    assert_eq!(a.engine.media_send_ctr(&ch).expect("ctr").2, 4242);
+    // A backward seed at the current epoch is ignored (monotonic).
+    a.engine.seed_media_send_ctr(&ch, epoch, kid, 1);
+    assert_eq!(
+        a.engine.media_send_ctr(&ch).expect("ctr").2,
+        4242,
+        "seeding is monotonic; backward is ignored"
+    );
+
+    // An inactive channel is a no-op (no panic, None coordinates).
+    let nope = ChannelId("nope".to_string());
+    a.engine.seed_media_send_ctr(&nope, 0, kid, 7);
+    assert_eq!(a.engine.media_send_ctr(&nope), None);
+}

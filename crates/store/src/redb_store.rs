@@ -10,8 +10,8 @@ use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 
 use crate::error::{backend, serialization};
 use crate::{
-    channel_bounds, decode_message, message_key, ChannelPeerStore, GroupStateStore, MessageLog,
-    ProfileStore, RelayMarkStore, StoreError,
+    channel_bounds, decode_message, media_counter_key, message_key, ChannelPeerStore,
+    GroupStateStore, MediaCounterStore, MessageLog, ProfileStore, RelayMarkStore, StoreError,
 };
 
 const MESSAGES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("messages");
@@ -19,6 +19,10 @@ const GROUP_STATE: TableDefinition<&str, &[u8]> = TableDefinition::new("group_st
 /// Per-channel relay catch-up marks. Key is the channel name; value is the
 /// `u64` high-water mark (redb has a native `u64` value impl, no postcard).
 const RELAY_MARKS: TableDefinition<&str, u64> = TableDefinition::new("relay_marks");
+/// Per-`(channel, epoch, kid)` SFrame send-counter reservations (the ACTIVE
+/// nonce-safety half). Key is the composite [`media_counter_key`] byte string; value
+/// is the `u64` reserve-ahead high-water (redb's native `u64`, no postcard).
+const MEDIA_COUNTERS: TableDefinition<&[u8], u64> = TableDefinition::new("media_counters");
 /// Profile cache. Key is the 32-byte [`IdentityId`]; value is a postcard-encoded
 /// [`ProfileRecord`].
 const PROFILES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("profiles");
@@ -45,6 +49,7 @@ impl RedbStore {
             txn.open_table(MESSAGES).map_err(backend)?;
             txn.open_table(GROUP_STATE).map_err(backend)?;
             txn.open_table(RELAY_MARKS).map_err(backend)?;
+            txn.open_table(MEDIA_COUNTERS).map_err(backend)?;
             txn.open_table(PROFILES).map_err(backend)?;
             txn.open_table(CHANNEL_PEERS).map_err(backend)?;
         }
@@ -289,6 +294,44 @@ impl RelayMarkStore for RedbStore {
         }
         txn.commit().map_err(backend)?;
         Ok(())
+    }
+}
+
+impl MediaCounterStore for RedbStore {
+    fn save_media_counter(
+        &mut self,
+        channel: &ChannelId,
+        epoch: u64,
+        kid: u64,
+        reserved: u64,
+    ) -> Result<(), StoreError> {
+        let key = media_counter_key(&channel.0, epoch, kid);
+        let txn = self.db.begin_write().map_err(backend)?;
+        {
+            let mut table = txn.open_table(MEDIA_COUNTERS).map_err(backend)?;
+            table.insert(key.as_slice(), reserved).map_err(backend)?;
+        }
+        // Commit at redb's default Immediate durability: the reservation is on disk
+        // before this returns, which is exactly what makes reserve-before-use sound.
+        txn.commit().map_err(backend)?;
+        Ok(())
+    }
+
+    fn load_media_counter(
+        &self,
+        channel: &ChannelId,
+        epoch: u64,
+        kid: u64,
+    ) -> Result<Option<u64>, StoreError> {
+        let key = media_counter_key(&channel.0, epoch, kid);
+        let txn = self.db.begin_read().map_err(backend)?;
+        // The table is created up front in `open`, so a DB written before this feature
+        // (no media counters) reads back as an empty table -> `None`, never an error.
+        let table = txn.open_table(MEDIA_COUNTERS).map_err(backend)?;
+        Ok(table
+            .get(key.as_slice())
+            .map_err(backend)?
+            .map(|v| v.value()))
     }
 }
 

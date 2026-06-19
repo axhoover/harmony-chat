@@ -177,6 +177,15 @@ pub(crate) struct LoopState {
     /// fresh `base_key` => SFrame CTR=0 safe). Cleared once the epoch has advanced;
     /// populated ONLY at startup (a restart), never on reconnect.
     pub(crate) media_rekey_pending: HashMap<ChannelId, u64>,
+    /// ACTIVE nonce-safety (milestone media-nonce-persist): the in-memory mirror of the
+    /// DURABLE SFrame send-counter reservation, keyed by `(channel, epoch)` (one local
+    /// KID per `(channel, epoch)`). Holds the last value persisted via
+    /// [`Engine::save_media_counter`]; the send path refills + re-persists a fresh
+    /// [`RESERVE_BLOCK`] BEFORE the live counter reaches it (reserve-before-use), so the
+    /// persisted reservation is ALWAYS `>=` every counter ever used. Seeded at startup
+    /// from the loaded reservation (instant call start); a fresh epoch starts a fresh
+    /// reservation. An old-epoch entry is harmless and left to be overwritten.
+    pub(crate) media_reserved: BTreeMap<(ChannelId, u64), u64>,
     /// The injected audio device backend, or `None` (no capture/playback loop). When
     /// `Some`, [`Self::do_start_call`] builds a [`MediaCallIo`] per call and the 20 ms
     /// capture tick + inbound-playback interception run; when `None` (the
@@ -296,6 +305,30 @@ pub(crate) fn speaking_next(state: VadState, energy: f32, now_ms: u64) -> (VadSt
     (next, changed)
 }
 
+/// The startup decision for one revived channel's SFrame send counter (milestone
+/// media-nonce-persist): resume instantly from a durable reservation, or fall back to
+/// the post-restart epoch advance when none is restorable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MediaRestore {
+    /// A durable reservation `R` survived: seed the send counter to it (it is `>=` every
+    /// counter used pre-restart) and send immediately — no epoch advance.
+    ResumeAt(u64),
+    /// No restorable reservation: arm the conservative forced epoch advance (the
+    /// [`RunnerError::MediaRekeying`] gate) before any media send.
+    GateRekey,
+}
+
+/// Pure startup decision: a loaded reservation resumes the counter; its absence falls
+/// back to the epoch advance. Deterministic with no I/O — the nonce-safety fallback
+/// test drives it directly. A missing reservation must NEVER risk a reuse; it just
+/// costs the (rare) slow path. See [`LoopState::restore_media_counters`].
+pub(crate) fn media_restore_action(loaded: Option<u64>) -> MediaRestore {
+    match loaded {
+        Some(reserved) => MediaRestore::ResumeAt(reserved),
+        None => MediaRestore::GateRekey,
+    }
+}
+
 /// Translate inbound SCREEN-track [`EngineEvent::MediaFrame`]s into the GUI-facing
 /// [`EngineEvent::ScreenFrame`] (milestone screen-share), passing every other event
 /// through unchanged. Consuming the vec by value lets the (potentially ~MB) fMP4 `payload`
@@ -394,17 +427,14 @@ pub(crate) async fn run_loop<S: RunnerStore>(
     // interval out), so revived files/avatars are protected from the first sweep.
     state.refresh_protected_blobs(&engine);
 
-    // ACTIVE nonce-safety (DEFERRED.md): every channel revived from the
-    // persisted store resumed at a possibly-already-used MLS epoch. Mark each so media
-    // send is gated until its epoch advances (a fresh epoch => fresh base_key => SFrame
-    // CTR=0 is safe). The advance itself is forced lazily, on the first call after
-    // restart — NOT here and NOT on reconnect (which leaves the running protector's
-    // in-memory CTR intact). See [`LoopState::ensure_media_ready`].
-    for channel in engine.active_channels() {
-        if let Some(epoch) = engine.epoch(&channel) {
-            state.media_rekey_pending.insert(channel, epoch);
-        }
-    }
+    // ACTIVE nonce-safety (CLAUDE.md): every channel revived from the persisted store
+    // resumed at a possibly-already-used MLS epoch, whose `base_key` is unchanged. The
+    // DEFAULT fix is now DURABLE COUNTER RESERVE-AHEAD: resume the SFrame send counter
+    // from the persisted reservation (>= every counter ever used) so media may be sent
+    // INSTANTLY with no epoch advance. The forced epoch advance is kept ONLY as the
+    // FALLBACK for a channel whose reservation is unrestorable (a legacy DB, or no media
+    // ever sent at this epoch). See [`LoopState::restore_media_counters`].
+    state.restore_media_counters(&mut engine);
 
     loop {
         // The earliest instant any media-active channel next needs servicing (a due
@@ -437,6 +467,11 @@ pub(crate) async fn run_loop<S: RunnerStore>(
     // the transport down, so peers flip our dot immediately instead of waiting for
     // the staleness sweep.
     state.broadcast_goodbye(&mut engine).await;
+    // CLEAN SHUTDOWN nonce-safety: persist the EXACT current send counter per active
+    // channel so a graceful restart resumes with ZERO wasted counters (only a CRASH
+    // burns the reserved tail). The exact counter is still `>=` every used value (it is
+    // the next-to-emit), so it is a safe reservation.
+    state.persist_media_counters_on_shutdown(&mut engine);
     // Clean teardown: abort detached helpers, then close the transport.
     state.tasks.shutdown().await;
     state.transport.shutdown().await;
@@ -1179,6 +1214,9 @@ impl LoopState {
         // Tear down any active call on this channel (drop tracks, disconnect peers).
         self.do_end_call(engine, channel.clone()).await;
         self.media_rekey_pending.remove(&channel);
+        // Drop the in-memory send-counter reservations for this channel (all epochs).
+        // The durable rows are now irrelevant — a re-join is a fresh group/epoch.
+        self.media_reserved.retain(|(c, _epoch), _| c != &channel);
         // Forget every per-channel routing entry (catch-up peers, invite routing).
         self.catch_up_peers.remove(&channel);
         self.welcome_dest.remove(&channel);
@@ -1789,6 +1827,12 @@ impl LoopState {
         if !self.ensure_media_ready(engine, &channel).await {
             return Err(RunnerError::MediaRekeying(channel));
         }
+        // Reserve-before-use: durably persist the send-counter reservation AHEAD of the
+        // counter this frame will consume. A failed durable write drops the frame (a
+        // soft, retryable refusal) rather than risk a nonce reuse.
+        if !self.reserve_media_ahead(engine, &channel) {
+            return Err(RunnerError::MediaRekeying(channel));
+        }
         match engine.send_media(&channel, track, &payload, keyframe, now_ms()) {
             Ok(step) => {
                 self.drain(step).await;
@@ -1839,6 +1883,127 @@ impl LoopState {
                     }
                 }
                 false
+            }
+        }
+    }
+
+    /// STARTUP nonce-safety restore (milestone media-nonce-persist). For each revived
+    /// channel, try to resume its SFrame send counter from the DURABLE reservation: if a
+    /// reservation exists, seed the protector to it (>= every counter used pre-restart)
+    /// and prime the in-memory high-water — the channel is then clear to send media
+    /// INSTANTLY, with NO epoch advance. If NONE is restorable (a legacy DB, or no media
+    /// ever sent at this epoch), fall back to today's behavior: mark
+    /// [`Self::media_rekey_pending`] so [`Self::ensure_media_ready`] forces one epoch
+    /// advance before any send. Populated ONLY here (a restart), never on reconnect.
+    fn restore_media_counters<S: RunnerStore>(&mut self, engine: &mut Engine<S>) {
+        for channel in engine.active_channels() {
+            let Some(group_epoch) = engine.epoch(&channel) else {
+                continue;
+            };
+            // The (epoch, local_kid) the next send would protect under, and the loaded
+            // durable reservation for it (if any). A missing call key OR a load error
+            // both collapse to the conservative epoch-advance fallback.
+            let restored = match engine.media_send_ctr(&channel) {
+                Some((epoch, kid, _live)) => {
+                    match engine.load_media_counter(&channel, epoch, kid.0) {
+                        Ok(reserved) => reserved.map(|r| (epoch, kid, r)),
+                        Err(e) => {
+                            tracing::warn!(error = %e, ?channel, "media counter load failed; using epoch-advance fallback");
+                            None
+                        }
+                    }
+                }
+                None => None,
+            };
+            match media_restore_action(restored.map(|(_, _, r)| r)) {
+                MediaRestore::ResumeAt(reserved) => {
+                    // Safe: `restored` is `Some` exactly when `media_restore_action`
+                    // returns `ResumeAt`, so epoch+kid are present.
+                    if let Some((epoch, kid, _)) = restored {
+                        engine.seed_media_send_ctr(&channel, epoch, kid, reserved);
+                        self.media_reserved
+                            .insert((channel.clone(), epoch), reserved);
+                        tracing::debug!(
+                            ?channel,
+                            epoch,
+                            reserved,
+                            "media send counter restored; instant call start"
+                        );
+                    }
+                }
+                MediaRestore::GateRekey => {
+                    self.media_rekey_pending
+                        .insert(channel.clone(), group_epoch);
+                    tracing::debug!(
+                        ?channel,
+                        epoch = group_epoch,
+                        "no media counter reservation; epoch-advance fallback armed"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Ensure the DURABLE SFrame send-counter reservation for `channel`'s CURRENT
+    /// `(epoch, local_kid)` stays strictly ahead of the live counter, refilling a full
+    /// [`RESERVE_BLOCK`] and persisting it BEFORE the counter is consumed
+    /// (reserve-before-use). Returns `true` when it is safe to emit the next frame.
+    ///
+    /// Returns `false` — the caller MUST drop the frame, never send — only when the
+    /// durable write fails: emitting then could let the live counter reach the persisted
+    /// reservation with no higher one on disk, the exact nonce-reuse hazard. A channel
+    /// with no call keys returns `true` (nothing to reserve; the real send reports any
+    /// error). Called once per frame on every media send path, BEFORE `engine.send_media`.
+    fn reserve_media_ahead<S: RunnerStore>(
+        &mut self,
+        engine: &mut Engine<S>,
+        channel: &ChannelId,
+    ) -> bool {
+        let Some((epoch, kid, live)) = engine.media_send_ctr(channel) else {
+            return true;
+        };
+        let key = (channel.clone(), epoch);
+        let need_refill = match self.media_reserved.get(&key) {
+            // Refill once the live counter is within the watermark of the reservation
+            // (or has somehow reached/passed it — `saturating_sub` => 0 => refill).
+            Some(reserved) => reserved.saturating_sub(live) <= REFILL_WATERMARK,
+            // No reservation yet this (channel, epoch): must reserve before the first use.
+            None => true,
+        };
+        if need_refill {
+            let new_reserved = live.saturating_add(RESERVE_BLOCK);
+            if let Err(e) = engine.save_media_counter(channel, epoch, kid.0, new_reserved) {
+                tracing::warn!(error = %e, ?channel, "could not persist media counter reservation; dropping frame");
+                return false;
+            }
+            self.media_reserved.insert(key, new_reserved);
+        }
+        true
+    }
+
+    /// CLEAN-SHUTDOWN nonce-safety: for each `(channel, epoch)` we RESERVED this session
+    /// (an entry in [`Self::media_reserved`]), persist the EXACT current send counter so a
+    /// graceful restart resumes with ZERO wasted counters (only a crash burns the reserved
+    /// tail). The next-to-emit counter is still `>=` every used value, so it is a safe
+    /// reservation to restore from.
+    ///
+    /// Channels we NEVER reserved (no media sent and no reservation restored) are
+    /// deliberately left with NO reservation: we cannot prove their revived epoch's CTR 0
+    /// is unused, so the next restart must conservatively fall back to the epoch advance.
+    /// Writing a `0` reservation for them would wrongly promise an instant resume.
+    fn persist_media_counters_on_shutdown<S: RunnerStore>(&self, engine: &mut Engine<S>) {
+        // Snapshot the reserved (channel, epoch) set first (the loop borrows `engine` mut).
+        let reserved: Vec<(ChannelId, u64)> = self.media_reserved.keys().cloned().collect();
+        for (channel, epoch) in reserved {
+            // Persist the live counter only while this reservation's epoch is still the
+            // CURRENT one (so the kid matches); a superseded epoch's durable row already
+            // holds a value >= everything it ever used, so leave it untouched.
+            if let Some((cur_epoch, kid, live)) = engine.media_send_ctr(&channel) {
+                if cur_epoch == epoch {
+                    if let Err(e) = engine.save_media_counter(&channel, epoch, kid.0, live) {
+                        tracing::warn!(error = %e, ?channel, "could not persist media counter on shutdown");
+                    }
+                }
             }
         }
     }
@@ -1936,6 +2101,11 @@ impl LoopState {
         for (channel, segment) in segments {
             // Same post-restart nonce-safety gate as voice: a closed gate drops this frame.
             if !self.ensure_media_ready(engine, &channel).await {
+                continue;
+            }
+            // Reserve-before-use: persist the counter reservation ahead of this frame; a
+            // failed durable write drops the frame rather than risk a nonce reuse.
+            if !self.reserve_media_ahead(engine, &channel) {
                 continue;
             }
             // Every screen frame is an independently-decodable keyframe (all-intra, M1).
@@ -2184,6 +2354,11 @@ impl LoopState {
             // Same post-restart nonce-safety gate the explicit send uses: a closed gate
             // drops this frame (do not buffer) until the epoch advances.
             if !self.ensure_media_ready(engine, &channel).await {
+                continue;
+            }
+            // Reserve-before-use: persist the counter reservation ahead of this frame; a
+            // failed durable write drops the frame rather than risk a nonce reuse.
+            if !self.reserve_media_ahead(engine, &channel) {
                 continue;
             }
             let len = bytes.len() as u64;
@@ -3004,5 +3179,21 @@ mod tests {
         now += 20;
         let (next, changed) = speaking_next(st, quiet, now);
         assert!(!next.speaking && !changed, "stays silent, no repeat event");
+    }
+
+    /// The startup nonce-safety decision (milestone media-nonce-persist): a restored
+    /// reservation resumes the counter INSTANTLY; its ABSENCE falls back to the forced
+    /// epoch-advance gate (the [`RunnerError::MediaRekeying`] path). A missing
+    /// reservation must NEVER risk a reuse — it only costs the slow path.
+    #[test]
+    fn media_restore_action_resumes_or_falls_back_to_the_rekey_gate() {
+        // A durable reservation -> resume exactly at it, no epoch advance.
+        assert_eq!(
+            media_restore_action(Some(4096)),
+            MediaRestore::ResumeAt(4096)
+        );
+        assert_eq!(media_restore_action(Some(0)), MediaRestore::ResumeAt(0));
+        // No reservation (legacy DB / never sent this epoch) -> the epoch-advance fallback.
+        assert_eq!(media_restore_action(None), MediaRestore::GateRekey);
     }
 }

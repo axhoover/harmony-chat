@@ -149,6 +149,37 @@ impl<K: BaseKeyProvider> SframeProtector<K> {
         *slot = slot.wrapping_add(1);
         Ok(ctr)
     }
+
+    /// The NEXT counter `(epoch, kid)` would emit — the stored value (`0` if the
+    /// pair has never been used). This is the send-side high-water the shell persists
+    /// (durable reserve-ahead) so the counter survives a restart instead of resetting
+    /// to 0 under a possibly-reused `base_key` (CLAUDE.md NONCE-SAFETY, ACTIVE half).
+    /// A poisoned lock recovers the inner map rather than panicking (no `unwrap`).
+    pub fn current_ctr(&self, epoch: u64, kid: Kid) -> u64 {
+        let guard = match self.enc_ctr.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.get(&(epoch, kid.0)).copied().unwrap_or(0)
+    }
+
+    /// Seed `(epoch, kid)`'s send counter to the MAX of its current value and `ctr`.
+    /// MONOTONIC by construction: seeding can only move the counter FORWARD, never
+    /// back — a backward (stale/duplicate) restore is ignored, so it can never lower a
+    /// live counter and resurrect a `(key, nonce)` pair. The shell calls this on
+    /// restart to resume at the durably-reserved high-water (>= any counter ever used
+    /// for the pair), which keeps CTR 0 from ever recurring under a used key. A
+    /// poisoned lock recovers the inner map rather than panicking.
+    pub fn seed_ctr(&self, epoch: u64, kid: Kid, ctr: u64) {
+        let mut guard = match self.enc_ctr.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let slot = guard.entry((epoch, kid.0)).or_insert(0);
+        if ctr > *slot {
+            *slot = ctr;
+        }
+    }
 }
 
 impl<K: BaseKeyProvider> FrameProtector for SframeProtector<K> {

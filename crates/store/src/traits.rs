@@ -64,6 +64,42 @@ pub trait RelayMarkStore {
     fn delete_mark(&mut self, channel: &ChannelId) -> Result<(), StoreError>;
 }
 
+/// Durable per-`(channel, epoch, kid)` SFrame **send-counter reservation** for the
+/// media plane (milestone media-nonce-persist).
+///
+/// The ACTIVE half of the NONCE-SAFETY invariant (CLAUDE.md). The persisted value is
+/// a *reserve-ahead high-water*: it is always written BEFORE the counter it covers is
+/// used, so on disk it is `>=` every SFrame send counter ever emitted for that
+/// `(channel, epoch, kid)`. On restart the shell resumes the in-memory send counter
+/// at this value, which is therefore `>=` anything used pre-crash — so the AES-CTR
+/// counter never restarts at 0 under a `base_key` it already used (a catastrophic GCM
+/// `(key, nonce)` reuse). The `kid` is the RFC 9605 §5.2 SFrame KID as a plain `u64`;
+/// this crate never interprets it (no media-core/SFrame type crosses the boundary),
+/// exactly like [`GroupStateStore`]'s opaque blob.
+pub trait MediaCounterStore {
+    /// Persist (overwriting any prior value) the send-counter reservation for
+    /// `(channel, epoch, kid)`. One atomic, durable write — atomicity is what makes
+    /// reserve-before-use sound (a half-written reservation can never be observed).
+    fn save_media_counter(
+        &mut self,
+        channel: &ChannelId,
+        epoch: u64,
+        kid: u64,
+        reserved: u64,
+    ) -> Result<(), StoreError>;
+
+    /// Load the send-counter reservation for `(channel, epoch, kid)`, or `None` if
+    /// none was ever saved (a fresh epoch, or a legacy DB written before this table
+    /// existed — `None`, never an error). A `None` here is the signal to fall back to
+    /// the conservative post-restart epoch advance.
+    fn load_media_counter(
+        &self,
+        channel: &ChannelId,
+        epoch: u64,
+        kid: u64,
+    ) -> Result<Option<u64>, StoreError>;
+}
+
 /// Durable storage for opaque MLS group-state snapshot blobs, keyed by channel.
 ///
 /// The blob is produced and consumed by `harmony-crypto`; this crate never

@@ -197,9 +197,23 @@ MUST preserve:
   so CTR=0 never recurs under a key that already used it (GCM nonce reuse is catastrophic
   — Böck et al., WOOT 2016). Enforced in two halves: PASSIVE (`media-keys` refuses to
   redefine an epoch's `base_key`; the engine refuses to send under a superseded epoch) and
-  ACTIVE (the runner forces ONE MLS epoch advance on PROCESS RESTART before the first send;
-  the trigger is restart/state-reload, **NOT** transient reconnect — `ConnectivityUp` is
-  deliberately the WRONG hook).
+  ACTIVE. The ACTIVE half is now DURABLE COUNTER RESERVE-AHEAD (milestone
+  media-nonce-persist), so the first call after launch starts INSTANTLY: the runner
+  persists the SFrame SEND counter per `(channel, epoch, kid)` and on restart RESUMES it
+  past every used value, so CTR 0 never recurs even though the persisted epoch's `base_key`
+  is unchanged. **The load-bearing invariant: the durable reservation is ALWAYS `>=` every
+  counter ever used for that `(epoch, kid)`, because we persist the next block BEFORE using
+  it (RESERVE-BEFORE-USE).** Mechanics: the runner reserves a block (`RESERVE_BLOCK`, 1024)
+  ahead, durably writes it (one `redb` txn, via the `store`'s `MediaCounterStore`) before
+  emitting any frame in it, and refills at a watermark; a clean shutdown rewrites the exact
+  counter so only a crash burns the (≤ `RESERVE_BLOCK`) tail. The engine mediates
+  (`media_send_ctr` / `seed_media_send_ctr`); the `media-sframe` protector just holds +
+  monotonically seeds the in-memory counter (`current_ctr` / `seed_ctr`, forward-only).
+  The forced ONE MLS epoch advance is kept ONLY as the FALLBACK when the reservation is
+  unrestorable (a legacy DB, or no media sent at the revived epoch) — a missing counter
+  must NEVER risk a reuse, it just costs the rare slow path. The trigger for BOTH halves is
+  restart/state-reload, **NOT** transient reconnect — `ConnectivityUp` is deliberately the
+  WRONG hook.
 - **§7.2 sender↔KID binding.** A media frame's SFrame KID must equal the KID expected for
   its AUTHENTICATED sender. The transport's `attestation` handshake is the anchor that makes
   the sender authentic; the engine's `unprotect` enforces the match. Never trust a

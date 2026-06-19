@@ -97,7 +97,9 @@ use harmony_core_types::{
     MAX_AVATAR_BYTES,
 };
 use harmony_engine::{Engine, EngineEvent, PeerHint, TrackId};
-use harmony_store::{ChannelPeerStore, GroupStateStore, MessageLog, ProfileStore, RelayMarkStore};
+use harmony_store::{
+    ChannelPeerStore, GroupStateStore, MediaCounterStore, MessageLog, ProfileStore, RelayMarkStore,
+};
 use harmony_transport::{IrohTransport, PeerAddr, Transport, TransportError};
 
 /// Re-exported media-plane track types so a host can drive [`RunnerHandle::send_media`]
@@ -244,6 +246,23 @@ pub(crate) const VOICE_STAGING_CAP: usize = 8;
 /// `~2.0` boosts. See [`crate::loop_state::LoopState::volumes`].
 pub(crate) const DEFAULT_VOLUME: f32 = 1.0;
 
+/// How many SFrame send counters the runner reserves (and durably persists) in one
+/// block for a `(channel, epoch)` (milestone media-nonce-persist). The persisted
+/// reservation is always written BEFORE the counters it covers are used, so on restart
+/// the send counter resumes past every used value and the AES-CTR counter never
+/// restarts at 0 under a reused `base_key` (CLAUDE.md NONCE-SAFETY, ACTIVE half). 1024
+/// is ~20 s of 50 fps voice; on a CRASH at most one block (`u64` counters — negligible)
+/// is wasted, and one durable write covers ~`RESERVE_BLOCK - REFILL_WATERMARK` frames
+/// (~896 ≈ 18 s of voice), so the write cadence stays well below once per second.
+pub(crate) const RESERVE_BLOCK: u64 = 1024;
+
+/// When the live send counter comes within this many of the persisted reservation,
+/// the runner refills another [`RESERVE_BLOCK`] and persists it BEFORE emitting —
+/// keeping the durable reservation strictly ahead of every counter ever used. The gap
+/// is the safety margin: a frame is never emitted whose counter could reach the
+/// persisted reservation without a higher one being durable first.
+pub(crate) const REFILL_WATERMARK: u64 = 128;
+
 /// Hard cap on the RAW (encoded) bytes of an uploaded image we will even attempt
 /// to decode — a guard against decode bombs applied BEFORE the bytes reach the
 /// decoder. The decoded + re-encoded result is separately bounded by
@@ -320,13 +339,21 @@ pub(crate) fn hex32(bytes: &[u8; 32]) -> String {
 /// Trait alias for the durable stores the engine is generic over, plus the
 /// `Send + 'static` the runner's task needs.
 pub trait RunnerStore:
-    MessageLog + GroupStateStore + RelayMarkStore + ProfileStore + ChannelPeerStore + Send + 'static
+    MessageLog
+    + GroupStateStore
+    + RelayMarkStore
+    + MediaCounterStore
+    + ProfileStore
+    + ChannelPeerStore
+    + Send
+    + 'static
 {
 }
 impl<S> RunnerStore for S where
     S: MessageLog
         + GroupStateStore
         + RelayMarkStore
+        + MediaCounterStore
         + ProfileStore
         + ChannelPeerStore
         + Send
@@ -1426,6 +1453,7 @@ impl Runner {
             media_channels: HashSet::new(),
             media_peers: HashMap::new(),
             media_rekey_pending: HashMap::new(),
+            media_reserved: BTreeMap::new(),
             media_backend,
             media_io: BTreeMap::new(),
             volumes: BTreeMap::new(),

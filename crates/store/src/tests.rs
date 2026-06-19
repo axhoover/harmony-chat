@@ -358,6 +358,73 @@ fn channel_peers_roundtrip_overwrite_and_absent() {
     assert_eq!(reopened.load_peers(&other).expect("load other"), None);
 }
 
+// 6a. MediaCounterStore: the SFrame send-counter reservation round-trips per
+//     `(channel, epoch, kid)`, overwrites in place, is keyed independently across
+//     epochs/kids/channels, and an absent key reads back `None` (never an error) —
+//     on both backends + a redb reopen. A legacy DB lacking the table is simulated by
+//     a fresh store with no writes: load returns `None`, proving no-table => None.
+#[test]
+fn media_counter_roundtrip_overwrite_and_absent() {
+    let ch = channel();
+    let other = ChannelId("random".to_string());
+
+    // In-memory backend.
+    let mut mem = MemoryStore::new();
+    // Absent => None (the "no reservation yet / legacy DB" fallback signal).
+    assert_eq!(mem.load_media_counter(&ch, 1, 7).expect("absent"), None);
+    mem.save_media_counter(&ch, 1, 7, 1024).expect("save");
+    assert_eq!(mem.load_media_counter(&ch, 1, 7).expect("load"), Some(1024));
+    // Reserve-ahead overwrites the prior reservation in place.
+    mem.save_media_counter(&ch, 1, 7, 2048).expect("overwrite");
+    assert_eq!(
+        mem.load_media_counter(&ch, 1, 7).expect("load"),
+        Some(2048),
+        "save_media_counter overwrites the prior reservation"
+    );
+    // Each (channel, epoch, kid) is an independent slot.
+    assert_eq!(
+        mem.load_media_counter(&ch, 2, 7).expect("other epoch"),
+        None
+    );
+    assert_eq!(mem.load_media_counter(&ch, 1, 8).expect("other kid"), None);
+    assert_eq!(
+        mem.load_media_counter(&other, 1, 7).expect("other channel"),
+        None
+    );
+
+    // redb backend, persisted across a reopen (the restart the feature relies on).
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("store.redb");
+    {
+        let mut store = RedbStore::open(&path).expect("open");
+        assert_eq!(store.load_media_counter(&ch, 1, 7).expect("absent"), None);
+        store.save_media_counter(&ch, 1, 7, 4096).expect("save");
+        store
+            .save_media_counter(&ch, 2, 7, 99)
+            .expect("save other epoch");
+    }
+    let reopened = RedbStore::open(&path).expect("reopen");
+    assert_eq!(
+        reopened.load_media_counter(&ch, 1, 7).expect("load"),
+        Some(4096),
+        "the reservation survives a restart"
+    );
+    assert_eq!(
+        reopened.load_media_counter(&ch, 2, 7).expect("load"),
+        Some(99)
+    );
+    assert_eq!(
+        reopened.load_media_counter(&ch, 1, 8).expect("absent kid"),
+        None
+    );
+    assert_eq!(
+        reopened
+            .load_media_counter(&other, 1, 7)
+            .expect("absent chan"),
+        None
+    );
+}
+
 // Leaving a channel: the per-channel deletes purge that channel's messages, group
 // state, relay mark, and peers — and leave a sibling channel untouched. Verified to
 // survive a reopen (it is a real on-disk delete, not just an in-memory drop).

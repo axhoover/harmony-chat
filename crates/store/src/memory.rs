@@ -6,8 +6,8 @@ use std::collections::BTreeMap;
 use harmony_core_types::{ChannelId, IdentityId, Message, MessageId, ProfileRecord};
 
 use crate::{
-    channel_bounds, message_key, ChannelPeerStore, GroupStateStore, MessageLog, ProfileStore,
-    RelayMarkStore, StoreError,
+    channel_bounds, media_counter_key, message_key, ChannelPeerStore, GroupStateStore,
+    MediaCounterStore, MessageLog, ProfileStore, RelayMarkStore, StoreError,
 };
 
 /// In-memory implementation of every persistence trait, for tests.
@@ -18,6 +18,8 @@ pub struct MemoryStore {
     messages: BTreeMap<Vec<u8>, Message>,
     group_state: BTreeMap<String, Vec<u8>>,
     relay_marks: BTreeMap<String, u64>,
+    /// Keyed by the same composite byte key as `RedbStore` (`media_counter_key`).
+    media_counters: BTreeMap<Vec<u8>, u64>,
     profiles: BTreeMap<[u8; 32], ProfileRecord>,
     channel_peers: BTreeMap<String, Vec<u8>>,
 }
@@ -150,6 +152,32 @@ impl RelayMarkStore for MemoryStore {
     fn delete_mark(&mut self, channel: &ChannelId) -> Result<(), StoreError> {
         self.relay_marks.remove(&channel.0);
         Ok(())
+    }
+}
+
+impl MediaCounterStore for MemoryStore {
+    fn save_media_counter(
+        &mut self,
+        channel: &ChannelId,
+        epoch: u64,
+        kid: u64,
+        reserved: u64,
+    ) -> Result<(), StoreError> {
+        self.media_counters
+            .insert(media_counter_key(&channel.0, epoch, kid), reserved);
+        Ok(())
+    }
+
+    fn load_media_counter(
+        &self,
+        channel: &ChannelId,
+        epoch: u64,
+        kid: u64,
+    ) -> Result<Option<u64>, StoreError> {
+        Ok(self
+            .media_counters
+            .get(&media_counter_key(&channel.0, epoch, kid))
+            .copied())
     }
 }
 

@@ -270,6 +270,52 @@ fn protector_ctr_advances_per_call() {
     assert_eq!(receiver.unprotect(0, Kid(7), &c1).unwrap(), pt.to_vec());
 }
 
+// 7a. Counter accessors (milestone media-nonce-persist): `current_ctr` reflects the
+//     post-`protect` increments, and `seed_ctr` is MONOTONIC — a forward seed advances
+//     the counter, a backward (stale) seed is a no-op. This is the nonce-safety knob the
+//     shell uses to resume a persisted counter on restart without ever rewinding it.
+#[test]
+fn seed_ctr_is_monotonic_and_current_ctr_tracks_protect() {
+    let base = unhex("000102030405060708090a0b0c0d0e0f");
+    let mut keys = InMemoryBaseKeys::new();
+    keys.insert(0, Kid(7), base);
+    let p = SframeProtector::new(CipherSuite::Aes128GcmSha256Tag128, keys);
+
+    // Absent pair reads 0 (the next counter a fresh pair would emit).
+    assert_eq!(p.current_ctr(0, Kid(7)), 0);
+    assert_eq!(
+        p.current_ctr(1, Kid(7)),
+        0,
+        "a different epoch is independent"
+    );
+
+    // Each protect post-increments the stored next-counter.
+    let _ = p.protect(0, Kid(7), b"a").unwrap();
+    assert_eq!(p.current_ctr(0, Kid(7)), 1);
+    let _ = p.protect(0, Kid(7), b"b").unwrap();
+    assert_eq!(p.current_ctr(0, Kid(7)), 2);
+
+    // Seeding FORWARD advances to the seeded value.
+    p.seed_ctr(0, Kid(7), 1000);
+    assert_eq!(p.current_ctr(0, Kid(7)), 1000);
+
+    // Seeding BACKWARD (a stale restore) is ignored — never lowers a live counter.
+    p.seed_ctr(0, Kid(7), 5);
+    assert_eq!(p.current_ctr(0, Kid(7)), 1000);
+
+    // Seeding the same value is a no-op; the next protect emits exactly the seeded ctr.
+    p.seed_ctr(0, Kid(7), 1000);
+    assert_eq!(p.current_ctr(0, Kid(7)), 1000);
+    let c = p.protect(0, Kid(7), b"c").unwrap();
+    assert_eq!(decode_header(&c).unwrap().1, 1000, "emitted the seeded ctr");
+    assert_eq!(p.current_ctr(0, Kid(7)), 1001);
+
+    // Seeding only touches the addressed (epoch, kid); a sibling pair is untouched.
+    p.seed_ctr(0, Kid(8), 42);
+    assert_eq!(p.current_ctr(0, Kid(8)), 42);
+    assert_eq!(p.current_ctr(0, Kid(7)), 1001);
+}
+
 // 8. Binding: sender_kid != header_kid -> KidMismatch BEFORE key lookup; matching
 //    kid but absent base_key -> MissingBaseKey. (Trait surface maps to ProtectError.)
 #[test]
