@@ -496,3 +496,46 @@ the cleartext-epoch trust boundary).
     core need); **(d)** MULTI-DISPLAY selection (today "Entire Screen" = the primary display only);
     **(e)** WINDOW-RESIZE mid-share (the capture/encoder resolution is fixed at share start; resizing the
     shared window does not re-fit — restart the share).
+
+## Cross-version compatibility & in-app updates
+
+93. **No real cross-version wire compatibility (mixed-version peers silently lose data).** The project
+    is built as "everyone updates together" (`Cargo.lock` committed, no version negotiation), so two
+    DIFFERENT app versions in one channel do NOT gracefully interoperate. The hooks that exist are
+    PARTIAL and only protect NEW-reads-OLD, never OLD-reads-NEW:
+    - The `AppPayload` plaintext has a leading format byte (`APP_PAYLOAD_V1`); an unknown version is a
+      typed error, not a misparse — but the frame is then DROPPED, not skipped.
+    - `Content` variants (`Text`/`File`/`Call`/`Mention`/`Reaction`) and `Message` fields (`lifetime_ms`)
+      are append-only, so a NEWER peer reads OLDER frames fine. But postcard is NOT self-describing, so
+      an OLDER peer hitting a NEWER enum variant (a future `Content` variant, `EmojiRef::Custom`) or a
+      trailing field it doesn't know gets a hard `postcard::from_bytes` error → `decode_payload` returns
+      `Err` → `process_live` drops the whole app frame. (The receive ratchet is persisted BEFORE decode,
+      so the peer stays in MLS sync — it just silently loses that message/record/reaction.)
+    - The `store` has a `LegacyMessage` truncated-trailing-field fallback for reading OLD rows; the WIRE
+      decode path has NO equivalent tolerance.
+    - Already-noted facets: #33 (auto-delete wire form not cross-version), #2 (plaintext handshakes),
+      #61 (attestation carries a `v1` token but has no negotiation).
+    So a peer one version ahead, sending anything that uses a new variant/field, has its frames silently
+    eaten by a peer one version behind — mixed-version channels lose messages/features rather than
+    degrading. Real backward compat needs a DESIGN PASS (forks, not yet chosen): (a) a forward-compatible,
+    length-delimited ENVELOPE so an old peer can SKIP an unknown payload kind instead of erroring (a
+    kind-tag + opaque-bytes wrapper, or migrating the hot wire types to a tag-based, skip-unknown encoding
+    — postcard alone can't do this); (b) a per-peer CAPABILITY / version exchange so a sender can avoid or
+    down-convert a feature the receiver can't parse (ties into #61); (c) a POLICY for which changes MUST be
+    cross-version (chat text, core records) vs. which MAY degrade (cosmetic: reactions, mention highlight).
+    Any envelope change MUST preserve the canonical `MessageId` content hash so ids stay stable across
+    versions. Worth doing as a FOUNDATIONAL milestone BEFORE more format changes accrue.
+
+94. **No in-app update path (raises the version-skew risk #93 must absorb).** There is no way for a user
+    to learn a newer build exists or to update in place — the mitigation for #93 (keep everyone on the
+    same version) is entirely manual. Desired: the app checks the GitHub Releases API for a newer tag,
+    surfaces "update available," and offers a one-click download + swap. GATED on: the repo being PUBLIC
+    (Releases API + asset download) or a token/private-release flow; per-OS PACKAGING + code-signing /
+    notarization the project does not have yet (same gap as #29 — an unsigned self-replace is a Gatekeeper
+    / SmartScreen + supply-chain hazard); and a real self-update mechanism per OS (a packaged updater such
+    as `cargo-dist` + `axoupdater`, Sparkle on macOS, MSIX on Windows — the running binary cannot trivially
+    replace itself). Mandatory: SIGNATURE-VERIFY the downloaded artifact before any swap. CHEAP v0 (doable
+    once public, no self-replace): a periodic version CHECK comparing the built
+    `env!("CARGO_PKG_VERSION")` against the latest release tag and a non-blocking "a newer version is
+    available" link to the releases page. The true one-click self-update waits on the public repo +
+    packaging/signing.
