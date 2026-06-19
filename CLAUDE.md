@@ -184,17 +184,31 @@ that still binds new work:
   into `crypto`).
 - **`Content` variant indices are FROZEN** — each postcard discriminant is part of the
   content-addressed `MessageId` and of stored rows, so APPEND new variants only, never
-  reorder/renumber (`Text`=0 / `File`=1 / `Call`=2 / `Mention`=3). The messaging-UX
-  milestones extend `Content` this way (structured @-mentions shipped via
+  reorder/renumber (`Text`=0 / `File`=1 / `Call`=2 / `Mention`=3 / `Reaction`=4). The
+  messaging-UX milestones extend `Content` this way (structured @-mentions shipped via
   `Content::Mention { text, mentions: Vec<IdentityId> }`, captured exactly at compose
   time; the receive path is unchanged because it rides `AppPayload::Chat(Message)` like
   any chat — see DEFERRED.md for the trailing-token / rename-desync / no-inbox limits).
+- **Reactions ride the `Content::Reaction` rail, folded APP-SIDE (M3).** A reaction is a
+  logged `Content::Reaction(Reaction { target, emoji: EmojiRef, op: ReactionOp })` that
+  rides `AppPayload::Chat(Message)` exactly like `Content::Call`, so it INHERITS the
+  content-addressed id, local echo, defer-behind-pending-commit, store-and-forward, AND
+  the author==MLS-sender binding for free — the engine NEVER folds or interprets it
+  (`Engine::send_reaction` is the only new engine method; the receive path is unchanged).
+  Each `(target, emoji, reactor)` key is SINGLE-WRITER (only the reactor mutates its own
+  entry), so the app fold (`fold_reactions`, in `crates/app`) is "process the ordered log;
+  Add inserts the reactor, Remove removes; last op per key wins" and converges with NO
+  conflict resolution / version field / LWW. Everything reaction (fold, counts, chips,
+  toggle, picker) is APP-SIDE. `EmojiRef` is the ABSTRACTION reactions key off (not a raw
+  `String`): an append-only enum that is `Unicode(String)` today and gains
+  `Custom { name, blob: FileRef }` in a later custom-emoji milestone WITHOUT a redesign.
 - **The composer autocomplete is ONE shared two-trigger menu** (app-only, `crates/app`).
   `@` lists members and `:` lists emoji shortcodes through the SAME `AcItem` rows + keyboard
   nav + open/close; only the candidate SOURCE and the INSERTION differ (a member inserts
   `@Name ` and records an id for the send; an emoji inserts the unicode GLYPH and is plain
   `Content::Text`). Keep the pure helpers (`active_*_query` / `filter_*_candidates`) reusable —
-  M3 reactions reuse this picker (map a chosen glyph straight to its emoji ref).
+  M3's react picker reuses `filter_emoji_candidates` (maps a chosen glyph straight to an
+  `EmojiRef::Unicode`), though as a click-only popover, not the keyboard-nav composer menu.
 - **Flag, don't silently work around,** anything that touches the three hard problems
   above or the invariants below.
 

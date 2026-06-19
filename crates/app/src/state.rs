@@ -60,6 +60,18 @@ pub(crate) struct UserMenu {
     pub(crate) y: f64,
 }
 
+/// The open emoji REACT picker popover (M3 reactions): which message is being
+/// reacted to (and on which channel) and where to anchor the popover (viewport
+/// client coords). `None` = closed. One global picker — a scrim closes it —
+/// mirroring [`ChannelMenu`] / [`UserMenu`].
+#[derive(Clone, PartialEq)]
+pub(crate) struct ReactPicker {
+    pub(crate) channel: ChannelId,
+    pub(crate) target: MessageId,
+    pub(crate) x: f64,
+    pub(crate) y: f64,
+}
+
 /// The generated invite link being shown for sharing (channel name + the
 /// `harmony://join/…` link to copy).
 #[derive(Clone, PartialEq)]
@@ -154,6 +166,8 @@ pub(crate) struct Ui {
     pub(crate) user_menu: Signal<Option<UserMenu>>,
     /// A generated invite link being shown for sharing, if any.
     pub(crate) invite: Signal<Option<InvitePrompt>>,
+    /// The open emoji REACT picker popover (M3 reactions), if any.
+    pub(crate) react_picker: Signal<Option<ReactPicker>>,
     /// A channel awaiting a leave confirmation, if any (the confirm modal is open).
     pub(crate) leave_confirm: Signal<Option<ChannelId>>,
     /// The channel currently being dragged in the rail to reorder, if any.

@@ -12,8 +12,8 @@
 //! is provable without spinning up iroh or a window.
 
 use harmony_core_types::{
-    AppPayload, AvatarMime, AvatarRef, CallEvent, ChannelId, Content, FileRef, IdentityId, Message,
-    MessageId, ProfileRecord, MAX_AVATAR_BYTES,
+    AppPayload, AvatarMime, AvatarRef, CallEvent, ChannelId, Content, EmojiRef, FileRef,
+    IdentityId, Message, MessageId, ProfileRecord, Reaction, ReactionOp, MAX_AVATAR_BYTES,
 };
 use harmony_engine::{
     CommitIntent, Engine, EngineConfig, EngineError, EngineEvent, EngineStep, FileEffect,
@@ -310,6 +310,88 @@ fn mention_propagates_and_forged_author_dropped() {
     let history = b.engine.history(&ch).expect("history");
     assert_eq!(history.len(), 1);
     assert!(matches!(&history[0].content, Content::Mention { text, .. } if text == "hey @bob"));
+}
+
+/// A reaction ([`Content::Reaction`]) rides the SAME rail as chat: A's `send_reaction`
+/// carries its target/emoji/op to B with the MLS-verified author, and a frame whose
+/// self-declared author != MLS sender is dropped (the sender binding is
+/// content-agnostic — a reaction is just another chat payload, never interpreted by
+/// the engine).
+#[test]
+fn reaction_propagates_and_forged_author_dropped() {
+    let ch = channel();
+    let mut a = node("alice");
+    let mut b = node("bob");
+    found_and_add(&mut a, &mut b, &ch, 1_000);
+
+    // A reacts 👍 to some target message id (the app supplies the real target; the
+    // engine never inspects it — it logs/relays the reaction like any chat message).
+    let target = MessageId([42u8; 32]);
+    let sent = a
+        .engine
+        .send_reaction(
+            &ch,
+            target.clone(),
+            EmojiRef::Unicode("👍".to_string()),
+            ReactionOp::Add,
+            5_000,
+        )
+        .expect("send reaction");
+
+    // B receives it: identical target / emoji / op, MLS-verified author.
+    let got = deliver_all(&sent, &mut b, &a.id, 5_000);
+    let received = got
+        .events
+        .iter()
+        .find_map(|e| match e {
+            EngineEvent::MessageReceived(m) => Some(m),
+            _ => None,
+        })
+        .expect("delivered");
+    assert_eq!(received.author, a.id);
+    assert!(matches!(
+        &received.content,
+        Content::Reaction(r)
+            if r.target == target
+                && r.emoji == EmojiRef::Unicode("👍".to_string())
+                && r.op == ReactionOp::Add
+    ));
+
+    // Forged author: A crafts a Reaction payload claiming to be authored by B. The
+    // author != MLS-authenticated-sender check drops it (not stored, not surfaced) —
+    // a peer cannot forge someone else's reaction.
+    let forged = Message {
+        id: MessageId([0u8; 32]),
+        channel: ch.clone(),
+        author: b.id.clone(),
+        time: harmony_core_types::SendTime {
+            logical: 99,
+            wall_clock_ms: 6_000,
+        },
+        content: Content::Reaction(Reaction {
+            target: target.clone(),
+            emoji: EmojiRef::Unicode("🎉".to_string()),
+            op: ReactionOp::Add,
+        }),
+        lifetime_ms: None,
+    };
+    let frame = a
+        .engine
+        .encrypt_payload_for_test(&ch, &AppPayload::Chat(forged))
+        .expect("encrypt forged reaction");
+    let out = deliver_all(&one(frame), &mut b, &a.id, 6_000);
+    assert!(
+        out.events.iter().any(is_dropped),
+        "forged author is dropped"
+    );
+    // The forgery never reached the durable log: B still holds only the one real
+    // reaction from A.
+    let history = b.engine.history(&ch).expect("history");
+    assert_eq!(history.len(), 1);
+    assert!(matches!(
+        &history[0].content,
+        Content::Reaction(r) if r.emoji == EmojiRef::Unicode("👍".to_string())
+    ));
 }
 
 // === 2. Conflict convergence ===

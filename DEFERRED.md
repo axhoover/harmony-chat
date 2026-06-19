@@ -107,6 +107,37 @@ picker (M2) and reactions (M3) to extend.
     persists, but there is no dedicated unread-mentions surface). A mentions inbox + badge is future
     work.
 
+## Message reactions (`harmony-app` / `core-types` / `engine` / `runner`, milestone M3 of the messaging-UX phase)
+
+Shipped: a new `Content::Reaction(Reaction { target, emoji: EmojiRef, op: ReactionOp })` wire variant
+(postcard index 4, appended after Text/File/Call/Mention) that rides `AppPayload::Chat(Message)` exactly
+like `Content::Call`, so it inherits the content-addressed id, local echo, defer-behind-pending-commit,
+store-and-forward, AND the author==MLS-sender binding for free (`Engine::send_reaction` /
+`RunnerHandle::send_reaction` are the only new send plumbing; the receive path is unchanged — the engine
+never folds or interprets a reaction). Every `(target, emoji, reactor)` key is SINGLE-WRITER, so the app
+fold (`fold_reactions`) converges with NO conflict resolution: process the ordered log, Add inserts the
+reactor, Remove removes, last op per key wins; per-emoji chips (count + reacted-by-me highlight + reactor
+tooltip) hang under each message, and clicking a chip toggles your own reaction. The react picker reuses
+M2's pure `filter_emoji_candidates` (as a click-only popover). `EmojiRef` is the abstraction reactions key
+off, ready for a custom-emoji append (item 90).
+
+90. **Custom (uploaded) emoji are not built — `EmojiRef::Custom` is the append-ready slot.** Only
+    `EmojiRef::Unicode(String)` (the full glyph) exists; `EmojiRef` is an APPEND-ONLY enum so a later
+    milestone adds `Custom { name: String, blob: FileRef }` (a content-addressed image on the existing
+    blob rail) WITHOUT a redesign — everything already keys off `EmojiRef`, not a raw `String`. The app's
+    chip/fold path already skips a glyph-less ref (`EmojiRef::unicode()` → `None`), so a future Custom
+    reaction degrades cleanly until the upload + render path lands.
+91. **Reaction catch-up shares the lurker gap; a pre-M3 peer silently drops reactions.** Reactions ride
+    store-and-forward like chat, so an offline peer replays them and reconstructs IDENTICAL counts —
+    subject to the SAME lurker gap as chat (items 3 / 12). And a peer running a build older than M3 cannot
+    decode the new `Content`/`EmojiRef` variant (postcard unknown variant → a `Serialization` error → the
+    frame is dropped); the receive ratchet is persisted BEFORE decode, so that peer stays in sync and just
+    won't SEE the reaction — accepted forward-compat, consistent with item 33.
+92. **No per-reaction send-status UI.** Unlike a chat send, a reaction never shows "sending…" / "not
+    sent" / Resend (it is classified as not-`is_chat`, so it neither greys nor counts as unread); a
+    reaction whose frame fails to reach a live overlay is simply not reflected on peers until re-sent. A
+    failed-reaction affordance is deferred — toggling again re-sends, which is the v1 recovery.
+
 ## User profiles + avatars
 
 19. **DONE** — presence is unsigned/ephemeral, not a signed record (delivered by item 17).

@@ -249,6 +249,47 @@ fn content_variant_indices_are_stable() {
         .unwrap()[0],
         3
     );
+    assert_eq!(
+        postcard::to_allocvec(&Content::Reaction(Reaction {
+            target: MessageId([0u8; 32]),
+            emoji: EmojiRef::Unicode("👍".to_string()),
+            op: ReactionOp::Add,
+        }))
+        .unwrap()[0],
+        4
+    );
+}
+
+/// A `Content::Reaction` (and the `EmojiRef` / `ReactionOp` it carries) round-trips
+/// through postcard, preserving the target id, the exact glyph, and the op. Reactions
+/// ride this wire form inside an `AppPayload::Chat` like any other message.
+#[test]
+fn reaction_content_round_trips() {
+    for op in [ReactionOp::Add, ReactionOp::Remove] {
+        let content = Content::Reaction(Reaction {
+            target: MessageId([7u8; 32]),
+            emoji: EmojiRef::Unicode("🎉".to_string()),
+            op,
+        });
+        let bytes = postcard::to_allocvec(&content).expect("serialize");
+        let back: Content = postcard::from_bytes(&bytes).expect("deserialize");
+        assert!(matches!(
+            back,
+            Content::Reaction(r)
+                if r.target == MessageId([7u8; 32])
+                    && r.emoji == EmojiRef::Unicode("🎉".to_string())
+                    && r.op == op
+        ));
+    }
+    assert_ne!(ReactionOp::Add, ReactionOp::Remove);
+    // The glyph is the canonical aggregation key, reachable via `unicode()`.
+    let emoji = EmojiRef::Unicode("😀".to_string());
+    assert_eq!(emoji.unicode(), Some("😀"));
+    let bytes = postcard::to_allocvec(&emoji).expect("serialize emoji");
+    assert_eq!(
+        postcard::from_bytes::<EmojiRef>(&bytes).expect("deserialize emoji"),
+        emoji
+    );
 }
 
 /// A `Content::Mention` round-trips through postcard (its wire encoding inside a

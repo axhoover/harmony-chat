@@ -93,8 +93,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use harmony_core_types::{
-    AvatarMime, ChannelId, IdentityId, Message, MessageId, ProfileRecord, AVATAR_TARGET_DIM,
-    MAX_AVATAR_BYTES,
+    AvatarMime, ChannelId, EmojiRef, IdentityId, Message, MessageId, ProfileRecord, ReactionOp,
+    AVATAR_TARGET_DIM, MAX_AVATAR_BYTES,
 };
 use harmony_engine::{Engine, EngineEvent, PeerHint, TrackId};
 use harmony_store::{
@@ -651,6 +651,17 @@ pub(crate) enum Command {
         lifetime_ms: Option<u64>,
         reply: oneshot::Sender<Result<(), RunnerError>>,
     },
+    /// Send a reaction: the local user added/removed `emoji` on `target`. Mirrors
+    /// `SendMention` (a [`Content::Reaction`] on the same chat rail); receivers fold
+    /// the ordered reaction stream into per-emoji counts. No `lifetime_ms` — a
+    /// reaction has no independent auto-delete.
+    SendReaction {
+        channel: ChannelId,
+        target: MessageId,
+        emoji: EmojiRef,
+        op: ReactionOp,
+        reply: oneshot::Sender<Result<(), RunnerError>>,
+    },
     /// Send a file attachment: serve the bytes as a blob, then broadcast a
     /// [`Content::File`] message carrying only the [`FileRef`] metadata.
     SendFile {
@@ -993,6 +1004,27 @@ impl RunnerHandle {
             text,
             mentions,
             lifetime_ms,
+            reply,
+        })
+        .await?
+    }
+
+    /// Send a reaction on `channel`: the local user `op`s (adds/removes) `emoji` on
+    /// `target`. Mirrors [`Self::send_mention`] (a [`Content::Reaction`] on the same
+    /// chat rail); receivers fold the ordered reaction stream into per-emoji counts.
+    /// Toggling is the caller's choice of `op` (Remove if already reacted, else Add).
+    pub async fn send_reaction(
+        &self,
+        channel: ChannelId,
+        target: MessageId,
+        emoji: EmojiRef,
+        op: ReactionOp,
+    ) -> Result<(), RunnerError> {
+        self.request(|reply| Command::SendReaction {
+            channel,
+            target,
+            emoji,
+            op,
             reply,
         })
         .await?

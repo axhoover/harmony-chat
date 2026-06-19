@@ -536,6 +536,27 @@ impl LoopState {
                 };
                 let _ = reply.send(result);
             }
+            Command::SendReaction {
+                channel,
+                target,
+                emoji,
+                op,
+                reply,
+            } => {
+                let now = now_ms();
+                let result = match engine.send_reaction(&channel, target, emoji, op, now) {
+                    Ok(step) => {
+                        // A reaction is a liveness signal too (it rides the chat rail
+                        // like any send), so it defers the next periodic heartbeat —
+                        // matching SendText / SendMention.
+                        self.last_self_msg_ms.insert(channel.clone(), now);
+                        self.drain(step).await;
+                        Ok(())
+                    }
+                    Err(e) => Err(RunnerError::Engine(e)),
+                };
+                let _ = reply.send(result);
+            }
             Command::SendFile {
                 channel,
                 file,

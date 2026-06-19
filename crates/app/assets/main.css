@@ -913,6 +913,134 @@ select:focus {
   background: var(--surface-2, rgba(255, 255, 255, 0.05));
 }
 
+/* ===================== Reactions (M3) ===================== */
+/* Allow the chips row to wrap onto its own line beneath the body, and anchor the
+   absolutely-positioned hover react button. */
+.msg-line {
+  position: relative;
+  flex-wrap: wrap;
+}
+
+/* Hover affordance: a small ☺ button floated at the line's top-right, revealed when
+   the row is hovered. Opens the react picker. */
+.react-btn {
+  position: absolute;
+  top: -4px;
+  right: 0;
+  font-size: 13px;
+  line-height: 1;
+  padding: 2px 6px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text-muted);
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.1s ease;
+}
+
+.msg-line:hover .react-btn {
+  opacity: 1;
+}
+
+.react-btn:hover {
+  color: var(--text);
+  border-color: var(--accent);
+}
+
+/* The chips row: full-width (so it wraps below the body) flex of chips. */
+.reactions {
+  flex-basis: 100%;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 2px;
+}
+
+/* One reaction chip: glyph + count; clicking toggles the local user's own reaction. */
+.reaction-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  line-height: 1;
+  padding: 2px 7px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text);
+  cursor: pointer;
+}
+
+.reaction-chip:hover {
+  border-color: var(--accent);
+}
+
+/* The local user's OWN reaction is accent-tinted. */
+.reaction-chip.mine {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+}
+
+.reaction-glyph {
+  font-size: 13px;
+}
+
+.reaction-count {
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+}
+
+.reaction-chip.mine .reaction-count {
+  color: var(--accent);
+}
+
+/* ===================== React picker popover (M3) ===================== */
+.react-picker {
+  position: fixed;
+  width: 300px;
+  max-height: 340px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.45);
+}
+
+.react-picker-search {
+  width: 100%;
+}
+
+.react-picker-grid {
+  display: grid;
+  grid-template-columns: repeat(8, 1fr);
+  gap: 2px;
+  overflow-y: auto;
+}
+
+.react-picker-emoji {
+  font-size: 20px;
+  line-height: 1;
+  padding: 4px;
+  border: none;
+  background: transparent;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.react-picker-emoji:hover {
+  background: var(--surface-2);
+}
+
+.react-picker-empty {
+  font-size: 12px;
+  color: var(--text-muted);
+  padding: 4px 2px;
+}
+
 /* ===================== File attachments ===================== */
 .file-link {
   display: inline-block;

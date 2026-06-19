@@ -39,11 +39,72 @@ pub enum Content {
         text: String,
         mentions: Vec<crate::IdentityId>,
     },
+    /// A reaction to another message (the local user added or removed an emoji on a
+    /// target). Rides the SAME `AppPayload::Chat` rail as any chat message, so it
+    /// inherits authentication (author == MLS sender), local echo, ordering, and
+    /// store-and-forward — the engine never folds or interprets it. Each
+    /// `(target, emoji, reactor)` key is SINGLE-WRITER (only the reactor ever mutates
+    /// its own entry), so the app folds the ordered stream (Add inserts the reactor,
+    /// Remove removes; the last op per key wins) with NO conflict resolution. See
+    /// [`Reaction`].
+    Reaction(Reaction),
 }
 
 // NOTE: the `Content` variant ORDER is FROZEN: each postcard variant index is part
 // of the content-addressed [`MessageId`] and of stored rows, so `Text`=0 / `File`=1
-// / `Call`=2 / `Mention`=3 can never be renumbered. Append new variants only.
+// / `Call`=2 / `Mention`=3 / `Reaction`=4 can never be renumbered. Append new variants only.
+
+/// An abstract reference to an emoji in a [`Reaction`]. The glyph itself is the
+/// canonical aggregation key, so reactions key off `EmojiRef`, not a raw `String`.
+///
+/// APPEND-ONLY enum: a future custom-emoji milestone will append a
+/// `Custom { name: String, blob: FileRef }` variant (a content-addressed
+/// [`FileRef`](crate::FileRef) to the uploaded image), so everything already keys off
+/// `EmojiRef` and that variant slots in WITHOUT a redesign. Only [`EmojiRef::Unicode`]
+/// is built now; do NOT reorder existing variants (the postcard index rides the wire).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum EmojiRef {
+    /// A standard Unicode emoji, stored as its FULL glyph (e.g. "👍"). The glyph is
+    /// the aggregation key, so the same emoji always folds together.
+    Unicode(String),
+}
+
+impl EmojiRef {
+    /// The display glyph if this is a Unicode emoji. A future `Custom` variant would
+    /// resolve via its blob instead, so callers go through this accessor rather than
+    /// matching the variant directly (keeping them forward-compatible).
+    pub fn unicode(&self) -> Option<&str> {
+        match self {
+            EmojiRef::Unicode(glyph) => Some(glyph),
+        }
+    }
+}
+
+/// Whether a [`Reaction`] ADDS or REMOVES the reactor's emoji on the target. Each
+/// `(target, emoji, reactor)` key is single-writer, so a peer folds the ordered
+/// reaction stream by applying ops in order — the last op per key wins.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub enum ReactionOp {
+    /// The reactor added this emoji to the target.
+    Add,
+    /// The reactor removed their earlier reaction (a toggle off).
+    Remove,
+}
+
+/// A reaction op carried in a [`Content::Reaction`] message: the reactor (the
+/// [`Message`] author) `op`s `emoji` on `target`. The reactor is authenticated by the
+/// same author==MLS-sender binding as any chat message, so a peer cannot forge
+/// someone else's reaction.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Reaction {
+    /// The message being reacted to. A reaction whose target is missing or is not a
+    /// chat message folds onto nothing and renders nothing.
+    pub target: MessageId,
+    /// The emoji, keyed by its abstract [`EmojiRef`].
+    pub emoji: EmojiRef,
+    /// Add or remove (toggle).
+    pub op: ReactionOp,
+}
 
 /// A voice-call presence transition, carried in a [`Content::Call`] message. The
 /// author is the [`Message`] author, so "X started a call" needs no extra field.

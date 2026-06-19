@@ -4,8 +4,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use harmony_core_types::{
-    AppPayload, AvatarRef, CallEvent, ChannelId, Content, FileRef, IdentityId, Message, MessageId,
-    PresenceBeat, ProfileRecord, SendTime,
+    AppPayload, AvatarRef, CallEvent, ChannelId, Content, EmojiRef, FileRef, IdentityId, Message,
+    MessageId, PresenceBeat, ProfileRecord, Reaction, ReactionOp, SendTime,
 };
 use harmony_crypto::{
     frame_meta, identity_in_key_package, signer_from_identity, ChannelGroup, CryptoError, Incoming,
@@ -1054,6 +1054,35 @@ where
                 mentions,
             },
             lifetime_ms,
+            now_ms,
+        )
+    }
+
+    /// Send a reaction ([`Content::Reaction`]) on `channel`: the local user `op`s
+    /// `emoji` on `target`. Rides the SAME local-echo + store-and-forward path as
+    /// [`Self::send_mention`]; `lifetime_ms` is `None` — a reaction has no independent
+    /// auto-delete, and an orphaned reaction (its target later expired or was deleted)
+    /// just folds onto a missing target and renders nothing.
+    ///
+    /// The RECEIVE path is ALREADY COMPLETE and needs no change: a `Content::Reaction`
+    /// is just another `AppPayload::Chat(Message)`, so the author==MLS-sender binding
+    /// (see [`Self::process_live`]) authenticates the reactor for free, `history()`
+    /// returns it, and store / store-and-forward apply unchanged. The engine NEVER
+    /// folds or interprets reactions — the app derives counts/chips from the ordered
+    /// log (each `(target, emoji, reactor)` key is single-writer, so it converges with
+    /// no conflict resolution).
+    pub fn send_reaction(
+        &mut self,
+        channel: &ChannelId,
+        target: MessageId,
+        emoji: EmojiRef,
+        op: ReactionOp,
+        now_ms: u64,
+    ) -> Result<EngineStep, EngineError> {
+        self.send_content(
+            channel,
+            Content::Reaction(Reaction { target, emoji, op }),
+            None,
             now_ms,
         )
     }

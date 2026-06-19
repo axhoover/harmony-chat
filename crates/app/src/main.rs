@@ -38,7 +38,8 @@ use dioxus::desktop::{use_asset_handler, Config, LogicalSize, WindowBuilder};
 use dioxus::prelude::*;
 
 use harmony_core_types::{
-    CallEvent, ChannelId, Content, FileRef, IdentityId, Message, MessageId, MAX_FILE_BYTES,
+    CallEvent, ChannelId, Content, EmojiRef, FileRef, IdentityId, Message, MessageId, ReactionOp,
+    MAX_FILE_BYTES,
 };
 use harmony_engine::{Engine, EngineConfig, EngineEvent};
 use harmony_identity::Keystore;
@@ -151,6 +152,7 @@ fn App() -> Element {
         channel_menu: use_signal(|| None),
         user_menu: use_signal(|| None),
         invite: use_signal(|| None),
+        react_picker: use_signal(|| None),
         leave_confirm: use_signal(|| None),
         drag_channel: use_signal(|| None),
         calls: use_signal(HashSet::new),
@@ -1109,6 +1111,9 @@ fn Shell() -> Element {
         if ui.user_menu.read().is_some() {
             UserMenuOverlay {}
         }
+        if ui.react_picker.read().is_some() {
+            ReactPickerOverlay {}
+        }
         // Exit-fullscreen control, shown over the full-window video overlay.
         if ui.fullscreen_share.read().is_some() {
             button {
@@ -1736,6 +1741,118 @@ fn UserMenuOverlay() -> Element {
     }
 }
 
+/// Max emoji shown in the react picker grid at once (it narrows as you type). Larger
+/// than the inline composer menu — a popover grid has room.
+const REACT_PICKER_CAP: usize = 24;
+
+/// A handful of common reaction glyphs seeded into the react picker when the search is
+/// empty (Discord-style quick reactions). Reuses [`EmojiCandidate`] so the grid render
+/// is identical whether seeded or searched.
+fn default_react_emoji() -> Vec<EmojiCandidate> {
+    [
+        ("👍", "+1"),
+        ("❤️", "heart"),
+        ("😂", "joy"),
+        ("🎉", "tada"),
+        ("😮", "open_mouth"),
+        ("😢", "cry"),
+        ("🙏", "pray"),
+        ("🔥", "fire"),
+    ]
+    .iter()
+    .map(|(glyph, shortcode)| EmojiCandidate {
+        glyph: glyph.to_string(),
+        shortcode: shortcode.to_string(),
+    })
+    .collect()
+}
+
+/// The emoji REACT picker popover (M3 reactions): a search box + a clickable grid,
+/// anchored at the react button. The search drives the SAME pure
+/// [`filter_emoji_candidates`] helper M2's composer menu uses; an empty search seeds a
+/// few common glyphs. Clicking a glyph sends an Add reaction on the target and closes.
+/// Anchored + dismissed like [`UserMenuOverlay`] (a scrim click / Esc closes it).
+#[component]
+fn ReactPickerOverlay() -> Element {
+    let ui = use_context::<Ui>();
+    let Some(picker) = ui.react_picker.read().clone() else {
+        return rsx! {};
+    };
+    let mut query = use_signal(String::new);
+    let (x, y) = (picker.x, picker.y);
+    let close = move |_| ui.react_picker.clone().set(None);
+
+    let q = query.read().trim().to_string();
+    let candidates = if q.is_empty() {
+        default_react_emoji()
+    } else {
+        filter_emoji_candidates(&q, REACT_PICKER_CAP)
+    };
+
+    rsx! {
+        div {
+            class: "context-menu-scrim",
+            onclick: close,
+            oncontextmenu: move |e| { e.prevent_default(); ui.react_picker.clone().set(None); },
+            div {
+                class: "react-picker",
+                style: "left: max(8px, min({x}px, calc(100vw - 320px))); top: max(8px, min({y}px, calc(100vh - 360px)))",
+                // Keep the picker open while interacting (typing / clicking).
+                onclick: move |e| e.stop_propagation(),
+                input {
+                    class: "react-picker-search",
+                    r#type: "text",
+                    placeholder: "Search emoji…",
+                    autofocus: true,
+                    value: "{query}",
+                    oninput: move |e| query.set(e.value()),
+                    onkeydown: move |e| {
+                        if e.key() == Key::Escape {
+                            ui.react_picker.clone().set(None);
+                        }
+                    },
+                }
+                if candidates.is_empty() {
+                    div { class: "react-picker-empty", "No emoji match." }
+                }
+                div { class: "react-picker-grid",
+                    for cand in candidates.iter() {
+                        {
+                            let ch = picker.channel.clone();
+                            let tgt = picker.target.clone();
+                            let glyph = cand.glyph.clone();
+                            rsx! {
+                                button {
+                                    key: "{cand.shortcode}",
+                                    class: "react-picker-emoji",
+                                    title: ":{cand.shortcode}:",
+                                    onclick: move |_| {
+                                        let Some(session) = ui.session.peek().clone() else {
+                                            return;
+                                        };
+                                        ui.react_picker.clone().set(None);
+                                        let (ch, tgt, glyph) = (ch.clone(), tgt.clone(), glyph.clone());
+                                        spawn(async move {
+                                            if let Err(e) = session
+                                                .handle
+                                                .send_reaction(ch, tgt, EmojiRef::Unicode(glyph), ReactionOp::Add)
+                                                .await
+                                            {
+                                                tracing::warn!("send reaction failed: {e}");
+                                            }
+                                        });
+                                    },
+                                    "{cand.glyph}"
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// The in-call participant view (milestone call-ui): a grid of reusable [`Participant`]
 /// tiles, one per identity currently IN `channel`'s call (folded from the propagated
 /// [`CallEvent`] stream), shown above the message feed while WE are in that call. Pairs
@@ -1888,6 +2005,21 @@ struct Line {
     /// Set when this is an @-mention that targets the LOCAL identity — styled
     /// "mentioned you". Display-derived (a rename can't change the captured ids).
     mentions_me: bool,
+    /// The reaction chips attached to THIS message, folded from the channel's
+    /// ordered [`Content::Reaction`] stream (see [`fold_reactions`]). Empty = none.
+    reactions: Vec<ReactionChip>,
+}
+
+/// One reaction chip on a message: an emoji glyph, how many distinct reactors chose
+/// it, whether the LOCAL user is among them (own → highlight + toggle-off), and the
+/// reactor display names (for the tooltip). Pure derived view-state — the propagation
+/// is the engine's; the app only folds the log into counts.
+#[derive(Clone, PartialEq)]
+struct ReactionChip {
+    glyph: String,
+    count: usize,
+    reacted_by_me: bool,
+    reactors: Vec<String>,
 }
 
 /// A standalone, centered status line in the feed (e.g. "alice started a call",
@@ -2015,6 +2147,7 @@ fn Feed() -> Element {
                                                 body: line.body.clone(),
                                                 send: line.send,
                                                 mentions_me: line.mentions_me,
+                                                reactions: line.reactions.clone(),
                                             }
                                         }
                                     }
@@ -2136,7 +2269,8 @@ fn Members() -> Element {
 
 /// One message line. Normal text for a peer's message or a settled own send;
 /// greyed "sending…" while a send is in flight; a "not sent" note with Resend /
-/// Delete actions for a failed own send.
+/// Delete actions for a failed own send. A hover ☺ affordance opens the react
+/// picker; any reactions fold into a chips row beneath the body (M3).
 #[component]
 fn MsgLine(
     channel: ChannelId,
@@ -2144,6 +2278,7 @@ fn MsgLine(
     body: LineBody,
     send: Option<SendStatus>,
     mentions_me: bool,
+    reactions: Vec<ReactionChip>,
 ) -> Element {
     let ui = use_context::<Ui>();
     let line_class = match send {
@@ -2152,8 +2287,27 @@ fn MsgLine(
         None if mentions_me => "msg-line mentioned-me",
         None => "msg-line",
     };
+    let react_ch = channel.clone();
+    let react_id = id.clone();
     rsx! {
         div { class: "{line_class}",
+            // Hover affordance: open the emoji react picker anchored at the cursor.
+            button {
+                class: "react-btn",
+                title: "Add reaction",
+                onclick: move |e| {
+                    let p = e.client_coordinates();
+                    ui.react_picker
+                        .clone()
+                        .set(Some(ReactPicker {
+                            channel: react_ch.clone(),
+                            target: react_id.clone(),
+                            x: p.x,
+                            y: p.y,
+                        }));
+                },
+                "☺"
+            }
             match body {
                 LineBody::Text(text, mentions) => rsx! { render::Markdown { text, mentions } },
                 LineBody::File(file) => rsx! {
@@ -2204,6 +2358,59 @@ fn MsgLine(
                     }
                 }
                 None => rsx! {},
+            }
+            // Reaction chips beneath the body. Clicking a chip TOGGLES the local
+            // user's own reaction (Remove if already reacted, else Add); the tooltip
+            // lists the reactors. Hidden when the message has no reactions.
+            if !reactions.is_empty() {
+                div { class: "reactions",
+                    for chip in reactions.iter() {
+                        {
+                            let chip_ch = channel.clone();
+                            let chip_id = id.clone();
+                            let glyph = chip.glyph.clone();
+                            let op = if chip.reacted_by_me {
+                                ReactionOp::Remove
+                            } else {
+                                ReactionOp::Add
+                            };
+                            let chip_class = if chip.reacted_by_me {
+                                "reaction-chip mine"
+                            } else {
+                                "reaction-chip"
+                            };
+                            let tip = chip.reactors.join(", ");
+                            rsx! {
+                                button {
+                                    key: "{chip.glyph}",
+                                    class: "{chip_class}",
+                                    title: "{tip}",
+                                    onclick: move |_| {
+                                        let Some(session) = ui.session.peek().clone() else {
+                                            return;
+                                        };
+                                        let (ch, tgt, g) = (
+                                            chip_ch.clone(),
+                                            chip_id.clone(),
+                                            glyph.clone(),
+                                        );
+                                        spawn(async move {
+                                            if let Err(e) = session
+                                                .handle
+                                                .send_reaction(ch, tgt, EmojiRef::Unicode(g), op)
+                                                .await
+                                            {
+                                                tracing::warn!("toggle reaction failed: {e}");
+                                            }
+                                        });
+                                    },
+                                    span { class: "reaction-glyph", "{chip.glyph}" }
+                                    span { class: "reaction-count", "{chip.count}" }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -3962,6 +4169,91 @@ fn filter_emoji_candidates(query: &str, cap: usize) -> Vec<EmojiCandidate> {
     out
 }
 
+/// Fold the ordered message `list` into per-target reaction chips (PURE — unit-tested
+/// without the GUI). A [`Content::Reaction`] carries `(target, emoji, op)` and is
+/// authored by its reactor; ops apply IN ORDER so the last op per `(reactor, emoji)`
+/// wins (Add inserts the reactor, Remove removes). Every `(target, emoji, reactor)`
+/// key is single-writer, so this converges identically on every peer with NO conflict
+/// resolution. Emojis appear in FIRST-reaction order; an emoji whose reactor set
+/// becomes empty is dropped. A reaction targeting a non-chat (Call/Reaction) or
+/// missing message is ignored. `name_of` resolves a reactor id to its display name for
+/// the chip tooltip.
+fn fold_reactions(
+    list: &[Message],
+    me: &IdentityId,
+    name_of: impl Fn(&IdentityId) -> String,
+) -> HashMap<MessageId, Vec<ReactionChip>> {
+    // Only chat messages (Text / File / Mention) can be reacted to; a reaction on a
+    // Call / Reaction / missing message folds onto nothing.
+    let chat_targets: HashSet<&MessageId> = list
+        .iter()
+        .filter(|m| {
+            matches!(
+                m.content,
+                Content::Text(_) | Content::File(_) | Content::Mention { .. }
+            )
+        })
+        .map(|m| &m.id)
+        .collect();
+
+    // Per target: emojis in first-appearance order, each with its ordered reactor set.
+    let mut agg: HashMap<MessageId, Vec<(EmojiRef, Vec<IdentityId>)>> = HashMap::new();
+    for message in list {
+        let Content::Reaction(reaction) = &message.content else {
+            continue;
+        };
+        if !chat_targets.contains(&reaction.target) {
+            continue;
+        }
+        let reactor = message.author.clone();
+        let buckets = agg.entry(reaction.target.clone()).or_default();
+        let idx = match buckets.iter().position(|(e, _)| e == &reaction.emoji) {
+            Some(i) => i,
+            None => {
+                buckets.push((reaction.emoji.clone(), Vec::new()));
+                buckets.len() - 1
+            }
+        };
+        let reactors = &mut buckets[idx].1;
+        match reaction.op {
+            ReactionOp::Add => {
+                if !reactors.contains(&reactor) {
+                    reactors.push(reactor);
+                }
+            }
+            ReactionOp::Remove => reactors.retain(|r| r != &reactor),
+        }
+    }
+
+    // Convert to display chips: drop empty emojis, resolve glyph + reactor names.
+    let mut out: HashMap<MessageId, Vec<ReactionChip>> = HashMap::new();
+    for (target, buckets) in agg {
+        let chips: Vec<ReactionChip> = buckets
+            .into_iter()
+            .filter_map(|(emoji, reactor_ids)| {
+                if reactor_ids.is_empty() {
+                    return None;
+                }
+                // A glyph-less (future Custom) emoji can't render in M3 — skip it.
+                let glyph = emoji.unicode()?.to_string();
+                let reacted_by_me = reactor_ids.iter().any(|r| r == me);
+                let count = reactor_ids.len();
+                let reactors = reactor_ids.iter().map(&name_of).collect();
+                Some(ReactionChip {
+                    glyph,
+                    count,
+                    reacted_by_me,
+                    reactors,
+                })
+            })
+            .collect();
+        if !chips.is_empty() {
+            out.insert(target, chips);
+        }
+    }
+    out
+}
+
 /// Build the rendered feed from the channel's sorted messages: runs of an author's
 /// chat lines ([`FeedItem::Group`]) interleaved with standalone call-status lines
 /// ([`FeedItem::System`]). Consecutive same-author chat messages group Discord-style;
@@ -3998,6 +4290,11 @@ fn build_feed(
         }
     };
 
+    // Fold the channel's reaction stream into per-target chips ONCE, then attach each
+    // target's chips to its rendered line below. The same ordered log on every peer
+    // yields identical chips (single-writer keys, no conflict resolution).
+    let reactions = fold_reactions(list, me, name_of);
+
     for message in list {
         // A call signal renders as a standalone grey status line (and breaks author
         // grouping), but only at a transition: the join that OPENS the call, or the
@@ -4025,6 +4322,13 @@ fn build_feed(
             continue;
         }
 
+        // A reaction is NOT a feed line: it is folded into chips attached to its
+        // target message (see `reactions` below), never rendered standalone. Skip it
+        // like a silent interior call event — and WITHOUT breaking author grouping.
+        if matches!(message.content, Content::Reaction(_)) {
+            continue;
+        }
+
         // Whether this message @-mentions US (the local identity). Computed from the
         // CAPTURED ids, so it is reliable even with duplicate display names and
         // unaffected by a later rename.
@@ -4047,7 +4351,7 @@ fn build_feed(
                 LineBody::Text(text.clone(), targets)
             }
             // Handled above; keep the match total without re-emitting.
-            Content::Call(_) => continue,
+            Content::Call(_) | Content::Reaction(_) => continue,
         };
         // Send status applies only to our own messages; a peer's is always normal.
         let send = if &message.author == me {
@@ -4061,6 +4365,7 @@ fn build_feed(
             body,
             send,
             mentions_me,
+            reactions: reactions.get(&message.id).cloned().unwrap_or_default(),
         };
 
         if current_author.as_ref() == Some(&message.author) {
@@ -4114,7 +4419,9 @@ fn fmt_time(wall_clock_ms: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use harmony_core_types::{CallEvent, Content, IdentityId, SendTime};
+    use harmony_core_types::{
+        CallEvent, Content, EmojiRef, IdentityId, Reaction, ReactionOp, SendTime,
+    };
 
     fn msg(wall_ms: u64, logical: u64, id: u8, text: &str) -> Message {
         Message {
@@ -4191,6 +4498,7 @@ mod tests {
                 Content::File(f) => f.name.as_str(),
                 Content::Mention { text, .. } => text.as_str(),
                 Content::Call(_) => "<call>",
+                Content::Reaction(_) => "<reaction>",
             })
             .collect()
     }
@@ -4388,5 +4696,93 @@ mod tests {
             Some(("Alice".to_string(), IdentityId([1; 32])))
         );
         assert!(matches!(item.lead, AcLead::Dot(_)));
+    }
+
+    /// A reaction message authored by `author` that `op`s `glyph` on the message with
+    /// id byte `target`. `id` is both the row id byte and the logical/wall stamp, so
+    /// passing increasing ids fixes the fold order.
+    fn reaction_msg(id: u8, author: u8, target: u8, glyph: &str, op: ReactionOp) -> Message {
+        Message {
+            id: MessageId([id; 32]),
+            channel: ChannelId("general".to_string()),
+            author: IdentityId([author; 32]),
+            time: SendTime {
+                logical: id as u64,
+                wall_clock_ms: id as u64 * 1_000,
+            },
+            content: Content::Reaction(Reaction {
+                target: MessageId([target; 32]),
+                emoji: EmojiRef::Unicode(glyph.to_string()),
+                op,
+            }),
+            lifetime_ms: None,
+        }
+    }
+
+    /// The reaction fold: per-emoji counts, `reacted_by_me`, toggle-off (last op per
+    /// `(reactor, emoji)` wins), an emoji whose set empties is dropped, first-reaction
+    /// chip order, and reactions on a non-chat / missing target are ignored.
+    #[test]
+    fn fold_reactions_counts_toggles_and_orders() {
+        let me = IdentityId([10; 32]);
+        let name_of = |id: &IdentityId| format!("user{}", id.0[0]);
+        let list = vec![
+            // Two chat targets (ids 1, 2) and a non-chat call target (id 9).
+            msg(1_000, 1, 1, "hello"),
+            msg(2_000, 2, 2, "world"),
+            call_msg(3_000, 3, 9, 0, CallEvent::Join),
+            // 👍 on target 1: 10 adds, 11 adds then removes (toggle off), 12 adds.
+            reaction_msg(20, 10, 1, "👍", ReactionOp::Add),
+            reaction_msg(21, 11, 1, "👍", ReactionOp::Add),
+            reaction_msg(22, 11, 1, "👍", ReactionOp::Remove),
+            // ❤️ on target 1 by me (appears AFTER 👍 → second chip).
+            reaction_msg(23, 10, 1, "❤️", ReactionOp::Add),
+            reaction_msg(24, 12, 1, "👍", ReactionOp::Add),
+            // target 2: 🎉 stays; 😢 is added then removed by its only reactor → dropped.
+            reaction_msg(25, 10, 2, "🎉", ReactionOp::Add),
+            reaction_msg(26, 11, 2, "😢", ReactionOp::Add),
+            reaction_msg(27, 11, 2, "😢", ReactionOp::Remove),
+            // A reaction on a non-chat (call) target and on a missing target: ignored.
+            reaction_msg(28, 10, 9, "🔥", ReactionOp::Add),
+            reaction_msg(29, 10, 99, "😮", ReactionOp::Add),
+        ];
+
+        let folded = fold_reactions(&list, &me, name_of);
+
+        // Target 1: 👍 then ❤️ in first-reaction order.
+        let chips = folded.get(&MessageId([1; 32])).expect("target 1 chips");
+        assert_eq!(chips.len(), 2);
+        assert_eq!(chips[0].glyph, "👍");
+        assert_eq!(chips[0].count, 2); // {user10, user12} (user11 toggled off)
+        assert!(chips[0].reacted_by_me);
+        assert_eq!(chips[0].reactors, vec!["user10", "user12"]);
+        assert_eq!(chips[1].glyph, "❤️");
+        assert_eq!(chips[1].count, 1);
+        assert!(chips[1].reacted_by_me);
+
+        // Target 2: only 🎉 — 😢 emptied and was dropped.
+        let chips2 = folded.get(&MessageId([2; 32])).expect("target 2 chips");
+        assert_eq!(chips2.len(), 1);
+        assert_eq!(chips2[0].glyph, "🎉");
+        assert_eq!(chips2[0].count, 1);
+
+        // A reaction on a non-chat (call) target or a missing message folds onto nothing.
+        assert!(!folded.contains_key(&MessageId([9; 32])));
+        assert!(!folded.contains_key(&MessageId([99; 32])));
+    }
+
+    /// `reacted_by_me` is false when the local user is not among the reactors.
+    #[test]
+    fn fold_reactions_reacted_by_me_is_false_for_others() {
+        let me = IdentityId([10; 32]);
+        let name_of = |id: &IdentityId| format!("user{}", id.0[0]);
+        let list = vec![
+            msg(1_000, 1, 1, "hi"),
+            reaction_msg(20, 11, 1, "👍", ReactionOp::Add),
+        ];
+        let folded = fold_reactions(&list, &me, name_of);
+        let chips = folded.get(&MessageId([1; 32])).expect("chips");
+        assert_eq!(chips[0].count, 1);
+        assert!(!chips[0].reacted_by_me);
     }
 }

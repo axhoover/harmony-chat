@@ -229,7 +229,7 @@ fn text_of(ev: &EngineEvent) -> Option<(&harmony_core_types::IdentityId, &str)> 
         EngineEvent::MessageReceived(m) => match &m.content {
             Content::Text(t) => Some((&m.author, t.as_str())),
             Content::Mention { text, .. } => Some((&m.author, text.as_str())),
-            Content::File(_) | Content::Call(_) => None,
+            Content::File(_) | Content::Call(_) | Content::Reaction(_) => None,
         },
         _ => None,
     }
@@ -447,7 +447,7 @@ async fn offline_catch_up_capstone() {
                 Content::Text(t) => t.clone(),
                 Content::File(f) => f.name.clone(),
                 Content::Mention { text, .. } => text.clone(),
-                Content::Call(_) => String::new(),
+                Content::Call(_) | Content::Reaction(_) => String::new(),
             })
             .collect()
     };
@@ -531,7 +531,7 @@ async fn restart_continuity() {
             Content::Text(t) => t.clone(),
             Content::File(f) => f.name.clone(),
             Content::Mention { text, .. } => text.clone(),
-            Content::Call(_) => String::new(),
+            Content::Call(_) | Content::Reaction(_) => String::new(),
         })
         .collect();
     assert_eq!(texts.len(), 2, "the log survived the restart: {texts:?}");
@@ -651,7 +651,7 @@ async fn reconnect_after_restart_pulls_offline_messages() {
             Content::Text(t) => t.clone(),
             Content::File(f) => f.name.clone(),
             Content::Mention { text, .. } => text.clone(),
-            Content::Call(_) => String::new(),
+            Content::Call(_) | Content::Reaction(_) => String::new(),
         })
         .collect();
     assert_eq!(
@@ -1158,7 +1158,7 @@ async fn reconnect_member_issues_no_add() {
             Content::Text(t) => t.clone(),
             Content::File(f) => f.name.clone(),
             Content::Mention { text, .. } => text.clone(),
-            Content::Call(_) => String::new(),
+            Content::Call(_) | Content::Reaction(_) => String::new(),
         })
         .collect();
     assert_eq!(
