@@ -63,7 +63,15 @@ jobs:
         run: echo "DEVELOPER_DIR=$(ls -d /Applications/Xcode_26*.app | sort -V | tail -1)/Contents/Developer" >> "$GITHUB_ENV"
       - if: runner.os == 'Linux'
         uses: ./.github/actions/linux-deps
+      # macOS: the workflow-level `RUSTFLAGS: -D warnings` REPLACES (does not merge with) the
+      # `/usr/lib/swift` rpath that .cargo/config.toml sets via `target.*.rustflags`, so the
+      # harmony-screen-linked test binaries can't find the Swift runtime at RUN time
+      # (dyld: @rpath/libswift_Concurrency.dylib). Re-add the rpath at step scope (step env
+      # overrides workflow env) so it survives alongside -D warnings. clippy never RUNS the
+      # binaries, so it needs no rpath; only `cargo test` executes them.
       - run: cargo test --workspace --locked
+        env:
+          RUSTFLAGS: ${{ runner.os == 'macOS' && '-D warnings -C link-arg=-Wl,-rpath,/usr/lib/swift' || '-D warnings' }}
 
   deny:
     runs-on: ubuntu-latest
