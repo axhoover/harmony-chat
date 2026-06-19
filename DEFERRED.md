@@ -55,9 +55,17 @@ rather than renumbered. Shipped-feature design rationale lives in
     key is persisted, so connection strings survive a restart and the runner auto-reconnects its
     learned peers (`ChannelPeerStore`). Still deferred: a discovery / key-package directory for
     offline first contact, and `local`-mode reconnect (no discovery there).
-15. **Unbuilt UI: an emoji-shortcode insertion PICKER.** (Rendering, profile pictures, the member
-    list + presence, file/image/video attachments, and now SCREEN SHARE (M1, macOS — items
-    67/80-84) all shipped.)
+15. **DONE (messaging-UX M2)** — emoji-shortcode insertion PICKER. Typing `:<partial>` in the
+    composer pops the SAME autocomplete the @-mention picker uses (generalized into one
+    two-trigger menu — see the shared-autocomplete note in CLAUDE.md); selecting a row inserts
+    the unicode GLYPH (self-contained — the message stays a plain `Content::Text`, renders even if
+    a peer's `emojis` table differs). Inline `:shortcode:` RENDERING (#18) is unchanged and coexists.
+    LIMITS (mirroring the @-mention trailing-token limits, items 87-88): the `:` must sit at a WORD
+    BOUNDARY (so `http://`, `12:30`, `word:x` never trigger) and is TRAILING-TOKEN ONLY (no
+    mid-message caret tracking); a partial under `EMOJI_MENU_MIN_CHARS` (2) does NOT open the menu
+    (there are ~3700 emoji), and matching is PREFIX-only on the shortcode (no fuzzy / substring).
+    (Rendering, profile pictures, the member list + presence, file/image/video attachments, and
+    SCREEN SHARE (M1, macOS — items 67/80-84) all shipped.)
 16. **GUI is not integration-tested.** Only the pure bits are unit-tested (settings round-trip,
     colour-from-identity, connection-string codec); the rendering/wiring is validated by building
     + launching (consistent with item 9).

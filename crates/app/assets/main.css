@@ -1154,14 +1154,15 @@ select:focus {
   gap: 10px;
   /* Keep the Send button pinned to the bottom as the textarea grows. */
   align-items: flex-end;
-  /* Anchor the @-mention autocomplete, which floats ABOVE the input. */
+  /* Anchor the composer autocomplete, which floats ABOVE the input. */
   position: relative;
 }
 
-/* @-mention autocomplete: floats above the composer, left-aligned over the input.
-   `bottom: 100%` lifts it clear of the textarea; a max-height keeps a big roster
-   scrollable rather than overflowing the window. */
-.mention-menu {
+/* Composer autocomplete (shared by the `@` member picker and the `:` emoji picker):
+   floats above the composer, left-aligned over the input. `bottom: 100%` lifts it
+   clear of the textarea; a max-height keeps a long list scrollable rather than
+   overflowing the window. */
+.autocomplete-menu {
   position: absolute;
   left: 24px;
   right: 24px;
@@ -1176,7 +1177,7 @@ select:focus {
   z-index: 30;
 }
 
-.mention-item {
+.autocomplete-item {
   display: flex;
   align-items: center;
   gap: 8px;
@@ -1186,20 +1187,37 @@ select:focus {
 }
 
 /* Keyboard- or hover-highlighted row. */
-.mention-item.active {
+.autocomplete-item.active {
   background: var(--surface-2, rgba(255, 255, 255, 0.08));
 }
 
-.mention-dot {
+/* Member-row lead: a colour dot. */
+.autocomplete-dot {
   width: 18px;
   height: 18px;
   border-radius: 50%;
   flex-shrink: 0;
 }
 
-.mention-name {
+/* Emoji-row lead: the glyph itself, sized a touch larger than the label text. */
+.autocomplete-glyph {
+  width: 18px;
+  flex-shrink: 0;
+  text-align: center;
+  font-size: 18px;
+  line-height: 1;
+}
+
+.autocomplete-label {
   color: var(--text);
   font-size: 14px;
+}
+
+/* The `:shortcode:` label on an emoji row reads as secondary to its glyph. */
+.autocomplete-glyph + .autocomplete-label {
+  color: var(--text-muted);
+  font-family: ui-monospace, monospace;
+  font-size: 13px;
 }
 
 /* Multiline message box: grows with content (rows set in Rust), Enter sends and

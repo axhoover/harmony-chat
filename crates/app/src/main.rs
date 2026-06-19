@@ -2373,38 +2373,39 @@ fn FileAttachment(channel: ChannelId, id: MessageId, file: FileRef) -> Element {
 fn Composer(channel: ChannelId) -> Element {
     let ui = use_context::<Ui>();
     let mut draft = use_signal(String::new);
-    // @-mention autocomplete state, local to this composer. `menu_open` is only ever
-    // true with ≥1 candidate (an empty filter closes it), so the keyboard handler can
-    // assume a non-empty list. `inserted_mentions` records each (DisplayName, id) the
-    // user picked — the source of truth for the ids we attach on send.
+    // Composer autocomplete state, local to this composer. ONE menu serves both the
+    // `@` (members) and `:` (emoji) triggers. `menu_open` is only ever true with ≥1
+    // candidate (an empty filter closes it), so the keyboard handler can assume a
+    // non-empty list. `inserted_mentions` records each (DisplayName, id) the user
+    // picked — the source of truth for the ids we attach on send (emoji never touch it).
     let mut menu_open = use_signal(|| false);
-    let mut candidates = use_signal(Vec::<MentionCandidate>::new);
+    let mut candidates = use_signal(Vec::<AcItem>::new);
     let mut selected_idx = use_signal(|| 0usize);
     let mut inserted_mentions = use_signal(Vec::<(String, IdentityId)>::new);
     // The roster source for autocomplete (the composer's own channel).
     let roster_channel = channel.clone();
 
-    // Insert the highlighted candidate: replace the trailing `@<partial>` with
-    // `@DisplayName ` and remember the (name, id) pairing. Shared by click + Enter/Tab.
-    let select_mention = use_callback(move |idx: usize| {
-        let Some(cand) = candidates.peek().get(idx).cloned() else {
+    // Insert the highlighted candidate: replace the active trailing token (`@<partial>`
+    // or `:<partial>`) with the item's `insert`, and for a member row remember the
+    // (name, id) pairing. Shared by click + Enter/Tab.
+    let select_item = use_callback(move |idx: usize| {
+        let Some(item) = candidates.peek().get(idx).cloned() else {
             return;
         };
         let text = draft.peek().clone();
-        let Some(query) = active_mention_query(&text) else {
+        // The trailing token is `@<query>` XOR `:<query>`; either way drop `query+1`
+        // trailing bytes (the trigger char plus the partial), then splice `insert`.
+        let Some(query) = active_mention_query(&text).or_else(|| active_emoji_query(&text)) else {
             menu_open.set(false);
             return;
         };
-        // `text` ends with `@<query>`; drop those bytes, then append `@Name `.
         let cut = text.len() - query.len() - 1;
         let mut next = text[..cut].to_string();
-        next.push('@');
-        next.push_str(&cand.name);
-        next.push(' ');
+        next.push_str(&item.insert);
         draft.set(next);
-        inserted_mentions
-            .write()
-            .push((cand.name.clone(), cand.identity.clone()));
+        if let Some(mention) = item.mention {
+            inserted_mentions.write().push(mention);
+        }
         menu_open.set(false);
     });
 
@@ -2496,23 +2497,31 @@ fn Composer(channel: ChannelId) -> Element {
 
     rsx! {
         div { class: "composer",
-            // @-mention autocomplete: an absolutely-positioned list ABOVE the input
-            // (anchored by `.composer { position: relative }`). Only shown when open.
+            // Composer autocomplete (`@` members / `:` emoji): an absolutely-positioned
+            // list ABOVE the input (anchored by `.composer { position: relative }`).
+            // Only shown when open.
             if menu_open() {
-                div { class: "mention-menu",
-                    for (i, cand) in candidates.read().iter().enumerate() {
+                div { class: "autocomplete-menu",
+                    for (i, item) in candidates.read().iter().enumerate() {
                         div {
-                            key: "{cand.identity.0:?}",
-                            class: if i == selected_idx() { "mention-item active" } else { "mention-item" },
+                            key: "{i}",
+                            class: if i == selected_idx() { "autocomplete-item active" } else { "autocomplete-item" },
                             onmouseenter: move |_| selected_idx.set(i),
                             // Select on mousedown (BEFORE the textarea blurs) and keep
                             // focus + caret by preventing the default focus shift.
                             onmousedown: move |e| {
                                 e.prevent_default();
-                                select_mention.call(i);
+                                select_item.call(i);
                             },
-                            span { class: "mention-dot", style: "background:{cand.color}" }
-                            span { class: "mention-name", "{cand.name}" }
+                            match &item.lead {
+                                AcLead::Dot(color) => rsx! {
+                                    span { class: "autocomplete-dot", style: "background:{color}" }
+                                },
+                                AcLead::Glyph(glyph) => rsx! {
+                                    span { class: "autocomplete-glyph", "{glyph}" }
+                                },
+                            }
+                            span { class: "autocomplete-label", "{item.label}" }
                         }
                     }
                 }
@@ -2535,25 +2544,30 @@ fn Composer(channel: ChannelId) -> Element {
                 oninput: move |e| {
                     let value = e.value();
                     draft.set(value.clone());
-                    // Trailing-token @-mention detection: open/narrow the menu, or close
-                    // it when there is no active `@<partial>` (or it matches no one).
-                    match active_mention_query(&value) {
-                        Some(query) => {
-                            let roster = channel_roster_candidates(ui, &roster_channel);
-                            let filtered = filter_mention_candidates(
-                                &roster,
-                                &query,
-                                MENTION_MENU_CAP,
-                            );
-                            if filtered.is_empty() {
-                                menu_open.set(false);
-                            } else {
-                                candidates.set(filtered);
-                                selected_idx.set(0);
-                                menu_open.set(true);
-                            }
-                        }
-                        None => menu_open.set(false),
+                    // Trailing-token detection. The last token starts with exactly one
+                    // of `@`/`:` (mutually exclusive), so at most one query is active:
+                    // `@` builds member rows, `:` builds emoji rows; neither closes the
+                    // menu. An empty filter also closes it.
+                    let items: Vec<AcItem> = if let Some(query) = active_mention_query(&value) {
+                        let roster = channel_roster_candidates(ui, &roster_channel);
+                        filter_mention_candidates(&roster, &query, MENTION_MENU_CAP)
+                            .into_iter()
+                            .map(AcItem::member)
+                            .collect()
+                    } else if let Some(query) = active_emoji_query(&value) {
+                        filter_emoji_candidates(&query, EMOJI_MENU_CAP)
+                            .into_iter()
+                            .map(AcItem::emoji)
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    if items.is_empty() {
+                        menu_open.set(false);
+                    } else {
+                        candidates.set(items);
+                        selected_idx.set(0);
+                        menu_open.set(true);
                     }
                 },
                 onkeydown: move |e| {
@@ -2575,7 +2589,7 @@ fn Composer(channel: ChannelId) -> Element {
                             }
                             Key::Enter | Key::Tab => {
                                 e.prevent_default();
-                                select_mention.call(selected_idx());
+                                select_item.call(selected_idx());
                             }
                             Key::Escape => {
                                 e.prevent_default();
@@ -3726,8 +3740,60 @@ fn local_display_name(settings: &Settings, username: &str) -> String {
 }
 
 // ============================================================================
-// @-mention composer helpers (PURE — unit-tested; the autocomplete UI drives them)
+// Composer autocomplete helpers (PURE — unit-tested; the autocomplete UI drives
+// them). ONE menu serves two triggers: `@` (members) and `:` (emoji shortcodes).
+// Keyboard nav / open-close / narrowing / select are shared; only the candidate
+// SOURCE and the INSERTION differ per trigger, unified through `AcItem` below.
 // ============================================================================
+
+/// The visual lead of an autocomplete row: a member colour dot or an emoji glyph.
+#[derive(Clone, PartialEq)]
+enum AcLead {
+    /// A member's colour (CSS colour string) — tints the row's dot.
+    Dot(String),
+    /// An emoji glyph (the unicode the row inserts).
+    Glyph(String),
+}
+
+/// One uniform autocomplete row, regardless of trigger. `insert` is spliced into
+/// the draft in place of the active trailing token; `mention` is `Some` only for a
+/// member row (recorded so the right ids ride the send) and `None` for emoji.
+#[derive(Clone, PartialEq)]
+struct AcItem {
+    lead: AcLead,
+    /// The visible label: a member name, or `:shortcode:` for an emoji.
+    label: String,
+    /// What replaces the trailing token: `@Name ` for a member, the glyph for an
+    /// emoji (no trailing space — the user keeps typing).
+    insert: String,
+    /// `Some((DisplayName, id))` for a member (recorded in `inserted_mentions`),
+    /// `None` for an emoji (a glyph is plain text, never a mention).
+    mention: Option<(String, IdentityId)>,
+}
+
+impl AcItem {
+    /// A member row: a colour dot, the name as label, `@Name ` inserted, and the
+    /// (name, id) recorded so the send attaches the right id.
+    fn member(c: MentionCandidate) -> Self {
+        AcItem {
+            lead: AcLead::Dot(c.color),
+            label: c.name.clone(),
+            insert: format!("@{} ", c.name),
+            mention: Some((c.name, c.identity)),
+        }
+    }
+
+    /// An emoji row: the glyph as lead, `:shortcode:` as label, the glyph inserted,
+    /// and no mention (a glyph is plain `Content::Text`).
+    fn emoji(c: EmojiCandidate) -> Self {
+        AcItem {
+            lead: AcLead::Glyph(c.glyph.clone()),
+            label: format!(":{}:", c.shortcode),
+            insert: c.glyph,
+            mention: None,
+        }
+    }
+}
 
 /// Max members shown in the @-mention autocomplete at once (it narrows as you type).
 const MENTION_MENU_CAP: usize = 8;
@@ -3824,6 +3890,76 @@ fn channel_roster_candidates(ui: Ui, channel: &ChannelId) -> Vec<MentionCandidat
             }
         })
         .collect()
+}
+
+/// Max emoji shown in the `:`-trigger picker at once (it narrows as you type).
+const EMOJI_MENU_CAP: usize = 8;
+/// Min partial length before the emoji picker opens. There are ~3700 emoji, so a
+/// lone `:` or `:a` would list far too many — require at least two chars.
+const EMOJI_MENU_MIN_CHARS: usize = 2;
+
+/// One candidate in the `:`-trigger emoji picker: the glyph it inserts plus the
+/// matched shortcode (shown as `:shortcode:` in the row). Reusable by reactions (M3
+/// maps the chosen glyph straight to an abstract emoji ref).
+#[derive(Clone, PartialEq)]
+struct EmojiCandidate {
+    glyph: String,
+    shortcode: String,
+}
+
+/// The active `:<partial>` emoji query at the END of `draft`, or `None`.
+///
+/// MIRRORS [`active_mention_query`] (trailing-token only, see DEFERRED.md): the `:`
+/// must sit at a WORD BOUNDARY (start or after whitespace, so `http://`, `12:30`,
+/// and `word:x` never trigger), the partial is the shortcode charset
+/// (`[a-z0-9_+-]`, shared via [`render::markdown::is_shortcode_char`]) with no
+/// whitespace, and it must be at least [`EMOJI_MENU_MIN_CHARS`] long. A completed
+/// `:smile:` yields `None` (the trailing `:` leaves an empty partial / sits off a
+/// boundary), so the menu doesn't re-pop after a completed shortcode.
+fn active_emoji_query(draft: &str) -> Option<String> {
+    let colon = draft.rfind(':')?;
+    // The char before ':' must be a word boundary (start or whitespace).
+    if !draft[..colon]
+        .chars()
+        .next_back()
+        .is_none_or(|c| c.is_whitespace())
+    {
+        return None;
+    }
+    let partial = &draft[colon + 1..];
+    // Below the min length (a lone `:` or `:a`) does NOT open the menu.
+    if partial.chars().count() < EMOJI_MENU_MIN_CHARS {
+        return None;
+    }
+    // Any non-shortcode char (whitespace, a stray `:`, punctuation) closes it.
+    if !partial.chars().all(render::markdown::is_shortcode_char) {
+        return None;
+    }
+    Some(partial.to_string())
+}
+
+/// Emoji whose shortcode starts with `query` (case-insensitive), capped at `cap`,
+/// in the crate's stable `emojis::iter()` order (so PREFIX-ranked and
+/// deterministic). The matched shortcode labels the row; the glyph is what inserts.
+fn filter_emoji_candidates(query: &str, cap: usize) -> Vec<EmojiCandidate> {
+    let q = query.to_lowercase();
+    let mut out = Vec::new();
+    for emoji in emojis::iter() {
+        let Some(code) = emoji
+            .shortcodes()
+            .find(|s| s.to_lowercase().starts_with(&q))
+        else {
+            continue;
+        };
+        out.push(EmojiCandidate {
+            glyph: emoji.as_str().to_string(),
+            shortcode: code.to_string(),
+        });
+        if out.len() >= cap {
+            break;
+        }
+    }
+    out
 }
 
 /// Build the rendered feed from the channel's sorted messages: runs of an author's
@@ -4187,5 +4323,70 @@ mod tests {
         assert_eq!(got, vec![IdentityId([3; 32]), IdentityId([1; 32])]);
         // Nothing selected -> nothing sent.
         assert!(resolve_mentions("plain text", &[]).is_empty());
+    }
+
+    // === `:`-trigger emoji picker helpers ===
+
+    #[test]
+    fn active_emoji_query_detects_trailing_token() {
+        // A trailing `:partial` (>= min chars) at a word boundary is the query.
+        assert_eq!(active_emoji_query(":smi"), Some("smi".to_string()));
+        assert_eq!(active_emoji_query("hi :sm"), Some("sm".to_string()));
+        // A lone `:` and a one-char partial are BELOW the min — no menu.
+        assert_eq!(active_emoji_query(":"), None);
+        assert_eq!(active_emoji_query(":a"), None);
+        // A `:` glued onto a preceding word/char is NOT at a boundary.
+        assert_eq!(active_emoji_query("12:30"), None);
+        assert_eq!(active_emoji_query("a:sm"), None);
+        // A URL's `://` is off a boundary (preceded by the scheme letters).
+        assert_eq!(active_emoji_query("https://x"), None);
+        // A COMPLETED `:smile:` does NOT re-pop the menu (trailing `:` off boundary).
+        assert_eq!(active_emoji_query(":smile:"), None);
+        // No colon at all.
+        assert_eq!(active_emoji_query("hello"), None);
+    }
+
+    #[test]
+    fn filter_emoji_candidates_prefix_and_cap() {
+        // "smi" matches a smile shortcode (prefix, case-insensitive).
+        let got = filter_emoji_candidates("smi", EMOJI_MENU_CAP);
+        assert!(
+            got.iter().any(|c| c.shortcode.starts_with("smi")),
+            "expected a smi* shortcode, got {:?}",
+            got.iter().map(|c| &c.shortcode).collect::<Vec<_>>()
+        );
+        // Every kept row carries a non-empty glyph + the matched shortcode.
+        assert!(got.iter().all(|c| !c.glyph.is_empty()));
+        // The cap bounds the result.
+        assert!(filter_emoji_candidates("s", 3).len() <= 3);
+        // No shortcode starts with this -> empty.
+        assert!(filter_emoji_candidates("zzzzzz", EMOJI_MENU_CAP).is_empty());
+    }
+
+    #[test]
+    fn emoji_item_inserts_glyph_without_mention() {
+        let item = AcItem::emoji(EmojiCandidate {
+            glyph: "😄".to_string(),
+            shortcode: "smile".to_string(),
+        });
+        // The glyph is inserted verbatim (no trailing space), labelled `:shortcode:`,
+        // and an emoji is NEVER a mention (so a glyph-only message stays plain text).
+        assert_eq!(item.insert, "😄");
+        assert_eq!(item.label, ":smile:");
+        assert!(item.mention.is_none());
+        assert!(matches!(item.lead, AcLead::Glyph(_)));
+    }
+
+    #[test]
+    fn member_item_inserts_at_name_and_records_mention() {
+        let item = AcItem::member(cand("Alice", 1));
+        // A member row inserts `@Name ` (trailing space) and records the (name, id).
+        assert_eq!(item.insert, "@Alice ");
+        assert_eq!(item.label, "Alice");
+        assert_eq!(
+            item.mention,
+            Some(("Alice".to_string(), IdentityId([1; 32])))
+        );
+        assert!(matches!(item.lead, AcLead::Dot(_)));
     }
 }

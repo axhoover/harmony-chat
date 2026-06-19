@@ -189,6 +189,12 @@ that still binds new work:
   `Content::Mention { text, mentions: Vec<IdentityId> }`, captured exactly at compose
   time; the receive path is unchanged because it rides `AppPayload::Chat(Message)` like
   any chat — see DEFERRED.md for the trailing-token / rename-desync / no-inbox limits).
+- **The composer autocomplete is ONE shared two-trigger menu** (app-only, `crates/app`).
+  `@` lists members and `:` lists emoji shortcodes through the SAME `AcItem` rows + keyboard
+  nav + open/close; only the candidate SOURCE and the INSERTION differ (a member inserts
+  `@Name ` and records an id for the send; an emoji inserts the unicode GLYPH and is plain
+  `Content::Text`). Keep the pure helpers (`active_*_query` / `filter_*_candidates`) reusable —
+  M3 reactions reuse this picker (map a chosen glyph straight to its emoji ref).
 - **Flag, don't silently work around,** anything that touches the three hard problems
   above or the invariants below.
 

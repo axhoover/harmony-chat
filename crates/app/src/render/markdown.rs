@@ -473,7 +473,10 @@ fn scan_text_run(input: &str, out: &mut Vec<Inline>, linkify: bool) {
     }
 }
 
-fn is_shortcode_char(c: char) -> bool {
+/// The emoji-shortcode charset `[a-z0-9_+-]` (covering `:+1:` / `:-1:`). Shared
+/// with the composer's `:`-trigger emoji picker so the render-time and
+/// insertion-time notions of a shortcode token stay in lockstep.
+pub(crate) fn is_shortcode_char(c: char) -> bool {
     matches!(c, 'a'..='z' | '0'..='9' | '_' | '+' | '-')
 }
 
