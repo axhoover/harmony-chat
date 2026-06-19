@@ -499,9 +499,9 @@ the cleartext-epoch trust boundary).
 
 ## Cross-version compatibility & in-app updates
 
-93. **Cross-version wire compatibility (mixed-version peers) — Compat-M1 + M2 DONE; M3 remains.** The project
-    is built as "everyone updates together" (`Cargo.lock` committed, no version negotiation), so two
-    DIFFERENT app versions in one channel did NOT gracefully interoperate.
+93. **Cross-version wire compatibility (mixed-version peers) — Compat-M1 + M2 + M3 DONE; the receiver-skip +
+    warn ladder is COMPLETE.** The project is built as "everyone updates together" (`Cargo.lock` committed,
+    no version negotiation), so two DIFFERENT app versions in one channel did NOT gracefully interoperate.
 
     **DONE (Compat-M1, 2026-06-19) — the `AppPayload` envelope layer.** The app-frame plaintext is now a
     versioned, kind-tagged, length-delimited envelope: `[APP_PAYLOAD_V2] ‖ postcard(AppEnvelope{ kind:
@@ -553,12 +553,31 @@ the cleartext-epoch trust boundary).
     - The NESTED-ENUM BOUNDARY above (a new variant inside an existing legacy `Content` variant drops).
     - Already-noted facets: #33 (auto-delete wire form not cross-version), #2 (plaintext handshakes),
       #61 (attestation carries a `v1` token but has no negotiation).
-    **Compat-M3** — a per-peer CAPABILITY / protocol-version exchange + a version-SKEW warning so a sender
-    can avoid or down-convert a feature the receiver can't parse (ties into #61), and the user is told a
-    peer is on an incompatible build. **Policy (settled in M1):** Tier-0 core (chat/profile/presence) MUST
-    always interop; Tier-1 additive kinds MAY degrade-skip on older peers but must never break Tier-0;
-    Tier-2 breaking changes need a coordinated version bump. Any future envelope change MUST preserve the
-    canonical `MessageId` content hash so ids stay stable across versions.
+    **DONE (Compat-M3, 2026-06-19) — the version-SKEW warning (the human-facing half).** Peers now exchange
+    their wire-protocol VERSION and the UI warns when a NEWER one is seen. A monotonic
+    `harmony_engine::PROTOCOL_VERSION: u32` (= 2, the V2-envelope / content-ext generation; **BUMP IT ON
+    EVERY WIRE-FORMAT CHANGE**) is advertised in a new ephemeral `AppPayload::Version(VersionBeat{ protocol:
+    u32 })` that rides its OWN append-only skippable kind `KIND_VERSION`=4 — so a pre-M3 peer SKIPS it via
+    M1's existing unknown-kind path (`Ok(None)`), never breaking Tier-0. It is NOT a field on `PresenceBeat`
+    (that would itself break cross-version presence decode — the very bug #93 fixes). Like presence the beat
+    is ephemeral: NEVER logged, NEVER relay-observed. The runner sends it alongside each ONLINE presence
+    heartbeat (`Engine::send_version`, drained in `beat_channel`). On receipt the engine records the sender's
+    version per `(channel, identity)` and, when it is `> PROTOCOL_VERSION` and NEWLY ahead, emits a FLIP-ONLY
+    `EngineEvent::PeerVersionAhead { channel, identity, peer_protocol }` (like `PresenceChanged`/`SpeakingChanged`
+    — never per beat); the app marks the channel and shows a non-blocking, dismissible "a peer is on a newer
+    version — update" banner. RECEIVER-SIDE ONLY: no sender-side down-conversion. M3 ships the MACHINERY; no
+    warning fires today (every current peer is the same version) — it lights up once a future change bumps
+    `PROTOCOL_VERSION` in a mixed deployment (exercised in tests with a synthetic higher-version beat, exactly
+    as M1/M2 shipped their wire forms ahead of need). `MessageId` UNCHANGED. **Policy (settled in M1):** Tier-0
+    core (chat/profile/presence) MUST always interop; Tier-1 additive kinds MAY degrade-skip on older peers
+    but must never break Tier-0; Tier-2 breaking changes need a coordinated version bump. Any future envelope
+    change MUST preserve the canonical `MessageId` content hash so ids stay stable across versions.
+
+    **STILL DEFERRED (the upgrade beyond the ladder).** Sender-side DOWN-CONVERSION / capability NEGOTIATION
+    (a sender avoids or transcodes a feature a specific receiver can't parse, rather than only the receiver
+    skipping/placeholder-ing + warning) remains future work and ties into #61 (attestation carries a `v1`
+    token but has no negotiation). The in-app AUTO-UPDATE the banner nudges toward is still #94 (gated on the
+    repo being PUBLIC + per-OS packaging/signing).
 
 94. **No in-app update path (raises the version-skew risk #93 must absorb).** There is no way for a user
     to learn a newer build exists or to update in place — the mitigation for #93 (keep everyone on the

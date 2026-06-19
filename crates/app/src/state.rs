@@ -162,6 +162,14 @@ pub(crate) struct Ui {
     /// indicator; sends during this window still work (deferred + flushed engine-side,
     /// shown via the existing "sending…" path). Cleared for a channel on `ChannelLeft`.
     pub(crate) syncing: Signal<HashSet<ChannelId>>,
+    /// Channels where a peer advertised a wire-protocol version NEWER than ours, from
+    /// the engine's flip-only [`harmony_engine::EngineEvent::PeerVersionAhead`]
+    /// (Compat-M3, #93). Drives a non-blocking, dismissible "a peer is on a newer
+    /// version — update" banner. Cleared for a channel on `ChannelLeft`, or when the
+    /// user dismisses the banner. No warning fires today (every peer is the same
+    /// version); it lights up once a future build bumps `PROTOCOL_VERSION` in a mixed
+    /// deployment.
+    pub(crate) version_ahead: Signal<HashSet<ChannelId>>,
     pub(crate) show_settings: Signal<bool>,
     pub(crate) modal: Signal<Modal>,
     /// The open click-to-view peer profile card, if any.

@@ -230,6 +230,22 @@ that still binds new work:
   variant (e.g. `EmojiRef::Custom` inside `Reaction`) makes `postcard(Message)` fail
   all-or-nothing on older peers, so that message DROPS (not placeholder). Add such a feature as a
   NEW top-level framed variant, accept per-message drop, or bump (Tier-2). See DEFERRED.md #93.
+- **Peers advertise a protocol VERSION and the UI warns on skew (Compat-M3; the LAST #93 rung).**
+  `harmony_engine::PROTOCOL_VERSION: u32` (= 2, the V2-envelope / content-ext generation) is this
+  build's wire generation; **BUMP IT ON EVERY WIRE-FORMAT CHANGE** (a new `AppEnvelope` kind, a new
+  framed `content_kind`, any change to an existing wire struct). It is advertised in an ephemeral
+  `AppPayload::Version(VersionBeat { protocol })` that rides its OWN append-only SKIPPABLE kind
+  `KIND_VERSION`=4 — so a pre-M3 peer SKIPS it via M1's unknown-kind path (`Ok(None)`), never breaking
+  Tier-0. It is NOT a field on `PresenceBeat` (that would break cross-version presence decode, the very
+  bug #93 fixes). Like presence the beat is ephemeral: NEVER logged, NEVER relay-observed; the runner
+  sends it alongside each ONLINE presence heartbeat (`Engine::send_version`, drained in `beat_channel`).
+  On receipt the engine records the sender's version per `(channel, identity)` and, when it is
+  `> PROTOCOL_VERSION` and NEWLY ahead, emits a FLIP-ONLY `EngineEvent::PeerVersionAhead { channel,
+  identity, peer_protocol }` (never per beat, like `PresenceChanged`/`SpeakingChanged`); the app shows a
+  non-blocking, dismissible "a peer is on a newer version — update" banner. RECEIVER-SIDE ONLY (no
+  sender-side down-conversion — that + capability negotiation stay deferred, #93/#61). `MessageId`
+  UNCHANGED. No warning fires today (every peer is the same version); it lights up once a future change
+  bumps `PROTOCOL_VERSION` in a mixed deployment. See DEFERRED.md #93.
 - **Reactions ride the `Content::Reaction` rail, folded APP-SIDE (M3).** A reaction is a
   logged `Content::Reaction(Reaction { target, emoji: EmojiRef, op: ReactionOp })` that
   rides `AppPayload::Chat(Message)` exactly like `Content::Call`, so it INHERITS the

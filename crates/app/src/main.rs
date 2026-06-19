@@ -147,6 +147,7 @@ fn App() -> Element {
         send_status: use_signal(HashMap::new),
         connections: use_signal(HashMap::new),
         syncing: use_signal(HashSet::new),
+        version_ahead: use_signal(HashSet::new),
         show_settings: use_signal(|| false),
         modal: use_signal(|| Modal::None),
         profile_card: use_signal(|| None),
@@ -620,6 +621,7 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 ui.presence.write().remove(&channel);
                 ui.connections.write().remove(&channel);
                 ui.syncing.write().remove(&channel);
+                ui.version_ahead.write().remove(&channel);
                 // The runner ends any active call on leave; clear the local marker too.
                 ui.calls.write().remove(&channel);
                 ui.unread.write().remove(&channel);
@@ -709,6 +711,23 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 } else {
                     ui.syncing.write().remove(&channel);
                 }
+            }
+            // A peer on this channel is on a NEWER wire-protocol version (Compat-M3,
+            // #93). Mark the channel so the composer shows a non-blocking, dismissible
+            // "update" banner. Flip-only from the engine, so this writes at most once
+            // per newly-detected ahead peer.
+            EngineEvent::PeerVersionAhead {
+                channel,
+                identity,
+                peer_protocol,
+            } => {
+                tracing::info!(
+                    ?channel,
+                    ?identity,
+                    peer_protocol,
+                    "a peer is on a newer wire-protocol version"
+                );
+                ui.version_ahead.write().insert(channel);
             }
             EngineEvent::PresenceChanged {
                 channel,
@@ -2736,8 +2755,36 @@ fn Composer(channel: ChannelId) -> Element {
     // here re-renders the composer on a flip.
     let syncing = ui.syncing.read().contains(&channel);
 
+    // Compat-M3 (#93): a peer on this channel advertised a NEWER wire-protocol version,
+    // so this build may not fully understand its messages. Surface a NON-BLOCKING,
+    // dismissible info banner — input is never disabled. Reading the signal re-renders
+    // the composer on a flip. No banner fires today (every peer is the same version).
+    let version_ahead = ui.version_ahead.read().contains(&channel);
+
     rsx! {
         div { class: if syncing { "composer syncing" } else { "composer" },
+            // Cross-version "newer peer — update" banner, floated above the input
+            // (anchored by the relative composer). Dismissible; never blocks input.
+            if version_ahead {
+                div { class: "composer-version",
+                    span { class: "composer-version-icon", "⚠" }
+                    span { class: "composer-version-text",
+                        "A peer is on a newer version of Harmony — update to stay compatible."
+                    }
+                    button {
+                        class: "composer-version-dismiss",
+                        title: "Dismiss",
+                        onclick: {
+                            let channel = channel.clone();
+                            let mut version_ahead = ui.version_ahead;
+                            move |_| {
+                                version_ahead.write().remove(&channel);
+                            }
+                        },
+                        "✕"
+                    }
+                }
+            }
             // The "Syncing…" pill, floated above the input (anchored by the relative
             // composer). Shown only while the epoch is settling.
             if syncing {

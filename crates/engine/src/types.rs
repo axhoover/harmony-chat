@@ -181,6 +181,19 @@ pub enum EngineEvent {
         identity: IdentityId,
         online: bool,
     },
+    /// A peer on `channel` advertised a wire-protocol version NEWER than ours: they
+    /// run a build whose wire format this build may not fully understand (Compat-M3,
+    /// DEFERRED.md #93). Engine-emitted from an inbound [`harmony_core_types::VersionBeat`]
+    /// (authenticated to `identity` by MLS). FLIP-ONLY, like [`Self::PresenceChanged`]
+    /// /[`Self::SpeakingChanged`]: pushed only when `identity` is NEWLY detected ahead,
+    /// never per beat. Drives a non-blocking "a peer is on a newer version — update"
+    /// banner. A LOCAL signal — never propagated. `peer_protocol` is the version they
+    /// advertised (always `> harmony_engine::PROTOCOL_VERSION`).
+    PeerVersionAhead {
+        channel: ChannelId,
+        identity: IdentityId,
+        peer_protocol: u32,
+    },
     /// We founded or joined `channel` (it is now active).
     ChannelJoined(ChannelId),
     /// We LEFT `channel`: all local state for it (membership, history, relay

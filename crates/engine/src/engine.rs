@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use harmony_core_types::{
     AppPayload, AvatarRef, CallEvent, ChannelId, Content, EmojiRef, FileRef, IdentityId, Message,
-    MessageId, PresenceBeat, ProfileRecord, Reaction, ReactionOp, SendTime,
+    MessageId, PresenceBeat, ProfileRecord, Reaction, ReactionOp, SendTime, VersionBeat,
 };
 use harmony_crypto::{
     frame_meta, identity_in_key_package, signer_from_identity, ChannelGroup, CryptoError, Incoming,
@@ -57,6 +57,19 @@ const PRESENCE_STALE_MS: u64 = 11 * 60_000;
 /// catch-up message older than this updates presence for nobody (the sender may be
 /// long gone); only fresh traffic implies the sender is here now.
 const RECENT_MESSAGE_MS: u64 = 5 * 60_000;
+
+/// This build's wire-protocol generation — the value advertised in every
+/// [`Engine::send_version`] beat and compared against inbound ones to detect skew
+/// (Compat-M3, DEFERRED.md #93). A peer that advertises a version GREATER than this
+/// is on a newer wire we may not fully understand, so we surface a flip-only
+/// [`EngineEvent::PeerVersionAhead`] and the UI prompts the user to update.
+///
+/// BUMP THIS ON EVERY WIRE-FORMAT CHANGE (a new `AppEnvelope` kind, a new framed
+/// `content_kind`, any change to an existing wire struct). It starts at 2, the
+/// generation of the V2 envelope + framed content-ext era (Compat-M1/M2). It is the
+/// monotonic skew signal, NOT the `MessageId` scheme (which stays content-addressed
+/// and unchanged across versions).
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Minimum gap (ms) between auto-deletion sweeps of the message log in
 /// [`Engine::tick`]. The host ticks far more often than this; the sweep is an
@@ -332,6 +345,13 @@ pub struct Engine<S> {
     /// ephemeral: a restart starts empty and re-learns presence from live beats.
     /// Never persisted, never buffered for catch-up (see [`PresenceBeat`]).
     presence: HashMap<ChannelId, HashMap<IdentityId, PresenceState>>,
+    /// Per-channel, per-member last-advertised wire-protocol version (from inbound
+    /// [`VersionBeat`]s; Compat-M3, DEFERRED.md #93). The recorded value derives the
+    /// "is this peer AHEAD of us?" boolean, so [`EngineEvent::PeerVersionAhead`] stays
+    /// FLIP-ONLY (a repeat beat at the same version re-emits nothing). In-memory only
+    /// and ephemeral, exactly like [`Self::presence`]: never persisted, logged, or
+    /// relay-observed.
+    peer_protocols: HashMap<ChannelId, HashMap<IdentityId, u32>>,
     /// `now_ms` of the last auto-deletion sweep, so [`Engine::tick`] throttles it
     /// to [`EXPIRY_SWEEP_INTERVAL_MS`] rather than scanning the log every tick.
     last_expiry_sweep_ms: u64,
@@ -436,6 +456,7 @@ where
             available_avatars: HashSet::new(),
             avatar_owners: HashMap::new(),
             presence: HashMap::new(),
+            peer_protocols: HashMap::new(),
             last_expiry_sweep_ms: 0,
             pending_sends: HashMap::new(),
             witnessed_epoch: HashMap::new(),
@@ -1474,6 +1495,40 @@ where
         Ok(broadcast_live(channel, &mls))
     }
 
+    /// Broadcast our wire-protocol-version advertisement on `channel` (Compat-M3,
+    /// DEFERRED.md #93): encrypts an [`AppPayload::Version`] app frame carrying
+    /// [`PROTOCOL_VERSION`] and emits a single live [`Outbound`] with NO `origin`.
+    /// Mirrors [`Self::send_presence`] exactly — it is NOT logged and NOT observed by
+    /// the relay (ephemeral; a stale version advertisement must never replay to a
+    /// catching-up peer), and a no-op (empty step) for a channel we are not an active
+    /// member of, so the runner can advertise on every active channel without a
+    /// membership pre-check. `now_ms` is accepted for signature symmetry with the
+    /// presence/heartbeat plumbing the runner calls it alongside; a version beat
+    /// carries no timestamp of its own.
+    ///
+    /// COST: `encrypt_app` advances our MLS application ratchet, so we persist the
+    /// group state (same rule as [`Self::send_presence`]).
+    pub fn send_version(
+        &mut self,
+        channel: &ChannelId,
+        now_ms: u64,
+    ) -> Result<EngineStep, EngineError> {
+        let _ = now_ms; // no per-beat timestamp; param mirrors send_presence
+        let plaintext = encode_payload(&AppPayload::Version(VersionBeat {
+            protocol: PROTOCOL_VERSION,
+        }))?;
+        let mls = {
+            let active = match self.channels.get_mut(channel) {
+                Some(ChannelEntry::Active(a)) => a,
+                _ => return Ok(EngineStep::default()),
+            };
+            active.group.encrypt_app(&self.signer, &plaintext)?
+        };
+        // Ratchet advanced; persist it. NOT appended to the log, NOT relay-observed.
+        self.persist_group(channel)?;
+        Ok(broadcast_live(channel, &mls))
+    }
+
     /// A snapshot of `channel`'s per-member presence: `(identity, online)` for every
     /// member we have heard a beat from this session. A member we have not heard
     /// from is absent (the UI renders it as unknown). Read-only; ephemeral.
@@ -1540,6 +1595,35 @@ where
         }
     }
 
+    /// Record `sender`'s advertised wire-protocol `protocol` on `channel` and emit a
+    /// FLIP-ONLY [`EngineEvent::PeerVersionAhead`] when they are on a HIGHER generation
+    /// than ours ([`PROTOCOL_VERSION`]) AND we had not already flagged them ahead
+    /// (Compat-M3, DEFERRED.md #93). The "ahead" boolean is derived from the recorded
+    /// version, so a repeat beat at the same version re-emits nothing — exactly like
+    /// [`Self::apply_presence`]'s flip guard. Pure in-memory; never logs/stores/relays.
+    fn apply_peer_version(
+        &mut self,
+        channel: &ChannelId,
+        sender: &IdentityId,
+        protocol: u32,
+        step: &mut EngineStep,
+    ) {
+        let peers = self.peer_protocols.entry(channel.clone()).or_default();
+        let was_ahead = peers
+            .get(sender)
+            .map(|prev| *prev > PROTOCOL_VERSION)
+            .unwrap_or(false);
+        peers.insert(sender.clone(), protocol);
+        let ahead = protocol > PROTOCOL_VERSION;
+        if ahead && !was_ahead {
+            step.events.push(EngineEvent::PeerVersionAhead {
+                channel: channel.clone(),
+                identity: sender.clone(),
+                peer_protocol: protocol,
+            });
+        }
+    }
+
     /// Leave `channel`, purging ALL local state for it: in-memory membership (any
     /// active group or pending join), the relay's buffers/cursor, and every durable
     /// per-channel record — group-state snapshot, message history, relay mark, and
@@ -1564,6 +1648,7 @@ where
         self.sync_emitted.remove(channel);
         self.announced.remove(channel);
         self.presence.remove(channel);
+        self.peer_protocols.remove(channel);
         self.pending_sends.remove(channel);
         // Drop the relay's in-memory state (buffer, ack marks, catch-up cursor).
         self.relay.forget_channel(channel);
@@ -2179,6 +2264,17 @@ where
                             step,
                         );
                     }
+                    AppPayload::Version(beat) => {
+                        // Ephemeral version advertisement (Compat-M3, #93). Record the
+                        // sender's wire generation and surface a FLIP-ONLY
+                        // PeerVersionAhead if it is newer than ours. Like presence:
+                        // NEVER logged, NEVER relay-observed (so catch-up never replays
+                        // a stale version). `sender` is MLS-authenticated, so the
+                        // warning binds to a real identity. The receive ratchet already
+                        // advanced + persisted above. Deliberately does NOT touch
+                        // presence state — a version beat is not a liveness signal.
+                        self.apply_peer_version(channel, &sender, beat.protocol, step);
+                    }
                 }
             }
             LiveAction::Applied { committer } => {
@@ -2782,6 +2878,11 @@ const KIND_PRESENCE: u32 = 2; // body = postcard(PresenceBeat)
 /// `KIND_CHAT` (no regression); NOTHING is emitted on this kind in M2 (the machinery
 /// ships before any new variant uses it, exactly as `KIND_CHAT` etc. shipped in M1).
 const KIND_CHAT_EXT: u32 = 3;
+/// The wire-protocol-version advertisement path (Compat-M3; DEFERRED.md #93). body =
+/// postcard([`VersionBeat`]). A SKIPPABLE Tier-1 kind: a pre-M3 peer that doesn't know
+/// it returns `Ok(None)` and skips the frame (the existing M1 unknown-kind path), so
+/// adding it never breaks an older peer's chat/profile/presence (Tier-0) interop.
+const KIND_VERSION: u32 = 4;
 
 /// Canonical wire encoding of an [`AppPayload`] (the plaintext that is encrypted
 /// into an app frame): `[APP_PAYLOAD_V2] ‖ postcard(AppEnvelope{ kind, body })`,
@@ -2801,6 +2902,7 @@ fn encode_payload(payload: &AppPayload) -> Result<Vec<u8>, EngineError> {
         }
         AppPayload::Profile(record) => (KIND_PROFILE, postcard::to_allocvec(record)),
         AppPayload::Presence(beat) => (KIND_PRESENCE, postcard::to_allocvec(beat)),
+        AppPayload::Version(beat) => (KIND_VERSION, postcard::to_allocvec(beat)),
     };
     let body = body.map_err(|e| EngineError::Serialization(e.to_string()))?;
     let frame = postcard::to_allocvec(&AppEnvelope { kind, body })
@@ -2848,6 +2950,7 @@ fn decode_envelope(envelope: &AppEnvelope) -> Result<Option<AppPayload>, EngineE
         KIND_CHAT => AppPayload::Chat(decode_body(&envelope.body)?),
         KIND_PROFILE => AppPayload::Profile(decode_body(&envelope.body)?),
         KIND_PRESENCE => AppPayload::Presence(decode_body(&envelope.body)?),
+        KIND_VERSION => AppPayload::Version(decode_body(&envelope.body)?),
         // The framed chat-extension path (Compat-M2). A MALFORMED `WireMessage` is a
         // typed error like any known kind's bad body; but an unknown (or undecodable)
         // INNER `content_kind` degrades to a `Content::Unknown` placeholder, NOT an
@@ -2967,6 +3070,10 @@ mod payload_codec_tests {
         }
     }
 
+    fn sample_version_beat() -> VersionBeat {
+        VersionBeat { protocol: 7 }
+    }
+
     // === 1. Round-trip each kind: encode (V2) -> decode == Some(same). ===
     #[test]
     fn round_trips_chat() {
@@ -3003,6 +3110,24 @@ mod payload_codec_tests {
                 assert_eq!(b.sent_ms, 12_345);
             }
             other => panic!("expected Some(Presence), got {other:?}"),
+        }
+    }
+
+    /// Compat-M3 (#93): a [`VersionBeat`] rides its OWN append-only wire kind
+    /// (`KIND_VERSION`=4) and round-trips. The wire kind is the skippable axis — an
+    /// older peer that does not know kind 4 still returns `Ok(None)` (see
+    /// `unknown_kind_is_skipped_not_errored`, which exercises an unknown kind), so the
+    /// version advertisement degrades gracefully on a pre-M3 peer.
+    #[test]
+    fn round_trips_version() {
+        let bytes = encode_payload(&AppPayload::Version(sample_version_beat())).expect("encode");
+        assert_eq!(bytes[0], APP_PAYLOAD_V2, "we always emit V2");
+        // It rides the dedicated version kind (peek past the V2 version byte).
+        let envelope: AppEnvelope = postcard::from_bytes(&bytes[1..]).expect("envelope");
+        assert_eq!(envelope.kind, KIND_VERSION, "version rides KIND_VERSION");
+        match decode_payload(&bytes).expect("decode") {
+            Some(AppPayload::Version(b)) => assert_eq!(b.protocol, 7),
+            other => panic!("expected Some(Version), got {other:?}"),
         }
     }
 

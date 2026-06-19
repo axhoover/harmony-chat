@@ -42,7 +42,7 @@ mod engine;
 mod types;
 
 pub use config::EngineConfig;
-pub use engine::Engine;
+pub use engine::{Engine, PROTOCOL_VERSION};
 pub use types::*;
 
 /// The SFrame cipher suite selector for media calls, re-exported so a host can name

@@ -200,6 +200,13 @@ pub enum AppPayload {
     /// per-member online/offline indicator. NEVER logged and NEVER buffered for
     /// store-and-forward — presence is meaningless once stale.
     Presence(PresenceBeat),
+    /// An ephemeral wire-protocol-version advertisement (see [`VersionBeat`]).
+    /// Rides the app rail like [`Self::Presence`] — authenticated to its sender,
+    /// confidential to the channel, NEVER logged and NEVER buffered for
+    /// store-and-forward. Drives the cross-version "a peer is on a newer build"
+    /// warning (Compat-M3, DEFERRED.md #93); a peer too old to know this payload's
+    /// wire kind simply skips it (the whole point of the skippable envelope).
+    Version(VersionBeat),
 }
 
 /// An ephemeral presence heartbeat one member broadcasts on a channel: "I am
@@ -224,4 +231,25 @@ pub struct PresenceBeat {
     /// ordering tiebreak (so a late-arriving older beat cannot override a newer
     /// state); never a message-ordering authority.
     pub sent_ms: u64,
+}
+
+/// An ephemeral wire-protocol-version advertisement one member broadcasts on a
+/// channel: "the build I am running speaks wire generation N". Like
+/// [`PresenceBeat`], it rides the MLS app rail (authenticated to its sender,
+/// confidential to the channel membership), is NEVER written to the message log,
+/// and is NEVER observed by the store-and-forward relay — a version advertisement
+/// is meaningless once stale and must never replay to a catching-up peer.
+///
+/// It exists purely so peers can DETECT skew: a receiver that sees a `protocol`
+/// HIGHER than its own engine's `PROTOCOL_VERSION` knows a peer is on a newer wire
+/// it may not fully understand, and warns its user to update (Compat-M3,
+/// DEFERRED.md #93). Carrying it as its OWN skippable app-payload kind (rather than
+/// a field on [`PresenceBeat`]) is what keeps it cross-version safe: a peer too old
+/// to know the kind skips the whole frame instead of failing to decode presence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VersionBeat {
+    /// The sender's wire-protocol generation (the engine's `PROTOCOL_VERSION`).
+    /// Monotonic: a value greater than the receiver's own means the sender is on a
+    /// newer wire format.
+    pub protocol: u32,
 }

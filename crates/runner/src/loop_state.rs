@@ -1113,6 +1113,17 @@ impl LoopState {
             }
             Err(e) => tracing::warn!(error = %e, ?channel, "presence beat failed"),
         }
+        // Advertise our wire-protocol version alongside the ONLINE heartbeat
+        // (Compat-M3, DEFERRED.md #93): one extra skippable app frame on the SAME
+        // cadence/triggers as presence, so peers learn our generation and an OLDER
+        // build can warn its user to update. Skipped on a goodbye (`!online`) — we are
+        // leaving. Ephemeral like presence: never logged, never relay-observed.
+        if online {
+            match engine.send_version(channel, now) {
+                Ok(step) => self.drain(step).await,
+                Err(e) => tracing::warn!(error = %e, ?channel, "version beat failed"),
+            }
+        }
     }
 
     /// Periodic presence sweep: heartbeat each active channel we have NOT announced

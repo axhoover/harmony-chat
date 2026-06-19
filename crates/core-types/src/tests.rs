@@ -318,6 +318,24 @@ fn reaction_content_round_trips() {
     );
 }
 
+/// A `VersionBeat` (and the `AppPayload::Version` it rides) round-trips through
+/// postcard, preserving the advertised wire-protocol version. The beat is the
+/// ephemeral cross-version skew signal (Compat-M3, #93); it rides the app rail like
+/// `AppPayload::Presence`.
+#[test]
+fn version_beat_round_trips() {
+    let beat = VersionBeat { protocol: 7 };
+    let bytes = postcard::to_allocvec(&beat).expect("serialize beat");
+    let back: VersionBeat = postcard::from_bytes(&bytes).expect("deserialize beat");
+    assert_eq!(back, beat);
+    assert_eq!(back.protocol, 7);
+
+    let payload = AppPayload::Version(beat);
+    let bytes = postcard::to_allocvec(&payload).expect("serialize payload");
+    let back: AppPayload = postcard::from_bytes(&bytes).expect("deserialize payload");
+    assert!(matches!(back, AppPayload::Version(b) if b == beat));
+}
+
 /// A `Content::Mention` round-trips through postcard (its wire encoding inside a
 /// message), preserving the exact captured id list and the typed text.
 #[test]

@@ -13,11 +13,12 @@
 
 use harmony_core_types::{
     AppPayload, AvatarMime, AvatarRef, CallEvent, ChannelId, Content, EmojiRef, FileRef,
-    IdentityId, Message, MessageId, ProfileRecord, Reaction, ReactionOp, MAX_AVATAR_BYTES,
+    IdentityId, Message, MessageId, ProfileRecord, Reaction, ReactionOp, VersionBeat,
+    MAX_AVATAR_BYTES,
 };
 use harmony_engine::{
     CommitIntent, Engine, EngineConfig, EngineError, EngineEvent, EngineStep, FileEffect,
-    KeyExchange, Outbound, PeerHint, ProfileEffect,
+    KeyExchange, Outbound, PeerHint, ProfileEffect, PROTOCOL_VERSION,
 };
 use harmony_identity::Keystore;
 use harmony_store::MemoryStore;
@@ -506,6 +507,145 @@ fn framed_frame_with_forged_author_is_dropped() {
     assert!(
         b.engine.history(&ch).expect("history").is_empty(),
         "the forgery never reached the durable log"
+    );
+}
+
+/// Counts the `PeerVersionAhead` events in `step`.
+fn version_warnings(step: &EngineStep) -> usize {
+    count(step, |e| matches!(e, EngineEvent::PeerVersionAhead { .. }))
+}
+
+/// Compat-M3 (#93): an inbound [`VersionBeat`] advertising a protocol NEWER than ours
+/// surfaces a FLIP-ONLY [`EngineEvent::PeerVersionAhead`] — exactly once. A repeat beat
+/// at the same version emits nothing (flip guard); a beat at or below our version emits
+/// nothing. Each beat is a FRESH MLS app frame (a distinct ratchet generation), since a
+/// frame can only be decrypted once.
+#[test]
+fn newer_peer_version_warns_flip_only() {
+    let ch = channel();
+    let mut a = node("alice");
+    let mut b = node("bob");
+    found_and_add(&mut a, &mut b, &ch, 1_000);
+
+    // 1. A beat AT our own version: not ahead, so nothing is surfaced.
+    let same = a
+        .engine
+        .encrypt_payload_for_test(
+            &ch,
+            &AppPayload::Version(VersionBeat {
+                protocol: PROTOCOL_VERSION,
+            }),
+        )
+        .expect("mint same-version beat");
+    let got = deliver_all(&one(same), &mut b, &a.id, 5_000);
+    assert_eq!(
+        version_warnings(&got),
+        0,
+        "a peer on our own version is not 'ahead'"
+    );
+
+    // 2. A beat ABOVE our version: exactly one warning, naming A and the version.
+    let ahead = a
+        .engine
+        .encrypt_payload_for_test(
+            &ch,
+            &AppPayload::Version(VersionBeat {
+                protocol: PROTOCOL_VERSION + 1,
+            }),
+        )
+        .expect("mint ahead beat");
+    let got = deliver_all(&one(ahead), &mut b, &a.id, 6_000);
+    assert_eq!(version_warnings(&got), 1, "a newer peer warns exactly once");
+    assert!(
+        got.events.iter().any(|e| matches!(
+            e,
+            EngineEvent::PeerVersionAhead { channel, identity, peer_protocol }
+                if channel == &ch && identity == &a.id && *peer_protocol == PROTOCOL_VERSION + 1
+        )),
+        "the warning names the ahead peer and its advertised version"
+    );
+
+    // 3. A SECOND beat at the SAME ahead version: flip-only, so nothing more.
+    let ahead_again = a
+        .engine
+        .encrypt_payload_for_test(
+            &ch,
+            &AppPayload::Version(VersionBeat {
+                protocol: PROTOCOL_VERSION + 1,
+            }),
+        )
+        .expect("mint second ahead beat");
+    let got = deliver_all(&one(ahead_again), &mut b, &a.id, 7_000);
+    assert_eq!(
+        version_warnings(&got),
+        0,
+        "a repeat beat at the same version re-emits nothing (flip-only)"
+    );
+}
+
+/// Compat-M3 (#93): a [`VersionBeat`] is ephemeral exactly like presence — NEVER
+/// appended to the message log and NEVER observed by the store-and-forward relay, so a
+/// peer catching up later never receives a stale version advertisement.
+#[test]
+fn version_beat_is_not_logged_or_relayed() {
+    let ch = channel();
+    let mut a = node("alice");
+    let mut b = node("bob");
+    let mut carol = node("carol");
+    found_and_add(&mut a, &mut b, &ch, 1_000); // A, B at epoch 1
+
+    // Add C as a member that can later catch up; all three end at epoch 2.
+    let kp_c = first_key_package(&carol.engine.publish_key_package(&ch).expect("kp c"));
+    let add_c = a.engine.add_member(&ch, &kp_c, 2_000).expect("add c");
+    deliver_all(&add_c, &mut b, &a.id, 2_000);
+    let finalized = a.engine.tick(4_000).expect("tick");
+    let welcome = first_welcome(&finalized);
+    carol
+        .engine
+        .join_from_welcome(&ch, &welcome, 4_000)
+        .expect("c joins");
+
+    let before = b.engine.history(&ch).expect("history").len();
+
+    // A advertises a NEWER version; B receives it live (C is "offline" and misses it).
+    let beat = a
+        .engine
+        .encrypt_payload_for_test(
+            &ch,
+            &AppPayload::Version(VersionBeat {
+                protocol: PROTOCOL_VERSION + 1,
+            }),
+        )
+        .expect("mint version beat");
+    let got = deliver_all(&one(beat), &mut b, &a.id, 5_000);
+    assert_eq!(
+        version_warnings(&got),
+        1,
+        "the live receiver did surface the warning"
+    );
+    // NOT logged: B's durable history is unchanged (a version beat is never stored).
+    assert_eq!(
+        b.engine.history(&ch).expect("history").len(),
+        before,
+        "a version beat is never appended to the message log"
+    );
+
+    // NOT relay-observed: C returns and catches up from B but receives NOTHING for the
+    // beat — no warning, and its log stays empty (the beat was never buffered).
+    let request = carol
+        .engine
+        .request_catch_up(&ch)
+        .expect("catch-up request");
+    let batch = deliver_all(&request, &mut b, &carol.id, 9_000);
+    let replayed = deliver_all(&batch, &mut carol, &b.id, 9_000);
+    assert_eq!(
+        version_warnings(&replayed),
+        0,
+        "a stale version beat is never replayed to a catching-up peer"
+    );
+    assert!(
+        carol.engine.history(&ch).expect("history").is_empty(),
+        "no version beat reached the catching-up peer's log"
     );
 }
 
