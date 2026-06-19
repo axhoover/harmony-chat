@@ -1611,6 +1611,16 @@ fn UserMenuOverlay() -> Element {
     let muted_local = percent == 0;
     let muted_mic = *ui.muted.read();
 
+    // Whether this person is currently screen-sharing on the open channel — gates the
+    // Fullscreen menu item, and gives us the <video> id to fullscreen.
+    let fs_hex = profile::identity_hex(&identity);
+    let is_sharing = ui.selected.read().as_ref().is_some_and(|ch| {
+        ui.screen_sharers
+            .read()
+            .get(ch)
+            .is_some_and(|s| s.contains(&identity))
+    });
+
     let profile_id = identity.clone();
     let mute_id = identity.clone();
     let slider_id = identity.clone();
@@ -1633,6 +1643,19 @@ fn UserMenuOverlay() -> Element {
                         ui.user_menu.clone().set(None);
                     },
                     "View profile"
+                }
+                if is_sharing {
+                    button {
+                        class: "context-menu-item",
+                        onclick: move |_| {
+                            let js = format!(
+                                "window.harmonyScreen&&window.harmonyScreen.fullscreen('{fs_hex}')"
+                            );
+                            spawn(async move { let _ = document::eval(&js).await; });
+                            ui.user_menu.clone().set(None);
+                        },
+                        "⛶ Fullscreen"
+                    }
                 }
                 if is_self {
                     button {

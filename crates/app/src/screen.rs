@@ -222,6 +222,14 @@ pub(crate) const SCREEN_MANAGER_JS: &str = r#"
   }
 
   window.harmonyScreen = {
+    // Request OS fullscreen for a sender's <video> (called from the per-user menu). Runs
+    // shortly after the menu click, so WebKit's transient user activation still applies.
+    fullscreen: (hex) => {
+      try {
+        const el = document.getElementById("harmony-screen-" + hex);
+        if (el && el.requestFullscreen) el.requestFullscreen().catch(() => {});
+      } catch (e) {}
+    },
     push: (hex, id) => {
       const st = ensure(hex);
       if (!st) return;
