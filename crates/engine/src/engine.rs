@@ -29,6 +29,7 @@ use harmony_relay::{
 use harmony_store::{
     ChannelPeerStore, GroupStateStore, MediaCounterStore, MessageLog, ProfileStore, RelayMarkStore,
 };
+use serde::{Deserialize, Serialize};
 
 use crate::config::EngineConfig;
 use crate::types::{
@@ -1695,11 +1696,41 @@ where
         payload: &AppPayload,
     ) -> Result<Outbound, EngineError> {
         let plaintext = encode_payload(payload)?;
+        self.encrypt_plaintext_for_test(channel, &plaintext)
+    }
+
+    /// Test-only: mint a live frame carrying a V2 [`AppEnvelope`] with an
+    /// ARBITRARY wire `kind`, MLS-authenticated as us. The ONLY way a test can
+    /// forge an UNKNOWN-kind frame to exercise the receiver's graceful skip — the
+    /// envelope type and the `APP_PAYLOAD_V2` framing are private to this module.
+    /// `#[doc(hidden)]`; production code never calls it.
+    #[doc(hidden)]
+    pub fn encrypt_unknown_kind_for_test(
+        &mut self,
+        channel: &ChannelId,
+        kind: u32,
+        body: Vec<u8>,
+    ) -> Result<Outbound, EngineError> {
+        let frame = postcard::to_allocvec(&AppEnvelope { kind, body })
+            .map_err(|e| EngineError::Serialization(e.to_string()))?;
+        let mut plaintext = Vec::with_capacity(1 + frame.len());
+        plaintext.push(APP_PAYLOAD_V2);
+        plaintext.extend_from_slice(&frame);
+        self.encrypt_plaintext_for_test(channel, &plaintext)
+    }
+
+    /// Shared test-only helper: MLS-encrypt raw app-frame `plaintext` as us into a
+    /// live broadcast [`Outbound`] on `channel`.
+    fn encrypt_plaintext_for_test(
+        &mut self,
+        channel: &ChannelId,
+        plaintext: &[u8],
+    ) -> Result<Outbound, EngineError> {
         let active = match self.channels.get_mut(channel) {
             Some(ChannelEntry::Active(a)) => a,
             _ => return Err(EngineError::NotJoined(channel.clone())),
         };
-        let mls = active.group.encrypt_app(&self.signer, &plaintext)?;
+        let mls = active.group.encrypt_app(&self.signer, plaintext)?;
         Ok(Outbound::broadcast(channel.clone(), frame_live(&mls)))
     }
 
@@ -2038,8 +2069,24 @@ where
                 // out-of-order window after a long absence). Done before decode so a
                 // malformed/forged payload still records the advance we already made.
                 self.persist_group(channel)?;
-                // One app frame now carries an `AppPayload`; route by variant.
-                match decode_payload(&plaintext)? {
+                // One app frame now carries an `AppPayload`; route by variant. A
+                // V2 envelope whose KIND we don't understand (a newer peer's
+                // feature) decodes to `None` — SKIP it gracefully with a single
+                // Warning rather than dropping/erroring. The receive ratchet
+                // already advanced + persisted above, so we stay in MLS sync; we
+                // just don't store/relay this one frame. A typed decode error
+                // (malformed body for a KNOWN kind, or an unparseable version
+                // byte) still bubbles via `?`.
+                let payload = match decode_payload(&plaintext)? {
+                    Some(payload) => payload,
+                    None => {
+                        step.events.push(EngineEvent::Warning(format!(
+                            "skipped unsupported app-payload kind from {sender:?}"
+                        )));
+                        return Ok(());
+                    }
+                };
+                match payload {
                     AppPayload::Chat(message) => {
                         // Author binding: the self-declared author MUST equal the
                         // MLS-authenticated sender, else drop (don't store/buffer).
@@ -2628,35 +2675,104 @@ fn message_id(
     Ok(MessageId(*hasher.finalize().as_bytes()))
 }
 
-/// On-wire format tag for the app-frame payload encoding. A single leading byte
-/// versions the framing so a future breaking change to the encoding is detectable
-/// rather than silently misparsed; new [`AppPayload`] *variants* do not need a new
-/// tag (postcard carries the variant discriminant inside the body).
-const APP_PAYLOAD_V1: u8 = 1;
+/// A forever-stable, kind-tagged, length-delimited wire frame for an app payload
+/// (cross-version compat layer, Compat-M1; DEFERRED.md #93). `kind` selects the
+/// payload (see the `KIND_*` registry); `body` is its opaque postcard bytes.
+///
+/// The point: an OLD peer always parses this struct (a `u32` + a length-prefixed
+/// `Vec<u8>`), reads `kind`, and decodes `body` ONLY for a kind it KNOWS — an
+/// unknown kind is SKIPPED, not a hard error, because postcard's `Vec<u8>`
+/// length-prefix lets it walk past the body it can't interpret. New wire info
+/// rides a NEW `kind` (append-only, mirroring the frozen `Content`-index rule),
+/// NEVER a new positional field on an existing struct. Compat-M2 reuses this exact
+/// pattern one layer down at the `Content` level.
+#[derive(Debug, Serialize, Deserialize)]
+struct AppEnvelope {
+    kind: u32,
+    body: Vec<u8>,
+}
+
+/// On-wire format tag for the app-frame payload encoding. The leading byte is the
+/// HARD version boundary: an unknown byte is a typed error (a peer speaking a
+/// framing we cannot length-parse, so we cannot safely skip within it). Within a
+/// version, the soft/skippable evolution axis is the `AppEnvelope` `kind`.
+const APP_PAYLOAD_V1: u8 = 1; // legacy: `[V1] ‖ postcard(AppPayload)` (read-only courtesy)
+const APP_PAYLOAD_V2: u8 = 2; // current: `[V2] ‖ postcard(AppEnvelope{kind, body})`
+
+/// Append-only registry of `AppEnvelope` wire kinds. APPEND new kinds only — never
+/// reorder/renumber (these ride the wire exactly like the frozen `Content`
+/// discriminants). Tier-0 core kinds (chat/profile/presence) must always interop.
+const KIND_CHAT: u32 = 0; // body = postcard(Message)
+const KIND_PROFILE: u32 = 1; // body = postcard(ProfileRecord)
+const KIND_PRESENCE: u32 = 2; // body = postcard(PresenceBeat)
 
 /// Canonical wire encoding of an [`AppPayload`] (the plaintext that is encrypted
-/// into an app frame): a `[version byte] ‖ postcard(payload)`.
+/// into an app frame): `[APP_PAYLOAD_V2] ‖ postcard(AppEnvelope{ kind, body })`,
+/// where `body` is the postcard of the INNER type (not the `AppPayload` enum). We
+/// always EMIT V2; the V1 flat form is only READ (see [`decode_payload`]).
 fn encode_payload(payload: &AppPayload) -> Result<Vec<u8>, EngineError> {
-    let body =
-        postcard::to_allocvec(payload).map_err(|e| EngineError::Serialization(e.to_string()))?;
-    let mut out = Vec::with_capacity(1 + body.len());
-    out.push(APP_PAYLOAD_V1);
-    out.extend_from_slice(&body);
+    let (kind, body) = match payload {
+        AppPayload::Chat(message) => (KIND_CHAT, postcard::to_allocvec(message)),
+        AppPayload::Profile(record) => (KIND_PROFILE, postcard::to_allocvec(record)),
+        AppPayload::Presence(beat) => (KIND_PRESENCE, postcard::to_allocvec(beat)),
+    };
+    let body = body.map_err(|e| EngineError::Serialization(e.to_string()))?;
+    let frame = postcard::to_allocvec(&AppEnvelope { kind, body })
+        .map_err(|e| EngineError::Serialization(e.to_string()))?;
+    let mut out = Vec::with_capacity(1 + frame.len());
+    out.push(APP_PAYLOAD_V2);
+    out.extend_from_slice(&frame);
     Ok(out)
 }
 
-/// Inverse of [`encode_payload`]. An unknown leading version byte is a typed error
-/// (a peer speaking a newer framing), never a panic or a misparse.
-fn decode_payload(bytes: &[u8]) -> Result<AppPayload, EngineError> {
+/// Inverse of [`encode_payload`]. The return type distinguishes three outcomes so
+/// an understood-but-unsupported wire KIND degrades WITHOUT error:
+/// - `Ok(Some(_))`: a kind we know, decoded.
+/// - `Ok(None)`: a V2 envelope whose `kind` we do not know — SKIP gracefully
+///   (the caller advances nothing of state; the receive ratchet already moved).
+/// - `Err(_)`: a malformed envelope/body for a KNOWN kind, an unparseable future
+///   version byte, or empty bytes — a typed error, never a panic or a misparse.
+///
+/// Nothing else in the stack decodes an [`AppPayload`]: `relay` forwards opaque MLS
+/// ciphertext and `store` logs already-typed `Message`s, so neither sees this
+/// envelope. This function is the SOLE app-frame wire decoder.
+fn decode_payload(bytes: &[u8]) -> Result<Option<AppPayload>, EngineError> {
     match bytes.split_first() {
-        Some((&APP_PAYLOAD_V1, body)) => {
-            postcard::from_bytes(body).map_err(|e| EngineError::Serialization(e.to_string()))
+        Some((&APP_PAYLOAD_V2, frame)) => {
+            let envelope: AppEnvelope = postcard::from_bytes(frame)
+                .map_err(|e| EngineError::Serialization(e.to_string()))?;
+            decode_envelope(&envelope)
         }
+        // Read-old courtesy: a not-yet-upgraded peer still emits the flat V1 form.
+        // We never EMIT V1, but a V2 peer must still understand it.
+        Some((&APP_PAYLOAD_V1, body)) => postcard::from_bytes(body)
+            .map(Some)
+            .map_err(|e| EngineError::Serialization(e.to_string())),
         Some((&version, _)) => Err(EngineError::Serialization(format!(
             "unknown app-payload format version {version}"
         ))),
         None => Err(EngineError::Serialization("empty app payload".into())),
     }
+}
+
+/// Decode a V2 [`AppEnvelope`] into an [`AppPayload`], or `Ok(None)` for an unknown
+/// (skippable) kind. A KNOWN kind whose `body` fails to decode is a typed error.
+fn decode_envelope(envelope: &AppEnvelope) -> Result<Option<AppPayload>, EngineError> {
+    let payload = match envelope.kind {
+        KIND_CHAT => AppPayload::Chat(decode_body(&envelope.body)?),
+        KIND_PROFILE => AppPayload::Profile(decode_body(&envelope.body)?),
+        KIND_PRESENCE => AppPayload::Presence(decode_body(&envelope.body)?),
+        // Understood-but-unsupported: a NEWER peer's kind we cannot interpret.
+        // Skip it (graceful degrade) rather than dropping the whole frame.
+        _ => return Ok(None),
+    };
+    Ok(Some(payload))
+}
+
+/// Postcard-decode an envelope `body` into a known inner type; a malformed body is
+/// a typed [`EngineError`], never a panic.
+fn decode_body<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, EngineError> {
+    postcard::from_bytes(body).map_err(|e| EngineError::Serialization(e.to_string()))
 }
 
 /// Build a [`EngineEvent::ProfileUpdated`] from an accepted record.
@@ -2676,4 +2792,151 @@ enum ProfileVerdict {
     Accept,
     Stale,
     Reject(String),
+}
+
+/// Unit tests for the app-frame wire codec (Compat-M1; DEFERRED.md #93). These hit
+/// the PRIVATE [`encode_payload`] / [`decode_payload`] and the `AppEnvelope` /
+/// version / kind constants directly, so they live in-crate (a child module sees
+/// the module's privates) rather than in `tests/`. Pure: no network/clock/crypto.
+#[cfg(test)]
+mod payload_codec_tests {
+    use super::*;
+
+    fn sample_message() -> Message {
+        Message {
+            id: MessageId([7u8; 32]),
+            channel: ChannelId("general".to_string()),
+            author: IdentityId([3u8; 32]),
+            time: SendTime {
+                logical: 42,
+                wall_clock_ms: 1_000,
+            },
+            content: Content::Text("hi".to_string()),
+            lifetime_ms: None,
+        }
+    }
+
+    fn sample_profile() -> ProfileRecord {
+        ProfileRecord {
+            identity: IdentityId([5u8; 32]),
+            version: 3,
+            display_name: "alice".to_string(),
+            color: "#abcdef".to_string(),
+            status: "around".to_string(),
+            updated_ms: 9_000,
+            avatar: None,
+            signature: [0u8; 64],
+        }
+    }
+
+    fn sample_beat() -> PresenceBeat {
+        PresenceBeat {
+            online: true,
+            sent_ms: 12_345,
+        }
+    }
+
+    // === 1. Round-trip each kind: encode (V2) -> decode == Some(same). ===
+    #[test]
+    fn round_trips_chat() {
+        let bytes = encode_payload(&AppPayload::Chat(sample_message())).expect("encode");
+        assert_eq!(bytes[0], APP_PAYLOAD_V2, "we always emit V2");
+        match decode_payload(&bytes).expect("decode") {
+            Some(AppPayload::Chat(m)) => {
+                assert_eq!(m.id, sample_message().id);
+                assert!(matches!(m.content, Content::Text(t) if t == "hi"));
+            }
+            other => panic!("expected Some(Chat), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn round_trips_profile() {
+        let bytes = encode_payload(&AppPayload::Profile(sample_profile())).expect("encode");
+        match decode_payload(&bytes).expect("decode") {
+            Some(AppPayload::Profile(r)) => {
+                assert_eq!(r.identity, sample_profile().identity);
+                assert_eq!(r.version, 3);
+                assert_eq!(r.display_name, "alice");
+            }
+            other => panic!("expected Some(Profile), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn round_trips_presence() {
+        let bytes = encode_payload(&AppPayload::Presence(sample_beat())).expect("encode");
+        match decode_payload(&bytes).expect("decode") {
+            Some(AppPayload::Presence(b)) => {
+                assert!(b.online);
+                assert_eq!(b.sent_ms, 12_345);
+            }
+            other => panic!("expected Some(Presence), got {other:?}"),
+        }
+    }
+
+    // === 2. An unknown V2 kind decodes to Ok(None) (skip), never an error. ===
+    #[test]
+    fn unknown_kind_is_skipped_not_errored() {
+        let frame = postcard::to_allocvec(&AppEnvelope {
+            kind: 99,
+            body: vec![0xde, 0xad, 0xbe, 0xef],
+        })
+        .expect("encode envelope");
+        let mut bytes = vec![APP_PAYLOAD_V2];
+        bytes.extend_from_slice(&frame);
+        assert!(
+            matches!(decode_payload(&bytes), Ok(None)),
+            "an understood-but-unsupported kind is skipped, not an error"
+        );
+    }
+
+    // === 3. Read-old courtesy: a flat V1 frame still decodes to Some(..). ===
+    #[test]
+    fn reads_legacy_v1_frame() {
+        // The pre-M1 wire form: `[V1] ‖ postcard(AppPayload)` (the WHOLE enum).
+        let body = postcard::to_allocvec(&AppPayload::Chat(sample_message())).expect("encode v1");
+        let mut bytes = vec![APP_PAYLOAD_V1];
+        bytes.extend_from_slice(&body);
+        match decode_payload(&bytes).expect("decode v1") {
+            Some(AppPayload::Chat(m)) => assert_eq!(m.id, sample_message().id),
+            other => panic!("expected Some(Chat) from V1, got {other:?}"),
+        }
+    }
+
+    // === 4. Malformed -> typed EngineError, never a panic. ===
+    #[test]
+    fn known_kind_with_garbage_body_is_typed_error() {
+        // A KNOWN kind (chat) whose body is not a valid postcard `Message`.
+        let frame = postcard::to_allocvec(&AppEnvelope {
+            kind: KIND_CHAT,
+            body: vec![0xff, 0xff, 0xff],
+        })
+        .expect("encode envelope");
+        let mut bytes = vec![APP_PAYLOAD_V2];
+        bytes.extend_from_slice(&frame);
+        assert!(
+            matches!(decode_payload(&bytes), Err(EngineError::Serialization(_))),
+            "a garbage body for a known kind is a typed error"
+        );
+    }
+
+    #[test]
+    fn bogus_version_byte_is_typed_error() {
+        assert!(
+            matches!(
+                decode_payload(&[0xaa, 0x01, 0x02]),
+                Err(EngineError::Serialization(_))
+            ),
+            "an unparseable future version byte is a typed error (drop), not a skip"
+        );
+    }
+
+    #[test]
+    fn empty_payload_is_typed_error() {
+        assert!(matches!(
+            decode_payload(&[]),
+            Err(EngineError::Serialization(_))
+        ));
+    }
 }

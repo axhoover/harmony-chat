@@ -312,6 +312,71 @@ fn mention_propagates_and_forged_author_dropped() {
     assert!(matches!(&history[0].content, Content::Mention { text, .. } if text == "hey @bob"));
 }
 
+/// Cross-version graceful skip (Compat-M1; DEFERRED.md #93): a V2 app frame whose
+/// envelope KIND this peer does not understand (a newer peer's feature) is SKIPPED
+/// — no store append, no panic, a single Warning, NOT a Dropped — and the receive
+/// ratchet still advanced through it, so a SUBSEQUENT known-kind frame from the
+/// same sender still decodes and lands.
+#[test]
+fn unknown_app_kind_is_skipped_then_recovers() {
+    let ch = channel();
+    let mut a = node("alice");
+    let mut b = node("bob");
+    found_and_add(&mut a, &mut b, &ch, 1_000);
+
+    // A real chat first, so B's log baseline is exactly one message.
+    let first = a
+        .engine
+        .send_text(&ch, "before", 5_000)
+        .expect("send before");
+    deliver_all(&first, &mut b, &a.id, 5_000);
+    assert_eq!(b.engine.history(&ch).expect("history").len(), 1);
+
+    // A mints a frame carrying an UNKNOWN wire kind (99), as a future-version peer
+    // would. It is MLS-authenticated as A (so it decrypts); the envelope skip is
+    // the behavior under test.
+    let unknown = a
+        .engine
+        .encrypt_unknown_kind_for_test(&ch, 99, vec![0xde, 0xad, 0xbe, 0xef])
+        .expect("encrypt unknown kind");
+    let out = deliver_all(&one(unknown), &mut b, &a.id, 6_000);
+
+    assert_eq!(
+        b.engine.history(&ch).expect("history").len(),
+        1,
+        "an unknown-kind frame appends nothing to the log"
+    );
+    assert!(
+        !out.events
+            .iter()
+            .any(|e| matches!(e, EngineEvent::MessageReceived(_))),
+        "no message surfaced for a skipped kind"
+    );
+    assert!(
+        !out.events.iter().any(is_dropped),
+        "a skip is NOT a Dropped — the frame is understood, just unsupported"
+    );
+    assert_eq!(
+        count(
+            &out,
+            |e| matches!(e, EngineEvent::Warning(w) if w.contains("unsupported app-payload kind"))
+        ),
+        1,
+        "exactly one skip Warning is surfaced (visible, not silent)"
+    );
+
+    // The receive ratchet advanced THROUGH the skipped frame, so the next real
+    // chat from A still decodes and lands (the engine was not wedged).
+    let after = a.engine.send_text(&ch, "after", 7_000).expect("send after");
+    let got = deliver_all(&after, &mut b, &a.id, 7_000);
+    assert_eq!(received(&got), Some((&a.id, "after")));
+    assert_eq!(
+        b.engine.history(&ch).expect("history").len(),
+        2,
+        "the ratchet was not rewound; the subsequent message lands"
+    );
+}
+
 /// A reaction ([`Content::Reaction`]) rides the SAME rail as chat: A's `send_reaction`
 /// carries its target/emoji/op to B with the MLS-verified author, and a frame whose
 /// self-declared author != MLS sender is dropped (the sender binding is

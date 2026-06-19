@@ -190,6 +190,25 @@ that still binds new work:
   `Content::Mention { text, mentions: Vec<IdentityId> }`, captured exactly at compose
   time; the receive path is unchanged because it rides `AppPayload::Chat(Message)` like
   any chat — see DEFERRED.md for the trailing-token / rename-desync / no-inbox limits).
+- **The app-frame wire codec is a versioned, kind-tagged, length-delimited ENVELOPE
+  (Compat-M1; cross-version contract).** The post-decrypt app-frame plaintext is
+  `[APP_PAYLOAD_V2] ‖ postcard(AppEnvelope{ kind: u32, body: Vec<u8> })`, where `body` is
+  the postcard of the INNER type for a `kind` in an APPEND-ONLY wire-kind registry
+  (`KIND_CHAT`=0 / `KIND_PROFILE`=1 / `KIND_PRESENCE`=2). Wire KINDS are APPEND-ONLY exactly
+  like the frozen `Content` indices — never reorder/renumber; **new wire info rides a NEW
+  skippable kind, NEVER a positional field on an existing wire struct.** An OLDER peer that
+  meets a top-level kind it doesn't know SKIPS it gracefully (`decode_payload` → `Ok(None)`;
+  `process_live` emits one `Warning`, the receive ratchet still advances) instead of dropping
+  the frame; a V2 peer also still READS the legacy flat `[APP_PAYLOAD_V1] ‖ postcard(AppPayload)`
+  form (we EMIT only V2). The leading VERSION byte is the HARD boundary (an unparseable future
+  byte is a typed drop); KINDS are the soft, skippable axis within V2. **Compat contract:**
+  Tier-0 core (chat/profile/presence) MUST always interop; Tier-1 additive kinds MAY
+  degrade-skip on older peers but must never break Tier-0; Tier-2 breaking = coordinated
+  version bump. `MessageId` is UNCHANGED — still blake3 over `postcard(Content)` (the envelope
+  is a TRANSPORT concern, the id a CONTENT concern). This is ENGINE-ONLY
+  (`crates/engine/src/engine.rs`); `relay` forwards opaque ciphertext and `store` logs typed
+  `Message`s, so neither decodes this envelope. Compat-M2 (Content-layer `ContentEnvelope`) and
+  M3 (version-skew warning) are deferred — see DEFERRED.md #93.
 - **Reactions ride the `Content::Reaction` rail, folded APP-SIDE (M3).** A reaction is a
   logged `Content::Reaction(Reaction { target, emoji: EmojiRef, op: ReactionOp })` that
   rides `AppPayload::Chat(Message)` exactly like `Content::Call`, so it INHERITS the

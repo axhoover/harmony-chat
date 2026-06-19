@@ -499,32 +499,45 @@ the cleartext-epoch trust boundary).
 
 ## Cross-version compatibility & in-app updates
 
-93. **No real cross-version wire compatibility (mixed-version peers silently lose data).** The project
+93. **Cross-version wire compatibility (mixed-version peers) — Compat-M1 DONE; M2/M3 remain.** The project
     is built as "everyone updates together" (`Cargo.lock` committed, no version negotiation), so two
-    DIFFERENT app versions in one channel do NOT gracefully interoperate. The hooks that exist are
-    PARTIAL and only protect NEW-reads-OLD, never OLD-reads-NEW:
-    - The `AppPayload` plaintext has a leading format byte (`APP_PAYLOAD_V1`); an unknown version is a
-      typed error, not a misparse — but the frame is then DROPPED, not skipped.
+    DIFFERENT app versions in one channel did NOT gracefully interoperate.
+
+    **DONE (Compat-M1, 2026-06-19) — the `AppPayload` envelope layer.** The app-frame plaintext is now a
+    versioned, kind-tagged, length-delimited envelope: `[APP_PAYLOAD_V2] ‖ postcard(AppEnvelope{ kind:
+    u32, body: Vec<u8> })`, where `body` is the postcard of the inner type for a kind in an APPEND-ONLY
+    wire-kind registry (`KIND_CHAT`/`KIND_PROFILE`/`KIND_PRESENCE`). An OLDER peer that meets a TOP-LEVEL
+    kind it doesn't know now SKIPS the frame gracefully (`decode_payload` → `Ok(None)`; `process_live`
+    emits one `Warning` and the receive ratchet still advances) instead of hard-erroring and dropping it.
+    A V2 peer still reads the legacy flat `[APP_PAYLOAD_V1] ‖ postcard(AppPayload)` form (read-old
+    courtesy); we EMIT only V2. The leading version byte stays the HARD boundary (an unparseable future
+    byte is still a typed drop); KINDS are the soft, skippable evolution axis within V2. New wire info now
+    rides a NEW kind, NEVER a positional field on an existing wire struct. `MessageId` is UNCHANGED (still
+    blake3 over `postcard(Content)` — the envelope is a transport concern, the id a content concern).
+    Engine-only (`crates/engine/src/engine.rs`); `core-types`/`store`/`relay`/`runner`/`app` untouched.
+
+    **STILL OPEN.** The PARTIAL hooks below only protect NEW-reads-OLD at the `Content` layer, never
+    OLD-reads-NEW:
     - `Content` variants (`Text`/`File`/`Call`/`Mention`/`Reaction`) and `Message` fields (`lifetime_ms`)
       are append-only, so a NEWER peer reads OLDER frames fine. But postcard is NOT self-describing, so
       an OLDER peer hitting a NEWER enum variant (a future `Content` variant, `EmojiRef::Custom`) or a
-      trailing field it doesn't know gets a hard `postcard::from_bytes` error → `decode_payload` returns
-      `Err` → `process_live` drops the whole app frame. (The receive ratchet is persisted BEFORE decode,
-      so the peer stays in MLS sync — it just silently loses that message/record/reaction.)
+      trailing field it doesn't know still gets a hard `postcard::from_bytes` error → the body decode for
+      a KNOWN `kind` fails → `process_live` drops that frame. M1 only saves UNKNOWN TOP-LEVEL kinds; an
+      unknown `Content` VARIANT inside a known `KIND_CHAT` body is the **Compat-M2** headline.
     - The `store` has a `LegacyMessage` truncated-trailing-field fallback for reading OLD rows; the WIRE
       decode path has NO equivalent tolerance.
     - Already-noted facets: #33 (auto-delete wire form not cross-version), #2 (plaintext handshakes),
       #61 (attestation carries a `v1` token but has no negotiation).
-    So a peer one version ahead, sending anything that uses a new variant/field, has its frames silently
-    eaten by a peer one version behind — mixed-version channels lose messages/features rather than
-    degrading. Real backward compat needs a DESIGN PASS (forks, not yet chosen): (a) a forward-compatible,
-    length-delimited ENVELOPE so an old peer can SKIP an unknown payload kind instead of erroring (a
-    kind-tag + opaque-bytes wrapper, or migrating the hot wire types to a tag-based, skip-unknown encoding
-    — postcard alone can't do this); (b) a per-peer CAPABILITY / version exchange so a sender can avoid or
-    down-convert a feature the receiver can't parse (ties into #61); (c) a POLICY for which changes MUST be
-    cross-version (chat text, core records) vs. which MAY degrade (cosmetic: reactions, mention highlight).
-    Any envelope change MUST preserve the canonical `MessageId` content hash so ids stay stable across
-    versions. Worth doing as a FOUNDATIONAL milestone BEFORE more format changes accrue.
+    **Compat-M2** — mirror the M1 `AppEnvelope` pattern one layer DOWN at the `Content` level (a
+    `ContentEnvelope` so a NEW `Content` variant degrades to an "unsupported message" placeholder instead
+    of dropping the chat). DEFERRED because it touches the content-addressed `MessageId` and needs its own
+    fork decision (the placeholder's id/registry semantics) — do NOT start it as a wire-codec tweak.
+    **Compat-M3** — a per-peer CAPABILITY / protocol-version exchange + a version-SKEW warning so a sender
+    can avoid or down-convert a feature the receiver can't parse (ties into #61), and the user is told a
+    peer is on an incompatible build. **Policy (settled in M1):** Tier-0 core (chat/profile/presence) MUST
+    always interop; Tier-1 additive kinds MAY degrade-skip on older peers but must never break Tier-0;
+    Tier-2 breaking changes need a coordinated version bump. Any future envelope change MUST preserve the
+    canonical `MessageId` content hash so ids stay stable across versions.
 
 94. **No in-app update path (raises the version-skew risk #93 must absorb).** There is no way for a user
     to learn a newer build exists or to update in place — the mitigation for #93 (keep everyone on the
