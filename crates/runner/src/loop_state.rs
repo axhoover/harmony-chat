@@ -154,10 +154,19 @@ pub(crate) struct LoopState {
     /// Minimum gap since last activity before the periodic sweep re-beats a channel
     /// (see [`Self::on_presence_tick`]).
     pub(crate) presence_interval: Duration,
+    /// Minimum gap before the periodic sweep RE-advertises our protocol version on a
+    /// channel (see [`Self::beat_channel`] / [`should_send_version`]). The version is
+    /// constant for the session, so unlike presence it need not ride every heartbeat.
+    pub(crate) version_interval: Duration,
     /// Per-channel wall-clock ms of the last presence beat WE sent there. Drives the
     /// periodic throttle (with [`Self::last_self_msg_ms`]) and the reply-handshake
     /// debounce.
     pub(crate) last_beat_ms: HashMap<ChannelId, u64>,
+    /// Per-channel wall-clock ms of the last protocol-VERSION beat WE sent there.
+    /// Throttles the periodic version re-advertisement (the version never changes
+    /// mid-session, so re-sending it on every presence heartbeat is wasted app frames
+    /// + MLS ratchet generations). A (re)connect re-advertises regardless.
+    pub(crate) last_version_ms: HashMap<ChannelId, u64>,
     /// Per-channel wall-clock ms of the last chat message WE sent there. A message
     /// announces our liveness, so it defers the next periodic heartbeat.
     pub(crate) last_self_msg_ms: HashMap<ChannelId, u64>,
@@ -326,6 +335,26 @@ pub(crate) fn media_restore_action(loaded: Option<u64>) -> MediaRestore {
     match loaded {
         Some(reserved) => MediaRestore::ResumeAt(reserved),
         None => MediaRestore::GateRekey,
+    }
+}
+
+/// Pure decision for whether to (re)advertise our protocol version on a channel
+/// (Compat-M3 throttle): send when `force` (a (re)connect — a newly-reached peer must
+/// learn our version), when we have NEVER beaten the version there (`last_ms` is
+/// `None`), or when at least `interval_ms` has elapsed since the last version beat.
+/// Deterministic with no I/O — unit-tested directly. See [`LoopState::beat_channel`].
+pub(crate) fn should_send_version(
+    last_ms: Option<u64>,
+    now_ms: u64,
+    interval_ms: u64,
+    force: bool,
+) -> bool {
+    if force {
+        return true;
+    }
+    match last_ms {
+        None => true,
+        Some(last) => now_ms.saturating_sub(last) >= interval_ms,
     }
 }
 
@@ -1027,8 +1056,9 @@ impl LoopState {
             }
             Internal::ConnectivityUp(channel) => {
                 // We just (re)connected to this channel's overlay: announce we are
-                // online right away rather than waiting for the periodic sweep.
-                self.beat_channel(engine, &channel, true).await;
+                // online right away rather than waiting for the periodic sweep, and
+                // FORCE the version beat so a peer we newly reach learns our generation.
+                self.beat_channel(engine, &channel, true, true).await;
                 // If a call is active here, the media connection(s) may have dropped
                 // with the overlay — re-dial + re-attest every current other member.
                 // `connect_media` replaces a live connection, so this is safe to repeat.
@@ -1095,11 +1125,18 @@ impl LoopState {
     /// (so the periodic sweep and reply debounce see it). The engine emits an
     /// `origin`-less live [`Outbound`] (no send-outcome tracking); a beat that
     /// cannot reach the overlay is simply lost — fine for an ephemeral signal.
+    ///
+    /// `force_version` forces the protocol-version beat alongside an ONLINE presence
+    /// beat: a (re)connect passes `true` (so a peer we newly reach learns our version
+    /// immediately); the periodic sweep passes `false` and the version then rides at
+    /// most once per [`Self::version_interval`] (the version never changes
+    /// mid-session, so re-advertising it every heartbeat is wasted app frames).
     async fn beat_channel<S: RunnerStore>(
         &mut self,
         engine: &mut Engine<S>,
         channel: &ChannelId,
         online: bool,
+        force_version: bool,
     ) {
         let now = now_ms();
         match engine.send_presence(channel, online, now) {
@@ -1113,15 +1150,25 @@ impl LoopState {
             }
             Err(e) => tracing::warn!(error = %e, ?channel, "presence beat failed"),
         }
-        // Advertise our wire-protocol version alongside the ONLINE heartbeat
-        // (Compat-M3, DEFERRED.md #93): one extra skippable app frame on the SAME
-        // cadence/triggers as presence, so peers learn our generation and an OLDER
-        // build can warn its user to update. Skipped on a goodbye (`!online`) — we are
-        // leaving. Ephemeral like presence: never logged, never relay-observed.
+        // Advertise our wire-protocol version alongside an ONLINE heartbeat
+        // (Compat-M3, DEFERRED.md #93): one extra skippable app frame so peers learn
+        // our generation and an OLDER build can warn its user to update. Skipped on a
+        // goodbye (`!online`) — we are leaving. THROTTLED on the periodic sweep
+        // (`force_version == false`) to [`Self::version_interval`] so a quiet channel
+        // stops doubling presence traffic; a (re)connect (`force_version == true`)
+        // always re-advertises. Ephemeral like presence: never logged, never
+        // relay-observed.
         if online {
-            match engine.send_version(channel, now) {
-                Ok(step) => self.drain(step).await,
-                Err(e) => tracing::warn!(error = %e, ?channel, "version beat failed"),
+            let interval = self.version_interval.as_millis() as u64;
+            let last = self.last_version_ms.get(channel).copied();
+            if should_send_version(last, now, interval, force_version) {
+                match engine.send_version(channel, now) {
+                    Ok(step) => {
+                        self.last_version_ms.insert(channel.clone(), now);
+                        self.drain(step).await;
+                    }
+                    Err(e) => tracing::warn!(error = %e, ?channel, "version beat failed"),
+                }
             }
         }
     }
@@ -1140,7 +1187,9 @@ impl LoopState {
                 .unwrap_or(0)
                 .max(self.last_self_msg_ms.get(&channel).copied().unwrap_or(0));
             if now.saturating_sub(last) >= gap {
-                self.beat_channel(engine, &channel, true).await;
+                // The periodic sweep does NOT force the version beat — it rides at most
+                // once per `version_interval`, so a quiet channel stops doubling frames.
+                self.beat_channel(engine, &channel, true, false).await;
             }
         }
     }
@@ -1148,7 +1197,8 @@ impl LoopState {
     /// Broadcast a clean-quit goodbye (offline beat) on every active channel.
     async fn broadcast_goodbye<S: RunnerStore>(&mut self, engine: &mut Engine<S>) {
         for channel in engine.active_channels() {
-            self.beat_channel(engine, &channel, false).await;
+            // A goodbye is `!online`, so no version beat rides it regardless of `force`.
+            self.beat_channel(engine, &channel, false, false).await;
         }
     }
 
@@ -1181,7 +1231,11 @@ impl LoopState {
         for channel in channels {
             let last = self.last_beat_ms.get(&channel).copied().unwrap_or(0);
             if now.saturating_sub(last) >= PRESENCE_REPLY_DEBOUNCE_MS {
-                self.beat_channel(engine, &channel, true).await;
+                // A peer just came online: reply with presence AND force the version
+                // beat so the newcomer (a peer we newly reach) learns our generation.
+                // This is event-driven, not the quiet sweep, so it does not contribute
+                // to the per-heartbeat doubling the throttle removes.
+                self.beat_channel(engine, &channel, true, true).await;
             }
         }
     }
@@ -3248,5 +3302,43 @@ mod tests {
         assert_eq!(media_restore_action(Some(0)), MediaRestore::ResumeAt(0));
         // No reservation (legacy DB / never sent this epoch) -> the epoch-advance fallback.
         assert_eq!(media_restore_action(None), MediaRestore::GateRekey);
+    }
+
+    /// The Compat-M3 version-beat throttle: `force` always sends (a (re)connect);
+    /// otherwise the FIRST time always sends, and a repeat only after the interval.
+    #[test]
+    fn should_send_version_forces_first_and_throttles_repeats() {
+        let interval = 30 * 60 * 1000; // 30 min in ms
+
+        // force == true ALWAYS sends, regardless of how recently we last beat.
+        assert!(should_send_version(Some(1_000), 1_001, interval, true));
+        assert!(should_send_version(None, 0, interval, true));
+
+        // No prior version beat -> send (covers a freshly-active channel).
+        assert!(should_send_version(None, 5_000, interval, false));
+
+        // Within the interval since the last beat -> SKIP (the quiet-sweep throttle).
+        assert!(!should_send_version(
+            Some(1_000),
+            1_000 + interval - 1,
+            interval,
+            false
+        ));
+        // Exactly at / past the interval -> send again.
+        assert!(should_send_version(
+            Some(1_000),
+            1_000 + interval,
+            interval,
+            false
+        ));
+        assert!(should_send_version(
+            Some(1_000),
+            1_000 + interval + 1,
+            interval,
+            false
+        ));
+
+        // A clock that went backwards (saturating_sub -> 0) never spuriously fires.
+        assert!(!should_send_version(Some(10_000), 5_000, interval, false));
     }
 }

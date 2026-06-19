@@ -206,6 +206,14 @@ pub(crate) const DEFAULT_BUFFER: usize = 1024;
 /// Must stay comfortably under the engine's presence freshness window.
 pub(crate) const DEFAULT_PRESENCE_INTERVAL: Duration = Duration::from_secs(5 * 60);
 
+/// Default minimum gap before the periodic presence sweep RE-advertises our protocol
+/// version on a channel (Compat-M3, DEFERRED.md #93). The version never changes
+/// mid-session, so unlike presence it need not ride every heartbeat — a (re)connect
+/// always re-advertises (so a newly-reached peer learns it), and the quiet sweep only
+/// repeats it at this much longer cadence. Much larger than
+/// [`DEFAULT_PRESENCE_INTERVAL`] so quiet channels stop doubling app frames.
+pub(crate) const DEFAULT_VERSION_INTERVAL: Duration = Duration::from_secs(30 * 60);
+
 /// How often the periodic presence sweep RUNS (it only actually beats a channel
 /// whose last activity is older than [`RunnerConfig::presence_interval`]). A fine
 /// cadence so a quiet channel is pinged promptly once it crosses that gap.
@@ -384,6 +392,12 @@ pub struct RunnerConfig {
     /// presence freshness window. Event-driven beats (reconnect, reply handshake)
     /// are NOT bound by this.
     pub presence_interval: Duration,
+    /// Minimum gap before the periodic presence sweep RE-advertises our protocol
+    /// version on a channel (Compat-M3). The version is constant for the session, so
+    /// it rides every (re)connect but only this much-rarer sweep cadence — keeping
+    /// quiet channels from doubling app frames. Event-driven beats (reconnect, reply
+    /// handshake) always re-advertise regardless of this gap.
+    pub version_interval: Duration,
     /// Depth of the command mpsc.
     pub command_buffer: usize,
     /// Depth of the event stream mpsc.
@@ -404,6 +418,7 @@ impl Default for RunnerConfig {
             catch_up_interval: DEFAULT_CATCH_UP_INTERVAL,
             send_ack_timeout: DEFAULT_SEND_ACK_TIMEOUT,
             presence_interval: DEFAULT_PRESENCE_INTERVAL,
+            version_interval: DEFAULT_VERSION_INTERVAL,
             command_buffer: DEFAULT_BUFFER,
             event_buffer: DEFAULT_BUFFER,
             avatar_dir: None,
@@ -1510,7 +1525,9 @@ impl Runner {
             local_addr: local_addr.clone(),
             avatar_dir: config.avatar_dir,
             presence_interval: config.presence_interval,
+            version_interval: config.version_interval,
             last_beat_ms: HashMap::new(),
+            last_version_ms: HashMap::new(),
             last_self_msg_ms: HashMap::new(),
             last_protect_refresh_ms: 0,
             media_channels: HashSet::new(),
