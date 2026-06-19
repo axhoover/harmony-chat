@@ -10,12 +10,26 @@ use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 
 use crate::error::{backend, serialization};
 use crate::{
-    channel_bounds, decode_message, media_counter_key, message_key, ChannelPeerStore,
-    GroupStateStore, MediaCounterStore, MessageLog, ProfileStore, RelayMarkStore, StoreError,
+    channel_bounds, decode_message, expiry_index_key, media_counter_key, message_key,
+    ChannelPeerStore, GroupStateStore, MediaCounterStore, MessageLog, ProfileStore, RelayMarkStore,
+    StoreError, EXPIRY_PREFIX_LEN,
 };
 
 const MESSAGES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("messages");
 const GROUP_STATE: TableDefinition<&str, &[u8]> = TableDefinition::new("group_state");
+/// Secondary expiry index for the auto-delete sweep (#33). Key is the composite
+/// [`expiry_index_key`] (`expires_at_ms` BE ‖ the message's MESSAGES key); value is
+/// `()` — this is a pure ordered set of `(expiry, message)` so `delete_expired` does a
+/// bounded range scan over `expires_at <= now` instead of a full MESSAGES scan. Only
+/// messages with a finite lifetime are indexed; keep-forever messages never appear.
+const EXPIRY_INDEX: TableDefinition<&[u8], ()> = TableDefinition::new("expiry_index");
+/// Tiny single-row meta table for store-internal one-time migration markers. Key is a
+/// sentinel string; value is an opaque `1`. Kept distinct from the per-channel tables
+/// so a marker key can never collide with a channel name.
+const META: TableDefinition<&str, u64> = TableDefinition::new("meta");
+/// Marker key (in [`META`]) recording that the one-time [`EXPIRY_INDEX`] backfill has
+/// run for this DB. Present ⇒ never full-scan MESSAGES to rebuild the index again.
+const EXPIRY_BACKFILL_MARKER: &str = "expiry_index_backfilled";
 /// Per-channel relay catch-up marks. Key is the channel name; value is the
 /// `u64` high-water mark (redb has a native `u64` value impl, no postcard).
 const RELAY_MARKS: TableDefinition<&str, u64> = TableDefinition::new("relay_marks");
@@ -52,15 +66,63 @@ impl RedbStore {
             txn.open_table(MEDIA_COUNTERS).map_err(backend)?;
             txn.open_table(PROFILES).map_err(backend)?;
             txn.open_table(CHANNEL_PEERS).map_err(backend)?;
+            txn.open_table(EXPIRY_INDEX).map_err(backend)?;
+            txn.open_table(META).map_err(backend)?;
         }
         txn.commit().map_err(backend)?;
-        Ok(Self { db })
+        let store = Self { db };
+        store.backfill_expiry_index()?;
+        Ok(store)
+    }
+
+    /// One-time migration (#33): a DB written before [`EXPIRY_INDEX`] existed has
+    /// expiring messages that were never indexed. On first open since this feature,
+    /// full-scan MESSAGES once, index every message with a finite lifetime, and set
+    /// [`EXPIRY_BACKFILL_MARKER`] — all in ONE txn so a crash mid-backfill leaves the
+    /// marker unset and the migration retries cleanly. Once the marker is present this
+    /// is a single cheap `meta` lookup that does no MESSAGES scan, ever again.
+    fn backfill_expiry_index(&self) -> Result<(), StoreError> {
+        let txn = self.db.begin_write().map_err(backend)?;
+        let mut did_backfill = false;
+        {
+            let mut meta = txn.open_table(META).map_err(backend)?;
+            if meta.get(EXPIRY_BACKFILL_MARKER).map_err(backend)?.is_none() {
+                let messages = txn.open_table(MESSAGES).map_err(backend)?;
+                let mut index = txn.open_table(EXPIRY_INDEX).map_err(backend)?;
+                // Collect the index keys first (the iterator borrows MESSAGES
+                // immutably), then insert.
+                let mut to_index: Vec<Vec<u8>> = Vec::new();
+                for entry in messages.iter().map_err(backend)? {
+                    let (key, value) = entry.map_err(backend)?;
+                    let message = decode_message(value.value())?;
+                    if let Some(exp) = message.expires_at() {
+                        to_index.push(expiry_index_key(exp, key.value()));
+                    }
+                }
+                for ekey in &to_index {
+                    index.insert(ekey.as_slice(), ()).map_err(backend)?;
+                }
+                meta.insert(EXPIRY_BACKFILL_MARKER, 1u64).map_err(backend)?;
+                did_backfill = true;
+            }
+        }
+        // Commit only when we set the marker; if it was already present nothing
+        // changed, so abort to avoid a pointless write.
+        if did_backfill {
+            txn.commit().map_err(backend)?;
+        } else {
+            txn.abort().map_err(backend)?;
+        }
+        Ok(())
     }
 }
 
 impl MessageLog for RedbStore {
     fn append(&mut self, message: Message) -> Result<(), StoreError> {
         let key = message_key(&message.channel.0, message.time.logical, &message.id.0);
+        // A finite-lifetime message also earns an expiry-index entry; keep-forever
+        // (`None`) messages are never indexed. Computed before the txn (pure).
+        let expiry_key = message.expires_at().map(|exp| expiry_index_key(exp, &key));
         let txn = self.db.begin_write().map_err(backend)?;
         let inserted;
         {
@@ -78,6 +140,13 @@ impl MessageLog for RedbStore {
             }
         }
         if inserted {
+            // Maintain the expiry index in the SAME txn as the MESSAGES insert, so the
+            // row and its index entry commit atomically (the index never points at a
+            // not-yet-committed row, nor misses a committed one).
+            if let Some(ekey) = &expiry_key {
+                let mut index = txn.open_table(EXPIRY_INDEX).map_err(backend)?;
+                index.insert(ekey.as_slice(), ()).map_err(backend)?;
+            }
             txn.commit().map_err(backend)?;
         } else {
             txn.abort().map_err(backend)?;
@@ -102,7 +171,8 @@ impl MessageLog for RedbStore {
 
     fn remove(&mut self, channel: &ChannelId, message: &MessageId) -> Result<(), StoreError> {
         let txn = self.db.begin_write().map_err(backend)?;
-        let mut victim: Option<Vec<u8>> = None;
+        // (MESSAGES key, this row's expiry-index key if it had a finite lifetime).
+        let mut victim: Option<(Vec<u8>, Option<Vec<u8>>)> = None;
         {
             let mut table = txn.open_table(MESSAGES).map_err(backend)?;
             let (lo, hi) = channel_bounds(&channel.0);
@@ -115,15 +185,23 @@ impl MessageLog for RedbStore {
                 let (key, value) = entry.map_err(backend)?;
                 let m = decode_message(value.value())?;
                 if m.id == *message {
-                    victim = Some(key.value().to_vec());
+                    let mkey = key.value().to_vec();
+                    let ekey = m.expires_at().map(|exp| expiry_index_key(exp, &mkey));
+                    victim = Some((mkey, ekey));
                     break;
                 }
             }
-            if let Some(key) = &victim {
+            if let Some((key, _)) = &victim {
                 table.remove(key.as_slice()).map_err(backend)?;
             }
         }
-        if victim.is_some() {
+        if let Some((_, ekey)) = &victim {
+            // Keep the index consistent: a removed row must not leave a dangling
+            // index entry behind (same txn as the MESSAGES removal).
+            if let Some(ekey) = ekey {
+                let mut index = txn.open_table(EXPIRY_INDEX).map_err(backend)?;
+                index.remove(ekey.as_slice()).map_err(backend)?;
+            }
             txn.commit().map_err(backend)?;
         } else {
             txn.abort().map_err(backend)?;
@@ -135,17 +213,27 @@ impl MessageLog for RedbStore {
         let txn = self.db.begin_write().map_err(backend)?;
         {
             let mut table = txn.open_table(MESSAGES).map_err(backend)?;
+            let mut index = txn.open_table(EXPIRY_INDEX).map_err(backend)?;
             let (lo, hi) = channel_bounds(&channel.0);
-            // Collect the keys in range first (the range iterator borrows the table
-            // immutably; removing needs a mutable borrow), then delete each.
-            let keys: Vec<Vec<u8>> = table
+            // Collect (MESSAGES key, expiry-index key?) first — the range iterator
+            // borrows MESSAGES immutably; removal needs a mutable borrow. Decoding each
+            // row recovers its expiry so the index never points at a gone row.
+            let mut victims: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::new();
+            for entry in table
                 .range(lo.as_slice()..=hi.as_slice())
                 .map_err(backend)?
-                .map(|entry| entry.map(|(key, _value)| key.value().to_vec()))
-                .collect::<Result<_, _>>()
-                .map_err(backend)?;
-            for key in keys {
-                table.remove(key.as_slice()).map_err(backend)?;
+            {
+                let (key, value) = entry.map_err(backend)?;
+                let m = decode_message(value.value())?;
+                let mkey = key.value().to_vec();
+                let ekey = m.expires_at().map(|exp| expiry_index_key(exp, &mkey));
+                victims.push((mkey, ekey));
+            }
+            for (mkey, ekey) in victims {
+                table.remove(mkey.as_slice()).map_err(backend)?;
+                if let Some(ekey) = ekey {
+                    index.remove(ekey.as_slice()).map_err(backend)?;
+                }
             }
         }
         txn.commit().map_err(backend)?;
@@ -155,27 +243,47 @@ impl MessageLog for RedbStore {
     fn delete_expired(&mut self, now_ms: u64) -> Result<Vec<(ChannelId, MessageId)>, StoreError> {
         let txn = self.db.begin_write().map_err(backend)?;
         let mut removed = Vec::new();
+        let changed;
         {
-            let mut table = txn.open_table(MESSAGES).map_err(backend)?;
-            // Decode every row to evaluate expiry; collect victims (the iterator
-            // borrows the table immutably) before removing.
-            let mut victims: Vec<Vec<u8>> = Vec::new();
-            for entry in table.iter().map_err(backend)? {
-                let (key, value) = entry.map_err(backend)?;
-                let message = decode_message(value.value())?;
-                if message.is_expired(now_ms) {
-                    victims.push(key.value().to_vec());
-                    removed.push((message.channel, message.id));
+            let mut index = txn.open_table(EXPIRY_INDEX).map_err(backend)?;
+            let mut messages = txn.open_table(MESSAGES).map_err(backend)?;
+            // Range-scan the expiry index for keys with `expires_at <= now`. Index keys
+            // are `expires_at BE ‖ message_key`, so the exclusive upper bound is the
+            // 8-byte BE prefix of `now+1`: every real entry at `now+1` has a longer key
+            // (it appends a non-empty message_key) and sorts strictly after it, while
+            // every entry at `<= now` sorts strictly before. (`is_expired` deletes at
+            // `now >= expires_at`, i.e. `expires_at <= now` — the same set.) This is a
+            // bounded scan over only the due entries, never a full MESSAGES scan.
+            let high = now_ms.saturating_add(1).to_be_bytes();
+            let expired_keys: Vec<Vec<u8>> = index
+                .range(..high.as_slice())
+                .map_err(backend)?
+                .map(|entry| entry.map(|(k, _)| k.value().to_vec()))
+                .collect::<Result<_, _>>()
+                .map_err(backend)?;
+            changed = !expired_keys.is_empty();
+            for index_key in expired_keys {
+                // The MESSAGES key is the suffix after the 8-byte expiry prefix.
+                // (`get` not `[..]`: a malformed short key can never panic the sweep.)
+                if let Some(mkey) = index_key.get(EXPIRY_PREFIX_LEN..) {
+                    // `remove` returns the prior value, so one call both deletes the row
+                    // and hands back its bytes to recover (channel, id) for the caller.
+                    if let Some(value) = messages.remove(mkey).map_err(backend)? {
+                        let message = decode_message(value.value())?;
+                        removed.push((message.channel, message.id));
+                    }
                 }
-            }
-            for key in &victims {
-                table.remove(key.as_slice()).map_err(backend)?;
+                // Always drop the index entry — including a defensively-skipped or
+                // already-gone row — so the index self-heals and never re-returns it.
+                index.remove(index_key.as_slice()).map_err(backend)?;
             }
         }
-        if removed.is_empty() {
-            txn.abort().map_err(backend)?;
-        } else {
+        // Commit when anything changed (rows and/or index entries were removed); abort
+        // a no-op sweep to avoid a pointless write, mirroring the prior behavior.
+        if changed {
             txn.commit().map_err(backend)?;
+        } else {
+            txn.abort().map_err(backend)?;
         }
         Ok(removed)
     }
@@ -391,5 +499,44 @@ impl ProfileStore for RedbStore {
             out.push(record);
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+impl RedbStore {
+    /// Test-only: how many entries the expiry index currently holds. Lets tests assert
+    /// that keep-forever messages are never indexed and that every removal path cleans
+    /// up after itself (no stale entries).
+    pub(crate) fn test_expiry_index_len(&self) -> Result<usize, StoreError> {
+        use redb::ReadableTableMetadata;
+        let txn = self.db.begin_read().map_err(backend)?;
+        let table = txn.open_table(EXPIRY_INDEX).map_err(backend)?;
+        Ok(table.len().map_err(backend)? as usize)
+    }
+
+    /// Test-only: simulate a DB written before the expiry index existed by dropping
+    /// every index entry. When `clear_marker` is set, also remove the backfill marker
+    /// so the next `open` re-runs the one-time migration; when it is NOT, the marker
+    /// stays so a reopen must leave the (now-empty) index untouched.
+    pub(crate) fn test_strip_expiry_index(&self, clear_marker: bool) -> Result<(), StoreError> {
+        let txn = self.db.begin_write().map_err(backend)?;
+        {
+            let mut index = txn.open_table(EXPIRY_INDEX).map_err(backend)?;
+            let keys: Vec<Vec<u8>> = index
+                .iter()
+                .map_err(backend)?
+                .map(|entry| entry.map(|(k, _)| k.value().to_vec()))
+                .collect::<Result<_, _>>()
+                .map_err(backend)?;
+            for key in keys {
+                index.remove(key.as_slice()).map_err(backend)?;
+            }
+            if clear_marker {
+                let mut meta = txn.open_table(META).map_err(backend)?;
+                meta.remove(EXPIRY_BACKFILL_MARKER).map_err(backend)?;
+            }
+        }
+        txn.commit().map_err(backend)?;
+        Ok(())
     }
 }

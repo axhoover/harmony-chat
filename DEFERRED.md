@@ -227,8 +227,14 @@ the cleartext-epoch trust boundary).
     the policy record + founder attribution together.
 33. **Auto-delete wire/stored compatibility + granularity.** Stored form is migrated; wire form is
     not cross-version (a pre-feature peer can't decode the new frame — surfaces as a skipped frame).
-    Durable deletion is bounded by a 30s sweep doing a full scan — fine at prototype scale; a
-    sub-minute lifetime or huge log would want an expiry index.
+    The expiry-INDEX half is **DONE**: the redb backend now keeps a secondary `expiry_index`
+    (`expires_at_ms` BE ‖ the message's MESSAGES key → `()`) maintained on every append/remove/
+    clear, so the 30s sweep does a BOUNDED range scan over `expires_at <= now` (exclusive upper
+    bound `(now+1)` BE) instead of a full MESSAGES scan; a one-time, marker-gated backfill rebuilds
+    the index for pre-index DBs exactly once. Only finite-lifetime messages are indexed; keep-forever
+    rows never appear. The memory test fake keeps its simple scan (the index is a redb-only
+    optimization; trait behavior is identical). The wire/stored-compat note above and per-message
+    granularity (vs. the channel-wide policy, #32) otherwise stand.
 
 ## Message delivery during membership churn (feature 2)
 

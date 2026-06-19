@@ -23,7 +23,10 @@ Message plane:
 - `crypto`      — OpenMLS wrapper. The ONLY crate that changes if we swap the
                   channel model (e.g. to Signal Sender Keys).
 - `ordering`    — Lamport clock & causal order. Pure, deterministic, well-tested.
-- `store`       — durable, ordered message log + persisted MLS state (redb).
+- `store`       — durable, ordered message log + persisted MLS state (redb). Auto-delete uses a
+                  secondary `expiry_index` (range-scanned by the sweep, not a full MESSAGES scan;
+                  one-time marker-gated backfill for old DBs) — ANY new MESSAGES-removal path MUST
+                  also clean that message's index entry (see DEFERRED.md #33).
 - `relay`       — commit-conflict RESOLVER + store-and-forward (every online peer =
                   partial Delivery Service).
 - `transport`   — iroh endpoint, iroh-gossip channels, iroh-blobs files, media carrier.

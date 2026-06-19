@@ -571,3 +571,171 @@ fn decode_message_upgrades_legacy_rows() {
     assert_eq!(back.id, current.id);
     assert_eq!(back.lifetime_ms, Some(5_000));
 }
+
+// === Auto-deletion: the redb expiry INDEX (#33) ===
+//
+// The trait behavior is identical to the full-scan (covered above on both backends);
+// these pin the redb-only secondary index: only finite-lifetime messages are indexed,
+// the range bound is exclusive at `now+1`, the index drains exactly the due set and is
+// left with no stale entries, and a one-time backfill migrates a pre-index DB.
+
+/// The expiry index holds an entry iff a message has a finite lifetime; the sweep
+/// range-scans it for `expires_at <= now`, removes exactly the due rows (returning the
+/// right pairs), and never leaves a stale entry — keep-forever rows are untouched.
+#[test]
+fn delete_expired_uses_index_and_keeps_it_consistent() {
+    let ch = channel();
+    let forever = expiring(&ch, 1, 1_000, None); // never expires, never indexed
+    let live = expiring(&ch, 2, 1_000, Some(10_000)); // expires at 11_000
+    let early = expiring(&ch, 3, 1_000, Some(2_000)); // expires at 3_000
+    let mid = expiring(&ch, 4, 1_000, Some(3_000)); // expires at 4_000
+
+    let (_dir, mut store) = temp_store();
+    store.append(forever.clone()).expect("forever");
+    // A keep-forever (None-lifetime) message is NEVER indexed.
+    assert_eq!(store.test_expiry_index_len().expect("len"), 0);
+
+    store.append(live.clone()).expect("live");
+    store.append(early.clone()).expect("early");
+    store.append(mid.clone()).expect("mid");
+    // Exactly the three finite-lifetime messages are indexed.
+    assert_eq!(store.test_expiry_index_len().expect("len"), 3);
+
+    // Sweep at now=3_500: only `early` (exp 3_000) is due; `mid` (exp 4_000) is NOT.
+    // Pins the EXCLUSIVE `now+1` upper bound — a row expiring above `now` is spared.
+    let removed = store.delete_expired(3_500).expect("sweep");
+    assert_eq!(removed, vec![(ch.clone(), MessageId([3; 32]))]);
+    assert_eq!(
+        ids(&store.history(&ch).expect("hist")),
+        vec![[1; 32], [2; 32], [4; 32]]
+    );
+    // One index entry consumed; no stale entry left behind.
+    assert_eq!(store.test_expiry_index_len().expect("len"), 2);
+
+    // Idempotent re-sweep at the same now -> empty, index unchanged (no stale re-fire).
+    assert!(store.delete_expired(3_500).expect("again").is_empty());
+    assert_eq!(store.test_expiry_index_len().expect("len"), 2);
+
+    // Boundary: at now == expires_at the row IS due (is_expired uses `now >= at`).
+    let removed = store.delete_expired(4_000).expect("sweep mid");
+    assert_eq!(removed, vec![(ch.clone(), MessageId([4; 32]))]);
+
+    // A much later sweep takes `live`; `forever` survives every sweep.
+    let removed = store.delete_expired(50_000).expect("sweep live");
+    assert_eq!(removed, vec![(ch.clone(), MessageId([2; 32]))]);
+    assert_eq!(ids(&store.history(&ch).expect("hist")), vec![[1; 32]]);
+    // Index fully drained; the forever message was never in it.
+    assert_eq!(store.test_expiry_index_len().expect("len"), 0);
+}
+
+/// Every NON-sweep path that removes a MESSAGES row also cleans its index entry, so the
+/// index never points at a gone row: single-message `remove` and `clear_channel`, with a
+/// sibling channel's entry left intact.
+#[test]
+fn remove_and_clear_channel_keep_the_expiry_index_consistent() {
+    let ch = channel();
+    let other = ChannelId("other".to_string());
+    let (_dir, mut store) = temp_store();
+    store
+        .append(expiring(&ch, 3, 1_000, Some(2_000)))
+        .expect("a"); // indexed
+    store.append(expiring(&ch, 4, 1_000, None)).expect("b"); // forever, not indexed
+    store
+        .append(expiring(&other, 5, 1_000, Some(9_000)))
+        .expect("c"); // indexed
+    assert_eq!(store.test_expiry_index_len().expect("len"), 2);
+
+    // Single-message delete (Engine::delete_message) drops the row AND its index entry.
+    store.remove(&ch, &MessageId([3; 32])).expect("remove");
+    assert_eq!(store.test_expiry_index_len().expect("len"), 1);
+    // Removing a forever (never-indexed) row leaves the index alone, no error.
+    store
+        .remove(&ch, &MessageId([4; 32]))
+        .expect("remove forever");
+    assert_eq!(store.test_expiry_index_len().expect("len"), 1);
+
+    // clear_channel (leave) drops every row in the channel and their index entries; the
+    // sibling channel's entry is untouched.
+    store
+        .append(expiring(&ch, 6, 1_000, Some(7_000)))
+        .expect("d"); // re-add indexed in ch
+    assert_eq!(store.test_expiry_index_len().expect("len"), 2);
+    store.clear_channel(&ch).expect("clear");
+    assert_eq!(
+        store.test_expiry_index_len().expect("len"),
+        1,
+        "only the sibling channel's index entry remains"
+    );
+
+    // The surviving entry still drives a correct sweep; no stale `ch` entry fires.
+    let removed = store.delete_expired(50_000).expect("sweep");
+    assert_eq!(removed, vec![(other.clone(), MessageId([5; 32]))]);
+    assert_eq!(store.test_expiry_index_len().expect("len"), 0);
+}
+
+/// One-time backfill: a DB whose MESSAGES predate the index (no entries, no marker) gets
+/// its index rebuilt on the next `open`, after which the sweep works normally.
+#[test]
+fn expiry_backfill_rebuilds_index_for_pre_feature_db() {
+    let ch = channel();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("store.redb");
+    {
+        let mut store = RedbStore::open(&path).expect("open");
+        store
+            .append(expiring(&ch, 1, 1_000, None))
+            .expect("forever");
+        store
+            .append(expiring(&ch, 3, 1_000, Some(2_000)))
+            .expect("early"); // exp 3_000
+        store
+            .append(expiring(&ch, 4, 1_000, Some(3_000)))
+            .expect("mid"); // exp 4_000
+                            // Simulate a pre-index DB: drop the index AND the backfill marker, leaving only
+                            // the MESSAGES rows on disk.
+        store.test_strip_expiry_index(true).expect("strip");
+        assert_eq!(store.test_expiry_index_len().expect("len"), 0);
+    }
+    // Reopen: the one-time backfill scans MESSAGES once and rebuilds the index.
+    let mut reopened = RedbStore::open(&path).expect("reopen");
+    assert_eq!(
+        reopened.test_expiry_index_len().expect("len"),
+        2,
+        "backfill indexes exactly the two finite-lifetime messages"
+    );
+    // The rebuilt index drives the sweep correctly (and the `now+1` bound holds).
+    let removed = reopened.delete_expired(3_500).expect("sweep");
+    assert_eq!(removed, vec![(ch.clone(), MessageId([3; 32]))]);
+    let removed = reopened.delete_expired(50_000).expect("late sweep");
+    assert_eq!(removed, vec![(ch.clone(), MessageId([4; 32]))]);
+    assert_eq!(ids(&reopened.history(&ch).expect("hist")), vec![[1; 32]]);
+}
+
+/// The backfill marker makes the migration run EXACTLY once: with the marker present
+/// (but the index artificially emptied), a reopen must NOT re-scan/rebuild — proven by
+/// the sweep finding nothing despite an expired row existing.
+#[test]
+fn expiry_backfill_marker_prevents_rerun() {
+    let ch = channel();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("store.redb");
+    {
+        let mut store = RedbStore::open(&path).expect("open");
+        store
+            .append(expiring(&ch, 3, 1_000, Some(2_000)))
+            .expect("early");
+        // Empty the index but KEEP the marker, mimicking an already-backfilled DB.
+        store.test_strip_expiry_index(false).expect("strip");
+        assert_eq!(store.test_expiry_index_len().expect("len"), 0);
+    }
+    let mut reopened = RedbStore::open(&path).expect("reopen");
+    assert_eq!(
+        reopened.test_expiry_index_len().expect("len"),
+        0,
+        "marker present -> backfill does NOT re-scan or rebuild"
+    );
+    // With an (artificially) empty index and no re-backfill, the sweep finds nothing
+    // even though an expired MESSAGES row exists — proof the marker gated the run.
+    assert!(reopened.delete_expired(50_000).expect("sweep").is_empty());
+    assert_eq!(reopened.history(&ch).expect("hist").len(), 1);
+}

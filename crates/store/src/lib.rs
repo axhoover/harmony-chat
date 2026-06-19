@@ -59,6 +59,27 @@ pub(crate) fn channel_bounds(channel: &str) -> (Vec<u8>, Vec<u8>) {
     )
 }
 
+/// Length of the big-endian `expires_at_ms` prefix on an [`expiry_index_key`].
+pub(crate) const EXPIRY_PREFIX_LEN: usize = 8;
+
+/// Secondary-index key for the redb expiry index (auto-delete sweep, #33):
+///
+/// ```text
+/// [expires_at_ms: u64 BE][the message's MESSAGES key bytes]
+/// ```
+///
+/// The big-endian expiry prefix makes redb's ordered keys sort by expiry time, so
+/// the sweep is a bounded range scan (`..(now+1) BE`) instead of a full MESSAGES
+/// scan. The trailing [`message_key`] bytes both make the index key unique and let
+/// the sweep recover (and delete) the exact MESSAGES row — its suffix after the
+/// 8-byte prefix IS that row's key. redb-only; the memory fake keeps a simple scan.
+pub(crate) fn expiry_index_key(expires_at_ms: u64, message_key: &[u8]) -> Vec<u8> {
+    let mut key = Vec::with_capacity(EXPIRY_PREFIX_LEN + message_key.len());
+    key.extend_from_slice(&expires_at_ms.to_be_bytes());
+    key.extend_from_slice(message_key);
+    key
+}
+
 /// Composite key for the media send-counter reservation table:
 ///
 /// ```text
