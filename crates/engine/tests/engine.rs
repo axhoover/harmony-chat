@@ -2005,6 +2005,166 @@ fn delete_while_queued_is_not_flushed() {
     assert!(a.engine.history(&ch).expect("history").is_empty());
 }
 
+// === M4: epoch-change awareness (defer-while-behind + flip-only SyncStateChanged) ===
+
+/// Every `SyncStateChanged.syncing` value for `ch` carried by `step`, in order. The
+/// engine emits this FLIP-ONLY, so a correct sequence is a short, alternating list.
+fn sync_states(step: &EngineStep, ch: &ChannelId) -> Vec<bool> {
+    step.events
+        .iter()
+        .filter_map(|e| match e {
+            EngineEvent::SyncStateChanged { channel, syncing } if channel == ch => Some(*syncing),
+            _ => None,
+        })
+        .collect()
+}
+
+/// THE M4 GAP: a send issued WHILE BEHIND (a peer committed; we have not caught up) is
+/// held back — local-echoed but NOT put on the wire at the soon-superseded epoch — then
+/// flushed at the converged epoch once catch-up applies the missed commit, so ahead
+/// peers do NOT silently drop it. Mirrors the own-commit deferral
+/// (`send_during_pending_add_flushes_at_new_epoch`) for the behind case.
+#[test]
+fn send_while_behind_defers_then_flushes_on_catch_up() {
+    let ch = channel();
+    let mut a = node("alice");
+    let mut b = node("bob");
+    let mut carol = node("carol");
+    // A,B,C reach the field condition: B is stranded at epoch 1; `sent` is A's app
+    // frame produced at epoch 2 (not yet delivered to B).
+    let sent = strand_b_behind_at_epoch1(&mut a, &mut b, &mut carol, &ch);
+
+    // Deliver A's epoch-2 frame to B (still at epoch 1): B WITNESSES epoch 2 and is now
+    // behind (witnessed 2 > current 1), but does not advance.
+    let at_b = deliver_all(&sent, &mut b, &a.id, 10_000);
+    assert!(
+        at_b.events
+            .iter()
+            .any(|e| matches!(e, EngineEvent::BehindDetected { .. })),
+        "B must detect it is behind from the future-epoch frame"
+    );
+    assert_eq!(b.engine.epoch(&ch), Some(1), "B has not advanced yet");
+
+    // B sends while behind: LOCAL-ECHOED but QUEUED — NO outbound at the stale epoch.
+    let queued = b
+        .engine
+        .send_text(&ch, "while behind", 10_100)
+        .expect("send while behind");
+    assert!(
+        queued.outbound.is_empty(),
+        "a send while behind must not go out at the soon-superseded epoch"
+    );
+    assert_eq!(received(&queued), Some((&b.id, "while behind")));
+
+    // B pulls catch-up; the missed commit advances B to epoch 2 and the SAME flush at
+    // the Applied site (already present for our-own-commit deferral) puts the queued
+    // message on the wire at the converged epoch.
+    a.engine.tick(11_000).expect("a prune");
+    let request = b.engine.request_catch_up(&ch).expect("catch-up request");
+    let batch = deliver_all(&request, &mut a, &b.id, 11_500);
+    let applied = deliver_all(&batch, &mut b, &a.id, 11_500);
+    assert_eq!(
+        b.engine.epoch(&ch),
+        Some(2),
+        "B caught up across the missed commit"
+    );
+    assert!(
+        applied.outbound.iter().any(|o| o.origin.is_some()),
+        "the queued send must flush as a tagged outbound at the converged epoch"
+    );
+
+    // A (at epoch 2) decrypts B's flushed message — it was NOT silently eaten.
+    let at_a = deliver_all(&applied, &mut a, &b.id, 11_500);
+    assert_eq!(received(&at_a), Some((&b.id, "while behind")));
+}
+
+/// `SyncStateChanged` is FLIP-ONLY for our OWN commit: exactly one `true` when the
+/// commit enters pending, exactly one `false` when it finalizes — never per frame.
+#[test]
+fn sync_state_flips_once_on_own_commit_and_finalize() {
+    let ch = channel();
+    let mut a = node("alice");
+    let mut b = node("bob");
+    found_and_add(&mut a, &mut b, &ch, 1_000); // epoch 1, lockstep, baseline not syncing
+
+    // Enter pending: exactly one `true`.
+    let upd = a.engine.self_update(&ch, 5_000).expect("self update");
+    assert_eq!(
+        sync_states(&upd, &ch),
+        vec![true],
+        "entering a pending commit flips syncing true exactly once"
+    );
+
+    // Finalize uncontested: exactly one `false`.
+    let fin = a.engine.tick(5_000 + 5_000).expect("finalize");
+    assert_eq!(
+        sync_states(&fin, &ch),
+        vec![false],
+        "finalizing the commit flips syncing false exactly once"
+    );
+}
+
+/// `SyncStateChanged` is FLIP-ONLY for the BEHIND case: exactly one `true` when a
+/// future-epoch frame reveals we are behind, exactly one `false` when catch-up
+/// converges us back to the witnessed epoch.
+#[test]
+fn sync_state_flips_once_on_behind_and_recovery() {
+    let ch = channel();
+    let mut a = node("alice");
+    let mut b = node("bob");
+    let mut carol = node("carol");
+    let sent = strand_b_behind_at_epoch1(&mut a, &mut b, &mut carol, &ch);
+
+    // Crossing into behind: exactly one `true`.
+    let at_b = deliver_all(&sent, &mut b, &a.id, 10_000);
+    assert_eq!(
+        sync_states(&at_b, &ch),
+        vec![true],
+        "crossing into behind flips syncing true exactly once"
+    );
+
+    // Recover via catch-up: exactly one `false`.
+    a.engine.tick(11_000).expect("a prune");
+    let request = b.engine.request_catch_up(&ch).expect("catch-up request");
+    let batch = deliver_all(&request, &mut a, &b.id, 11_500);
+    let applied = deliver_all(&batch, &mut b, &a.id, 11_500);
+    assert_eq!(b.engine.epoch(&ch), Some(2));
+    assert_eq!(
+        sync_states(&applied, &ch),
+        vec![false],
+        "converging to the witnessed epoch flips syncing false exactly once"
+    );
+}
+
+/// STEADY STATE: with no pending commit and nothing witnessed ahead, a normal send goes
+/// out IMMEDIATELY (no spurious deferral) and NO `SyncStateChanged` is emitted — neither
+/// on the send nor on an in-epoch receive.
+#[test]
+fn steady_state_send_is_immediate_and_not_syncing() {
+    let ch = channel();
+    let mut a = node("alice");
+    let mut b = node("bob");
+    found_and_add(&mut a, &mut b, &ch, 1_000); // epoch 1, lockstep
+
+    let sent = a.engine.send_text(&ch, "hello", 5_000).expect("send");
+    assert!(
+        sent.outbound.iter().any(|o| o.origin.is_some()),
+        "a steady-state send must go out immediately, not be deferred"
+    );
+    assert!(
+        sync_states(&sent, &ch).is_empty(),
+        "a steady-state send emits no SyncStateChanged"
+    );
+
+    // B receives the in-epoch frame: still no syncing flip (witnessed == current).
+    let at_b = deliver_all(&sent, &mut b, &a.id, 5_000);
+    assert_eq!(received(&at_b), Some((&a.id, "hello")));
+    assert!(
+        sync_states(&at_b, &ch).is_empty(),
+        "receiving an in-epoch message must not flip syncing"
+    );
+}
+
 // === File attachments (feature 4) ===
 
 /// Whether a step carries a `MessageReceived` whose content is a file with `hash`.

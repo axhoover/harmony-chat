@@ -146,6 +146,7 @@ fn App() -> Element {
         notice: use_signal(|| None),
         send_status: use_signal(HashMap::new),
         connections: use_signal(HashMap::new),
+        syncing: use_signal(HashSet::new),
         show_settings: use_signal(|| false),
         modal: use_signal(|| Modal::None),
         profile_card: use_signal(|| None),
@@ -611,6 +612,7 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 ui.members.write().remove(&channel);
                 ui.presence.write().remove(&channel);
                 ui.connections.write().remove(&channel);
+                ui.syncing.write().remove(&channel);
                 // The runner ends any active call on leave; clear the local marker too.
                 ui.calls.write().remove(&channel);
                 ui.unread.write().remove(&channel);
@@ -690,6 +692,16 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
             }
             EngineEvent::ConnectionChanged { channel, connected } => {
                 ui.connections.write().insert(channel, connected);
+            }
+            // The channel's epoch went in/out of flux (a membership commit propagating,
+            // or we are catching up). Toggle the composer's non-blocking "Syncing…"
+            // indicator. Flip-only from the engine, so this writes at most once per flip.
+            EngineEvent::SyncStateChanged { channel, syncing } => {
+                if syncing {
+                    ui.syncing.write().insert(channel);
+                } else {
+                    ui.syncing.write().remove(&channel);
+                }
             }
             EngineEvent::PresenceChanged {
                 channel,
@@ -2702,8 +2714,23 @@ fn Composer(channel: ChannelId) -> Element {
     // the feed. A rough line count is enough; wrapped long lines aren't measured.
     let rows = draft.read().split('\n').count().clamp(1, 6);
 
+    // M4 epoch-awareness: this channel's MLS epoch is in flux (a membership commit
+    // propagating, or we are catching up). Surface a NON-BLOCKING indicator — the
+    // textarea stays usable; a send is queued + auto-flushed engine-side at the
+    // converged epoch (the existing "sending…" state covers it). Reading the signal
+    // here re-renders the composer on a flip.
+    let syncing = ui.syncing.read().contains(&channel);
+
     rsx! {
-        div { class: "composer",
+        div { class: if syncing { "composer syncing" } else { "composer" },
+            // The "Syncing…" pill, floated above the input (anchored by the relative
+            // composer). Shown only while the epoch is settling.
+            if syncing {
+                div { class: "composer-sync",
+                    span { class: "composer-sync-dot" }
+                    "Syncing channel… messages will send when ready."
+                }
+            }
             // Composer autocomplete (`@` members / `:` emoji): an absolutely-positioned
             // list ABOVE the input (anchored by `.composer { position: relative }`).
             // Only shown when open.

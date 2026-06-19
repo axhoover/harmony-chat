@@ -209,6 +209,18 @@ pub enum EngineEvent {
         /// The epoch the incoming frame was produced at; we must reach at least it.
         target_epoch: u64,
     },
+    /// `channel`'s MLS epoch is (or is no longer) IN FLUX: `syncing` is true while a
+    /// membership commit / self-update is propagating and we are not yet converged —
+    /// either our OWN commit is pending OR we have witnessed an inbound frame at a
+    /// higher epoch than ours (we are behind, catch-up in flight). During this window
+    /// a chat send is DEFERRED (queued + flushed at the converged epoch — see
+    /// [`Engine::dispatch_send`]) rather than encrypted to a soon-superseded epoch and
+    /// silently dropped by ahead peers. Like [`Self::SpeakingChanged`], emitted ONLY on
+    /// a FLIP (never per frame), so it cannot flood the event stream. Drives the
+    /// composer's non-blocking "Syncing…" indicator (the user keeps typing; sends ride
+    /// the existing "sending…" path and deliver once converged). A LOCAL, derived
+    /// signal — never propagated.
+    SyncStateChanged { channel: ChannelId, syncing: bool },
     /// A frame was authenticated by MLS but its self-declared author did not match
     /// the authenticated sender; it was dropped (not stored, not buffered).
     Dropped { channel: ChannelId, reason: String },

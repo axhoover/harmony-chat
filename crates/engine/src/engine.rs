@@ -339,6 +339,21 @@ pub struct Engine<S> {
     /// at the new epoch — once the commit finalizes, so they are never encrypted to an
     /// epoch a peer is about to supersede. See [`Engine::dispatch_send`].
     pending_sends: HashMap<ChannelId, Vec<Message>>,
+    /// The HIGHEST MLS epoch we have ever WITNESSED on an inbound frame's cleartext
+    /// framing for a channel (updated for ALL readable frames, not just future ones).
+    /// Paired with the group's CURRENT epoch it DERIVES "am I behind?"
+    /// ([`Self::is_behind`]): witnessed > current means a peer committed and we have not
+    /// caught up yet. DERIVED, not a stored flag, so it SELF-CLEARS the instant an
+    /// applied commit brings current up to witnessed. Distinct from [`Self::behind`],
+    /// which is catch-up RATE-LIMIT bookkeeping (cleared on any successful frame) and is
+    /// NOT a durable behind signal. In-memory only: a restart re-learns it from live
+    /// frames (and a restarted peer's revived epoch is already current for what it holds).
+    witnessed_epoch: HashMap<ChannelId, u64>,
+    /// Last [`EngineEvent::SyncStateChanged`] value we emitted per channel, so the
+    /// sync-state event is FLIP-ONLY (like `SpeakingChanged`): we push it only when
+    /// [`Self::is_syncing`] differs from this map (see [`Self::emit_sync_if_changed`]).
+    /// In-memory only.
+    sync_emitted: HashMap<ChannelId, bool>,
     /// File content hashes whose BYTES we hold locally (a file we sent + any we have
     /// fetched + verified this session). Avoids re-fetching a file we already have.
     /// In-memory only: a restart starts empty and re-fetches on demand (the durable
@@ -422,6 +437,8 @@ where
             presence: HashMap::new(),
             last_expiry_sweep_ms: 0,
             pending_sends: HashMap::new(),
+            witnessed_epoch: HashMap::new(),
+            sync_emitted: HashMap::new(),
             available_files: HashSet::new(),
             config,
         })
@@ -681,6 +698,42 @@ where
         matches!(self.channels.get(channel), Some(ChannelEntry::Active(a)) if a.pending.is_some())
     }
 
+    /// Whether we are BEHIND on `channel`: the highest epoch we have witnessed on an
+    /// inbound frame exceeds our current group epoch (a peer committed and we have not
+    /// caught up). DERIVED from [`Self::witnessed_epoch`] vs the live group epoch, so it
+    /// self-clears the moment an applied commit closes the gap. `false` for a channel we
+    /// are not an active member of, or one we have never seen a future-epoch frame on.
+    fn is_behind(&self, channel: &ChannelId) -> bool {
+        match (self.witnessed_epoch.get(channel), self.epoch(channel)) {
+            (Some(&witnessed), Some(current)) => witnessed > current,
+            _ => false,
+        }
+    }
+
+    /// Whether `channel`'s epoch is IN FLUX: our own commit is pending OR we are behind.
+    /// A send issued while syncing is DEFERRED ([`Self::dispatch_send`]) and the
+    /// composer shows a non-blocking indicator (the flip-only [`EngineEvent::SyncStateChanged`]).
+    pub fn is_syncing(&self, channel: &ChannelId) -> bool {
+        self.has_pending_commit(channel) || self.is_behind(channel)
+    }
+
+    /// Emit [`EngineEvent::SyncStateChanged`] for `channel` ONLY when [`Self::is_syncing`]
+    /// has FLIPPED since the last value we emitted (tracked in [`Self::sync_emitted`]).
+    /// Flip-only, like `SpeakingChanged`: never per frame, never twice for the same
+    /// state, nothing in steady state. Called wherever the syncing inputs change (a
+    /// commit enters/leaves pending, an epoch advances, or we cross into/out of behind).
+    fn emit_sync_if_changed(&mut self, channel: &ChannelId, step: &mut EngineStep) {
+        let syncing = self.is_syncing(channel);
+        let prev = self.sync_emitted.get(channel).copied().unwrap_or(false);
+        if syncing != prev {
+            self.sync_emitted.insert(channel.clone(), syncing);
+            step.events.push(EngineEvent::SyncStateChanged {
+                channel: channel.clone(),
+                syncing,
+            });
+        }
+    }
+
     /// Whether `identity` is an ACTIVE member of `channel`.
     ///
     /// Lets the host tell a RECONNECTING peer (already in the group, e.g. revived
@@ -817,6 +870,9 @@ where
         // tell, and a frame encrypted at this epoch is undecryptable by any future
         // joiner anyway. Our profile propagates via `set_profile` and the
         // re-announce when a member is added (both buffered for catch-up).
+        // Establish the sync baseline for the new channel (a no-op flip: a sole-member
+        // channel is never syncing).
+        self.emit_sync_if_changed(channel, &mut step);
         Ok(step)
     }
 
@@ -884,6 +940,9 @@ where
         // set). Buffered for store-and-forward so a LATER joiner can pull it from
         // us; existing members also re-announce when they observe us added.
         self.maybe_announce(channel, now_ms, &mut step)?;
+        // Establish the sync baseline for the just-joined channel (a no-op flip: we
+        // joined at the current epoch with nothing pending).
+        self.emit_sync_if_changed(channel, &mut step);
         Ok(step)
     }
 
@@ -925,7 +984,10 @@ where
             });
             commit
         };
-        Ok(broadcast_live(channel, &commit))
+        let mut step = broadcast_live(channel, &commit);
+        // Our own commit is now pending: the epoch is in flux until it finalizes.
+        self.emit_sync_if_changed(channel, &mut step);
+        Ok(step)
     }
 
     /// Remove a member by their identity. Stages a PENDING commit, like
@@ -955,7 +1017,10 @@ where
             });
             commit
         };
-        Ok(broadcast_live(channel, &commit))
+        let mut step = broadcast_live(channel, &commit);
+        // Our own commit is now pending: the epoch is in flux until it finalizes.
+        self.emit_sync_if_changed(channel, &mut step);
+        Ok(step)
     }
 
     /// Rotate our own leaf key. Stages a PENDING commit, like
@@ -982,7 +1047,10 @@ where
             });
             commit
         };
-        Ok(broadcast_live(channel, &commit))
+        let mut step = broadcast_live(channel, &commit);
+        // Our own commit is now pending: the epoch is in flux until it finalizes.
+        self.emit_sync_if_changed(channel, &mut step);
+        Ok(step)
     }
 
     /// Send text to a channel, kept forever (no auto-deletion). Shorthand for
@@ -1148,11 +1216,17 @@ where
         now_ms: u64,
         step: &mut EngineStep,
     ) -> Result<(), EngineError> {
-        let pending = matches!(
+        // Defer if our OWN commit is in flight OR we are BEHIND (a peer committed and we
+        // have not caught up). Either way encrypting now targets a soon-superseded epoch
+        // that ahead peers DROP; queue instead and the epoch-advance sites flush at the
+        // converged epoch. `is_behind` is DERIVED, so once an applied commit closes the
+        // gap the SAME flush re-runs this and the send goes out (still-behind => re-queue,
+        // self-correcting across a multi-epoch gap).
+        let defer = matches!(
             self.channels.get(channel),
             Some(ChannelEntry::Active(a)) if a.pending.is_some()
-        );
-        if pending {
+        ) || self.is_behind(channel);
+        if defer {
             self.pending_sends
                 .entry(channel.clone())
                 .or_default()
@@ -1485,6 +1559,8 @@ where
         // Drop in-memory membership and per-channel bookkeeping.
         self.channels.remove(channel);
         self.behind.remove(channel);
+        self.witnessed_epoch.remove(channel);
+        self.sync_emitted.remove(channel);
         self.announced.remove(channel);
         self.presence.remove(channel);
         self.pending_sends.remove(channel);
@@ -1669,6 +1745,10 @@ where
                 }
             },
         }
+        // Inbound processing may have flipped the syncing state (we crossed into
+        // behind on a future-epoch frame, or an applied/replayed commit caught us up).
+        // Flip-only: emits at most once, nothing if the net state is unchanged.
+        self.emit_sync_if_changed(channel, &mut step);
         Ok(step)
     }
 
@@ -1824,8 +1904,9 @@ where
         step: &mut EngineStep,
     ) -> Result<(), EngineError> {
         // Phase 1 — drive crypto (and, on a conflict, the resolver) under the
-        // channel borrow; reduce the outcome to an owned `LiveAction`.
-        let action = {
+        // channel borrow; reduce the outcome to an owned `LiveAction`. Also surface the
+        // frame's cleartext epoch (if readable) so phase 2 can advance `witnessed_epoch`.
+        let (action, witnessed) = {
             let active = match self.channels.get_mut(channel) {
                 Some(ChannelEntry::Active(a)) => a,
                 // Mid-join: we are subscribed to the gossip topic but not yet an MLS
@@ -1850,7 +1931,12 @@ where
             // classifies and ignores it). An unreadable header (not a channel
             // protocol message) also falls through to be classified there.
             let local_epoch = active.group.epoch();
-            match frame_meta(&mls) {
+            let meta = frame_meta(&mls);
+            // The cleartext epoch of any READABLE frame (future, current, or past) —
+            // phase 2 max-folds it into `witnessed_epoch`; an unreadable header yields
+            // `None` and leaves the witnessed mark untouched.
+            let witnessed = meta.as_ref().ok().map(|m| m.epoch);
+            let action = match meta {
                 Ok(meta) if meta.epoch > local_epoch => LiveAction::Behind {
                     target_epoch: meta.epoch,
                 },
@@ -1914,12 +2000,20 @@ where
                     }
                     Err(e) => return Err(EngineError::Crypto(e)),
                 },
-            }
+            };
+            (action, witnessed)
         };
 
         // Phase 2 — apply effects (store / relay / clock / events) with no channel
-        // borrow held. Any successful processing means we are no longer behind for
-        // this frame, so clear the behind mark; a later, higher gap re-arms it.
+        // borrow held. Advance the WITNESSED epoch (max-fold) from any readable frame —
+        // this is the durable input to `is_behind`, so a future-epoch frame marks us
+        // behind and an applied commit that catches us up clears it derivationally.
+        if let Some(witnessed) = witnessed {
+            let mark = self.witnessed_epoch.entry(channel.clone()).or_insert(0);
+            *mark = (*mark).max(witnessed);
+        }
+        // Any successful processing means we are no longer behind for THIS frame, so
+        // clear the behind RATE-LIMIT mark; a later, higher gap re-arms it.
         if !matches!(action, LiveAction::Behind { .. } | LiveAction::Nothing) {
             self.behind.remove(channel);
         }
@@ -2110,6 +2204,9 @@ where
         // flight, now re-encrypted at the new epoch so every peer (and the new
         // member) can decrypt them.
         self.flush_pending_sends(channel, now_ms, step)?;
+        // The pending commit resolved: the channel is no longer syncing (unless we are
+        // also behind on a still-higher witnessed epoch). Flip-only.
+        self.emit_sync_if_changed(channel, step);
         Ok(())
     }
 

@@ -1370,6 +1370,47 @@ select:focus {
   color: var(--text-muted);
 }
 
+/* M4 epoch-awareness: the channel's MLS epoch is in flux (a membership commit
+   propagating, or we are catching up). A small, NON-BLOCKING pill floated above the
+   input — the textarea stays usable; a send is queued + auto-flushed at the converged
+   epoch. Anchored by `.composer { position: relative }`; sits below the autocomplete
+   (z-index 30) so the rare both-shown case keeps the picker on top. */
+.composer-sync {
+  position: absolute;
+  bottom: calc(100% - 4px);
+  left: 24px;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 11px;
+  border-radius: 999px;
+  background: var(--surface, #1f1f25);
+  border: 1px solid var(--border, #3a3a42);
+  color: var(--text-muted);
+  font-size: 12px;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.3);
+  z-index: 20;
+}
+
+/* A gently pulsing accent dot, so the "settling" state reads as transient/in-progress. */
+.composer-sync-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--accent, #6d28d9);
+  animation: composer-sync-pulse 1s ease-in-out infinite;
+}
+
+@keyframes composer-sync-pulse {
+  0%, 100% { opacity: 0.35; }
+  50% { opacity: 1; }
+}
+
+/* Subtle tint while syncing — felt, not blocking (no lockout of the input/Send). */
+.composer.syncing .composer-input {
+  box-shadow: inset 0 0 0 1px var(--accent-soft, rgba(109, 40, 217, 0.4));
+}
+
 /* ===================== Settings panel ===================== */
 
 .settings {

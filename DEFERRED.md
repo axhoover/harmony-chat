@@ -138,6 +138,23 @@ off, ready for a custom-emoji append (item 90).
     reaction whose frame fails to reach a live overlay is simply not reflected on peers until re-sent. A
     failed-reaction affordance is deferred — toggling again re-sends, which is the v1 recovery.
 
+## Epoch-change awareness (`harmony-engine` / `harmony-app`, milestone M4 of the messaging-UX phase)
+
+Shipped: while a channel's MLS epoch is in flux, a chat send is DEFERRED and auto-flushed at the
+converged epoch, and the composer shows a non-blocking "Syncing…" indicator. The engine already
+deferred-and-flushed a send behind our OWN pending commit (item 34); M4 extends the SAME
+`pending_sends` queue + epoch-advance flush to ALSO cover the BEHIND case (a peer committed and we
+have not caught up). "Behind" is DERIVED, not a stored flag: a new `witnessed_epoch` map records the
+highest epoch seen on any inbound frame's cleartext framing, and `is_behind = witnessed > current`,
+so it SELF-CLEARS the instant an applied commit closes the gap (the existing flush at the
+Applied/Won/Lost/finalize sites then succeeds; a multi-epoch gap re-queues and the next applied
+commit retries). `is_syncing = has_pending_commit || is_behind` drives a FLIP-ONLY
+`EngineEvent::SyncStateChanged { channel, syncing }` (modelled on `SpeakingChanged` — emitted only
+on a state change, never per frame); the app toggles a per-channel `syncing` set and the composer
+shows a pill (the textarea + Send stay fully usable — a queued send rides the normal "sending…"
+path). The honest limits are folded into item 34 (best-effort vs. rapid re-rekey; unbounded-behind;
+the cleartext-epoch trust boundary).
+
 ## User profiles + avatars
 
 19. **DONE** — presence is unsigned/ephemeral, not a signed record (delivered by item 17).
@@ -195,11 +212,22 @@ off, ready for a custom-emoji append (item 90).
 
 ## Message delivery during membership churn (feature 2)
 
-34. **Sends during a member add are held + re-encrypted at the new epoch — partially.** A message
-    sent while the sender's OWN commit is pending is deferred and flushed at the new epoch. Still
-    not covered (no per-message acks — item 4): a FOREIGN concurrent commit can race a third party's
-    send, and gossip stays best-effort, so such a message can be dropped without the sender learning.
-    Manual resend is the recovery path.
+34. **Sends during epoch flux are held + re-encrypted at the converged epoch — best-effort (M4).** A
+    message sent while EITHER our own commit is pending OR we are BEHIND (a peer committed and we
+    have not caught up — derived from the witnessed-vs-current epoch, see the M4 section) is deferred
+    into `pending_sends` and flushed at the converged epoch; the composer shows a non-blocking
+    "Syncing…" indicator (flip-only `EngineEvent::SyncStateChanged`) and the queued send rides the
+    normal "sending…" path. This closes the COMMON staggered-propagation window, NOT a guarantee:
+    - **Rapid re-rekey races.** Flushing at the witnessed epoch can still race a peer that jumps to
+      E+2 while we flush at E+1; the multi-commit / partition cases (item 6) are unchanged.
+    - **Unbounded-behind.** If catch-up can never complete (the only provider is offline), queued
+      sends sit "sending…" indefinitely rather than failing. Acceptable for the staggered window; a
+      timeout-to-failed is a possible follow-up.
+    - **Trust.** `is_behind` derives from the inbound CLEARTEXT epoch (the same value BehindDetected /
+      catch-up already trust). A forged FUTURE epoch could stall a peer's sends — a liveness nuisance,
+      same class as the rate-limited catch-up-spam, out of the current threat model.
+    Still not covered (no per-message acks — item 4): a foreign concurrent commit can still race a
+    third party's best-effort gossip send; manual resend is the recovery path.
 35. **Leaving a channel is LOCAL — it doesn't notify other members (the "ghost leaf").**
     `leave_channel` purges all local state, but there's no MLS removal, so other members keep
     encrypting to the departed leaf. A propagated self-removal needs an MLS self-Remove committed by

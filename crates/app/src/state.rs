@@ -156,6 +156,12 @@ pub(crate) struct Ui {
     /// Live per-channel connectivity (true = ≥1 connected peer). Drives the
     /// online/offline indicator. Absent = unknown/connecting.
     pub(crate) connections: Signal<HashMap<ChannelId, bool>>,
+    /// Channels whose MLS epoch is IN FLUX (a membership commit / self-update
+    /// propagating, or we are behind and catching up), from the engine's flip-only
+    /// [`EngineEvent::SyncStateChanged`]. Drives the composer's non-blocking "Syncing…"
+    /// indicator; sends during this window still work (deferred + flushed engine-side,
+    /// shown via the existing "sending…" path). Cleared for a channel on `ChannelLeft`.
+    pub(crate) syncing: Signal<HashSet<ChannelId>>,
     pub(crate) show_settings: Signal<bool>,
     pub(crate) modal: Signal<Modal>,
     /// The open click-to-view peer profile card, if any.

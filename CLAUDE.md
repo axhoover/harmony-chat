@@ -209,6 +209,18 @@ that still binds new work:
   `Content::Text`). Keep the pure helpers (`active_*_query` / `filter_*_candidates`) reusable —
   M3's react picker reuses `filter_emoji_candidates` (maps a chosen glyph straight to an
   `EmojiRef::Unicode`), though as a click-only popover, not the keyboard-nav composer menu.
+- **A send DEFERS on a pending commit OR being BEHIND; the syncing event is FLIP-ONLY (M4).**
+  `Engine::dispatch_send` queues a chat send into `pending_sends` (already local-echoed) when
+  EITHER our own commit is pending OR `is_behind` — derived as `witnessed_epoch > current`, where
+  `witnessed_epoch` is the highest epoch seen on any inbound frame's cleartext framing (updated in
+  `process_live`). It SELF-CLEARS the instant an applied commit closes the gap, so the EXISTING
+  flush at the Applied/Won/Lost/finalize sites re-encrypts the queue at the converged epoch (a
+  multi-epoch gap re-queues and the next applied commit retries — self-correcting). `is_syncing =
+  has_pending_commit || is_behind` drives `EngineEvent::SyncStateChanged { channel, syncing }`,
+  which is FLIP-ONLY (emitted via `emit_sync_if_changed` only when the state changes, never per
+  frame — like `SpeakingChanged`). The app shows a NON-BLOCKING composer pill; the textarea + Send
+  stay usable (a queued send rides the existing "sending…" path). Do NOT repurpose the `behind`
+  rate-limit map for this — it is cleared on any successful frame and is NOT a durable behind signal.
 - **Flag, don't silently work around,** anything that touches the three hard problems
   above or the invariants below.
 
