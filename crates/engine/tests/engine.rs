@@ -519,6 +519,98 @@ fn framed_frame_with_forged_author_is_dropped() {
     );
 }
 
+/// A [`Content::Reply`] — the FIRST production use of the Compat-M2 framed path — rides
+/// the SAME ordered, encrypted rail to a peer with its REAL author: its `reply_to`,
+/// `text`, and captured @-mention ids reconstruct identically through the framed
+/// `KIND_CHAT_EXT` / `CONTENT_KIND_REPLY` encode→decode. And, like any chat, a frame
+/// whose self-declared author != the MLS sender is DROPPED — the binding rides the
+/// framed header, so a reply cannot impersonate either.
+#[test]
+fn reply_propagates_through_framed_path_and_forged_author_dropped() {
+    let ch = channel();
+    let mut a = node("alice");
+    let mut b = node("bob");
+    found_and_add(&mut a, &mut b, &ch, 1_000);
+
+    // A sends an original message, then replies to it (mentioning B by exact id).
+    let _ = a
+        .engine
+        .send_text(&ch, "original", 5_000)
+        .expect("send original");
+    let target_id = a
+        .engine
+        .history(&ch)
+        .expect("history")
+        .last()
+        .expect("original is logged")
+        .id
+        .clone();
+    let mentions = vec![b.id.clone()];
+    let sent = a
+        .engine
+        .send_reply(
+            &ch,
+            target_id.clone(),
+            "agreed @bob",
+            mentions.clone(),
+            None,
+            6_000,
+        )
+        .expect("send reply");
+
+    // B receives it: identical reply_to + text + id list, MLS-verified author.
+    let got = deliver_all(&sent, &mut b, &a.id, 6_000);
+    let received = got
+        .events
+        .iter()
+        .find_map(|e| match e {
+            EngineEvent::MessageReceived(m) => Some(m),
+            _ => None,
+        })
+        .expect("delivered reply");
+    assert_eq!(received.author, a.id);
+    assert!(
+        matches!(
+            &received.content,
+            Content::Reply { reply_to, text, mentions: ms }
+                if reply_to == &target_id && text == "agreed @bob" && ms == &mentions
+        ),
+        "the reply reconstructs identically through the framed path"
+    );
+
+    // Forged author: A crafts a Reply payload claiming to be authored by B. It encodes
+    // through the SAME framed path (the encode branch routes any `Content::Reply`), and
+    // the author != MLS-authenticated-sender check drops it (not stored, not surfaced).
+    let forged = Message {
+        id: MessageId([0u8; 32]),
+        channel: ch.clone(),
+        author: b.id.clone(),
+        time: harmony_core_types::SendTime {
+            logical: 99,
+            wall_clock_ms: 7_000,
+        },
+        content: Content::Reply {
+            reply_to: target_id.clone(),
+            text: "i am bob".to_string(),
+            mentions: vec![a.id.clone()],
+        },
+        lifetime_ms: None,
+    };
+    let frame = a
+        .engine
+        .encrypt_payload_for_test(&ch, &AppPayload::Chat(forged))
+        .expect("encrypt forged reply");
+    let out = deliver_all(&one(frame), &mut b, &a.id, 7_000);
+    assert!(
+        out.events.iter().any(is_dropped),
+        "a forged reply author is dropped"
+    );
+    // The forgery never reached the durable log: B holds only the one real reply.
+    let history = b.engine.history(&ch).expect("history");
+    assert_eq!(history.len(), 1);
+    assert!(matches!(&history[0].content, Content::Reply { text, .. } if text == "agreed @bob"));
+}
+
 /// Counts the `PeerVersionAhead` events in `step`.
 fn version_warnings(step: &EngineStep) -> usize {
     count(step, |e| matches!(e, EngineEvent::PeerVersionAhead { .. }))

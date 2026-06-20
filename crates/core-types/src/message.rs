@@ -73,12 +73,29 @@ pub enum Content {
         kind: u32,
         raw: Vec<u8>,
     },
+    /// A reply that quotes another message (Signal/Discord-style). `reply_to` is the
+    /// [`MessageId`] of the target; `text` is the reply body the author typed (it may
+    /// contain `@DisplayName` runs) and `mentions` is the EXACT set of [`IdentityId`]s
+    /// the author selected from the composer autocomplete (captured at compose time,
+    /// exactly like [`Content::Mention`]). The display quotes the target above the body
+    /// (clickable to JUMP to it) and shows `‹message deleted›` when the target is gone.
+    ///
+    /// As the FIRST top-level variant added since the Compat-M2 framed path shipped, a
+    /// Reply rides the FRAMED `KIND_CHAT_EXT` wire path (`CONTENT_KIND_REPLY`), NOT the
+    /// legacy `KIND_CHAT` — so a pre-Reply peer renders it as a [`Content::Unknown`]
+    /// placeholder instead of dropping the frame. See `harmony-engine`'s
+    /// `decode_framed_content` and DEFERRED.md #93.
+    Reply {
+        reply_to: MessageId,
+        text: String,
+        mentions: Vec<crate::IdentityId>,
+    },
 }
 
 // NOTE: the `Content` variant ORDER is FROZEN: each postcard variant index is part
 // of the content-addressed [`MessageId`] and of stored rows, so `Text`=0 / `File`=1
-// / `Call`=2 / `Mention`=3 / `Reaction`=4 / `Unknown`=5 can never be renumbered.
-// Append new variants only.
+// / `Call`=2 / `Mention`=3 / `Reaction`=4 / `Unknown`=5 / `Reply`=6 can never be
+// renumbered. Append new variants only.
 
 /// An abstract reference to an emoji in a [`Reaction`]. The glyph itself is the
 /// canonical aggregation key, so reactions key off `EmojiRef`, not a raw `String`.
@@ -262,4 +279,89 @@ pub struct VersionBeat {
     /// Monotonic: a value greater than the receiver's own means the sender is on a
     /// newer wire format.
     pub protocol: u32,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::IdentityId;
+
+    /// The FROZEN `Content` postcard discriminants ride the wire + the content-addressed
+    /// id, so they must never move. Postcard encodes an enum variant as a leading varint
+    /// tag; assert each current variant's tag, with `Reply` pinned at 6.
+    #[test]
+    fn content_variant_tags_are_frozen() {
+        let cases: [(Content, u8); 7] = [
+            (Content::Text(String::new()), 0),
+            (
+                Content::File(FileRef {
+                    hash: [0u8; 32],
+                    size: 0,
+                    name: String::new(),
+                    mime: String::new(),
+                }),
+                1,
+            ),
+            (Content::Call(CallEvent::Join), 2),
+            (
+                Content::Mention {
+                    text: String::new(),
+                    mentions: Vec::new(),
+                },
+                3,
+            ),
+            (
+                Content::Reaction(Reaction {
+                    target: MessageId([0u8; 32]),
+                    emoji: EmojiRef::Unicode("👍".to_string()),
+                    op: ReactionOp::Add,
+                }),
+                4,
+            ),
+            (
+                Content::Unknown {
+                    kind: 0,
+                    raw: Vec::new(),
+                },
+                5,
+            ),
+            (
+                Content::Reply {
+                    reply_to: MessageId([0u8; 32]),
+                    text: String::new(),
+                    mentions: Vec::new(),
+                },
+                6,
+            ),
+        ];
+        for (content, tag) in cases {
+            let bytes = postcard::to_allocvec(&content).expect("encode");
+            assert_eq!(bytes[0], tag, "variant tag must stay frozen: {content:?}");
+        }
+    }
+
+    /// A `Content::Reply` round-trips through postcard intact (reply_to / text /
+    /// mentions all survive).
+    #[test]
+    fn reply_round_trips() {
+        let reply = Content::Reply {
+            reply_to: MessageId([9u8; 32]),
+            text: "agreed, @bob".to_string(),
+            mentions: vec![IdentityId([4u8; 32])],
+        };
+        let bytes = postcard::to_allocvec(&reply).expect("encode");
+        let back: Content = postcard::from_bytes(&bytes).expect("decode");
+        match back {
+            Content::Reply {
+                reply_to,
+                text,
+                mentions,
+            } => {
+                assert_eq!(reply_to, MessageId([9u8; 32]));
+                assert_eq!(text, "agreed, @bob");
+                assert_eq!(mentions, vec![IdentityId([4u8; 32])]);
+            }
+            other => panic!("expected Reply, got {other:?}"),
+        }
+    }
 }

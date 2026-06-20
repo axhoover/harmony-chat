@@ -157,6 +157,7 @@ fn App() -> Element {
         user_menu: use_signal(|| None),
         invite: use_signal(|| None),
         react_picker: use_signal(|| None),
+        replying_to: use_signal(|| None),
         leave_confirm: use_signal(|| None),
         drag_channel: use_signal(|| None),
         calls: use_signal(HashSet::new),
@@ -576,6 +577,7 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                     Content::Text(_)
                         | Content::File(_)
                         | Content::Mention { .. }
+                        | Content::Reply { .. }
                         | Content::Unknown { .. }
                 );
                 // Distinguish a FRESH local send from a re-receive (catch-up of our
@@ -2074,11 +2076,121 @@ struct Group {
 enum LineBody {
     Text(String, Vec<render::markdown::MentionTarget>),
     File(FileRef),
+    /// A reply that quotes another message. `target` is the replied-to id (the jump
+    /// anchor); `preview` is the resolved quote (author + snippet) or `None` when the
+    /// target is gone / not in the loaded window (rendered as `‹message deleted›`,
+    /// not clickable). `text` + `mentions` are the reply body, rendered with the same
+    /// `@`-mention highlighting as a [`Content::Mention`].
+    Reply {
+        target: MessageId,
+        preview: Option<ReplyPreview>,
+        text: String,
+        mentions: Vec<render::markdown::MentionTarget>,
+    },
     /// A message whose CONTENT this build does not understand (a
     /// [`Content::Unknown`] placeholder from the cross-version framed path — Compat-M2,
     /// DEFERRED.md #93). Rendered as a muted "unsupported message — update" line,
     /// still attributed to its author so you see WHO sent it and know to update.
     Unsupported,
+}
+
+/// A one-line quoted preview of a reply's target message: the author's display name and
+/// a truncated, single-line snippet of its content. Resolved at render time from the
+/// channel's loaded message list (see [`reply_preview`]); a `None` preview means the
+/// target is gone / not in the loaded window, rendered as `‹message deleted›`.
+#[derive(Clone, PartialEq)]
+struct ReplyPreview {
+    author: String,
+    snippet: String,
+}
+
+/// Max chars of a quoted-reply snippet before it is truncated with an ellipsis.
+const REPLY_SNIPPET_MAX: usize = 80;
+
+/// Resolve a reply's `reply_to` target within the channel's loaded `list` into a quoted
+/// preview (author name + one-line snippet), or `None` if the target is not in the
+/// loaded window — gone, expired, or simply above the loaded history (rendered as
+/// `‹message deleted›`). PURE + unit-tested. `name_of` resolves the target author's id
+/// to its current display name.
+fn reply_preview(
+    list: &[Message],
+    reply_to: &MessageId,
+    name_of: impl Fn(&IdentityId) -> String,
+) -> Option<ReplyPreview> {
+    let target = list.iter().find(|m| &m.id == reply_to)?;
+    Some(ReplyPreview {
+        author: name_of(&target.author),
+        snippet: truncate_snippet(&content_snippet(&target.content), REPLY_SNIPPET_MAX),
+    })
+}
+
+/// A one-line plain-text snippet of a message's content for a quoted preview: the body
+/// text for chat kinds, a paperclip + filename for a file, a short label for
+/// call/reaction/unknown. All interior whitespace (incl. newlines) collapses to single
+/// spaces so the preview always renders on one line.
+fn content_snippet(content: &Content) -> String {
+    let raw = match content {
+        Content::Text(text) => text.clone(),
+        Content::Mention { text, .. } => text.clone(),
+        Content::Reply { text, .. } => text.clone(),
+        Content::File(file) => format!("📄 {}", file.name),
+        Content::Call(_) => "started a call".to_string(),
+        Content::Reaction(_) => "reaction".to_string(),
+        Content::Unknown { .. } => "unsupported message".to_string(),
+    };
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// A one-line snippet of an already-built [`LineBody`], for the reply-draft banner when
+/// the user clicks ↩ on a rendered line (mirrors [`content_snippet`], but over the
+/// view-model rather than the raw [`Content`]).
+fn line_body_snippet(body: &LineBody) -> String {
+    let raw = match body {
+        LineBody::Text(text, _) => text.clone(),
+        LineBody::Reply { text, .. } => text.clone(),
+        LineBody::File(file) => format!("📄 {}", file.name),
+        LineBody::Unsupported => "unsupported message".to_string(),
+    };
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Truncate a snippet to at most `max` CHARS (not bytes — never splits a multi-byte
+/// char), appending an ellipsis when cut.
+fn truncate_snippet(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let kept: String = s.chars().take(max).collect();
+    format!("{kept}…")
+}
+
+/// The DOM anchor id for a rendered message, used as the jump-to target by a reply's
+/// quoted preview (`scrollIntoView`). Stable per message: the full lowercase hex of its
+/// content-addressed id.
+fn msg_anchor(id: &MessageId) -> String {
+    let mut s = String::with_capacity(4 + 64);
+    s.push_str("msg-");
+    for b in id.0 {
+        s.push_str(&format!("{b:02x}"));
+    }
+    s
+}
+
+/// Scroll the feed to the message whose DOM anchor is `anchor` (`msg-<hex>`) and flash
+/// it briefly, via `document::eval` (the webview owns the scroll — there is eval
+/// precedent for the global key listener / screen JS). A no-op in JS if the target is
+/// not currently mounted (e.g. above the loaded window); `anchor` is `msg-` + hex, so
+/// there is nothing to escape.
+fn jump_to_message(anchor: String) {
+    spawn(async move {
+        let js = format!(
+            "(() => {{ const el = document.getElementById('{anchor}'); if (el) {{ \
+             el.scrollIntoView({{ behavior: 'smooth', block: 'center' }}); \
+             el.classList.add('msg-flash'); \
+             setTimeout(() => el.classList.remove('msg-flash'), 1200); }} }})()"
+        );
+        let _ = document::eval(&js).await;
+    });
 }
 
 /// One rendered message line, plus the state the feed needs to style it and (for a
@@ -2232,6 +2344,7 @@ fn Feed() -> Element {
                                                 key: "{line.id.0:?}",
                                                 channel: channel.clone(),
                                                 id: line.id.clone(),
+                                                author: group.name.clone(),
                                                 body: line.body.clone(),
                                                 send: line.send,
                                                 mentions_me: line.mentions_me,
@@ -2363,6 +2476,7 @@ fn Members() -> Element {
 fn MsgLine(
     channel: ChannelId,
     id: MessageId,
+    author: String,
     body: LineBody,
     send: Option<SendStatus>,
     mentions_me: bool,
@@ -2375,11 +2489,34 @@ fn MsgLine(
         None if mentions_me => "msg-line mentioned-me",
         None => "msg-line",
     };
+    // This line's own jump anchor (a reply elsewhere scrolls here).
+    let anchor = msg_anchor(&id);
     let react_ch = channel.clone();
     let react_id = id.clone();
+    // Reply-draft inputs, captured before `body` is consumed by the match below: a
+    // click on ↩ makes THIS message the composer's reply target (author + snippet
+    // cached for the banner — see `ReplyTarget`).
+    let reply_ch = channel.clone();
+    let reply_id = id.clone();
+    let reply_snippet = truncate_snippet(&line_body_snippet(&body), REPLY_SNIPPET_MAX);
     rsx! {
-        div { class: "{line_class}",
-            // Hover affordance: open the emoji react picker anchored at the cursor.
+        div { id: "{anchor}", class: "{line_class}",
+            // Hover affordances (top-right): reply ↩, then the react ☺ picker.
+            button {
+                class: "reply-btn",
+                title: "Reply",
+                onclick: move |_| {
+                    ui.replying_to
+                        .clone()
+                        .set(Some(ReplyTarget {
+                            channel: reply_ch.clone(),
+                            id: reply_id.clone(),
+                            author: author.clone(),
+                            snippet: reply_snippet.clone(),
+                        }));
+                },
+                "↩"
+            }
             button {
                 class: "react-btn",
                 title: "Add reaction",
@@ -2401,6 +2538,30 @@ fn MsgLine(
                 LineBody::File(file) => rsx! {
                     FileAttachment { channel: channel.clone(), id: id.clone(), file }
                 },
+                // A reply: the quoted preview of its target (clickable -> jump), then
+                // the reply body with @-mention highlighting.
+                LineBody::Reply { target, preview, text, mentions } => {
+                    let jump = msg_anchor(&target);
+                    rsx! {
+                        div { class: "reply-body",
+                            match preview {
+                                Some(p) => rsx! {
+                                    button {
+                                        class: "reply-quote",
+                                        title: "Jump to message",
+                                        onclick: move |_| jump_to_message(jump.clone()),
+                                        span { class: "reply-quote-author", "{p.author}" }
+                                        span { class: "reply-quote-snippet", "{p.snippet}" }
+                                    }
+                                },
+                                None => rsx! {
+                                    div { class: "reply-quote deleted", "‹message deleted›" }
+                                },
+                            }
+                            render::Markdown { text, mentions }
+                        }
+                    }
+                }
                 LineBody::Unsupported => rsx! {
                     span { class: "msg-unsupported", "Unsupported message — update Harmony to view" }
                 },
@@ -2724,6 +2885,13 @@ fn Composer(channel: ChannelId) -> Element {
         };
         // Apply the user's auto-deletion preference to every message they send.
         let lifetime = ui.settings.peek().message_lifetime_ms;
+        // The active reply target, only if it belongs to THIS channel (a stale draft
+        // from another channel is ignored). `Some` routes the send through `send_reply`.
+        let reply = ui
+            .replying_to
+            .peek()
+            .clone()
+            .filter(|r| r.channel == channel);
 
         // #7: a message too large to broadcast inline (the engine hard-rejects it
         // with `MessageTooLarge`, since gossip caps frames at ~4 KiB) rides the
@@ -2742,6 +2910,9 @@ fn Composer(channel: ChannelId) -> Element {
             draft.set(String::new());
             inserted_mentions.write().clear();
             menu_open.set(false);
+            // The .txt fallback cannot carry the reply context (it is a plain file), so
+            // clear the draft reply too — a rare, acceptable edge like the lost mentions.
+            ui.replying_to.clone().set(None);
             spawn(async move {
                 if let Err(e) = session.handle.send_file(channel, raw, lifetime).await {
                     tracing::warn!("send_file (large message) failed: {e}");
@@ -2759,8 +2930,16 @@ fn Composer(channel: ChannelId) -> Element {
         draft.set(String::new());
         inserted_mentions.write().clear();
         menu_open.set(false);
+        ui.replying_to.clone().set(None);
         spawn(async move {
-            let result = if mentions.is_empty() {
+            let result = if let Some(reply) = reply {
+                // A reply: rides `send_reply` (Content::Reply on the framed path),
+                // carrying any captured @-mentions exactly like `send_mention`.
+                session
+                    .handle
+                    .send_reply(channel, reply.id, text, mentions, lifetime)
+                    .await
+            } else if mentions.is_empty() {
                 // No mentions survived — the unchanged plain-text path.
                 session
                     .handle
@@ -2839,8 +3018,34 @@ fn Composer(channel: ChannelId) -> Element {
     // the composer on a flip. No banner fires today (every peer is the same version).
     let version_ahead = ui.version_ahead.read().contains(&channel);
 
+    // The active reply draft for THIS channel (a quoted-reply banner above the input).
+    // Reading the signal re-renders the composer when the ↩ affordance sets/clears it;
+    // a draft from another channel is ignored (so a channel switch drops it visually).
+    let replying = ui
+        .replying_to
+        .read()
+        .clone()
+        .filter(|r| r.channel == channel);
+
     rsx! {
         div { class: if syncing { "composer syncing" } else { "composer" },
+            // Quoted-reply banner: "Replying to <author>: <snippet>  ✕". Floated above
+            // the input like the sync pill; ✕ cancels. Never blocks input.
+            if let Some(reply) = replying.clone() {
+                div { class: "composer-reply",
+                    span { class: "composer-reply-label",
+                        "Replying to "
+                        span { class: "composer-reply-author", "{reply.author}" }
+                    }
+                    span { class: "composer-reply-snippet", "{reply.snippet}" }
+                    button {
+                        class: "composer-reply-cancel",
+                        title: "Cancel reply",
+                        onclick: move |_| ui.replying_to.clone().set(None),
+                        "✕"
+                    }
+                }
+            }
             // Cross-version "newer peer — update" banner, floated above the input
             // (anchored by the relative composer). Dismissible; never blocks input.
             if version_ahead {
@@ -2973,10 +3178,13 @@ fn Composer(channel: ChannelId) -> Element {
                         }
                         return;
                     }
-                    // Menu closed: Enter sends; Shift+Enter inserts a newline (default).
+                    // Menu closed: Enter sends; Shift+Enter inserts a newline (default);
+                    // Escape cancels an active reply draft.
                     if e.key() == Key::Enter && !e.modifiers().shift() {
                         e.prevent_default();
                         send.call(());
+                    } else if e.key() == Key::Escape {
+                        ui.replying_to.clone().set(None);
                     }
                 },
             }
@@ -4409,14 +4617,17 @@ fn fold_reactions(
     me: &IdentityId,
     name_of: impl Fn(&IdentityId) -> String,
 ) -> HashMap<MessageId, Vec<ReactionChip>> {
-    // Only chat messages (Text / File / Mention) can be reacted to; a reaction on a
-    // Call / Reaction / missing message folds onto nothing.
+    // Only chat messages (Text / File / Mention / Reply) can be reacted to; a reaction
+    // on a Call / Reaction / Unknown / missing message folds onto nothing.
     let chat_targets: HashSet<&MessageId> = list
         .iter()
         .filter(|m| {
             matches!(
                 m.content,
-                Content::Text(_) | Content::File(_) | Content::Mention { .. }
+                Content::Text(_)
+                    | Content::File(_)
+                    | Content::Mention { .. }
+                    | Content::Reply { .. }
             )
         })
         .map(|m| &m.id)
@@ -4576,6 +4787,30 @@ fn build_feed(
                     .collect();
                 LineBody::Text(text.clone(), targets)
             }
+            // A reply: render the quoted preview of its target above the body. Resolve
+            // the target in the loaded list (None -> ‹message deleted›); the body text
+            // highlights its captured @-mentions exactly like a Content::Mention.
+            Content::Reply {
+                reply_to,
+                text,
+                mentions,
+            } => {
+                mentions_me = mentions.iter().any(|id| id == me);
+                let targets = mentions
+                    .iter()
+                    .map(|id| render::markdown::MentionTarget {
+                        name: name_of(id),
+                        is_me: id == me,
+                    })
+                    .collect();
+                let preview = reply_preview(list, reply_to, name_of);
+                LineBody::Reply {
+                    target: reply_to.clone(),
+                    preview,
+                    text: text.clone(),
+                    mentions: targets,
+                }
+            }
             // A content kind this build does not understand (a future message type,
             // decoded to the placeholder on the cross-version framed path): render a
             // muted "unsupported message" line, still attributed to its author.
@@ -4727,6 +4962,7 @@ mod tests {
                 Content::Text(t) => t.as_str(),
                 Content::File(f) => f.name.as_str(),
                 Content::Mention { text, .. } => text.as_str(),
+                Content::Reply { text, .. } => text.as_str(),
                 Content::Call(_) => "<call>",
                 Content::Reaction(_) => "<reaction>",
                 Content::Unknown { .. } => "<unsupported>",
@@ -5076,5 +5312,74 @@ mod tests {
         let chips = folded.get(&MessageId([1; 32])).expect("chips");
         assert_eq!(chips[0].count, 1);
         assert!(!chips[0].reacted_by_me);
+    }
+
+    /// `content_snippet` collapses interior whitespace/newlines to single spaces and
+    /// labels each content kind for the quoted preview.
+    #[test]
+    fn content_snippet_collapses_and_labels_kinds() {
+        assert_eq!(
+            content_snippet(&Content::Text("  hi\n  there  ".to_string())),
+            "hi there"
+        );
+        assert_eq!(
+            content_snippet(&Content::Mention {
+                text: "yo @bob".to_string(),
+                mentions: vec![],
+            }),
+            "yo @bob"
+        );
+        assert_eq!(
+            content_snippet(&Content::Reply {
+                reply_to: MessageId([1; 32]),
+                text: "nested reply".to_string(),
+                mentions: vec![],
+            }),
+            "nested reply"
+        );
+        let file = FileRef {
+            hash: [0; 32],
+            size: 10,
+            name: "report.pdf".to_string(),
+            mime: "application/pdf".to_string(),
+        };
+        assert_eq!(content_snippet(&Content::File(file)), "📄 report.pdf");
+        assert_eq!(
+            content_snippet(&Content::Call(CallEvent::Join)),
+            "started a call"
+        );
+    }
+
+    /// `truncate_snippet` is char-based (never splits a multi-byte char) and appends an
+    /// ellipsis only when it actually cuts.
+    #[test]
+    fn truncate_snippet_is_char_based() {
+        assert_eq!(truncate_snippet("short", 80), "short");
+        assert_eq!(truncate_snippet("abcdef", 3), "abc…");
+        // Multi-byte chars are counted as chars, not bytes (no panic on a boundary).
+        assert_eq!(truncate_snippet("😀😀😀😀", 2), "😀😀…");
+    }
+
+    /// `reply_preview` resolves a target in the loaded list to (author, snippet), and
+    /// returns `None` (rendered ‹message deleted›) when the target is absent.
+    #[test]
+    fn reply_preview_resolves_target_or_none() {
+        // `msg` authors with IdentityId([0; 32]); name that author "orig".
+        let name_of = |id: &IdentityId| {
+            if id == &IdentityId([0; 32]) {
+                "orig".to_string()
+            } else {
+                "other".to_string()
+            }
+        };
+        let list = vec![msg(1_000, 1, 7, "the original message")];
+
+        // Present target -> author + snippet.
+        let got = reply_preview(&list, &MessageId([7; 32]), name_of).expect("preview");
+        assert_eq!(got.author, "orig");
+        assert_eq!(got.snippet, "the original message");
+
+        // Missing target -> None (renders ‹message deleted›).
+        assert!(reply_preview(&list, &MessageId([99; 32]), name_of).is_none());
     }
 }

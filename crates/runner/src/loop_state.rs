@@ -586,6 +586,35 @@ impl LoopState {
                 };
                 let _ = reply.send(result);
             }
+            Command::SendReply {
+                channel,
+                reply_to,
+                text,
+                mentions,
+                lifetime_ms,
+                reply,
+            } => {
+                let now = now_ms();
+                let result = match engine.send_reply(
+                    &channel,
+                    reply_to,
+                    &text,
+                    mentions,
+                    lifetime_ms,
+                    now,
+                ) {
+                    Ok(step) => {
+                        // Like any send, a reply announces our liveness, so it
+                        // defers the next periodic heartbeat on this channel —
+                        // matching SendText / SendMention.
+                        self.last_self_msg_ms.insert(channel.clone(), now);
+                        self.drain(step).await;
+                        Ok(())
+                    }
+                    Err(e) => Err(RunnerError::Engine(e)),
+                };
+                let _ = reply.send(result);
+            }
             Command::SendFile {
                 channel,
                 file,

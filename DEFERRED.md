@@ -167,6 +167,40 @@ shows a pill (the textarea + Send stay fully usable — a queued send rides the 
 path). The honest limits are folded into item 34 (best-effort vs. rapid re-rekey; unbounded-behind;
 the cleartext-epoch trust boundary).
 
+## Reply to messages (`core-types` / `engine` / `runner` / `harmony-app`)
+
+Shipped (2026-06-19): Signal/Discord-style quoted replies. A new `Content::Reply { reply_to:
+MessageId, text, mentions: Vec<IdentityId> }` wire variant (postcard index 6, appended after
+Unknown=5) — the FIRST production use of the Compat-M2 framed path: as a NEW top-level variant it
+rides `KIND_CHAT_EXT` (`CONTENT_KIND_REPLY`=0, the first entry in the previously-empty
+`decode_framed_content` registry), NOT legacy `KIND_CHAT`, so a pre-Reply peer rebuilds it as the
+`Content::Unknown` "unsupported message" placeholder instead of dropping the frame. `encode_chat_body`
+branches a `Content::Reply` onto the framed path; the receive path is otherwise unchanged (a decoded
+reply flows through `process_live`'s Chat arm, so the content-addressed id, author==MLS-sender binding,
+local echo, store-and-forward, and disappearing-message window all apply for free). `Engine::send_reply`
+/ `RunnerHandle::send_reply` / `Command::SendReply` are the only new send plumbing. App-side: a ↩ hover
+affordance beside the ☺ react button sets a `replying_to` draft (a banner above the composer); the feed
+renders a quoted preview (author + one-line snippet) above the reply text, clickable to jump to the
+target (`scrollIntoView` via `document::eval`, each line carries an `id="msg-<hex>"` anchor); replies
+classify as chat for unread + mentions and can themselves be reacted to.
+
+95. **Jump-to only works if the target is in the LOADED window.** The quoted preview scrolls to
+    `#msg-<hex>` via `getElementById`; if the target message is not currently mounted (above the loaded
+    history, or never synced), the JS is a no-op. There is no "load older around the target" — the feed
+    loads the channel's full in-memory list, so this only bites once windowed/virtualized history lands.
+96. **`‹message deleted›` covers gone AND merely-unsynced targets.** `reply_preview` resolves the
+    target by id in the loaded list; a `None` (expired, auto-deleted, or a target this peer never
+    received — e.g. it predates the reply via the lurker gap, items 3/12) renders the muted, non-clickable
+    `‹message deleted›` form. It cannot distinguish "deleted" from "not yet here", so a reply that arrives
+    before its target (reorder/catch-up) may briefly show the deleted form until the target lands; it does
+    not re-render retroactively without a feed refresh.
+97. **The reply body, like a mention, degrades on the over-cap blob fallback.** An over-cap reply
+    (`> MAX_MESSAGE_CONTENT_BYTES`) falls back to the `message.txt` blob rail (item 7), which carries
+    neither the reply context nor the structured mentions — a rare, accepted edge mirroring the mention
+    fallback. Build-and-run validation only for the webview compose/render/jump (item 16); the pure
+    helpers (`reply_preview` / `content_snippet` / `truncate_snippet`) and the framed encode/decode are
+    unit-tested.
+
 ## User profiles + avatars
 
 19. **DONE** — presence is unsigned/ephemeral, not a signed record (delivered by item 17).

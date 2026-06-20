@@ -232,6 +232,7 @@ fn text_of(ev: &EngineEvent) -> Option<(&harmony_core_types::IdentityId, &str)> 
         EngineEvent::MessageReceived(m) => match &m.content {
             Content::Text(t) => Some((&m.author, t.as_str())),
             Content::Mention { text, .. } => Some((&m.author, text.as_str())),
+            Content::Reply { text, .. } => Some((&m.author, text.as_str())),
             Content::File(_)
             | Content::Call(_)
             | Content::Reaction(_)
@@ -453,6 +454,7 @@ async fn offline_catch_up_capstone() {
                 Content::Text(t) => t.clone(),
                 Content::File(f) => f.name.clone(),
                 Content::Mention { text, .. } => text.clone(),
+                Content::Reply { text, .. } => text.clone(),
                 Content::Call(_) | Content::Reaction(_) | Content::Unknown { .. } => String::new(),
             })
             .collect()
@@ -537,6 +539,7 @@ async fn restart_continuity() {
             Content::Text(t) => t.clone(),
             Content::File(f) => f.name.clone(),
             Content::Mention { text, .. } => text.clone(),
+            Content::Reply { text, .. } => text.clone(),
             Content::Call(_) | Content::Reaction(_) | Content::Unknown { .. } => String::new(),
         })
         .collect();
@@ -657,6 +660,7 @@ async fn reconnect_after_restart_pulls_offline_messages() {
             Content::Text(t) => t.clone(),
             Content::File(f) => f.name.clone(),
             Content::Mention { text, .. } => text.clone(),
+            Content::Reply { text, .. } => text.clone(),
             Content::Call(_) | Content::Reaction(_) | Content::Unknown { .. } => String::new(),
         })
         .collect();
@@ -1164,6 +1168,7 @@ async fn reconnect_member_issues_no_add() {
             Content::Text(t) => t.clone(),
             Content::File(f) => f.name.clone(),
             Content::Mention { text, .. } => text.clone(),
+            Content::Reply { text, .. } => text.clone(),
             Content::Call(_) | Content::Reaction(_) | Content::Unknown { .. } => String::new(),
         })
         .collect();

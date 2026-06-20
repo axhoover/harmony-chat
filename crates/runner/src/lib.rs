@@ -677,6 +677,18 @@ pub(crate) enum Command {
         op: ReactionOp,
         reply: oneshot::Sender<Result<(), RunnerError>>,
     },
+    /// Send a reply: the body `text` (with optional captured @-mentions) quoting the
+    /// `reply_to` target message (a [`Content::Reply`]). Mirrors `SendMention`; rides
+    /// the FRAMED cross-version path so an older peer placeholders it (Compat-M2). The
+    /// `reply` oneshot is the command ack, distinct from the `reply_to` target id.
+    SendReply {
+        channel: ChannelId,
+        reply_to: MessageId,
+        text: String,
+        mentions: Vec<IdentityId>,
+        lifetime_ms: Option<u64>,
+        reply: oneshot::Sender<Result<(), RunnerError>>,
+    },
     /// Send a file attachment: serve the bytes as a blob, then broadcast a
     /// [`Content::File`] message carrying only the [`FileRef`] metadata.
     SendFile {
@@ -1040,6 +1052,30 @@ impl RunnerHandle {
             target,
             emoji,
             op,
+            reply,
+        })
+        .await?
+    }
+
+    /// Send a reply on `channel`: the body `text` (with the EXACT @-mention ids the
+    /// author captured) quoting the `reply_to` target message. Mirrors
+    /// [`Self::send_mention`] (a [`Content::Reply`] on the same chat rail); it rides the
+    /// cross-version FRAMED path so a pre-Reply peer renders an "unsupported message"
+    /// placeholder instead of dropping it.
+    pub async fn send_reply(
+        &self,
+        channel: ChannelId,
+        reply_to: MessageId,
+        text: String,
+        mentions: Vec<IdentityId>,
+        lifetime_ms: Option<u64>,
+    ) -> Result<(), RunnerError> {
+        self.request(|reply| Command::SendReply {
+            channel,
+            reply_to,
+            text,
+            mentions,
+            lifetime_ms,
             reply,
         })
         .await?

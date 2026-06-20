@@ -80,6 +80,19 @@ pub(crate) struct InvitePrompt {
     pub(crate) link: String,
 }
 
+/// The message the composer is currently REPLYING to (a quoted-reply draft). Holds the
+/// target id plus a CACHED author name + one-line snippet so the composer banner renders
+/// without re-resolving the feed, and the `channel` it belongs to so a channel switch
+/// drops a stale draft. `None` = not replying. Cleared on send, on ✕, on Esc, or when
+/// the composer's channel no longer matches.
+#[derive(Clone, PartialEq)]
+pub(crate) struct ReplyTarget {
+    pub(crate) channel: ChannelId,
+    pub(crate) id: MessageId,
+    pub(crate) author: String,
+    pub(crate) snippet: String,
+}
+
 /// The open click-to-view peer profile card. The card RENDERS from the live
 /// `profiles` map (so it updates in place as `ProfileUpdated` / `AvatarUpdated`
 /// arrive); this just holds whose card it is and the transient refresh state.
@@ -182,6 +195,10 @@ pub(crate) struct Ui {
     pub(crate) invite: Signal<Option<InvitePrompt>>,
     /// The open emoji REACT picker popover (M3 reactions), if any.
     pub(crate) react_picker: Signal<Option<ReactPicker>>,
+    /// The message the composer is currently replying to (a quoted-reply draft), if
+    /// any. Set by the ↩ hover affordance on a message; rendered as a banner above the
+    /// composer textarea; cleared on send / ✕ / Esc / channel switch.
+    pub(crate) replying_to: Signal<Option<ReplyTarget>>,
     /// A channel awaiting a leave confirmation, if any (the confirm modal is open).
     pub(crate) leave_confirm: Signal<Option<ChannelId>>,
     /// The channel currently being dragged in the rail to reorder, if any.

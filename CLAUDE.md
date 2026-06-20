@@ -188,11 +188,16 @@ that still binds new work:
   into `crypto`).
 - **`Content` variant indices are FROZEN** — each postcard discriminant is part of the
   content-addressed `MessageId` and of stored rows, so APPEND new variants only, never
-  reorder/renumber (`Text`=0 / `File`=1 / `Call`=2 / `Mention`=3 / `Reaction`=4). The
-  messaging-UX milestones extend `Content` this way (structured @-mentions shipped via
-  `Content::Mention { text, mentions: Vec<IdentityId> }`, captured exactly at compose
-  time; the receive path is unchanged because it rides `AppPayload::Chat(Message)` like
-  any chat — see DEFERRED.md for the trailing-token / rename-desync / no-inbox limits).
+  reorder/renumber (`Text`=0 / `File`=1 / `Call`=2 / `Mention`=3 / `Reaction`=4 /
+  `Unknown`=5 / `Reply`=6). The messaging-UX milestones extend `Content` this way
+  (structured @-mentions shipped via `Content::Mention { text, mentions: Vec<IdentityId> }`,
+  captured exactly at compose time; the receive path is unchanged because it rides
+  `AppPayload::Chat(Message)` like any chat — see DEFERRED.md for the trailing-token /
+  rename-desync / no-inbox limits). `Content::Reply { reply_to, text, mentions }` (=6) is
+  the FIRST production use of the Compat-M2 framed path: as a NEW top-level variant it
+  rides `KIND_CHAT_EXT` (`CONTENT_KIND_REPLY`), NOT legacy `KIND_CHAT`, so a pre-Reply peer
+  renders it as the `Content::Unknown` "unsupported message" placeholder instead of
+  dropping it (see the framed-path bullet below).
 - **The app-frame wire codec is a versioned, kind-tagged, length-delimited ENVELOPE
   (Compat-M1; cross-version contract).** The post-decrypt app-frame plaintext is
   `[APP_PAYLOAD_V2] ‖ postcard(AppEnvelope{ kind: u32, body: Vec<u8> })`, where `body` is
@@ -226,9 +231,12 @@ that still binds new work:
   wire-send it (`EngineError::UnsendableContent`); it is storable so the placeholder persists in
   order. `MessageId` is UNCHANGED — the header carries the real id and the receive path NEVER
   recomputes it, so author==MLS-sender binding and content-addressing still hold. The
-  append-only FRAMED-content registry (`decode_framed_content`) is EMPTY in M2 (machinery ships
-  before any new variant uses it, exactly as M1 shipped its envelope); a future variant adds its
-  `content_kind` arm there AND routes its send through the framed path. **BOUNDARY:** framing is
+  append-only FRAMED-content registry (`decode_framed_content`) was EMPTY through M2; the
+  **reply-to-message** feature is its FIRST entry — `CONTENT_KIND_REPLY`=0 carries
+  `Content::Reply { reply_to, text, mentions }` (=6), routed there by `encode_chat_body` and
+  decoded back by `decode_framed_content` (an undecodable/unknown framed kind still folds to
+  `Content::Unknown`). A future variant adds its own `content_kind` arm there AND routes its
+  send through the framed path, exactly as Reply does. **BOUNDARY:** framing is
   at the TOP-LEVEL `Content` variant only — a new NESTED variant inside an EXISTING legacy
   variant (e.g. `EmojiRef::Custom` inside `Reaction`) makes `postcard(Message)` fail
   all-or-nothing on older peers, so that message DROPS (not placeholder). Add such a feature as a

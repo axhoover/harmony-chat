@@ -1178,6 +1178,38 @@ where
         )
     }
 
+    /// Send a reply ([`Content::Reply`]) on `channel`: the body `text` (with optional
+    /// captured @-mentions) quoting the `reply_to` target. Rides the SAME local-echo +
+    /// store-and-forward path as [`Self::send_mention`], so it inherits the
+    /// content-addressed id, author==MLS-sender binding, and disappearing-message
+    /// window for free.
+    ///
+    /// Unlike the current content set, a reply is a NEW top-level variant, so it rides
+    /// the FRAMED `KIND_CHAT_EXT` wire path (see [`encode_chat_body`]) — a pre-Reply
+    /// peer renders it as a [`Content::Unknown`] placeholder instead of dropping it
+    /// (Compat-M2, DEFERRED.md #93). The receive path is otherwise unchanged: a decoded
+    /// `Content::Reply` flows through [`Self::process_live`]'s Chat arm like any chat.
+    pub fn send_reply(
+        &mut self,
+        channel: &ChannelId,
+        reply_to: MessageId,
+        text: &str,
+        mentions: Vec<IdentityId>,
+        lifetime_ms: Option<u64>,
+        now_ms: u64,
+    ) -> Result<EngineStep, EngineError> {
+        self.send_content(
+            channel,
+            Content::Reply {
+                reply_to,
+                text: text.to_string(),
+                mentions,
+            },
+            lifetime_ms,
+            now_ms,
+        )
+    }
+
     /// Shared send body for any [`Content`]: tick Lamport, build a content-addressed
     /// [`Message`] stamped with `lifetime_ms`, local-echo it into our own log, and
     /// dispatch it (broadcast now, or defer past a pending commit — see
@@ -2874,6 +2906,31 @@ struct WireMessage {
     content_body: Vec<u8>,
 }
 
+/// Append-only registry of FRAMED `content_kind`s carried in a [`WireMessage`]
+/// (`KIND_CHAT_EXT`; Compat-M2, DEFERRED.md #93). APPEND new kinds only — never
+/// reorder/renumber (they ride the wire exactly like the frozen `Content`
+/// discriminants and the outer `KIND_*` registry). A peer that does not recognise a
+/// `content_kind` here decodes the message to a [`Content::Unknown`] placeholder
+/// instead of dropping the frame (see [`decode_framed_content`]).
+///
+/// `CONTENT_KIND_REPLY` is the FIRST entry — the first production use of the framed
+/// path. A [`Content::Reply`] is the new top-level variant that rides it, so a
+/// pre-Reply peer placeholders the message instead of dropping it.
+const CONTENT_KIND_REPLY: u32 = 0;
+
+/// The framed body of a [`Content::Reply`] carried under [`CONTENT_KIND_REPLY`]: the
+/// reply's target id, the body text, and the captured @-mention ids. This is the
+/// length-delimited `WireMessage::content_body`, so a pre-Reply peer that does not know
+/// `CONTENT_KIND_REPLY` walks past it (postcard's `Vec<u8>` length prefix) and rebuilds
+/// the message as a [`Content::Unknown`] placeholder. Mirrors `Content::Reply`'s shape;
+/// append fields to the END only, like any versioned wire struct.
+#[derive(Debug, Serialize, Deserialize)]
+struct ReplyBody {
+    reply_to: MessageId,
+    text: String,
+    mentions: Vec<IdentityId>,
+}
+
 /// On-wire format tag for the app-frame payload encoding. The leading byte is the
 /// HARD version boundary: an unknown byte is a typed error (a peer speaking a
 /// framing we cannot length-parse, so we cannot safely skip within it). Within a
@@ -2906,27 +2963,65 @@ const KIND_VERSION: u32 = 4;
 /// always EMIT V2; the V1 flat form is only READ (see [`decode_payload`]).
 fn encode_payload(payload: &AppPayload) -> Result<Vec<u8>, EngineError> {
     let (kind, body) = match payload {
-        AppPayload::Chat(message) => {
-            // `Content::Unknown` is a DECODE-ONLY placeholder (produced locally when
-            // we meet an unsupported framed content kind); it must NEVER go on the
-            // wire — re-emitting its raw bytes under `KIND_CHAT` would corrupt the
-            // content-addressed id and defeat the placeholder contract.
-            if let Content::Unknown { kind, .. } = &message.content {
-                return Err(EngineError::UnsendableContent(*kind));
-            }
-            (KIND_CHAT, postcard::to_allocvec(message))
-        }
-        AppPayload::Profile(record) => (KIND_PROFILE, postcard::to_allocvec(record)),
-        AppPayload::Presence(beat) => (KIND_PRESENCE, postcard::to_allocvec(beat)),
-        AppPayload::Version(beat) => (KIND_VERSION, postcard::to_allocvec(beat)),
+        AppPayload::Chat(message) => encode_chat_body(message)?,
+        AppPayload::Profile(record) => (KIND_PROFILE, postcard_body(record)?),
+        AppPayload::Presence(beat) => (KIND_PRESENCE, postcard_body(beat)?),
+        AppPayload::Version(beat) => (KIND_VERSION, postcard_body(beat)?),
     };
-    let body = body.map_err(|e| EngineError::Serialization(e.to_string()))?;
     let frame = postcard::to_allocvec(&AppEnvelope { kind, body })
         .map_err(|e| EngineError::Serialization(e.to_string()))?;
     let mut out = Vec::with_capacity(1 + frame.len());
     out.push(APP_PAYLOAD_V2);
     out.extend_from_slice(&frame);
     Ok(out)
+}
+
+/// Encode a chat [`Message`] into its `(wire kind, body)`. The CURRENT content set
+/// (`Text`/`File`/`Call`/`Mention`/`Reaction`) rides the LEGACY `KIND_CHAT` path
+/// (`postcard(Message)`) — UNCHANGED, so M1↔M2 chat has ZERO regression. A NEW
+/// top-level variant rides the FRAMED `KIND_CHAT_EXT` path so an older peer renders a
+/// [`Content::Unknown`] placeholder instead of dropping the frame (Compat-M2,
+/// DEFERRED.md #93). The DECODE-ONLY [`Content::Unknown`] placeholder is refused
+/// outright (re-emitting its raw bytes would corrupt the content-addressed id).
+fn encode_chat_body(message: &Message) -> Result<(u32, Vec<u8>), EngineError> {
+    match &message.content {
+        Content::Unknown { kind, .. } => Err(EngineError::UnsendableContent(*kind)),
+        // A reply is the first variant to ride the framed extension path: frame the
+        // stable header + a length-delimited `ReplyBody` under `CONTENT_KIND_REPLY`.
+        Content::Reply {
+            reply_to,
+            text,
+            mentions,
+        } => {
+            let content_body = postcard_body(&ReplyBody {
+                reply_to: reply_to.clone(),
+                text: text.clone(),
+                mentions: mentions.clone(),
+            })?;
+            let wire = WireMessage {
+                id: message.id.clone(),
+                channel: message.channel.clone(),
+                author: message.author.clone(),
+                time: message.time,
+                lifetime_ms: message.lifetime_ms,
+                content_kind: CONTENT_KIND_REPLY,
+                content_body,
+            };
+            Ok((KIND_CHAT_EXT, postcard_body(&wire)?))
+        }
+        // The legacy content set stays on `KIND_CHAT` (no regression).
+        Content::Text(_)
+        | Content::File(_)
+        | Content::Call(_)
+        | Content::Mention { .. }
+        | Content::Reaction(_) => Ok((KIND_CHAT, postcard_body(message)?)),
+    }
+}
+
+/// Postcard-encode a value into an envelope `body`, mapping a serialization failure to
+/// a typed [`EngineError`].
+fn postcard_body<T: Serialize>(value: &T) -> Result<Vec<u8>, EngineError> {
+    postcard::to_allocvec(value).map_err(|e| EngineError::Serialization(e.to_string()))
 }
 
 /// Inverse of [`encode_payload`]. The return type distinguishes three outcomes so
@@ -3004,14 +3099,23 @@ fn decode_envelope(envelope: &AppEnvelope) -> Result<Option<AppPayload>, EngineE
 /// placeholder, never an error). `content_body` is consumed by value so the
 /// placeholder retains the exact raw bytes (storable, persists in order).
 fn decode_framed_content(content_kind: u32, content_body: Vec<u8>) -> Content {
-    // Kept as a `match` (the append-only registry shape) though it has only the
-    // catch-all in M2 — a FUTURE `content_kind` arm slots in WITHOUT restructuring:
-    //     KIND_CONTENT_POLL => match decode_body::<Poll>(&content_body) {
-    //         Ok(poll) => Content::Poll(poll),
-    //         Err(_) => Content::Unknown { kind: content_kind, raw: content_body },
-    //     },
-    #[allow(clippy::match_single_binding)]
     match content_kind {
+        // A reply: decode the framed `ReplyBody` back into `Content::Reply`. A body
+        // that FAILS to decode (a corrupt/forged frame for the KNOWN kind) ALSO folds
+        // to the placeholder — every undecodable framed content becomes `Unknown`,
+        // never an error.
+        CONTENT_KIND_REPLY => match decode_body::<ReplyBody>(&content_body) {
+            Ok(reply) => Content::Reply {
+                reply_to: reply.reply_to,
+                text: reply.text,
+                mentions: reply.mentions,
+            },
+            Err(_) => Content::Unknown {
+                kind: content_kind,
+                raw: content_body,
+            },
+        },
+        // An unknown framed `content_kind` (a newer peer's variant): the placeholder.
         _ => Content::Unknown {
             kind: content_kind,
             raw: content_body,
@@ -3319,6 +3423,56 @@ mod payload_codec_tests {
                 ),
                 other => panic!("expected Some(Chat), got {other:?}"),
             }
+        }
+    }
+
+    /// A `Content::Reply` is the FIRST top-level variant to ride the FRAMED
+    /// `KIND_CHAT_EXT` path (Compat-M2): `encode_payload` emits it on `KIND_CHAT_EXT`
+    /// (NOT the legacy `KIND_CHAT`) under the inner `CONTENT_KIND_REPLY`, and it
+    /// round-trips back to an identical `Content::Reply` — stable header + reply payload
+    /// intact. This is what makes a pre-Reply peer placeholder it (see
+    /// `framed_unknown_content_decodes_to_placeholder_with_header_intact`) rather than
+    /// drop it.
+    #[test]
+    fn reply_rides_framed_kind_chat_ext_and_round_trips() {
+        let message = Message {
+            content: Content::Reply {
+                reply_to: MessageId([0x22; 32]),
+                text: "agreed @bob".to_string(),
+                mentions: vec![IdentityId([4u8; 32])],
+            },
+            ..sample_message()
+        };
+        let bytes = encode_payload(&AppPayload::Chat(message.clone())).expect("encode");
+        // It rides the framed extension kind, not the legacy chat kind…
+        let envelope: AppEnvelope = postcard::from_bytes(&bytes[1..]).expect("envelope");
+        assert_eq!(
+            envelope.kind, KIND_CHAT_EXT,
+            "a reply rides the framed KIND_CHAT_EXT path, not legacy KIND_CHAT"
+        );
+        // …with the inner framed content kind = CONTENT_KIND_REPLY.
+        let wire: WireMessage = postcard::from_bytes(&envelope.body).expect("wire message");
+        assert_eq!(wire.content_kind, CONTENT_KIND_REPLY);
+        // Round-trips back to an identical reply, header intact (no MessageId recompute).
+        match decode_payload(&bytes).expect("decode") {
+            Some(AppPayload::Chat(m)) => {
+                assert_eq!(m.id, message.id);
+                assert_eq!(m.author, message.author);
+                assert_eq!(m.time, message.time);
+                match m.content {
+                    Content::Reply {
+                        reply_to,
+                        text,
+                        mentions,
+                    } => {
+                        assert_eq!(reply_to, MessageId([0x22; 32]));
+                        assert_eq!(text, "agreed @bob");
+                        assert_eq!(mentions, vec![IdentityId([4u8; 32])]);
+                    }
+                    other => panic!("expected Reply, got {other:?}"),
+                }
+            }
+            other => panic!("expected Some(Chat), got {other:?}"),
         }
     }
 

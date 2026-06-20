@@ -43,11 +43,11 @@ pub(crate) fn select_channel(mut ui: Ui, channel: ChannelId) {
 }
 
 /// Count the UNREAD chat messages in `messages` given a per-channel last-read
-/// watermark: a message counts when its content is CHAT (`Text` / `File` / `Mention` —
-/// NOT a `Call` signal, `Reaction`, or `Unknown` placeholder), it is NOT our own, and
-/// its Lamport LOGICAL clock is strictly ABOVE `last_read_logical` (a tie at `==` is
-/// already read). Pure + deterministic — the backfill path uses it to recompute unread
-/// from the persisted marker on startup, so a badge survives a restart.
+/// watermark: a message counts when its content is CHAT (`Text` / `File` / `Mention` /
+/// `Reply` — NOT a `Call` signal, `Reaction`, or `Unknown` placeholder), it is NOT our
+/// own, and its Lamport LOGICAL clock is strictly ABOVE `last_read_logical` (a tie at
+/// `==` is already read). Pure + deterministic — the backfill path uses it to recompute
+/// unread from the persisted marker on startup, so a badge survives a restart.
 pub(crate) fn unread_after(messages: &[Message], last_read_logical: u64, me: &IdentityId) -> u32 {
     messages
         .iter()
@@ -56,7 +56,10 @@ pub(crate) fn unread_after(messages: &[Message], last_read_logical: u64, me: &Id
                 && m.time.logical > last_read_logical
                 && matches!(
                     m.content,
-                    Content::Text(_) | Content::File(_) | Content::Mention { .. }
+                    Content::Text(_)
+                        | Content::File(_)
+                        | Content::Mention { .. }
+                        | Content::Reply { .. }
                 )
         })
         .count() as u32
