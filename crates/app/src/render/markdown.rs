@@ -24,7 +24,7 @@
 //!   but NEVER inside inline code or a code block (a `:smile:` in code stays
 //!   literal).
 
-use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag};
+use pulldown_cmark::{Alignment, CodeBlockKind, Event, Options, Parser, Tag};
 
 /// An inline (within-a-line) render node.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -54,6 +54,22 @@ pub enum Inline {
     /// underlying notification); `me` is set when the mention targets the local
     /// identity (rendered more prominently).
     Mention { name: String, me: bool },
+    /// A GFM task-list marker (`- [ ]` / `- [x]`), captured as the FIRST inline of
+    /// a list item. The view renders a DISABLED checkbox (checked = the bool);
+    /// chat is display-only, so it never toggles.
+    TaskMarker(bool),
+}
+
+/// Per-column text alignment for a [`Block::Table`]. A view-local mirror of
+/// pulldown-cmark's `Alignment`, so the view layer never depends on the cmark
+/// type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Align {
+    /// Default (no explicit alignment).
+    None,
+    Left,
+    Center,
+    Right,
 }
 
 /// A resolved mention target for the display-time [`split_mentions`] pass: a
@@ -88,6 +104,14 @@ pub enum Block {
     /// A heading. Rendered by the view as BOLD inline text (no large block
     /// heading) to protect chat layout — see milestone notes.
     Heading(Vec<Inline>),
+    /// A GFM table: a header row of cells, then body rows of cells; each cell is
+    /// inline content. `aligns[col]` is the per-column text alignment (shorter than
+    /// or absent for a column ⇒ [`Align::None`]).
+    Table {
+        aligns: Vec<Align>,
+        head: Vec<Vec<Inline>>,
+        rows: Vec<Vec<Vec<Inline>>>,
+    },
 }
 
 /// Transform message text into the render model.
@@ -97,6 +121,8 @@ pub enum Block {
 pub fn render(input: &str) -> Vec<Block> {
     let mut opts = Options::empty();
     opts.insert(Options::ENABLE_STRIKETHROUGH);
+    opts.insert(Options::ENABLE_TABLES);
+    opts.insert(Options::ENABLE_TASKLISTS);
 
     let parser = Parser::new_ext(input, opts);
 
@@ -116,11 +142,14 @@ pub fn render(input: &str) -> Vec<Block> {
             Event::Html(s) | Event::InlineHtml(s) => on_html(&mut stack, &s),
             Event::SoftBreak => push_inline(&mut stack, Inline::SoftBreak),
             Event::HardBreak => push_inline(&mut stack, Inline::HardBreak),
+            // A GFM task-list checkbox: the first inline of its list item. Capture
+            // it so the view can render a disabled (read-only) checkbox.
+            Event::TaskListMarker(checked) => push_inline(&mut stack, Inline::TaskMarker(checked)),
             // Out of scope for this milestone; degrade silently to nothing rather
-            // than render something misleading.
+            // than render something misleading. Footnotes stay deferred (see
+            // DEFERRED.md #18).
             Event::Rule
             | Event::FootnoteReference(_)
-            | Event::TaskListMarker(_)
             | Event::InlineMath(_)
             | Event::DisplayMath(_) => {}
         }
@@ -164,6 +193,19 @@ enum FrameKind {
         href: Option<String>,
     },
     Image,
+    /// A GFM table. `aligns` is captured up front from the `Table` tag; the head
+    /// row and body rows accumulate in the frame's `head` / `rows` fields.
+    Table {
+        aligns: Vec<Align>,
+    },
+    /// The header section of a table: collects cells into the frame's `cells`,
+    /// folded into the parent table's `head` on close.
+    TableHead,
+    /// One body row of a table: collects cells into the frame's `cells`, pushed
+    /// onto the parent table's `rows` on close.
+    TableRow,
+    /// One table cell: an inline container, folded into its parent row's `cells`.
+    TableCell,
 }
 
 /// One in-progress container on the builder stack.
@@ -177,6 +219,13 @@ struct Frame {
     items: Vec<Vec<Block>>,
     /// Verbatim text, for `FrameKind::CodeBlock` and `FrameKind::Image` (alt).
     text: String,
+    /// Cells collected for the current row, for `FrameKind::TableHead` /
+    /// `FrameKind::TableRow`.
+    cells: Vec<Vec<Inline>>,
+    /// The finished header row, for `FrameKind::Table`.
+    head: Vec<Vec<Inline>>,
+    /// Finished body rows, for `FrameKind::Table`.
+    rows: Vec<Vec<Vec<Inline>>>,
 }
 
 impl Frame {
@@ -187,6 +236,9 @@ impl Frame {
             blocks: Vec::new(),
             items: Vec::new(),
             text: String::new(),
+            cells: Vec::new(),
+            head: Vec::new(),
+            rows: Vec::new(),
         }
     }
 
@@ -228,10 +280,27 @@ fn frame_kind_for(tag: &Tag) -> FrameKind {
             href: sanitize_href(dest_url),
         },
         Tag::Image { .. } => FrameKind::Image,
-        // Tables / footnote defs / math / metadata blocks are out of scope and
-        // their options are disabled; if one ever appears, treat it as a neutral
-        // block container so its inner text still survives.
+        Tag::Table(aligns) => FrameKind::Table {
+            aligns: aligns.iter().map(map_alignment).collect(),
+        },
+        Tag::TableHead => FrameKind::TableHead,
+        Tag::TableRow => FrameKind::TableRow,
+        Tag::TableCell => FrameKind::TableCell,
+        // Footnote defs / math / metadata blocks are out of scope and their
+        // options are disabled; if one ever appears, treat it as a neutral block
+        // container so its inner text still survives.
         _ => FrameKind::BlockQuote,
+    }
+}
+
+/// Map pulldown-cmark's `Alignment` to our view-local [`Align`], so the view
+/// never depends on the cmark type.
+fn map_alignment(a: &Alignment) -> Align {
+    match a {
+        Alignment::None => Align::None,
+        Alignment::Left => Align::Left,
+        Alignment::Center => Align::Center,
+        Alignment::Right => Align::Right,
     }
 }
 
@@ -342,6 +411,45 @@ fn close_top(stack: &mut Vec<Frame>) {
                 for block in top.blocks {
                     push_block(parent, block);
                 }
+            }
+        }
+        FrameKind::Table { aligns } => push_block(
+            parent,
+            Block::Table {
+                aligns,
+                head: top.head,
+                rows: top.rows,
+            },
+        ),
+        // A header section's cells become the parent table's head row. If the
+        // parent somehow isn't a table (malformed stream), degrade by spilling the
+        // cell inlines so their text still survives.
+        FrameKind::TableHead => {
+            if matches!(parent.kind, FrameKind::Table { .. }) {
+                parent.head = top.cells;
+            } else {
+                for cell in top.cells {
+                    parent.inlines.extend(cell);
+                }
+            }
+        }
+        // A body row's cells become one row of the parent table.
+        FrameKind::TableRow => {
+            if matches!(parent.kind, FrameKind::Table { .. }) {
+                parent.rows.push(top.cells);
+            } else {
+                for cell in top.cells {
+                    parent.inlines.extend(cell);
+                }
+            }
+        }
+        // A cell's inline content joins its parent row's cells. If the parent isn't
+        // a head/row (malformed), degrade by spilling the inlines.
+        FrameKind::TableCell => {
+            if matches!(parent.kind, FrameKind::TableHead | FrameKind::TableRow) {
+                parent.cells.push(top.inlines);
+            } else {
+                parent.inlines.extend(top.inlines);
             }
         }
         // The document root is never closed via an End event.
@@ -561,6 +669,16 @@ fn apply_mentions_block(block: &mut Block, targets: &[MentionTarget]) {
         Block::List { items, .. } => {
             for item in items {
                 apply_mentions(item, targets);
+            }
+        }
+        Block::Table { head, rows, .. } => {
+            for cell in head {
+                apply_mentions_inlines(cell, targets);
+            }
+            for row in rows {
+                for cell in row {
+                    apply_mentions_inlines(cell, targets);
+                }
             }
         }
     }
@@ -900,6 +1018,8 @@ mod tests {
         let _ = render("`stray backtick");
         let _ = render("> > > nested quote\n>\n> tail");
         let _ = render("- a\n  - b\n    - c\n1. d\n2. e");
+        let _ = render("| a | b |\n|---|---|\n| 1 | 2 |\n| ragged |");
+        let _ = render("- [ ] open\n- [x] done\n- plain");
         let big = "x ".repeat(50_000); // ~100k chars
         let _ = render(&big);
     }
@@ -957,6 +1077,114 @@ mod tests {
                 assert_eq!(items.len(), 2);
             }
             other => panic!("expected an ordered list, got {other:?}"),
+        }
+    }
+
+    // === GFM tables ===
+
+    // A basic GFM table parses to one `Block::Table` with the right header cells,
+    // body rows, and (here default) column alignments.
+    #[test]
+    fn gfm_table_basic() {
+        let blocks = render("| a | b |\n|---|---|\n| 1 | 2 |");
+        assert_eq!(blocks.len(), 1);
+        match blocks.into_iter().next() {
+            Some(Block::Table { aligns, head, rows }) => {
+                assert_eq!(aligns, vec![Align::None, Align::None]);
+                assert_eq!(
+                    head,
+                    vec![
+                        vec![Inline::Text("a".into())],
+                        vec![Inline::Text("b".into())],
+                    ]
+                );
+                assert_eq!(
+                    rows,
+                    vec![vec![
+                        vec![Inline::Text("1".into())],
+                        vec![Inline::Text("2".into())],
+                    ]]
+                );
+            }
+            other => panic!("expected a table, got {other:?}"),
+        }
+    }
+
+    // The `:---` / `:--:` / `---:` delimiter syntax maps to Left / Center / Right.
+    #[test]
+    fn gfm_table_column_alignments() {
+        let blocks = render("| l | c | r |\n|:---|:--:|---:|\n| 1 | 2 | 3 |");
+        match blocks.into_iter().next() {
+            Some(Block::Table { aligns, .. }) => {
+                assert_eq!(aligns, vec![Align::Left, Align::Center, Align::Right]);
+            }
+            other => panic!("expected a table, got {other:?}"),
+        }
+    }
+
+    // Inline formatting inside a cell still parses (a cell is an inline container).
+    #[test]
+    fn gfm_table_cell_inline_formatting() {
+        let blocks = render("| h |\n|---|\n| **b** |");
+        match blocks.into_iter().next() {
+            Some(Block::Table { head, rows, .. }) => {
+                assert_eq!(head, vec![vec![Inline::Text("h".into())]]);
+                assert_eq!(
+                    rows,
+                    vec![vec![vec![Inline::Strong(vec![Inline::Text("b".into())])]]]
+                );
+            }
+            other => panic!("expected a table, got {other:?}"),
+        }
+    }
+
+    // A ragged table (body rows with too many / too few cells) still yields a
+    // `Vec<Block>` WITHOUT panicking; GFM pads/truncates body rows to the header
+    // width, so we assert it stays total rather than pin an exact shape.
+    #[test]
+    fn gfm_table_ragged_degrades_without_panic() {
+        let blocks = render("| a | b |\n|---|---|\n| 1 | 2 | 3 |\n| 4 |");
+        assert!(matches!(blocks.first(), Some(Block::Table { .. })));
+        // A header-only table, a malformed delimiter row, and an empty-ish table
+        // must all be total (no panic, some Vec<Block> out).
+        let _ = render("| a | b |\n|---|---|");
+        let _ = render("| a |\n| - |\n");
+        let _ = render("|||\n|--\n|");
+    }
+
+    // === GFM task lists ===
+
+    // `- [ ] todo` / `- [x] done` parse to list items each carrying a leading
+    // TaskMarker with the right checked bool, followed by the item text.
+    #[test]
+    fn gfm_task_list() {
+        let blocks = render("- [ ] todo\n- [x] done");
+        match blocks.into_iter().next() {
+            Some(Block::List { ordered, items }) => {
+                assert!(!ordered);
+                assert_eq!(items.len(), 2);
+                assert_eq!(task_item(&items[0]), (false, "todo".to_string()));
+                assert_eq!(task_item(&items[1]), (true, "done".to_string()));
+            }
+            other => panic!("expected a task list, got {other:?}"),
+        }
+    }
+
+    /// Pull a `(checked, text)` pair out of a task-list item: its single paragraph
+    /// must lead with a `TaskMarker`, then carry the item text. Robust to whether
+    /// pulldown-cmark keeps a leading space after the marker.
+    fn task_item(item: &[Block]) -> (bool, String) {
+        match item.first() {
+            Some(Block::Paragraph(inlines)) => {
+                let checked = match inlines.first() {
+                    Some(Inline::TaskMarker(c)) => *c,
+                    other => panic!("expected a leading TaskMarker, got {other:?}"),
+                };
+                let mut text = String::new();
+                collect_inline_text(&inlines[1..], &mut text);
+                (checked, text.trim().to_string())
+            }
+            other => panic!("expected a paragraph in the item, got {other:?}"),
         }
     }
 
@@ -1104,6 +1332,14 @@ mod tests {
                 Block::BlockQuote(inner) => count_mentions(inner),
                 Block::List { items, .. } => items.iter().map(|it| count_mentions(it)).sum(),
                 Block::CodeBlock { .. } => 0,
+                Block::Table { head, rows, .. } => {
+                    let h: usize = head.iter().map(|c| in_inlines(c)).sum();
+                    let r: usize = rows
+                        .iter()
+                        .map(|row| row.iter().map(|c| in_inlines(c)).sum::<usize>())
+                        .sum();
+                    h + r
+                }
             })
             .sum()
     }
@@ -1123,6 +1359,16 @@ mod tests {
                         out.push_str(&collect_text(item));
                     }
                 }
+                Block::Table { head, rows, .. } => {
+                    for cell in head {
+                        collect_inline_text(cell, &mut out);
+                    }
+                    for row in rows {
+                        for cell in row {
+                            collect_inline_text(cell, &mut out);
+                        }
+                    }
+                }
             }
         }
         out
@@ -1140,6 +1386,7 @@ mod tests {
                     out.push('@');
                     out.push_str(name);
                 }
+                Inline::TaskMarker(checked) => out.push_str(if *checked { "[x] " } else { "[ ] " }),
                 Inline::SoftBreak | Inline::HardBreak => out.push(' '),
             }
         }

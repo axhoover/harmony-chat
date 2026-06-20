@@ -321,6 +321,12 @@ that still binds new work:
   `Text`/`File`/`Mention`, not-own, logical > marker), and the marker is advanced FORWARD-only when a
   channel is VIEWED (opened, or a message arrives while it is selected). Live in-session increment for
   a non-selected channel is unchanged. See DEFERRED.md #74.
+- **Chat renders markdown DISPLAY-ONLY (app-side, `crates/app/src/render`).** The wire stays
+  plain `Content::Text`; `render::markdown` is a PURE, panic-free transform (text → `Block` tree),
+  mapped to TYPED rsx elements (NEVER an HTML string / `dangerous_inner_html`). It now renders GFM
+  **tables** (`Block::Table { aligns, head, rows }` + per-column `Align`) and read-only **task
+  lists** (`Inline::TaskMarker(bool)` → a disabled checkbox); footnotes stay deferred (#18). Any
+  new markdown feature MUST keep the transform TOTAL and the view element-only.
 - **Flag, don't silently work around,** anything that touches the three hard problems
   above or the invariants below.
 

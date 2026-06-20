@@ -87,9 +87,12 @@ rather than renumbered. Shipped-feature design rationale lives in
 ## Markdown rendering (`harmony-app`, display-only)
 
 18. **Markdown + emoji rendering shipped** as a pure view-time transform (wire stays plain
-    `Content::Text`). Still deferred: tables / tasklists / footnotes (pulldown-cmark options left
-    disabled; such input degrades to readable text), and per-message render-tree memoization if
-    profiling later shows re-parse cost. (Inline images now ride the file-attachment rail.)
+    `Content::Text`). GFM **tables** and read-only **task lists** now render too (display-only:
+    `Options::ENABLE_TABLES` + `ENABLE_TASKLISTS`; a table → `Block::Table { aligns, head, rows }`
+    with per-column `Align`; a `- [ ]`/`- [x]` item leads with an `Inline::TaskMarker(bool)` →
+    a disabled checkbox). Still deferred: **footnotes** (pulldown-cmark option left disabled; such
+    input degrades to readable text), and per-message render-tree memoization if profiling later
+    shows re-parse cost. (Inline images now ride the file-attachment rail.)
 
 ## Structured @-mentions (`harmony-app` / `core-types`, milestone M1 of the messaging-UX phase)
 

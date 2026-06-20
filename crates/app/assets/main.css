@@ -1412,6 +1412,37 @@ select:focus {
   padding-left: 22px;
 }
 
+/* GFM tables (display-only). Compact for chat; scrolls horizontally if too wide
+   rather than blowing out the message column. */
+.md-table-wrap {
+  margin: 4px 0;
+  overflow-x: auto;
+}
+
+.md-table {
+  border-collapse: collapse;
+  font-size: 0.95em;
+}
+
+.md-table th,
+.md-table td {
+  border: 1px solid var(--border, #3a3a42);
+  padding: 3px 8px;
+  text-align: left;
+}
+
+.md-table th {
+  font-weight: 700;
+  background: var(--surface-2, rgba(255, 255, 255, 0.06));
+}
+
+/* Read-only GFM task-list checkbox, shown before the item text. */
+.md-task {
+  margin: 0 6px 0 0;
+  vertical-align: middle;
+  cursor: default;
+}
+
 /* Links: a click-handled span (NOT an <a href>), so the webview never navigates;
    the click opens the system browser. Styled to read as a link. */
 .md-link {

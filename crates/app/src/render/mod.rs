@@ -15,7 +15,7 @@ pub mod markdown;
 
 use dioxus::prelude::*;
 
-use markdown::{Block, Inline, MentionTarget};
+use markdown::{Align, Block, Inline, MentionTarget};
 
 /// Render a message body (plain wire text) as a typed markdown subtree.
 ///
@@ -76,6 +76,54 @@ fn render_block(key: usize, block: &Block) -> Element {
                 }
             }
         },
+        Block::Table { aligns, head, rows } => render_table(key, aligns, head, rows),
+    }
+}
+
+/// Render a [`Block::Table`] as a typed `<table>` (`thead`/`tbody`/`tr`/`th`/`td`),
+/// with per-column text alignment from `aligns`. Elements only — no HTML string.
+fn render_table(
+    key: usize,
+    aligns: &[Align],
+    head: &[Vec<Inline>],
+    rows: &[Vec<Vec<Inline>>],
+) -> Element {
+    rsx! {
+        div { key: "{key}", class: "md-table-wrap",
+            table { class: "md-table",
+                thead {
+                    tr {
+                        for (c, cell) in head.iter().enumerate() {
+                            th { key: "{c}", style: cell_align_style(aligns, c),
+                                { render_inlines(cell) }
+                            }
+                        }
+                    }
+                }
+                tbody {
+                    for (r, row) in rows.iter().enumerate() {
+                        tr { key: "{r}",
+                            for (c, cell) in row.iter().enumerate() {
+                                td { key: "{c}", style: cell_align_style(aligns, c),
+                                    { render_inlines(cell) }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The `text-align` style for column `col`, or empty when the column has no
+/// explicit alignment (or `aligns` is shorter than the table is wide).
+fn cell_align_style(aligns: &[Align], col: usize) -> &'static str {
+    match aligns.get(col) {
+        Some(Align::Left) => "text-align:left",
+        Some(Align::Center) => "text-align:center",
+        Some(Align::Right) => "text-align:right",
+        Some(Align::None) | None => "",
     }
 }
 
@@ -121,6 +169,11 @@ fn render_inline(inline: &Inline) -> Element {
             let class = if *me { "md-mention me" } else { "md-mention" };
             rsx! { span { class: "{class}", "@{name}" } }
         }
+        // A GFM task-list marker: a DISABLED (read-only) checkbox. Chat is
+        // display-only, so it never toggles.
+        Inline::TaskMarker(checked) => rsx! {
+            input { class: "md-task", r#type: "checkbox", checked: *checked, disabled: true }
+        },
         // Render both breaks as a real line break: chat users expect their newlines
         // (typed with Shift+Enter) preserved, not collapsed to a space. `.md-p` is
         // `white-space: pre-wrap`, so a literal newline wraps the line.
