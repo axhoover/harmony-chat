@@ -1908,8 +1908,12 @@ fn ReactPickerOverlay() -> Element {
                                         let Some(session) = ui.session.peek().clone() else {
                                             return;
                                         };
-                                        ui.react_picker.clone().set(None);
                                         let (ch, tgt, glyph) = (ch.clone(), tgt.clone(), glyph.clone());
+                                        // Spawn the send, then close the picker INSIDE the task.
+                                        // Closing it synchronously here would unmount this
+                                        // component and CANCEL the just-spawned task before it
+                                        // runs (the Dioxus scope footgun — see DEFERRED.md #86a),
+                                        // so the reaction never reached the engine.
                                         spawn(async move {
                                             if let Err(e) = session
                                                 .handle
@@ -1918,6 +1922,7 @@ fn ReactPickerOverlay() -> Element {
                                             {
                                                 tracing::warn!("send reaction failed: {e}");
                                             }
+                                            ui.react_picker.clone().set(None);
                                         });
                                     },
                                     "{cand.glyph}"

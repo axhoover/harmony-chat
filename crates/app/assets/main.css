@@ -946,8 +946,8 @@ select:focus {
   background: var(--surface-2);
   color: var(--text-muted);
   cursor: pointer;
-  /* Faintly visible at rest so it's discoverable, fully visible on row hover. */
-  opacity: 0.35;
+  /* Hidden at rest; revealed ONLY while its own message row is hovered. */
+  opacity: 0;
   transition: opacity 0.1s ease;
 }
 
