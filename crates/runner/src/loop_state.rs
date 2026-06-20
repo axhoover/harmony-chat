@@ -814,6 +814,21 @@ impl LoopState {
             Command::ReadBlob { hash, reply } => {
                 let _ = reply.send(self.transport.read_blob(hash).await);
             }
+            Command::ReadBlobRange {
+                hash,
+                offset,
+                len,
+                reply,
+            } => {
+                // Collapse a read error to None (handler 404s), mirroring ReadBlob.
+                let _ = reply.send(
+                    self.transport
+                        .read_blob_range(hash, offset, len)
+                        .await
+                        .ok()
+                        .flatten(),
+                );
+            }
             Command::Profile { identity, reply } => {
                 let _ = reply.send(engine.profile(&identity));
             }

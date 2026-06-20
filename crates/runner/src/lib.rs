@@ -860,6 +860,15 @@ pub(crate) enum Command {
         hash: [u8; 32],
         reply: oneshot::Sender<Option<Vec<u8>>>,
     },
+    /// Read JUST the byte range `[offset, offset + len)` of a LOCAL blob without
+    /// buffering the whole file — the streamed `harmony-file` Range path (#24). The
+    /// range is clamped to the blob; `None` if the blob is not held completely.
+    ReadBlobRange {
+        hash: [u8; 32],
+        offset: u64,
+        len: u64,
+        reply: oneshot::Sender<Option<Vec<u8>>>,
+    },
     /// Read the cached profile for an identity (read-through for the GUI's paint).
     Profile {
         identity: IdentityId,
@@ -1141,6 +1150,25 @@ impl RunnerHandle {
     pub async fn file_bytes(&self, hash: [u8; 32]) -> Result<Option<Vec<u8>>, RunnerError> {
         self.request(|reply| Command::FileBytes { hash, reply })
             .await
+    }
+
+    /// Read JUST the byte range `[offset, offset + len)` of a locally-held blob,
+    /// clamped to the blob's size, WITHOUT loading the whole file — the streamed
+    /// `harmony-file` Range path so a large `<video>` seeks without buffering the
+    /// lot in RAM (#24). `None` if we do not hold the blob (or a read failed).
+    pub async fn read_blob_range(
+        &self,
+        hash: [u8; 32],
+        offset: u64,
+        len: u64,
+    ) -> Result<Option<Vec<u8>>, RunnerError> {
+        self.request(|reply| Command::ReadBlobRange {
+            hash,
+            offset,
+            len,
+            reply,
+        })
+        .await
     }
 
     /// Add a member from their published KeyPackage bytes (host-driven; the

@@ -2843,7 +2843,7 @@ fn FileAttachment(channel: ChannelId, id: MessageId, file: FileRef) -> Element {
         // (DEFERRED.md #38). `have_bytes` still gates it: a true `have_bytes` means the
         // blob is in the local store, so the handler's read will find it.
         if file.is_image() {
-            let src = file_asset::file_src(&hash, &file.mime);
+            let src = file_asset::file_src(&hash, &file.mime, file.size);
             return rsx! {
                 a { class: "file-link", href: "{src}", download: "{file.name}", title: "{file.name}",
                     img { class: "file-image", src: "{src}", alt: "{file.name}" }
@@ -2852,7 +2852,7 @@ fn FileAttachment(channel: ChannelId, id: MessageId, file: FileRef) -> Element {
         }
         if file.is_video() {
             return rsx! {
-                video { class: "file-video", controls: true, src: file_asset::file_src(&hash, &file.mime) }
+                video { class: "file-video", controls: true, src: file_asset::file_src(&hash, &file.mime, file.size) }
             };
         }
         // Non-previewable types: a base64 data-URI download card, still gated so we never

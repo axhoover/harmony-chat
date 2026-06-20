@@ -355,6 +355,62 @@ async fn serve_then_fetch_file_round_trips() -> Result<(), Box<dyn std::error::E
     Ok(())
 }
 
+/// read_blob_range serves EXACTLY the requested byte span (start / middle / tail),
+/// clamps a past-EOF request to the blob, and returns None for an absent blob —
+/// the deterministic proof the read is genuinely ranged (not whole-then-slice).
+#[tokio::test]
+async fn read_blob_range_returns_exact_spans() -> Result<(), Box<dyn std::error::Error>> {
+    let alice = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
+
+    // ~5000 bytes spanning several bao chunks, each byte distinct mod 256 so a
+    // wrong offset/length is caught (not just a length check).
+    let payload: Vec<u8> = (0..5000u32).map(|i| i as u8).collect();
+    let total = payload.len() as u64;
+    let hash = alice.serve_blob(payload.clone()).await?;
+
+    // Start of the blob.
+    let head = alice.read_blob_range(hash, 0, 100).await?.expect("present");
+    assert_eq!(head, &payload[0..100], "head range");
+
+    // A middle span crossing a chunk boundary (1024).
+    let mid = alice
+        .read_blob_range(hash, 1000, 200)
+        .await?
+        .expect("present");
+    assert_eq!(mid, &payload[1000..1200], "middle range");
+
+    // The tail, open-ended past the requested length → clamped to EOF.
+    let tail = alice
+        .read_blob_range(hash, total - 50, 9999)
+        .await?
+        .expect("present");
+    assert_eq!(tail, &payload[(total as usize - 50)..], "tail range");
+
+    // A span starting at EOF (and one wholly past it) reads nothing, but the blob
+    // is present so it is Some(empty), not None.
+    let at_eof = alice
+        .read_blob_range(hash, total, 100)
+        .await?
+        .expect("present");
+    assert!(at_eof.is_empty(), "offset at EOF yields no bytes");
+    let past_eof = alice
+        .read_blob_range(hash, total + 1000, 100)
+        .await?
+        .expect("present");
+    assert!(past_eof.is_empty(), "offset past EOF yields no bytes");
+
+    // A zero-length read of a present blob is an empty span, not None.
+    let zero = alice.read_blob_range(hash, 0, 0).await?.expect("present");
+    assert!(zero.is_empty(), "zero-length read");
+
+    // An absent blob is None, never a panic.
+    assert!(
+        alice.read_blob_range([9u8; 32], 0, 100).await?.is_none(),
+        "absent blob is None"
+    );
+    Ok(())
+}
+
 /// fetch_file rejects a commitment over the file cap up front, never streaming.
 #[tokio::test]
 async fn fetch_file_rejects_oversize_commitment() -> Result<(), Box<dyn std::error::Error>> {

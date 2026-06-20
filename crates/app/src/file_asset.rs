@@ -5,77 +5,69 @@
 //! 16 MiB ([`crate::INLINE_RENDER_MAX_BYTES`]) and bloated the webview. They now render
 //! from a custom `harmony-file` asset protocol: the `<img>`/`<video>` `src` is
 //! [`file_src`] and [`serve`] streams the blob bytes by hash straight from the local
-//! store — no per-render base64, no inline cap, and a `<video>` can issue HTTP `Range`
-//! requests to seek without buffering the whole file. Mirrors the `harmony-screen`
-//! protocol (see [`crate::screen`]).
+//! store — no per-render base64, no inline cap, and a `<video>` issues HTTP `Range`
+//! requests that read ONLY the requested byte span off disk (never the whole file).
+//! Mirrors the `harmony-screen` protocol (see [`crate::screen`]).
 //!
 //! ## Why a path, not a `harmony-file://` scheme
 //! `dioxus-desktop` 0.7's `use_asset_handler` does NOT register a `wry` custom scheme —
 //! every handler is served on the app's own `dioxus://` origin and routed by the FIRST
 //! path segment (see `dioxus_desktop::protocol::desktop_handler`). So the working screen
 //! precedent fetches a root-relative `/harmony-screen/…`, and we do the same:
-//! `/harmony-file/<base64url-mime>/<hex-hash>`. The mime rides the URL (base64url, so it
-//! is always path-safe) because [`harmony_runner::RunnerHandle::file_bytes`] returns only
-//! bytes — the handler needs the declared mime to set `Content-Type`.
+//! `/harmony-file/<base64url-mime>/<size>/<hex-hash>`. The mime rides the URL (base64url,
+//! so it is always path-safe) because the runner returns only bytes — the handler needs
+//! the declared mime to set `Content-Type`. The `size` (the `FileRef` byte length) rides
+//! it too so the handler can resolve a `Range` and build the `206 Content-Range` total
+//! WITHOUT first reading the blob; the store re-clamps every read to the real length.
 //!
-//! ## Threading
+//! ## Threading + ranged reads (DEFERRED.md #24)
 //! The handler runs on the webview thread and CANNOT read a Dioxus `Signal`, so it reads
 //! the blob off-thread: it holds a thread-safe [`RunnerHandle`] populated when a session
-//! unlocks, and on a cache miss spawns a task that calls `file_bytes(hash).await` before
-//! responding (the asset handler runs inside an entered tokio runtime). A small bounded
-//! cache serves a `<video>`'s many `Range` requests for one file from memory.
+//! unlocks, and spawns a task to read the bytes before responding (the asset handler runs
+//! inside an entered tokio runtime). A `Range` request reads ONLY that span via
+//! [`harmony_runner::RunnerHandle::read_blob_range`] (a genuine ranged disk read), so a
+//! seeking `<video>` never buffers the whole file in RAM — there is NO whole-blob cache.
+//! A request with no `Range` (an `<img>`, or a video's rare no-Range probe) reads the
+//! whole blob via `file_bytes`; images are small, and a `<video>` always sends a `Range`.
 //!
 //! The webview streaming itself is build-and-run validated (DEFERRED.md #16): only the
 //! pure URL/`Range`/response math is unit-tested here.
 
-use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
 use dioxus::desktop::{wry, AssetRequest, RequestAsyncResponder};
 use harmony_runner::RunnerHandle;
 
-/// Total bytes the in-handler cache may hold before evicting the oldest file. A
-/// `<video>` issues many `Range` requests for one file; caching the whole blob once (per
-/// hash) serves them all from memory. Bounded so we never pin many large files at once:
-/// ~64 MiB is a couple of typical preview files, well under the 150 MiB send cap. A
-/// single file larger than this is still served (alone), just re-read when next evicted —
-/// a true ranged DISK read is the deeper follow-up (DEFERRED.md #38).
-const FILE_CACHE_BUDGET_BYTES: usize = 64 * 1024 * 1024;
-
 /// Content-Type used when the URL carries no decodable mime (best-effort; the hash is the
 /// load-bearing part). Matches the empty-mime fallback in [`crate::profile::file_data_uri`].
 const DEFAULT_MIME: &str = "application/octet-stream";
 
+/// The most bytes ONE `206` response may carry. A media element's first request is
+/// typically the OPEN-ended `Range: bytes=0-`, which resolves to the whole blob; capping
+/// the served span (and signalling the real `/total`, so the client requests the next
+/// window) keeps a large video bounded to this much RAM per in-flight response instead of
+/// the whole file. 4 MiB is large enough for smooth progressive playback, small enough
+/// that even several concurrent reads stay modest.
+const MAX_RANGE_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
+
 /// Shared, thread-safe state for the `harmony-file` custom asset protocol. Holds the
 /// [`RunnerHandle`] [`serve`] uses to read blob bytes off the webview thread (populated
-/// once a session unlocks via [`Self::set_handle`]), plus a small bounded cache so
-/// repeat/`Range` requests for one file serve from memory. `Clone` shares the one `Arc`;
-/// held by both the root component (to set the handle) and the asset-handler closure.
+/// once a session unlocks via [`Self::set_handle`]). No blob cache: a `Range` request
+/// reads only its span off disk (DEFERRED.md #24), so repeat/seek requests never pin a
+/// whole file in memory. `Clone` shares the one `Arc`; held by both the root component
+/// (to set the handle) and the asset-handler closure.
 #[derive(Clone)]
 pub(crate) struct FileAssets(Arc<Inner>);
 
 struct Inner {
     handle: Mutex<Option<RunnerHandle>>,
-    cache: Mutex<Cache>,
-}
-
-/// A bounded, recency-ordered cache of whole blobs (front = oldest). Bytes are
-/// `Arc`-shared so a lookup is a cheap refcount bump; the response copies only the
-/// requested range out.
-struct Cache {
-    entries: VecDeque<([u8; 32], Arc<Vec<u8>>)>,
-    total: usize,
 }
 
 impl FileAssets {
     pub(crate) fn new() -> Self {
         Self(Arc::new(Inner {
             handle: Mutex::new(None),
-            cache: Mutex::new(Cache {
-                entries: VecDeque::new(),
-                total: 0,
-            }),
         }))
     }
 
@@ -93,49 +85,29 @@ impl FileAssets {
             .unwrap_or_else(|p| p.into_inner())
             .clone()
     }
-
-    /// Cached bytes for `hash`, if present (refreshing recency to the back).
-    fn cache_get(&self, hash: &[u8; 32]) -> Option<Arc<Vec<u8>>> {
-        let mut c = self.0.cache.lock().unwrap_or_else(|p| p.into_inner());
-        let pos = c.entries.iter().position(|(h, _)| h == hash)?;
-        let entry = c.entries.remove(pos)?;
-        let bytes = Arc::clone(&entry.1);
-        c.entries.push_back(entry);
-        Some(bytes)
-    }
-
-    /// Insert bytes for `hash`, evicting the oldest entries past the size budget. Keeps
-    /// at least one entry so a single over-budget file is still served. Never panics.
-    fn cache_put(&self, hash: [u8; 32], bytes: Arc<Vec<u8>>) {
-        let mut c = self.0.cache.lock().unwrap_or_else(|p| p.into_inner());
-        // Replace any existing entry for the same hash (avoid double-counting its size).
-        if let Some(pos) = c.entries.iter().position(|(h, _)| *h == hash) {
-            if let Some(old) = c.entries.remove(pos) {
-                c.total = c.total.saturating_sub(old.1.len());
-            }
-        }
-        c.total = c.total.saturating_add(bytes.len());
-        c.entries.push_back((hash, bytes));
-        while c.total > FILE_CACHE_BUDGET_BYTES && c.entries.len() > 1 {
-            if let Some(old) = c.entries.pop_front() {
-                c.total = c.total.saturating_sub(old.1.len());
-            }
-        }
-    }
 }
 
 /// The `<img>`/`<video>` `src` that streams a blob by hash over the `harmony-file` asset
 /// protocol: a root-relative path on the app origin (see module docs). The declared
-/// `mime` rides the path base64url-encoded so it is always path-safe.
-pub(crate) fn file_src(hash: &[u8; 32], mime: &str) -> String {
-    format!("/harmony-file/{}/{}", encode_mime(mime), hash_to_hex(hash))
+/// `mime` rides the path base64url-encoded so it is always path-safe, and `size` (the
+/// `FileRef` byte length) rides it so the handler can resolve a `Range` / `Content-Range`
+/// total without reading the blob first.
+pub(crate) fn file_src(hash: &[u8; 32], mime: &str, size: u64) -> String {
+    format!(
+        "/harmony-file/{}/{}/{}",
+        encode_mime(mime),
+        size,
+        hash_to_hex(hash)
+    )
 }
 
-/// Serve a `/harmony-file/<b64-mime>/<hex>` request from the blob store — the
-/// custom-protocol handler body. Parses the hash + an optional `Range`, then responds
-/// 200 (full) or 206 (partial), reading the blob off the webview thread via the runner.
-/// Never panics: a bad hash → 400, no session / unknown blob → 404, and a (practically
-/// impossible) response-builder error simply drops the responder.
+/// Serve a `/harmony-file/<b64-mime>/<size>/<hex>` request from the blob store — the
+/// custom-protocol handler body. Parses the hash, mime + size, and an optional `Range`,
+/// then responds 206 (a ranged read of JUST that span) or 200 (a whole-blob read when no
+/// `Range` is sent), reading the bytes off the webview thread via the runner. A `Range`
+/// request NEVER buffers the whole file (DEFERRED.md #24). Never panics: a bad hash → 400,
+/// no session / unknown blob → 404, and a (practically impossible) builder error simply
+/// drops the responder.
 pub(crate) fn serve(assets: &FileAssets, request: &AssetRequest, responder: RequestAsyncResponder) {
     let path = request.uri().path();
     let Some(hash) = hash_from_path(path) else {
@@ -143,32 +115,54 @@ pub(crate) fn serve(assets: &FileAssets, request: &AssetRequest, responder: Requ
         return;
     };
     let mime = mime_from_path(path);
-    let range = request
+    let total = size_from_path(path);
+    let range_header = request
         .headers()
         .get(wry::http::header::RANGE)
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
 
-    // Cache hit: respond inline, no runner round-trip / spawn.
-    if let Some(bytes) = assets.cache_get(&hash) {
-        respond_bytes(responder, bytes.as_slice(), range.as_deref(), &mime);
-        return;
-    }
-
-    // Cache miss: need the live session's handle to read the blob.
     let Some(handle) = assets.handle() else {
         respond_status(responder, 404);
         return;
     };
-    let assets = assets.clone();
+
+    // Resolve a single satisfiable byte range against the URL-declared total (the
+    // FileRef size). A `<video>` always sends a `Range`, so it lands here and reads ONLY
+    // the requested span; a missing/malformed `Range` (or an unknown total) falls through
+    // to a full read. The store re-clamps every read to the real blob length.
+    let ranged = total.and_then(|t| parse_range(range_header.as_deref(), t).map(|r| (r, t)));
+
     tokio::spawn(async move {
-        match handle.file_bytes(hash).await {
-            Ok(Some(bytes)) => {
-                let bytes = Arc::new(bytes);
-                assets.cache_put(hash, Arc::clone(&bytes));
-                respond_bytes(responder, bytes.as_slice(), range.as_deref(), &mime);
+        match ranged {
+            // Ranged read: only `[start, start + len)` is pulled off disk and held in
+            // RAM, capped so an open-ended `bytes=0-` streams a window instead of whole.
+            Some((r, total)) => {
+                let len = (r.end - r.start + 1).min(MAX_RANGE_CHUNK_BYTES);
+                match handle.read_blob_range(hash, r.start, len).await {
+                    Ok(Some(bytes)) if !bytes.is_empty() => {
+                        match build_partial(bytes, r.start, total, &mime) {
+                            Some(resp) => responder.respond(resp),
+                            None => respond_status(responder, 404),
+                        }
+                    }
+                    // Present, but a range satisfiable against the declared total read
+                    // nothing — only under a size mismatch; treat as unsatisfiable.
+                    Ok(Some(_)) => respond_status(responder, 416),
+                    // Absent blob or read error.
+                    _ => respond_status(responder, 404),
+                }
             }
-            _ => respond_status(responder, 404),
+            // No `Range`: a full read. Images are small; a `<video>` always sends a Range
+            // so it never lands here and never buffers whole.
+            None => match handle.file_bytes(hash).await {
+                Ok(Some(bytes)) => {
+                    if let Some(resp) = build_full(&bytes, &mime) {
+                        responder.respond(resp);
+                    }
+                }
+                _ => respond_status(responder, 404),
+            },
         }
     });
 }
@@ -225,18 +219,6 @@ fn parse_range(header: Option<&str>, total: u64) -> Option<ByteRange> {
     Some(ByteRange { start, end })
 }
 
-/// Build + send a 200 (full) or 206 (partial) response carrying (a slice of) `bytes`,
-/// with the `Range`/`Content-*` headers a `<video>` needs to seek.
-fn respond_bytes(responder: RequestAsyncResponder, bytes: &[u8], range: Option<&str>, mime: &str) {
-    let resp = match parse_range(range, bytes.len() as u64) {
-        Some(r) => build_partial(bytes, &r, mime),
-        None => build_full(bytes, mime),
-    };
-    if let Some(resp) = resp {
-        responder.respond(resp);
-    }
-}
-
 /// A full-body `200 OK`. `None` only on a (practically impossible) builder error.
 fn build_full(bytes: &[u8], mime: &str) -> Option<wry::http::Response<Vec<u8>>> {
     wry::http::Response::builder()
@@ -248,23 +230,27 @@ fn build_full(bytes: &[u8], mime: &str) -> Option<wry::http::Response<Vec<u8>>> 
         .ok()
 }
 
-/// A `206 Partial Content` carrying `bytes[start..=end]`, with `Content-Range`. Falls
-/// back to `None` if the (already-clamped) range cannot index the slice.
-fn build_partial(bytes: &[u8], r: &ByteRange, mime: &str) -> Option<wry::http::Response<Vec<u8>>> {
-    let total = bytes.len() as u64;
-    let start = usize::try_from(r.start).ok()?;
-    let end = usize::try_from(r.end).ok()?;
-    let slice = bytes.get(start..=end)?.to_vec();
+/// A `206 Partial Content` whose body is the ALREADY-ranged `bytes` for
+/// `[start, start + bytes.len())` of a `total`-byte blob. `bytes` come straight from a
+/// ranged disk read (never the whole blob), so the body is moved in as-is and the range
+/// `end` is derived from its length — keeping `Content-Range` / `Content-Length` exactly
+/// consistent with the body even if the declared total ever disagreed with the real one.
+/// `None` only on an empty body or a (practically impossible) builder error.
+fn build_partial(
+    bytes: Vec<u8>,
+    start: u64,
+    total: u64,
+    mime: &str,
+) -> Option<wry::http::Response<Vec<u8>>> {
+    let len = bytes.len() as u64;
+    let end = start.checked_add(len)?.checked_sub(1)?;
     wry::http::Response::builder()
         .status(206)
         .header("Content-Type", mime)
         .header("Accept-Ranges", "bytes")
-        .header(
-            "Content-Range",
-            format!("bytes {}-{}/{}", r.start, r.end, total),
-        )
-        .header("Content-Length", slice.len().to_string())
-        .body(slice)
+        .header("Content-Range", format!("bytes {start}-{end}/{total}"))
+        .header("Content-Length", len.to_string())
+        .body(bytes)
         .ok()
 }
 
@@ -278,24 +264,42 @@ fn respond_status(responder: RequestAsyncResponder, status: u16) {
     }
 }
 
+/// The non-empty path segments of a `harmony-file` request, in order. A well-formed
+/// request is `["harmony-file", <b64-mime>, <size>, <hex-hash>]`; tolerant of a trailing
+/// slash (empties are dropped).
+fn segments(path: &str) -> Vec<&str> {
+    path.split('/').filter(|s| !s.is_empty()).collect()
+}
+
 /// Parse the 32-byte blob hash from a `harmony-file` request path: the LAST non-empty
 /// path segment, decoded as exactly 64 hex chars. `None` for anything else (→ a 400,
 /// never a panic).
 fn hash_from_path(path: &str) -> Option<[u8; 32]> {
-    let seg = path.split('/').rfind(|s| !s.is_empty())?;
-    hash_from_hex(seg)
+    hash_from_hex(segments(path).last()?)
 }
 
-/// Decode the file mime carried in the path: the SECOND-to-last non-empty segment,
-/// base64url(no-pad)-encoded so it is always path-safe. Falls back to [`DEFAULT_MIME`] on
-/// a missing/garbled segment (Content-Type is best-effort).
-fn mime_from_path(path: &str) -> String {
-    let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+/// Parse the declared blob byte length carried in the path: the SECOND-to-last non-empty
+/// segment (before the hash). `None` if missing/garbled — the handler then serves a full
+/// read rather than a ranged one.
+fn size_from_path(path: &str) -> Option<u64> {
+    let segs = segments(path);
     let n = segs.len();
     if n < 2 {
+        return None;
+    }
+    segs[n - 2].parse::<u64>().ok()
+}
+
+/// Decode the file mime carried in the path: the THIRD-to-last non-empty segment (before
+/// `<size>/<hash>`), base64url(no-pad)-encoded so it is always path-safe. Falls back to
+/// [`DEFAULT_MIME`] on a missing/garbled segment (Content-Type is best-effort).
+fn mime_from_path(path: &str) -> String {
+    let segs = segments(path);
+    let n = segs.len();
+    if n < 3 {
         return DEFAULT_MIME.to_string();
     }
-    decode_mime(segs[n - 2]).unwrap_or_else(|| DEFAULT_MIME.to_string())
+    decode_mime(segs[n - 3]).unwrap_or_else(|| DEFAULT_MIME.to_string())
 }
 
 /// base64url(no-pad)-encode a mime for a path segment. Empty mime encodes the default so
@@ -426,9 +430,11 @@ mod tests {
 
     #[test]
     fn partial_response_has_correct_range_math() {
-        let body: Vec<u8> = (0..=255u16).map(|b| b as u8).collect(); // 256 bytes
-        let r = parse_range(Some("bytes=10-19"), body.len() as u64).expect("range");
-        let resp = build_partial(&body, &r, "video/mp4").expect("response");
+        // The handler passes the EXACT ranged bytes (already read for the span); the
+        // builder derives `end` + Content-Length from the body length, against the
+        // declared total. Mirror a range of 10-19 over a 256-byte blob.
+        let body: Vec<u8> = (10u8..=19).collect();
+        let resp = build_partial(body.clone(), 10, 256, "video/mp4").expect("response");
         assert_eq!(resp.status().as_u16(), 206);
         assert_eq!(
             resp.headers()
@@ -448,7 +454,7 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some("bytes")
         );
-        assert_eq!(resp.body(), &(10u8..=19).collect::<Vec<u8>>());
+        assert_eq!(resp.body(), &body);
     }
 
     #[test]
@@ -494,64 +500,50 @@ mod tests {
     }
 
     #[test]
-    fn url_round_trips_hash_and_mime() {
+    fn url_round_trips_hash_mime_and_size() {
         let hash = [0xabu8; 32];
-        let src = file_src(&hash, "video/mp4");
+        let src = file_src(&hash, "video/mp4", 123_456);
         assert!(src.starts_with("/harmony-file/"));
         assert_eq!(hash_from_path(&src), Some(hash));
         assert_eq!(mime_from_path(&src), "video/mp4");
+        assert_eq!(size_from_path(&src), Some(123_456));
     }
 
     #[test]
     fn url_handles_plus_in_mime() {
         let hash = [1u8; 32];
-        let src = file_src(&hash, "image/svg+xml");
+        let src = file_src(&hash, "image/svg+xml", 42);
         assert_eq!(hash_from_path(&src), Some(hash));
         assert_eq!(mime_from_path(&src), "image/svg+xml");
+        assert_eq!(size_from_path(&src), Some(42));
     }
 
     #[test]
     fn empty_mime_falls_back_to_default() {
         let hash = [2u8; 32];
-        let src = file_src(&hash, "");
+        let src = file_src(&hash, "", 7);
         assert_eq!(hash_from_path(&src), Some(hash));
         assert_eq!(mime_from_path(&src), DEFAULT_MIME);
+        assert_eq!(size_from_path(&src), Some(7));
     }
 
     #[test]
     fn path_parse_tolerates_trailing_slash() {
         let hash = [3u8; 32];
-        let src = format!("{}/", file_src(&hash, "image/png"));
+        let src = format!("{}/", file_src(&hash, "image/png", 99));
         assert_eq!(hash_from_path(&src), Some(hash));
         assert_eq!(mime_from_path(&src), "image/png");
+        assert_eq!(size_from_path(&src), Some(99));
     }
 
     #[test]
     fn bad_path_yields_no_hash() {
         assert_eq!(hash_from_path("/harmony-file/"), None);
         assert_eq!(hash_from_path("/harmony-file/notahash"), None);
+        // Too few segments / a non-numeric size: mime defaults and size is unknown
+        // (the handler then serves a full read instead of a ranged one).
         assert_eq!(mime_from_path("/harmony-file/deadbeef"), DEFAULT_MIME);
-    }
-
-    #[test]
-    fn cache_evicts_past_budget_but_keeps_one() {
-        let assets = FileAssets::new();
-        let big = Arc::new(vec![0u8; FILE_CACHE_BUDGET_BYTES + 10]);
-        assets.cache_put([1u8; 32], Arc::clone(&big));
-        // A single over-budget file is kept (we never evict the last entry).
-        assert!(assets.cache_get(&[1u8; 32]).is_some());
-        // Adding a second file evicts the oldest to get back under budget.
-        assets.cache_put([2u8; 32], Arc::new(vec![0u8; 16]));
-        assert!(assets.cache_get(&[1u8; 32]).is_none());
-        assert!(assets.cache_get(&[2u8; 32]).is_some());
-    }
-
-    #[test]
-    fn cache_replaces_same_hash_without_double_counting() {
-        let assets = FileAssets::new();
-        assets.cache_put([9u8; 32], Arc::new(vec![0u8; 100]));
-        assets.cache_put([9u8; 32], Arc::new(vec![0u8; 200]));
-        let got = assets.cache_get(&[9u8; 32]).expect("present");
-        assert_eq!(got.len(), 200);
+        assert_eq!(size_from_path("/harmony-file/deadbeef"), None);
+        assert_eq!(size_from_path("/harmony-file/notanumber/abc"), None);
     }
 }

@@ -220,8 +220,15 @@ classify as chat for unread + mentions and can themselves be reacted to.
     fetches, no quota on distinct cached avatars, no backpressure on `set_profile` spam. Costs only
     local resources today; revisit under adversarial load.
 24. **File-transfer progress + streaming.** The blob rail (durable `FsStore`, `FileRef` wire type,
-    GC) shipped; still missing: progress reporting and a streaming path so a large file needn't
-    buffer fully in memory (transport `get_bytes` + the GUI both hold the whole file).
+    GC) shipped, and the inline-render SERVE path now STREAMS via genuine ranged disk reads: the
+    `harmony-file` handler answers a `Range` request through `read_blob_range` (transport
+    `export_ranges` reading ONLY the covering bao chunks, bridged by runner `Command::ReadBlobRange`)
+    and caps each `206` to a 4 MiB window, so a large `<video>` previews/seeks WITHOUT buffering the
+    whole file — the 300 MiB-in-RAM render cost (the whole-blob handler cache, now deleted) is gone
+    (see #38). STILL missing / still whole-reading (separate from the streamed render path):
+    progress reporting; the save-to-disk path (`save_file_to_disk`) still `file_bytes`-reads the whole
+    blob before writing (rfd takes one buffer); and the receive-time availability map (`ui.file_bytes`,
+    backing the `have_bytes` gate + the non-previewable data-URI download card) still holds whole bytes.
 
 ## Profile UI
 
@@ -306,13 +313,17 @@ classify as chat for unread + mentions and can themselves be reacted to.
     fetching a file whose author is offline from a third peer (fetched blobs aren't re-served). Same
     identity↔endpoint gap as items 14/17.
 38. **DONE** — inline image/video render via the `harmony-file` custom asset protocol (app side,
-    `crates/app/src/file_asset.rs`): the `<img>`/`<video>` `src` is `/harmony-file/<b64-mime>/<hex>`
-    and the handler streams the blob bytes by hash from the local store with HTTP `Range` support
-    (200/206), removing both the per-render base64 `data:` clone AND the 16 MiB inline cap for
-    image/video, and letting large video stream/seek. Non-previewable types keep the gated data-URI
-    download card; avatars still use data URIs (tiny). Limits: v1 caches the whole file once per hash
-    (bounded ~64 MiB, evict-oldest) rather than a true ranged DISK read (follow-up if a single file
-    exceeds the budget — it is still served, just re-read when evicted); the runner-handle wiring,
+    `crates/app/src/file_asset.rs`): the `<img>`/`<video>` `src` is
+    `/harmony-file/<b64-mime>/<size>/<hex>` and the handler streams the blob bytes by hash from the
+    local store with HTTP `Range` support (200/206), removing both the per-render base64 `data:` clone
+    AND the 16 MiB inline cap for image/video, and letting large video stream/seek. Non-previewable
+    types keep the gated data-URI download card; avatars still use data URIs (tiny). The handler now
+    does a TRUE ranged DISK read (#24): a `Range` request reads only its span via `read_blob_range`
+    (no whole-blob handler cache — the old bounded ~64 MiB whole-file cache was removed), and each
+    `206` is capped to a 4 MiB streaming window so an open-ended `bytes=0-` from a media element never
+    pulls the whole file into one response. The `size` segment (the `FileRef` byte length) rides the
+    URL so the handler resolves the `Range`/`Content-Range` total without reading the blob first; a
+    no-`Range` request (an `<img>`) still reads whole (images are small). The runner-handle wiring,
     image preview, and large-video stream/seek are human build-and-run verified (DEFERRED.md #16,
     webview runtime). Mirrors the `harmony-screen` protocol. URL is a path (not a `harmony-file://`
     scheme) because dioxus 0.7's `use_asset_handler` routes by first path segment on the `dioxus://`

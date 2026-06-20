@@ -373,9 +373,11 @@ MUST preserve:
   = BLAKE3 hash + size + mime) travel on the wire; bytes move solely via explicit on-demand
   iroh-blobs fetch. Inline image/video render in the GUI via the `harmony-file` custom asset
   protocol (`crates/app/src/file_asset.rs`) — bytes streamed by hash from the local blob store,
-  HTTP `Range`-capable, alongside `harmony-screen`; avatars + other file types still render as
-  self-contained `data:` URIs. Any path that puts avatar/file bytes on the propagation path
-  (gossip, store-and-forward, a record) is a bug.
+  HTTP `Range`-capable, alongside `harmony-screen`; a `Range` request reads ONLY that span off
+  disk (transport `read_blob_range` → iroh-blobs `export_ranges`, runner `Command::ReadBlobRange`),
+  capped per `206` to a 4 MiB window, so a large `<video>` seeks without buffering the whole file
+  (#24); avatars + other file types still render as self-contained `data:` URIs. Any path that puts
+  avatar/file bytes on the propagation path (gossip, store-and-forward, a record) is a bug.
 - **Sans-io cores stay pure** (see Coding standards). `crypto` surfaces commit conflicts; it
   never guesses an order — `relay` resolves them deterministically by hash.
 - **N-party voice mixes on PLAYBACK, in the SHELL.** Capture/send was already N-ready (one mic

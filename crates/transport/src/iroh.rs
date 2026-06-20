@@ -15,6 +15,7 @@ use iroh::address_lookup::MemoryLookup;
 use iroh::endpoint::presets;
 use iroh::protocol::Router;
 use iroh::{Endpoint, RelayMode, SecretKey};
+use iroh_blobs::api::proto::BlobStatus;
 use iroh_blobs::api::Store;
 use iroh_blobs::store::fs::options::Options;
 use iroh_blobs::store::fs::FsStore;
@@ -687,6 +688,10 @@ impl IrohTransport {
 
     /// Read a blob's bytes from the LOCAL store (an avatar/file we serve or have
     /// fetched), or `None` if we do not hold it. Does not touch the network.
+    ///
+    /// Reads the WHOLE blob into memory — fine for avatars and small files; for a
+    /// large file served over HTTP `Range` use [`Self::read_blob_range`] so a seek
+    /// does not buffer the entire file.
     pub async fn read_blob(&self, hash: [u8; 32]) -> Option<Vec<u8>> {
         self.blobs
             .blobs()
@@ -694,6 +699,53 @@ impl IrohTransport {
             .await
             .ok()
             .map(|bytes| bytes.to_vec())
+    }
+
+    /// Read JUST the byte range `[offset, offset + len)` of a LOCAL blob WITHOUT
+    /// loading the whole blob into memory — the streaming read behind the
+    /// `harmony-file` asset protocol (DEFERRED.md #24/#38).
+    ///
+    /// The range is clamped to the blob's size: an `offset` at or past EOF yields
+    /// an empty `Vec`, and an over-long `len` is trimmed to the end of the blob.
+    /// Returns `None` if we do not hold the blob COMPLETELY (absent, or only a
+    /// partial sync); a read failure surfaces as a typed [`TransportError::Blob`],
+    /// never a panic.
+    ///
+    /// Unlike [`Self::read_blob`] / `get_bytes` (which buffer the entire blob),
+    /// this reads only the bao chunks covering the requested span off disk
+    /// (`iroh_blobs` `export_ranges`, bao-verified as it goes), so a seeking
+    /// `<video>` issuing many small `Range` requests never holds the whole file in
+    /// RAM. The size + presence come from a metadata lookup (no blob bytes read).
+    pub async fn read_blob_range(
+        &self,
+        hash: [u8; 32],
+        offset: u64,
+        len: u64,
+    ) -> Result<Option<Vec<u8>>, TransportError> {
+        let hash = Hash::from(hash);
+        // Resolve size + presence from metadata only. Only a COMPLETE blob is
+        // locally readable; absent or partially-synced → None (the caller 404s).
+        let size = match self.blobs.blobs().status(hash).await {
+            Ok(BlobStatus::Complete { size }) => size,
+            Ok(_) => return Ok(None),
+            Err(e) => return Err(TransportError::Blob(e.to_string())),
+        };
+        // Clamp [offset, offset + len) to the blob; nothing exists past EOF.
+        if len == 0 || offset >= size {
+            return Ok(Some(Vec::new()));
+        }
+        let end = offset.saturating_add(len).min(size);
+        // `export_ranges` reads ONLY the chunks covering [offset, end) (rounded out
+        // to the bao chunk boundary) and `concatenate` clips that back to the exact
+        // requested span — a genuine ranged disk read, not whole-then-slice.
+        let bytes = self
+            .blobs
+            .blobs()
+            .export_ranges(hash, offset..end)
+            .concatenate()
+            .await
+            .map_err(|e| TransportError::Blob(e.to_string()))?;
+        Ok(Some(bytes))
     }
 
     // === Profile-record pull (out-of-channel, by IdentityId) ===
