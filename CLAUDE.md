@@ -376,8 +376,10 @@ MUST preserve:
   HTTP `Range`-capable, alongside `harmony-screen`; a `Range` request reads ONLY that span off
   disk (transport `read_blob_range` → iroh-blobs `export_ranges`, runner `Command::ReadBlobRange`),
   capped per `206` to a 4 MiB window, so a large `<video>` seeks without buffering the whole file
-  (#24); avatars + other file types still render as self-contained `data:` URIs. Any path that puts
-  avatar/file bytes on the propagation path (gossip, store-and-forward, a record) is a bug.
+  (#24); avatars + other file types still render as self-contained `data:` URIs. The native **Save…**
+  path streams the SAME way — `save_file_to_disk` reads the blob in `SAVE_CHUNK_BYTES` (4 MiB) steps
+  (`read_blob_range` → incremental `write_all`), never buffering the whole file (#24). Any path that
+  puts avatar/file bytes on the propagation path (gossip, store-and-forward, a record) is a bug.
 - **Sans-io cores stay pure** (see Coding standards). `crypto` surfaces commit conflicts; it
   never guesses an order — `relay` resolves them deterministically by hash.
 - **N-party voice mixes on PLAYBACK, in the SHELL.** Capture/send was already N-ready (one mic

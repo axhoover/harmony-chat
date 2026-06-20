@@ -2789,21 +2789,48 @@ fn MsgLine(
 /// the `harmony-file` protocol (DEFERRED.md #38), so large media previews regardless.
 const INLINE_RENDER_MAX_BYTES: u64 = 16 * 1024 * 1024;
 
-/// Save a held file's bytes to a user-chosen path via the native save dialog. Reads
-/// the bytes from the runner (NOT a data URI), so it scales to large files; result
-/// surfaces as a notice toast.
-fn save_file_to_disk(ui: Ui, hash: [u8; 32], name: String) {
+/// Bytes read+written per step when streaming a held file to disk via the native
+/// Save dialog. Matches the `harmony-file` Range window (#24): large enough to keep
+/// disk throughput up, small enough that a multi-hundred-MiB save never holds the
+/// whole file in RAM.
+const SAVE_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Plan a streamed save as the sequence of `(offset, len)` byte ranges that tile
+/// `[0, size)` in `chunk`-sized steps, the last range carrying the remainder.
+///
+/// Pure + total: `size == 0` (or a degenerate `chunk == 0`) yields an empty plan;
+/// `size < chunk` yields a single `(0, size)` range. The ranges are contiguous and
+/// non-overlapping, and their `len`s sum exactly to `size`, so the save loop reads
+/// each with `read_blob_range` and writes it incrementally — never buffering the
+/// whole blob (#24).
+fn save_chunks(size: u64, chunk: u64) -> Vec<(u64, u64)> {
+    if chunk == 0 {
+        return Vec::new();
+    }
+    let mut plan = Vec::new();
+    let mut offset = 0u64;
+    while offset < size {
+        let len = chunk.min(size - offset);
+        plan.push((offset, len));
+        offset += len;
+    }
+    plan
+}
+
+/// Stream a held file's bytes to a user-chosen path via the native Save dialog,
+/// reading the blob in bounded [`SAVE_CHUNK_BYTES`] chunks (`read_blob_range`, a
+/// genuine ranged disk read) and writing each chunk to the destination
+/// incrementally — so a multi-hundred-MiB save never holds the whole file in RAM
+/// (#24). `size` is the blob's known length (`FileRef::size`), which bounds the
+/// chunk plan. Cancel is a no-op; success / failure surface as a notice toast, and
+/// a read/write failure removes the partial file rather than leaving a silently
+/// truncated one.
+fn save_file_to_disk(ui: Ui, hash: [u8; 32], name: String, size: u64) {
     let Some(session) = ui.session.peek().clone() else {
         return;
     };
     spawn(async move {
-        let bytes = match session.handle.file_bytes(hash).await {
-            Ok(Some(bytes)) => bytes,
-            _ => {
-                show_notice(ui, "File is no longer available.".to_string());
-                return;
-            }
-        };
+        // Ask for the destination FIRST, so a cancel does no disk work at all.
         let Some(handle) = rfd::AsyncFileDialog::new()
             .set_file_name(&name)
             .set_title("Save file")
@@ -2812,9 +2839,47 @@ fn save_file_to_disk(ui: Ui, hash: [u8; 32], name: String) {
         else {
             return; // cancelled
         };
-        match handle.write(&bytes).await {
+        use std::io::Write as _;
+        let path = handle.path().to_path_buf();
+        // Create (truncating) the destination, then write each chunk in order. We
+        // never accumulate the chunks — each is read off disk, written, and dropped.
+        let mut file = match std::fs::File::create(&path) {
+            Ok(f) => f,
+            Err(e) => {
+                show_notice(ui, format!("Could not save: {e}"));
+                return;
+            }
+        };
+        for (offset, len) in save_chunks(size, SAVE_CHUNK_BYTES) {
+            // Read ONLY this span off disk (covering bao chunks), never the whole blob.
+            let chunk = match session.handle.read_blob_range(hash, offset, len).await {
+                Ok(Some(bytes)) if bytes.len() as u64 == len => bytes,
+                // None (gone / partial sync), a short read, or a typed error: stop and
+                // discard the partial file rather than leave a truncated one behind.
+                _ => {
+                    drop(file);
+                    let _ = std::fs::remove_file(&path);
+                    show_notice(
+                        ui,
+                        "Could not save: file is no longer fully available.".to_string(),
+                    );
+                    return;
+                }
+            };
+            if let Err(e) = file.write_all(&chunk) {
+                drop(file);
+                let _ = std::fs::remove_file(&path);
+                show_notice(ui, format!("Could not save: {e}"));
+                return;
+            }
+        }
+        match file.flush() {
             Ok(()) => show_notice(ui, format!("Saved {}", handle.file_name())),
-            Err(e) => show_notice(ui, format!("Could not save: {e}")),
+            Err(e) => {
+                drop(file);
+                let _ = std::fs::remove_file(&path);
+                show_notice(ui, format!("Could not save: {e}"));
+            }
         }
     });
 }
@@ -2860,6 +2925,7 @@ fn FileAttachment(channel: ChannelId, id: MessageId, file: FileRef) -> Element {
         // off this path, the gate now only bounds the download-card data URI.
         if file.size > INLINE_RENDER_MAX_BYTES {
             let save_name = file.name.clone();
+            let save_size = file.size;
             return rsx! {
                 div { class: "file-card",
                     span { class: "file-icon", "{icon}" }
@@ -2869,7 +2935,7 @@ fn FileAttachment(channel: ChannelId, id: MessageId, file: FileRef) -> Element {
                     }
                     button {
                         class: "file-dl btn",
-                        onclick: move |_| save_file_to_disk(ui, hash, save_name.clone()),
+                        onclick: move |_| save_file_to_disk(ui, hash, save_name.clone(), save_size),
                         "Save…"
                     }
                 }
@@ -5118,6 +5184,52 @@ mod tests {
             content: Content::Text(text.to_string()),
             lifetime_ms: None,
         }
+    }
+
+    // === save_chunks: the streamed-save chunk plan (#24) ===
+
+    #[test]
+    fn save_chunks_zero_size_is_empty() {
+        assert!(save_chunks(0, SAVE_CHUNK_BYTES).is_empty());
+    }
+
+    #[test]
+    fn save_chunks_sub_chunk_is_single_range() {
+        // size < chunk → one range covering the whole blob.
+        assert_eq!(save_chunks(10, 4096), vec![(0, 10)]);
+    }
+
+    #[test]
+    fn save_chunks_exact_multiple_tiles_evenly() {
+        let chunk = 4096u64;
+        assert_eq!(
+            save_chunks(chunk * 3, chunk),
+            vec![(0, chunk), (chunk, chunk), (chunk * 2, chunk)],
+        );
+    }
+
+    #[test]
+    fn save_chunks_remainder_is_final_short_range() {
+        let chunk = 4096u64;
+        let size = chunk * 2 + 7;
+        let plan = save_chunks(size, chunk);
+        // Last range carries exactly the remainder.
+        assert_eq!(plan.last(), Some(&(chunk * 2, 7)));
+        // Contiguous, non-overlapping, lens sum to size.
+        let mut next = 0u64;
+        let mut total = 0u64;
+        for &(offset, len) in &plan {
+            assert_eq!(offset, next);
+            next += len;
+            total += len;
+        }
+        assert_eq!(total, size);
+    }
+
+    #[test]
+    fn save_chunks_degenerate_zero_chunk_is_empty() {
+        // A zero chunk size never loops forever — it just yields no plan.
+        assert!(save_chunks(100, 0).is_empty());
     }
 
     fn call_msg(wall_ms: u64, logical: u64, id: u8, author: u8, kind: CallEvent) -> Message {

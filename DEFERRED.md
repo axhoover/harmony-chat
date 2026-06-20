@@ -220,15 +220,19 @@ classify as chat for unread + mentions and can themselves be reacted to.
     fetches, no quota on distinct cached avatars, no backpressure on `set_profile` spam. Costs only
     local resources today; revisit under adversarial load.
 24. **File-transfer progress + streaming.** The blob rail (durable `FsStore`, `FileRef` wire type,
-    GC) shipped, and the inline-render SERVE path now STREAMS via genuine ranged disk reads: the
-    `harmony-file` handler answers a `Range` request through `read_blob_range` (transport
-    `export_ranges` reading ONLY the covering bao chunks, bridged by runner `Command::ReadBlobRange`)
-    and caps each `206` to a 4 MiB window, so a large `<video>` previews/seeks WITHOUT buffering the
-    whole file — the 300 MiB-in-RAM render cost (the whole-blob handler cache, now deleted) is gone
-    (see #38). STILL missing / still whole-reading (separate from the streamed render path):
-    progress reporting; the save-to-disk path (`save_file_to_disk`) still `file_bytes`-reads the whole
-    blob before writing (rfd takes one buffer); and the receive-time availability map (`ui.file_bytes`,
-    backing the `have_bytes` gate + the non-previewable data-URI download card) still holds whole bytes.
+    GC) shipped, and BOTH the inline-render SERVE path and the native **Save…** path now STREAM via
+    genuine ranged disk reads. RENDER: the `harmony-file` handler answers a `Range` request through
+    `read_blob_range` (transport `export_ranges` reading ONLY the covering bao chunks, bridged by
+    runner `Command::ReadBlobRange`) and caps each `206` to a 4 MiB window, so a large `<video>`
+    previews/seeks WITHOUT buffering the whole file (see #38). SAVE: `save_file_to_disk` walks the
+    blob in `SAVE_CHUNK_BYTES` (4 MiB) steps (`save_chunks` chunk-plan → `read_blob_range` →
+    incremental `write_all` to the rfd-chosen path), so a multi-hundred-MiB save never holds the
+    whole file in RAM either — a read/write failure removes the partial file instead of saving a
+    truncated one. The 300 MiB-in-RAM costs (the whole-blob render-handler cache, now deleted; the
+    save-side `file_bytes` buffer, now gone) are both gone. STILL missing / still whole-reading:
+    progress reporting; the no-`Range` `<img>` render (small images, a `data:` URI); and the
+    receive-time availability map (`ui.file_bytes`, backing the `have_bytes` gate + the
+    non-previewable data-URI download card) still holds whole bytes.
 
 ## Profile UI
 
