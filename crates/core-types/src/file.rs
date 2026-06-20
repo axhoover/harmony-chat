@@ -6,10 +6,13 @@ use thiserror::Error;
 
 /// Maximum file size we will serve or fetch, in bytes (150 MiB). A guard against
 /// oversize abuse; the propagation cost is unaffected because only the [`FileRef`]
-/// metadata is ever broadcast. Fits a `u32`, so transport length checks are exact.
-/// (Inline preview is gated separately and much smaller — large files download
-/// rather than render; see the app's render threshold.)
-pub const MAX_FILE_BYTES: u64 = 150 * 1024 * 1024;
+/// metadata is ever broadcast. 300 MiB still fits a `u32`, so transport length checks
+/// stay exact. Image/video now PREVIEW at any size by streaming over the `harmony-file`
+/// asset protocol (no inline-byte cap; DEFERRED.md #38); only non-previewable types
+/// fall back to a download card. NOTE: a transfer still buffers the whole file in RAM
+/// (DEFERRED.md #24), so a 300 MiB send/receive costs ~300 MiB until streaming-transfer
+/// lands.
+pub const MAX_FILE_BYTES: u64 = 300 * 1024 * 1024;
 /// Maximum file-name length in UTF-8 bytes (display + download hint only).
 pub const MAX_FILE_NAME_BYTES: usize = 255;
 /// Maximum declared MIME-type length in UTF-8 bytes.
