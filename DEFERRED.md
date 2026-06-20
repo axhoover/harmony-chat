@@ -22,9 +22,12 @@ rather than renumbered. Shipped-feature design rationale lives in
 4. **Suppression / malicious reordering are out of the threat model.** A buffering peer that
    silently withholds frames costs only liveness, and there's no detection. Fine for
    trusted-ish groups, not adversarial ones.
-5. **The "exactly one inviter" routing assumption.** KeyExchange routing leans on
-   single-concurrent-commit-per-channel. Consistent with the rest of the design, but
-   load-bearing — write it down as a system-wide invariant before building on it.
+5. **DOCUMENTED (the "exactly one inviter" / single-concurrent-commit invariant).** Written
+   down as a system-wide invariant in CLAUDE.md ("System-wide invariant: AT MOST ONE concurrent
+   commit per channel"): the engine `CommitInFlight` gate, the resolver's two-competitor
+   tie-break, and KeyExchange's single-inviter add/Welcome flow all lean on it; do not build a
+   multiple-concurrent-commit feature without first solving #6. Now STATED (not newly enforced
+   beyond the existing gates); the actual multi-commit healing remains #6.
 
 ## Robustness / scale
 

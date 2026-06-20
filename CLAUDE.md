@@ -476,6 +476,22 @@ that is not the resolver's concern.
   the winner; RE-originating the intent on the new epoch is the CALLER's choice.
   The resolver never auto-retries.
 
+### System-wide invariant: AT MOST ONE concurrent commit per channel (DEFERRED.md #5)
+The entire commit + KeyExchange design assumes a channel resolves at most ONE concurrent
+commit at a time. This is load-bearing, NOT incidental — several layers lean on it, so
+write it down before building anything that could violate it:
+- **Engine:** a second local commit is refused while one is pending (`EngineError::
+  CommitInFlight`) — this peer never has two of its own commits in flight at once.
+- **Resolver:** `winner` / `resolve_epoch` converge exactly TWO competitors at one epoch
+  (local vs one foreign) by hash tie-break. A multi-commit pile-up during a real partition
+  is the UNSOLVED boundary (DEFERRED.md #6); a late lower-hash arrival after finalize is
+  dropped (the deferred boundary below).
+- **KeyExchange routing ("exactly one inviter"):** the KeyPackage → add-commit → Welcome
+  flow assumes a SINGLE inviter completes a given add; two inviters concurrently adding the
+  same member is not reconciled.
+Do NOT add a feature that issues or relies on multiple concurrent commits per channel
+without first solving multi-commit partition healing (#6).
+
 ### Threat model (resolver)
 - Injection / forged frames: IGNORED — MLS authentication rejects them inside
   `crypto` before they reach `relay`.
