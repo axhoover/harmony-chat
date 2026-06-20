@@ -47,6 +47,7 @@ mod aead;
 mod error;
 mod header;
 mod protector;
+mod replay;
 mod schedule;
 mod sframe;
 mod suite;

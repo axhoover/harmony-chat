@@ -13,6 +13,7 @@
 
 use crate::aead::{aead_decrypt, aead_encrypt};
 use crate::header::{decode_header, encode_header};
+use crate::replay::ReplayWindow;
 use crate::schedule::derive_key_salt;
 use crate::sframe::{sframe_decrypt, sframe_encrypt};
 use crate::test_vectors::{SframeVec, AEAD_VECTORS, HEADER_VECTORS, SFRAME_VECTORS};
@@ -446,4 +447,197 @@ fn media_core_interop_single_voice_frame() {
         })
     );
     assert!(b.poll_event().is_none());
+}
+
+// --- Anti-replay window (DEFERRED.md #47) ---
+
+// 13. The pure ReplayWindow (RFC §9.3): first frame accepted; exact replay
+//     rejected; in-window reorder accepted exactly once; below-floor rejected; the
+//     window slides and an unseen CTR that fell below the new floor is rejected.
+#[test]
+fn replay_window_accept_reject_and_slide() {
+    let mut w = ReplayWindow::default();
+
+    // First frame is accepted at whatever CTR it carries (CTR 0 is legitimate).
+    assert!(w.check_and_set(10), "first frame accepted");
+    // An exact repeat of the high-water is a replay.
+    assert!(!w.check_and_set(10), "exact replay rejected");
+
+    // An in-window reorder (below max, unseen) is accepted exactly ONCE.
+    assert!(w.check_and_set(8), "in-window reorder accepted once");
+    assert!(!w.check_and_set(8), "the same reorder again is a replay");
+    // A different unseen in-window CTR is still accepted.
+    assert!(w.check_and_set(9), "another unseen in-window CTR accepted");
+
+    // Advancing the high-water is accepted and updates the floor.
+    assert!(w.check_and_set(11), "new high-water accepted");
+
+    // Slide far forward; everything previously seen falls below the floor.
+    assert!(w.check_and_set(200), "big jump accepted, window slides");
+    // 10 was seen earlier but is now far below the floor (200 - 63 = 137).
+    assert!(!w.check_and_set(10), "old CTR below the new floor rejected");
+    // 100 was NEVER seen, but is also below the floor now -> still a replay-reject.
+    assert!(
+        !w.check_and_set(100),
+        "unseen CTR below the floor rejected (slide dropped it)"
+    );
+    // Just inside the floor is accepted; the exact floor edge too.
+    assert!(w.check_and_set(150), "unseen in-window CTR accepted");
+    assert!(
+        w.check_and_set(137),
+        "the exact floor (max - 63) is in-window"
+    );
+    assert!(!w.check_and_set(136), "one below the floor is rejected");
+}
+
+// 13a. The window floor edge after a slide: a CTR that was never seen but is pushed
+//      below the floor by a later advance is rejected (the slide, not a prior sight,
+//      is what disqualifies it).
+#[test]
+fn replay_window_floor_after_slide_rejects_unseen() {
+    let mut w = ReplayWindow::default();
+    assert!(w.check_and_set(64), "first accepted, max = 64, floor = 1");
+    assert!(w.check_and_set(70), "advance, max = 70, floor = 7");
+    // 3 was never offered before; it is now below the floor (7) -> reject.
+    assert!(
+        !w.check_and_set(3),
+        "unseen CTR now below the floor rejected"
+    );
+    // 7 (the exact floor) was never seen and is still in-window -> accept.
+    assert!(w.check_and_set(7), "the exact floor is still acceptable");
+}
+
+// 13b. CTR 0 as a legitimate first value, and a large-CTR first frame, are both
+//      accepted (the empty window is distinct from a window whose max_ctr is 0).
+#[test]
+fn replay_window_first_frame_any_ctr() {
+    let mut zero = ReplayWindow::default();
+    assert!(zero.check_and_set(0), "CTR 0 accepted as the first frame");
+    assert!(!zero.check_and_set(0), "CTR 0 replay rejected");
+
+    let mut high = ReplayWindow::default();
+    assert!(high.check_and_set(1_000_000), "a high first CTR accepted");
+    assert!(high.check_and_set(1_000_001), "the next CTR accepted");
+    assert!(
+        !high.check_and_set(1_000_000),
+        "the earlier CTR is a replay"
+    );
+}
+
+// 13c. Per-KID windows are independent: separate ReplayWindow state for each KID, so
+//      the SAME CTR can be accepted in each, and a replay in one does not block the
+//      other.
+#[test]
+fn replay_windows_are_independent_per_kid() {
+    let mut kid_a = ReplayWindow::default();
+    let mut kid_b = ReplayWindow::default();
+
+    assert!(kid_a.check_and_set(5), "kid A accepts ctr 5");
+    assert!(kid_b.check_and_set(5), "kid B independently accepts ctr 5");
+
+    // Replaying on A does not consume B's still-fresh acceptance.
+    assert!(!kid_a.check_and_set(5), "kid A rejects its own replay");
+    assert!(
+        kid_b.check_and_set(6),
+        "kid B keeps advancing independently"
+    );
+    assert!(kid_a.check_and_set(6), "kid A advances on its own timeline");
+}
+
+// 14. End-to-end through SframeProtector::unprotect: the FIRST delivery of a frame
+//     decrypts; re-injecting the SAME ciphertext is rejected as a Replay; a
+//     genuinely new frame still decrypts. The per-(epoch,kid) window is what rejects
+//     the replay — distinct from the AEAD/KID checks.
+#[test]
+fn protector_unprotect_rejects_replayed_ciphertext() {
+    let s = CipherSuite::Aes128GcmSha256Tag128;
+    let base = unhex("000102030405060708090a0b0c0d0e0f");
+
+    let mut send_keys = InMemoryBaseKeys::new();
+    send_keys.insert(0, Kid(7), base.clone());
+    let sender = SframeProtector::new(s, send_keys);
+
+    let mut recv_keys = InMemoryBaseKeys::new();
+    recv_keys.insert(0, Kid(7), base);
+    let receiver = SframeProtector::new(s, recv_keys);
+
+    let c0 = sender.protect(0, Kid(7), b"frame zero").unwrap();
+    let c1 = sender.protect(0, Kid(7), b"frame one").unwrap();
+
+    // First delivery decrypts.
+    assert_eq!(
+        receiver.unprotect(0, Kid(7), &c0).unwrap(),
+        b"frame zero".to_vec()
+    );
+    // Re-injecting the SAME ciphertext is a replay (already-seen CTR).
+    assert_eq!(
+        receiver.unprotect(0, Kid(7), &c0),
+        Err(ProtectError::Replay),
+        "the exact same ciphertext is rejected as a replay"
+    );
+    // A genuinely new frame (higher CTR) still decrypts.
+    assert_eq!(
+        receiver.unprotect(0, Kid(7), &c1).unwrap(),
+        b"frame one".to_vec()
+    );
+    // And that one is itself now a replay if re-injected.
+    assert_eq!(
+        receiver.unprotect(0, Kid(7), &c1),
+        Err(ProtectError::Replay)
+    );
+
+    // A different epoch's KID is a fresh window: the same CTR-0 frame under epoch 1
+    // (re-keyed) would NOT be blocked by epoch 0's window. Provision epoch 1 and send
+    // a fresh CTR-0 frame there.
+    let mut e1_send = InMemoryBaseKeys::new();
+    e1_send.insert(1, Kid(7), unhex("0f0e0d0c0b0a09080706050403020100"));
+    let e1_sender = SframeProtector::new(s, e1_send);
+    let mut e1_recv = InMemoryBaseKeys::new();
+    e1_recv.insert(1, Kid(7), unhex("0f0e0d0c0b0a09080706050403020100"));
+    let e1_receiver = SframeProtector::new(s, e1_recv);
+    let e1c0 = e1_sender.protect(1, Kid(7), b"epoch one zero").unwrap();
+    assert_eq!(
+        e1_receiver.unprotect(1, Kid(7), &e1c0).unwrap(),
+        b"epoch one zero".to_vec(),
+        "a new epoch's KID starts a fresh window"
+    );
+}
+
+// 15. CHECK ORDER: a frame that FAILS the AEAD must NOT advance the replay window.
+//     A forged high-CTR frame (encrypted under the wrong base key) is rejected as an
+//     AuthFailure BEFORE the window is touched, so a later legitimate LOW-CTR frame
+//     still decrypts (it would be rejected as below-floor if the forgery had advanced
+//     max_ctr to the high value).
+#[test]
+fn aead_failure_does_not_advance_replay_window() {
+    let s = CipherSuite::Aes128GcmSha256Tag128;
+    let right = unhex("000102030405060708090a0b0c0d0e0f");
+    let wrong = unhex("0f0e0d0c0b0a09080706050403020100");
+
+    let mut recv_keys = InMemoryBaseKeys::new();
+    recv_keys.insert(0, Kid(7), right.clone());
+    let receiver = SframeProtector::new(s, recv_keys);
+
+    // A forged frame at a HIGH ctr, encrypted under the WRONG key (so AEAD fails).
+    // The header legitimately carries kid 7 / ctr 5000, matching the binding.
+    let forged = sframe_encrypt(s, &wrong, 7, 5000, &[], b"forged").unwrap();
+    assert_eq!(
+        receiver.unprotect(0, Kid(7), &forged),
+        Err(ProtectError::AeadFailed),
+        "a forged frame fails AEAD"
+    );
+
+    // A genuine LOW-ctr frame under the right key must still be accepted: the forged
+    // ctr=5000 never advanced the window (if it had, ctr=3 would be below the floor).
+    let legit = sframe_encrypt(s, &right, 7, 3, &[], b"legit").unwrap();
+    assert_eq!(
+        receiver.unprotect(0, Kid(7), &legit).unwrap(),
+        b"legit".to_vec(),
+        "a later legit low-CTR frame still decrypts — the forgery did not poison the window"
+    );
+    // The legit frame IS now recorded, so its own replay is rejected.
+    assert_eq!(
+        receiver.unprotect(0, Kid(7), &legit),
+        Err(ProtectError::Replay)
+    );
 }

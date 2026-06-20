@@ -16,6 +16,14 @@ pub enum ProtectError {
     /// No key is available for the requested `(epoch, kid)`.
     #[error("no media key for the requested epoch/kid")]
     NoKey,
+    /// The frame's `(kid, ctr)` was already accepted, or fell below the per-KID
+    /// sliding anti-replay window — a re-injected ciphertext. Checked only AFTER
+    /// the AEAD authenticates the frame, so a forged frame can never poison the
+    /// window. Treated like any other `unprotect` failure: drop the frame, keep
+    /// going. Defense-in-depth (replay is a liveness concern, out of the current
+    /// threat model).
+    #[error("media frame rejected as a replay")]
+    Replay,
     /// A protector-specific failure that does not fit the cases above.
     #[error("media frame protection failed: {0}")]
     Other(String),

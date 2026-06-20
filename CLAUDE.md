@@ -356,7 +356,11 @@ MUST preserve:
 - **§7.2 sender↔KID binding.** A media frame's SFrame KID must equal the KID expected for
   its AUTHENTICATED sender. The transport's `attestation` handshake is the anchor that makes
   the sender authentic; the engine's `unprotect` enforces the match. Never trust a
-  self-asserted media sender.
+  self-asserted media sender. The receive path ALSO runs a per-`(epoch, kid)` sliding
+  anti-replay window (width 64, RFC §9.3, `media-sframe`'s `ReplayWindow`), checked ONLY
+  AFTER the AEAD authenticates so a forged high-CTR frame can't poison it — a re-injected
+  `(kid, ctr)` is dropped (`ProtectError::Replay`). Defense-in-depth (replay = liveness, out
+  of the threat model); kept SEPARATE from the send-side nonce-reserve counter. See DEFERRED.md #47.
 - **Two-plane separation.** `media-core` names no MLS/gossip/store/iroh type; `media-sframe`
   names no OpenMLS type; `crypto` names no SFrame type. The only bridge is `media-keys`.
 - **Avatar/file BYTES never propagate.** Only content-addressed refs (`AvatarRef`/`FileRef`

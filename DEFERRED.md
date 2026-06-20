@@ -344,10 +344,16 @@ classify as chat for unread + mentions and can themselves be reacted to.
 46. **Per-track KID + per-track cipher suite (bandwidth optimization).** The protector fixes ONE
     suite per call; RFC §4.5 allows a cheaper suite per stream (CTR-HMAC-64 for voice, GCM-128 for
     screen). Needs the negotiated track descriptions (item 42).
-47. **Anti-replay window (RFC §7.4, §9.3).** No replay protection — a captured `(KID, CTR)`
-    ciphertext re-injected by a relay decrypts again (the receive side is stateless w.r.t. CTR). Out
-    of the threat model today (replay == liveness); a real deployment wants a per-`(sender, kid)`
-    sliding CTR window.
+47. **DONE** — Anti-replay window (RFC §7.4, §9.3). The SFrame receive path now runs a per-`(epoch,
+    kid)` sliding anti-replay window of width 64 (`media-sframe`'s pure `ReplayWindow`, the standard
+    IPsec/DTLS window: a `max_ctr` high-water + a 64-bit seen-mask), so a captured `(KID, CTR)`
+    ciphertext re-injected by a relay is rejected (`SframeError::Replay` → `ProtectError::Replay`,
+    dropped like any other `unprotect` failure with a soft `EngineEvent::Warning`). The check is run
+    ONLY AFTER the AEAD authenticates the frame, so a forged/high-CTR frame can never advance or
+    poison the window (a DoS on legit lower-CTR frames). Per-KID binds to per-sender via the §7.2
+    engine binding; a new epoch's KID is a fresh window. The receive window is kept SEPARATE from the
+    send-side nonce-reserve counter (item 51). Defense-in-depth — replay was (and remains) a liveness
+    concern out of the current threat model; this just makes re-injection cheap to reject.
 48. **The §5.1 sender-keys / hash-ratchet keying scheme is NOT used.** The project chose the
     MLS-exporter path (item 45); the ratchet alternative is deliberately unbuilt. Revisit only if a
     non-MLS media-keying mode is ever wanted.

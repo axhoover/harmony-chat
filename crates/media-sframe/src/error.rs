@@ -32,6 +32,11 @@ pub enum SframeError {
     /// The encryptor's CTR-state mutex was poisoned by a panicking thread.
     #[error("sframe encryption counter lock poisoned")]
     CounterLockPoisoned,
+    /// The frame's `(kid, ctr)` was already accepted, or fell below the per-KID
+    /// sliding anti-replay window. Checked only AFTER the AEAD authenticates, so a
+    /// forged/corrupt frame can never advance or poison the window.
+    #[error("sframe frame rejected as a replay")]
+    Replay,
     /// HKDF key/salt derivation failed (an output length out of HKDF's range — not
     /// reachable for the defined suites, but never unwrapped).
     #[error("sframe key derivation failed")]
@@ -47,6 +52,7 @@ impl From<SframeError> for ProtectError {
         match e {
             SframeError::AuthFailure => ProtectError::AeadFailed,
             SframeError::MissingBaseKey => ProtectError::NoKey,
+            SframeError::Replay => ProtectError::Replay,
             other => ProtectError::Other(other.to_string()),
         }
     }

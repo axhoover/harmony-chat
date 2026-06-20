@@ -3,8 +3,13 @@
 //!
 //! [`SframeProtector`] owns the SEND-side counter (RFC 9605 §4.4.1: the encryptor
 //! owns the CTR; each `(KID, CTR)` is used exactly once) behind a `Mutex`. The
-//! RECEIVE side has no CTR state — the CTR comes from the header — but enforces the
-//! sender↔KID binding (RFC §7.2) before any key use.
+//! RECEIVE side takes the CTR from the header but keeps two pieces of per-call
+//! state: it enforces the sender↔KID binding (RFC §7.2) before any key use, and —
+//! AFTER the AEAD authenticates a frame — it runs a per-`(epoch, kid)` sliding
+//! anti-replay window (RFC §9.3, see [`crate::replay`]) so a re-injected
+//! `(kid, ctr)` is rejected. The two CTR states are independent: the send counter
+//! is the nonce-safety high-water (DEFERRED.md #51) and the receive window is
+//! defense-in-depth replay rejection (DEFERRED.md #47).
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -15,6 +20,7 @@ use zeroize::Zeroizing;
 use crate::{
     error::SframeError,
     header::decode_header,
+    replay::ReplayWindow,
     sframe::{sframe_decrypt, sframe_encrypt, SframeOpen},
     CipherSuite,
 };
@@ -63,6 +69,10 @@ pub struct SframeProtector<K: BaseKeyProvider> {
     keys: K,
     /// Send-side next-CTR per `(epoch, kid)`, starting at 0 and post-incremented.
     enc_ctr: Mutex<BTreeMap<(u64, u64), u64>>,
+    /// Receive-side sliding anti-replay window per `(epoch, kid)` (RFC §9.3). A
+    /// new epoch's KID is a fresh window (the §5.2 KID changes per epoch). Kept
+    /// SEPARATE from `enc_ctr`: this is replay rejection, not nonce reservation.
+    recv_windows: Mutex<BTreeMap<(u64, u64), ReplayWindow>>,
 }
 
 impl<K: BaseKeyProvider> SframeProtector<K> {
@@ -72,6 +82,7 @@ impl<K: BaseKeyProvider> SframeProtector<K> {
             suite,
             keys,
             enc_ctr: Mutex::new(BTreeMap::new()),
+            recv_windows: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -135,7 +146,29 @@ impl<K: BaseKeyProvider> SframeProtector<K> {
             .keys
             .base_key(epoch, Kid(sender_kid))
             .ok_or(SframeError::MissingBaseKey)?;
-        sframe_decrypt(self.suite, base, &[], ciphertext)
+        // AEAD authenticates the frame FIRST; only then do we touch the replay
+        // window, so a forged/corrupt frame can never advance or poison it (a high
+        // forged CTR could otherwise DoS the legit lower-CTR frames that follow).
+        let open = sframe_decrypt(self.suite, base, &[], ciphertext)?;
+        if !self.replay_check_and_set(epoch, open.kid, open.ctr) {
+            return Err(SframeError::Replay);
+        }
+        Ok(open)
+    }
+
+    /// Run `(epoch, kid)`'s sliding anti-replay window over the authenticated
+    /// `ctr`. Returns `true` to ACCEPT, `false` if `ctr` is a replay (already
+    /// seen, or below the window floor). MUST be called only after the AEAD has
+    /// authenticated the frame (see [`Self::open`]). A poisoned lock recovers the
+    /// inner map rather than panicking (no `unwrap`); the worst case of a torn
+    /// update is accepting a frame we might have rejected — never a false reject of
+    /// a live frame, and never a panic.
+    fn replay_check_and_set(&self, epoch: u64, kid: u64, ctr: u64) -> bool {
+        let mut guard = match self.recv_windows.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.entry((epoch, kid)).or_default().check_and_set(ctr)
     }
 
     /// Take and post-increment the send counter for `(epoch, kid)`.
