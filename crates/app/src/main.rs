@@ -164,6 +164,7 @@ fn App() -> Element {
         unread: use_signal(HashMap::new),
         call_participants: use_signal(HashMap::new),
         speaking: use_signal(HashMap::new),
+        rtt: use_signal(HashMap::new),
         muted: use_signal(|| false),
         self_test: use_signal(|| false),
         sharing: use_signal(HashSet::new),
@@ -669,6 +670,8 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 ui.unread.write().remove(&channel);
                 ui.call_participants.write().remove(&channel);
                 ui.speaking.write().remove(&channel);
+                // Call-scoped per-participant pings; clear them (keyed by identity).
+                ui.rtt.write().clear();
                 ui.sharing.write().remove(&channel);
                 ui.screen_sharers.write().remove(&channel);
                 ui.screen_last_seen.write().remove(&channel);
@@ -822,6 +825,15 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                         map.remove(&channel);
                     }
                 }
+            }
+            // A periodic per-participant ping for an active call: the runner reads it off
+            // the media connection's RTT (free, no extra traffic) and re-emits it ~every
+            // 2 s. Call-scoped + purely local — upsert the latest estimate; the whole map
+            // is cleared on end_call / leave.
+            EngineEvent::PeerRtt {
+                identity, rtt_ms, ..
+            } => {
+                ui.rtt.write().insert(identity, rtt_ms);
             }
             EngineEvent::Dropped { channel, reason } => {
                 tracing::warn!(?channel, %reason, "engine dropped a frame");
@@ -1549,6 +1561,10 @@ fn Participant(
     /// Whether this (remote) sharer is the one EXPANDED into the theater view; adds the
     /// `focused` class so CSS blows the tile up. Always false for our own tile.
     focused: bool,
+    /// Estimated call ping in ms (from `EngineEvent::PeerRtt`, read off the media
+    /// connection). `None` for our own tile or before the first sample; rendered as a
+    /// small muted `"45 ms"` label next to the name when present.
+    ping: Option<u32>,
 ) -> Element {
     let ui = use_context::<Ui>();
     let tile_class = if speaking {
@@ -1680,6 +1696,11 @@ fn Participant(
                 }
             }
             div { class: "participant-name", style: "color:{color}", "{name}" }
+            // A small, muted call ping (estimated RTT over the media connection). Shown
+            // only once a sample has arrived; absent before then (and for our own tile).
+            if let Some(rtt_ms) = ping {
+                span { class: "participant-rtt mono", "{format_rtt(rtt_ms)}" }
+            }
             // A compact state hint, only when the volume is non-default (muted or adjusted),
             // so an untouched tile stays clean.
             if muted_local {
@@ -1970,6 +1991,9 @@ fn CallView(channel: ChannelId) -> Element {
     let settings = ui.settings.read().clone();
     let my_name = local_display_name(&settings, &session.username);
     let muted = *ui.muted.read();
+    // Per-participant call pings (keyed by identity), read off the media connection's
+    // RTT. Absent for self and until the first ~2 s poll arrives.
+    let pings = ui.rtt.read().clone();
     // Who is currently screen-sharing in this channel (idle-pruned in the event pump).
     let sharers = ui
         .screen_sharers
@@ -2031,6 +2055,12 @@ fn CallView(channel: ChannelId) -> Element {
                             .volumes
                             .get(&profile::identity_hex(identity))
                             .map_or(DEFAULT_VOLUME_PERCENT, |g| settings::gain_to_percent(*g));
+                        // No ping on our own tile (we measure RTT to others only).
+                        let ping = if is_self {
+                            None
+                        } else {
+                            pings.get(identity).copied()
+                        };
                         rsx! {
                             Participant {
                                 key: "{identity.0:?}",
@@ -2046,6 +2076,7 @@ fn CallView(channel: ChannelId) -> Element {
                                 muted,
                                 sharing: is_sharing,
                                 focused: is_focused,
+                                ping,
                             }
                         }
                     }

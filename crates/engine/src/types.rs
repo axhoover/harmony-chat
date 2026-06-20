@@ -311,6 +311,20 @@ pub enum EngineEvent {
         identity: IdentityId,
         speaking: bool,
     },
+    /// The estimated round-trip time to a call participant `identity` on `channel`,
+    /// in milliseconds. RUNNER-emitted from iroh's per-peer media-connection RTT — the
+    /// engine never sees transport RTT, so (like [`Self::SpeakingChanged`] /
+    /// [`Self::PeerVersionAhead`]) this is a shell-side event the engine core never
+    /// originates. CALL-SCOPED: it is read off the media connection that exists ONLY
+    /// during a call, so no ping is shown for message-plane-only (non-call) members.
+    /// Emitted PERIODICALLY (a ~2 s poll), NOT on change — the value drifts every
+    /// sample, and the call UI re-renders cheaply. Drives a small per-participant ping
+    /// label. A LOCAL, derived signal — never propagated.
+    PeerRtt {
+        channel: ChannelId,
+        identity: IdentityId,
+        rtt_ms: u32,
+    },
     /// A decrypted SCREEN-share frame from `sender` on `channel` — the screen-plane
     /// analogue of a voice [`Self::MediaFrame`], but RUNNER-EMITTED: the runner
     /// translates the inbound screen-track [`Self::MediaFrame`] into this so the GUI

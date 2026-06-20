@@ -220,6 +220,13 @@ pub(crate) struct Ui {
     /// view's per-participant speaking ring. Cleared for a channel on end_call / leave.
     /// A purely local signal — speaking is computed by this client, never propagated.
     pub(crate) speaking: Signal<HashMap<ChannelId, HashSet<IdentityId>>>,
+    /// Per-call-participant estimated PING in milliseconds, updated live from the
+    /// periodic `EngineEvent::PeerRtt` (read off iroh's media-connection RTT). Keyed by
+    /// identity (a call is single-instance in practice); an entry exists only while we
+    /// hold that peer's media connection, so it is CALL-SCOPED. Drives the small ping
+    /// label on each call tile. A purely local signal — RTT is observed by this client,
+    /// never propagated; cleared on end_call / leave.
+    pub(crate) rtt: Signal<HashMap<IdentityId, u32>>,
     /// UI mirror of the session's mute flag, so the Mute button re-renders on toggle.
     /// The authoritative flag is `Session::muted` (read by the cpal backend).
     pub(crate) muted: Signal<bool>,

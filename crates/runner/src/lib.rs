@@ -241,6 +241,15 @@ pub(crate) const PROTECT_REFRESH_INTERVAL_MS: u64 = 10_000;
 /// flooding the log.
 pub(crate) const CALL_STATS_LOG_INTERVAL_MS: u64 = 2_000;
 
+/// Minimum gap between per-participant media-RTT polls while a call is active
+/// (milestone call-ping). The runner reads each call peer's iroh connection RTT
+/// (`transport.media_rtt`) on this cadence and emits [`EngineEvent::PeerRtt`]; ~2 s
+/// keeps the per-tile ping fresh without churning the call view. FREE — it reads an
+/// estimate iroh already maintains, so no extra traffic and no new protocol. Polled
+/// only when at least one call is active. See
+/// [`crate::loop_state::LoopState::poll_media_rtt`].
+pub(crate) const RTT_POLL_INTERVAL_MS: u64 = 2_000;
+
 /// Depth of each per-sender voice STAGING FIFO feeding the N-party mix pump
 /// (milestone media-mixer). The pump pops one frame per sender per ~20 ms while
 /// media-core releases ~one decoded frame per sender per ~20 ms, so in steady state
@@ -1580,6 +1589,7 @@ impl Runner {
             screen_io: BTreeMap::new(),
             call_stats: BTreeMap::new(),
             last_stats_log_ms: 0,
+            last_rtt_poll_ms: 0,
         };
 
         let peer: String = local_addr

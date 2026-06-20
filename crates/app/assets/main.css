@@ -736,6 +736,13 @@ select:focus {
   color: var(--text-muted);
 }
 
+/* The call-scoped per-participant ping (estimated RTT over the media connection).
+   Small + muted so it reads as a secondary hint beneath the name. */
+.participant-rtt {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
 /* === Per-user context menu (the Discord-style volume + mute popup) === */
 .user-menu {
   min-width: 240px;

@@ -240,6 +240,10 @@ pub(crate) struct LoopState {
     pub(crate) call_stats: BTreeMap<ChannelId, CallStats>,
     /// `now_ms` of the last call-stats heartbeat log (throttle anchor, ~2 s cadence).
     pub(crate) last_stats_log_ms: u64,
+    /// `now_ms` of the last per-participant media-RTT poll (throttle anchor, ~2 s
+    /// cadence). Gates [`Self::poll_media_rtt`] in [`Self::on_tick`] so the call-scoped
+    /// ping refreshes roughly every [`RTT_POLL_INTERVAL_MS`] while a call is active.
+    pub(crate) last_rtt_poll_ms: u64,
 }
 
 /// Real wall clock as milliseconds since the Unix epoch — the impure time source
@@ -1148,6 +1152,45 @@ impl LoopState {
                 );
             }
         }
+        // Call-ping poll (~every 2 s while any call is active): read each participant's
+        // existing media-connection RTT and surface it to the call UI. No-op with no
+        // active call. FREE — it reads an estimate iroh already maintains (no traffic,
+        // no new protocol); message-plane-only members have no media connection, so
+        // they are never pinged.
+        if !self.media_channels.is_empty()
+            && now.saturating_sub(self.last_rtt_poll_ms) >= RTT_POLL_INTERVAL_MS
+        {
+            self.last_rtt_poll_ms = now;
+            self.poll_media_rtt();
+        }
+    }
+
+    /// Poll the per-participant media-connection RTT for every active call and emit one
+    /// [`EngineEvent::PeerRtt`] per peer we currently hold an attested connection to
+    /// (milestone call-ping). CALL-SCOPED + FREE: it reads iroh's existing connection
+    /// RTT estimate ([`IrohTransport::media_rtt`]) — no extra traffic, no new protocol —
+    /// and a media connection exists ONLY during a call, so message-plane-only members
+    /// never get a ping. A no-op when no call is active (`media_channels` empty). We emit
+    /// only for peers `media_rtt` returns `Some` for (a connection still being dialed
+    /// has none yet). Per-tick emission is fine — the call view re-renders cheaply and
+    /// the estimate drifts each sample anyway.
+    fn poll_media_rtt(&mut self) {
+        let mut events: Vec<EngineEvent> = Vec::new();
+        for channel in &self.media_channels {
+            let Some(peers) = self.media_peers.get(channel) else {
+                continue;
+            };
+            for identity in peers {
+                if let Some(rtt) = self.transport.media_rtt(identity) {
+                    events.push(EngineEvent::PeerRtt {
+                        channel: channel.clone(),
+                        identity: identity.clone(),
+                        rtt_ms: rtt.as_millis() as u32,
+                    });
+                }
+            }
+        }
+        self.drain_events(events);
     }
 
     /// Broadcast one presence beat on `channel` and record that we announced there

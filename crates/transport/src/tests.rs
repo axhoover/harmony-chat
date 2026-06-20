@@ -477,6 +477,38 @@ async fn media_attested_round_trip() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// 1b. `media_rtt` reports `Some(rtt)` for an attested, connected peer and `None`
+///     for a peer we hold no media connection to — the read backing the call-scoped
+///     per-participant ping (free, no extra traffic).
+#[tokio::test]
+async fn media_rtt_some_when_connected_none_otherwise() -> Result<(), Box<dyn std::error::Error>> {
+    let alice = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
+    let bob = IrohTransport::spawn(NetMode::Local, None, signer(2)).await?;
+    let bob_addr = bob.local_peer_addr();
+    let bob_id = signer_identity(2);
+
+    // Before any media connection, there is nothing to measure.
+    assert_eq!(
+        alice.media_rtt(&bob_id),
+        None,
+        "no media connection yet -> no RTT"
+    );
+
+    timeout(TEST_TIMEOUT, alice.connect_media(&bob_addr, bob_id.clone())).await??;
+
+    assert!(
+        alice.media_rtt(&bob_id).is_some(),
+        "an attested, connected peer yields an RTT estimate"
+    );
+    // A peer we never connected to stays None.
+    assert_eq!(
+        alice.media_rtt(&signer_identity(9)),
+        None,
+        "an absent peer yields None"
+    );
+    Ok(())
+}
+
 /// 2. Multiple frames on one connection all arrive whole, including a ~64 KB
 ///    screen-keyframe-sized frame (one stream per frame -> no fragmentation).
 ///    Cross-stream order is not guaranteed by QUIC, so assert the SET arrives.

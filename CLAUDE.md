@@ -376,9 +376,22 @@ MUST preserve:
     RUNNER emits `EngineEvent::SpeakingChanged { channel, identity, speaking }` ONLY on a flip
     (never per tick — a per-tick event would flood the UI channel). The engine never sees PCM.
   The GUI's `CallView` lists the call's participants as a REUSABLE `Participant` component
-  (avatar + name, a speaking ring, and per-user volume slider / self mic-mute). `Participant` is
-  explicitly the SCAFFOLD the later video milestone extends: a video surface slots into its
-  media area and the container becomes a grid — the prop shape does not change.
+  (avatar + name, a speaking ring, per-user volume slider / self mic-mute, and a small per-tile
+  PING). `Participant` is explicitly the SCAFFOLD the later video milestone extends: a video
+  surface slots into its media area and the container becomes a grid — the prop shape does not
+  change.
+- **Per-participant call PING is read FREE off the media connection's RTT — call-scoped, no new
+  protocol** (milestone call-ping; DEFERRED.md #95). Each call tile shows an estimated RTT
+  ("45 ms") read from iroh's EXISTING per-path estimate on the attested MEDIA connection
+  (`IrohTransport::media_rtt` → the SELECTED path's `Path::rtt()`, falling back to any open path) —
+  no extra traffic, no ping packet, no wire kind. The runner POLLS it ~every 2 s while a call is
+  active (`LoopState::poll_media_rtt`, piggybacked on `on_tick`) and emits a RUNNER-emitted,
+  PERIODIC `EngineEvent::PeerRtt { channel, identity, rtt_ms }` (the engine never sees transport
+  RTT — like `SpeakingChanged`, a shell-side event; unlike it, periodic not flip-only). The media
+  connection exists ONLY during a call, so the ping is inherently CALL-SCOPED: it clears on
+  end-call / leave. Latency to a NON-CALL (message-plane-only) member is DELIBERATELY NOT shown —
+  gossip is multi-hop store-and-forward with no direct link to measure, so an app-level ping would
+  add traffic for a metric of dubious meaning (DEFERRED.md #95).
 - **Screen share rides the EXISTING screen track, all-intra, rendered via `<video>`/MSE**
   (milestone screen-share, M1). The wire/track/keying/carrier are UNCHANGED: a frame is captured
   (`harmony-screen`, macOS ScreenCaptureKit), encoded ALL-INTRA H.264 (openh264), muxed to ONE

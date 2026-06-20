@@ -296,6 +296,9 @@ pub(crate) async fn end_call(mut ui: Ui, channel: &ChannelId) {
     }
     ui.calls.write().remove(channel);
     ui.speaking.write().remove(channel);
+    // Per-participant pings are call-scoped; drop them so no stale ping lingers. Keyed
+    // by identity, so clear the whole map (a call is single-instance in practice).
+    ui.rtt.write().clear();
     // The runner stops any screen share on end_call; clear the local markers too.
     ui.sharing.write().remove(channel);
     ui.screen_sharers.write().remove(channel);
@@ -530,6 +533,22 @@ pub(crate) fn sort_for_display(mut history: Vec<Message>) -> Vec<Message> {
     history
 }
 
+/// Upper bound (ms) on the call-ping label. A pathological RTT estimate is clamped to
+/// `"9999+ ms"` so it cannot blow out the participant tile's width.
+pub(crate) const RTT_DISPLAY_CAP_MS: u32 = 9999;
+
+/// Format a per-participant call ping (`EngineEvent::PeerRtt`'s `rtt_ms`) for display:
+/// e.g. `"45 ms"`. Anything above [`RTT_DISPLAY_CAP_MS`] is clamped to `"9999+ ms"`.
+/// Pure — unit-tested; the [`Participant`](crate::Participant) tile renders it small
+/// and muted next to the name.
+pub(crate) fn format_rtt(rtt_ms: u32) -> String {
+    if rtt_ms > RTT_DISPLAY_CAP_MS {
+        format!("{RTT_DISPLAY_CAP_MS}+ ms")
+    } else {
+        format!("{rtt_ms} ms")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -559,6 +578,15 @@ mod tests {
     #[test]
     fn unread_after_empty_history_is_zero() {
         assert_eq!(unread_after(&[], 0, &IdentityId(ME)), 0);
+    }
+
+    #[test]
+    fn format_rtt_labels_and_clamps() {
+        assert_eq!(format_rtt(0), "0 ms");
+        assert_eq!(format_rtt(45), "45 ms");
+        assert_eq!(format_rtt(RTT_DISPLAY_CAP_MS), "9999 ms");
+        assert_eq!(format_rtt(RTT_DISPLAY_CAP_MS + 1), "9999+ ms");
+        assert_eq!(format_rtt(u32::MAX), "9999+ ms");
     }
 
     #[test]

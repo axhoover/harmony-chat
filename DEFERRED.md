@@ -666,3 +666,19 @@ classify as chat for unread + mentions and can themselves be reacted to.
     `env!("CARGO_PKG_VERSION")` against the latest release tag and a non-blocking "a newer version is
     available" link to the releases page. The true one-click self-update waits on the public repo +
     packaging/signing.
+
+## Latency / ping
+
+95. **Call-scoped per-participant PING shipped; message-plane latency is NOT shown (would need an
+    app-level ping = traffic).** Each call tile now shows an estimated RTT ("45 ms"), read for FREE off
+    iroh's existing per-path RTT estimate on the attested MEDIA connection (`IrohTransport::media_rtt`
+    → the selected path's `Path::rtt()`); the runner polls it ~every 2 s while a call is active and
+    emits `EngineEvent::PeerRtt { channel, identity, rtt_ms }` (RUNNER-emitted, periodic — the engine
+    never sees transport RTT, mirroring `SpeakingChanged`). NO new protocol, NO extra frames: the media
+    connection exists ONLY during a call, so the ping is inherently CALL-SCOPED and clears on
+    end-call / leave. DEFERRED on purpose: latency to a NON-CALL member (message-plane gossip, which is
+    multi-hop store-and-forward, not a direct link) is NOT shown — there is no direct connection to read
+    an RTT from, so it would require an app-level ping/echo on the gossip rail (added traffic + a new
+    wire kind for a metric of dubious meaning over a multi-hop overlay). Also still deferred: jitter /
+    packet-loss stats (the `call_stats` decode-error counter is the only loss signal today), and a
+    relay-vs-direct path indicator (iroh `Path::is_relay()` is available but unsurfaced).

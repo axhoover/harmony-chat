@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use bytes::Bytes;
 use futures_lite::StreamExt;
@@ -880,6 +881,28 @@ impl IrohTransport {
             conn.connection.close(0u32.into(), b"disconnect");
             lock(&self.verified_bindings).forget_endpoint(conn.endpoint_id);
         }
+    }
+
+    /// The current estimated round-trip time to `to` over its attested media
+    /// connection, or `None` when we hold no such connection (we are not in a call
+    /// with them, or it is not yet established). A PURE read of iroh's per-path RTT
+    /// estimate — no I/O, no extra traffic, no handshake — so it is FREE while a call
+    /// is up. Used by the runner to surface a call-scoped per-participant ping; it
+    /// never affects media delivery.
+    ///
+    /// iroh connections are multipath, so we read the RTT of the path currently
+    /// SELECTED for transmission (the one frames actually ride), falling back to any
+    /// open path. Holds the `media_connections` lock only to snapshot the estimate,
+    /// never across an await.
+    pub fn media_rtt(&self, to: &IdentityId) -> Option<Duration> {
+        let conns = lock(&self.media_connections);
+        let conn = conns.get(to)?;
+        let paths = conn.connection.paths();
+        paths
+            .iter()
+            .find(|path| path.is_selected())
+            .or_else(|| paths.iter().next())
+            .map(|path| path.rtt())
     }
 
     /// Test-only: number of retained in-flight media send streams to `to` (the
