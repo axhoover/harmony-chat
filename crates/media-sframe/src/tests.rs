@@ -413,6 +413,7 @@ fn media_core_interop_single_voice_frame() {
     let cfg = MediaConfig {
         max_datagram_payload: 1200,
         voice_target_delay_ms: 0,
+        voice_max_adaptive_delay_ms: 0,
         incomplete_frame_deadline_ms: 1000,
     };
 

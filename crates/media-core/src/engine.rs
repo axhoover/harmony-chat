@@ -272,6 +272,7 @@ impl<P: FrameProtector> MediaEngine<P> {
                 plaintext,
                 now_ms,
                 self.cfg.voice_target_delay_ms,
+                self.cfg.voice_max_adaptive_delay_ms,
             );
             self.stats.late_dropped += u64::from(outcome.dropped_late);
             for release in outcome.releases {

@@ -23,9 +23,22 @@ fn pid(b: u8) -> PeerId {
 }
 
 fn cfg(max_datagram_payload: usize, voice_target_delay_ms: u64, incomplete: u64) -> MediaConfig {
+    // Adaptation OFF (cap 0) so these acceptance tests exercise the fixed-delay
+    // semantics exactly; the adaptive jitter target has its own tests (`adaptive_*`
+    // below + the unit tests in `receive.rs`).
+    cfg_adaptive(max_datagram_payload, voice_target_delay_ms, 0, incomplete)
+}
+
+fn cfg_adaptive(
+    max_datagram_payload: usize,
+    voice_target_delay_ms: u64,
+    voice_max_adaptive_delay_ms: u64,
+    incomplete: u64,
+) -> MediaConfig {
     MediaConfig {
         max_datagram_payload,
         voice_target_delay_ms,
+        voice_max_adaptive_delay_ms,
         incomplete_frame_deadline_ms: incomplete,
     }
 }
@@ -465,4 +478,59 @@ fn deterministic_across_runs() {
     assert_eq!(out1, out2, "outbound is reproducible");
     assert_eq!(ev1, ev2, "events are reproducible");
     assert!(!ev1.is_empty(), "scenario actually produced events");
+}
+
+// 13. Adaptive jitter target (#72a), end-to-end through the public API: an IDENTICAL
+//     bursty + reordered delivery schedule is replayed against a FIXED buffer
+//     (cap 0) and an ADAPTIVE one (cap 200). The fixed buffer late-drops the
+//     reordered frame; the adaptive buffer's widened hold keeps it. Asserts the
+//     adaptive engine reports fewer `late_dropped` than the fixed one.
+#[test]
+fn adaptive_jitter_target_reduces_late_drops() {
+    // Build A's 7 single-fragment voice datagrams (seq 0..=6), shared by both runs.
+    fn voice_datagrams() -> Vec<OutboundMedia> {
+        let mut a = MediaEngine::new(pid(1), KID_A, cfg_adaptive(1200, 20, 200, 1000), {
+            FakeProtector::new()
+        });
+        a.add_peer(pid(2), KID_B);
+        a.add_local_track(VOICE, TrackKind::Voice);
+        for seq in 0u32..7 {
+            a.send_frame(VOICE, &[seq as u8], false, 0).unwrap();
+        }
+        drain_outbound(&mut a)
+    }
+
+    // (seq via datagram index, arrival now_ms): a burst, a jump, a release driver,
+    // then the reordered late arrival.
+    let schedule = [
+        (0usize, 0u64),
+        (1, 0),
+        (2, 0),
+        (3, 0),
+        (5, 100),
+        (6, 130),
+        (4, 140),
+    ];
+
+    fn late_drops_for(cap: u64, out: &[OutboundMedia], schedule: &[(usize, u64)]) -> u64 {
+        let mut b = MediaEngine::new(pid(2), KID_B, cfg_adaptive(1200, 20, cap, 1000), {
+            FakeProtector::new()
+        });
+        b.add_peer(pid(1), KID_A);
+        b.add_local_track(VOICE, TrackKind::Voice);
+        for &(idx, now) in schedule {
+            b.handle_inbound(pid(1), &out[idx].datagram, now).unwrap();
+        }
+        b.stats().late_dropped
+    }
+
+    let out = voice_datagrams();
+    assert_eq!(out.len(), 7, "seven single-fragment voice frames");
+
+    let fixed = late_drops_for(0, &out, &schedule);
+    let adaptive = late_drops_for(200, &out, &schedule);
+
+    assert_eq!(fixed, 1, "the fixed buffer late-drops the reordered frame");
+    assert_eq!(adaptive, 0, "the adaptive buffer keeps it in time");
+    assert!(adaptive < fixed, "adaptation strictly reduces late drops");
 }

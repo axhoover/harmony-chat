@@ -456,11 +456,27 @@ classify as chat for unread + mentions and can themselves be reacted to.
 71. **DONE** — non-48 kHz resampling between the device's native rate and the codec's 48 kHz via
     `rubato` (a 48 kHz device is an exact passthrough). Fixed-ratio — clock-drift is item 72.
     (`media-live-robustness`.)
-72. **Adaptive jitter buffer / clock-drift handling.** The voice jitter buffer is fixed-delay, and two
-    machines' audio clocks drift, so over a long call the playback ring slowly under/overruns
-    (silence/drop). The resampler (item 71) is fixed-ratio (it makes the device meet 48 kHz; it doesn't
-    track ring fill). A proper fix tracks fill level and resamples to hold latency. Crude
-    overflow=drop / underrun=silence is the current floor.
+72. **Adaptive jitter buffer / clock-drift handling.**
+    - **(a) DONE — adaptive jitter TARGET (`media-core`, deterministic).** The voice jitter buffer's
+      hold is no longer fixed. Per `(sender, voice track)` the receiver keeps an RFC 3550 §6.4.1
+      smoothed interarrival jitter estimate `J` (`receive.rs`: `VoiceReceiver::observe_arrival`,
+      `J += (D - J)/16`, where `D` is the deviation of the actual interarrival gap from the gap
+      expected at the nominal `VOICE_FRAME_MS=20` cadence). The EFFECTIVE playout target is
+      `effective_target_ms = clamp(base + K·J, base, base + cap)` with `base = voice_target_delay_ms`
+      (now the FLOOR), `K = JITTER_TARGET_K = 3`, and `cap = voice_max_adaptive_delay_ms` (new
+      `MediaConfig` field; production `MEDIA_VOICE_MAX_ADAPTIVE_DELAY_MS = 200`, so the effective hold
+      ranges `[80, 280]` ms; `cap = 0` disables adaptation = the old fixed behavior). The `/16` EWMA is
+      the anti-oscillation damping — the target drifts smoothly up under jitter and decays back to the
+      floor when calm. Fully sans-io (time is the caller's `now_ms`), so it is deterministically
+      unit-tested (`receive.rs` `jitter_tests` + `tests.rs::adaptive_jitter_target_reduces_late_drops`):
+      calm→target stays at base, bursty→widens, subsides→narrows monotonically, clamped, per-sender
+      independent, and fewer `late_dropped` than the fixed buffer on an identical reordered schedule.
+    - **(b) STILL DEFERRED — clock-drift / ring-fill resampling (needs live audio).** Two machines'
+      audio clocks drift, so over a long call the `media-cpal` playback ring slowly under/overruns
+      (silence/drop). The resampler (item 71) is fixed-ratio (it makes the device meet 48 kHz; it
+      doesn't track ring fill). A proper fix tracks fill level and resamples to hold latency. This
+      lives in the IMPURE device layer (`media-cpal`) and cannot be CI-verified — it needs a live call
+      to validate. Crude overflow=drop / underrun=silence is the current floor.
 73. **Mid-call device hot-swap + cross-OS.** (a) A device SELECTION change applies only on the NEXT call
     start (an in-call switch needs tearing down + rebuilding the live source/sink; a device that
     DISAPPEARS mid-call IS recovered, but a deliberate picker change is not). (b) The device path is

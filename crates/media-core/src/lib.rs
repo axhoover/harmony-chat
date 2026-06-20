@@ -100,9 +100,18 @@ pub struct MediaConfig {
     /// ([`wire::HEADER_LEN`]); a value `<= 12` makes [`MediaEngine::send_frame`]
     /// return [`MediaCoreError::Fragmentation`].
     pub max_datagram_payload: usize,
-    /// Voice playout target delay (ms): a received voice frame is held this long
-    /// after arrival before release, smoothing jitter.
+    /// Voice playout target delay (ms): the FLOOR a received voice frame is held
+    /// after arrival before release, smoothing jitter. The EFFECTIVE per-(sender,
+    /// track) target ADAPTS upward from this floor toward observed interarrival
+    /// jitter (see [`voice_max_adaptive_delay_ms`](Self::voice_max_adaptive_delay_ms)).
     pub voice_target_delay_ms: u64,
+    /// How far (ms) ABOVE [`voice_target_delay_ms`](Self::voice_target_delay_ms) the
+    /// adaptive jitter target may widen. The effective per-(sender, track) playout
+    /// target is `clamp(base + K·J, base, base + this)`, where `base` is
+    /// `voice_target_delay_ms` and `J` is the RFC 3550 smoothed interarrival jitter
+    /// (see [`crate::receive`]). `0` disables adaptation (the buffer is fixed at
+    /// `base`), preserving the pre-adaptation behavior exactly.
+    pub voice_max_adaptive_delay_ms: u64,
     /// Drop an in-progress (partially reassembled) frame this long after its first
     /// fragment arrived, on [`MediaEngine::handle_timeout`].
     pub incomplete_frame_deadline_ms: u64,

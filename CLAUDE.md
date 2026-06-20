@@ -389,7 +389,10 @@ MUST preserve:
   PCM. The pump is a dedicated clock, decoupled from media-core's per-sender jitter-buffer
   release timing (the staging FIFO absorbs the misalignment). Saturating sum is v1 — perceptual
   limiting/AGC for many loud speakers is deferred (DEFERRED.md). Self-test is single-stream and
-  bypasses the mixer.
+  bypasses the mixer. **The per-sender voice jitter TARGET adapts** to observed interarrival jitter:
+  `media-core` (sans-io) holds an RFC 3550 smoothed estimate and widens the playout hold from the
+  `voice_target_delay_ms` FLOOR up to `+voice_max_adaptive_delay_ms` (deterministically tested), so
+  bursty jitter late-drops less. Clock-drift / ring-fill resampling stays deferred (DEFERRED.md #72b).
 - **Call-UI features are PLAYBACK-side and LOCAL** (milestone call-ui): they never touch
   capture, the wire, the engine's decrypt, or any peer. Two ride the mix pump:
   - **Per-user volume** is RUNNER-OWNED (a `volumes: BTreeMap<IdentityId, f32>`, set via

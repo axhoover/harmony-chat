@@ -91,10 +91,16 @@ const EXPIRY_SWEEP_INTERVAL_MS: u64 = 30_000;
 /// (just under the 1 MiB cap) covers a full screen keyframe without fragmenting.
 pub(crate) const MEDIA_MAX_DATAGRAM_PAYLOAD: usize = 1_000_000;
 
-/// Voice jitter-buffer target playout delay (ms): a received voice frame is held
-/// this long after arrival before release, smoothing jitter. A documented starting
-/// default; the runner will later tune it (adaptive jitter is DEFERRED.md).
+/// Voice jitter-buffer target playout delay (ms): the FLOOR a received voice frame
+/// is held after arrival before release, smoothing jitter. The effective per-(sender,
+/// track) target adapts UP from this floor toward observed jitter, bounded by
+/// [`MEDIA_VOICE_MAX_ADAPTIVE_DELAY_MS`] (`media-core` owns the estimator — #72a).
 const MEDIA_VOICE_TARGET_DELAY_MS: u64 = 80;
+
+/// How far (ms) above [`MEDIA_VOICE_TARGET_DELAY_MS`] the adaptive jitter target may
+/// widen under sustained interarrival jitter (so the effective voice hold ranges over
+/// `[80, 280]` ms). Bounds worst-case added latency; `media-core` clamps to it.
+const MEDIA_VOICE_MAX_ADAPTIVE_DELAY_MS: u64 = 200;
 
 /// Drop an in-progress (partially reassembled) media frame this long (ms) after its
 /// first fragment arrived. A documented default.
@@ -108,6 +114,7 @@ fn media_config(max_datagram_payload: usize) -> MediaConfig {
     MediaConfig {
         max_datagram_payload,
         voice_target_delay_ms: MEDIA_VOICE_TARGET_DELAY_MS,
+        voice_max_adaptive_delay_ms: MEDIA_VOICE_MAX_ADAPTIVE_DELAY_MS,
         incomplete_frame_deadline_ms: MEDIA_INCOMPLETE_FRAME_DEADLINE_MS,
     }
 }
