@@ -8,7 +8,8 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use harmony_core_types::{
-    AvatarRef, CallEvent, ChannelId, Content, FileRef, IdentityId, MessageId, ProfileRecord,
+    AvatarRef, CallEvent, ChannelId, Content, FileRef, IdentityId, MessageId, PresenceState,
+    ProfileRecord,
 };
 use harmony_engine::{
     Engine, EngineEvent, EngineStep, FileEffect, KeyExchange, OutboundMedia, ProfileEffect,
@@ -167,6 +168,19 @@ pub(crate) struct LoopState {
     /// mid-session, so re-sending it on every presence heartbeat is wasted app frames
     /// + MLS ratchet generations). A (re)connect re-advertises regardless.
     pub(crate) last_version_ms: HashMap<ChannelId, u64>,
+    /// Per-channel wall-clock ms of the last manual-STATUS beat WE sent there. Throttles
+    /// the periodic status re-advertisement on the SAME cadence as the version beat
+    /// (status rarely changes): a status CHANGE broadcasts immediately via
+    /// [`Self::broadcast_status`], a (re)connect re-advertises, and the quiet sweep only
+    /// repeats it at [`Self::version_interval`] so a quiet channel stops doubling frames.
+    pub(crate) last_status_ms: HashMap<ChannelId, u64>,
+    /// Our OWN current manual presence state (Active/Away/Dnd), broadcast on each status
+    /// beat. Defaults to [`PresenceState::Active`]; updated by [`Command::SetStatus`].
+    pub(crate) status_state: PresenceState,
+    /// Our OWN current custom status message (empty = none), broadcast alongside
+    /// [`Self::status_state`]. Validated/capped before it is stored (see the
+    /// `SetStatus` handler).
+    pub(crate) status_custom: String,
     /// Per-channel wall-clock ms of the last chat message WE sent there. A message
     /// announces our liveness, so it defers the next periodic heartbeat.
     pub(crate) last_self_msg_ms: HashMap<ChannelId, u64>,
@@ -757,6 +771,25 @@ impl LoopState {
                 }
                 let _ = reply.send(());
             }
+            Command::SetStatus {
+                state,
+                custom,
+                reply,
+            } => {
+                // Validate the custom length up front (before storing) so an over-cap
+                // value is rejected without mutating our stored status. A valid value
+                // is stored and broadcast to every active channel now.
+                let result = match harmony_core_types::validate_status_custom(&custom) {
+                    Ok(()) => {
+                        self.status_state = state;
+                        self.status_custom = custom;
+                        self.broadcast_status(engine).await;
+                        Ok(())
+                    }
+                    Err(e) => Err(RunnerError::Engine(harmony_engine::EngineError::from(e))),
+                };
+                let _ = reply.send(result);
+            }
             Command::SetProfile {
                 display_name,
                 color,
@@ -1242,6 +1275,21 @@ impl LoopState {
                     Err(e) => tracing::warn!(error = %e, ?channel, "version beat failed"),
                 }
             }
+            // Re-advertise our MANUAL status on the SAME throttle as the version beat
+            // (status rarely changes; an actual CHANGE broadcasts immediately via
+            // `broadcast_status`). A (re)connect (`force_version`) re-advertises so a
+            // newly-reached peer learns it; the quiet sweep repeats it at most once per
+            // `version_interval`. Ephemeral like presence — never logged/relayed.
+            let last = self.last_status_ms.get(channel).copied();
+            if should_send_version(last, now, interval, force_version) {
+                match engine.send_status(channel, self.status_state, &self.status_custom, now) {
+                    Ok(step) => {
+                        self.last_status_ms.insert(channel.clone(), now);
+                        self.drain(step).await;
+                    }
+                    Err(e) => tracing::warn!(error = %e, ?channel, "status beat failed"),
+                }
+            }
         }
     }
 
@@ -1271,6 +1319,25 @@ impl LoopState {
         for channel in engine.active_channels() {
             // A goodbye is `!online`, so no version beat rides it regardless of `force`.
             self.beat_channel(engine, &channel, false, false).await;
+        }
+    }
+
+    /// Broadcast our CURRENT manual status (the just-set [`Self::status_state`] +
+    /// [`Self::status_custom`]) on every active channel NOW — the immediate push when
+    /// the user changes their status, distinct from the throttled re-advertise in
+    /// [`Self::beat_channel`]. Records the send time so the periodic sweep does not
+    /// redundantly re-send it. The custom was already validated by the `SetStatus`
+    /// handler, so `send_status` should not reject it here.
+    async fn broadcast_status<S: RunnerStore>(&mut self, engine: &mut Engine<S>) {
+        let now = now_ms();
+        for channel in engine.active_channels() {
+            match engine.send_status(&channel, self.status_state, &self.status_custom, now) {
+                Ok(step) => {
+                    self.last_status_ms.insert(channel.clone(), now);
+                    self.drain(step).await;
+                }
+                Err(e) => tracing::warn!(error = %e, ?channel, "status beat failed"),
+            }
         }
     }
 

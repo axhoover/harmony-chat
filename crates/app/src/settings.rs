@@ -11,11 +11,49 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use harmony_core_types::PresenceState;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// Default message-buffer TTL: 3 days, in milliseconds.
 pub const DEFAULT_TTL_MS: u64 = 3 * 24 * 60 * 60 * 1000;
+
+// === Manual presence status (the Active/Away/Dnd overlay) ===
+
+/// The stable `<select>` value identifying a manual [`PresenceState`] in the status
+/// picker. Pure; round-trips with [`status_state_from_select`].
+pub fn status_state_select_value(state: PresenceState) -> &'static str {
+    match state {
+        PresenceState::Active => "active",
+        PresenceState::Away => "away",
+        PresenceState::Dnd => "dnd",
+    }
+}
+
+/// A short human label for a manual [`PresenceState`], shown in the picker.
+pub fn status_state_label(state: PresenceState) -> &'static str {
+    match state {
+        PresenceState::Active => "Active",
+        PresenceState::Away => "Away",
+        PresenceState::Dnd => "Do not disturb",
+    }
+}
+
+/// Parse a `<select>` value back into a [`PresenceState`], defaulting to `Active`.
+pub fn status_state_from_select(value: &str) -> PresenceState {
+    match value {
+        "away" => PresenceState::Away,
+        "dnd" => PresenceState::Dnd,
+        _ => PresenceState::Active,
+    }
+}
+
+/// The manual states offered by the status picker, in display order.
+pub const STATUS_STATES: &[PresenceState] = &[
+    PresenceState::Active,
+    PresenceState::Away,
+    PresenceState::Dnd,
+];
 
 /// Default local message colour (the dark-purple accent).
 pub const DEFAULT_COLOR: &str = "#6D28D9";
@@ -191,6 +229,18 @@ pub struct Settings {
     pub message_color: String,
     /// Short free-text status, broadcast with our profile (may be empty).
     pub status: String,
+    /// Our MANUAL presence STATE (Active/Away/Dnd): a presentation overlay broadcast on
+    /// the ephemeral status rail and shown on our members-sidebar dot. DISTINCT from
+    /// `status` (the profile bio): the bio is a signed, durable self-description; this is
+    /// a per-session availability hint. Persisted so it survives a restart and is seeded
+    /// to the runner via `set_status` on start. Defaults to `Active`.
+    #[serde(default)]
+    pub status_state: PresenceState,
+    /// Our optional custom presence-status MESSAGE, broadcast alongside `status_state`
+    /// (empty = none). Capped/validated before send. Persisted + seeded like
+    /// `status_state`.
+    #[serde(default)]
+    pub status_custom: String,
     /// Auto-deletion window applied to OUR sent messages (`None` = keep forever);
     /// sent with each message so every peer deletes it on the same schedule. See
     /// [`MESSAGE_LIFETIME_PRESETS`].
@@ -237,6 +287,8 @@ impl Default for Settings {
             display_name: String::new(),
             message_color: DEFAULT_COLOR.to_string(),
             status: String::new(),
+            status_state: PresenceState::Active,
+            status_custom: String::new(),
             message_lifetime_ms: DEFAULT_MESSAGE_LIFETIME_MS,
             custom_css_enabled: false,
             channel_order: Vec::new(),
@@ -347,6 +399,8 @@ mod tests {
             display_name: "alice".to_string(),
             message_color: "#abcdef".to_string(),
             status: "away".to_string(),
+            status_state: PresenceState::Dnd,
+            status_custom: "heads-down".to_string(),
             message_lifetime_ms: Some(86_400_000),
             custom_css_enabled: true,
             channel_order: vec!["general".to_string(), "random".to_string()],
@@ -452,6 +506,31 @@ mod tests {
             CallIndicatorStyle::from_select("nonsense"),
             CallIndicatorStyle::IconOnly
         );
+    }
+
+    #[test]
+    fn status_state_select_round_trip() {
+        for state in STATUS_STATES {
+            assert_eq!(
+                status_state_from_select(status_state_select_value(*state)),
+                *state
+            );
+        }
+        // An unknown value falls back to Active (the default / no override).
+        assert_eq!(status_state_from_select("nonsense"), PresenceState::Active);
+        assert_eq!(PresenceState::default(), PresenceState::Active);
+    }
+
+    #[test]
+    fn legacy_file_without_status_fields_defaults_to_active() {
+        // A settings file from before the manual-status feature lacks status_state /
+        // status_custom; serde(default) fills them with Active / empty.
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, br#"{"display_name":"dave"}"#).unwrap();
+        let s = load(&path);
+        assert_eq!(s.status_state, PresenceState::Active);
+        assert!(s.status_custom.is_empty());
     }
 
     #[test]

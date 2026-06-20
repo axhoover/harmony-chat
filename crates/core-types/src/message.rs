@@ -1,6 +1,7 @@
 //! Messages, their content, and the MLS application-frame payload.
 
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
 
 use crate::{hex_short, FileRef, ProfileRecord};
 
@@ -234,6 +235,13 @@ pub enum AppPayload {
     /// warning (Compat-M3, DEFERRED.md #93); a peer too old to know this payload's
     /// wire kind simply skips it (the whole point of the skippable envelope).
     Version(VersionBeat),
+    /// An ephemeral manual-status advertisement (see [`StatusBeat`]): a member's
+    /// chosen [`PresenceState`] + optional custom message. Rides the app rail like
+    /// [`Self::Presence`] on its OWN skippable wire kind — authenticated to its
+    /// sender, confidential to the channel, NEVER logged and NEVER buffered for
+    /// store-and-forward. A peer too old to know this payload's wire kind skips it
+    /// (the plain online dot still works), so it stays cross-version safe.
+    Status(StatusBeat),
 }
 
 /// An ephemeral presence heartbeat one member broadcasts on a channel: "I am
@@ -279,6 +287,87 @@ pub struct VersionBeat {
     /// Monotonic: a value greater than the receiver's own means the sender is on a
     /// newer wire format.
     pub protocol: u32,
+}
+
+/// Upper bound on a custom presence status, in Unicode scalar values. Short by
+/// design — it renders as a compact line under a member's name, distinct from (and
+/// much shorter than) the profile `status` bio ([`STATUS_MAX_SCALARS`](crate::STATUS_MAX_SCALARS)).
+pub const STATUS_CUSTOM_MAX_SCALARS: usize = 80;
+/// Upper bound on a custom presence status in UTF-8 bytes (bounds wire/app-frame size;
+/// the scalar cap is the real product limit).
+pub const STATUS_CUSTOM_MAX_BYTES: usize = 320;
+
+/// A member's manual PRESENCE STATE: a PRESENTATION overlay on the automatic
+/// online/offline reachability the heartbeat ([`PresenceBeat`]) decides. Shown only
+/// while the member is online; [`Active`](Self::Active) is the default (no override).
+///
+/// DISTINCT from the profile `status` bio (a long-lived self-description on
+/// [`ProfileRecord`]): this is an ephemeral, per-session availability hint carried on
+/// the SAME app rail as presence, never logged or relayed.
+///
+/// APPEND-ONLY: the variant order rides the wire (postcard encodes the variant index
+/// inside [`StatusBeat`]), so never reorder/renumber — `Active`=0 / `Away`=1 / `Dnd`=2.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub enum PresenceState {
+    /// Available — the default, equivalent to no manual override.
+    #[default]
+    Active,
+    /// Away / idle.
+    Away,
+    /// Do not disturb.
+    Dnd,
+}
+
+/// An ephemeral manual-status beat one member broadcasts on a channel: their chosen
+/// [`PresenceState`] plus an optional free-text `custom` message. Rides the MLS app
+/// rail like [`PresenceBeat`] — authenticated to its sender, confidential to the
+/// channel membership — but, like presence, is NEVER written to the message log and
+/// NEVER observed by the store-and-forward relay (a stale status must never replay to
+/// a catching-up peer). It rides its OWN skippable app-payload kind so a peer too old
+/// to know it simply skips the frame (the plain online dot still works).
+///
+/// `sent_ms` is the sender's wall-clock stamp, a presence-ONLY reorder tiebreak (so a
+/// late-arriving older-stamped beat cannot override a newer state); never a
+/// message-ordering authority. `custom` is capped at [`STATUS_CUSTOM_MAX_SCALARS`]
+/// scalars / [`STATUS_CUSTOM_MAX_BYTES`] bytes and must be control-char-free; the
+/// sender validates with [`validate_status_custom`] before broadcasting.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatusBeat {
+    /// The sender's chosen manual state (presentation overlay on online/offline).
+    pub state: PresenceState,
+    /// An optional free-text status message (empty = none). Capped/validated.
+    pub custom: String,
+    /// The sender's wall-clock millis when it emitted the beat (reorder tiebreak only).
+    pub sent_ms: u64,
+}
+
+/// Why a custom presence status failed validation. Pure and panic-free; no path here
+/// ever constructs an over-cap or control-bearing status.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
+pub enum StatusError {
+    #[error("custom status exceeds the scalar cap")]
+    TooLong,
+    #[error("custom status exceeds the byte cap")]
+    TooManyBytes,
+    #[error("custom status contains a control character")]
+    ControlChar,
+}
+
+/// Validate a custom presence status against its caps (scalars + bytes) and reject
+/// interior control characters (so it always renders as one clean line). Empty is
+/// valid (no custom message). Pure; the first violation wins. See
+/// [`STATUS_CUSTOM_MAX_SCALARS`] / [`STATUS_CUSTOM_MAX_BYTES`].
+pub fn validate_status_custom(custom: &str) -> Result<(), StatusError> {
+    if custom.chars().count() > STATUS_CUSTOM_MAX_SCALARS {
+        return Err(StatusError::TooLong);
+    }
+    if custom.len() > STATUS_CUSTOM_MAX_BYTES {
+        return Err(StatusError::TooManyBytes);
+    }
+    if custom.chars().any(char::is_control) {
+        return Err(StatusError::ControlChar);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -363,5 +452,79 @@ mod tests {
             }
             other => panic!("expected Reply, got {other:?}"),
         }
+    }
+
+    /// [`PresenceState`] round-trips and its variant indices are pinned (they ride the
+    /// wire inside a [`StatusBeat`]): `Active`=0 / `Away`=1 / `Dnd`=2.
+    #[test]
+    fn presence_state_round_trips_and_tags_are_frozen() {
+        for (state, tag) in [
+            (PresenceState::Active, 0u8),
+            (PresenceState::Away, 1),
+            (PresenceState::Dnd, 2),
+        ] {
+            let bytes = postcard::to_allocvec(&state).expect("encode");
+            assert_eq!(bytes[0], tag, "variant tag must stay frozen: {state:?}");
+            let back: PresenceState = postcard::from_bytes(&bytes).expect("decode");
+            assert_eq!(back, state);
+        }
+        assert_eq!(PresenceState::default(), PresenceState::Active);
+    }
+
+    /// A [`StatusBeat`] round-trips through postcard intact (state / custom / sent_ms).
+    #[test]
+    fn status_beat_round_trips() {
+        let beat = StatusBeat {
+            state: PresenceState::Dnd,
+            custom: "heads-down 🛠".to_string(),
+            sent_ms: 99,
+        };
+        let bytes = postcard::to_allocvec(&beat).expect("encode");
+        let back: StatusBeat = postcard::from_bytes(&bytes).expect("decode");
+        assert_eq!(back, beat);
+    }
+
+    /// An [`AppPayload::Status`] round-trips through postcard intact.
+    #[test]
+    fn app_payload_status_round_trips() {
+        let payload = AppPayload::Status(StatusBeat {
+            state: PresenceState::Away,
+            custom: "brb".to_string(),
+            sent_ms: 7,
+        });
+        let bytes = postcard::to_allocvec(&payload).expect("encode");
+        let back: AppPayload = postcard::from_bytes(&bytes).expect("decode");
+        match back {
+            AppPayload::Status(b) => {
+                assert_eq!(b.state, PresenceState::Away);
+                assert_eq!(b.custom, "brb");
+                assert_eq!(b.sent_ms, 7);
+            }
+            other => panic!("expected Status, got {other:?}"),
+        }
+    }
+
+    /// Custom-status validation: empty and in-cap pass; over-scalar and
+    /// control-bearing inputs fail with their typed reason. (The byte cap is a
+    /// defensive 4× the scalar cap, mirroring the profile bio, so the scalar check
+    /// always binds first for in-spec UTF-8 — the byte arm is belt-and-suspenders.)
+    #[test]
+    fn validate_status_custom_enforces_caps_and_control_chars() {
+        assert!(validate_status_custom("").is_ok());
+        assert!(validate_status_custom("just chilling 🛠").is_ok());
+        let max_scalars = "a".repeat(STATUS_CUSTOM_MAX_SCALARS);
+        assert!(validate_status_custom(&max_scalars).is_ok());
+        let over_scalars = "a".repeat(STATUS_CUSTOM_MAX_SCALARS + 1);
+        assert_eq!(
+            validate_status_custom(&over_scalars),
+            Err(StatusError::TooLong)
+        );
+        assert_eq!(
+            validate_status_custom("line\nbreak"),
+            Err(StatusError::ControlChar)
+        );
+        // The byte cap is set so a full scalar-cap string of 4-byte glyphs sits right
+        // at it (never above), so a valid scalar count is always within the byte cap.
+        assert_eq!(STATUS_CUSTOM_MAX_BYTES, STATUS_CUSTOM_MAX_SCALARS * 4);
     }
 }

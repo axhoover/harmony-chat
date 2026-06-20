@@ -257,6 +257,24 @@ that still binds new work:
   sender-side down-conversion — that + capability negotiation stay deferred, #93/#61). `MessageId`
   UNCHANGED. No warning fires today (every peer is the same version); it lights up once a future change
   bumps `PROTOCOL_VERSION` in a mixed deployment. See DEFERRED.md #93.
+- **Presence carries a MANUAL STATE + custom message on a NEW SKIPPABLE kind (presence-status).**
+  A member's manual availability (`PresenceState::{Active,Away,Dnd}` in `core-types`) + an optional
+  capped, control-char-free `custom` message rides an ephemeral `AppPayload::Status(StatusBeat { state,
+  custom, sent_ms })` on its OWN append-only skippable kind `KIND_STATUS`=5 — so a pre-status peer SKIPS
+  it via M1's unknown-kind path (`Ok(None)`) and just shows the plain online dot (Tier-0 unbroken). It is
+  a PRESENTATION overlay on the AUTO online/offline dot the heartbeat decides — shown only while a peer is
+  ONLINE (offline/unknown wins; manual state is ignored when they are gone). DISTINCT from the signed
+  `ProfileRecord.status` bio (durable self-description); status is EPHEMERAL — like presence/version it is
+  NEVER logged and NEVER relay-observed, reorder-guarded by `sent_ms`, and drives a FLIP-ONLY
+  `EngineEvent::StatusChanged { channel, identity, state, custom }` (`Engine::send_status` /
+  `apply_status`, dropped on `leave_channel`). The runner holds the local choice, broadcasts on
+  `Command::SetStatus`/`RunnerHandle::set_status`, and re-advertises on (re)connect + the version-beat
+  cadence in `beat_channel`. The app persists the choice in `Settings.{status_state,status_custom}`
+  (serde-default), seeds it via `set_status` on start, colours the members-sidebar dot
+  (`helpers::member_dot`: Active=green/Away=amber/Dnd=red, offline-wins) + shows the custom line, and on an
+  online→offline transition appends a SUBTLE, once-per-transition grey "X went offline" feed line
+  (`build_feed`, offline only — no "online" line). Adding `KIND_STATUS` bumped `PROTOCOL_VERSION` 2→3.
+  See DEFERRED.md #96.
 - **Reactions ride the `Content::Reaction` rail, folded APP-SIDE (M3).** A reaction is a
   logged `Content::Reaction(Reaction { target, emoji: EmojiRef, op: ReactionOp })` that
   rides `AppPayload::Chat(Message)` exactly like `Content::Call`, so it INHERITS the

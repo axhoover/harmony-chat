@@ -310,6 +310,15 @@ select:focus {
   background: var(--ok, #3ba55d);
 }
 
+/* Manual-status overlay colours, shown only while the member is online. */
+.member-presence.away {
+  background: var(--warn, #faa61a);
+}
+
+.member-presence.dnd {
+  background: var(--danger, #ed4245);
+}
+
 .member-presence.offline {
   background: var(--text-muted);
   opacity: 0.5;
@@ -318,6 +327,48 @@ select:focus {
 .member-presence.unknown {
   background: var(--text-muted);
   opacity: 0.25;
+}
+
+/* The stacked identity block on a member row: the name (+ "you") above an optional
+   custom-status line. Takes the available width so the presence dot still pins right. */
+.member-id {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.member-name-row {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+
+/* The member's custom status message (one muted, ellipsised line under their name). */
+.member-status {
+  font-size: 11px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* The availability picker in Settings → Profile: the state <select> beside the
+   optional custom-message input. */
+.status-picker {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.status-picker .status-state-select {
+  flex: 0 0 auto;
+}
+
+.status-picker .status-custom-input {
+  flex: 1 1 160px;
+  min-width: 120px;
 }
 
 /* Left rail */

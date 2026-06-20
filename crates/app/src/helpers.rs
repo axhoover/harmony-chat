@@ -7,7 +7,7 @@ use std::sync::Mutex;
 
 use dioxus::prelude::*;
 
-use harmony_core_types::{CallEvent, ChannelId, Content, IdentityId, Message};
+use harmony_core_types::{CallEvent, ChannelId, Content, IdentityId, Message, PresenceState};
 use harmony_media_cpal::DeviceSelection;
 use harmony_runner::RunnerHandle;
 
@@ -63,6 +63,30 @@ pub(crate) fn unread_after(messages: &[Message], last_read_logical: u64, me: &Id
                 )
         })
         .count() as u32
+}
+
+/// The members-sidebar dot CSS class + tooltip for a member's combined automatic
+/// presence (`online`) and manual status (`state`). Automatic reachability decides
+/// FIRST: an OFFLINE member shows the plain offline dot and `unknown` (we have never
+/// heard a beat) the faint unknown dot — in BOTH cases the manual `state` is IGNORED
+/// (they are gone, so the overlay is meaningless). Only an ONLINE member's dot is
+/// COLOURED by their manual `state`: Active = green (the plain online dot), Away =
+/// amber, Dnd = red. A `None` state for an online member (a peer too old to advertise
+/// one, or who never set one) is treated as `Active`. Pure + total; the offline-wins
+/// and online-colours rules are unit-tested.
+pub(crate) fn member_dot(
+    online: Option<bool>,
+    state: Option<PresenceState>,
+) -> (&'static str, &'static str) {
+    match online {
+        Some(true) => match state.unwrap_or(PresenceState::Active) {
+            PresenceState::Active => ("member-presence online", "online"),
+            PresenceState::Away => ("member-presence away", "away"),
+            PresenceState::Dnd => ("member-presence dnd", "do not disturb"),
+        },
+        Some(false) => ("member-presence offline", "offline"),
+        None => ("member-presence unknown", "unknown"),
+    }
 }
 
 /// Advance the durable last-read watermark for `channel` to `logical` (FORWARD-only)
@@ -578,6 +602,41 @@ mod tests {
     #[test]
     fn unread_after_empty_history_is_zero() {
         assert_eq!(unread_after(&[], 0, &IdentityId(ME)), 0);
+    }
+
+    #[test]
+    fn member_dot_offline_wins_over_manual_state() {
+        // Offline / unknown: the manual state is ignored entirely (they are gone).
+        for state in [None, Some(PresenceState::Away), Some(PresenceState::Dnd)] {
+            let (class, title) = member_dot(Some(false), state);
+            assert_eq!(class, "member-presence offline");
+            assert_eq!(title, "offline");
+            let (class, title) = member_dot(None, state);
+            assert_eq!(class, "member-presence unknown");
+            assert_eq!(title, "unknown");
+        }
+    }
+
+    #[test]
+    fn member_dot_online_colours_by_manual_state() {
+        // Online: the dot colour follows the manual state; absent/Active is the plain
+        // online dot, Away is amber, Dnd is red.
+        assert_eq!(
+            member_dot(Some(true), None),
+            ("member-presence online", "online")
+        );
+        assert_eq!(
+            member_dot(Some(true), Some(PresenceState::Active)),
+            ("member-presence online", "online")
+        );
+        assert_eq!(
+            member_dot(Some(true), Some(PresenceState::Away)),
+            ("member-presence away", "away")
+        );
+        assert_eq!(
+            member_dot(Some(true), Some(PresenceState::Dnd)),
+            ("member-presence dnd", "do not disturb")
+        );
     }
 
     #[test]

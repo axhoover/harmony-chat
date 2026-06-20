@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use dioxus::prelude::*;
 
-use harmony_core_types::{ChannelId, IdentityId, Message, MessageId};
+use harmony_core_types::{ChannelId, IdentityId, Message, MessageId, PresenceState};
 use harmony_media_cpal::DeviceSelection;
 use harmony_runner::{ProfileView, RunnerHandle};
 use harmony_transport::PeerAddr;
@@ -107,6 +107,28 @@ pub(crate) struct ProfileCard {
     pub(crate) refresh_failed: bool,
 }
 
+/// A member's last-known MANUAL status overlay (Active/Away/Dnd + custom message),
+/// learned from `EngineEvent::StatusChanged`. A PRESENTATION overlay shown only while
+/// the member is online (see [`crate::helpers::member_dot`]); distinct from the profile
+/// bio. Retained across an offline blip (the combine logic hides it while offline) and
+/// dropped only when the member leaves / the channel is left.
+#[derive(Clone, PartialEq)]
+pub(crate) struct StatusView {
+    pub(crate) state: PresenceState,
+    pub(crate) custom: String,
+}
+
+/// A LOCAL, ephemeral "X went offline" feed notice (presence-status milestone): one is
+/// appended when a member we had seen ONLINE transitions to offline. Not a message and
+/// never propagated — it lives only in this client's session. `identity` is resolved to
+/// the current display name at render time (rename-safe); `wall_clock_ms` positions it
+/// in the feed timeline.
+#[derive(Clone, PartialEq)]
+pub(crate) struct OfflineNotice {
+    pub(crate) wall_clock_ms: u64,
+    pub(crate) identity: IdentityId,
+}
+
 /// UI delivery state for one of OUR OWN messages. Absent from the map = settled
 /// (a peer's message, or an own send the runner confirmed reached a live overlay).
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -151,6 +173,18 @@ pub(crate) struct Ui {
     /// Drives the presence dots in the members sidebar; seeded on select and
     /// updated live from `EngineEvent::PresenceChanged`. Absent = unknown.
     pub(crate) presence: Signal<HashMap<ChannelId, HashMap<IdentityId, bool>>>,
+    /// Per-channel, per-member MANUAL status overlay (Active/Away/Dnd + custom message),
+    /// updated live from `EngineEvent::StatusChanged`. Combined with `presence` to colour
+    /// the members-sidebar dot and show the custom line — but ONLY while the member is
+    /// online (offline wins; see [`crate::helpers::member_dot`]). RETAINED across an
+    /// offline blip; dropped when the member leaves / the channel is left. Absent = no
+    /// manual override (a peer too old to advertise one, or who never set one) -> Active.
+    pub(crate) member_status: Signal<HashMap<ChannelId, HashMap<IdentityId, StatusView>>>,
+    /// Per-channel LOCAL "X went offline" feed notices (presence-status milestone),
+    /// appended on an online→offline transition and interleaved into the feed by
+    /// `wall_clock_ms`. Ephemeral + session-only (never logged, never propagated);
+    /// cleared for a channel on `ChannelLeft`.
+    pub(crate) offline_notices: Signal<HashMap<ChannelId, Vec<OfflineNotice>>>,
     /// Locally-held file-attachment bytes, keyed by content hash — the endpoint of a
     /// fetch/serve, rendered as a self-contained data URI (never re-propagated).
     /// Loaded when a `FileAvailable` arrives or when a received file's bytes are

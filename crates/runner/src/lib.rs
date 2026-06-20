@@ -93,8 +93,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use harmony_core_types::{
-    AvatarMime, ChannelId, EmojiRef, IdentityId, Message, MessageId, ProfileRecord, ReactionOp,
-    AVATAR_TARGET_DIM, MAX_AVATAR_BYTES,
+    AvatarMime, ChannelId, EmojiRef, IdentityId, Message, MessageId, PresenceState, ProfileRecord,
+    ReactionOp, AVATAR_TARGET_DIM, MAX_AVATAR_BYTES,
 };
 use harmony_engine::{Engine, EngineEvent, PeerHint, TrackId};
 use harmony_store::{
@@ -827,6 +827,16 @@ pub(crate) enum Command {
         gain: f32,
         reply: oneshot::Sender<()>,
     },
+    /// Set (and broadcast) our own MANUAL presence status: the chosen
+    /// [`PresenceState`] (Active/Away/Dnd) + an optional custom message. The runner
+    /// stores it (so the periodic sweep re-advertises it) and broadcasts a
+    /// [`harmony_core_types::StatusBeat`] to every active channel. A custom over the
+    /// cap is rejected ([`RunnerError::Engine`]) and nothing is stored/sent.
+    SetStatus {
+        state: PresenceState,
+        custom: String,
+        reply: oneshot::Sender<Result<(), RunnerError>>,
+    },
     /// Set our own display profile (bumps version, persists, announces to all
     /// joined channels, re-publishes the record to the profile responder). When
     /// `avatar_image` is `Some`, the runner normalizes + serves it as a blob and
@@ -1307,6 +1317,27 @@ impl RunnerHandle {
         .await
     }
 
+    /// Set (and broadcast) our own MANUAL presence status: the chosen `state`
+    /// (Active/Away/Dnd) + an optional `custom` message. A PRESENTATION overlay on the
+    /// automatic online/offline dot — peers colour our dot by `state` and show
+    /// `custom` while we are online. The runner stores it (so a (re)connect and the
+    /// periodic sweep re-advertise it for late joiners) and broadcasts it to every
+    /// active channel now. A `custom` over the cap returns
+    /// [`RunnerError::Engine`] and changes nothing. DISTINCT from
+    /// [`Self::set_profile`]'s bio.
+    pub async fn set_status(
+        &self,
+        state: PresenceState,
+        custom: String,
+    ) -> Result<(), RunnerError> {
+        self.request(|reply| Command::SetStatus {
+            state,
+            custom,
+            reply,
+        })
+        .await?
+    }
+
     /// Set (and broadcast) our own display profile: persists it locally, bumping
     /// our profile version, and announces it to every joined channel so peers
     /// learn our name/colour/status.
@@ -1573,6 +1604,9 @@ impl Runner {
             version_interval: config.version_interval,
             last_beat_ms: HashMap::new(),
             last_version_ms: HashMap::new(),
+            last_status_ms: HashMap::new(),
+            status_state: PresenceState::Active,
+            status_custom: String::new(),
             last_self_msg_ms: HashMap::new(),
             last_protect_refresh_ms: 0,
             media_channels: HashSet::new(),

@@ -4,9 +4,9 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use harmony_core_types::{
-    AppPayload, AvatarRef, CallEvent, ChannelId, Content, EmojiRef, FileRef, IdentityId, Message,
-    MessageId, PresenceBeat, ProfileRecord, Reaction, ReactionOp, SendTime, VersionBeat,
-    MAX_MESSAGE_CONTENT_BYTES,
+    validate_status_custom, AppPayload, AvatarRef, CallEvent, ChannelId, Content, EmojiRef,
+    FileRef, IdentityId, Message, MessageId, PresenceBeat, PresenceState, ProfileRecord, Reaction,
+    ReactionOp, SendTime, StatusBeat, VersionBeat, MAX_MESSAGE_CONTENT_BYTES,
 };
 use harmony_crypto::{
     frame_meta, identity_in_key_package, signer_from_identity, ChannelGroup, CryptoError, Incoming,
@@ -66,11 +66,14 @@ const RECENT_MESSAGE_MS: u64 = 5 * 60_000;
 /// [`EngineEvent::PeerVersionAhead`] and the UI prompts the user to update.
 ///
 /// BUMP THIS ON EVERY WIRE-FORMAT CHANGE (a new `AppEnvelope` kind, a new framed
-/// `content_kind`, any change to an existing wire struct). It starts at 2, the
-/// generation of the V2 envelope + framed content-ext era (Compat-M1/M2). It is the
-/// monotonic skew signal, NOT the `MessageId` scheme (which stays content-addressed
-/// and unchanged across versions).
-pub const PROTOCOL_VERSION: u32 = 2;
+/// `content_kind`, any change to an existing wire struct). It started at 2 (the V2
+/// envelope + framed content-ext era, Compat-M1/M2) and is now 3 — bumped when the
+/// SKIPPABLE manual-status kind `KIND_STATUS`=5 was added (presence-status milestone).
+/// It is the monotonic skew signal, NOT the `MessageId` scheme (which stays
+/// content-addressed and unchanged across versions). The status kind is additive +
+/// skippable, so a pre-status (v2) peer keeps full Tier-0 interop; this bump only makes
+/// the "a peer is on a newer version" nudge accurate in a mixed v2/v3 deployment.
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// Minimum gap (ms) between auto-deletion sweeps of the message log in
 /// [`Engine::tick`]. The host ticks far more often than this; the sweep is an
@@ -137,11 +140,27 @@ struct AnnounceMark {
 /// flag, the sender's `sent_ms` (reorder guard — an older-stamped beat never
 /// overrides a newer state), and `last_seen_ms` (our local arrival time of the
 /// most recent beat, the staleness-sweep anchor).
+///
+/// (Named `MemberPresence`, not `PresenceState`, to avoid colliding with the
+/// core-types [`PresenceState`] enum — the MANUAL Active/Away/Dnd status, a
+/// distinct presentation overlay carried in [`MemberStatus`].)
 #[derive(Clone, Copy)]
-struct PresenceState {
+struct MemberPresence {
     online: bool,
     sent_ms: u64,
     last_seen_ms: u64,
+}
+
+/// One member's last-known MANUAL status on a channel (the presentation overlay): the
+/// latest beat's [`PresenceState`] + `custom` message, plus the sender's `sent_ms`
+/// (reorder guard — an older-stamped beat never overrides a newer one). Mirrors
+/// [`MemberPresence`] but for the Active/Away/Dnd + custom overlay; ephemeral, never
+/// logged or relayed.
+#[derive(Clone)]
+struct MemberStatus {
+    state: PresenceState,
+    custom: String,
+    sent_ms: u64,
 }
 
 /// A locally-issued, staged-but-unmerged commit awaiting finalization.
@@ -345,7 +364,12 @@ pub struct Engine<S> {
     /// Per-channel, per-member presence (last heartbeat). In-memory only and
     /// ephemeral: a restart starts empty and re-learns presence from live beats.
     /// Never persisted, never buffered for catch-up (see [`PresenceBeat`]).
-    presence: HashMap<ChannelId, HashMap<IdentityId, PresenceState>>,
+    presence: HashMap<ChannelId, HashMap<IdentityId, MemberPresence>>,
+    /// Per-channel, per-member MANUAL status (last [`StatusBeat`]): the presentation
+    /// overlay (Active/Away/Dnd + custom). In-memory only and ephemeral, exactly like
+    /// [`Self::presence`]: never persisted, logged, or relay-observed. Reorder-guarded
+    /// by the beat's `sent_ms`; drives the FLIP-ONLY [`EngineEvent::StatusChanged`].
+    status: HashMap<ChannelId, HashMap<IdentityId, MemberStatus>>,
     /// Per-channel, per-member last-advertised wire-protocol version (from inbound
     /// [`VersionBeat`]s; Compat-M3, DEFERRED.md #93). The recorded value derives the
     /// "is this peer AHEAD of us?" boolean, so [`EngineEvent::PeerVersionAhead`] stays
@@ -457,6 +481,7 @@ where
             available_avatars: HashSet::new(),
             avatar_owners: HashMap::new(),
             presence: HashMap::new(),
+            status: HashMap::new(),
             peer_protocols: HashMap::new(),
             last_expiry_sweep_ms: 0,
             pending_sends: HashMap::new(),
@@ -1577,6 +1602,46 @@ where
         Ok(broadcast_live(channel, &mls))
     }
 
+    /// Broadcast our MANUAL status on `channel`: the chosen [`PresenceState`] + an
+    /// optional `custom` message (a presentation overlay on the auto online/offline
+    /// dot). Mirrors [`Self::send_presence`] exactly — encrypts an
+    /// [`AppPayload::Status`] app frame, emits a single `origin`-less live
+    /// [`Outbound`], is NOT logged and NOT relay-observed (ephemeral; a stale status
+    /// must never replay to a catching-up peer), and is a no-op (empty step) for a
+    /// channel we are not an active member of.
+    ///
+    /// `custom` is validated against its caps + control-char rule
+    /// ([`validate_status_custom`]) BEFORE any ratchet generation; an invalid custom
+    /// returns [`EngineError::Status`] and emits nothing.
+    ///
+    /// COST: `encrypt_app` advances our MLS application ratchet, so we persist the
+    /// group state (same rule as [`Self::send_presence`]).
+    pub fn send_status(
+        &mut self,
+        channel: &ChannelId,
+        state: PresenceState,
+        custom: &str,
+        now_ms: u64,
+    ) -> Result<EngineStep, EngineError> {
+        validate_status_custom(custom)?;
+        let beat = StatusBeat {
+            state,
+            custom: custom.to_string(),
+            sent_ms: now_ms,
+        };
+        let plaintext = encode_payload(&AppPayload::Status(beat))?;
+        let mls = {
+            let active = match self.channels.get_mut(channel) {
+                Some(ChannelEntry::Active(a)) => a,
+                _ => return Ok(EngineStep::default()),
+            };
+            active.group.encrypt_app(&self.signer, &plaintext)?
+        };
+        // Ratchet advanced; persist it. NOT appended to the log, NOT relay-observed.
+        self.persist_group(channel)?;
+        Ok(broadcast_live(channel, &mls))
+    }
+
     /// A snapshot of `channel`'s per-member presence: `(identity, online)` for every
     /// member we have heard a beat from this session. A member we have not heard
     /// from is absent (the UI renders it as unknown). Read-only; ephemeral.
@@ -1625,7 +1690,7 @@ where
             None => {
                 members.insert(
                     sender.clone(),
-                    PresenceState {
+                    MemberPresence {
                         online,
                         sent_ms: stamp_ms,
                         last_seen_ms: now_ms,
@@ -1672,6 +1737,58 @@ where
         }
     }
 
+    /// Apply an inbound manual [`StatusBeat`] from `sender` on `channel`: record their
+    /// `(state, custom)` overlay — reorder-guarded by the beat's `sent_ms`, so a
+    /// late-arriving older-stamped beat never overrides a newer one — and emit a
+    /// FLIP-ONLY [`EngineEvent::StatusChanged`] when the recorded value actually
+    /// changes (or the member is newly seen). Mirrors [`Self::apply_presence`]'s flip
+    /// guard. Pure in-memory; never logs/stores/relays.
+    fn apply_status(
+        &mut self,
+        channel: &ChannelId,
+        sender: &IdentityId,
+        state: PresenceState,
+        custom: String,
+        sent_ms: u64,
+        step: &mut EngineStep,
+    ) {
+        let members = self.status.entry(channel.clone()).or_default();
+        let changed = match members.get_mut(sender) {
+            Some(prev) => {
+                // Only a newer-stamped beat may update; a change is a different
+                // (state, custom) pair.
+                if sent_ms >= prev.sent_ms {
+                    let flipped = prev.state != state || prev.custom != custom;
+                    prev.state = state;
+                    prev.custom = custom.clone();
+                    prev.sent_ms = sent_ms;
+                    flipped
+                } else {
+                    false
+                }
+            }
+            None => {
+                members.insert(
+                    sender.clone(),
+                    MemberStatus {
+                        state,
+                        custom: custom.clone(),
+                        sent_ms,
+                    },
+                );
+                true
+            }
+        };
+        if changed {
+            step.events.push(EngineEvent::StatusChanged {
+                channel: channel.clone(),
+                identity: sender.clone(),
+                state,
+                custom,
+            });
+        }
+    }
+
     /// Leave `channel`, purging ALL local state for it: in-memory membership (any
     /// active group or pending join), the relay's buffers/cursor, and every durable
     /// per-channel record — group-state snapshot, message history, relay mark, and
@@ -1696,6 +1813,7 @@ where
         self.sync_emitted.remove(channel);
         self.announced.remove(channel);
         self.presence.remove(channel);
+        self.status.remove(channel);
         self.peer_protocols.remove(channel);
         self.pending_sends.remove(channel);
         // Drop the relay's in-memory state (buffer, ack marks, catch-up cursor).
@@ -2322,6 +2440,24 @@ where
                         // advanced + persisted above. Deliberately does NOT touch
                         // presence state — a version beat is not a liveness signal.
                         self.apply_peer_version(channel, &sender, beat.protocol, step);
+                    }
+                    AppPayload::Status(beat) => {
+                        // Ephemeral manual-status overlay. Record it (reorder-guarded
+                        // by `sent_ms`) and surface a FLIP-ONLY StatusChanged. Like
+                        // presence: NEVER logged, NEVER relay-observed (so catch-up
+                        // never replays a stale status). `sender` is MLS-authenticated,
+                        // so the overlay binds to a real identity. The receive ratchet
+                        // already advanced + persisted above. Deliberately does NOT
+                        // touch presence — a status beat is not a liveness signal (the
+                        // online dot stays driven by presence alone).
+                        self.apply_status(
+                            channel,
+                            &sender,
+                            beat.state,
+                            beat.custom,
+                            beat.sent_ms,
+                            step,
+                        );
                     }
                 }
             }
@@ -2956,6 +3092,12 @@ const KIND_CHAT_EXT: u32 = 3;
 /// it returns `Ok(None)` and skips the frame (the existing M1 unknown-kind path), so
 /// adding it never breaks an older peer's chat/profile/presence (Tier-0) interop.
 const KIND_VERSION: u32 = 4;
+/// The manual-status advertisement path (presence-status milestone). body =
+/// postcard([`StatusBeat`]). A SKIPPABLE Tier-1 kind exactly like [`KIND_VERSION`]:
+/// a peer that does not know it returns `Ok(None)` and skips the frame, so the
+/// manual Active/Away/Dnd + custom overlay never breaks an older peer's presence
+/// (Tier-0) interop — they just keep showing the plain online dot.
+const KIND_STATUS: u32 = 5;
 
 /// Canonical wire encoding of an [`AppPayload`] (the plaintext that is encrypted
 /// into an app frame): `[APP_PAYLOAD_V2] ‖ postcard(AppEnvelope{ kind, body })`,
@@ -2967,6 +3109,7 @@ fn encode_payload(payload: &AppPayload) -> Result<Vec<u8>, EngineError> {
         AppPayload::Profile(record) => (KIND_PROFILE, postcard_body(record)?),
         AppPayload::Presence(beat) => (KIND_PRESENCE, postcard_body(beat)?),
         AppPayload::Version(beat) => (KIND_VERSION, postcard_body(beat)?),
+        AppPayload::Status(beat) => (KIND_STATUS, postcard_body(beat)?),
     };
     let frame = postcard::to_allocvec(&AppEnvelope { kind, body })
         .map_err(|e| EngineError::Serialization(e.to_string()))?;
@@ -3062,6 +3205,7 @@ fn decode_envelope(envelope: &AppEnvelope) -> Result<Option<AppPayload>, EngineE
         KIND_PROFILE => AppPayload::Profile(decode_body(&envelope.body)?),
         KIND_PRESENCE => AppPayload::Presence(decode_body(&envelope.body)?),
         KIND_VERSION => AppPayload::Version(decode_body(&envelope.body)?),
+        KIND_STATUS => AppPayload::Status(decode_body(&envelope.body)?),
         // The framed chat-extension path (Compat-M2). A MALFORMED `WireMessage` is a
         // typed error like any known kind's bad body; but an unknown (or undecodable)
         // INNER `content_kind` degrades to a `Content::Unknown` placeholder, NOT an
@@ -3194,6 +3338,14 @@ mod payload_codec_tests {
         VersionBeat { protocol: 7 }
     }
 
+    fn sample_status_beat() -> StatusBeat {
+        StatusBeat {
+            state: PresenceState::Away,
+            custom: "brb ☕".to_string(),
+            sent_ms: 54_321,
+        }
+    }
+
     // === 1. Round-trip each kind: encode (V2) -> decode == Some(same). ===
     #[test]
     fn round_trips_chat() {
@@ -3248,6 +3400,26 @@ mod payload_codec_tests {
         match decode_payload(&bytes).expect("decode") {
             Some(AppPayload::Version(b)) => assert_eq!(b.protocol, 7),
             other => panic!("expected Some(Version), got {other:?}"),
+        }
+    }
+
+    /// Presence-status milestone: a [`StatusBeat`] rides its OWN append-only wire kind
+    /// (`KIND_STATUS`=5) and round-trips. SKIPPABLE like `KIND_VERSION`: a peer that
+    /// does not know kind 5 returns `Ok(None)` (see `unknown_kind_is_skipped_not_errored`),
+    /// so the manual-status overlay degrades gracefully on an older peer.
+    #[test]
+    fn round_trips_status() {
+        let bytes = encode_payload(&AppPayload::Status(sample_status_beat())).expect("encode");
+        assert_eq!(bytes[0], APP_PAYLOAD_V2, "we always emit V2");
+        let envelope: AppEnvelope = postcard::from_bytes(&bytes[1..]).expect("envelope");
+        assert_eq!(envelope.kind, KIND_STATUS, "status rides KIND_STATUS");
+        match decode_payload(&bytes).expect("decode") {
+            Some(AppPayload::Status(b)) => {
+                assert_eq!(b.state, PresenceState::Away);
+                assert_eq!(b.custom, "brb ☕");
+                assert_eq!(b.sent_ms, 54_321);
+            }
+            other => panic!("expected Some(Status), got {other:?}"),
         }
     }
 

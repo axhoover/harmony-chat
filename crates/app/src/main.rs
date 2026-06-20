@@ -38,8 +38,9 @@ use dioxus::desktop::{use_asset_handler, Config, LogicalSize, WindowBuilder};
 use dioxus::prelude::*;
 
 use harmony_core_types::{
-    CallEvent, ChannelId, Content, EmojiRef, FileRef, IdentityId, Message, MessageId, ReactionOp,
-    MAX_FILE_BYTES, MAX_MESSAGE_CONTENT_BYTES,
+    CallEvent, ChannelId, Content, EmojiRef, FileRef, IdentityId, Message, MessageId,
+    PresenceState, ReactionOp, MAX_FILE_BYTES, MAX_MESSAGE_CONTENT_BYTES,
+    STATUS_CUSTOM_MAX_SCALARS,
 };
 use harmony_engine::{Engine, EngineConfig, EngineEvent};
 use harmony_identity::Keystore;
@@ -143,6 +144,8 @@ fn App() -> Element {
         profiles: use_signal(HashMap::new),
         members: use_signal(HashMap::new),
         presence: use_signal(HashMap::new),
+        member_status: use_signal(HashMap::new),
+        offline_notices: use_signal(HashMap::new),
         file_bytes: use_signal(HashMap::new),
         file_state: use_signal(HashMap::new),
         notice: use_signal(|| None),
@@ -538,6 +541,16 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
         {
             tracing::warn!("initial set_own_profile failed: {e}");
         }
+        // Seed our MANUAL presence status (Active/Away/Dnd + custom) the same way, so a
+        // restart re-broadcasts the choice and peers colour our dot accordingly. Distinct
+        // from the profile bio above. A no-op-ish push when it is the default Active/empty.
+        if let Err(e) = session
+            .handle
+            .set_status(settings.status_state, settings.status_custom.clone())
+            .await
+        {
+            tracing::warn!("initial set_status failed: {e}");
+        }
     }
 
     let Some(mut rx) = session.handle.events() else {
@@ -662,6 +675,8 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 ui.epochs.write().remove(&channel);
                 ui.members.write().remove(&channel);
                 ui.presence.write().remove(&channel);
+                ui.member_status.write().remove(&channel);
+                ui.offline_notices.write().remove(&channel);
                 ui.connections.write().remove(&channel);
                 ui.syncing.write().remove(&channel);
                 ui.version_ahead.write().remove(&channel);
@@ -779,10 +794,33 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 identity,
                 online,
             } => {
+                // Were they ONLINE before this event? (Read before the insert below.)
+                // Only a genuine online→offline transition surfaces the offline notice;
+                // a first-ever "offline" sighting (e.g. an opening goodbye) does not.
+                let was_online = ui
+                    .presence
+                    .peek()
+                    .get(&channel)
+                    .and_then(|m| m.get(&identity))
+                    .copied();
                 // A peer that drops offline can no longer be in a call (it may have
                 // crashed without sending a Leave). Evict it from every call set so a
                 // phantom participant does not linger in the indicator count.
                 if !online {
+                    // Subtle, once-per-transition "X went offline" feed line. ONLY on a
+                    // real online→offline flip (no spam): a member we never saw online
+                    // gets no line, and a repeat offline event (presence is flip-only,
+                    // but be defensive) gets none either. Offline only — no "online" line.
+                    if was_online == Some(true) {
+                        ui.offline_notices
+                            .write()
+                            .entry(channel.clone())
+                            .or_default()
+                            .push(OfflineNotice {
+                                wall_clock_ms: screen::now_ms(),
+                                identity: identity.clone(),
+                            });
+                    }
                     let mut map = ui.call_participants.write();
                     for set in map.values_mut() {
                         set.remove(&identity);
@@ -808,6 +846,23 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                     .entry(channel)
                     .or_default()
                     .insert(identity, online);
+            }
+            // A member changed their MANUAL status overlay (Active/Away/Dnd + custom),
+            // from the engine's flip-only StatusChanged. Record it per (channel, member);
+            // the members sidebar combines it with presence (offline wins) to colour the
+            // dot and show the custom line. RETAINED across an offline blip — the combine
+            // logic hides it while offline — and dropped only on ChannelLeft.
+            EngineEvent::StatusChanged {
+                channel,
+                identity,
+                state,
+                custom,
+            } => {
+                ui.member_status
+                    .write()
+                    .entry(channel)
+                    .or_default()
+                    .insert(identity, StatusView { state, custom });
             }
             // A call participant started/stopped talking (runner-side debounced VAD).
             // Drives the call view's speaking ring; purely local (never propagated).
@@ -1503,16 +1558,6 @@ fn conn_indicator(connected: Option<bool>) -> (&'static str, &'static str) {
         Some(true) => ("conn-dot online", "connected"),
         Some(false) => ("conn-dot offline", "offline"),
         None => ("conn-dot unknown", "connecting…"),
-    }
-}
-
-/// Map a member's known presence to a CSS dot class + tooltip. `None` = no
-/// heartbeat heard yet this session (rendered as a faint "unknown" dot).
-fn member_presence(online: Option<bool>) -> (&'static str, &'static str) {
-    match online {
-        Some(true) => ("member-presence online", "online"),
-        Some(false) => ("member-presence offline", "offline"),
-        None => ("member-presence unknown", "unknown"),
     }
 }
 
@@ -2309,6 +2354,12 @@ fn Feed() -> Element {
         .get(&channel)
         .cloned()
         .unwrap_or_default();
+    let offline_notices = ui
+        .offline_notices
+        .read()
+        .get(&channel)
+        .cloned()
+        .unwrap_or_default();
     let items = build_feed(
         &list,
         &session.me,
@@ -2317,6 +2368,7 @@ fn Feed() -> Element {
         &settings.status,
         &ui.profiles.read(),
         &ui.send_status.read(),
+        &offline_notices,
     );
     // The call participant view sits above the feed while we are in this channel's call
     // (per-user volume + active-speaker indicators); it renders nothing otherwise.
@@ -2430,6 +2482,12 @@ fn Members() -> Element {
         .get(&channel)
         .cloned()
         .unwrap_or_default();
+    let member_status = ui
+        .member_status
+        .read()
+        .get(&channel)
+        .cloned()
+        .unwrap_or_default();
     let settings = ui.settings.read().clone();
     let my_name = local_display_name(&settings, &session.username);
     let count = roster.len();
@@ -2462,7 +2520,21 @@ fn Members() -> Element {
                         } else {
                             presence.get(identity).copied()
                         };
-                        let (dot_class, dot_title) = member_presence(online);
+                        // The MANUAL status overlay: our own comes from Settings, others'
+                        // from the live StatusChanged signal. Only SHOWN while online —
+                        // `member_dot` ignores it offline, and the custom line is gated on
+                        // online below.
+                        let (manual_state, custom) = if is_me {
+                            (settings.status_state, settings.status_custom.clone())
+                        } else {
+                            match member_status.get(identity) {
+                                Some(s) => (s.state, s.custom.clone()),
+                                None => (PresenceState::Active, String::new()),
+                            }
+                        };
+                        let (dot_class, dot_title) = member_dot(online, Some(manual_state));
+                        // Show the custom message ONLY while online and non-empty.
+                        let show_custom = online == Some(true) && !custom.is_empty();
                         rsx! {
                             div {
                                 key: "{identity.0:?}",
@@ -2485,9 +2557,16 @@ fn Members() -> Element {
                                     initial,
                                     avatar,
                                 }
-                                span { class: "member-name", style: "color:{color}", "{name}" }
-                                if is_me {
-                                    span { class: "member-you", "you" }
+                                div { class: "member-id",
+                                    div { class: "member-name-row",
+                                        span { class: "member-name", style: "color:{color}", "{name}" }
+                                        if is_me {
+                                            span { class: "member-you", "you" }
+                                        }
+                                    }
+                                    if show_custom {
+                                        span { class: "member-status", title: "{custom}", "{custom}" }
+                                    }
                                 }
                                 span { class: "{dot_class}", title: "{dot_title}" }
                             }
@@ -3300,6 +3379,10 @@ fn SettingsPopup() -> Element {
     // The runner's typed validation error for the profile, rendered inline. The
     // GUI never re-implements the caps — it just shows what the runner returns.
     let mut profile_error = use_signal(String::new);
+    // The runner's typed validation error for the MANUAL status (custom-message cap),
+    // rendered inline beneath the availability picker. Like `profile_error`, the GUI
+    // surfaces what the runner returns rather than re-implementing the cap.
+    let mut status_error = use_signal(String::new);
     // Our own currently-saved avatar (round-tripped back into the profile map), to
     // preview the live picture next to the editor.
     let own_avatar = ui
@@ -3339,6 +3422,27 @@ fn SettingsPopup() -> Element {
             {
                 Ok(()) => profile_error.set(String::new()),
                 Err(e) => profile_error.set(format!("{e}")),
+            }
+        });
+    });
+
+    // Push our MANUAL presence status (state + custom) onto the wire so peers colour
+    // our dot + show the message. Fired on COMMIT of the picker / custom field (reads
+    // the latest settings, already updated by `apply`). Distinct from `push_profile`:
+    // the manual status is the ephemeral availability overlay, not the signed bio.
+    let push_status = use_callback(move |_: ()| {
+        let current = ui.settings.peek().clone();
+        let Some(session) = ui.session.peek().clone() else {
+            return;
+        };
+        spawn(async move {
+            match session
+                .handle
+                .set_status(current.status_state, current.status_custom.clone())
+                .await
+            {
+                Ok(()) => status_error.set(String::new()),
+                Err(e) => status_error.set(format!("{e}")),
             }
         });
     });
@@ -3648,6 +3752,55 @@ fn SettingsPopup() -> Element {
                         },
                         onchange: move |_| push_profile.call(()),
                     }
+                }
+                // --- Availability (the EPHEMERAL manual presence overlay; distinct
+                // from the signed profile bio above) ---
+                div { class: "settings-row",
+                    label {
+                        "Availability"
+                        div { class: "settings-hint",
+                            "A live status overlay (Active / Away / Do not disturb) shown on your presence dot. Separate from your profile status above."
+                        }
+                    }
+                    div { class: "status-picker",
+                        select {
+                            class: "status-state-select",
+                            value: "{settings::status_state_select_value(settings.status_state)}",
+                            onchange: move |e| {
+                                let mut next = ui.settings.peek().clone();
+                                next.status_state = settings::status_state_from_select(&e.value());
+                                apply.call(next);
+                                push_status.call(());
+                            },
+                            for state in settings::STATUS_STATES.iter().copied() {
+                                option {
+                                    value: "{settings::status_state_select_value(state)}",
+                                    selected: state == settings.status_state,
+                                    "{settings::status_state_label(state)}"
+                                }
+                            }
+                        }
+                        input {
+                            class: "status-custom-input",
+                            r#type: "text",
+                            placeholder: "Custom status (optional)",
+                            value: "{settings.status_custom}",
+                            maxlength: "{STATUS_CUSTOM_MAX_SCALARS}",
+                            autocomplete: "off",
+                            "autocorrect": "off",
+                            "autocapitalize": "off",
+                            spellcheck: false,
+                            oninput: move |e| {
+                                let mut next = ui.settings.peek().clone();
+                                next.status_custom = e.value();
+                                apply.call(next);
+                            },
+                            onchange: move |_| push_status.call(()),
+                        }
+                    }
+                }
+                if !status_error.read().is_empty() {
+                    div { class: "modal-error", "{status_error}" }
                 }
                 div { class: "settings-row",
                     label {
@@ -4734,6 +4887,10 @@ fn fold_reactions(
 /// — interior joins/leaves stay silent (matching the chosen start/end verbosity). The
 /// fold is over the same ordered log every peer holds, so the lines are deterministic
 /// and identical across peers.
+// A pure render fold over many independent display inputs (the local profile fields,
+// the profile/send-status maps, and the local offline notices); bundling them into a
+// struct would not make the call sites clearer.
+#[allow(clippy::too_many_arguments)]
 fn build_feed(
     list: &[Message],
     me: &IdentityId,
@@ -4742,11 +4899,18 @@ fn build_feed(
     my_status: &str,
     profiles: &HashMap<IdentityId, ProfileView>,
     send_status: &HashMap<MessageId, SendStatus>,
+    offline_notices: &[OfflineNotice],
 ) -> Vec<FeedItem> {
     let mut items: Vec<FeedItem> = Vec::new();
     let mut current_author: Option<IdentityId> = None;
     // Running set of who is in the call, to detect the open/close transitions.
     let mut in_call: BTreeSet<IdentityId> = BTreeSet::new();
+    // LOCAL "X went offline" notices to interleave by wall-clock time (sorted
+    // defensively; appended in arrival order, so already ~increasing). Folded in as
+    // grey system lines exactly like the call open/close lines.
+    let mut notices: Vec<&OfflineNotice> = offline_notices.iter().collect();
+    notices.sort_by_key(|n| n.wall_clock_ms);
+    let mut notice_idx = 0usize;
 
     let name_of = |author: &IdentityId| -> String {
         if author == me {
@@ -4764,6 +4928,19 @@ fn build_feed(
     let reactions = fold_reactions(list, me, name_of);
 
     for message in list {
+        // Flush any offline notices that belong before this message in the timeline.
+        while notice_idx < notices.len()
+            && notices[notice_idx].wall_clock_ms <= message.time.wall_clock_ms
+        {
+            let n = notices[notice_idx];
+            items.push(FeedItem::System(SystemLine {
+                time: fmt_time(n.wall_clock_ms),
+                text: format!("{} went offline", name_of(&n.identity)),
+            }));
+            current_author = None;
+            notice_idx += 1;
+        }
+
         // A call signal renders as a standalone grey status line (and breaks author
         // grouping), but only at a transition: the join that OPENS the call, or the
         // leave that CLOSES it. The set fold stays correct even for silent interior ones.
@@ -4900,6 +5077,16 @@ fn build_feed(
         }));
         current_author = Some(message.author.clone());
     }
+    // Any offline notices after the last loaded message (the common case: a peer went
+    // offline "now") trail the feed in order.
+    while notice_idx < notices.len() {
+        let n = notices[notice_idx];
+        items.push(FeedItem::System(SystemLine {
+            time: fmt_time(n.wall_clock_ms),
+            text: format!("{} went offline", name_of(&n.identity)),
+        }));
+        notice_idx += 1;
+    }
     items
 }
 
@@ -4963,7 +5150,7 @@ mod tests {
             call_msg(1_300, 4, 13, 1, CallEvent::Leave), // call still active -> silent
             call_msg(1_400, 5, 14, 2, CallEvent::Leave), // closes the call -> "ended"
         ];
-        let items = build_feed(&list, &me, "me", "#fff", "", &profiles, &send_status);
+        let items = build_feed(&list, &me, "me", "#fff", "", &profiles, &send_status, &[]);
 
         let systems: Vec<&str> = items
             .iter()
@@ -4985,6 +5172,58 @@ mod tests {
             .filter(|i| matches!(i, FeedItem::Group(_)))
             .count();
         assert_eq!(groups, 1, "the single chat message is one author group");
+    }
+
+    /// `build_feed` interleaves LOCAL "X went offline" notices as grey system lines by
+    /// wall-clock time: one whose stamp falls between two messages lands between them,
+    /// and one stamped after the last message trails the feed.
+    #[test]
+    fn build_feed_interleaves_offline_notices() {
+        let me = IdentityId([9; 32]);
+        let profiles = HashMap::new();
+        let send_status = HashMap::new();
+        let list = vec![msg(1_000, 1, 1, "first"), msg(3_000, 2, 1, "second")];
+        let notices = vec![
+            // Between the two messages (1_000 < 2_000 < 3_000).
+            OfflineNotice {
+                wall_clock_ms: 2_000,
+                identity: IdentityId([1; 32]),
+            },
+            // After the last message -> trails the feed.
+            OfflineNotice {
+                wall_clock_ms: 9_000,
+                identity: IdentityId([1; 32]),
+            },
+        ];
+        let items = build_feed(
+            &list,
+            &me,
+            "me",
+            "#fff",
+            "",
+            &profiles,
+            &send_status,
+            &notices,
+        );
+        let systems: Vec<&str> = items
+            .iter()
+            .filter_map(|i| match i {
+                FeedItem::System(s) => Some(s.text.as_str()),
+                FeedItem::Group(_) => None,
+            })
+            .collect();
+        assert_eq!(systems.len(), 2, "both offline notices surface");
+        assert!(systems.iter().all(|s| s.ends_with("went offline")));
+        // The mid-timeline notice splits the two messages into TWO author groups (it
+        // breaks grouping); the trailing notice comes after the second group.
+        let kinds: Vec<&str> = items
+            .iter()
+            .map(|i| match i {
+                FeedItem::Group(_) => "group",
+                FeedItem::System(_) => "system",
+            })
+            .collect();
+        assert_eq!(kinds, vec!["group", "system", "group", "system"]);
     }
 
     fn texts(list: &[Message]) -> Vec<&str> {

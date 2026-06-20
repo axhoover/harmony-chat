@@ -2,7 +2,8 @@
 //! key-exchange artifacts, effect lanes, and error type it carries.
 
 use harmony_core_types::{
-    AvatarRef, ChannelId, FileRef, IdentityId, Message, MessageId, ProfileRecord,
+    AvatarRef, ChannelId, FileRef, IdentityId, Message, MessageId, PresenceState, ProfileRecord,
+    StatusError,
 };
 use harmony_crypto::CryptoError;
 use harmony_media_core::{MediaCoreError, OutboundMedia, TrackId};
@@ -194,6 +195,20 @@ pub enum EngineEvent {
         identity: IdentityId,
         peer_protocol: u32,
     },
+    /// A member's manual PRESENCE STATUS on `channel` changed: their chosen
+    /// [`PresenceState`] and/or `custom` free-text message. Engine-emitted from an
+    /// inbound [`harmony_core_types::StatusBeat`] (authenticated to `identity` by
+    /// MLS). FLIP-ONLY, like [`Self::PresenceChanged`]: pushed only when the recorded
+    /// `(state, custom)` actually changes (reorder-guarded by the beat's `sent_ms`),
+    /// never per beat. A PRESENTATION overlay shown only while the member is online;
+    /// distinct from the profile bio. The app colours the member's dot by `state`
+    /// (Active/Away/Dnd) and shows `custom`. Ephemeral — never logged or relayed.
+    StatusChanged {
+        channel: ChannelId,
+        identity: IdentityId,
+        state: PresenceState,
+        custom: String,
+    },
     /// We founded or joined `channel` (it is now active).
     ChannelJoined(ChannelId),
     /// We LEFT `channel`: all local state for it (membership, history, relay
@@ -383,6 +398,8 @@ pub enum EngineError {
     Wire(#[from] WireError),
     #[error("message serialization error: {0}")]
     Serialization(String),
+    #[error("invalid custom status: {0}")]
+    Status(#[from] StatusError),
     #[error(
         "message content is too large to broadcast inline: {len} bytes exceeds the \
          {max}-byte gossip-frame cap; send it as a file attachment instead (#7)"

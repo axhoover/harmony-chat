@@ -13,8 +13,8 @@
 
 use harmony_core_types::{
     AppPayload, AvatarMime, AvatarRef, CallEvent, ChannelId, Content, EmojiRef, FileRef,
-    IdentityId, Message, MessageId, ProfileRecord, Reaction, ReactionOp, VersionBeat,
-    MAX_AVATAR_BYTES, MAX_MESSAGE_CONTENT_BYTES,
+    IdentityId, Message, MessageId, PresenceState, ProfileRecord, Reaction, ReactionOp, StatusBeat,
+    VersionBeat, MAX_AVATAR_BYTES, MAX_MESSAGE_CONTENT_BYTES, STATUS_CUSTOM_MAX_SCALARS,
 };
 use harmony_engine::{
     CommitIntent, Engine, EngineConfig, EngineError, EngineEvent, EngineStep, FileEffect,
@@ -681,6 +681,169 @@ fn newer_peer_version_warns_flip_only() {
         version_warnings(&got),
         0,
         "a repeat beat at the same version re-emits nothing (flip-only)"
+    );
+}
+
+/// Counts the `StatusChanged` events in `step`.
+fn status_changes(step: &EngineStep) -> usize {
+    count(step, |e| matches!(e, EngineEvent::StatusChanged { .. }))
+}
+
+/// Presence-status milestone: an inbound [`StatusBeat`] surfaces a FLIP-ONLY
+/// [`EngineEvent::StatusChanged`]. A first beat is a change (newly seen); a repeat
+/// IDENTICAL beat emits nothing; a beat with a different `(state, custom)` emits once
+/// more. Each beat is a FRESH MLS app frame (a distinct ratchet generation).
+#[test]
+fn inbound_status_change_is_flip_only() {
+    let ch = channel();
+    let mut a = node("alice");
+    let mut b = node("bob");
+    found_and_add(&mut a, &mut b, &ch, 1_000);
+
+    // 1. First status (Away + custom): a change — exactly one event, naming A.
+    let away = a
+        .engine
+        .encrypt_payload_for_test(
+            &ch,
+            &AppPayload::Status(StatusBeat {
+                state: PresenceState::Away,
+                custom: "brb".to_string(),
+                sent_ms: 5_000,
+            }),
+        )
+        .expect("mint away beat");
+    let got = deliver_all(&one(away), &mut b, &a.id, 5_000);
+    assert_eq!(status_changes(&got), 1, "a first status is a change");
+    assert!(
+        got.events.iter().any(|e| matches!(
+            e,
+            EngineEvent::StatusChanged { channel, identity, state, custom }
+                if channel == &ch && identity == &a.id
+                    && *state == PresenceState::Away && custom == "brb"
+        )),
+        "the event names the member, state, and custom message"
+    );
+
+    // 2. An IDENTICAL repeat beat (newer stamp): no change, so nothing is emitted.
+    let same = a
+        .engine
+        .encrypt_payload_for_test(
+            &ch,
+            &AppPayload::Status(StatusBeat {
+                state: PresenceState::Away,
+                custom: "brb".to_string(),
+                sent_ms: 6_000,
+            }),
+        )
+        .expect("mint identical beat");
+    let got = deliver_all(&one(same), &mut b, &a.id, 6_000);
+    assert_eq!(
+        status_changes(&got),
+        0,
+        "a repeat identical status re-emits nothing (flip-only)"
+    );
+
+    // 3. A different state (Dnd, custom cleared): one more change event.
+    let dnd = a
+        .engine
+        .encrypt_payload_for_test(
+            &ch,
+            &AppPayload::Status(StatusBeat {
+                state: PresenceState::Dnd,
+                custom: String::new(),
+                sent_ms: 7_000,
+            }),
+        )
+        .expect("mint dnd beat");
+    let got = deliver_all(&one(dnd), &mut b, &a.id, 7_000);
+    assert_eq!(
+        status_changes(&got),
+        1,
+        "a changed status emits exactly once"
+    );
+    assert!(
+        got.events.iter().any(|e| matches!(
+            e,
+            EngineEvent::StatusChanged { state, custom, .. }
+                if *state == PresenceState::Dnd && custom.is_empty()
+        )),
+        "the event carries the new state and cleared custom"
+    );
+}
+
+/// `send_status` validates the custom message length: an over-cap custom is rejected
+/// with [`EngineError::Status`] BEFORE any frame is produced.
+#[test]
+fn send_status_rejects_over_cap_custom() {
+    let ch = channel();
+    let mut a = node("alice");
+    a.engine.create_channel(&ch).expect("create");
+    let too_long = "x".repeat(STATUS_CUSTOM_MAX_SCALARS + 1);
+    assert!(
+        matches!(
+            a.engine
+                .send_status(&ch, PresenceState::Away, &too_long, 5_000),
+            Err(EngineError::Status(_))
+        ),
+        "an over-cap custom status is rejected"
+    );
+    // An in-cap custom is accepted (produces a live outbound on the active channel).
+    let step = a
+        .engine
+        .send_status(&ch, PresenceState::Away, "brb", 5_000)
+        .expect("in-cap status accepted");
+    assert!(
+        !step.outbound.is_empty(),
+        "an accepted status emits a live beat"
+    );
+}
+
+/// The manual status is ephemeral like presence — NEVER appended to the message log
+/// and NEVER observed by the store-and-forward relay, so a peer catching up later
+/// never receives a stale status advertisement.
+#[test]
+fn status_beat_is_not_logged_or_relayed() {
+    let ch = channel();
+    let mut a = node("alice");
+    let mut b = node("bob");
+    let mut carol = node("carol");
+    found_and_add(&mut a, &mut b, &ch, 1_000); // A, B at epoch 1
+
+    // Add C as a member that can later catch up; all three end at epoch 2.
+    let kp_c = first_key_package(&carol.engine.publish_key_package(&ch).expect("kp c"));
+    let add_c = a.engine.add_member(&ch, &kp_c, 2_000).expect("add c");
+    deliver_all(&add_c, &mut b, &a.id, 2_000);
+    let finalized = a.engine.tick(4_000).expect("tick");
+    let welcome = first_welcome(&finalized);
+    carol
+        .engine
+        .join_from_welcome(&ch, &welcome, 4_000)
+        .expect("carol joins");
+
+    // A broadcasts a status; B applies it live.
+    let status = a
+        .engine
+        .send_status(&ch, PresenceState::Dnd, "busy", 5_000)
+        .expect("status");
+    deliver_all(&status, &mut b, &a.id, 5_000);
+
+    // C catches up: it must NOT receive any StatusChanged (status is never buffered).
+    let request = carol.engine.request_catch_up(&ch).expect("catch-up req");
+    let batch = deliver_all(&request, &mut b, &carol.id, 9_000);
+    let replayed = deliver_all(&batch, &mut carol, &b.id, 9_000);
+    assert_eq!(
+        status_changes(&replayed),
+        0,
+        "a stale status is never replayed to a catching-up peer"
+    );
+    // And A's own log holds no status row (it was never logged).
+    assert!(
+        a.engine
+            .history(&ch)
+            .expect("history")
+            .iter()
+            .all(|m| !matches!(m.content, Content::Unknown { .. })),
+        "status is not logged as chat"
     );
 }
 

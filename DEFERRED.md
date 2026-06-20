@@ -682,3 +682,35 @@ classify as chat for unread + mentions and can themselves be reacted to.
     wire kind for a metric of dubious meaning over a multi-hop overlay). Also still deferred: jitter /
     packet-loss stats (the `call_stats` decode-error counter is the only loss signal today), and a
     relay-vs-direct path indicator (iroh `Path::is_relay()` is available but unsurfaced).
+
+## Presence states + custom status + offline alerts
+
+96. **Manual presence STATE (Active/Away/Dnd) + custom status shipped; some edges deferred.** A member's
+    manual availability + an optional capped custom message rides an ephemeral `AppPayload::Status(StatusBeat)`
+    on the NEW skippable kind `KIND_STATUS`=5 (`PROTOCOL_VERSION` bumped 2→3) — compat-safe (a pre-status peer
+    skips it and shows the plain online dot) and DISTINCT from the signed `ProfileRecord.status` bio. It is a
+    PRESENTATION overlay shown only while a peer is ONLINE; the auto heartbeat still decides reachability. The
+    engine records it per `(channel, identity)`, reorder-guarded by `sent_ms`, and emits a flip-only
+    `EngineEvent::StatusChanged`; the runner re-advertises on (re)connect + the version cadence; the app
+    persists the choice in `Settings.{status_state,status_custom}`, colours the members dot
+    (`helpers::member_dot`), shows the custom line, and surfaces a subtle once-per-transition "X went offline"
+    feed line (`build_feed`). DEFERRED / chosen edges to revisit:
+    - **App RETAINS a peer's last status across an offline blip** (rather than the dispatch's literal "clear on
+      offline"): the combine logic (`member_dot`) HIDES the overlay while offline (offline wins), and the stored
+      value is dropped only on `ChannelLeft`. This is deliberate — the engine's `StatusChanged` is FLIP-ONLY, so
+      clearing on offline would lose a returning peer's unchanged status until they next CHANGE it (they DO
+      re-advertise on reconnect, but not as a "change"). Retaining + hide-while-offline avoids that gap. If a
+      hard clear-on-offline is ever wanted, also clear the engine's per-(channel,identity) status entry on the
+      offline transition so the reconnect re-advertise re-emits.
+    - **Offline feed line is positioned by WALL-CLOCK** (notices interleave into `build_feed` by
+      `wall_clock_ms`), while messages sort by the Lamport logical clock; under clock skew a notice could land a
+      line or two off its true position. Acceptable for an ephemeral, local-only nicety; a logical-clock anchor
+      would need the engine to stamp the offline event (it does not — offline is a local presence inference).
+    - **Status re-advertise rides the version-beat throttle** (`should_send_version` + `version_interval`,
+      ~30 min) plus an immediate broadcast on change and a force on (re)connect. A late joiner who connects
+      mid-interval and to whom no change/reconnect beat fires could wait up to the interval to learn a quiet
+      peer's status. Fine for a rarely-changing hint; a dedicated `status_interval` was not added to avoid
+      config surface.
+    - **No status HISTORY / per-channel override**: one global status for all channels (the engine reports it
+      per channel only because beats are per channel), and no "auto-away on idle" (manual only). Custom-status
+      emoji is plain text (no shortcode picker like the composer's `:` menu).
