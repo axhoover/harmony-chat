@@ -994,8 +994,8 @@ select:focus {
    the row is hovered. Opens the react picker. */
 .react-btn {
   position: absolute;
-  top: -6px;
-  right: 0;
+  top: -12px;
+  right: -4px;
   font-size: 17px;
   line-height: 1;
   padding: 4px 9px;
@@ -1022,8 +1022,8 @@ select:focus {
    row shows ↩ then ☺ at the top-right. */
 .reply-btn {
   position: absolute;
-  top: -6px;
-  right: 44px;
+  top: -12px;
+  right: 40px;
   font-size: 15px;
   line-height: 1;
   padding: 4px 9px;
@@ -1117,8 +1117,9 @@ select:focus {
   flex-basis: 100%;
   display: flex;
   flex-wrap: wrap;
-  gap: 4px;
-  margin-top: 2px;
+  gap: 6px;
+  margin-top: 8px;
+  margin-bottom: 2px;
 }
 
 /* One reaction chip: glyph + count; clicking toggles the local user's own reaction. */
