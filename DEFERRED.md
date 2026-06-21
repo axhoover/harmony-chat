@@ -757,3 +757,43 @@ classify as chat for unread + mentions and can themselves be reacted to.
     - **No status HISTORY / per-channel override**: one global status for all channels (the engine reports it
       per channel only because beats are per channel), and no "auto-away on idle" (manual only). Custom-status
       emoji is plain text (no shortcode picker like the composer's `:` menu).
+
+## Identity / login (passkey, stay-logged-in, multi-device)
+
+98. **Stay-logged-in (skip the password on relaunch) — PLANNED (next up).** The keystore wraps ONE random
+    DEK (which encrypts the long-term identity key) with swappable UNLOCK FACTORS — Argon2id over a password
+    OR HKDF over a passkey PRF — keeping `IdentityId` stable across factors (`crates/identity/src/secret.rs`,
+    `format.rs`). "Stay logged in" persists the unlock so a relaunch needs no password. SECURITY TRADEOFF:
+    any persisted unlock weakens at-rest protection (the password's whole job is to encrypt the keystore at
+    rest); so it must be OPT-IN and the persisted secret must be protected. LEADING design (a fork to settle):
+    add a third "device" factor whose KEK is a random secret stored in the OS SECURE STORE (macOS Keychain /
+    Windows Credential Manager / Linux Secret Service, via the `keyring` crate) — on launch, if the secret is
+    present, unwrap the DEK without a prompt; toggling the setting off removes the factor + deletes the
+    keychain entry. This REUSES the multi-factor machinery and is the standard mitigation (the secret is
+    OS-login/enclave-protected). Cheaper alternative (no dep): a device-token FILE → effectively plaintext at
+    rest (disk access = full account access) — honest but weak. A `keyring` dep needs a `cargo deny` license
+    check. This is the poor-man's stepping stone toward #99 (a passkey factor wraps the same DEK).
+
+99. **Shared identity across devices via a synced passkey (THE BIG PROJECT — end-goal articulation).**
+    VISION: ONE identity (the long-term Ed25519 key / `IdentityId`) usable on ALL of a user's devices,
+    unlocked by a PASSKEY that the platform syncs across devices (iCloud Keychain / Google Password Manager /
+    a roaming security key). Build directly on the EXISTING multi-factor keystore (one DEK wrapped by factors;
+    a passkey factor already exists in `format.rs` — only `PlatformPrfEvaluator` is stubbed, #10). LAYERS,
+    roughly in order:
+    1. **Real passkey unlock (single device)** — implement `PlatformPrfEvaluator` (#10): a passkey PRF
+       assertion → KEK → unwrap the DEK. Replaces "passkey login isn't real yet."
+    2. **Passkey as the cross-device identity carrier** — the SAME synced passkey evaluates the SAME PRF →
+       SAME KEK → SAME DEK → SAME identity, on every device THAT HAS THE KEYSTORE FILE.
+    3. **Keystore provisioning to a new device** — the new device (holding the passkey) must OBTAIN the
+       wrapped-DEK keystore. It is encrypted at rest, so it can travel over an untrusted channel: options are
+       a P2P device-pairing/provisioning flow, an (encrypted) keystore sync, or platform file sync.
+    4. **Multi-device MLS membership (the HARD part; ties #11)** — an MLS identity is a LEAF in the group, and
+       one credential live on multiple devices at once is non-trivial (MLS expects one leaf per device-with-
+       its-own-ratchet, with per-leaf forward secrecy). Likely model: each device = its OWN MLS leaf under one
+       ACCOUNT — a device list signed by the long-term identity, messages from any device attributed to the
+       account (the Signal per-device-keys pattern) — rather than sharing one leaf's ratchet state (concurrent-
+       send + FS hazards). Needs device management + revocation + account recovery (all #11).
+    END-GOAL: sign in on a new device with the passkey → your identity + channels appear and the devices stay
+    in sync. MUCH larger than the current milestones; sequenced AFTER more optimizations/features. The
+    single-leaf-per-device decision (layer 4) is the load-bearing fork to settle when we start. Related:
+    #10 (passkey stub), #11 (device mgmt / rotation / recovery), #98 (stay-logged-in stepping stone).
