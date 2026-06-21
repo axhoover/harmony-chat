@@ -760,7 +760,8 @@ classify as chat for unread + mentions and can themselves be reacted to.
 
 ## Identity / login (passkey, stay-logged-in, multi-device)
 
-98. **Stay-logged-in (skip the password on relaunch) — PLANNED (next up).** The keystore wraps ONE random
+98. **Stay-logged-in (skip the password on relaunch) — DEFERRED (chose to wait for the passkey work #99,
+    which gives a better unlock story; revisit then).** The keystore wraps ONE random
     DEK (which encrypts the long-term identity key) with swappable UNLOCK FACTORS — Argon2id over a password
     OR HKDF over a passkey PRF — keeping `IdentityId` stable across factors (`crates/identity/src/secret.rs`,
     `format.rs`). "Stay logged in" persists the unlock so a relaunch needs no password. SECURITY TRADEOFF:
