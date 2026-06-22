@@ -58,6 +58,13 @@ pub enum Inline {
     /// a list item. The view renders a DISABLED checkbox (checked = the bool);
     /// chat is display-only, so it never toggles.
     TaskMarker(bool),
+    /// A GFM footnote REFERENCE (`[^name]`). `number` is the 1-based display number
+    /// assigned by ORDER OF FIRST REFERENCE in [`resolve`](Footnotes::resolve), and
+    /// links to the matching definition in the trailing [`Block::FootnoteDefs`]. A
+    /// reference with NO matching definition never survives as this node — the
+    /// resolve pass degrades it to plain `[^name]` text — so a rendered `FootnoteRef`
+    /// always points at a real definition.
+    FootnoteRef { number: usize, name: String },
 }
 
 /// Per-column text alignment for a [`Block::Table`]. A view-local mirror of
@@ -112,6 +119,22 @@ pub enum Block {
         head: Vec<Vec<Inline>>,
         rows: Vec<Vec<Vec<Inline>>>,
     },
+    /// The trailing FOOTNOTES block — the collected GFM footnote definitions,
+    /// appended AFTER every other block by [`resolve`](Footnotes::resolve). Each
+    /// [`FootnoteDef`] carries its display number and its own (block) content.
+    /// Numbered by order of first reference (defined-but-unreferenced definitions
+    /// follow, in source order, so nothing is dropped). Empty ⇒ the block is never
+    /// emitted.
+    FootnoteDefs(Vec<FootnoteDef>),
+}
+
+/// One footnote definition in the trailing [`Block::FootnoteDefs`] block: its 1-based
+/// display `number` (the anchor the matching [`Inline::FootnoteRef`] links to) and its
+/// rendered block content.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FootnoteDef {
+    pub number: usize,
+    pub blocks: Vec<Block>,
 }
 
 /// Transform message text into the render model.
@@ -123,17 +146,21 @@ pub fn render(input: &str) -> Vec<Block> {
     opts.insert(Options::ENABLE_STRIKETHROUGH);
     opts.insert(Options::ENABLE_TABLES);
     opts.insert(Options::ENABLE_TASKLISTS);
+    opts.insert(Options::ENABLE_FOOTNOTES);
 
     let parser = Parser::new_ext(input, opts);
 
     // A builder stack. The bottom frame ([`FrameKind::Document`]) is the root and
     // is NEVER popped by an `End` event; popping bottoms out at length 1.
     let mut stack: Vec<Frame> = vec![Frame::new(FrameKind::Document)];
+    // Side-channel for GFM footnotes: references (in first-reference order) and the
+    // collected definitions, resolved into numbers + a trailing block at the end.
+    let mut footnotes = Footnotes::default();
 
     for event in parser {
         match event {
             Event::Start(tag) => stack.push(Frame::new(frame_kind_for(&tag))),
-            Event::End(_) => close_top(&mut stack),
+            Event::End(_) => close_top(&mut stack, &mut footnotes),
             Event::Text(s) => on_text(&mut stack, &s),
             // Inline code: verbatim, NO emoji substitution.
             Event::Code(s) => push_inline(&mut stack, Inline::Code(s.into_string())),
@@ -145,26 +172,202 @@ pub fn render(input: &str) -> Vec<Block> {
             // A GFM task-list checkbox: the first inline of its list item. Capture
             // it so the view can render a disabled (read-only) checkbox.
             Event::TaskListMarker(checked) => push_inline(&mut stack, Inline::TaskMarker(checked)),
+            // A GFM footnote REFERENCE. Record it (for numbering by first reference)
+            // and drop a placeholder inline; the resolve pass fills in the number or
+            // degrades it to plain text when no definition exists.
+            Event::FootnoteReference(name) => {
+                footnotes.note_reference(&name);
+                push_inline(
+                    &mut stack,
+                    Inline::FootnoteRef {
+                        number: 0,
+                        name: name.into_string(),
+                    },
+                );
+            }
             // Out of scope for this milestone; degrade silently to nothing rather
-            // than render something misleading. Footnotes stay deferred (see
-            // DEFERRED.md #18).
-            Event::Rule
-            | Event::FootnoteReference(_)
-            | Event::InlineMath(_)
-            | Event::DisplayMath(_) => {}
+            // than render something misleading.
+            Event::Rule | Event::InlineMath(_) | Event::DisplayMath(_) => {}
         }
     }
 
     // Drain the stack in case the input left tags unbalanced (it shouldn't, but
     // we never trust that). Everything collapses into the root's blocks.
     while stack.len() > 1 {
-        close_top(&mut stack);
+        close_top(&mut stack, &mut footnotes);
     }
     let mut root = stack
         .pop()
         .unwrap_or_else(|| Frame::new(FrameKind::Document));
     flush_paragraph(&mut root);
-    root.blocks
+    let mut blocks = root.blocks;
+    // Resolve footnote numbering, degrade dangling references to text, and append
+    // the trailing definitions block. A no-op when the message had no footnotes.
+    footnotes.resolve(&mut blocks);
+    blocks
+}
+
+// ----------------------------------------------------------------------------
+// Footnotes (GFM)
+// ----------------------------------------------------------------------------
+
+/// The footnote side-channel collected while walking the event stream. References
+/// and definitions may appear in any order (and a reference may precede its
+/// definition), so numbering + dangling-handling are deferred to [`resolve`] after
+/// the whole document is parsed.
+#[derive(Default)]
+struct Footnotes {
+    /// Footnote names in ORDER OF FIRST REFERENCE (deduped). Drives the display
+    /// numbering: the first referenced name that also has a definition is `1`, etc.
+    ref_order: Vec<String>,
+    /// Collected definitions, in SOURCE order, as `(name, blocks)`. A duplicate
+    /// definition for a name replaces the earlier content but keeps its position.
+    defs: Vec<(String, Vec<Block>)>,
+}
+
+impl Footnotes {
+    /// Record a reference to `name` (first-occurrence order; later repeats are no-ops).
+    fn note_reference(&mut self, name: &str) {
+        if !self.ref_order.iter().any(|n| n == name) {
+            self.ref_order.push(name.to_string());
+        }
+    }
+
+    /// Stash a definition's block content. Last write wins for a duplicate name,
+    /// keeping the original source position.
+    fn add_definition(&mut self, name: String, blocks: Vec<Block>) {
+        if let Some(slot) = self.defs.iter_mut().find(|(n, _)| n == &name) {
+            slot.1 = blocks;
+        } else {
+            self.defs.push((name, blocks));
+        }
+    }
+
+    /// Assign display numbers, rewrite the placeholder references in `blocks`, and
+    /// append the trailing [`Block::FootnoteDefs`]. TOTAL:
+    /// - A reference WITH a definition keeps its [`Inline::FootnoteRef`] (numbered).
+    /// - A reference with NO definition degrades to plain `[^name]` text.
+    /// - Every definition survives in the trailing block (numbered) so a
+    ///   defined-but-unreferenced footnote is never dropped — it just sorts after
+    ///   the referenced ones, in source order.
+    fn resolve(self, blocks: &mut Vec<Block>) {
+        if self.ref_order.is_empty() && self.defs.is_empty() {
+            return;
+        }
+        // name -> 1-based display number. Referenced+defined names come first (by
+        // first-reference order); then any defined-but-unreferenced names (source
+        // order), so all definitions get a number and nothing is dropped.
+        let mut number_of: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        let mut next = 1usize;
+        for name in &self.ref_order {
+            let defined = self.defs.iter().any(|(n, _)| n == name);
+            if defined && !number_of.contains_key(name) {
+                number_of.insert(name.clone(), next);
+                next += 1;
+            }
+        }
+        for (name, _) in &self.defs {
+            if !number_of.contains_key(name) {
+                number_of.insert(name.clone(), next);
+                next += 1;
+            }
+        }
+
+        // Rewrite references in the body: a defined name gets its number, an
+        // undefined one degrades to literal text.
+        resolve_footnote_refs(blocks, &number_of);
+
+        // Build the trailing definitions block, in number order, resolving any
+        // footnote references inside a definition's own text too.
+        let mut entries: Vec<FootnoteDef> = self
+            .defs
+            .into_iter()
+            .map(|(name, mut def_blocks)| {
+                resolve_footnote_refs(&mut def_blocks, &number_of);
+                FootnoteDef {
+                    number: number_of.get(&name).copied().unwrap_or(0),
+                    blocks: def_blocks,
+                }
+            })
+            .collect();
+        entries.sort_by_key(|e| e.number);
+        if !entries.is_empty() {
+            blocks.push(Block::FootnoteDefs(entries));
+        }
+    }
+}
+
+/// Walk a block tree and resolve every placeholder [`Inline::FootnoteRef`]: a name in
+/// `number_of` gets its display number; an unknown name degrades to plain `[^name]`
+/// text. Recurses through every inline container and block.
+fn resolve_footnote_refs(
+    blocks: &mut [Block],
+    number_of: &std::collections::HashMap<String, usize>,
+) {
+    for block in blocks {
+        match block {
+            Block::Paragraph(inlines) | Block::Heading(inlines) => {
+                resolve_footnote_refs_inlines(inlines, number_of)
+            }
+            Block::CodeBlock { .. } => {}
+            Block::BlockQuote(inner) => resolve_footnote_refs(inner, number_of),
+            Block::List { items, .. } => {
+                for item in items {
+                    resolve_footnote_refs(item, number_of);
+                }
+            }
+            Block::Table { head, rows, .. } => {
+                for cell in head {
+                    resolve_footnote_refs_inlines(cell, number_of);
+                }
+                for row in rows {
+                    for cell in row {
+                        resolve_footnote_refs_inlines(cell, number_of);
+                    }
+                }
+            }
+            Block::FootnoteDefs(defs) => {
+                for def in defs {
+                    resolve_footnote_refs(&mut def.blocks, number_of);
+                }
+            }
+        }
+    }
+}
+
+fn resolve_footnote_refs_inlines(
+    inlines: &mut Vec<Inline>,
+    number_of: &std::collections::HashMap<String, usize>,
+) {
+    let mut out: Vec<Inline> = Vec::with_capacity(inlines.len());
+    for inline in std::mem::take(inlines) {
+        match inline {
+            Inline::FootnoteRef { name, .. } => match number_of.get(&name) {
+                Some(&number) => out.push(Inline::FootnoteRef { number, name }),
+                // Dangling reference: render the literal source so nothing is lost.
+                None => out.push(Inline::Text(format!("[^{name}]"))),
+            },
+            Inline::Strong(mut c) => {
+                resolve_footnote_refs_inlines(&mut c, number_of);
+                out.push(Inline::Strong(c));
+            }
+            Inline::Emphasis(mut c) => {
+                resolve_footnote_refs_inlines(&mut c, number_of);
+                out.push(Inline::Emphasis(c));
+            }
+            Inline::Strike(mut c) => {
+                resolve_footnote_refs_inlines(&mut c, number_of);
+                out.push(Inline::Strike(c));
+            }
+            Inline::Link { href, mut children } => {
+                resolve_footnote_refs_inlines(&mut children, number_of);
+                out.push(Inline::Link { href, children });
+            }
+            other => out.push(other),
+        }
+    }
+    *inlines = out;
 }
 
 // ----------------------------------------------------------------------------
@@ -206,6 +409,12 @@ enum FrameKind {
     TableRow,
     /// One table cell: an inline container, folded into its parent row's `cells`.
     TableCell,
+    /// A GFM footnote DEFINITION (`[^name]: …`). A block container; on close its
+    /// blocks are diverted into the [`Footnotes`] side-channel (NOT pushed inline),
+    /// keyed by `name`, for the trailing definitions block.
+    FootnoteDef {
+        name: String,
+    },
 }
 
 /// One in-progress container on the builder stack.
@@ -248,7 +457,10 @@ impl Frame {
     fn is_block_container(&self) -> bool {
         matches!(
             self.kind,
-            FrameKind::Document | FrameKind::BlockQuote | FrameKind::Item
+            FrameKind::Document
+                | FrameKind::BlockQuote
+                | FrameKind::Item
+                | FrameKind::FootnoteDef { .. }
         )
     }
 }
@@ -286,9 +498,12 @@ fn frame_kind_for(tag: &Tag) -> FrameKind {
         Tag::TableHead => FrameKind::TableHead,
         Tag::TableRow => FrameKind::TableRow,
         Tag::TableCell => FrameKind::TableCell,
-        // Footnote defs / math / metadata blocks are out of scope and their
-        // options are disabled; if one ever appears, treat it as a neutral block
-        // container so its inner text still survives.
+        Tag::FootnoteDefinition(name) => FrameKind::FootnoteDef {
+            name: name.to_string(),
+        },
+        // Math / metadata blocks are out of scope and their options are disabled; if
+        // one ever appears, treat it as a neutral block container so its inner text
+        // still survives.
         _ => FrameKind::BlockQuote,
     }
 }
@@ -352,14 +567,25 @@ fn push_block(parent: &mut Frame, block: Block) {
 }
 
 /// Finalize the innermost frame and fold its result into its parent. Bottoms out
-/// at the root document (length 1), which is never popped here.
-fn close_top(stack: &mut Vec<Frame>) {
+/// at the root document (length 1), which is never popped here. A footnote
+/// definition is diverted into `footnotes` instead of its parent.
+fn close_top(stack: &mut Vec<Frame>, footnotes: &mut Footnotes) {
     if stack.len() <= 1 {
         return;
     }
     let Some(mut top) = stack.pop() else {
         return;
     };
+    // A footnote definition does not fold into its parent — it is collected into the
+    // side-channel for the trailing block. Handled before borrowing the parent so a
+    // definition at the document root needs no parent. Clone the name first so the
+    // borrow of `top.kind` is released before flushing/moving `top`.
+    if let FrameKind::FootnoteDef { name } = &top.kind {
+        let name = name.clone();
+        flush_paragraph(&mut top);
+        footnotes.add_definition(name, top.blocks);
+        return;
+    }
     let Some(parent) = stack.last_mut() else {
         return;
     };
@@ -452,6 +678,9 @@ fn close_top(stack: &mut Vec<Frame>) {
                 parent.inlines.extend(top.inlines);
             }
         }
+        // Handled by the early return above (diverted to `footnotes`); this arm
+        // exists only for match exhaustiveness and is never reached.
+        FrameKind::FootnoteDef { .. } => {}
         // The document root is never closed via an End event.
         FrameKind::Document => {}
     }
@@ -679,6 +908,12 @@ fn apply_mentions_block(block: &mut Block, targets: &[MentionTarget]) {
                 for cell in row {
                     apply_mentions_inlines(cell, targets);
                 }
+            }
+        }
+        // @-mentions are highlighted inside footnote definition text too.
+        Block::FootnoteDefs(defs) => {
+            for def in defs {
+                apply_mentions(&mut def.blocks, targets);
             }
         }
     }
@@ -1312,6 +1547,124 @@ mod tests {
         assert_eq!(count_mentions(&blocks), 1);
     }
 
+    // === GFM footnotes ===
+
+    /// The trailing [`Block::FootnoteDefs`] entries, if any (test helper).
+    fn footnote_defs(blocks: &[Block]) -> Option<&[FootnoteDef]> {
+        blocks.iter().find_map(|b| match b {
+            Block::FootnoteDefs(defs) => Some(defs.as_slice()),
+            _ => None,
+        })
+    }
+
+    /// Every [`Inline::FootnoteRef`] `(number, name)` across a block tree, in order
+    /// (test helper).
+    fn footnote_refs(blocks: &[Block]) -> Vec<(usize, String)> {
+        fn in_inlines(inlines: &[Inline], out: &mut Vec<(usize, String)>) {
+            for i in inlines {
+                match i {
+                    Inline::FootnoteRef { number, name } => out.push((*number, name.clone())),
+                    Inline::Strong(c) | Inline::Emphasis(c) | Inline::Strike(c) => {
+                        in_inlines(c, out)
+                    }
+                    Inline::Link { children, .. } => in_inlines(children, out),
+                    _ => {}
+                }
+            }
+        }
+        fn walk(blocks: &[Block], out: &mut Vec<(usize, String)>) {
+            for b in blocks {
+                match b {
+                    Block::Paragraph(i) | Block::Heading(i) => in_inlines(i, out),
+                    Block::BlockQuote(inner) => walk(inner, out),
+                    Block::List { items, .. } => items.iter().for_each(|it| walk(it, out)),
+                    Block::Table { head, rows, .. } => {
+                        head.iter().for_each(|c| in_inlines(c, out));
+                        rows.iter()
+                            .for_each(|r| r.iter().for_each(|c| in_inlines(c, out)));
+                    }
+                    Block::FootnoteDefs(defs) => defs.iter().for_each(|d| walk(&d.blocks, out)),
+                    Block::CodeBlock { .. } => {}
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(blocks, &mut out);
+        out
+    }
+
+    // A reference + matching definition: the body carries a numbered FootnoteRef and a
+    // trailing definitions block holds the (numbered) definition text.
+    #[test]
+    fn footnotes_numbered_reference_and_definitions_block() {
+        let blocks = render("Here is a note[^1].\n\n[^1]: The note text.");
+        assert_eq!(footnote_refs(&blocks), vec![(1, "1".to_string())]);
+        let defs = footnote_defs(&blocks).expect("a trailing footnotes block");
+        assert_eq!(defs.len(), 1);
+        assert_eq!(defs[0].number, 1);
+        assert!(collect_text(&defs[0].blocks).contains("The note text."));
+    }
+
+    // Numbering follows ORDER OF FIRST REFERENCE, not definition order: `b` is
+    // referenced before `a`, so b=1 and a=2 even though `a` is defined first.
+    #[test]
+    fn footnotes_numbered_by_first_reference() {
+        let blocks = render("First[^b] then[^a].\n\n[^a]: Note A.\n[^b]: Note B.");
+        assert_eq!(
+            footnote_refs(&blocks),
+            vec![(1, "b".to_string()), (2, "a".to_string())]
+        );
+        let defs = footnote_defs(&blocks).expect("a trailing footnotes block");
+        assert_eq!(defs.len(), 2);
+        // Sorted by number: #1 is `b` (Note B), #2 is `a` (Note A).
+        assert_eq!(defs[0].number, 1);
+        assert!(collect_text(&defs[0].blocks).contains("Note B."));
+        assert_eq!(defs[1].number, 2);
+        assert!(collect_text(&defs[1].blocks).contains("Note A."));
+    }
+
+    // A reference with NO matching definition degrades to literal `[^name]` text: no
+    // FootnoteRef node, no trailing block, no panic.
+    #[test]
+    fn footnotes_dangling_reference_degrades_to_text() {
+        let blocks = render("A dangling ref[^x].");
+        assert!(
+            footnote_refs(&blocks).is_empty(),
+            "no resolved footnote ref"
+        );
+        assert!(footnote_defs(&blocks).is_none(), "no footnotes block");
+        assert!(
+            collect_text(&blocks).contains("[^x]"),
+            "literal text survives, got {:?}",
+            collect_text(&blocks)
+        );
+    }
+
+    // A definition that is never referenced is NOT dropped: its text survives in the
+    // trailing footnotes block, with no body reference.
+    #[test]
+    fn footnotes_dangling_definition_survives() {
+        let blocks = render("[^x]: orphan note.");
+        assert!(footnote_refs(&blocks).is_empty(), "nothing references it");
+        let defs = footnote_defs(&blocks).expect("the orphan definition still renders");
+        assert_eq!(defs.len(), 1);
+        assert!(
+            collect_text(&defs[0].blocks).contains("orphan note."),
+            "got {:?}",
+            collect_text(&defs[0].blocks)
+        );
+    }
+
+    // Garbled / mixed footnote inputs never panic (the transform stays total).
+    #[test]
+    fn footnotes_never_panic_on_garbled() {
+        let _ = render("[^]: empty name");
+        let _ = render("ref[^1][^1][^2] and [^missing]\n\n[^1]: one\n[^2]: two");
+        let _ = render("[^a]: defines [^b]\n\n[^b]: and back [^a]");
+        let _ = render("[^1]:\n");
+        let _ = render("text[^1] more[^1]\n\n[^1]: reused twice");
+    }
+
     /// Count `Inline::Mention` nodes anywhere in a block tree (test helper).
     fn count_mentions(blocks: &[Block]) -> usize {
         fn in_inlines(inlines: &[Inline]) -> usize {
@@ -1340,6 +1693,7 @@ mod tests {
                         .sum();
                     h + r
                 }
+                Block::FootnoteDefs(defs) => defs.iter().map(|d| count_mentions(&d.blocks)).sum(),
             })
             .sum()
     }
@@ -1369,6 +1723,11 @@ mod tests {
                         }
                     }
                 }
+                Block::FootnoteDefs(defs) => {
+                    for def in defs {
+                        out.push_str(&collect_text(&def.blocks));
+                    }
+                }
             }
         }
         out
@@ -1387,6 +1746,7 @@ mod tests {
                     out.push_str(name);
                 }
                 Inline::TaskMarker(checked) => out.push_str(if *checked { "[x] " } else { "[ ] " }),
+                Inline::FootnoteRef { number, .. } => out.push_str(&format!("[{number}]")),
                 Inline::SoftBreak | Inline::HardBreak => out.push(' '),
             }
         }

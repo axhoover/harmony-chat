@@ -2,12 +2,15 @@
 //! display fold, notices, and the small `Ui`-mutating actions. No `rsx!` here —
 //! these are functions over the shared state in `crate::state`.
 
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 
 use dioxus::prelude::*;
 
-use harmony_core_types::{CallEvent, ChannelId, Content, IdentityId, Message, PresenceState};
+use harmony_core_types::{
+    CallEvent, ChannelId, Content, IdentityId, Message, MessageId, PresenceState,
+};
 use harmony_media_cpal::DeviceSelection;
 use harmony_runner::RunnerHandle;
 
@@ -28,6 +31,9 @@ pub(crate) fn ensure_channel_listed(mut ui: Ui, channel: &ChannelId) {
 /// restart).
 pub(crate) fn select_channel(mut ui: Ui, channel: ChannelId) {
     ui.unread.write().remove(&channel);
+    // The mention badge clears on view too (it is recomputed from the same watermark,
+    // which `mark_read` below advances).
+    ui.mentions.write().remove(&channel);
     // Advance the persisted watermark to the highest logical clock we have loaded for
     // this channel (0 if empty). Opening a channel IS the mark-as-read event, so unread
     // is recomputed from here — at 0 — after a restart.
@@ -63,6 +69,97 @@ pub(crate) fn unread_after(messages: &[Message], last_read_logical: u64, me: &Id
                 )
         })
         .count() as u32
+}
+
+/// Whether `msg` @-mentions `me`: its content is a [`Content::Mention`] or
+/// [`Content::Reply`] whose CAPTURED `mentions` list contains `me`. The SINGLE source
+/// of truth for "mentions me", shared by the feed's per-line highlight
+/// (`build_feed`), the per-channel mention badge ([`mentions_after`]), and the inbox
+/// ([`collect_mentions`]), so they never diverge. This is the EXPLICIT @-mention list
+/// only — a reply that targets MY message but does not @-mention me is NOT a mention
+/// (see DEFERRED.md #89 scope). Pure + total.
+pub(crate) fn message_mentions(msg: &Message, me: &IdentityId) -> bool {
+    match &msg.content {
+        Content::Mention { mentions, .. } | Content::Reply { mentions, .. } => {
+            mentions.iter().any(|id| id == me)
+        }
+        _ => false,
+    }
+}
+
+/// Count messages in `messages` that @-mention `me` ([`message_mentions`]), are NOT
+/// authored by `me`, and whose Lamport LOGICAL clock is strictly ABOVE
+/// `last_read_logical`. Mirrors [`unread_after`] but counts only mentions-of-me, so a
+/// per-channel mention badge CLEARS exactly when the channel is viewed (the shared #74
+/// last-read watermark advances). Pure + deterministic — recomputed from the persisted
+/// marker on startup, so the badge survives a restart.
+pub(crate) fn mentions_after(messages: &[Message], last_read_logical: u64, me: &IdentityId) -> u32 {
+    messages
+        .iter()
+        .filter(|m| {
+            &m.author != me && m.time.logical > last_read_logical && message_mentions(m, me)
+        })
+        .count() as u32
+}
+
+/// One row in the aggregated mentions inbox: a single @-mention-of-me, with enough to
+/// render the row and to JUMP to it (select the channel + scroll to `#msg-<hex>`).
+#[derive(Clone, PartialEq)]
+pub(crate) struct MentionEntry {
+    pub(crate) channel: ChannelId,
+    pub(crate) message_id: MessageId,
+    pub(crate) author: IdentityId,
+    /// A one-line preview of the message (built by the caller's `snippet_of`).
+    pub(crate) snippet: String,
+    /// The message's Lamport logical clock (the newest-first sort key).
+    pub(crate) logical: u64,
+    /// True while the mention is UNREAD — its logical clock is above its channel's
+    /// last-read watermark (so viewing the channel clears the highlight, like the badge).
+    pub(crate) unread: bool,
+}
+
+/// Max rows the mentions inbox holds (bounded so a long history never blows it up).
+pub(crate) const MENTION_INBOX_CAP: usize = 50;
+
+/// Collect recent @-mentions-of-`me` across ALL channels into one flat, newest-first
+/// list for the mentions inbox. A message qualifies when it [`message_mentions`] `me`
+/// and is NOT authored by `me`. Each row's `unread` flag is true when its logical clock
+/// is ABOVE that channel's last-read watermark in `last_read` (the #74 marker), so
+/// viewing a channel clears its inbox highlights too. Sorted newest-first by
+/// `(logical, MessageId)` — a deterministic tie-break so the order is stable — and
+/// capped at `cap`. PURE; `snippet_of` renders a one-line content preview.
+pub(crate) fn collect_mentions(
+    messages: &HashMap<ChannelId, Vec<Message>>,
+    last_read: &BTreeMap<String, u64>,
+    me: &IdentityId,
+    cap: usize,
+    snippet_of: impl Fn(&Content) -> String,
+) -> Vec<MentionEntry> {
+    let mut out: Vec<MentionEntry> = Vec::new();
+    for (channel, list) in messages {
+        let marker = last_read.get(&channel.0).copied().unwrap_or(0);
+        for m in list {
+            if &m.author != me && message_mentions(m, me) {
+                out.push(MentionEntry {
+                    channel: channel.clone(),
+                    message_id: m.id.clone(),
+                    author: m.author.clone(),
+                    snippet: snippet_of(&m.content),
+                    logical: m.time.logical,
+                    unread: m.time.logical > marker,
+                });
+            }
+        }
+    }
+    // Newest first by logical clock; ties broken on the content-addressed id so the
+    // order is identical on every render (and across peers).
+    out.sort_by(|a, b| {
+        b.logical
+            .cmp(&a.logical)
+            .then_with(|| b.message_id.0.cmp(&a.message_id.0))
+    });
+    out.truncate(cap);
+    out
 }
 
 /// The members-sidebar dot CSS class + tooltip for a member's combined automatic
@@ -121,6 +218,28 @@ pub(crate) fn seed_unread(mut ui: Ui, channel: &ChannelId, history: &[Message], 
         .unwrap_or(0);
     let count = unread_after(history, marker, me);
     let mut map = ui.unread.write();
+    if count > 0 {
+        map.insert(channel.clone(), count);
+    } else {
+        map.remove(channel);
+    }
+}
+
+/// Seed the rail MENTION badge for `channel` from a freshly-loaded `history` and the
+/// persisted last-read marker — the mention analogue of [`seed_unread`] (the BACKFILL
+/// path: startup repopulation + `ChannelJoined`). Recomputes the count from the durable
+/// watermark via [`mentions_after`] (never increments), so a mention badge survives a
+/// restart. Writes when non-zero, else clears any stale entry.
+pub(crate) fn seed_mentions(mut ui: Ui, channel: &ChannelId, history: &[Message], me: &IdentityId) {
+    let marker = ui
+        .settings
+        .peek()
+        .last_read
+        .get(&channel.0)
+        .copied()
+        .unwrap_or(0);
+    let count = mentions_after(history, marker, me);
+    let mut map = ui.mentions.write();
     if count > 0 {
         map.insert(channel.clone(), count);
     } else {
@@ -712,5 +831,115 @@ mod tests {
         ];
         // Only the three chat kinds (Text/Mention/File) from another author count.
         assert_eq!(unread_after(&history, 0, &me), 3);
+    }
+
+    fn mention_of(logical: u64, id: u8, author: [u8; 32], mentions: &[[u8; 32]]) -> Message {
+        message(
+            logical,
+            id,
+            author,
+            Content::Mention {
+                text: "hey".to_string(),
+                mentions: mentions.iter().map(|m| IdentityId(*m)).collect(),
+            },
+        )
+    }
+
+    fn reply_of(logical: u64, id: u8, author: [u8; 32], mentions: &[[u8; 32]]) -> Message {
+        message(
+            logical,
+            id,
+            author,
+            Content::Reply {
+                reply_to: MessageId([0; 32]),
+                text: "re".to_string(),
+                mentions: mentions.iter().map(|m| IdentityId(*m)).collect(),
+            },
+        )
+    }
+
+    #[test]
+    fn message_mentions_matches_explicit_list_only() {
+        let me = IdentityId(ME);
+        // A Mention / Reply whose captured list contains me -> true; otherwise false.
+        assert!(message_mentions(&mention_of(1, 1, OTHER, &[ME]), &me));
+        assert!(!message_mentions(&mention_of(1, 1, OTHER, &[OTHER]), &me));
+        assert!(message_mentions(&reply_of(1, 1, OTHER, &[ME]), &me));
+        assert!(!message_mentions(&reply_of(1, 1, OTHER, &[OTHER]), &me));
+        // Plain chat is never a mention (the @-list, not the reply target, decides).
+        assert!(!message_mentions(&text(1, 1, OTHER), &me));
+    }
+
+    #[test]
+    fn mentions_after_counts_only_others_mentions_above_marker() {
+        let me = IdentityId(ME);
+        let history = vec![
+            mention_of(1, 1, OTHER, &[ME]),    // <= marker (2) -> read
+            mention_of(2, 2, OTHER, &[ME]),    // == marker -> read (ties are read)
+            mention_of(3, 3, OTHER, &[ME]),    // > marker -> UNREAD mention
+            mention_of(4, 4, ME, &[OTHER]),    // our OWN mention -> never counts
+            text(5, 5, OTHER),                 // plain text -> not a mention
+            mention_of(6, 6, OTHER, &[OTHER]), // mentions someone else, not me
+        ];
+        // Marker at 2: only #3 is an unread mention of me.
+        assert_eq!(mentions_after(&history, 2, &me), 1);
+        // Marker at 0: #1/#2/#3 (others' mentions of me); our own #4 and the not-me
+        // #6 never count, and the plain text #5 is not a mention.
+        assert_eq!(mentions_after(&history, 0, &me), 3);
+        // Marker at/above the max -> nothing.
+        assert_eq!(mentions_after(&history, 6, &me), 0);
+        // Empty history -> 0.
+        assert_eq!(mentions_after(&[], 0, &me), 0);
+    }
+
+    #[test]
+    fn collect_mentions_cross_channel_newest_first_capped_unread() {
+        let me = IdentityId(ME);
+        let mut messages: HashMap<ChannelId, Vec<Message>> = HashMap::new();
+        messages.insert(
+            ChannelId("general".to_string()),
+            vec![
+                mention_of(1, 1, OTHER, &[ME]), // read (marker 2)
+                mention_of(5, 2, OTHER, &[ME]), // unread (5 > 2)
+                text(3, 3, OTHER),              // not a mention
+                mention_of(4, 4, ME, &[OTHER]), // our own -> excluded
+            ],
+        );
+        messages.insert(
+            ChannelId("random".to_string()),
+            vec![mention_of(9, 5, OTHER, &[ME])], // unread (no marker -> 0)
+        );
+        let mut last_read: BTreeMap<String, u64> = BTreeMap::new();
+        last_read.insert("general".to_string(), 2);
+
+        let got = collect_mentions(&messages, &last_read, &me, MENTION_INBOX_CAP, |_| {
+            "snip".to_string()
+        });
+        // Three mentions of me, sorted newest-first by logical clock (9, 5, 1).
+        let ids: Vec<u8> = got.iter().map(|e| e.message_id.0[0]).collect();
+        assert_eq!(ids, vec![5, 2, 1]);
+        // Channel comes from the map key, the snippet from the closure.
+        assert_eq!(got[0].channel.0, "random");
+        assert_eq!(got[0].snippet, "snip");
+        // Unread flags vs each channel's marker.
+        assert!(got[0].unread); // random logical 9 > 0
+        assert!(got[1].unread); // general logical 5 > 2
+        assert!(!got[2].unread); // general logical 1 <= 2 (already read)
+
+        // The cap bounds the result, keeping the newest.
+        let capped = collect_mentions(&messages, &last_read, &me, 2, |_| "x".to_string());
+        assert_eq!(capped.len(), 2);
+        assert_eq!(
+            capped.iter().map(|e| e.message_id.0[0]).collect::<Vec<_>>(),
+            vec![5, 2]
+        );
+
+        // No mentions of me anywhere -> empty.
+        let mut others: HashMap<ChannelId, Vec<Message>> = HashMap::new();
+        others.insert(
+            ChannelId("x".to_string()),
+            vec![text(1, 1, OTHER), mention_of(2, 2, OTHER, &[OTHER])],
+        );
+        assert!(collect_mentions(&others, &last_read, &me, 50, |_| "_".to_string()).is_empty());
     }
 }

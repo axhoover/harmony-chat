@@ -165,6 +165,8 @@ fn App() -> Element {
         drag_channel: use_signal(|| None),
         calls: use_signal(HashSet::new),
         unread: use_signal(HashMap::new),
+        mentions: use_signal(HashMap::new),
+        mention_inbox: use_signal(|| false),
         call_participants: use_signal(HashMap::new),
         speaking: use_signal(HashMap::new),
         rtt: use_signal(HashMap::new),
@@ -526,6 +528,9 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 // (backfill does NOT increment; it recomputes), so a channel that gained
                 // messages since we last viewed it shows its badge after a restart.
                 seed_unread(ui, ch, &history, &session.me);
+                // The mention badge (#89) is recomputed the same way, so an unread
+                // mention survives a restart too.
+                seed_mentions(ui, ch, &history, &session.me);
                 ui.messages.write().insert(ch.clone(), history);
             }
             refresh_epoch(ui, &session.handle, ch).await;
@@ -628,6 +633,10 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                         | Content::Reply { .. }
                         | Content::Unknown { .. }
                 );
+                // Whether this message @-mentions US — the same check the feed and the
+                // inbox use — captured before the message moves into the log, so the
+                // per-channel mention badge (#89) can bump live alongside unread.
+                let mentions_me = message_mentions(&message, &session.me);
                 // Distinguish a FRESH local send from a re-receive (catch-up of our
                 // own old message already in the log) so only fresh sends go grey.
                 let already_present = ui
@@ -660,6 +669,11 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                         mark_read(ui, &channel, logical);
                     } else {
                         *ui.unread.write().entry(channel.clone()).or_insert(0) += 1;
+                        // A mention of us in a channel we are not viewing bumps the
+                        // distinct mention badge too (#89). Cleared on view, like unread.
+                        if mentions_me {
+                            *ui.mentions.write().entry(channel.clone()).or_insert(0) += 1;
+                        }
                     }
                 }
                 if let Some(hash) = file_hash {
@@ -693,6 +707,7 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                     // Seed the unread badge from the persisted marker (same backfill rule
                     // as the startup repopulation above): recompute, never increment.
                     seed_unread(ui, &channel, &history, &session.me);
+                    seed_mentions(ui, &channel, &history, &session.me);
                     ui.messages.write().insert(channel.clone(), history);
                 }
                 refresh_epoch(ui, &session.handle, &channel).await;
@@ -717,6 +732,7 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 // The runner ends any active call on leave; clear the local marker too.
                 ui.calls.write().remove(&channel);
                 ui.unread.write().remove(&channel);
+                ui.mentions.write().remove(&channel);
                 ui.call_participants.write().remove(&channel);
                 ui.speaking.write().remove(&channel);
                 // Call-scoped per-participant pings; clear them (keyed by identity).
@@ -1295,6 +1311,9 @@ fn Shell() -> Element {
         if ui.react_picker.read().is_some() {
             ReactPickerOverlay {}
         }
+        if *ui.mention_inbox.read() {
+            MentionInbox {}
+        }
         // Exit-fullscreen control, shown over the full-window video overlay.
         if ui.fullscreen_share.read().is_some() {
             button {
@@ -1345,6 +1364,7 @@ fn Rail() -> Element {
     let selected = ui.selected.read().clone();
     let connections = ui.connections.read().clone();
     let unread = ui.unread.read().clone();
+    let mentions = ui.mentions.read().clone();
     let call_participants = ui.call_participants.read().clone();
     let call_indicator = ui.settings.read().call_indicator;
 
@@ -1377,6 +1397,13 @@ fn Rail() -> Element {
                             0
                         } else {
                             unread.get(channel).copied().unwrap_or(0)
+                        };
+                        // Unread MENTIONS (#89): a distinct accent `@` badge. Cleared on
+                        // select like unread, so the open channel never shows it.
+                        let mention_count = if is_selected {
+                            0
+                        } else {
+                            mentions.get(channel).copied().unwrap_or(0)
                         };
                         // A non-empty participant set => a live call; its size is the count.
                         let call_count = call_participants.get(channel).map_or(0, |s| s.len());
@@ -1432,6 +1459,15 @@ fn Rail() -> Element {
                                 if let Some(chip) = call_chip {
                                     span { class: "rail-call", title: "Voice call in progress", "{chip}" }
                                 }
+                                // The mention badge sits before the plain unread count so
+                                // a pinged channel reads "@N" at a glance.
+                                if mention_count > 0 {
+                                    span {
+                                        class: "rail-mention",
+                                        title: "{mention_count} unread mention(s)",
+                                        "@{mention_count}"
+                                    }
+                                }
                                 if unread_count > 0 {
                                     span {
                                         class: "rail-unread",
@@ -1463,6 +1499,14 @@ fn TopBar() -> Element {
     let connected = selected
         .as_ref()
         .and_then(|ch| ui.connections.read().get(ch).copied());
+    // Total unread mentions across all channels (#89) — the bell badge. Mirrors the
+    // per-channel rail badge: it counts mentions above each channel's last-read marker.
+    let total_mentions: u32 = ui.mentions.read().values().sum();
+    let mention_label = if total_mentions > 99 {
+        "99+".to_string()
+    } else {
+        total_mentions.to_string()
+    };
 
     rsx! {
         div { class: "topbar",
@@ -1486,6 +1530,114 @@ fn TopBar() -> Element {
                 CallControls { channel }
             } else {
                 span { class: "topbar-epoch", "no channel selected" }
+                div { class: "topbar-spacer" }
+            }
+            // The mentions-inbox bell (#89): toggles the aggregated "your mentions"
+            // panel. A small accent badge shows the total unread mention count.
+            button {
+                class: if total_mentions > 0 { "topbar-bell has-mentions" } else { "topbar-bell" },
+                title: "Your mentions",
+                onclick: move |_| {
+                    let open = *ui.mention_inbox.peek();
+                    ui.mention_inbox.clone().set(!open);
+                },
+                "@"
+                if total_mentions > 0 {
+                    span { class: "topbar-bell-badge", "{mention_label}" }
+                }
+            }
+        }
+    }
+}
+
+/// The aggregated "your mentions" inbox (#89): a dismissible top-right panel listing
+/// recent @-mentions of us across ALL channels, newest first, unread ones highlighted.
+/// Clicking a row selects that channel and scrolls to the message (the reply-jump
+/// path). Pure presentation over [`collect_mentions`] — no protocol; viewing a channel
+/// clears its highlights via the shared last-read watermark.
+#[component]
+fn MentionInbox() -> Element {
+    let ui = use_context::<Ui>();
+    let Some(session) = ui.session.read().clone() else {
+        return rsx! {};
+    };
+    let settings = ui.settings.read().clone();
+    let my_name = local_display_name(&settings, &session.username);
+    let profiles = ui.profiles.read().clone();
+    let name_of = |id: &IdentityId| -> String {
+        if id == &session.me {
+            my_name.clone()
+        } else if let Some(p) = profiles.get(id) {
+            p.display_name.clone()
+        } else {
+            profile::short_label(id)
+        }
+    };
+    let messages = ui.messages.read();
+    let entries = collect_mentions(
+        &messages,
+        &settings.last_read,
+        &session.me,
+        MENTION_INBOX_CAP,
+        content_snippet,
+    );
+
+    rsx! {
+        // A full-window scrim (click anywhere outside to dismiss) hosting the panel.
+        div {
+            class: "context-menu-scrim",
+            onclick: move |_| ui.mention_inbox.clone().set(false),
+            div {
+                class: "mention-inbox",
+                // A click inside the panel must not bubble to the scrim (which closes it).
+                onclick: move |e| e.stop_propagation(),
+                div { class: "mention-inbox-head", "Your mentions" }
+                if entries.is_empty() {
+                    div { class: "mention-inbox-empty", "No mentions yet." }
+                }
+                div { class: "mention-inbox-list",
+                    for entry in entries.iter() {
+                        {
+                            let jump_ch = entry.channel.clone();
+                            let jump_id = entry.message_id.clone();
+                            let row_class = if entry.unread {
+                                "mention-row unread"
+                            } else {
+                                "mention-row"
+                            };
+                            rsx! {
+                                div {
+                                    key: "{entry.message_id.0:?}",
+                                    class: "{row_class}",
+                                    title: "Jump to message",
+                                    onclick: move |_| {
+                                        // Close, switch to the channel, then scroll to the
+                                        // message once its feed has mounted (a small delay —
+                                        // the cross-channel feed needs a moment to render).
+                                        ui.mention_inbox.clone().set(false);
+                                        select_channel(ui, jump_ch.clone());
+                                        let anchor = msg_anchor(&jump_id);
+                                        spawn(async move {
+                                            tokio::time::sleep(
+                                                std::time::Duration::from_millis(150),
+                                            )
+                                            .await;
+                                            jump_to_message(anchor);
+                                        });
+                                    },
+                                    div { class: "mention-row-meta",
+                                        span { class: "mention-row-channel", "# {entry.channel.0}" }
+                                        span { class: "mention-row-author", "{name_of(&entry.author)}" }
+                                        if entry.unread {
+                                            span { class: "mention-row-dot", title: "Unread" }
+                                        }
+                                    }
+                                    div { class: "mention-row-snippet", "{entry.snippet}" }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -3055,31 +3207,77 @@ fn Composer(channel: ChannelId) -> Element {
     let mut candidates = use_signal(Vec::<AcItem>::new);
     let mut selected_idx = use_signal(|| 0usize);
     let mut inserted_mentions = use_signal(Vec::<(String, IdentityId)>::new);
-    // The roster source for autocomplete (the composer's own channel).
+    // The textarea caret as a BYTE index into the draft (#87), kept in sync with the
+    // webview's `selectionStart` (converted from UTF-16) on input/keyup/click/select.
+    // Feeds the caret-aware autocomplete so a trigger fires AROUND the caret, not only
+    // at the end of the draft.
+    let mut caret_pos = use_signal(|| 0usize);
+    // The roster source for autocomplete (the composer's own channel). One clone per
+    // async consumer (the typing path moves one in; the caret listener the other).
     let roster_channel = channel.clone();
+    let caret_roster = channel.clone();
 
-    // Insert the highlighted candidate: replace the active trailing token (`@<partial>`
-    // or `:<partial>`) with the item's `insert`, and for a member row remember the
-    // (name, id) pairing. Shared by click + Enter/Tab.
+    // Insert the highlighted candidate: SPLICE the item's `insert` in place of the
+    // active trigger token's byte RANGE (`@<partial>` / `:<partial>` around the caret),
+    // restore the caret right after it, and for a member row remember the (name, id)
+    // pairing. Shared by click + Enter/Tab. Caret-aware (#87): no longer end-only.
     let select_item = use_callback(move |idx: usize| {
         let Some(item) = candidates.peek().get(idx).cloned() else {
             return;
         };
         let text = draft.peek().clone();
-        // The trailing token is `@<query>` XOR `:<query>`; either way drop `query+1`
-        // trailing bytes (the trigger char plus the partial), then splice `insert`.
-        let Some(query) = active_mention_query(&text).or_else(|| active_emoji_query(&text)) else {
+        let caret = (*caret_pos.peek()).min(text.len());
+        // The active token is `@<query>` XOR `:<query>` ending at the caret; replace its
+        // byte range with `insert`, keeping any text after the caret intact.
+        let Some(active) =
+            active_mention_query(&text, caret).or_else(|| active_emoji_query(&text, caret))
+        else {
             menu_open.set(false);
             return;
         };
-        let cut = text.len() - query.len() - 1;
-        let mut next = text[..cut].to_string();
+        let mut next = String::with_capacity(text.len() + item.insert.len());
+        next.push_str(&text[..active.range.start]);
         next.push_str(&item.insert);
+        let new_caret = active.range.start + item.insert.len();
+        next.push_str(&text[active.range.end..]);
+        // Restore the caret just after the inserted text (the webview wants UTF-16).
+        let caret16 = byte_to_utf16_idx(&next, new_caret);
         draft.set(next);
+        caret_pos.set(new_caret);
+        set_composer_caret(caret16);
         if let Some(mention) = item.mention {
             inserted_mentions.write().push(mention);
         }
         menu_open.set(false);
+    });
+
+    // Track the textarea caret on caret-MOVING events (keyup/click/select) — typing is
+    // handled in `oninput` below. One delegated listener posts `selectionStart` (UTF-16)
+    // back over the eval channel; we convert it to a byte index and re-evaluate the menu
+    // so moving the caret into / out of a trigger token opens / closes it (#87). The
+    // future stays alive holding the eval, so the listeners keep firing.
+    use_future(move || {
+        let caret_roster = caret_roster.clone();
+        async move {
+            let mut eval = document::eval(
+                "const el = document.getElementById('composer-input'); \
+                 if (el) { const post = () => dioxus.send(el.selectionStart); \
+                   ['keyup','click','select'].forEach(ev => el.addEventListener(ev, post)); }",
+            );
+            while let Ok(pos16) = eval.recv::<u32>().await {
+                let value = draft.peek().clone();
+                let caret = utf16_to_byte_idx(&value, pos16 as usize);
+                caret_pos.set(caret);
+                let items = build_ac_items(ui, &caret_roster, &value, caret);
+                if items.is_empty() {
+                    menu_open.set(false);
+                } else {
+                    candidates.set(items);
+                    selected_idx.set(0);
+                    menu_open.set(true);
+                }
+            }
+        }
     });
 
     let send = use_callback(move |_: ()| {
@@ -3322,6 +3520,7 @@ fn Composer(channel: ChannelId) -> Element {
                 "📎"
             }
             textarea {
+                id: "{COMPOSER_INPUT_ID}",
                 class: "composer-input",
                 placeholder: "Message #{channel.0}  (Shift+Enter for a new line)",
                 value: "{draft}",
@@ -3333,31 +3532,26 @@ fn Composer(channel: ChannelId) -> Element {
                 oninput: move |e| {
                     let value = e.value();
                     draft.set(value.clone());
-                    // Trailing-token detection. The last token starts with exactly one
-                    // of `@`/`:` (mutually exclusive), so at most one query is active:
-                    // `@` builds member rows, `:` builds emoji rows; neither closes the
-                    // menu. An empty filter also closes it.
-                    let items: Vec<AcItem> = if let Some(query) = active_mention_query(&value) {
-                        let roster = channel_roster_candidates(ui, &roster_channel);
-                        filter_mention_candidates(&roster, &query, MENTION_MENU_CAP)
-                            .into_iter()
-                            .map(AcItem::member)
-                            .collect()
-                    } else if let Some(query) = active_emoji_query(&value) {
-                        filter_emoji_candidates(&query, EMOJI_MENU_CAP)
-                            .into_iter()
-                            .map(AcItem::emoji)
-                            .collect()
-                    } else {
-                        Vec::new()
-                    };
-                    if items.is_empty() {
-                        menu_open.set(false);
-                    } else {
-                        candidates.set(items);
-                        selected_idx.set(0);
-                        menu_open.set(true);
-                    }
+                    // Caret-aware token detection (#87): read the post-input caret from
+                    // the webview, convert UTF-16 -> byte index, then rebuild the menu
+                    // around it. The trigger (`@` member XOR `:` emoji) is whichever token
+                    // ends at the caret; an empty filter closes the menu.
+                    let rc = roster_channel.clone();
+                    spawn(async move {
+                        let caret16 = read_composer_caret()
+                            .await
+                            .unwrap_or_else(|| value.encode_utf16().count());
+                        let caret = utf16_to_byte_idx(&value, caret16);
+                        caret_pos.set(caret);
+                        let items = build_ac_items(ui, &rc, &value, caret);
+                        if items.is_empty() {
+                            menu_open.set(false);
+                        } else {
+                            candidates.set(items);
+                            selected_idx.set(0);
+                            menu_open.set(true);
+                        }
+                    });
                 },
                 onkeydown: move |e| {
                     // When the autocomplete is open, it OWNS the navigation keys.
@@ -4746,28 +4940,51 @@ struct MentionCandidate {
     color: String,
 }
 
-/// The active `@<partial>` autocomplete query at the END of `draft`, or `None`.
+/// A resolved composer-autocomplete query: the partial text to filter on, plus the
+/// byte RANGE in the draft the trigger token occupies (`@`/`:` through the caret).
+/// The selected item's text replaces exactly that range on insertion. Caret-aware
+/// (#87): the active token is the one whose span ENDS at the caret, not necessarily
+/// at the end of the draft.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AcQuery {
+    query: String,
+    range: std::ops::Range<usize>,
+}
+
+/// The active `@<partial>` autocomplete query AROUND the caret (`caret` is a BYTE
+/// index into `draft`), or `None`.
 ///
-/// v1 is TRAILING-TOKEN ONLY (no caret tracking — mid-message insertion is
-/// deferred, see DEFERRED.md): the `@` must be the last one typed, sit at a WORD
-/// BOUNDARY (start or after whitespace, so `a@b.com` never triggers), and be
-/// followed by no whitespace (a space closes the menu). `@` alone yields
-/// `Some("")` (list everyone).
-fn active_mention_query(draft: &str) -> Option<String> {
-    let at = draft.rfind('@')?;
+/// Caret-aware (#87): we scan only the draft UP TO the caret and take the LAST `@`
+/// there; the token runs from that `@` to the caret. The `@` must sit at a WORD
+/// BOUNDARY (start or after whitespace, so `a@b.com` never triggers) and the token
+/// must contain no whitespace (a space closes the menu). `@` immediately before the
+/// caret yields `Some(query = "")` (list everyone). The trailing case (caret at the
+/// end) behaves exactly as before. The returned [`AcQuery::range`] is `@..caret`, so
+/// insertion splices in place.
+fn active_mention_query(draft: &str, caret: usize) -> Option<AcQuery> {
+    let caret = caret.min(draft.len());
+    if !draft.is_char_boundary(caret) {
+        return None;
+    }
+    let before = &draft[..caret];
+    // The last '@' at or before the caret anchors the token.
+    let at = before.rfind('@')?;
     // The char before '@' must be a word boundary (start or whitespace).
-    if !draft[..at]
+    if !before[..at]
         .chars()
         .next_back()
         .is_none_or(|c| c.is_whitespace())
     {
         return None;
     }
-    let partial = &draft[at + 1..];
+    let partial = &before[at + 1..];
     if partial.chars().any(|c| c.is_whitespace()) {
         return None;
     }
-    Some(partial.to_string())
+    Some(AcQuery {
+        query: partial.to_string(),
+        range: at..caret,
+    })
 }
 
 /// Filter `roster` to candidates whose display name CONTAINS `query`
@@ -4844,6 +5061,28 @@ fn channel_roster_candidates(ui: Ui, channel: &ChannelId) -> Vec<MentionCandidat
         .collect()
 }
 
+/// Build the autocomplete candidate rows for `value` + `caret` (a BYTE index): the
+/// active trigger token AROUND the caret (`@` member XOR `:` emoji) drives the list,
+/// empty when no token is active (#87). Pulls the member roster from `ui` via `peek`s,
+/// so it is safe to call from a spawned task. Shared by the typing path (`oninput`) and
+/// the caret-move listener; the caller applies the result to the menu signals.
+fn build_ac_items(ui: Ui, roster_channel: &ChannelId, value: &str, caret: usize) -> Vec<AcItem> {
+    if let Some(active) = active_mention_query(value, caret) {
+        let roster = channel_roster_candidates(ui, roster_channel);
+        filter_mention_candidates(&roster, &active.query, MENTION_MENU_CAP)
+            .into_iter()
+            .map(AcItem::member)
+            .collect()
+    } else if let Some(active) = active_emoji_query(value, caret) {
+        filter_emoji_candidates(&active.query, EMOJI_MENU_CAP)
+            .into_iter()
+            .map(AcItem::emoji)
+            .collect()
+    } else {
+        Vec::new()
+    }
+}
+
 /// Max emoji shown in the `:`-trigger picker at once (it narrows as you type).
 const EMOJI_MENU_CAP: usize = 8;
 /// Min partial length before the emoji picker opens. There are ~3700 emoji, so a
@@ -4859,26 +5098,33 @@ struct EmojiCandidate {
     shortcode: String,
 }
 
-/// The active `:<partial>` emoji query at the END of `draft`, or `None`.
+/// The active `:<partial>` emoji query AROUND the caret (`caret` is a BYTE index into
+/// `draft`), or `None`.
 ///
-/// MIRRORS [`active_mention_query`] (trailing-token only, see DEFERRED.md): the `:`
-/// must sit at a WORD BOUNDARY (start or after whitespace, so `http://`, `12:30`,
-/// and `word:x` never trigger), the partial is the shortcode charset
-/// (`[a-z0-9_+-]`, shared via [`render::markdown::is_shortcode_char`]) with no
-/// whitespace, and it must be at least [`EMOJI_MENU_MIN_CHARS`] long. A completed
-/// `:smile:` yields `None` (the trailing `:` leaves an empty partial / sits off a
-/// boundary), so the menu doesn't re-pop after a completed shortcode.
-fn active_emoji_query(draft: &str) -> Option<String> {
-    let colon = draft.rfind(':')?;
+/// MIRRORS [`active_mention_query`]'s caret-aware scan (#87): we take the LAST `:` at
+/// or before the caret; the token runs from it to the caret. The `:` must sit at a
+/// WORD BOUNDARY (start or after whitespace, so `http://`, `12:30`, and `word:x` never
+/// trigger), the partial is the shortcode charset (`[a-z0-9_+-]`, shared via
+/// [`render::markdown::is_shortcode_char`]) with no whitespace, and it must be at
+/// least [`EMOJI_MENU_MIN_CHARS`] long. A completed `:smile:` (caret after the closing
+/// `:`) yields `None` (the trailing `:` sits off a boundary), so the menu doesn't
+/// re-pop after a completed shortcode. The returned [`AcQuery::range`] is `:..caret`.
+fn active_emoji_query(draft: &str, caret: usize) -> Option<AcQuery> {
+    let caret = caret.min(draft.len());
+    if !draft.is_char_boundary(caret) {
+        return None;
+    }
+    let before = &draft[..caret];
+    let colon = before.rfind(':')?;
     // The char before ':' must be a word boundary (start or whitespace).
-    if !draft[..colon]
+    if !before[..colon]
         .chars()
         .next_back()
         .is_none_or(|c| c.is_whitespace())
     {
         return None;
     }
-    let partial = &draft[colon + 1..];
+    let partial = &before[colon + 1..];
     // Below the min length (a lone `:` or `:a`) does NOT open the menu.
     if partial.chars().count() < EMOJI_MENU_MIN_CHARS {
         return None;
@@ -4887,7 +5133,68 @@ fn active_emoji_query(draft: &str) -> Option<String> {
     if !partial.chars().all(render::markdown::is_shortcode_char) {
         return None;
     }
-    Some(partial.to_string())
+    Some(AcQuery {
+        query: partial.to_string(),
+        range: colon..caret,
+    })
+}
+
+/// Convert a JS `selectionStart` (a UTF-16 code-unit offset) to a UTF-8 BYTE index
+/// into `s`, clamped to `s.len()`. The webview reports the caret in UTF-16 units; the
+/// query helpers index by byte, and the two diverge once the draft holds any non-BMP
+/// char (an emoji glyph from the `:`-picker). Always lands on a char boundary. Pure.
+fn utf16_to_byte_idx(s: &str, utf16_idx: usize) -> usize {
+    let mut units = 0;
+    for (byte_idx, ch) in s.char_indices() {
+        if units >= utf16_idx {
+            return byte_idx;
+        }
+        units += ch.len_utf16();
+    }
+    s.len()
+}
+
+/// Convert a UTF-8 BYTE index into `s` to a UTF-16 code-unit offset, for handing a
+/// caret position back to the webview (`selectionStart`/`selectionEnd`). The inverse
+/// of [`utf16_to_byte_idx`]. Pure.
+fn byte_to_utf16_idx(s: &str, byte_idx: usize) -> usize {
+    let mut units = 0;
+    for (b, ch) in s.char_indices() {
+        if b >= byte_idx {
+            break;
+        }
+        units += ch.len_utf16();
+    }
+    units
+}
+
+/// The composer textarea's stable DOM id, used by the caret read/restore evals (#87).
+const COMPOSER_INPUT_ID: &str = "composer-input";
+
+/// Read the composer textarea's caret (`selectionStart`, a UTF-16 offset) from the
+/// webview, or `None` if it is not mounted. One-shot eval over the `dioxus.send`
+/// channel (the same mechanism as the global key listener).
+async fn read_composer_caret() -> Option<usize> {
+    let mut eval = document::eval(
+        "const el = document.getElementById('composer-input'); \
+         dioxus.send(el ? el.selectionStart : 0);",
+    );
+    eval.recv::<u32>().await.ok().map(|n| n as usize)
+}
+
+/// Move the composer textarea's caret to UTF-16 offset `utf16_pos` after a
+/// programmatic splice (a value change otherwise jumps the caret to the end). Runs on
+/// the next animation frame so it applies AFTER Dioxus commits the new value.
+fn set_composer_caret(utf16_pos: usize) {
+    spawn(async move {
+        let js = format!(
+            "requestAnimationFrame(() => {{ \
+               const el = document.getElementById('{COMPOSER_INPUT_ID}'); \
+               if (el) {{ el.focus(); el.selectionStart = {utf16_pos}; el.selectionEnd = {utf16_pos}; }} \
+             }});"
+        );
+        let _ = document::eval(&js).await;
+    });
 }
 
 /// PRECOMPUTED `(shortcode_lowercased, glyph)` index over every emoji shortcode,
@@ -5148,9 +5455,10 @@ fn build_feed(
         }
 
         // Whether this message @-mentions US (the local identity). Computed from the
-        // CAPTURED ids, so it is reliable even with duplicate display names and
-        // unaffected by a later rename.
-        let mut mentions_me = false;
+        // CAPTURED ids via the SHARED `message_mentions` helper, so the feed highlight
+        // and the per-channel badge / inbox (#89) never diverge. Reliable even with
+        // duplicate display names and unaffected by a later rename.
+        let mentions_me = message_mentions(message, me);
         let body = match &message.content {
             Content::Text(text) => LineBody::Text(text.clone(), Vec::new()),
             Content::File(file) => LineBody::File(file.clone()),
@@ -5158,7 +5466,6 @@ fn build_feed(
             // (is_me when it targets us). A rename after send desyncs the highlight
             // but the notification (id membership) is unaffected — see DEFERRED.md.
             Content::Mention { text, mentions } => {
-                mentions_me = mentions.iter().any(|id| id == me);
                 let targets = mentions
                     .iter()
                     .map(|id| render::markdown::MentionTarget {
@@ -5176,7 +5483,6 @@ fn build_feed(
                 text,
                 mentions,
             } => {
-                mentions_me = mentions.iter().any(|id| id == me);
                 let targets = mentions
                     .iter()
                     .map(|id| render::markdown::MentionTarget {
@@ -5528,21 +5834,59 @@ mod tests {
 
     // === @-mention composer helpers ===
 
+    /// Trailing-token mention query: caret at the END of the draft (the legacy case).
+    fn mq_end(draft: &str) -> Option<String> {
+        active_mention_query(draft, draft.len()).map(|q| q.query)
+    }
+
+    /// Trailing-token emoji query: caret at the END of the draft (the legacy case).
+    fn eq_end(draft: &str) -> Option<String> {
+        active_emoji_query(draft, draft.len()).map(|q| q.query)
+    }
+
     #[test]
     fn active_mention_query_detects_trailing_token() {
-        // A trailing `@partial` at a word boundary is the active query.
-        assert_eq!(active_mention_query("hi @al"), Some("al".to_string()));
+        // A trailing `@partial` at a word boundary is the active query (caret at end).
+        assert_eq!(mq_end("hi @al"), Some("al".to_string()));
         // A bare `@` lists everyone (empty query).
-        assert_eq!(active_mention_query("@"), Some(String::new()));
-        assert_eq!(active_mention_query("hi @"), Some(String::new()));
-        // A trailing space closes the menu (the token is no longer at the end).
-        assert_eq!(active_mention_query("hi @al "), None);
+        assert_eq!(mq_end("@"), Some(String::new()));
+        assert_eq!(mq_end("hi @"), Some(String::new()));
+        // A trailing space closes the menu (the token is no longer at the caret).
+        assert_eq!(mq_end("hi @al "), None);
         // An `@` glued onto a preceding word (e.g. an email) is NOT a mention.
-        assert_eq!(active_mention_query("a@b.com"), None);
+        assert_eq!(mq_end("a@b.com"), None);
         // No `@` at all.
-        assert_eq!(active_mention_query("hello"), None);
-        // Only the LAST token counts: the trailing one wins.
-        assert_eq!(active_mention_query("@bob @al"), Some("al".to_string()));
+        assert_eq!(mq_end("hello"), None);
+        // Only the LAST token before the caret counts: the trailing one wins.
+        assert_eq!(mq_end("@bob @al"), Some("al".to_string()));
+    }
+
+    #[test]
+    fn active_mention_query_is_caret_aware() {
+        // A trigger token in the MIDDLE of the draft, caret at the token END, is
+        // detected with the right query AND replace-range (`@al` at bytes 3..6).
+        let draft = "hi @al there";
+        let got = active_mention_query(draft, 6).expect("a mention query mid-draft");
+        assert_eq!(got.query, "al");
+        assert_eq!(got.range, 3..6);
+        assert_eq!(&draft[got.range], "@al");
+
+        // A caret OUTSIDE any trigger token -> None (caret sits inside "there", which
+        // has no `@` before it that reaches the caret without crossing a space).
+        assert_eq!(active_mention_query(draft, draft.len()), None);
+
+        // A caret in the MIDDLE of a token sees only the partial up to the caret.
+        let got = active_mention_query("yo @alice", 6).expect("partial up to caret");
+        assert_eq!(got.query, "al"); // `@alice` but caret after `@al`
+        assert_eq!(got.range, 3..6);
+
+        // A bare `@` right at the caret, mid-draft, lists everyone.
+        let got = active_mention_query("a @ b", 3).expect("bare @ at caret");
+        assert_eq!(got.query, "");
+        assert_eq!(got.range, 2..3);
+
+        // The boundary rule still holds mid-draft: an `@` glued to a word never fires.
+        assert_eq!(active_mention_query("see a@b mid", 7), None);
     }
 
     fn cand(name: &str, id: u8) -> MentionCandidate {
@@ -5604,20 +5948,64 @@ mod tests {
     #[test]
     fn active_emoji_query_detects_trailing_token() {
         // A trailing `:partial` (>= min chars) at a word boundary is the query.
-        assert_eq!(active_emoji_query(":smi"), Some("smi".to_string()));
-        assert_eq!(active_emoji_query("hi :sm"), Some("sm".to_string()));
+        assert_eq!(eq_end(":smi"), Some("smi".to_string()));
+        assert_eq!(eq_end("hi :sm"), Some("sm".to_string()));
         // A lone `:` and a one-char partial are BELOW the min — no menu.
-        assert_eq!(active_emoji_query(":"), None);
-        assert_eq!(active_emoji_query(":a"), None);
+        assert_eq!(eq_end(":"), None);
+        assert_eq!(eq_end(":a"), None);
         // A `:` glued onto a preceding word/char is NOT at a boundary.
-        assert_eq!(active_emoji_query("12:30"), None);
-        assert_eq!(active_emoji_query("a:sm"), None);
+        assert_eq!(eq_end("12:30"), None);
+        assert_eq!(eq_end("a:sm"), None);
         // A URL's `://` is off a boundary (preceded by the scheme letters).
-        assert_eq!(active_emoji_query("https://x"), None);
+        assert_eq!(eq_end("https://x"), None);
         // A COMPLETED `:smile:` does NOT re-pop the menu (trailing `:` off boundary).
-        assert_eq!(active_emoji_query(":smile:"), None);
+        assert_eq!(eq_end(":smile:"), None);
         // No colon at all.
-        assert_eq!(active_emoji_query("hello"), None);
+        assert_eq!(eq_end("hello"), None);
+    }
+
+    #[test]
+    fn active_emoji_query_is_caret_aware() {
+        // A `:partial` mid-draft with the caret at the token end is detected with the
+        // right query + replace-range (`:smi` at bytes 3..7).
+        let draft = "hi :smi there";
+        let got = active_emoji_query(draft, 7).expect("an emoji query mid-draft");
+        assert_eq!(got.query, "smi");
+        assert_eq!(got.range, 3..7);
+        assert_eq!(&draft[got.range], ":smi");
+
+        // A caret OUTSIDE the token (at the end, past the closing space) -> None.
+        assert_eq!(active_emoji_query(draft, draft.len()), None);
+
+        // The boundary rules still hold with a mid-draft caret: a URL scheme `://`
+        // and a clock `12:30` never fire even when the caret is just past them.
+        assert_eq!(active_emoji_query("see https://x ok", 13), None);
+        assert_eq!(active_emoji_query("at 12:30 today", 8), None);
+
+        // Caret in the middle of a longer shortcode sees only the partial up to it.
+        let got = active_emoji_query(":smile face", 4).expect("partial up to caret");
+        assert_eq!(got.query, "smi");
+        assert_eq!(got.range, 0..4);
+    }
+
+    #[test]
+    fn utf16_byte_index_round_trips_through_emoji() {
+        // ASCII: byte index == utf16 index.
+        assert_eq!(utf16_to_byte_idx("hello", 3), 3);
+        assert_eq!(byte_to_utf16_idx("hello", 3), 3);
+        // A non-BMP emoji is 2 UTF-16 units but 4 UTF-8 bytes; a caret AFTER it must
+        // map 2 (utf16) <-> 4 (bytes), and text after it stays aligned.
+        let s = "a😀b"; // 'a'(1B/1u) '😀'(4B/2u) 'b'(1B/1u)
+        assert_eq!(utf16_to_byte_idx(s, 0), 0);
+        assert_eq!(utf16_to_byte_idx(s, 1), 1); // after 'a'
+        assert_eq!(utf16_to_byte_idx(s, 3), 5); // after the emoji (1 + 4 bytes)
+        assert_eq!(utf16_to_byte_idx(s, 4), 6); // after 'b'
+        assert_eq!(byte_to_utf16_idx(s, 1), 1);
+        assert_eq!(byte_to_utf16_idx(s, 5), 3);
+        assert_eq!(byte_to_utf16_idx(s, 6), 4);
+        // Out-of-range indices clamp to the end rather than panic.
+        assert_eq!(utf16_to_byte_idx(s, 99), s.len());
+        assert_eq!(byte_to_utf16_idx(s, 99), 4);
     }
 
     #[test]

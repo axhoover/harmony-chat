@@ -244,6 +244,16 @@ pub(crate) struct Ui {
     /// channel was not selected. Incremented in the event pump, cleared to 0 when the
     /// channel is opened (see [`select_channel`]). In-session only (not persisted).
     pub(crate) unread: Signal<HashMap<ChannelId, u32>>,
+    /// Per-channel UNREAD-MENTION count (#89): messages that @-mention us above the
+    /// channel's last-read watermark. A distinct, accent rail badge from `unread`.
+    /// Recomputed from the persisted #74 marker on startup/join (so it survives a
+    /// restart — see [`seed_mentions`]) and incremented live in the event pump;
+    /// cleared when the channel is viewed ([`select_channel`] advances the marker).
+    pub(crate) mentions: Signal<HashMap<ChannelId, u32>>,
+    /// Whether the aggregated "your mentions" inbox panel is open (#89). A single
+    /// global popover listing recent @-mentions across all channels; a row click
+    /// jumps to the message. Toggled by the header bell control.
+    pub(crate) mention_inbox: Signal<bool>,
     /// Per-channel set of identities currently IN the channel's voice call, folded
     /// from the propagated [`CallEvent`] stream (`Join` inserts, `Leave` removes). A
     /// non-empty set means a call is live; its size is the participant count. Drives

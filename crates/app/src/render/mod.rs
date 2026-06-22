@@ -77,7 +77,53 @@ fn render_block(key: usize, block: &Block) -> Element {
             }
         },
         Block::Table { aligns, head, rows } => render_table(key, aligns, head, rows),
+        Block::FootnoteDefs(defs) => render_footnotes(key, defs),
     }
+}
+
+/// Render the trailing FOOTNOTES block: a labelled divider, then each numbered
+/// definition. Each definition is anchored at `fndef-{n}` (the target a
+/// [`Inline::FootnoteRef`] scrolls to) and carries a `↩` back-link to the first
+/// reference (`fnref-{n}`). Elements only — anchors use the numeric id, so there is
+/// nothing user-controlled to escape.
+fn render_footnotes(key: usize, defs: &[markdown::FootnoteDef]) -> Element {
+    rsx! {
+        div { key: "{key}", class: "md-footnotes",
+            div { class: "md-footnotes-label", "Footnotes" }
+            for def in defs.iter() {
+                div { key: "{def.number}", id: "fndef-{def.number}", class: "md-fndef",
+                    span { class: "md-fndef-num", "{def.number}." }
+                    div { class: "md-fndef-body", { render_blocks(&def.blocks) } }
+                    span {
+                        class: "md-fndef-back",
+                        role: "link",
+                        title: "Back to reference",
+                        onclick: {
+                            let anchor = format!("fnref-{}", def.number);
+                            move |_| jump_to_anchor(anchor.clone())
+                        },
+                        "↩"
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Scroll the webview to the element with DOM id `anchor` and flash it, via
+/// `document::eval` (the webview owns the scroll; same pattern as the reply-jump in
+/// `main`). `anchor` is `fndef-<n>` / `fnref-<n>` with `n` a `usize`, so there is
+/// nothing user-controlled to escape. A no-op in JS if the target is not mounted.
+fn jump_to_anchor(anchor: String) {
+    spawn(async move {
+        let js = format!(
+            "(() => {{ const el = document.getElementById('{anchor}'); if (el) {{ \
+             el.scrollIntoView({{ behavior: 'smooth', block: 'center' }}); \
+             el.classList.add('md-fn-flash'); \
+             setTimeout(() => el.classList.remove('md-fn-flash'), 1200); }} }})()"
+        );
+        let _ = document::eval(&js).await;
+    });
 }
 
 /// Render a [`Block::Table`] as a typed `<table>` (`thead`/`tbody`/`tr`/`th`/`td`),
@@ -174,6 +220,24 @@ fn render_inline(inline: &Inline) -> Element {
         Inline::TaskMarker(checked) => rsx! {
             input { class: "md-task", r#type: "checkbox", checked: *checked, disabled: true }
         },
+        // A footnote REFERENCE: a small superscript `[n]` link that scrolls to its
+        // definition in the trailing footnotes block. Anchored at `fnref-{n}` so the
+        // definition's `↩` can scroll back. The resolve pass guarantees `number` is a
+        // real definition (a dangling reference never reaches this node — it was
+        // degraded to text), so the jump always has a target.
+        Inline::FootnoteRef { number, name } => {
+            let anchor = format!("fndef-{number}");
+            rsx! {
+                sup { id: "fnref-{number}", class: "md-fnref",
+                    span {
+                        role: "link",
+                        title: "Footnote {name}",
+                        onclick: move |_| jump_to_anchor(anchor.clone()),
+                        "[{number}]"
+                    }
+                }
+            }
+        }
         // Render both breaks as a real line break: chat users expect their newlines
         // (typed with Shift+Enter) preserved, not collapsed to a space. `.md-p` is
         // `white-space: pre-wrap`, so a literal newline wraps the line.
