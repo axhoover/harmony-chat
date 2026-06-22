@@ -19,7 +19,11 @@
 //!   so any IDR (re)initializes a viewer; a P-frame is a `moof+mdat` fragment. Loss/join
 //!   recovery is the next periodic IDR (≤ ~2 s) paired with media-core's in-order,
 //!   drop-to-keyframe delivery (a P-frame is undecodable without its predecessors).
-//! - 720p / 12 fps / 2.5 Mbps, SOFTWARE openh264. 1080p/60 + off-thread encode are next.
+//! - 1080p / 30 fps / ~4.5 Mbps (milestone screen-hwencode). On macOS the encoder is
+//!   VideoToolbox HARDWARE-accelerated ([`VideoToolboxEncoder`]) behind the [`H264Encode`]
+//!   trait, with SOFTWARE openh264 as the fallback; the runner runs capture+encode OFF its
+//!   loop on a per-share worker thread. 1080p60, Windows/Linux HW, and adaptive bitrate are
+//!   next (DEFERRED.md #84/#85).
 //!
 //! # Crate boundaries
 //! Sender-side only. No MLS/gossip/iroh/SFrame type appears here — the runner hands raw
@@ -33,7 +37,10 @@
 //! [`RawFrame`] → [`ScreenEncoder::encode_frame`] (inter-frame H.264 → fMP4) →
 //! [`EncodedSegment`] (the bytes + the keyframe flag).
 
-#![forbid(unsafe_code)]
+// `unsafe` is DENIED crate-wide and the panic family is denied via the workspace lints; the
+// ONLY exception is the macOS VideoToolbox FFI in `encode_vt` (C bindings, no safe wrapper),
+// which carries a module-scoped `#[allow(unsafe_code)]` with each `unsafe` block audited.
+#![deny(unsafe_code)]
 
 mod capture;
 mod encode;
@@ -46,8 +53,14 @@ mod sources;
 #[cfg(target_os = "macos")]
 mod capture_mac;
 
+// The macOS VideoToolbox HARDWARE encoder backend. The lone `unsafe` island (VideoToolbox /
+// CoreMedia / CoreVideo are C FFI); scoped allow, audited blocks. Other targets never see it.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+mod encode_vt;
+
 pub use capture::{ScreenCapture, SyntheticScreenCapture};
-pub use encode::{EncodeConfig, EncodedFrame, H264Encoder};
+pub use encode::{EncodeConfig, EncodedFrame, H264Encode, H264Encoder};
 pub use error::ScreenError;
 pub use frame::{PixelFormat, RawFrame};
 pub use mux::Fmp4Muxer;
@@ -56,3 +69,6 @@ pub use sources::{ShareSource, ShareSourceId};
 
 #[cfg(target_os = "macos")]
 pub use capture_mac::{list_sources, MacScreenCapture};
+
+#[cfg(target_os = "macos")]
+pub use encode_vt::VideoToolboxEncoder;

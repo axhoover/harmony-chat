@@ -4,8 +4,9 @@
 //! this module is the impure machine they drive.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use harmony_core_types::{
     AvatarRef, CallEvent, ChannelId, Content, FileRef, IdentityId, MessageId, PresenceState,
@@ -93,18 +94,101 @@ impl MediaCallIo {
     }
 }
 
-/// Per-channel SCREEN-SHARE sender state (milestone screen-share): the injected capture
-/// source + the H.264/fMP4 [`ScreenEncoder`] built from its dimensions. Present ONLY while
-/// THIS peer is sharing its screen on the channel (between
-/// [`RunnerHandle::start_screen_share`] and `stop`); dropping it stops capture (the macOS
-/// `SCStream` stops on drop). Independent of [`MediaCallIo`] — screen share has no audio,
-/// no decoders, no mixer; the receiver decodes via `<video>`/MSE, not in Rust.
+/// Per-channel SCREEN-SHARE sender state (milestone screen-hwencode): the handle to the
+/// dedicated per-share ENCODE WORKER thread. Present ONLY while THIS peer is sharing its
+/// screen on the channel (between [`RunnerHandle::start_screen_share`] and `stop`).
+///
+/// Capture + encode no longer run on the runner's `select!` loop — a slow 1080p encode would
+/// stall voice/timers. Instead [`Self::do_start_screen_share`] spawns a worker that OWNS the
+/// capture + [`ScreenEncoder`], paces itself at [`SCREEN_SHARE_FPS`], and sends each finished
+/// [`EncodedSegment`] back over a channel; the loop's only screen work is the engine-touching
+/// gate+send ([`Self::on_screen_segment`]). Dropping this struct signals the worker to stop
+/// (its [`Drop`] sets `stop`); the worker then drops its capture (stopping the macOS
+/// `SCStream`). Independent of [`MediaCallIo`] — screen share has no audio/decoders/mixer.
 pub(crate) struct ScreenShareIo {
-    /// The injected screen-capture source (real macOS or synthetic). Polled once per
-    /// screen-share tick for the latest frame.
-    capture: Box<dyn ScreenCapture + Send>,
-    /// All-intra H.264 + fMP4 muxer, sized to `capture.dimensions()` at share start.
-    encoder: ScreenEncoder,
+    /// Set to signal the worker thread to exit (on stop / end-call / leave / replace). The
+    /// worker checks it each pacing iteration and on a send.
+    stop: Arc<AtomicBool>,
+    /// Monotonic per-share id. Stamped on every segment the worker emits and checked in
+    /// [`Self::on_screen_segment`], so a few late segments from a DETACHED prior worker (after
+    /// a stop, or a restart on the same channel) are dropped instead of mixed into the new
+    /// share's stream.
+    generation: u64,
+    /// The worker join handle. Held only so it is dropped (DETACHED) on stop — we never join
+    /// on the async loop (the worker may be parked in a bounded-channel send, which would
+    /// deadlock a join). The `stop` flag + the receiver draining let it exit promptly.
+    _handle: std::thread::JoinHandle<()>,
+}
+
+impl Drop for ScreenShareIo {
+    fn drop(&mut self) {
+        // Signal the worker to stop; it exits on its next pacing check / send and drops its
+        // capture. We detach (do not join) — see the field doc.
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+/// One encoded screen segment shipped from a per-share encode worker back to the runner loop
+/// (milestone screen-hwencode). Carries the sharing `channel` + the worker's `generation` (a
+/// stale-frame guard) alongside the [`EncodedSegment`].
+pub(crate) struct ScreenSegmentMsg {
+    pub(crate) channel: ChannelId,
+    pub(crate) generation: u64,
+    pub(crate) segment: EncodedSegment,
+}
+
+/// Bounded depth of the per-share worker → runner segment channel. ~4 frames of slack: deep
+/// enough to ride out a brief loop hiccup, shallow enough that the worker applies natural
+/// backpressure onto capture (it blocks briefly when full) rather than building latency.
+pub(crate) const SCREEN_SEGMENT_BUFFER: usize = 4;
+
+/// Run one screen-share's capture→encode loop on a dedicated thread (milestone
+/// screen-hwencode). OWNS the `capture` + `encoder`; paces at `fps` (Instant-based); pulls the
+/// LATEST captured frame each tick (backpressure is at the INPUT — a slow encode just skips
+/// stale raw frames, it never drops an ENCODED frame, which would break the GOP reference
+/// chain); and sends each finished segment over `tx` stamped with `generation`. Exits when
+/// `stop` is set or the receiver is gone, dropping the capture (stopping the stream).
+fn run_screen_worker(
+    channel: ChannelId,
+    generation: u64,
+    mut capture: Box<dyn ScreenCapture + Send>,
+    mut encoder: ScreenEncoder,
+    fps: u32,
+    tx: mpsc::Sender<ScreenSegmentMsg>,
+    stop: Arc<AtomicBool>,
+) {
+    let frame_dur = Duration::from_millis(1000 / fps.max(1) as u64);
+    while !stop.load(Ordering::Relaxed) {
+        let started = Instant::now();
+        // Latest-or-None: the capture is latest-wins, so we always encode the freshest frame
+        // and simply skip a tick when nothing new arrived (screen unchanged / not ready).
+        if let Some(frame) = capture.next_frame() {
+            match encoder.encode_frame(&frame) {
+                Ok(Some(segment)) => {
+                    let msg = ScreenSegmentMsg {
+                        channel: channel.clone(),
+                        generation,
+                        segment,
+                    };
+                    // Bounded send: blocks briefly if the runner is behind (natural
+                    // backpressure). Err = receiver dropped (loop gone) → exit.
+                    if tx.blocking_send(msg).is_err() {
+                        break;
+                    }
+                }
+                Ok(None) => {} // encoder skipped this frame (rate control)
+                Err(e) => {
+                    tracing::warn!(error = %e, ?channel, "screen encode failed; frame dropped")
+                }
+            }
+        }
+        // Pace to the target fps (the capture/encode time already counts toward the budget).
+        if let Some(rem) = frame_dur.checked_sub(started.elapsed()) {
+            std::thread::sleep(rem);
+        }
+    }
+    tracing::debug!(?channel, "screen encode worker stopped");
+    // `capture` + `encoder` drop here, stopping the capture stream.
 }
 
 /// Local audio self-monitor ("hear myself") state. Pulls mic
@@ -240,14 +324,25 @@ pub(crate) struct LoopState {
     /// [`Self::media_backend`]; serviced in [`Self::on_capture_tick`], bypassing the
     /// network entirely. See [`SelfTestIo`].
     pub(crate) self_test: Option<SelfTestIo>,
-    /// The injected screen-capture backend, or `None` (no screen-share loop). When `Some`,
-    /// [`Self::do_start_screen_share`] builds a [`ScreenShareIo`] and the screen-share tick
-    /// runs; when `None` (the default) `screen_io` stays empty and behavior is unchanged.
+    /// The injected screen-capture backend, or `None` (no screen share possible). When
+    /// `Some`, [`Self::do_start_screen_share`] builds a [`ScreenShareIo`] and spawns the
+    /// per-share encode worker; when `None` (the default) `screen_io` stays empty and behavior
+    /// is unchanged.
     pub(crate) screen_backend: Option<DynScreenBackend>,
-    /// Per-channel screen-share sender state for channels WE are currently sharing on.
-    /// Inserted by [`Self::do_start_screen_share`], dropped (stopping capture) on
-    /// `stop_screen_share` / `end_call` / leave. Empty without a screen backend.
+    /// Per-channel screen-share sender state for channels WE are currently sharing on
+    /// (the worker-thread handle + its stop flag + generation). Inserted by
+    /// [`Self::do_start_screen_share`], dropped (signalling the worker to stop, which stops
+    /// capture) on `stop_screen_share` / `end_call` / leave. Empty without a screen backend.
     pub(crate) screen_io: BTreeMap<ChannelId, ScreenShareIo>,
+    /// Sender half of the per-share worker → loop segment channel (milestone
+    /// screen-hwencode). Each worker holds a CLONE; the single receiver is owned by
+    /// [`run_loop`] and drained into [`Self::on_screen_segment`]. Bounded
+    /// ([`SCREEN_SEGMENT_BUFFER`]).
+    pub(crate) screen_tx: mpsc::Sender<ScreenSegmentMsg>,
+    /// Monotonic counter handing each started share a unique `generation` (stamped on its
+    /// segments) so late segments from a detached prior worker are dropped. See
+    /// [`ScreenShareIo::generation`].
+    pub(crate) screen_generation: u64,
     /// Per-media-active-channel observability counters. Inserted
     /// by [`Self::do_start_call`], dropped on `end_call` / leave, surfaced via
     /// [`RunnerHandle::call_stats`], and logged as an INFO heartbeat on [`Self::on_tick`].
@@ -447,6 +542,7 @@ pub(crate) async fn run_loop<S: RunnerStore>(
     mut direct: mpsc::Receiver<DirectFrame>,
     mut media: mpsc::Receiver<MediaInbound>,
     mut internal: mpsc::Receiver<Internal>,
+    mut screen_rx: mpsc::Receiver<ScreenSegmentMsg>,
     tick_interval: Duration,
 ) {
     let mut ticker = tokio::time::interval(tick_interval);
@@ -475,14 +571,11 @@ pub(crate) async fn run_loop<S: RunnerStore>(
     let mut mix_ticker = tokio::time::interval(Duration::from_millis(FRAME_MS as u64));
     mix_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-    // The screen-share capture/encode cadence (milestone screen-share): one frame per
-    // SCREEN_SHARE_FPS tick. Runs unconditionally but [`LoopState::on_screen_tick`]
-    // returns immediately when no channel is sharing (`screen_io` empty), so a runner
-    // with no screen backend (and any call that is not sharing) pays nothing.
-    let mut screen_ticker = tokio::time::interval(Duration::from_millis(
-        (1000 / SCREEN_SHARE_FPS.max(1)) as u64,
-    ));
-    screen_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // Screen-share capture+encode no longer runs on this loop (milestone screen-hwencode):
+    // each share owns a worker thread that paces itself at SCREEN_SHARE_FPS and sends finished
+    // segments over `screen_rx`. The loop's only screen work is the engine-touching
+    // [`LoopState::on_screen_segment`], driven by the receiver arm below — so a slow 1080p
+    // encode can never stall voice/timers, and a runner with no active share pays nothing.
 
     // Restore our own profile to the in-memory transport state a restart wiped:
     // re-publish the persisted record to the profile responder (so peers can pull it
@@ -525,7 +618,10 @@ pub(crate) async fn run_loop<S: RunnerStore>(
             _ = presence_ticker.tick() => state.on_presence_tick(&mut engine).await,
             _ = capture_ticker.tick() => state.on_capture_tick(&mut engine).await,
             _ = mix_ticker.tick() => state.on_mix_tick(),
-            _ = screen_ticker.tick() => state.on_screen_tick(&mut engine).await,
+            // Encoded screen segments arriving from per-share worker threads (off-loop
+            // capture+encode). A `None` (all senders dropped — only on shutdown) disables
+            // this branch rather than looping hot.
+            Some(msg) = screen_rx.recv() => state.on_screen_segment(&mut engine, msg).await,
             _ = sleep_until_opt(media_deadline) => state.on_media_tick(&mut engine).await,
         }
     }
@@ -2289,12 +2385,15 @@ impl LoopState {
         }
     }
 
-    /// Start sharing our screen on `channel` (milestone screen-share). Requires an active
-    /// call there (the screen track is registered at [`Self::do_start_call`]) and an
-    /// injected [`ScreenBackend`]. Builds the capture + an all-intra H.264/fMP4
-    /// [`ScreenEncoder`] sized to the capture's dimensions, and records the per-channel
-    /// [`ScreenShareIo`]; [`Self::on_screen_tick`] then captures, encodes, and ships frames.
-    /// Idempotent — a re-start drops and replaces any prior capture for the channel.
+    /// Start sharing our screen on `channel` (milestone screen-hwencode). Requires an active
+    /// call there (the screen track is registered at [`Self::do_start_call`]) and an injected
+    /// [`ScreenBackend`]. Builds the capture + a hardware-or-software [`ScreenEncoder`] sized
+    /// to the capture's dimensions, then MOVES both onto a dedicated worker thread
+    /// ([`run_screen_worker`]) that captures+encodes OFF the runner loop and ships segments
+    /// back over [`Self::screen_tx`]; the loop's only per-frame work is the engine-touching
+    /// [`Self::on_screen_segment`]. Idempotent — a re-start drops and replaces any prior
+    /// share (its [`ScreenShareIo::drop`] signals the old worker to stop; its later segments
+    /// are filtered by the bumped `generation`).
     fn do_start_screen_share<S: RunnerStore>(
         &mut self,
         engine: &Engine<S>,
@@ -2320,105 +2419,126 @@ impl LoopState {
             fps: SCREEN_SHARE_FPS,
             ..EncodeConfig::default()
         };
-        match ScreenEncoder::new(w, h, cfg) {
-            Ok(encoder) => {
-                // Replacing any prior entry drops its capture (stops the old stream).
-                self.screen_io
-                    .insert(channel.clone(), ScreenShareIo { capture, encoder });
-                tracing::info!(
-                    ?channel,
-                    width = w,
-                    height = h,
-                    fps = SCREEN_SHARE_FPS,
-                    "screen share started"
-                );
-                Ok(())
-            }
+        // Build the encoder up front so a backend/init failure is reported synchronously (and
+        // the capture is dropped) rather than dying silently on the worker thread.
+        let encoder = match ScreenEncoder::new(w, h, cfg) {
+            Ok(encoder) => encoder,
             Err(e) => {
                 tracing::warn!(error = %e, ?channel, "screen encoder init failed; not sharing");
-                Err(RunnerError::Screen(e.to_string()))
+                return Err(RunnerError::Screen(e.to_string()));
             }
-        }
+        };
+
+        let generation = self.screen_generation.wrapping_add(1);
+        self.screen_generation = generation;
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = Arc::clone(&stop);
+        let tx = self.screen_tx.clone();
+        let worker_channel = channel.clone();
+        let handle = std::thread::Builder::new()
+            .name("harmony-screen-encode".into())
+            .spawn(move || {
+                run_screen_worker(
+                    worker_channel,
+                    generation,
+                    capture,
+                    encoder,
+                    SCREEN_SHARE_FPS,
+                    tx,
+                    worker_stop,
+                )
+            })
+            .map_err(|e| RunnerError::Screen(format!("could not spawn encode worker: {e}")))?;
+
+        // Inserting drops any prior entry → signals the old worker to stop (its later segments
+        // are filtered by the new `generation`).
+        self.screen_io.insert(
+            channel.clone(),
+            ScreenShareIo {
+                stop,
+                generation,
+                _handle: handle,
+            },
+        );
+        tracing::info!(
+            ?channel,
+            width = w,
+            height = h,
+            fps = SCREEN_SHARE_FPS,
+            "screen share started (off-thread encode)"
+        );
+        Ok(())
     }
 
-    /// Stop sharing our screen on `channel`: drop the [`ScreenShareIo`] (its `Drop` stops
-    /// the capture stream). Idempotent — a no-op if not sharing there.
+    /// Stop sharing our screen on `channel`: drop the [`ScreenShareIo`] (its `Drop` signals
+    /// the worker to stop, which drops its capture, stopping the stream). Idempotent — a
+    /// no-op if not sharing there.
     fn do_stop_screen_share(&mut self, channel: ChannelId) {
         if self.screen_io.remove(&channel).is_some() {
             tracing::info!(?channel, "screen share stopped");
         }
     }
 
-    /// The screen-share CAPTURE tick (milestone screen-share): for each channel WE are
-    /// sharing on, pull the latest frame, encode it INTER-FRAME (H.264 GOP → an fMP4
-    /// keyframe segment or P-frame fragment), and ship it on [`CALL_SCREEN_TRACK`] via the
-    /// same `send_media` -> `drain` path voice uses, carrying the encoder's REAL per-frame
-    /// keyframe flag. A no-op (immediate return) when no channel is sharing.
-    ///
-    /// Borrow discipline mirrors [`Self::on_capture_tick`]: PULL + ENCODE first (touching
-    /// only `screen_io`, no `await`), then gate + send (touching `&mut self`/`&mut engine`
-    /// across `await`s) with no `screen_io` borrow held. The H.264 encode runs inline here
-    /// (like the Opus encode in the audio tick); the modest fps + resolution cap keep it
-    /// from starving the 20 ms voice cadence (offloading the encode is a deferred refinement).
-    async fn on_screen_tick<S: RunnerStore>(&mut self, engine: &mut Engine<S>) {
-        if self.screen_io.is_empty() {
+    /// Handle one encoded screen segment delivered from a per-share worker thread (milestone
+    /// screen-hwencode). This is the ONLY screen work left on the runner loop — capture +
+    /// encode now run on the worker. Does exactly what the old inline tick's per-segment phase
+    /// did: drop stale segments (generation guard), run the post-restart nonce-safety gate +
+    /// the SFrame counter reserve-before-use, ship the bytes on [`CALL_SCREEN_TRACK`] via the
+    /// same `send_media` -> `drain` path voice uses (carrying the REAL per-frame keyframe
+    /// flag), and emit the local self-preview event.
+    async fn on_screen_segment<S: RunnerStore>(
+        &mut self,
+        engine: &mut Engine<S>,
+        msg: ScreenSegmentMsg,
+    ) {
+        let ScreenSegmentMsg {
+            channel,
+            generation,
+            segment,
+        } = msg;
+        // Generation guard: a detached prior worker (after stop / restart on the same channel)
+        // may emit a few buffered segments; drop anything not from the CURRENT share.
+        if self.screen_io.get(&channel).map(|io| io.generation) != Some(generation) {
             return;
         }
-        // Phase 1: pull + encode per sharing channel (no await, only `screen_io` borrowed).
-        let mut segments: Vec<(ChannelId, EncodedSegment)> = Vec::new();
-        for (channel, io) in self.screen_io.iter_mut() {
-            let Some(frame) = io.capture.next_frame() else {
-                continue; // no new frame this tick (screen unchanged / not ready)
-            };
-            match io.encoder.encode_frame(&frame) {
-                Ok(Some(segment)) => segments.push((channel.clone(), segment)),
-                Ok(None) => {} // encoder skipped this frame (rate control)
-                Err(e) => {
-                    tracing::warn!(error = %e, ?channel, "screen encode failed; frame dropped")
-                }
-            }
-        }
-        // Phase 2: gate + send + drain. No `screen_io` borrow held across these `await`s.
         let me = engine.identity().clone();
-        for (channel, segment) in segments {
-            // Same post-restart nonce-safety gate as voice: a closed gate drops this frame.
-            if !self.ensure_media_ready(engine, &channel).await {
-                continue;
+        // Same post-restart nonce-safety gate as voice: a closed gate drops this frame.
+        if !self.ensure_media_ready(engine, &channel).await {
+            return;
+        }
+        // Reserve-before-use: persist the counter reservation ahead of this frame; a failed
+        // durable write drops the frame rather than risk a nonce reuse.
+        if !self.reserve_media_ahead(engine, &channel) {
+            return;
+        }
+        // Inter-frame coding: the wire keyframe bit VARIES — true on the periodic IDR (a
+        // self-contained init+media segment), false on a P-frame fragment. Receivers use it
+        // for in-order, drop-to-keyframe delivery + MSE init.
+        let EncodedSegment { keyframe, bytes } = segment;
+        // SCREEN-DIAG (temporary): per-frame size + keyframe, to see motion spikes vs the
+        // ~1 MB carrier cap and the IDR cadence. Remove once the inter-frame reliability
+        // is dialed in (DEFERRED.md #80).
+        tracing::info!(
+            target: "screen_diag",
+            ?channel, keyframe, bytes = bytes.len(),
+            "screen frame -> send_media"
+        );
+        match engine.send_media(&channel, CALL_SCREEN_TRACK, &bytes, keyframe, now_ms()) {
+            Ok(step) => {
+                self.drain(step).await;
+                // Local SELF-PREVIEW: render our own screen in our own tile so the sharer can
+                // see what they are sharing. We do not receive our own frames over the wire, so
+                // the runner emits a local `ScreenFrame` for ourselves (sender = us) — the same
+                // GUI path a remote viewer uses. Moves `bytes` (no clone).
+                self.drain_events(vec![EngineEvent::ScreenFrame {
+                    channel: channel.clone(),
+                    sender: me.clone(),
+                    frame_seq: 0,
+                    keyframe,
+                    data: bytes,
+                }]);
             }
-            // Reserve-before-use: persist the counter reservation ahead of this frame; a
-            // failed durable write drops the frame rather than risk a nonce reuse.
-            if !self.reserve_media_ahead(engine, &channel) {
-                continue;
-            }
-            // Inter-frame coding (M2): the wire keyframe bit now VARIES — true on the
-            // periodic IDR (a self-contained init+media segment), false on a P-frame
-            // fragment. Receivers use it for in-order, drop-to-keyframe delivery + MSE init.
-            let EncodedSegment { keyframe, bytes } = segment;
-            // SCREEN-DIAG (temporary): per-frame size + keyframe, to see motion spikes vs the
-            // ~1 MB carrier cap and the IDR cadence. Remove once the inter-frame reliability
-            // is dialed in (DEFERRED.md #80).
-            tracing::info!(
-                target: "screen_diag",
-                ?channel, keyframe, bytes = bytes.len(),
-                "screen frame -> send_media"
-            );
-            match engine.send_media(&channel, CALL_SCREEN_TRACK, &bytes, keyframe, now_ms()) {
-                Ok(step) => {
-                    self.drain(step).await;
-                    // Local SELF-PREVIEW: render our own screen in our own tile so the sharer
-                    // can see what they are sharing. We do not receive our own frames over the
-                    // wire, so the runner emits a local `ScreenFrame` for ourselves (sender =
-                    // us) — the same GUI path a remote viewer uses. Moves `bytes` (no clone).
-                    self.drain_events(vec![EngineEvent::ScreenFrame {
-                        channel: channel.clone(),
-                        sender: me.clone(),
-                        frame_seq: 0,
-                        keyframe,
-                        data: bytes,
-                    }]);
-                }
-                Err(e) => tracing::warn!(error = %e, ?channel, "screen send_media failed"),
-            }
+            Err(e) => tracing::warn!(error = %e, ?channel, "screen send_media failed"),
         }
     }
 
@@ -3526,5 +3646,93 @@ mod tests {
 
         // A clock that went backwards (saturating_sub -> 0) never spuriously fires.
         assert!(!should_send_version(Some(10_000), 5_000, interval, false));
+    }
+
+    /// The OFF-THREAD screen encode pipeline (milestone screen-hwencode): driving
+    /// [`run_screen_worker`] with a synthetic capture + a real [`ScreenEncoder`] (no display
+    /// or device), the worker emits [`ScreenSegmentMsg`]s tagged with the sharing channel +
+    /// its generation, the stream opens on a keyframe with the periodic-IDR / P-frame cadence,
+    /// and the stop signal makes the thread exit so it joins cleanly. Proves the worker plumbing
+    /// without a display; the keyframe cadence holds regardless of which encoder backend the
+    /// platform selects (software openh264, or VideoToolbox on the macOS runner).
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn screen_worker_emits_segments_and_stops_cleanly() {
+        let (w, h) = (160u32, 120u32);
+        let fps = 12u32;
+        let cfg = EncodeConfig {
+            fps,
+            bitrate_bps: 2_500_000,
+        };
+        let period = cfg.idr_interval() as usize; // 24
+        let generation = 7u64;
+        let channel = ChannelId("screen-worker-test".to_string());
+
+        let capture: Box<dyn ScreenCapture + Send> =
+            Box::new(harmony_screen::SyntheticScreenCapture::new(w, h).expect("capture"));
+        let encoder = ScreenEncoder::new(w, h, cfg).expect("encoder");
+
+        // A large buffer so the worker never blocks here; the worker `fps` arg is PACING only
+        // (set high to run the test fast) — the IDR cadence comes from the encoder's config.
+        let (tx, mut rx) = mpsc::channel::<ScreenSegmentMsg>(512);
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = Arc::clone(&stop);
+        let worker_channel = channel.clone();
+        let handle = std::thread::spawn(move || {
+            run_screen_worker(
+                worker_channel,
+                generation,
+                capture,
+                encoder,
+                1000,
+                tx,
+                worker_stop,
+            )
+        });
+
+        // Collect two GOPs' worth of segments. `blocking_recv` works outside a tokio runtime.
+        let want = period * 2 + 1;
+        let mut flags = Vec::with_capacity(want);
+        for _ in 0..want {
+            let msg = rx.blocking_recv().expect("a segment");
+            assert_eq!(
+                msg.channel, channel,
+                "segment is tagged with the sharing channel"
+            );
+            assert_eq!(
+                msg.generation, generation,
+                "segment carries the worker generation"
+            );
+            assert!(!msg.segment.bytes.is_empty(), "a segment has bytes");
+            flags.push(msg.segment.keyframe);
+        }
+
+        // Stop + join: drain so a worker parked on a full send could proceed (not needed with
+        // the large buffer here), then the stop flag makes it exit promptly.
+        stop.store(true, Ordering::Relaxed);
+        while rx.try_recv().is_ok() {}
+        handle.join().expect("worker thread joined cleanly");
+
+        // The stream opens on a keyframe, with P-frames between IDRs and a periodic IDR at
+        // ≈ 2*fps — the same contract the encoder tests assert, now end-to-end through the worker.
+        assert!(
+            flags[0],
+            "the worker's first segment is a keyframe: {flags:?}"
+        );
+        assert!(
+            flags[1..period].iter().any(|k| !k),
+            "P-frames appear between IDRs: {flags:?}"
+        );
+        let kf_idx: Vec<usize> = flags
+            .iter()
+            .enumerate()
+            .filter(|(_, k)| **k)
+            .map(|(i, _)| i)
+            .collect();
+        assert!(kf_idx.len() >= 2, "an IDR recurs periodically: {kf_idx:?}");
+        assert!(
+            (period - 2..=period + 2).contains(&kf_idx[1]),
+            "IDR period ≈ 2*fps: {kf_idx:?}"
+        );
     }
 }

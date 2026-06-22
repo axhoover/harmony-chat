@@ -50,18 +50,22 @@ Media plane (SEPARATE from and PARALLEL to the message plane):
                   N-party PCM `mix` (saturating sum). Sans-io.
 - `media-cpal`  — REAL `cpal` microphone/speaker backend (impure). Implements `runner`'s `MediaBackend`.
 - `screen`      — `harmony-screen`: the impure SENDER-side SCREEN-SHARE shell (milestone
-                  screen-deltas, M2). macOS ScreenCaptureKit capture → INTER-FRAME H.264
-                  (openh264, vendored Cisco source — a GOP with a periodic IDR every `2*fps`
-                  frames and P-frames between) → a hand-rolled fragmented-MP4 muxer → one
-                  MSE-appendable segment per frame (a keyframe carries the init
-                  `ftyp+moov+moof+mdat`; a P-frame is a `moof+mdat` fragment), shipped on
-                  `CALL_SCREEN_TRACK` via the existing `send_media` with the encoder's REAL
-                  per-frame `keyframe` bit. The codec + muxer are cross-platform; only the
-                  `ScreenCaptureKit` capture is macOS-gated (no cpal — it would collide with
-                  `media-cpal`'s `alsa` link). The receiver renders via a native `<video>` +
-                  Media Source Extensions (the WEBVIEW decodes H.264; nothing in Rust does).
-                  Implements `runner`'s `ScreenBackend`. Names NO MLS/gossip/iroh/SFrame type;
-                  raw frames in, opaque segment bytes out.
+                  screen-hwencode, M2 hardware/perf). macOS ScreenCaptureKit capture → INTER-FRAME
+                  H.264 (a GOP with a periodic IDR every `2*fps` frames and P-frames between) →
+                  a hand-rolled fragmented-MP4 muxer → one MSE-appendable segment per frame (a
+                  keyframe carries the init `ftyp+moov+moof+mdat`; a P-frame is a `moof+mdat`
+                  fragment), shipped on `CALL_SCREEN_TRACK` via the existing `send_media` with the
+                  encoder's REAL per-frame `keyframe` bit. The encoder backend is the `H264Encode`
+                  TRAIT: macOS picks the VideoToolbox HARDWARE encoder (`encode_vt`, the crate's
+                  ONE `unsafe`/FFI island — scoped `#[allow(unsafe_code)]`; VideoToolbox is C, so
+                  no libswift rpath) when it initializes, else the software openh264 `H264Encoder`
+                  (the only backend off macOS); BOTH emit identical Annex-B (SPS+PPS inline before
+                  each IDR) so the muxer is backend-agnostic. Default is 1080p / 30 fps / ~4.5 Mbps.
+                  The codec + muxer are cross-platform; only the `ScreenCaptureKit` capture is
+                  macOS-gated (no cpal — it would collide with `media-cpal`'s `alsa` link). The
+                  receiver renders via a native `<video>` + Media Source Extensions (the WEBVIEW
+                  decodes H.264; nothing in Rust does). Implements `runner`'s `ScreenBackend`.
+                  Names NO MLS/gossip/iroh/SFrame type; raw frames in, opaque segment bytes out.
 
 Shell / tooling:
 - `app`         — Dioxus (`dioxus-desktop`) GUI. Thin: it drives `runner`, holds no protocol logic.
@@ -444,28 +448,37 @@ MUST preserve:
   gossip is multi-hop store-and-forward with no direct link to measure, so an app-level ping would
   add traffic for a metric of dubious meaning (DEFERRED.md #95).
 - **Screen share rides the EXISTING screen track, INTER-FRAME (periodic IDR + P-frames), rendered
-  via `<video>`/MSE** (milestone screen-deltas, M2). The wire/track/keying/carrier are UNCHANGED —
-  only the per-frame `keyframe` bit now VARIES: a frame is captured (`harmony-screen`, macOS
-  ScreenCaptureKit), encoded INTER-FRAME H.264 (openh264 — a GOP with a PERIODIC IDR every `2*fps`
-  frames and P-frame deltas between), muxed to one fragmented-MP4 segment (a KEYFRAME carries the
-  init `ftyp+moov+moof+mdat`; a P-frame is a `moof+mdat` fragment — a hand-rolled muxer), and shipped
+  via `<video>`/MSE; the encoder is HW (VideoToolbox) on macOS and runs OFF the loop** (milestone
+  screen-hwencode, M2 hardware/perf). The wire/track/keying/carrier/MSE path are UNCHANGED —
+  only the per-frame `keyframe` bit VARIES: a frame is captured (`harmony-screen`, macOS
+  ScreenCaptureKit), encoded INTER-FRAME H.264 (a GOP with a PERIODIC IDR every `2*fps` frames and
+  P-frame deltas between), muxed to one fragmented-MP4 segment (a KEYFRAME carries the init
+  `ftyp+moov+moof+mdat`; a P-frame is a `moof+mdat` fragment — a hand-rolled muxer), and shipped
   on `CALL_SCREEN_TRACK` via the same `send_media` path voice uses, carrying the encoder's REAL
-  per-frame `keyframe` flag. Two things make inter-frame safe: (a) the PERIODIC IDR (≤ ~2 s) is the
+  per-frame `keyframe` flag. **The encoder backend is the `H264Encode` TRAIT: macOS prefers the
+  VideoToolbox HARDWARE encoder (`encode_vt`), falling back to software openh264; BOTH emit the same
+  Annex-B (SPS+PPS inline before each IDR) so the muxer is backend-agnostic.** Default is 1080p / 30
+  fps / ~4.5 Mbps. Two things make inter-frame safe: (a) the PERIODIC IDR (≤ ~2 s) is the
   loss-/join-RECOVERY mechanism — a receiver that lost a reference or joined mid-GOP re-syncs at the
   next IDR (NO keyframe-on-request feedback channel this milestone); (b) media-core delivers screen
   frames IN ORDER (`ScreenReceiver`): completed frames release in ascending `frame_seq`, and a gap
   whose deadline passes DROPS forward to the next buffered keyframe (a P-frame is undecodable without
-  its predecessors), surfacing a `MediaLoss` — this REPLACED M1's "latest complete frame" policy. The
-  runner drives a `SCREEN_SHARE_FPS` capture→encode→send loop behind an injected `ScreenBackend`
-  (`spawn_with_screen`), gated on the SAME `ensure_media_ready` nonce-safety check as voice, and
-  translates each inbound screen-track `MediaFrame` into a runner-emitted `EngineEvent::ScreenFrame`
-  (the heavy bytes move ONCE; the engine never interprets them). The GUI feeds those segments to a
-  per-sender `<video>` in `Participant`'s media slot via a `harmony-screen` custom protocol + a JS
-  Media Source manager in `mode="sequence"` that appends the init once (detected structurally from a
-  keyframe segment) and the media thereafter — the WEBVIEW decodes H.264; nothing in Rust does.
-  Capture is macOS-only (the Share control hides elsewhere); the cross-platform `<video>` path means
-  non-macOS peers can still VIEW a share. 1080p/60 + off-thread encode, then hardware encode, then
-  adaptive bitrate are the NEXT steps (DEFERRED.md #80/#84/#85). Enhancements, all LOCAL: a
+  its predecessors), surfacing a `MediaLoss` — this REPLACED M1's "latest complete frame" policy.
+  **Capture+encode run OFF the runner loop on a per-share WORKER THREAD** (`run_screen_worker`,
+  spawned by `do_start_screen_share` behind an injected `ScreenBackend`): the worker owns the capture
+  + `ScreenEncoder`, paces at `SCREEN_SHARE_FPS`, and ships finished segments over a bounded channel
+  back to `on_screen_segment` — the loop's ONLY screen work is the engine-touching gate+send (same
+  `ensure_media_ready` nonce-safety check as voice, then `send_media`). Stop is an `AtomicBool` set on
+  `ScreenShareIo::drop` (detached, not joined — a join could deadlock a worker parked in a bounded
+  send); a per-share `generation` stamp drops late segments from a replaced/stopped worker. Each
+  inbound screen-track `MediaFrame` becomes a runner-emitted `EngineEvent::ScreenFrame` (the heavy
+  bytes move ONCE; the engine never interprets them). The GUI feeds those segments to a per-sender
+  `<video>` in `Participant`'s media slot via a `harmony-screen` custom protocol + a JS Media Source
+  manager in `mode="sequence"` that appends the init once (detected structurally from a keyframe
+  segment) and the media thereafter — the WEBVIEW decodes H.264; nothing in Rust does. Capture is
+  macOS-only (the Share control hides elsewhere); the cross-platform `<video>` path means non-macOS
+  peers can still VIEW a share. 1080p/60, Windows/Linux hardware encode, then adaptive bitrate are the
+  NEXT steps (DEFERRED.md #80/#84/#85). Enhancements, all LOCAL: a
   self-PREVIEW (the runner emits a local `ScreenFrame`
   for our own segments) + a self mic speaking ring (a per-channel `self_vad` over our captured PCM,
   kept separate from the remote VAD); and watcher EXPAND (an app-state theater mode — CSS enlarges

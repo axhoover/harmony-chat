@@ -3,7 +3,7 @@
 //! screen-share loop drives: pull a frame, `encode`, `send_media` the bytes WITH the real
 //! per-frame keyframe flag (a keyframe segment carries the init; a P-frame is a fragment).
 
-use crate::encode::{EncodeConfig, H264Encoder};
+use crate::encode::{EncodeConfig, H264Encode, H264Encoder};
 use crate::error::ScreenError;
 use crate::frame::RawFrame;
 use crate::mux::Fmp4Muxer;
@@ -20,18 +20,24 @@ pub struct EncodedSegment {
     pub bytes: Vec<u8>,
 }
 
-/// Owns the H.264 encoder + fMP4 muxer for one screen-share session at a fixed resolution.
+/// Owns the H.264 encoder backend + fMP4 muxer for one screen-share session at a fixed
+/// resolution. The encoder is a [`H264Encode`] trait object so the muxer + the rest of the
+/// pipeline are backend-agnostic: on macOS the hardware [`crate::VideoToolboxEncoder`] is
+/// selected when available (software OpenH264 otherwise), elsewhere always OpenH264.
 pub struct ScreenEncoder {
-    encoder: H264Encoder,
+    encoder: Box<dyn H264Encode>,
     muxer: Fmp4Muxer,
 }
 
 impl ScreenEncoder {
     /// Build the pipeline for `width`x`height` frames (the capture's dimensions) with the
-    /// given encode tunables. Dimensions must be even.
+    /// given encode tunables. Dimensions must be even. Selects the encoder backend:
+    /// hardware [`crate::VideoToolboxEncoder`] on macOS when it initializes, falling back to
+    /// the software [`H264Encoder`] (OpenH264); always OpenH264 on other platforms. Both
+    /// emit the SAME Annex-B contract, so the muxer is built identically regardless.
     pub fn new(width: u32, height: u32, cfg: EncodeConfig) -> Result<Self, ScreenError> {
         Ok(Self {
-            encoder: H264Encoder::new(cfg)?,
+            encoder: select_encoder(width, height, cfg)?,
             muxer: Fmp4Muxer::new(width, height, cfg.fps),
         })
     }
@@ -54,6 +60,47 @@ impl ScreenEncoder {
             bytes,
         }))
     }
+}
+
+/// Pick the encoder backend for a share. On macOS prefer the VideoToolbox HARDWARE encoder;
+/// if it cannot be created (older OS / no encoder available / a dimension VT rejects) fall
+/// back to the software OpenH264 [`H264Encoder`]. Off macOS always OpenH264. The chosen
+/// backend is logged so the live-check can confirm which path is active.
+#[cfg(target_os = "macos")]
+fn select_encoder(
+    width: u32,
+    height: u32,
+    cfg: EncodeConfig,
+) -> Result<Box<dyn H264Encode>, ScreenError> {
+    match crate::encode_vt::VideoToolboxEncoder::new(width, height, cfg) {
+        Ok(enc) => {
+            tracing::info!(
+                width,
+                height,
+                fps = cfg.fps,
+                "screen encode: VideoToolbox HW"
+            );
+            Ok(Box::new(enc))
+        }
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                "screen encode: software openh264 (VideoToolbox unavailable)"
+            );
+            Ok(Box::new(H264Encoder::new(cfg)?))
+        }
+    }
+}
+
+/// Off macOS the only backend is software OpenH264 (Windows/Linux HW — Media Foundation /
+/// VAAPI — is the next step; DEFERRED.md).
+#[cfg(not(target_os = "macos"))]
+fn select_encoder(
+    _width: u32,
+    _height: u32,
+    cfg: EncodeConfig,
+) -> Result<Box<dyn H264Encode>, ScreenError> {
+    Ok(Box::new(H264Encoder::new(cfg)?))
 }
 
 #[cfg(test)]

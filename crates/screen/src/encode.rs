@@ -49,11 +49,15 @@ impl EncodeConfig {
 
 impl Default for EncodeConfig {
     fn default() -> Self {
-        // 12 fps, 2.5 Mbps: smooth enough for a shared screen and, with inter-frame
-        // coding, each fragment lands far under the ~1 MB single-frame carrier cap.
+        // 30 fps, 4.5 Mbps (milestone screen-hwencode): the 1080p30 default. With
+        // inter-frame coding a mostly-static screen's per-frame residual is tiny, so each
+        // P-frame fragment lands far under the ~1 MB single-frame carrier cap; the average
+        // bitrate keeps even a 1080p IDR comfortably under it (rate-control budget). The
+        // smooth-but-bandwidth-heavy 1080p60 step + adaptive bitrate are next (DEFERRED.md
+        // #84/#85).
         Self {
-            fps: 12,
-            bitrate_bps: 2_500_000,
+            fps: 30,
+            bitrate_bps: 4_500_000,
         }
     }
 }
@@ -68,8 +72,29 @@ pub struct EncodedFrame {
     pub keyframe: bool,
 }
 
-/// An inter-frame H.264 encoder over OpenH264. One per share session (Opus-style: the
-/// encoder is stateful — the P-frame reference chain carries between calls to
+/// The encoder backend seam (milestone screen-hwencode): a [`RawFrame`] in, an
+/// [`EncodedFrame`] (Annex-B + the real per-frame keyframe flag) out. ALL backends emit
+/// Annex-B with SPS+PPS inline immediately before each IDR, so the [`crate::Fmp4Muxer`]
+/// consumes any backend's output unchanged. Two backends implement it: the software
+/// [`H264Encoder`] (OpenH264, cross-platform) and the macOS [`crate::VideoToolboxEncoder`]
+/// (VideoToolbox hardware). `Send` so the runner can move the chosen backend onto its
+/// per-share encode worker thread; a backend is stateful (the P-frame reference chain) and
+/// is therefore used from exactly ONE thread at a time.
+pub trait H264Encode: Send {
+    /// Encode one frame as part of the GOP. The backend decides IDR vs P from the configured
+    /// [`EncodeConfig::idr_interval`] (the first frame and every period boundary are IDR).
+    /// Returns the frame's Annex-B bytes and the REAL per-frame keyframe flag; an empty
+    /// `annexb` means the frame produced no output (rate control / encoder skip) and the
+    /// caller sends nothing.
+    fn encode(&mut self, frame: &RawFrame) -> Result<EncodedFrame, ScreenError>;
+
+    /// The configured tunables (fixed for the encoder's lifetime).
+    fn config(&self) -> EncodeConfig;
+}
+
+/// An inter-frame H.264 encoder over OpenH264 — the SOFTWARE backend (cross-platform, and
+/// the macOS fallback when VideoToolbox is unavailable). One per share session (Opus-style:
+/// the encoder is stateful — the P-frame reference chain carries between calls to
 /// [`Self::encode`], reset only at each periodic IDR).
 pub struct H264Encoder {
     inner: Encoder,
@@ -102,9 +127,10 @@ impl H264Encoder {
             .map_err(|e| ScreenError::Encode(e.to_string()))?;
         Ok(Self { inner, cfg })
     }
+}
 
-    /// The configured tunables.
-    pub fn config(&self) -> EncodeConfig {
+impl H264Encode for H264Encoder {
+    fn config(&self) -> EncodeConfig {
         self.cfg
     }
 
@@ -113,7 +139,7 @@ impl H264Encoder {
     /// are IDR; the rest are P-frames). Returns the frame's Annex-B bytes and the REAL
     /// per-frame keyframe flag. A `Skip` frame (rate control dropped it) yields empty
     /// `annexb`; the caller skips sending it.
-    pub fn encode(&mut self, frame: &RawFrame) -> Result<EncodedFrame, ScreenError> {
+    fn encode(&mut self, frame: &RawFrame) -> Result<EncodedFrame, ScreenError> {
         let (w, h) = (frame.width as usize, frame.height as usize);
         // RGBA/BGRA -> YUV420 (the encoder's input format). openh264 has a source
         // adapter for each byte order, so no swizzle copy is needed.

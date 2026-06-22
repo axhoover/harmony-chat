@@ -25,11 +25,13 @@ use harmony_runner::{ScreenBackend, ScreenCapture};
 #[cfg(target_os = "macos")]
 use harmony_screen::ShareSourceId;
 
-/// Output height cap for the macOS capture (aspect preserved, downscaled by SCK). 720p
-/// keeps an all-intra frame well under the carrier's ~1 MB cap and the inline encode cheap.
-/// (macOS-only: it is consumed solely by the macOS capture arm of [`AppScreenBackend`].)
+/// Output height cap for the macOS capture (aspect preserved, downscaled by SCK). 1080p is
+/// the milestone screen-hwencode default — affordable now that the encode is VideoToolbox
+/// HARDWARE-accelerated and runs off the runner loop; inter-frame coding keeps a 1080p frame
+/// under the carrier's ~1 MB cap (a complex IDR is rare and recovers at the next periodic
+/// IDR). (macOS-only: consumed solely by the macOS capture arm of [`AppScreenBackend`].)
 #[cfg(target_os = "macos")]
-pub(crate) const SCREEN_MAX_HEIGHT: u32 = 720;
+pub(crate) const SCREEN_MAX_HEIGHT: u32 = 1080;
 
 /// Whether this build can SEND a screen share (capture is macOS-only in M1). The Share
 /// control is shown only when true; cross-OS capture is deferred (DEFERRED.md).

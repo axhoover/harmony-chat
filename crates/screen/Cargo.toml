@@ -16,6 +16,16 @@ thiserror.workspace = true
 tracing.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
+# VideoToolbox HARDWARE H.264 encoder (milestone screen-hwencode) via the maintained objc2
+# binding stack — the SAME `objc2` tree `screencapturekit` already pulls (objc2 0.6 /
+# objc2-core-foundation 0.3.2), so no duplicate-version churn. VideoToolbox is C (NOT Swift),
+# so no extra rpath is needed. Only the features the encoder touches are enabled (sessions,
+# CM sample/block/format/time, CV pixel buffers, the CF number/dict/string used for the
+# session properties). Pinned EXACT per the dependency policy. License is Zlib/Apache-2.0/MIT.
+objc2-core-foundation = { version = "=0.3.2", default-features = false, features = ["CFNumber", "CFDictionary", "CFString", "CFBase"] }
+objc2-core-media = { version = "=0.3.2", default-features = false, features = ["CMSampleBuffer", "CMBlockBuffer", "CMFormatDescription", "CMTime", "CMBase"] }
+objc2-core-video = { version = "=0.3.2", default-features = false, features = ["CVPixelBuffer", "CVImageBuffer", "CVBuffer", "CVReturn", "CVPixelBufferPool"] }
+objc2-video-toolbox = { version = "=0.3.2", default-features = false, features = ["VTCompressionSession", "VTSession", "VTErrors", "VTCompressionProperties", "objc2-core-media", "objc2-core-video"] }
 # Real macOS screen capture via Apple's ScreenCaptureKit. Chosen over `scap` because scap
 # hard-depends on `cpal` (system-audio capture), which collides with `harmony-media-cpal`'s
 # cpal on the `alsa` native-library link (cargo forbids two `links="alsa"` crates). This

@@ -163,11 +163,14 @@ pub trait ScreenBackend: Send + Sync {
 /// no-op warn (existing behavior unchanged; all current tests stay green).
 pub type DynScreenBackend = Arc<dyn ScreenBackend>;
 
-/// Frame rate of the screen-share capture/encode loop (frames/sec). Modest by design
-/// (M1): low enough that an all-intra H.264 frame stays well under the carrier's
-/// ~1 MB/frame cap and the inline encode does not starve the 20 ms voice cadence, smooth
-/// enough for a shared screen. The app configures its capture backend at this same rate.
-pub const SCREEN_SHARE_FPS: u32 = 12;
+/// Frame rate of the screen-share capture/encode loop (frames/sec). 30 fps is the
+/// 1080p30 default (milestone screen-hwencode): smooth for a shared screen, and now safe
+/// to raise because (a) the encode runs OFF the runner loop on a per-share worker thread
+/// (it no longer competes with the 20 ms voice cadence) and (b) inter-frame coding keeps a
+/// mostly-static screen's per-frame fragment far under the carrier's ~1 MB cap. The app
+/// configures its capture backend at this same rate. 1080p60 + adaptive bitrate are next
+/// (DEFERRED.md #84/#85).
+pub const SCREEN_SHARE_FPS: u32 = 30;
 
 use image::{imageops::FilterType, ImageFormat};
 use serde::{Deserialize, Serialize};
@@ -1612,6 +1615,9 @@ impl Runner {
         let (command_tx, command_rx) = mpsc::channel(config.command_buffer);
         let (internal_tx, internal_rx) = mpsc::channel(config.command_buffer);
         let (event_tx, event_rx) = mpsc::channel(config.event_buffer);
+        // Per-share encode-worker → loop segment channel (milestone screen-hwencode). Workers
+        // clone `screen_tx`; the single `screen_rx` is drained in `run_loop`.
+        let (screen_tx, screen_rx) = mpsc::channel(crate::loop_state::SCREEN_SEGMENT_BUFFER);
 
         let state = LoopState {
             transport: Arc::clone(&transport),
@@ -1649,6 +1655,8 @@ impl Runner {
             self_test: None,
             screen_backend,
             screen_io: BTreeMap::new(),
+            screen_tx,
+            screen_generation: 0,
             call_stats: BTreeMap::new(),
             last_stats_log_ms: 0,
             last_rtt_poll_ms: 0,
@@ -1670,6 +1678,7 @@ impl Runner {
                 direct,
                 media,
                 internal_rx,
+                screen_rx,
                 config.tick_interval,
             )
             .instrument(span),

@@ -573,12 +573,20 @@ classify as chat for unread + mentions and can themselves be reacted to.
     This replaced the M1 "latest complete frame" policy. (c) RECOVERY is the PERIODIC IDR (≤ ~2 s),
     chosen INSTEAD of a keyframe-on-loss/-join feedback channel: a receiver that lost a reference or
     joined mid-GOP simply re-syncs at the next IDR. The MSE manager (`app/src/screen.rs`) detects a
-    keyframe STRUCTURALLY (init prefix), appending the init once and the media thereafter. **Still
-    deferred / NEXT:** 1080p/60 + OFF-THREAD encode (item 85(b) below — the software encode runs inline
-    on the loop today); then VideoToolbox hardware encode if software can't sustain it; then adaptive
-    bitrate/congestion control (item 84); a keyframe-on-request feedback channel (faster than ≤ ~2 s
-    recovery) stays deferred. Per-track cipher suite (item 46) and per-track KID context (item 54) pair
-    naturally with the later video work.
+    keyframe STRUCTURALLY (init prefix), appending the init once and the media thereafter. **Then
+    SHIPPED (milestone `screen-hwencode`, M2 hardware/perf):** macOS VideoToolbox HARDWARE H.264 behind a
+    new `H264Encode` trait (`harmony-screen`'s `encode_vt::VideoToolboxEncoder`) with the software
+    openh264 `H264Encoder` as the fallback (`ScreenEncoder::new` selects HW-if-available-else-software);
+    the capture+encode moved OFF the runner loop onto a per-share WORKER THREAD (`run_screen_worker`,
+    sending segments over a bounded channel into `on_screen_segment` — the loop's only screen work is the
+    engine-touching gate+send); and the default raised to 1080p / 30 fps / ~4.5 Mbps. The
+    wire/keying/carrier/track/MSE path is UNCHANGED — still opaque fMP4 segments + `send_media(..,
+    keyframe)`; only the encoder backend, the threading, and the res/fps default changed. **Still
+    deferred / NEXT:** 1080p/60; Windows/Linux hardware encode (Media Foundation / VAAPI behind the same
+    `H264Encode` trait — see item 81 for the matching capture side); adaptive bitrate/congestion control
+    (item 84); a keyframe-on-request feedback channel (faster than ≤ ~2 s recovery) stays deferred.
+    Per-track cipher suite (item 46) and per-track KID context (item 54) pair naturally with the later
+    video work.
 81. **Cross-OS screen capture (Windows WGC / Linux PipeWire).** Capture is macOS-only (ScreenCaptureKit);
     the codec (openh264) + muxer + the `<video>`/MSE render are already cross-platform, so a non-macOS
     peer can VIEW a share but not ORIGINATE one (the Share control hides where unsupported). Add a
@@ -594,21 +602,26 @@ classify as chat for unread + mentions and can themselves be reacted to.
     layout, and any compositing of multiple simultaneous shares, is deferred — as is a polished
     full-screen / pop-out viewer.
 84. **Adaptive bitrate + congestion control for video (ties into items 44/65).** The screen encoder is a
-    FIXED bitrate/fps/resolution cap (`EncodeConfig`, ~720p @ 12 fps @ 2.5 Mbps) chosen to stay under the
-    ~1 MB/frame carrier cap; there is no bandwidth estimation, no adaptive bitrate, no pacing, and no
-    backpressure beyond the carrier's crude in-flight stream bound. A real deployment wants the encoder
-    to track available bandwidth and adapt resolution/fps/quality.
-85. **Screen-share start/stop is IMPLICIT (idle-timeout), and the inline encode runs on the loop thread.**
+    FIXED bitrate/fps/resolution cap (`EncodeConfig`, now 1080p @ 30 fps @ ~4.5 Mbps after milestone
+    `screen-hwencode`) chosen to keep an inter-frame fragment under the ~1 MB/frame carrier cap; there is
+    no bandwidth estimation, no adaptive bitrate, no pacing, and no backpressure beyond the carrier's
+    crude in-flight stream bound (a complex 1080p IDR that exceeds the cap is dropped and recovers at the
+    next periodic IDR). A real deployment wants the encoder to track available bandwidth and adapt
+    resolution/fps/quality — and VideoToolbox exposes `DataRateLimits` / dynamic `AverageBitRate` to do it
+    cheaply on the macOS HW path.
+85. **Screen-share start/stop is IMPLICIT (idle-timeout); off-thread encode SHIPPED.**
     (a) There is no explicit on-wire "started/stopped sharing" signal in M1: a viewer shows a sharer's
     `<video>` on the FIRST `ScreenFrame` and hides it after a ~2 s idle timeout (or on roster removal /
     end-call). A dropped final frame just means the tile lingers up to the timeout. An explicit signal
     (a `CallEvent` variant, or a marker frame) would make stop instant and let the UI label "X is
-    sharing" before the first frame. (b) The H.264 encode runs INLINE on the runner's single loop task
-    (mirroring the Opus path); at the M1 fps/resolution cap that is tolerable, but a large display at
-    higher fps could jank the 20 ms voice cadence — offload the encode to a dedicated thread (the
-    `media-cpal` `!Send`-stream pattern) if it bites. (c) No SYSTEM-AUDIO capture accompanies the
-    screen (scap-style audio was deliberately avoided for the cpal link conflict); a shared tab's audio
-    would need its own path — see item 86.
+    sharing" before the first frame. (b) **SHIPPED (milestone `screen-hwencode`):** the H.264 encode no
+    longer runs inline on the runner loop — each share owns a dedicated worker thread
+    (`run_screen_worker`) that captures+encodes and ships finished segments over a bounded channel into
+    `on_screen_segment`; the worker is signalled to stop (an `AtomicBool`) + detached on
+    stop/end-call/leave, and a per-share `generation` stamp drops any late segment from a replaced
+    worker. So a heavy 1080p encode can no longer jank the 20 ms voice cadence. (c) No SYSTEM-AUDIO
+    capture accompanies the screen (scap-style audio was deliberately avoided for the cpal link
+    conflict); a shared tab's audio would need its own path — see item 86.
 86. **Screen-share enhancements: shipped + still-deferred bits.** SHIPPED (M1.5, all macOS / local):
     a self-PREVIEW (the runner emits a local `ScreenFrame` for our own segments so the sharer sees what
     they share) + a self mic SPEAKING ring (`self_vad` over our captured PCM, separate from the remote
