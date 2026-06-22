@@ -2989,6 +2989,7 @@ dependencies = [
  "dioxus",
  "directories",
  "emojis",
+ "form_urlencoded",
  "harmony-core-types",
  "harmony-engine",
  "harmony-identity",

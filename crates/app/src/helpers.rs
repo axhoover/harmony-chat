@@ -730,6 +730,34 @@ pub(crate) fn remote_is_newer(local: &str, remote_tag: &str) -> bool {
     remote > local
 }
 
+/// The GitHub "new issue" repo base for bug reports.
+pub(crate) const BUG_REPORT_BASE: &str = "https://github.com/axhoover/harmony-chat/issues/new";
+
+/// Build the pre-filled GitHub-issue URL the bug-report button / F2 opens (#bug-report).
+/// A `bug`-labelled new issue with a short template plus auto-filled, NON-sensitive debug
+/// info (build version, protocol version, OS/arch — never keys or message content). Pure +
+/// unit-tested; the caller passes `env!("CARGO_PKG_VERSION")`, [`harmony_engine::
+/// PROTOCOL_VERSION`], and `std::env::consts::{OS,ARCH}`. The query is form-url-encoded so
+/// newlines/spaces/markdown survive into GitHub's issue composer.
+pub(crate) fn build_bug_report_url(version: &str, protocol: u32, os: &str, arch: &str) -> String {
+    let body = format!(
+        "**Describe the bug**\n\n\n\
+         **Steps to reproduce**\n1. \n\n\
+         **Expected behavior**\n\n\n\
+         ---\n\
+         _Auto-filled (please keep):_\n\
+         - harmony version: {version}\n\
+         - protocol version: {protocol}\n\
+         - OS: {os} {arch}\n"
+    );
+    let query = form_urlencoded::Serializer::new(String::new())
+        .append_pair("labels", "bug")
+        .append_pair("title", "Bug report: ")
+        .append_pair("body", &body)
+        .finish();
+    format!("{BUG_REPORT_BASE}?{query}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1037,5 +1065,24 @@ mod tests {
         assert!(!remote_is_newer("0.1.0", "1.x.0"));
         // A malformed LOCAL is likewise treated conservatively (no banner).
         assert!(!remote_is_newer("not-a-version", "9.9.9"));
+    }
+
+    #[test]
+    fn bug_report_url_is_prefilled_and_encoded() {
+        let url = build_bug_report_url("1.2.3", 3, "macos", "aarch64");
+        // Points at the repo's new-issue endpoint, labelled `bug`.
+        assert!(url.starts_with(BUG_REPORT_BASE), "base: {url}");
+        assert!(url.contains("labels=bug"), "label: {url}");
+        // The auto-filled debug info rides the form-encoded body (spaces -> `+`).
+        assert!(url.contains("harmony+version%3A+1.2.3"), "version: {url}");
+        assert!(url.contains("protocol+version%3A+3"), "protocol: {url}");
+        assert!(url.contains("macos+aarch64"), "os/arch: {url}");
+        // A title is present and there are no raw spaces/newlines in the query.
+        assert!(url.contains("title=Bug+report"), "title: {url}");
+        assert!(
+            !url[BUG_REPORT_BASE.len()..].contains(' '),
+            "no raw spaces: {url}"
+        );
+        assert!(!url.contains('\n'), "no raw newlines: {url}");
     }
 }

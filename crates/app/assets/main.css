@@ -226,6 +226,33 @@ select:focus {
   background: var(--surface-2);
 }
 
+/* Always-present, subtle bug-report affordance (also F2). Fixed to the bottom-right
+   corner, faint until hovered; z-index 25 sits above content but below the react picker
+   (30), banners (40+), and modals (4000), so anything important covers it. */
+.bug-report-fab {
+  position: fixed;
+  right: 14px;
+  bottom: 12px;
+  z-index: 25;
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 15px;
+  line-height: 1;
+  opacity: 0.35;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  transition: opacity 0.15s ease, border-color 0.15s ease;
+}
+
+.bug-report-fab:hover {
+  opacity: 1;
+  border-color: var(--accent);
+}
+
 /* ===================== Main three-pane shell ===================== */
 
 .shell {

@@ -66,6 +66,9 @@ image = { version = "=0.25.10", default-features = false, features = ["png"] }
 pulldown-cmark = { version = "=0.13.3", default-features = false }
 emojis = "=0.8.2"
 open = "=5.3.5"
+# Builds the pre-filled GitHub-issue query string for the bug-report button (#bug-report).
+# Already in the lockfile (via url/reqwest), so this direct dep adds NO new crate.
+form_urlencoded = "=1.2.2"
 
 # Best-effort GitHub "latest release" version CHECK (#94 v0). Pinned to the version iroh
 # already pulls into the lockfile transitively, so this direct dep adds NO new crate.

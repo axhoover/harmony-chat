@@ -831,3 +831,16 @@ classify as chat for unread + mentions and can themselves be reacted to.
     in sync. MUCH larger than the current milestones; sequenced AFTER more optimizations/features. The
     single-leaf-per-device decision (layer 4) is the load-bearing fork to settle when we start. Related:
     #10 (passkey stub), #11 (device mgmt / rotation / recovery), #98 (stay-logged-in stepping stone).
+
+## Bug reporting
+
+100. **In-app bug report SHIPPED (v1, pre-filled GitHub issue); automated triage DEFERRED.** A subtle
+     always-present corner button (🐛) + the F2 shortcut open a pre-filled GitHub new-issue in the system
+     browser (`open::that`): a `bug`-labelled issue with a short template plus auto-filled NON-sensitive
+     debug info (build + `PROTOCOL_VERSION`, OS/arch — never keys/message content). Pure URL builder
+     (`helpers::build_bug_report_url`, form-url-encoded, unit-tested); zero-infra (no backend/auth), works
+     because the repo is public. STILL DEFERRED: (a) piping reports to an AUTOMATED triage job (e.g. a
+     GitHub-issue webhook → a Claude job that searches for the bug) — needs an endpoint/automation the
+     project doesn't have; (b) attaching RUNTIME LOGS (the app logs to stderr/`HARMONY_DATA_DIR`, not
+     captured in-app — the user pastes them manually for now); (c) richer auto-context (recent feed/error
+     state) without leaking message content; (d) a non-GitHub fallback for users without a GitHub account.

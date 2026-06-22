@@ -281,15 +281,23 @@ fn App() -> Element {
         let mut eval = document::eval(
             "window.addEventListener('keydown', (e) => { \
                if ((e.metaKey || e.ctrlKey) && e.key === ',') { \
-                 e.preventDefault(); dioxus.send(true); \
+                 e.preventDefault(); dioxus.send('settings'); \
+               } else if (e.key === 'F2') { \
+                 e.preventDefault(); dioxus.send('bug'); \
                } \
              });",
         );
-        // Each message is one shortcut press; open Settings (only once a session
-        // exists — there is no Settings panel on the unlock gate).
-        while eval.recv::<bool>().await.is_ok() {
-            if ui.session.peek().is_some() {
-                ui.show_settings.clone().set(true);
+        // Each message is one shortcut press. Settings is session-only (there is no
+        // Settings panel on the unlock gate); the bug report works anywhere.
+        while let Ok(action) = eval.recv::<String>().await {
+            match action.as_str() {
+                "settings" => {
+                    if ui.session.peek().is_some() {
+                        ui.show_settings.clone().set(true);
+                    }
+                }
+                "bug" => open_bug_report(),
+                _ => {}
             }
         }
     });
@@ -350,6 +358,14 @@ fn App() -> Element {
                 Shell {}
             } else {
                 Gate {}
+            }
+            // Subtle always-present bug-report affordance (also bound to F2): opens a
+            // pre-filled GitHub issue. Fixed to the corner, below modals/toasts.
+            button {
+                class: "bug-report-fab",
+                title: "Report a bug (F2)",
+                onclick: move |_| open_bug_report(),
+                "🐛"
             }
         }
     }
@@ -421,6 +437,22 @@ async fn check_for_update() -> Option<(String, String)> {
     } else {
         tracing::debug!(tag = %release.tag_name, "update check: already up to date");
         None
+    }
+}
+
+/// Open a pre-filled GitHub bug-report issue in the system browser (the corner button +
+/// the F2 shortcut). The body is templated with NON-sensitive auto-filled debug info
+/// (build/protocol version + OS/arch). No data leaves the machine until the user submits
+/// the issue themselves; a failure to launch the browser is logged, never panicked.
+fn open_bug_report() {
+    let url = helpers::build_bug_report_url(
+        env!("CARGO_PKG_VERSION"),
+        harmony_engine::PROTOCOL_VERSION,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+    );
+    if let Err(e) = open::that(&url) {
+        tracing::warn!("could not open the bug-report page: {e}");
     }
 }
 
