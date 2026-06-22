@@ -573,6 +573,18 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
         {
             tracing::warn!("initial set_status failed: {e}");
         }
+        // Seed the screen-share quality (capture resolution + frame rate) so the saved choice
+        // applies to the next share. Local-only; defaults to 1080p/30.
+        if let Err(e) = session
+            .handle
+            .set_screen_quality(harmony_runner::ScreenQuality {
+                max_height: settings.screen_max_height,
+                fps: settings.screen_fps,
+            })
+            .await
+        {
+            tracing::warn!("initial set_screen_quality failed: {e}");
+        }
     }
 
     let Some(mut rx) = session.handle.events() else {
@@ -3438,7 +3450,7 @@ impl SettingsCategory {
 const SETTINGS_CATEGORIES: &[(SettingsCategory, &str)] = &[
     (SettingsCategory::Appearance, "Appearance"),
     (SettingsCategory::Profile, "Profile"),
-    (SettingsCategory::Audio, "Audio"),
+    (SettingsCategory::Audio, "Audio & video"),
     (SettingsCategory::Delivery, "Delivery"),
     (SettingsCategory::Storage, "Storage"),
     (SettingsCategory::Advanced, "Advanced"),
@@ -3955,7 +3967,7 @@ fn SettingsPopup() -> Element {
                 let output_value = settings.output_device.clone().unwrap_or_default();
                 rsx! {
                     div { class: "settings-section",
-                        h3 { "Audio" }
+                        h3 { "Audio & video" }
                         p { class: "settings-hint",
                             "Self-test plays your microphone straight back through your speaker (no network) so you can confirm your devices and the voice codec work. Use headphones, and turn it off before joining a call (both share the one device)."
                         }
@@ -4010,6 +4022,79 @@ fn SettingsPopup() -> Element {
                                 option { value: "", selected: output_value.is_empty(), "System default" }
                                 for name in outputs {
                                     option { value: "{name}", selected: name == output_value, "{name}" }
+                                }
+                            }
+                        }
+                        div { class: "settings-row",
+                            label {
+                                "Screen-share resolution"
+                                div { class: "settings-hint",
+                                    "Higher looks sharper but uses more CPU + bandwidth. Applies to your next share."
+                                }
+                            }
+                            select {
+                                value: "{settings.screen_max_height}",
+                                onchange: move |e| {
+                                    let Ok(h) = e.value().parse::<u32>() else { return };
+                                    let mut next = ui.settings.peek().clone();
+                                    next.screen_max_height = h;
+                                    let fps = next.screen_fps;
+                                    apply.call(next);
+                                    if let Some(session) = ui.session.peek().clone() {
+                                        spawn(async move {
+                                            if let Err(e) = session
+                                                .handle
+                                                .set_screen_quality(harmony_runner::ScreenQuality {
+                                                    max_height: h,
+                                                    fps,
+                                                })
+                                                .await
+                                            {
+                                                tracing::warn!("set_screen_quality failed: {e}");
+                                            }
+                                        });
+                                    }
+                                },
+                                for (value , label) in crate::settings::SCREEN_HEIGHT_OPTIONS.iter().copied() {
+                                    option {
+                                        value: "{value}",
+                                        selected: value == settings.screen_max_height,
+                                        "{label}"
+                                    }
+                                }
+                            }
+                        }
+                        div { class: "settings-row",
+                            label { "Screen-share frame rate" }
+                            select {
+                                value: "{settings.screen_fps}",
+                                onchange: move |e| {
+                                    let Ok(f) = e.value().parse::<u32>() else { return };
+                                    let mut next = ui.settings.peek().clone();
+                                    next.screen_fps = f;
+                                    let h = next.screen_max_height;
+                                    apply.call(next);
+                                    if let Some(session) = ui.session.peek().clone() {
+                                        spawn(async move {
+                                            if let Err(e) = session
+                                                .handle
+                                                .set_screen_quality(harmony_runner::ScreenQuality {
+                                                    max_height: h,
+                                                    fps: f,
+                                                })
+                                                .await
+                                            {
+                                                tracing::warn!("set_screen_quality failed: {e}");
+                                            }
+                                        });
+                                    }
+                                },
+                                for (value , label) in crate::settings::SCREEN_FPS_OPTIONS.iter().copied() {
+                                    option {
+                                        value: "{value}",
+                                        selected: value == settings.screen_fps,
+                                        "{label}"
+                                    }
                                 }
                             }
                         }

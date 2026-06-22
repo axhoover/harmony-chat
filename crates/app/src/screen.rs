@@ -25,13 +25,9 @@ use harmony_runner::{ScreenBackend, ScreenCapture};
 #[cfg(target_os = "macos")]
 use harmony_screen::ShareSourceId;
 
-/// Output height cap for the macOS capture (aspect preserved, downscaled by SCK). 1080p is
-/// the milestone screen-hwencode default — affordable now that the encode is VideoToolbox
-/// HARDWARE-accelerated and runs off the runner loop; inter-frame coding keeps a 1080p frame
-/// under the carrier's ~1 MB cap (a complex IDR is rare and recovers at the next periodic
-/// IDR). (macOS-only: consumed solely by the macOS capture arm of [`AppScreenBackend`].)
-#[cfg(target_os = "macos")]
-pub(crate) const SCREEN_MAX_HEIGHT: u32 = 1080;
+// The capture's height cap + frame rate are now a user-chosen [`harmony_runner::ScreenQuality`]
+// (settings → runner → `capture(max_height, fps)`), not a fixed constant. The default lives in
+// `settings` (`DEFAULT_SCREEN_HEIGHT` / `DEFAULT_SCREEN_FPS`).
 
 /// Whether this build can SEND a screen share (capture is macOS-only in M1). The Share
 /// control is shown only when true; cross-OS capture is deferred (DEFERRED.md).
@@ -254,20 +250,21 @@ pub(crate) const SCREEN_MANAGER_JS: &str = r#"
 "#;
 
 /// The app's [`ScreenBackend`]: hands the runner a macOS ScreenCaptureKit capture of the
-/// ENTIRE primary screen, downscaled to [`SCREEN_MAX_HEIGHT`]. (Per-window selection via the
+/// ENTIRE primary screen, downscaled to the chosen [`harmony_runner::ScreenQuality`] height +
+/// frame rate (passed to `capture`). (Per-window selection via the
 /// system `SCContentSharingPicker` is deferred — see DEFERRED.md.) On non-macOS it yields a
 /// never-producing source — but the app only INJECTS this backend (and shows the Share
 /// control) on macOS, so that arm is unreachable in practice (cross-OS capture deferred).
 pub(crate) struct AppScreenBackend;
 
 impl ScreenBackend for AppScreenBackend {
-    fn capture(&self) -> Box<dyn ScreenCapture + Send> {
+    fn capture(&self, max_height: u32, fps: u32) -> Box<dyn ScreenCapture + Send> {
         #[cfg(target_os = "macos")]
         {
             match harmony_screen::MacScreenCapture::new(
                 ShareSourceId::EntireScreen,
-                SCREEN_MAX_HEIGHT,
-                harmony_runner::SCREEN_SHARE_FPS,
+                max_height,
+                fps,
             ) {
                 Ok(capture) => Box::new(capture),
                 Err(e) => {
@@ -278,6 +275,7 @@ impl ScreenBackend for AppScreenBackend {
         }
         #[cfg(not(target_os = "macos"))]
         {
+            let _ = (max_height, fps); // capture is macOS-only; params unused elsewhere
             Box::new(NullScreenCapture)
         }
     }

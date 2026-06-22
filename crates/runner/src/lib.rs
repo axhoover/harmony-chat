@@ -154,8 +154,9 @@ pub use harmony_screen::ScreenCapture;
 /// starts; the runner reads its `dimensions()` to size the H.264 encoder/muxer and pulls
 /// one frame per [`SCREEN_SHARE_FPS`] tick to encode + ship on [`CALL_SCREEN_TRACK`].
 pub trait ScreenBackend: Send + Sync {
-    /// A fresh screen-capture source for a starting share.
-    fn capture(&self) -> Box<dyn ScreenCapture + Send>;
+    /// A fresh screen-capture source for a starting share, downscaled to `max_height` and
+    /// captured at `fps` (the runner's current [`ScreenQuality`], chosen in settings).
+    fn capture(&self, max_height: u32, fps: u32) -> Box<dyn ScreenCapture + Send>;
 }
 
 /// A shareable [`ScreenBackend`] — injected (optionally) at [`Runner::spawn_with_screen`].
@@ -171,6 +172,41 @@ pub type DynScreenBackend = Arc<dyn ScreenBackend>;
 /// configures its capture backend at this same rate. 1080p60 + adaptive bitrate are next
 /// (DEFERRED.md #84/#85).
 pub const SCREEN_SHARE_FPS: u32 = 30;
+
+/// User-selectable screen-share quality: the capture's max height (e.g. 720 or 1080) and the
+/// capture/encode frame rate (e.g. 30 or 60). Held by the runner (set at runtime via
+/// [`RunnerHandle::set_screen_quality`], mirroring [`RunnerHandle::set_ttl_ms`]) and read by
+/// `do_start_screen_share` to size the capture + the H.264 encoder. Applies to the NEXT share;
+/// the bitrate is DERIVED from the resulting pixel rate. Defaults to 1080p/30.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScreenQuality {
+    /// Capture downscale target: the frame HEIGHT in pixels (width follows the display
+    /// aspect ratio). The app's picker offers 720 and 1080.
+    pub max_height: u32,
+    /// Capture + encode frame rate (frames/sec). The app's picker offers 30 and 60.
+    pub fps: u32,
+}
+
+impl Default for ScreenQuality {
+    fn default() -> Self {
+        Self {
+            max_height: 1080,
+            fps: SCREEN_SHARE_FPS,
+        }
+    }
+}
+
+impl ScreenQuality {
+    /// Recommended H.264 average bitrate (bits/s) for an actual `width`x`height` frame at
+    /// `self.fps`, scaled by the pixel rate so 720p uses less and 1080p60 more — tuned so
+    /// 1080p30 lands ≈ 4.5 Mbps. Clamped to a sane floor/ceiling. Inter-frame coding keeps
+    /// the per-frame fragment well under the carrier's ~1 MB cap at these rates.
+    pub fn bitrate_bps(&self, width: u32, height: u32) -> u32 {
+        let pixels_per_sec = width as u64 * height as u64 * self.fps.max(1) as u64;
+        // ≈ 0.072 bits per pixel-second: 1920*1080*30 / 14 ≈ 4.44 Mbps.
+        (pixels_per_sec / 14).clamp(1_500_000, 12_000_000) as u32
+    }
+}
 
 use image::{imageops::FilterType, ImageFormat};
 use serde::{Deserialize, Serialize};
@@ -830,6 +866,12 @@ pub(crate) enum Command {
         gain: f32,
         reply: oneshot::Sender<()>,
     },
+    /// Set the screen-share quality (capture resolution + frame rate) applied to the NEXT
+    /// share. A purely local control knob (mirrors [`Command::SetTtl`]); produces no effects.
+    SetScreenQuality {
+        quality: ScreenQuality,
+        reply: oneshot::Sender<()>,
+    },
     /// Set (and broadcast) our own MANUAL presence status: the chosen
     /// [`PresenceState`] (Active/Away/Dnd) + an optional custom message. The runner
     /// stores it (so the periodic sweep re-advertises it) and broadcasts a
@@ -1333,6 +1375,14 @@ impl RunnerHandle {
             .await
     }
 
+    /// Set the screen-share quality (capture resolution + frame rate) used for the NEXT
+    /// screen share started on this peer. A local preference (does not affect an in-progress
+    /// share); resolves once stored.
+    pub async fn set_screen_quality(&self, quality: ScreenQuality) -> Result<(), RunnerError> {
+        self.request(|reply| Command::SetScreenQuality { quality, reply })
+            .await
+    }
+
     /// Set the local PLAYBACK volume (mixer gain) for `identity`'s voice: `0.0` locally
     /// mutes that person, `1.0` leaves them unchanged, `~2.0` boosts. A LOCAL listening
     /// preference applied when this peer mixes the call audio — it scales only how loud
@@ -1657,6 +1707,7 @@ impl Runner {
             screen_io: BTreeMap::new(),
             screen_tx,
             screen_generation: 0,
+            screen_quality: ScreenQuality::default(),
             call_stats: BTreeMap::new(),
             last_stats_log_ms: 0,
             last_rtt_poll_ms: 0,

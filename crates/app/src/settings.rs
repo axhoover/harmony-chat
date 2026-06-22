@@ -18,6 +18,15 @@ use thiserror::Error;
 /// Default message-buffer TTL: 3 days, in milliseconds.
 pub const DEFAULT_TTL_MS: u64 = 3 * 24 * 60 * 60 * 1000;
 
+/// Default screen-share capture height (1080p) — see [`Settings::screen_max_height`].
+pub const DEFAULT_SCREEN_HEIGHT: u32 = 1080;
+/// Default screen-share frame rate (30 fps) — see [`Settings::screen_fps`].
+pub const DEFAULT_SCREEN_FPS: u32 = 30;
+/// The capture-height options the screen-share quality picker offers (px; `(value, label)`).
+pub const SCREEN_HEIGHT_OPTIONS: &[(u32, &str)] = &[(720, "720p"), (1080, "1080p")];
+/// The frame-rate options the screen-share quality picker offers (`(value, label)`).
+pub const SCREEN_FPS_OPTIONS: &[(u32, &str)] = &[(30, "30 fps"), (60, "60 fps")];
+
 // === Manual presence status (the Active/Away/Dnd overlay) ===
 
 /// The stable `<select>` value identifying a manual [`PresenceState`] in the status
@@ -277,6 +286,14 @@ pub struct Settings {
     /// channel reads as `0` (everything unread). A pure UI concern, never on the wire; a
     /// `BTreeMap` for stable serialization, like `volumes`.
     pub last_read: BTreeMap<String, u64>,
+    /// Screen-share capture height in pixels (`720` or `1080`; width follows the display
+    /// aspect). Seeds the runner's [`harmony_runner::ScreenQuality`] via `set_screen_quality`
+    /// on start + when changed; applies to the NEXT share. A LOCAL preference, never on the
+    /// wire.
+    pub screen_max_height: u32,
+    /// Screen-share capture/encode frame rate (`30` or `60`). Pairs with
+    /// [`Self::screen_max_height`] in the runner's [`harmony_runner::ScreenQuality`].
+    pub screen_fps: u32,
 }
 
 impl Default for Settings {
@@ -297,6 +314,8 @@ impl Default for Settings {
             call_indicator: CallIndicatorStyle::IconOnly,
             volumes: BTreeMap::new(),
             last_read: BTreeMap::new(),
+            screen_max_height: DEFAULT_SCREEN_HEIGHT,
+            screen_fps: DEFAULT_SCREEN_FPS,
         }
     }
 }
@@ -409,6 +428,8 @@ mod tests {
             call_indicator: CallIndicatorStyle::IconCount,
             volumes: BTreeMap::from([("ab12".to_string(), 0.0), ("cd34".to_string(), 1.5)]),
             last_read: BTreeMap::from([("general".to_string(), 42), ("random".to_string(), 7)]),
+            screen_max_height: 720,
+            screen_fps: 60,
         };
         save(&path, &original).expect("save");
         assert_eq!(load(&path), original);

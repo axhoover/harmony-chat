@@ -343,6 +343,10 @@ pub(crate) struct LoopState {
     /// segments) so late segments from a detached prior worker are dropped. See
     /// [`ScreenShareIo::generation`].
     pub(crate) screen_generation: u64,
+    /// The screen-share quality (capture resolution + frame rate) applied to the NEXT share.
+    /// Set via [`Command::SetScreenQuality`] (the app seeds it from settings on start + on
+    /// change); read by [`Self::do_start_screen_share`]. Defaults to 1080p/30.
+    pub(crate) screen_quality: ScreenQuality,
     /// Per-media-active-channel observability counters. Inserted
     /// by [`Self::do_start_call`], dropped on `end_call` / leave, surfaced via
     /// [`RunnerHandle::call_stats`], and logged as an INFO heartbeat on [`Self::on_tick`].
@@ -870,6 +874,12 @@ impl LoopState {
             }
             Command::SetTtl { ttl_ms, reply } => {
                 engine.set_ttl_ms(ttl_ms);
+                let _ = reply.send(());
+            }
+            Command::SetScreenQuality { quality, reply } => {
+                // Applies to the NEXT share (the encoder/capture are built at start). A
+                // local knob — no wire/engine effect.
+                self.screen_quality = quality;
                 let _ = reply.send(());
             }
             Command::SetVolume {
@@ -2413,11 +2423,12 @@ impl LoopState {
                 "no active call on this channel; start the call first".into(),
             ));
         }
-        let capture = backend.capture();
+        let quality = self.screen_quality;
+        let capture = backend.capture(quality.max_height, quality.fps);
         let (w, h) = capture.dimensions();
         let cfg = EncodeConfig {
-            fps: SCREEN_SHARE_FPS,
-            ..EncodeConfig::default()
+            fps: quality.fps,
+            bitrate_bps: quality.bitrate_bps(w, h),
         };
         // Build the encoder up front so a backend/init failure is reported synchronously (and
         // the capture is dropped) rather than dying silently on the worker thread.
@@ -2443,7 +2454,7 @@ impl LoopState {
                     generation,
                     capture,
                     encoder,
-                    SCREEN_SHARE_FPS,
+                    quality.fps,
                     tx,
                     worker_stop,
                 )
@@ -2464,7 +2475,7 @@ impl LoopState {
             ?channel,
             width = w,
             height = h,
-            fps = SCREEN_SHARE_FPS,
+            fps = quality.fps,
             "screen share started (off-thread encode)"
         );
         Ok(())
