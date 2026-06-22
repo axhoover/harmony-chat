@@ -3271,11 +3271,20 @@ fn Composer(channel: ChannelId) -> Element {
                 let items = build_ac_items(ui, &caret_roster, &value, caret);
                 if items.is_empty() {
                     menu_open.set(false);
-                } else {
+                } else if !*menu_open.peek() {
+                    // Caret moved INTO a trigger token → open a fresh list at the top.
                     candidates.set(items);
                     selected_idx.set(0);
                     menu_open.set(true);
+                } else if *candidates.peek() != items {
+                    // Menu already open but the active token CHANGED → fresh list, top.
+                    candidates.set(items);
+                    selected_idx.set(0);
                 }
+                // else: menu open + SAME candidates (a caret move that did NOT change the
+                // token — e.g. arrow-key MENU navigation, whose keyup fires this listener)
+                // → leave `selected_idx` untouched so the selection sticks. Resetting it
+                // here was the #87 regression that pinned the emoji picker to the top.
             }
         }
     });
