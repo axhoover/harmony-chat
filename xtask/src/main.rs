@@ -21,7 +21,13 @@ const CI_GATES: &[(&str, &[&str])] = &[
             "warnings",
         ],
     ),
-    ("test", &["test", "--workspace"]),
+    // `--test-threads=1`: the runner/transport integration tests each spin up real iroh
+    // endpoints on a per-test CURRENT-THREAD tokio runtime; running them num-CPUs-parallel
+    // oversubscribes the machine and causes occasional 20s-timeout flakes — and a
+    // dependency's Drop then panics during the unwind, aborting the whole test binary
+    // (SIGABRT). Run them one at a time (the proven-reliable isolation pace). The pure unit
+    // tests are sub-millisecond, so the only real cost is the integration suite going serial.
+    ("test", &["test", "--workspace", "--", "--test-threads=1"]),
     (
         "deny",
         &["deny", "check", "advisories", "bans", "sources", "licenses"],

@@ -69,7 +69,11 @@ jobs:
       # (dyld: @rpath/libswift_Concurrency.dylib). Re-add the rpath at step scope (step env
       # overrides workflow env) so it survives alongside -D warnings. clippy never RUNS the
       # binaries, so it needs no rpath; only `cargo test` executes them.
-      - run: cargo test --workspace --locked
+      # --test-threads=1: the runner/transport integration tests spin up real iroh
+      # endpoints on per-test current-thread runtimes; running them all at once
+      # oversubscribes the runner and causes timeout flakes (a dep's Drop then panics
+      # during the unwind, aborting the binary). Serialize them — see xtask CI_GATES.
+      - run: cargo test --workspace --locked -- --test-threads=1
         env:
           RUSTFLAGS: ${{ runner.os == 'macOS' && '-D warnings -C link-arg=-Wl,-rpath,/usr/lib/swift' || '-D warnings' }}
 
