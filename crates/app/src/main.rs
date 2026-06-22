@@ -2136,6 +2136,10 @@ fn ReactPickerOverlay() -> Element {
                     r#type: "text",
                     placeholder: "Search emoji…",
                     autofocus: true,
+                    autocomplete: "off",
+                    "autocorrect": "off",
+                    "autocapitalize": "off",
+                    spellcheck: false,
                     value: "{query}",
                     oninput: move |e| query.set(e.value()),
                     onkeydown: move |e| {
