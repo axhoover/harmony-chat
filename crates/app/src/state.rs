@@ -217,6 +217,14 @@ pub(crate) struct Ui {
     /// version); it lights up once a future build bumps `PROTOCOL_VERSION` in a mixed
     /// deployment.
     pub(crate) version_ahead: Signal<HashSet<ChannelId>>,
+    /// A newer GitHub Release than the running build, from the best-effort startup
+    /// version check (#94 v0): `Some((tag, html_url))` drives a non-blocking, dismissible
+    /// "update available" banner that links to the release page. `None` = up to date, the
+    /// check failed / found no releases, or the user dismissed it for the session. NOT
+    /// persisted — the one-shot check re-runs each launch (a periodic / manual re-check is
+    /// deferred, #94). DISTINCT from [`Self::version_ahead`], which warns about a newer
+    /// PEER (a wire-protocol skew); this is about a newer BUILD existing upstream.
+    pub(crate) update_available: Signal<Option<(String, String)>>,
     pub(crate) show_settings: Signal<bool>,
     pub(crate) modal: Signal<Modal>,
     /// The open click-to-view peer profile card, if any.

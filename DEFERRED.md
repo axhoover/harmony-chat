@@ -723,19 +723,25 @@ classify as chat for unread + mentions and can themselves be reacted to.
     token but has no negotiation). The in-app AUTO-UPDATE the banner nudges toward is still #94 (gated on the
     repo being PUBLIC + per-OS packaging/signing).
 
-94. **No in-app update path (raises the version-skew risk #93 must absorb).** There is no way for a user
-    to learn a newer build exists or to update in place — the mitigation for #93 (keep everyone on the
-    same version) is entirely manual. Desired: the app checks the GitHub Releases API for a newer tag,
-    surfaces "update available," and offers a one-click download + swap. GATED on: the repo being PUBLIC
-    (Releases API + asset download) or a token/private-release flow; per-OS PACKAGING + code-signing /
-    notarization the project does not have yet (same gap as #29 — an unsigned self-replace is a Gatekeeper
-    / SmartScreen + supply-chain hazard); and a real self-update mechanism per OS (a packaged updater such
-    as `cargo-dist` + `axoupdater`, Sparkle on macOS, MSIX on Windows — the running binary cannot trivially
-    replace itself). Mandatory: SIGNATURE-VERIFY the downloaded artifact before any swap. CHEAP v0 (doable
-    once public, no self-replace): a periodic version CHECK comparing the built
-    `env!("CARGO_PKG_VERSION")` against the latest release tag and a non-blocking "a newer version is
-    available" link to the releases page. The true one-click self-update waits on the public repo +
-    packaging/signing.
+94. **In-app update CHECK v0 SHIPPED; the full self-update (download + verify + self-replace) is still
+    deferred.** The repo is now PUBLIC, so the cheap v0 is in: on startup (once a session is up) the app
+    fires a best-effort GET against the GitHub "latest release" API
+    (`/repos/axhoover/harmony-chat/releases/latest`, UA `harmony-chat`, ~10 s timeout) and, when the
+    release `tag_name` is numerically newer than the built `env!("CARGO_PKG_VERSION")`, shows a
+    non-blocking, dismissible "Harmony {tag} is available — update" banner whose link opens the release
+    page in the system browser (`open::that`, the same path markdown links use). The version compare is a
+    PURE, unit-tested helper (`crates/app/src/helpers.rs::remote_is_newer`: tolerates a leading `v`, ignores
+    `-prerelease`/`+build`, treats a missing component as 0, malformed/empty → no nag); the fetch is a thin
+    runtime task (`crates/app/src/main.rs::check_for_update`) that swallows EVERY failure to a debug log
+    (network error / timeout / 404-no-releases / rate-limit / bad JSON show nothing). App-side only — no
+    engine/runner/wire change; `reqwest` is a direct dep reusing the lockfile's existing ring-rustls stack
+    (no new crates). The banner is a TOP-anchored app overlay so it never overlaps #93's bottom-anchored
+    peer-version banner. STILL DEFERRED: (a) the true self-update — download the per-OS artifact,
+    SIGNATURE-VERIFY it, and self-replace (a packaged updater such as `cargo-dist` + `axoupdater`, Sparkle
+    on macOS, MSIX on Windows — the running binary cannot trivially replace itself; an unsigned self-replace
+    is a Gatekeeper / SmartScreen + supply-chain hazard, same gap as #29); GATED on per-OS PACKAGING +
+    code-signing / notarization the project does not have yet. And (b) a PERIODIC re-check + a manual
+    "check now" button — v0 checks exactly ONCE per launch.
 
 ## Latency / ping
 

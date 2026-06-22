@@ -1854,6 +1854,67 @@ select:focus {
   color: var(--text, #e8e8ea);
 }
 
+/* In-app "a newer build is available" banner (#94 v0). Mirrors the peer-version
+   banner's muted/info look + dismiss, but is a TOP-anchored, centred app overlay (the
+   newer build is global, not channel-scoped) so it never overlaps the composer's
+   bottom-anchored peer-version banner. Non-blocking; dismissible. */
+.update-banner {
+  position: fixed;
+  top: 12px;
+  left: 50%;
+  transform: translateX(-50%);
+  max-width: min(560px, calc(100vw - 48px));
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: var(--surface, #1f1f25);
+  border: 1px solid var(--border, #3a3a42);
+  color: var(--text-muted);
+  font-size: 12px;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.3);
+  /* Above the shell content, but BELOW the modal overlays (50) / settings popup (60)
+     / toasts so an open modal calmly covers this passive notice. */
+  z-index: 40;
+}
+
+.update-banner-icon {
+  flex: 0 0 auto;
+  opacity: 0.8;
+}
+
+.update-banner-text {
+  flex: 1 1 auto;
+}
+
+.update-banner-link {
+  color: var(--accent, #7c9cff);
+  cursor: pointer;
+  text-decoration: underline;
+}
+
+.update-banner-link:hover {
+  color: var(--text, #e8e8ea);
+}
+
+.update-banner-dismiss {
+  flex: 0 0 auto;
+  background: transparent;
+  border: none;
+  color: var(--text-muted);
+  cursor: pointer;
+  font-size: 12px;
+  line-height: 1;
+  padding: 2px 4px;
+  border-radius: 4px;
+}
+
+.update-banner-dismiss:hover {
+  background: var(--border, #3a3a42);
+  color: var(--text, #e8e8ea);
+}
+
 /* Quoted-reply banner above the composer: "Replying to <author>: <snippet>  ✕".
    Floated above the input like the sync pill; full-width; a left accent bar marks it as
    a reply draft. Never blocks input. */

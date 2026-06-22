@@ -67,6 +67,19 @@ pulldown-cmark = { version = "=0.13.3", default-features = false }
 emojis = "=0.8.2"
 open = "=5.3.5"
 
+# Best-effort GitHub "latest release" version CHECK (#94 v0). Pinned to the version iroh
+# already pulls into the lockfile transitively, so this direct dep adds NO new crate.
+# `rustls-no-provider` reuses the EXISTING ring-backed rustls + platform-verifier iroh
+# already enabled (the plain `rustls` feature would pull aws-lc-rs, a new crate); NO
+# native-tls. `json` decodes the release JSON. The fetch is a thin, infallible-from-the-
+# user's-view startup task.
+reqwest = { version = "=0.13.4", default-features = false, features = ["rustls-no-provider", "json"] }
+# `rustls-no-provider` (above) needs the PROCESS-default rustls crypto provider installed at
+# runtime; we install ring up front in `main` so the update check has one regardless of
+# whether iroh installs it. Pinned to the in-tree version + the ring feature already enabled,
+# so this direct dep adds NO new crate.
+rustls = { version = "=0.23.40", default-features = false, features = ["ring"] }
+
 # Screen-share sender pipeline (milestone screen-share): the app builds a `ScreenBackend`
 # (macOS ScreenCaptureKit capture) and injects it via `spawn_with_screen`; the encode/mux
 # live in the crate, the runner drives the loop, and the app renders the resulting fMP4

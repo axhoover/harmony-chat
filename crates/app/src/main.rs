@@ -85,6 +85,12 @@ fn window_icon() -> Option<dioxus::desktop::tao::window::Icon> {
 }
 
 fn main() {
+    // Install the ring rustls crypto provider as the process default, once, up front. The
+    // update-check reqwest client uses `rustls-no-provider` (to avoid pulling aws-lc-rs) and
+    // so needs a process-default provider; iroh shares the same process rustls. Idempotent —
+    // ignore the Err if something already installed it.
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
@@ -153,6 +159,7 @@ fn App() -> Element {
         connections: use_signal(HashMap::new),
         syncing: use_signal(HashSet::new),
         version_ahead: use_signal(HashSet::new),
+        update_available: use_signal(|| None),
         show_settings: use_signal(|| false),
         modal: use_signal(|| Modal::None),
         profile_card: use_signal(|| None),
@@ -248,6 +255,23 @@ fn App() -> Element {
         }
     });
 
+    // Best-effort "newer release available" check (#94 v0): fire ONCE, after a session
+    // is up (so it never shows on the unlock gate). Hits the public GitHub Releases API;
+    // on a newer tag it populates `update_available`, which drives the dismissible banner
+    // below. Every failure path is silent (debug log) — it never blocks startup, never
+    // surfaces an error. A periodic / manual re-check is deferred (DEFERRED.md #94).
+    let mut update_checked = use_signal(|| false);
+    use_effect(move || {
+        if ui.session.read().is_some() && !update_checked() {
+            update_checked.set(true);
+            spawn(async move {
+                if let Some(found) = check_for_update().await {
+                    ui.update_available.clone().set(Some(found));
+                }
+            });
+        }
+    });
+
     // Global "open Settings" shortcut: ⌘, on macOS / Ctrl+, elsewhere, the
     // platform convention for Preferences. We install ONE document-level keydown
     // listener via `document::eval` (a root-element `onkeydown` would miss key
@@ -328,6 +352,75 @@ fn App() -> Element {
                 Gate {}
             }
         }
+    }
+}
+
+// ============================================================================
+// In-app update CHECK (#94 v0): a best-effort GitHub-Releases version check
+// ============================================================================
+
+/// GitHub's unauthenticated "latest release" endpoint for the public repo. v0 only
+/// READS the tag; download / self-replace / signing stay deferred (DEFERRED.md #94).
+const RELEASES_API_URL: &str = "https://api.github.com/repos/axhoover/harmony-chat/releases/latest";
+
+/// The slice of the GitHub release JSON we care about: the tag to compare and the
+/// page to link to. Unknown fields are ignored by serde.
+#[derive(serde::Deserialize)]
+struct GithubRelease {
+    tag_name: String,
+    html_url: String,
+}
+
+/// Best-effort check for a newer published build (#94 v0). Hits the public GitHub
+/// Releases API with the UA GitHub requires; on success, returns `Some((tag, html_url))`
+/// ONLY when the latest release tag is numerically newer than this build (per
+/// [`remote_is_newer`]). EVERY failure path — network error, timeout, a 404 (no releases
+/// yet), a rate-limit 403, or unparseable JSON — returns `None`, logged at debug, so the
+/// check is invisible to the user unless there is genuinely a newer version. Infallible
+/// from the caller's view: no `unwrap`/`expect`, no error surfaced.
+async fn check_for_update() -> Option<(String, String)> {
+    let client = match reqwest::Client::builder()
+        // GitHub returns 403 without a User-Agent.
+        .user_agent("harmony-chat")
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+    {
+        Ok(client) => client,
+        Err(e) => {
+            tracing::debug!("update check: client build failed: {e}");
+            return None;
+        }
+    };
+    let response = match client
+        .get(RELEASES_API_URL)
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+    {
+        Ok(response) => response,
+        Err(e) => {
+            tracing::debug!("update check: request failed: {e}");
+            return None;
+        }
+    };
+    // A 404 (no releases yet), a 403 (rate-limited), anything non-2xx -> no banner.
+    if !response.status().is_success() {
+        tracing::debug!("update check: non-success status {}", response.status());
+        return None;
+    }
+    let release = match response.json::<GithubRelease>().await {
+        Ok(release) => release,
+        Err(e) => {
+            tracing::debug!("update check: response did not parse: {e}");
+            return None;
+        }
+    };
+    if remote_is_newer(env!("CARGO_PKG_VERSION"), &release.tag_name) {
+        tracing::info!(tag = %release.tag_name, "a newer Harmony release is available");
+        Some((release.tag_name, release.html_url))
+    } else {
+        tracing::debug!(tag = %release.tag_name, "update check: already up to date");
+        None
     }
 }
 
@@ -1293,6 +1386,11 @@ fn Shell() -> Element {
                 Members {}
             }
         }
+        // Non-blocking "a newer build is available" banner (#94 v0). A top overlay so it
+        // never overlaps the composer's bottom-anchored peer-version banner (#93).
+        if ui.update_available.read().is_some() {
+            UpdateBanner {}
+        }
         if show_settings {
             SettingsPopup {}
         }
@@ -1351,6 +1449,50 @@ fn Toast() -> Element {
                 class: "toast-close",
                 title: "Dismiss",
                 onclick: move |_| ui.notice.clone().set(None),
+                "✕"
+            }
+        }
+    }
+}
+
+/// The non-blocking "a newer build is available" banner (#94 v0). Mirrors the
+/// peer-version banner's muted/info look + dismiss behavior (see `.composer-version`),
+/// but is a top-anchored APP banner (the newer build is global, not channel-scoped) so
+/// the two never overlap. Reads `update_available` (`Some((tag, html_url))`); "update"
+/// opens the release page in the system browser via the same [`open::that`] path the
+/// markdown links use, and ✕ hides it for the session.
+#[component]
+fn UpdateBanner() -> Element {
+    let ui = use_context::<Ui>();
+    let Some((tag, url)) = ui.update_available.read().clone() else {
+        return rsx! {};
+    };
+    rsx! {
+        div { class: "update-banner",
+            span { class: "update-banner-icon", "⬆" }
+            span { class: "update-banner-text",
+                "Harmony {tag} is available — "
+                span {
+                    class: "update-banner-link",
+                    role: "link",
+                    title: "{url}",
+                    onclick: {
+                        let url = url.clone();
+                        move |_| {
+                            // Open in the system default browser; the webview never
+                            // navigates. A failure is logged, never panicked.
+                            if let Err(e) = open::that(&url) {
+                                tracing::warn!("failed to open release page {url}: {e}");
+                            }
+                        }
+                    },
+                    "update"
+                }
+            }
+            button {
+                class: "update-banner-dismiss",
+                title: "Dismiss",
+                onclick: move |_| ui.update_available.clone().set(None),
                 "✕"
             }
         }
