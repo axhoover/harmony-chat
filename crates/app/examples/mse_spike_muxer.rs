@@ -30,7 +30,7 @@ fn build_segments(n: usize) -> Vec<Vec<u8>> {
             break;
         };
         match enc.encode_frame(&frame) {
-            Ok(Some(seg)) => out.push(seg),
+            Ok(Some(seg)) => out.push(seg.bytes),
             Ok(None) => continue,
             Err(e) => {
                 tracing::error!(target: "mse_spike_muxer", "encode failed: {e}");

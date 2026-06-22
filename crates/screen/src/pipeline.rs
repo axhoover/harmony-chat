@@ -1,11 +1,24 @@
 //! The sender-side pipeline: one captured [`RawFrame`] → one MSE-appendable fMP4 segment.
-//! Ties the all-intra [`H264Encoder`] to the [`Fmp4Muxer`]. This is what the runner's
-//! screen-share loop drives: pull a frame, `encode`, `send_media` the bytes.
+//! Ties the inter-frame [`H264Encoder`] to the [`Fmp4Muxer`]. This is what the runner's
+//! screen-share loop drives: pull a frame, `encode`, `send_media` the bytes WITH the real
+//! per-frame keyframe flag (a keyframe segment carries the init; a P-frame is a fragment).
 
 use crate::encode::{EncodeConfig, H264Encoder};
 use crate::error::ScreenError;
 use crate::frame::RawFrame;
 use crate::mux::Fmp4Muxer;
+
+/// One encoded screen segment: the fMP4 bytes plus whether this frame is a keyframe (IDR).
+/// The keyframe flag rides the wire `send_media(.., keyframe)` bit end-to-end and tells a
+/// viewer this segment self-initializes — so the runner passes the encoder's REAL flag,
+/// no longer a constant.
+pub struct EncodedSegment {
+    /// True on an IDR keyframe (the segment carries the init: `ftyp+moov+moof+mdat`);
+    /// false on a P-frame (a `moof+mdat` media fragment).
+    pub keyframe: bool,
+    /// The MSE-appendable fMP4 segment bytes.
+    pub bytes: Vec<u8>,
+}
 
 /// Owns the H.264 encoder + fMP4 muxer for one screen-share session at a fixed resolution.
 pub struct ScreenEncoder {
@@ -23,15 +36,23 @@ impl ScreenEncoder {
         })
     }
 
-    /// Encode one frame to a self-contained fMP4 segment (`ftyp+moov+moof+mdat`), ready to
-    /// `send_media` and feed straight to a `SourceBuffer`. Returns `Ok(None)` when the
-    /// encoder skipped the frame (rate control produced no bytes) — the caller sends nothing.
-    pub fn encode_frame(&mut self, frame: &RawFrame) -> Result<Option<Vec<u8>>, ScreenError> {
+    /// Encode one frame to an fMP4 segment ready to `send_media` and feed straight to a
+    /// `SourceBuffer`: a keyframe yields a self-contained `ftyp+moov+moof+mdat`, a P-frame a
+    /// `moof+mdat` fragment ([`EncodedSegment::keyframe`] says which). Returns `Ok(None)`
+    /// when the encoder skipped the frame (rate control produced no bytes) — send nothing.
+    pub fn encode_frame(
+        &mut self,
+        frame: &RawFrame,
+    ) -> Result<Option<EncodedSegment>, ScreenError> {
         let encoded = self.encoder.encode(frame)?;
         if encoded.annexb.is_empty() {
             return Ok(None);
         }
-        Ok(Some(self.muxer.segment(&encoded.annexb)?))
+        let bytes = self.muxer.segment(&encoded.annexb, encoded.keyframe)?;
+        Ok(Some(EncodedSegment {
+            keyframe: encoded.keyframe,
+            bytes,
+        }))
     }
 }
 
@@ -58,72 +79,98 @@ mod tests {
         out
     }
 
-    /// Acceptance: synthetic source -> encode -> mux yields a valid fMP4 init+media
-    /// structure, every segment self-contained (all-intra), and re-decodable.
+    /// Acceptance (inter-frame, M2): the synthetic source -> encode -> mux pipeline yields a
+    /// first KEYFRAME segment carrying the init (`ftyp+moov+moof+mdat`) and later P-frame
+    /// FRAGMENTS (`moof+mdat`), and the whole GOP chain decodes on ONE fed decoder.
     #[test]
-    fn synthetic_pipeline_produces_self_contained_segments() {
+    fn synthetic_pipeline_produces_keyframe_then_fragments() {
         let (w, h) = (160, 120);
         let mut cap = SyntheticScreenCapture::new(w, h).expect("source");
         let mut enc = ScreenEncoder::new(w, h, EncodeConfig::default()).expect("encoder");
 
-        let mut segments = Vec::new();
-        for _ in 0..5 {
+        let mut segments: Vec<EncodedSegment> = Vec::new();
+        // Enough frames to be well inside the first GOP (24 frames at 12 fps) so we get
+        // the opening keyframe plus several P-frames, with no second IDR yet.
+        for _ in 0..8 {
             let frame = cap.next_frame().expect("frame");
             if let Some(seg) = enc.encode_frame(&frame).expect("encode") {
-                // Every emitted segment is a full self-contained init+media unit.
-                assert_eq!(
-                    boxes(&seg),
-                    vec![*b"ftyp", *b"moov", *b"moof", *b"mdat"],
-                    "each frame is a self-contained fMP4 segment"
-                );
                 segments.push(seg);
             }
         }
-        assert!(!segments.is_empty(), "the pipeline produced segments");
+        assert!(segments.len() >= 2, "the pipeline produced a GOP");
 
-        // All-intra: decode EACH segment on its OWN fresh decoder (no prior frames) and
-        // get a picture back — proving independent decodability.
-        for seg in &segments {
-            assert!(
-                decodes_standalone(seg),
-                "every all-intra segment decodes on a fresh decoder"
+        // The first emitted frame is a keyframe carrying the init.
+        assert!(segments[0].keyframe, "stream opens on a keyframe");
+        assert_eq!(
+            boxes(&segments[0].bytes),
+            vec![*b"ftyp", *b"moov", *b"moof", *b"mdat"],
+            "the keyframe segment carries the init"
+        );
+        // The following frames are P-frame fragments (media-only) within the GOP.
+        for seg in &segments[1..] {
+            assert!(!seg.keyframe, "frames after the opening IDR are P-frames");
+            assert_eq!(
+                boxes(&seg.bytes),
+                vec![*b"moof", *b"mdat"],
+                "a P-frame segment is a media fragment only"
             );
         }
+
+        // The inter-frame CHAIN decodes: feed SPS/PPS + the keyframe slice, then each
+        // P-frame's slices, to a SINGLE decoder in order. A P-frame is undecodable alone
+        // but decodes against the reference the keyframe established.
+        assert!(
+            decodes_gop_chain(&segments),
+            "the keyframe + P-frame chain decodes on one fed decoder"
+        );
     }
 
-    /// Extract the AVCC-framed sample from a segment's `mdat`, convert to Annex-B, and
-    /// decode it with a fresh OpenH264 decoder — succeeds only if the frame is genuinely
-    /// independently decodable. Also pulls SPS/PPS out of the segment's `avcC`.
-    fn decodes_standalone(seg: &[u8]) -> bool {
+    /// Decode a full GOP on ONE decoder: SPS/PPS (from the keyframe's `avcC`) + the keyframe
+    /// slice, then each subsequent fragment's slices, fed in order. Returns true only if at
+    /// least the keyframe yields a picture and no fragment errors.
+    fn decodes_gop_chain(segments: &[EncodedSegment]) -> bool {
         use openh264::decoder::Decoder;
 
-        let avcc = find_box(seg, b"avcC").expect("avcC present");
+        let Some(first) = segments.first() else {
+            return false;
+        };
+        let avcc = find_box(&first.bytes, b"avcC").expect("avcC present in keyframe");
         let (sps, pps) = parse_sps_pps(avcc);
-        let mdat = find_box(seg, b"mdat").expect("mdat present");
-
-        // Rebuild Annex-B: SPS, PPS, then each AVCC-length-prefixed slice.
-        let mut annexb = Vec::new();
-        for nal in [&sps, &pps] {
-            annexb.extend_from_slice(&[0, 0, 0, 1]);
-            annexb.extend_from_slice(nal);
-        }
-        let mut i = 0;
-        while i + 4 <= mdat.len() {
-            let len = u32::from_be_bytes([mdat[i], mdat[i + 1], mdat[i + 2], mdat[i + 3]]) as usize;
-            i += 4;
-            if i + len > mdat.len() {
-                break;
-            }
-            annexb.extend_from_slice(&[0, 0, 0, 1]);
-            annexb.extend_from_slice(&mdat[i..i + len]);
-            i += len;
-        }
 
         let mut dec = match Decoder::new() {
             Ok(d) => d,
             Err(_) => return false,
         };
-        matches!(dec.decode(&annexb), Ok(Some(_)))
+        let mut got_picture = false;
+        for (i, seg) in segments.iter().enumerate() {
+            let mdat = find_box(&seg.bytes, b"mdat").expect("mdat present");
+            let mut annexb = Vec::new();
+            // The keyframe leads with its parameter sets.
+            if i == 0 {
+                for nal in [&sps, &pps] {
+                    annexb.extend_from_slice(&[0, 0, 0, 1]);
+                    annexb.extend_from_slice(nal);
+                }
+            }
+            let mut j = 0;
+            while j + 4 <= mdat.len() {
+                let len =
+                    u32::from_be_bytes([mdat[j], mdat[j + 1], mdat[j + 2], mdat[j + 3]]) as usize;
+                j += 4;
+                if j + len > mdat.len() {
+                    break;
+                }
+                annexb.extend_from_slice(&[0, 0, 0, 1]);
+                annexb.extend_from_slice(&mdat[j..j + len]);
+                j += len;
+            }
+            match dec.decode(&annexb) {
+                Ok(Some(_)) => got_picture = true,
+                Ok(None) => {} // a P-frame may not flush a picture immediately
+                Err(_) => return false,
+            }
+        }
+        got_picture
     }
 
     /// Find the first box with `fourcc` (searching nested boxes by scanning bytes) and

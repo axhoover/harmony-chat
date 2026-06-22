@@ -557,14 +557,28 @@ classify as chat for unread + mentions and can themselves be reacted to.
 
 ## Screen-share follow-ups (`harmony-screen` / `harmony-runner` / `harmony-app`) — M1 shipped (item 67)
 
-80. **M2 `screen-deltas`: inter-frame compression + in-order delivery + keyframe-on-loss.** M1 is
-    ALL-INTRA (every frame an independent keyframe) — simple and loss-robust, but bandwidth-heavy.
-    Inter-frame (P-frame) coding needs THREE things together: (a) the encoder emits a GOP with deltas;
-    (b) media-core gains an IN-ORDER screen delivery mode (today's "latest complete frame" would drop
-    the reference frames a delta depends on); (c) a keyframe-on-loss / keyframe-on-join handshake (a
-    receiver that missed a reference, or joined mid-GOP, must request/await the next IDR). This is the
-    next milestone; it is deliberately NOT started in M1 because it requires the media-core change M1
-    avoids. Per-track cipher suite (item 46) and per-track KID context (item 54) pair naturally here.
+80. **M2 `screen-deltas`: inter-frame compression + in-order delivery. SHIPPED (periodic-IDR variant).**
+    M1 was ALL-INTRA (every frame an independent keyframe) — simple and loss-robust, but bandwidth-heavy.
+    M2 switched screen to INTER-FRAME (P-frame) coding, which needed THREE things together, all now
+    done: (a) the encoder emits a GOP with deltas — `harmony-screen`'s `H264Encoder` sets a PERIODIC IDR
+    every `2 * fps` frames (`EncodeConfig::idr_interval`) with P-frames between, dropping the per-frame
+    `force_intra_frame`; `EncodedFrame.keyframe` reports the encoder's REAL per-frame IDR flag. The muxer
+    (`Fmp4Muxer::segment(annexb, keyframe)`) now attaches the init (`ftyp+moov`) ONLY to a keyframe
+    segment (`ftyp+moov+moof+mdat`); a P-frame is a `moof+mdat` fragment, with monotonic `seq`/
+    `baseMediaDecodeTime` and per-frame sync-sample flags. The pipeline surfaces `EncodedSegment {
+    keyframe, bytes }`, and the runner ships the real `keyframe` bit on `send_media`. (b) media-core
+    gained an IN-ORDER screen delivery mode (`ScreenReceiver`): completed frames release in ascending
+    `frame_seq`; a gap whose deadline passes DROPS forward to the next buffered keyframe (or resets to
+    UNSYNCED and waits) — a P-frame is undecodable without its predecessors — surfacing a `MediaLoss`.
+    This replaced the M1 "latest complete frame" policy. (c) RECOVERY is the PERIODIC IDR (≤ ~2 s),
+    chosen INSTEAD of a keyframe-on-loss/-join feedback channel: a receiver that lost a reference or
+    joined mid-GOP simply re-syncs at the next IDR. The MSE manager (`app/src/screen.rs`) detects a
+    keyframe STRUCTURALLY (init prefix), appending the init once and the media thereafter. **Still
+    deferred / NEXT:** 1080p/60 + OFF-THREAD encode (item 85(b) below — the software encode runs inline
+    on the loop today); then VideoToolbox hardware encode if software can't sustain it; then adaptive
+    bitrate/congestion control (item 84); a keyframe-on-request feedback channel (faster than ≤ ~2 s
+    recovery) stays deferred. Per-track cipher suite (item 46) and per-track KID context (item 54) pair
+    naturally with the later video work.
 81. **Cross-OS screen capture (Windows WGC / Linux PipeWire).** Capture is macOS-only (ScreenCaptureKit);
     the codec (openh264) + muxer + the `<video>`/MSE render are already cross-platform, so a non-macOS
     peer can VIEW a share but not ORIGINATE one (the Share control hides where unsupported). Add a

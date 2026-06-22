@@ -8,14 +8,15 @@
 //! over the exact bytes WKWebView's Media Source Extensions parser sees (validated against
 //! the real webview by the gate-zero spike).
 //!
-//! # Segment shape (the M1 design, proven by the spike)
-//! Each frame is emitted as a **self-contained** segment: `ftyp + moov + moof + mdat`.
-//! Because every frame is all-intra (a keyframe) AND carries its own `moov` (the init
-//! segment), ANY single frame both (re)initializes the receiver's `SourceBuffer` and
-//! decodes on its own. Combined with the app appending in `mode = "sequence"`, this makes
-//! the stream robust to the media plane's "latest complete frame, newer-seq-wins" delivery
-//! (reordered/dropped frames never strand the decoder or stall the timeline) — so no
-//! separate init-segment delivery, late-joiner handshake, or media-core change is needed.
+//! # Segment shape (the M2 inter-frame design)
+//! A KEYFRAME (IDR) frame is emitted as a **self-contained** segment carrying the init:
+//! `ftyp + moov + moof + mdat`. A P-frame is emitted as a media FRAGMENT only:
+//! `moof + mdat`. Because every periodic IDR re-carries its own `moov` (the init segment),
+//! a viewer who catches ANY keyframe can (re)initialize its `SourceBuffer` and resume —
+//! that is the join/loss-recovery mechanism (paired with media-core's in-order,
+//! drop-to-keyframe screen delivery, since a P-frame is undecodable without its
+//! predecessors). The fragment `seq` / `baseMediaDecodeTime` increase MONOTONICALLY across
+//! both kinds so MSE plays the GOP continuously in `mode = "sequence"`.
 //!
 //! # Annex-B → AVCC
 //! OpenH264 emits Annex-B (start-code-delimited) NAL units. fMP4 wants the parameter sets
@@ -63,11 +64,13 @@ impl Fmp4Muxer {
         }
     }
 
-    /// Turn one encoded frame's Annex-B bytes into a self-contained fMP4 segment
-    /// (`ftyp+moov+moof+mdat`). Updates the cached parameter sets from any SPS/PPS in the
-    /// bitstream. Returns [`ScreenError::Mux`] if no SPS/PPS has been seen yet (so the
-    /// init segment cannot be built) or the frame carried no coded-slice NAL.
-    pub fn segment(&mut self, annexb: &[u8]) -> Result<Vec<u8>, ScreenError> {
+    /// Turn one encoded frame's Annex-B bytes into an fMP4 segment. A `keyframe` frame
+    /// yields a SELF-CONTAINED segment carrying the init (`ftyp+moov+moof+mdat`); a P-frame
+    /// yields a media FRAGMENT only (`moof+mdat`). Updates the cached parameter sets from
+    /// any SPS/PPS in the bitstream (present on every IDR under `SpsPpsStrategy::ConstantId`).
+    /// Returns [`ScreenError::Mux`] if the frame carried no coded-slice NAL, or — for a
+    /// keyframe — if no SPS/PPS has been seen yet (so the init segment cannot be built).
+    pub fn segment(&mut self, annexb: &[u8], keyframe: bool) -> Result<Vec<u8>, ScreenError> {
         let nals = split_nals(annexb);
         let mut sample = Vec::new();
         let mut have_slice = false;
@@ -86,7 +89,7 @@ impl Fmp4Muxer {
                         self.init = None;
                     }
                 }
-                // Coded slice (1 = non-IDR, 5 = IDR). In AVCC: 4-byte length + NAL.
+                // Coded slice (1 = non-IDR/P, 5 = IDR). In AVCC: 4-byte length + NAL.
                 1..=5 => {
                     sample.extend_from_slice(&(nal.len() as u32).to_be_bytes());
                     sample.extend_from_slice(nal);
@@ -99,12 +102,19 @@ impl Fmp4Muxer {
         if !have_slice {
             return Err(ScreenError::Mux("frame had no coded-slice NAL".into()));
         }
-        let init = self.init_segment()?.to_vec();
-        let media = self.media_segment(&sample);
-        let mut out = Vec::with_capacity(init.len() + media.len());
-        out.extend_from_slice(&init);
-        out.extend_from_slice(&media);
-        Ok(out)
+        // A keyframe carries the init (so any IDR re-initializes a viewer); a P-frame is a
+        // media fragment only. Build the init FIRST (it borrows `self`) before the
+        // `media_segment` call advances `seq` / `base_media_time`.
+        if keyframe {
+            let init = self.init_segment()?.to_vec();
+            let media = self.media_segment(&sample, true);
+            let mut out = Vec::with_capacity(init.len() + media.len());
+            out.extend_from_slice(&init);
+            out.extend_from_slice(&media);
+            Ok(out)
+        } else {
+            Ok(self.media_segment(&sample, false))
+        }
     }
 
     /// The cached `ftyp + moov` init segment, building it the first time both SPS and PPS
@@ -126,14 +136,15 @@ impl Fmp4Muxer {
     }
 
     /// Build one `moof + mdat` media segment for an AVCC-framed `sample`, advancing the
-    /// sequence number and decode time.
-    fn media_segment(&mut self, sample: &[u8]) -> Vec<u8> {
+    /// sequence number and decode time. `keyframe` selects the sample's sync-sample flag.
+    fn media_segment(&mut self, sample: &[u8], keyframe: bool) -> Vec<u8> {
         self.seq += 1;
         let moof = moof(
             self.seq,
             self.base_media_time,
             self.frame_duration,
             sample.len(),
+            keyframe,
         );
         self.base_media_time += u64::from(self.frame_duration);
         let mdat = mp4box(b"mdat", sample);
@@ -397,7 +408,18 @@ fn mvex() -> Vec<u8> {
 /// nothing) and `sample_is_non_sync_sample = 0` (it IS a sync sample).
 const KEYFRAME_SAMPLE_FLAGS: u32 = 0x0200_0000;
 
-fn moof(seq: u32, base_media_time: u64, duration: u32, sample_size: usize) -> Vec<u8> {
+/// A P-frame sample's `sample_flags`: `sample_depends_on = 1` (depends on earlier frames)
+/// and `sample_is_non_sync_sample = 1` (NOT a sync sample — a seek/decode cannot start
+/// here). Lets MSE pick the right random-access points within the GOP.
+const PFRAME_SAMPLE_FLAGS: u32 = 0x0101_0000;
+
+fn moof(
+    seq: u32,
+    base_media_time: u64,
+    duration: u32,
+    sample_size: usize,
+    keyframe: bool,
+) -> Vec<u8> {
     let mfhd = full_box(b"mfhd", 0, 0, &seq.to_be_bytes());
 
     let tfhd = full_box(
@@ -416,7 +438,12 @@ fn moof(seq: u32, base_media_time: u64, duration: u32, sample_size: usize) -> Ve
     trun_body.extend_from_slice(&0i32.to_be_bytes()); // data_offset placeholder (patched)
     trun_body.extend_from_slice(&duration.to_be_bytes()); // sample_duration
     trun_body.extend_from_slice(&(sample_size as u32).to_be_bytes()); // sample_size
-    trun_body.extend_from_slice(&KEYFRAME_SAMPLE_FLAGS.to_be_bytes()); // sample_flags
+    let sample_flags = if keyframe {
+        KEYFRAME_SAMPLE_FLAGS
+    } else {
+        PFRAME_SAMPLE_FLAGS
+    };
+    trun_body.extend_from_slice(&sample_flags.to_be_bytes()); // sample_flags
     let trun = full_box(b"trun", 0, trun_flags, &trun_body);
 
     let mut traf_payload = Vec::new();
@@ -484,43 +511,58 @@ mod tests {
     }
 
     #[test]
-    fn segment_has_init_then_media_box_order() {
+    fn keyframe_segment_has_init_then_media_box_order() {
         let mut mux = Fmp4Muxer::new(640, 480, 12);
-        // A synthetic Annex-B "frame": SPS, PPS, IDR slice.
+        // A synthetic Annex-B keyframe: SPS, PPS, IDR slice.
         let frame = [
             0, 0, 0, 1, 0x67, 66, 0, 30, // SPS: profile 66, compat 0, level 30
             0, 0, 0, 1, 0x68, 0xAA, 0xBB, // PPS
             0, 0, 0, 1, 0x65, 1, 2, 3, 4, // IDR slice
         ];
-        let seg = mux.segment(&frame).expect("segment");
+        let seg = mux.segment(&frame, true).expect("segment");
         let boxes: Vec<[u8; 4]> = top_level_boxes(&seg).into_iter().map(|(f, _)| f).collect();
         assert_eq!(
             boxes,
             vec![*b"ftyp", *b"moov", *b"moof", *b"mdat"],
-            "self-contained segment is ftyp+moov+moof+mdat"
+            "a keyframe segment carries the init: ftyp+moov+moof+mdat"
         );
     }
 
     #[test]
-    fn second_segment_is_media_only_structure_and_seq_increments() {
+    fn pframe_segment_is_media_only_and_seq_increases() {
         let mut mux = Fmp4Muxer::new(320, 240, 10);
-        let frame = [
+        // A keyframe first (so the muxer has SPS/PPS), then a P-frame fragment.
+        let key = [
             0, 0, 0, 1, 0x67, 66, 0, 30, 0, 0, 0, 1, 0x68, 0xAA, 0, 0, 0, 1, 0x65, 9,
         ];
-        let _ = mux.segment(&frame).expect("seg1");
+        let kseg = mux.segment(&key, true).expect("keyframe seg");
+        let kboxes: Vec<[u8; 4]> = top_level_boxes(&kseg).into_iter().map(|(f, _)| f).collect();
+        assert_eq!(kboxes, vec![*b"ftyp", *b"moov", *b"moof", *b"mdat"]);
         assert_eq!(mux.seq, 1);
-        let _ = mux.segment(&frame).expect("seg2");
+
+        // A P-frame: a single non-IDR coded slice (nal_type 1), no SPS/PPS.
+        let pframe = [0, 0, 0, 1, 0x41, 7, 7, 7];
+        let pseg = mux.segment(&pframe, false).expect("p-frame seg");
+        let pboxes: Vec<[u8; 4]> = top_level_boxes(&pseg).into_iter().map(|(f, _)| f).collect();
+        assert_eq!(
+            pboxes,
+            vec![*b"moof", *b"mdat"],
+            "a P-frame segment is a media fragment only: moof+mdat"
+        );
+        // Sequence number + decode time advance MONOTONICALLY across both kinds.
         assert_eq!(mux.seq, 2);
-        // base_media_time advanced by one frame_duration per segment.
         assert_eq!(mux.base_media_time, u64::from(mux.frame_duration) * 2);
     }
 
     #[test]
-    fn segment_without_parameter_sets_errors() {
+    fn keyframe_without_parameter_sets_errors() {
         let mut mux = Fmp4Muxer::new(320, 240, 10);
-        // Only an IDR slice, no SPS/PPS yet => no init segment can be built.
+        // A keyframe slice with no SPS/PPS yet => no init segment can be built.
         let frame = [0, 0, 0, 1, 0x65, 1, 2, 3];
-        assert!(matches!(mux.segment(&frame), Err(ScreenError::Mux(_))));
+        assert!(matches!(
+            mux.segment(&frame, true),
+            Err(ScreenError::Mux(_))
+        ));
     }
 
     #[test]

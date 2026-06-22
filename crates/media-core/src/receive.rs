@@ -162,15 +162,6 @@ impl Reassembler {
         stale.len() as u64
     }
 
-    /// Drop in-progress frames with `frame_seq < before` (superseded by a newer
-    /// keyframe / completed frame on a screen track).
-    fn drop_older_than(&mut self, before: u32) {
-        let older: Vec<u32> = self.partials.range(..before).map(|(seq, _)| *seq).collect();
-        for seq in &older {
-            self.partials.remove(seq);
-        }
-    }
-
     /// Earliest GC instant among in-progress frames, if any.
     fn next_expiry(&self, deadline_ms: u64) -> Option<u64> {
         self.partials
@@ -352,42 +343,182 @@ impl VoiceReceiver {
     }
 }
 
-/// Screen reassembly: "latest complete frame" semantics. A completed frame is
-/// emitted immediately (no jitter delay); a newer keyframe supersedes older
-/// still-incomplete frames; stale fragments for an already-emitted (or older) frame
-/// are ignored.
+/// A decrypted screen frame waiting in the in-order reorder buffer. `deadline_ms` is the
+/// instant after which an unfilled gap BEFORE this frame triggers a drop-to-keyframe.
+struct ReadyScreenFrame {
+    keyframe: bool,
+    payload: Vec<u8>,
+    deadline_ms: u64,
+}
+
+/// Screen delivery: IN-ORDER release with drop-to-keyframe recovery (milestone
+/// screen-deltas). Inter-frame (P-frame) coding means a frame depends on its predecessors
+/// back to the last keyframe, so frames MUST be released in ascending `frame_seq` — the M1
+/// "latest complete frame" policy would strand the decoder by skipping reference frames.
+///
+/// Completed frames are buffered and released the instant they become CONTIGUOUS (no
+/// playout delay — screen is not jitter-smoothed like voice). On a GAP whose deadline
+/// passes, the missing reference will not arrive, so the stream DROPS forward to the
+/// earliest buffered keyframe (the only frame that decodes without its predecessors) and
+/// resumes there; if no keyframe is buffered it resets to UNSYNCED and waits for the next
+/// periodic IDR. At stream start (or after a reset) it is unsynced and releases nothing
+/// until the first keyframe — a leading P-frame has no reference to decode against. A
+/// drop-to-keyframe surfaces a [`Release::Loss`] so the shell can observe the discontinuity.
 pub(crate) struct ScreenReceiver {
     reasm: Reassembler,
-    latest_emitted: Option<u32>,
+    /// Completed-but-not-yet-released frames, keyed by `frame_seq` (BTree => in order).
+    buffer: BTreeMap<u32, ReadyScreenFrame>,
+    /// Next `frame_seq` to release. `None` while UNSYNCED (waiting for a keyframe to
+    /// (re)start the stream).
+    next_seq: Option<u32>,
 }
 
 impl ScreenReceiver {
     fn new() -> Self {
         Self {
             reasm: Reassembler::new(),
-            latest_emitted: None,
+            buffer: BTreeMap::new(),
+            next_seq: None,
         }
     }
 
+    /// Accept one fragment. Fragments for a frame the in-order stream has already released
+    /// or skipped past (`frame_seq < next_seq`) are stale and ignored; everything at or
+    /// after the release position goes to reassembly.
     fn accept(
         &mut self,
         header: &FragmentHeader,
         fragment: &[u8],
         now_ms: u64,
     ) -> Result<Option<CompletedCipher>, MediaCoreError> {
-        if matches!(self.latest_emitted, Some(le) if header.frame_seq <= le) {
-            return Ok(None); // stale: an equal/newer frame already played
-        }
-        if header.keyframe {
-            self.reasm.drop_older_than(header.frame_seq);
+        if matches!(self.next_seq, Some(ns) if header.frame_seq < ns) {
+            return Ok(None); // already past this frame in the in-order stream
         }
         self.reasm.accept(header, fragment, now_ms)
     }
 
-    /// Record a frame as emitted and drop now-stale older in-progress frames.
-    fn note_emitted(&mut self, frame_seq: u32) {
-        self.latest_emitted = Some(frame_seq);
-        self.reasm.drop_older_than(frame_seq);
+    /// Buffer a decrypted, completed frame and release whatever is now in order. `hold_ms`
+    /// is how long an out-of-order frame waits for the gap before it to fill before the
+    /// stream gives up and drops forward to a keyframe (reorder tolerance).
+    fn deliver(
+        &mut self,
+        frame_seq: u32,
+        keyframe: bool,
+        payload: Vec<u8>,
+        now_ms: u64,
+        hold_ms: u64,
+    ) -> DeliverOutcome {
+        let mut outcome = DeliverOutcome::default();
+        if matches!(self.next_seq, Some(ns) if frame_seq < ns) {
+            // The release position already moved past this frame: drop, never out of order.
+            outcome.dropped_late = true;
+            return outcome;
+        }
+        self.buffer.entry(frame_seq).or_insert(ReadyScreenFrame {
+            keyframe,
+            payload,
+            deadline_ms: now_ms.saturating_add(hold_ms),
+        });
+        outcome.releases = self.release_due(now_ms);
+        outcome
+    }
+
+    /// `frame_seq` of the earliest buffered keyframe, if any.
+    fn first_buffered_keyframe(&self) -> Option<u32> {
+        self.buffer
+            .iter()
+            .find(|(_, f)| f.keyframe)
+            .map(|(seq, _)| *seq)
+    }
+
+    /// Drop buffered frames with `frame_seq < before` (superseded once we resync forward).
+    fn drop_before(&mut self, before: u32) {
+        let stale: Vec<u32> = self.buffer.range(..before).map(|(s, _)| *s).collect();
+        for s in stale {
+            self.buffer.remove(&s);
+        }
+    }
+
+    /// Drop buffered frames whose deadline has passed — stranded P-frames with no reachable
+    /// reference. A memory bound while UNSYNCED, waiting for the next keyframe.
+    fn drop_stranded(&mut self, now_ms: u64) {
+        let stale: Vec<u32> = self
+            .buffer
+            .iter()
+            .filter(|(_, f)| now_ms >= f.deadline_ms)
+            .map(|(s, _)| *s)
+            .collect();
+        for s in stale {
+            self.buffer.remove(&s);
+        }
+    }
+
+    /// Release every frame that is now contiguously in order, handling an overdue gap by
+    /// dropping forward to the next buffered keyframe (or resetting to unsynced).
+    fn release_due(&mut self, now_ms: u64) -> Vec<Release> {
+        let mut out = Vec::new();
+        loop {
+            match self.next_seq {
+                Some(ns) => {
+                    if let Some(frame) = self.buffer.remove(&ns) {
+                        out.push(Release::Frame {
+                            frame_seq: ns,
+                            keyframe: frame.keyframe,
+                            payload: frame.payload,
+                        });
+                        self.next_seq = Some(ns.saturating_add(1));
+                        continue;
+                    }
+                    // Gap at `ns`. Hold until the earliest buffered frame's deadline passes
+                    // (reorder tolerance for the still-in-flight missing frame).
+                    let head_due = self
+                        .buffer
+                        .values()
+                        .next()
+                        .is_some_and(|h| now_ms >= h.deadline_ms);
+                    if !head_due {
+                        break;
+                    }
+                    // The gap is overdue: the missing reference will not arrive. Surface the
+                    // loss and drop forward to the next keyframe (the only frame that can
+                    // resync without the missing predecessors), or reset to unsynced.
+                    out.push(Release::Loss { missing_seq: ns });
+                    match self.first_buffered_keyframe() {
+                        Some(kseq) => {
+                            self.drop_before(kseq);
+                            self.next_seq = Some(kseq);
+                            // loop: the keyframe is now contiguous and releases next pass.
+                        }
+                        None => {
+                            self.drop_stranded(now_ms);
+                            self.next_seq = None;
+                            break;
+                        }
+                    }
+                }
+                None => {
+                    // Unsynced: (re)start only at a keyframe; a leading P-frame is undecodable.
+                    match self.first_buffered_keyframe() {
+                        Some(kseq) => {
+                            self.drop_before(kseq);
+                            self.next_seq = Some(kseq);
+                            // loop: releases the keyframe next pass.
+                        }
+                        None => {
+                            self.drop_stranded(now_ms);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Earliest instant at which `release_due` would drop an overdue gap forward (the
+    /// minimum deadline among buffered, gap-blocked frames), or `None` if nothing waits.
+    fn next_release(&self) -> Option<u64> {
+        self.buffer.values().map(|f| f.deadline_ms).min()
     }
 }
 
@@ -419,17 +550,17 @@ impl TrackReceiver {
         }
     }
 
-    /// Hand a completed, decrypted frame to the kind-specific delivery policy. Voice
-    /// uses the adaptive jitter target bounded by `base_target_ms` (floor) and
-    /// `max_adaptive_ms` (cap); screen ignores both (immediate emit).
+    /// Hand a completed, decrypted frame to the kind-specific delivery policy. Voice uses
+    /// the adaptive jitter target (`voice_target_delay_ms` floor + `voice_max_adaptive_…`
+    /// cap); screen uses in-order, drop-to-keyframe delivery with the
+    /// `incomplete_frame_deadline_ms` gap hold.
     pub(crate) fn deliver(
         &mut self,
         frame_seq: u32,
         keyframe: bool,
         payload: Vec<u8>,
         now_ms: u64,
-        base_target_ms: u64,
-        max_adaptive_ms: u64,
+        cfg: crate::MediaConfig,
     ) -> DeliverOutcome {
         match self {
             TrackReceiver::Voice(v) => v.deliver(
@@ -437,24 +568,22 @@ impl TrackReceiver {
                 keyframe,
                 payload,
                 now_ms,
-                base_target_ms,
-                max_adaptive_ms,
+                cfg.voice_target_delay_ms,
+                cfg.voice_max_adaptive_delay_ms,
             ),
-            TrackReceiver::Screen(s) => {
-                s.note_emitted(frame_seq);
-                DeliverOutcome {
-                    releases: vec![Release::Frame {
-                        frame_seq,
-                        keyframe,
-                        payload,
-                    }],
-                    dropped_late: false,
-                }
-            }
+            TrackReceiver::Screen(s) => s.deliver(
+                frame_seq,
+                keyframe,
+                payload,
+                now_ms,
+                cfg.incomplete_frame_deadline_ms,
+            ),
         }
     }
 
-    /// Time-driven progress: GC stale partials and release due voice frames.
+    /// Time-driven progress: GC stale partials and release any frames now due — voice
+    /// frames whose playout instant arrived, and screen frames freed by an overdue gap
+    /// dropping forward to a keyframe.
     pub(crate) fn on_timeout(&mut self, now_ms: u64, cfg: crate::MediaConfig) -> TimeoutOutcome {
         match self {
             TrackReceiver::Voice(v) => {
@@ -467,7 +596,7 @@ impl TrackReceiver {
             TrackReceiver::Screen(s) => {
                 let incomplete_dropped = s.reasm.expire(now_ms, cfg.incomplete_frame_deadline_ms);
                 TimeoutOutcome {
-                    releases: Vec::new(),
+                    releases: s.release_due(now_ms),
                     incomplete_dropped,
                 }
             }
@@ -478,7 +607,7 @@ impl TrackReceiver {
     pub(crate) fn next_deadline(&self, cfg: crate::MediaConfig) -> Option<u64> {
         let (reasm, release) = match self {
             TrackReceiver::Voice(v) => (&v.reasm, v.next_release()),
-            TrackReceiver::Screen(s) => (&s.reasm, None),
+            TrackReceiver::Screen(s) => (&s.reasm, s.next_release()),
         };
         let expiry = reasm.next_expiry(cfg.incomplete_frame_deadline_ms);
         match (release, expiry) {
@@ -690,6 +819,170 @@ mod jitter_tests {
         assert!(
             bursty_v.effective_target_ms(base, 200) > base,
             "bursty widened, independently of the calm receiver"
+        );
+    }
+}
+
+/// Deterministic, fully-offline unit tests for the IN-ORDER, drop-to-keyframe screen
+/// delivery (#80 screen-deltas). These drive [`ScreenReceiver`] directly with synthetic
+/// `(frame_seq, keyframe, now_ms)` deliveries + `release_due` ticks — no engine, no crypto,
+/// no sockets — so the in-order release, the reorder hold, and the drop-to-keyframe
+/// recovery are pinned exactly.
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+mod screen_tests {
+    use super::*;
+
+    /// Released frame seqs (Loss entries filtered out) from a slice of releases.
+    fn frames(rs: &[Release]) -> Vec<u32> {
+        rs.iter()
+            .filter_map(|r| match r {
+                Release::Frame { frame_seq, .. } => Some(*frame_seq),
+                Release::Loss { .. } => None,
+            })
+            .collect()
+    }
+
+    /// Missing seqs surfaced as Loss in a slice of releases.
+    fn losses(rs: &[Release]) -> Vec<u32> {
+        rs.iter()
+            .filter_map(|r| match r {
+                Release::Loss { missing_seq } => Some(*missing_seq),
+                Release::Frame { .. } => None,
+            })
+            .collect()
+    }
+
+    /// Deliver one frame and return the released frame seqs (ignoring losses).
+    fn deliver(s: &mut ScreenReceiver, seq: u32, keyframe: bool, now: u64, hold: u64) -> Vec<u32> {
+        let out = s.deliver(seq, keyframe, vec![seq as u8], now, hold);
+        frames(&out.releases)
+    }
+
+    // In-order frames release immediately in ascending seq, starting at the keyframe; the
+    // payload travels intact.
+    #[test]
+    fn in_order_frames_release_in_order() {
+        let mut s = ScreenReceiver::new();
+        let hold = 100;
+        assert_eq!(
+            deliver(&mut s, 0, true, 0, hold),
+            vec![0],
+            "keyframe starts"
+        );
+        assert_eq!(deliver(&mut s, 1, false, 1, hold), vec![1]);
+        assert_eq!(deliver(&mut s, 2, false, 2, hold), vec![2]);
+        assert_eq!(deliver(&mut s, 3, false, 3, hold), vec![3]);
+    }
+
+    // A mid-GOP joiner whose first frames are P-frames releases NOTHING until the first
+    // keyframe; the leading P-frames (undecodable, no reference) are dropped.
+    #[test]
+    fn unsynced_holds_until_first_keyframe() {
+        let mut s = ScreenReceiver::new();
+        let hold = 100;
+        assert!(
+            deliver(&mut s, 5, false, 0, hold).is_empty(),
+            "a leading P-frame is not released"
+        );
+        assert!(deliver(&mut s, 6, false, 1, hold).is_empty());
+        // The keyframe (seq 7) re-syncs: it releases, the leading P-frames are discarded.
+        assert_eq!(
+            deliver(&mut s, 7, true, 2, hold),
+            vec![7],
+            "keyframe re-syncs"
+        );
+        // The stream then continues in order.
+        assert_eq!(deliver(&mut s, 8, false, 3, hold), vec![8]);
+    }
+
+    // Reordered-within-reach frames assemble: seq 2 arrives before seq 1, but seq 1 fills
+    // the gap before the deadline, so 1 then 2 release in order.
+    #[test]
+    fn reordered_within_reach_assembles() {
+        let mut s = ScreenReceiver::new();
+        let hold = 100;
+        assert_eq!(deliver(&mut s, 0, true, 0, hold), vec![0]);
+        assert!(
+            deliver(&mut s, 2, false, 5, hold).is_empty(),
+            "seq 2 waits behind the gap at seq 1"
+        );
+        let out = s.deliver(1, false, vec![1], 10, hold);
+        assert_eq!(
+            frames(&out.releases),
+            vec![1, 2],
+            "the gap fills, then both release in order"
+        );
+    }
+
+    // A dropped P-frame whose gap goes overdue drops forward to the next BUFFERED keyframe:
+    // the frames between are discarded, a Loss surfaces, and the keyframe + following frame
+    // release.
+    #[test]
+    fn dropped_pframe_drops_to_next_keyframe() {
+        let mut s = ScreenReceiver::new();
+        let hold = 100;
+        assert_eq!(deliver(&mut s, 0, true, 0, hold), vec![0]);
+        // seq 1 is LOST. seq 2,3 (P) and seq 4 (keyframe) arrive, held behind the gap at 1.
+        assert!(deliver(&mut s, 2, false, 10, hold).is_empty());
+        assert!(deliver(&mut s, 3, false, 11, hold).is_empty());
+        assert!(deliver(&mut s, 4, true, 12, hold).is_empty());
+        // Before the gap deadline (seq 2 buffered at t=10, deadline 110) nothing drops.
+        assert!(s.release_due(50).is_empty(), "held before the deadline");
+        // next_release reports when the drop will fire (seq 2's deadline).
+        assert_eq!(s.next_release(), Some(110));
+        // Past the deadline: Loss{1}, discard 2 & 3, release keyframe 4.
+        let out = s.release_due(111);
+        assert_eq!(frames(&out), vec![4], "resync at the buffered keyframe");
+        assert_eq!(losses(&out), vec![1], "the gap surfaces as a loss");
+        // The stream resumes from the keyframe.
+        assert_eq!(deliver(&mut s, 5, false, 200, hold), vec![5]);
+    }
+
+    // When a gap goes overdue with NO buffered keyframe, the stream resets to UNSYNCED
+    // (surfacing a Loss), discards the stranded P-frames, and a later keyframe always
+    // re-syncs it.
+    #[test]
+    fn gap_without_keyframe_resets_then_keyframe_resyncs() {
+        let mut s = ScreenReceiver::new();
+        let hold = 100;
+        assert_eq!(deliver(&mut s, 0, true, 0, hold), vec![0]);
+        // gap at 1; only a P-frame (seq 2) arrives — no keyframe to resync to.
+        assert!(deliver(&mut s, 2, false, 10, hold).is_empty());
+        // Deadline passes: Loss{1}, drop the stranded P-frame, reset unsynced.
+        let out = s.release_due(111);
+        assert_eq!(frames(&out), Vec::<u32>::new(), "nothing to release");
+        assert_eq!(losses(&out), vec![1]);
+        // More P-frames while unsynced still release nothing (no reference).
+        assert!(deliver(&mut s, 3, false, 220, hold).is_empty());
+        // The next periodic keyframe re-syncs the stream.
+        assert_eq!(
+            deliver(&mut s, 7, true, 230, hold),
+            vec![7],
+            "keyframe re-syncs"
+        );
+        assert_eq!(deliver(&mut s, 8, false, 231, hold), vec![8]);
+    }
+
+    // A fragment for a frame the in-order stream has already passed is rejected by accept;
+    // a delivered too-late frame is dropped (never released out of order) and counted.
+    #[test]
+    fn too_late_frame_is_dropped_not_reordered() {
+        let mut s = ScreenReceiver::new();
+        let hold = 100;
+        assert_eq!(deliver(&mut s, 0, true, 0, hold), vec![0]);
+        assert_eq!(deliver(&mut s, 1, false, 1, hold), vec![1]);
+        // seq 0 re-arrives after the stream moved to next_seq=2: dropped, not replayed.
+        let out = s.deliver(0, true, vec![0], 5, hold);
+        assert!(frames(&out.releases).is_empty());
+        assert!(
+            out.dropped_late,
+            "a passed-position frame counts as a late drop"
         );
     }
 }

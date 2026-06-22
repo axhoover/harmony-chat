@@ -266,14 +266,7 @@ impl<P: FrameProtector> MediaEngine<P> {
                 .receivers
                 .get_mut(&key)
                 .ok_or(MediaCoreError::Reassembly("receiver vanished mid-deliver"))?;
-            let outcome = recv.deliver(
-                c.frame_seq,
-                c.keyframe,
-                plaintext,
-                now_ms,
-                self.cfg.voice_target_delay_ms,
-                self.cfg.voice_max_adaptive_delay_ms,
-            );
+            let outcome = recv.deliver(c.frame_seq, c.keyframe, plaintext, now_ms, self.cfg);
             self.stats.late_dropped += u64::from(outcome.dropped_late);
             for release in outcome.releases {
                 self.events

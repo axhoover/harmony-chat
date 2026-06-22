@@ -16,7 +16,7 @@ use harmony_engine::{
     TrackId, TrackKind,
 };
 use harmony_media_io::{mix_gained, OpusVoiceCodec, VoiceCodec, FRAME_MS, FRAME_SAMPLES};
-use harmony_screen::{EncodeConfig, ScreenCapture, ScreenEncoder};
+use harmony_screen::{EncodeConfig, EncodedSegment, ScreenCapture, ScreenEncoder};
 use harmony_transport::{
     DirectFrame, IncomingFrame, IrohTransport, MediaInbound, PeerAddr, Transport,
 };
@@ -393,13 +393,33 @@ pub(crate) fn map_screen_frames(events: Vec<EngineEvent>) -> Vec<EngineEvent> {
                 frame_seq,
                 keyframe,
                 payload,
-            } if track == CALL_SCREEN_TRACK => EngineEvent::ScreenFrame {
-                channel,
-                sender,
-                frame_seq,
-                keyframe,
-                data: payload,
-            },
+            } if track == CALL_SCREEN_TRACK => {
+                // SCREEN-DIAG (temporary): inbound seq + keyframe. A JUMP in frame_seq is a
+                // dropped frame; a `keyframe=true` after a jump is a drop-to-keyframe re-sync
+                // (the "reset"). Pair with the send-side log to see where frames die.
+                tracing::info!(
+                    target: "screen_diag",
+                    ?channel, frame_seq, keyframe, bytes = payload.len(),
+                    "screen frame <- recv"
+                );
+                EngineEvent::ScreenFrame {
+                    channel,
+                    sender,
+                    frame_seq,
+                    keyframe,
+                    data: payload,
+                }
+            }
+            // SCREEN-DIAG (temporary): media-core reported a screen GAP (a frame never
+            // arrived in time) — this is what triggers the drop-to-keyframe re-sync.
+            EngineEvent::MediaLoss {
+                ref track,
+                missing_seq,
+                ..
+            } if *track == CALL_SCREEN_TRACK => {
+                tracing::info!(target: "screen_diag", missing_seq, "screen frame LOST (gap)");
+                event
+            }
             other => other,
         })
         .collect()
@@ -2330,9 +2350,10 @@ impl LoopState {
     }
 
     /// The screen-share CAPTURE tick (milestone screen-share): for each channel WE are
-    /// sharing on, pull the latest frame, encode it all-intra (H.264 → self-contained
-    /// fMP4 segment), and ship it on [`CALL_SCREEN_TRACK`] via the same `send_media` ->
-    /// `drain` path voice uses. A no-op (immediate return) when no channel is sharing.
+    /// sharing on, pull the latest frame, encode it INTER-FRAME (H.264 GOP → an fMP4
+    /// keyframe segment or P-frame fragment), and ship it on [`CALL_SCREEN_TRACK`] via the
+    /// same `send_media` -> `drain` path voice uses, carrying the encoder's REAL per-frame
+    /// keyframe flag. A no-op (immediate return) when no channel is sharing.
     ///
     /// Borrow discipline mirrors [`Self::on_capture_tick`]: PULL + ENCODE first (touching
     /// only `screen_io`, no `await`), then gate + send (touching `&mut self`/`&mut engine`
@@ -2344,7 +2365,7 @@ impl LoopState {
             return;
         }
         // Phase 1: pull + encode per sharing channel (no await, only `screen_io` borrowed).
-        let mut segments: Vec<(ChannelId, Vec<u8>)> = Vec::new();
+        let mut segments: Vec<(ChannelId, EncodedSegment)> = Vec::new();
         for (channel, io) in self.screen_io.iter_mut() {
             let Some(frame) = io.capture.next_frame() else {
                 continue; // no new frame this tick (screen unchanged / not ready)
@@ -2369,20 +2390,31 @@ impl LoopState {
             if !self.reserve_media_ahead(engine, &channel) {
                 continue;
             }
-            // Every screen frame is an independently-decodable keyframe (all-intra, M1).
-            match engine.send_media(&channel, CALL_SCREEN_TRACK, &segment, true, now_ms()) {
+            // Inter-frame coding (M2): the wire keyframe bit now VARIES — true on the
+            // periodic IDR (a self-contained init+media segment), false on a P-frame
+            // fragment. Receivers use it for in-order, drop-to-keyframe delivery + MSE init.
+            let EncodedSegment { keyframe, bytes } = segment;
+            // SCREEN-DIAG (temporary): per-frame size + keyframe, to see motion spikes vs the
+            // ~1 MB carrier cap and the IDR cadence. Remove once the inter-frame reliability
+            // is dialed in (DEFERRED.md #80).
+            tracing::info!(
+                target: "screen_diag",
+                ?channel, keyframe, bytes = bytes.len(),
+                "screen frame -> send_media"
+            );
+            match engine.send_media(&channel, CALL_SCREEN_TRACK, &bytes, keyframe, now_ms()) {
                 Ok(step) => {
                     self.drain(step).await;
                     // Local SELF-PREVIEW: render our own screen in our own tile so the sharer
                     // can see what they are sharing. We do not receive our own frames over the
                     // wire, so the runner emits a local `ScreenFrame` for ourselves (sender =
-                    // us) — the same GUI path a remote viewer uses. Moves `segment` (no clone).
+                    // us) — the same GUI path a remote viewer uses. Moves `bytes` (no clone).
                     self.drain_events(vec![EngineEvent::ScreenFrame {
                         channel: channel.clone(),
                         sender: me.clone(),
                         frame_seq: 0,
-                        keyframe: true,
-                        data: segment,
+                        keyframe,
+                        data: bytes,
                     }]);
                 }
                 Err(e) => tracing::warn!(error = %e, ?channel, "screen send_media failed"),

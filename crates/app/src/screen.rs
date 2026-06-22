@@ -1,13 +1,18 @@
 //! Screen-share RENDER plumbing, app side (milestone screen-share, M1).
 //!
 //! Inbound screen frames arrive as [`harmony_engine::EngineEvent::ScreenFrame`] carrying a
-//! self-contained fragmented-MP4 segment. Getting those (potentially ~MB) bytes to the
-//! webview cheaply — NOT base64-per-frame through the eval channel — uses a custom
-//! protocol: the event pump drops each segment into a small id-keyed [`ScreenStore`] and
-//! fires a TINY eval (`window.harmonyScreen.push(senderHex, id)`); the JS manager then
-//! `fetch`es the bytes over the `harmony-screen` asset protocol and `appendBuffer`s them to
-//! that sender's `<video>` `SourceBuffer` (in `mode = "sequence"`, so reordered/dropped
-//! frames never stall the timeline). The webview decodes the H.264; nothing in Rust does.
+//! fragmented-MP4 segment — a self-contained `ftyp+moov+moof+mdat` on a KEYFRAME (the
+//! periodic IDR carries the init) or a `moof+mdat` media FRAGMENT on a P-frame (milestone
+//! screen-deltas, M2). Getting those (potentially ~MB) bytes to the webview cheaply — NOT
+//! base64-per-frame through the eval channel — uses a custom protocol: the event pump drops
+//! each segment into a small id-keyed [`ScreenStore`] and fires a TINY eval
+//! (`window.harmonyScreen.push(senderHex, id)`); the JS manager then `fetch`es the bytes
+//! over the `harmony-screen` asset protocol and `appendBuffer`s them to that sender's
+//! `<video>` `SourceBuffer` (in `mode = "sequence"`). It appends the init ONCE off the first
+//! keyframe it sees and the media of every frame thereafter — a later keyframe after a gap
+//! re-initializes nothing (its IDR slice decodes against the cached SPS/PPS) but re-syncs
+//! the picture. media-core delivers screen frames IN ORDER (drop-to-keyframe on a gap), so
+//! the JS receives a decodable sequence. The webview decodes the H.264; nothing in Rust does.
 //!
 //! The whole render path was validated against the real WKWebView by the milestone's
 //! gate-zero spikes (including this exact muxer's output).
@@ -122,7 +127,11 @@ pub(crate) fn serve(store: &ScreenStore, request: &AssetRequest, responder: Requ
 /// encoder/muxer output by the milestone's gate-zero spike against the real WKWebView.
 /// `push(hex, id)` finds that sender's `<video id="harmony-screen-<hex>">`, lazily attaches a
 /// MediaSource + sequence-mode SourceBuffer, fetches segment `id` over the custom protocol,
-/// and appends it. Re-attaches if Dioxus recreated the element. Idempotent (guards re-injection).
+/// and appends it. It detects a KEYFRAME segment STRUCTURALLY (an `ftyp+moov` init prefix
+/// before the `moof`) rather than from a flag: it appends the init once off the first
+/// keyframe and the media-only tail thereafter, so an inter-frame stream (keyframe segments
+/// interleaved with P-frame fragments) and a later recovery keyframe both play without
+/// re-initializing the timeline. Re-attaches if Dioxus recreated the element. Idempotent.
 pub(crate) const SCREEN_MANAGER_JS: &str = r#"
 (() => {
   if (window.harmonyScreen) return;
@@ -180,10 +189,14 @@ pub(crate) const SCREEN_MANAGER_JS: &str = r#"
       if (!b.length) return;
       const end = b.end(b.length - 1);
       if (end - el.currentTime > 0.4) el.currentTime = Math.max(0, end - 0.05);
-      // Evict already-played buffer (bound memory/latency). Guarded so it only fires when
-      // there is actually old buffer to drop — a no-op remove still triggers updateend and
-      // would otherwise loop.
-      const cutoff = el.currentTime - 1.5;
+      // Evict already-played buffer (bound memory/latency), but KEEP MORE THAN ONE GOP
+      // behind the playhead. The GOP is ~2 s (a periodic IDR every 2*fps frames), and a
+      // live-edge seek (above) lands on the NEWEST frame — usually a P-frame up to ~2 s
+      // past its keyframe. MSE must re-decode that GOP from its keyframe, so the keyframe
+      // MUST still be buffered; evicting at 1.5 s dropped it mid-GOP and stalled playback
+      // until the next IDR (the ~2 s freeze). Keep ~5 s (> 2 GOPs) so the seek target's
+      // keyframe is always present. Guarded so a no-op remove can't loop on updateend.
+      const cutoff = el.currentTime - 5.0;
       if (!sb.updating && cutoff > 0 && b.start(0) + 0.05 < cutoff) {
         try { sb.remove(0, cutoff); } catch (e) {}
       }
@@ -197,10 +210,13 @@ pub(crate) const SCREEN_MANAGER_JS: &str = r#"
       .then((r) => (r.ok ? r.arrayBuffer() : null))
       .then((buf) => {
         if (!buf) { pump(st); return; }
-        // Each frame is a self-contained segment (init + media). Append the init ONCE; for
-        // every later frame, strip the redundant ftyp+moov and append only the media
-        // (moof+mdat). Re-appending the init each frame re-initializes the SourceBuffer and,
-        // in sequence mode, resets its timeline — which makes playback jump/flash/backtrack.
+        // Inter-frame stream (M2): a KEYFRAME segment carries the init (ftyp+moov+moof+mdat);
+        // a P-frame is a media fragment (moof+mdat). Append the init ONCE (off the first
+        // keyframe); for every later frame — including recovery keyframes — strip any init
+        // and append only the media (moof+mdat). Re-appending the init re-initializes the
+        // SourceBuffer and, in sequence mode, resets its timeline (jump/flash/backtrack); the
+        // IDR slice re-syncs the picture against the already-appended SPS/PPS. A media-only
+        // P-frame seen before the first keyframe cannot decode (no reference) -> skip it.
         let bytes = new Uint8Array(buf);
         const ms_off = mediaStart(bytes);
         const hasInit = ms_off > 0;

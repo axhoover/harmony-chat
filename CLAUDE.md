@@ -50,15 +50,18 @@ Media plane (SEPARATE from and PARALLEL to the message plane):
                   N-party PCM `mix` (saturating sum). Sans-io.
 - `media-cpal`  — REAL `cpal` microphone/speaker backend (impure). Implements `runner`'s `MediaBackend`.
 - `screen`      — `harmony-screen`: the impure SENDER-side SCREEN-SHARE shell (milestone
-                  screen-share, M1). macOS ScreenCaptureKit capture → ALL-INTRA H.264
-                  (openh264, vendored Cisco source) → a hand-rolled fragmented-MP4 muxer →
-                  one self-contained MSE-appendable segment per frame, shipped on
-                  `CALL_SCREEN_TRACK` via the existing `send_media`. The codec + muxer are
-                  cross-platform; only the `ScreenCaptureKit` capture is macOS-gated (no
-                  cpal — it would collide with `media-cpal`'s `alsa` link). The receiver
-                  renders via a native `<video>` + Media Source Extensions (the WEBVIEW
-                  decodes H.264; nothing in Rust does). Implements `runner`'s `ScreenBackend`.
-                  Names NO MLS/gossip/iroh/SFrame type; raw frames in, opaque segment bytes out.
+                  screen-deltas, M2). macOS ScreenCaptureKit capture → INTER-FRAME H.264
+                  (openh264, vendored Cisco source — a GOP with a periodic IDR every `2*fps`
+                  frames and P-frames between) → a hand-rolled fragmented-MP4 muxer → one
+                  MSE-appendable segment per frame (a keyframe carries the init
+                  `ftyp+moov+moof+mdat`; a P-frame is a `moof+mdat` fragment), shipped on
+                  `CALL_SCREEN_TRACK` via the existing `send_media` with the encoder's REAL
+                  per-frame `keyframe` bit. The codec + muxer are cross-platform; only the
+                  `ScreenCaptureKit` capture is macOS-gated (no cpal — it would collide with
+                  `media-cpal`'s `alsa` link). The receiver renders via a native `<video>` +
+                  Media Source Extensions (the WEBVIEW decodes H.264; nothing in Rust does).
+                  Implements `runner`'s `ScreenBackend`. Names NO MLS/gossip/iroh/SFrame type;
+                  raw frames in, opaque segment bytes out.
 
 Shell / tooling:
 - `app`         — Dioxus (`dioxus-desktop`) GUI. Thin: it drives `runner`, holds no protocol logic.
@@ -105,9 +108,10 @@ All wire protocol and cores are OS-agnostic; only the impure shell (`app`, `runn
 `media-cpal`) touches the OS. Status per target:
 - **macOS — reference / fully tested.** Two-person + cross-OS voice works live (cpal→CoreAudio,
   real SFrame over attested QUIC). N-party (3+) group voice now MIXES on playback (below).
-  The device path is hand-tested here. **Screen share (M1) is macOS-only** (ScreenCaptureKit
-  capture); the encode/mux/render pipeline is validated end to end, the live capture path is
-  hand-tested via the Part D screen-share checklist below.
+  The device path is hand-tested here. **Screen share (inter-frame, M2) is macOS-only**
+  (ScreenCaptureKit capture); the encode/mux/render pipeline is validated end to end by unit tests,
+  the live P-frame rendering + recovery path is hand-tested via the Part D screen-share checklist
+  below (the webview MSE rendering of deltas cannot be CI-verified).
 - **Windows — CI-built; real audio human-tested via the Part D checklist below.** cpal→WASAPI
   (shared-mode default is f32, covered by `media-cpal/src/convert.rs`). No build blockers known.
 - **Linux — CI-built + unit-tested only; real-device audio is DEFERRED** (no test machine; see
@@ -160,24 +164,36 @@ Real-device audio cannot be CI-verified. After CI is green, a human runs this on
 do NOT claim it works. When a machine is available, mirror the Windows checklist (ALSA/PulseAudio
 device names will be noisy — see DEFERRED.md).
 
-**Screen share (macOS, M1 — CI has no display, a human must run this):**
+**Screen share (macOS, inter-frame M2 — CI has no display + cannot verify webview MSE rendering of
+P-frames, so a human MUST run this):**
 1. **Screen-recording permission:** the FIRST time you press Share, macOS shows its
    screen-recording prompt (System Settings → Privacy & Security → Screen Recording — the
    analogue of the mic TCC gate). Grant it (you may need to relaunch). Until granted, no frames flow.
 2. Two instances in one channel + call (separate `HARMONY_DATA_DIR` each). On instance A press
    **🖥 Share** → it shares the ENTIRE screen (per-window selection is deferred — DEFERRED.md #86).
    A's OWN tile shows a self-PREVIEW of what it's sharing; on B's call view A's tile switches from
-   avatar to a live `<video>` within ~1 s, ~12 fps.
-3. **Self-feedback:** A's own tile rings (speaking indicator) when A talks — confirms the mic is
+   avatar to a live `<video>` within ~1 s, ~12 fps. **Inter-frame (M2): the video must render
+   SMOOTHLY with deltas — no per-frame flash/backtrack** (the JS appends the init once and the
+   P-frame fragments thereafter; re-init-per-frame would flash).
+3. **Mid-call joiner re-sync (M2):** with A already sharing, have B JOIN the call (or A start sharing
+   while B watches) → B's `<video>` must start within **≤ ~2 s** (it waits for A's next periodic IDR;
+   a P-frame seen before the first keyframe is undecodable and is held/skipped, not rendered garbled).
+4. **Loss recovery (M2):** under packet loss (e.g. flaky network, or kill+restore a peer's path
+   briefly), a dropped P-frame freezes the picture, then it RECOVERS at the next keyframe (≤ ~2 s) —
+   it must never render corrupt/blocky macroblocks indefinitely (media-core drops to the next
+   keyframe rather than feeding the decoder a P-frame with a missing reference).
+5. **Bandwidth (M2):** inter-frame should use **noticeably LESS** bandwidth than M1 all-intra for a
+   mostly-static screen (compare call-stats bytes/s while idle vs. while scrolling) — the whole point.
+6. **Self-feedback:** A's own tile rings (speaking indicator) when A talks — confirms the mic is
    live, even with no remote peer.
-4. **Watcher controls:** on B, hover A's video → **⤢ Expand** blows it up and hides the other
+7. **Watcher controls:** on B, hover A's video → **⤢ Expand** blows it up and hides the other
    tiles (Minimize returns); **double-click** the video for true OS fullscreen.
-5. **Stop:** press **🖥 Stop sharing** on A; A's tile on B reverts to the avatar within ~2 s
-   (the idle-timeout — there is no explicit stop signal in M1).
-6. End-call / leave / A going offline also drops A's video tile.
-7. **Cross-OS view:** a Windows/Linux peer (no capture support) still SEES a macOS peer's share
-   (render is the cross-platform `<video>`/MSE path); it just cannot originate one (the Share
-   control is hidden where capture is unsupported).
+8. **Stop:** press **🖥 Stop sharing** on A; A's tile on B reverts to the avatar within ~2 s
+   (the idle-timeout — there is no explicit stop signal in M2).
+9. End-call / leave / A going offline also drops A's video tile.
+10. **Cross-OS view:** a Windows/Linux peer (no capture support) still SEES a macOS peer's share
+    (render is the cross-platform `<video>`/MSE path); it just cannot originate one (the Share
+    control is hidden where capture is unsupported).
 
 ## Scope discipline
 The original build-order spec (identity+unlock → one MLS channel → persistence →
@@ -427,23 +443,30 @@ MUST preserve:
   end-call / leave. Latency to a NON-CALL (message-plane-only) member is DELIBERATELY NOT shown —
   gossip is multi-hop store-and-forward with no direct link to measure, so an app-level ping would
   add traffic for a metric of dubious meaning (DEFERRED.md #95).
-- **Screen share rides the EXISTING screen track, all-intra, rendered via `<video>`/MSE**
-  (milestone screen-share, M1). The wire/track/keying/carrier are UNCHANGED: a frame is captured
-  (`harmony-screen`, macOS ScreenCaptureKit), encoded ALL-INTRA H.264 (openh264), muxed to ONE
-  self-contained fragmented-MP4 segment (`ftyp+moov+moof+mdat` — a hand-rolled muxer), and shipped
-  on `CALL_SCREEN_TRACK` via the same `send_media` path voice uses. ALL-INTRA is load-bearing: it
-  keeps media-core's "latest complete frame" screen policy correct (a dropped/reordered frame just
-  skips — no reference chain) AND lets any single frame self-initialize the receiver, so there is
-  NO separate init-segment delivery and NO media-core change. The runner drives a `SCREEN_SHARE_FPS`
-  capture→encode→send loop behind an injected `ScreenBackend` (`spawn_with_screen`), gated on the
-  SAME `ensure_media_ready` nonce-safety check as voice, and translates each inbound screen-track
-  `MediaFrame` into a runner-emitted `EngineEvent::ScreenFrame` (the heavy bytes move ONCE; the
-  engine never interprets them). The GUI feeds those segments to a per-sender `<video>` in
-  `Participant`'s media slot via a `harmony-screen` custom protocol + a JS Media Source manager in
-  `mode="sequence"` — the WEBVIEW decodes H.264; nothing in Rust does. Capture is macOS-only (the
-  Share control hides elsewhere); the cross-platform `<video>` path means non-macOS peers can still
-  VIEW a share. Inter-frame deltas + keyframe-on-loss are M2 (`screen-deltas`, DEFERRED.md).
-  Enhancements layered on M1, all LOCAL: a self-PREVIEW (the runner emits a local `ScreenFrame`
+- **Screen share rides the EXISTING screen track, INTER-FRAME (periodic IDR + P-frames), rendered
+  via `<video>`/MSE** (milestone screen-deltas, M2). The wire/track/keying/carrier are UNCHANGED —
+  only the per-frame `keyframe` bit now VARIES: a frame is captured (`harmony-screen`, macOS
+  ScreenCaptureKit), encoded INTER-FRAME H.264 (openh264 — a GOP with a PERIODIC IDR every `2*fps`
+  frames and P-frame deltas between), muxed to one fragmented-MP4 segment (a KEYFRAME carries the
+  init `ftyp+moov+moof+mdat`; a P-frame is a `moof+mdat` fragment — a hand-rolled muxer), and shipped
+  on `CALL_SCREEN_TRACK` via the same `send_media` path voice uses, carrying the encoder's REAL
+  per-frame `keyframe` flag. Two things make inter-frame safe: (a) the PERIODIC IDR (≤ ~2 s) is the
+  loss-/join-RECOVERY mechanism — a receiver that lost a reference or joined mid-GOP re-syncs at the
+  next IDR (NO keyframe-on-request feedback channel this milestone); (b) media-core delivers screen
+  frames IN ORDER (`ScreenReceiver`): completed frames release in ascending `frame_seq`, and a gap
+  whose deadline passes DROPS forward to the next buffered keyframe (a P-frame is undecodable without
+  its predecessors), surfacing a `MediaLoss` — this REPLACED M1's "latest complete frame" policy. The
+  runner drives a `SCREEN_SHARE_FPS` capture→encode→send loop behind an injected `ScreenBackend`
+  (`spawn_with_screen`), gated on the SAME `ensure_media_ready` nonce-safety check as voice, and
+  translates each inbound screen-track `MediaFrame` into a runner-emitted `EngineEvent::ScreenFrame`
+  (the heavy bytes move ONCE; the engine never interprets them). The GUI feeds those segments to a
+  per-sender `<video>` in `Participant`'s media slot via a `harmony-screen` custom protocol + a JS
+  Media Source manager in `mode="sequence"` that appends the init once (detected structurally from a
+  keyframe segment) and the media thereafter — the WEBVIEW decodes H.264; nothing in Rust does.
+  Capture is macOS-only (the Share control hides elsewhere); the cross-platform `<video>` path means
+  non-macOS peers can still VIEW a share. 1080p/60 + off-thread encode, then hardware encode, then
+  adaptive bitrate are the NEXT steps (DEFERRED.md #80/#84/#85). Enhancements, all LOCAL: a
+  self-PREVIEW (the runner emits a local `ScreenFrame`
   for our own segments) + a self mic speaking ring (a per-channel `self_vad` over our captured PCM,
   kept separate from the remote VAD); and watcher EXPAND (an app-state theater mode — CSS enlarges
   the focused tile + hides the rest) plus double-click OS fullscreen (JS `requestFullscreen`).

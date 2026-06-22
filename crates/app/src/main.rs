@@ -93,7 +93,7 @@ fn main() {
                 // and the engine surfaces the meaningful outcome itself. Everything is
                 // overridable via RUST_LOG.
                 tracing_subscriber::EnvFilter::new(
-                    "harmony_app=info,harmony_runner=info,harmony_transport=info,harmony_screen=info,warn,openmls=off",
+                    "harmony_app=info,harmony_runner=info,harmony_transport=info,harmony_screen=info,screen_diag=info,warn,openmls=off",
                 )
             }),
         )
@@ -266,6 +266,28 @@ fn App() -> Element {
                 ui.show_settings.clone().set(true);
             }
         }
+    });
+
+    // Base theme fallback: embed the bundled stylesheet's TEXT inline as
+    // `<style id="harmony-base-css">`, PREPENDED to <head> so it stays the BASE
+    // layer beneath the user CSS below. The manganis `document::Stylesheet` is the
+    // primary path (and avoids a flash) for `cargo run` / `dx` builds; this inline
+    // copy makes the app render even when launched as a plain `cargo build --release`
+    // binary, where manganis assets are NOT collected. Same embedded file, so no
+    // extra payload; `textContent` does no HTML parsing (no markup/script injection).
+    // Runs once (no reactive reads) and is idempotent via the id guard.
+    use_effect(move || {
+        let css_literal =
+            serde_json::to_string(DEFAULT_CSS_TEXT).unwrap_or_else(|_| "\"\"".to_string());
+        let js = format!(
+            "(() => {{ if (document.getElementById('harmony-base-css')) return; \
+             const el = document.createElement('style'); el.id = 'harmony-base-css'; \
+             el.textContent = {css_literal}; \
+             document.head.insertBefore(el, document.head.firstChild); }})()"
+        );
+        spawn(async move {
+            let _ = document::eval(&js).await;
+        });
     });
 
     // Sync the user's custom stylesheet into a single `<style id="harmony-user-css">`

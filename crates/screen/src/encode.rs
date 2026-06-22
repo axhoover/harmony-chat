@@ -1,10 +1,15 @@
-//! The ALL-INTRA H.264 encoder: a [`RawFrame`] in, Annex-B NAL bytes out, with EVERY
-//! frame forced to be an independently-decodable IDR keyframe.
+//! The INTER-FRAME H.264 encoder: a [`RawFrame`] in, Annex-B NAL bytes out, encoded as a
+//! GOP — a periodic IDR keyframe every [`Self::idr_interval`] frames with P-frame deltas
+//! between (milestone screen-deltas, M2).
 //!
-//! All-intra is the M1 contract (milestone screen-share): it keeps media-core's
-//! "latest complete frame" screen policy correct (a dropped frame just skips — no
-//! reference chain to break) and lets every wire frame self-initialize the receiver's
-//! decoder. Inter-frame deltas + the keyframe-on-loss handshake are M2 (`screen-deltas`).
+//! Inter-frame coding replaces M1's all-intra forcing: deltas are far cheaper on the wire
+//! (the per-frame residual of a mostly-static screen is small), at the cost of a reference
+//! chain — a P-frame is undecodable without its predecessors back to the last IDR. Two
+//! mechanisms keep that safe: (a) a PERIODIC IDR (every `2 * fps` frames ≈ 2 s) so a
+//! receiver that lost a reference or joined mid-GOP re-syncs within ~2 s; (b) media-core's
+//! IN-ORDER, drop-to-keyframe screen delivery (it no longer keeps only the latest frame).
+//! [`EncodedFrame::keyframe`] now reports the encoder's REAL per-frame IDR flag (true on
+//! IDR, false on P) instead of a constant — the muxer and the wire `keyframe` bit ride it.
 //!
 //! No `openh264` type appears on this module's public surface — errors flatten to
 //! [`ScreenError::Encode`], output is plain bytes.
@@ -23,19 +28,29 @@ use crate::frame::{PixelFormat, RawFrame};
 #[derive(Clone, Copy, Debug)]
 pub struct EncodeConfig {
     /// Target frame rate hint fed to the encoder's rate control (frames/sec). The
-    /// actual cadence is driven by the runner's capture ticker; this just sizes the
-    /// bitrate budget per frame.
+    /// actual cadence is driven by the runner's capture ticker; this sizes the
+    /// bitrate budget per frame AND the IDR period (`2 * fps` frames ≈ 2 s).
     pub fps: u32,
-    /// Target average bitrate (bits/sec). Rate control keeps each all-intra frame
-    /// bounded well under the carrier's ~1 MB/frame cap regardless of resolution.
+    /// Target average bitrate (bits/sec). Rate control keeps the GOP's average within
+    /// budget; each fragment stays well under the carrier's ~1 MB/frame cap.
     pub bitrate_bps: u32,
+}
+
+impl EncodeConfig {
+    /// Frames between IDR keyframes (the GOP length): `2 * fps`, i.e. a periodic keyframe
+    /// roughly every 2 seconds. This is the loss-/join-recovery window — a receiver that
+    /// lost a reference or joined mid-GOP re-syncs at the next IDR, ≤ ~2 s. Clamped to
+    /// `>= 1` so a 0-fps config still produces an all-intra stream rather than dividing by
+    /// zero in the encoder.
+    pub fn idr_interval(&self) -> u32 {
+        self.fps.saturating_mul(2).max(1)
+    }
 }
 
 impl Default for EncodeConfig {
     fn default() -> Self {
-        // 12 fps, 2.5 Mbps: comfortably under the ~1 MB single-frame carrier cap at
-        // 1080p all-intra (a full-detail intra frame lands well below that budget), and
-        // smooth enough for a shared screen.
+        // 12 fps, 2.5 Mbps: smooth enough for a shared screen and, with inter-frame
+        // coding, each fragment lands far under the ~1 MB single-frame carrier cap.
         Self {
             fps: 12,
             bitrate_bps: 2_500_000,
@@ -48,12 +63,14 @@ impl Default for EncodeConfig {
 pub struct EncodedFrame {
     /// Annex-B bitstream for this single frame.
     pub annexb: Vec<u8>,
-    /// True when the encoder emitted an IDR/I frame. Always true in all-intra mode.
+    /// The encoder's REAL per-frame flag: true on an IDR/I keyframe, false on a P-frame.
+    /// Drives the muxer (init-at-keyframe) and the wire `keyframe` bit end-to-end.
     pub keyframe: bool,
 }
 
-/// An all-intra H.264 encoder over OpenH264. One per share session (Opus-style: the
-/// encoder is stateful, though all-intra means no inter-frame state actually carries).
+/// An inter-frame H.264 encoder over OpenH264. One per share session (Opus-style: the
+/// encoder is stateful — the P-frame reference chain carries between calls to
+/// [`Self::encode`], reset only at each periodic IDR).
 pub struct H264Encoder {
     inner: Encoder,
     cfg: EncodeConfig,
@@ -75,11 +92,12 @@ impl H264Encoder {
             .profile(Profile::Baseline)
             .level(Level::Level_4_0)
             // Repeat SPS/PPS with each IDR (constant ids) so the init segment can always
-            // be (re)built from any frame's parameter sets.
+            // be (re)built from ANY keyframe's parameter sets — the loss-/join-recovery
+            // path: every periodic IDR re-emits the SPS/PPS the muxer needs to re-init.
             .sps_pps_strategy(SpsPpsStrategy::ConstantId)
-            // GOP of 1 => every frame is an IDR. Belt-and-suspenders with the per-frame
-            // `force_intra_frame` below.
-            .intra_frame_period(IntraFramePeriod::from_num_frames(1));
+            // GOP = `2 * fps` frames: a periodic IDR ≈ every 2 s, P-frames between. This
+            // is the inter-frame cadence (M2); the per-frame `force_intra_frame` is gone.
+            .intra_frame_period(IntraFramePeriod::from_num_frames(cfg.idr_interval()));
         let inner = Encoder::with_api_config(OpenH264API::from_source(), config)
             .map_err(|e| ScreenError::Encode(e.to_string()))?;
         Ok(Self { inner, cfg })
@@ -90,12 +108,12 @@ impl H264Encoder {
         self.cfg
     }
 
-    /// Encode one frame, forcing it to be an IDR keyframe (all-intra). Returns the
-    /// frame's Annex-B bytes. A `Skip` frame (rate control dropped it) yields empty
+    /// Encode one frame as part of the GOP — the encoder itself decides IDR vs P from the
+    /// configured [`EncodeConfig::idr_interval`] (the first frame and every period boundary
+    /// are IDR; the rest are P-frames). Returns the frame's Annex-B bytes and the REAL
+    /// per-frame keyframe flag. A `Skip` frame (rate control dropped it) yields empty
     /// `annexb`; the caller skips sending it.
     pub fn encode(&mut self, frame: &RawFrame) -> Result<EncodedFrame, ScreenError> {
-        // Force the next frame to IDR so the stream is genuinely all-intra (no deltas).
-        self.inner.force_intra_frame();
         let (w, h) = (frame.width as usize, frame.height as usize);
         // RGBA/BGRA -> YUV420 (the encoder's input format). openh264 has a source
         // adapter for each byte order, so no swizzle copy is needed.
@@ -112,5 +130,93 @@ impl H264Encoder {
             annexb: bitstream.to_vec(),
             keyframe,
         })
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+mod tests {
+    use super::*;
+    use crate::frame::{PixelFormat, RawFrame};
+
+    /// A mostly-static frame (dark background + a small bright square that nudges along)
+    /// so the inter-frame residual is small — the encoder reliably prefers P-frames and
+    /// the GOP cadence is clean (no scene-change IDRs to perturb the test).
+    fn moving_frame(w: u32, h: u32, t: u32) -> RawFrame {
+        let mut data = vec![16u8; (w * h * 4) as usize];
+        for px in data.chunks_mut(4) {
+            px[3] = 255; // opaque
+        }
+        let sq = 8u32;
+        let bx = (t * 2) % w.saturating_sub(sq).max(1);
+        for y in 4..4 + sq {
+            for x in bx..bx + sq {
+                let i = ((y * w + x) * 4) as usize;
+                if i + 3 < data.len() {
+                    data[i] = 240;
+                    data[i + 1] = 240;
+                    data[i + 2] = 240;
+                    data[i + 3] = 255;
+                }
+            }
+        }
+        RawFrame::new(w, h, PixelFormat::Rgba, data).expect("frame")
+    }
+
+    /// The headline cadence guarantee (milestone screen-deltas): the encoder emits a
+    /// PERIODIC IDR every `2 * fps` frames with P-frame deltas between — NOT all-intra, and
+    /// NOT every-frame IDR. Asserted on a synthetic moving pattern so real deltas exist.
+    #[test]
+    fn periodic_idr_cadence_with_p_frames_between() {
+        let fps = 12u32;
+        let cfg = EncodeConfig {
+            fps,
+            bitrate_bps: 2_500_000,
+        };
+        let period = cfg.idr_interval() as usize; // 24
+        assert_eq!(period, 24);
+
+        let (w, h) = (160u32, 120u32);
+        let mut enc = H264Encoder::new(cfg).expect("encoder");
+        let mut flags = Vec::new();
+        for t in 0..(period * 2 + 1) {
+            let frame = moving_frame(w, h, t as u32);
+            let e = enc.encode(&frame).expect("encode");
+            if e.annexb.is_empty() {
+                continue; // rate control skipped (not expected at this size)
+            }
+            flags.push(e.keyframe);
+        }
+        assert!(
+            flags.len() > period,
+            "produced a full GOP-plus: {}",
+            flags.len()
+        );
+
+        let kf_idx: Vec<usize> = flags
+            .iter()
+            .enumerate()
+            .filter(|(_, k)| **k)
+            .map(|(i, _)| i)
+            .collect();
+        // A fresh stream always opens with an IDR (it must self-initialize the decoder).
+        assert_eq!(
+            kf_idx.first(),
+            Some(&0),
+            "stream starts with an IDR: {kf_idx:?}"
+        );
+        // There ARE P-frames between IDRs (the whole point of inter-frame coding).
+        assert!(
+            flags[1..period].iter().any(|k| !k),
+            "P-frames appear between IDRs: {flags:?}"
+        );
+        // The IDR is PERIODIC at ≈ 2*fps (not every frame): the next keyframe lands one
+        // GOP later (±1 to tolerate the encoder's internal IDR counting).
+        assert!(kf_idx.len() >= 2, "an IDR recurs periodically: {kf_idx:?}");
+        let second = kf_idx[1];
+        assert!(
+            (period - 1..=period + 1).contains(&second),
+            "IDR period ≈ 2*fps: {kf_idx:?}"
+        );
     }
 }
