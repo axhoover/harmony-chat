@@ -23,10 +23,14 @@ use harmony_engine::{
 use harmony_identity::Keystore;
 use harmony_store::MemoryStore;
 
-/// Small settle window so a single `tick` past the issue time finalizes.
+/// Small settle window so a single `tick` past the issue time finalizes. The passive
+/// foreign-commit settle window (HIGH-1) is TINY (1 ms) so a `tick` just past a live
+/// commit delivery resolves the passive buffer — a PASSIVE peer (no pending commit of
+/// its own) now DEFERS a live foreign commit until the next such tick.
 fn config() -> EngineConfig {
     EngineConfig {
         settle_window_ms: 1_000,
+        passive_settle_window_ms: 1,
         ttl_ms: 60_000,
         relay_enabled: true,
         // Call-key fields keep their documented defaults (GCM-128, E=8).
@@ -404,6 +408,9 @@ fn framed_unknown_content_becomes_placeholder_and_forwards() {
     let kp_c = first_key_package(&carol.engine.publish_key_package(&ch).expect("kp c"));
     let add_c = a.engine.add_member(&ch, &kp_c, 2_000).expect("add c");
     deliver_all(&add_c, &mut b, &a.id, 2_000);
+    // B is a PASSIVE peer: the live foreign commit is buffered until a tick past the
+    // (tiny) passive settle window, then applied (HIGH-1).
+    b.engine.tick(3_000).expect("settle b");
     let finalized = a.engine.tick(4_000).expect("tick");
     let welcome = first_welcome(&finalized);
     carol
@@ -411,6 +418,7 @@ fn framed_unknown_content_becomes_placeholder_and_forwards() {
         .join_from_welcome(&ch, &welcome, 4_000)
         .expect("c joins");
     assert_eq!(a.engine.epoch(&ch), Some(2));
+    assert_eq!(b.engine.epoch(&ch), Some(2));
     assert_eq!(carol.engine.epoch(&ch), Some(2));
 
     // A (acting as a FUTURE build) mints a framed message with an unknown inner
@@ -813,6 +821,7 @@ fn status_beat_is_not_logged_or_relayed() {
     let kp_c = first_key_package(&carol.engine.publish_key_package(&ch).expect("kp c"));
     let add_c = a.engine.add_member(&ch, &kp_c, 2_000).expect("add c");
     deliver_all(&add_c, &mut b, &a.id, 2_000);
+    b.engine.tick(3_000).expect("settle b"); // passive: apply the buffered commit
     let finalized = a.engine.tick(4_000).expect("tick");
     let welcome = first_welcome(&finalized);
     carol
@@ -862,6 +871,7 @@ fn version_beat_is_not_logged_or_relayed() {
     let kp_c = first_key_package(&carol.engine.publish_key_package(&ch).expect("kp c"));
     let add_c = a.engine.add_member(&ch, &kp_c, 2_000).expect("add c");
     deliver_all(&add_c, &mut b, &a.id, 2_000);
+    b.engine.tick(3_000).expect("settle b"); // passive: apply the buffered commit
     let finalized = a.engine.tick(4_000).expect("tick");
     let welcome = first_welcome(&finalized);
     carol
@@ -1147,7 +1157,8 @@ fn catch_up_replays_commit_then_app_frame_in_order() {
     // A adds C; B applies the add live; A finalizes; C joins via the welcome.
     let kp_c = first_key_package(&carol.engine.publish_key_package(&ch).expect("kp c"));
     let add_c = a.engine.add_member(&ch, &kp_c, 2_000).expect("add c");
-    deliver_all(&add_c, &mut b, &a.id, 2_000); // B -> epoch 2
+    deliver_all(&add_c, &mut b, &a.id, 2_000); // B buffers (passive)
+    b.engine.tick(3_000).expect("settle b"); // B -> epoch 2
     let finalized = a.engine.tick(4_000).expect("tick"); // A -> epoch 2
     let welcome = first_welcome(&finalized);
     carol
@@ -1160,7 +1171,8 @@ fn catch_up_replays_commit_then_app_frame_in_order() {
 
     // C goes offline. A self-updates (a COMMIT); B applies it; A finalizes.
     let upd = a.engine.self_update(&ch, 5_000).expect("self-update");
-    deliver_all(&upd, &mut b, &a.id, 5_000); // B -> epoch 3
+    deliver_all(&upd, &mut b, &a.id, 5_000); // B buffers (passive)
+    b.engine.tick(6_000).expect("settle b"); // B -> epoch 3
     a.engine.tick(7_000).expect("tick"); // A -> epoch 3
     assert_eq!(a.engine.epoch(&ch), Some(3));
     assert_eq!(b.engine.epoch(&ch), Some(3));
@@ -1600,13 +1612,14 @@ fn past_epoch_commit_is_ignored_without_catch_up() {
     // A self-updates at epoch 1 and broadcasts the commit; B applies it live -> 2;
     // A finalizes -> 2. Both are now at epoch 2.
     let upd = a.engine.self_update(&ch, 5_000).expect("a self-update");
-    deliver_all(&upd, &mut b, &a.id, 5_000); // B -> epoch 2
+    deliver_all(&upd, &mut b, &a.id, 5_000); // B buffers (passive)
+    b.engine.tick(6_000).expect("settle b"); // B -> epoch 2
     a.engine.tick(7_000).expect("a finalize"); // A -> epoch 2
     assert_eq!(a.engine.epoch(&ch), Some(2));
     assert_eq!(b.engine.epoch(&ch), Some(2));
 
     // Re-deliver the SAME (epoch-1-framed) commit to B, now at epoch 2: a genuinely
-    // STALE, past-epoch commit.
+    // STALE, past-epoch commit (meta.epoch 1 < local 2 -> NOT buffered, classified stale).
     let stale = deliver_all(&upd, &mut b, &a.id, 8_000);
     assert!(
         !stale
@@ -1751,8 +1764,12 @@ fn late_joiner_learns_everyone_and_is_learned() {
     let kp_c = first_key_package(&carol.engine.publish_key_package(&ch).expect("kp c"));
     let a_add = a.engine.add_member(&ch, &kp_c, 6_000).expect("a adds c");
 
-    // B applies the add live -> B re-announces (the roster grew to include C).
-    let b_reannounce = deliver_all(&a_add, &mut b, &a.id, 6_000); // B -> epoch 2
+    // B is PASSIVE: it BUFFERS the live add commit, then applies it on the next tick
+    // past the passive settle window — at which point the roster grows to include C
+    // and B re-announces. The re-announce therefore rides the TICK step, not the
+    // deliver step (HIGH-1).
+    deliver_all(&a_add, &mut b, &a.id, 6_000); // B buffers the add
+    let b_reannounce = b.engine.tick(7_000).expect("settle b"); // B -> epoch 2, re-announces
 
     // A finalizes the add -> releases C's welcome AND re-announces to the new roster.
     let a_final = a.engine.tick(8_000).expect("a finalize"); // A -> epoch 2
@@ -2560,7 +2577,8 @@ fn resend_re_encrypts_at_the_current_epoch() {
 
     // Advance BOTH to epoch 2 via an uncontested self-update.
     let upd = a.engine.self_update(&ch, 6_000).expect("self update");
-    deliver_all(&upd, &mut b, &a.id, 6_000); // B applies the commit -> epoch 2
+    deliver_all(&upd, &mut b, &a.id, 6_000); // B buffers the commit (passive)
+    b.engine.tick(7_000).expect("settle b"); // B applies -> epoch 2
     a.engine.tick(6_000 + 5_000).expect("finalize update"); // A merges -> epoch 2
     assert_eq!(a.engine.epoch(&ch), Some(2));
     assert_eq!(b.engine.epoch(&ch), Some(2));
@@ -3289,7 +3307,8 @@ fn crafted_high_epoch_never_stalls_sends_even_with_interleaved_commits() {
     // there is nothing for a trickle of real commits to keep resetting; B is never
     // wedged, before or after.
     let upd = a.engine.self_update(&ch, 8_000).expect("a self-update");
-    deliver_all(&upd, &mut b, &a.id, 8_000); // B applies the real commit -> epoch 2
+    deliver_all(&upd, &mut b, &a.id, 8_000); // B buffers the real commit (passive)
+    b.engine.tick(9_000).expect("settle b"); // B applies the real commit -> epoch 2
     a.engine.tick(13_000).expect("a finalize");
     assert_eq!(b.engine.epoch(&ch), Some(2), "B applied the genuine commit");
 
@@ -3495,9 +3514,12 @@ fn spoofed_commit_in_catch_up_batch_is_dropped_and_batch_continues() {
     );
 }
 
-/// ITEM C (companion): a spoofed commit delivered as a LIVE frame is now classified
-/// as a graceful drop (Warning + state unchanged) rather than returning an
-/// EngineError out of `handle_inbound`.
+/// ITEM C (companion) + HIGH-1: a spoofed commit (leaf-identity binding violation)
+/// delivered as a LIVE frame to a PASSIVE peer is BUFFERED for the settle window (no
+/// apply, no error, no warning at arrival); at the resolve it fails authentication, so
+/// NOTHING applies, a single Warning is surfaced, and the peer stays at its epoch (it
+/// is genuinely behind the real network and heals via catch-up). The load-bearing
+/// safety property: a forged/unauthenticatable commit is never applied.
 #[test]
 fn spoofed_commit_delivered_live_is_dropped_without_error() {
     use harmony_relay::frame_live;
@@ -3511,15 +3533,37 @@ fn spoofed_commit_delivered_live_is_dropped_without_error() {
         .engine
         .spoofed_commit_for_test(&ch)
         .expect("mint spoofed commit");
-    let out = b
+    // Delivered LIVE: B (passive) BUFFERS it — no apply, no warning yet (HIGH-1).
+    let live = b
         .engine
         .handle_inbound(&ch, &a.id, &frame_live(&spoofed), 5_000)
         .expect("handle_inbound must NOT error on a spoofed commit");
     assert!(
-        out.events
+        !live
+            .events
             .iter()
-            .any(|e| matches!(e, EngineEvent::Warning(w) if w.contains("leaf identity"))),
-        "a leaf-identity Warning is surfaced"
+            .any(|e| matches!(e, EngineEvent::Warning(_))),
+        "buffering a same-epoch commit surfaces no warning at arrival"
+    );
+    assert_eq!(
+        b.engine.epoch(&ch),
+        Some(1),
+        "the spoofed commit is not applied on arrival (it is buffered)"
+    );
+
+    // At the settle resolve the spoofed commit fails the leaf-identity binding, so the
+    // trial-in-hash-order winner search rejects it; NOTHING applies and a single
+    // Warning is surfaced. B stays at epoch 1 — never advancing onto a forged branch.
+    let resolved = b
+        .engine
+        .tick(6_000)
+        .expect("settle tick must NOT error on a forged commit");
+    assert!(
+        resolved
+            .events
+            .iter()
+            .any(|e| matches!(e, EngineEvent::Warning(w) if w.contains("no applicable commit"))),
+        "the all-forged buffer surfaces a Warning at resolve"
     );
     assert_eq!(
         b.engine.epoch(&ch),
@@ -3582,5 +3626,553 @@ fn inbound_status_with_invalid_custom_is_dropped() {
                 if *state == PresenceState::Away && custom == "brb"
         )),
         "a valid status after the rejected one still applies"
+    );
+}
+
+// === HIGH-1: passive-peer same-epoch settle window (concurrent-commit reordering) ===
+//
+// A PASSIVE peer (no pending commit of its own) that receives a LIVE foreign commit
+// for its CURRENT epoch now BUFFERS same-epoch competitors for a short window and
+// applies only the BLAKE3 min-hash AUTHENTIC winner — converging with the committers
+// even if a relay delivered the LOSER first. The committer path (a peer WITH its own
+// pending commit) is unchanged: it still resolves on the first foreign arrival.
+
+/// Decode the first LIVE broadcast frame's raw MLS bytes out of a step (e.g. a commit
+/// or app frame), for tests that re-frame or hash a commit directly.
+fn first_live_mls(step: &EngineStep) -> Vec<u8> {
+    use harmony_relay::{decode_frame, InboundFrame};
+    let frame = &step.outbound.first().expect("an outbound frame").frame;
+    match decode_frame(frame).expect("decode frame") {
+        InboundFrame::Live(mls) => mls,
+        InboundFrame::Relay(_) => panic!("expected a live frame"),
+    }
+}
+
+/// Deliver raw MLS `mls` as a LIVE frame into `to`'s `handle_inbound` on `ch`.
+fn deliver_live(
+    ch: &ChannelId,
+    mls: &[u8],
+    to: &mut Node,
+    from: &IdentityId,
+    now_ms: u64,
+) -> EngineStep {
+    use harmony_relay::frame_live;
+    to.engine
+        .handle_inbound(ch, from, &frame_live(mls), now_ms)
+        .expect("handle_inbound live")
+}
+
+/// Add `c` to a channel where `a` and `b` are already members at the same epoch,
+/// settling all three one epoch higher (A finalizes its add; B — passive — settles the
+/// buffered add; C joins from the welcome). Leaves A, B, C lock-step.
+fn add_third(a: &mut Node, b: &mut Node, c: &mut Node, ch: &ChannelId, now: u64) {
+    let kp_c = first_key_package(&c.engine.publish_key_package(ch).expect("kp c"));
+    let add_c = a.engine.add_member(ch, &kp_c, now).expect("a adds c");
+    deliver_all(&add_c, b, &a.id, now); // B buffers (passive)
+    b.engine.tick(now + 5_000).expect("b settle"); // B applies the buffered add
+    let finalized = a.engine.tick(now + 5_000).expect("a finalize");
+    let welcome = first_welcome(&finalized);
+    c.engine
+        .join_from_welcome(ch, &welcome, now + 5_000)
+        .expect("c joins");
+}
+
+fn is_membership_changed(e: &EngineEvent) -> bool {
+    matches!(e, EngineEvent::MembershipChanged { .. })
+}
+
+/// HEADLINE: a PASSIVE peer that receives two CONCURRENT same-epoch commits in
+/// LOSER-FIRST order converges on the BLAKE3 min-hash WINNER, not the loser delivered
+/// first. This is the same-epoch divergence-by-reordering the fix closes — before it, C
+/// applied whichever arrived first and stranded on a different E+1 branch (same epoch
+/// NUMBER, so catch-up never healed it).
+#[test]
+fn passive_peer_converges_on_min_hash_winner_loser_first() {
+    use harmony_relay::winner;
+
+    let ch = channel();
+    let mut a = node("alice");
+    let mut b = node("bob");
+    let mut c = node("carol");
+    found_and_add(&mut a, &mut b, &ch, 1_000); // A, B at epoch 1
+    add_third(&mut a, &mut b, &mut c, &ch, 2_000); // A, B, C at epoch 2
+    assert_eq!(a.engine.epoch(&ch), Some(2));
+    assert_eq!(b.engine.epoch(&ch), Some(2));
+    assert_eq!(c.engine.epoch(&ch), Some(2));
+
+    // A and B issue CONCURRENT self-updates at epoch 2 (two competitors).
+    let a_commit = a.engine.self_update(&ch, 10_000).expect("a self-update");
+    let b_commit = b.engine.self_update(&ch, 10_000).expect("b self-update");
+    let ca = first_live_mls(&a_commit);
+    let cb = first_live_mls(&b_commit);
+
+    // Coordinator-free tie-break: W = min-hash, L = the other.
+    let competitors = [ca.clone(), cb.clone()];
+    let w_is_a = winner(&competitors).expect("a winner") == 0;
+    let (winning, losing) = if w_is_a {
+        (ca.clone(), cb.clone())
+    } else {
+        (cb.clone(), ca.clone())
+    };
+
+    // Deliver to C (PASSIVE) LIVE in LOSER-FIRST order.
+    deliver_live(&ch, &losing, &mut c, &a.id, 10_100);
+    deliver_live(&ch, &winning, &mut c, &a.id, 10_150);
+    assert_eq!(
+        c.engine.epoch(&ch),
+        Some(2),
+        "C buffered both competitors; nothing applied on arrival"
+    );
+
+    // The committers converge pairwise to the SAME winner (epoch 3).
+    deliver_all(&b_commit, &mut a, &b.id, 10_200);
+    deliver_all(&a_commit, &mut b, &a.id, 10_200);
+    assert_eq!(a.engine.epoch(&ch), Some(3));
+    assert_eq!(b.engine.epoch(&ch), Some(3));
+
+    // Settle C: it must apply the WINNER, not the loser that arrived first.
+    let resolved = c.engine.tick(11_000).expect("c settle");
+    assert!(
+        count(&resolved, is_membership_changed) == 1,
+        "C applied exactly one commit at settle"
+    );
+    assert_eq!(c.engine.epoch(&ch), Some(3), "C advanced to E+1");
+
+    // STRONG check: epoch-3 traffic from the winner branch decrypts for C. Had C
+    // applied the LOSER it would be on a DIFFERENT epoch-3 branch (different keys) and
+    // could not decrypt this — so a successful decrypt proves C converged on W, not L.
+    let sent = a
+        .engine
+        .send_text(&ch, "on the winner branch", 12_000)
+        .expect("a send");
+    let got = deliver_all(&sent, &mut c, &a.id, 12_000);
+    assert_eq!(
+        received(&got),
+        Some((&a.id, "on the winner branch")),
+        "C decrypts winner-branch traffic => it converged on W, not the loser"
+    );
+}
+
+/// ORDER INDEPENDENCE: the same convergence holds when the WINNER arrives first — the
+/// passive peer still applies the min-hash winner regardless of delivery order.
+#[test]
+fn passive_peer_converges_on_min_hash_winner_winner_first() {
+    use harmony_relay::winner;
+
+    let ch = channel();
+    let mut a = node("alice");
+    let mut b = node("bob");
+    let mut c = node("carol");
+    found_and_add(&mut a, &mut b, &ch, 1_000);
+    add_third(&mut a, &mut b, &mut c, &ch, 2_000);
+
+    let a_commit = a.engine.self_update(&ch, 10_000).expect("a self-update");
+    let b_commit = b.engine.self_update(&ch, 10_000).expect("b self-update");
+    let ca = first_live_mls(&a_commit);
+    let cb = first_live_mls(&b_commit);
+    let competitors = [ca.clone(), cb.clone()];
+    let w_is_a = winner(&competitors).expect("a winner") == 0;
+    let (winning, losing) = if w_is_a {
+        (ca.clone(), cb.clone())
+    } else {
+        (cb.clone(), ca.clone())
+    };
+
+    // WINNER first this time.
+    deliver_live(&ch, &winning, &mut c, &a.id, 10_100);
+    deliver_live(&ch, &losing, &mut c, &a.id, 10_150);
+    assert_eq!(c.engine.epoch(&ch), Some(2), "buffered, not applied yet");
+
+    deliver_all(&b_commit, &mut a, &b.id, 10_200);
+    deliver_all(&a_commit, &mut b, &a.id, 10_200);
+
+    c.engine.tick(11_000).expect("c settle");
+    assert_eq!(c.engine.epoch(&ch), Some(3));
+
+    let sent = a
+        .engine
+        .send_text(&ch, "winner first too", 12_000)
+        .expect("a send");
+    let got = deliver_all(&sent, &mut c, &a.id, 12_000);
+    assert_eq!(received(&got), Some((&a.id, "winner first too")));
+}
+
+/// FORGED-COMMIT SKIP: a forged same-epoch commit crafted with a LOWER hash than the
+/// authentic winner is tried FIRST by the ascending-hash trial, fails authentication,
+/// and is skipped — the authentic winner is applied. A forged low-hash injection cannot
+/// hijack the tie-break.
+#[test]
+fn passive_settle_skips_forged_low_hash_and_applies_authentic_winner() {
+    use harmony_relay::CommitId;
+
+    let ch = channel();
+    let mut a = node("alice");
+    let mut b = node("bob");
+    let mut c = node("carol");
+    found_and_add(&mut a, &mut b, &ch, 1_000);
+    add_third(&mut a, &mut b, &mut c, &ch, 2_000); // A, B, C at epoch 2
+
+    // The authentic winner W: A's uncontested self-update (left pending; finalized below).
+    let w_commit = a.engine.self_update(&ch, 10_000).expect("a self-update");
+    let w = first_live_mls(&w_commit);
+    let w_id = CommitId::of(&w);
+
+    // A forged commit (leaf-identity binding violation) with a hash LOWER than W, so the
+    // trial-in-hash-order tries it FIRST. Minted by B (a member) without advancing B's
+    // own epoch; a fresh attacker key per call randomizes the hash, so a lower one is
+    // found almost immediately.
+    let forged = loop {
+        let f = b
+            .engine
+            .spoofed_commit_for_test(&ch)
+            .expect("mint spoofed commit");
+        if CommitId::of(&f) < w_id {
+            break f;
+        }
+    };
+
+    // C (passive) buffers the FORGED (low-hash) commit and then the authentic W.
+    deliver_live(&ch, &forged, &mut c, &a.id, 10_100);
+    deliver_live(&ch, &w, &mut c, &a.id, 10_150);
+    assert_eq!(c.engine.epoch(&ch), Some(2), "buffered, not applied yet");
+
+    // Settle: the forged one is tried first (lower hash) and skipped; W is applied.
+    let resolved = c.engine.tick(11_000).expect("c settle");
+    assert_eq!(
+        count(&resolved, is_membership_changed),
+        1,
+        "exactly the authentic winner applied"
+    );
+    assert_eq!(
+        c.engine.epoch(&ch),
+        Some(3),
+        "C advanced via the authentic W"
+    );
+
+    // A finalizes its own W uncontested; C decrypts A's epoch-3 traffic (same branch).
+    a.engine.tick(15_000).expect("a finalize");
+    assert_eq!(a.engine.epoch(&ch), Some(3));
+    let sent = a
+        .engine
+        .send_text(&ch, "authentic branch", 16_000)
+        .expect("a send");
+    let got = deliver_all(&sent, &mut c, &a.id, 16_000);
+    assert_eq!(received(&got), Some((&a.id, "authentic branch")));
+}
+
+/// UNCONTESTED NO-REGRESSION: a SINGLE foreign commit (no competitor) is buffered on a
+/// passive peer and still applies after the settle window — membership changes, the peer
+/// reaches E+1, and it matches the committer. (The only behavior change is the small
+/// added latency.)
+#[test]
+fn uncontested_foreign_commit_applies_after_settle() {
+    let ch = channel();
+    let mut a = node("alice");
+    let mut b = node("bob");
+    found_and_add(&mut a, &mut b, &ch, 1_000); // epoch 1
+
+    let upd = a.engine.self_update(&ch, 5_000).expect("a self-update");
+    let at_b = deliver_all(&upd, &mut b, &a.id, 5_000);
+    assert_eq!(
+        b.engine.epoch(&ch),
+        Some(1),
+        "the single foreign commit is buffered, not applied on arrival"
+    );
+    assert_eq!(
+        count(&at_b, is_membership_changed),
+        0,
+        "no membership change at arrival"
+    );
+
+    let settled = b.engine.tick(6_000).expect("b settle");
+    assert_eq!(
+        count(&settled, is_membership_changed),
+        1,
+        "the uncontested commit applies at the settle resolve"
+    );
+    assert_eq!(b.engine.epoch(&ch), Some(2));
+
+    a.engine.tick(10_000).expect("a finalize");
+    assert_eq!(
+        a.engine.epoch(&ch),
+        b.engine.epoch(&ch),
+        "passive peer matches the committer"
+    );
+
+    let sent = a
+        .engine
+        .send_text(&ch, "post commit", 11_000)
+        .expect("send");
+    let got = deliver_all(&sent, &mut b, &a.id, 11_000);
+    assert_eq!(received(&got), Some((&a.id, "post commit")));
+}
+
+/// REGRESSION GUARD: a catch-up BATCH carrying [commit @ E, app @ E+1] applies the
+/// commit IMMEDIATELY (in the SAME `handle_inbound`, no tick), so the app frame decrypts
+/// at once. Buffering must NOT leak into the batch path — a batch serves ALREADY-resolved
+/// winners in order, and deferring the commit would strand the replay.
+#[test]
+fn catch_up_batch_commit_is_not_buffered() {
+    use harmony_relay::{frame_relay, BufferedFrame, RelayMsg};
+
+    let ch = channel();
+    let mut a = node("alice");
+    let mut b = node("bob");
+    found_and_add(&mut a, &mut b, &ch, 1_000); // epoch 1
+
+    // A commits (epoch-1-framed), finalizes to epoch 2, then sends an app frame @ epoch 2.
+    let upd = a.engine.self_update(&ch, 5_000).expect("a self-update");
+    let commit_mls = first_live_mls(&upd);
+    a.engine.tick(7_000).expect("a finalize"); // A -> epoch 2
+    let sent = a
+        .engine
+        .send_text(&ch, "after commit", 8_000)
+        .expect("send");
+    let app_mls = first_live_mls(&sent);
+
+    // B is still at epoch 1 (it never saw the commit live). A catch-up batch carries the
+    // commit THEN the app frame encrypted to epoch 2, in seq order.
+    let batch = RelayMsg::CatchUpBatch {
+        channel: ch.clone(),
+        frames: vec![
+            BufferedFrame {
+                seq: 1_001,
+                bytes: commit_mls,
+            },
+            BufferedFrame {
+                seq: 1_002,
+                bytes: app_mls,
+            },
+        ],
+    };
+    let framed = frame_relay(&batch).expect("frame batch");
+
+    // ONE handle_inbound, NO tick.
+    let out = b
+        .engine
+        .handle_inbound(&ch, &a.id, &framed, 9_000)
+        .expect("batch");
+    assert_eq!(
+        b.engine.epoch(&ch),
+        Some(2),
+        "the batch commit applied immediately (not buffered into the settle window)"
+    );
+    assert_eq!(
+        received(&out),
+        Some((&a.id, "after commit")),
+        "the app frame decrypted in the same handle_inbound as the commit"
+    );
+}
+
+/// EPOCH-ADVANCED-BEFORE-SETTLE: if a passive peer catches up to E+1 (via the batch
+/// path) while a same-epoch loser is still buffered, the later settle tick finds the
+/// buffer STALE (its epoch != current) and DISCARDS it — no apply, no error, no
+/// double-advance.
+#[test]
+fn passive_settle_discards_buffer_when_epoch_advanced() {
+    use harmony_relay::winner;
+
+    let ch = channel();
+    let mut a = node("alice");
+    let mut b = node("bob");
+    let mut c = node("carol");
+    found_and_add(&mut a, &mut b, &ch, 1_000);
+    add_third(&mut a, &mut b, &mut c, &ch, 2_000); // A, B, C at epoch 2
+
+    // A, B compete; C (passive) buffers only the LOSER.
+    let a_commit = a.engine.self_update(&ch, 10_000).expect("a self-update");
+    let b_commit = b.engine.self_update(&ch, 10_000).expect("b self-update");
+    let ca = first_live_mls(&a_commit);
+    let cb = first_live_mls(&b_commit);
+    let w_is_a = winner(&[ca.clone(), cb.clone()]).expect("winner") == 0;
+    let losing = if w_is_a { cb.clone() } else { ca.clone() };
+    deliver_live(&ch, &losing, &mut c, &a.id, 10_100); // C buffers the loser at epoch 2
+
+    // A and B converge to the winner (epoch 3); the winner is observed in A's relay.
+    deliver_all(&b_commit, &mut a, &b.id, 10_200);
+    deliver_all(&a_commit, &mut b, &a.id, 10_200);
+    assert_eq!(a.engine.epoch(&ch), Some(3));
+
+    // C catches up to epoch 3 via the BATCH path (applies the WINNER immediately) WHILE
+    // its loser buffer is still open — no tick yet, so the buffer is not resolved here.
+    let request = c.engine.request_catch_up(&ch).expect("catch-up request");
+    let served = deliver_all(&request, &mut a, &c.id, 10_300);
+    deliver_all(&served, &mut c, &a.id, 10_300);
+    assert_eq!(
+        c.engine.epoch(&ch),
+        Some(3),
+        "C caught up to the winner branch"
+    );
+
+    // The later settle tick finds the buffer's epoch (2) != current (3): STALE -> discard.
+    let ticked = c.engine.tick(11_000).expect("c settle tick");
+    assert_eq!(
+        count(&ticked, is_membership_changed),
+        0,
+        "the stale buffer applies NOTHING (no double-advance)"
+    );
+    assert!(
+        !ticked
+            .events
+            .iter()
+            .any(|e| matches!(e, EngineEvent::Warning(_))),
+        "discarding a stale buffer is silent (no error/warning)"
+    );
+    assert_eq!(
+        c.engine.epoch(&ch),
+        Some(3),
+        "C stays at the caught-up epoch"
+    );
+
+    // And C is on the winner branch: it decrypts A's epoch-3 traffic (never applied L).
+    let sent = a
+        .engine
+        .send_text(&ch, "winner only", 12_000)
+        .expect("send");
+    let got = deliver_all(&sent, &mut c, &a.id, 12_000);
+    assert_eq!(received(&got), Some((&a.id, "winner only")));
+}
+
+/// ALL-FORGED SAFE: a buffer of ONLY forged (unauthenticatable) commits applies
+/// nothing, emits a single Warning, and leaves the peer at its epoch — genuinely behind
+/// the real network, to be healed by catch-up. The load-bearing safety property: never
+/// apply a non-winning authentic commit; applying nothing is always safe.
+#[test]
+fn all_forged_settle_buffer_applies_nothing_and_warns() {
+    let ch = channel();
+    let mut a = node("alice");
+    let mut b = node("bob");
+    found_and_add(&mut a, &mut b, &ch, 1_000); // epoch 1
+
+    // Two DISTINCT forged commits at epoch 1 (each seats an impersonating leaf).
+    let f1 = b.engine.spoofed_commit_for_test(&ch).expect("forged 1");
+    let f2 = b.engine.spoofed_commit_for_test(&ch).expect("forged 2");
+    assert_ne!(f1, f2, "two distinct forged commits");
+
+    // A (passive) buffers both LIVE.
+    deliver_live(&ch, &f1, &mut a, &b.id, 5_000);
+    deliver_live(&ch, &f2, &mut a, &b.id, 5_001);
+    assert_eq!(a.engine.epoch(&ch), Some(1), "buffered, not applied");
+
+    // Resolve: nothing authenticates -> apply nothing, warn, stay at epoch 1.
+    let resolved = a.engine.tick(6_000).expect("settle");
+    assert!(
+        resolved
+            .events
+            .iter()
+            .any(|e| matches!(e, EngineEvent::Warning(w) if w.contains("no applicable commit"))),
+        "an all-forged buffer surfaces one Warning"
+    );
+    assert_eq!(
+        count(&resolved, is_membership_changed),
+        0,
+        "no commit applied from an all-forged buffer"
+    );
+    assert_eq!(
+        a.engine.epoch(&ch),
+        Some(1),
+        "A stays at epoch 1 (not diverged onto a forged branch)"
+    );
+
+    // A is not wedged: it still decrypts a normal epoch-1 message afterward.
+    let sent = b
+        .engine
+        .send_text(&ch, "still works", 7_000)
+        .expect("b send");
+    let got = deliver_all(&sent, &mut a, &b.id, 7_000);
+    assert_eq!(received(&got), Some((&b.id, "still works")));
+}
+
+/// ITEM 5: a peer cannot issue its OWN commit while a passive settle buffer is open at
+/// the current epoch (the epoch is already contested) — it is refused with
+/// `CommitInFlight`, symmetric with refusing a second local commit while one is pending.
+/// After the buffer resolves, the local commit succeeds.
+#[test]
+fn local_commit_refused_while_passive_settle_open() {
+    let ch = channel();
+    let mut a = node("alice");
+    let mut b = node("bob");
+    found_and_add(&mut a, &mut b, &ch, 1_000); // epoch 1
+
+    // B (passive) buffers A's live self-update commit.
+    let upd = a.engine.self_update(&ch, 5_000).expect("a self-update");
+    deliver_all(&upd, &mut b, &a.id, 5_000);
+
+    // While the settle buffer is open, B cannot stage its OWN commit.
+    let err = b
+        .engine
+        .self_update(&ch, 5_100)
+        .expect_err("a local commit must be refused while settling");
+    assert!(matches!(err, EngineError::CommitInFlight(_)), "got {err:?}");
+    assert!(
+        !b.engine.has_pending_commit(&ch),
+        "the refused commit left nothing pending"
+    );
+
+    // After the buffer resolves (the commit applies), B can commit again.
+    b.engine.tick(6_000).expect("b settle");
+    assert_eq!(b.engine.epoch(&ch), Some(2));
+    b.engine
+        .self_update(&ch, 7_000)
+        .expect("B can commit once the settle resolved");
+    assert!(b.engine.has_pending_commit(&ch));
+}
+
+/// HIGH-1 L1 / Nit-2: a send issued by a PASSIVE peer WHILE its settle buffer is open is
+/// DEFERRED (we are mid-resolution at epoch E while the committers may already be at E+1,
+/// which would DROP a frame encrypted at E), and FLUSHES at the converged epoch when the
+/// buffer resolves. The open buffer also makes the channel report `is_syncing` (Nit-2).
+#[test]
+fn passive_peer_defers_send_while_settle_buffer_open() {
+    let ch = channel();
+    let mut a = node("alice");
+    let mut b = node("bob");
+    found_and_add(&mut a, &mut b, &ch, 1_000); // A, B at epoch 1
+
+    // A self-updates; B (passive) BUFFERS the live commit and stays at epoch 1.
+    let upd = a.engine.self_update(&ch, 2_000).expect("a self-update");
+    deliver_all(&upd, &mut b, &a.id, 2_100);
+    assert_eq!(b.engine.epoch(&ch), Some(1), "B buffered, not applied yet");
+    assert!(
+        b.engine.is_syncing(&ch),
+        "an open settle buffer makes the channel syncing (Nit-2)"
+    );
+
+    // B sends WHILE the buffer is open -> deferred (local echo only, nothing on the wire).
+    let queued = b
+        .engine
+        .send_text(&ch, "sent mid-settle", 2_150)
+        .expect("send mid-settle");
+    assert!(
+        queued.outbound.is_empty(),
+        "a send while the settle buffer is open is deferred (no wire frame at E)"
+    );
+    assert!(
+        queued
+            .events
+            .iter()
+            .any(|e| matches!(e, EngineEvent::MessageReceived(_))),
+        "the deferred send is still local-echoed immediately"
+    );
+
+    // The settle tick applies A's commit (epoch 2) and FLUSHES the queued send at the
+    // converged epoch.
+    let resolved = b.engine.tick(2_200).expect("b settle");
+    assert_eq!(b.engine.epoch(&ch), Some(2), "B advanced to E+1 at settle");
+    assert!(!b.engine.is_syncing(&ch), "no longer syncing after resolve");
+    assert!(
+        !resolved.outbound.is_empty(),
+        "the deferred send flushed at the converged epoch on resolve"
+    );
+
+    // A finalizes its own commit, then decrypts B's flushed (epoch-2) message — proving it
+    // was held back from the superseded epoch 1 and shipped only at the converged epoch.
+    a.engine.tick(8_000).expect("a finalize");
+    assert_eq!(a.engine.epoch(&ch), Some(2));
+    let at_a = deliver_all(&resolved, &mut a, &b.id, 8_100);
+    assert_eq!(
+        received(&at_a),
+        Some((&b.id, "sent mid-settle")),
+        "A decrypts the flushed message at the converged epoch"
     );
 }

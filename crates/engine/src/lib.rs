@@ -36,6 +36,16 @@
 //! rule is a deliberate simplification that is correct under the project's
 //! single-concurrent-commit + no-suppression scope (see CLAUDE.md); deciding the
 //! window from real network timing is async-runner policy, the next milestone.
+//!
+//! # Passive settle window (HIGH-1)
+//! A peer with NO pending commit of its own that receives a LIVE foreign commit for
+//! its CURRENT epoch does NOT apply it immediately — it BUFFERS same-epoch competitors
+//! for `passive_settle_window_ms` (short, ~3 s), then applies only the BLAKE3 min-hash
+//! AUTHENTIC winner (the same value each committer computes). This closes a same-epoch
+//! divergence: under delivery reordering a relay could otherwise deliver the LOSER
+//! first, stranding the passive peer on a different `E+1` branch with the SAME epoch
+//! number (so catch-up never detects it). A catch-up BATCH carries already-resolved
+//! winners in order and is applied immediately, never buffered.
 
 mod config;
 mod engine;

@@ -24,8 +24,8 @@ use harmony_media_keys::{derive_base_key, mls_kid, MlsBaseKeyProvider, MlsEpochE
 use harmony_media_sframe::{CipherSuite, Kid, SframeProtector};
 use harmony_ordering::LamportClock;
 use harmony_relay::{
-    decode_frame, frame_live, frame_relay, resolve_epoch, FrameKind, InboundFrame, Outcome, Relay,
-    RelayMsg,
+    decode_frame, frame_live, frame_relay, resolve_epoch, winner, CommitId, FrameKind,
+    InboundFrame, Outcome, Relay, RelayMsg,
 };
 use harmony_store::{
     ChannelPeerStore, GroupStateStore, MediaCounterStore, MessageLog, ProfileStore, RelayMarkStore,
@@ -60,6 +60,18 @@ const BEHIND_REQUEST_COOLDOWN_MS: u64 = 5_000;
 /// still recovers via the (deliberately unbounded) catch-up trigger; it simply
 /// stops DEFERRING beyond this many epochs (the message is still locally logged).
 const EPOCH_BEHIND_LOOKAHEAD: u64 = 16;
+
+/// DoS bound on a passive peer's same-epoch foreign-commit settle buffer (HIGH-1):
+/// the max distinct commits buffered before the window resolves. We buffer on an
+/// UNAUTHENTICATED cleartext peek ([`frame_meta`]), so a non-member can inject
+/// commit-shaped frames; when the buffer is full we keep only the LOWEST-hash
+/// commits (evicting the current max), so a flood of high-hash forged commits can
+/// never push out the genuine low-hash winner. Under the single-concurrent-commit
+/// invariant (DEFERRED.md #5) only TWO authentic competitors ever exist, so 32 is
+/// generous headroom. Even if the true winner were somehow evicted, the worst case
+/// is "apply nothing → stay behind → heal via catch-up" — never applying a
+/// non-winning AUTHENTIC commit (see [`Engine::resolve_passive_settle`]).
+const MAX_FOREIGN_SETTLE_COMMITS: usize = 32;
 
 /// How long (ms) after a member's last liveness signal (a presence beat OR a
 /// recent chat message) we keep treating them as online. Must exceed the runner's
@@ -199,12 +211,34 @@ struct PendingCommit {
     welcome: Option<Vec<u8>>,
 }
 
+/// A PASSIVE peer's buffer of same-epoch FOREIGN commits, collected over the
+/// passive settle window so the resolve picks the BLAKE3 min-hash AUTHENTIC winner
+/// (converging with the committers) instead of applying whichever commit the network
+/// delivered first. HIGH-1 — closes same-epoch divergence by delivery reordering.
+struct ForeignSettle {
+    /// The contested epoch this buffer collects competitors FOR (our epoch when it
+    /// opened). If our epoch advances past it (catch-up or any other path) before the
+    /// window expires, the buffer is STALE and discarded — the honest winner is at the
+    /// old epoch we already moved past.
+    epoch: u64,
+    /// `now_ms` when the buffer opened (the settle anchor).
+    opened_at_ms: u64,
+    /// Raw wire bytes of each DISTINCT same-epoch foreign commit observed (deduped;
+    /// capped at [`MAX_FOREIGN_SETTLE_COMMITS`], keeping the lowest-hash on overflow).
+    commits: Vec<Vec<u8>>,
+}
+
 /// An active membership in a channel, plus any commit we have in flight for it and
 /// its SFrame call-key state (derived from the MLS key schedule; dormant until the
 /// media-frame milestone — see [`CallKeys`]).
 struct ActiveChannel {
     group: ChannelGroup,
     pending: Option<PendingCommit>,
+    /// PASSIVE-peer settle buffer: same-epoch foreign commits collected while we hold
+    /// NO local pending commit, resolved to the min-hash winner at window expiry
+    /// (HIGH-1). `None` in steady state. Mutually exclusive with [`Self::pending`] —
+    /// a local commit is refused while this is open (`CommitInFlight`).
+    foreign_settle: Option<ForeignSettle>,
     /// Per-channel SFrame call keys, kept current with the MLS epoch. Built when the
     /// channel becomes active and re-derived at every epoch-establishing transition.
     call_keys: CallKeys,
@@ -487,6 +521,7 @@ where
                 ChannelEntry::Active(Box::new(ActiveChannel {
                     group,
                     pending: None,
+                    foreign_settle: None,
                     call_keys,
                 })),
             );
@@ -793,11 +828,31 @@ where
         }
     }
 
-    /// Whether `channel`'s epoch is IN FLUX: our own commit is pending OR we are behind.
-    /// A send issued while syncing is DEFERRED ([`Self::dispatch_send`]) and the
-    /// composer shows a non-blocking indicator (the flip-only [`EngineEvent::SyncStateChanged`]).
+    /// Whether a PASSIVE same-epoch foreign-commit settle buffer is OPEN for `channel`
+    /// (HIGH-1, L1/Nit-2): a foreign commit for our CURRENT epoch is buffered and not yet
+    /// resolved. While open we are mid-resolution at epoch E and the committers may have
+    /// already advanced to E+1, so a send issued now would be encrypted at E and DROPPED
+    /// by them — it must DEFER (like a pending commit / being behind), and the channel
+    /// counts as syncing. A STALE buffer (from an epoch we already advanced past, awaiting
+    /// the next tick's discard) does NOT count: its epoch ≠ our current epoch. Always
+    /// clears within ≤ one passive window (the resolve/discard `take`s it), so this can
+    /// never defer a send permanently.
+    fn settling_foreign(&self, channel: &ChannelId) -> bool {
+        matches!(
+            self.channels.get(channel),
+            Some(ChannelEntry::Active(a))
+                if matches!(&a.foreign_settle, Some(s) if s.epoch == a.group.epoch())
+        )
+    }
+
+    /// Whether `channel`'s epoch is IN FLUX: our own commit is pending, we are behind, OR
+    /// a passive same-epoch foreign-commit settle buffer is open (HIGH-1). A send issued
+    /// while syncing is DEFERRED ([`Self::dispatch_send`]) and the composer shows a
+    /// non-blocking indicator (the flip-only [`EngineEvent::SyncStateChanged`]).
     pub fn is_syncing(&self, channel: &ChannelId) -> bool {
-        self.has_pending_commit(channel) || self.is_behind(channel)
+        self.has_pending_commit(channel)
+            || self.is_behind(channel)
+            || self.settling_foreign(channel)
     }
 
     /// Emit [`EngineEvent::SyncStateChanged`] for `channel` ONLY when [`Self::is_syncing`]
@@ -936,6 +991,7 @@ where
             ChannelEntry::Active(Box::new(ActiveChannel {
                 group,
                 pending: None,
+                foreign_settle: None,
                 call_keys: CallKeys::new(
                     self.config.call_cipher_suite,
                     self.config.call_epoch_bits,
@@ -1005,6 +1061,7 @@ where
             ChannelEntry::Active(Box::new(ActiveChannel {
                 group,
                 pending: None,
+                foreign_settle: None,
                 call_keys: CallKeys::new(
                     self.config.call_cipher_suite,
                     self.config.call_epoch_bits,
@@ -1053,7 +1110,7 @@ where
                 Some(ChannelEntry::Active(a)) => a,
                 _ => return Err(EngineError::NotJoined(channel.clone())),
             };
-            if active.pending.is_some() {
+            if commit_blocked(active) {
                 return Err(EngineError::CommitInFlight(channel.clone()));
             }
             let (commit, welcome) = active.group.add_member(&self.signer, key_package)?;
@@ -1086,7 +1143,7 @@ where
                 Some(ChannelEntry::Active(a)) => a,
                 _ => return Err(EngineError::NotJoined(channel.clone())),
             };
-            if active.pending.is_some() {
+            if commit_blocked(active) {
                 return Err(EngineError::CommitInFlight(channel.clone()));
             }
             let commit = active.group.remove_member(&self.signer, identity)?;
@@ -1118,7 +1175,7 @@ where
                 Some(ChannelEntry::Active(a)) => a,
                 _ => return Err(EngineError::NotJoined(channel.clone())),
             };
-            if active.pending.is_some() {
+            if commit_blocked(active) {
                 return Err(EngineError::CommitInFlight(channel.clone()));
             }
             let commit = active.group.self_update(&self.signer)?;
@@ -1352,10 +1409,15 @@ where
         // converged epoch. `is_behind` is DERIVED, so once an applied commit closes the
         // gap the SAME flush re-runs this and the send goes out (still-behind => re-queue,
         // self-correcting across a multi-epoch gap).
+        // Also defer while a PASSIVE same-epoch settle buffer is open (HIGH-1, L1): we
+        // are mid-resolution at epoch E while the committers may already be at E+1, so a
+        // frame encrypted at E would be dropped by them; the resolve's
+        // `flush_pending_sends` re-encrypts the queue at the converged epoch.
         let defer = matches!(
             self.channels.get(channel),
             Some(ChannelEntry::Active(a)) if a.pending.is_some()
-        ) || self.is_behind(channel);
+        ) || self.is_behind(channel)
+            || self.settling_foreign(channel);
         if defer {
             self.pending_sends
                 .entry(channel.clone())
@@ -2131,7 +2193,7 @@ where
         let mut step = EngineStep::default();
         match decode_frame(bytes)? {
             InboundFrame::Live(mls) => {
-                self.process_live(channel, mls, now_ms, &mut step)?;
+                self.process_live(channel, mls, FrameSource::Live, now_ms, &mut step)?;
             }
             InboundFrame::Relay(msg) => match msg {
                 RelayMsg::CatchUpRequest { .. } => {
@@ -2147,7 +2209,7 @@ where
                     // app frame encrypted to it.
                     let frames = self.relay.apply_batch(msg)?;
                     for mls in frames {
-                        self.process_live(channel, mls, now_ms, &mut step)?;
+                        self.process_live(channel, mls, FrameSource::CatchUp, now_ms, &mut step)?;
                     }
                     self.relay.persist_marks(&mut self.store)?;
                 }
@@ -2161,7 +2223,8 @@ where
     }
 
     /// Explicit, host-driven tick (NO timer): finalize uncontested pending commits
-    /// past the settle window, then prune the relay buffer.
+    /// past the settle window, resolve any passive same-epoch foreign-commit settle
+    /// buffers past the passive window (HIGH-1), then prune the relay buffer.
     pub fn tick(&mut self, now_ms: u64) -> Result<EngineStep, EngineError> {
         let mut step = EngineStep::default();
         let settle = self.config.settle_window_ms;
@@ -2177,6 +2240,25 @@ where
             .collect();
         for channel in ready {
             self.finalize_pending(&channel, now_ms, &mut step)?;
+        }
+        // Resolve every PASSIVE same-epoch foreign-commit settle buffer whose window
+        // has elapsed (HIGH-1): apply only the BLAKE3 min-hash AUTHENTIC winner so we
+        // converge with the committers even if the loser was delivered first. Disjoint
+        // from the finalize sweep above (that handles OUR own pending commit).
+        let passive_window = self.config.passive_settle_window_ms;
+        let settle_ready: Vec<ChannelId> = self
+            .channels
+            .iter()
+            .filter_map(|(channel, entry)| match entry {
+                ChannelEntry::Active(a) => a.foreign_settle.as_ref().and_then(|s| {
+                    (now_ms.saturating_sub(s.opened_at_ms) >= passive_window)
+                        .then(|| channel.clone())
+                }),
+                ChannelEntry::Joining(_) => None,
+            })
+            .collect();
+        for channel in settle_ready {
+            self.resolve_passive_settle(&channel, now_ms, &mut step)?;
         }
         // Hand the relay the CURRENT roster of every active channel so commit
         // retention can hold a commit until EVERY member (even one that joined but
@@ -2308,6 +2390,7 @@ where
         &mut self,
         channel: &ChannelId,
         mls: Vec<u8>,
+        source: FrameSource,
         now_ms: u64,
         step: &mut EngineStep,
     ) -> Result<(), EngineError> {
@@ -2375,6 +2458,34 @@ where
                 Some(meta) if meta.epoch > local_epoch => LiveAction::Behind {
                     target_epoch: meta.epoch,
                 },
+                // PASSIVE same-epoch settle buffer (HIGH-1): a foreign COMMIT FOR our
+                // CURRENT epoch, arriving LIVE while we hold NO pending commit of our
+                // own, is BUFFERED — not applied — so the settle resolve can pick the
+                // BLAKE3 min-hash AUTHENTIC winner (converging with the committers)
+                // instead of whichever commit the network delivered first. Without this
+                // a relay that delivers the LOSER first strands us on a divergent E+1
+                // branch (same epoch NUMBER, so catch-up never detects it). NOT taken
+                // for: a CatchUp batch (already-resolved winners, must apply in order),
+                // a frame while our OWN commit is pending (the Conflict/resolve_epoch
+                // path below handles it), or a non-commit / stale / future frame.
+                Some(ref meta)
+                    if source == FrameSource::Live
+                        && meta.is_commit
+                        && meta.epoch == local_epoch
+                        && active.pending.is_none() =>
+                {
+                    // Clone: `mls` must stay intact for any other LiveAction arm in
+                    // phase 2 (the borrow checker can't see the arms are exclusive).
+                    buffer_foreign_commit(
+                        &mut active.foreign_settle,
+                        local_epoch,
+                        now_ms,
+                        mls.clone(),
+                    );
+                    // No-op outcome: no store write, clock tick, event, or relay observe
+                    // — the commit is not applied yet (that happens at resolve time).
+                    LiveAction::Nothing
+                }
                 _ => match active.group.process_incoming(&mls) {
                     Ok(Incoming::Application { plaintext, sender }) => {
                         LiveAction::App { plaintext, sender }
@@ -2688,21 +2799,9 @@ where
                 }
             }
             LiveAction::Applied { committer } => {
-                self.relay
-                    .observe(channel, &committer, now_ms, FrameKind::Commit, mls);
-                self.persist_group(channel)?;
-                // Epoch advanced (foreign commit applied): re-key the call plane and
-                // recompute KIDs from the new membership.
-                self.refresh_call_keys(channel, step);
-                step.events.push(EngineEvent::MembershipChanged {
-                    channel: channel.clone(),
-                });
-                // A new member may have just joined: re-announce so they learn us
-                // (deduped — only fires when the roster actually grew).
-                self.maybe_announce(channel, now_ms, step)?;
-                // The epoch advanced: flush any sends we held back while a commit
-                // was in flight, now at the new epoch.
-                self.flush_pending_sends(channel, now_ms, step)?;
+                // `mls` IS the applied commit's wire bytes. Shared with the passive
+                // settle resolve (see [`Self::apply_foreign_commit_effects`]).
+                self.apply_foreign_commit_effects(channel, committer, mls, now_ms, step)?;
             }
             LiveAction::Won {
                 commit_bytes,
@@ -2748,6 +2847,140 @@ where
                 // engine does not auto-re-originate the rolled-back INTENT, but our
                 // queued chat sends are not the intent and must not be stranded.
                 self.flush_pending_sends(channel, now_ms, step)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The shared post-apply effects for a FOREIGN membership/self-update commit that
+    /// just advanced our epoch: buffer the WINNING commit for catch-up, persist the
+    /// new group state, re-key the call plane, surface the membership change,
+    /// re-announce to a possibly-grown roster, and flush any deferred sends at the new
+    /// epoch. Used by BOTH the live [`LiveAction::Applied`] arm and the passive settle
+    /// resolve ([`Self::resolve_passive_settle`]) so the two paths cannot drift.
+    /// `commit_bytes` is the exact wire bytes of the applied (winning) commit. Does NOT
+    /// emit the sync-state flip — each caller does that at its own boundary
+    /// (`handle_inbound`'s trailing flip for the live arm; the resolve for the tick).
+    fn apply_foreign_commit_effects(
+        &mut self,
+        channel: &ChannelId,
+        committer: IdentityId,
+        commit_bytes: Vec<u8>,
+        now_ms: u64,
+        step: &mut EngineStep,
+    ) -> Result<(), EngineError> {
+        // Observe the WINNER so catch-up serves the converged commit, not a loser.
+        self.relay
+            .observe(channel, &committer, now_ms, FrameKind::Commit, commit_bytes);
+        self.persist_group(channel)?;
+        // Epoch advanced: re-key the call plane and recompute KIDs from the new roster.
+        self.refresh_call_keys(channel, step);
+        step.events.push(EngineEvent::MembershipChanged {
+            channel: channel.clone(),
+        });
+        // A new member may have just joined: re-announce so they learn us (deduped —
+        // only fires when the roster actually grew).
+        self.maybe_announce(channel, now_ms, step)?;
+        // The epoch advanced: flush any sends held back while behind / a commit pending,
+        // now at the converged epoch every peer can decrypt.
+        self.flush_pending_sends(channel, now_ms, step)?;
+        Ok(())
+    }
+
+    /// Resolve a PASSIVE peer's same-epoch foreign-commit settle buffer at window
+    /// expiry (HIGH-1), applying ONLY the BLAKE3 min-hash AUTHENTIC winner so we
+    /// converge with the committers under delivery reordering.
+    ///
+    /// - If the epoch already advanced (catch-up or any other path) while we buffered,
+    ///   the buffer is STALE — discard it (no apply, no error). The honest winner is at
+    ///   the old epoch we have already moved past (the common heal-via-catch-up race).
+    /// - Otherwise apply the winner by TRIAL IN ASCENDING-HASH ORDER: repeatedly take
+    ///   the current lowest-hash candidate ([`winner`]), try [`ChannelGroup::process_incoming`];
+    ///   the FIRST that yields [`Incoming::MembershipChanged`] is the winner (stop and
+    ///   run its effects). On ANY failure (a forged / unauthenticatable / wrong commit,
+    ///   or a non-membership result) DROP that candidate and try the next-lowest. This
+    ///   applies the lowest-hash commit that AUTHENTICATES — exactly the committers'
+    ///   `winner` over their AUTHENTIC competitor set — while naturally rejecting forged
+    ///   injections. (Feeding the raw buffer straight to `resolve_epoch` would let a
+    ///   forged low-hash commit win the tie-break and then ERROR, so the honest winner
+    ///   would never be tried.)
+    /// - If NONE apply (every buffered commit was forged / unauthenticatable, or the
+    ///   real winner was withheld), apply NOTHING and warn. SAFE: we stay at E, are
+    ///   genuinely behind the real network epoch, and the EXISTING Behind/catch-up path
+    ///   heals us when real `E+1` traffic arrives. The load-bearing safety property is:
+    ///   never apply a NON-WINNING authentic commit; applying nothing is always safe.
+    ///
+    /// RESIDUAL (the window is a liveness/safety knob, not an absolute boundary): the
+    /// "never apply a non-winning authentic commit" property holds only for competitors
+    /// that ARRIVED before the window closed. If only the LOSER is in the buffer at
+    /// expiry (the winner is still in flight), we apply the loser and the late winner is
+    /// then a stale wrong-epoch commit (dropped) → the same permanent same-epoch
+    /// divergence as HIGH-1, now gated behind "inter-arrival spread > window" rather than
+    /// "any reorder". This is reachable by ordinary LATENCY, not only suppression; it
+    /// degrades to the documented late-arrival boundary (`harmony_relay::resolver`) and
+    /// is tuned by [`EngineConfig::passive_settle_window_ms`]. Fully closing it is the
+    /// deferred same-epoch fork-detection / partition-healing work (DEFERRED.md #6).
+    ///
+    /// The buffer is cleared in every case (taken up front).
+    fn resolve_passive_settle(
+        &mut self,
+        channel: &ChannelId,
+        now_ms: u64,
+        step: &mut EngineStep,
+    ) -> Result<(), EngineError> {
+        // Take the buffer (cleared no matter which branch we take below).
+        let buffer = match self.channels.get_mut(channel) {
+            Some(ChannelEntry::Active(a)) => match a.foreign_settle.take() {
+                Some(buffer) => buffer,
+                None => return Ok(()),
+            },
+            _ => return Ok(()),
+        };
+        let current = match self.epoch(channel) {
+            Some(e) => e,
+            None => return Ok(()),
+        };
+        // Epoch advanced past the contested one while we buffered: STALE — discard.
+        if buffer.epoch != current {
+            return Ok(());
+        }
+
+        // Trial-apply in ascending hash order; the first that authenticates wins.
+        let mut remaining = buffer.commits;
+        let mut applied: Option<(IdentityId, Vec<u8>)> = None;
+        while !remaining.is_empty() {
+            let idx = match winner(&remaining) {
+                Some(i) => i,
+                None => break,
+            };
+            let candidate = remaining.swap_remove(idx);
+            let result = match self.channels.get_mut(channel) {
+                Some(ChannelEntry::Active(a)) => a.group.process_incoming(&candidate),
+                _ => return Ok(()),
+            };
+            match result {
+                Ok(Incoming::MembershipChanged { committer }) => {
+                    applied = Some((committer, candidate));
+                    break;
+                }
+                // Forged / unauthenticatable / stale / a non-membership result: drop
+                // this candidate and try the next-lowest hash.
+                Ok(_) | Err(_) => continue,
+            }
+        }
+
+        match applied {
+            Some((committer, commit_bytes)) => {
+                self.apply_foreign_commit_effects(channel, committer, commit_bytes, now_ms, step)?;
+                // The contested epoch resolved: re-evaluate the syncing flip.
+                self.emit_sync_if_changed(channel, step);
+            }
+            None => {
+                step.events.push(EngineEvent::Warning(format!(
+                    "passive settle on channel {channel:?} found no applicable commit \
+                     among the buffered same-epoch competitors (all failed \
+                     authentication); staying at epoch {current} and relying on catch-up"
+                )));
             }
         }
         Ok(())
@@ -3116,6 +3349,82 @@ where
             },
         );
         Ok(())
+    }
+}
+
+/// Whether a frame handed to [`Engine::process_live`] arrived in REAL TIME or as
+/// part of a [`RelayMsg::CatchUpBatch`] replay. HIGH-1: only a `Live` foreign commit
+/// for our CURRENT epoch is BUFFERED for the passive settle window; a `CatchUp` batch
+/// carries already-RESOLVED winners in seq order and MUST apply immediately (buffering
+/// would strand the replay — the next replayed frame is encrypted to the post-commit
+/// epoch).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FrameSource {
+    /// A real-time gossip frame ([`InboundFrame::Live`]).
+    Live,
+    /// A frame replayed from a store-and-forward catch-up batch.
+    CatchUp,
+}
+
+/// Whether a NEW local commit must be refused on this channel because the epoch is
+/// already contested: our OWN commit is pending, OR a passive same-epoch foreign-commit
+/// settle buffer is open at the CURRENT epoch (HIGH-1, item 5). Refusing keeps the
+/// single-concurrent-commit invariant — the user re-issues after the brief settle. A
+/// buffer from an already-advanced epoch (a stale leftover the next tick discards) does
+/// NOT block, so a commit at the new epoch is allowed.
+fn commit_blocked(active: &ActiveChannel) -> bool {
+    if active.pending.is_some() {
+        return true;
+    }
+    let epoch = active.group.epoch();
+    matches!(&active.foreign_settle, Some(s) if s.epoch == epoch)
+}
+
+/// Buffer one same-epoch FOREIGN commit into a PASSIVE peer's settle buffer (HIGH-1):
+/// create the buffer if absent, DEDUP byte-identical entries, and enforce the DoS cap
+/// ([`MAX_FOREIGN_SETTLE_COMMITS`]) by keeping only the LOWEST-hash commits — so a
+/// flood of high-hash forged commits can never evict the genuine low-hash winner.
+///
+/// `epoch` is the contested epoch (our current epoch). A buffer left over from a
+/// DIFFERENT (already-advanced) epoch is reset first, so we never mix epochs if a
+/// catch-up advanced us between buffering and the next live commit.
+fn buffer_foreign_commit(
+    settle: &mut Option<ForeignSettle>,
+    epoch: u64,
+    now_ms: u64,
+    commit: Vec<u8>,
+) {
+    // Reset a stale buffer from an epoch we have already moved past.
+    if matches!(settle, Some(b) if b.epoch != epoch) {
+        *settle = None;
+    }
+    let buffer = settle.get_or_insert_with(|| ForeignSettle {
+        epoch,
+        opened_at_ms: now_ms,
+        commits: Vec::new(),
+    });
+    // DEDUP byte-identical commits (a relay can re-deliver the same frame).
+    if buffer.commits.iter().any(|c| c == &commit) {
+        return;
+    }
+    if buffer.commits.len() < MAX_FOREIGN_SETTLE_COMMITS {
+        buffer.commits.push(commit);
+        return;
+    }
+    // Full: accept the newcomer ONLY if its hash is lower than the current MAX in the
+    // buffer, then evict that max. Keeps the lowest-hash set so a forged high-hash
+    // flood cannot displace the real winner. (Reuses `relay::winner`'s `CommitId`.)
+    let incoming = CommitId::of(&commit);
+    if let Some((max_idx, max_id)) = buffer
+        .commits
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (i, CommitId::of(c)))
+        .max_by_key(|(_, id)| *id)
+    {
+        if incoming < max_id {
+            buffer.commits[max_idx] = commit;
+        }
     }
 }
 

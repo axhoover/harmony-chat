@@ -11,6 +11,36 @@ pub struct EngineConfig {
     /// [`Engine::tick`] finalizes it. See the crate-level note on the settle
     /// window.
     pub settle_window_ms: u64,
+    /// How long (ms) a PASSIVE peer (one with no local pending commit) buffers
+    /// same-epoch FOREIGN commits before applying only the BLAKE3 min-hash AUTHENTIC
+    /// winner — converging with the committers instead of applying whichever commit
+    /// the network delivered first (HIGH-1; closes same-epoch divergence by delivery
+    /// reordering). See [`Engine::tick`] / the passive-settle resolve.
+    ///
+    /// Deliberately SHORT and INDEPENDENT of [`Self::settle_window_ms`] (30 s). That
+    /// window only finalizes an UNCONTESTED local commit; a committer that meets a
+    /// competitor resolves the tie-break IMMEDIATELY (the conflict arm), so it never
+    /// waits the full window. Only the passive peer must wait, and only long enough to
+    /// span the inter-arrival spread of commits broadcast at ~the same instant
+    /// (sub-second to a few seconds under gossip + relays). Convergence does not
+    /// require this to equal the committer window — the committers pin their own commit
+    /// and resolve pairwise; the passive peer only needs to observe both competitors
+    /// before it applies. Short keeps membership-change latency low on passive peers
+    /// (which apply instantly today, so this is the new latency cost). Default: 3 s.
+    ///
+    /// RESIDUAL (be honest): this closes reorder-divergence only when BOTH authentic
+    /// competitors arrive within the window. If the loser arrives first and the winner
+    /// arrives AFTER it closes, the passive peer applies the loser and the late winner
+    /// is then a stale wrong-epoch commit (dropped) — the same permanent same-epoch
+    /// divergence HIGH-1 describes, now gated behind "inter-arrival spread > window"
+    /// instead of "any reorder". That is reachable by ordinary LATENCY (a slow
+    /// relay-fallback / mobile path), NOT only by malicious suppression, so this is a
+    /// tunable per-deployment liveness/safety trade, not an absolute boundary. It
+    /// degrades to the already-documented late-arrival boundary (see
+    /// `harmony_relay::resolver` module docs); fully closing it needs same-epoch fork
+    /// detection (predecessor / transcript / tree-hash compare) = the deferred
+    /// ≥3-competitor / partition-healing work (DEFERRED.md #6), out of scope here.
+    pub passive_settle_window_ms: u64,
     /// Store-and-forward TTL backstop (ms), handed to [`Relay`].
     pub ttl_ms: u64,
     /// Whether this peer buffers & serves replays for others (it still tracks its
@@ -41,6 +71,9 @@ impl Default for EngineConfig {
         Self {
             // 30s: comfortably past a gossip round-trip without stranding intent.
             settle_window_ms: 30_000,
+            // 3s: long enough to span the inter-arrival spread of concurrent commits,
+            // short enough to keep passive membership-change latency low (see field).
+            passive_settle_window_ms: 3_000,
             ttl_ms: DEFAULT_TTL_MS,
             relay_enabled: true,
             // RFC 9605 §4.5 default suite; a per-deployment constant (see field doc).

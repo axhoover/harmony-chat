@@ -44,11 +44,13 @@ fn channel() -> ChannelId {
     ChannelId("call".to_string())
 }
 
-/// Small settle window so a single `tick` past the issue time finalizes; call-key
-/// fields keep their documented defaults (GCM-128, E=8).
+/// Small settle window so a single `tick` past the issue time finalizes; the passive
+/// foreign-commit settle window (HIGH-1) is likewise tiny so a `tick` just past a live
+/// commit delivery applies it. Call-key fields keep their documented defaults.
 fn config() -> EngineConfig {
     EngineConfig {
         settle_window_ms: 1_000,
+        passive_settle_window_ms: 1,
         ttl_ms: 60_000,
         relay_enabled: true,
         ..EngineConfig::default()
@@ -114,19 +116,17 @@ fn found_and_add(a: &mut Node, b: &mut Node, ch: &ChannelId, now: u64) {
 }
 
 /// Add a third member `c` to a 2-member channel founded by `a` (B is already in).
-/// `a` adds, ticks to finalize, the welcome goes to `c`, and `b` applies `a`'s commit
-/// so all three converge to the same epoch.
+/// `a` adds, ticks to finalize, the welcome goes to `c`, and `b` — a PASSIVE peer —
+/// buffers `a`'s add-commit and applies it on the settle tick, so all three converge to
+/// the same epoch (HIGH-1).
 fn add_third(a: &mut Node, b: &mut Node, c: &mut Node, ch: &ChannelId, now: u64) {
     let published = c.engine.publish_key_package(ch).expect("c publish kp");
     let kp = first_key_package(&published);
     let add = a.engine.add_member(ch, &kp, now).expect("add c");
-    // B sees A's add-commit live.
+    // B (passive) BUFFERS A's add-commit; the settle tick applies it.
     deliver_all(&add, b, &a.id, now);
+    b.engine.tick(now + 5_000).expect("b settle"); // B -> new epoch
     let finalized = a.engine.tick(now + 5_000).expect("tick");
-    // B applies the finalized commit too (it arrives as a live frame in finalized? No
-    // — finalize only buffers; B already applied the broadcast above). Ensure B is at
-    // the new epoch by delivering any finalize outbound (commit re-broadcast/announce).
-    deliver_all(&finalized, b, &a.id, now + 5_000);
     let welcome = first_welcome(&finalized);
     c.engine
         .join_from_welcome(ch, &welcome, now + 5_000)
@@ -338,9 +338,11 @@ fn epoch_change_rekeys_and_retains_window() {
         (local, prot.protect(epoch1, local, b"old-epoch").unwrap())
     };
 
-    // A self-updates → epoch 2; B applies A's commit; A finalizes its own.
+    // A self-updates → epoch 2; B (passive) buffers, then applies on the settle tick;
+    // A finalizes its own.
     let commit = a.engine.self_update(&ch, 2_000).expect("self_update");
     deliver_all(&commit, &mut b, &a.id, 2_100);
+    b.engine.tick(2_200).expect("b settle");
     a.engine.tick(8_000).expect("finalize");
     let epoch2 = a.engine.epoch(&ch).unwrap();
     assert_eq!(epoch2, epoch1 + 1);

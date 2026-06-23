@@ -42,11 +42,13 @@ fn channel() -> ChannelId {
     ChannelId("call".to_string())
 }
 
-/// Small settle window so a single `tick` past the issue time finalizes; call-key
-/// fields keep their documented defaults (GCM-128, E=8).
+/// Small settle window so a single `tick` past the issue time finalizes; the passive
+/// foreign-commit settle window (HIGH-1) is likewise tiny so a `tick` just past a live
+/// commit delivery applies it. Call-key fields keep their documented defaults.
 fn config() -> EngineConfig {
     EngineConfig {
         settle_window_ms: 1_000,
+        passive_settle_window_ms: 1,
         ttl_ms: 60_000,
         relay_enabled: true,
         ..EngineConfig::default()
@@ -195,9 +197,11 @@ fn foreign_commit_converges_to_identical_base_key() {
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000);
 
-    // A commits; B applies it via handle_inbound; A finalizes its own.
+    // A commits; B (passive) buffers it, then applies it on the settle tick; A
+    // finalizes its own.
     let a_commit = a.engine.self_update(&ch, 2_000).expect("a self-update");
     deliver_all(&a_commit, &mut b, &a.id, 2_100);
+    b.engine.tick(2_200).expect("b settle"); // passive: apply the buffered commit
     a.engine.tick(8_000).expect("a finalize");
 
     assert_eq!(a.engine.epoch(&ch), Some(2));

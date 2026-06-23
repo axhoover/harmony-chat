@@ -37,10 +37,14 @@ const T: Duration = Duration::from_secs(20);
 const PASSWORD: &str = "correct horse battery staple";
 
 /// Engine config with a SHORT settle window so an uncontested commit finalizes
-/// within a tick or two (the default is 30s — far too slow for a test).
+/// within a tick or two (the default is 30s — far too slow for a test). The passive
+/// foreign-commit settle window (HIGH-1) is likewise short so a PASSIVE peer applies a
+/// live foreign commit within a tick (the runner ticks every 50 ms) instead of waiting
+/// the 3s default.
 fn engine_config() -> EngineConfig {
     EngineConfig {
         settle_window_ms: 50,
+        passive_settle_window_ms: 50,
         ttl_ms: 600_000,
         relay_enabled: true,
         ..EngineConfig::default()
