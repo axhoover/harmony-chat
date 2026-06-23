@@ -317,8 +317,18 @@ classify as chat for unread + mentions and can themselves be reacted to.
       sends sit "sending…" indefinitely rather than failing. Acceptable for the staggered window; a
       timeout-to-failed is a possible follow-up.
     - **Trust.** `is_behind` derives from the inbound CLEARTEXT epoch (the same value BehindDetected /
-      catch-up already trust). A forged FUTURE epoch could stall a peer's sends — a liveness nuisance,
-      same class as the rate-limited catch-up-spam, out of the current threat model.
+      catch-up already trust), which is UNAUTHENTICATED. The engine-1 hardening (`EPOCH_BEHIND_LOOKAHEAD`,
+      bounded fold + read) rejects an OUT-OF-window value (e.g. a forged `u64::MAX`) so it can no longer
+      permanently poison the high-water. RESIDUAL (honest): an IN-window forged epoch — a single Live
+      frame on the channel's PUBLIC group id with cleartext epoch in `(current, current+16]` — still
+      passes the cheap group-id filter, takes the Behind arm without authentication, and max-folds
+      `witnessed_epoch`. Since the network never reaches that fabricated epoch, catch-up can't advance
+      `current`, so `is_behind` stays true and ALL sends defer into `pending_sends` (the "Syncing…" pill
+      sticks) from that ONE frame until `leave_channel`/restart — and it is re-triggerable. Pure
+      liveness, no integrity/confidentiality impact (a real send is still locally logged + resendable);
+      same de-scoped class as rate-limited catch-up-spam / suppression, out of the current threat model.
+      Possible fix (a later release): clear/decay `witnessed_epoch` when a catch-up cycle makes no
+      forward progress, or cap the defer duration with a timeout-to-failed.
     Still not covered (no per-message acks — item 4): a foreign concurrent commit can still race a
     third party's best-effort gossip send; manual resend is the recovery path.
 35. **Leaving a channel is LOCAL — it doesn't notify other members (the "ghost leaf").**
@@ -892,3 +902,15 @@ classify as chat for unread + mentions and can themselves be reacted to.
      correctly). Fix: make the served window BYTE-bounded to the carrier (chunk catch-up replies under the
      gossip frame cap) so incremental catch-up always makes progress. A catch-up LIVENESS item, not a
      security one.
+
+104. **Attestation binding cross-erase is LATENT until the datagram rail (sweep audit #1 L1).** The shared
+     `VerifiedBindings` store (`crates/attestation/src/bindings.rs`) plus `forget_endpoint`
+     (`transport/src/iroh.rs`) can, in principle, cross-erase a different live connection's binding —
+     `record` has a conflict guard and keeps a clean bijection on rotation, so the store itself is sound,
+     but the per-endpoint `forget` is not scoped to the owning connection. NO live impact TODAY: the
+     consumers `identity_for`/`endpoint_for` are TEST-ONLY; the live media path tags each frame from its
+     OWN per-connection handshake result, never from a shared lookup. It bites only once the deferred
+     direct/datagram message-plane rail consumes `identity_for`. Fix when that rail lands: record only
+     after `verified == expected`, and scope `forget` to the owning connection (ref-count or separate
+     in/out maps). Tracked here (rather than only in the `18d1945` commit body) so the sweep's
+     "fixed-or-deferred-with-an-entry" bar holds.
