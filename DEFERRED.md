@@ -870,3 +870,25 @@ classify as chat for unread + mentions and can themselves be reacted to.
      self-reaping, but non-trivial at scale). Deferred fix: a bounded semaphore over in-flight unattested
      handshakes and/or a tighter prod timeout. (The per-handshake timeout is the contained mitigation; the
      count cap is the further hardening.)
+
+102. **SFrame per-epoch protector maps are not reclaimed (slow leak — sweep audit #4 Low-3).** The send
+     counter map (`enc_ctr`) and receive anti-replay windows (`recv_windows`) in
+     `media-sframe/src/protector.rs`, plus the base-key map in `media-keys`' `MlsBaseKeyProvider`, grow by
+     one entry per `(epoch, kid)` and are never pruned — a slow leak over a long-lived channel with many
+     epoch advances (membership changes / self-updates), not per-frame. DEFERRED from the #5a lows batch
+     because the clean fix crosses the one-way `media-keys`→`media-sframe` bridge (a `prune_below(epoch)`
+     on the provider + protector, called on epoch advance, keeping a bounded recent-epoch window). Safe to
+     prune superseded epochs: the engine refuses to send under a superseded epoch (nonce-safety passive
+     half) and a revived epoch gets a fresh `base_key`, so a pruned old-epoch counter is never needed
+     again; keep a generous window so late-but-valid reordered frames still find their replay window.
+
+103. **Catch-up reply carrier chunking (sweep audit #5a residual R1).** `Relay::handle_request` now caps a
+     served `CatchUpBatch` at `MAX_CATCH_UP_BATCH_FRAMES` (8192) and serves the oldest `>since` window
+     first, so a far-behind peer advances incrementally over repeated requests (and `apply_batch` rejects
+     an over-cap inbound batch). BUT the cap is FRAME-COUNT, not BYTE-bounded, while catch-up replies ride
+     the ~4 KiB gossip overlay with no sub-4 KiB chunking — so a served window whose frames sum past the
+     carrier limit still can't be delivered in one message, and a far-behind peer on a busy channel could
+     stall. Pre-existing (predates + is orthogonal to the #5a frame caps; the relay-layer window advances
+     correctly). Fix: make the served window BYTE-bounded to the carrier (chunk catch-up replies under the
+     gossip frame cap) so incremental catch-up always makes progress. A catch-up LIVENESS item, not a
+     security one.

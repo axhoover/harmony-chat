@@ -172,6 +172,13 @@ impl<K: BaseKeyProvider> SframeProtector<K> {
     }
 
     /// Take and post-increment the send counter for `(epoch, kid)`.
+    ///
+    /// Fails CLOSED at exhaustion: at `u64::MAX` the next counter would wrap to 0,
+    /// reusing CTR 0 under the same `base_key` (a catastrophic GCM nonce reuse). A
+    /// `checked_add` returns [`SframeError::CounterExhausted`] instead of wrapping,
+    /// and — because `?` short-circuits before the assignment — the slot is left at
+    /// `u64::MAX`, a clean never-reused high-water (the unreachable last value is
+    /// sacrificed). The caller must re-key / advance the epoch to keep sending.
     fn next_ctr(&self, epoch: u64, kid: u64) -> Result<u64, SframeError> {
         let mut guard = self
             .enc_ctr
@@ -179,7 +186,7 @@ impl<K: BaseKeyProvider> SframeProtector<K> {
             .map_err(|_| SframeError::CounterLockPoisoned)?;
         let slot = guard.entry((epoch, kid)).or_insert(0);
         let ctr = *slot;
-        *slot = slot.wrapping_add(1);
+        *slot = slot.checked_add(1).ok_or(SframeError::CounterExhausted)?;
         Ok(ctr)
     }
 

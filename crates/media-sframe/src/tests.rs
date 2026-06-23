@@ -317,6 +317,49 @@ fn seed_ctr_is_monotonic_and_current_ctr_tracks_protect() {
     assert_eq!(p.current_ctr(0, Kid(7)), 1001);
 }
 
+// 7b. Fail CLOSED on send-counter exhaustion (SFrame Low-1): a `(epoch, kid)` send
+//     counter seeded to u64::MAX returns CounterExhausted (mapped to
+//     ProtectError::Other on the trait surface) and emits NO frame at CTR 0 — the
+//     counter does not wrap, so a `(key, nonce)` reuse is impossible. A FRESH
+//     `(epoch, kid)` is unaffected and still seals from 0.
+#[test]
+fn protector_fails_closed_on_send_counter_exhaustion() {
+    let base = unhex("000102030405060708090a0b0c0d0e0f");
+    let mut keys = InMemoryBaseKeys::new();
+    keys.insert(0, Kid(7), base.clone());
+    let p = SframeProtector::new(CipherSuite::Aes128GcmSha256Tag128, keys);
+
+    // Drive (epoch 0, kid 7) to the last possible counter value.
+    p.seed_ctr(0, Kid(7), u64::MAX);
+    assert_eq!(p.current_ctr(0, Kid(7)), u64::MAX);
+
+    // The next seal/protect would wrap to 0 — it fails CLOSED instead.
+    assert_eq!(p.seal(0, 7, b"boom"), Err(SframeError::CounterExhausted));
+    assert!(
+        matches!(p.protect(0, Kid(7), b"boom"), Err(ProtectError::Other(_))),
+        "the trait surface maps exhaustion to a clean send-failure, never a reuse"
+    );
+
+    // Crucially, the counter did NOT wrap: it is still u64::MAX, so CTR 0 is never
+    // re-emitted under this base_key.
+    assert_eq!(
+        p.current_ctr(0, Kid(7)),
+        u64::MAX,
+        "no wrap to 0 — the exhausted slot stays a monotonic high-water"
+    );
+
+    // A different (epoch, kid) is independent and seals from 0 normally.
+    let mut fresh = InMemoryBaseKeys::new();
+    fresh.insert(1, Kid(7), base);
+    let p2 = SframeProtector::new(CipherSuite::Aes128GcmSha256Tag128, fresh);
+    let c = p2.seal(1, 7, b"ok").unwrap();
+    assert_eq!(
+        decode_header(&c).unwrap().1,
+        0,
+        "a fresh (epoch, kid) still seals from CTR 0"
+    );
+}
+
 // 8. Binding: sender_kid != header_kid -> KidMismatch BEFORE key lookup; matching
 //    kid but absent base_key -> MissingBaseKey. (Trait surface maps to ProtectError.)
 #[test]

@@ -17,7 +17,10 @@
 use std::collections::HashMap;
 
 use harmony_core_types::{ChannelId, IdentityId};
-use harmony_relay::{BufferedFrame, FrameKind, Relay, RelayMsg, DEFAULT_TTL_MS};
+use harmony_relay::{
+    BufferedFrame, FrameKind, Relay, RelayMsg, StoreForwardError,
+    DEFAULT_MAX_BUFFERED_BYTES_PER_CHANNEL, DEFAULT_TTL_MS, MAX_CATCH_UP_BATCH_FRAMES,
+};
 use harmony_store::RedbStore;
 
 fn channel() -> ChannelId {
@@ -526,4 +529,250 @@ fn forget_channel_drops_only_that_channel() {
     // Idempotent: forgetting an already-forgotten (or never-seen) channel is fine.
     server.forget_channel(&x);
     server.forget_channel(&ChannelId("never".to_string()));
+}
+
+// === LOW-1: per-channel buffer memory cap (mem-DoS backstop) ===
+
+// 8. The cap defaults to 64 MiB and is per-client-settable; the running byte
+//    counter tracks pushes accurately while under the cap.
+#[test]
+fn buffer_byte_cap_defaults_and_counter_tracks_pushes() {
+    assert_eq!(DEFAULT_MAX_BUFFERED_BYTES_PER_CHANNEL, 64 * 1024 * 1024);
+    assert_eq!(
+        Relay::new().max_buffered_bytes(),
+        DEFAULT_MAX_BUFFERED_BYTES_PER_CHANNEL
+    );
+
+    let ch = channel();
+    let a = IdentityId([1; 32]);
+    let mut relay = Relay::new();
+    relay.set_max_buffered_bytes(1_000); // generous; not tripped here
+    assert_eq!(relay.max_buffered_bytes(), 1_000);
+
+    relay.observe(&ch, &a, 0, FrameKind::App, vec![0u8; 10]);
+    relay.observe(&ch, &a, 0, FrameKind::App, vec![0u8; 20]);
+    assert_eq!(
+        relay.buffered_bytes(&ch),
+        30,
+        "the byte counter sums buffered frame lengths"
+    );
+}
+
+// 9. Over the cap, observe evicts OLDEST-first and prefers application frames over
+//    commits: a recent frame and an unacked commit survive while the oldest app
+//    frames are dropped, and the byte counter stays accurate.
+#[test]
+fn observe_evicts_oldest_app_frames_before_commits_over_the_cap() {
+    let ch = channel();
+    let a = IdentityId([1; 32]);
+    let mut relay = Relay::new();
+    relay.set_max_buffered_bytes(30); // holds ~3 ten-byte frames
+
+    relay.observe(&ch, &a, 0, FrameKind::Commit, vec![1u8; 10]); // seq 1, COMMIT
+    relay.observe(&ch, &a, 0, FrameKind::App, vec![2u8; 10]); // seq 2, app
+    relay.observe(&ch, &a, 0, FrameKind::App, vec![3u8; 10]); // seq 3, app
+    assert_eq!(relay.buffered_bytes(&ch), 30, "at cap, nothing evicted yet");
+
+    // One more app frame pushes to 40 > 30 -> evict the OLDEST app (seq 2), NOT the
+    // older commit (seq 1). Buffer holds seq 1 (commit), 3, 4 = 30 bytes.
+    relay.observe(&ch, &a, 0, FrameKind::App, vec![4u8; 10]); // seq 4, app
+    assert_eq!(
+        relay.buffered_bytes(&ch),
+        30,
+        "counter exact after eviction"
+    );
+    let batch = relay
+        .handle_request(&RelayMsg::CatchUpRequest {
+            channel: ch.clone(),
+            since: 0,
+        })
+        .expect("serve");
+    assert_eq!(
+        batch_seqs(&batch),
+        vec![1, 3, 4],
+        "oldest app frame (seq 2) evicted; the commit (seq 1) and recent frames survive"
+    );
+
+    // Shrink the cap so only ONE 10-byte frame fits, then add an app frame: ALL
+    // apps are evicted before the commit is even considered, so the commit (seq 1)
+    // is the sole survivor — app-before-commit priority at the extreme.
+    relay.set_max_buffered_bytes(10);
+    relay.observe(&ch, &a, 0, FrameKind::App, vec![5u8; 10]); // seq 5, app
+    let after = relay
+        .handle_request(&RelayMsg::CatchUpRequest {
+            channel: ch.clone(),
+            since: 0,
+        })
+        .expect("serve");
+    assert_eq!(
+        batch_seqs(&after),
+        vec![1],
+        "every app frame is evicted before the commit; the commit survives"
+    );
+    assert_eq!(relay.buffered_bytes(&ch), 10);
+
+    // Now exercise the LAST-RESORT commit eviction: a cap below a single frame's
+    // size means even the lone commit must go once no app frame remains.
+    relay.set_max_buffered_bytes(5);
+    relay.observe(&ch, &a, 0, FrameKind::App, vec![6u8; 10]); // seq 6, app
+    let empty = relay
+        .handle_request(&RelayMsg::CatchUpRequest {
+            channel: ch.clone(),
+            since: 0,
+        })
+        .expect("serve");
+    assert!(
+        batch_seqs(&empty).is_empty(),
+        "apps go first, then the commit is evicted as the last resort over a tiny cap"
+    );
+    assert_eq!(relay.buffered_bytes(&ch), 0, "byte counter exact at empty");
+
+    // next_seq is untouched by all that eviction: the next observed frame is seq 7.
+    let seq7 = relay.observe(&ch, &a, 0, FrameKind::App, vec![7u8; 10]);
+    assert_eq!(seq7, 7, "eviction never disturbs the seq counter");
+}
+
+// 10. prune keeps the byte counter accurate: after frames are reaped, the counter
+//     reflects only the survivors.
+#[test]
+fn prune_keeps_the_byte_counter_accurate() {
+    let ch = channel();
+    let a = IdentityId([1; 32]);
+    let b = IdentityId([2; 32]);
+    let mut relay = Relay::new();
+
+    relay.observe(&ch, &a, 0, FrameKind::App, vec![0u8; 10]); // seq 1, acked A=1
+    relay.observe(&ch, &b, 0, FrameKind::App, vec![0u8; 10]); // seq 2, acked B=2
+    relay.observe(&ch, &a, 0, FrameKind::App, vec![0u8; 10]); // seq 3, acked A=3
+    assert_eq!(relay.buffered_bytes(&ch), 30);
+
+    // Ack threshold = min(A=3, B=2) = 2, so seq 1 and 2 drop, seq 3 survives.
+    let dropped = relay.prune(1_000, &no_rosters());
+    assert_eq!(dropped, 2);
+    assert_eq!(
+        relay.buffered_bytes(&ch),
+        10,
+        "counter reflects only the surviving frame after prune"
+    );
+}
+
+// === LOW-2: catch-up batch length cap (attacker-controlled work) ===
+
+// 11. An over-cap inbound batch is REJECTED (BatchTooLarge) and applies NOTHING —
+//     the local mark is unchanged (no truncation, which would corrupt the mark).
+#[test]
+fn apply_batch_rejects_an_oversized_batch_and_leaves_the_mark_unchanged() {
+    let ch = channel();
+    let mut client = Relay::new();
+
+    // Seed the mark to 5 so we can prove rejection does not move it.
+    client
+        .apply_batch(RelayMsg::CatchUpBatch {
+            channel: ch.clone(),
+            frames: vec![BufferedFrame {
+                seq: 5,
+                bytes: vec![5],
+            }],
+        })
+        .expect("seed mark");
+    assert!(matches!(
+        client.make_catch_up_request(&ch),
+        RelayMsg::CatchUpRequest { since: 5, .. }
+    ));
+
+    // One frame past the cap is rejected before any sort/allocation.
+    let oversized: Vec<BufferedFrame> = (1..=(MAX_CATCH_UP_BATCH_FRAMES as u64 + 1))
+        .map(|seq| BufferedFrame {
+            seq,
+            bytes: Vec::new(),
+        })
+        .collect();
+    let err = client
+        .apply_batch(RelayMsg::CatchUpBatch {
+            channel: ch.clone(),
+            frames: oversized,
+        })
+        .expect_err("over-cap batch must be rejected");
+    assert!(matches!(
+        err,
+        StoreForwardError::BatchTooLarge {
+            frames,
+            max
+        } if frames == MAX_CATCH_UP_BATCH_FRAMES + 1 && max == MAX_CATCH_UP_BATCH_FRAMES
+    ));
+    assert!(
+        matches!(
+            client.make_catch_up_request(&ch),
+            RelayMsg::CatchUpRequest { since: 5, .. }
+        ),
+        "a rejected batch leaves the high-water mark unchanged"
+    );
+}
+
+// 12. A batch exactly AT the cap still applies, in seq order.
+#[test]
+fn apply_batch_at_the_cap_still_applies_in_order() {
+    let ch = channel();
+    let mut client = Relay::new();
+    let frames: Vec<BufferedFrame> = (1..=(MAX_CATCH_UP_BATCH_FRAMES as u64))
+        .map(|seq| BufferedFrame {
+            seq,
+            bytes: vec![(seq & 0xff) as u8],
+        })
+        .collect();
+    let got = client
+        .apply_batch(RelayMsg::CatchUpBatch {
+            channel: ch.clone(),
+            frames,
+        })
+        .expect("at-cap batch applies");
+    assert_eq!(got.len(), MAX_CATCH_UP_BATCH_FRAMES);
+    assert_eq!(got.first(), Some(&vec![1u8]), "applied in seq order");
+}
+
+// 13. The SERVED batch is also capped: a far-behind requester catches up
+//     incrementally over repeated requests rather than in one oversized message.
+#[test]
+fn handle_request_caps_the_served_batch_and_requester_catches_up_incrementally() {
+    let ch = channel();
+    let a = IdentityId([1; 32]);
+    let mut server = Relay::new();
+    let total = MAX_CATCH_UP_BATCH_FRAMES + 10;
+    for i in 0..total {
+        server.observe(&ch, &a, 0, FrameKind::App, vec![(i & 0xff) as u8]);
+    }
+
+    let mut client = Relay::new();
+
+    // First pull: exactly the cap, the OLDEST window first.
+    let batch1 = catch_up_batch(&server, &client, &ch);
+    assert_eq!(
+        batch_seqs(&batch1).len(),
+        MAX_CATCH_UP_BATCH_FRAMES,
+        "first served batch is capped"
+    );
+    assert_eq!(
+        batch_seqs(&batch1).first().copied(),
+        Some(1),
+        "oldest window served first"
+    );
+    let applied1 = client.apply_batch(batch1).expect("apply first window");
+    assert_eq!(applied1.len(), MAX_CATCH_UP_BATCH_FRAMES);
+
+    // Second pull: the remaining tail, since the mark advanced past the cap.
+    let batch2 = catch_up_batch(&server, &client, &ch);
+    assert_eq!(batch_seqs(&batch2).len(), 10, "remaining tail served next");
+    let applied2 = client.apply_batch(batch2).expect("apply tail");
+    assert_eq!(applied2.len(), 10);
+
+    // Third pull: caught up, nothing left.
+    let batch3 = catch_up_batch(&server, &client, &ch);
+    assert!(batch_seqs(&batch3).is_empty(), "fully caught up");
+}
+
+/// Issue `client`'s request against `server` and return the raw batch (without
+/// applying), so a test can inspect the served window before applying it.
+fn catch_up_batch(server: &Relay, client: &Relay, channel: &ChannelId) -> RelayMsg {
+    let req = client.make_catch_up_request(channel);
+    server.handle_request(&req).expect("serve catch-up")
 }

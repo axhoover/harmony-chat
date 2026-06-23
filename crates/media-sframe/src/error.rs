@@ -32,6 +32,14 @@ pub enum SframeError {
     /// The encryptor's CTR-state mutex was poisoned by a panicking thread.
     #[error("sframe encryption counter lock poisoned")]
     CounterLockPoisoned,
+    /// The send-side AES-CTR counter for an `(epoch, kid)` reached `u64::MAX` and
+    /// the next frame would wrap it to 0 — reusing CTR 0 under the same `base_key`,
+    /// a catastrophic GCM `(key, nonce)` reuse. Fails CLOSED instead of wrapping:
+    /// the caller must re-key (advance the MLS epoch) to keep sending. The last
+    /// value is sacrificed so the slot stays a clean monotonic high-water that is
+    /// never reused. Astronomically unreachable (~2^64 frames), but never allowed.
+    #[error("sframe send counter exhausted for the epoch/kid (re-key required)")]
+    CounterExhausted,
     /// The frame's `(kid, ctr)` was already accepted, or fell below the per-KID
     /// sliding anti-replay window. Checked only AFTER the AEAD authenticates, so a
     /// forged/corrupt frame can never advance or poison the window.

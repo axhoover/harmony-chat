@@ -76,6 +76,24 @@ const MS_PER_DAY: u64 = 24 * 60 * 60 * 1000;
 /// [`Relay::set_ttl_ms`]).
 pub const DEFAULT_TTL_MS: u64 = 3 * MS_PER_DAY;
 
+/// Default per-channel store-and-forward buffer cap: 64 MiB (per-client-settable
+/// via [`Relay::set_max_buffered_bytes`]). A generous memory backstop ABOVE the
+/// TTL — normal traffic never reaches it. When a channel's buffered bytes exceed
+/// it, [`Relay::observe`] evicts OLDEST-first, preferring best-effort application
+/// frames over commits (see [`Relay::observe`]). A peer offline beyond the cap's
+/// reach re-syncs the same way it would past TTL expiry: a fresh join once it has
+/// fallen too far behind.
+pub const DEFAULT_MAX_BUFFERED_BYTES_PER_CHANNEL: usize = 64 * 1024 * 1024;
+
+/// Hard cap on the number of frames in a single catch-up batch, applied on BOTH
+/// the serve side ([`Relay::handle_request`] never emits more than this) and the
+/// apply side ([`Relay::apply_batch`] rejects a larger batch). Catch-up batches
+/// are a channel's missed history; a few thousand frames is generous. A far-behind
+/// peer catches up incrementally over repeated requests rather than in one
+/// oversized message — bounding both the served allocation and the attacker-
+/// controlled work an inbound batch can force.
+pub const MAX_CATCH_UP_BATCH_FRAMES: usize = 8192;
+
 /// Errors from the store-and-forward layer.
 ///
 /// Distinct from the resolver's `RelayError` — these only cover
@@ -90,6 +108,18 @@ pub enum StoreForwardError {
     /// [`RelayMsg::CatchUpBatch`].
     #[error("expected a CatchUpBatch")]
     NotABatch,
+    /// [`Relay::apply_batch`] was handed a batch with more than
+    /// [`MAX_CATCH_UP_BATCH_FRAMES`] frames — a malicious/oversized batch. Rejected
+    /// (never truncated, which would skip real history and corrupt the seq mark)
+    /// before any sort/allocation; nothing is applied and the local mark is
+    /// unchanged.
+    #[error("catch-up batch too large: {frames} frames exceeds the cap of {max}")]
+    BatchTooLarge {
+        /// The oversized batch's frame count.
+        frames: usize,
+        /// The enforced cap ([`MAX_CATCH_UP_BATCH_FRAMES`]).
+        max: usize,
+    },
     /// Persisting or loading catch-up marks via [`RelayMarkStore`] failed.
     #[error("relay mark persistence failed")]
     Store(#[from] StoreError),
@@ -120,11 +150,36 @@ struct Entry {
 }
 
 /// A channel's ordered buffer plus its seq counter. `entries` is append-only in
-/// observe order, so it is naturally sorted ascending by `seq`.
+/// observe order, so it is naturally sorted ascending by `seq`. `buffered_bytes`
+/// is the running sum of `entries`' frame byte lengths — maintained on push and
+/// eviction so the per-channel memory cap (see [`Relay::observe`]) can be enforced
+/// without re-summing every frame.
 #[derive(Default)]
 struct ChannelBuffer {
     next_seq: u64,
+    buffered_bytes: usize,
     entries: Vec<Entry>,
+}
+
+/// Evict OLDEST-first from `buf` until its buffered bytes are within `cap`. The
+/// buffer is a generous memory backstop above the TTL, so to MINIMIZE catch-up
+/// damage when it does trip, evict the oldest best-effort application frame first;
+/// only evict the oldest commit when no application frame remains AND we are still
+/// over cap (a pathological case). `entries` stays seq-ordered (oldest at the
+/// front) and `buffered_bytes` stays exact; `next_seq` / ack marks are untouched —
+/// only the buffer and its byte counter shrink.
+fn evict_over_cap(buf: &mut ChannelBuffer, cap: usize) {
+    while buf.buffered_bytes > cap && !buf.entries.is_empty() {
+        // The oldest App frame (lowest index, since entries are seq-ascending);
+        // failing that, index 0 — the oldest entry overall, necessarily a commit.
+        let idx = buf
+            .entries
+            .iter()
+            .position(|e| e.kind == FrameKind::App)
+            .unwrap_or(0);
+        let removed = buf.entries.remove(idx);
+        buf.buffered_bytes = buf.buffered_bytes.saturating_sub(removed.bytes.len());
+    }
 }
 
 /// A node's store-and-forward state: per-channel buffers, per-(member, channel)
@@ -142,6 +197,9 @@ pub struct Relay {
     enabled: bool,
     /// TTL backstop in milliseconds (see [`Relay::prune`]).
     ttl_ms: u64,
+    /// Per-channel buffered-bytes cap (memory backstop above the TTL); defaults to
+    /// [`DEFAULT_MAX_BUFFERED_BYTES_PER_CHANNEL`]. See [`Relay::observe`].
+    max_buffered_bytes: usize,
     /// Per-channel ordered frame buffers (memory-only).
     channels: HashMap<ChannelId, ChannelBuffer>,
     /// Per channel, the highest seq each known member has originated (their
@@ -169,6 +227,7 @@ impl Relay {
         Self {
             enabled,
             ttl_ms,
+            max_buffered_bytes: DEFAULT_MAX_BUFFERED_BYTES_PER_CHANNEL,
             channels: HashMap::new(),
             acked: HashMap::new(),
             local_mark: HashMap::new(),
@@ -195,6 +254,28 @@ impl Relay {
         self.ttl_ms = ttl_ms;
     }
 
+    /// The per-channel buffered-bytes cap (memory backstop above the TTL).
+    pub fn max_buffered_bytes(&self) -> usize {
+        self.max_buffered_bytes
+    }
+
+    /// Set the per-channel buffered-bytes cap. Defaults to
+    /// [`DEFAULT_MAX_BUFFERED_BYTES_PER_CHANNEL`]; a low-memory client may shrink
+    /// it. The cap is a backstop ABOVE the TTL — shrinking it only changes when the
+    /// oldest-first eviction in [`Relay::observe`] begins.
+    pub fn set_max_buffered_bytes(&mut self, max: usize) {
+        self.max_buffered_bytes = max;
+    }
+
+    /// This node's currently-buffered byte total for `channel` (0 if unbuffered or
+    /// unknown). Introspection for the memory cap; the buffer itself is opaque.
+    pub fn buffered_bytes(&self, channel: &ChannelId) -> usize {
+        self.channels
+            .get(channel)
+            .map(|buf| buf.buffered_bytes)
+            .unwrap_or(0)
+    }
+
     /// Buffer a live frame, assign it the channel's next seq, and advance the
     /// originating member's implicit-ack mark. Returns the assigned seq.
     ///
@@ -211,6 +292,15 @@ impl Relay {
     /// `kind` tags the frame as a commit or an application frame so [`Relay::prune`]
     /// can apply the right retention rule. The caller (engine) already knows which
     /// it is from processing it; the relay never parses MLS to find out.
+    ///
+    /// After buffering, the per-channel memory cap
+    /// ([`Relay::set_max_buffered_bytes`], default
+    /// [`DEFAULT_MAX_BUFFERED_BYTES_PER_CHANNEL`]) is enforced by evicting
+    /// OLDEST-first — preferring best-effort application frames over commits (see
+    /// [`evict_over_cap`]). This is a backstop ABOVE the TTL: normal traffic never
+    /// reaches it, and hitting it can drop the very-oldest frames (a peer offline
+    /// beyond the cap re-syncs via a fresh join, as it would past TTL expiry). The
+    /// seq counter and ack bookkeeping are untouched — only `entries` shrinks.
     pub fn observe(
         &mut self,
         channel: &ChannelId,
@@ -219,16 +309,19 @@ impl Relay {
         kind: FrameKind,
         bytes: Vec<u8>,
     ) -> u64 {
+        let cap = self.max_buffered_bytes;
         let buf = self.channels.entry(channel.clone()).or_default();
         buf.next_seq += 1;
         let seq = buf.next_seq;
         if self.enabled {
+            buf.buffered_bytes = buf.buffered_bytes.saturating_add(bytes.len());
             buf.entries.push(Entry {
                 seq,
                 buffered_at_ms: now_ms,
                 kind,
                 bytes,
             });
+            evict_over_cap(buf, cap);
         }
         // Implicit ack: this member proved it had the channel up to its own known
         // point, so advance its acked mark. seq is monotonic, so this only grows.
@@ -252,7 +345,14 @@ impl Relay {
     }
 
     /// Answer a [`RelayMsg::CatchUpRequest`] with a [`RelayMsg::CatchUpBatch`] of
-    /// every buffered frame with `seq > since`, in seq order.
+    /// the buffered frames with `seq > since`, in seq order, capped at
+    /// [`MAX_CATCH_UP_BATCH_FRAMES`].
+    ///
+    /// The cap serves the OLDEST `seq > since` window first (entries are
+    /// seq-ascending, so a simple `take`); a far-behind peer advances its mark and
+    /// re-requests for the next window, catching up incrementally rather than in one
+    /// oversized message. This bounds the served allocation symmetrically with the
+    /// apply-side guard in [`Relay::apply_batch`].
     ///
     /// Returns an EMPTY batch (not an error) when `relay_enabled == false`: an
     /// opted-out peer is reachable but serves no history. Errors only if handed a
@@ -269,6 +369,7 @@ impl Relay {
                     buf.entries
                         .iter()
                         .filter(|e| e.seq > since)
+                        .take(MAX_CATCH_UP_BATCH_FRAMES)
                         .map(|e| BufferedFrame {
                             seq: e.seq,
                             bytes: e.bytes.clone(),
@@ -293,11 +394,27 @@ impl Relay {
     /// the mark still advances to the highest seq seen. Persist the new mark with
     /// [`Relay::persist_marks`] when convenient; losing that flush only re-fetches
     /// already-applied frames later, which is harmless.
+    ///
+    /// A batch with more than [`MAX_CATCH_UP_BATCH_FRAMES`] frames is REJECTED with
+    /// [`StoreForwardError::BatchTooLarge`] BEFORE any sort/allocation, so a
+    /// malicious peer cannot force unbounded work. Rejection applies nothing and
+    /// leaves the local mark unchanged (truncating would skip real history and
+    /// corrupt the mark); a far-behind peer catches up over repeated requests.
     pub fn apply_batch(&mut self, batch: RelayMsg) -> Result<Vec<Vec<u8>>, StoreForwardError> {
         let (channel, mut frames) = match batch {
             RelayMsg::CatchUpBatch { channel, frames } => (channel, frames),
             RelayMsg::CatchUpRequest { .. } => return Err(StoreForwardError::NotABatch),
         };
+        // Reject an oversized batch before sorting or pre-sizing the output Vec:
+        // the per-frame loop (and the engine's downstream `process_live` over every
+        // frame) is the attacker-controlled work this guards. Reject, never
+        // truncate — a truncated batch would skip real history and corrupt the mark.
+        if frames.len() > MAX_CATCH_UP_BATCH_FRAMES {
+            return Err(StoreForwardError::BatchTooLarge {
+                frames: frames.len(),
+                max: MAX_CATCH_UP_BATCH_FRAMES,
+            });
+        }
         // The buffering peer already sends in order, but never trust ordering off
         // the wire: replay order is the invariant this whole layer protects.
         frames.sort_by_key(|f| f.seq);
@@ -365,6 +482,9 @@ impl Relay {
                 let expired = now_ms.saturating_sub(e.buffered_at_ms) > ttl_ms;
                 !(acked_by_all || expired)
             });
+            // Keep the byte counter exact alongside the prune (mirrors the running
+            // total maintained on push/eviction in `observe`).
+            buf.buffered_bytes = buf.entries.iter().map(|e| e.bytes.len()).sum();
             dropped += before - buf.entries.len();
         }
         dropped
