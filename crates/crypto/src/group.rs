@@ -73,7 +73,7 @@ pub enum Incoming {
 /// catch-up) from a genuinely STALE one (epoch behind ours -> drop) BEFORE it
 /// commits to a full [`ChannelGroup::process_incoming`], so a peer stranded on an
 /// old epoch can recover instead of silently dropping every undecryptable frame.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FrameMeta {
     /// The frame's sender epoch (the group epoch it was produced at). For a commit
     /// this is the epoch it advances FROM (apply it at this epoch -> epoch + 1).
@@ -81,6 +81,12 @@ pub struct FrameMeta {
     /// Whether this frame is a handshake Commit (advances the epoch) rather than
     /// an application message or a bare proposal.
     pub is_commit: bool,
+    /// The frame's MLS group id, read from the cleartext framing header (RFC 9420
+    /// §6) WITHOUT authenticating it. The engine gates epoch trust on this equalling
+    /// the channel's own group id ([`ChannelGroup::group_id`]): a frame for a
+    /// different — or entirely fabricated — group (e.g. an injected `epoch = u64::MAX`
+    /// from a non-member) MUST NOT affect "am I behind?" / catch-up. SECURITY (engine-1).
+    pub group_id: Vec<u8>,
 }
 
 /// Read an inbound frame's [`FrameMeta`] (epoch + commit-ness) from its cleartext
@@ -98,6 +104,7 @@ pub fn frame_meta(frame: &[u8]) -> Result<FrameMeta, CryptoError> {
     Ok(FrameMeta {
         epoch: protocol.epoch().as_u64(),
         is_commit: matches!(protocol.content_type(), ContentType::Commit),
+        group_id: protocol.group_id().as_slice().to_vec(),
     })
 }
 
@@ -231,6 +238,56 @@ impl ChannelGroup {
     /// members are in lock-step.
     pub fn epoch(&self) -> u64 {
         self.group.epoch().as_u64()
+    }
+
+    /// This channel's MLS group id as raw bytes (RFC 9420 §6). The engine compares an
+    /// inbound frame's cleartext group id ([`FrameMeta::group_id`]) against this to
+    /// reject a frame aimed at a different (or fabricated) group BEFORE trusting its
+    /// cleartext epoch — closing the unauthenticated-epoch poisoning gap (engine-1).
+    pub fn group_id(&self) -> &[u8] {
+        self.group.group_id().as_slice()
+    }
+
+    /// TEST-ONLY (`#[doc(hidden)]`): produce a Commit that SEATS a leaf whose
+    /// BasicCredential identity != its leaf signature key — an impersonating leaf the
+    /// add-time #1 binding gate would normally refuse — WITHOUT advancing our own
+    /// epoch. Simulates a modified/malicious client that bypassed its own gate and
+    /// broadcasts the spoofed commit; an honest peer processing it MUST reject it with
+    /// [`CryptoError::LeafIdentityMismatch`] (see [`verify_staged_commit_bindings`]).
+    /// We stage the add to capture the broadcastable commit bytes, then immediately
+    /// CLEAR the pending commit so OUR state stays at the base epoch. Mirrors the
+    /// `#[doc(hidden)]` test-helper convention used by `harmony-engine`; production
+    /// code never calls it.
+    #[doc(hidden)]
+    pub fn spoofed_add_commit_for_test(
+        &mut self,
+        signer: &SignatureKeyPair,
+    ) -> Result<Vec<u8>, CryptoError> {
+        // A fresh attacker key signs a leaf whose credential names a DIFFERENT
+        // (victim) identity: a well-formed but impersonating leaf.
+        let attacker =
+            SignatureKeyPair::new(CIPHERSUITE.signature_algorithm()).map_err(CryptoError::mls)?;
+        let victim = IdentityId([0x77; 32]);
+        let kp_spoof = PendingMember::new(&self.channel).publish_key_package(&attacker, &victim)?;
+        let key_package = match MlsMessageIn::tls_deserialize_exact(&kp_spoof)
+            .map_err(CryptoError::mls)?
+            .extract()
+        {
+            MlsMessageBodyIn::KeyPackage(kp) => kp
+                .validate(self.provider.crypto(), ProtocolVersion::Mls10)
+                .map_err(CryptoError::mls)?,
+            _ => return Err(CryptoError::Mls("expected a KeyPackage message".into())),
+        };
+        let (commit, _welcome, _group_info) = self
+            .group
+            .add_members(&self.provider, signer, core::slice::from_ref(&key_package))
+            .map_err(CryptoError::mls)?;
+        // Leave our own state UNCHANGED: discard the staged commit so we remain at the
+        // base epoch and only emit the spoofed commit bytes for a peer to reject.
+        self.group
+            .clear_pending_commit(self.provider.storage())
+            .map_err(CryptoError::mls)?;
+        commit.tls_serialize_detached().map_err(CryptoError::mls)
     }
 
     // === Media-plane key bridge (RFC 9420 §8.5 exporter + membership indices) ===

@@ -3029,3 +3029,558 @@ fn referenced_blob_hashes_drops_expired_files() {
         "an expired file is no longer referenced (reclaimable)"
     );
 }
+
+// === Receive-path hardening (security fixes A/B/C/D) ===
+
+/// ITEM A (engine-2): the receive path RECOMPUTES the content-addressed `MessageId`
+/// and DROPS a frame whose wire id != hash(author, channel, logical, content). A
+/// frame authored by the real sender (so the author binding passes) but carrying a
+/// FORGED id must not be stored.
+#[test]
+fn inbound_chat_with_forged_id_is_dropped() {
+    let ch = channel();
+    let mut a = node("alice");
+    let mut b = node("bob");
+    found_and_add(&mut a, &mut b, &ch, 1_000);
+
+    // Authored by A (binding passes) but the id is NOT the hash of its content.
+    let forged = Message {
+        id: MessageId([0xab; 32]),
+        channel: ch.clone(),
+        author: a.id.clone(),
+        time: harmony_core_types::SendTime {
+            logical: 5,
+            wall_clock_ms: 5_000,
+        },
+        content: Content::Text("forged id".to_string()),
+        lifetime_ms: None,
+    };
+    let frame = a
+        .engine
+        .encrypt_payload_for_test(&ch, &AppPayload::Chat(forged))
+        .expect("encrypt forged-id chat");
+    let out = deliver_all(&one(frame), &mut b, &a.id, 5_000);
+    assert!(
+        out.events.iter().any(is_dropped),
+        "a forged-id chat is dropped"
+    );
+    assert!(
+        b.engine.history(&ch).expect("history").is_empty(),
+        "the forgery never reached the durable log"
+    );
+
+    // An HONEST chat (correct id from send_text) still stores — no regression.
+    let honest = a.engine.send_text(&ch, "real", 6_000).expect("send");
+    deliver_all(&honest, &mut b, &a.id, 6_000);
+    let hist = b.engine.history(&ch).expect("history");
+    assert_eq!(hist.len(), 1);
+    assert!(matches!(&hist[0].content, Content::Text(t) if t == "real"));
+}
+
+/// ITEM A (engine-2): a forged frame reusing a REAL message's `(channel, logical,
+/// id)` with DIFFERENT content cannot CENSOR-AND-REPLACE it. The store key is
+/// `(channel, logical, id)` with first-writer-wins append, so without the recompute
+/// a member could occupy a victim's slot; the id-vs-content check drops it.
+#[test]
+fn forged_id_cannot_censor_a_real_message() {
+    let ch = channel();
+    let mut a = node("alice");
+    let mut b = node("bob");
+    found_and_add(&mut a, &mut b, &ch, 1_000);
+
+    // A real message lands in B's log; capture its (logical, id).
+    let real = a.engine.send_text(&ch, "real msg", 5_000).expect("send");
+    deliver_all(&real, &mut b, &a.id, 5_000);
+    let stored = b.engine.history(&ch).expect("history");
+    assert_eq!(stored.len(), 1);
+    let real_id = stored[0].id.clone();
+    let real_logical = stored[0].time.logical;
+
+    // A crafts a frame reusing the SAME (channel, logical, id) but with different
+    // content — the recomputed hash over the new content != the reused id -> dropped.
+    let censor = Message {
+        id: real_id.clone(),
+        channel: ch.clone(),
+        author: a.id.clone(),
+        time: harmony_core_types::SendTime {
+            logical: real_logical,
+            wall_clock_ms: 6_000,
+        },
+        content: Content::Text("CENSORED".to_string()),
+        lifetime_ms: None,
+    };
+    let frame = a
+        .engine
+        .encrypt_payload_for_test(&ch, &AppPayload::Chat(censor))
+        .expect("encrypt censor frame");
+    let out = deliver_all(&one(frame), &mut b, &a.id, 6_000);
+    assert!(
+        out.events.iter().any(is_dropped),
+        "the censor frame is dropped"
+    );
+
+    // The real message is intact: same id, original content, still one row.
+    let after = b.engine.history(&ch).expect("history");
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].id, real_id);
+    assert!(
+        matches!(&after[0].content, Content::Text(t) if t == "real msg"),
+        "the real message was NOT replaced by the forgery"
+    );
+}
+
+/// LOW-5 (cross-channel binding): a chat frame whose embedded `message.channel` differs
+/// from the channel it ARRIVED on is DROPPED — a member of one channel must not plant a
+/// row into another channel's log (the store keys by `message.channel`). The author and
+/// content-address checks PASS here (a real A-authored message with a valid id over the
+/// OTHER channel), so only the cross-channel guard catches it.
+#[test]
+fn chat_frame_for_a_different_channel_is_dropped() {
+    let ch = channel();
+    let other = ChannelId("other-channel".to_string());
+    let mut a = node("alice");
+    let mut b = node("bob");
+    found_and_add(&mut a, &mut b, &ch, 1_000);
+
+    // A genuinely sends on `other` (A is its sole member), yielding a real Message with
+    // `channel == other` and a VALID content-addressed id over `other`.
+    a.engine.create_channel(&other).expect("create other");
+    let echo = a
+        .engine
+        .send_text(&other, "planted", 5_000)
+        .expect("send on other");
+    let planted = echo
+        .events
+        .iter()
+        .find_map(|e| match e {
+            EngineEvent::MessageReceived(m) => Some(m.clone()),
+            _ => None,
+        })
+        .expect("local echo on other");
+    assert_eq!(planted.channel, other, "the message is bound to `other`");
+
+    // Encrypt that other-channel message UNDER ch's MLS group (A is a ch member) and
+    // deliver it to B ON ch. The author + id checks pass; the cross-channel guard drops.
+    let frame = a
+        .engine
+        .encrypt_payload_for_test(&ch, &AppPayload::Chat(planted))
+        .expect("encrypt cross-channel chat under ch");
+    let out = deliver_all(&one(frame), &mut b, &a.id, 5_000);
+    assert!(
+        out.events.iter().any(|e| matches!(
+            e,
+            EngineEvent::Dropped { reason, .. } if reason.contains("cross-channel")
+        )),
+        "the frame is dropped specifically by the cross-channel guard"
+    );
+    assert!(
+        b.engine.history(&ch).expect("history").is_empty(),
+        "nothing was planted into ch's log"
+    );
+}
+
+/// ITEM B (engine-1): a frame whose MLS group id differs from the channel's is
+/// ignored for EPOCH purposes — it must NOT bump `witnessed_epoch`, set is_behind,
+/// or trigger catch-up. Closes the non-member cleartext-epoch poisoning gap.
+#[test]
+fn wrong_group_frame_does_not_poison_behind_or_trigger_catch_up() {
+    let ch = channel();
+    let mut a = node("alice");
+    let mut b = node("bob");
+    found_and_add(&mut a, &mut b, &ch, 1_000); // ch: both at epoch 1
+
+    // A separate channel (a DIFFERENT MLS group id) bumped ABOVE ch's epoch.
+    let other = ChannelId("other-channel".to_string());
+    a.engine.create_channel(&other).expect("create other");
+    a.engine.self_update(&other, 2_000).expect("self-update 1");
+    a.engine.tick(3_500).expect("finalize 1"); // other -> epoch 1
+    a.engine.self_update(&other, 4_000).expect("self-update 2");
+    a.engine.tick(5_500).expect("finalize 2"); // other -> epoch 2
+    assert!(
+        a.engine.epoch(&other).unwrap() > a.engine.epoch(&ch).unwrap(),
+        "the foreign group is at a HIGHER epoch than ch"
+    );
+
+    // An app frame on `other` (higher cleartext epoch, WRONG group id), delivered to
+    // B on CH (B is not a member of `other`).
+    let foreign = a
+        .engine
+        .encrypt_payload_for_test(
+            &other,
+            &AppPayload::Chat(Message {
+                id: MessageId([0u8; 32]),
+                channel: other.clone(),
+                author: a.id.clone(),
+                time: harmony_core_types::SendTime {
+                    logical: 1,
+                    wall_clock_ms: 6_000,
+                },
+                content: Content::Text("from another group".to_string()),
+                lifetime_ms: None,
+            }),
+        )
+        .expect("encrypt foreign-group frame");
+    let out = b
+        .engine
+        .handle_inbound(&ch, &a.id, &foreign.frame, 6_000)
+        .expect("inbound returns Ok (frame ignored, not errored)");
+
+    assert!(
+        !out.events
+            .iter()
+            .any(|e| matches!(e, EngineEvent::BehindDetected { .. })),
+        "a wrong-group frame must NOT flag behind"
+    );
+    assert!(
+        out.outbound.is_empty(),
+        "a wrong-group frame triggers NO outbound (no catch-up request)"
+    );
+    assert!(
+        !b.engine.is_syncing(&ch),
+        "is_behind / is_syncing stays false (witnessed_epoch unpoisoned)"
+    );
+
+    // And B can SEND immediately — the send is NOT deferred into pending_sends.
+    let sent = b.engine.send_text(&ch, "still sends", 7_000).expect("send");
+    assert!(
+        !sent.outbound.is_empty(),
+        "the send goes out live, proving it was not stalled by the injected frame"
+    );
+}
+
+/// ITEM B (engine-1) HIGH-1 / MED-2: an injected, NEVER-REAL cleartext epoch (here
+/// `u64::MAX`) on the channel's OWN (public) group id is ABOVE the bounded look-ahead,
+/// so it must NOT mark us behind, NOT defer our sends, and NOT pin the syncing UI — and
+/// it cannot be SUSTAINED by interleaving genuine authenticated commits (there is no
+/// timer left to keep resetting; the forged epoch is simply out of the trusted window).
+#[test]
+fn crafted_high_epoch_never_stalls_sends_even_with_interleaved_commits() {
+    use harmony_relay::frame_live;
+
+    let ch = channel();
+    let mut a = node("alice");
+    let mut b = node("bob");
+    found_and_add(&mut a, &mut b, &ch, 1_000); // A, B at epoch 1
+
+    // A forges a frame whose cleartext epoch is u64::MAX — the RIGHT group id (so it
+    // passes the sanity filter) but broken MLS auth. The bound, not the gate, stops it.
+    let forged = a
+        .engine
+        .forge_frame_epoch_for_test(&ch, u64::MAX)
+        .expect("forge a u64::MAX-epoch frame");
+
+    // B receives it. An out-of-window epoch is ignored for behind/defer/UI: no syncing,
+    // and a send goes out LIVE (not deferred into pending_sends).
+    b.engine
+        .handle_inbound(&ch, &a.id, &frame_live(&forged), 6_000)
+        .expect("inbound returns Ok (forged frame ignored, not errored)");
+    assert!(
+        !b.engine.is_syncing(&ch),
+        "a forged out-of-window epoch must NOT pin syncing / mark behind"
+    );
+    let sent = b.engine.send_text(&ch, "still sends", 7_000).expect("send");
+    assert!(
+        !sent.outbound.is_empty(),
+        "the send goes out live — NOT deferred by the forged epoch"
+    );
+
+    // HIGH-1: interleave a GENUINE authenticated commit (A self-updates -> epoch 2),
+    // apply it on B, then RE-INJECT the forged frame. With the self-heal timer gone
+    // there is nothing for a trickle of real commits to keep resetting; B is never
+    // wedged, before or after.
+    let upd = a.engine.self_update(&ch, 8_000).expect("a self-update");
+    deliver_all(&upd, &mut b, &a.id, 8_000); // B applies the real commit -> epoch 2
+    a.engine.tick(13_000).expect("a finalize");
+    assert_eq!(b.engine.epoch(&ch), Some(2), "B applied the genuine commit");
+
+    b.engine
+        .handle_inbound(&ch, &a.id, &frame_live(&forged), 14_000)
+        .expect("re-injected forged frame ignored");
+    assert!(
+        !b.engine.is_syncing(&ch),
+        "still not wedged after a real commit + a re-injected forged epoch"
+    );
+    let sent2 = b
+        .engine
+        .send_text(&ch, "after commit", 15_000)
+        .expect("send");
+    assert!(
+        !sent2.outbound.is_empty(),
+        "the send STILL goes out live — the forged epoch never stalled B"
+    );
+}
+
+/// ITEM B (engine-1) MED-3 / NO DATA LOSS: with the self-heal TIMER removed, a `tick`
+/// never flushes a deferred send at a STALE epoch (the old lossy path — an ahead peer
+/// dropped it). A genuinely-behind peer keeps its send QUEUED across any amount of
+/// wall-clock until the REAL catch-up commit lands, then flushes at the CONVERGED epoch
+/// (where every peer can decrypt it). Replaces the old timer self-heal test.
+#[test]
+fn deferred_send_is_never_flushed_at_a_stale_epoch_by_a_tick() {
+    let ch = channel();
+    let mut a = node("alice");
+    let mut b = node("bob");
+    let mut carol = node("carol");
+    let sent = strand_b_behind_at_epoch1(&mut a, &mut b, &mut carol, &ch);
+
+    // B is genuinely behind (witnessed 2 > current 1, WITHIN the look-ahead).
+    let at_b = deliver_all(&sent, &mut b, &a.id, 10_000);
+    assert!(at_b
+        .events
+        .iter()
+        .any(|e| matches!(e, EngineEvent::BehindDetected { .. })));
+    assert!(b.engine.is_syncing(&ch), "B is behind -> syncing");
+
+    // B's send is deferred (local-echoed, nothing on the wire).
+    let queued = b
+        .engine
+        .send_text(&ch, "queued while behind", 10_100)
+        .expect("send while behind");
+    assert!(
+        queued.outbound.is_empty(),
+        "a send while behind is deferred (no wire frame)"
+    );
+    assert!(
+        queued
+            .events
+            .iter()
+            .any(|e| matches!(e, EngineEvent::MessageReceived(_))),
+        "the deferred send is still local-echoed"
+    );
+
+    // A `tick` FAR past the old 30s self-heal window must NOT flush at the stale epoch:
+    // no outbound (the old data-loss edge is gone) and B stays behind. The send is held,
+    // never re-encrypted at the soon-superseded epoch an ahead peer would drop.
+    let ticked = b
+        .engine
+        .tick(10_100 + 10 * 60_000)
+        .expect("a far-future tick");
+    assert!(
+        ticked.outbound.is_empty(),
+        "a tick must NOT flush a deferred send at a stale epoch (no silent data loss)"
+    );
+    assert!(
+        b.engine.is_syncing(&ch),
+        "a tick does not clear the behind state — only a real commit does"
+    );
+
+    // The send flushes ONLY when the genuine catch-up commit applies, at the CONVERGED
+    // epoch, and reaches A intact (epoch-2 framed — never dropped as stale).
+    a.engine.tick(11_000).expect("a prune");
+    let request = b.engine.request_catch_up(&ch).expect("catch-up request");
+    let batch = deliver_all(&request, &mut a, &b.id, 11_500);
+    let applied = deliver_all(&batch, &mut b, &a.id, 11_500);
+    assert_eq!(b.engine.epoch(&ch), Some(2), "B caught up");
+    assert!(!b.engine.is_syncing(&ch), "no longer behind");
+    assert!(
+        !applied.outbound.is_empty(),
+        "the deferred send flushed at the converged epoch on commit apply"
+    );
+    let at_a = deliver_all(&applied, &mut a, &b.id, 11_600);
+    assert_eq!(received(&at_a), Some((&b.id, "queued while behind")));
+}
+
+/// ITEM B (engine-1) M4 NON-REGRESSION: a GENUINE behind (real higher epoch, right
+/// group) still DEFERS a send and FLUSHES it the instant the missed commit applies
+/// via catch-up — the legit deferred-send path is preserved.
+#[test]
+fn genuine_behind_defers_then_flushes_on_catch_up_commit() {
+    let ch = channel();
+    let mut a = node("alice");
+    let mut b = node("bob");
+    let mut carol = node("carol");
+    let sent = strand_b_behind_at_epoch1(&mut a, &mut b, &mut carol, &ch);
+
+    deliver_all(&sent, &mut b, &a.id, 10_000);
+    assert!(b.engine.is_syncing(&ch), "B is genuinely behind");
+
+    // B sends while behind -> deferred.
+    let queued = b
+        .engine
+        .send_text(&ch, "deferred", 10_100)
+        .expect("send while behind");
+    assert!(queued.outbound.is_empty(), "deferred while behind");
+
+    // B pulls catch-up; applying the missed commit advances B to epoch 2 AND flushes.
+    a.engine.tick(11_000).expect("a prune");
+    let request = b.engine.request_catch_up(&ch).expect("catch-up request");
+    let batch = deliver_all(&request, &mut a, &b.id, 11_500);
+    let applied = deliver_all(&batch, &mut b, &a.id, 11_500);
+    assert_eq!(b.engine.epoch(&ch), Some(2), "B caught up");
+    assert!(!b.engine.is_syncing(&ch), "no longer behind");
+    assert!(
+        !applied.outbound.is_empty(),
+        "the deferred send flushed on commit apply"
+    );
+
+    // A (now at the same epoch) receives the flushed message.
+    let at_a = deliver_all(&applied, &mut a, &b.id, 11_600);
+    assert_eq!(received(&at_a), Some((&b.id, "deferred")));
+}
+
+/// ITEM C: a spoofed commit (leaf-identity binding violation) sitting in a CATCH-UP
+/// BATCH is dropped gracefully (a Warning, not an error) and the batch CONTINUES —
+/// the honest frame after it still applies. Before the fix, the spoofed frame
+/// `?`-aborted the whole batch.
+#[test]
+fn spoofed_commit_in_catch_up_batch_is_dropped_and_batch_continues() {
+    use harmony_relay::{decode_frame, frame_relay, BufferedFrame, InboundFrame, RelayMsg};
+
+    let ch = channel();
+    let mut a = node("alice");
+    let mut b = node("bob");
+    found_and_add(&mut a, &mut b, &ch, 1_000); // A, B at epoch 1
+
+    // A (a modified client) mints a spoofed commit WITHOUT advancing its own epoch,
+    // plus a separate HONEST chat frame at the same epoch.
+    let spoofed = a
+        .engine
+        .spoofed_commit_for_test(&ch)
+        .expect("mint spoofed commit");
+    assert_eq!(
+        a.engine.epoch(&ch),
+        Some(1),
+        "minting the spoofed commit left A at epoch 1"
+    );
+    let honest = a
+        .engine
+        .send_text(&ch, "after the spoof", 5_000)
+        .expect("honest send");
+    let honest_mls = match decode_frame(&honest.outbound[0].frame).expect("decode honest") {
+        InboundFrame::Live(mls) => mls,
+        InboundFrame::Relay(_) => panic!("expected a live frame"),
+    };
+
+    // Build a catch-up batch with the spoofed commit FIRST, the honest chat SECOND.
+    let batch = RelayMsg::CatchUpBatch {
+        channel: ch.clone(),
+        frames: vec![
+            BufferedFrame {
+                seq: 9_001,
+                bytes: spoofed,
+            },
+            BufferedFrame {
+                seq: 9_002,
+                bytes: honest_mls,
+            },
+        ],
+    };
+    let framed = frame_relay(&batch).expect("frame batch");
+    let out = b
+        .engine
+        .handle_inbound(&ch, &a.id, &framed, 5_000)
+        .expect("the batch must NOT return an EngineError");
+
+    assert!(
+        out.events
+            .iter()
+            .any(|e| matches!(e, EngineEvent::Warning(w) if w.contains("leaf identity"))),
+        "the spoofed commit surfaced a leaf-identity Warning"
+    );
+    assert_eq!(
+        received(&out),
+        Some((&a.id, "after the spoof")),
+        "the honest frame AFTER the spoofed one still applied (the batch continued)"
+    );
+    assert!(b
+        .engine
+        .history(&ch)
+        .expect("history")
+        .iter()
+        .any(|m| matches!(&m.content, Content::Text(t) if t == "after the spoof")));
+    assert_eq!(
+        b.engine.epoch(&ch),
+        Some(1),
+        "the spoofed commit never advanced B's epoch"
+    );
+}
+
+/// ITEM C (companion): a spoofed commit delivered as a LIVE frame is now classified
+/// as a graceful drop (Warning + state unchanged) rather than returning an
+/// EngineError out of `handle_inbound`.
+#[test]
+fn spoofed_commit_delivered_live_is_dropped_without_error() {
+    use harmony_relay::frame_live;
+
+    let ch = channel();
+    let mut a = node("alice");
+    let mut b = node("bob");
+    found_and_add(&mut a, &mut b, &ch, 1_000);
+
+    let spoofed = a
+        .engine
+        .spoofed_commit_for_test(&ch)
+        .expect("mint spoofed commit");
+    let out = b
+        .engine
+        .handle_inbound(&ch, &a.id, &frame_live(&spoofed), 5_000)
+        .expect("handle_inbound must NOT error on a spoofed commit");
+    assert!(
+        out.events
+            .iter()
+            .any(|e| matches!(e, EngineEvent::Warning(w) if w.contains("leaf identity"))),
+        "a leaf-identity Warning is surfaced"
+    );
+    assert_eq!(
+        b.engine.epoch(&ch),
+        Some(1),
+        "the spoofed commit never advanced B's epoch"
+    );
+    assert!(b.engine.history(&ch).expect("history").is_empty());
+}
+
+/// ITEM D: an inbound StatusBeat whose `custom` violates the caps / control-char
+/// rules is RE-VALIDATED on receipt and DROPPED (not stored raw); a subsequent valid
+/// status from the same sender still applies (the ratchet was not wedged).
+#[test]
+fn inbound_status_with_invalid_custom_is_dropped() {
+    let ch = channel();
+    let mut a = node("alice");
+    let mut b = node("bob");
+    found_and_add(&mut a, &mut b, &ch, 1_000);
+
+    // A crafts a status with a control character (a bell) in `custom` — rejected on
+    // send, but a modified client could ship it.
+    let bad = StatusBeat {
+        state: PresenceState::Dnd,
+        custom: "evil\u{7}line".to_string(),
+        sent_ms: 5_000,
+    };
+    let frame = a
+        .engine
+        .encrypt_payload_for_test(&ch, &AppPayload::Status(bad))
+        .expect("encrypt bad status");
+    let out = deliver_all(&one(frame), &mut b, &a.id, 5_000);
+    assert!(
+        out.events
+            .iter()
+            .any(|e| matches!(e, EngineEvent::Warning(w) if w.contains("invalid status"))),
+        "an invalid status beat surfaces a Warning"
+    );
+    assert!(
+        !out.events
+            .iter()
+            .any(|e| matches!(e, EngineEvent::StatusChanged { .. })),
+        "an invalid status beat does NOT produce a StatusChanged (it was not stored)"
+    );
+
+    // A subsequent VALID status from A still applies (ratchet advanced; not wedged).
+    let good = StatusBeat {
+        state: PresenceState::Away,
+        custom: "brb".to_string(),
+        sent_ms: 6_000,
+    };
+    let frame2 = a
+        .engine
+        .encrypt_payload_for_test(&ch, &AppPayload::Status(good))
+        .expect("encrypt valid status");
+    let out2 = deliver_all(&one(frame2), &mut b, &a.id, 6_000);
+    assert!(
+        out2.events.iter().any(|e| matches!(
+            e,
+            EngineEvent::StatusChanged { state, custom, .. }
+                if *state == PresenceState::Away && custom == "brb"
+        )),
+        "a valid status after the rejected one still applies"
+    );
+}

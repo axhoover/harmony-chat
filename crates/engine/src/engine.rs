@@ -46,6 +46,21 @@ use crate::types::{
 /// how often the ENGINE re-flags the same gap.
 const BEHIND_REQUEST_COOLDOWN_MS: u64 = 5_000;
 
+/// How many epochs AHEAD of our CURRENT epoch a witnessed cleartext epoch may be
+/// before we still TRUST it as a "we are behind" signal (SECURITY engine-1). The
+/// cleartext framing epoch is UNAUTHENTICATED, so a malicious peer can stamp any
+/// value (e.g. `u64::MAX`). Under the single-concurrent-commit invariant
+/// (DEFERRED.md #5) a genuine gap grows by exactly one epoch per resolved commit,
+/// so a real behind-frame is at most a few epochs ahead; a witnessed epoch MORE
+/// than this many ahead of ours is treated as crafted/unreachable and IGNORED for
+/// `is_behind` / deferral / the syncing UI, so it can neither stall our sends nor
+/// pin the composer. This BOUND — not the (publicly-satisfiable) group-id sanity
+/// filter — is the real defense against an injected high cleartext epoch. A
+/// generous-but-finite safety margin, NOT a catch-up SLA: a genuinely larger gap
+/// still recovers via the (deliberately unbounded) catch-up trigger; it simply
+/// stops DEFERRING beyond this many epochs (the message is still locally logged).
+const EPOCH_BEHIND_LOOKAHEAD: u64 = 16;
+
 /// How long (ms) after a member's last liveness signal (a presence beat OR a
 /// recent chat message) we keep treating them as online. Must exceed the runner's
 /// ~5-minute heartbeat cadence with slack for a dropped beat, so a member who is
@@ -392,15 +407,17 @@ pub struct Engine<S> {
     /// at the new epoch — once the commit finalizes, so they are never encrypted to an
     /// epoch a peer is about to supersede. See [`Engine::dispatch_send`].
     pending_sends: HashMap<ChannelId, Vec<Message>>,
-    /// The HIGHEST MLS epoch we have ever WITNESSED on an inbound frame's cleartext
-    /// framing for a channel (updated for ALL readable frames, not just future ones).
-    /// Paired with the group's CURRENT epoch it DERIVES "am I behind?"
-    /// ([`Self::is_behind`]): witnessed > current means a peer committed and we have not
-    /// caught up yet. DERIVED, not a stored flag, so it SELF-CLEARS the instant an
-    /// applied commit brings current up to witnessed. Distinct from [`Self::behind`],
-    /// which is catch-up RATE-LIMIT bookkeeping (cleared on any successful frame) and is
-    /// NOT a durable behind signal. In-memory only: a restart re-learns it from live
-    /// frames (and a restarted peer's revived epoch is already current for what it holds).
+    /// The HIGHEST MLS epoch we have WITNESSED on an inbound frame's cleartext framing
+    /// for a channel, folded up ONLY for values within [`EPOCH_BEHIND_LOOKAHEAD`] of our
+    /// current epoch (SECURITY engine-1 — a crafted/unreachable cleartext epoch is NOT
+    /// folded, so it can never poison this mark). Paired with the group's CURRENT epoch
+    /// it DERIVES "am I behind?" ([`Self::is_behind`]): witnessed > current means a peer
+    /// committed and we have not caught up yet. DERIVED, not a stored flag, so it
+    /// SELF-CLEARS the instant an applied commit brings current up to witnessed. Distinct
+    /// from [`Self::behind`], which is catch-up RATE-LIMIT bookkeeping (cleared on any
+    /// successful frame) and is NOT a durable behind signal. In-memory only: a restart
+    /// re-learns it from live frames (and a restarted peer's revived epoch is already
+    /// current for what it holds).
     witnessed_epoch: HashMap<ChannelId, u64>,
     /// Last [`EngineEvent::SyncStateChanged`] value we emitted per channel, so the
     /// sync-state event is FLIP-ONLY (like `SpeakingChanged`): we push it only when
@@ -758,9 +775,20 @@ where
     /// caught up). DERIVED from [`Self::witnessed_epoch`] vs the live group epoch, so it
     /// self-clears the moment an applied commit closes the gap. `false` for a channel we
     /// are not an active member of, or one we have never seen a future-epoch frame on.
+    ///
+    /// SECURITY (engine-1): the witnessed value comes from UNAUTHENTICATED cleartext
+    /// framing, so we trust it as a behind-signal ONLY within [`EPOCH_BEHIND_LOOKAHEAD`]
+    /// of our current epoch. A value beyond that is crafted/unreachable (no authenticated
+    /// commit can reach it under the single-concurrent-commit invariant) and is IGNORED
+    /// — it can neither defer our sends nor pin the syncing UI. (The fold in
+    /// `process_live` already refuses to store an out-of-window value, so this upper
+    /// bound is belt-and-suspenders; kept so a forged value can never wedge us even if a
+    /// future fold path changes.)
     fn is_behind(&self, channel: &ChannelId) -> bool {
         match (self.witnessed_epoch.get(channel), self.epoch(channel)) {
-            (Some(&witnessed), Some(current)) => witnessed > current,
+            (Some(&witnessed), Some(current)) => {
+                witnessed > current && witnessed <= current.saturating_add(EPOCH_BEHIND_LOOKAHEAD)
+            }
             _ => false,
         }
     }
@@ -2014,6 +2042,60 @@ where
         self.encrypt_plaintext_for_test(&header.channel, &plaintext)
     }
 
+    /// Test-only (`#[doc(hidden)]`): produce the RAW MLS bytes of a Commit that seats
+    /// an impersonating leaf (credential != signature key) WITHOUT advancing our own
+    /// epoch — a spoofed commit a modified client would broadcast. An honest peer
+    /// processing it rejects it with [`CryptoError::LeafIdentityMismatch`], which the
+    /// receive path now classifies as a graceful drop (Item C). Returns the bare MLS
+    /// frame bytes (no relay framing) so a test can wrap it as a live frame
+    /// ([`frame_live`]) or place it in a catch-up batch. Production never calls it.
+    #[doc(hidden)]
+    pub fn spoofed_commit_for_test(&mut self, channel: &ChannelId) -> Result<Vec<u8>, EngineError> {
+        let active = match self.channels.get_mut(channel) {
+            Some(ChannelEntry::Active(a)) => a,
+            _ => return Err(EngineError::NotJoined(channel.clone())),
+        };
+        Ok(active.group.spoofed_add_commit_for_test(&self.signer)?)
+    }
+
+    /// Test-only (`#[doc(hidden)]`): mint a live app frame MLS-authenticated as us on
+    /// `channel`, then OVERWRITE its cleartext framing epoch with `forged_epoch` — the
+    /// shape of the engine-1 attack (an injected, never-real cleartext epoch carried on
+    /// the REAL, public group id, so it passes the group-id sanity filter). The rewrite
+    /// breaks the frame's MLS authentication, so `process_incoming` would reject the
+    /// body; only the unauthenticated [`frame_meta`] peek reads the forged epoch — the
+    /// value the bounded look-ahead must IGNORE once it exceeds
+    /// `current + EPOCH_BEHIND_LOOKAHEAD`. Returns RAW MLS bytes (no relay framing) so a
+    /// test can wrap them with `frame_live`. Production never calls it.
+    #[doc(hidden)]
+    pub fn forge_frame_epoch_for_test(
+        &mut self,
+        channel: &ChannelId,
+        forged_epoch: u64,
+    ) -> Result<Vec<u8>, EngineError> {
+        let active = match self.channels.get_mut(channel) {
+            Some(ChannelEntry::Active(a)) => a,
+            _ => return Err(EngineError::NotJoined(channel.clone())),
+        };
+        let mut mls = active.group.encrypt_app(&self.signer, b"forge")?;
+        let meta = frame_meta(&mls).map_err(EngineError::Crypto)?;
+        // The cleartext framing encodes the group id immediately followed by the 8-byte
+        // big-endian epoch (RFC 9420 §6). Locate [group_id ‖ current_epoch] and overwrite
+        // the trailing 8 epoch bytes IN PLACE (length-preserving, so it re-deserializes
+        // and `frame_meta` then reports `forged_epoch`).
+        let mut needle = meta.group_id.clone();
+        needle.extend_from_slice(&meta.epoch.to_be_bytes());
+        let pos = mls
+            .windows(needle.len())
+            .position(|w| w == needle.as_slice())
+            .ok_or_else(|| {
+                EngineError::Serialization("could not locate the framing epoch to forge".into())
+            })?;
+        let epoch_at = pos + meta.group_id.len();
+        mls[epoch_at..epoch_at + 8].copy_from_slice(&forged_epoch.to_be_bytes());
+        Ok(mls)
+    }
+
     /// Shared test-only helper: MLS-encrypt raw app-frame `plaintext` as us into a
     /// live broadcast [`Outbound`] on `channel`.
     fn encrypt_plaintext_for_test(
@@ -2249,21 +2331,48 @@ where
                     return Ok(());
                 }
             };
-            // Read the frame's CLEARTEXT framing epoch (no decryption, no state
-            // change). If it is AHEAD of ours we missed a commit and are BEHIND:
-            // surface it and trigger catch-up rather than dropping it as a generic
-            // undecryptable / wrong-epoch frame. epoch == ours -> process normally;
-            // epoch < ours -> fall through (genuinely stale; process_incoming
-            // classifies and ignores it). An unreadable header (not a channel
-            // protocol message) also falls through to be classified there.
+            // Read the frame's CLEARTEXT framing (no decryption, no state change). If
+            // its epoch is AHEAD of ours we missed a commit and are BEHIND: surface it
+            // and trigger catch-up rather than dropping it as a generic undecryptable /
+            // wrong-epoch frame. epoch == ours -> process normally; epoch < ours -> fall
+            // through (genuinely stale; process_incoming classifies and ignores it). An
+            // unreadable header (not a channel protocol message) also falls through to be
+            // classified there.
             let local_epoch = active.group.epoch();
-            let meta = frame_meta(&mls);
-            // The cleartext epoch of any READABLE frame (future, current, or past) —
-            // phase 2 max-folds it into `witnessed_epoch`; an unreadable header yields
-            // `None` and leaves the witnessed mark untouched.
-            let witnessed = meta.as_ref().ok().map(|m| m.epoch);
+            let meta = frame_meta(&mls).ok();
+            // SECURITY (engine-1): the cleartext epoch is UNAUTHENTICATED — no signature,
+            // MAC, or membership check. The group-id check below is only a CHEAP SANITY
+            // FILTER: it rejects a frame whose MLS group id is not this channel's (a
+            // genuinely-misrouted or wrong-group frame) before `process_incoming` would
+            // raise a wrong-group MLS error and abort a catch-up batch. It is NOT the
+            // anti-poison defense — the channel id is PUBLIC, so anyone (member or not)
+            // can stamp the correct group id alongside a forged `epoch = u64::MAX`. The
+            // REAL defense against a crafted high cleartext epoch is the bounded
+            // look-ahead ([`EPOCH_BEHIND_LOOKAHEAD`], applied in the fold below and in
+            // `is_behind`): an out-of-window value never marks us behind, defers a send,
+            // or pins the syncing UI.
+            if let Some(meta) = meta.as_ref() {
+                if meta.group_id.as_slice() != active.group.group_id() {
+                    step.events.push(EngineEvent::Warning(format!(
+                        "dropped a live frame on channel {channel:?} whose MLS group id \
+                         does not match the channel (cleartext epoch {})",
+                        meta.epoch
+                    )));
+                    return Ok(());
+                }
+            }
+            // The cleartext epoch of any READABLE, same-group frame (future, current, or
+            // past) — phase 2 folds it into `witnessed_epoch` IF within the trusted
+            // look-ahead; an unreadable header yields `None` and leaves the mark untouched.
+            let witnessed = meta.as_ref().map(|m| m.epoch);
             let action = match meta {
-                Ok(meta) if meta.epoch > local_epoch => LiveAction::Behind {
+                // The catch-up TRIGGER is deliberately UNBOUNDED (no look-ahead cap): a
+                // genuinely very-behind peer (a long absence in an active channel) can be
+                // many epochs back and MUST still be able to pull catch-up and recover.
+                // Trusting this for the DEFER/UI signal is what the bound guards (in the
+                // fold + `is_behind`); a crafted high epoch here only costs one
+                // rate-limited catch-up request that finds nothing — never a wedge.
+                Some(meta) if meta.epoch > local_epoch => LiveAction::Behind {
                     target_epoch: meta.epoch,
                 },
                 _ => match active.group.process_incoming(&mls) {
@@ -2324,6 +2433,18 @@ where
                         )));
                         LiveAction::Nothing
                     }
+                    // SECURITY (Item C, CRITICAL-1 audit): a commit whose authenticated
+                    // sender's leaf VIOLATES the identity binding (credential !=
+                    // signature key) — a rejected impersonation attempt. Drop it
+                    // GRACEFULLY, alongside CommitConflict / DecryptFailed, so one
+                    // spoofed frame cannot `?`-abort an honest catch-up batch.
+                    Err(CryptoError::LeafIdentityMismatch) => {
+                        step.events.push(EngineEvent::Warning(format!(
+                            "dropped a commit on channel {channel:?}: leaf identity \
+                             binding violation (possible impersonation)"
+                        )));
+                        LiveAction::Nothing
+                    }
                     Err(e) => return Err(EngineError::Crypto(e)),
                 },
             };
@@ -2331,12 +2452,26 @@ where
         };
 
         // Phase 2 — apply effects (store / relay / clock / events) with no channel
-        // borrow held. Advance the WITNESSED epoch (max-fold) from any readable frame —
-        // this is the durable input to `is_behind`, so a future-epoch frame marks us
+        // borrow held. Advance the WITNESSED epoch high-water (max-fold) from any
+        // readable frame — the input to `is_behind`, so a future-epoch frame marks us
         // behind and an applied commit that catches us up clears it derivationally.
+        // SECURITY (engine-1): fold ONLY a value within [`EPOCH_BEHIND_LOOKAHEAD`] of our
+        // CURRENT (post-action) epoch. A genuine gap advances one epoch per resolved
+        // commit (single-concurrent-commit), so a real behind-frame is always within the
+        // bound; a crafted/unreachable cleartext epoch (e.g. an injected `u64::MAX`) is
+        // NOT folded, so it can neither mark us behind now NOR poison the high-water to
+        // permanently disable genuine behind-detection later (a max-fold would otherwise
+        // pin it forever). A genuinely larger gap still recovers via the unbounded
+        // catch-up trigger above; it just does not DEFER (the send is logged regardless).
         if let Some(witnessed) = witnessed {
-            let mark = self.witnessed_epoch.entry(channel.clone()).or_insert(0);
-            *mark = (*mark).max(witnessed);
+            if let Some(current) = self.epoch(channel) {
+                if witnessed > current
+                    && witnessed <= current.saturating_add(EPOCH_BEHIND_LOOKAHEAD)
+                {
+                    let mark = self.witnessed_epoch.entry(channel.clone()).or_insert(0);
+                    *mark = (*mark).max(witnessed);
+                }
+            }
         }
         // Any successful processing means we are no longer behind for THIS frame, so
         // clear the behind RATE-LIMIT mark; a later, higher gap re-arms it.
@@ -2391,6 +2526,77 @@ where
                                 reason: format!(
                                     "author {:?} != MLS-authenticated sender {:?}",
                                     message.author, sender
+                                ),
+                            });
+                            return Ok(());
+                        }
+                        // Content-addressing integrity (Item A / engine-2): the wire id
+                        // MUST equal blake3 over (author, channel, logical, content) —
+                        // the same derivation `message_id` runs on SEND. The store key is
+                        // (channel, logical, id) with first-writer-wins append, so a
+                        // FORGED id lets a member CENSOR-AND-REPLACE a peer's message
+                        // (occupy its slot) or HIJACK a reply/reaction target. Recompute
+                        // and DROP on mismatch: with `author` already bound to the
+                        // (leaf-bound, CRITICAL-1) MLS sender above, this restores id
+                        // uniqueness + content-addressing unconditionally for every
+                        // honest peer (which always conforms — no wire change).
+                        //
+                        // EXEMPTION (decode-only): a `Content::Unknown` placeholder was
+                        // rebuilt from a framed `content_kind` THIS build cannot decode
+                        // (Compat-M2), so we cannot reconstruct the originator's real
+                        // content to recompute its id — accept the wire id verbatim. The
+                        // author binding still holds and it renders only as an inert
+                        // "unsupported message" placeholder. Residual: a forged-id
+                        // placeholder could in principle occupy a slot, but only by
+                        // PREDICTING a victim message's exact (logical, content) hash,
+                        // which is content-addressed and infeasible to guess (see #93).
+                        if !matches!(message.content, Content::Unknown { .. }) {
+                            // Nit-7: recompute re-serializes an ALREADY-decoded Content,
+                            // so an error here is not expected — but if postcard ever
+                            // fails, DROP this one frame gracefully rather than `?`-abort
+                            // a whole catch-up batch (mirroring the other receive drops).
+                            let expected = match message_id(
+                                &message.author,
+                                &message.channel,
+                                message.time.logical,
+                                &message.content,
+                            ) {
+                                Ok(id) => id,
+                                Err(e) => {
+                                    step.events.push(EngineEvent::Warning(format!(
+                                        "could not recompute message id from {sender:?} on \
+                                         channel {channel:?}: {e}; dropping the frame"
+                                    )));
+                                    return Ok(());
+                                }
+                            };
+                            if expected != message.id {
+                                step.events.push(EngineEvent::Dropped {
+                                    channel: channel.clone(),
+                                    reason: format!(
+                                        "message id from {sender:?} does not match its \
+                                         content hash (forged content-address)"
+                                    ),
+                                });
+                                return Ok(());
+                            }
+                        }
+                        // Cross-channel binding (LOW-5): the store keys a message by ITS
+                        // OWN `message.channel`, so a frame whose embedded channel differs
+                        // from the channel it ARRIVED on would be logged into a DIFFERENT
+                        // channel than the MLS group that authenticated it — letting a
+                        // member of channel A plant a row into channel B's log. The
+                        // author/id checks above bind the message to its sender + content
+                        // but NOT to the arrival channel (the id hashes `message.channel`,
+                        // the sender-controlled embedded value). Require the embedded
+                        // channel to equal the arrival channel and DROP otherwise.
+                        if message.channel != *channel {
+                            step.events.push(EngineEvent::Dropped {
+                                channel: channel.clone(),
+                                reason: format!(
+                                    "message channel {:?} != arrival channel {channel:?} \
+                                     (cross-channel binding violation)",
+                                    message.channel
                                 ),
                             });
                             return Ok(());
@@ -2457,6 +2663,19 @@ where
                         // already advanced + persisted above. Deliberately does NOT
                         // touch presence — a status beat is not a liveness signal (the
                         // online dot stays driven by presence alone).
+                        //
+                        // SECURITY (Item D, audit #3): the caps + control-char rules in
+                        // `validate_status_custom` run only on SEND. A malicious member
+                        // could ship over-cap / control-bearing text to be rendered
+                        // under their name. RE-VALIDATE on receipt and DROP a bad beat
+                        // rather than store it raw (honest peers always conform).
+                        if let Err(e) = validate_status_custom(&beat.custom) {
+                            step.events.push(EngineEvent::Warning(format!(
+                                "dropped an invalid status from {sender:?} on channel \
+                                 {channel:?}: {e}"
+                            )));
+                            return Ok(());
+                        }
                         self.apply_status(
                             channel,
                             &sender,
