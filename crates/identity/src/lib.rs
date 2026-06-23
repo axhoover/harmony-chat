@@ -47,6 +47,10 @@ use crate::secret::Dek;
 use ed25519_dalek::SigningKey;
 use harmony_core_types::IdentityId;
 use rand_core::OsRng;
+use std::fs::OpenOptions;
+use std::io::Write;
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
@@ -109,15 +113,17 @@ impl Keystore {
     /// First-run: generate a fresh identity + DEK, wrap the DEK under a password
     /// factor, persist, and return the (already unlocked) keystore. Fails with
     /// [`IdentityError::AlreadyExists`] if a file is already present.
+    ///
+    /// The target path is claimed ATOMICALLY (O_EXCL via `create_new`), so two
+    /// concurrent creates cannot both win and an existing keystore is never
+    /// overwritten — there is no check-then-write window. The file is written
+    /// owner-only (0600 on unix) and fsync'd before this returns.
     pub fn create(
         path: impl AsRef<Path>,
         username: impl Into<String>,
         password: &str,
     ) -> Result<Keystore, IdentityError> {
         let path = path.as_ref().to_path_buf();
-        if path.exists() {
-            return Err(IdentityError::AlreadyExists);
-        }
 
         let signing_key = SigningKey::generate(&mut OsRng);
         let identity_pubkey = signing_key.verifying_key().to_bytes();
@@ -139,7 +145,7 @@ impl Keystore {
             wrapped_privkey,
             factors: vec![factor],
         };
-        persist(&path, &file)?;
+        create_exclusive(&path, &file)?;
 
         Ok(Keystore {
             path,
@@ -152,6 +158,16 @@ impl Keystore {
     /// Load a keystore from disk in its locked state.
     pub fn open(path: impl AsRef<Path>) -> Result<LockedKeystore, IdentityError> {
         let path = path.as_ref().to_path_buf();
+        // Best-effort at-rest migration (audit #5b Low-2): a keystore created by a
+        // pre-fix build keeps its old (likely 0644, world-readable) mode until the next
+        // persist. Re-tighten to owner-only on open so existing users are protected on
+        // upgrade, not only after a factor change. Best-effort: a failure (read-only fs,
+        // not the owner) must never block opening the keystore. No-op off unix.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        }
         let bytes = std::fs::read(&path)?;
         let file: KeystoreFile =
             serde_json::from_slice(&bytes).map_err(|_| IdentityError::Corrupt)?;
@@ -344,8 +360,11 @@ pub fn default_keystore_path() -> Option<PathBuf> {
         .map(|dirs| dirs.data_dir().join("keystore.json"))
 }
 
-/// Atomically write the keystore: serialize, write a sibling temp file, fsync
-/// via rename. Creating the parent directory if needed.
+/// Atomically REPLACE the keystore: serialize, write a sibling temp file
+/// owner-only + durably (`sync_all`), rename it over the target, then fsync the
+/// parent directory so the rename itself survives a crash. Creates the parent
+/// directory if needed. The tmp→rename keeps the swap atomic; on a crash only the
+/// discarded `.tmp` can be left behind, never a half-written keystore.
 fn persist(path: &Path, file: &KeystoreFile) -> Result<(), IdentityError> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -354,9 +373,85 @@ fn persist(path: &Path, file: &KeystoreFile) -> Result<(), IdentityError> {
     }
     let bytes = serde_json::to_vec_pretty(file).map_err(|_| IdentityError::Crypto)?;
     let tmp = tmp_path(path);
-    std::fs::write(&tmp, &bytes)?;
+    write_owner_only_durable(&tmp, &bytes, false)?;
     std::fs::rename(&tmp, path)?;
+    fsync_parent_dir(path);
     Ok(())
+}
+
+/// First-run write: atomically CLAIM `path` (O_EXCL via `create_new`) and write the
+/// keystore to it owner-only + durably, then fsync the parent directory. Fails with
+/// [`IdentityError::AlreadyExists`] if the path is already taken — closing the
+/// check-then-write race a separate `exists()` test would leave open. Unlike
+/// [`persist`] this does NOT tmp→rename: on first run there is no prior content to
+/// atomically replace, and the O_EXCL open IS the atomicity (a crash mid-write only
+/// leaves an unparseable file where there was nothing, reported [`IdentityError::Corrupt`]
+/// on next open). Creates the parent directory if needed.
+fn create_exclusive(path: &Path, file: &KeystoreFile) -> Result<(), IdentityError> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let bytes = serde_json::to_vec_pretty(file).map_err(|_| IdentityError::Crypto)?;
+    write_owner_only_durable(path, &bytes, true).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            IdentityError::AlreadyExists
+        } else {
+            IdentityError::Io(e)
+        }
+    })?;
+    fsync_parent_dir(path);
+    Ok(())
+}
+
+/// Write `bytes` to a freshly-opened file at `path`, owner-only and durable.
+///
+/// `exclusive` selects O_EXCL (`create_new` — errors if the path exists, used by the
+/// first-run claim) vs. plain create+truncate (used for the temp file on the replace
+/// path). On unix the file is created mode 0600 so it is never even briefly
+/// group/world-readable; on other platforms the perms are the umask default
+/// (Windows ACLs are out of scope). The data is fsync'd (`sync_all`) before return
+/// so a crash cannot lose the write; callers fsync the parent dir after the rename
+/// to make the directory entry durable too.
+fn write_owner_only_durable(path: &Path, bytes: &[u8], exclusive: bool) -> std::io::Result<()> {
+    let mut opts = OpenOptions::new();
+    opts.write(true);
+    if exclusive {
+        opts.create_new(true);
+    } else {
+        opts.create(true).truncate(true);
+    }
+    #[cfg(unix)]
+    opts.mode(0o600);
+    let mut f = opts.open(path)?;
+    // L2 edge (audit #5b Low-1): `OpenOptions::mode` only applies when the file is
+    // CREATED. On the replace path the tmp is `create+truncate`, so a LEFTOVER
+    // `keystore.json.tmp` (e.g. from a pre-fix-build crash that wrote it ~0644) would
+    // be REUSED at its loose mode and then renamed over the real keystore — silently
+    // world-readable. Re-assert 0600 on the open handle so a reused file is tightened
+    // too; fail closed if we cannot (never write secrets into a loosely-permissioned
+    // file). No-op concept off unix (Windows ACLs out of scope).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    Ok(())
+}
+
+/// Best-effort fsync of the directory containing `path` so a rename/create into it
+/// is itself durable. On unix this opens the directory and `sync_all`s it; errors
+/// are intentionally ignored — the data file is already fsync'd, so a failed
+/// dir-sync only weakens the crash-durability of the directory entry, it never
+/// corrupts state. On platforms where directory fsync is not meaningful this is an
+/// (error-ignored) no-op.
+fn fsync_parent_dir(path: &Path) {
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    let dir = parent.unwrap_or_else(|| Path::new("."));
+    let _ = std::fs::File::open(dir).and_then(|d| d.sync_all());
 }
 
 fn tmp_path(path: &Path) -> PathBuf {
@@ -645,11 +740,112 @@ mod tests {
     fn create_refuses_to_clobber_existing() {
         let dir = tempdir().unwrap();
         let path = ks_path(&dir);
-        Keystore::create(&path, "alice", "pw").unwrap();
+        let alice = Keystore::create(&path, "alice", "pw").unwrap();
+        let alice_id = alice.identity();
+        drop(alice);
+
+        // The on-disk bytes BEFORE the racing create.
+        let before = std::fs::read(&path).unwrap();
+
+        // A second create against the SAME path is refused atomically (O_EXCL claim),
+        // never overwriting the existing keystore.
         assert!(matches!(
             Keystore::create(&path, "mallory", "pw").unwrap_err(),
             IdentityError::AlreadyExists
         ));
+
+        // The existing file is byte-for-byte unchanged, and still alice's identity.
+        let after = std::fs::read(&path).unwrap();
+        assert_eq!(
+            before, after,
+            "a refused create must not modify the keystore"
+        );
+        let reopened = Keystore::open(&path).unwrap();
+        assert_eq!(reopened.identity(), alice_id);
+        assert_eq!(reopened.username(), "alice");
+    }
+
+    /// L2 (at-rest perms): a freshly created keystore is owner-only (0600) on unix,
+    /// so the password/passkey-wrapped key is never world-readable. The temp file on
+    /// the relock/persist path inherits the same mode, so a re-persist stays 0600.
+    #[cfg(unix)]
+    #[test]
+    fn created_keystore_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir().unwrap();
+        let path = ks_path(&dir);
+
+        let mut ks = Keystore::create(&path, "alice", "pw").unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "create must write the keystore owner-only");
+
+        // A subsequent persist (factor change) goes through tmp→rename and must
+        // preserve the owner-only mode.
+        ks.add_password_factor("second").unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "persist must keep the keystore owner-only");
+    }
+
+    /// L2 edges (audit #5b Low-1 + Low-2): the final keystore ends up 0600 even when
+    /// (1) a stale loose-mode `.tmp` is REUSED by the replace path, and (2) an existing
+    /// keystore was left world-readable by a pre-fix build — `open` re-tightens it.
+    #[cfg(unix)]
+    #[test]
+    fn keystore_perms_tighten_on_reused_tmp_and_on_open() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir().unwrap();
+        let path = ks_path(&dir);
+
+        let mut ks = Keystore::create(&path, "alice", "pw").unwrap();
+
+        // (Low-1) Plant a STALE 0644 temp file where persist will write, then persist:
+        // the reused tmp must be tightened so the renamed-over keystore stays 0600.
+        let tmp = tmp_path(&path);
+        std::fs::write(&tmp, b"stale").unwrap();
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644)).unwrap();
+        ks.add_password_factor("second").unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode, 0o600,
+            "a reused stale tmp must not leave the keystore loose"
+        );
+
+        // (Low-2) Simulate a pre-fix world-readable keystore, then open it: the
+        // best-effort on-open migration must re-tighten it to owner-only.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let _ = Keystore::open(&path).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode, 0o600,
+            "open must migrate an existing keystore to owner-only"
+        );
+    }
+
+    /// L3 (durability) proxy: fsync can't be observed directly, but the durable-write
+    /// helper is on BOTH the create and persist paths, so a create followed by a
+    /// persist (relock) must still round-trip to the same identity from disk.
+    #[test]
+    fn create_then_persist_round_trips_from_disk() {
+        let dir = tempdir().unwrap();
+        let path = ks_path(&dir);
+
+        let mut ks = Keystore::create(&path, "alice", "pw").unwrap();
+        let id = ks.identity();
+        // Mutate + persist (exercises the durable replace path).
+        let added = ks.add_password_factor("second").unwrap();
+        let _ = added;
+
+        // Reopen from disk via EITHER factor -> same identity.
+        let via_first = Keystore::open(&path)
+            .unwrap()
+            .unlock_with_password("pw")
+            .unwrap();
+        assert_eq!(via_first.identity(), id);
+        let via_second = Keystore::open(&path)
+            .unwrap()
+            .unlock_with_password("second")
+            .unwrap();
+        assert_eq!(via_second.identity(), id);
     }
 
     #[test]

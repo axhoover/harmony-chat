@@ -692,6 +692,67 @@ fn newer_peer_version_warns_flip_only() {
     );
 }
 
+/// Bounded trust (#93 hygiene): an advertised version is self-asserted, so a forged
+/// implausibly-high `protocol` (e.g. `u32::MAX`) must NOT raise the "update" banner —
+/// it would name an impossible version. A version within the believable lookahead
+/// window (here `+1`) still warns. Each beat is a FRESH MLS app frame.
+#[test]
+fn absurd_peer_version_does_not_warn() {
+    let ch = channel();
+    let mut a = node("alice");
+    let mut b = node("bob");
+    found_and_add(&mut a, &mut b, &ch, 1_000);
+
+    // 1. A forged, implausibly-high version: out of the lookahead band -> no banner.
+    let absurd = a
+        .engine
+        .encrypt_payload_for_test(
+            &ch,
+            &AppPayload::Version(VersionBeat { protocol: u32::MAX }),
+        )
+        .expect("mint absurd-version beat");
+    let got = deliver_all(&one(absurd), &mut b, &a.id, 5_000);
+    assert_eq!(
+        version_warnings(&got),
+        0,
+        "an implausibly-high forged version must not raise the update banner"
+    );
+
+    // 2. A far-but-finite version (PROTOCOL_VERSION + 100) is also out of band.
+    let far = a
+        .engine
+        .encrypt_payload_for_test(
+            &ch,
+            &AppPayload::Version(VersionBeat {
+                protocol: PROTOCOL_VERSION + 100,
+            }),
+        )
+        .expect("mint far-version beat");
+    let got = deliver_all(&one(far), &mut b, &a.id, 6_000);
+    assert_eq!(
+        version_warnings(&got),
+        0,
+        "a version beyond the lookahead window does not warn"
+    );
+
+    // 3. A plausible +1 still warns (the legit upgrade case is unaffected).
+    let plausible = a
+        .engine
+        .encrypt_payload_for_test(
+            &ch,
+            &AppPayload::Version(VersionBeat {
+                protocol: PROTOCOL_VERSION + 1,
+            }),
+        )
+        .expect("mint plausible-ahead beat");
+    let got = deliver_all(&one(plausible), &mut b, &a.id, 7_000);
+    assert_eq!(
+        version_warnings(&got),
+        1,
+        "a believable newer version still warns exactly once"
+    );
+}
+
 /// Counts the `StatusChanged` events in `step`.
 fn status_changes(step: &EngineStep) -> usize {
     count(step, |e| matches!(e, EngineEvent::StatusChanged { .. }))

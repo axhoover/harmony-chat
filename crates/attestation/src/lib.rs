@@ -9,7 +9,7 @@
 //! messaging `IdentityId` (the iroh endpoint key vs. the MLS credential). Nothing
 //! binds the two, so a forged `sender` would defeat the media binding. This
 //! protocol produces an AUTHENTICATED `EndpointId <-> IdentityId` binding that the
-//! (deferred) datagram rail consumes via [`VerifiedBindings`].
+//! media plane consumes via [`VerifiedBindings`].
 //!
 //! # The construction (challenge-response with channel binding)
 //! The prover signs, with its long-term key, the domain-separated message
@@ -38,15 +38,18 @@
 //! `SignContent` serialization can never equal a valid attestation message. See
 //! [`message`] and the `cross_protocol_*` tests.
 //!
-//! # What lives where (and what is deferred)
+//! # What lives where (and what is now LIVE)
 //! This crate is PURE: no transport/iroh, no network, no clock, no real RNG on the
 //! core path; `EndpointId` is an opaque `[u8; 32]`. The real [`AttestationSigner`]
 //! is `harmony-identity`'s keystore impl (it can sign ONLY a domain-tagged
 //! attestation — no general "sign arbitrary bytes" surface is added). The real
-//! [`ChallengeSource`] and the live wiring — running the [`AttestationHandshake`]
-//! on each direct/media connection, populating a live [`VerifiedBindings`], and
-//! gating `handle_media_inbound` on a verified binding — are the impure shell's
-//! job and are DEFERRED to the datagram milestone (see DEFERRED.md).
+//! [`ChallengeSource`] and the wiring are the impure shell's job, and that wiring
+//! is now LIVE on the MEDIA plane: `transport`'s `MediaProtocol` / `connect_media`
+//! run the [`AttestationHandshake`] on each media connection over `MEDIA_ALPN`,
+//! populate a live [`VerifiedBindings`], and the media receive path enforces the
+//! RFC 9605 §7.2 sender↔KID binding against it — so attestation is the SOLE
+//! sender-auth for every call. (A separate direct/datagram message-plane rail
+//! remains deferred; see DEFERRED.md.)
 //!
 //! # Caveat
 //! This is a standard challenge-response / channel-binding construction, but it is

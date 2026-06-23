@@ -102,6 +102,18 @@ const RECENT_MESSAGE_MS: u64 = 5 * 60_000;
 /// the "a peer is on a newer version" nudge accurate in a mixed v2/v3 deployment.
 pub const PROTOCOL_VERSION: u32 = 3;
 
+/// Bounded trust on a peer's ADVERTISED protocol version (mirrors
+/// [`EPOCH_BEHIND_LOOKAHEAD`]). A `VersionBeat` is self-asserted by the (authenticated)
+/// sender, so a malicious member could claim `protocol = u32::MAX` and make the victim's
+/// UI show an "update to version 4294967295" banner for an impossible version. We only
+/// treat a peer as AHEAD when their version is within this many generations of ours —
+/// you do not jump 16 wire generations at once, so anything beyond is implausible and is
+/// IGNORED for the "ahead" / banner signal. This caps the absurd-version griefing to a
+/// believable window. It does NOT stop a member from falsely claiming `+1` (a plausible
+/// lie); that is an accepted residual — the banner is non-blocking + dismissible
+/// (DEFERRED.md #93).
+const MAX_VERSION_LOOKAHEAD: u32 = 16;
+
 /// Minimum gap (ms) between auto-deletion sweeps of the message log in
 /// [`Engine::tick`]. The host ticks far more often than this; the sweep is an
 /// O(log size) scan, so we throttle it. Bounds how long an expired message can
@@ -1835,6 +1847,12 @@ where
     /// (Compat-M3, DEFERRED.md #93). The "ahead" boolean is derived from the recorded
     /// version, so a repeat beat at the same version re-emits nothing — exactly like
     /// [`Self::apply_presence`]'s flip guard. Pure in-memory; never logs/stores/relays.
+    ///
+    /// The advertised version is self-asserted, so "ahead" is BOUNDED-TRUST: a version
+    /// beyond [`MAX_VERSION_LOOKAHEAD`] generations past ours is implausible (a forged
+    /// `u32::MAX` would otherwise show an "update to version 4294967295" banner) and is
+    /// IGNORED for the banner signal. We still RECORD the raw value; we just do not flag
+    /// it ahead. The flip guard uses the same bounded predicate so it stays consistent.
     fn apply_peer_version(
         &mut self,
         channel: &ChannelId,
@@ -1842,13 +1860,17 @@ where
         protocol: u32,
         step: &mut EngineStep,
     ) {
+        // A plausible "ahead" version: strictly newer than us, but within a believable
+        // window (you do not jump 16 wire generations at once).
+        let in_ahead_band =
+            |v: u32| PROTOCOL_VERSION < v && v <= PROTOCOL_VERSION + MAX_VERSION_LOOKAHEAD;
         let peers = self.peer_protocols.entry(channel.clone()).or_default();
         let was_ahead = peers
             .get(sender)
-            .map(|prev| *prev > PROTOCOL_VERSION)
+            .map(|prev| in_ahead_band(*prev))
             .unwrap_or(false);
         peers.insert(sender.clone(), protocol);
-        let ahead = protocol > PROTOCOL_VERSION;
+        let ahead = in_ahead_band(protocol);
         if ahead && !was_ahead {
             step.events.push(EngineEvent::PeerVersionAhead {
                 channel: channel.clone(),
