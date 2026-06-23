@@ -31,7 +31,7 @@ use crate::config::{IncomingFrame, NetMode, PeerAddr, Transport};
 use crate::error::TransportError;
 use crate::protocols::{
     run_attestation, DirectFrame, DirectProtocol, DynSigner, MediaConn, MediaInbound,
-    MediaProtocol, ProfileProtocol, ServedProfiles,
+    MediaProtocol, ProfileProtocol, ServedProfiles, MEDIA_HANDSHAKE_TIMEOUT,
 };
 use crate::{
     channel_topic, lock, BLOB_GC_INTERVAL, DIRECT_ACK, DIRECT_ALPN, INBOUND_CAPACITY,
@@ -819,19 +819,30 @@ impl IrohTransport {
         let endpoint_id = *connection.remote_id().as_bytes();
 
         // Mutually attest BEFORE any frame moves. On failure: close, record nothing.
-        let verified = match run_attestation(
-            &connection,
-            true,
-            self.local_endpoint_id,
-            &self.attestation_signer,
-            &self.verified_bindings,
+        // BOUNDED by `MEDIA_HANDSHAKE_TIMEOUT` so a stalled peer cannot park the dial
+        // forever (the anti-DoS bound mirrors the accept side).
+        let verified = match tokio::time::timeout(
+            MEDIA_HANDSHAKE_TIMEOUT,
+            run_attestation(
+                &connection,
+                true,
+                self.local_endpoint_id,
+                &self.attestation_signer,
+                &self.verified_bindings,
+            ),
         )
         .await
         {
-            Ok(identity) => identity,
-            Err(error) => {
+            Ok(Ok(identity)) => identity,
+            Ok(Err(error)) => {
                 connection.close(0u32.into(), b"attestation failed");
                 return Err(error);
+            }
+            Err(_elapsed) => {
+                connection.close(0u32.into(), b"attestation timed out");
+                return Err(TransportError::MediaAttestation(
+                    "handshake timed out".to_string(),
+                ));
             }
         };
 

@@ -31,9 +31,25 @@ rather than renumbered. Shipped-feature design rationale lives in
 
 ## Robustness / scale
 
-6. **Multi-commit partition healing is unsolved (the documented boundary).** Two subgroups that
-   each build several commits during a real partition won't reconcile — only single concurrent
-   commits converge.
+6. **Multi-commit partition healing / same-epoch fork detection is unsolved (the documented boundary).**
+   Two subgroups that each build several commits during a real partition won't reconcile — only single
+   concurrent commits converge. The unifying gap is that a peer cannot detect it is on a DIVERGENT branch
+   that shares the same epoch NUMBER as the canonical one: catch-up keys off the epoch number, so a
+   wrong-branch-same-number peer never triggers it and silently drops the canonical traffic. Three
+   residuals all reduce to this one missing primitive (fork detection — comparing a predecessor /
+   confirmed-transcript / ratchet-tree hash, not just the number):
+     - **(a)** the original multi-commit partition (two subgroups, several commits each);
+     - **(b) HIGH-1 window residual** — a passive peer whose `passive_settle_window_ms` closes BEFORE the
+       min-hash winner arrives applies the loser (reachable by ordinary latency, not just suppression);
+       see `EngineConfig::passive_settle_window_ms` and `Engine::resolve_passive_settle`;
+     - **(c) restarted-committer divergence** — after `Engine::new` discards an orphaned pending commit
+       (the MEDIUM-1 un-wedge), a peer at clean E whose own commit was already applied by the network
+       (now at E+1) can issue + finalize a NEW commit at E → a divergent E+1′ if it commits BEFORE any
+       E+1 frame arrives (right after revive `witnessed_epoch` is empty, so `is_behind` is false). A
+       partial mitigation short of full fork detection: gate the commit entry points on `is_behind` and/or
+       proactively pull catch-up on revive for a channel whose orphan was discarded.
+   Until fork detection lands, all three are accepted, documented boundaries (single concurrent commits
+   under honest, timely delivery DO converge).
 7. **DONE (A3, blob-ify)** — Gossip's ~4 KiB frame cap. A chat message whose framed bytes would
    exceed the cap can't be broadcast live, so an over-cap message now rides the SAME proven
    iroh-blobs rail as a file (Discord-style): the app sends a long paste as a `message.txt`
@@ -844,3 +860,13 @@ classify as chat for unread + mentions and can themselves be reacted to.
      project doesn't have; (b) attaching RUNTIME LOGS (the app logs to stderr/`HARMONY_DATA_DIR`, not
      captured in-app — the user pastes them manually for now); (c) richer auto-context (recent feed/error
      state) without leaking message content; (d) a non-GitHub fallback for users without a GitHub account.
+101. **Media attestation handshake TIMEOUT shipped; a CONCURRENCY cap is deferred (attestation M1 residual).**
+     Each media (`MEDIA_ALPN`) attestation handshake is now bounded by `MEDIA_HANDSHAKE_TIMEOUT`
+     (`transport/src/protocols.rs`, 10 s prod) at both the inbound `MediaProtocol::accept` and the
+     outbound `connect_media` site — so a slow-loris peer that opens the control stream but stalls can no
+     longer park an accept task FOREVER (the security-sweep finding). RESIDUAL: there is no cap on the
+     NUMBER of concurrent not-yet-attested handshakes, so a sustained connection rate R holds ~R × timeout
+     concurrent accept tasks + their FDs on a public `NetMode::Internet` endpoint (each cheap and
+     self-reaping, but non-trivial at scale). Deferred fix: a bounded semaphore over in-flight unattested
+     handshakes and/or a tighter prod timeout. (The per-handshake timeout is the contained mitigation; the
+     count cap is the further hardening.)

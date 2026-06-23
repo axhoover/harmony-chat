@@ -4,6 +4,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use harmony_attestation::{
     Attestation, AttestationHandshake, AttestationSigner, ChallengeSource, HandshakeOut,
@@ -199,6 +200,19 @@ async fn read_framed(recv: &mut RecvStream, max: usize) -> Result<Vec<u8>, Trans
     Ok(buf)
 }
 
+/// Upper bound on how long a single media attestation handshake may take before it
+/// is reaped (anti-DoS, MEDIUM). [`run_attestation`] does unbounded framed reads for
+/// the peer's challenge + attestation; a slow-loris peer that opens the control
+/// bi-stream (unblocking `accept_bi`) but never finishes would otherwise park the
+/// accept/dial task FOREVER, so each call site wraps it in a `tokio::time::timeout`
+/// of this duration. 10 s is generous for a real handshake even over a relay; the
+/// `cfg(test)` value is short so the in-crate stalled-handshake regression test stays
+/// snappy. ONE constant so both the inbound-accept and outbound-dial sites agree.
+#[cfg(not(test))]
+pub(crate) const MEDIA_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(test)]
+pub(crate) const MEDIA_HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(300);
+
 /// Run the MUTUAL attestation handshake over a single control bi stream and
 /// return the peer's AUTHENTICATED identity, recording the binding in `bindings`.
 ///
@@ -314,20 +328,31 @@ impl ProtocolHandler for MediaProtocol {
         // 1. Mutual attestation (accepter role). This records the authenticated
         //    binding; the returned identity IS `VerifiedBindings::identity_for(
         //    remote_id())` (RFC 9605 §7.2 — what the inbound rail authenticates the
-        //    sender by). On ANY failure: close, record nothing, carry no media.
-        let sender = match run_attestation(
-            &connection,
-            false,
-            self.local_endpoint_id,
-            &self.signer,
-            &self.bindings,
+        //    sender by). On ANY failure: close, record nothing, carry no media. The
+        //    handshake is BOUNDED by `MEDIA_HANDSHAKE_TIMEOUT` so a slow-loris peer
+        //    that opens this stream but stalls cannot park the accept task forever.
+        let sender = match tokio::time::timeout(
+            MEDIA_HANDSHAKE_TIMEOUT,
+            run_attestation(
+                &connection,
+                false,
+                self.local_endpoint_id,
+                &self.signer,
+                &self.bindings,
+            ),
         )
         .await
         {
-            Ok(identity) => identity,
-            Err(error) => {
+            Ok(Ok(identity)) => identity,
+            Ok(Err(error)) => {
                 connection.close(0u32.into(), b"attestation failed");
                 return Err(AcceptError::from_err(error));
+            }
+            Err(_elapsed) => {
+                connection.close(0u32.into(), b"attestation timed out");
+                return Err(AcceptError::from_err(TransportError::MediaAttestation(
+                    "handshake timed out".to_string(),
+                )));
             }
         };
 

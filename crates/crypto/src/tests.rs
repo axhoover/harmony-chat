@@ -452,3 +452,54 @@ fn reprocessing_a_stale_commit_is_a_typed_error_and_changes_nothing() {
         other => panic!("expected application message, got {other:?}"),
     }
 }
+
+/// MEDIUM-1 (crypto half): `save_state` SERIALIZES a staged-but-unmerged pending
+/// commit, and `load_state` revives it STILL pending. This pins the OpenMLS behavior
+/// the engine's restart-time orphan reconciliation depends on: a peer that persists
+/// its group inside the settle window (app closed / crashed after staging a commit
+/// but before merge/discard) carries `has_pending_commit() == true` into the next
+/// launch, where the engine must discard it to avoid wedging the channel.
+#[test]
+fn save_state_round_trips_a_staged_pending_commit() {
+    let a = Peer::new(1);
+    let ch = channel();
+    let mut group = ChannelGroup::create(&ch, &a.signer, &a.identity).expect("create");
+
+    // Stage a self-update WITHOUT merging it -> a pending commit now lives in the
+    // provider storage that `save_state` snapshots.
+    let _commit = group.self_update(&a.signer).expect("stage self-update");
+    assert!(
+        group.has_pending_commit(),
+        "self_update stages a pending commit"
+    );
+    assert_eq!(group.epoch(), 0, "un-merged: still at the base epoch E");
+
+    // Persist + revive: the pending commit survives the snapshot round-trip (it is
+    // NOT dropped), so a revived group reports it as pending — the orphan the engine
+    // must reconcile on restart.
+    let blob = group.save_state().expect("save_state");
+    let revived = ChannelGroup::load_state(&ch, &blob).expect("load_state");
+    assert!(
+        revived.has_pending_commit(),
+        "a persisted-while-pending blob revives WITH the pending commit"
+    );
+    assert_eq!(
+        revived.epoch(),
+        0,
+        "revived at the clean base epoch E (the staged commit was never merged)"
+    );
+
+    // And the reconciliation the engine performs (discard) makes the revived group
+    // usable again: after discard there is no pending commit and a fresh commit stages.
+    let mut revived = revived;
+    revived
+        .discard_pending_commit()
+        .expect("discard the orphan");
+    assert!(
+        !revived.has_pending_commit(),
+        "discard clears the orphaned pending commit"
+    );
+    let _commit = revived
+        .self_update(&a.signer)
+        .expect("a fresh commit stages after discard -> the channel is not wedged");
+}

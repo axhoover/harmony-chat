@@ -878,3 +878,50 @@ async fn media_subscribe_is_single_consumer() -> Result<(), Box<dyn std::error::
     );
     Ok(())
 }
+
+/// 12. Anti-DoS (MEDIUM): a STALLED attestation handshake is REAPED within
+///     `MEDIA_HANDSHAKE_TIMEOUT`, not parked forever. A raw second endpoint connects
+///     on MEDIA_ALPN, opens the control bi-stream (so the server's `accept_bi`
+///     resolves and `run_attestation` begins), and DELIBERATELY never sends its
+///     challenge — a slow-loris. Before the timeout wrapper the server's accept task
+///     would block on the framed read forever; now it must close the connection well
+///     under the generous `TEST_TIMEOUT` (the in-crate `MEDIA_HANDSHAKE_TIMEOUT` is
+///     300 ms). We observe the close from the client side.
+#[tokio::test]
+async fn media_stalled_handshake_is_reaped_not_parked() -> Result<(), Box<dyn std::error::Error>> {
+    // Leading `::iroh` reaches the EXTERNAL crate (the in-crate `mod iroh` is glob-
+    // imported via `use super::*`, which would otherwise shadow these names).
+    use ::iroh::endpoint::presets;
+    use ::iroh::{Endpoint, RelayMode, SecretKey};
+    use std::net::Ipv4Addr;
+
+    let server = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
+    let server_addr = server.local_peer_addr().to_endpoint_addr()?;
+
+    // A raw endpoint that speaks the MEDIA_ALPN wire but stalls the handshake.
+    // Mirrors NetMode::Local's bind (loopback, relays off) so a dial by full
+    // address works with no discovery.
+    let attacker = Endpoint::builder(presets::Minimal)
+        .secret_key(SecretKey::generate())
+        .relay_mode(RelayMode::Disabled)
+        .clear_ip_transports()
+        .bind_addr((Ipv4Addr::LOCALHOST, 0))?
+        .bind()
+        .await?;
+
+    let conn = attacker.connect(server_addr, MEDIA_ALPN).await?;
+    // Open the control bi-stream and nudge a byte so the server's `accept_bi`
+    // resolves and `run_attestation` starts — then stall (never send a challenge).
+    let (mut send, _recv) = conn.open_bi().await?;
+    send.write_all(&[0u8]).await?;
+
+    // The server reaps the stalled handshake and closes the connection. Observe the
+    // close from the client side, bounded WELL under TEST_TIMEOUT: it must NOT hang.
+    let closed = timeout(TEST_TIMEOUT, conn.closed()).await;
+    assert!(
+        closed.is_ok(),
+        "server must reap a stalled handshake and close the connection, \
+         not park the accept task forever"
+    );
+    Ok(())
+}

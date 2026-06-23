@@ -70,3 +70,5 @@ pub use harmony_media_core::{Kid, OutboundMedia, TrackId, TrackKind};
 mod call_keys_tests;
 #[cfg(test)]
 mod media_lane_tests;
+#[cfg(test)]
+mod revive_tests;

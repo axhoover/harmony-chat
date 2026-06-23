@@ -498,7 +498,31 @@ where
         let mut channels = HashMap::new();
         for channel in store.list_channels()? {
             let blob = store.load_state(&channel)?;
-            let group = ChannelGroup::load_state(&channel, &blob)?;
+            let mut group = ChannelGroup::load_state(&channel, &blob)?;
+            // Orphan-reconciliation invariant (MEDIUM-1): on revive the engine holds
+            // NO `PendingCommit` record — it is in-memory only (commit bytes / intent /
+            // welcome), lost on restart. So a crypto pending commit that survived into
+            // the persisted group blob (staged via self_update/add/remove, then the app
+            // closed/crashed inside the settle window before merge/discard) is ALWAYS
+            // orphaned: staged but never finalized locally, with no engine record to
+            // ever finalize it. Discard it to roll `group` back to its clean base epoch
+            // E — leaving it would WEDGE the channel (OpenMLS refuses a second pending
+            // commit, so every future add/remove/self_update fails and nothing finalizes
+            // the orphan). Rollback ≠ intent (the resolver's documented rule): the user
+            // re-issues. Heal-via-catch-up (USUALLY, not always): if the orphaned commit
+            // HAD been broadcast and a peer applied it, that peer is at E+1, and our next
+            // inbound frame at E+1 trips the Behind/catch-up path, which re-delivers the
+            // canonical commit so we converge. RESIDUAL (DEFERRED.md #6): if we issue +
+            // finalize a NEW commit at clean E BEFORE any E+1 frame arrives (right after
+            // revive `witnessed_epoch` is empty, so `is_behind` is false), we reach a
+            // divergent E+1′ with the SAME epoch number as the network's E+1 — which
+            // catch-up cannot detect (it keys off the epoch NUMBER). That is the same
+            // same-epoch-fork class as the HIGH-1 window residual; fully closing it needs
+            // fork detection (predecessor / transcript / tree-hash), the deferred #6 work.
+            // Un-wedging is still strictly better than the permanent wedge it replaces.
+            if group.has_pending_commit() {
+                group.discard_pending_commit()?;
+            }
             for message in store.history(&channel)? {
                 clock.observe(message.time.logical);
             }
