@@ -160,10 +160,23 @@ fn group_state_restart_roundtrip_b_still_decrypts() {
     use openmls_traits::types::SignatureScheme;
 
     let ch = channel();
-    let a_id = IdentityId([1; 32]);
-    let b_id = IdentityId([2; 32]);
     let a_signer = SignatureKeyPair::new(SignatureScheme::ED25519).expect("a signer");
     let b_signer = SignatureKeyPair::new(SignatureScheme::ED25519).expect("b signer");
+    // SECURITY (#1): an honest member's identity is its signer's public key, so the
+    // leaf-identity binding (credential == signature_key) holds and the add/join
+    // gates accept the leaves. (An arbitrary identity would now be rejected.)
+    let a_id = IdentityId(
+        a_signer
+            .public()
+            .try_into()
+            .expect("ed25519 public key is 32 bytes"),
+    );
+    let b_id = IdentityId(
+        b_signer
+            .public()
+            .try_into()
+            .expect("ed25519 public key is 32 bytes"),
+    );
 
     // A creates the channel and adds B.
     let mut group_a = ChannelGroup::create(&ch, &a_signer, &a_id).expect("create");

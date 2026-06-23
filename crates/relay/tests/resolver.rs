@@ -21,20 +21,31 @@ use openmls::prelude::SignatureScheme;
 use openmls_basic_credential::SignatureKeyPair;
 
 /// A test peer: a harmony identity plus an ephemeral MLS signer.
+///
+/// SECURITY (#1): the leaf-identity binding (credential == signature_key) is now
+/// enforced on receipt, so an honest peer's identity MUST equal its signer's public
+/// key — exactly what production's `signer_from_identity` produces. We derive the
+/// identity from the freshly generated signer (an arbitrary identity would now be
+/// correctly rejected as an impersonating leaf).
 struct Peer {
     identity: IdentityId,
     signer: SignatureKeyPair,
 }
 
 impl Peer {
-    /// `seed` makes the identity bytes deterministic and distinct per peer.
-    fn new(seed: u8) -> Self {
+    /// `_seed` only keeps call sites readable/distinct; each peer's identity is its
+    /// own random signer's public key (distinct per peer with overwhelming
+    /// probability), so the binding holds for every honest peer.
+    fn new(_seed: u8) -> Self {
         let signer =
             SignatureKeyPair::new(SignatureScheme::ED25519).expect("generate ed25519 signer");
-        Self {
-            identity: IdentityId([seed; 32]),
-            signer,
-        }
+        let identity = IdentityId(
+            signer
+                .public()
+                .try_into()
+                .expect("ed25519 public key is 32 bytes"),
+        );
+        Self { identity, signer }
     }
 }
 

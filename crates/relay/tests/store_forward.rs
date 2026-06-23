@@ -391,15 +391,27 @@ fn ed25519() -> SignatureKeyPair {
     SignatureKeyPair::new(SignatureScheme::ED25519).expect("generate ed25519 signer")
 }
 
+/// SECURITY (#1): an honest member's identity is its signer's public key, so the
+/// leaf-identity binding (credential == signature_key) holds and the add/join gates
+/// accept the leaf. (An arbitrary identity would now be correctly rejected.)
+fn identity_of(signer: &SignatureKeyPair) -> IdentityId {
+    IdentityId(
+        signer
+            .public()
+            .try_into()
+            .expect("ed25519 public key is 32 bytes"),
+    )
+}
+
 /// A two-member group: A creates the channel and adds B, merging the add; B joins
 /// from the Welcome. Both end in lock-step at the same base epoch. Returns
 /// `(group_a, group_b, a_signer, a_identity)`.
 fn two_member_group() -> (ChannelGroup, ChannelGroup, SignatureKeyPair, IdentityId) {
     let ch = channel();
-    let a_id = IdentityId([1; 32]);
-    let b_id = IdentityId([2; 32]);
     let a_signer = ed25519();
     let b_signer = ed25519();
+    let a_id = identity_of(&a_signer);
+    let b_id = identity_of(&b_signer);
 
     let mut group_a = ChannelGroup::create(&ch, &a_signer, &a_id).expect("create");
     let pending_b = PendingMember::new(&ch);

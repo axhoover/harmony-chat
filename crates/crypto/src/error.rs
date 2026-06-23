@@ -31,6 +31,23 @@ pub enum CryptoError {
     /// epoch secrets, ...). Distinct from a commit conflict.
     #[error("decryption failed")]
     DecryptFailed,
+    /// SECURITY (#1): a group leaf VIOLATES harmony's identity binding — its
+    /// BasicCredential identity is not equal to its leaf signature key.
+    ///
+    /// harmony attributes every authenticated message/commit to the `IdentityId`
+    /// read from the signer's BasicCredential bytes. That is only sound if a leaf's
+    /// credential equals its signature key — which is what an honest client builds,
+    /// but which OpenMLS does NOT enforce (it verifies a leaf's signature against
+    /// the leaf's OWN signature key and checks only the credential's
+    /// type/capabilities, never credential == signature_key). Without this check a
+    /// modified client could be admitted with `credential = victim_identity` but
+    /// `signature_key = attacker_key`, self-sign a valid leaf, and have every peer
+    /// attribute its traffic to the victim (in-group impersonation of any identity).
+    /// We REJECT any such leaf on receipt — on add, when a commit would seat/rotate
+    /// it, and when joining a group from a Welcome — so this error means an
+    /// impersonating leaf was detected and refused. See `wire::verify_leaf_binding`.
+    #[error("leaf credential identity does not match its signature key")]
+    LeafIdentityMismatch,
     /// Any other OpenMLS error, wrapped as a string so raw MLS types never
     /// leak across the boundary.
     #[error("mls error: {0}")]

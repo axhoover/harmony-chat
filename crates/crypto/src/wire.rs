@@ -62,6 +62,38 @@ pub(crate) fn identity_from_credential(credential: &Credential) -> Result<Identi
     Ok(IdentityId(bytes))
 }
 
+/// Enforce harmony's leaf-identity binding: a leaf's BasicCredential identity MUST
+/// equal its leaf signature key. Both are the 32-byte Ed25519 identity public key.
+///
+/// THIS IS THE SINGLE SOURCE OF TRUTH for the binding and the one check that closes
+/// the in-group impersonation gap OpenMLS leaves open (SECURITY #1). OpenMLS verifies
+/// a leaf's signature against the leaf's OWN `signature_key` and validates only the
+/// credential's TYPE/capabilities — it never checks that the credential bytes equal
+/// the signature key. Because harmony derives the author [`IdentityId`] from the
+/// credential bytes ([`identity_from_credential`]), a leaf with `credential = victim`
+/// but `signature_key = attacker` would self-sign validly yet be attributed to the
+/// victim. Callers MUST run this on every leaf the group would ever trust (on add,
+/// when a commit seats/rotates a leaf, and when joining from a Welcome); once they
+/// do, `credential == signature_key == IdentityId` for every trusted leaf, so
+/// [`identity_from_credential`] is sound.
+///
+/// Returns [`CryptoError::LeafIdentityMismatch`] on a mismatch, and a typed
+/// [`CryptoError::Mls`] for a credential whose content is not 32 bytes (a credential
+/// that is not one of ours). Never panics.
+pub(crate) fn verify_leaf_binding(
+    credential: &Credential,
+    signature_key: &[u8],
+) -> Result<(), CryptoError> {
+    let credential_identity: [u8; 32] = credential
+        .serialized_content()
+        .try_into()
+        .map_err(|_| CryptoError::Mls("credential identity is not 32 bytes".into()))?;
+    if credential_identity.as_slice() != signature_key {
+        return Err(CryptoError::LeafIdentityMismatch);
+    }
+    Ok(())
+}
+
 /// Build the `CredentialWithKey` that binds an [`IdentityId`] to a signer's
 /// public key. The credential identity bytes ARE the harmony identity.
 pub(crate) fn credential_with_key(

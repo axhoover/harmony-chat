@@ -7,15 +7,17 @@ use openmls::prelude::tls_codec::{Deserialize as _, Serialize as _};
 use openmls::prelude::{
     ContentType, GroupId, KeyPackage, LeafNodeIndex, LeafNodeParameters, MlsGroup,
     MlsGroupCreateConfig, MlsGroupJoinConfig, MlsMessageBodyIn, MlsMessageIn, MlsMessageOut,
-    OpenMlsProvider, ProcessedMessageContent, ProtocolMessage, ProtocolVersion, StagedWelcome,
-    Welcome, PURE_PLAINTEXT_WIRE_FORMAT_POLICY,
+    OpenMlsProvider, ProcessedMessage, ProcessedMessageContent, ProtocolMessage, ProtocolVersion,
+    Sender, StagedCommit, StagedWelcome, Welcome, PURE_PLAINTEXT_WIRE_FORMAT_POLICY,
 };
 use openmls_basic_credential::SignatureKeyPair;
 use openmls_rust_crypto::OpenMlsRustCrypto;
 use zeroize::Zeroizing;
 
 use crate::error::{classify_process_error, CryptoError};
-use crate::wire::{credential_with_key, decode_kv, encode_kv, identity_from_credential};
+use crate::wire::{
+    credential_with_key, decode_kv, encode_kv, identity_from_credential, verify_leaf_binding,
+};
 use crate::CIPHERSUITE;
 
 /// The result of feeding one inbound frame to [`ChannelGroup::process_incoming`].
@@ -170,6 +172,15 @@ impl PendingMember {
         let group = staged
             .into_group(&self.provider)
             .map_err(CryptoError::mls)?;
+        // SECURITY (#1): the Welcome's ratchet tree is supplied by the (untrusted)
+        // inviter. OpenMLS verified each leaf's signature but NOT that its credential
+        // equals its signature key, so a malicious inviter could seed a leaf that
+        // impersonates another identity. Refuse to join a roster that contains any
+        // leaf violating the identity binding — every leaf we are about to trust
+        // must satisfy credential == signature_key.
+        for member in group.members() {
+            verify_leaf_binding(&member.credential, &member.signature_key)?;
+        }
         Ok(ChannelGroup {
             channel: self.channel,
             group,
@@ -297,6 +308,11 @@ impl ChannelGroup {
     pub fn members(&self) -> Vec<IdentityId> {
         self.group
             .members()
+            // SECURITY (#1): never surface a leaf that violates the identity binding
+            // (credential != signature_key). The seat-time gates already guarantee
+            // none exists, but filtering here keeps the credential->identity mapping
+            // consistent even if that invariant were ever bypassed.
+            .filter(|m| verify_leaf_binding(&m.credential, &m.signature_key).is_ok())
             .filter_map(|m| identity_from_credential(&m.credential).ok())
             .collect()
     }
@@ -328,6 +344,15 @@ impl ChannelGroup {
                 .map_err(CryptoError::mls)?,
             _ => return Err(CryptoError::Mls("expected a KeyPackage message".into())),
         };
+
+        // SECURITY (#1): refuse to add a leaf whose BasicCredential identity does not
+        // equal its signature key. OpenMLS's `validate` checked the KeyPackage
+        // signature against its OWN signature key but never that credential ==
+        // signature_key, so an unchecked add could seat a leaf that impersonates
+        // another identity (its traffic would be attributed to the credential's
+        // IdentityId, not the key holder). Reject the add on any mismatch.
+        let joining = key_package.leaf_node();
+        verify_leaf_binding(joining.credential(), joining.signature_key().as_slice())?;
 
         let (commit, welcome, _group_info) = self
             .group
@@ -456,7 +481,11 @@ impl ChannelGroup {
         // The MLS-authenticated originator: the BasicCredential identity bytes ARE
         // the harmony IdentityId. Extract it before `into_content` consumes the
         // processed message, so every outcome can carry the verified author.
-        let originator = identity_from_credential(processed.credential())?;
+        // SECURITY (#1): we do NOT blindly trust the credential bytes —
+        // `verified_sender_identity` re-checks the leaf-identity binding on the
+        // authenticated sender's leaf (defense-in-depth atop the add/commit/join
+        // gates) before deriving the IdentityId.
+        let originator = self.verified_sender_identity(&processed)?;
 
         match processed.into_content() {
             ProcessedMessageContent::ApplicationMessage(app) => Ok(Incoming::Application {
@@ -475,6 +504,13 @@ impl ChannelGroup {
                         committer: originator,
                     });
                 }
+                // SECURITY (#1): before adopting a foreign commit, enforce the
+                // leaf-identity binding on every leaf it would SEAT or ROTATE (added
+                // members, update proposals, and the committer's update-path leaf).
+                // We check BEFORE merging, so a commit that would seat an
+                // impersonating leaf is REJECTED outright and our state is never
+                // advanced onto a spoofed-identity epoch.
+                verify_staged_commit_bindings(&staged)?;
                 self.group
                     .merge_staged_commit(&self.provider, *staged)
                     .map_err(CryptoError::mls)?;
@@ -546,12 +582,105 @@ impl ChannelGroup {
     /// [`Self::leaf_index_of`].
     fn leaf_node_index_of(&self, identity: &IdentityId) -> Option<LeafNodeIndex> {
         self.group.members().find_map(|m| {
-            if m.credential.serialized_content() == identity.0 {
+            // SECURITY (#1): match only a leaf that ALSO satisfies the identity
+            // binding (credential == signature_key). The seat-time gates already
+            // ensure this; enforcing it in the lookup keeps the credential->index
+            // mapping from ever resolving to a spoofed leaf even if that invariant
+            // were bypassed.
+            if m.credential.serialized_content() == identity.0
+                && verify_leaf_binding(&m.credential, &m.signature_key).is_ok()
+            {
                 Some(m.index)
             } else {
                 None
             }
         })
+    }
+
+    /// Derive the MLS-authenticated sender's harmony [`IdentityId`] AND re-verify the
+    /// leaf-identity binding on its leaf (SECURITY #1, defense-in-depth at the point
+    /// of use).
+    ///
+    /// The author/committer is read from the authenticated leaf credential. That is
+    /// only sound if the leaf's credential equals its signature key; the add / commit
+    /// / join gates guarantee that for every SEATED leaf, and this re-checks it
+    /// directly against the sender's live leaf whenever the frame is at our CURRENT
+    /// epoch (always true for commits, and for in-order application frames including
+    /// catch-up replay, where the commit advancing to that epoch was applied first).
+    /// For a rare past-epoch straggler the live tree no longer holds that exact leaf,
+    /// so we skip the direct re-check there and lean on the seat-time gates — never
+    /// trusting an unverified binding. (`max_past_epochs` is 0 here, so such a
+    /// straggler is in practice undecryptable and never reaches this point anyway.)
+    fn verified_sender_identity(
+        &self,
+        processed: &ProcessedMessage,
+    ) -> Result<IdentityId, CryptoError> {
+        let identity = identity_from_credential(processed.credential())?;
+        if processed.epoch().as_u64() == self.group.epoch().as_u64() {
+            if let Sender::Member(index) = processed.sender() {
+                let member = self
+                    .group
+                    .member_at(*index)
+                    .ok_or(CryptoError::LeafIdentityMismatch)?;
+                verify_leaf_binding(&member.credential, &member.signature_key)?;
+            }
+        }
+        Ok(identity)
+    }
+}
+
+/// Enforce the leaf-identity binding (SECURITY #1) on every leaf a staged commit
+/// would SEAT or ROTATE, BEFORE it is merged: the committer's update-path leaf, every
+/// added member's KeyPackage leaf, and every update-proposal leaf. These are exactly
+/// the leaves a commit can introduce or change (a Remove seats no leaf; an external
+/// join's new leaf rides the update path). Returns
+/// [`CryptoError::LeafIdentityMismatch`] for the first offending leaf so the caller
+/// rejects the commit and never merges it.
+fn verify_staged_commit_bindings(staged: &StagedCommit) -> Result<(), CryptoError> {
+    if let Some(leaf) = staged.update_path_leaf_node() {
+        verify_leaf_binding(leaf.credential(), leaf.signature_key().as_slice())?;
+    }
+    for add in staged.add_proposals() {
+        let leaf = add.add_proposal().key_package().leaf_node();
+        verify_leaf_binding(leaf.credential(), leaf.signature_key().as_slice())?;
+    }
+    for update in staged.update_proposals() {
+        let leaf = update.update_proposal().leaf_node();
+        verify_leaf_binding(leaf.credential(), leaf.signature_key().as_slice())?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+impl ChannelGroup {
+    /// TEST-ONLY: add a member and merge the commit WITHOUT the #1 leaf-identity
+    /// binding gate, simulating a MODIFIED/malicious client that seats a leaf whose
+    /// credential != signature_key (an impersonating leaf). Mirrors
+    /// [`Self::add_member`] minus the binding check, then merges as the uncontested
+    /// committer, returning the broadcastable commit bytes so a test can show an
+    /// honest peer REJECTING it via [`verify_staged_commit_bindings`].
+    pub(crate) fn add_member_unchecked_for_test(
+        &mut self,
+        signer: &SignatureKeyPair,
+        key_package_bytes: &[u8],
+    ) -> Result<Vec<u8>, CryptoError> {
+        let key_package = match MlsMessageIn::tls_deserialize_exact(key_package_bytes)
+            .map_err(CryptoError::mls)?
+            .extract()
+        {
+            MlsMessageBodyIn::KeyPackage(kp) => kp
+                .validate(self.provider.crypto(), ProtocolVersion::Mls10)
+                .map_err(CryptoError::mls)?,
+            _ => return Err(CryptoError::Mls("expected a KeyPackage message".into())),
+        };
+        let (commit, _welcome, _group_info) = self
+            .group
+            .add_members(&self.provider, signer, core::slice::from_ref(&key_package))
+            .map_err(CryptoError::mls)?;
+        self.group
+            .merge_pending_commit(&self.provider)
+            .map_err(CryptoError::mls)?;
+        commit.tls_serialize_detached().map_err(CryptoError::mls)
     }
 }
 

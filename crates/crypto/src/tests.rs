@@ -9,22 +9,34 @@ use harmony_core_types::{ChannelId, IdentityId};
 use openmls::prelude::SignatureScheme;
 
 /// A test peer: a harmony identity plus the caller-provided MLS signer. In
-/// production the signer is derived from `harmony-identity`; here it is
-/// ephemeral. The identity bytes are what end up in the MLS credential.
+/// production the signer is derived from `harmony-identity`; here it is ephemeral.
+/// The identity bytes are what end up in the MLS credential.
+///
+/// SECURITY (#1): with the leaf-identity binding now enforced on receipt, an HONEST
+/// peer's identity MUST equal its signer's public key — exactly what production's
+/// `signer_from_identity` / `credential_with_key` produce. So we DERIVE the identity
+/// from the freshly generated signer rather than picking arbitrary bytes (an
+/// arbitrary identity would now be — correctly — rejected as an impersonating leaf).
 struct Peer {
     identity: IdentityId,
     signer: SignatureKeyPair,
 }
 
 impl Peer {
-    /// `seed` makes the identity bytes deterministic and distinct per peer.
-    fn new(seed: u8) -> Self {
+    /// `_seed` only keeps call sites readable and visually distinct; each peer's
+    /// identity is its own randomly generated signer's public key (distinct per peer
+    /// with overwhelming probability), so the binding `credential == signature_key`
+    /// holds for every honest peer.
+    fn new(_seed: u8) -> Self {
         let signer =
             SignatureKeyPair::new(SignatureScheme::ED25519).expect("generate ed25519 signer");
-        Self {
-            identity: IdentityId([seed; 32]),
-            signer,
-        }
+        let identity = IdentityId(
+            signer
+                .public()
+                .try_into()
+                .expect("ed25519 public key is 32 bytes"),
+        );
+        Self { identity, signer }
     }
 }
 
@@ -261,6 +273,140 @@ fn identity_in_key_package_reads_the_credential_identity() {
         identity_in_key_package(b"not a key package"),
         Err(CryptoError::Mls(_))
     ));
+}
+
+// === SECURITY (#1): leaf-identity binding (credential == signature_key) ===
+
+/// Craft a KeyPackage whose leaf BasicCredential is `spoofed_identity` but whose
+/// leaf signature key belongs to `attacker_signer` — a VALID, self-signed leaf that
+/// nonetheless impersonates another identity. This is exactly the modified-client
+/// attack #1 closes: `publish_key_package` puts the (caller-chosen) identity in the
+/// credential while signing the leaf with the (different) attacker key, so MLS sees a
+/// well-formed leaf whose credential != signature_key.
+fn spoofed_key_package(attacker: &Peer, spoofed_identity: &IdentityId) -> Vec<u8> {
+    PendingMember::new(&channel())
+        .publish_key_package(&attacker.signer, spoofed_identity)
+        .expect("publish spoofed key package")
+}
+
+#[test]
+fn verify_leaf_binding_matches_only_when_credential_equals_key() {
+    use openmls::prelude::{BasicCredential, Credential};
+
+    let identity = IdentityId([5u8; 32]);
+    let credential: Credential = BasicCredential::new(identity.0.to_vec()).into();
+
+    // Equal credential/key -> Ok (the honest case: credential bytes ARE the key).
+    assert!(crate::wire::verify_leaf_binding(&credential, &identity.0).is_ok());
+
+    // A different signature key -> rejected as an identity mismatch.
+    let other_key = [6u8; 32];
+    assert!(matches!(
+        crate::wire::verify_leaf_binding(&credential, &other_key),
+        Err(CryptoError::LeafIdentityMismatch)
+    ));
+
+    // A credential whose content is not 32 bytes is not one of ours -> typed Mls
+    // error, never a panic. (A 3-byte "key" is likewise not 32 bytes.)
+    let malformed: Credential = BasicCredential::new(vec![1, 2, 3]).into();
+    assert!(matches!(
+        crate::wire::verify_leaf_binding(&malformed, &[1, 2, 3]),
+        Err(CryptoError::Mls(_))
+    ));
+}
+
+#[test]
+fn add_member_rejects_credential_signature_key_mismatch() {
+    let a = Peer::new(1);
+    let attacker = Peer::new(9);
+    let victim = Peer::new(2);
+    let ch = channel();
+    let mut group_a = ChannelGroup::create(&ch, &a.signer, &a.identity).expect("create");
+
+    // A KeyPackage that claims to be `victim` but is signed by the attacker's key.
+    let kp_spoof = spoofed_key_package(&attacker, &victim.identity);
+
+    // The add MUST be refused with LeafIdentityMismatch, before any commit is made.
+    match group_a.add_member(&a.signer, &kp_spoof) {
+        Err(CryptoError::LeafIdentityMismatch) => {}
+        other => panic!("expected LeafIdentityMismatch on spoofed add, got {other:?}"),
+    }
+
+    // The group is untouched: still just A, and an honest add still works.
+    assert!(group_a.is_member(&a.identity));
+    assert!(!group_a.is_member(&victim.identity));
+    let kp_b = PendingMember::new(&ch)
+        .publish_key_package(&victim.signer, &victim.identity)
+        .expect("honest kp");
+    group_a
+        .add_member(&a.signer, &kp_b)
+        .expect("honest add still works");
+}
+
+#[test]
+fn processing_a_commit_that_seats_a_spoofed_leaf_is_rejected() {
+    let a = Peer::new(1);
+    let b = Peer::new(2);
+    let (mut group_a, mut group_b) = two_member_group(&a, &b);
+    let base_epoch = group_b.epoch();
+
+    // A runs a MODIFIED client: it seats a spoofed leaf (credential = victim, key =
+    // attacker), bypassing its own add gate, and broadcasts the resulting commit.
+    let attacker = Peer::new(9);
+    let victim = Peer::new(7);
+    let kp_spoof = spoofed_key_package(&attacker, &victim.identity);
+    let commit = group_a
+        .add_member_unchecked_for_test(&a.signer, &kp_spoof)
+        .expect("malicious client seats the spoofed leaf");
+
+    // The honest peer B must REJECT the commit (the spoofed leaf is an added-member
+    // proposal the staged-commit scan rejects) and leave its state UNCHANGED — never
+    // advancing onto the spoofed-identity epoch.
+    match group_b.process_incoming(&commit) {
+        Err(CryptoError::LeafIdentityMismatch) => {}
+        other => panic!("expected LeafIdentityMismatch on spoofed commit, got {other:?}"),
+    }
+    assert_eq!(
+        group_b.epoch(),
+        base_epoch,
+        "a rejected commit must not advance state"
+    );
+    assert!(
+        !group_b.is_member(&victim.identity),
+        "spoofed leaf never seated"
+    );
+}
+
+#[test]
+fn joining_a_welcome_that_carries_a_spoofed_leaf_is_rejected() {
+    let a = Peer::new(1);
+    let attacker = Peer::new(9);
+    let victim = Peer::new(7);
+    let b = Peer::new(2);
+    let ch = channel();
+    let mut group_a = ChannelGroup::create(&ch, &a.signer, &a.identity).expect("create");
+
+    // A (malicious) seats a spoofed leaf into its OWN tree.
+    let kp_spoof = spoofed_key_package(&attacker, &victim.identity);
+    group_a
+        .add_member_unchecked_for_test(&a.signer, &kp_spoof)
+        .expect("malicious client seats the spoofed leaf");
+
+    // A then adds an HONEST new member B the normal way; B's Welcome carries A's
+    // ratchet tree, which now contains the spoofed leaf.
+    let pending_b = PendingMember::new(&ch);
+    let kp_b = pending_b
+        .publish_key_package(&b.signer, &b.identity)
+        .expect("honest kp b");
+    let (_commit, welcome) = group_a.add_member(&a.signer, &kp_b).expect("add b");
+    group_a.merge_pending().expect("a merges add-b");
+
+    // B must REFUSE to join a roster that contains the impersonating leaf.
+    match pending_b.join_from_welcome(&welcome) {
+        Err(CryptoError::LeafIdentityMismatch) => {}
+        Err(other) => panic!("expected LeafIdentityMismatch on spoofed welcome, got {other:?}"),
+        Ok(_) => panic!("a Welcome carrying a spoofed leaf must be refused, not joined"),
+    }
 }
 
 #[test]

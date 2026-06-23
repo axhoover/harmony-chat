@@ -258,11 +258,24 @@ fn real_openmls_exporter_drives_the_protector() {
     }
 
     // Build a 2-member group: A creates the channel and adds B.
+    // SECURITY (#1): an honest member's identity is its signer's public key, so the
+    // leaf-identity binding (credential == signature_key) holds and the add/join
+    // gates accept the leaves.
     let channel = ChannelId("call".to_string());
-    let id_a = IdentityId([1u8; 32]);
-    let id_b = IdentityId([2u8; 32]);
     let signer_a = signer();
     let signer_b = signer();
+    let id_a = IdentityId(
+        signer_a
+            .public()
+            .try_into()
+            .expect("ed25519 public key is 32 bytes"),
+    );
+    let id_b = IdentityId(
+        signer_b
+            .public()
+            .try_into()
+            .expect("ed25519 public key is 32 bytes"),
+    );
 
     let mut group_a = ChannelGroup::create(&channel, &signer_a, &id_a).expect("create");
     let pending_b = PendingMember::new(&channel);
