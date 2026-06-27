@@ -613,12 +613,24 @@ classify as chat for unread + mentions and can themselves be reacted to.
     (item 84); a keyframe-on-request feedback channel (faster than ≤ ~2 s recovery) stays deferred.
     Per-track cipher suite (item 46) and per-track KID context (item 54) pair naturally with the later
     video work.
-81. **Cross-OS screen capture (Windows WGC / Linux PipeWire).** Capture is macOS-only (ScreenCaptureKit);
-    the codec (openh264) + muxer + the `<video>`/MSE render are already cross-platform, so a non-macOS
-    peer can VIEW a share but not ORIGINATE one (the Share control hides where unsupported). Add a
-    Windows backend (Windows.Graphics.Capture / WGC) and a Linux backend (PipeWire portal) behind the
-    same `ScreenCapture` trait. Each is its own permission + device story (and, like audio, can't be
-    CI-verified — they'll want a Part D manual checklist).
+81. **Cross-OS screen capture — Windows WGC SHIPPED; Linux PipeWire still deferred.** Capture now runs on
+    macOS (ScreenCaptureKit) AND Windows (Windows.Graphics.Capture / WGC, `crates/screen/src/capture_win.rs`,
+    behind the same `ScreenCapture` trait); the codec (openh264) + muxer + the `<video>`/MSE render were
+    already cross-platform. A Windows peer can ORIGINATE a share of the ENTIRE primary display (the Share
+    control now shows on Windows too); the SOFTWARE openh264 encoder is reused (no HW encode yet). WGC has no
+    capture-permission prompt (unlike macOS TCC), so there is no gate. Implementation notes: a dedicated
+    capture thread owns the WinRT apartment + message pump and a free-threaded `Direct3D11CaptureFramePool`;
+    each frame is copied GPU→CPU-readable STAGING texture, `Map`ped, row-pitch-dropped into a tight BGRA
+    buffer, CPU-downscaled (nearest-neighbour) to the capped target dims, and landed latest-wins in a shared
+    slot the runner polls via `next_frame`. The yellow capture border is disabled best-effort
+    (`SetIsBorderRequired(false)`, no-op on older Windows). The `windows` crate (already in-tree via the
+    Dioxus/wry + cpal stack) is pinned `=0.62.2` so the WGC features only UNION onto the existing node — no
+    cargo-deny/source change. Like audio, the live WGC path can't be CI-verified — see the Windows
+    screen-share Part D checklist in CLAUDE.md. **Still deferred / NEXT:** per-window/monitor picker (v1 is
+    entire-primary-display only; `ShareSourceId::Window(_)` falls back to it); Windows HARDWARE encode (Media
+    Foundation — items 80/84); a higher-quality / faster downscale (the v1 CPU nearest-neighbour resize is a
+    follow-up perf item); the WGC border toggle if a target build lacks it; and the Linux backend (PipeWire
+    portal — its own permission + device story, also not CI-verifiable).
 82. **Webcam / camera video.** Only the SCREEN track carries video in M1. A camera track wants its own
     capture seam (a `CameraCapture` alongside `ScreenCapture`), a track-kind, negotiated track
     descriptions (item 42), and likely inter-frame coding (item 80) since camera content compresses

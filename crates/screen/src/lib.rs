@@ -13,7 +13,10 @@
 //! changes — only the per-frame `keyframe` bit now VARIES (true on IDR, false on P).
 //!
 //! # Boundary (deliberately narrow)
-//! - macOS-only capture (ScreenCaptureKit); codec + muxer are cross-platform.
+//! - Real capture on macOS (ScreenCaptureKit) AND Windows (Windows.Graphics.Capture / WGC),
+//!   each behind the same [`ScreenCapture`] trait; the codec + muxer are cross-platform, so a
+//!   non-capturing peer (e.g. Linux) can still VIEW a share. Windows v1 captures the ENTIRE
+//!   primary display (per-window/monitor selection deferred — DEFERRED.md #81).
 //! - INTER-FRAME H.264 (milestone screen-deltas, M2): a PERIODIC IDR every `2 * fps` frames
 //!   with P-frame deltas between. A keyframe segment carries the init (`ftyp+moov+moof+mdat`)
 //!   so any IDR (re)initializes a viewer; a P-frame is a `moof+mdat` fragment. Loss/join
@@ -50,8 +53,20 @@ mod mux;
 mod pipeline;
 mod sources;
 
+// Shared capture-dimension helpers, used by the real macOS + Windows backends. Gated to those
+// targets so a viewer-only build (e.g. Linux) does not flag them unused.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+mod scale;
+
 #[cfg(target_os = "macos")]
 mod capture_mac;
+
+// The Windows screen capture backend (Windows.Graphics.Capture / WGC). The lone `unsafe`
+// island on Windows (D3D11 staging-texture copy/Map + WinRT↔D3D11 interop are C FFI);
+// scoped allow, audited blocks. Other targets never see it.
+#[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
+mod capture_win;
 
 // The macOS VideoToolbox HARDWARE encoder backend. The lone `unsafe` island (VideoToolbox /
 // CoreMedia / CoreVideo are C FFI); scoped allow, audited blocks. Other targets never see it.
@@ -72,3 +87,6 @@ pub use capture_mac::{list_sources, MacScreenCapture};
 
 #[cfg(target_os = "macos")]
 pub use encode_vt::VideoToolboxEncoder;
+
+#[cfg(target_os = "windows")]
+pub use capture_win::{list_sources, WinScreenCapture};

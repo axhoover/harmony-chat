@@ -22,16 +22,19 @@ use std::sync::{Arc, Mutex};
 
 use dioxus::desktop::{wry, AssetRequest, RequestAsyncResponder};
 use harmony_runner::{ScreenBackend, ScreenCapture};
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 use harmony_screen::ShareSourceId;
 
 // The capture's height cap + frame rate are now a user-chosen [`harmony_runner::ScreenQuality`]
 // (settings → runner → `capture(max_height, fps)`), not a fixed constant. The default lives in
 // `settings` (`DEFAULT_SCREEN_HEIGHT` / `DEFAULT_SCREEN_FPS`).
 
-/// Whether this build can SEND a screen share (capture is macOS-only in M1). The Share
-/// control is shown only when true; cross-OS capture is deferred (DEFERRED.md).
-pub(crate) const SCREEN_SHARE_SUPPORTED: bool = cfg!(target_os = "macos");
+/// Whether this build can SEND a screen share. Capture is implemented on macOS
+/// (ScreenCaptureKit) and Windows (Windows.Graphics.Capture / WGC); the Share control is
+/// shown only when true. Linux capture (PipeWire) is deferred — DEFERRED.md #81. A
+/// non-capturing peer can still VIEW a share (the `<video>`/MSE render is cross-platform).
+pub(crate) const SCREEN_SHARE_SUPPORTED: bool =
+    cfg!(any(target_os = "macos", target_os = "windows"));
 
 /// How long since a sender's last screen frame before its `<video>` tile is hidden
 /// (an implicit "stopped sharing"). A few share-frames of grace so a brief stall does
@@ -249,12 +252,13 @@ pub(crate) const SCREEN_MANAGER_JS: &str = r#"
 })();
 "#;
 
-/// The app's [`ScreenBackend`]: hands the runner a macOS ScreenCaptureKit capture of the
-/// ENTIRE primary screen, downscaled to the chosen [`harmony_runner::ScreenQuality`] height +
-/// frame rate (passed to `capture`). (Per-window selection via the
-/// system `SCContentSharingPicker` is deferred — see DEFERRED.md.) On non-macOS it yields a
-/// never-producing source — but the app only INJECTS this backend (and shows the Share
-/// control) on macOS, so that arm is unreachable in practice (cross-OS capture deferred).
+/// The app's [`ScreenBackend`]: hands the runner a real capture of the ENTIRE primary screen
+/// (macOS ScreenCaptureKit / Windows WGC), downscaled to the chosen
+/// [`harmony_runner::ScreenQuality`] height + frame rate (passed to `capture`). (Per-window
+/// selection is deferred — see DEFERRED.md #81.) On a platform without a capture backend
+/// (e.g. Linux) it yields a never-producing source — but the app only INJECTS this backend
+/// (and shows the Share control) where [`SCREEN_SHARE_SUPPORTED`], so that arm is unreachable
+/// in practice (Linux capture deferred).
 pub(crate) struct AppScreenBackend;
 
 impl ScreenBackend for AppScreenBackend {
@@ -273,9 +277,23 @@ impl ScreenBackend for AppScreenBackend {
                 }
             }
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "windows")]
         {
-            let _ = (max_height, fps); // capture is macOS-only; params unused elsewhere
+            match harmony_screen::WinScreenCapture::new(
+                ShareSourceId::EntireScreen,
+                max_height,
+                fps,
+            ) {
+                Ok(capture) => Box::new(capture),
+                Err(e) => {
+                    tracing::error!(error = %e, "screen capture unavailable; sharing nothing");
+                    Box::new(NullScreenCapture)
+                }
+            }
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            let _ = (max_height, fps); // no capture backend on this OS; params unused
             Box::new(NullScreenCapture)
         }
     }

@@ -61,10 +61,17 @@ Media plane (SEPARATE from and PARALLEL to the message plane):
                   no libswift rpath) when it initializes, else the software openh264 `H264Encoder`
                   (the only backend off macOS); BOTH emit identical Annex-B (SPS+PPS inline before
                   each IDR) so the muxer is backend-agnostic. Default is 1080p / 30 fps / ~4.5 Mbps.
-                  The codec + muxer are cross-platform; only the `ScreenCaptureKit` capture is
-                  macOS-gated (no cpal — it would collide with `media-cpal`'s `alsa` link). The
-                  receiver renders via a native `<video>` + Media Source Extensions (the WEBVIEW
-                  decodes H.264; nothing in Rust does). Implements `runner`'s `ScreenBackend`.
+                  The codec + muxer are cross-platform; CAPTURE runs on macOS (`ScreenCaptureKit`,
+                  `capture_mac.rs`) AND Windows (Windows.Graphics.Capture / WGC, `capture_win.rs` —
+                  the crate's SECOND `unsafe`/FFI island for the D3D11 staging-texture copy/Map +
+                  WinRT↔D3D11 interop, scoped `#[allow(unsafe_code)]`, audited blocks). Windows
+                  capture has NO permission prompt (unlike macOS TCC), captures the ENTIRE primary
+                  display (per-window deferred — DEFERRED.md #81), uses the SOFTWARE openh264
+                  encoder, runs on a dedicated WinRT-apartment thread, and shares the
+                  `target_dimensions`/`even` helpers (now in `scale.rs`). Linux capture (PipeWire)
+                  stays deferred. The receiver renders via a native `<video>` + Media Source
+                  Extensions (the WEBVIEW decodes H.264; nothing in Rust does), so a non-capturing
+                  peer (Linux) can still VIEW a share. Implements `runner`'s `ScreenBackend`.
                   Names NO MLS/gossip/iroh/SFrame type; raw frames in, opaque segment bytes out.
 
 Shell / tooling:
@@ -112,12 +119,15 @@ All wire protocol and cores are OS-agnostic; only the impure shell (`app`, `runn
 `media-cpal`) touches the OS. Status per target:
 - **macOS — reference / fully tested.** Two-person + cross-OS voice works live (cpal→CoreAudio,
   real SFrame over attested QUIC). N-party (3+) group voice now MIXES on playback (below).
-  The device path is hand-tested here. **Screen share (inter-frame, M2) is macOS-only**
-  (ScreenCaptureKit capture); the encode/mux/render pipeline is validated end to end by unit tests,
-  the live P-frame rendering + recovery path is hand-tested via the Part D screen-share checklist
-  below (the webview MSE rendering of deltas cannot be CI-verified).
-- **Windows — CI-built; real audio human-tested via the Part D checklist below.** cpal→WASAPI
-  (shared-mode default is f32, covered by `media-cpal/src/convert.rs`). No build blockers known.
+  The device path is hand-tested here. **Screen share (inter-frame, M2) can ORIGINATE on macOS
+  AND Windows** (ScreenCaptureKit / WGC capture); the encode/mux/render pipeline is validated end
+  to end by unit tests, the live P-frame rendering + recovery path is hand-tested via the Part D
+  screen-share checklist below (the webview MSE rendering of deltas cannot be CI-verified).
+- **Windows — CI-built; real audio + screen share human-tested via the Part D checklist below.**
+  cpal→WASAPI (shared-mode default is f32, covered by `media-cpal/src/convert.rs`). Screen-share
+  capture is Windows.Graphics.Capture / WGC (`capture_win.rs`, entire primary display, software
+  openh264 encode) — the Share control now shows on Windows; the live WGC path is hand-tested
+  (CI has no display). No build blockers known.
 - **Linux — CI-built + unit-tested only; real-device audio is DEFERRED** (no test machine; see
   DEFERRED.md). cpal→ALSA compiles and unit tests pass in CI, but no one has driven a live call.
 
@@ -195,9 +205,29 @@ P-frames, so a human MUST run this):**
 8. **Stop:** press **🖥 Stop sharing** on A; A's tile on B reverts to the avatar within ~2 s
    (the idle-timeout — there is no explicit stop signal in M2).
 9. End-call / leave / A going offline also drops A's video tile.
-10. **Cross-OS view:** a Windows/Linux peer (no capture support) still SEES a macOS peer's share
+10. **Cross-OS view:** a LINUX peer (no capture support) still SEES a macOS/Windows peer's share
     (render is the cross-platform `<video>`/MSE path); it just cannot originate one (the Share
     control is hidden where capture is unsupported).
+
+**Screen share (Windows, WGC — CI has no display + cannot verify webview MSE rendering, so a human
+MUST run this). Mirrors the macOS checklist; the Windows-specific deltas:**
+1. **No permission prompt:** unlike macOS TCC, WGC has NO screen-recording gate — the FIRST press of
+   **🖥 Share** starts flowing frames immediately (no relaunch). If a yellow capture border appears,
+   that is Windows' WGC indicator; we disable it best-effort (`SetIsBorderRequired(false)`), but an
+   older Windows build may still show it (acceptable).
+2. **Originate from Windows:** two instances in one channel + call → on the Windows instance press
+   Share → it shares the ENTIRE primary display (per-window deferred, DEFERRED.md #81). The watcher's
+   tile switches avatar→`<video>` within ~1 s and renders SMOOTHLY with deltas (no per-frame flash).
+3. **Cross-OS headline:** a Windows SHARER + a macOS WATCHER (and vice-versa) over
+   `HARMONY_NET=internet` — the wire/keying/carrier/MSE path is identical, so a macOS peer decodes a
+   Windows-captured share and a Windows peer decodes a macOS one.
+4. **Mid-call re-sync / loss recovery / stop:** same as macOS items 3/4/8 (periodic IDR re-syncs a
+   late joiner ≤ ~2 s; a dropped P-frame freezes then recovers at the next keyframe; Stop reverts the
+   tile within ~2 s on the idle-timeout).
+5. **Downscale sanity:** on a high-DPI / >720p monitor the shared video must look correct (the v1 CPU
+   nearest-neighbour downscale to the capped height) — no skew/tearing/wrong-aspect (a stride-handling
+   bug in the staging-texture row copy would show as a sheared image).
+6. **Use headphones** — no AEC (DEFERRED.md #69).
 
 ## Scope discipline
 The original build-order spec (identity+unlock → one MLS channel → persistence →
@@ -475,10 +505,12 @@ MUST preserve:
   bytes move ONCE; the engine never interprets them). The GUI feeds those segments to a per-sender
   `<video>` in `Participant`'s media slot via a `harmony-screen` custom protocol + a JS Media Source
   manager in `mode="sequence"` that appends the init once (detected structurally from a keyframe
-  segment) and the media thereafter — the WEBVIEW decodes H.264; nothing in Rust does. Capture is
-  macOS-only (the Share control hides elsewhere); the cross-platform `<video>` path means non-macOS
-  peers can still VIEW a share. 1080p/60, Windows/Linux hardware encode, then adaptive bitrate are the
-  NEXT steps (DEFERRED.md #80/#84/#85). Enhancements, all LOCAL: a
+  segment) and the media thereafter — the WEBVIEW decodes H.264; nothing in Rust does. Capture runs
+  on macOS (ScreenCaptureKit) AND Windows (WGC, `capture_win.rs`, entire primary display, software
+  openh264); the Share control shows where capture is supported (`SCREEN_SHARE_SUPPORTED` =
+  macOS||Windows) and hides on Linux. The cross-platform `<video>` path means a non-capturing peer
+  (Linux) can still VIEW a share. Linux PipeWire capture, 1080p/60, Windows/Linux hardware encode,
+  then adaptive bitrate are the NEXT steps (DEFERRED.md #81/#80/#84/#85). Enhancements, all LOCAL: a
   self-PREVIEW (the runner emits a local `ScreenFrame`
   for our own segments) + a self mic speaking ring (a per-channel `self_vad` over our captured PCM,
   kept separate from the remote VAD); and watcher EXPAND (an app-state theater mode — CSS enlarges
