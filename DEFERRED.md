@@ -926,3 +926,27 @@ classify as chat for unread + mentions and can themselves be reacted to.
      after `verified == expected`, and scope `forget` to the owning connection (ref-count or separate
      in/out maps). Tracked here (rather than only in the `18d1945` commit body) so the sweep's
      "fixed-or-deferred-with-an-entry" bar holds.
+
+## Cross-OS bring-up residuals (Windows interop)
+
+105. **Gossip TopicId is derived from the channel NAME only — public channels collide globally.**
+     `channel_topic = BLAKE3(TOPIC_DOMAIN ‖ channel_name)` (`crates/transport/src/lib.rs`) has no
+     founder/identity/random component, so EVERY harmony peer worldwide that joins a channel called
+     "general" / "test" lands on the SAME iroh-gossip topic — they discover and try to dial each
+     other (the stray "dial failed: timed out peer=…" lines for endpoints that are neither of yours),
+     and a stranger's join request / key package can even reach you (rejected by MLS, but noisy). It
+     is a privacy + correctness smell, though SYMMETRIC (it does not depend on who hosts), so it was
+     NOT the cause of the mac-host join bug. Fix = namespace the topic with a per-channel secret/random
+     id (carried in the invite) or the founder identity, so the gossip topic is unguessable and unique.
+     That changes the TopicId derivation = a wire/discovery-format change → a coordinated
+     `PROTOCOL_VERSION` bump + a migration story for existing channels. Short-term mitigation: use
+     unique channel names. Surfaced during the macOS↔Windows cross-OS bring-up.
+
+106. **A VPN on one peer scrambles iroh path selection (cross-OS bring-up).** With a VPN active on the
+     Mac, the two peers — even on the same LAN, physically adjacent — failed to complete a usable path
+     (gossip dials time out, RTT shows 7000–9999+ ms, calls carry no audio/video): iroh advertises the
+     VPN tunnel's addresses, the peer can't reach them, and direct hole-punch + relay selection degrade
+     badly. Disabling the VPN fixes it. The real fix is candidate-address hygiene — filter / de-prioritise
+     unreachable VPN-tunnel addrs, or let the user pin a relay / force the relay path when direct fails —
+     ideally upstream in iroh's net-report, or via a `transport` policy. Low priority (a VPN is an opt-in
+     user choice and a clear workaround exists). Surfaced during the macOS↔Windows cross-OS bring-up.
