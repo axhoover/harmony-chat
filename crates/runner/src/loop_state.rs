@@ -142,6 +142,26 @@ pub(crate) struct ScreenSegmentMsg {
 /// backpressure onto capture (it blocks briefly when full) rather than building latency.
 pub(crate) const SCREEN_SEGMENT_BUFFER: usize = 4;
 
+/// Backoff delays BEFORE each retry of a key-exchange direct dial ([`LoopState::direct_send`]).
+/// The first attempt fires immediately; on failure each entry is the wait before the next try,
+/// so this `[1s, 2s, 4s, 8s]` schedule is FIVE attempts total (1 + 4 retries) over ≈ 15 s.
+///
+/// # Why retry a handshake dial at all
+/// The KeyPackage/Welcome handshake is two detached direct dials (joiner→host, then host→joiner).
+/// A freshly (re)joined peer can be transiently UNREACHABLE: under [`NetMode::Internet`] the
+/// reply-to address carried in a [`KxEnvelope`] may be address-poor until iroh's EndpointId
+/// discovery (mDNS/pkarr) + relay assignment converge for that endpoint. `connect` FUSES the
+/// carried addr with discovery, so a short bounded retry lets the peer become reachable instead
+/// of stranding the Welcome on a single timed-out dial — the failure mode where a host could
+/// reverse-dial a joiner that was not yet discoverable and lose the convergence race. The
+/// schedule is bounded so a permanently-gone peer is eventually given up on (logged once).
+const DIRECT_SEND_BACKOFF: &[Duration] = &[
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+    Duration::from_secs(8),
+];
+
 /// Run one screen-share's capture→encode loop on a dedicated thread (milestone
 /// screen-hwencode). OWNS the `capture` + `encoder`; paces at `fps` (Instant-based); pulls the
 /// LATEST captured frame each tick (backpressure is at the INPUT — a slow encode just skips
@@ -3515,13 +3535,19 @@ impl LoopState {
 
     /// Wrap `artifact` in an envelope (with our reply-to address) and send it to
     /// `dest` over the transport's direct channel. Spawned detached so a dial
-    /// never stalls the loop.
+    /// never stalls the loop, and RETRIED with a bounded backoff so a transiently
+    /// unreachable peer is not stranded (see [`retry_send_direct`] / [`DIRECT_SEND_BACKOFF`]).
+    ///
+    /// The envelope's reply-to `from` is a FRESH [`IrohTransport::local_peer_addr`] read at
+    /// send time, NOT the startup snapshot ([`Self::local_addr`]): by the time a KeyPackage /
+    /// Welcome actually ships, discovery/relay have usually converged, so the carried reply-to
+    /// is address-richer (direct addrs + relay_url) and the peer can dial us back. We also
+    /// refresh the cached snapshot so any later use sees the better address.
     fn direct_send(&mut self, dest: PeerAddr, artifact: KxArtifact) {
-        let envelope = KxEnvelope {
-            from: self.local_addr.clone(),
-            artifact,
-        };
-        let payload = match postcard::to_allocvec(&envelope) {
+        // Fix A: read a live address now rather than reuse the address-poor spawn-time snapshot.
+        let from = self.transport.local_peer_addr();
+        self.local_addr = from.clone();
+        let payload = match encode_kx_envelope(from, artifact) {
             Ok(p) => p,
             Err(e) => {
                 tracing::warn!(error = %e, "failed to encode direct envelope");
@@ -3530,10 +3556,60 @@ impl LoopState {
         };
         let transport = Arc::clone(&self.transport);
         self.tasks.spawn(async move {
-            if let Err(e) = transport.send_direct(&dest, payload).await {
-                tracing::warn!(error = %e, "failed to deliver direct artifact");
-            }
+            retry_send_direct(DIRECT_SEND_BACKOFF, payload, move |payload| {
+                let transport = Arc::clone(&transport);
+                let dest = dest.clone();
+                async move { transport.send_direct(&dest, payload).await }
+            })
+            .await;
         });
+    }
+}
+
+/// Wrap a key-exchange `artifact` plus our reply-to `from` address into a postcard-encoded
+/// [`KxEnvelope`] payload. Split out from [`LoopState::direct_send`] so the Fix-A reply-to
+/// choice is unit-testable: the encoded envelope carries EXACTLY the `from` it is handed (the
+/// fresh `local_peer_addr`), never the stale spawn-time snapshot.
+fn encode_kx_envelope(from: PeerAddr, artifact: KxArtifact) -> Result<Vec<u8>, postcard::Error> {
+    postcard::to_allocvec(&KxEnvelope { from, artifact })
+}
+
+/// Detached, bounded-retry driver for a key-exchange direct dial (Fix B). Calls `send` once
+/// immediately, then once more after each delay in `backoff` until it succeeds or the schedule
+/// is exhausted; on final failure it logs ONE warning. The loop itself never blocks — this runs
+/// in a spawned task.
+///
+/// `send` is invoked with a FRESH clone of `payload` each attempt (a dial CONSUMES the
+/// `Vec<u8>`) and returns the dial result. Generic over the send future so the runner's unit
+/// tests can drive the exact retry behaviour against a fake (no network, no real transport); the
+/// production caller passes [`IrohTransport::send_direct`].
+async fn retry_send_direct<F, Fut>(backoff: &[Duration], payload: Vec<u8>, mut send: F)
+where
+    F: FnMut(Vec<u8>) -> Fut,
+    Fut: std::future::Future<Output = Result<(), harmony_transport::TransportError>>,
+{
+    let mut attempt: usize = 0;
+    loop {
+        match send(payload.clone()).await {
+            Ok(()) => return,
+            Err(e) => {
+                if attempt >= backoff.len() {
+                    tracing::warn!(
+                        error = %e,
+                        attempts = attempt + 1,
+                        "failed to deliver direct artifact after retries; giving up"
+                    );
+                    return;
+                }
+                tracing::debug!(
+                    error = %e,
+                    attempt = attempt + 1,
+                    "direct dial failed; backing off before retry"
+                );
+                tokio::time::sleep(backoff[attempt]).await;
+                attempt += 1;
+            }
+        }
     }
 }
 
@@ -3745,5 +3821,124 @@ mod tests {
             (period - 2..=period + 2).contains(&kf_idx[1]),
             "IDR period ≈ 2*fps: {kf_idx:?}"
         );
+    }
+
+    use std::cell::Cell;
+    use std::net::{Ipv4Addr, SocketAddr};
+
+    /// A zero-delay backoff with the SAME number of retries as production, so the retry COUNT is
+    /// exercised but the test never actually sleeps (deterministic + fast under --test-threads=1).
+    const TEST_BACKOFF: &[Duration] = &[Duration::ZERO; 4];
+
+    /// Fix B — the bounded retry SUCCEEDS once the dial does: a fake send that fails the first
+    /// `fail_first` attempts then succeeds drives `retry_send_direct` to exactly `fail_first + 1`
+    /// calls and returns (no panic, no hang). Proves a transiently-unreachable peer is reached on
+    /// a later attempt instead of being stranded on the first timed-out dial.
+    #[tokio::test]
+    async fn retry_send_direct_succeeds_after_transient_failures() {
+        for fail_first in 0..=TEST_BACKOFF.len() {
+            let calls = Cell::new(0usize);
+            retry_send_direct(TEST_BACKOFF, b"payload".to_vec(), |payload| {
+                // The driver must hand each attempt the SAME bytes (a dial consumes the Vec).
+                assert_eq!(payload, b"payload");
+                let n = calls.get() + 1;
+                calls.set(n);
+                async move {
+                    if n <= fail_first {
+                        Err(harmony_transport::TransportError::NotStarted)
+                    } else {
+                        Ok(())
+                    }
+                }
+            })
+            .await;
+            assert_eq!(
+                calls.get(),
+                fail_first + 1,
+                "stops dialing the instant a retry succeeds (failed {fail_first} first)"
+            );
+        }
+    }
+
+    /// Fix B — the retry is BOUNDED: a fake send that ALWAYS fails is attempted exactly
+    /// `1 + backoff.len()` times (the immediate try plus one per backoff entry) and then gives
+    /// up (returns) rather than looping forever.
+    #[tokio::test]
+    async fn retry_send_direct_gives_up_after_the_bounded_schedule() {
+        let calls = Cell::new(0usize);
+        retry_send_direct(TEST_BACKOFF, Vec::new(), |_payload| {
+            calls.set(calls.get() + 1);
+            async { Err(harmony_transport::TransportError::NotStarted) }
+        })
+        .await;
+        assert_eq!(
+            calls.get(),
+            1 + TEST_BACKOFF.len(),
+            "an always-failing dial is attempted 1 + backoff.len() times, then gives up"
+        );
+    }
+
+    /// The PRODUCTION schedule is the documented five-attempt / ≈15 s shape, so a real stranded
+    /// Welcome is retried (not dropped) without holding a dial open unboundedly.
+    #[test]
+    fn direct_send_backoff_is_five_attempts_over_about_fifteen_seconds() {
+        assert_eq!(
+            DIRECT_SEND_BACKOFF.len(),
+            4,
+            "1 immediate + 4 retries = 5 attempts"
+        );
+        let total: Duration = DIRECT_SEND_BACKOFF.iter().copied().sum();
+        assert_eq!(
+            total,
+            Duration::from_secs(15),
+            "≈15 s of cumulative backoff"
+        );
+    }
+
+    /// Fix A — the reply-to envelope carries EXACTLY the address it is handed (the fresh
+    /// `local_peer_addr` read at send time), not whatever stale snapshot `direct_send` holds.
+    /// Encoding the SAME artifact under a poor vs. a rich address yields envelopes that decode
+    /// back to the respective `from`, so the round-trip proves the carried reply-to tracks the
+    /// CURRENT address (the whole point of Fix A).
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn encode_kx_envelope_carries_the_given_reply_to_address() {
+        let channel = ChannelId("kx-from-test".to_string());
+        let artifact = || KxArtifact::Welcome {
+            channel: channel.clone(),
+            bytes: vec![1, 2, 3, 4],
+        };
+
+        // The address-poor spawn-time snapshot: no direct addrs, no relay.
+        let poor = PeerAddr {
+            endpoint_pubkey: [7u8; 32],
+            direct_addrs: vec![],
+            relay_url: None,
+        };
+        // The address-rich live address discovery/relay convergence later yields.
+        let rich = PeerAddr {
+            endpoint_pubkey: [7u8; 32],
+            direct_addrs: vec![SocketAddr::from((Ipv4Addr::new(192, 168, 1, 9), 4321))],
+            relay_url: Some("https://relay.example/".to_string()),
+        };
+
+        let poor_payload = encode_kx_envelope(poor.clone(), artifact()).expect("encode poor");
+        let rich_payload = encode_kx_envelope(rich.clone(), artifact()).expect("encode rich");
+
+        let poor_env: KxEnvelope = postcard::from_bytes(&poor_payload).expect("decode poor");
+        let rich_env: KxEnvelope = postcard::from_bytes(&rich_payload).expect("decode rich");
+
+        // Each envelope reflects the address it was built with — NOT some shared snapshot.
+        assert_eq!(
+            poor_env.from, poor,
+            "envelope carries the address it was handed"
+        );
+        assert_eq!(
+            rich_env.from, rich,
+            "a fresher address yields a richer reply-to"
+        );
+        // And the rich reply-to is the one a peer can actually dial back (direct addr + relay).
+        assert!(!rich_env.from.direct_addrs.is_empty() && rich_env.from.relay_url.is_some());
+        assert!(poor_env.from.direct_addrs.is_empty() && poor_env.from.relay_url.is_none());
     }
 }
