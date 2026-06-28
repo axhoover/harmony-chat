@@ -20,6 +20,16 @@
 //! to this module (scoped `#[allow(unsafe_code)]`) and every block is audited inline. No
 //! `windows`/`openh264`/`screencapturekit` type escapes the public surface — every error is
 //! flattened to [`ScreenError::Capture`].
+//!
+//! # Downscale quality (the flicker fix)
+//! Unlike the macOS backend — which downscales GPU-side inside ScreenCaptureKit and never
+//! resamples on the CPU — Windows captures at the monitor's NATIVE size and we shrink to the
+//! cap on the CPU. The first cut point-sampled (nearest-neighbour); on a high-DPI / >cap
+//! monitor that SHIMMERED frame-to-frame (sub-pixel motion of text/window edges flips which
+//! single source pixel each output pixel grabs), which the remote macOS viewer rendered as
+//! flicker. [`downscale_bgra`] now BOX/AREA-AVERAGES (each output pixel is the mean of the
+//! source rectangle it covers), which is stable under that motion and anti-aliases fine
+//! lines — still one CPU pass with integer accumulators.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -492,24 +502,15 @@ impl FrameHandler {
         src_h: u32,
     ) -> Result<RawFrame, ScreenError> {
         let stride = mapped.RowPitch as usize;
-        let row_bytes = src_w as usize * 4;
-        if mapped.pData.is_null() || stride < row_bytes {
-            return Err(ScreenError::Capture("bad staging map".into()));
-        }
-        // Copy the mapped GPU memory into a tight BGRA buffer, dropping the stride padding.
-        let mut tight = Vec::with_capacity(row_bytes * src_h as usize);
-        for y in 0..src_h as usize {
-            // SAFETY: `mapped.pData` points to at least `stride * src_h` bytes (D3D11 guarantees
-            // the staging mapping spans every row). `y < src_h`, so `y*stride .. y*stride+
-            // row_bytes` is within `stride*src_h`; we read exactly `row_bytes` per row.
-            let row = unsafe {
-                std::slice::from_raw_parts(mapped.pData.add(y * stride) as *const u8, row_bytes)
-            };
-            tight.extend_from_slice(row);
-        }
+        // The TIGHT row is the source TEXTURE width (`src_w`), NOT the target — the mapped
+        // staging texture is the full-size source, and `stride` (`RowPitch`) is its padded
+        // per-row byte count. Using anything but the texture's own width here would shear the
+        // image (the documented stride hazard). `tight_bgra_from_mapped` enforces
+        // `stride >= src_w*4` and reads exactly `src_w*4` bytes per row, dropping the padding.
+        let tight = tight_bgra_from_mapped(mapped.pData as *const u8, stride, src_w, src_h)?;
 
-        // Downscale to the (even) target dims if the source is larger; otherwise stride-drop
-        // copy as-is (forcing even, matching the macOS path).
+        // Downscale to the (even) target dims if the source is larger; otherwise even-crop the
+        // tight copy as-is (matching the macOS path).
         let (out_w, out_h, out) = if src_w > self.target_w || src_h > self.target_h {
             let dw = self.target_w;
             let dh = self.target_h;
@@ -522,12 +523,42 @@ impl FrameHandler {
                 (src_w, src_h, tight)
             } else {
                 // Trim the odd last column/row so the buffer is even (rare; monitors are even).
-                let cropped = crop_bgra(&tight, src_w, src_h, ew, eh);
+                let cropped = crop_bgra(&tight, src_w, ew, eh);
                 (ew, eh, cropped)
             }
         };
         RawFrame::new(out_w, out_h, PixelFormat::Bgra, out)
     }
+}
+
+/// Copy a row-pitched (strided) mapped BGRA region into a TIGHT `src_w*src_h*4` buffer,
+/// dropping each row's `stride - src_w*4` padding bytes. Pulled out of [`FrameHandler`] so the
+/// stride arithmetic (the documented tearing hazard) is unit-testable on a synthetic strided
+/// buffer with NO D3D11. `stride` is the mapped `RowPitch` in bytes; it MUST be `>= src_w*4`.
+///
+/// # Safety
+/// `data` must point to at least `stride * src_h` readable bytes (the D3D11 staging mapping
+/// guarantees this for `RowPitch`/`Height`). The caller passes `mapped.pData`/`RowPitch` and
+/// the texture's own `src_w`/`src_h`.
+fn tight_bgra_from_mapped(
+    data: *const u8,
+    stride: usize,
+    src_w: u32,
+    src_h: u32,
+) -> Result<Vec<u8>, ScreenError> {
+    let row_bytes = src_w as usize * 4;
+    if data.is_null() || stride < row_bytes || src_w == 0 || src_h == 0 {
+        return Err(ScreenError::Capture("bad staging map".into()));
+    }
+    let mut tight = Vec::with_capacity(row_bytes * src_h as usize);
+    for y in 0..src_h as usize {
+        // SAFETY: `data` spans at least `stride * src_h` bytes (caller contract). `y < src_h`,
+        // so `y*stride .. y*stride + row_bytes` is within `stride*src_h` (since
+        // `row_bytes <= stride`); we read exactly `row_bytes` per row, dropping the padding.
+        let row = unsafe { std::slice::from_raw_parts(data.add(y * stride), row_bytes) };
+        tight.extend_from_slice(row);
+    }
+    Ok(tight)
 }
 
 /// Create a hardware D3D11 device + immediate context with BGRA support (required by WGC).
@@ -574,24 +605,41 @@ fn wrap_as_winrt_device(device: &ID3D11Device) -> Result<IDirect3DDevice, Screen
 }
 
 /// Crop a tight BGRA buffer to `dst_w`x`dst_h` (taking the top-left region). Used to drop an
-/// odd last column/row so dimensions are even. `dst_w <= src_w`, `dst_h <= src_h`.
-fn crop_bgra(src: &[u8], src_w: u32, _src_h: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
+/// odd last column/row so dimensions are even. `dst_w <= src_w`, `dst_h <= src_h`. The source
+/// row stride is `src_w*4`; each output row is the first `dst_w*4` bytes of the matching
+/// source row. Always returns a tight `dst_w*dst_h*4` buffer (a missing source row — which
+/// cannot happen for a well-formed tight buffer — is zero-filled rather than truncating the
+/// output, so the frame never ends up short and silently dropped).
+fn crop_bgra(src: &[u8], src_w: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
     let src_stride = src_w as usize * 4;
     let dst_stride = dst_w as usize * 4;
-    let mut out = Vec::with_capacity(dst_stride * dst_h as usize);
+    let mut out = vec![0u8; dst_stride * dst_h as usize];
     for y in 0..dst_h as usize {
         let start = y * src_stride;
-        if let Some(row) = src.get(start..start + dst_stride) {
-            out.extend_from_slice(row);
+        if let (Some(row), Some(dst)) = (
+            src.get(start..start + dst_stride),
+            out.get_mut(y * dst_stride..y * dst_stride + dst_stride),
+        ) {
+            dst.copy_from_slice(row);
         }
     }
     out
 }
 
-/// Downscale a tight BGRA buffer from `src_w`x`src_h` to `dst_w`x`dst_h` with nearest-neighbour
-/// sampling (a cheap, allocation-light box step; quality/perf can improve later — DEFERRED.md
-/// #81 notes the CPU downscale as a follow-up). Both dst dims must be non-zero (the caller's
-/// target dims always are). Returns a tight `dst_w*dst_h*4` BGRA buffer.
+/// Downscale a tight BGRA buffer from `src_w`x`src_h` to `dst_w`x`dst_h` with a BOX /
+/// AREA-AVERAGE filter: each destination pixel is the mean of every source pixel its
+/// rectangle covers. This replaced the old nearest-neighbour sampler, which point-picked one
+/// source pixel per destination pixel and so SHIMMERED frame-to-frame on a high-DPI / >cap
+/// monitor (sub-pixel motion of text/edges flips which source pixel is chosen → flicker on the
+/// macOS viewer). Averaging the covered area is stable under that motion and anti-aliases fine
+/// lines, at a still allocation-light CPU cost (one pass, integer accumulators).
+///
+/// Correct for NON-INTEGER ratios: the source coverage of destination column `dx` is the
+/// half-open span `[dx*src_w/dst_w, (dx+1)*src_w/dst_w)` (and likewise for rows), clamped so
+/// every destination pixel averages at least one source pixel (and never past the source
+/// edge). We are only ever called to SHRINK; the clamp keeps it total regardless. Both dst
+/// dims must be non-zero (the caller's target dims always are). Returns a tight
+/// `dst_w*dst_h*4` BGRA buffer.
 fn downscale_bgra(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
     let src_stride = src_w as usize * 4;
     let dst_stride = dst_w as usize * 4;
@@ -599,19 +647,46 @@ fn downscale_bgra(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) ->
     if dst_w == 0 || dst_h == 0 || src_w == 0 || src_h == 0 {
         return out;
     }
+    let (sw, sh) = (u64::from(src_w), u64::from(src_h));
+    let (dw, dh) = (u64::from(dst_w), u64::from(dst_h));
     for dy in 0..dst_h as usize {
-        // Map the destination row to a source row (nearest).
-        let sy = (dy as u64 * src_h as u64 / dst_h as u64) as usize;
-        let sy = sy.min(src_h as usize - 1);
-        let src_row_base = sy * src_stride;
+        // The half-open source row span this destination row averages over (>= one row, and
+        // never past the source's last row).
+        let sy0 = (dy as u64 * sh / dh) as usize;
+        let sy1 = (((dy as u64 + 1) * sh / dh) as usize)
+            .max(sy0 + 1)
+            .min(src_h as usize);
         let dst_row_base = dy * dst_stride;
         for dx in 0..dst_w as usize {
-            let sx = (dx as u64 * src_w as u64 / dst_w as u64) as usize;
-            let sx = sx.min(src_w as usize - 1);
-            let s = src_row_base + sx * 4;
+            let sx0 = (dx as u64 * sw / dw) as usize;
+            let sx1 = (((dx as u64 + 1) * sw / dw) as usize)
+                .max(sx0 + 1)
+                .min(src_w as usize);
+            // Sum each channel over the source rectangle, then divide by the pixel count.
+            let (mut b, mut g, mut r, mut a) = (0u32, 0u32, 0u32, 0u32);
+            let mut n = 0u32;
+            for sy in sy0..sy1 {
+                let row_base = sy * src_stride;
+                for sx in sx0..sx1 {
+                    let s = row_base + sx * 4;
+                    if let Some(px) = src.get(s..s + 4) {
+                        b += u32::from(px[0]);
+                        g += u32::from(px[1]);
+                        r += u32::from(px[2]);
+                        a += u32::from(px[3]);
+                        n += 1;
+                    }
+                }
+            }
+            if n == 0 {
+                continue; // out-of-range span (defensive); leaves the zeroed pixel
+            }
             let d = dst_row_base + dx * 4;
-            if let (Some(src_px), Some(dst_px)) = (src.get(s..s + 4), out.get_mut(d..d + 4)) {
-                dst_px.copy_from_slice(src_px);
+            if let Some(dst_px) = out.get_mut(d..d + 4) {
+                dst_px[0] = (b / n) as u8;
+                dst_px[1] = (g / n) as u8;
+                dst_px[2] = (r / n) as u8;
+                dst_px[3] = (a / n) as u8;
             }
         }
     }
@@ -620,40 +695,120 @@ fn downscale_bgra(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) ->
 
 #[cfg(test)]
 mod tests {
-    use super::{crop_bgra, downscale_bgra};
+    use super::{crop_bgra, downscale_bgra, tight_bgra_from_mapped};
 
     /// A 4-byte BGRA pixel from a scalar so tests read clearly.
     fn px(v: u8) -> [u8; 4] {
         [v, v, v, 255]
     }
 
+    /// The TEARING regression: a strided (row-padded) mapped buffer must copy out TIGHT,
+    /// dropping exactly the padding each row — using the SOURCE width for the tight stride,
+    /// not the padded `RowPitch`. A wrong stride here is precisely what shears the image.
     #[test]
-    fn downscale_halves_picks_corners() {
-        // 2x2 source, distinct pixels; downscale to 1x1 must pick the nearest (top-left).
+    fn tight_copy_drops_row_pitch_padding() {
+        // 2x2 BGRA source (8 tight bytes/row) laid out in a buffer with a 12-byte RowPitch
+        // (4 bytes of trailing padding per row). The padding carries a sentinel that must
+        // NEVER appear in the tight output.
+        let src_w = 2u32;
+        let src_h = 2u32;
+        let row_bytes = src_w as usize * 4; // 8
+        let stride = 12usize; // 8 real + 4 padding
+        let mut strided = Vec::new();
+        // Row 0 pixels 1,2 ; Row 1 pixels 3,4 — each row followed by 0xEE padding.
+        for (a, b) in [(1u8, 2u8), (3u8, 4u8)] {
+            strided.extend_from_slice(&px(a));
+            strided.extend_from_slice(&px(b));
+            strided.extend_from_slice(&[0xEE; 4]); // padding
+        }
+        assert_eq!(strided.len(), stride * src_h as usize);
+
+        let tight =
+            tight_bgra_from_mapped(strided.as_ptr(), stride, src_w, src_h).expect("tight copy");
+        // Exactly the 4 pixels, tightly packed, with NO padding byte.
+        assert_eq!(tight.len(), row_bytes * src_h as usize);
+        assert_eq!(&tight[0..4], &px(1));
+        assert_eq!(&tight[4..8], &px(2));
+        assert_eq!(&tight[8..12], &px(3));
+        assert_eq!(&tight[12..16], &px(4));
+        assert!(!tight.contains(&0xEE), "padding leaked into the tight copy");
+    }
+
+    /// A `stride < src_w*4` (impossible for a real mapping, but a corruption guard) and a null
+    /// pointer both fail closed rather than reading out of bounds.
+    #[test]
+    fn tight_copy_rejects_bad_stride_and_null() {
+        // stride too small for the row.
+        let buf = [0u8; 16];
+        assert!(tight_bgra_from_mapped(buf.as_ptr(), 4, 2, 2).is_err());
+        // null pointer.
+        assert!(tight_bgra_from_mapped(std::ptr::null(), 8, 2, 2).is_err());
+    }
+
+    /// Box-average downscale, exact case: a 4x4 of four solid 2x2 quadrants -> 2x2 must yield
+    /// each quadrant's (uniform) value — a clean integer-ratio average with KNOWN outputs.
+    #[test]
+    fn downscale_4x4_to_2x2_box_averages_quadrants() {
+        // Quadrant values: TL=10, TR=20, BL=30, BR=40 (each fills a 2x2 block).
+        let (w, h) = (4u32, 4u32);
+        let val = |x: u32, y: u32| -> u8 {
+            match (x < 2, y < 2) {
+                (true, true) => 10,
+                (false, true) => 20,
+                (true, false) => 30,
+                (false, false) => 40,
+            }
+        };
         let mut src = Vec::new();
-        for p in [px(10), px(20), px(30), px(40)] {
-            src.extend_from_slice(&p);
+        for y in 0..h {
+            for x in 0..w {
+                src.extend_from_slice(&px(val(x, y)));
+            }
+        }
+        let out = downscale_bgra(&src, w, h, 2, 2);
+        assert_eq!(out.len(), 2 * 2 * 4);
+        // Each destination pixel covers exactly one uniform 2x2 quadrant -> that value.
+        assert_eq!(&out[0..4], &px(10)); // TL
+        assert_eq!(&out[4..8], &px(20)); // TR
+        assert_eq!(&out[8..12], &px(30)); // BL
+        assert_eq!(&out[12..16], &px(40)); // BR
+    }
+
+    /// Box-average downscale, true averaging: a 2x2 of {10,20,30,40} -> 1x1 must be the MEAN
+    /// (25), not a point pick (nearest would have returned 10). This is the anti-shimmer
+    /// property — the output reflects the whole covered area.
+    #[test]
+    fn downscale_2x2_to_1x1_is_the_mean_not_a_corner() {
+        let mut src = Vec::new();
+        for v in [10u8, 20, 30, 40] {
+            src.extend_from_slice(&px(v));
         }
         let out = downscale_bgra(&src, 2, 2, 1, 1);
         assert_eq!(out.len(), 4);
-        assert_eq!(out, px(10).to_vec());
+        // (10+20+30+40)/4 = 25 on B,G,R; alpha is uniformly 255.
+        assert_eq!(out, vec![25, 25, 25, 255]);
     }
 
+    /// Non-integer ratio stays total and in-bounds: 3x3 -> 2x2 produces a correctly sized
+    /// tight buffer and every pixel is a real average of a clamped source span (no panic, no
+    /// out-of-range read). Spot-check the top-left destination pixel (covers src cols/rows
+    /// {0} -> a single pixel; the clamp guarantees >= 1).
     #[test]
-    fn downscale_4x2_to_2x2_preserves_tight_size_and_samples() {
-        // 4x2 source -> 2x2. Nearest maps dst x{0,1} -> src x{0,2}, dst y{0,1} -> src y{0,1}.
+    fn downscale_3x3_to_2x2_non_integer_ratio_is_total() {
+        let (w, h) = (3u32, 3u32);
+        // Distinct per-pixel values 1..=9 so an averaging bug is visible.
         let mut src = Vec::new();
-        // Row 0: 1 2 3 4 ; Row 1: 5 6 7 8
-        for v in [1u8, 2, 3, 4, 5, 6, 7, 8] {
+        for v in 1u8..=9 {
             src.extend_from_slice(&px(v));
         }
-        let out = downscale_bgra(&src, 4, 2, 2, 2);
+        let out = downscale_bgra(&src, w, h, 2, 2);
         assert_eq!(out.len(), 2 * 2 * 4);
-        // dst(0,0)=src(0,0)=1, dst(1,0)=src(2,0)=3, dst(0,1)=src(0,1)=5, dst(1,1)=src(2,1)=7
+        // dst(0,0): cols [0,1) rows [0,1) -> src(0,0)=1.
         assert_eq!(&out[0..4], &px(1));
-        assert_eq!(&out[4..8], &px(3));
-        assert_eq!(&out[8..12], &px(5));
-        assert_eq!(&out[12..16], &px(7));
+        // Alpha preserved everywhere.
+        for px4 in out.chunks(4) {
+            assert_eq!(px4[3], 255);
+        }
     }
 
     #[test]
@@ -663,12 +818,24 @@ mod tests {
         for v in [1u8, 2, 3, 4, 5, 6, 7, 8, 9] {
             src.extend_from_slice(&px(v));
         }
-        let out = crop_bgra(&src, 3, 3, 2, 2);
+        let out = crop_bgra(&src, 3, 2, 2);
         assert_eq!(out.len(), 2 * 2 * 4);
         // Top-left 2x2 = rows {1,2 / 4,5}
         assert_eq!(&out[0..4], &px(1));
         assert_eq!(&out[4..8], &px(2));
         assert_eq!(&out[8..12], &px(4));
         assert_eq!(&out[12..16], &px(5));
+    }
+
+    /// Crop always returns a FULL `dst_w*dst_h*4` buffer (never short) so the frame is never
+    /// silently dropped by `RawFrame::new`'s length check on an odd-dimension monitor.
+    #[test]
+    fn crop_output_is_always_full_length() {
+        let mut src = Vec::new();
+        for v in 1u8..=9 {
+            src.extend_from_slice(&px(v));
+        }
+        let out = crop_bgra(&src, 3, 2, 2);
+        assert_eq!(out.len(), 2 * 2 * 4);
     }
 }
