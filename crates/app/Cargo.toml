@@ -88,6 +88,7 @@ rustls = { version = "=0.23.40", default-features = false, features = ["ring"] }
 # live in the crate, the runner drives the loop, and the app renders the resulting fMP4
 # segments via `<video>`/MSE. The render machinery (Part C) imports nothing protocol-y.
 harmony-screen.workspace = true
+arboard = { version = "3.6.1", default-features = false }
 
 [dev-dependencies]
 tempfile = "3.27.0"

@@ -21,6 +21,7 @@ allow = [
   "MPL-2.0",              # hpke-rs (openmls), cssparser/selectors (wry), attohttpc (iroh), option-ext
   "NCSA",                 # libfuzzer-sys via image -> ravif -> rav1e
   "CDLA-Permissive-2.0",  # CA root bundle: webpki-roots / webpki-root-certs
+  "BSL-1.0",              # arboard Windows clipboard backend: clipboard-win + error-code
 ]
 
 [bans]

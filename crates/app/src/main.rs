@@ -51,6 +51,25 @@ use harmony_transport::{IrohTransport, NetMode};
 
 use settings::{CallIndicatorStyle, Settings, Theme, DEFAULT_VOLUME_PERCENT, MAX_VOLUME_PERCENT};
 
+/// Copy `text` to the OS clipboard. Uses the NATIVE clipboard (`arboard`) directly
+/// rather than the webview's `navigator.clipboard.writeText`, which is permission-gated
+/// and unreliable in WebView2 on Windows (it succeeds in macOS WKWebView, which is why
+/// the old webview-only path "worked on Mac" but not Windows). On the rare native
+/// failure, falls back to the webview API so macOS still copies. Call from an event
+/// handler (the fallback's `spawn` needs a reactive scope).
+fn copy_to_clipboard(text: String) {
+    match arboard::Clipboard::new().and_then(|mut cb| cb.set_text(&text)) {
+        Ok(()) => {}
+        Err(e) => {
+            tracing::warn!(error = %e, "native clipboard copy failed; trying webview clipboard");
+            spawn(async move {
+                let js = format!("navigator.clipboard.writeText({text:?})");
+                let _ = document::eval(&js).await;
+            });
+        }
+    }
+}
+
 /// The bundled stylesheet (palette + layout). `asset!` embeds it; the desktop
 /// renderer serves it over its asset protocol for both `cargo run` and `dx serve`.
 const CSS: Asset = asset!("/assets/main.css");
@@ -4637,10 +4656,7 @@ fn SettingsPopup() -> Element {
                         onclick: move |_| {
                             let value = conn.clone();
                             copied.set(true);
-                            spawn(async move {
-                                let js = format!("navigator.clipboard.writeText({value:?})");
-                                let _ = document::eval(&js).await;
-                            });
+                            copy_to_clipboard(value);
                         },
                         "Copy"
                     }
@@ -4932,7 +4948,12 @@ fn ChannelMenuOverlay() -> Element {
                             channel: channel.clone(),
                             inviter: session.local_addr,
                         }) {
-                            Ok(link) => ui.invite.clone().set(Some(InvitePrompt { channel, link })),
+                            Ok(link) => {
+                                // Auto-copy to the clipboard on creation (the modal still shows
+                                // the link + a Copy button as a fallback).
+                                copy_to_clipboard(link.clone());
+                                ui.invite.clone().set(Some(InvitePrompt { channel, link }));
+                            }
                             Err(e) => tracing::warn!("could not encode invite: {e}"),
                         }
                         ui.channel_menu.clone().set(None);
@@ -5026,10 +5047,7 @@ fn InviteModal() -> Element {
                         onclick: move |_| {
                             let value = link.clone();
                             copied.set(true);
-                            spawn(async move {
-                                let js = format!("navigator.clipboard.writeText({value:?})");
-                                let _ = document::eval(&js).await;
-                            });
+                            copy_to_clipboard(value);
                         },
                         "Copy"
                     }
