@@ -428,11 +428,10 @@ fn cm_time_invalid() -> CMTime {
 fn swizzle_rgba_to_bgra(src: &[u8], dst: &mut Vec<u8>) {
     dst.clear();
     dst.reserve(src.len());
-    for px in src.chunks_exact(4) {
-        dst.push(px[2]);
-        dst.push(px[1]);
-        dst.push(px[0]);
-        dst.push(px[3]);
+    // A trailing partial pixel (len not a multiple of 4) is ignored, as before.
+    let (pixels, _partial) = src.as_chunks::<4>();
+    for &[r, g, b, a] in pixels {
+        dst.extend_from_slice(&[b, g, r, a]);
     }
 }
 

@@ -19,7 +19,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # Shared async runtime pin so every crate that needs tokio uses the same version.
 # Features are selected per-crate (default-features off here; enable what you use).
-tokio = { version = "1.52.3", default-features = false }
+tokio = { version = "1.54.1", default-features = false }
 
 # --- internal crates ---
 harmony-core-types = { path = "crates/core-types" }
@@ -39,7 +39,7 @@ harmony-media-cpal = { path = "crates/media-cpal" }
 harmony-screen     = { path = "crates/screen" }
 harmony-runner     = { path = "crates/runner" }
 
-# GitHub tests
+# Workspace-wide lints; every crate opts in with `[lints] workspace = true`.
 [workspace.lints.clippy]
 unwrap_used   = "deny"
 expect_used   = "deny"

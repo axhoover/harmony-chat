@@ -3,7 +3,28 @@ version = 2                    # now a no-op in recent cargo-deny, harmless to k
 yanked = "deny"
 unmaintained = "workspace"     # only fail on unmaintained crates we depend on DIRECTLY;
                                # transitive (GTK3 stack, paste, proc-macro-error, …) is upstream's
-ignore = []
+# Every entry below was reviewed against how harmony-chat actually uses the crate
+# (2026-12). Each one names the reason it is NOT reachable here and what removes it.
+# Re-check this list whenever openmls / dalek / chrono move.
+ignore = [
+  # libcrux-sha3 0.0.8 / libcrux-secrets 0.0.5, via hpke-rs 0.6.1 <- openmls_rust_crypto 0.5.1.
+  # hpke-rs calls SHAKE only to derive X-Wing / ML-KEM keys (one-shot `shake256`, so the
+  # incremental-squeeze bug cannot occur either). Our only MLS ciphersuite is
+  # MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519 (crates/crypto), which never takes that
+  # path. Removed by the openmls 0.9 / openmls_rust_crypto 0.6 upgrade (hpke-rs 0.8).
+  { id = "RUSTSEC-2026-0207", reason = "SHAKE only used for PQ KEMs we never select" },
+  { id = "RUSTSEC-2026-0208", reason = "SHAKE only used for PQ KEMs we never select" },
+  { id = "RUSTSEC-2026-0212", reason = "only reached through libcrux-sha3 (PQ KEMs we never select)" },
+  # crypto-bigint 0.5.5, via elliptic-curve 0.13 <- p256 <- hpke-rs-rust-crypto. Only P-256
+  # HPKE uses it; our ciphersuite is X25519-based. No 0.5.x fix exists.
+  { id = "RUSTSEC-2026-0387", reason = "P-256 HPKE path unused by our X25519 ciphersuite" },
+  # curve25519-dalek 4.1.3 (ed25519-dalek 2.x). The bug is in the AVX-512 backend, which
+  # 4.0-4.1.3 only enables on a NIGHTLY compiler; rust-toolchain.toml builds on stable.
+  { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend needs nightly; we build on stable" },
+  # chrono is unmaintained (no vulnerability). One direct use: local HH:MM formatting in
+  # crates/app (`fmt_time`). Follow-up: replace with jiff, then drop this entry.
+  { id = "RUSTSEC-2026-0543", reason = "unmaintained only; one display-only use, replacement tracked" },
+]
 
 [licenses]
 version = 2

@@ -1,5 +1,6 @@
 [toolchain]
-channel = "stable"
+# Pinned to an exact release so a new stable's lints can't turn CI red on an
+# unrelated change. Bump deliberately: edit this, run `cargo xtask ci`, fix lints.
+channel = "1.100.0"
 components = ["rustfmt", "clippy"]
 profile    = "minimal"
-

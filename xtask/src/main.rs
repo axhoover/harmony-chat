@@ -16,6 +16,7 @@ const CI_GATES: &[(&str, &[&str])] = &[
             "clippy",
             "--workspace",
             "--all-targets",
+            "--locked",
             "--",
             "-D",
             "warnings",
@@ -27,7 +28,10 @@ const CI_GATES: &[(&str, &[&str])] = &[
     // dependency's Drop then panics during the unwind, aborting the whole test binary
     // (SIGABRT). Run them one at a time (the proven-reliable isolation pace). The pure unit
     // tests are sub-millisecond, so the only real cost is the integration suite going serial.
-    ("test", &["test", "--workspace", "--", "--test-threads=1"]),
+    (
+        "test",
+        &["test", "--workspace", "--locked", "--", "--test-threads=1"],
+    ),
     (
         "deny",
         &["deny", "check", "advisories", "bans", "sources", "licenses"],

@@ -20,7 +20,7 @@ jobs:
   fmt:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: rustc --version            # auto-installs pinned toolchain + components via rust-toolchain.toml
       - run: cargo fmt --all --check
 
@@ -31,7 +31,7 @@ jobs:
         os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: rustc --version            # auto-installs pinned toolchain + components via rust-toolchain.toml
       - uses: Swatinem/rust-cache@v2
       # macOS: the screen-share path pulls in screencapturekit -> apple-metal 0.8.x, whose
@@ -54,7 +54,7 @@ jobs:
         os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: rustc --version
       - uses: Swatinem/rust-cache@v2
       # See the clippy job: apple-metal 0.8.x (via screencapturekit) needs the macOS 26 SDK to
@@ -80,7 +80,7 @@ jobs:
   deny:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check advisories bans sources licenses
