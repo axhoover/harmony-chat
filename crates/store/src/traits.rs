@@ -183,3 +183,33 @@ pub trait ProfileStore {
     /// Every cached profile (for warming a UI's initial paint).
     fn list_profiles(&self) -> Result<Vec<ProfileRecord>, StoreError>;
 }
+
+/// Coalesce several logical writes into ONE durable sync.
+///
+/// Every write method on the other traits is, by default, individually durable
+/// (one committed transaction + one fsync). Between [`Self::begin_batch`] and the
+/// matching [`Self::end_batch`] a store MAY instead commit writes non-durably —
+/// they are still immediately visible to later reads, atomic per call, and applied
+/// in order — and then make ALL of them durable together in `end_batch`, with one
+/// sync. A crash before `end_batch` returns rolls the store back to its state at
+/// `begin_batch` (every write of the batch lost, none torn).
+///
+/// The caller's contract: produce NO externally visible effect that depends on a
+/// batched write (e.g. transmitting a frame whose MLS ratchet advance was batched)
+/// until `end_batch` has returned `Ok`. The engine upholds this by batching only
+/// within a single sans-io call, whose effects leave only via the returned step.
+///
+/// Batches nest: only the outermost `end_batch` syncs. Both methods default to
+/// no-ops, which is correct for a store whose writes are already durable (or
+/// never durable, like [`crate::MemoryStore`]).
+pub trait WriteBatch {
+    /// Start (or nest into) a batch.
+    fn begin_batch(&mut self) {}
+
+    /// Leave the batch; the outermost call makes every batched write durable.
+    /// Returns an error if that sync fails, in which case the batched writes are
+    /// visible in this process but NOT guaranteed durable.
+    fn end_batch(&mut self) -> Result<(), StoreError> {
+        Ok(())
+    }
+}

@@ -99,7 +99,7 @@ use harmony_core_types::{
 use harmony_engine::{Engine, EngineEvent, PeerHint, TrackId};
 use harmony_store::{
     ChannelPeerStore, ChannelTopicStore, GroupStateStore, MediaCounterStore, MessageLog,
-    ProfileStore, RelayMarkStore,
+    ProfileStore, RelayMarkStore, WriteBatch,
 };
 use harmony_transport::{IrohTransport, PeerAddr, TopicKey, Transport, TransportError};
 
@@ -403,6 +403,7 @@ pub trait RunnerStore:
     + ProfileStore
     + ChannelPeerStore
     + ChannelTopicStore
+    + WriteBatch
     + Send
     + 'static
 {
@@ -415,6 +416,7 @@ impl<S> RunnerStore for S where
         + ProfileStore
         + ChannelPeerStore
         + ChannelTopicStore
+        + WriteBatch
         + Send
         + 'static
 {
