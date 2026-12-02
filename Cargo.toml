@@ -39,7 +39,7 @@ harmony-media-cpal = { path = "crates/media-cpal" }
 harmony-screen     = { path = "crates/screen" }
 harmony-runner     = { path = "crates/runner" }
 
-# GitHub tests
+# Workspace-wide lints; every crate opts in with `[lints] workspace = true`.
 [workspace.lints.clippy]
 unwrap_used   = "deny"
 expect_used   = "deny"

@@ -422,15 +422,29 @@ async fn offline_catch_up_capstone() {
     .expect("c rejoin ok");
 
     // C must replay the missed COMMIT before the app frames encrypted to the new
-    // epoch — so it first sees a membership change, then decrypts m1 then m2.
+    // epoch — so it first sees a membership change, then decrypts m1 and m2.
+    //
+    // m1/m2 may surface in EITHER order: C requests catch-up from both A and B, and
+    // B's buffer can hold the frames in a different order than A sent them (live
+    // gossip to B is best-effort). MLS's per-sender ratchet keeps the skipped key, so
+    // the later-arriving one still decrypts, and display order comes from the
+    // logical clock, not arrival. Waiting for m1 THEN m2 discarded an early m2 and
+    // timed out (~1 run in 6).
     wait_for(
         &mut c_events,
         "C replayed commit",
         |e| matches!(e, EngineEvent::MembershipChanged { channel } if channel == &ch),
     )
     .await;
-    wait_for(&mut c_events, "C caught up m1", |e| is_text(e, "m1")).await;
-    wait_for(&mut c_events, "C caught up m2", |e| is_text(e, "m2")).await;
+    let (mut got_m1, mut got_m2) = (false, false);
+    while !(got_m1 && got_m2) {
+        let ev = wait_for(&mut c_events, "C caught up m1 and m2", |e| {
+            is_text(e, "m1") || is_text(e, "m2")
+        })
+        .await;
+        got_m1 |= is_text(&ev, "m1");
+        got_m2 |= is_text(&ev, "m2");
+    }
 
     // End-state consistency with A (NOT a claim about who served the catch-up).
     let a_epoch = timeout(T, a.handle.epoch(ch.clone()))
