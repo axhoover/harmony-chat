@@ -143,6 +143,25 @@ pub trait ChannelPeerStore {
     fn delete_peers(&mut self, channel: &ChannelId) -> Result<(), StoreError>;
 }
 
+/// Durable storage for each channel's 32-byte gossip **topic key**
+/// (DEFERRED.md #105), keyed by channel.
+///
+/// The key is mixed into the channel's gossip topic, so a restarted member must
+/// read back the exact key to rejoin its overlay. Raw bytes here; the runner
+/// wraps them in the transport's `TopicKey`. Written BEFORE the channel's group
+/// state (create / join-from-Welcome), so a revived member always has its key.
+pub trait ChannelTopicStore {
+    /// Persist (overwriting any prior key) `channel`'s topic key. One atomic write.
+    fn save_topic_key(&mut self, channel: &ChannelId, key: &[u8; 32]) -> Result<(), StoreError>;
+
+    /// Load `channel`'s topic key, or `None` if none was saved. A stored value of
+    /// the wrong length is [`StoreError::Corrupt`], never silently truncated.
+    fn load_topic_key(&self, channel: &ChannelId) -> Result<Option<[u8; 32]>, StoreError>;
+
+    /// Delete `channel`'s topic key. Idempotent: absent is a no-op. Used on leave.
+    fn delete_topic_key(&mut self, channel: &ChannelId) -> Result<(), StoreError>;
+}
+
 /// Durable, last-writer-wins cache of peers' display [`ProfileRecord`]s, keyed by
 /// [`IdentityId`].
 ///

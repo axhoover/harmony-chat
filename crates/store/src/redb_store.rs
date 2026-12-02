@@ -11,8 +11,8 @@ use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 use crate::error::{backend, serialization};
 use crate::{
     channel_bounds, decode_message, expiry_index_key, media_counter_key, message_key,
-    ChannelPeerStore, GroupStateStore, MediaCounterStore, MessageLog, ProfileStore, RelayMarkStore,
-    StoreError, EXPIRY_PREFIX_LEN,
+    ChannelPeerStore, ChannelTopicStore, GroupStateStore, MediaCounterStore, MessageLog,
+    ProfileStore, RelayMarkStore, StoreError, EXPIRY_PREFIX_LEN,
 };
 
 const MESSAGES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("messages");
@@ -45,6 +45,10 @@ const PROFILES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("profiles")
 /// crate never interprets the bytes — same boundary discipline as [`GROUP_STATE`].
 const CHANNEL_PEERS: TableDefinition<&str, &[u8]> = TableDefinition::new("channel_peers");
 
+/// Per-channel 32-byte gossip topic keys (DEFERRED.md #105). Keyed by channel
+/// name; the value is the raw key, length-checked on load.
+const CHANNEL_TOPIC_KEYS: TableDefinition<&str, &[u8]> = TableDefinition::new("channel_topic_keys");
+
 /// A durable store backed by a single redb database file. Implements every
 /// persistence trait over distinct tables in that file.
 pub struct RedbStore {
@@ -66,6 +70,7 @@ impl RedbStore {
             txn.open_table(MEDIA_COUNTERS).map_err(backend)?;
             txn.open_table(PROFILES).map_err(backend)?;
             txn.open_table(CHANNEL_PEERS).map_err(backend)?;
+            txn.open_table(CHANNEL_TOPIC_KEYS).map_err(backend)?;
             txn.open_table(EXPIRY_INDEX).map_err(backend)?;
             txn.open_table(META).map_err(backend)?;
         }
@@ -355,6 +360,45 @@ impl ChannelPeerStore for RedbStore {
         let txn = self.db.begin_write().map_err(backend)?;
         {
             let mut table = txn.open_table(CHANNEL_PEERS).map_err(backend)?;
+            table.remove(channel.0.as_str()).map_err(backend)?;
+        }
+        txn.commit().map_err(backend)?;
+        Ok(())
+    }
+}
+
+impl ChannelTopicStore for RedbStore {
+    fn save_topic_key(&mut self, channel: &ChannelId, key: &[u8; 32]) -> Result<(), StoreError> {
+        let txn = self.db.begin_write().map_err(backend)?;
+        {
+            let mut table = txn.open_table(CHANNEL_TOPIC_KEYS).map_err(backend)?;
+            table
+                .insert(channel.0.as_str(), key.as_slice())
+                .map_err(backend)?;
+        }
+        txn.commit().map_err(backend)?;
+        Ok(())
+    }
+
+    fn load_topic_key(&self, channel: &ChannelId) -> Result<Option<[u8; 32]>, StoreError> {
+        let txn = self.db.begin_read().map_err(backend)?;
+        let table = txn.open_table(CHANNEL_TOPIC_KEYS).map_err(backend)?;
+        match table.get(channel.0.as_str()).map_err(backend)? {
+            None => Ok(None),
+            Some(value) => <[u8; 32]>::try_from(value.value()).map(Some).map_err(|_| {
+                StoreError::Corrupt(format!(
+                    "topic key for {:?} is {} bytes, expected 32",
+                    channel,
+                    value.value().len()
+                ))
+            }),
+        }
+    }
+
+    fn delete_topic_key(&mut self, channel: &ChannelId) -> Result<(), StoreError> {
+        let txn = self.db.begin_write().map_err(backend)?;
+        {
+            let mut table = txn.open_table(CHANNEL_TOPIC_KEYS).map_err(backend)?;
             table.remove(channel.0.as_str()).map_err(backend)?;
         }
         txn.commit().map_err(backend)?;

@@ -23,7 +23,7 @@ use harmony_runner::{
     CallStats, DynMediaBackend, MediaBackend, MediaTrackId, RawImage, Runner, RunnerConfig,
     RunnerError, RunnerHandle, CALL_SCREEN_TRACK, CALL_VOICE_TRACK,
 };
-use harmony_store::RedbStore;
+use harmony_store::{ChannelTopicStore, RedbStore};
 use harmony_transport::{IrohTransport, NetMode};
 use tempfile::TempDir;
 use tokio::sync::mpsc::Receiver;
@@ -1039,6 +1039,123 @@ async fn connection_changed_is_emitted_on_join() {
     b.handle.shutdown().await;
     timeout(T, a.join).await.expect("a ended").expect("a clean");
     timeout(T, b.join).await.expect("b ended").expect("b clean");
+}
+
+// =============================================================================
+// 3b. PRIVATE GOSSIP TOPICS (DEFERRED.md #105)
+// =============================================================================
+
+/// Shut `peer` down and wait for its task, releasing the redb lock so a test can
+/// inspect (or tamper with) its store. Returns the store path + a peer shell that
+/// [`restart_peer`] can revive.
+async fn stop_peer(peer: Peer) -> (PathBuf, Peer) {
+    let Peer {
+        handle,
+        join,
+        id,
+        keystore_path,
+        store_path,
+        _dir,
+    } = peer;
+    handle.shutdown().await;
+    timeout(T, join)
+        .await
+        .expect("task ended")
+        .expect("no panic");
+    let path = store_path.clone();
+    let shell = Peer {
+        handle,
+        // Already awaited; `restart_peer` awaits this trivially finished task.
+        join: tokio::spawn(async {}),
+        id,
+        keystore_path,
+        store_path,
+        _dir,
+    };
+    (path, shell)
+}
+
+fn stored_topic_key(path: &std::path::Path, ch: &ChannelId) -> Option<[u8; 32]> {
+    RedbStore::open(path)
+        .expect("open store")
+        .load_topic_key(ch)
+        .expect("load key")
+}
+
+/// The founder mints a random topic key and the joiner receives the SAME key
+/// with its Welcome (both persist it), while an unrelated founder of a channel
+/// with the SAME NAME gets a different key, so the two never share a topic.
+#[tokio::test]
+async fn welcome_carries_the_founders_topic_key() {
+    init_tracing();
+    let ch = channel();
+    let a = spawn_peer("alice").await;
+    let b = spawn_peer("bob").await;
+    let c = spawn_peer("carol").await; // founds an unrelated same-named channel
+    let mut b_events = b.handle.events().expect("b events");
+    let a_addr = a.handle.local_peer_addr();
+
+    timeout(T, a.handle.create_channel(ch.clone()))
+        .await
+        .expect("create timeout")
+        .expect("create ok");
+    timeout(T, c.handle.create_channel(ch.clone()))
+        .await
+        .expect("c create timeout")
+        .expect("c create ok");
+    timeout(T, b.handle.join_channel(ch.clone(), vec![a_addr]))
+        .await
+        .expect("b join timeout")
+        .expect("b join ok");
+    wait_for(&mut b_events, "B joined (topic key)", |e| is_joined(e, &ch)).await;
+    timeout(T, a.handle.send_text(ch.clone(), "keyed".to_string()))
+        .await
+        .expect("send timeout")
+        .expect("send ok");
+    wait_for(&mut b_events, "B got keyed", |e| is_text(e, "keyed")).await;
+
+    let (a_path, _a) = stop_peer(a).await;
+    let (b_path, _b) = stop_peer(b).await;
+    let (c_path, _c) = stop_peer(c).await;
+    let a_key = stored_topic_key(&a_path, &ch).expect("founder persisted its key");
+    let b_key = stored_topic_key(&b_path, &ch).expect("joiner persisted its key");
+    let c_key = stored_topic_key(&c_path, &ch).expect("other founder persisted its key");
+    assert_eq!(
+        a_key, b_key,
+        "the Welcome hands the joiner the founder's key"
+    );
+    assert_ne!(a_key, c_key, "same-named channels get independent keys");
+}
+
+/// A member whose stored topic key is missing is REFUSED on rejoin with a typed
+/// error, never silently dropped onto some other (guessable) topic.
+#[tokio::test]
+async fn rejoin_without_a_stored_topic_key_is_refused() {
+    init_tracing();
+    let ch = channel();
+    let a = spawn_peer("alice").await;
+    timeout(T, a.handle.create_channel(ch.clone()))
+        .await
+        .expect("create timeout")
+        .expect("create ok");
+
+    let (path, shell) = stop_peer(a).await;
+    {
+        let mut store = RedbStore::open(&path).expect("open store");
+        assert!(store.load_topic_key(&ch).expect("load").is_some());
+        store.delete_topic_key(&ch).expect("tamper: delete key");
+    }
+    let a = restart_peer(shell).await;
+    let result = timeout(T, a.handle.join_channel(ch.clone(), Vec::new()))
+        .await
+        .expect("rejoin timeout");
+    assert!(
+        matches!(result, Err(RunnerError::MissingTopicKey(ref c)) if c == &ch),
+        "expected MissingTopicKey, got {result:?}"
+    );
+
+    a.handle.shutdown().await;
+    timeout(T, a.join).await.expect("a ended").expect("a clean");
 }
 
 // =============================================================================

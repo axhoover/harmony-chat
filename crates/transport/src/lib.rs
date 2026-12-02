@@ -8,9 +8,10 @@
 //!
 //! # Model
 //! - A channel maps to exactly one [`iroh_gossip`] topic. The 32-byte
-//!   [`TopicId`] is derived deterministically from the [`ChannelId`] string (see
-//!   [`channel_topic`]) so every peer that joins `"general"` lands on the same
-//!   topic with no coordination.
+//!   [`TopicId`] is derived (see [`channel_topic`]) from the [`ChannelId`] string
+//!   AND the channel's random [`TopicKey`], which members learn only on admission
+//!   (DEFERRED.md #105). So two unrelated channels that share a name land on
+//!   DIFFERENT topics, and a topic is unguessable from the name alone.
 //! - An iroh [`Endpoint`] provides QUIC connectivity; [`iroh_gossip`] runs a
 //!   pub-sub broadcast tree on top of it. Subscribing to a topic yields a
 //!   sender + a stream of inbound messages, which we fan into a single
@@ -69,8 +70,9 @@ pub(crate) const INBOUND_CAPACITY: usize = 1024;
 
 /// Domain-separation prefix for [`channel_topic`]. Keeps channel topic ids from
 /// ever colliding with other BLAKE3 uses in the workspace (e.g. message ids in
-/// `core-types`). Bump the version suffix if the derivation ever changes.
-pub(crate) const TOPIC_DOMAIN: &[u8] = b"harmony-channel-topic:v1\0";
+/// `core-types`). `v2` = the keyed derivation (DEFERRED.md #105); the keyless
+/// `v1` name-only topic was removed outright (no backward compatibility).
+pub(crate) const TOPIC_DOMAIN: &[u8] = b"harmony-channel-topic:v2\0";
 
 /// ALPN for the **direct, addressed** point-to-point delivery channel (see
 /// [`IrohTransport::send_direct`]).
@@ -156,14 +158,38 @@ pub use error::TransportError;
 pub use iroh::IrohTransport;
 pub use protocols::{DirectFrame, DynSigner, MediaInbound};
 
-/// Derive the gossip [`TopicId`] for a channel.
+/// A channel's 32-byte random **topic key** (DEFERRED.md #105).
 ///
-/// `TopicId = BLAKE3(TOPIC_DOMAIN || channel_id_utf8)`. Deterministic and
-/// keyless, so every peer that joins the same channel name computes the same
-/// 32-byte topic without any coordination. The domain-separation prefix keeps
-/// these bytes disjoint from other BLAKE3 uses in the workspace.
-pub fn channel_topic(channel: &ChannelId) -> TopicId {
-    let mut hasher = blake3::Hasher::new();
+/// Generated once by the channel's founder (from the OS RNG) and handed to each
+/// newcomer by its inviter alongside the MLS Welcome, over the QUIC-encrypted
+/// direct channel. It is mixed into [`channel_topic`] so the gossip topic cannot
+/// be derived from the channel name alone.
+///
+/// It is an ACCESS capability for the gossip overlay, NOT a confidentiality key:
+/// every frame on the topic is already MLS ciphertext, so a holder of the key (or
+/// of the derived [`TopicId`], which gossip neighbours see) can join the overlay
+/// and observe ciphertext sizes and timing, but can neither read nor forge
+/// messages. `Debug` is redacted so the key never lands in a log by accident.
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TopicKey(pub [u8; 32]);
+
+impl std::fmt::Debug for TopicKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TopicKey(<redacted>)")
+    }
+}
+
+/// Derive the gossip [`TopicId`] for a channel:
+/// `TopicId = BLAKE3-keyed(key, TOPIC_DOMAIN || channel_id_utf8)`.
+///
+/// Only peers that hold `key` compute this topic, so two unrelated channels that
+/// share a name never meet, and a stranger cannot reach the overlay by guessing
+/// the name (DEFERRED.md #105). The name is still mixed in, so one key reused
+/// under two channel names would still yield two topics. The name is the last
+/// (and only variable-length) input, so no length prefix is needed for an
+/// unambiguous encoding.
+pub fn channel_topic(channel: &ChannelId, key: &TopicKey) -> TopicId {
+    let mut hasher = blake3::Hasher::new_keyed(&key.0);
     hasher.update(TOPIC_DOMAIN);
     hasher.update(channel.0.as_bytes());
     TopicId::from_bytes(*hasher.finalize().as_bytes())

@@ -371,6 +371,53 @@ fn channel_peers_roundtrip_overwrite_and_absent() {
     assert_eq!(reopened.load_peers(&other).expect("load other"), None);
 }
 
+// 6b. ChannelTopicStore (#105): the per-channel topic key round-trips,
+//     overwrites, is scoped per channel, deletes idempotently, and survives a
+//     redb reopen; absent reads back `None`.
+#[test]
+fn channel_topic_key_roundtrip_overwrite_delete_and_absent() {
+    let ch = channel();
+    let other = ChannelId("random".to_string());
+
+    let mut mem = MemoryStore::new();
+    assert_eq!(mem.load_topic_key(&ch).expect("load absent"), None);
+    mem.save_topic_key(&ch, &[1u8; 32]).expect("save");
+    mem.save_topic_key(&ch, &[2u8; 32]).expect("overwrite");
+    assert_eq!(mem.load_topic_key(&ch).expect("load"), Some([2u8; 32]));
+    assert_eq!(mem.load_topic_key(&other).expect("load other"), None);
+    mem.delete_topic_key(&ch).expect("delete");
+    mem.delete_topic_key(&ch).expect("delete again is a no-op");
+    assert_eq!(mem.load_topic_key(&ch).expect("load deleted"), None);
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("store.redb");
+    {
+        let mut store = RedbStore::open(&path).expect("open");
+        assert_eq!(store.load_topic_key(&ch).expect("load absent"), None);
+        store.save_topic_key(&ch, &[1u8; 32]).expect("save");
+        store.save_topic_key(&ch, &[3u8; 32]).expect("overwrite");
+        store
+            .save_topic_key(&other, &[4u8; 32])
+            .expect("save other");
+    }
+    let mut reopened = RedbStore::open(&path).expect("reopen");
+    assert_eq!(
+        reopened.load_topic_key(&ch).expect("load"),
+        Some([3u8; 32]),
+        "the topic key survives a restart"
+    );
+    reopened.delete_topic_key(&ch).expect("delete");
+    reopened
+        .delete_topic_key(&ch)
+        .expect("delete again is a no-op");
+    assert_eq!(reopened.load_topic_key(&ch).expect("load deleted"), None);
+    assert_eq!(
+        reopened.load_topic_key(&other).expect("load other"),
+        Some([4u8; 32]),
+        "deleting one channel's key spares the others"
+    );
+}
+
 // 6a. MediaCounterStore: the SFrame send-counter reservation round-trips per
 //     `(channel, epoch, kid)`, overwrites in place, is keyed independently across
 //     epochs/kids/channels, and an absent key reads back `None` (never an error) —

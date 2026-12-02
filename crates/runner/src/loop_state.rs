@@ -235,6 +235,15 @@ pub(crate) struct LoopState {
     /// routes — because invites are serialized one at a time (see
     /// [`Self::pending_invites`]).
     pub(crate) welcome_dest: HashMap<ChannelId, PeerAddr>,
+    /// Per-channel gossip [`TopicKey`] (DEFERRED.md #105) for every channel whose
+    /// overlay we are subscribed to: exactly the key handed to
+    /// [`IrohTransport::join_channel`], so the key we give a newcomer in its
+    /// Welcome is always the topic we are actually on. Set on create, rejoin and
+    /// Welcome; cleared on leave. The durable copy lives in the store.
+    pub(crate) topic_keys: HashMap<ChannelId, TopicKey>,
+    /// Per-channel join step from a Welcome, held until the just-subscribed
+    /// overlay gets its first neighbour (see [`Self::on_welcome`]).
+    pub(crate) held_joins: HashMap<ChannelId, EngineStep>,
     /// Per-channel FIFO of join requests not yet issued. Drained one add at a time
     /// (a finalized commit frees the next), so two concurrent joiners never collide
     /// over the single per-channel Welcome route. See [`Self::pump_invites`].
@@ -1062,20 +1071,13 @@ impl LoopState {
                 // invites before issuing any add (see `on_key_package`).
                 self.on_key_package(engine, channel, bytes, from).await;
             }
-            KxArtifact::Welcome { channel, bytes } => {
+            KxArtifact::Welcome {
+                channel,
+                bytes,
+                topic_key,
+            } => {
                 self.learn_peer(engine, &channel, from);
-                match engine.join_from_welcome(&channel, &bytes, now_ms()) {
-                    Ok(step) => {
-                        self.drain(step).await;
-                        // The inline catch-up request from `join_from_welcome`
-                        // rides gossip and may not reach an existing member; the
-                        // scheduled one delivers point-to-point. Both idempotent.
-                        self.schedule_catch_up(channel);
-                    }
-                    Err(e) => {
-                        tracing::warn!(error = %e, channel = ?channel, "could not join from welcome");
-                    }
-                }
+                self.on_welcome(engine, channel, bytes, topic_key).await;
             }
             KxArtifact::CatchUpRequest { channel, frame } => {
                 // A (re)joining peer is pulling history from us — remember its
@@ -1228,6 +1230,7 @@ impl LoopState {
                     tracing::warn!(error = %e, channel = ?channel, "catch-up request failed");
                 }
             },
+            Internal::OverlayReady(channel) => self.on_overlay_ready(channel).await,
             Internal::SendOutcome {
                 channel,
                 message,
@@ -1547,11 +1550,38 @@ impl LoopState {
         engine: &mut Engine<S>,
         channel: ChannelId,
     ) -> Result<(), RunnerError> {
+        // Mint the channel's random gossip topic key (#105) and persist it BEFORE
+        // the group state exists, so a crash can never revive a member without
+        // its key. Creating over a channel we already hold fails in the engine
+        // (`AlreadyJoined`); restore whatever key was stored so that refusal
+        // cannot clobber the existing channel's topic.
+        let topic_key = generate_topic_key()?;
+        let prior = engine.topic_key(&channel)?;
+        engine.save_topic_key(&channel, &topic_key.0)?;
+        let step = match engine.create_channel(&channel) {
+            Ok(step) => step,
+            Err(e) => {
+                let restored = match prior {
+                    Some(prior) => engine.save_topic_key(&channel, &prior),
+                    None => engine.delete_topic_key(&channel),
+                };
+                if let Err(restore) = restored {
+                    tracing::warn!(error = %restore, channel = ?channel, "could not restore topic key after a failed create");
+                }
+                return Err(e.into());
+            }
+        };
         // Subscribe the overlay (we are the founder: no bootstrap peers) so we
-        // can receive joiners' traffic and serve catch-up.
-        self.transport.join_channel(&channel, &[]).await?;
+        // can receive joiners' traffic and serve catch-up. On failure, roll the
+        // just-created channel back (this also deletes its key).
+        if let Err(e) = self.transport.join_channel(&channel, &topic_key, &[]).await {
+            if let Err(rollback) = engine.leave_channel(&channel) {
+                tracing::warn!(error = %rollback, channel = ?channel, "could not roll back a channel whose overlay failed");
+            }
+            return Err(e.into());
+        }
+        self.topic_keys.insert(channel.clone(), topic_key);
         self.watch_connection(channel.clone());
-        let step = engine.create_channel(&channel)?;
         self.drain(step).await;
         Ok(())
     }
@@ -1577,14 +1607,21 @@ impl LoopState {
             .get(&channel)
             .cloned()
             .unwrap_or_default();
-
-        self.transport.join_channel(&channel, &dial).await?;
         self.persist_peers(engine, &channel);
-        self.watch_connection(channel.clone());
 
-        // Already a member (e.g. a restart revived us): just reconnect and pull
-        // anything we missed once connectivity exists. No key-package dance.
+        // Already a member (e.g. a restart revived us): re-subscribe the overlay
+        // under the channel's persisted topic key, then pull anything we missed
+        // once connectivity exists. No key-package dance.
         if engine.epoch(&channel).is_some() {
+            let topic_key = engine
+                .topic_key(&channel)?
+                .map(TopicKey)
+                .ok_or_else(|| RunnerError::MissingTopicKey(channel.clone()))?;
+            self.transport
+                .join_channel(&channel, &topic_key, &dial)
+                .await?;
+            self.topic_keys.insert(channel.clone(), topic_key);
+            self.watch_connection(channel.clone());
             tracing::debug!(
                 channel = ?channel,
                 peers = dial.len(),
@@ -1594,7 +1631,11 @@ impl LoopState {
             return Ok(());
         }
 
-        // Fresh join: the FIRST caller-provided bootstrap peer is our inviter.
+        // Fresh join: we do NOT know the channel's topic key yet — it arrives with
+        // our Welcome (#105) — so the overlay is subscribed in `on_welcome`, not
+        // here. Key exchange rides the direct channel and needs no overlay.
+        //
+        // The FIRST caller-provided bootstrap peer is our inviter.
         // Sending the KeyPackage to exactly one peer avoids several members racing
         // to add us.
         let inviter = bootstrap
@@ -1605,6 +1646,91 @@ impl LoopState {
         let step = engine.publish_key_package(&channel)?;
         self.drain(step).await;
         Ok(())
+    }
+
+    /// Complete a fresh join from an inviter's Welcome + the channel's gossip
+    /// topic key (#105). Order is crash-safe: the key is persisted BEFORE the
+    /// engine writes the group state, so a revived member always has it; a
+    /// failed join deletes the key it just saved. The overlay is subscribed
+    /// before the join step is drained, because that step broadcasts.
+    async fn on_welcome<S: RunnerStore>(
+        &mut self,
+        engine: &mut Engine<S>,
+        channel: ChannelId,
+        welcome: Vec<u8>,
+        topic_key: TopicKey,
+    ) {
+        // A Welcome for a channel we are already in is stale or bogus. Never let
+        // it overwrite the topic key of a channel we hold.
+        if engine.epoch(&channel).is_some() {
+            tracing::warn!(channel = ?channel, "welcome for a channel we are already in; ignored");
+            return;
+        }
+        if let Err(e) = engine.save_topic_key(&channel, &topic_key.0) {
+            tracing::warn!(error = %e, channel = ?channel, "could not persist topic key; welcome not applied");
+            return;
+        }
+        let step = match engine.join_from_welcome(&channel, &welcome, now_ms()) {
+            Ok(step) => step,
+            Err(e) => {
+                if let Err(del) = engine.delete_topic_key(&channel) {
+                    tracing::warn!(error = %del, channel = ?channel, "could not drop topic key of a failed join");
+                }
+                tracing::warn!(error = %e, channel = ?channel, "could not join from welcome");
+                return;
+            }
+        };
+        let dial = self
+            .catch_up_peers
+            .get(&channel)
+            .cloned()
+            .unwrap_or_default();
+        if let Err(e) = self
+            .transport
+            .join_channel(&channel, &topic_key, &dial)
+            .await
+        {
+            // We are a member (state persisted with its key); a restart re-subscribes.
+            tracing::warn!(error = %e, channel = ?channel, "joined from welcome but could not subscribe the overlay");
+        }
+        self.topic_keys.insert(channel.clone(), topic_key);
+        self.watch_connection(channel.clone());
+        // The overlay was only subscribed just now (the key arrived with this
+        // Welcome), so we have no gossip neighbour yet: anything broadcast —
+        // ours or a member's — before the mesh forms is lost. HOLD the join step
+        // (its `ChannelJoined` + inline catch-up) until the overlay connects or
+        // `connectivity_timeout` passes, then drain it and pull history (see
+        // `on_overlay_ready`). The engine is already a member and keeps
+        // processing inbound frames meanwhile; `ChannelJoined` reloads history.
+        self.held_joins.insert(channel.clone(), step);
+        let transport = Arc::clone(&self.transport);
+        let internal = self.internal_tx.clone();
+        let wait = self.connectivity_timeout;
+        self.tasks.spawn(async move {
+            match tokio::time::timeout(wait, transport.wait_joined(&channel)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    tracing::warn!(error = %e, channel = ?channel, "overlay wait failed after welcome")
+                }
+                Err(_) => {
+                    tracing::debug!(channel = ?channel, "no overlay neighbour yet after welcome; proceeding")
+                }
+            }
+            let _ = internal.send(Internal::OverlayReady(channel)).await;
+        });
+    }
+
+    /// Release a join held by [`Self::on_welcome`] once its overlay connected (or
+    /// the wait timed out): drain the held step, then pull missed history.
+    pub(crate) async fn on_overlay_ready(&mut self, channel: ChannelId) {
+        let Some(step) = self.held_joins.remove(&channel) else {
+            return; // left meanwhile
+        };
+        self.drain(step).await;
+        // The inline catch-up request from `join_from_welcome` rides gossip and
+        // may not reach an existing member; the scheduled one delivers
+        // point-to-point. Both idempotent.
+        self.schedule_catch_up(channel);
     }
 
     /// Leave `channel`: tear down the transport overlay, drop ALL per-channel
@@ -1626,6 +1752,8 @@ impl LoopState {
         self.media_reserved.retain(|(c, _epoch), _| c != &channel);
         // Forget every per-channel routing entry (catch-up peers, invite routing).
         self.catch_up_peers.remove(&channel);
+        self.topic_keys.remove(&channel);
+        self.held_joins.remove(&channel);
         self.welcome_dest.remove(&channel);
         self.keypackage_dest.remove(&channel);
         self.pending_invites.remove(&channel);
@@ -3525,7 +3653,21 @@ impl LoopState {
                 }
             }
             KeyExchange::Welcome { channel, bytes } => match self.welcome_dest.remove(&channel) {
-                Some(dest) => self.direct_send(dest, KxArtifact::Welcome { channel, bytes }),
+                // The newcomer needs the channel's topic key to reach the overlay
+                // (#105); hand out exactly the key we are subscribed under.
+                Some(dest) => match self.topic_keys.get(&channel).cloned() {
+                    Some(topic_key) => self.direct_send(
+                        dest,
+                        KxArtifact::Welcome {
+                            channel,
+                            bytes,
+                            topic_key,
+                        },
+                    ),
+                    None => {
+                        tracing::error!(channel = ?channel, "no topic key for a channel we admitted into; welcome not sent");
+                    }
+                },
                 None => {
                     tracing::warn!(channel = ?channel, "no invitee recorded for welcome; cannot route");
                 }
@@ -3564,6 +3706,18 @@ impl LoopState {
             .await;
         });
     }
+}
+
+/// Mint a fresh 32-byte channel gossip [`TopicKey`] (DEFERRED.md #105) from the
+/// OS CSPRNG. The runner is the impure shell, so randomness lives here, never in
+/// the engine or transport derivation.
+fn generate_topic_key() -> Result<TopicKey, RunnerError> {
+    use rand_core::RngCore as _;
+    let mut key = [0u8; 32];
+    rand_core::OsRng
+        .try_fill_bytes(&mut key)
+        .map_err(|e| RunnerError::Rng(e.to_string()))?;
+    Ok(TopicKey(key))
 }
 
 /// Wrap a key-exchange `artifact` plus our reply-to `from` address into a postcard-encoded
@@ -3878,6 +4032,40 @@ mod tests {
         );
     }
 
+    /// #105: minted topic keys are fresh per channel (two founders of "general"
+    /// never share a topic), and the Welcome envelope carries the key to the joiner
+    /// byte-for-byte.
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn topic_keys_are_fresh_and_ride_the_welcome() {
+        let a = generate_topic_key().expect("rng");
+        let b = generate_topic_key().expect("rng");
+        assert_ne!(a, b, "each created channel gets its own random topic key");
+        assert_ne!(a.0, [0u8; 32], "the key is filled, not left zeroed");
+
+        let from = PeerAddr {
+            endpoint_pubkey: [7u8; 32],
+            direct_addrs: vec![],
+            relay_url: None,
+        };
+        let payload = encode_kx_envelope(
+            from,
+            KxArtifact::Welcome {
+                channel: ChannelId("general".to_string()),
+                bytes: vec![9, 9],
+                topic_key: a.clone(),
+            },
+        )
+        .expect("encode");
+        let env: KxEnvelope = postcard::from_bytes(&payload).expect("decode");
+        match env.artifact {
+            KxArtifact::Welcome { topic_key, .. } => assert_eq!(topic_key, a),
+            other => panic!("expected a Welcome, got {other:?}"),
+        }
+        // The key never reaches a log through `Debug`.
+        assert_eq!(format!("{a:?}"), "TopicKey(<redacted>)");
+    }
+
     /// The PRODUCTION schedule is the documented five-attempt / ≈15 s shape, so a real stranded
     /// Welcome is retried (not dropped) without holding a dial open unboundedly.
     #[test]
@@ -3907,6 +4095,7 @@ mod tests {
         let artifact = || KxArtifact::Welcome {
             channel: channel.clone(),
             bytes: vec![1, 2, 3, 4],
+            topic_key: TopicKey([5u8; 32]),
         };
 
         // The address-poor spawn-time snapshot: no direct addrs, no relay.

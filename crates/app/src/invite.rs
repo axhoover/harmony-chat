@@ -9,6 +9,10 @@
 //! embedded address as its bootstrap, exactly like a manual connection-string join.
 //! The inviter must be online when the invite is redeemed (DEFERRED.md).
 //!
+//! An invite deliberately carries NO gossip topic key: the channel's `TopicKey`
+//! reaches the joiner only with its MLS Welcome, after the inviter admits it
+//! (DEFERRED.md #105), so the link alone never reveals the channel's overlay.
+//!
 //! Wire form: `harmony://join/<base64>` where the base64 (URL-safe, no padding) is
 //! `postcard(Invite)`. The `harmony://join/` scheme is chosen so the SAME string
 //! can later be wired to an OS protocol handler (click-to-launch) without changing

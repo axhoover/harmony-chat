@@ -929,18 +929,22 @@ classify as chat for unread + mentions and can themselves be reacted to.
 
 ## Cross-OS bring-up residuals (Windows interop)
 
-105. **Gossip TopicId is derived from the channel NAME only — public channels collide globally.**
-     `channel_topic = BLAKE3(TOPIC_DOMAIN ‖ channel_name)` (`crates/transport/src/lib.rs`) has no
-     founder/identity/random component, so EVERY harmony peer worldwide that joins a channel called
-     "general" / "test" lands on the SAME iroh-gossip topic — they discover and try to dial each
-     other (the stray "dial failed: timed out peer=…" lines for endpoints that are neither of yours),
-     and a stranger's join request / key package can even reach you (rejected by MLS, but noisy). It
-     is a privacy + correctness smell, though SYMMETRIC (it does not depend on who hosts), so it was
-     NOT the cause of the mac-host join bug. Fix = namespace the topic with a per-channel secret/random
-     id (carried in the invite) or the founder identity, so the gossip topic is unguessable and unique.
-     That changes the TopicId derivation = a wire/discovery-format change → a coordinated
-     `PROTOCOL_VERSION` bump + a migration story for existing channels. Short-term mitigation: use
-     unique channel names. Surfaced during the macOS↔Windows cross-OS bring-up.
+105. **DONE (private gossip topics)** — the gossip `TopicId` was `BLAKE3(v1-domain ‖ channel_name)`,
+     so every peer worldwide on a channel called "general" shared one topic (stray dials, strangers'
+     frames). Now `TopicId = BLAKE3-keyed(topic_key, v2-domain ‖ channel_name)` (`transport::channel_topic`)
+     with a 32-byte random `TopicKey` minted by the founder (`runner`, OS RNG), persisted per channel
+     (`store::ChannelTopicStore`, written BEFORE the group state; purged on leave), and handed to each
+     joiner INSIDE the direct-channel `KxArtifact::Welcome` — so overlay access is granted exactly on MLS
+     admission and invite links / connection strings carry no key. The joiner subscribes the overlay on
+     Welcome and holds its `ChannelJoined` until the first gossip neighbour (or `connectivity_timeout`),
+     so nothing broadcast in the gap is lost. The keyless v1 topic was REMOVED (no backward compatibility,
+     per the 2026-12 refresh); `PROTOCOL_VERSION` 3→4. Limits: (a) a stored-key-less member is refused on
+     rejoin (`RunnerError::MissingTopicKey`), never dropped onto a guessable topic; (b) the key is an
+     overlay-ACCESS capability, not confidentiality (MLS already encrypts every frame), and since any
+     member auto-admits whoever reaches it with a KeyPackage, a channel is still only as private as the
+     addresses/invite links of its members (admission policy is separate work); (c) no key rotation —
+     a removed member keeps the topic key (it can observe ciphertext sizes/timing, not content);
+     (d) channels are still identified LOCALLY by name, so one peer cannot be in two same-named channels.
 
 106. **A VPN on one peer scrambles iroh path selection (cross-OS bring-up).** With a VPN active on the
      Mac, the two peers — even on the same LAN, physically adjacent — failed to complete a usable path

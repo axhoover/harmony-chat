@@ -34,7 +34,7 @@ use crate::protocols::{
     MediaProtocol, ProfileProtocol, ServedProfiles, MEDIA_HANDSHAKE_TIMEOUT,
 };
 use crate::{
-    channel_topic, lock, BLOB_GC_INTERVAL, DIRECT_ACK, DIRECT_ALPN, INBOUND_CAPACITY,
+    channel_topic, lock, TopicKey, BLOB_GC_INTERVAL, DIRECT_ACK, DIRECT_ALPN, INBOUND_CAPACITY,
     MAX_MEDIA_FRAME_BYTES, MAX_PROFILE_BYTES, MEDIA_ALPN, MEDIA_MAX_INFLIGHT_STREAMS, PROFILE_ALPN,
 };
 
@@ -352,15 +352,20 @@ impl IrohTransport {
 
     /// Join a channel's gossip topic, seeding the swarm with `bootstrap_peers`.
     ///
+    /// `topic_key` selects the topic together with the name (see
+    /// [`channel_topic`]). Every member of a channel must pass the same key, or
+    /// they land on different topics and never see each other's frames.
+    ///
     /// Returns as soon as the subscription is registered; it does NOT block on
     /// connectivity (the first peer of a channel has no one to connect to). Use
     /// [`Self::wait_joined`] to await a neighbor before the first broadcast.
     pub async fn join_channel(
         &self,
         channel: &ChannelId,
+        topic_key: &TopicKey,
         bootstrap_peers: &[PeerAddr],
     ) -> Result<(), TransportError> {
-        let topic = channel_topic(channel);
+        let topic = channel_topic(channel, topic_key);
 
         // Teach our address book about each bootstrap peer, and collect their
         // endpoint ids to seed the gossip swarm.

@@ -28,7 +28,8 @@ use harmony_relay::{
     InboundFrame, Outcome, Relay, RelayMsg,
 };
 use harmony_store::{
-    ChannelPeerStore, GroupStateStore, MediaCounterStore, MessageLog, ProfileStore, RelayMarkStore,
+    ChannelPeerStore, ChannelTopicStore, GroupStateStore, MediaCounterStore, MessageLog,
+    ProfileStore, RelayMarkStore,
 };
 use serde::{Deserialize, Serialize};
 
@@ -95,12 +96,13 @@ const RECENT_MESSAGE_MS: u64 = 5 * 60_000;
 /// BUMP THIS ON EVERY WIRE-FORMAT CHANGE (a new `AppEnvelope` kind, a new framed
 /// `content_kind`, any change to an existing wire struct). It started at 2 (the V2
 /// envelope + framed content-ext era, Compat-M1/M2) and is now 3 — bumped when the
-/// SKIPPABLE manual-status kind `KIND_STATUS`=5 was added (presence-status milestone).
+/// SKIPPABLE manual-status kind `KIND_STATUS`=5 was added (presence-status milestone),
+/// then 4 when channel gossip topics became keyed by a per-channel random topic key
+/// carried with the Welcome (DEFERRED.md #105) — a deliberate compat break: a v3 peer
+/// derives a different topic and cannot decode the keyed Welcome.
 /// It is the monotonic skew signal, NOT the `MessageId` scheme (which stays
-/// content-addressed and unchanged across versions). The status kind is additive +
-/// skippable, so a pre-status (v2) peer keeps full Tier-0 interop; this bump only makes
-/// the "a peer is on a newer version" nudge accurate in a mixed v2/v3 deployment.
-pub const PROTOCOL_VERSION: u32 = 3;
+/// content-addressed and unchanged across versions).
+pub const PROTOCOL_VERSION: u32 = 4;
 
 /// Bounded trust on a peer's ADVERTISED protocol version (mirrors
 /// [`EPOCH_BEHIND_LOOKAHEAD`]). A `VersionBeat` is self-asserted by the (authenticated)
@@ -485,7 +487,8 @@ where
         + RelayMarkStore
         + MediaCounterStore
         + ProfileStore
-        + ChannelPeerStore,
+        + ChannelPeerStore
+        + ChannelTopicStore,
 {
     /// Build an engine from an unlocked keystore and durable stores.
     ///
@@ -1966,6 +1969,7 @@ where
         self.store.delete_state(channel)?;
         self.store.delete_mark(channel)?;
         self.store.delete_peers(channel)?;
+        self.store.delete_topic_key(channel)?;
         let mut step = EngineStep::default();
         step.events.push(EngineEvent::ChannelLeft(channel.clone()));
         Ok(step)
@@ -1987,6 +1991,32 @@ where
     /// Load the persisted learned-peers blob for `channel`, or `None` if none.
     pub fn channel_peers(&self, channel: &ChannelId) -> Result<Option<Vec<u8>>, EngineError> {
         Ok(self.store.load_peers(channel)?)
+    }
+
+    /// Persist `channel`'s 32-byte gossip topic key (DEFERRED.md #105). A durable
+    /// pass-through like [`Self::save_channel_peers`]: the engine never derives a
+    /// topic or interprets the key. The runner writes it BEFORE the channel's
+    /// group state exists (create / join-from-Welcome), so a revived member can
+    /// always rejoin its overlay; [`Self::leave_channel`] deletes it.
+    pub fn save_topic_key(
+        &mut self,
+        channel: &ChannelId,
+        key: &[u8; 32],
+    ) -> Result<(), EngineError> {
+        self.store.save_topic_key(channel, key)?;
+        Ok(())
+    }
+
+    /// Load `channel`'s persisted gossip topic key, or `None` if none is stored.
+    pub fn topic_key(&self, channel: &ChannelId) -> Result<Option<[u8; 32]>, EngineError> {
+        Ok(self.store.load_topic_key(channel)?)
+    }
+
+    /// Delete `channel`'s persisted gossip topic key (idempotent). Used by the
+    /// runner to drop a key it saved for a join that then failed.
+    pub fn delete_topic_key(&mut self, channel: &ChannelId) -> Result<(), EngineError> {
+        self.store.delete_topic_key(channel)?;
+        Ok(())
     }
 
     /// Durably persist the SFrame send-counter reservation for `(channel, epoch, kid)`

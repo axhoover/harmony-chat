@@ -38,6 +38,8 @@ serde = { workspace = true, features = ["derive"] }
 # Canonical, compact framing for the addressed KeyExchange envelope (reuse the
 # workspace-wide EXACT pin).
 postcard = { version = "=1.1.3", features = ["use-std"] }
+# OsRng for minting per-channel gossip topic keys (#105); same pin as `identity`.
+rand_core = { version = "0.6.4", features = ["getrandom"] }
 # Avatar normalization lives in the runner (the impure shell), NOT the engine:
 # decode an untrusted image behind a size guard, downscale, re-encode to PNG.
 # Pinned EXACT; default features off, with just the codecs we accept on input

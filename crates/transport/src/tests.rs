@@ -13,6 +13,11 @@ use tokio::time::timeout;
 /// enough not to be flaky in CI, short enough that a hang fails loudly.
 const TEST_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// A fixed test topic key. Peers that must meet share the same byte.
+fn key(byte: u8) -> TopicKey {
+    TopicKey([byte; 32])
+}
+
 fn channel(name: &str) -> ChannelId {
     ChannelId(name.to_string())
 }
@@ -94,9 +99,9 @@ async fn two_endpoint_round_trip() -> Result<(), Box<dyn std::error::Error>> {
     // Each joins, seeding the other as bootstrap. join_channel is
     // non-blocking, so both subscriptions register before either connects.
     alice
-        .join_channel(&general, std::slice::from_ref(&bob_addr))
+        .join_channel(&general, &key(1), std::slice::from_ref(&bob_addr))
         .await?;
-    bob.join_channel(&general, std::slice::from_ref(&alice_addr))
+    bob.join_channel(&general, &key(1), std::slice::from_ref(&alice_addr))
         .await?;
 
     let mut bob_inbox = bob.subscribe();
@@ -166,12 +171,12 @@ async fn channel_isolation() -> Result<(), Box<dyn std::error::Error>> {
 
     // Both share "general"; only Alice also joins "random".
     alice
-        .join_channel(&general, std::slice::from_ref(&bob_addr))
+        .join_channel(&general, &key(1), std::slice::from_ref(&bob_addr))
         .await?;
-    bob.join_channel(&general, std::slice::from_ref(&alice_addr))
+    bob.join_channel(&general, &key(1), std::slice::from_ref(&alice_addr))
         .await?;
     alice
-        .join_channel(&random, std::slice::from_ref(&bob_addr))
+        .join_channel(&random, &key(1), std::slice::from_ref(&bob_addr))
         .await?;
 
     let mut bob_inbox = bob.subscribe();
@@ -288,9 +293,9 @@ async fn connection_status_tracks_neighbor_up_and_down() -> Result<(), Box<dyn s
     let general = channel("general");
 
     alice
-        .join_channel(&general, std::slice::from_ref(&bob_addr))
+        .join_channel(&general, &key(1), std::slice::from_ref(&bob_addr))
         .await?;
-    bob.join_channel(&general, std::slice::from_ref(&alice_addr))
+    bob.join_channel(&general, &key(1), std::slice::from_ref(&alice_addr))
         .await?;
 
     let mut status = alice
@@ -482,19 +487,87 @@ async fn profile_pull_round_trips_and_unknown_is_none() -> Result<(), Box<dyn st
     Ok(())
 }
 
-/// The topic derivation is deterministic per channel name and distinct
-/// across names — no network needed.
+/// The topic derivation is deterministic per (name, key), distinct across
+/// names AND across keys, and pinned to a known-answer vector so an accidental
+/// change to the derivation (which would split every channel) fails loudly — no
+/// network needed.
 #[test]
 fn topic_derivation_is_deterministic_and_distinct() {
-    let a1 = channel_topic(&channel("general"));
-    let a2 = channel_topic(&channel("general"));
-    let b = channel_topic(&channel("random"));
-    assert_eq!(a1.as_bytes(), a2.as_bytes(), "same name -> same topic");
+    let a1 = channel_topic(&channel("general"), &key(1));
+    let a2 = channel_topic(&channel("general"), &key(1));
+    let other_name = channel_topic(&channel("random"), &key(1));
+    let other_key = channel_topic(&channel("general"), &key(2));
+    assert_eq!(a1.as_bytes(), a2.as_bytes(), "same name+key -> same topic");
     assert_ne!(
         a1.as_bytes(),
-        b.as_bytes(),
+        other_name.as_bytes(),
         "different name -> different topic"
     );
+    assert_ne!(
+        a1.as_bytes(),
+        other_key.as_bytes(),
+        "same name, different key -> different topic (#105)"
+    );
+
+    // The topic is NOT the old guessable name-only BLAKE3(v1 domain || name).
+    let mut guess = blake3::Hasher::new();
+    guess.update(b"harmony-channel-topic:v1\0");
+    guess.update(b"general");
+    assert_ne!(a1.as_bytes(), guess.finalize().as_bytes());
+
+    // Known answer: BLAKE3-keyed([1; 32], "harmony-channel-topic:v2\0" || "general").
+    assert_eq!(
+        hex(a1.as_bytes()),
+        "e6ab9c08a11b7414277a7db6cf0029b87b608b15b04c5213e3c2fdba3a26307b",
+        "the topic derivation changed: every peer must agree on it"
+    );
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Two endpoints that bootstrap each other on the SAME channel name but hold
+/// DIFFERENT topic keys never become gossip neighbours and never see each
+/// other's frames — the #105 property: knowing (or guessing) a channel's name
+/// and a peer's address is not enough to reach its overlay.
+#[tokio::test]
+async fn same_name_different_key_never_meets() -> Result<(), Box<dyn std::error::Error>> {
+    let alice = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
+    let bob = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
+    let alice_addr = alice.local_peer_addr();
+    let bob_addr = bob.local_peer_addr();
+    let general = channel("general");
+
+    alice
+        .join_channel(&general, &key(1), std::slice::from_ref(&bob_addr))
+        .await?;
+    bob.join_channel(&general, &key(2), std::slice::from_ref(&alice_addr))
+        .await?;
+    let mut bob_inbox = bob.subscribe();
+
+    // A matching pair joins well inside this window on loopback (see
+    // `two_endpoint_round_trip`); a mismatched pair must not join at all.
+    let window = Duration::from_secs(3);
+    assert!(
+        timeout(window, alice.wait_joined(&general)).await.is_err(),
+        "peers on different topic keys became gossip neighbours"
+    );
+    assert!(
+        timeout(window, bob.wait_joined(&general)).await.is_err(),
+        "peers on different topic keys became gossip neighbours"
+    );
+
+    // A broadcast with no neighbour may error or be a no-op; either way it must
+    // never reach Bob.
+    let _ = alice.broadcast(&general, b"private".to_vec()).await;
+    assert!(
+        timeout(Duration::from_millis(500), bob_inbox.recv())
+            .await
+            .is_err(),
+        "a frame crossed between different topic keys"
+    );
+    Ok(())
 }
 
 // =========================================================================
