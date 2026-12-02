@@ -4,6 +4,7 @@ How harmony-chat fits together — the two planes, the crate layering, the path 
 message and a voice frame each take end to end, and the durable design decisions
 behind each crate. Read [CLAUDE.md](CLAUDE.md) for the house rules you must follow
 when changing code, and [DEFERRED.md](DEFERRED.md) for what is deliberately unbuilt.
+Sequence diagrams, the key inventory, and the trust model live in [docs/](docs/README.md).
 
 ---
 
@@ -302,6 +303,11 @@ so each source/sink runs the stream on a dedicated `std::thread` and hands the r
 unit-tested headlessly (CI has no audio devices). Implements the runner's `MediaBackend`.
 
 ### `media-screen` (`harmony-screen`) — the sender-side screen-share shell
+> **Superseded in part (M2):** the encoder is now inter-frame (periodic IDR every `2*fps` frames
+> plus P-frames, VideoToolbox on macOS, openh264 elsewhere), capture also runs on Windows (WGC), and
+> `media-core` delivers screen frames in order, dropping forward to the next keyframe on a gap. See
+> the screen-share bullets in [CLAUDE.md](CLAUDE.md). The M1 description below is kept for history.
+
 The impure SCREEN half (milestone screen-share, M1), the screen analogue of `media-io`+`media-cpal`:
 a `ScreenCapture` seam (real macOS `MacScreenCapture` over ScreenCaptureKit — downscaled GPU-side to
 ≤720p BGRA — plus a deterministic `SyntheticScreenCapture` test pattern for offline tests), an
@@ -323,11 +329,12 @@ loop behind an injected `ScreenBackend` (`spawn_with_screen`), on the SAME `CALL
 `ensure_media_ready` nonce-safety gate as voice, and translates each inbound screen-track
 `MediaFrame` into a runner-emitted `EngineEvent::ScreenFrame` for the GUI (the heavy fMP4 bytes
 move once; the engine never interprets them). **NONCE-SAFETY (active half):** on process restart a revived channel resumes
-at an MLS epoch under which media may already have been sent, and a fresh `SframeProtector`
-resets its CTR to 0 — so the runner gates the first send until the epoch advances (one forced
-`self_update`), guaranteeing CTR=0 only ever rides a fresh `base_key`. The trigger is process
-restart, **not** transient reconnect (reconnect keeps the running CTR — `ConnectivityUp` is
-deliberately the wrong hook).
+at an MLS epoch under which media may already have been sent. The runner persists the SFrame
+send counter per `(channel, epoch, kid)` in blocks of `RESERVE_BLOCK` (1024), writing each block
+durably BEFORE using it, and resumes past the reservation on restart, so CTR never repeats under
+the unchanged `base_key`. Only when no reservation can be restored does it fall back to gating
+the first send on one forced `self_update`. The trigger is process restart, **not** transient
+reconnect (reconnect keeps the running CTR — `ConnectivityUp` is deliberately the wrong hook).
 
 ---
 
@@ -335,7 +342,8 @@ deliberately the wrong hook).
 
 - **NONCE-SAFETY.** A fresh MLS epoch ⇒ fresh exporter secret ⇒ fresh `base_key` ⇒ CTR=0 is
   safe again. The passive half (`media-keys` redefine-guard + engine staleness guard) and the
-  active half (runner forces an epoch advance on process restart) together ensure
+  active half (durable counter reserve-ahead across restarts, with a forced epoch advance only
+  as the fallback) together ensure
   `(key, nonce)` never repeats. GCM nonce reuse is catastrophic for authenticity.
 - **§7.2 sender↔KID binding.** A media frame's SFrame KID must match the KID expected for its
   authenticated sender. The transport's attestation is the anchor that makes the sender

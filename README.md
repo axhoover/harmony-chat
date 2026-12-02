@@ -21,8 +21,9 @@ Peers connect directly; as long as one other peer is online, messages propagate.
   post-compromise security for everyone in the channel.
 - **Offline delivery.** If A messages a channel while B is offline, online peers
   buffer the encrypted, ordered stream and replay it to B when B returns.
-- **Identity via passkey.** A platform passkey (Touch ID / Windows Hello) unlocks
-  a locally-stored long-term key — the app is its own Relying Party.
+- **Password-protected identity (passkey planned).** A password (Argon2id) unlocks
+  a locally-stored long-term key. Passkey unlock via the WebAuthn PRF extension is
+  designed but not wired yet (DEFERRED.md #10).
 - **Real-time voice.** Two-party voice calls ride a separate media plane: Opus over
   SFrame (RFC 9605) over attested QUIC streams, keyed from the channel's MLS group.
 
@@ -135,7 +136,13 @@ security audit.
 
 Experimental and unaudited. The MLS commit-ordering, store-and-forward, and bespoke
 media-keying layers are exactly where subtle security bugs live; treat all guarantees
-as unverified until reviewed. See [DEFERRED.md](DEFERRED.md) §"Security / correctness".
+as unverified until reviewed. See [DEFERRED.md](DEFERRED.md) §"Security / correctness",
+and [docs/trust-model.md](docs/trust-model.md) for the trust model and open findings.
+
+## System documentation
+
+[docs/](docs/README.md) holds the system overview, protocol sequence diagrams, key
+inventory, and trust model.
 
 ## License
 
