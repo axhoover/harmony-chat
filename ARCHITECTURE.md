@@ -163,11 +163,12 @@ tie-break. No wall-clock time.
 ### `store` — durable log + persisted MLS state
 A `redb`-backed durable, ordered message log plus persisted MLS group snapshots,
 relay marks, learned-peer address books, and the profile cache. Defines the
-`MessageLog`/`GroupStateStore`/`RelayMarkStore`/`ChannelPeerStore`/`ProfileStore`
+`MessageLog`/`GroupStateStore`/`RelayMarkStore`/`ChannelPeerStore`/`ChannelTopicStore`/`ProfileStore`
 traits; ships a `RedbStore` and an in-memory `MemoryStore` for tests.
 
 ### `transport` — iroh endpoint, gossip, blobs, media carrier
-The network. iroh-gossip topics per channel (message rail), a direct ALPN for
+The network. iroh-gossip topics per channel (message rail; each topic is keyed by the
+channel's random `TopicKey`, handed to joiners with the Welcome — DEFERRED.md #105), a direct ALPN for
 key-exchange/bootstrap, iroh-blobs for content-addressed file/avatar bytes, and the
 attested per-frame media carrier (see media plane). The transport endpoint key is a
 **separate** Ed25519 key from the messaging `IdentityId`, persisted across restarts so

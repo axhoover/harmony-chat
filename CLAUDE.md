@@ -377,6 +377,14 @@ that still binds new work:
   **tables** (`Block::Table { aligns, head, rows }` + per-column `Align`) and read-only **task
   lists** (`Inline::TaskMarker(bool)` → a disabled checkbox); footnotes stay deferred (#18). Any
   new markdown feature MUST keep the transform TOTAL and the view element-only.
+- **Channel gossip topics are KEYED by a per-channel random secret (#105).** `transport::channel_topic`
+  = `BLAKE3-keyed(TopicKey, "harmony-channel-topic:v2\0" ‖ name)` — never derive a topic from the
+  name alone. The founder's runner mints the 32-byte `TopicKey` (OS RNG) on create; it is persisted via
+  `store::ChannelTopicStore` BEFORE the group state (so a revived member always has it) and deleted by
+  `Engine::leave_channel`; it reaches a joiner ONLY inside the direct-channel `KxArtifact::Welcome`
+  (never in an invite link). A joiner subscribes the overlay on Welcome and holds the join step until
+  the first neighbour. A member with no stored key is refused (`RunnerError::MissingTopicKey`), never
+  put on a fallback topic. See DEFERRED.md #105.
 - **Flag, don't silently work around,** anything that touches the three hard problems
   above or the invariants below.
 

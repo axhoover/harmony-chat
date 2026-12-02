@@ -2257,6 +2257,10 @@ fn leave_channel_purges_local_state_and_spares_others() {
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000);
     a.engine.create_channel(&other).expect("create other");
+    a.engine.save_topic_key(&ch, &[7u8; 32]).expect("save key");
+    a.engine
+        .save_topic_key(&other, &[8u8; 32])
+        .expect("save other key");
 
     a.engine.send_text(&ch, "hello", 5_000).expect("send");
     assert_eq!(a.engine.history(&ch).expect("history").len(), 1);
@@ -2277,6 +2281,12 @@ fn leave_channel_purges_local_state_and_spares_others() {
     let active = a.engine.active_channels();
     assert!(!active.contains(&ch), "left channel is no longer active");
     assert!(active.contains(&other), "the other channel is untouched");
+    // The durable gossip topic key (#105) is purged too; the other channel's stays.
+    assert_eq!(a.engine.topic_key(&ch).expect("load key"), None);
+    assert_eq!(
+        a.engine.topic_key(&other).expect("load other key"),
+        Some([8u8; 32])
+    );
 
     // Bob is unaffected — still a member with his own history.
     assert_eq!(b.engine.epoch(&ch), Some(1));

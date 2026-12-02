@@ -98,9 +98,10 @@ use harmony_core_types::{
 };
 use harmony_engine::{Engine, EngineEvent, PeerHint, TrackId};
 use harmony_store::{
-    ChannelPeerStore, GroupStateStore, MediaCounterStore, MessageLog, ProfileStore, RelayMarkStore,
+    ChannelPeerStore, ChannelTopicStore, GroupStateStore, MediaCounterStore, MessageLog,
+    ProfileStore, RelayMarkStore,
 };
-use harmony_transport::{IrohTransport, PeerAddr, Transport, TransportError};
+use harmony_transport::{IrohTransport, PeerAddr, TopicKey, Transport, TransportError};
 
 /// Re-exported media-plane track types so a host can drive [`RunnerHandle::send_media`]
 /// without depending on `harmony-media-core` directly.
@@ -401,6 +402,7 @@ pub trait RunnerStore:
     + MediaCounterStore
     + ProfileStore
     + ChannelPeerStore
+    + ChannelTopicStore
     + Send
     + 'static
 {
@@ -412,6 +414,7 @@ impl<S> RunnerStore for S where
         + MediaCounterStore
         + ProfileStore
         + ChannelPeerStore
+        + ChannelTopicStore
         + Send
         + 'static
 {
@@ -491,6 +494,14 @@ pub enum RunnerError {
     Join(String),
     #[error("cannot join channel {0:?}: no bootstrap peer to invite us")]
     NoInviter(ChannelId),
+    /// A channel we are a member of has no persisted gossip topic key, so its
+    /// overlay cannot be derived (DEFERRED.md #105). Never papered over with a
+    /// guessable name-only topic.
+    #[error("channel {0:?} has no stored topic key; leave and re-join it")]
+    MissingTopicKey(ChannelId),
+    /// The OS random-number generator failed while minting a channel topic key.
+    #[error("could not generate a channel topic key: {0}")]
+    Rng(String),
     #[error("avatar image normalization error: {0}")]
     Image(String),
     #[error("file attachment error: {0}")]
@@ -635,9 +646,15 @@ pub(crate) enum KxArtifact {
         channel: ChannelId,
         bytes: Vec<u8>,
     },
+    /// The MLS Welcome for an admitted joiner, plus the channel's gossip
+    /// [`TopicKey`] (DEFERRED.md #105). The key rides HERE — addressed to the one
+    /// newcomer the inviter just added, over the QUIC-encrypted direct channel —
+    /// so overlay access is granted exactly on MLS admission: an invite link or
+    /// connection string alone never reveals the topic.
     Welcome {
         channel: ChannelId,
         bytes: Vec<u8>,
+        topic_key: TopicKey,
     },
     /// A relay-framed catch-up REQUEST, addressed to a member. The receiver feeds
     /// `frame` to the engine and sends the resulting batch back to the envelope's
@@ -966,6 +983,9 @@ pub(crate) enum Command {
 pub(crate) enum Internal {
     /// Connectivity for `channel` is up; issue a catch-up request now.
     CatchUp(ChannelId),
+    /// The overlay a Welcome just subscribed has connected (or the wait timed
+    /// out): release the held join step (#105).
+    OverlayReady(ChannelId),
     /// The outcome of confirming a `send_text`: whether its frame reached a live
     /// overlay within the grace window. Reported from a detached waiter so the
     /// `select!` loop can emit the matching UI event and manage the retained frame.
@@ -1674,6 +1694,8 @@ impl Runner {
             events: event_tx,
             internal_tx,
             welcome_dest: HashMap::new(),
+            topic_keys: HashMap::new(),
+            held_joins: HashMap::new(),
             pending_invites: HashMap::new(),
             keypackage_dest: HashMap::new(),
             catch_up_peers: HashMap::new(),

@@ -6,8 +6,8 @@ use std::collections::BTreeMap;
 use harmony_core_types::{ChannelId, IdentityId, Message, MessageId, ProfileRecord};
 
 use crate::{
-    channel_bounds, media_counter_key, message_key, ChannelPeerStore, GroupStateStore,
-    MediaCounterStore, MessageLog, ProfileStore, RelayMarkStore, StoreError,
+    channel_bounds, media_counter_key, message_key, ChannelPeerStore, ChannelTopicStore,
+    GroupStateStore, MediaCounterStore, MessageLog, ProfileStore, RelayMarkStore, StoreError,
 };
 
 /// In-memory implementation of every persistence trait, for tests.
@@ -22,6 +22,7 @@ pub struct MemoryStore {
     media_counters: BTreeMap<Vec<u8>, u64>,
     profiles: BTreeMap<[u8; 32], ProfileRecord>,
     channel_peers: BTreeMap<String, Vec<u8>>,
+    channel_topic_keys: BTreeMap<String, [u8; 32]>,
 }
 
 impl MemoryStore {
@@ -127,6 +128,22 @@ impl ChannelPeerStore for MemoryStore {
 
     fn delete_peers(&mut self, channel: &ChannelId) -> Result<(), StoreError> {
         self.channel_peers.remove(&channel.0);
+        Ok(())
+    }
+}
+
+impl ChannelTopicStore for MemoryStore {
+    fn save_topic_key(&mut self, channel: &ChannelId, key: &[u8; 32]) -> Result<(), StoreError> {
+        self.channel_topic_keys.insert(channel.0.clone(), *key);
+        Ok(())
+    }
+
+    fn load_topic_key(&self, channel: &ChannelId) -> Result<Option<[u8; 32]>, StoreError> {
+        Ok(self.channel_topic_keys.get(&channel.0).copied())
+    }
+
+    fn delete_topic_key(&mut self, channel: &ChannelId) -> Result<(), StoreError> {
+        self.channel_topic_keys.remove(&channel.0);
         Ok(())
     }
 }
