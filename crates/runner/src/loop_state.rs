@@ -1866,9 +1866,10 @@ impl LoopState {
     // === Profile view-model (the GUI boundary) ===
 
     /// Build the display-only [`ProfileView`] from an already-read cached `record`:
-    /// its render fields plus the avatar BYTES if we hold them locally (read from
-    /// the blob store by hash). `None` if `record` is `None`. The bytes surfaced
-    /// here are the endpoint of a fetch/serve — this never re-propagates them.
+    /// its render fields plus the avatar REF if we hold its bytes locally (a
+    /// metadata-only presence check — the bytes are not read here; the GUI loads
+    /// them by hash through the `harmony-file` asset protocol). `None` if `record`
+    /// is `None`. Nothing here re-propagates avatar bytes.
     ///
     /// Takes the OWNED record (not `&Engine`) on purpose: the loop reads the engine
     /// synchronously and hands the result here, so this `.await`s without holding a
@@ -1879,11 +1880,12 @@ impl LoopState {
         let avatar = match record.avatar {
             Some(reference) => {
                 self.transport
-                    .read_blob(reference.hash)
+                    .has_blob(reference.hash)
                     .await
-                    .map(|bytes| AvatarImage {
+                    .then_some(AvatarImage {
                         mime: reference.mime,
-                        bytes,
+                        hash: reference.hash,
+                        size: reference.size,
                     })
             }
             None => None,
@@ -2071,7 +2073,7 @@ impl LoopState {
         let Some(reference) = reference else {
             return;
         };
-        if self.transport.read_blob(reference.hash).await.is_some() {
+        if self.transport.has_blob(reference.hash).await {
             return; // already served this session
         }
         let Some(path) = self.own_avatar_path(&reference.hash) else {

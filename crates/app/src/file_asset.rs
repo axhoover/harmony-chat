@@ -37,7 +37,7 @@ use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
 use dioxus::desktop::{wry, AssetRequest, RequestAsyncResponder};
-use harmony_runner::RunnerHandle;
+use harmony_runner::{AvatarImage, RunnerHandle};
 
 /// Content-Type used when the URL carries no decodable mime (best-effort; the hash is the
 /// load-bearing part). Matches the empty-mime fallback in [`crate::profile::file_data_uri`].
@@ -99,6 +99,16 @@ pub(crate) fn file_src(hash: &[u8; 32], mime: &str, size: u64) -> String {
         size,
         hash_to_hex(hash)
     )
+}
+
+/// The `src` an `<img>` renders a held avatar from: the same `harmony-file` asset path
+/// as a file attachment, keyed by the avatar's content hash. Every avatar `<img>` of one
+/// person therefore shares ONE short URL, so the webview fetches + decodes the image
+/// once and reuses it, instead of each rendered avatar carrying a ~1.3x-size base64
+/// `data:` copy of the bytes through the DOM (the old path). The bytes stay the
+/// endpoint of the explicit blob fetch; nothing here re-propagates them.
+pub(crate) fn avatar_src(image: &AvatarImage) -> String {
+    file_src(&image.hash, image.mime.media_type(), u64::from(image.size))
 }
 
 /// Serve a `/harmony-file/<b64-mime>/<size>/<hex>` request from the blob store — the
@@ -347,6 +357,24 @@ fn hash_from_hex(hex: &str) -> Option<[u8; 32]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An avatar renders from the SAME `harmony-file` path a file does, keyed by its
+    /// content hash: the handler parses back exactly the hash, mime and size.
+    #[test]
+    fn avatar_src_round_trips_through_the_file_path() {
+        let image = AvatarImage {
+            mime: harmony_core_types::AvatarMime::Webp,
+            hash: [0xab; 32],
+            size: 4321,
+        };
+        let src = avatar_src(&image);
+        assert!(src.starts_with("/harmony-file/"));
+        assert_eq!(hash_from_path(&src), Some([0xab; 32]));
+        assert_eq!(mime_from_path(&src), "image/webp");
+        assert_eq!(size_from_path(&src), Some(4321));
+        // Same image => same URL, so the webview loads + decodes it once.
+        assert_eq!(src, avatar_src(&image.clone()));
+    }
 
     #[test]
     fn range_absent_serves_full() {

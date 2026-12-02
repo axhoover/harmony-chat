@@ -1820,12 +1820,18 @@ async fn set_own_profile_validates_and_yields_a_view() {
         .expect("own view present");
     assert_eq!(view.display_name, "alice");
     assert_eq!(view.status, "here");
-    let image = view.avatar.expect("own view carries avatar bytes");
+    let image = view.avatar.expect("own view carries the held avatar");
     assert_eq!(image.mime, AvatarMime::Png);
-    assert!(
-        !image.bytes.is_empty(),
-        "the view-model exposes the served avatar bytes"
-    );
+    // The view carries the REF (not the bytes); the bytes it points at are held
+    // locally and readable by that hash (what the GUI's asset protocol serves).
+    let bytes = timeout(T, a.handle.file_bytes(image.hash))
+        .await
+        .expect("bytes timeout")
+        .expect("bytes ok")
+        .expect("the referenced avatar bytes are held locally");
+    assert!(!bytes.is_empty());
+    assert_eq!(bytes.len(), image.size as usize);
+    assert_eq!(blake3::hash(&bytes).as_bytes(), &image.hash);
 
     a.handle.shutdown().await;
     timeout(T, a.join).await.expect("a ended").expect("a clean");
@@ -2078,8 +2084,14 @@ async fn avatar_auto_fetches_from_a_channel_announce() {
     let image = view
         .avatar
         .expect("B holds A's avatar bytes (auto-fetched)");
+    assert_eq!(image.hash, hash, "the view references the fetched avatar");
+    let bytes = timeout(T, b.handle.file_bytes(image.hash))
+        .await
+        .expect("bytes timeout")
+        .expect("bytes ok")
+        .expect("B holds the referenced avatar bytes");
     assert_eq!(
-        blake3::hash(&image.bytes).as_bytes(),
+        blake3::hash(&bytes).as_bytes(),
         &hash,
         "the auto-fetched bytes hash to the referenced avatar"
     );
