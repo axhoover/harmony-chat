@@ -27,7 +27,7 @@ harmony-media-cpal.workspace = true
 # Dioxus 0.7 desktop (native webview). Pinned EXACT: the 0.7 API is precise and
 # we verified every call against this version's source. The `desktop` feature
 # pulls in the multi-threaded tokio runtime the renderer runs on (see main.rs).
-dioxus = { version = "=0.7.9", features = ["desktop"] }
+dioxus = { version = "=0.7.10", features = ["desktop"] }
 
 # UI-settings persistence (a SEPARATE JSON file, NOT the protocol store).
 serde = { workspace = true, features = ["derive"] }
@@ -63,12 +63,12 @@ tracing-subscriber.workspace = true
 # png feature only, since that's the icon format we ship.
 image = { version = "=0.25.10", default-features = false, features = ["png"] }
 
-pulldown-cmark = { version = "=0.13.3", default-features = false }
+pulldown-cmark = { version = "=0.13.6", default-features = false }
 emojis = "=0.8.2"
 open = "=5.3.5"
 # Builds the pre-filled GitHub-issue query string for the bug-report button (#bug-report).
 # Already in the lockfile (via url/reqwest), so this direct dep adds NO new crate.
-form_urlencoded = "=1.2.2"
+form_urlencoded = "=1.2.3"
 
 # Best-effort GitHub "latest release" version CHECK (#94 v0). Pinned to the version iroh
 # already pulls into the lockfile transitively, so this direct dep adds NO new crate.
@@ -81,7 +81,7 @@ reqwest = { version = "=0.13.4", default-features = false, features = ["rustls-n
 # runtime; we install ring up front in `main` so the update check has one regardless of
 # whether iroh installs it. Pinned to the in-tree version + the ring feature already enabled,
 # so this direct dep adds NO new crate.
-rustls = { version = "=0.23.40", default-features = false, features = ["ring"] }
+rustls = { version = "=0.23.47", default-features = false, features = ["ring"] }
 
 # Screen-share sender pipeline (milestone screen-share): the app builds a `ScreenBackend`
 # (macOS ScreenCaptureKit capture) and injects it via `spawn_with_screen`; the encode/mux

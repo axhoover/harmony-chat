@@ -13,7 +13,7 @@ publish.workspace = true
 cpal = "=0.18.1"
 # Wait-free SPSC ring buffer between the cpal callback thread and the runner-facing
 # source/sink (Producer/Consumer are both Send; the !Send Stream stays on its thread).
-rtrb = "=0.3.4"
+rtrb = "=0.3.6"
 # The codec + device seam (AudioSource/AudioSink, the 48k/mono/20ms constants).
 harmony-media-io.workspace = true
 # We implement `harmony_runner::MediaBackend` for `CpalBackend` so the app can pass

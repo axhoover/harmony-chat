@@ -49,7 +49,7 @@ bytes = "1"
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "sync", "time"] }
 futures-lite = "2"
 serde = { workspace = true, features = ["derive"] }
-iroh-blobs = "=0.103.0"
+iroh-blobs = "=0.103.1"
 
 [dev-dependencies]
 # A fixed-key `AttestationSigner` for the loopback media tests, mirroring

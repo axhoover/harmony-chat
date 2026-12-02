@@ -9,7 +9,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  DIOXUS_CLI_VERSION: "0.7.9"
+  DIOXUS_CLI_VERSION: "0.7.10"
   CMAKE_POLICY_VERSION_MINIMUM: "3.5"
 
 jobs:
