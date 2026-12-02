@@ -32,7 +32,13 @@ fn node_with(name: &str, config: EngineConfig) -> Node {
     let path = dir.path().join("keystore.json");
     let keystore = Keystore::create(&path, name, "correct horse").expect("create keystore");
     let id = keystore.identity();
-    let engine = Engine::new(keystore, MemoryStore::new(), config).expect("engine::new");
+    let engine = Engine::new(
+        keystore,
+        MemoryStore::new(),
+        config,
+        crate::test_relay_instance(),
+    )
+    .expect("engine::new");
     Node { engine, id }
 }
 
@@ -740,7 +746,8 @@ fn restart_resumes_send_counter_past_every_used_value() {
     // RESTART A over the SAME store + keystore. The revived group is at the SAME epoch
     // (same base_key); the fresh protector's CTR is back at 0 (the reuse hazard).
     let (ks, store) = a.engine.into_parts();
-    let mut a2 = Engine::new(ks, store, config()).expect("revive engine");
+    let mut a2 =
+        Engine::new(ks, store, config(), crate::test_relay_instance()).expect("revive engine");
     // Local tracks are not persisted; re-register so the revived engine can send.
     a2.add_local_track(&ch, VOICE, TrackKind::Voice)
         .expect("re-register voice");

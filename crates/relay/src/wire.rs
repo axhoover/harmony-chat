@@ -3,9 +3,10 @@
 //!
 //! # The vocabulary
 //! Catch-up is PULL-based. A peer returning to a channel sends a
-//! [`RelayMsg::CatchUpRequest`] carrying its high-water mark; every buffering
-//! peer answers with a [`RelayMsg::CatchUpBatch`] of the frames it is missing.
-//! Each [`BufferedFrame`] is an OPAQUE original frame (a live MLS handshake or
+//! [`RelayMsg::CatchUpRequest`] carrying one cursor per responder
+//! [`RelayInstance`] it has caught up from; every buffering peer answers with a
+//! [`RelayMsg::CatchUpBatch`] of the frames it is missing. Each
+//! [`BufferedFrame`] is an OPAQUE original frame (a live MLS handshake or
 //! application frame, verbatim) tagged with the answering peer's per-channel
 //! monotonic `seq`. The relay never decrypts these bytes — it only orders and
 //! replays them; authentication happens downstream in `harmony-crypto` (a forged
@@ -34,6 +35,34 @@ pub const TAG_LIVE: u8 = 0x00;
 /// Discriminant byte for a [`postcard`]-encoded [`RelayMsg`] (relay control).
 pub const TAG_RELAY: u8 = 0x01;
 
+/// The identity of ONE run of ONE peer's relay buffer: 16 random bytes the host
+/// mints from the OS CSPRNG each time it constructs a [`crate::Relay`].
+///
+/// A buffering peer numbers frames with its own per-channel counter, in its own
+/// receive order, and that counter restarts at 1 whenever the peer restarts
+/// (buffers are memory-only). A sequence number is therefore meaningful ONLY
+/// relative to the instance that assigned it, so every catch-up cursor is keyed
+/// by instance (trust-model finding F1). A restarted peer is a NEW instance: a
+/// requester holds no cursor for it and pulls its (fresh) buffer from the start,
+/// instead of comparing against a stale high-water mark from a previous run or
+/// a different peer and silently skipping frames.
+///
+/// The bytes are opaque and carry no meaning beyond equality. Uniqueness is all
+/// that matters: two instances that collided would share a cursor (the F1 bug),
+/// which 128 random bits make negligible.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct RelayInstance(pub [u8; 16]);
+
+/// One catch-up cursor: "of the frames `instance` numbered, I have applied
+/// everything up to and including `seq`".
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatchUpCursor {
+    /// The responder run whose numbering `seq` refers to.
+    pub instance: RelayInstance,
+    /// The highest of that instance's seqs this node has applied.
+    pub seq: u64,
+}
+
 /// One buffered frame in a catch-up batch: an opaque original frame plus the
 /// answering peer's per-channel sequence number.
 ///
@@ -55,22 +84,40 @@ pub struct BufferedFrame {
 /// batch that answers it. Per channel; never a global cursor.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RelayMsg {
-    /// "Send me everything on `channel` after `since`." `since` is the
-    /// requester's high-water mark — the highest seq it has already applied.
+    /// "Send me everything on `channel` that I have not applied." Carries the
+    /// requester's cursor for every responder instance it has caught up from
+    /// (at most [`crate::MAX_CATCH_UP_CURSORS`], most recently used first). A
+    /// responder looks up ITS OWN instance; no entry means "send from your
+    /// oldest buffered frame".
     CatchUpRequest {
-        /// Channel being caught up on (one at a time; marks are per channel).
+        /// Channel being caught up on (one at a time; cursors are per channel).
         channel: ChannelId,
-        /// Requester's high-water mark; frames with `seq <= since` are skipped.
-        since: u64,
+        /// The requester's per-instance cursors.
+        cursors: Vec<CatchUpCursor>,
     },
-    /// The buffering peer's reply: every frame with `seq > since`, to be applied
-    /// in seq order. Empty if the answering peer has nothing newer (or has
-    /// opted out of relaying — `relay_enabled == false`).
+    /// One responder's answer: a contiguous window of its buffer, oldest first,
+    /// bounded by the carrier's byte budget (see [`crate::Relay::handle_request`]).
     CatchUpBatch {
         /// Channel the batch belongs to.
         channel: ChannelId,
-        /// Missing frames; [`crate::Relay::apply_batch`] replays them in seq order.
+        /// The responder run that numbered `frames`.
+        instance: RelayInstance,
+        /// The highest seq `instance` has assigned on `channel`. A requester
+        /// whose cursor for `instance` is ABOVE this holds an impossible cursor
+        /// (forged, or from a collided instance) and resets it to 0.
+        head: u64,
+        /// The window starts strictly after this seq: every frame has
+        /// `seq > after`. It is the cursor the responder served from. A requester
+        /// whose own cursor for `instance` is BELOW `after` would skip
+        /// `(cursor, after]`, so it ignores the batch (it answered someone else's
+        /// request).
+        after: u64,
+        /// The window, strictly ascending by `seq`.
         frames: Vec<BufferedFrame>,
+        /// `true` when the responder holds frames past this window (it stopped at
+        /// the byte budget or the frame cap); the requester asks again from its
+        /// advanced cursor.
+        more: bool,
     },
 }
 
@@ -152,7 +199,10 @@ mod tests {
     fn relay_msg_round_trips_and_is_tagged_relay() {
         let msg = RelayMsg::CatchUpRequest {
             channel: channel(),
-            since: 7,
+            cursors: vec![CatchUpCursor {
+                instance: RelayInstance([7; 16]),
+                seq: 7,
+            }],
         };
         let framed = frame_relay(&msg).expect("frame");
         assert_eq!(framed[0], TAG_RELAY);

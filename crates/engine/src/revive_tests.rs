@@ -68,7 +68,13 @@ fn revive_discards_orphaned_pending_commit_and_unwedges() {
     let store = store_with_orphaned_pending(&keystore, &ch);
 
     // Revive. The reconciliation runs inside `Engine::new`.
-    let mut engine = Engine::new(keystore, store, EngineConfig::default()).expect("engine revives");
+    let mut engine = Engine::new(
+        keystore,
+        store,
+        EngineConfig::default(),
+        crate::test_relay_instance(),
+    )
+    .expect("engine revives");
 
     // (a) The orphan was reconciled: no pending commit remains.
     assert!(

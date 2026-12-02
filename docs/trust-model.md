@@ -100,7 +100,7 @@ address in every direct-channel envelope, and the iroh-blobs and profile servers
 | Pretend to be someone else by display name | ◐ after joining | ✔ (F9) | ✘ | ✘ |
 | Add a member | ✘ (◐ it can add *itself*, F2) | ✔ | ✘ | ✘ |
 | Remove any member | ✘ | ✔ via the runner API, no UI (F6) | ✘ | ✘ |
-| Break offline catch-up for a member | ✔ (F1) | ✔ (F1) | ◐ by dropping traffic | n/a |
+| Break offline catch-up for a member | ✘ (F1, fixed) | ◐ only cursors for runs it names; they self-heal (F1) | ◐ by dropping traffic | n/a |
 | Make members broadcast large batches | ✔ (F7) | ✔ | ✘ | n/a |
 | Fill a member's learned-peer list | ✔ (F5) | ✔ | ✘ | n/a |
 | Fetch file bytes | ◐ given the hash (F3) | ✔ | ✘ | ✔ |
@@ -120,7 +120,7 @@ covered in DEFERRED.md at the time of writing.
 
 | ID | Severity | Summary | Goal | New? |
 |---|---|---|---|---|
-| F1 | High | Catch-up cursor compares different peers' sequence numbers and trusts unauthenticated batches | G6 | new |
+| F1 | High (fixed) | Catch-up cursor compared different peers' sequence numbers and trusted unauthenticated batches | G6 | new |
 | F2 | Medium | Any member admits any KeyPackage automatically; an invite link is not a secret | G1 | new as stated |
 | F3 | Medium | File and avatar bytes are not encrypted and are served to anyone with the hash | G1 | partly (#21 covers avatars) |
 | F4 | Medium | `store.redb` holds history and live MLS secrets unencrypted | G1, G7 | new |
@@ -138,7 +138,19 @@ covered in DEFERRED.md at the time of writing.
 | F16 | Info | Same-epoch forks are not detected | G4 | #6 |
 | F17 | Info | Channel names collide globally on gossip | privacy | #105 |
 
-### F1. Catch-up cursor (High, new)
+### F1. Catch-up cursor (High, new; FIXED)
+
+**Status: fixed.** Cursors are now keyed per `(channel, responder run)`: every start of
+every peer mints a random 16-byte `RelayInstance`, batches name it, and requests carry one
+cursor per instance (`crates/relay/src/store_forward.rs`). A batch also carries `after`
+(the cursor it was served from, so a batch that would leave a gap is ignored) and `head`
+(the run's highest seq, so an impossible cursor resets instead of sticking). The runner
+applies a direct-channel batch only from the QUIC-authenticated endpoint it sent a request
+for that channel within 60 s, and answers a request only to its authenticated sender
+(`crates/runner/src/catch_up.rs`); gossip is members-only since #105. A member can still
+set the cursor of a run it names, which only costs a re-fetch. The text below describes the
+original defect.
+
 
 **What.** A requester keeps one high-water mark per channel (`Relay::local_mark`). Each
 responder numbers frames with its *own* counter (`ChannelBuffer::next_seq`), in its own
@@ -288,7 +300,7 @@ complete.
 
 In rough priority order, considering effort:
 
-1. Fix F1: per-responder or epoch-based catch-up cursor; apply only solicited batches.
+1. ~~Fix F1: per-responder or epoch-based catch-up cursor; apply only solicited batches.~~ Done.
 2. Decide what "public channel" means (F2). If any channels should be private, put a random
    per-channel secret in the invite, derive the gossip topic and `GroupId` from it (also fixes
    F17/#105), and consider an inviter-side admit prompt.

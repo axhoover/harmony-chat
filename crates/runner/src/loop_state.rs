@@ -254,6 +254,9 @@ pub(crate) struct LoopState {
     /// Per-channel: the bootstrap peers to request catch-up from point-to-point
     /// (see [`KxArtifact`]). Recorded on (re)join.
     pub(crate) catch_up_peers: HashMap<ChannelId, Vec<PeerAddr>>,
+    /// The direct catch-up requests we sent, so a direct batch is applied only
+    /// from a peer we asked (trust-model F1; see [`crate::catch_up`]).
+    pub(crate) catch_up_asks: crate::catch_up::CatchUpAsks,
     /// Detached helper tasks (connectivity-gated catch-up waiters, direct sends).
     /// Owned here so shutdown can abort them — no leaks.
     pub(crate) tasks: JoinSet<()>,
@@ -1052,8 +1055,9 @@ impl LoopState {
     }
 
     async fn on_direct<S: RunnerStore>(&mut self, engine: &mut Engine<S>, blob: DirectFrame) {
-        // Untrusted transport hint, ignored by the engine (see `on_inbound`).
-        let hint = IdentityId(blob.sender);
+        // `blob.sender` is the QUIC-authenticated remote endpoint id (a transport
+        // key, not a messaging identity); `from` inside the envelope is only what
+        // the sender claims as its reply-to address.
         let envelope: KxEnvelope = match postcard::from_bytes(&blob.payload) {
             Ok(e) => e,
             Err(e) => {
@@ -1080,48 +1084,68 @@ impl LoopState {
                 self.on_welcome(engine, channel, bytes, topic_key).await;
             }
             KxArtifact::CatchUpRequest { channel, frame } => {
+                // Answer ONLY to the endpoint that authenticated this connection:
+                // the reply-to address is self-reported, and replying to a
+                // different one would let anyone aim our history batches at a
+                // third party.
+                if from.endpoint_pubkey != blob.sender {
+                    tracing::warn!(channel = ?channel, "catch-up request whose reply-to is not its sender; dropped");
+                    return;
+                }
                 // A (re)joining peer is pulling history from us — remember its
                 // (possibly new) address so we can re-dial it later.
                 self.learn_peer(engine, &channel, from.clone());
-                // Feed its request to the engine and send the resulting batch
-                // STRAIGHT BACK to it (not via broadcast), so the answer does not
-                // depend on the mesh.
-                match engine.handle_inbound(&channel, &hint, &frame, now_ms()) {
-                    Ok(step) => {
-                        self.drain_events(step.events);
-                        for out in step.outbound {
-                            self.direct_send(
-                                from.clone(),
-                                KxArtifact::CatchUpBatch {
-                                    channel: out.channel,
-                                    frame: out.frame,
-                                },
-                            );
-                        }
-                        for kx in step.key_exchange {
-                            self.deliver_key_exchange(kx);
-                        }
+                // Send the batch STRAIGHT BACK to it (not via broadcast), so the
+                // answer does not depend on the mesh. Nothing to send sends nothing.
+                match engine.answer_catch_up(&channel, &frame) {
+                    Ok(Some(batch)) => {
+                        self.direct_send(
+                            from,
+                            KxArtifact::CatchUpBatch {
+                                channel,
+                                frame: batch,
+                            },
+                        );
                     }
+                    Ok(None) => {}
                     Err(e) => {
                         tracing::warn!(error = %e, channel = ?channel, "could not answer catch-up request");
                     }
                 }
             }
             KxArtifact::CatchUpBatch { channel, frame } => {
+                // Apply only an answer to a request we sent THIS authenticated
+                // endpoint for THIS channel (trust-model F1): anyone with our
+                // address can open a direct connection, and a batch's cursor
+                // fields are unauthenticated.
+                if !self
+                    .catch_up_asks
+                    .answers_ours(&channel, blob.sender, Instant::now())
+                {
+                    tracing::warn!(channel = ?channel, "unsolicited catch-up batch; dropped");
+                    return;
+                }
+                if from.endpoint_pubkey != blob.sender {
+                    tracing::warn!(channel = ?channel, "catch-up batch whose reply-to is not its sender; dropped");
+                    return;
+                }
                 // The answer to our catch-up came from a member — remember it.
-                self.learn_peer(engine, &channel, from);
-                // Replay the batch in order through the engine.
+                self.learn_peer(engine, &channel, from.clone());
                 tracing::debug!(
                     channel = ?channel,
                     bytes = frame.len(),
                     "catch-up: received batch"
                 );
-                match engine.handle_inbound(&channel, &hint, &frame, now_ms()) {
-                    Ok(step) => {
+                match engine.apply_catch_up(&channel, &frame, now_ms()) {
+                    Ok(applied) => {
                         // A replayed batch may carry profile announces; fetch their
                         // avatars too (the ref-only announce never pulls bytes).
-                        self.auto_fetch_avatars(engine, &step);
-                        self.drain(step).await;
+                        self.auto_fetch_avatars(engine, &applied.step);
+                        self.drain(applied.step).await;
+                        // The responder has more: pull the next window from it.
+                        if let Some(request) = applied.follow_up {
+                            self.send_catch_up_request(&channel, from, request);
+                        }
                     }
                     Err(e) => {
                         tracing::warn!(error = %e, channel = ?channel, "could not apply catch-up batch");
@@ -1215,12 +1239,10 @@ impl LoopState {
                         );
                         for out in step.outbound {
                             for peer in &peers {
-                                self.direct_send(
+                                self.send_catch_up_request(
+                                    &out.channel,
                                     peer.clone(),
-                                    KxArtifact::CatchUpRequest {
-                                        channel: out.channel.clone(),
-                                        frame: out.frame.clone(),
-                                    },
+                                    out.frame.clone(),
                                 );
                             }
                         }
@@ -1752,6 +1774,7 @@ impl LoopState {
         self.media_reserved.retain(|(c, _epoch), _| c != &channel);
         // Forget every per-channel routing entry (catch-up peers, invite routing).
         self.catch_up_peers.remove(&channel);
+        self.catch_up_asks.forget_channel(&channel);
         self.topic_keys.remove(&channel);
         self.held_joins.remove(&channel);
         self.welcome_dest.remove(&channel);
@@ -3685,6 +3708,21 @@ impl LoopState {
     /// Welcome actually ships, discovery/relay have usually converged, so the carried reply-to
     /// is address-richer (direct addrs + relay_url) and the peer can dial us back. We also
     /// refresh the cached snapshot so any later use sees the better address.
+    /// Send a relay-framed catch-up `request` for `channel` to `peer` over the
+    /// direct channel, recording it so that peer's batch is accepted (see
+    /// [`crate::catch_up::CatchUpAsks`]).
+    fn send_catch_up_request(&mut self, channel: &ChannelId, peer: PeerAddr, request: Vec<u8>) {
+        self.catch_up_asks
+            .record(channel, peer.endpoint_pubkey, Instant::now());
+        self.direct_send(
+            peer,
+            KxArtifact::CatchUpRequest {
+                channel: channel.clone(),
+                frame: request,
+            },
+        );
+    }
+
     fn direct_send(&mut self, dest: PeerAddr, artifact: KxArtifact) {
         // Fix A: read a live address now rather than reuse the address-poor spawn-time snapshot.
         let from = self.transport.local_peer_addr();
