@@ -1,0 +1,381 @@
+# Protocol flows
+
+Step-by-step traces of every network interaction, as sequence diagrams, followed by the
+wire formats. Every step names the function that performs it. Notation is defined in
+[the docs index](README.md#notation); the components are described in
+[system-overview.md](system-overview.md).
+
+Two facts shape almost every flow below:
+
+1. **A channel is an MLS group whose `GroupId` is the channel name**
+   (`crates/crypto/src/group.rs`, `ChannelGroup::create`), and its gossip topic is
+   `TopicId = H("harmony-channel-topic:v1\0" ‖ ChannelId)` (`crates/transport/src/lib.rs`,
+   `channel_topic`). Neither contains a secret, so anyone who knows the name can find the
+   topic (DEFERRED #105).
+2. **MLS needs one agreed order of Commits, and there is no server to impose it.** Every
+   membership change is therefore staged as a *pending* commit, broadcast, and held for a
+   settle window before it is merged; collisions are resolved by a hash tie-break
+   (section 5).
+
+## 1. Creating a channel
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor U as User
+    participant App
+    participant R as Runner
+    participant E as Engine
+    participant T as Transport
+    U->>App: Create channel "general"
+    App->>R: RunnerHandle::create_channel
+    R->>E: Engine::create_channel
+    Note over E: ChannelGroup::create<br/>GroupId = "general", one leaf (us)<br/>credential = IdentityId, signature key = pk_id
+    E->>E: persist MLS snapshot (store.redb)
+    E-->>R: EngineStep { ChannelJoined }
+    R->>T: join_channel(topic("general"), bootstrap = [])
+    R-->>App: ChannelJoined event
+```
+
+The founder is the only member and the only peer on the topic until someone joins.
+
+## 2. Invite and join
+
+An invite link is `harmony://join/` ‖ base64url(postcard(`Invite { channel, inviter: PeerAddr }`))
+(`crates/app/src/invite.rs`). `PeerAddr` is the inviter's `EndpointId`, direct socket
+addresses, and relay URL. **The link holds no secret and no `IdentityId`.**
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant J as Joiner (runner + engine)
+    participant I as Inviter (any member)
+    participant M as Other members
+    Note over J: User pastes invite link
+    J->>J: Transport::join_channel(topic, bootstrap = [inviter])
+    J->>J: Engine::publish_key_package → KeyPackage signed by sk_id
+    J->>I: direct/0: KxEnvelope { from: J's PeerAddr, KeyPackage }
+    Note over I: on_direct → on_key_package<br/>read IdentityId from KeyPackage (unverified)<br/>skip if already a member<br/>queue, then pump_invites (one add at a time)
+    I->>I: Engine::add_member → validate KeyPackage, check credential == signature key
+    Note over I: pending commit staged, Welcome held
+    I->>M: gossip: TAG_LIVE ‖ Commit (MLS PublicMessage, plaintext)
+    Note over M: passive settle window (3 s), then apply commit<br/>verify every new leaf: credential == signature key
+    Note over I: settle window (30 s) passes with no competing commit
+    I->>I: Engine::tick → finalize_pending → merge commit, epoch E → E+1
+    I->>J: direct/0: KxEnvelope { from: I's PeerAddr, Welcome } (to the "from" address J supplied)
+    J->>J: Engine::join_from_welcome<br/>decrypt Welcome with KeyPackage init key<br/>verify every leaf: credential == signature key
+    J->>I: direct/0: CatchUpRequest (since = local mark)
+    I->>J: direct/0: CatchUpBatch (buffered frames)
+    J->>M: gossip: profile announce (MLS application message)
+    M->>J: gossip: profile re-announce (each member saw the roster grow)
+```
+
+What is and is not checked along the way:
+
+- **The inviter admits automatically.** `on_key_package` (`crates/runner/src/loop_state.rs`)
+  adds any well-formed KeyPackage for a channel the inviter is in. There is no user prompt,
+  token, or allow-list. "Public channels everyone can join" is implemented literally: anyone
+  who can reach a member's `harmony/direct/0` endpoint with a channel name can join it.
+- **The Welcome goes to the address the joiner claimed** (`KxEnvelope.from`), not to the
+  authenticated QUIC peer. Only the holder of the KeyPackage's private init key can use the
+  Welcome, so this is not a confidentiality problem, but the `from` address is also stored
+  as a "learned peer" without verification (see [trust-model.md](trust-model.md#6-findings)).
+- **The joiner trusts whoever answers.** `join_from_welcome` accepts a Welcome for any
+  channel it has a pending KeyPackage for. It checks leaf bindings but does not compare the
+  Welcome's `GroupId` to the channel name it asked for.
+- **Join latency is at least the 30 s settle window**, because the Welcome is only released
+  when the add commit is finalized.
+- **New members cannot read history from before they joined.** MLS gives them only the
+  current epoch's secrets. Catch-up still replays older ciphertext to them; those frames
+  fail to decrypt and are dropped.
+
+## 3. Sending a chat message
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor U as User
+    participant App
+    participant R as Runner
+    participant E as Engine
+    participant T as Transport (gossip)
+    participant P as Peer engine
+    U->>App: types text
+    App->>R: RunnerHandle::send_text
+    R->>E: Engine::send_text(channel, text, lifetime, now_ms)
+    Note over E: reject if postcard(Content) > 3072 bytes<br/>logical = Lamport tick<br/>id = MessageId(author, channel, logical, content)
+    alt commit pending or behind (witnessed epoch > current)
+        E->>E: queue in pending_sends (local echo now, encrypt later)
+    else
+        E->>E: plaintext = 0x02 ‖ postcard(AppEnvelope { KIND_CHAT, postcard(Message) })
+        E->>E: MLS encrypt → PrivateMessage at epoch E
+    end
+    E->>E: append to log, Relay::observe (buffer for others)
+    E-->>R: EngineStep { outbound: TAG_LIVE ‖ ciphertext, events: local echo }
+    R->>T: broadcast(topic, frame)
+    T->>P: gossip delivery
+    Note over P: Engine::handle_inbound<br/>frame_meta: group id must match, epoch read from header<br/>MLS decrypt + verify signature → authenticated sender<br/>drop if message.author ≠ sender<br/>drop if message.channel ≠ arrival channel<br/>drop if wire id ≠ recomputed MessageId<br/>Lamport observe, append to log, Relay::observe
+    P-->>P: EngineEvent::Message → GUI
+```
+
+A message longer than `MAX_MESSAGE_CONTENT_BYTES` (3072) is sent by the app as a
+`message.txt` file instead (DEFERRED #7). New top-level `Content` variants (currently only
+`Reply`) ride `KIND_CHAT_EXT` so older peers show a placeholder instead of dropping them
+(section 9).
+
+## 4. Offline catch-up (store-and-forward)
+
+Every online member buffers every frame it observes for a channel (commits and application
+messages in one sequence, in its own receive order), up to 3 days or 64 MiB per channel
+(`crates/relay/src/store_forward.rs`). A returning peer pulls what it missed.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant B as Returning peer
+    participant A as Online member (buffering)
+    Note over B: reconnect, or just joined
+    B->>B: Relay::make_catch_up_request → since = local_mark[channel]
+    B->>A: direct/0: KxEnvelope { from, CatchUpRequest { channel, since } }
+    Note over A: learn_peer(from)<br/>Relay::handle_request: frames with seq > since,<br/>oldest first, at most 8192
+    A->>B: direct/0: KxEnvelope { from, CatchUpBatch { channel, frames } }
+    Note over B: Relay::apply_batch: sort by seq,<br/>local_mark = max(local_mark, max seq)
+    loop each frame in seq order
+        B->>B: process_live (commits advance the epoch before the messages encrypted under it)
+    end
+    B->>B: persist local_mark
+```
+
+If the runner has no recorded bootstrap peer for the channel, the request is broadcast on
+gossip instead, and every member that hears it broadcasts its batch back on gossip
+(`crates/engine/src/engine.rs`, `handle_inbound`).
+
+Pruning: an application frame is dropped once every identity that has originated on the
+channel has been seen originating past it; a commit is dropped only once every current
+roster member has (implicit acknowledgement via `Relay::observe`, keyed by the
+MLS-authenticated sender). The 3-day TTL is the backstop.
+
+The `seq` numbers in a batch are the *responder's* local counter, while `local_mark` is a
+single number per channel on the requester. The consequences are discussed in
+[trust-model.md, finding F1](trust-model.md#6-findings).
+
+## 5. Membership change and commit conflict resolution
+
+Only commits conflict (`add_member`, `remove_member`, `self_update`). The engine refuses a
+second local commit while one is pending (`EngineError::CommitInFlight`), so each peer has
+at most one commit in flight per channel.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant X as Member X
+    participant Y as Member Y
+    participant P as Passive member P
+    Note over X,Y: both at epoch E
+    X->>X: stage commit Cx (pending)
+    Y->>Y: stage commit Cy (pending)
+    X->>Y: gossip: Cx
+    Y->>X: gossip: Cy
+    X->>P: gossip: Cx
+    Y->>P: gossip: Cy
+    Note over X: process_incoming(Cy) → Incoming::Conflict<br/>resolve_epoch: winner = argmin H(wire bytes)
+    Note over Y: same computation, same winner
+    alt H(Cx) < H(Cy)
+        X->>X: LocalWon: merge Cx → E+1
+        Y->>Y: LocalLost: discard Cy, apply Cx → E+1
+    else
+        X->>X: LocalLost: discard Cx, apply Cy → E+1
+        Y->>Y: LocalWon: merge Cy → E+1
+    end
+    Note over P: buffers foreign commits for epoch E for 3 s,<br/>then applies only the min-hash authentic one
+```
+
+- `crypto` detects the collision (`Incoming::Conflict`); `relay::resolve_epoch` picks the
+  winner with `relay::winner` (`crates/relay/src/winner.rs`). Neither guesses.
+- The loser's *commit* is rolled back; its *intent* is not retried automatically.
+- An uncontested commit is merged after the 30 s settle window (`Engine::tick`).
+- **Known boundaries** (all in DEFERRED #6): three or more competitors, a partition where
+  each side commits several times, a winning commit that reaches a passive peer after its
+  3 s window, and a restarted committer whose orphaned commit was already applied elsewhere.
+  In each case peers can end up on different branches with the same epoch number, and
+  nothing currently detects that.
+
+## 6. Profiles
+
+A `ProfileRecord { identity, version, display_name, color, status, updated_ms, avatar, signature }`
+is signed by its owner: `signature = Sig_sk_id("harmony-profile-record:v1" ‖ canonical fields)`
+(`crates/core-types/src/profile.rs`). It travels two ways:
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant A as Owner A
+    participant B as Member B
+    participant Q as Any peer
+    A->>B: gossip: MLS app message, KIND_PROFILE, ProfileRecord
+    Note over B: accept only if record.identity == MLS sender,<br/>verify_profile (signature), field caps,<br/>version > cached version
+    B->>B: cache in store.redb
+    Q->>A: profile/0 request: IdentityId of A
+    A->>Q: 0x01 ‖ postcard(A's own ProfileRecord)
+    Note over Q: verify_profile before caching
+    Q->>A: iroh-blobs: fetch avatar by AvatarRef.hash
+```
+
+Each peer's profile server holds only its owner's record (the runner publishes only
+`PublishOwnProfileRecord`), and answers any requester that connects
+(`crates/transport/src/protocols.rs`, `ProfileProtocol`).
+
+## 7. Files and avatars
+
+Bytes never travel on gossip or through store-and-forward. Only a reference does.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant A as Author
+    participant B as Recipient
+    A->>A: Transport::serve_blob(bytes) → hash = H(bytes) (BLAKE3)
+    A->>B: gossip: MLS app message, Content::File(FileRef { hash, size, name, mime })
+    Note over B: resolve_provider(author) = first learned peer<br/>on a channel shared with the author
+    B->>A: iroh-blobs: GET hash
+    A->>B: BLAKE3-verified stream of the blob
+    B->>B: store in blobs/, render via harmony-file://
+```
+
+- The blob is **not encrypted** at the application layer. It is protected in transit by
+  QUIC, but the iroh-blobs server (`BlobsProtocol::new(&blobs, None)`) has no access
+  control, so any endpoint that learns the hash can fetch the plaintext from any peer that
+  holds it ([trust-model.md, finding F3](trust-model.md#6-findings)).
+- Integrity is end to end: iroh-blobs verifies BLAKE3 incrementally, so a provider cannot
+  substitute different bytes for a hash.
+- A periodic GC keeps only hashes the engine still references.
+
+## 8. Voice and screen-share calls
+
+Call presence (`Content::Call`) rides the message plane like a chat message. The media
+itself rides a separate, attested connection per peer pair and direction.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant A as Caller A
+    participant B as Member B
+    A->>B: gossip: Content::Call(Start or Join)
+    Note over A: media_connect_members: for each roster member,<br/>try each learned address for the channel
+    A->>B: QUIC connect, ALPN harmony/media/0
+    A->>B: challenge cA (32 random bytes)
+    B->>A: challenge cB
+    A->>B: Attestation { pk_id(A), Sig_sk_id(A)("harmony-endpoint-attestation-v1" ‖ EndpointId(A) ‖ cB) }
+    B->>A: Attestation { pk_id(B), Sig_sk_id(B)("harmony-endpoint-attestation-v1" ‖ EndpointId(B) ‖ cA) }
+    Note over A,B: each verifies against the connection's authenticated remote EndpointId<br/>and its own challenge, then records EndpointId ↔ IdentityId.<br/>The dialer also checks the identity is the member it meant to reach.
+    loop every 20 ms (voice) or every frame (screen)
+        A->>A: Opus or H.264 encode → Engine::send_media → SFrame protect
+        A->>B: one QUIC uni-stream per frame
+        Note over B: sender = attested IdentityId<br/>KID must equal KID(sender) for this epoch<br/>AEAD open, anti-replay window (64)<br/>jitter buffer or in-order screen release
+    end
+```
+
+SFrame keys (`crates/media-keys`, `crates/engine/src/engine.rs`):
+
+- `base_key_E = MLS-Exporter("SFrame 1.0 Base Key", "", Nk)` for epoch `E`
+  ([RFC 9605 §5.2](https://www.rfc-editor.org/rfc/rfc9605#section-5.2)), with the default
+  suite `AES_128_GCM_SHA256_128` (`Nk = 16`).
+- `KID = (context << (S + E_bits)) + (leaf_index << E_bits) + (E mod 2^E_bits)`, with
+  `context = 0`, `E_bits = 8`, and `S` the smallest width with `group_size ≤ 2^S`.
+- Every member of the channel derives the same `base_key_E`. The per-sender split comes only
+  from the KID, so the KID check against the *attested* sender is what stops one member
+  from sending media as another.
+- The send counter per `(channel, E, KID)` is reserved durably in blocks of 1024 before use,
+  so a restart never reuses a counter under the same key (CLAUDE.md "NONCE-SAFETY").
+
+## 9. Wire formats
+
+### Gossip frame (per channel topic)
+
+```
+frame      = tag ‖ body
+tag 0x00   TAG_LIVE:  body = TLS-serialized MLSMessage
+                      Commit    → PublicMessage (plaintext, signed; PURE_PLAINTEXT policy)
+                      app data  → PrivateMessage (encrypted)
+tag 0x01   TAG_RELAY: body = postcard(RelayMsg)
+                      CatchUpRequest { channel, since: u64 }
+                      CatchUpBatch   { channel, frames: [BufferedFrame { seq: u64, bytes }] }
+```
+
+Relay control messages are **not** encrypted or signed (`crates/relay/src/wire.rs`).
+
+### MLS application plaintext (inside a PrivateMessage)
+
+```
+0x02 ‖ postcard(AppEnvelope { kind: u32, body: Vec<u8> })     (V2, emitted)
+0x01 ‖ postcard(AppPayload)                                    (V1, read-only)
+```
+
+| `kind` | Name | `body` | Logged / relayed |
+|---|---|---|---|
+| 0 | `KIND_CHAT` | `postcard(Message)` for `Text`, `File`, `Call`, `Mention`, `Reaction` | yes |
+| 1 | `KIND_PROFILE` | `postcard(ProfileRecord)` | cached; relayed best-effort |
+| 2 | `KIND_PRESENCE` | `postcard(PresenceBeat)` | no |
+| 3 | `KIND_CHAT_EXT` | `WireMessage { id, channel, author, time, lifetime_ms, content_kind, content_body }`; `content_kind 0` = `Reply` | yes |
+| 4 | `KIND_VERSION` | `postcard(VersionBeat { protocol })` | no |
+| 5 | `KIND_STATUS` | `postcard(StatusBeat { state, custom, sent_ms })` | no |
+
+An unknown `kind` is skipped with a warning. `PROTOCOL_VERSION` is 3.
+
+### Message identity
+
+```
+MessageId = H("harmony-message-id:v1" ‖ author ‖ u64le(len(channel)) ‖ channel ‖ u64le(logical) ‖ postcard(content))
+```
+
+(`crates/engine/src/engine.rs`, `message_id`). Receivers recompute it and drop a mismatch.
+
+### Direct channel (`harmony/direct/0`)
+
+```
+postcard(KxEnvelope { from: PeerAddr, artifact: KxArtifact })
+KxArtifact = KeyPackage { channel, bytes } | Welcome { channel, bytes }
+           | CatchUpRequest { channel, frame } | CatchUpBatch { channel, frame }
+```
+
+`from` is self-asserted; nothing compares it to the QUIC peer's authenticated `EndpointId`
+(`crates/runner/src/lib.rs`, `KxEnvelope`).
+
+### Media
+
+```
+attestation control stream: u32be(len) ‖ payload, payload ≤ 1024 bytes, 10 s timeout
+media frame stream:         SFrame header (KID, CTR) ‖ AEAD ciphertext ‖ tag, ≤ 1 MiB
+```
+
+## 10. Legacy compatibility paths slated for removal
+
+As of 2026-12-02 the project is being refreshed with **no backward compatibility**: there are
+no deployed installs to stay compatible with, so new work may change the wire and storage
+formats freely. The paths below exist only to interoperate with older builds or read older
+databases, and are candidates for deletion. They are listed so that new designs target the
+simplified format rather than extending these.
+
+| Path | Where | What it is for | Target design |
+|---|---|---|---|
+| V1 app-payload read path (`APP_PAYLOAD_V1`) | `crates/engine/src/engine.rs` | reading `0x01 ‖ postcard(AppPayload)` from pre-envelope peers | emit and accept one format only |
+| Dual chat path: `KIND_CHAT` vs framed `KIND_CHAT_EXT` | `encode_chat_body`, `decode_framed_content` | older peers render new `Content` variants as a placeholder instead of dropping them | one chat kind for all content |
+| `Content::Unknown` placeholder | `crates/core-types/src/message.rs` | the visible "unsupported message" for the dual path | removable with the dual path |
+| Frozen `Content` / wire-kind indices (append-only rule in CLAUDE.md) | `core-types`, `engine` | stored rows and old peers decode by index | may be renumbered once, at the refresh |
+| Version beat and skew banner (`KIND_VERSION`, `PROTOCOL_VERSION`, `PeerVersionAhead`) | `engine`, `runner`, `app` | warn when a peer runs a newer protocol | optional; a single version byte may suffice |
+| `LegacyMessage` decode for pre-`lifetime_ms` rows | `crates/store/src/lib.rs` | reading messages stored before auto-delete | delete |
+| One-time `expiry_index` backfill and its `META` marker | `crates/store/src/redb_store.rs` | indexing rows from databases older than the index (DEFERRED #33) | delete |
+| Deferred `ProfileRecord` signing-input migration (DEFERRED #25) | `crates/core-types/src/profile.rs` | waits for a record version bump to avoid invalidating stored signatures | can be done now |
+
+Removing a path is code work for the threads that own those features; this table only marks
+them. Several fixes in [trust-model.md §7](trust-model.md#7-recommendations) (per-channel
+secrets in the topic and `GroupId`, encrypted blobs) also become simpler without a
+migration story.
+
+## References
+
+- R. Barnes et al., *The Messaging Layer Security (MLS) Protocol*, [RFC 9420](https://www.rfc-editor.org/rfc/rfc9420), 2023.
+- E. Omara et al., *Secure Frame (SFrame): Lightweight Authenticated Encryption for Real-Time Media*, [RFC 9605](https://www.rfc-editor.org/rfc/rfc9605), 2024.
+- L. Lamport, "Time, Clocks, and the Ordering of Events in a Distributed System", *Communications of the ACM* 21(7), 1978. [doi:10.1145/359545.359563](https://doi.org/10.1145/359545.359563)
+- J. Leitão, J. Pereira, L. Rodrigues, "Epidemic Broadcast Trees" (Plumtree), *SRDS 2007*; and "HyParView: a membership protocol for reliable gossip-based broadcast", *DSN 2007*. These are the protocols `iroh-gossip` implements.
+- J. O'Connor et al., *BLAKE3*, [specification](https://github.com/BLAKE3-team/BLAKE3-specs/blob/master/blake3.pdf), 2020.

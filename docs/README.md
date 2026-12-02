@@ -1,0 +1,36 @@
+# harmony-chat system documentation
+
+Engineering documents for understanding how harmony-chat is built and what it trusts.
+Every statement here was derived from the code at the commit these files were added in;
+file references (`crate/src/file.rs`) point at the code that backs each claim. Diagrams are
+[Mermaid](https://mermaid.js.org/) and render directly on GitHub.
+
+| Document | What it answers |
+|---|---|
+| [System overview](system-overview.md) | What the components are, how they depend on each other, what runs where, and what is stored on disk. |
+| [Protocol flows](protocol-flows.md) | Step-by-step sequence diagrams for create, invite/join, send, catch-up, commit conflicts, profiles, files, and calls, plus the wire formats. |
+| [Keys and identity](keys-and-identity.md) | Every key in the system: how it is generated, where it lives, what protects it, and what it signs or encrypts. |
+| [Trust model](trust-model.md) | Actors, trust boundaries, assumptions, what each party can and cannot do, and the open security findings. |
+
+These complement, and do not replace, the existing top-level documents:
+
+- [ARCHITECTURE.md](../ARCHITECTURE.md): per-crate design records and invariants.
+- [CLAUDE.md](../CLAUDE.md): house rules for changing the code.
+- [DEFERRED.md](../DEFERRED.md): the numbered list of known, deliberately unbuilt work.
+  This documentation cites those items as `DEFERRED #n`.
+
+## Notation
+
+Used consistently across all four documents.
+
+| Symbol | Meaning |
+|---|---|
+| `a ‖ b` | Byte concatenation. |
+| `H(x)` | BLAKE3-256 of `x`. |
+| `Sig_k(m)` | Ed25519 signature ([RFC 8032](https://www.rfc-editor.org/rfc/rfc8032)) over `m` under private key `k`. |
+| `AEAD_k(m; aad)` | Authenticated encryption of `m` under key `k` with associated data `aad`. |
+| `sk_X`, `pk_X` | Private and public halves of key `X`. |
+| `IdentityId` | The 32-byte Ed25519 public key `pk_id` of a user's long-term identity. |
+| `EndpointId` | The 32-byte Ed25519 public key `pk_ep` of an iroh transport endpoint. |
+| `E` | An MLS epoch number. |
+| `ChannelId` | A channel's name (a UTF-8 string). It is also the MLS `GroupId`. |
