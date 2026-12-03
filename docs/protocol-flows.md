@@ -330,11 +330,13 @@ Relay control messages are **not** encrypted or signed (`crates/relay/src/wire.r
 | 0 | `KIND_CHAT` | `postcard(Message)` for `Text`, `File`, `Call`, `Mention`, `Reaction` | yes |
 | 1 | `KIND_PROFILE` | `postcard(ProfileRecord)` | cached; relayed best-effort |
 | 2 | `KIND_PRESENCE` | `postcard(PresenceBeat)` | no |
-| 3 | `KIND_CHAT_EXT` | `WireMessage { id, channel, author, time, lifetime_ms, content_kind, content_body }`; `content_kind 0` = `Reply` | yes |
+| 3 | `KIND_CHAT_EXT` | `WireMessage { id, channel, author, time, lifetime_ms, content_kind, content_body }`; `content_kind` 0 = `Reply`, 1 = `Emoji`, 2 = `Edit`, 3 = `Delete` | yes |
 | 4 | `KIND_VERSION` | `postcard(VersionBeat { protocol })` | no |
 | 5 | `KIND_STATUS` | `postcard(StatusBeat { state, custom, sent_ms })` | no |
+| 7 | `KIND_TYPING` | `postcard(TypingBeat { sent_ms })` | no |
 
-An unknown `kind` is skipped with a warning. `PROTOCOL_VERSION` is 3.
+An unknown `kind` is skipped with a warning. Kind 6 is reserved for the screen-share beat.
+`PROTOCOL_VERSION` is 6.
 
 ### Message identity
 
