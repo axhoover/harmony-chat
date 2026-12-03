@@ -96,12 +96,65 @@ pub enum Content {
     /// app-side; never shown as a feed line. A NEW top-level variant, so it rides the
     /// FRAMED `KIND_CHAT_EXT` path (`CONTENT_KIND_EMOJI`).
     Emoji(EmojiChange),
+    /// The author replaces the text of one of their OWN earlier messages (`target`)
+    /// with `text` (+ the @-mentions captured for it). Logged and store-and-forwarded
+    /// like any chat message, folded APP-SIDE: the newest edit (by the author's
+    /// Lamport clock) of a target wins, and an edit only applies when its author is
+    /// the target's author (author == MLS sender, so nobody can edit someone else's
+    /// message). Never shown as its own feed line. A NEW top-level variant, so it
+    /// rides the FRAMED `KIND_CHAT_EXT` path (`CONTENT_KIND_EDIT`).
+    Edit {
+        target: MessageId,
+        text: String,
+        mentions: Vec<crate::IdentityId>,
+    },
+    /// The author deletes one of their OWN earlier messages (`target`) for everyone.
+    /// Logged and store-and-forwarded so a peer that receives the target later still
+    /// hides it; the engine also erases the target (and its edits) from the local log
+    /// when the delete's author is the target's author. Never shown as a feed line.
+    /// Rides the FRAMED `KIND_CHAT_EXT` path (`CONTENT_KIND_DELETE`).
+    Delete {
+        target: MessageId,
+    },
+}
+
+impl Content {
+    /// Whether this content is a chat message a person reads as a feed line: text,
+    /// a file, a mention or a reply. Call signals, reactions, custom-emoji changes,
+    /// edits, deletes and unknown placeholders are not.
+    pub fn is_chat_line(&self) -> bool {
+        matches!(
+            self,
+            Content::Text(_) | Content::File(_) | Content::Mention { .. } | Content::Reply { .. }
+        )
+    }
+
+    /// Whether the author may EDIT this content with a [`Content::Edit`]: text, a
+    /// mention or a reply (a file's metadata is not editable).
+    pub fn is_editable(&self) -> bool {
+        matches!(
+            self,
+            Content::Text(_) | Content::Mention { .. } | Content::Reply { .. }
+        )
+    }
+
+    /// The `(text, mentions)` a person reads in this content, for the editable kinds;
+    /// `None` otherwise.
+    pub fn text_and_mentions(&self) -> Option<(&str, &[crate::IdentityId])> {
+        match self {
+            Content::Text(text) => Some((text, &[])),
+            Content::Mention { text, mentions } | Content::Reply { text, mentions, .. } => {
+                Some((text, mentions))
+            }
+            _ => None,
+        }
+    }
 }
 
 // NOTE: the `Content` variant ORDER is FROZEN: each postcard variant index is part
 // of the content-addressed [`MessageId`] and of stored rows, so `Text`=0 / `File`=1
-// / `Call`=2 / `Mention`=3 / `Reaction`=4 / `Unknown`=5 / `Reply`=6 can never be
-// renumbered. Append new variants only.
+// / `Call`=2 / `Mention`=3 / `Reaction`=4 / `Unknown`=5 / `Reply`=6 / `Emoji`=7 /
+// `Edit`=8 / `Delete`=9 can never be renumbered. Append new variants only.
 
 /// The abstract emoji a reaction keys off. APPEND-ONLY: the variant order rides the
 /// wire (postcard encodes the variant index inside [`Reaction`]), so never
@@ -326,6 +379,22 @@ pub enum AppPayload {
     /// store-and-forward. A peer too old to know this payload's wire kind skips it
     /// (the plain online dot still works), so it stays cross-version safe.
     Status(StatusBeat),
+    /// An ephemeral "I am typing" beat (see [`TypingBeat`]). Rides the app rail like
+    /// [`Self::Presence`] on its OWN skippable wire kind: authenticated to its sender,
+    /// NEVER logged and NEVER buffered for store-and-forward.
+    Typing(TypingBeat),
+}
+
+/// An ephemeral "I am typing in this channel" beat. The sender repeats it at most
+/// every few seconds while its composer holds a draft; a receiver shows the sender
+/// as typing for a short window after the newest beat, and stops as soon as a
+/// message from them arrives. Like [`PresenceBeat`] it is authenticated to its sender
+/// (MLS app rail), NEVER logged and NEVER relayed for catch-up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TypingBeat {
+    /// The sender's wall-clock millis when it emitted the beat (diagnostic only; the
+    /// receiver times the indicator with its own clock).
+    pub sent_ms: u64,
 }
 
 /// An ephemeral presence heartbeat one member broadcasts on a channel: "I am
