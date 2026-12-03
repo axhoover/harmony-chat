@@ -26,7 +26,10 @@ Message plane:
 - `store`       — durable, ordered message log + persisted MLS state (redb). Auto-delete uses a
                   secondary `expiry_index` (range-scanned by the sweep, not a full MESSAGES scan;
                   one-time marker-gated backfill for old DBs) — ANY new MESSAGES-removal path MUST
-                  also clean that message's index entry (see DEFERRED.md #33).
+                  also clean that message's index entry (see DEFERRED.md #33). A channel's group
+                  state is saved TOGETHER with the engine's record of any commit staged in it
+                  (`save_state(channel, blob, pending_commit)`, one txn), so a restart RESUMES an
+                  in-flight commit instead of discarding it (DEFERRED.md #6c).
 - `relay`       — commit-conflict RESOLVER + store-and-forward (every online peer =
                   partial Delivery Service).
 - `transport`   — iroh endpoint, iroh-gossip channels, iroh-blobs files, media carrier.

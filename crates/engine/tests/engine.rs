@@ -4576,3 +4576,115 @@ fn catch_up_messages_are_bound_to_their_carrier_channel() {
     let applied = c.engine.apply_catch_up(&ch, &batch, 6_000).expect("apply");
     assert_eq!(texts(&applied.step), vec!["hi".to_string()]);
 }
+
+// === Restart mid-commit (DEFERRED.md #6c) ===
+
+/// B stages a self-update and goes down before anyone sees it. On restart the commit
+/// is RESUMED (not discarded): the first tick re-broadcasts it and restarts its settle
+/// window, it finalizes uncontested, and both peers converge on it.
+#[test]
+fn restart_mid_commit_resumes_the_staged_commit() {
+    let ch = channel();
+    let mut a = node("alice");
+    let mut b = node("bob");
+    found_and_add(&mut a, &mut b, &ch, 1_000);
+
+    let _never_delivered = b.engine.self_update(&ch, 7_000).expect("stage");
+    let mut b = restart(b, config());
+    assert!(
+        b.engine.has_pending_commit(&ch),
+        "the staged commit was revived"
+    );
+    assert_eq!(b.engine.epoch(&ch), Some(1));
+
+    // First tick: re-broadcast, settle window restarted (a tick far past the ORIGINAL
+    // issue time must not finalize it — we could not hear competitors while down).
+    let rearmed = b.engine.tick(60_000).expect("first tick");
+    assert_eq!(rearmed.outbound.len(), 1, "the commit is re-broadcast");
+    assert!(
+        b.engine.has_pending_commit(&ch),
+        "not finalized on the re-arm tick"
+    );
+    assert_eq!(count(&rearmed, is_finalized), 0);
+
+    deliver_all(&rearmed, &mut a, &b.id, 60_000);
+    a.engine.tick(60_100).expect("a applies (passive settle)");
+    let done = b.engine.tick(61_000).expect("settle window elapsed");
+    assert_eq!(count(&done, is_finalized), 1);
+    assert_eq!(a.engine.epoch(&ch), Some(2));
+    assert_eq!(b.engine.epoch(&ch), Some(2));
+
+    let sent = b.engine.send_text(&ch, "converged", 62_000).expect("send");
+    let at_a = deliver_all(&sent, &mut a, &b.id, 62_000);
+    assert_eq!(received(&at_a), Some((&b.id, "converged")));
+}
+
+/// The fork case: B's commit REACHED the network (A applied it) before B went down.
+/// After restart, catch-up replays B's own commit back to it; B recognises the commit
+/// it holds staged, finalizes it, and is on A's epoch-2 branch — decrypting A's
+/// traffic — instead of being unable to process its own commit forever (or minting a
+/// divergent epoch 2 with a fresh commit).
+#[test]
+fn restart_mid_commit_finalizes_when_catch_up_replays_our_own_commit() {
+    let ch = channel();
+    let mut a = node("alice");
+    let mut b = node("bob");
+    found_and_add(&mut a, &mut b, &ch, 1_000);
+
+    let staged = b.engine.self_update(&ch, 7_000).expect("stage");
+    deliver_all(&staged, &mut a, &b.id, 7_000);
+    a.engine.tick(8_000).expect("a applies b's commit");
+    assert_eq!(a.engine.epoch(&ch), Some(2));
+
+    let mut b = restart(b, config());
+    assert!(b.engine.has_pending_commit(&ch));
+
+    // A talks at epoch 2; B is behind and pulls catch-up from A.
+    let sent = a.engine.send_text(&ch, "at 2", 9_000).expect("send");
+    deliver_all(&sent, &mut b, &a.id, 9_000);
+    let request = b.engine.request_catch_up(&ch).expect("request");
+    let batch = deliver_all(&request, &mut a, &b.id, 9_500);
+    let applied = deliver_all(&batch, &mut b, &a.id, 9_500);
+
+    assert_eq!(count(&applied, is_finalized), 1, "own commit confirmed");
+    assert!(!b.engine.has_pending_commit(&ch));
+    assert_eq!(b.engine.epoch(&ch), Some(2), "B is on A's branch");
+    assert_eq!(received(&applied), Some((&a.id, "at 2")));
+
+    let reply = b.engine.send_text(&ch, "back", 10_000).expect("send");
+    let at_a = deliver_all(&reply, &mut a, &b.id, 10_000);
+    assert_eq!(received(&at_a), Some((&b.id, "back")));
+}
+
+/// An add staged just before a restart keeps its Welcome ROUTE: when the resumed
+/// commit finalizes, the Welcome comes back with the host's opaque route, so it can
+/// still be delivered, and the invitee joins with it.
+#[test]
+fn restart_mid_add_keeps_the_welcome_route() {
+    let ch = channel();
+    let mut a = node("alice");
+    let mut b = node("bob");
+    a.engine.create_channel(&ch).expect("create");
+    let kp = first_key_package(&b.engine.publish_key_package(&ch).expect("kp"));
+    let route = PeerHint(vec![7, 7, 7]);
+    a.engine
+        .add_member_routed(&ch, &kp, Some(route.clone()), 1_000)
+        .expect("add");
+
+    let mut a = restart(a, config());
+    a.engine.tick(50_000).expect("re-arm");
+    let finalized = a.engine.tick(51_000).expect("finalize");
+    let (welcome, got_route) = finalized
+        .key_exchange
+        .iter()
+        .find_map(|k| match k {
+            KeyExchange::Welcome { bytes, route, .. } => Some((bytes.clone(), route.clone())),
+            KeyExchange::KeyPackage { .. } => None,
+        })
+        .expect("welcome released");
+    assert_eq!(got_route, Some(route));
+    b.engine
+        .join_from_welcome(&ch, &welcome, 51_000)
+        .expect("b joins with the revived welcome");
+    assert_eq!(b.engine.epoch(&ch), a.engine.epoch(&ch));
+}

@@ -503,3 +503,31 @@ fn save_state_round_trips_a_staged_pending_commit() {
         .self_update(&a.signer)
         .expect("a fresh commit stages after discard -> the channel is not wedged");
 }
+
+/// DEFERRED.md #6c: our OWN commit replayed back to us (catch-up / relay echo) is a
+/// typed [`CryptoError::OwnCommit`] — whether we still hold it staged or already
+/// discarded it — and never mutates state. The engine relies on this to recognise
+/// "the network applied the commit we staged before a restart" without aborting a
+/// catch-up batch.
+#[test]
+fn own_commit_replayed_back_is_a_typed_own_commit_error() {
+    let a = Peer::new(1);
+    let b = Peer::new(2);
+    let (mut group_a, _group_b) = two_member_group(&a, &b);
+    let epoch = group_a.epoch();
+
+    let commit = group_a.self_update(&a.signer).expect("stage");
+    match group_a.process_incoming(&commit) {
+        Err(CryptoError::OwnCommit) => {}
+        other => panic!("expected OwnCommit while staged, got {other:?}"),
+    }
+    assert!(group_a.has_pending_commit(), "still staged, untouched");
+    assert_eq!(group_a.epoch(), epoch);
+
+    group_a.discard_pending_commit().expect("discard");
+    match group_a.process_incoming(&commit) {
+        Err(CryptoError::OwnCommit) => {}
+        other => panic!("expected OwnCommit after discard, got {other:?}"),
+    }
+    assert_eq!(group_a.epoch(), epoch);
+}

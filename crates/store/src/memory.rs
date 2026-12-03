@@ -18,6 +18,7 @@ pub struct MemoryStore {
     /// `BTreeMap` yields the `(logical, MessageId)` total order directly.
     messages: BTreeMap<Vec<u8>, Message>,
     group_state: BTreeMap<String, Vec<u8>>,
+    pending_commits: BTreeMap<String, Vec<u8>>,
     relay_marks: BTreeMap<String, Vec<RelayMark>>,
     /// Keyed by the same composite byte key as `RedbStore` (`media_counter_key`).
     media_counters: BTreeMap<Vec<u8>, u64>,
@@ -91,9 +92,27 @@ impl MessageLog for MemoryStore {
 }
 
 impl GroupStateStore for MemoryStore {
-    fn save_state(&mut self, channel: &ChannelId, blob: &[u8]) -> Result<(), StoreError> {
+    fn save_state(
+        &mut self,
+        channel: &ChannelId,
+        blob: &[u8],
+        pending_commit: Option<&[u8]>,
+    ) -> Result<(), StoreError> {
         self.group_state.insert(channel.0.clone(), blob.to_vec());
+        match pending_commit {
+            Some(record) => {
+                self.pending_commits
+                    .insert(channel.0.clone(), record.to_vec());
+            }
+            None => {
+                self.pending_commits.remove(&channel.0);
+            }
+        }
         Ok(())
+    }
+
+    fn load_pending_commit(&self, channel: &ChannelId) -> Result<Option<Vec<u8>>, StoreError> {
+        Ok(self.pending_commits.get(&channel.0).cloned())
     }
 
     fn load_state(&self, channel: &ChannelId) -> Result<Vec<u8>, StoreError> {
@@ -113,6 +132,7 @@ impl GroupStateStore for MemoryStore {
 
     fn delete_state(&mut self, channel: &ChannelId) -> Result<(), StoreError> {
         self.group_state.remove(&channel.0);
+        self.pending_commits.remove(&channel.0);
         Ok(())
     }
 }

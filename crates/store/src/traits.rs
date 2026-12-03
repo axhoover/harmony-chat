@@ -121,8 +121,21 @@ pub trait MediaCounterStore {
 /// interprets it.
 pub trait GroupStateStore {
     /// Persist (overwriting any prior snapshot) the group-state blob for
-    /// `channel`. One atomic write.
-    fn save_state(&mut self, channel: &ChannelId, blob: &[u8]) -> Result<(), StoreError>;
+    /// `channel`, TOGETHER WITH the engine's record of the local commit staged in
+    /// that blob (`pending_commit`), in ONE atomic write. `None` clears any prior
+    /// record. Saving both at once means the record on disk always describes the
+    /// blob saved with it, so a restart that finds a staged commit in the blob also
+    /// finds what it was for (DEFERRED.md #6c). Both blobs are opaque here.
+    fn save_state(
+        &mut self,
+        channel: &ChannelId,
+        blob: &[u8],
+        pending_commit: Option<&[u8]>,
+    ) -> Result<(), StoreError>;
+
+    /// The pending-commit record saved with `channel`'s current group state, if
+    /// any (see [`Self::save_state`]).
+    fn load_pending_commit(&self, channel: &ChannelId) -> Result<Option<Vec<u8>>, StoreError>;
 
     /// Load the most recently saved group-state blob for `channel`, or
     /// [`StoreError::NotFound`] if none was ever saved.
@@ -131,8 +144,8 @@ pub trait GroupStateStore {
     /// Every channel that currently has a saved group state.
     fn list_channels(&self) -> Result<Vec<ChannelId>, StoreError>;
 
-    /// Delete `channel`'s group-state snapshot. Idempotent: absent state is a
-    /// no-op. After this, `list_channels` no longer reports the channel, so a
+    /// Delete `channel`'s group-state snapshot and its pending-commit record.
+    /// Idempotent: absent state is a no-op. After this, `list_channels` no longer reports the channel, so a
     /// restarted peer does not revive (and re-subscribe to) it — the durable
     /// signal that we have LEFT.
     fn delete_state(&mut self, channel: &ChannelId) -> Result<(), StoreError>;

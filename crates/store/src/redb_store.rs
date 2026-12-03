@@ -17,6 +17,10 @@ use crate::{
 
 const MESSAGES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("messages");
 const GROUP_STATE: TableDefinition<&str, &[u8]> = TableDefinition::new("group_state");
+/// channel -> the engine's opaque record of the local commit staged in that
+/// channel's [`GROUP_STATE`] blob. Written in the SAME transaction as the blob
+/// (see `GroupStateStore::save_state`), so the two never disagree on disk.
+const PENDING_COMMITS: TableDefinition<&str, &[u8]> = TableDefinition::new("pending_commits");
 /// Secondary expiry index for the auto-delete sweep (#33). Key is the composite
 /// [`expiry_index_key`] (`expires_at_ms` BE ‖ the message's MESSAGES key); value is
 /// `()` — this is a pure ordered set of `(expiry, message)` so `delete_expired` does a
@@ -110,6 +114,7 @@ impl RedbStore {
         {
             txn.open_table(MESSAGES).map_err(backend)?;
             txn.open_table(GROUP_STATE).map_err(backend)?;
+            txn.open_table(PENDING_COMMITS).map_err(backend)?;
             txn.open_table(RELAY_CURSORS).map_err(backend)?;
             txn.open_table(MEDIA_COUNTERS).map_err(backend)?;
             txn.open_table(PROFILES).map_err(backend)?;
@@ -339,14 +344,39 @@ impl MessageLog for RedbStore {
 }
 
 impl GroupStateStore for RedbStore {
-    fn save_state(&mut self, channel: &ChannelId, blob: &[u8]) -> Result<(), StoreError> {
+    fn save_state(
+        &mut self,
+        channel: &ChannelId,
+        blob: &[u8],
+        pending_commit: Option<&[u8]>,
+    ) -> Result<(), StoreError> {
         let txn = self.db.begin_write().map_err(backend)?;
         {
             let mut table = txn.open_table(GROUP_STATE).map_err(backend)?;
             table.insert(channel.0.as_str(), blob).map_err(backend)?;
+            let mut pending = txn.open_table(PENDING_COMMITS).map_err(backend)?;
+            match pending_commit {
+                Some(record) => {
+                    pending
+                        .insert(channel.0.as_str(), record)
+                        .map_err(backend)?;
+                }
+                None => {
+                    pending.remove(channel.0.as_str()).map_err(backend)?;
+                }
+            }
         }
         txn.commit().map_err(backend)?;
         Ok(())
+    }
+
+    fn load_pending_commit(&self, channel: &ChannelId) -> Result<Option<Vec<u8>>, StoreError> {
+        let txn = self.db.begin_read().map_err(backend)?;
+        let table = txn.open_table(PENDING_COMMITS).map_err(backend)?;
+        Ok(table
+            .get(channel.0.as_str())
+            .map_err(backend)?
+            .map(|record| record.value().to_vec()))
     }
 
     fn load_state(&self, channel: &ChannelId) -> Result<Vec<u8>, StoreError> {
@@ -374,6 +404,8 @@ impl GroupStateStore for RedbStore {
         {
             let mut table = txn.open_table(GROUP_STATE).map_err(backend)?;
             table.remove(channel.0.as_str()).map_err(backend)?;
+            let mut pending = txn.open_table(PENDING_COMMITS).map_err(backend)?;
+            pending.remove(channel.0.as_str()).map_err(backend)?;
         }
         txn.commit().map_err(backend)?;
         Ok(())
