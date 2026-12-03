@@ -29,7 +29,9 @@ mod invite;
 mod paths;
 mod profile;
 mod render;
+mod revisions;
 mod settings;
+mod typing;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::AtomicBool;
@@ -188,6 +190,9 @@ fn App() -> Element {
         invite: use_signal(|| None),
         react_picker: use_signal(|| None),
         replying_to: use_signal(|| None),
+        editing: use_signal(|| None),
+        delete_confirm: use_signal(|| None),
+        typing: use_signal(HashMap::new),
         leave_confirm: use_signal(|| None),
         drag_channel: use_signal(|| None),
         calls: use_signal(HashSet::new),
@@ -290,6 +295,28 @@ fn App() -> Element {
                     ui.update_available.clone().set(Some(found));
                 }
             });
+        }
+    });
+
+    // Expire "X is typing…" windows once a second. Writes the signal only when a
+    // window actually ended, so an idle app does not re-render.
+    use_future(move || async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            let now = screen::now_ms();
+            let expired = ui
+                .typing
+                .peek()
+                .values()
+                .any(|typists| typists.values().any(|until| *until <= now));
+            if expired {
+                let mut typists_by_channel = ui.typing;
+                let mut map = typists_by_channel.write();
+                for typists in map.values_mut() {
+                    typing::prune_typists(typists, now);
+                }
+                map.retain(|_, typists| !typists.is_empty());
+            }
         }
     });
 
@@ -783,6 +810,9 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                         | Content::Reply { .. }
                         | Content::Unknown { .. }
                 );
+                // An edit is not a new line, but its send can still be pending or fail,
+                // and the edited line shows that.
+                let tracks_send = is_chat || matches!(message.content, Content::Edit { .. });
                 // Whether this message @-mentions US — the same check the feed and the
                 // inbox use — captured before the message moves into the log, so the
                 // per-channel mention badge (#89) can bump live alongside unread.
@@ -803,7 +833,21 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 if let Some(kind) = call_kind {
                     fold_call_event(ui, &channel, &author, kind);
                 }
-                if is_own && is_chat && !already_present {
+                // A message from someone ends their "typing…" indicator at once.
+                if !is_own && !already_present {
+                    let ended = ui
+                        .typing
+                        .peek()
+                        .get(&channel)
+                        .is_some_and(|typists| typists.contains_key(&author));
+                    if ended {
+                        let mut map = ui.typing.write();
+                        if let Some(typists) = map.get_mut(&channel) {
+                            typists.remove(&author);
+                        }
+                    }
+                }
+                if is_own && tracks_send && !already_present {
                     // Greyed "sending…" until the runner confirms it reached a live
                     // overlay (MessageSent) or could not (MessageSendFailed).
                     ui.send_status.write().insert(id, SendStatus::Sending);
@@ -842,10 +886,39 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 reason,
             } => {
                 tracing::warn!(?channel, %reason, "message failed to send");
+                // A delete has no line of its own to mark "not sent", so say it.
+                let was_delete = ui.messages.peek().get(&channel).is_some_and(|list| {
+                    list.iter()
+                        .any(|m| m.id == message && matches!(m.content, Content::Delete { .. }))
+                });
+                if was_delete {
+                    show_notice(
+                        ui,
+                        "Your delete hasn't reached anyone yet. Others will hide the \
+                         message once it does."
+                            .to_string(),
+                    );
+                }
                 ui.send_status.write().insert(message, SendStatus::Failed);
+            }
+            EngineEvent::Typing { channel, identity } => {
+                if identity != session.me {
+                    ui.typing
+                        .write()
+                        .entry(channel)
+                        .or_default()
+                        .insert(identity, typing::typing_until(screen::now_ms()));
+                }
             }
             EngineEvent::MessageDeleted { channel, message } => {
                 ui.send_status.write().remove(&message);
+                // A message being edited or awaiting a delete confirm is gone.
+                if ui.editing.peek().as_ref().is_some_and(|d| d.id == message) {
+                    ui.editing.set(None);
+                }
+                if ui.delete_confirm.peek().as_ref() == Some(&message) {
+                    ui.delete_confirm.set(None);
+                }
                 if let Some(list) = ui.messages.write().get_mut(&channel) {
                     list.retain(|m| m.id != message);
                 }
@@ -2759,13 +2832,22 @@ const REPLY_SNIPPET_MAX: usize = 80;
 /// to its current display name.
 fn reply_preview(
     list: &[Message],
+    revisions: &revisions::Revisions,
     reply_to: &MessageId,
     name_of: impl Fn(&IdentityId) -> String,
 ) -> Option<ReplyPreview> {
+    if revisions.is_deleted(reply_to) {
+        return None;
+    }
     let target = list.iter().find(|m| &m.id == reply_to)?;
+    // Quote the target as it reads now: its newest edit, if any.
+    let snippet = match revisions.edits.get(reply_to) {
+        Some(edit) => edit.text.split_whitespace().collect::<Vec<_>>().join(" "),
+        None => content_snippet(&target.content),
+    };
     Some(ReplyPreview {
         author: name_of(&target.author),
-        snippet: truncate_snippet(&content_snippet(&target.content), REPLY_SNIPPET_MAX),
+        snippet: truncate_snippet(&snippet, REPLY_SNIPPET_MAX),
     })
 }
 
@@ -2783,6 +2865,8 @@ fn content_snippet(content: &Content) -> String {
         Content::Reaction(_) => "reaction".to_string(),
         Content::Unknown { .. } => "unsupported message".to_string(),
         Content::Emoji(change) => format!(":{}:", change.name),
+        Content::Edit { text, .. } => text.clone(),
+        Content::Delete { .. } => "deleted a message".to_string(),
     };
     raw.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -2857,6 +2941,29 @@ struct Line {
     /// The channel custom emoji (#90) whose `:name:` appears in this line's text, so
     /// the render can substitute the ones whose image is held. Empty = none.
     emoji: Vec<custom_emoji::ChannelEmoji>,
+    /// What the local user may do to this line and how it reads now.
+    revise: LineRevise,
+}
+
+/// The edit/delete view-state of one line: whether it is ours (✎ / 🗑 shown),
+/// whether it has been edited, and what an edit box starts from.
+#[derive(Clone, PartialEq)]
+struct LineRevise {
+    /// The local user wrote it (so they may delete it, and edit it if `editable`).
+    own: bool,
+    /// Its kind can be edited (text, mention or reply).
+    editable: bool,
+    /// It shows an "(edited)" tag.
+    edited: bool,
+    /// The message whose send status the line shows and whose Resend / Discard act:
+    /// the newest edit when the line was edited, else the line's own message.
+    send_id: MessageId,
+    /// The text as it reads now (what an edit box starts with); empty when not
+    /// editable.
+    text: String,
+    /// The line's current @-mentions as (display name, id), so an edit can keep the
+    /// ones whose `@Name` survives.
+    mentions: Vec<(String, IdentityId)>,
 }
 
 /// One reaction chip on a message: an emoji glyph, how many distinct reactors chose
@@ -3091,6 +3198,7 @@ fn Feed() -> Element {
                                                 mentions_me: line.mentions_me,
                                                 reactions: line.reactions.clone(),
                                                 emoji: line.emoji.clone(),
+                                                revise: line.revise.clone(),
                                             }
                                         }
                                     }
@@ -3251,8 +3359,17 @@ fn MsgLine(
     mentions_me: bool,
     reactions: Vec<ReactionChip>,
     emoji: Vec<custom_emoji::ChannelEmoji>,
+    revise: LineRevise,
 ) -> Element {
     let ui = use_context::<Ui>();
+    // Editing this line in place / confirming its delete.
+    let editing_here = ui.editing.read().as_ref().is_some_and(|d| d.id == id);
+    let confirming_delete = ui.delete_confirm.read().as_ref() == Some(&id);
+    let edit_ch = channel.clone();
+    let edit_id = id.clone();
+    let edit_text = revise.text.clone();
+    let delete_ch = channel.clone();
+    let delete_ask_id = id.clone();
     // Channel custom emoji this line names whose image we hold (#90); one not held
     // yet stays literal `:name:` text until its auto-fetch lands.
     let emoji_targets: Vec<render::markdown::CustomEmojiTarget> = {
@@ -3284,7 +3401,38 @@ fn MsgLine(
     let reply_snippet = truncate_snippet(&line_body_snippet(&body), REPLY_SNIPPET_MAX);
     rsx! {
         div { id: "{anchor}", class: "{line_class}",
-            // Hover affordances (top-right): reply ↩, then the react ☺ picker.
+            // Hover affordances (top-right): delete 🗑 and edit ✎ on our own lines,
+            // then reply ↩ and the react ☺ picker. Shift-click on 🗑 skips the confirm.
+            if revise.own && !editing_here {
+                button {
+                    class: "delete-btn",
+                    title: "Delete for everyone (Shift-click to skip the confirm)",
+                    onclick: move |e| {
+                        if e.modifiers().shift() {
+                            delete_for_everyone(ui, delete_ch.clone(), delete_ask_id.clone());
+                        } else {
+                            ui.delete_confirm.clone().set(Some(delete_ask_id.clone()));
+                        }
+                    },
+                    "🗑"
+                }
+            }
+            if revise.own && revise.editable && !editing_here {
+                button {
+                    class: "edit-btn",
+                    title: "Edit",
+                    onclick: move |_| {
+                        ui.editing
+                            .clone()
+                            .set(Some(EditDraft {
+                                channel: edit_ch.clone(),
+                                id: edit_id.clone(),
+                                text: edit_text.clone(),
+                            }));
+                    },
+                    "✎"
+                }
+            }
             button {
                 class: "reply-btn",
                 title: "Reply",
@@ -3316,7 +3464,15 @@ fn MsgLine(
                 },
                 "☺"
             }
-            match body {
+            if editing_here {
+                EditBox {
+                    channel: channel.clone(),
+                    id: id.clone(),
+                    original: revise.text.clone(),
+                    mentions: revise.mentions.clone(),
+                }
+            } else {
+                match body {
                 LineBody::Text(text, mentions) => rsx! {
                     render::Markdown { text, mentions, emoji: emoji_targets.clone() }
                 },
@@ -3350,16 +3506,25 @@ fn MsgLine(
                 LineBody::Unsupported => rsx! {
                     span { class: "msg-unsupported", "Unsupported message — update Harmony to view" }
                 },
+                }
+                if revise.edited {
+                    span { class: "msg-edited", title: "This message was edited", "(edited)" }
+                }
+            }
+            if confirming_delete {
+                DeleteConfirm { channel: channel.clone(), id: id.clone() }
             }
             match send {
                 Some(SendStatus::Sending) => rsx! {
                     span { class: "msg-tag", "sending…" }
                 },
                 Some(SendStatus::Failed) => {
+                    // Resend / Discard act on what failed: the newest edit of an
+                    // edited line (discarding it reverts the edit), else the line.
                     let resend_ch = channel.clone();
-                    let resend_id = id.clone();
+                    let resend_id = revise.send_id.clone();
                     let delete_ch = channel.clone();
-                    let delete_id = id.clone();
+                    let delete_id = revise.send_id.clone();
                     rsx! {
                         span { class: "msg-tag failed", "not sent" }
                         button {
@@ -3475,6 +3640,167 @@ fn MsgLine(
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+/// Delete one of our own messages for everyone, reporting a failure as a toast.
+fn delete_for_everyone(ui: Ui, channel: ChannelId, id: MessageId) {
+    ui.delete_confirm.clone().set(None);
+    let Some(session) = ui.session.peek().clone() else {
+        return;
+    };
+    spawn(async move {
+        if let Err(e) = session.handle.delete_for_everyone(channel, id).await {
+            tracing::warn!("delete for everyone failed: {e}");
+            show_notice(ui, "Couldn't delete that message.".to_string());
+        }
+    });
+}
+
+/// Save the in-place edit of `id`: an unchanged text just closes the box, an empty
+/// one asks to delete the message instead (as Discord does), and an over-long one
+/// stays open with a toast (an edit cannot fall back to a file the way a long new
+/// message does).
+fn save_edit(
+    ui: Ui,
+    channel: ChannelId,
+    id: MessageId,
+    original: &str,
+    previous_mentions: &[(String, IdentityId)],
+) {
+    let Some(draft) = ui.editing.peek().clone() else {
+        return;
+    };
+    let text = draft.text.trim().to_string();
+    if text == original.trim() {
+        ui.editing.clone().set(None);
+        return;
+    }
+    if text.is_empty() {
+        ui.editing.clone().set(None);
+        ui.delete_confirm.clone().set(Some(id));
+        return;
+    }
+    if text.len() > MAX_MESSAGE_CONTENT_BYTES {
+        show_notice(
+            ui,
+            "That edit is too long to send. Shorten it, or send it as a new message.".to_string(),
+        );
+        return;
+    }
+    let mentions = revisions::kept_mentions(&text, previous_mentions);
+    ui.editing.clone().set(None);
+    let Some(session) = ui.session.peek().clone() else {
+        return;
+    };
+    spawn(async move {
+        if let Err(e) = session
+            .handle
+            .edit_message(channel, id, text, mentions)
+            .await
+        {
+            tracing::warn!("edit failed: {e}");
+            show_notice(ui, "Couldn't save that edit.".to_string());
+        }
+    });
+}
+
+/// The DOM id of the in-place edit box (only one is open at a time).
+const EDIT_INPUT_ID: &str = "edit-input";
+
+/// The in-place edit box that replaces a line's body while it is being edited.
+/// Enter saves, Shift+Enter adds a new line, Esc cancels. It has no autocomplete:
+/// an edit keeps the @-mentions whose `@Name` survives but cannot add new ones.
+#[component]
+fn EditBox(
+    channel: ChannelId,
+    id: MessageId,
+    original: String,
+    mentions: Vec<(String, IdentityId)>,
+) -> Element {
+    let ui = use_context::<Ui>();
+    // Focus the box with the caret at the end when it opens.
+    use_effect(move || {
+        spawn(async move {
+            let _ = document::eval(&format!(
+                "requestAnimationFrame(() => {{ const el = document.getElementById('{EDIT_INPUT_ID}'); \
+                 if (el) {{ el.focus(); el.selectionStart = el.selectionEnd = el.value.length; }} }})"
+            ))
+            .await;
+        });
+    });
+    let value = ui
+        .editing
+        .read()
+        .as_ref()
+        .map(|d| d.text.clone())
+        .unwrap_or_default();
+    let rows = value.split('\n').count().clamp(1, 10);
+    let save = {
+        let (channel, id, original, mentions) = (
+            channel.clone(),
+            id.clone(),
+            original.clone(),
+            mentions.clone(),
+        );
+        move || save_edit(ui, channel.clone(), id.clone(), &original, &mentions)
+    };
+    let save_click = save.clone();
+    rsx! {
+        div { class: "edit-box",
+            textarea {
+                id: "{EDIT_INPUT_ID}",
+                class: "edit-input",
+                value: "{value}",
+                rows: "{rows}",
+                spellcheck: false,
+                oninput: move |e| {
+                    if let Some(draft) = ui.editing.clone().write().as_mut() {
+                        draft.text = e.value();
+                    }
+                },
+                onkeydown: move |e| {
+                    if e.key() == Key::Enter && !e.modifiers().shift() {
+                        e.prevent_default();
+                        save();
+                    } else if e.key() == Key::Escape {
+                        e.prevent_default();
+                        ui.editing.clone().set(None);
+                    }
+                },
+            }
+            div { class: "edit-hint",
+                "Esc to "
+                button {
+                    class: "link-btn",
+                    onclick: move |_| ui.editing.clone().set(None),
+                    "cancel"
+                }
+                " · Enter to "
+                button { class: "link-btn", onclick: move |_| save_click(), "save" }
+            }
+        }
+    }
+}
+
+/// The inline "delete for everyone?" confirm shown under one of our own lines.
+#[component]
+fn DeleteConfirm(channel: ChannelId, id: MessageId) -> Element {
+    let ui = use_context::<Ui>();
+    rsx! {
+        div { class: "delete-confirm",
+            span { "Delete this message for everyone?" }
+            button {
+                class: "msg-action danger",
+                onclick: move |_| delete_for_everyone(ui, channel.clone(), id.clone()),
+                "Delete"
+            }
+            button {
+                class: "msg-action ghost",
+                onclick: move |_| ui.delete_confirm.clone().set(None),
+                "Cancel"
             }
         }
     }
@@ -3727,6 +4053,23 @@ fn FileAttachment(channel: ChannelId, id: MessageId, file: FileRef) -> Element {
     }
 }
 
+/// The edit draft for our newest editable message in the selected channel (the
+/// Up-arrow shortcut in an empty composer), or `None` when there is none.
+fn edit_last_message(ui: Ui) -> Option<EditDraft> {
+    let channel = ui.selected.peek().clone()?;
+    let me = ui.session.peek().as_ref()?.me.clone();
+    let messages = ui.messages.peek();
+    let list = messages.get(&channel)?;
+    let revisions = revisions::fold_revisions(list);
+    let target = revisions::last_editable(list, &revisions, &me)?;
+    let text = revisions.current_text(target)?.0.to_string();
+    Some(EditDraft {
+        channel,
+        id: target.id.clone(),
+        text,
+    })
+}
+
 #[component]
 fn Composer(channel: ChannelId) -> Element {
     let ui = use_context::<Ui>();
@@ -3977,6 +4320,26 @@ fn Composer(channel: ChannelId) -> Element {
         .clone()
         .filter(|r| r.channel == channel);
 
+    // Who is typing in this channel, by display name.
+    let typing_line = {
+        let typing = ui.typing.read();
+        let profiles = ui.profiles.read();
+        let mut names: Vec<String> = typing
+            .get(&channel)
+            .map(|typists| {
+                typists
+                    .keys()
+                    .map(|id| match profiles.get(id) {
+                        Some(p) => p.display_name.clone(),
+                        None => profile::short_label(id),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        names.sort();
+        typing::typing_label(&names)
+    };
+
     rsx! {
         div { class: if syncing { "composer syncing" } else { "composer" },
             // Quoted-reply banner: "Replying to <author>: <snippet>  ✕". Floated above
@@ -4016,6 +4379,17 @@ fn Composer(channel: ChannelId) -> Element {
                         },
                         "✕"
                     }
+                }
+            }
+            // "X is typing…", floated above the input's top-left edge.
+            if let Some(label) = typing_line.clone() {
+                div { class: "composer-typing",
+                    span { class: "typing-dots",
+                        span {}
+                        span {}
+                        span {}
+                    }
+                    "{label}"
                 }
             }
             // The "Syncing…" pill, floated above the input (anchored by the relative
@@ -4077,6 +4451,12 @@ fn Composer(channel: ChannelId) -> Element {
                 oninput: move |e| {
                     let value = e.value();
                     draft.set(value.clone());
+                    // Tell the runner we are typing (it throttles the beats).
+                    if !value.trim().is_empty() && ui.settings.peek().show_typing {
+                        if let Some(session) = ui.session.peek().as_ref() {
+                            session.handle.typing(roster_channel.clone());
+                        }
+                    }
                     // Caret-aware token detection (#87): read the post-input caret from
                     // the webview, convert UTF-16 -> byte index, then rebuild the menu
                     // around it. The trigger (`@` member XOR `:` emoji) is whichever token
@@ -4128,12 +4508,18 @@ fn Composer(channel: ChannelId) -> Element {
                         return;
                     }
                     // Menu closed: Enter sends; Shift+Enter inserts a newline (default);
-                    // Escape cancels an active reply draft.
+                    // Escape cancels an active reply draft; Up in an empty composer
+                    // edits our newest message.
                     if e.key() == Key::Enter && !e.modifiers().shift() {
                         e.prevent_default();
                         send.call(());
                     } else if e.key() == Key::Escape {
                         ui.replying_to.clone().set(None);
+                    } else if e.key() == Key::ArrowUp && draft.peek().is_empty() {
+                        if let Some(edit) = edit_last_message(ui) {
+                            e.prevent_default();
+                            ui.editing.clone().set(Some(edit));
+                        }
                     }
                 },
             }
@@ -4843,6 +5229,23 @@ fn SettingsPopup() -> Element {
             div { id: "settings-delivery", class: "settings-anchor",
             div { class: "settings-section",
                 h3 { "Delivery" }
+                div { class: "settings-row",
+                    label {
+                        "Show when I'm typing"
+                        div { class: "settings-hint",
+                            "Members of a channel see “typing…” while you write a message there."
+                        }
+                    }
+                    input {
+                        r#type: "checkbox",
+                        checked: settings.show_typing,
+                        onchange: move |e| {
+                            let mut next = ui.settings.peek().clone();
+                            next.show_typing = e.checked();
+                            apply.call(next);
+                        },
+                    }
+                }
                 div { class: "settings-row",
                     label {
                         "Message buffer TTL (days)"
@@ -6014,6 +6417,8 @@ fn build_feed(
     let reactions = fold_reactions(list, me, name_of);
     // The channel's shared custom-emoji set (#90), folded once for the whole feed.
     let emoji_set = custom_emoji::fold_custom_emoji(list);
+    // Edits and deletes of messages by their authors, folded once.
+    let revisions = revisions::fold_revisions(list);
 
     for (index, message) in list.iter().enumerate() {
         // Outside the feed window: fold state only, emit nothing (see doc).
@@ -6069,52 +6474,59 @@ fn build_feed(
         // like a silent interior call event — and WITHOUT breaking author grouping.
         // A custom-emoji set change (#90) is folded into the channel's emoji set the
         // same way and never shown as a line either.
-        if matches!(message.content, Content::Reaction(_) | Content::Emoji(_)) {
+        // Edits and deletes fold onto their targets the same way.
+        if matches!(
+            message.content,
+            Content::Reaction(_)
+                | Content::Emoji(_)
+                | Content::Edit { .. }
+                | Content::Delete { .. }
+        ) {
             continue;
         }
+        // A message its author deleted is not shown at all.
+        if revisions.is_deleted(&message.id) {
+            continue;
+        }
+        let edit = revisions.edits.get(&message.id);
+        let mention_targets = |ids: &[IdentityId]| -> Vec<render::markdown::MentionTarget> {
+            ids.iter()
+                .map(|id| render::markdown::MentionTarget {
+                    name: name_of(id),
+                    is_me: id == me,
+                })
+                .collect()
+        };
 
         // Whether this message @-mentions US (the local identity). Computed from the
         // CAPTURED ids via the SHARED `message_mentions` helper, so the feed highlight
         // and the per-channel badge / inbox (#89) never diverge. Reliable even with
         // duplicate display names and unaffected by a later rename.
         let mentions_me = message_mentions(message, me);
+        // The text and @-mentions as they read now: the newest edit, else the
+        // original (`None` for a file / placeholder).
+        let current = revisions.current_text(message);
         let body = match &message.content {
-            Content::Text(text) => LineBody::Text(text.clone(), Vec::new()),
-            Content::File(file) => LineBody::File(file.clone()),
-            // An @-mention: resolve each captured id to its CURRENT display name
-            // (is_me when it targets us). A rename after send desyncs the highlight
-            // but the notification (id membership) is unaffected — see DEFERRED.md.
-            Content::Mention { text, mentions } => {
-                let targets = mentions
-                    .iter()
-                    .map(|id| render::markdown::MentionTarget {
-                        name: name_of(id),
-                        is_me: id == me,
-                    })
-                    .collect();
-                LineBody::Text(text.clone(), targets)
+            // Text and @-mentions: resolve each captured id to its CURRENT display
+            // name (is_me when it targets us). A rename after send desyncs the
+            // highlight but the notification (id membership) is unaffected — see
+            // DEFERRED.md.
+            Content::Text(_) | Content::Mention { .. } => {
+                let (text, ids) = current.unwrap_or_default();
+                LineBody::Text(text.to_string(), mention_targets(ids))
             }
+            Content::File(file) => LineBody::File(file.clone()),
             // A reply: render the quoted preview of its target above the body. Resolve
             // the target in the loaded list (None -> ‹message deleted›); the body text
             // highlights its captured @-mentions exactly like a Content::Mention.
-            Content::Reply {
-                reply_to,
-                text,
-                mentions,
-            } => {
-                let targets = mentions
-                    .iter()
-                    .map(|id| render::markdown::MentionTarget {
-                        name: name_of(id),
-                        is_me: id == me,
-                    })
-                    .collect();
-                let preview = reply_preview(list, reply_to, name_of);
+            Content::Reply { reply_to, .. } => {
+                let (text, ids) = current.unwrap_or_default();
+                let preview = reply_preview(list, &revisions, reply_to, name_of);
                 LineBody::Reply {
                     target: reply_to.clone(),
                     preview,
-                    text: text.clone(),
-                    mentions: targets,
+                    text: text.to_string(),
+                    mentions: mention_targets(ids),
                 }
             }
             // A content kind this build does not understand (a future message type,
@@ -6122,13 +6534,31 @@ fn build_feed(
             // muted "unsupported message" line, still attributed to its author.
             Content::Unknown { .. } => LineBody::Unsupported,
             // Handled above; keep the match total without re-emitting.
-            Content::Call(_) | Content::Reaction(_) | Content::Emoji(_) => continue,
+            Content::Call(_)
+            | Content::Reaction(_)
+            | Content::Emoji(_)
+            | Content::Edit { .. }
+            | Content::Delete { .. } => continue,
         };
-        // Send status applies only to our own messages; a peer's is always normal.
-        let send = if &message.author == me {
-            send_status.get(&message.id).copied()
+        // Send status applies only to our own messages; a peer's is always normal. An
+        // edited line shows its newest edit's status (that is what may still be
+        // sending), and Resend / Discard act on that edit.
+        let own = &message.author == me;
+        let send_id = edit.map_or(&message.id, |e| &e.edit_id).clone();
+        let send = if own {
+            send_status.get(&send_id).copied()
         } else {
             None
+        };
+        let revise = LineRevise {
+            own,
+            editable: message.content.is_editable(),
+            edited: edit.is_some(),
+            send_id,
+            text: current.map(|(t, _)| t.to_string()).unwrap_or_default(),
+            mentions: current
+                .map(|(_, ids)| ids.iter().map(|id| (name_of(id), id.clone())).collect())
+                .unwrap_or_default(),
         };
         let line = Line {
             id: message.id.clone(),
@@ -6137,12 +6567,11 @@ fn build_feed(
             send,
             mentions_me,
             reactions: reactions.get(&message.id).cloned().unwrap_or_default(),
-            emoji: match &message.content {
-                Content::Text(text)
-                | Content::Mention { text, .. }
-                | Content::Reply { text, .. } => custom_emoji::emoji_named_in(&emoji_set, text),
-                _ => Vec::new(),
+            emoji: match current {
+                Some((text, _)) => custom_emoji::emoji_named_in(&emoji_set, text),
+                None => Vec::new(),
             },
+            revise,
         };
 
         if current_author.as_ref() == Some(&message.author) {
@@ -6333,6 +6762,69 @@ mod tests {
             .filter(|i| matches!(i, FeedItem::Group(_)))
             .count();
         assert_eq!(groups, 1, "the single chat message is one author group");
+    }
+
+    /// Edits and deletes never render as lines and never break author grouping; an
+    /// edited line shows the newest text with an "(edited)" tag and tracks the edit's
+    /// send status; a deleted line disappears.
+    #[test]
+    fn build_feed_applies_edits_and_hides_deleted_lines() {
+        let me = IdentityId([0; 32]); // `msg` authors as [0; 32]
+        let profiles = HashMap::new();
+        let with = |mut m: Message, content: Content| {
+            m.content = content;
+            m
+        };
+        let list = vec![
+            msg(1_000, 1, 1, "helo"),
+            msg(1_100, 2, 2, "gone soon"),
+            with(
+                msg(1_200, 3, 3, ""),
+                Content::Edit {
+                    target: MessageId([1; 32]),
+                    text: "hello".to_string(),
+                    mentions: Vec::new(),
+                },
+            ),
+            with(
+                msg(1_300, 4, 4, ""),
+                Content::Delete {
+                    target: MessageId([2; 32]),
+                },
+            ),
+            msg(1_400, 5, 5, "after"),
+        ];
+        let send_status = HashMap::from([(MessageId([3; 32]), SendStatus::Sending)]);
+        let items = build_feed(
+            &list,
+            &me,
+            "me",
+            "#fff",
+            "",
+            &profiles,
+            &send_status,
+            &[],
+            0,
+        );
+        assert_eq!(items.len(), 1, "one author group, unbroken");
+        let FeedItem::Group(group) = &items[0] else {
+            panic!("expected a group");
+        };
+        let bodies: Vec<String> = group
+            .lines
+            .iter()
+            .map(|l| match &l.body {
+                LineBody::Text(t, _) => t.clone(),
+                _ => String::new(),
+            })
+            .collect();
+        assert_eq!(bodies, vec!["hello".to_string(), "after".to_string()]);
+        let edited = &group.lines[0];
+        assert!(edited.revise.edited && edited.revise.own && edited.revise.editable);
+        assert_eq!(edited.revise.send_id, MessageId([3; 32]));
+        assert!(matches!(edited.send, Some(SendStatus::Sending)));
+        assert_eq!(edited.revise.text, "hello");
+        assert!(!group.lines[1].revise.edited);
     }
 
     /// `build_feed` interleaves LOCAL "X went offline" notices as grey system lines by
@@ -6552,6 +7044,8 @@ mod tests {
                 Content::Reaction(_) => "<reaction>",
                 Content::Unknown { .. } => "<unsupported>",
                 Content::Emoji(_) => "<emoji>",
+                Content::Edit { .. } => "<edit>",
+                Content::Delete { .. } => "<delete>",
             })
             .collect()
     }
@@ -7097,11 +7591,23 @@ mod tests {
         let list = vec![msg(1_000, 1, 7, "the original message")];
 
         // Present target -> author + snippet.
-        let got = reply_preview(&list, &MessageId([7; 32]), name_of).expect("preview");
+        let got = reply_preview(
+            &list,
+            &revisions::Revisions::default(),
+            &MessageId([7; 32]),
+            name_of,
+        )
+        .expect("preview");
         assert_eq!(got.author, "orig");
         assert_eq!(got.snippet, "the original message");
 
         // Missing target -> None (renders ‹message deleted›).
-        assert!(reply_preview(&list, &MessageId([99; 32]), name_of).is_none());
+        assert!(reply_preview(
+            &list,
+            &revisions::Revisions::default(),
+            &MessageId([99; 32]),
+            name_of
+        )
+        .is_none());
     }
 }
