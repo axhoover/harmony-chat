@@ -1850,6 +1850,16 @@ async fn set_own_profile_validates_and_yields_a_view() {
     assert!(!bytes.is_empty());
     assert_eq!(bytes.len(), image.size as usize);
     assert_eq!(blake3::hash(&bytes).as_bytes(), &image.hash);
+    // `has_file` answers the same question WITHOUT reading the bytes: true for a
+    // held blob, false for a hash we never stored.
+    assert!(timeout(T, a.handle.has_file(image.hash))
+        .await
+        .expect("has_file timeout")
+        .expect("has_file ok"));
+    assert!(!timeout(T, a.handle.has_file([0xAB; 32]))
+        .await
+        .expect("has_file timeout")
+        .expect("has_file ok"));
 
     a.handle.shutdown().await;
     timeout(T, a.join).await.expect("a ended").expect("a clean");

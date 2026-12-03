@@ -803,6 +803,9 @@ impl LoopState {
             Command::FileBytes { hash, reply } => {
                 let _ = reply.send(self.transport.read_blob(hash).await);
             }
+            Command::HasFile { hash, reply } => {
+                let _ = reply.send(self.transport.has_blob(hash).await);
+            }
             Command::AddMember {
                 channel,
                 key_package,

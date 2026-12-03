@@ -2531,3 +2531,20 @@ select:focus {
 .settings-content .settings-section h3 {
   margin-top: 0;
 }
+
+/* "Show older messages": the top of a windowed feed (FEED_WINDOW_MESSAGES). */
+.feed-older {
+  align-self: center;
+  margin: 4px 0 12px;
+  padding: 4px 12px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.feed-older:hover {
+  color: var(--text);
+}
