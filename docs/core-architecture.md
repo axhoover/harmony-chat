@@ -59,7 +59,10 @@ append 12%. Write cost per message therefore grows linearly in `G`.
 **The read model is rebuilt in the GUI.** Reactions, custom emoji, unread counts and the
 feed are folded in `app` from the full message list. That logic cannot be tested without
 the GUI crate, cannot be reused by a headless client or bot, and is recomputed rather
-than updated incrementally.
+than updated incrementally. Measured per inbound message (feed window 150, 10% reactions):
+`build_feed` costs 0.27 ms at 1k history and 2.0 ms at 10k (of which `fold_reactions`
+1.5 ms), linear in history, so a 2,000-message catch-up burst at 10k history costs seconds
+of UI work unless renders coalesce.
 
 ---
 
@@ -291,6 +294,11 @@ document.
   pending-commit record stays in the same transaction as the group entries it describes,
   preserving the #6c guarantee. This touches `crypto` and `store`, so it is sequenced
   with the post-quantum work.
+* **One redb transaction per batch.** Inside a `WriteBatch` every trait write is still its
+  own (non-durable) redb commit, about 26 KB of overhead each; a 2,000-message catch-up
+  writes about 53 MiB. The batch should hold ONE `WriteTransaction` open and route all of
+  its reads and writes through it, so one engine entry point is one redb commit. Effects
+  still leave only after `end_batch` succeeds.
 * **Blob-reference index.** `referenced_blob_hashes` decodes the whole history today
   (32 ms at 50k messages). A `blob_refs: hash → refcount` table maintained on op insert and
   erase answers it without a scan and keeps blob GC cheap.
@@ -392,7 +400,7 @@ no two threads rewrite the same file at once.
 |---|---|---|
 | A | This document. | none |
 | B | **Engine modules + op wire.** Commit 1: mechanical split of `engine.rs` (§7.1). Commit 2: `Op`/`AppFrame` codec, `send_op`, op validation table, store schema with `targets` and the version gate; delete V1/V2 envelope, dual chat path, `Content::Unknown`, legacy decode, backfills; fold `Edit`/`Delete` from the app-polish PR into op kinds. Bumps `PROTOCOL_VERSION`. | wire + storage break (allowed) |
-| B2 | **Per-key MLS storage** (§6): OpenMLS `StorageProvider` over redb, dirty-entry writes in the batch; `blob_refs` index. Coordinated with the post-quantum thread (`crypto`). | storage break |
+| B2 | **Per-key MLS storage** (§6): OpenMLS `StorageProvider` over redb, dirty-entry writes in the batch; one redb transaction per `WriteBatch`; `blob_refs` index. Coordinated with the post-quantum thread (`crypto`). | storage break |
 | C | **Signal lane.** `k_sig` derivation, `SignalFrame`, `RelayMsg::Signal`, merged `MemberState`, typing on the lane; delete the four beat kinds. | wire break |
 | D | **Model + runner services.** New `harmony-model` crate with the folds moved out of `app`; `Effect` lanes; runner services; split state/media event streams. | none visible |
 | E | **Spaces**, if chosen (§8). | wire + storage break |
