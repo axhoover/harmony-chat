@@ -20,6 +20,12 @@ pub trait MessageLog {
     /// `(logical timestamp, MessageId bytes)`.
     fn history(&self, channel: &ChannelId) -> Result<Vec<Message>, StoreError>;
 
+    /// The highest logical timestamp among `channel`'s messages, or `None` if the
+    /// channel has none. The log is keyed in `(logical, MessageId)` order, so this
+    /// reads only the LAST row; used at startup to seed the Lamport clock without
+    /// decoding the whole history.
+    fn max_logical(&self, channel: &ChannelId) -> Result<Option<u64>, StoreError>;
+
     /// The message with id `message` in `channel`, or `None` if absent. Cheaper
     /// than searching [`Self::history`]: it decodes only the matching row (the id
     /// is the tail of every row key) and searches NEWEST-first, so a lookup of a

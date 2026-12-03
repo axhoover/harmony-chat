@@ -262,7 +262,8 @@ fn file_ref_validates_and_round_trips() {
 
 /// The `Content` variant ORDER is load-bearing: the postcard variant index is
 /// part of the content-addressed `MessageId` and of stored rows, so `Text`=0 /
-/// `File`=1 / `Call`=2 / `Mention`=3 must never be renumbered. This pins them.
+/// `File`=1 / `Call`=2 / `Mention`=3 / … / `Edit`=8 / `Delete`=9 must never be
+/// renumbered. This pins them.
 #[test]
 fn content_variant_indices_are_stable() {
     assert_eq!(
@@ -302,6 +303,43 @@ fn content_variant_indices_are_stable() {
         .unwrap()[0],
         5
     );
+    assert_eq!(
+        postcard::to_allocvec(&Content::Edit {
+            target: MessageId([0u8; 32]),
+            text: String::new(),
+            mentions: Vec::new(),
+        })
+        .unwrap()[0],
+        8
+    );
+    assert_eq!(
+        postcard::to_allocvec(&Content::Delete {
+            target: MessageId([0u8; 32]),
+        })
+        .unwrap()[0],
+        9
+    );
+}
+
+/// Which content kinds read as feed lines, can be edited, and carry text.
+#[test]
+fn content_line_editable_and_text_classification() {
+    let target = MessageId([1u8; 32]);
+    let text = Content::Text("hi".to_string());
+    let file = Content::File(file_ref());
+    let edit = Content::Edit {
+        target: target.clone(),
+        text: "x".to_string(),
+        mentions: Vec::new(),
+    };
+    let delete = Content::Delete { target };
+    assert!(text.is_chat_line() && text.is_editable());
+    assert!(file.is_chat_line() && !file.is_editable());
+    assert!(!edit.is_chat_line() && !edit.is_editable());
+    assert!(!delete.is_chat_line() && !delete.is_editable());
+    assert_eq!(text.text_and_mentions().map(|(t, _)| t), Some("hi"));
+    assert!(file.text_and_mentions().is_none());
+    assert!(edit.text_and_mentions().is_none());
 }
 
 /// `Content::Unknown` round-trips through postcard (the STORE path — it is the

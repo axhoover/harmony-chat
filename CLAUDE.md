@@ -36,6 +36,11 @@ Message plane:
                   each hot entry point (`send_*`, `handle_inbound`, `apply_catch_up`, `tick`, `resend`) in one, so a
                   sent/received message costs ONE fsync, made before the step (and its outbound
                   frame) is returned — keep effects out of a batch until `end_batch` succeeds.
+                  Inside a batch the engine's `persist_group` only MARKS the channel dirty; the
+                  blob (whole OpenMLS storage, grows with member count) is written ONCE per dirty
+                  channel just before `end_batch` (`flush_dirty_groups`), so a catch-up batch of N
+                  frames rewrites it once, not N times. A just-staged commit is the exception
+                  (`persist_staged` writes at once so a failure can still roll it back).
                   A channel's group state is saved TOGETHER with the engine's record of any commit
                   staged in it (`save_state(channel, blob, pending_commit)`, one txn), so a restart
                   RESUMES an in-flight commit instead of discarding it (DEFERRED.md #6c).
@@ -266,7 +271,7 @@ that still binds new work:
 - **`Content` variant indices are FROZEN** — each postcard discriminant is part of the
   content-addressed `MessageId` and of stored rows, so APPEND new variants only, never
   reorder/renumber (`Text`=0 / `File`=1 / `Call`=2 / `Mention`=3 / `Reaction`=4 /
-  `Unknown`=5 / `Reply`=6 / `Emoji`=7). The messaging-UX milestones extend `Content` this way
+  `Unknown`=5 / `Reply`=6 / `Emoji`=7 / `Edit`=8 / `Delete`=9). The messaging-UX milestones extend `Content` this way
   (structured @-mentions shipped via `Content::Mention { text, mentions: Vec<IdentityId> }`,
   captured exactly at compose time; the receive path is unchanged because it rides
   `AppPayload::Chat(Message)` like any chat — see DEFERRED.md for the trailing-token /
@@ -386,6 +391,25 @@ that still binds new work:
   `validate_custom_emoji` (`[a-z0-9_]{2,32}`, PNG/GIF/WebP/JPEG, ≤ 256 KiB): the engine before
   sending, the runner before serving/fetching, the app before showing. Images are kept by the blob GC
   via `referenced_blob_hashes`.
+- **Edit and delete-for-everyone are logged `Content` on the FRAMED path, folded APP-SIDE.**
+  `Content::Edit { target, text, mentions }` (=8, `CONTENT_KIND_EDIT`=2) and `Content::Delete {
+  target }` (=9, `CONTENT_KIND_DELETE`=3) ride `AppPayload::Chat` like reactions, so they inherit the
+  author==MLS-sender binding, local echo and store-and-forward. `Engine::send_edit` / `send_delete`
+  refuse (`EngineError::NotRevisable`) a target that is missing/expired, someone else's, or (edit) not
+  text; each inherits the target's REMAINING lifetime so revised text never outlives the original. The
+  app fold (`revisions::fold_revisions`) only honours an edit/delete whose author IS the target's
+  author; the newest edit by Lamport clock wins; a delete hides its target in either arrival order.
+  On a delete from the target's author the ENGINE also erases the target and that author's edits of
+  it from the local log (`Engine::erase_deleted`, one `MessageDeleted` each), keeping the `Delete` row
+  so a later redelivery stays hidden. Erasure is best-effort: it cannot reach copies a peer saved
+  elsewhere, and relay buffers still replay the old ciphertext (which then folds away).
+- **Typing indicators ride a SKIPPABLE ephemeral kind (`KIND_TYPING`=7).** `AppPayload::Typing(
+  TypingBeat { sent_ms })` is never logged nor relay-observed, like presence. The runner throttles
+  beats per channel (`should_send_typing`: at most one per `TYPING_BEAT_INTERVAL_MS`, re-armed by our
+  own send); the engine surfaces each received beat as `EngineEvent::Typing` (per beat, not
+  flip-only — each renews the indicator); the app shows a member for `TYPING_SHOW_MS` after their
+  newest beat and clears them when their message lands. `Settings.show_typing` turns OUR beats off.
+  Adding edit/delete/typing bumped `PROTOCOL_VERSION` 7→8.
 - **The composer autocomplete is ONE shared two-trigger menu** (app-only, `crates/app`).
   `@` lists members and `:` lists emoji shortcodes through the SAME `AcItem` rows + keyboard
   nav + open/close; only the candidate SOURCE and the INSERTION differ (a member inserts
@@ -453,14 +477,14 @@ that still binds new work:
   { log, cert }`), verified on every leaf we trust (add, commit, Welcome) and the leaf signature key MUST
   equal the cert's device key. Messages are authored by the ACCOUNT (any of its leaves); media, SFrame
   KIDs, attestation and the transport media map are keyed per `DeviceId`. Account records (log + certs +
-  revocations) ride `KIND_ACCOUNT`=7, broadcast + relay-observed like profiles, and are cached in the
+  revocations) ride `KIND_ACCOUNT`=8, broadcast + relay-observed like profiles, and are cached in the
   engine (`AccountStore`); the cache is the RECEIVE-TIME boundary: a frame whose signing device is not
   Valid under the sender's known record is DROPPED (account records themselves are exempt so a
   revocation can arrive). Revoked leaves are removed by ONE designated member (the lowest-leaf valid
   device of the affected account, else the lowest overall) to keep the single-concurrent-commit
   invariant. Linking (`transport::link` + `runner::link`) is a one-shot PQ-TLS channel authenticated by
   a code secret + a 6-digit confirmation number; it carries the cert, the record, the ROOT (decision D1),
-  the channel list and the HISTORY (D2). `PROTOCOL_VERSION` 7→8. Never trust an identity that did not
+  the channel list and the HISTORY (D2). `PROTOCOL_VERSION` 8→9. Never trust an identity that did not
   come from a verified credential, and never let a device's leaf in without a live cert.
 
 ## The two planes & design records

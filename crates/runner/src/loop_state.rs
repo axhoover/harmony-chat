@@ -146,6 +146,14 @@ pub(crate) struct ScreenSegmentMsg {
 /// backpressure onto capture (it blocks briefly when full) rather than building latency.
 pub(crate) const SCREEN_SEGMENT_BUFFER: usize = 4;
 
+/// Upper bound on the clean-quit goodbye broadcast in the shutdown path. Together
+/// with [`TASKS_SHUTDOWN_TIMEOUT`] and the transport's own bounded teardown, this
+/// keeps a shutdown from ever hanging on an unresponsive peer.
+const GOODBYE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Upper bound on aborting and reaping the detached helper tasks on shutdown.
+const TASKS_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Backoff delays BEFORE each retry of a key-exchange direct dial ([`LoopState::direct_send`]).
 /// The first attempt fires immediately; on failure each entry is the wait before the next try,
 /// so this `[1s, 2s, 4s, 8s]` schedule is FIVE attempts total (1 + 4 retries) over ≈ 15 s.
@@ -396,6 +404,9 @@ pub(crate) struct LoopState {
     /// Per-channel wall-clock ms of the last chat message WE sent there. A message
     /// announces our liveness, so it defers the next periodic heartbeat.
     pub(crate) last_self_msg_ms: HashMap<ChannelId, u64>,
+    /// Per-channel wall-clock ms of the last typing beat WE sent there (the throttle
+    /// anchor for [`Command::Typing`]; see [`should_send_typing`]).
+    pub(crate) last_typing_ms: HashMap<ChannelId, u64>,
     /// `now_ms` of the last blob GC keep-set push to the transport (throttle anchor).
     pub(crate) last_protect_refresh_ms: u64,
     /// Channels with an ACTIVE local media call (set by [`Self::do_start_call`], cleared
@@ -622,6 +633,25 @@ pub(crate) fn speaking_accounts(
     out
 }
 
+/// Pure decision for whether a keystroke on a channel should send a typing beat:
+/// yes when we have never beaten there, when at least `interval_ms` passed since the
+/// last beat, or when we sent a message after it (receivers clear the indicator on
+/// that message, so the next draft must announce itself again at once).
+pub(crate) fn should_send_typing(
+    last_typing_ms: Option<u64>,
+    last_message_ms: Option<u64>,
+    now_ms: u64,
+    interval_ms: u64,
+) -> bool {
+    match last_typing_ms {
+        None => true,
+        Some(last) => {
+            now_ms.saturating_sub(last) >= interval_ms
+                || last_message_ms.is_some_and(|sent| sent >= last)
+        }
+    }
+}
+
 /// Translate inbound SCREEN-track [`EngineEvent::MediaFrame`]s into the GUI-facing
 /// [`EngineEvent::ScreenFrame`] (milestone screen-share), passing every other event
 /// through unchanged. Consuming the vec by value lets the (potentially ~MB) fMP4 `payload`
@@ -781,14 +811,30 @@ pub(crate) async fn run_loop<S: RunnerStore>(
     // Best-effort goodbye: tell every channel we are going offline BEFORE we tear
     // the transport down, so peers flip our dot immediately instead of waiting for
     // the staleness sweep.
-    state.broadcast_goodbye(&mut engine).await;
+    // BOUNDED: a gossip send queue backed up behind a stalled peer must not keep us
+    // from exiting; the goodbye is only a hint (peers fall back to the staleness sweep).
+    if tokio::time::timeout(GOODBYE_TIMEOUT, state.broadcast_goodbye(&mut engine))
+        .await
+        .is_err()
+    {
+        tracing::warn!(timeout = ?GOODBYE_TIMEOUT, "goodbye broadcast timed out on shutdown");
+    }
     // CLEAN SHUTDOWN nonce-safety: persist the EXACT current send counter per active
     // channel so a graceful restart resumes with ZERO wasted counters (only a CRASH
     // burns the reserved tail). The exact counter is still `>=` every used value (it is
     // the next-to-emit), so it is a safe reservation.
     state.persist_media_counters_on_shutdown(&mut engine);
     // Clean teardown: abort detached helpers, then close the transport.
-    state.tasks.shutdown().await;
+    // Bounded too: `JoinSet::shutdown` aborts every helper and then awaits each one,
+    // so a helper parked in non-cancellable work would otherwise hold the exit. Past
+    // the deadline the set is dropped, which aborts whatever is left.
+    if tokio::time::timeout(TASKS_SHUTDOWN_TIMEOUT, state.tasks.shutdown())
+        .await
+        .is_err()
+    {
+        tracing::warn!(timeout = ?TASKS_SHUTDOWN_TIMEOUT, "helper tasks did not stop in time");
+    }
+    // The transport bounds its own teardown (router, then endpoint close).
     state.transport.shutdown().await;
 }
 
@@ -900,6 +946,53 @@ impl LoopState {
                     Err(e) => Err(RunnerError::Engine(e)),
                 };
                 let _ = reply.send(result);
+            }
+            Command::EditMessage {
+                channel,
+                target,
+                text,
+                mentions,
+                reply,
+            } => {
+                let result = match engine.send_edit(&channel, target, &text, mentions, now_ms()) {
+                    Ok(step) => {
+                        self.drain(step).await;
+                        Ok(())
+                    }
+                    Err(e) => Err(RunnerError::Engine(e)),
+                };
+                let _ = reply.send(result);
+            }
+            Command::DeleteForEveryone {
+                channel,
+                target,
+                reply,
+            } => {
+                let result = match engine.send_delete(&channel, target, now_ms()) {
+                    Ok(step) => {
+                        self.drain(step).await;
+                        Ok(())
+                    }
+                    Err(e) => Err(RunnerError::Engine(e)),
+                };
+                let _ = reply.send(result);
+            }
+            Command::Typing { channel } => {
+                let now = now_ms();
+                if should_send_typing(
+                    self.last_typing_ms.get(&channel).copied(),
+                    self.last_self_msg_ms.get(&channel).copied(),
+                    now,
+                    crate::TYPING_BEAT_INTERVAL_MS,
+                ) {
+                    match engine.send_typing(&channel, now) {
+                        Ok(step) => {
+                            self.last_typing_ms.insert(channel, now);
+                            self.drain(step).await;
+                        }
+                        Err(e) => tracing::debug!("typing beat failed: {e}"),
+                    }
+                }
             }
             Command::AddCustomEmoji {
                 channel,
@@ -1463,7 +1556,8 @@ impl LoopState {
                 let step = engine.on_avatar_fetched(hash, &bytes);
                 self.drain(step).await;
                 // The freshly-fetched avatar is referenced (a cached profile); keep it.
-                self.refresh_protected_blobs(engine);
+                // Just this hash: a full recompute decodes the whole message log.
+                self.transport.protect_blob(hash);
             }
             Internal::AvatarFetchFailed { hash, reason } => {
                 let step = engine.on_avatar_fetch_failed(hash, reason);
@@ -1481,10 +1575,11 @@ impl LoopState {
                 }]);
             }
             Internal::FileFetched { hash } => {
+                // Protect the freshly-fetched file before the next GC could sweep it.
+                // Just this hash: a full recompute decodes the whole message log.
+                self.transport.protect_blob(hash);
                 let step = engine.on_file_fetched(hash);
                 self.drain(step).await;
-                // Protect the freshly-fetched file before the next GC could sweep it.
-                self.refresh_protected_blobs(engine);
             }
             Internal::FileFetchFailed { hash, reason } => {
                 let step = engine.on_file_fetch_failed(hash, reason);
@@ -1994,6 +2089,9 @@ impl LoopState {
         harmony_core_types::validate_custom_emoji(&name, &provisional)
             .map_err(|e| RunnerError::Engine(harmony_engine::EngineError::CustomEmoji(e)))?;
         let hash = self.transport.serve_blob(file.bytes).await?;
+        // Protect the just-served image before the next GC could sweep it (the
+        // periodic full refresh drops it again if the send never lands).
+        self.transport.protect_blob(hash);
         let image = FileRef {
             hash,
             size,
@@ -2004,8 +2102,6 @@ impl LoopState {
             .send_custom_emoji(&channel, &name, image, ReactionOp::Add, now_ms())
             .map_err(RunnerError::Engine)?;
         self.drain(step).await;
-        // Protect the just-served image before the next GC could sweep it.
-        self.refresh_protected_blobs(engine);
         Ok(())
     }
 
@@ -2030,6 +2126,9 @@ impl LoopState {
         let mime = mime_for_name(&file.name);
         // Serve (and pin) the bytes; the engine only ever sees the resulting ref.
         let hash = self.transport.serve_blob(file.bytes).await?;
+        // Protect the just-served blob before the next GC could sweep it (the
+        // periodic full refresh drops it again if the send never lands).
+        self.transport.protect_blob(hash);
         let file_ref = FileRef {
             hash,
             size,
@@ -2042,8 +2141,6 @@ impl LoopState {
                 // A sent file announces our liveness too (defers the next beat).
                 self.last_self_msg_ms.insert(channel.clone(), now);
                 self.drain(step).await;
-                // Protect the just-served blob before the next GC could sweep it.
-                self.refresh_protected_blobs(engine);
                 Ok(())
             }
             Err(e) => Err(RunnerError::Engine(e)),
@@ -4189,6 +4286,23 @@ mod tests {
         assert_eq!(media_restore_action(Some(0)), MediaRestore::ResumeAt(0));
         // No reservation (legacy DB / never sent this epoch) -> the epoch-advance fallback.
         assert_eq!(media_restore_action(None), MediaRestore::GateRekey);
+    }
+
+    /// The typing-beat throttle: first keystroke beats, repeats wait for the
+    /// interval, and a sent message re-arms it.
+    #[test]
+    fn should_send_typing_throttles_but_rearms_after_a_message() {
+        // First keystroke on a channel always beats.
+        assert!(should_send_typing(None, None, 1_000, 4_000));
+        // Within the interval: no beat.
+        assert!(!should_send_typing(Some(1_000), None, 4_999, 4_000));
+        assert!(!should_send_typing(Some(1_000), Some(500), 4_999, 4_000));
+        // At the interval: beat again.
+        assert!(should_send_typing(Some(1_000), None, 5_000, 4_000));
+        // We sent a message after the last beat: the next keystroke beats at once.
+        assert!(should_send_typing(Some(1_000), Some(2_000), 2_100, 4_000));
+        // A backwards clock never panics and simply waits.
+        assert!(!should_send_typing(Some(9_000), None, 1_000, 4_000));
     }
 
     /// The Compat-M3 version-beat throttle: `force` always sends (a (re)connect);

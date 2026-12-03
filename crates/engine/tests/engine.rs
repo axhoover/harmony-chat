@@ -4942,3 +4942,212 @@ fn restart_mid_add_keeps_the_welcome_route() {
         .expect("b joins with the revived welcome");
     assert_eq!(b.engine.epoch(&ch), a.engine.epoch(&ch));
 }
+
+// === Message edit / delete-for-everyone / typing ===
+
+/// The newest logged message in `node`'s history for `ch`.
+fn last_logged(node: &Node, ch: &ChannelId) -> Message {
+    node.engine
+        .history(ch)
+        .expect("history")
+        .last()
+        .cloned()
+        .expect("a logged message")
+}
+
+/// An edit rides the framed path to the peer intact, and a delete-for-everyone
+/// erases the target AND its edits from both logs while the delete itself stays
+/// logged (so a later redelivery of the target can still be hidden).
+#[test]
+fn edit_then_delete_for_everyone_reaches_the_peer_and_erases_the_target() {
+    let ch = channel();
+    let mut a = node("alice");
+    let mut b = node("bob");
+    found_and_add(&mut a, &mut b, &ch, 1_000);
+
+    let sent = a.engine.send_text(&ch, "helo", 5_000).expect("send");
+    deliver_all(&sent, &mut b, &a.id, 5_000);
+    let target = last_logged(&a, &ch).id;
+
+    let edit = a
+        .engine
+        .send_edit(&ch, target.clone(), "hello @bob", vec![b.id.clone()], 6_000)
+        .expect("edit");
+    let got = deliver_all(&edit, &mut b, &a.id, 6_000);
+    let received = got
+        .events
+        .iter()
+        .find_map(|e| match e {
+            EngineEvent::MessageReceived(m) => Some(m.clone()),
+            _ => None,
+        })
+        .expect("the edit is delivered");
+    assert_eq!(received.author, a.id);
+    assert!(matches!(
+        &received.content,
+        Content::Edit { target: t, text, mentions }
+            if *t == target && text == "hello @bob" && mentions == &vec![b.id.clone()]
+    ));
+    let edit_id = received.id.clone();
+
+    let delete = a
+        .engine
+        .send_delete(&ch, target.clone(), 7_000)
+        .expect("delete");
+    assert_eq!(
+        deleted_ids(&delete),
+        vec![target.clone(), edit_id.clone()],
+        "the sender erases the target and its edit at once"
+    );
+    let got = deliver_all(&delete, &mut b, &a.id, 7_000);
+    assert_eq!(deleted_ids(&got), vec![target.clone(), edit_id]);
+
+    for node in [&a, &b] {
+        let history = node.engine.history(&ch).expect("history");
+        assert_eq!(history.len(), 1, "only the delete itself stays logged");
+        assert!(matches!(&history[0].content, Content::Delete { target: t } if *t == target));
+    }
+}
+
+/// Edit and delete are refused for a message we did not write, for a missing
+/// message, and (for edit) for a file, all before anything is sent.
+#[test]
+fn edit_and_delete_are_refused_for_foreign_missing_or_file_messages() {
+    let ch = channel();
+    let mut a = node("alice");
+    let mut b = node("bob");
+    found_and_add(&mut a, &mut b, &ch, 1_000);
+
+    let sent = a.engine.send_text(&ch, "mine", 5_000).expect("send");
+    deliver_all(&sent, &mut b, &a.id, 5_000);
+    let alices = last_logged(&b, &ch).id;
+
+    let refused =
+        |r: Result<EngineStep, EngineError>| matches!(r, Err(EngineError::NotRevisable { .. }));
+    assert!(refused(b.engine.send_edit(
+        &ch,
+        alices.clone(),
+        "x",
+        vec![],
+        6_000
+    )));
+    assert!(refused(b.engine.send_delete(&ch, alices.clone(), 6_000)));
+    let missing = MessageId([7u8; 32]);
+    assert!(refused(a.engine.send_edit(
+        &ch,
+        missing.clone(),
+        "x",
+        vec![],
+        6_000
+    )));
+    assert!(refused(a.engine.send_delete(&ch, missing, 6_000)));
+
+    let file = FileRef {
+        hash: [9u8; 32],
+        size: 3,
+        name: "a.txt".to_string(),
+        mime: "text/plain".to_string(),
+    };
+    a.engine
+        .send_file(&ch, file, None, 6_500)
+        .expect("send file");
+    let file_id = last_logged(&a, &ch).id;
+    assert!(refused(a.engine.send_edit(
+        &ch,
+        file_id.clone(),
+        "x",
+        vec![],
+        7_000
+    )));
+    // A file can still be deleted.
+    a.engine
+        .send_delete(&ch, file_id, 7_000)
+        .expect("delete file");
+    // Nothing refused reached B's log.
+    assert_eq!(b.engine.history(&ch).expect("history").len(), 1);
+}
+
+/// A member cannot erase someone ELSE's message by sending a delete for it: the
+/// delete is logged (the app ignores it, since the authors differ) but the target
+/// stays in the log.
+#[test]
+fn a_delete_for_someone_elses_message_erases_nothing() {
+    let ch = channel();
+    let mut a = node("alice");
+    let mut b = node("bob");
+    found_and_add(&mut a, &mut b, &ch, 1_000);
+
+    let sent = b.engine.send_text(&ch, "bob's", 5_000).expect("send");
+    deliver_all(&sent, &mut a, &b.id, 5_000);
+    let bobs = last_logged(&b, &ch).id;
+
+    // A crafts a correctly addressed delete of B's message, authored by A.
+    let content = Content::Delete {
+        target: bobs.clone(),
+    };
+    let logical = 50;
+    let forged = Message {
+        id: Engine::<MemoryStore>::message_id_for_test(&a.id, &ch, logical, &content).expect("id"),
+        channel: ch.clone(),
+        author: a.id.clone(),
+        time: harmony_core_types::SendTime {
+            logical,
+            wall_clock_ms: 6_000,
+        },
+        content,
+        lifetime_ms: None,
+    };
+    let frame = a
+        .engine
+        .encrypt_payload_for_test(&ch, &AppPayload::Chat(forged))
+        .expect("encrypt");
+    let got = deliver_all(&one(frame), &mut b, &a.id, 6_000);
+    assert!(deleted_ids(&got).is_empty(), "nothing is erased");
+    assert!(
+        b.engine.message(&ch, &bobs).expect("lookup").is_some(),
+        "B's message survives"
+    );
+}
+
+/// An edit of a disappearing message expires when the message does, never later.
+#[test]
+fn an_edit_inherits_the_targets_remaining_lifetime() {
+    let ch = channel();
+    let mut a = node("alice");
+    let mut b = node("bob");
+    found_and_add(&mut a, &mut b, &ch, 1_000);
+
+    a.engine
+        .send_text_with_lifetime(&ch, "brief", Some(10_000), 5_000)
+        .expect("send");
+    let target = last_logged(&a, &ch);
+    a.engine
+        .send_edit(&ch, target.id.clone(), "briefer", vec![], 8_000)
+        .expect("edit");
+    let edit = last_logged(&a, &ch);
+    assert_eq!(edit.expires_at(), target.expires_at());
+    // Once the target has expired it can no longer be edited.
+    assert!(matches!(
+        a.engine.send_edit(&ch, target.id, "late", vec![], 15_000),
+        Err(EngineError::NotRevisable { .. })
+    ));
+}
+
+/// A typing beat reaches the peer as a `Typing` event and, like every ephemeral
+/// beat, is never logged.
+#[test]
+fn typing_beat_is_surfaced_and_not_logged() {
+    let ch = channel();
+    let mut a = node("alice");
+    let mut b = node("bob");
+    found_and_add(&mut a, &mut b, &ch, 1_000);
+
+    let beat = a.engine.send_typing(&ch, 5_000).expect("typing");
+    let got = deliver_all(&beat, &mut b, &a.id, 5_000);
+    assert!(got.events.iter().any(|e| matches!(
+        e,
+        EngineEvent::Typing { channel: c, identity } if *c == ch && *identity == a.id
+    )));
+    assert!(a.engine.history(&ch).expect("history").is_empty());
+    assert!(b.engine.history(&ch).expect("history").is_empty());
+}

@@ -55,6 +55,15 @@ impl MessageLog for MemoryStore {
             .collect())
     }
 
+    fn max_logical(&self, channel: &ChannelId) -> Result<Option<u64>, StoreError> {
+        let (lo, hi) = channel_bounds(&channel.0);
+        Ok(self
+            .messages
+            .range(lo..=hi)
+            .next_back()
+            .map(|(_, message)| message.time.logical))
+    }
+
     fn get(&self, channel: &ChannelId, message: &MessageId) -> Result<Option<Message>, StoreError> {
         let (lo, hi) = channel_bounds(&channel.0);
         Ok(self
