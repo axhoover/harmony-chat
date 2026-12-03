@@ -368,3 +368,71 @@ fn determinism_repeated_runs_are_identical() {
     assert_eq!(survivors(), vec![2, 3, 4, 5]);
     assert_eq!(survivors(), survivors());
 }
+
+// --- DEFERRED.md #102: bounded per-epoch protector state ---
+
+/// An epoch the provider EVICTED can never be re-provisioned (its send counter may
+/// already have been pruned, so re-keying it would restart CTR at 0): both the
+/// window cap and the rollover rule raise the floor.
+#[test]
+fn evicted_epochs_cannot_be_reprovisioned() {
+    let mut provider = MlsBaseKeyProvider::new(GCM_128, 2); // window = 4
+    for epoch in 0u64..6 {
+        provider
+            .insert_epoch(epoch, Zeroizing::new(vec![epoch as u8; 16]))
+            .unwrap();
+    }
+    // 0 and 1 were evicted by the cap.
+    for epoch in [0u64, 1] {
+        assert!(matches!(
+            provider.insert_epoch(epoch, Zeroizing::new(vec![epoch as u8; 16])),
+            Err(MediaKeysError::EpochEvicted)
+        ));
+    }
+    // A cached epoch still accepts an identical re-insert, and a new one inserts.
+    provider
+        .insert_epoch(5, Zeroizing::new(vec![5u8; 16]))
+        .unwrap();
+    provider
+        .insert_epoch(9, Zeroizing::new(vec![9u8; 16]))
+        .unwrap();
+    // 9 rolled over 5 (same low bits) and the cap evicted the rest below 6: every
+    // epoch below the newest evicted one + 1 is now refused, cached or not.
+    assert!(matches!(
+        provider.insert_epoch(5, Zeroizing::new(vec![5u8; 16])),
+        Err(MediaKeysError::EpochEvicted)
+    ));
+}
+
+/// Over many epoch advances the protector's per-(epoch, kid) send counters and
+/// replay windows stay bounded by the provider's window once pruned, an evicted
+/// epoch can no longer seal (so its pruned counter never restarts at 0), and the
+/// current epoch keeps working.
+#[test]
+fn protector_state_stays_bounded_across_many_epochs() {
+    let e_bits = 2u32; // window = 4
+    let mut protector = SframeProtector::new(GCM_128, MlsBaseKeyProvider::new(GCM_128, e_bits));
+    let mut last_kid = Kid(0);
+    for epoch in 0u64..40 {
+        protector
+            .provider_mut()
+            .insert_epoch(epoch, Zeroizing::new(vec![epoch as u8; 16]))
+            .unwrap();
+        protector.prune_unkeyed();
+        let kid = mls_kid(1, epoch, 0, 4, e_bits).unwrap();
+        let ct = protector.protect(epoch, kid, b"frame").unwrap();
+        assert_eq!(protector.unprotect(epoch, kid, &ct).unwrap(), b"frame");
+        let (ctrs, windows) = protector.tracked_pairs();
+        assert!(
+            ctrs <= 4 && windows <= 4,
+            "epoch {epoch}: {ctrs} / {windows}"
+        );
+        last_kid = kid;
+    }
+    let old_kid = mls_kid(1, 10, 0, 4, e_bits).unwrap();
+    assert!(
+        protector.protect(10, old_kid, b"stale").is_err(),
+        "an evicted epoch cannot seal"
+    );
+    assert!(protector.protect(39, last_kid, b"current").is_ok());
+}

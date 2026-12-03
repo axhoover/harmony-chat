@@ -893,16 +893,17 @@ classify as chat for unread + mentions and can themselves be reacted to.
      handshakes and/or a tighter prod timeout. (The per-handshake timeout is the contained mitigation; the
      count cap is the further hardening.)
 
-102. **SFrame per-epoch protector maps are not reclaimed (slow leak — sweep audit #4 Low-3).** The send
-     counter map (`enc_ctr`) and receive anti-replay windows (`recv_windows`) in
-     `media-sframe/src/protector.rs`, plus the base-key map in `media-keys`' `MlsBaseKeyProvider`, grow by
-     one entry per `(epoch, kid)` and are never pruned — a slow leak over a long-lived channel with many
-     epoch advances (membership changes / self-updates), not per-frame. DEFERRED from the #5a lows batch
-     because the clean fix crosses the one-way `media-keys`→`media-sframe` bridge (a `prune_below(epoch)`
-     on the provider + protector, called on epoch advance, keeping a bounded recent-epoch window). Safe to
-     prune superseded epochs: the engine refuses to send under a superseded epoch (nonce-safety passive
-     half) and a revived epoch gets a fresh `base_key`, so a pruned old-epoch counter is never needed
-     again; keep a generous window so late-but-valid reordered frames still find their replay window.
+102. **DONE (bounded SFrame per-epoch state).** The protector's send counters (`enc_ctr`) and receive
+     replay windows (`recv_windows`) grew by one entry per `(epoch, kid)` forever. Now, after every epoch
+     insert, the engine calls `SframeProtector::prune_unkeyed`, which drops each pair whose base key the
+     provider no longer holds, so both maps are bounded by `MlsBaseKeyProvider`'s existing `2^E`-epoch
+     window (256 by default; that window already bounded the base keys). The one-way bridge is unchanged:
+     the protector asks its generic `BaseKeyProvider`, it never names `media-keys`. Nonce-safe: `seal`
+     looks up the key before taking a counter, so a pruned pair can never seal again, and the provider now
+     refuses to re-provision an epoch at or below one it evicted (`MediaKeysError::EpochEvicted`), so a
+     pruned counter can never restart at 0 under a used key. Residual: the DURABLE reserve-ahead table
+     (`MediaCounterStore`, one row per `(channel, epoch, kid)` that sent media) is still never pruned; it
+     grows only on epochs where we actually sent media, and can be pruned the same way later.
 
 103. **DONE (byte-bounded catch-up).** `Relay::handle_request` was frame-capped (8192) but not
      byte-bounded, so a window past the carrier's size (≈4 KiB gossip, 1 MiB direct) could never
