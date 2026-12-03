@@ -2,7 +2,9 @@
 //! deterministic core here — this exercises the live transport over loopback.
 
 use super::*;
-use crate::protocols::frame_message;
+use crate::protocols::{
+    frame_message, MAX_CONCURRENT_MEDIA_HANDSHAKES, MEDIA_HANDSHAKE_BUSY, MEDIA_HANDSHAKE_TIMEOUT,
+};
 use harmony_attestation::{Attestation, AttestationSigner, CHALLENGE_LEN};
 use harmony_core_types::IdentityId;
 use std::sync::Arc;
@@ -990,7 +992,7 @@ async fn media_subscribe_is_single_consumer() -> Result<(), Box<dyn std::error::
 ///     challenge — a slow-loris. Before the timeout wrapper the server's accept task
 ///     would block on the framed read forever; now it must close the connection well
 ///     under the generous `TEST_TIMEOUT` (the in-crate `MEDIA_HANDSHAKE_TIMEOUT` is
-///     300 ms). We observe the close from the client side.
+///     1 s). We observe the close from the client side.
 #[tokio::test]
 async fn media_stalled_handshake_is_reaped_not_parked() -> Result<(), Box<dyn std::error::Error>> {
     // Leading `::iroh` reaches the EXTERNAL crate (the in-crate `mod iroh` is glob-
@@ -1026,6 +1028,80 @@ async fn media_stalled_handshake_is_reaped_not_parked() -> Result<(), Box<dyn st
         closed.is_ok(),
         "server must reap a stalled handshake and close the connection, \
          not park the accept task forever"
+    );
+    Ok(())
+}
+
+/// 13. Anti-DoS (DEFERRED.md #101): concurrent UNATTESTED media handshakes are
+///     CAPPED. With every slot held by a stalled (slow-loris) connection, the next
+///     connection is refused at once with the capacity close reason instead of
+///     parking another accept task; once the stalled ones are reaped by the
+///     handshake timeout, their slots come back and a new connection is admitted
+///     (it then gets reaped for stalling too, proving it reached the handshake).
+#[tokio::test]
+async fn media_unattested_handshakes_are_capped() -> Result<(), Box<dyn std::error::Error>> {
+    use ::iroh::endpoint::{presets, ConnectionError};
+    use ::iroh::{Endpoint, RelayMode, SecretKey};
+    use std::net::Ipv4Addr;
+
+    let server = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
+    let server_addr = server.local_peer_addr().to_endpoint_addr()?;
+    let attacker = Endpoint::builder(presets::Minimal)
+        .secret_key(SecretKey::generate())
+        .relay_mode(RelayMode::Disabled)
+        .clear_ip_transports()
+        .bind_addr((Ipv4Addr::LOCALHOST, 0))?
+        .bind()
+        .await?;
+
+    // Open a stalled handshake: connect on MEDIA_ALPN and never open the control
+    // stream, so the server's handshake waits (in `accept_bi`) until its timeout.
+    async fn stall(
+        attacker: &Endpoint,
+        addr: ::iroh::EndpointAddr,
+    ) -> Result<::iroh::endpoint::Connection, Box<dyn std::error::Error>> {
+        Ok(attacker.connect(addr, MEDIA_ALPN).await?)
+    }
+    fn close_reason(err: &ConnectionError) -> Option<Vec<u8>> {
+        match err {
+            ConnectionError::ApplicationClosed(close) => Some(close.reason.to_vec()),
+            _ => None,
+        }
+    }
+
+    let mut held = Vec::new();
+    for _ in 0..MAX_CONCURRENT_MEDIA_HANDSHAKES {
+        held.push(stall(&attacker, server_addr.clone()).await?);
+    }
+    // Let the server's accept handlers take their slots (connect returns at the
+    // QUIC level, slightly before the router runs the handler). Well inside the
+    // 1 s test handshake timeout, so the held slots are not reaped yet.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let refused = stall(&attacker, server_addr.clone()).await?;
+    let err = timeout(MEDIA_HANDSHAKE_TIMEOUT / 3, refused.closed())
+        .await
+        .map_err(|_| "an over-cap handshake must be refused at once, not parked")?;
+    assert_eq!(
+        close_reason(&err).as_deref(),
+        Some(MEDIA_HANDSHAKE_BUSY),
+        "refused for capacity, not reaped by the timeout"
+    );
+
+    // The held ones are reaped by the handshake timeout, releasing their slots.
+    for conn in &held {
+        let err = timeout(TEST_TIMEOUT, conn.closed()).await?;
+        assert_eq!(
+            close_reason(&err).as_deref(),
+            Some(&b"attestation timed out"[..])
+        );
+    }
+    let admitted = stall(&attacker, server_addr).await?;
+    let err = timeout(TEST_TIMEOUT, admitted.closed()).await?;
+    assert_eq!(
+        close_reason(&err).as_deref(),
+        Some(&b"attestation timed out"[..]),
+        "a slot freed by the reaper admits the next handshake"
     );
     Ok(())
 }
