@@ -169,11 +169,16 @@ pub(crate) const MAX_HANDSHAKE_MSG_BYTES: usize = harmony_attestation::MAX_ARTIF
 mod config;
 mod error;
 mod iroh;
+mod link;
 mod protocols;
 
 pub use config::{IncomingFrame, NetMode, PeerAddr, Transport};
 pub use error::TransportError;
 pub use iroh::IrohTransport;
+pub use link::{
+    dial as dial_link, LinkCode, LinkListener, LinkSession, LINK_ALPN, LINK_CODE_TTL,
+    MAX_LINK_MESSAGE_BYTES,
+};
 pub use protocols::{DirectFrame, DynSigner, MediaInbound};
 
 /// A channel's 32-byte random **topic key** (DEFERRED.md #105).

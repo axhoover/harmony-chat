@@ -184,30 +184,7 @@ impl IrohTransport {
             None => SecretKey::generate(),
         };
 
-        let endpoint = match mode {
-            // Loopback only, relays off, no discovery. `clear_ip_transports`
-            // drops the builder's default `0.0.0.0` + `[::]` unspecified sockets
-            // so the ONLY bound socket is loopback — nothing touches the network.
-            NetMode::Local => Endpoint::builder(presets::Minimal)
-                .secret_key(secret_key)
-                .relay_mode(RelayMode::Disabled)
-                .clear_ip_transports()
-                .bind_addr((Ipv4Addr::LOCALHOST, 0))
-                .map_err(|e| TransportError::Bind(Box::new(e)))?
-                .bind()
-                .await
-                .map_err(|e| TransportError::Bind(Box::new(e)))?,
-            // `presets::N0` already binds all interfaces, enables the n0 public
-            // relays (`default_relay_mode`), and wires DNS/pkarr address lookup
-            // for dial-by-EndpointId. We add mDNS so same-LAN peers also find
-            // each other directly.
-            NetMode::Internet => Endpoint::builder(presets::N0)
-                .secret_key(secret_key)
-                .address_lookup(MdnsAddressLookup::builder())
-                .bind()
-                .await
-                .map_err(|e| TransportError::Bind(Box::new(e)))?,
-        };
+        let endpoint = bind_endpoint(mode, secret_key, Vec::new()).await?;
 
         // Register a manual address book on the endpoint and keep a handle so
         // join_channel can teach it about bootstrap peers later. This is the
@@ -335,24 +312,7 @@ impl IrohTransport {
     /// net-report runs). The home-relay url is included when one exists, so even
     /// before direct addresses are known the peer is reachable via relay.
     pub fn local_peer_addr(&self) -> PeerAddr {
-        let endpoint_addr = self.endpoint.addr();
-        let mut direct_addrs: Vec<SocketAddr> = self
-            .endpoint
-            .bound_sockets()
-            .into_iter()
-            .filter(|socket| !socket.ip().is_unspecified())
-            .collect();
-        for addr in endpoint_addr.ip_addrs() {
-            if !direct_addrs.contains(addr) {
-                direct_addrs.push(*addr);
-            }
-        }
-        let relay_url = endpoint_addr.relay_urls().next().map(|url| url.to_string());
-        PeerAddr {
-            endpoint_pubkey: *self.endpoint.id().as_bytes(),
-            direct_addrs,
-            relay_url,
-        }
+        endpoint_peer_addr(&self.endpoint)
     }
 
     /// Join a channel's gossip topic, seeding the swarm with `bootstrap_peers`.
@@ -1069,5 +1029,64 @@ impl Transport for IrohTransport {
                 receiver
             }
         }
+    }
+}
+
+/// Build and bind an iroh endpoint for `mode` (see [`IrohTransport::spawn`] for
+/// what each mode means). `alpns` is set on the endpoint directly; the main
+/// transport passes none (its [`Router`] registers its protocols), the one-shot
+/// device-link endpoint passes [`crate::LINK_ALPN`].
+pub(crate) async fn bind_endpoint(
+    mode: NetMode,
+    secret_key: SecretKey,
+    alpns: Vec<Vec<u8>>,
+) -> Result<Endpoint, TransportError> {
+    let endpoint = match mode {
+        // Loopback only, relays off, no discovery. `clear_ip_transports`
+        // drops the builder's default `0.0.0.0` + `[::]` unspecified sockets
+        // so the ONLY bound socket is loopback — nothing touches the network.
+        NetMode::Local => Endpoint::builder(presets::Minimal)
+            .secret_key(secret_key)
+            .alpns(alpns)
+            .relay_mode(RelayMode::Disabled)
+            .clear_ip_transports()
+            .bind_addr((Ipv4Addr::LOCALHOST, 0))
+            .map_err(|e| TransportError::Bind(Box::new(e)))?
+            .bind()
+            .await
+            .map_err(|e| TransportError::Bind(Box::new(e)))?,
+        // `presets::N0` already binds all interfaces, enables the n0 public
+        // relays (`default_relay_mode`), and wires DNS/pkarr address lookup
+        // for dial-by-EndpointId. We add mDNS so same-LAN peers also find
+        // each other directly.
+        NetMode::Internet => Endpoint::builder(presets::N0)
+            .secret_key(secret_key)
+            .alpns(alpns)
+            .address_lookup(MdnsAddressLookup::builder())
+            .bind()
+            .await
+            .map_err(|e| TransportError::Bind(Box::new(e)))?,
+    };
+    Ok(endpoint)
+}
+
+/// This endpoint's dialable address (see [`IrohTransport::local_peer_addr`]).
+pub(crate) fn endpoint_peer_addr(endpoint: &Endpoint) -> PeerAddr {
+    let endpoint_addr = endpoint.addr();
+    let mut direct_addrs: Vec<SocketAddr> = endpoint
+        .bound_sockets()
+        .into_iter()
+        .filter(|socket| !socket.ip().is_unspecified())
+        .collect();
+    for addr in endpoint_addr.ip_addrs() {
+        if !direct_addrs.contains(addr) {
+            direct_addrs.push(*addr);
+        }
+    }
+    let relay_url = endpoint_addr.relay_urls().next().map(|url| url.to_string());
+    PeerAddr {
+        endpoint_pubkey: *endpoint.id().as_bytes(),
+        direct_addrs,
+        relay_url,
     }
 }

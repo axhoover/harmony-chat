@@ -688,12 +688,12 @@ async fn media_attested_round_trip() -> Result<(), Box<dyn std::error::Error>> {
     let bob_id = signer_device(2);
 
     let mut bob_media = bob.subscribe_media();
-    timeout(TEST_TIMEOUT, alice.connect_media(&bob_addr, bob_id.clone())).await??;
+    timeout(TEST_TIMEOUT, alice.connect_media(&bob_addr, bob_id)).await??;
 
     let payload = b"opaque-sframe-ciphertext".to_vec();
     timeout(
         TEST_TIMEOUT,
-        alice.send_media_frame(bob_id.clone(), payload.clone()),
+        alice.send_media_frame(bob_id, payload.clone()),
     )
     .await??;
 
@@ -725,7 +725,7 @@ async fn media_rtt_some_when_connected_none_otherwise() -> Result<(), Box<dyn st
         "no media connection yet -> no RTT"
     );
 
-    timeout(TEST_TIMEOUT, alice.connect_media(&bob_addr, bob_id.clone())).await??;
+    timeout(TEST_TIMEOUT, alice.connect_media(&bob_addr, bob_id)).await??;
 
     assert!(
         alice.media_rtt(&bob_id).is_some(),
@@ -751,7 +751,7 @@ async fn media_multi_frame_and_large_frame_intact() -> Result<(), Box<dyn std::e
     let bob_id = signer_device(2);
 
     let mut bob_media = bob.subscribe_media();
-    timeout(TEST_TIMEOUT, alice.connect_media(&bob_addr, bob_id.clone())).await??;
+    timeout(TEST_TIMEOUT, alice.connect_media(&bob_addr, bob_id)).await??;
 
     let frames: Vec<Vec<u8>> = vec![
         b"frame-a".to_vec(),
@@ -762,7 +762,7 @@ async fn media_multi_frame_and_large_frame_intact() -> Result<(), Box<dyn std::e
     for frame in &frames {
         timeout(
             TEST_TIMEOUT,
-            alice.send_media_frame(bob_id.clone(), frame.clone()),
+            alice.send_media_frame(bob_id, frame.clone()),
         )
         .await??;
     }
@@ -792,7 +792,7 @@ async fn media_identity_mismatch_is_rejected() -> Result<(), Box<dyn std::error:
     let bob_addr = bob.local_peer_addr();
     let wrong = signer_device(3); // not Bob's identity (2)
 
-    let err = timeout(TEST_TIMEOUT, alice.connect_media(&bob_addr, wrong.clone()))
+    let err = timeout(TEST_TIMEOUT, alice.connect_media(&bob_addr, wrong))
         .await?
         .expect_err("a wrong expected identity must be rejected");
     assert!(
@@ -865,21 +865,21 @@ async fn media_bidirectional_attested() -> Result<(), Box<dyn std::error::Error>
     let mut alice_media = alice.subscribe_media();
     let mut bob_media = bob.subscribe_media();
 
-    timeout(TEST_TIMEOUT, alice.connect_media(&bob_addr, bob_id.clone())).await??;
+    timeout(TEST_TIMEOUT, alice.connect_media(&bob_addr, bob_id)).await??;
     timeout(
         TEST_TIMEOUT,
-        bob.connect_media(&alice_addr, alice_id.clone()),
+        bob.connect_media(&alice_addr, alice_id),
     )
     .await??;
 
     timeout(
         TEST_TIMEOUT,
-        alice.send_media_frame(bob_id.clone(), b"a->b".to_vec()),
+        alice.send_media_frame(bob_id, b"a->b".to_vec()),
     )
     .await??;
     timeout(
         TEST_TIMEOUT,
-        bob.send_media_frame(alice_id.clone(), b"b->a".to_vec()),
+        bob.send_media_frame(alice_id, b"b->a".to_vec()),
     )
     .await??;
 
@@ -924,11 +924,11 @@ async fn media_frame_too_large_is_rejected_and_survives() -> Result<(), Box<dyn 
     let bob_id = signer_device(2);
 
     let mut bob_media = bob.subscribe_media();
-    timeout(TEST_TIMEOUT, alice.connect_media(&bob_addr, bob_id.clone())).await??;
+    timeout(TEST_TIMEOUT, alice.connect_media(&bob_addr, bob_id)).await??;
 
     let too_big = vec![0u8; MAX_MEDIA_FRAME_BYTES + 1];
     let err = alice
-        .send_media_frame(bob_id.clone(), too_big)
+        .send_media_frame(bob_id, too_big)
         .await
         .expect_err("an over-cap frame must be rejected");
     assert!(
@@ -956,15 +956,15 @@ async fn media_disconnect_forgets_connection() -> Result<(), Box<dyn std::error:
     let bob_id = signer_device(2);
 
     let mut bob_media = bob.subscribe_media();
-    timeout(TEST_TIMEOUT, alice.connect_media(&bob_addr, bob_id.clone())).await??;
+    timeout(TEST_TIMEOUT, alice.connect_media(&bob_addr, bob_id)).await??;
     timeout(
         TEST_TIMEOUT,
-        alice.send_media_frame(bob_id.clone(), b"pre-disconnect".to_vec()),
+        alice.send_media_frame(bob_id, b"pre-disconnect".to_vec()),
     )
     .await??;
     let _ = timeout(TEST_TIMEOUT, bob_media.recv()).await?;
 
-    alice.disconnect_media(bob_id.clone()).await;
+    alice.disconnect_media(bob_id).await;
 
     let err = alice
         .send_media_frame(bob_id, b"after".to_vec())
@@ -1015,14 +1015,14 @@ async fn media_in_flight_streams_are_bounded() -> Result<(), Box<dyn std::error:
     let bob_id = signer_device(2);
 
     let mut bob_media = bob.subscribe_media();
-    timeout(TEST_TIMEOUT, alice.connect_media(&bob_addr, bob_id.clone())).await??;
+    timeout(TEST_TIMEOUT, alice.connect_media(&bob_addr, bob_id)).await??;
 
     // Send well past the cap.
     let total = MEDIA_MAX_INFLIGHT_STREAMS + 10;
     for i in 0..total {
         timeout(
             TEST_TIMEOUT,
-            alice.send_media_frame(bob_id.clone(), vec![i as u8; 8]),
+            alice.send_media_frame(bob_id, vec![i as u8; 8]),
         )
         .await??;
     }

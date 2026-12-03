@@ -498,6 +498,12 @@ pub enum RunnerError {
     /// active call, or the H.264/fMP4 encoder failed to initialize.
     #[error("screen share unavailable: {0}")]
     Screen(String),
+    /// Device linking failed (protocol error, cancelled, or a bad grant).
+    #[error("device link failed: {0}")]
+    Link(String),
+    /// The keystore refused (e.g. a grant that does not certify this device).
+    #[error("identity error: {0}")]
+    Identity(#[from] harmony_identity::IdentityError),
 }
 
 // === Display-only view-model (the GUI boundary) ===
@@ -588,6 +594,30 @@ pub(crate) fn mime_for_name(name: &str) -> String {
         _ => "application/octet-stream",
     };
     mime.to_string()
+}
+
+/// What an existing device hands the device it just certified (the linking
+/// flow, docs/identity.md §6.2): the updated account record, the root
+/// (decision D1; `None` when this device holds no root) and the username.
+#[derive(Debug)]
+pub struct DeviceGrant {
+    /// The account record, `AccountRecord::to_bytes`.
+    pub record: Vec<u8>,
+    /// The account's current root.
+    pub root: Option<harmony_identity::RootGrant>,
+    /// The account's username, as this device stores it.
+    pub username: String,
+}
+
+/// This account's devices, for the Settings device list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnDevices {
+    /// This device's public key.
+    pub this_device: [u8; 32],
+    /// Whether this device holds the root (can link and revoke).
+    pub holds_root: bool,
+    /// Every live (certified, unrevoked) device of the account.
+    pub devices: Vec<harmony_account::VerifiedDevice>,
 }
 
 /// The result of [`RunnerHandle::open_peer_profile`]: the cached [`ProfileView`]
@@ -983,6 +1013,21 @@ pub(crate) enum Command {
         channel: ChannelId,
         message: MessageId,
         reply: oneshot::Sender<Result<(), RunnerError>>,
+    },
+    /// Certify another device of our account (linking) and announce the record.
+    CertifyDevice {
+        device_key: [u8; 32],
+        label: String,
+        reply: oneshot::Sender<Result<DeviceGrant, RunnerError>>,
+    },
+    /// Revoke another device of our account and announce the record.
+    RevokeDevice {
+        device_key: [u8; 32],
+        reply: oneshot::Sender<Result<(), RunnerError>>,
+    },
+    /// List this account's devices.
+    Devices {
+        reply: oneshot::Sender<OwnDevices>,
     },
     Shutdown,
 }
@@ -1653,6 +1698,35 @@ impl RunnerHandle {
         .await?
     }
 
+    /// Certify `device_key` as another device of our account (the existing
+    /// device's half of linking) and announce the updated record on every
+    /// channel. Returns what the new device needs to finish its keystore.
+    /// Requires this device to hold the root.
+    pub async fn certify_device(
+        &self,
+        device_key: [u8; 32],
+        label: String,
+    ) -> Result<DeviceGrant, RunnerError> {
+        self.request(|reply| Command::CertifyDevice {
+            device_key,
+            label,
+            reply,
+        })
+        .await?
+    }
+
+    /// Revoke another device of our account and announce it. Peers drop that
+    /// device's frames once they see the record; its MLS leaves are then removed.
+    pub async fn revoke_device(&self, device_key: [u8; 32]) -> Result<(), RunnerError> {
+        self.request(|reply| Command::RevokeDevice { device_key, reply })
+            .await?
+    }
+
+    /// This account's live devices.
+    pub async fn devices(&self) -> Result<OwnDevices, RunnerError> {
+        self.request(|reply| Command::Devices { reply }).await
+    }
+
     /// Discard a locally-held (failed) message: drop its retained frame and remove
     /// it from the durable log. Emits [`EngineEvent::MessageDeleted`].
     pub async fn delete_message(
@@ -1832,6 +1906,7 @@ impl Runner {
 }
 
 mod catch_up;
+pub mod link;
 mod loop_state;
 pub use crate::catch_up::fresh_relay_instance;
 use crate::loop_state::{run_loop, LoopState};

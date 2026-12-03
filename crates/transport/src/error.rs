@@ -65,6 +65,10 @@ pub enum TransportError {
     /// A media frame exceeded [`MAX_MEDIA_FRAME_BYTES`] and was not sent.
     #[error("media frame too large")]
     MediaFrameTooLarge,
+    /// The device-link channel failed (wrong code, expired code, unreachable
+    /// peer, or a stream error).
+    #[error("device link failed: {0}")]
+    Link(String),
     /// An underlying I/O error.
     #[error("transport io error")]
     Io(#[from] std::io::Error),

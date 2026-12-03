@@ -1177,6 +1177,31 @@ impl LoopState {
             } => {
                 let _ = reply.send(self.do_delete(engine, channel, message).await);
             }
+            Command::CertifyDevice {
+                device_key,
+                label,
+                reply,
+            } => {
+                let _ = reply.send(self.do_certify_device(engine, device_key, &label).await);
+            }
+            Command::RevokeDevice { device_key, reply } => {
+                let result = match engine.revoke_device(device_key, now_ms()) {
+                    Ok(step) => {
+                        self.drain(step).await;
+                        Ok(())
+                    }
+                    Err(e) => Err(RunnerError::Engine(e)),
+                };
+                let _ = reply.send(result);
+            }
+            Command::Devices { reply } => {
+                let keystore = engine.keystore();
+                let _ = reply.send(crate::OwnDevices {
+                    this_device: keystore.device_key(),
+                    holds_root: keystore.holds_root(),
+                    devices: keystore.account().live_devices(),
+                });
+            }
             // Exit is handled by the select loop; never dispatched here.
             Command::Shutdown => {}
         }
@@ -3844,6 +3869,27 @@ impl LoopState {
     /// original send would have made those undecryptable). The resulting outbound
     /// is broadcast + re-confirmed via [`Self::drain`]. A no-op if the message is no
     /// longer in the log.
+    async fn do_certify_device<S: RunnerStore>(
+        &mut self,
+        engine: &mut Engine<S>,
+        device_key: [u8; 32],
+        label: &str,
+    ) -> Result<crate::DeviceGrant, RunnerError> {
+        let step = engine.certify_device(device_key, label, now_ms())?;
+        self.drain(step).await;
+        let keystore = engine.keystore();
+        let record = keystore
+            .account()
+            .to_record()
+            .to_bytes()
+            .map_err(|e| RunnerError::Engine(e.into()))?;
+        Ok(crate::DeviceGrant {
+            record,
+            root: keystore.grant_root(),
+            username: keystore.username().to_string(),
+        })
+    }
+
     async fn do_resend<S: RunnerStore>(
         &mut self,
         engine: &mut Engine<S>,

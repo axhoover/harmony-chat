@@ -3183,6 +3183,7 @@ name = "harmony-runner"
 version = "0.1.1"
 dependencies = [
  "blake3",
+ "harmony-account",
  "harmony-core-types",
  "harmony-engine",
  "harmony-identity",
@@ -3199,6 +3200,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "zeroize",
 ]
 
 [[package]]
