@@ -104,11 +104,15 @@ const RECENT_MESSAGE_MS: u64 = 5 * 60_000;
 /// emoji (DEFERRED.md #90): the framed `CONTENT_KIND_EMOJI` content kind and the nested
 /// `EmojiRef::Custom` reaction variant (which an older peer drops, by the refresh rule) —
 /// then 6 when the SKIPPABLE screen-share start/stop kind `KIND_SCREEN_SHARE`=6 was added
-/// (#85a) — then 7 for message edit/delete (`CONTENT_KIND_EDIT`/`CONTENT_KIND_DELETE`) and
-/// the skippable typing beat (`KIND_TYPING`=7).
+/// (#85a) — then 7 for the post-quantum move (docs/post-quantum.md): the hybrid X-Wing
+/// MLS ciphersuite, the hybrid X25519MLKEM768 TLS group, AES-256-GCM SFrame and a 256 KiB
+/// gossip cap. A hard break: a v6 peer cannot join or read a v7 channel at all (so it
+/// never even sees this beat; the bump records the generation) — then 8 for
+/// message edit/delete (`CONTENT_KIND_EDIT`/`CONTENT_KIND_DELETE`) and the skippable typing beat
+/// (`KIND_TYPING`=7).
 /// It is the monotonic skew signal, NOT the `MessageId` scheme (which stays
 /// content-addressed and unchanged across versions).
-pub const PROTOCOL_VERSION: u32 = 7;
+pub const PROTOCOL_VERSION: u32 = 8;
 
 /// Bounded trust on a peer's ADVERTISED protocol version (mirrors
 /// [`EPOCH_BEHIND_LOOKAHEAD`]). A `VersionBeat` is self-asserted by the (authenticated)

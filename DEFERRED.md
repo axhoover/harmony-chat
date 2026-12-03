@@ -240,19 +240,19 @@ Shift-click skips it) their own messages; members see "X is typing…". Edit/Del
 `Content` (`CONTENT_KIND_EDIT`/`CONTENT_KIND_DELETE`), folded app-side (`revisions.rs`); typing is an
 ephemeral skippable `KIND_TYPING` beat. See CLAUDE.md for the invariants. Limits:
 
-107. **Deletion is best-effort erasure, not a guarantee.** Online members erase the target (and the
+113. **Deletion is best-effort erasure, not a guarantee.** Online members erase the target (and the
      author's edits of it) from their local log when the delete arrives, and late joiners hide it. But
      relay buffers keep replaying the target's CIPHERTEXT until their TTL (it folds away on arrival, and
      the engine does not re-erase a target that lands after its delete — the row stays on disk, hidden),
      an edit that arrives after its target was erased stays as an orphan row, and nothing can recall a
      copy a peer already saved, screenshotted or exported. There is no edit history ("show previous
      versions") and no moderator delete of OTHER members' messages (needs a roles/permissions model).
-108. **An edit box has no autocomplete.** Editing keeps the @-mentions whose `@Name` survives in the
+114. **An edit box has no autocomplete.** Editing keeps the @-mentions whose `@Name` survives in the
      new text but cannot add one (no `@`/`:` menu in the edit box), and an edit never NOTIFIES: the
      mention badge/inbox keep using the original message's mentions. An over-cap edit is refused with a
      toast (a new long message falls back to `message.txt`; an edit cannot). Build-and-run validation
      only for the webview edit box / confirm (item 16); the folds and engine paths are unit-tested.
-109. **Typing beats cost one MLS generation each.** At most one per channel every
+115. **Typing beats cost one MLS generation each.** At most one per channel every
      `TYPING_BEAT_INTERVAL_MS` (4 s) while a draft is non-empty, so a long typing session adds ~15
      generations a minute to the sender's ratchet (the same cost class as presence beats; see the
      forward-ratchet note on `PresenceBeat`). Receivers time the indicator with their OWN clock and do
@@ -999,3 +999,24 @@ ephemeral skippable `KIND_TYPING` beat. See CLAUDE.md for the invariants. Limits
      unreachable VPN-tunnel addrs, or let the user pin a relay / force the relay path when direct fails —
      ideally upstream in iroh's net-report, or via a `transport` policy. Low priority (a VPN is an opt-in
      user choice and a clear workaround exists). Surfaced during the macOS↔Windows cross-OS bring-up.
+
+## Post-quantum cryptography (see docs/post-quantum.md)
+
+107. **Post-quantum SIGNATURES (ML-DSA) are deferred; only key exchange is PQ.** Channels use the hybrid
+     X-Wing MLS suite `MLS_128_MLKEM768X25519_AES256GCM_SHA384_Ed25519` and every iroh connection the
+     hybrid X25519MLKEM768 TLS group, so today's traffic resists harvest-now-decrypt-later. Signatures
+     (MLS leaf/message signatures, `IdentityId`, signed profiles, media attestation, iroh `EndpointId`)
+     are still Ed25519: a forgery needs a quantum computer at attack time, so this is a
+     migrate-before-a-CRQC item, not a today-exposure. Moving needs: `IdentityId` becomes a hash of an
+     ML-DSA public key (1 312-2 592 B), `verify_leaf_binding` compares `H(signature_key)`, an ML-DSA
+     MLS suite (OpenMLS has `..._MLDSA44` with the X-Wing KEM), ~2.4 KB more per chat message
+     (ML-DSA-44 signature vs 64 B), and iroh endpoint auth stays Ed25519 until upstream offers more.
+     OpenMLS has no hybrid Ed25519+ML-DSA signature. Also open: the MLS suite code point (`0x004E`) is
+     OpenMLS's provisional value for draft-ietf-mls-pq-ciphersuites TBD2 and will change on IANA
+     assignment (a coordinated wire break).
+108. **Large channels: PQ commits outgrow the gossip cap at ~200 members.** X-Wing keys (1 216 B) and
+     ciphertexts (1 120 B) make an add commit ~5.5 KB at 2 members, ~26 KB at 16 and ~85 KB at 64
+     (Welcomes slightly larger; they ride the 1 MiB direct channel). `GOSSIP_MAX_MESSAGE_BYTES` is 256 KiB,
+     so add commits stay deliverable up to roughly 200 members; beyond that a commit's broadcast fails.
+     Options when needed: commit by reference on the blob rail (broadcast a hash, fetch the bytes),
+     path-less add commits (`add_members_without_update`, smaller but less PCS), or a larger cap.

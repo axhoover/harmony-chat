@@ -6682,8 +6682,14 @@ fn build_feed(
 /// primary feed sort key (see [`display_key`]), so the displayed times read in
 /// order; the logical clock + id are deterministic tie-breaks beneath it.
 fn fmt_time(wall_clock_ms: u64) -> String {
-    chrono::DateTime::from_timestamp_millis(wall_clock_ms as i64)
-        .map(|dt| dt.with_timezone(&chrono::Local).format("%H:%M").to_string())
+    i64::try_from(wall_clock_ms)
+        .ok()
+        .and_then(|ms| jiff::Timestamp::from_millisecond(ms).ok())
+        .map(|ts| {
+            ts.to_zoned_datetime(jiff::tz::TimeZone::system())
+                .strftime("%H:%M")
+                .to_string()
+        })
         .unwrap_or_default()
 }
 
@@ -6693,6 +6699,17 @@ mod tests {
     use harmony_core_types::{
         CallEvent, Content, EmojiRef, IdentityId, Reaction, ReactionOp, SendTime,
     };
+
+    /// `fmt_time` renders local `HH:MM`, and an out-of-range instant renders empty
+    /// (never a panic).
+    #[test]
+    fn fmt_time_is_local_hh_mm_and_total() {
+        let t = fmt_time(1_764_779_000_000);
+        assert_eq!(t.len(), 5, "{t:?}");
+        assert_eq!(t.as_bytes()[2], b':');
+        assert!(t.chars().filter(|c| *c != ':').all(|c| c.is_ascii_digit()));
+        assert_eq!(fmt_time(u64::MAX), "");
+    }
 
     fn msg(wall_ms: u64, logical: u64, id: u8, text: &str) -> Message {
         Message {

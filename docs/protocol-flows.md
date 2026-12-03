@@ -291,7 +291,7 @@ SFrame keys (`crates/media-keys`, `crates/engine/src/engine.rs`):
 
 - `base_key_E = MLS-Exporter("SFrame 1.0 Base Key", "", Nk)` for epoch `E`
   ([RFC 9605 §5.2](https://www.rfc-editor.org/rfc/rfc9605#section-5.2)), with the default
-  suite `AES_128_GCM_SHA256_128` (`Nk = 16`).
+  suite `AES_256_GCM_SHA512_128` (`Nk = 32`).
 - `KID = (context << (S + E_bits)) + (leaf_index << E_bits) + (E mod 2^E_bits)`, with
   `context = 0`, `E_bits = 8`, and `S` the smallest width with `group_size ≤ 2^S`.
 - Every member of the channel derives the same `base_key_E`. The per-sender split comes only
@@ -337,7 +337,7 @@ Relay control messages are **not** encrypted or signed (`crates/relay/src/wire.r
 | 7 | `KIND_TYPING` | `postcard(TypingBeat { sent_ms })` | no |
 
 An unknown `kind` is skipped with a warning.
-`PROTOCOL_VERSION` is 7.
+`PROTOCOL_VERSION` is 8.
 
 ### Message identity
 

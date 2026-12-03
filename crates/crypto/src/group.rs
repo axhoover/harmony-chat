@@ -535,6 +535,27 @@ impl ChannelGroup {
             Err(e) => return Err(classify_process_error(e, &self.channel)),
         };
 
+        // Our OWN frames, fanned back to us (live echo or catch-up replay). OpenMLS
+        // >= 0.9 surfaces these as `Ok` variants rather than errors; harmony keeps
+        // its 0.8-era contract, where they are typed errors that never touch state:
+        // - an own PrivateMessage cannot be decrypted by its author (the own sender
+        //   ratchet is encryption-only) -> the benign `DecryptFailed` skip;
+        // - an own Commit is NEVER merged here. OpenMLS reports one that matches our
+        //   pending commit as `OwnPendingCommit` (after verifying its signature and
+        //   confirmation tag), and would otherwise STAGE an own path-less Commit
+        //   replayed after we discarded it. Both become `CryptoError::OwnCommit`;
+        //   the engine decides (by exact byte match against what it holds staged)
+        //   whether that means "the network applied our commit" (DEFERRED.md #6c).
+        match processed.content() {
+            ProcessedMessageContent::OwnPrivateMessage => return Err(CryptoError::DecryptFailed),
+            ProcessedMessageContent::OwnPendingCommit => return Err(CryptoError::OwnCommit),
+            ProcessedMessageContent::StagedCommitMessage(_) if matches!(processed.sender(), Sender::Member(i) if *i == self.group.own_leaf_index()) =>
+            {
+                return Err(CryptoError::OwnCommit);
+            }
+            _ => {}
+        }
+
         // The MLS-authenticated originator: the BasicCredential identity bytes ARE
         // the harmony IdentityId. Extract it before `into_content` consumes the
         // processed message, so every outcome can carry the verified author.
@@ -577,6 +598,9 @@ impl ChannelGroup {
             }
             // We only ever emit full Commits; a bare proposal is unexpected. Don't
             // guess -- surface it.
+            // Handled (returned) above, before the author identity was derived.
+            ProcessedMessageContent::OwnPrivateMessage
+            | ProcessedMessageContent::OwnPendingCommit => Err(CryptoError::OwnCommit),
             ProcessedMessageContent::ProposalMessage(_)
             | ProcessedMessageContent::ExternalJoinProposalMessage(_) => Err(CryptoError::Mls(
                 "unexpected standalone proposal (propose-and-commit is the ordering layer's job)"
