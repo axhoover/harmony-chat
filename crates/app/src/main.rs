@@ -22,6 +22,7 @@
 //! [`RunnerHandle::events`] receiver and folds each event into signals; UI
 //! actions call handle methods via `spawn`. The UI thread never blocks.
 
+mod account;
 mod connstr;
 mod custom_emoji;
 mod endpoint_key;
@@ -205,6 +206,8 @@ fn App() -> Element {
         focused_share: use_signal(|| None),
         fullscreen_share: use_signal(|| None),
         feed_window: use_signal(|| FEED_WINDOW_MESSAGES),
+        account_alert: use_signal(|| None),
+        devices_rev: use_signal(|| 0),
     };
     use_context_provider(|| ui);
 
@@ -483,57 +486,143 @@ fn open_bug_report() {
 
 /// How to obtain the unlocked keystore for a new session.
 enum BuildKind {
+    /// A new account; its recovery phrase is shown once afterwards.
     Create {
         path: std::path::PathBuf,
         username: String,
         password: String,
+        stay: bool,
     },
     Unlock {
         path: std::path::PathBuf,
         password: String,
+        stay: bool,
     },
+    /// Recover the account from its phrase onto this device (rotates the root,
+    /// retiring every other device).
+    Recover {
+        path: std::path::PathBuf,
+        username: String,
+        password: String,
+        phrase: String,
+        stay: bool,
+    },
+    /// Already unlocked (by the OS keychain).
+    Ready(Box<Keystore>),
+    /// Just linked to an existing account: import the transferred history, then
+    /// join its channels once the runner is up.
+    Linked {
+        keystore: Box<Keystore>,
+        state: harmony_runner::link::LinkedState,
+        stay: bool,
+    },
+}
+
+/// Apply the "stay signed in" choice to a freshly unlocked keystore. Failure
+/// to reach the OS store only costs the convenience, so it is logged, not fatal.
+fn apply_stay_signed_in(keystore: &mut Keystore, stay: bool) {
+    let result = if stay {
+        keystore
+            .enable_keychain(&account::OsSecretStore)
+            .map(|_| ())
+    } else {
+        keystore.disable_keychain(&account::OsSecretStore)
+    };
+    if let Err(e) = result {
+        tracing::warn!("stay signed in: {e}");
+    }
 }
 
 /// Build a full session: unlock/create the keystore, open the durable store,
 /// construct the engine, spawn the transport + runner. The blocking keystore +
 /// store + engine construction (Argon2 is CPU-heavy) runs on `spawn_blocking`;
 /// the async transport/runner work runs on the shared runtime. Returns a calm,
-/// already-stringified error for display.
+/// already-stringified error for display, and the recovery phrase to show
+/// once (a new or recovered account).
 async fn build_session(
     kind: BuildKind,
     ttl_ms: u64,
     device_selection: DeviceSelection,
-) -> Result<Session, String> {
-    let (engine, me, username) = tokio::task::spawn_blocking(move || -> Result<_, String> {
-        let keystore = match kind {
-            BuildKind::Create {
-                path,
-                username,
-                password,
-            } => Keystore::create(&path, username, &password).map_err(|e| e.to_string())?,
-            BuildKind::Unlock { path, password } => Keystore::open(&path)
-                .map_err(|e| e.to_string())?
-                .unlock_with_password(&password)
-                .map_err(|e| e.to_string())?,
-        };
-        let me = keystore.identity();
-        let username = keystore.username().to_string();
-        let store_path =
-            paths::store_path().ok_or_else(|| "no data directory available".to_string())?;
-        let store = RedbStore::open(&store_path).map_err(|e| format!("store: {e}"))?;
-        let config = EngineConfig {
-            ttl_ms,
-            ..EngineConfig::default()
-        };
-        // A fresh store-and-forward run id every start (peers key catch-up cursors by it).
-        let relay_instance =
-            harmony_runner::fresh_relay_instance().map_err(|e| format!("rng: {e}"))?;
-        let engine = Engine::new(keystore, store, config, relay_instance)
-            .map_err(|e| format!("engine: {e}"))?;
-        Ok((engine, me, username))
-    })
-    .await
-    .map_err(|e| format!("init task failed: {e}"))??;
+) -> Result<(Session, Option<String>), String> {
+    let (engine, me, username, phrase, joins) =
+        tokio::task::spawn_blocking(move || -> Result<_, String> {
+            let mut history = None;
+            let mut joins = None;
+            let mut keystore = match kind {
+                BuildKind::Create {
+                    path,
+                    username,
+                    password,
+                    stay,
+                } => {
+                    let mut ks =
+                        Keystore::create(&path, username, &password).map_err(|e| e.to_string())?;
+                    apply_stay_signed_in(&mut ks, stay);
+                    ks
+                }
+                BuildKind::Unlock {
+                    path,
+                    password,
+                    stay,
+                } => {
+                    let mut ks = Keystore::open(&path)
+                        .map_err(|e| e.to_string())?
+                        .unlock_with_password(&password)
+                        .map_err(|e| e.to_string())?;
+                    apply_stay_signed_in(&mut ks, stay);
+                    ks
+                }
+                BuildKind::Recover {
+                    path,
+                    username,
+                    password,
+                    phrase,
+                    stay,
+                } => {
+                    let mut ks = Keystore::recover(&path, username, &password, &phrase, None)
+                        .map_err(|e| e.to_string())?;
+                    apply_stay_signed_in(&mut ks, stay);
+                    ks
+                }
+                BuildKind::Ready(ks) => *ks,
+                BuildKind::Linked {
+                    keystore,
+                    state,
+                    stay,
+                } => {
+                    let mut ks = *keystore;
+                    apply_stay_signed_in(&mut ks, stay);
+                    joins = Some((state.channels.clone(), state.bootstrap.clone()));
+                    history = Some(state);
+                    ks
+                }
+            };
+            let phrase = keystore
+                .take_recovery_phrase()
+                .map(|p| p.words().to_string());
+            let me = keystore.identity();
+            let username = keystore.username().to_string();
+            let store_path =
+                paths::store_path().ok_or_else(|| "no data directory available".to_string())?;
+            let mut store = RedbStore::open(&store_path).map_err(|e| format!("store: {e}"))?;
+            if let Some(state) = history {
+                state
+                    .import_history(&mut store)
+                    .map_err(|e| format!("history: {e}"))?;
+            }
+            let config = EngineConfig {
+                ttl_ms,
+                ..EngineConfig::default()
+            };
+            // A fresh store-and-forward run id every start (peers key catch-up cursors by it).
+            let relay_instance =
+                harmony_runner::fresh_relay_instance().map_err(|e| format!("rng: {e}"))?;
+            let engine = Engine::new(keystore, store, config, relay_instance)
+                .map_err(|e| format!("engine: {e}"))?;
+            Ok((engine, me, username, phrase, joins))
+        })
+        .await
+        .map_err(|e| format!("init task failed: {e}"))??;
 
     // Connectivity preset, chosen via the HARMONY_NET env var (default internet).
     // LOCAL is the zero-internet same-machine smoke-test path; INTERNET enables
@@ -555,7 +644,12 @@ async fn build_session(
     // of the unlocked keystore (the engine owns the keystore; this copies only the
     // long-term key + identity) and injected as a `'static` trait object — only
     // `[u8; 32]`/`[u8; 64]` bytes ever cross into transport's dalek-free surface.
-    let attestation_signer = std::sync::Arc::new(engine.keystore().attestation_signer());
+    let attestation_signer = std::sync::Arc::new(
+        engine
+            .keystore()
+            .attestation_signer()
+            .map_err(|e| format!("attestation signer: {e}"))?,
+    );
     let transport =
         IrohTransport::spawn_with_blobs(net, Some(endpoint_secret), blobs_dir, attestation_signer)
             .await
@@ -595,14 +689,29 @@ async fn build_session(
         Some(backend),
         screen_backend,
     );
-    Ok(Session {
-        handle,
-        me,
-        username,
-        local_addr,
-        muted,
-        devices,
-    })
+    // A just-linked device joins its account's channels through the normal
+    // KeyPackage -> Welcome flow, bootstrapping from the device that linked it.
+    if let Some((channels, bootstrap)) = joins {
+        for channel in channels {
+            if let Err(e) = handle
+                .join_channel(channel.clone(), vec![bootstrap.clone()])
+                .await
+            {
+                tracing::warn!(?channel, "joining a linked channel failed: {e}");
+            }
+        }
+    }
+    Ok((
+        Session {
+            handle,
+            me,
+            username,
+            local_addr,
+            muted,
+            devices,
+        },
+        phrase,
+    ))
 }
 
 /// Permanently delete the ENTIRE on-disk data directory for this device — the
@@ -1235,6 +1344,20 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
             // stale commit, undecryptable replay) — expected churn during join /
             // warmup. Log at debug so it does not alarm; visible via RUST_LOG.
             EngineEvent::Warning(warning) => tracing::debug!(%warning, "engine warning"),
+            // Identity v2: a peer's (or our own) account record changed. Re-read
+            // our device list; a revocation's frames are already dropped engine-side.
+            EngineEvent::AccountChanged { identity, .. } => {
+                if identity == session.me {
+                    *ui.devices_rev.write() += 1;
+                }
+            }
+            EngineEvent::AccountForked { identity } => {
+                tracing::warn!(?identity, "account fork observed");
+                if identity == session.me {
+                    ui.account_alert.set(Some(AccountAlert::Forked));
+                }
+            }
+            EngineEvent::DeviceSignedOut => ui.account_alert.set(Some(AccountAlert::SignedOut)),
         }
     }
 }
@@ -1243,17 +1366,51 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
 // Onboarding / unlock gate
 // ============================================================================
 
+/// Which onboarding / unlock screen the gate shows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GateMode {
+    Create,
+    Unlock,
+    Recover,
+    Link,
+}
+
+/// Where linking THIS (new) device to an existing account is.
+#[derive(Clone, PartialEq)]
+enum NewLinkPhase {
+    Idle,
+    Starting,
+    /// Showing the code, waiting for the existing device to dial.
+    Code(String),
+    /// Connected; the user compares numbers.
+    Confirm(String),
+    Receiving,
+}
+
 #[component]
 fn Gate() -> Element {
     let ui = use_context::<Ui>();
     // First run iff no keystore exists yet. Computed once on mount; a successful
-    // "reset account" flips it back to true (the keystore is gone), returning the
-    // gate to create mode without a process restart.
-    let mut is_create = use_signal(|| !paths::keystore_path().map(|p| p.exists()).unwrap_or(false));
+    // "reset account" flips it back to create mode (the keystore is gone),
+    // without a process restart.
+    let has_keystore = paths::keystore_path().map(|p| p.exists()).unwrap_or(false);
+    let mut mode = use_signal(move || {
+        if has_keystore {
+            GateMode::Unlock
+        } else {
+            GateMode::Create
+        }
+    });
     let mut username = use_signal(String::new);
     let mut password = use_signal(String::new);
+    let mut phrase_input = use_signal(String::new);
+    let mut stay = use_signal(|| true);
     let mut error = use_signal(String::new);
     let mut busy = use_signal(|| false);
+    // A new/recovered account's phrase, shown once before entering the app.
+    let mut pending: Signal<Option<(Session, String)>> = use_signal(|| None);
+    let mut link_phase = use_signal(|| NewLinkPhase::Idle);
+    let mut link_confirm: Signal<Option<tokio::sync::oneshot::Sender<bool>>> = use_signal(|| None);
 
     // "Reset account" confirmation flow (local to the gate). The destructive wipe
     // is gated behind typing DELETE, mirroring the typed-confirmation pattern.
@@ -1262,57 +1419,132 @@ fn Gate() -> Element {
     let mut reset_error = use_signal(String::new);
     let mut resetting = use_signal(|| false);
 
+    let session_inputs = move || {
+        let s = ui.settings.peek();
+        (
+            s.ttl_ms,
+            DeviceSelection {
+                input: s.input_device.clone(),
+                output: s.output_device.clone(),
+            },
+        )
+    };
+
+    // Finish a build: show the recovery phrase first when there is one.
+    let mut finish = move |result: Result<(Session, Option<String>), String>| match result {
+        Ok((session, Some(words))) => pending.set(Some((session, words))),
+        Ok((session, None)) => ui.session.clone().set(Some(session)),
+        Err(message) => {
+            error.set(message);
+            busy.set(false);
+        }
+    };
+
+    // "Stay signed in": try the OS keychain once on mount.
+    use_hook(move || {
+        if !has_keystore {
+            return;
+        }
+        let Some(path) = paths::keystore_path() else {
+            return;
+        };
+        busy.set(true);
+        spawn(async move {
+            let unlocked = tokio::task::spawn_blocking(move || {
+                Keystore::open(&path)
+                    .and_then(|locked| locked.unlock_with_keychain(&account::OsSecretStore))
+            })
+            .await;
+            match unlocked {
+                Ok(Ok(Some(keystore))) => {
+                    let (ttl_ms, devices) = session_inputs();
+                    let result =
+                        build_session(BuildKind::Ready(Box::new(keystore)), ttl_ms, devices).await;
+                    finish(result);
+                }
+                Ok(Err(e)) => {
+                    tracing::warn!("keychain unlock failed: {e}");
+                    busy.set(false);
+                }
+                _ => busy.set(false),
+            }
+        });
+    });
+
     let submit = use_callback(move |_: ()| {
         if busy() {
             return;
         }
+        let current = *mode.peek();
         let password_value = password.peek().clone();
         if password_value.is_empty() {
             error.set("Enter a password".to_string());
             return;
         }
-        let creating = *is_create.peek();
         let username_value = username.peek().trim().to_string();
-        if creating && username_value.is_empty() {
+        if matches!(current, GateMode::Create | GateMode::Recover) && username_value.is_empty() {
             error.set("Choose a username".to_string());
+            return;
+        }
+        let phrase_value = phrase_input.peek().trim().to_string();
+        if current == GateMode::Recover && phrase_value.is_empty() {
+            error.set("Enter your recovery phrase".to_string());
             return;
         }
         let Some(path) = paths::keystore_path() else {
             error.set("No data directory available on this platform".to_string());
             return;
         };
-        let ttl_ms = ui.settings.peek().ttl_ms;
-        // Seed the shared device selection from saved Settings (None = system default).
-        let device_selection = {
-            let s = ui.settings.peek();
-            DeviceSelection {
-                input: s.input_device.clone(),
-                output: s.output_device.clone(),
-            }
-        };
+        let stay_value = *stay.peek();
+        let (ttl_ms, device_selection) = session_inputs();
         error.set(String::new());
         busy.set(true);
-        let mut ui = ui;
+
+        if current == GateMode::Link {
+            link_phase.set(NewLinkPhase::Starting);
+            spawn(async move {
+                let result = link_this_device(
+                    path,
+                    password_value,
+                    stay_value,
+                    link_phase,
+                    link_confirm,
+                    ui,
+                )
+                .await;
+                match result {
+                    Ok(kind) => finish(build_session(kind, ttl_ms, device_selection).await),
+                    Err(message) => {
+                        link_phase.set(NewLinkPhase::Idle);
+                        finish(Err(message));
+                    }
+                }
+            });
+            return;
+        }
+
         spawn(async move {
-            let kind = if creating {
-                BuildKind::Create {
+            let kind = match current {
+                GateMode::Create => BuildKind::Create {
                     path,
                     username: username_value,
                     password: password_value,
-                }
-            } else {
-                BuildKind::Unlock {
+                    stay: stay_value,
+                },
+                GateMode::Recover => BuildKind::Recover {
+                    path,
+                    username: username_value,
+                    password: password_value,
+                    phrase: phrase_value,
+                    stay: stay_value,
+                },
+                GateMode::Unlock | GateMode::Link => BuildKind::Unlock {
                     path,
                     password: password_value,
-                }
+                    stay: stay_value,
+                },
             };
-            match build_session(kind, ttl_ms, device_selection).await {
-                Ok(session) => ui.session.set(Some(session)),
-                Err(message) => {
-                    error.set(message);
-                    busy.set(false);
-                }
-            }
+            finish(build_session(kind, ttl_ms, device_selection).await);
         });
     });
 
@@ -1330,13 +1562,19 @@ fn Gate() -> Element {
         reset_error.set(String::new());
         resetting.set(true);
         spawn(async move {
+            // Forget "stay signed in" before the keystore (and its factor ids) is gone.
+            if let Some(path) = paths::keystore_path() {
+                if let Ok(locked) = Keystore::open(&path) {
+                    let _ = locked.forget_keychain(&account::OsSecretStore);
+                }
+            }
             match wipe_data_dir().await {
                 Ok(()) => {
                     // The disk is empty now — drop the in-memory settings/CSS so the
                     // UI matches it, and flip the gate back to create mode.
                     ui.settings.clone().set(Settings::default());
                     ui.custom_css.clone().set(String::new());
-                    is_create.set(true);
+                    mode.set(GateMode::Create);
                     username.set(String::new());
                     password.set(String::new());
                     error.set(String::new());
@@ -1352,57 +1590,166 @@ fn Gate() -> Element {
         });
     });
 
+    if let Some((session, words)) = pending.read().clone() {
+        return rsx! {
+            div { class: "gate",
+                div { class: "gate-card",
+                    h1 { class: "gate-wordmark mono", "harmony" }
+                    p { class: "gate-sub", "Write down your recovery phrase." }
+                    p { class: "settings-hint",
+                        "These 24 words are the only way back into your account if you lose every device. Keep them somewhere safe and private. Harmony does not store them and cannot show them again."
+                    }
+                    div { class: "recovery-phrase mono", "{words}" }
+                    button {
+                        class: "btn-accent",
+                        onclick: move |_| {
+                            pending.set(None);
+                            ui.session.clone().set(Some(session.clone()));
+                        },
+                        "I wrote it down"
+                    }
+                }
+            }
+        };
+    }
+
+    let current = mode();
+    let phase = link_phase.read().clone();
+    let (sub, action) = match current {
+        GateMode::Create => ("Create your account.", "Create account"),
+        GateMode::Unlock => ("Welcome back. Unlock to continue.", "Unlock"),
+        GateMode::Recover => (
+            "Recover your account with its recovery phrase. Your other devices will be signed out.",
+            "Recover account",
+        ),
+        GateMode::Link => (
+            "Link this device to an account you use on another device.",
+            "Show link code",
+        ),
+    };
+    let mut switch = move |to: GateMode| {
+        if !busy() {
+            error.set(String::new());
+            mode.set(to);
+        }
+    };
     rsx! {
         div { class: "gate",
             div { class: "gate-card",
                 h1 { class: "gate-wordmark mono", "harmony" }
-                p { class: "gate-sub",
-                    if is_create() {
-                        "Create your local identity."
-                    } else {
-                        "Welcome back. Unlock to continue."
-                    }
-                }
-                if is_create() {
-                    input {
-                        r#type: "text",
-                        placeholder: "username",
-                        value: "{username}",
-                        autofocus: true,
-                        autocomplete: "off",
-                        "autocorrect": "off",
-                        "autocapitalize": "off",
-                        spellcheck: false,
-                        oninput: move |e| username.set(e.value()),
-                        onkeydown: move |e| if e.key() == Key::Enter { submit.call(()); },
-                    }
-                }
-                input {
-                    r#type: "password",
-                    placeholder: "password",
-                    value: "{password}",
-                    oninput: move |e| password.set(e.value()),
-                    onkeydown: move |e| if e.key() == Key::Enter { submit.call(()); },
-                }
-                div { class: "gate-error", "{error}" }
-                button {
-                    class: "btn-accent",
-                    disabled: busy(),
-                    onclick: move |_| submit.call(()),
-                    if busy() {
-                        "Working…"
-                    } else if is_create() {
-                        "Create identity"
-                    } else {
-                        "Unlock"
-                    }
+                p { class: "gate-sub", "{sub}" }
+                match phase.clone() {
+                    NewLinkPhase::Code(code) => rsx! {
+                        p { class: "settings-hint",
+                            "On a device that is already signed in, open Settings → Devices and paste this code. It works once and expires in 5 minutes."
+                        }
+                        div { class: "connstr",
+                            input { r#type: "text", readonly: true, value: "{code}" }
+                            button {
+                                class: "btn-ghost",
+                                onclick: move |_| copy_to_clipboard(code.clone()),
+                                "Copy"
+                            }
+                        }
+                    },
+                    NewLinkPhase::Confirm(number) => rsx! {
+                        p { "Does your other device show this number?" }
+                        div { class: "link-number mono", "{number}" }
+                        div { class: "modal-actions",
+                            button {
+                                class: "btn-ghost",
+                                onclick: move |_| {
+                                    if let Some(tx) = link_confirm.write().take() {
+                                        let _ = tx.send(false);
+                                    }
+                                },
+                                "No, cancel"
+                            }
+                            button {
+                                class: "btn-accent",
+                                onclick: move |_| {
+                                    if let Some(tx) = link_confirm.write().take() {
+                                        let _ = tx.send(true);
+                                    }
+                                },
+                                "Yes, it matches"
+                            }
+                        }
+                    },
+                    NewLinkPhase::Receiving => rsx! {
+                        p { class: "settings-hint", "Receiving your account, channels and history…" }
+                    },
+                    NewLinkPhase::Idle | NewLinkPhase::Starting => rsx! {
+                        if matches!(current, GateMode::Create | GateMode::Recover) {
+                            input {
+                                r#type: "text",
+                                placeholder: "username",
+                                value: "{username}",
+                                autofocus: true,
+                                autocomplete: "off",
+                                "autocorrect": "off",
+                                "autocapitalize": "off",
+                                spellcheck: false,
+                                oninput: move |e| username.set(e.value()),
+                                onkeydown: move |e| if e.key() == Key::Enter { submit.call(()); },
+                            }
+                        }
+                        if current == GateMode::Recover {
+                            textarea {
+                                class: "recovery-input mono",
+                                placeholder: "recovery phrase (24 words)",
+                                value: "{phrase_input}",
+                                autocomplete: "off",
+                                spellcheck: false,
+                                oninput: move |e| phrase_input.set(e.value()),
+                            }
+                        }
+                        input {
+                            r#type: "password",
+                            placeholder: if current == GateMode::Unlock { "password" } else { "new password for this device" },
+                            value: "{password}",
+                            oninput: move |e| password.set(e.value()),
+                            onkeydown: move |e| if e.key() == Key::Enter { submit.call(()); },
+                        }
+                        label { class: "gate-check",
+                            input {
+                                r#type: "checkbox",
+                                checked: stay(),
+                                onchange: move |e| stay.set(e.checked()),
+                            }
+                            "Stay signed in on this device"
+                        }
+                        div { class: "gate-error", "{error}" }
+                        button {
+                            class: "btn-accent",
+                            disabled: busy(),
+                            onclick: move |_| submit.call(()),
+                            if busy() { "Working…" } else { "{action}" }
+                        }
+                        if !busy() {
+                            div { class: "gate-links",
+                                if current != GateMode::Unlock && has_keystore {
+                                    button { class: "btn-link", onclick: move |_| switch(GateMode::Unlock), "Unlock" }
+                                }
+                                if current != GateMode::Create && !has_keystore {
+                                    button { class: "btn-link", onclick: move |_| switch(GateMode::Create), "New account" }
+                                }
+                                if current != GateMode::Link && !has_keystore {
+                                    button { class: "btn-link", onclick: move |_| switch(GateMode::Link), "Link to an existing account" }
+                                }
+                                if current != GateMode::Recover && !has_keystore {
+                                    button { class: "btn-link", onclick: move |_| switch(GateMode::Recover), "Recover with phrase" }
+                                }
+                            }
+                        }
+                    },
                 }
             }
             // Bottom-left escape hatch: wipe every trace of this account from the
             // device. Only offered when an account exists to reset (the unlock
             // screen) — it also rescues a keystore that can no longer be unlocked.
             // Hidden mid-unlock so a wipe can't race the keystore/store open.
-            if !is_create() && !busy() {
+            if has_keystore && !busy() {
                 button {
                     class: "gate-reset",
                     title: "Delete all local data on this device",
@@ -1468,6 +1815,58 @@ fn Gate() -> Element {
 // ============================================================================
 // Main three-pane shell
 // ============================================================================
+
+/// Link THIS device to an existing account: show a code, wait for the other
+/// device, let the user compare numbers, receive the account, apply the
+/// transferred settings and write the keystore. Returns what
+/// [`build_session`] needs.
+async fn link_this_device(
+    path: std::path::PathBuf,
+    password: String,
+    stay: bool,
+    mut phase: Signal<NewLinkPhase>,
+    mut confirm: Signal<Option<tokio::sync::oneshot::Sender<bool>>>,
+    ui: Ui,
+) -> Result<BuildKind, String> {
+    use harmony_runner::link::NewDeviceLink;
+    let link = NewDeviceLink::start(
+        NetMode::from_env(),
+        harmony_identity::default_device_label(),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    phase.set(NewLinkPhase::Code(account::encode_link_code(&link.code())?));
+    let linking = link.connected().await.map_err(|e| e.to_string())?;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    confirm.set(Some(tx));
+    phase.set(NewLinkPhase::Confirm(linking.confirmation()));
+    if !rx.await.unwrap_or(false) {
+        return Err("Linking cancelled.".to_string());
+    }
+    phase.set(NewLinkPhase::Receiving);
+    let linked = linking.receive().await.map_err(|e| e.to_string())?;
+    let (keystore, state) = tokio::task::spawn_blocking(move || linked.finish(&path, &password))
+        .await
+        .map_err(|e| format!("link task failed: {e}"))?
+        .map_err(|e| e.to_string())?;
+    // Adopt the account's settings, keeping this machine's audio devices.
+    if let Ok(mut settings) = serde_json::from_slice::<Settings>(&state.settings) {
+        let mut current = ui.settings;
+        settings.input_device = current.peek().input_device.clone();
+        settings.output_device = current.peek().output_device.clone();
+        if let Some(path) = paths::settings_path() {
+            if let Err(e) = settings::save(path, &settings) {
+                tracing::warn!("saving linked settings failed: {e}");
+            }
+        }
+        current.set(settings);
+    }
+    Ok(BuildKind::Linked {
+        keystore: Box::new(keystore),
+        state,
+        stay,
+    })
+}
 
 #[component]
 fn Shell() -> Element {
@@ -1554,6 +1953,9 @@ fn Shell() -> Element {
         }
         if ui.notice.read().is_some() {
             Toast {}
+        }
+        if ui.account_alert.read().is_some() {
+            account::AccountAlertOverlay {}
         }
     }
 }
@@ -4206,6 +4608,7 @@ fn Composer(channel: ChannelId) -> Element {
 enum SettingsCategory {
     Appearance,
     Profile,
+    Devices,
     Audio,
     Delivery,
     Advanced,
@@ -4220,6 +4623,7 @@ impl SettingsCategory {
         match self {
             SettingsCategory::Appearance => "appearance",
             SettingsCategory::Profile => "profile",
+            SettingsCategory::Devices => "devices",
             SettingsCategory::Audio => "audio",
             SettingsCategory::Delivery => "delivery",
             SettingsCategory::Advanced => "advanced",
@@ -4241,6 +4645,7 @@ impl SettingsCategory {
 const SETTINGS_CATEGORIES: &[(SettingsCategory, &str)] = &[
     (SettingsCategory::Appearance, "Appearance"),
     (SettingsCategory::Profile, "Profile"),
+    (SettingsCategory::Devices, "Devices"),
     (SettingsCategory::Audio, "Audio & video"),
     (SettingsCategory::Delivery, "Delivery"),
     (SettingsCategory::Advanced, "Advanced"),
@@ -4744,6 +5149,12 @@ fn SettingsPopup() -> Element {
                     button { class: "btn-ghost", disabled: true, "Manage…" }
                 }
             }
+            }
+
+            // --- Devices (identity v2) ---
+            div { id: "settings-devices", class: "settings-anchor",
+                account::DevicesSection {}
+                div { class: "settings-section", account::SignOutRow {} }
             }
 
             // --- Audio ---

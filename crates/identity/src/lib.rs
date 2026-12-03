@@ -748,6 +748,19 @@ impl LockedKeystore {
         self.finish_unlock(dek)
     }
 
+    /// Sign out of "stay signed in" WITHOUT unlocking: delete the OS-store
+    /// secret of every keychain factor, so the next launch asks for the
+    /// password. The (now useless) factor stays in the file until the next
+    /// unlocked [`Keystore::disable_keychain`].
+    pub fn forget_keychain(&self, store: &impl SecretStore) -> Result<(), IdentityError> {
+        for factor in &self.file.factors {
+            if matches!(factor.params, FactorParams::Keychain) {
+                store.delete(&keychain_entry(&self.file, factor.id))?;
+            }
+        }
+        Ok(())
+    }
+
     /// Unlock with the "stay signed in" secret from the OS store, if enabled.
     /// `Ok(None)` when no keychain factor exists or the store has no entry (fall
     /// back to the password); a present-but-wrong secret is an error.
@@ -1332,6 +1345,18 @@ mod tests {
                 .count(),
             1
         );
+
+        // Signing out while locked forgets the secret: back to the password.
+        Keystore::open(&path)
+            .unwrap()
+            .forget_keychain(&store)
+            .unwrap();
+        assert!(Keystore::open(&path)
+            .unwrap()
+            .unlock_with_keychain(&store)
+            .unwrap()
+            .is_none());
+        ks.enable_keychain(&store).unwrap();
 
         ks.disable_keychain(&store).unwrap();
         assert!(Keystore::open(&path)

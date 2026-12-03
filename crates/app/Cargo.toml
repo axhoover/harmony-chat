@@ -52,7 +52,7 @@ chrono = { version = "=0.4.45", default-features = false, features = ["clock"] }
 # which would otherwise block the Dioxus task that polls on the main thread. We
 # run on the renderer's own multi-threaded tokio runtime (see main.rs); this
 # never starts a second runtime.
-tokio = { workspace = true, features = ["rt", "time"] }
+tokio = { workspace = true, features = ["rt", "time", "sync"] }
 
 thiserror.workspace = true
 tracing.workspace = true
@@ -89,6 +89,10 @@ rustls = { version = "=0.23.47", default-features = false, features = ["ring"] }
 # segments via `<video>`/MSE. The render machinery (Part C) imports nothing protocol-y.
 harmony-screen.workspace = true
 arboard = { version = "3.6.1", default-features = false }
+# "Stay signed in" (identity v2, DEFERRED #98): the OS secret store (macOS
+# Keychain, Windows Credential Manager, Linux Secret Service over pure-Rust zbus).
+keyring = "4.2.0"
+zeroize = "1.9.0"
 
 [dev-dependencies]
 tempfile = "3.27.0"

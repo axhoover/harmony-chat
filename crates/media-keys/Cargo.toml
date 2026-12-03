@@ -32,6 +32,10 @@ thiserror.workspace = true
 # supplies `IdentityId` for the test credentials.
 openmls = "=0.8.1"
 harmony-core-types.workspace = true
+# Test members are real account devices (a root, a log, a device cert).
+harmony-account.workspace = true
+ed25519-dalek = { version = "=2.2.0", features = ["rand_core"] }
+rand_core = { version = "0.6.4", features = ["getrandom"] }
 
 [lints]
 workspace = true

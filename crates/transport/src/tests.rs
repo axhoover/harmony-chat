@@ -760,11 +760,7 @@ async fn media_multi_frame_and_large_frame_intact() -> Result<(), Box<dyn std::e
         vec![0x5a; 64 * 1024], // ~64 KB simulated screen keyframe
     ];
     for frame in &frames {
-        timeout(
-            TEST_TIMEOUT,
-            alice.send_media_frame(bob_id, frame.clone()),
-        )
-        .await??;
+        timeout(TEST_TIMEOUT, alice.send_media_frame(bob_id, frame.clone())).await??;
     }
 
     let mut received: Vec<Vec<u8>> = Vec::new();
@@ -866,11 +862,7 @@ async fn media_bidirectional_attested() -> Result<(), Box<dyn std::error::Error>
     let mut bob_media = bob.subscribe_media();
 
     timeout(TEST_TIMEOUT, alice.connect_media(&bob_addr, bob_id)).await??;
-    timeout(
-        TEST_TIMEOUT,
-        bob.connect_media(&alice_addr, alice_id),
-    )
-    .await??;
+    timeout(TEST_TIMEOUT, bob.connect_media(&alice_addr, alice_id)).await??;
 
     timeout(
         TEST_TIMEOUT,

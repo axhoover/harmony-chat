@@ -443,7 +443,7 @@ fn deterministic_across_runs() {
 //     a byte-identical payload, proving the trait swap is drop-in.
 #[test]
 fn media_core_interop_single_voice_frame() {
-    use harmony_core_types::IdentityId;
+    use harmony_core_types::DeviceId;
     use harmony_media_core::{MediaConfig, MediaEngine, MediaEvent, TrackId, TrackKind};
 
     let s = CipherSuite::Aes128GcmSha256Tag128;
@@ -451,8 +451,8 @@ fn media_core_interop_single_voice_frame() {
     let kid_a = Kid(0x0A);
     let kid_b = Kid(0x0B);
     let voice = TrackId(0);
-    let pa = IdentityId([1u8; 32]);
-    let pb = IdentityId([2u8; 32]);
+    let pa = DeviceId([1u8; 16]);
+    let pb = DeviceId([2u8; 16]);
     let cfg = MediaConfig {
         max_datagram_payload: 1200,
         voice_target_delay_ms: 0,
@@ -463,15 +463,15 @@ fn media_core_interop_single_voice_frame() {
     // Sender A holds its own base_key for (epoch 0, kid_a).
     let mut a_keys = InMemoryBaseKeys::new();
     a_keys.insert(0, kid_a, base.clone());
-    let mut a = MediaEngine::new(pa.clone(), kid_a, cfg, SframeProtector::new(s, a_keys));
-    a.add_peer(pb.clone(), kid_b);
+    let mut a = MediaEngine::new(pa, kid_a, cfg, SframeProtector::new(s, a_keys));
+    a.add_peer(pb, kid_b);
     a.add_local_track(voice, TrackKind::Voice);
 
     // Receiver B holds A's base_key and knows A's kid in its roster.
     let mut b_keys = InMemoryBaseKeys::new();
     b_keys.insert(0, kid_a, base);
-    let mut b = MediaEngine::new(pb.clone(), kid_b, cfg, SframeProtector::new(s, b_keys));
-    b.add_peer(pa.clone(), kid_a);
+    let mut b = MediaEngine::new(pb, kid_b, cfg, SframeProtector::new(s, b_keys));
+    b.add_peer(pa, kid_a);
     b.add_local_track(voice, TrackKind::Voice);
 
     a.send_frame(voice, b"hello-real-sframe", false, 0).unwrap();
@@ -479,7 +479,7 @@ fn media_core_interop_single_voice_frame() {
     assert_eq!(out.recipients, vec![pb]);
     assert!(a.poll_outbound().is_none(), "single fragment expected");
 
-    b.handle_inbound(pa.clone(), &out.datagram, 0).unwrap();
+    b.handle_inbound(pa, &out.datagram, 0).unwrap();
     assert_eq!(
         b.poll_event(),
         Some(MediaEvent::Frame {

@@ -247,7 +247,7 @@ fn drives_real_sframe_protector_for_two_senders_with_binding() {
 
 #[test]
 fn real_openmls_exporter_drives_the_protector() {
-    use harmony_core_types::{ChannelId, IdentityId};
+    use harmony_core_types::ChannelId;
     use harmony_crypto::{ChannelGroup, PendingMember, SignatureKeyPair};
     use openmls::prelude::SignatureScheme;
 
@@ -257,25 +257,22 @@ fn real_openmls_exporter_drives_the_protector() {
         SignatureKeyPair::new(SignatureScheme::ED25519).expect("generate ed25519 signer")
     }
 
+    // Each member is the one device of its own account: the leaf carries a
+    // device credential certifying the signer's key.
+    fn device_of(signer: &SignatureKeyPair) -> harmony_account::DeviceCredential {
+        let root = ed25519_dalek::SigningKey::generate(&mut rand_core::OsRng);
+        let log = harmony_account::AccountLog::create(&root, [0u8; 32]).expect("account");
+        let key: [u8; 32] = signer.public().try_into().expect("32-byte key");
+        let cert = harmony_account::DeviceCert::issue(&log, &root, key, 0, "test").expect("cert");
+        harmony_account::DeviceCredential { log, cert }
+    }
+
     // Build a 2-member group: A creates the channel and adds B.
-    // SECURITY (#1): an honest member's identity is its signer's public key, so the
-    // leaf-identity binding (credential == signature_key) holds and the add/join
-    // gates accept the leaves.
     let channel = ChannelId("call".to_string());
     let signer_a = signer();
     let signer_b = signer();
-    let id_a = IdentityId(
-        signer_a
-            .public()
-            .try_into()
-            .expect("ed25519 public key is 32 bytes"),
-    );
-    let id_b = IdentityId(
-        signer_b
-            .public()
-            .try_into()
-            .expect("ed25519 public key is 32 bytes"),
-    );
+    let id_a = device_of(&signer_a);
+    let id_b = device_of(&signer_b);
 
     let mut group_a = ChannelGroup::create(&channel, &signer_a, &id_a).expect("create");
     let pending_b = PendingMember::new(&channel);
@@ -291,7 +288,9 @@ fn real_openmls_exporter_drives_the_protector() {
     assert_eq!(epoch, group_b.current_epoch());
     assert_eq!(group_a.group_size(), 2);
     assert_eq!(group_a.own_leaf_index(), 0);
-    let idx_b = group_a.leaf_index_of(&id_b).expect("b is a member");
+    let idx_b = group_a
+        .leaf_index_of_device(&id_b.cert.body.device_key)
+        .expect("b is a member");
     assert_eq!(idx_b, 1);
     assert_eq!(group_b.own_leaf_index(), idx_b);
 
