@@ -41,6 +41,17 @@ use crate::{
     MEDIA_ALPN, MEDIA_MAX_INFLIGHT_STREAMS, PROFILE_ALPN,
 };
 
+/// Upper bound on [`IrohTransport::shutdown`]'s router step: every protocol
+/// handler's shutdown (gossip sends each neighbour a `Disconnect`, the blob store
+/// flushes its metadata) plus iroh's endpoint close inside it, which iroh documents
+/// as ~3 s worst case on bad connectivity. Generous, because abandoning a
+/// blob-store flush is worse than waiting for it.
+const ROUTER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// Upper bound on [`IrohTransport::shutdown`]'s final endpoint close (normally a
+/// no-op: the router step already closed it).
+const ENDPOINT_CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
+
 /// Per-channel state we keep after joining its gossip topic.
 struct ChannelState {
     /// Sender half of the gossip topic, used by [`Transport::broadcast`].
@@ -1041,9 +1052,31 @@ impl IrohTransport {
 
     /// Gracefully tear the transport down: stop the accept loop and close the
     /// endpoint. Idempotent — safe to call more than once.
+    ///
+    /// BOUNDED: each step gets its own deadline ([`ROUTER_SHUTDOWN_TIMEOUT`], then
+    /// [`ENDPOINT_CLOSE_TIMEOUT`]; 11 s in all), so a neighbour that never takes our
+    /// gossip `Disconnect`, a slow store flush, or a close notification that is never
+    /// acknowledged cannot hang the caller. Past a deadline we log which step stalled
+    /// and move on; dropping the transport then aborts whatever is left (the router's
+    /// task is abort-on-drop).
     pub async fn shutdown(&self) {
-        let _ = self.router.shutdown().await;
-        self.endpoint.close().await;
+        match tokio::time::timeout(ROUTER_SHUTDOWN_TIMEOUT, self.router.shutdown()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => tracing::warn!(error = %e, "router shutdown task failed"),
+            Err(_) => tracing::warn!(
+                timeout = ?ROUTER_SHUTDOWN_TIMEOUT,
+                "router shutdown timed out; abandoning protocol handler shutdown"
+            ),
+        }
+        if tokio::time::timeout(ENDPOINT_CLOSE_TIMEOUT, self.endpoint.close())
+            .await
+            .is_err()
+        {
+            tracing::warn!(
+                timeout = ?ENDPOINT_CLOSE_TIMEOUT,
+                "endpoint close timed out; dropping unacknowledged connections"
+            );
+        }
     }
 }
 
