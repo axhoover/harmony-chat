@@ -3,15 +3,16 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use harmony_account::{AccountRecord, AccountState, DeviceStatus, MergeOutcome};
 use harmony_core_types::{
-    validate_custom_emoji, validate_status_custom, AppPayload, AvatarRef, CallEvent, ChannelId,
-    Content, EmojiChange, EmojiRef, FileRef, IdentityId, Message, MessageId, PresenceBeat,
-    PresenceState, ProfileRecord, Reaction, ReactionOp, ScreenShareBeat, SendTime, StatusBeat,
-    VersionBeat, MAX_MESSAGE_CONTENT_BYTES,
+    validate_custom_emoji, validate_status_custom, AccountAnnounce, AppPayload, AvatarRef,
+    CallEvent, ChannelId, Content, DeviceId, EmojiChange, EmojiRef, FileRef, IdentityId, Message,
+    MessageId, PresenceBeat, PresenceState, ProfileRecord, Reaction, ReactionOp, ScreenShareBeat,
+    SendTime, StatusBeat, VersionBeat, MAX_MESSAGE_CONTENT_BYTES,
 };
 use harmony_crypto::{
-    frame_meta, identity_in_key_package, signer_from_identity, ChannelGroup, CryptoError, Incoming,
-    PendingMember, SignatureKeyPair,
+    device_in_key_package, frame_meta, signer_from_device, ChannelGroup, CryptoError,
+    DeviceCredential, Incoming, PendingMember, SignatureKeyPair, VerifiedDevice,
 };
 use harmony_identity::{verify_profile, Keystore};
 // The MLS-exporter -> SFrame `base_key` bridge (`harmony-media-keys`) + the real
@@ -29,8 +30,8 @@ use harmony_relay::{
     InboundFrame, Outcome, Relay, RelayInstance, RelayMsg,
 };
 use harmony_store::{
-    ChannelPeerStore, ChannelTopicStore, GroupStateStore, MediaCounterStore, MessageLog,
-    ProfileStore, RelayMarkStore, WriteBatch,
+    AccountStore, ChannelPeerStore, ChannelTopicStore, GroupStateStore, MediaCounterStore,
+    MessageLog, ProfileStore, RelayMarkStore, WriteBatch,
 };
 use serde::{Deserialize, Serialize};
 
@@ -39,6 +40,33 @@ use crate::types::{
     CatchUpApplied, CommitIntent, EngineError, EngineEvent, EngineStep, FileEffect, KeyExchange,
     Outbound, PeerHint, ProfileEffect,
 };
+
+/// Every durable store the engine is generic over (a trait alias with a blanket
+/// impl, so any type implementing all of them qualifies).
+pub trait EngineStore:
+    MessageLog
+    + GroupStateStore
+    + RelayMarkStore
+    + MediaCounterStore
+    + ProfileStore
+    + AccountStore
+    + ChannelPeerStore
+    + ChannelTopicStore
+    + WriteBatch
+{
+}
+impl<S> EngineStore for S where
+    S: MessageLog
+        + GroupStateStore
+        + RelayMarkStore
+        + MediaCounterStore
+        + ProfileStore
+        + AccountStore
+        + ChannelPeerStore
+        + ChannelTopicStore
+        + WriteBatch
+{
+}
 
 /// Minimum gap (ms) between re-issuing a catch-up for the SAME behind-epoch on a
 /// channel. Behind-detection escalates immediately to a HIGHER target epoch, but a
@@ -104,10 +132,12 @@ const RECENT_MESSAGE_MS: u64 = 5 * 60_000;
 /// emoji (DEFERRED.md #90): the framed `CONTENT_KIND_EMOJI` content kind and the nested
 /// `EmojiRef::Custom` reaction variant (which an older peer drops, by the refresh rule) —
 /// then 6 when the SKIPPABLE screen-share start/stop kind `KIND_SCREEN_SHARE`=6 was added
-/// (#85a).
+/// (#85a), then 7 for identity v2 (accounts with per-device MLS leaves, device
+/// credentials in leaves and attestations, and the `KIND_ACCOUNT`=7 record) — a
+/// deliberate compat break: a v6 peer cannot parse a v2 credential.
 /// It is the monotonic skew signal, NOT the `MessageId` scheme (which stays
 /// content-addressed and unchanged across versions).
-pub const PROTOCOL_VERSION: u32 = 6;
+pub const PROTOCOL_VERSION: u32 = 7;
 
 /// Bounded trust on a peer's ADVERTISED protocol version (mirrors
 /// [`EPOCH_BEHIND_LOOKAHEAD`]). A `VersionBeat` is self-asserted by the (authenticated)
@@ -314,12 +344,15 @@ struct CallKeys {
     /// KID; we drive its `set_epoch` / `set_local_kid` / `add_peer` / `remove_peer`
     /// from the MLS epoch + membership on every advance (see [`derive_call_keys`]).
     media: CallMediaEngine,
-    /// Each current member's expected KID at the current epoch — passed as
-    /// `sender_kid` to `unprotect` (the RFC §7.2 binding check) on the receive path.
-    /// Includes ourselves (harmless; `peer_kids[me] == media.local_kid()`). Also the
-    /// authoritative roster snapshot we diff against to sync the media roster on an
-    /// epoch advance (members come and go ⇒ their KIDs also change each epoch).
-    peer_kids: BTreeMap<IdentityId, Kid>,
+    /// Each current DEVICE's expected KID at the current epoch (every MLS leaf has
+    /// its own) — passed as `sender_kid` to `unprotect` (the RFC §7.2 binding check)
+    /// on the receive path. Includes ourselves (harmless; `peer_kids[my device] ==
+    /// media.local_kid()`). Also the authoritative roster snapshot we diff against
+    /// to sync the media roster on an epoch advance.
+    peer_kids: BTreeMap<DeviceId, Kid>,
+    /// Which account each device in [`Self::peer_kids`] belongs to, so media
+    /// events can name the account as well as the device.
+    device_owner: BTreeMap<DeviceId, IdentityId>,
     /// TEST-ONLY: force [`derive_call_keys`] to fail, so the deterministic
     /// `media_lane_tests` can drive the staleness guard (a real OpenMLS group never
     /// fails to export). Never set in non-test code.
@@ -330,9 +363,9 @@ struct CallKeys {
 impl CallKeys {
     /// A fresh call-key state for `suite`/`e_bits` with no base keys yet — the caller
     /// runs [`derive_call_keys`] for the initial epoch immediately after. `me` is this
-    /// peer's identity, handed to the owned [`MediaEngine`] as its local [`PeerId`];
+    /// DEVICE, handed to the owned [`MediaEngine`] as its local [`PeerId`];
     /// `max_datagram_payload` sizes its fragmentation (see [`media_config`]).
-    fn new(suite: CipherSuite, e_bits: u32, me: IdentityId, max_datagram_payload: usize) -> Self {
+    fn new(suite: CipherSuite, e_bits: u32, me: DeviceId, max_datagram_payload: usize) -> Self {
         let protector = SframeProtector::new(suite, MlsBaseKeyProvider::new(suite, e_bits));
         // local_kid Kid(0) is a placeholder; derive_call_keys re-stamps it for the
         // initial epoch before any send.
@@ -342,6 +375,7 @@ impl CallKeys {
             e_bits,
             media,
             peer_kids: BTreeMap::new(),
+            device_owner: BTreeMap::new(),
             #[cfg(test)]
             fail_derivation: false,
         }
@@ -370,7 +404,7 @@ impl CallKeys {
 fn derive_call_keys(
     group: &ChannelGroup,
     call_keys: &mut CallKeys,
-    me: &IdentityId,
+    me: &DeviceId,
 ) -> Result<(), EngineError> {
     // TEST-ONLY staleness injection (a real OpenMLS group never fails to export).
     #[cfg(test)]
@@ -399,12 +433,12 @@ fn derive_call_keys(
     // field; `context` is 0 (one logical stream per sender this milestone).
     let gsize = group.group_size();
     let local_kid = mls_kid(group.own_leaf_index(), epoch, 0, gsize, call_keys.e_bits)?;
-    let mut new_peer_kids: BTreeMap<IdentityId, Kid> = BTreeMap::new();
-    for member in group.members() {
-        if let Some(leaf) = group.leaf_index_of(&member) {
-            let kid = mls_kid(leaf, epoch, 0, gsize, call_keys.e_bits)?;
-            new_peer_kids.insert(member, kid);
-        }
+    let mut new_peer_kids: BTreeMap<DeviceId, Kid> = BTreeMap::new();
+    let mut owners: BTreeMap<DeviceId, IdentityId> = BTreeMap::new();
+    for (leaf, device) in group.devices() {
+        let kid = mls_kid(leaf, epoch, 0, gsize, call_keys.e_bits)?;
+        new_peer_kids.insert(device.device_id, kid);
+        owners.insert(device.device_id, device.identity);
     }
 
     // Drive the owned media engine into lockstep with the MLS epoch + membership.
@@ -418,21 +452,22 @@ fn derive_call_keys(
     // — DEFERRED.md).
     call_keys.media.set_epoch(epoch);
     call_keys.media.set_local_kid(local_kid);
-    let removed: Vec<IdentityId> = call_keys
+    let removed: Vec<DeviceId> = call_keys
         .peer_kids
         .keys()
         .filter(|old| *old != me && !new_peer_kids.contains_key(*old))
-        .cloned()
+        .copied()
         .collect();
     for old in removed {
         call_keys.media.remove_peer(old);
     }
-    for (member, kid) in &new_peer_kids {
-        if member != me {
-            call_keys.media.add_peer(member.clone(), *kid);
+    for (device, kid) in &new_peer_kids {
+        if device != me {
+            call_keys.media.add_peer(*device, *kid);
         }
     }
     call_keys.peer_kids = new_peer_kids;
+    call_keys.device_owner = owners;
     Ok(())
 }
 
@@ -449,7 +484,20 @@ enum ChannelEntry {
 pub struct Engine<S> {
     keystore: Keystore,
     me: IdentityId,
+    /// This device (identity v2): its id, public key, and the self-contained
+    /// credential (account log + root-signed cert) carried in our MLS leaves.
+    device: DeviceId,
+    device_key: [u8; 32],
+    credential: DeviceCredential,
     signer: SignatureKeyPair,
+    /// Other accounts' verified state (log, live devices, revocations), learned
+    /// from roster credentials and [`AppPayload::Account`] records and persisted
+    /// via [`AccountStore`]. The receive path drops frames from any device this
+    /// cache does not hold as valid. Our OWN account lives in the keystore.
+    accounts: BTreeMap<IdentityId, AccountState>,
+    /// Per-channel dedup for our account-record announce: the hash of the record
+    /// last announced and the roster it reached (mirrors [`AnnounceMark`]).
+    account_announced: HashMap<ChannelId, ([u8; 32], HashSet<IdentityId>)>,
     clock: LamportClock,
     relay: Relay,
     store: S,
@@ -522,17 +570,7 @@ pub struct Engine<S> {
     config: EngineConfig,
 }
 
-impl<S> Engine<S>
-where
-    S: MessageLog
-        + GroupStateStore
-        + RelayMarkStore
-        + MediaCounterStore
-        + ProfileStore
-        + ChannelPeerStore
-        + ChannelTopicStore
-        + WriteBatch,
-{
+impl<S: EngineStore> Engine<S> {
     /// Build an engine from an unlocked keystore and durable stores.
     ///
     /// Restart-aware: revives every channel whose group state is persisted (so a
@@ -554,12 +592,27 @@ where
         relay_instance: RelayInstance,
     ) -> Result<Self, EngineError> {
         let me = keystore.identity();
-        // The ONLY place the long-term secret leaves the keystore: a zeroizing
+        let device = keystore.device_id();
+        let device_key = keystore.device_key();
+        let credential = keystore.credential()?;
+        // The ONLY place the device secret leaves the keystore: a zeroizing
         // export, consumed immediately to build the MLS signer, then dropped.
         let signer = {
-            let seed = keystore.export_signing_seed();
-            signer_from_identity(&seed, &me)
+            let seed = keystore.export_device_seed();
+            signer_from_device(&seed, &device_key)
         };
+        // Warm the account cache from disk. An undecodable or unverifiable row
+        // is skipped (the roster and fresh announces will re-teach it).
+        let mut accounts = BTreeMap::new();
+        for (identity, bytes) in store.list_accounts()? {
+            let state = AccountRecord::from_bytes(&bytes)
+                .and_then(|record| AccountState::from_record(&record));
+            if let Ok(state) = state {
+                if state.identity() == identity && identity != me {
+                    accounts.insert(identity, state);
+                }
+            }
+        }
 
         let mut relay = Relay::with_config(relay_instance, config.relay_enabled, config.ttl_ms);
         relay.load_cursors(&store)?;
@@ -619,10 +672,10 @@ where
             let mut call_keys = CallKeys::new(
                 config.call_cipher_suite,
                 config.call_epoch_bits,
-                me.clone(),
+                device,
                 config.media_max_datagram_payload,
             );
-            let _ = derive_call_keys(&group, &mut call_keys, &me);
+            let _ = derive_call_keys(&group, &mut call_keys, &device);
             channels.insert(
                 channel,
                 ChannelEntry::Active(Box::new(ActiveChannel {
@@ -634,10 +687,15 @@ where
             );
         }
 
-        Ok(Self {
+        let mut engine = Self {
             keystore,
             me,
+            device,
+            device_key,
+            credential,
             signer,
+            accounts,
+            account_announced: HashMap::new(),
             clock,
             relay,
             store,
@@ -656,7 +714,14 @@ where
             sync_emitted: HashMap::new(),
             available_files: HashSet::new(),
             config,
-        })
+        };
+        // Learn every revived roster's accounts (rotations and devices certified
+        // while we were down). Best-effort: there is no step to warn into here.
+        let mut scratch = EngineStep::default();
+        for channel in engine.active_channels() {
+            engine.sync_roster_accounts(&channel, &mut scratch)?;
+        }
+        Ok(engine)
     }
 
     /// Our public messaging identity.
@@ -712,7 +777,7 @@ where
     ) -> Option<(
         &SframeProtector<MlsBaseKeyProvider>,
         Kid,
-        &BTreeMap<IdentityId, Kid>,
+        &BTreeMap<DeviceId, Kid>,
     )> {
         match self.channels.get(channel) {
             Some(ChannelEntry::Active(a)) => Some((
@@ -826,15 +891,15 @@ where
             .call_keys
             .media
             .send_frame(track, payload, keyframe, now_ms)?;
-        drain_media(channel, &mut active.call_keys.media, &mut step);
+        drain_media(channel, &mut active.call_keys, &mut step);
         Ok(step)
     }
 
     /// Feed one authenticated inbound media `datagram` from `sender` on `channel` into
     /// the per-channel [`MediaEngine`]: reassemble, and (when a frame completes)
-    /// `unprotect` and deliver it. `sender` is the transport-AUTHENTICATED identity —
+    /// `unprotect` and deliver it. `sender` is the transport-AUTHENTICATED device —
     /// the protector enforces that the datagram's SFrame KID matches the KID expected
-    /// for `sender` (the RFC 9605 §7.2 binding), so a forged / wrong-KID / non-roster
+    /// for that device's leaf (the RFC 9605 §7.2 binding), so a forged / wrong-KID / non-roster
     /// / malformed datagram yields NO [`EngineEvent::MediaFrame`] and a soft
     /// [`EngineEvent::Warning`] — never an abort. Completed frames surface as
     /// [`EngineEvent::MediaFrame`] (screen: immediately; voice: once its jitter
@@ -844,7 +909,7 @@ where
     pub fn handle_media_inbound(
         &mut self,
         channel: &ChannelId,
-        sender: IdentityId,
+        sender: DeviceId,
         datagram: &[u8],
         now_ms: u64,
     ) -> Result<EngineStep, EngineError> {
@@ -865,7 +930,7 @@ where
             )));
             return Ok(step);
         }
-        drain_media(channel, &mut active.call_keys.media, &mut step);
+        drain_media(channel, &mut active.call_keys, &mut step);
         Ok(step)
     }
 
@@ -1002,12 +1067,57 @@ where
         matches!(self.channels.get(channel), Some(ChannelEntry::Active(a)) if a.group.is_member(identity))
     }
 
-    /// The harmony [`IdentityId`] a published KeyPackage names, read WITHOUT
-    /// verifying the package (the verifying add happens in [`Self::add_member`]).
-    /// The host pairs this with [`Self::is_member`] to decide whether an inbound
-    /// key package is a new join or a redundant re-add of an existing member.
-    pub fn key_package_identity(&self, key_package: &[u8]) -> Result<IdentityId, EngineError> {
-        Ok(identity_in_key_package(key_package)?)
+    /// The device a published KeyPackage presents: its credential is verified
+    /// (account log + root-signed cert for the leaf key), but the package's own
+    /// signature is not (the verifying add happens in [`Self::add_member`]). The
+    /// host pairs this with [`Self::has_device`] to tell a new device (of a new
+    /// or an existing member) from a redundant re-add of a device already seated.
+    pub fn key_package_device(&self, key_package: &[u8]) -> Result<VerifiedDevice, EngineError> {
+        Ok(device_in_key_package(key_package)?)
+    }
+
+    /// Whether this exact device has a leaf in `channel` (re-adding it would fail
+    /// MLS's duplicate-signature-key check).
+    pub fn has_device(&self, channel: &ChannelId, device_key: &[u8; 32]) -> bool {
+        matches!(self.channels.get(channel), Some(ChannelEntry::Active(a)) if a.group.has_device(device_key))
+    }
+
+    /// This device's id.
+    pub fn device_id(&self) -> DeviceId {
+        self.device
+    }
+
+    /// This device's public signing key.
+    pub fn device_key(&self) -> [u8; 32] {
+        self.device_key
+    }
+
+    /// The OTHER devices seated in `channel` (every leaf but ours), as
+    /// `(device, account)`: the media plane's call roster. Empty if inactive.
+    pub fn peer_devices(&self, channel: &ChannelId) -> Vec<(DeviceId, IdentityId)> {
+        match self.channels.get(channel) {
+            Some(ChannelEntry::Active(a)) => a
+                .group
+                .devices()
+                .into_iter()
+                .filter(|(_, d)| d.device_id != self.device)
+                .map(|(_, d)| (d.device_id, d.identity))
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The account a device seated in `channel` belongs to, or `None`.
+    pub fn device_owner(&self, channel: &ChannelId, device: &DeviceId) -> Option<IdentityId> {
+        match self.channels.get(channel) {
+            Some(ChannelEntry::Active(a)) => a
+                .group
+                .devices()
+                .into_iter()
+                .find(|(_, d)| &d.device_id == device)
+                .map(|(_, d)| d.identity),
+            _ => None,
+        }
     }
 
     /// The current roster of `channel`: the [`IdentityId`] of every active member,
@@ -1115,7 +1225,7 @@ where
         if self.channels.contains_key(channel) {
             return Err(EngineError::AlreadyJoined(channel.clone()));
         }
-        let group = ChannelGroup::create(channel, &self.signer, &self.me)?;
+        let group = ChannelGroup::create(channel, &self.signer, &self.credential)?;
         let blob = group.save_state()?;
         self.store.save_state(channel, &blob, None)?;
         self.channels.insert(
@@ -1127,7 +1237,7 @@ where
                 call_keys: CallKeys::new(
                     self.config.call_cipher_suite,
                     self.config.call_epoch_bits,
-                    self.me.clone(),
+                    self.device,
                     self.config.media_max_datagram_payload,
                 ),
             })),
@@ -1136,7 +1246,7 @@ where
         step.events
             .push(EngineEvent::ChannelJoined(channel.clone()));
         // Derive call keys for the initial (sole-member) epoch.
-        self.refresh_call_keys(channel, &mut step);
+        self.epoch_advanced(channel, &mut step)?;
         // No announce here: the founder is the sole member, so there is no one to
         // tell, and a frame encrypted at this epoch is undecryptable by any future
         // joiner anyway. Our profile propagates via `set_profile` and the
@@ -1154,7 +1264,7 @@ where
             return Err(EngineError::AlreadyJoined(channel.clone()));
         }
         let pending = PendingMember::new(channel);
-        let kp = pending.publish_key_package(&self.signer, &self.me)?;
+        let kp = pending.publish_key_package(&self.signer, &self.credential)?;
         self.channels
             .insert(channel.clone(), ChannelEntry::Joining(Box::new(pending)));
         let mut step = EngineStep::default();
@@ -1197,7 +1307,7 @@ where
                 call_keys: CallKeys::new(
                     self.config.call_cipher_suite,
                     self.config.call_epoch_bits,
-                    self.me.clone(),
+                    self.device,
                     self.config.media_max_datagram_payload,
                 ),
             })),
@@ -1206,7 +1316,7 @@ where
         step.events
             .push(EngineEvent::ChannelJoined(channel.clone()));
         // Derive call keys for the just-joined epoch (membership now includes us).
-        self.refresh_call_keys(channel, &mut step);
+        self.epoch_advanced(channel, &mut step)?;
         self.push_catch_up_request(channel, &mut step)?;
         // Announce-on-join: tell the channel who we are (no-op until a profile is
         // set). Buffered for store-and-forward so a LATER joiner can pull it from
@@ -1250,6 +1360,12 @@ where
         route: Option<PeerHint>,
         now_ms: u64,
     ) -> Result<EngineStep, EngineError> {
+        // Identity v2: never seat a device its account has revoked (or retired by
+        // a rotation we know of). The credential itself verifies inside crypto.
+        let device = device_in_key_package(key_package)?;
+        if !self.device_is_valid(&device.identity, &device.device_key) {
+            return Err(EngineError::DeviceNotValid);
+        }
         let commit = {
             // Direct field access (not a `&mut self` helper) so `self.signer` can
             // be borrowed disjointly from `self.channels`.
@@ -2461,7 +2577,10 @@ where
             Some(ChannelEntry::Active(a)) => a,
             _ => return Err(EngineError::NotJoined(channel.clone())),
         };
-        Ok(active.group.spoofed_add_commit_for_test(&self.signer)?)
+        let victim = self.credential.clone();
+        Ok(active
+            .group
+            .spoofed_add_commit_for_test(&self.signer, &victim)?)
     }
 
     /// Test-only (`#[doc(hidden)]`): mint a live app frame MLS-authenticated as us on
@@ -2699,15 +2818,19 @@ where
         // failed tick.
         for (channel, entry) in self.channels.iter_mut() {
             if let ChannelEntry::Active(a) = entry {
-                let media = &mut a.call_keys.media;
-                if let Err(e) = media.handle_timeout(now_ms) {
+                if let Err(e) = a.call_keys.media.handle_timeout(now_ms) {
                     step.events.push(EngineEvent::Warning(format!(
                         "media timeout failed for channel {channel:?}: {e}"
                     )));
                     continue;
                 }
-                drain_media(channel, media, &mut step);
+                drain_media(channel, &mut a.call_keys, &mut step);
             }
+        }
+        // Identity v2: remove leaves of devices their account revoked (the
+        // designated member does it, one commit per channel at a time).
+        for channel in self.active_channels() {
+            self.remove_revoked_leaves(&channel, now_ms, &mut step)?;
         }
         Ok(step)
     }
@@ -2980,9 +3103,15 @@ where
                     LiveAction::Nothing
                 }
                 _ => match active.group.process_incoming(&mls) {
-                    Ok(Incoming::Application { plaintext, sender }) => {
-                        LiveAction::App { plaintext, sender }
-                    }
+                    Ok(Incoming::Application {
+                        plaintext,
+                        sender,
+                        sender_device,
+                    }) => LiveAction::App {
+                        plaintext,
+                        sender,
+                        sender_device,
+                    },
                     Ok(Incoming::MembershipChanged { committer }) => {
                         LiveAction::Applied { committer }
                     }
@@ -3120,13 +3249,35 @@ where
                     });
                 }
             }
-            LiveAction::App { plaintext, sender } => {
+            LiveAction::App {
+                plaintext,
+                sender,
+                sender_device,
+            } => {
                 // Decrypting this frame advanced our receive ratchet for `sender`.
                 // Persist it so a restart does not rewind it and then have to
                 // re-ratchet across the whole gap (which can exceed MLS's
                 // out-of-order window after a long absence). Done before decode so a
                 // malformed/forged payload still records the advance we already made.
                 self.persist_group(channel)?;
+                // Identity v2: MLS proved the frame came from this leaf, and the
+                // leaf's credential was valid when it was seated. The account may
+                // since have revoked that device (or retired it by a recovery
+                // rotation): drop anything it sends from then on, until its leaf
+                // is removed. An account record is exempt, because a revoked
+                // device's own record cannot un-revoke it (the merge is a 2P-set)
+                // and may carry statements we still lack.
+                if !self.device_is_valid(&sender, &sender_device) {
+                    let is_account =
+                        matches!(decode_payload(&plaintext), Ok(Some(AppPayload::Account(_))));
+                    if !is_account {
+                        step.events.push(EngineEvent::Dropped {
+                            channel: channel.clone(),
+                            reason: format!("frame from a revoked device of {sender:?}"),
+                        });
+                        return Ok(());
+                    }
+                }
                 // One app frame now carries an `AppPayload`; route by variant. A
                 // V2 envelope whose KIND we don't understand (a newer peer's
                 // feature) decodes to `None` — SKIP it gracefully with a single
@@ -3256,6 +3407,9 @@ where
                     AppPayload::Profile(record) => {
                         self.handle_profile_record(channel, record, &sender, step)?;
                     }
+                    AppPayload::Account(announce) => {
+                        self.handle_account_announce(channel, &announce.record, step)?;
+                    }
                     AppPayload::Presence(beat) => {
                         // Ephemeral: update the live presence map and surface any
                         // change. NEVER logged, NEVER relay-observed (so catch-up
@@ -3340,7 +3494,7 @@ where
                     .observe(channel, &self.me, now_ms, FrameKind::Commit, commit_bytes);
                 self.persist_group(channel)?;
                 // Epoch advanced (our commit won): re-key the call plane.
-                self.refresh_call_keys(channel, step);
+                self.epoch_advanced(channel, step)?;
                 step.events.push(EngineEvent::CommitFinalized {
                     channel: channel.clone(),
                 });
@@ -3371,7 +3525,7 @@ where
                 self.persist_group(channel)?;
                 // Epoch advanced (to the winner, though our commit lost): re-key the
                 // call plane so we hold the new epoch's base_key + KIDs too.
-                self.refresh_call_keys(channel, step);
+                self.epoch_advanced(channel, step)?;
                 step.events.push(EngineEvent::CommitRejected {
                     channel: channel.clone(),
                     intent,
@@ -3408,7 +3562,7 @@ where
             .observe(channel, &committer, now_ms, FrameKind::Commit, commit_bytes);
         self.persist_group(channel)?;
         // Epoch advanced: re-key the call plane and recompute KIDs from the new roster.
-        self.refresh_call_keys(channel, step);
+        self.epoch_advanced(channel, step)?;
         step.events.push(EngineEvent::MembershipChanged {
             channel: channel.clone(),
         });
@@ -3544,7 +3698,7 @@ where
             .observe(channel, &self.me, now_ms, FrameKind::Commit, commit_bytes);
         self.persist_group(channel)?;
         // Epoch advanced (uncontested commit finalized): re-key the call plane.
-        self.refresh_call_keys(channel, step);
+        self.epoch_advanced(channel, step)?;
         step.events.push(EngineEvent::CommitFinalized {
             channel: channel.clone(),
         });
@@ -3568,6 +3722,19 @@ where
         Ok(())
     }
 
+    /// Everything that follows an MLS epoch change on `channel` (create, join,
+    /// own-commit finalize, foreign-commit apply): learn the roster's accounts
+    /// from its leaf credentials, then re-key the call plane.
+    fn epoch_advanced(
+        &mut self,
+        channel: &ChannelId,
+        step: &mut EngineStep,
+    ) -> Result<(), EngineError> {
+        self.sync_roster_accounts(channel, step)?;
+        self.refresh_call_keys(channel, step);
+        Ok(())
+    }
+
     /// (Re)derive `channel`'s SFrame call keys for the current MLS epoch (see
     /// [`derive_call_keys`]). BEST-EFFORT: a derivation failure is surfaced as an
     /// [`EngineEvent::Warning`] and otherwise ignored — the message plane is the
@@ -3576,7 +3743,7 @@ where
     /// op. A no-op for a non-active channel. Disjoint field borrows let us read
     /// `a.group` while mutating `a.call_keys`.
     fn refresh_call_keys(&mut self, channel: &ChannelId, step: &mut EngineStep) {
-        let me = self.me.clone();
+        let me = self.device;
         if let Some(ChannelEntry::Active(a)) = self.channels.get_mut(channel) {
             if let Err(e) = derive_call_keys(&a.group, &mut a.call_keys, &me) {
                 step.events.push(EngineEvent::Warning(format!(
@@ -3690,8 +3857,20 @@ where
     /// own identity, [`verify_profile`]), then field/colour/avatar-size caps
     /// ([`ProfileRecord::validate`]), then the strictly-newer-version rule.
     fn evaluate_record(&self, record: &ProfileRecord) -> ProfileVerdict {
-        if verify_profile(record).is_err() {
-            return ProfileVerdict::Reject("signature did not verify".to_string());
+        // Identity v2: a profile is signed by one of the account's devices, so it
+        // verifies against that account's state (our own lives in the keystore).
+        let account = if record.identity == self.me {
+            Some(self.keystore.account())
+        } else {
+            self.accounts.get(&record.identity)
+        };
+        let Some(account) = account else {
+            return ProfileVerdict::Reject("unknown account".to_string());
+        };
+        if verify_profile(record, account).is_err() {
+            return ProfileVerdict::Reject(
+                "signature did not verify under a live device".to_string(),
+            );
         }
         if let Err(e) = record.validate() {
             return ProfileVerdict::Reject(e.to_string());
@@ -3879,6 +4058,9 @@ where
         now_ms: u64,
         step: &mut EngineStep,
     ) -> Result<(), EngineError> {
+        // Our account record first, so a new member can verify the profile below
+        // even when it was signed on another of our devices.
+        self.maybe_announce_account(channel, now_ms, step)?;
         let record = match self.own_profile() {
             Some(record) => record,
             None => return Ok(()), // nothing to announce yet
@@ -3919,6 +4101,8 @@ where
         Ok(())
     }
 }
+
+mod accounts;
 
 /// Whether a frame handed to [`Engine::process_live`] arrived in REAL TIME or as
 /// part of a [`RelayMsg::CatchUpBatch`] replay. HIGH-1: only a `Live` foreign commit
@@ -4007,6 +4191,7 @@ enum LiveAction {
     App {
         plaintext: Vec<u8>,
         sender: IdentityId,
+        sender_device: [u8; 32],
     },
     Applied {
         committer: IdentityId,
@@ -4028,19 +4213,28 @@ enum LiveAction {
 /// Drain a per-channel [`MediaEngine`]'s outputs into `step`: outbound datagrams onto
 /// the `media` lane, and surfaced frames/losses onto `events` (stamped with
 /// `channel`). Called after every `send_frame` / `handle_inbound` / `handle_timeout`.
-fn drain_media(channel: &ChannelId, media: &mut CallMediaEngine, step: &mut EngineStep) {
-    while let Some(out) = media.poll_outbound() {
+fn drain_media(channel: &ChannelId, call_keys: &mut CallKeys, step: &mut EngineStep) {
+    while let Some(out) = call_keys.media.poll_outbound() {
         step.media.push(out);
     }
-    while let Some(ev) = media.poll_event() {
-        step.events.push(media_event_to_engine(channel, ev));
+    while let Some(ev) = call_keys.media.poll_event() {
+        if let Some(event) = media_event_to_engine(channel, &call_keys.device_owner, ev) {
+            step.events.push(event);
+        }
     }
 }
 
 /// Stamp a `media-core` [`MediaEvent`] (per-`(sender, track)`) with its `channel` to
-/// build the engine-level [`EngineEvent`]. Pure mapping — opaque bytes + Id types only.
-fn media_event_to_engine(channel: &ChannelId, ev: MediaEvent) -> EngineEvent {
-    match ev {
+/// build the engine-level [`EngineEvent`], naming the sending device's account.
+/// Pure mapping — opaque bytes + Id types only. `None` for a device no longer in
+/// the roster (a straggler released after it left), which nobody should render.
+fn media_event_to_engine(
+    channel: &ChannelId,
+    owners: &BTreeMap<DeviceId, IdentityId>,
+    ev: MediaEvent,
+) -> Option<EngineEvent> {
+    let sender_of = |device: &DeviceId| owners.get(device).cloned();
+    Some(match ev {
         MediaEvent::Frame {
             sender,
             track,
@@ -4049,7 +4243,8 @@ fn media_event_to_engine(channel: &ChannelId, ev: MediaEvent) -> EngineEvent {
             payload,
         } => EngineEvent::MediaFrame {
             channel: channel.clone(),
-            sender,
+            sender: sender_of(&sender)?,
+            device: sender,
             track,
             frame_seq,
             keyframe,
@@ -4061,11 +4256,12 @@ fn media_event_to_engine(channel: &ChannelId, ev: MediaEvent) -> EngineEvent {
             missing_seq,
         } => EngineEvent::MediaLoss {
             channel: channel.clone(),
-            sender,
+            sender: sender_of(&sender)?,
+            device: sender,
             track,
             missing_seq,
         },
-    }
+    })
 }
 
 /// One-line helper: an [`EngineStep`] that broadcasts a live MLS frame.
@@ -4212,6 +4408,9 @@ const KIND_STATUS: u32 = 5;
 /// postcard([`ScreenShareBeat`]). SKIPPABLE like [`KIND_STATUS`]: a peer that does not
 /// know it skips the frame and falls back to the idle-timeout tile removal.
 const KIND_SCREEN_SHARE: u32 = 6;
+/// Identity v2 account record (log, device certs, revocations). Body =
+/// postcard([`AccountAnnounce`]). Broadcast live and buffered for catch-up.
+const KIND_ACCOUNT: u32 = 7;
 
 /// Canonical wire encoding of an [`AppPayload`] (the plaintext that is encrypted
 /// into an app frame): `[APP_PAYLOAD_V2] ‖ postcard(AppEnvelope{ kind, body })`,
@@ -4225,6 +4424,7 @@ fn encode_payload(payload: &AppPayload) -> Result<Vec<u8>, EngineError> {
         AppPayload::Version(beat) => (KIND_VERSION, postcard_body(beat)?),
         AppPayload::Status(beat) => (KIND_STATUS, postcard_body(beat)?),
         AppPayload::ScreenShare(beat) => (KIND_SCREEN_SHARE, postcard_body(beat)?),
+        AppPayload::Account(announce) => (KIND_ACCOUNT, postcard_body(announce)?),
     };
     let frame = postcard::to_allocvec(&AppEnvelope { kind, body })
         .map_err(|e| EngineError::Serialization(e.to_string()))?;
@@ -4335,6 +4535,7 @@ fn decode_envelope(envelope: &AppEnvelope) -> Result<Option<AppPayload>, EngineE
         KIND_VERSION => AppPayload::Version(decode_body(&envelope.body)?),
         KIND_STATUS => AppPayload::Status(decode_body(&envelope.body)?),
         KIND_SCREEN_SHARE => AppPayload::ScreenShare(decode_body(&envelope.body)?),
+        KIND_ACCOUNT => AppPayload::Account(decode_body(&envelope.body)?),
         // The framed chat-extension path (Compat-M2). A MALFORMED `WireMessage` is a
         // typed error like any known kind's bad body; but an unknown (or undecodable)
         // INNER `content_kind` degrades to a `Content::Unknown` placeholder, NOT an
@@ -4454,6 +4655,7 @@ mod payload_codec_tests {
     fn sample_profile() -> ProfileRecord {
         ProfileRecord {
             identity: IdentityId([5u8; 32]),
+            device_key: [6u8; 32],
             version: 3,
             display_name: "alice".to_string(),
             color: "#abcdef".to_string(),

@@ -3057,6 +3057,7 @@ name = "harmony-engine"
 version = "0.1.1"
 dependencies = [
  "blake3",
+ "harmony-account",
  "harmony-core-types",
  "harmony-crypto",
  "harmony-identity",
@@ -3219,6 +3220,7 @@ dependencies = [
 name = "harmony-store"
 version = "0.1.1"
 dependencies = [
+ "harmony-account",
  "harmony-core-types",
  "harmony-crypto",
  "openmls_basic_credential",
@@ -3238,6 +3240,7 @@ dependencies = [
  "bytes",
  "ed25519-dalek 2.2.0",
  "futures-lite",
+ "harmony-account",
  "harmony-attestation",
  "harmony-core-types",
  "iroh",

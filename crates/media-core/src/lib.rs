@@ -68,11 +68,13 @@ pub use engine::{MediaEngine, MediaStats};
 pub use error::{MediaCoreError, ProtectError};
 pub use protect::FrameProtector;
 
-/// A call participant. Reuses the message plane's long-term messaging identity
-/// ([`harmony_core_types::IdentityId`]) so the media roster lines up with MLS
-/// membership; the `sender` passed to [`MediaEngine::handle_inbound`] is whatever
-/// the authenticated transport resolved a datagram to.
-pub type PeerId = harmony_core_types::IdentityId;
+/// A call participant: one DEVICE ([`harmony_core_types::DeviceId`]), because each
+/// device is its own MLS leaf with its own SFrame KID, so the media roster lines up
+/// with the MLS leaves (one account may join a call from two devices). The `sender`
+/// passed to [`MediaEngine::handle_inbound`] is whatever device the authenticated
+/// transport resolved a datagram to. Mapping a device to its account is the
+/// caller's job.
+pub type PeerId = harmony_core_types::DeviceId;
 
 /// An SFrame key id. The real KID ↔ `(sender, epoch)` mapping is deferred; this
 /// milestone treats it as an opaque label assigned per participant.

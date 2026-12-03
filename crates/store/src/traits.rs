@@ -219,6 +219,22 @@ pub trait ProfileStore {
     fn list_profiles(&self) -> Result<Vec<ProfileRecord>, StoreError>;
 }
 
+/// Durable cache of other accounts' merged account records (identity v2: the
+/// account log, device certs and revocations), keyed by [`IdentityId`].
+///
+/// The bytes are OPAQUE here (the engine encodes and verifies them with
+/// `harmony-account`), exactly like [`ChannelPeerStore`]: the store never
+/// interprets them. The engine merges before writing, so a plain overwrite is
+/// correct; the cache lets a restarted peer still refuse a revoked device it
+/// learned about earlier.
+pub trait AccountStore {
+    /// Store (overwrite) the merged record for `identity`. One atomic write.
+    fn put_account(&mut self, identity: &IdentityId, record: &[u8]) -> Result<(), StoreError>;
+
+    /// Every cached record, as `(identity, bytes)`.
+    fn list_accounts(&self) -> Result<Vec<(IdentityId, Vec<u8>)>, StoreError>;
+}
+
 /// Coalesce several logical writes into ONE durable sync.
 ///
 /// Every write method on the other traits is, by default, individually durable

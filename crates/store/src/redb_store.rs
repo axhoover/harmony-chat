@@ -17,7 +17,7 @@ use redb::{
 
 use crate::error::{backend, serialization};
 use crate::{
-    channel_bounds, decode_message, expiry_index_key, media_counter_key, message_key,
+    channel_bounds, decode_message, expiry_index_key, media_counter_key, message_key, AccountStore,
     ChannelPeerStore, ChannelTopicStore, GroupStateStore, MediaCounterStore, MessageLog,
     ProfileStore, RelayMark, RelayMarkStore, StoreError, WriteBatch, EXPIRY_PREFIX_LEN,
 };
@@ -95,6 +95,9 @@ const MEDIA_COUNTERS: TableDefinition<&[u8], u64> = TableDefinition::new("media_
 /// Profile cache. Key is the 32-byte [`IdentityId`]; value is a postcard-encoded
 /// [`ProfileRecord`].
 const PROFILES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("profiles");
+/// Account-record cache (identity v2). Key is the 32-byte [`IdentityId`]; value is
+/// the engine's opaque, already-merged record bytes.
+const ACCOUNTS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("accounts");
 /// Per-channel learned bootstrap peers, stored as ONE opaque blob per channel
 /// (the runner postcard-encodes a `Vec<PeerAddr>`). Keyed by channel name; this
 /// crate never interprets the bytes — same boundary discipline as [`GROUP_STATE`].
@@ -133,6 +136,7 @@ impl RedbStore {
             txn.open_table(RELAY_CURSORS).map_err(backend)?;
             txn.open_table(MEDIA_COUNTERS).map_err(backend)?;
             txn.open_table(PROFILES).map_err(backend)?;
+            txn.open_table(ACCOUNTS).map_err(backend)?;
             txn.open_table(CHANNEL_PEERS).map_err(backend)?;
             txn.open_table(CHANNEL_TOPIC_KEYS).map_err(backend)?;
             txn.open_table(EXPIRY_INDEX).map_err(backend)?;
@@ -641,6 +645,34 @@ impl MediaCounterStore for RedbStore {
             .get(key.as_slice())
             .map_err(backend)?
             .map(|v| v.value()))
+    }
+}
+
+impl AccountStore for RedbStore {
+    fn put_account(&mut self, identity: &IdentityId, record: &[u8]) -> Result<(), StoreError> {
+        let txn = self.write_txn()?;
+        {
+            let mut table = txn.open_table(ACCOUNTS).map_err(backend)?;
+            table
+                .insert(identity.0.as_slice(), record)
+                .map_err(backend)?;
+        }
+        self.commit_txn(txn)
+    }
+
+    fn list_accounts(&self) -> Result<Vec<(IdentityId, Vec<u8>)>, StoreError> {
+        let txn = self.db.begin_read().map_err(backend)?;
+        let table = txn.open_table(ACCOUNTS).map_err(backend)?;
+        let mut out = Vec::new();
+        for entry in table.iter().map_err(backend)? {
+            let (key, value) = entry.map_err(backend)?;
+            let id: [u8; 32] = key
+                .value()
+                .try_into()
+                .map_err(|_| StoreError::Serialization("account key is not 32 bytes".into()))?;
+            out.push((IdentityId(id), value.value().to_vec()));
+        }
+        Ok(out)
     }
 }
 

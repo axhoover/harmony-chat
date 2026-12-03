@@ -82,6 +82,9 @@ pub use artifact::{Attestation, MAX_ARTIFACT_BYTES};
 pub use bindings::{AttestedPeer, VerifiedBindings};
 pub use error::AttestError;
 pub use handshake::{AttestationHandshake, HandshakeOut};
+/// The verified device an attestation proves (re-exported so callers need not
+/// depend on `harmony-account` directly).
+pub use harmony_account::VerifiedDevice;
 pub use message::{encode_message, ATTEST_DOMAIN, CHALLENGE_LEN, ENDPOINT_ID_LEN, MESSAGE_LEN};
 pub use seam::{AttestationSigner, ChallengeSource};
 pub use verify::verify;

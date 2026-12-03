@@ -1,0 +1,315 @@
+//! Identity v2 through the engine: one account on two devices, device linking,
+//! revocation (frames dropped, leaves removed), and the signed-out signal.
+//!
+//! Deterministic and offline: three in-memory engines shuttle frames by hand.
+//! The keystores live in temp dirs that outlive each test, because certifying
+//! and revoking persist the keystore file.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use harmony_core_types::{ChannelId, Content, IdentityId};
+use harmony_engine::{
+    Engine, EngineConfig, EngineError, EngineEvent, EngineStep, KeyExchange, RelayInstance,
+};
+use harmony_identity::{Keystore, PendingDevice};
+use harmony_store::MemoryStore;
+use tempfile::TempDir;
+
+fn relay_instance() -> RelayInstance {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let mut bytes = [0u8; 16];
+    bytes[..8].copy_from_slice(&NEXT.fetch_add(1, Ordering::Relaxed).to_be_bytes());
+    RelayInstance(bytes)
+}
+
+fn config() -> EngineConfig {
+    EngineConfig {
+        settle_window_ms: 1_000,
+        passive_settle_window_ms: 1,
+        ttl_ms: 60_000,
+        relay_enabled: true,
+        ..EngineConfig::default()
+    }
+}
+
+fn channel() -> ChannelId {
+    ChannelId("general".to_string())
+}
+
+struct Dev {
+    engine: Engine<MemoryStore>,
+    id: IdentityId,
+    _dir: TempDir,
+}
+
+fn new_account(name: &str) -> Dev {
+    let dir = tempfile::tempdir().unwrap();
+    let keystore = Keystore::create(dir.path().join("keystore.json"), name, "pw").unwrap();
+    let id = keystore.identity();
+    let engine = Engine::new(keystore, MemoryStore::new(), config(), relay_instance()).unwrap();
+    Dev {
+        engine,
+        id,
+        _dir: dir,
+    }
+}
+
+/// Link a new device to `primary`'s account: certify its key (announced on
+/// every channel `primary` is in; returned) and hand it the record + root.
+fn link(primary: &mut Dev, now: u64) -> (Dev, EngineStep) {
+    let pending = PendingDevice::generate();
+    let step = primary
+        .engine
+        .certify_device(pending.public_key(), "phone", now)
+        .unwrap();
+    let record = primary.engine.keystore().account().to_record();
+    let grant = primary.engine.keystore().grant_root();
+    let dir = tempfile::tempdir().unwrap();
+    let keystore = pending
+        .finish(
+            dir.path().join("keystore.json"),
+            "alice",
+            "pw",
+            &record,
+            grant,
+        )
+        .unwrap();
+    assert_eq!(keystore.identity(), primary.id);
+    let engine = Engine::new(keystore, MemoryStore::new(), config(), relay_instance()).unwrap();
+    let dev = Dev {
+        engine,
+        id: primary.id.clone(),
+        _dir: dir,
+    };
+    (dev, step)
+}
+
+/// Feed every outbound frame of `step` to `to`, collecting what it produced.
+fn deliver(step: &EngineStep, to: &mut Dev, from: &IdentityId, now: u64) -> EngineStep {
+    let mut acc = EngineStep::default();
+    for out in &step.outbound {
+        let produced = to
+            .engine
+            .handle_inbound(&out.channel, from, &out.frame, now)
+            .unwrap();
+        acc.events.extend(produced.events);
+        acc.outbound.extend(produced.outbound);
+        acc.key_exchange.extend(produced.key_exchange);
+    }
+    acc
+}
+
+fn key_package(step: &EngineStep) -> Vec<u8> {
+    step.key_exchange
+        .iter()
+        .find_map(|k| match k {
+            KeyExchange::KeyPackage { bytes, .. } => Some(bytes.clone()),
+            _ => None,
+        })
+        .expect("a key package")
+}
+
+fn welcome(step: &EngineStep) -> Vec<u8> {
+    step.key_exchange
+        .iter()
+        .find_map(|k| match k {
+            KeyExchange::Welcome { bytes, .. } => Some(bytes.clone()),
+            _ => None,
+        })
+        .expect("a welcome")
+}
+
+fn text_from(step: &EngineStep) -> Option<(IdentityId, String)> {
+    step.events.iter().find_map(|e| match e {
+        EngineEvent::MessageReceived(m) => match &m.content {
+            Content::Text(t) => Some((m.author.clone(), t.clone())),
+            _ => None,
+        },
+        _ => None,
+    })
+}
+
+/// `committer` adds the device behind `kp`; the commit reaches `others`, the
+/// Welcome reaches `joiner`. Every party ends at the same epoch.
+fn add_device(committer: &mut Dev, others: &mut [&mut Dev], joiner: &mut Dev, now: u64) {
+    let ch = channel();
+    let kp = key_package(&joiner.engine.publish_key_package(&ch).unwrap());
+    let commit = committer.engine.add_member(&ch, &kp, now).unwrap();
+    let from = committer.id.clone();
+    for other in others.iter_mut() {
+        deliver(&commit, other, &from, now);
+        other.engine.tick(now + 10).unwrap();
+    }
+    let finalized = committer.engine.tick(now + 5_000).unwrap();
+    joiner
+        .engine
+        .join_from_welcome(&ch, &welcome(&finalized), now + 5_000)
+        .unwrap();
+}
+
+/// Alice (laptop) founds the channel and adds Bob, then links her phone and
+/// adds it. Returns (laptop, phone, bob), all at the same epoch.
+fn alice_two_devices_and_bob() -> (Dev, Dev, Dev) {
+    let ch = channel();
+    let mut laptop = new_account("alice");
+    let mut bob = new_account("bob");
+    laptop.engine.create_channel(&ch).unwrap();
+    add_device(&mut laptop, &mut [], &mut bob, 1_000);
+
+    let (mut phone, announce) = link(&mut laptop, 10_000);
+    // The laptop announced the updated record (now with two devices) to Bob.
+    assert!(!announce.outbound.is_empty(), "the new cert is announced");
+    let at_bob = deliver(&announce, &mut bob, &laptop.id, 10_000);
+    assert!(at_bob.events.iter().any(|e| matches!(
+        e,
+        EngineEvent::AccountChanged { identity, .. } if identity == &laptop.id
+    )));
+
+    add_device(&mut laptop, &mut [&mut bob], &mut phone, 20_000);
+    (laptop, phone, bob)
+}
+
+#[test]
+fn a_second_device_joins_and_speaks_as_the_account() {
+    let ch = channel();
+    let (laptop, mut phone, mut bob) = alice_two_devices_and_bob();
+
+    // One account, two leaves.
+    assert_eq!(bob.engine.members(&ch), {
+        let mut m = vec![laptop.id.clone(), bob.id.clone()];
+        m.sort();
+        m
+    });
+    let alice_devices: Vec<_> = bob
+        .engine
+        .peer_devices(&ch)
+        .into_iter()
+        .filter(|(_, owner)| owner == &laptop.id)
+        .collect();
+    assert_eq!(alice_devices.len(), 2, "Bob sees both of Alice's devices");
+    assert_eq!(
+        bob.engine
+            .device_owner(&ch, &phone.engine.device_id())
+            .as_ref(),
+        Some(&laptop.id)
+    );
+
+    // The phone's message is authored by the ACCOUNT.
+    let sent = phone
+        .engine
+        .send_text(&ch, "from my phone", 30_000)
+        .unwrap();
+    let got = deliver(&sent, &mut bob, &phone.id, 30_000);
+    assert_eq!(
+        text_from(&got),
+        Some((laptop.id.clone(), "from my phone".to_string()))
+    );
+}
+
+#[test]
+fn a_revoked_device_is_dropped_then_removed_and_signed_out() {
+    let ch = channel();
+    let (mut laptop, mut phone, mut bob) = alice_two_devices_and_bob();
+    let phone_key = phone.engine.device_key();
+
+    // The laptop revokes the phone: it announces the record and, as the
+    // designated member (the account's own lowest-leaf live device), stages
+    // the removal commit in the same step.
+    let revoke = laptop.engine.revoke_device(phone_key, 40_000).unwrap();
+    assert_eq!(
+        revoke.outbound.len(),
+        2,
+        "the record, then the removal commit"
+    );
+    assert!(laptop.engine.has_pending_commit(&ch));
+
+    // Bob learns the revocation from the record alone (the first frame) ...
+    let record_only = EngineStep {
+        outbound: vec![revoke.outbound[0].clone()],
+        ..EngineStep::default()
+    };
+    let at_bob = deliver(&record_only, &mut bob, &laptop.id, 40_000);
+    assert!(at_bob.events.iter().any(|e| matches!(
+        e,
+        EngineEvent::AccountChanged { identity, revoked, .. }
+            if identity == &laptop.id && revoked == &vec![phone_key]
+    )));
+    assert!(!bob.engine.device_is_valid(&laptop.id, &phone_key));
+
+    // ... so the phone's frames are dropped before its leaf is even gone.
+    let sent = phone.engine.send_text(&ch, "still here?", 40_100).unwrap();
+    let got = deliver(&sent, &mut bob, &phone.id, 40_100);
+    assert_eq!(text_from(&got), None, "a revoked device cannot speak");
+    assert!(got
+        .events
+        .iter()
+        .any(|e| matches!(e, EngineEvent::Dropped { .. })));
+
+    // The phone learns it was signed out.
+    let at_phone = deliver(&record_only, &mut phone, &laptop.id, 40_200);
+    assert!(at_phone
+        .events
+        .iter()
+        .any(|e| matches!(e, EngineEvent::DeviceSignedOut)));
+
+    // The removal commit lands: the phone's leaf is gone everywhere.
+    let commit_only = EngineStep {
+        outbound: vec![revoke.outbound[1].clone()],
+        ..EngineStep::default()
+    };
+    deliver(&commit_only, &mut bob, &laptop.id, 40_300);
+    bob.engine.tick(40_400).unwrap();
+    laptop.engine.tick(45_000).unwrap();
+    assert!(!laptop.engine.has_device(&ch, &phone_key));
+    assert!(!bob.engine.has_device(&ch, &phone_key));
+    assert_eq!(laptop.engine.epoch(&ch), bob.engine.epoch(&ch));
+    assert!(
+        bob.engine.is_member(&ch, &laptop.id),
+        "the account stays a member on its laptop"
+    );
+
+    // Nobody seats the revoked device again.
+    let other = ChannelId("other".to_string());
+    bob.engine.create_channel(&other).unwrap();
+    let kp = key_package(&phone.engine.publish_key_package(&other).unwrap());
+    assert!(matches!(
+        bob.engine.add_member(&other, &kp, 50_000),
+        Err(EngineError::DeviceNotValid)
+    ));
+}
+
+#[test]
+fn only_the_designated_member_removes_a_revoked_leaf() {
+    let ch = channel();
+    let (mut laptop, phone, mut bob) = alice_two_devices_and_bob();
+    let phone_key = phone.engine.device_key();
+
+    // Bob learns of the revocation but does NOT commit: Alice's laptop (a live
+    // device of the affected account) is the designated remover.
+    let revoke = laptop.engine.revoke_device(phone_key, 40_000).unwrap();
+    let record_only = EngineStep {
+        outbound: vec![revoke.outbound[0].clone()],
+        ..EngineStep::default()
+    };
+    deliver(&record_only, &mut bob, &laptop.id, 40_000);
+    let tick = bob.engine.tick(41_000).unwrap();
+    assert!(!bob.engine.has_pending_commit(&ch));
+    assert!(tick.outbound.is_empty(), "Bob stages no competing commit");
+}
+
+#[test]
+fn account_state_survives_a_restart() {
+    let (laptop, phone, bob) = alice_two_devices_and_bob();
+    let phone_key = phone.engine.device_key();
+    // Restart Bob (his keystore dir stays alive in `bob._dir`).
+    let (keystore, store) = bob.engine.into_parts();
+    let revived = Engine::new(keystore, store, config(), relay_instance()).unwrap();
+    assert!(revived.device_is_valid(&laptop.id, &phone_key));
+    assert_eq!(
+        revived
+            .account_of(&laptop.id)
+            .map(|a| a.live_devices().len()),
+        Some(2)
+    );
+}

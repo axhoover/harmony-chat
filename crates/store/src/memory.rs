@@ -6,9 +6,9 @@ use std::collections::BTreeMap;
 use harmony_core_types::{ChannelId, IdentityId, Message, MessageId, ProfileRecord};
 
 use crate::{
-    channel_bounds, media_counter_key, message_key, ChannelPeerStore, ChannelTopicStore,
-    GroupStateStore, MediaCounterStore, MessageLog, ProfileStore, RelayMark, RelayMarkStore,
-    StoreError, WriteBatch,
+    channel_bounds, media_counter_key, message_key, AccountStore, ChannelPeerStore,
+    ChannelTopicStore, GroupStateStore, MediaCounterStore, MessageLog, ProfileStore, RelayMark,
+    RelayMarkStore, StoreError, WriteBatch,
 };
 
 /// In-memory implementation of every persistence trait, for tests.
@@ -25,6 +25,7 @@ pub struct MemoryStore {
     profiles: BTreeMap<[u8; 32], ProfileRecord>,
     channel_peers: BTreeMap<String, Vec<u8>>,
     channel_topic_keys: BTreeMap<String, [u8; 32]>,
+    accounts: BTreeMap<[u8; 32], Vec<u8>>,
 }
 
 impl MemoryStore {
@@ -233,6 +234,21 @@ impl MediaCounterStore for MemoryStore {
             .media_counters
             .get(&media_counter_key(&channel.0, epoch, kid))
             .copied())
+    }
+}
+
+impl AccountStore for MemoryStore {
+    fn put_account(&mut self, identity: &IdentityId, record: &[u8]) -> Result<(), StoreError> {
+        self.accounts.insert(identity.0, record.to_vec());
+        Ok(())
+    }
+
+    fn list_accounts(&self) -> Result<Vec<(IdentityId, Vec<u8>)>, StoreError> {
+        Ok(self
+            .accounts
+            .iter()
+            .map(|(id, bytes)| (IdentityId(*id), bytes.clone()))
+            .collect())
     }
 }
 

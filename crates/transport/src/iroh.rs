@@ -10,7 +10,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use futures_lite::StreamExt;
 use harmony_attestation::VerifiedBindings;
-use harmony_core_types::{ChannelId, IdentityId};
+use harmony_core_types::{ChannelId, DeviceId};
 use iroh::address_lookup::MemoryLookup;
 use iroh::endpoint::presets;
 use iroh::protocol::Router;
@@ -121,7 +121,7 @@ pub struct IrohTransport {
     verified_bindings: Arc<Mutex<VerifiedBindings>>,
     /// Live attested OUTBOUND media connections, keyed by recipient identity (see
     /// [`Self::connect_media`] / [`Self::send_media_frame`]).
-    media_connections: Mutex<HashMap<IdentityId, MediaConn>>,
+    media_connections: Mutex<HashMap<DeviceId, MediaConn>>,
     /// Receiver half of the media inbox (see [`Self::subscribe_media`]).
     /// Single-consumer, handed out once, exactly like [`Self::subscribe`].
     media_inbox_rx: Mutex<Option<mpsc::Receiver<MediaInbound>>>,
@@ -847,7 +847,7 @@ impl IrohTransport {
     // === Real-time media carrier (MEDIA_ALPN) ===
 
     /// Dial `to` over [`MEDIA_ALPN`], run the MUTUAL attestation handshake, verify
-    /// the attested identity is `expected`, and cache the connection for sending.
+    /// the attested DEVICE is `expected`, and cache the connection for sending.
     ///
     /// The dialed connection is ONE DIRECTION: we will SEND media frames over it;
     /// the peer receives. (For both directions each peer dials the other — see the
@@ -859,7 +859,7 @@ impl IrohTransport {
     pub async fn connect_media(
         &self,
         to: &PeerAddr,
-        expected: IdentityId,
+        expected: DeviceId,
     ) -> Result<(), TransportError> {
         let addr = to.to_endpoint_addr()?;
         let connection = self
@@ -884,7 +884,7 @@ impl IrohTransport {
         )
         .await
         {
-            Ok(Ok(identity)) => identity,
+            Ok(Ok(device)) => device,
             Ok(Err(error)) => {
                 connection.close(0u32.into(), b"attestation failed");
                 return Err(error);
@@ -897,14 +897,14 @@ impl IrohTransport {
             }
         };
 
-        // The attested identity MUST be who we meant to call.
-        if verified != expected {
+        // The attested device MUST be the one we meant to call.
+        if verified.device_id != expected {
             connection.close(0u32.into(), b"identity mismatch");
             lock(&self.verified_bindings).forget_endpoint(endpoint_id);
             return Err(TransportError::MediaIdentityMismatch);
         }
 
-        // Cache the connection keyed by recipient identity. Replacing an existing
+        // Cache the connection keyed by recipient device. Replacing an existing
         // one (a reconnect re-attests) closes the old.
         let replaced = lock(&self.media_connections).insert(
             expected,
@@ -932,7 +932,7 @@ impl IrohTransport {
     /// exceeds [`MAX_MEDIA_FRAME_BYTES`].
     pub async fn send_media_frame(
         &self,
-        to: IdentityId,
+        to: DeviceId,
         frame: Vec<u8>,
     ) -> Result<(), TransportError> {
         if frame.len() > MAX_MEDIA_FRAME_BYTES {
@@ -989,7 +989,7 @@ impl IrohTransport {
     /// binding. The peer's accept loop ends cleanly when the connection closes.
     /// Subsequent [`Self::send_media_frame`] to `to` returns
     /// [`TransportError::NoMediaConnection`]. Idempotent.
-    pub async fn disconnect_media(&self, to: IdentityId) {
+    pub async fn disconnect_media(&self, to: DeviceId) {
         let removed = lock(&self.media_connections).remove(&to);
         if let Some(conn) = removed {
             conn.connection.close(0u32.into(), b"disconnect");
@@ -1008,7 +1008,7 @@ impl IrohTransport {
     /// SELECTED for transmission (the one frames actually ride), falling back to any
     /// open path. Holds the `media_connections` lock only to snapshot the estimate,
     /// never across an await.
-    pub fn media_rtt(&self, to: &IdentityId) -> Option<Duration> {
+    pub fn media_rtt(&self, to: &DeviceId) -> Option<Duration> {
         let conns = lock(&self.media_connections);
         let conn = conns.get(to)?;
         let paths = conn.connection.paths();
@@ -1022,7 +1022,7 @@ impl IrohTransport {
     /// Test-only: number of retained in-flight media send streams to `to` (the
     /// bounded-backpressure invariant). Reachable from the in-crate test module.
     #[cfg(test)]
-    pub(crate) fn media_inflight_len(&self, to: &IdentityId) -> usize {
+    pub(crate) fn media_inflight_len(&self, to: &DeviceId) -> usize {
         lock(&self.media_connections)
             .get(to)
             .map(|conn| conn.inflight.len())

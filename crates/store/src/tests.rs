@@ -162,21 +162,18 @@ fn group_state_restart_roundtrip_b_still_decrypts() {
     let ch = channel();
     let a_signer = SignatureKeyPair::new(SignatureScheme::ED25519).expect("a signer");
     let b_signer = SignatureKeyPair::new(SignatureScheme::ED25519).expect("b signer");
-    // SECURITY (#1): an honest member's identity is its signer's public key, so the
-    // leaf-identity binding (credential == signature_key) holds and the add/join
-    // gates accept the leaves. (An arbitrary identity would now be rejected.)
-    let a_id = IdentityId(
-        a_signer
-            .public()
-            .try_into()
-            .expect("ed25519 public key is 32 bytes"),
-    );
-    let b_id = IdentityId(
-        b_signer
-            .public()
-            .try_into()
-            .expect("ed25519 public key is 32 bytes"),
-    );
+    // Identity v2: each member is one device of an account; the credential is
+    // the account log plus a root-signed cert for the signer's key.
+    let device = |seed: u8, signer: &SignatureKeyPair| {
+        use harmony_account::ed25519_dalek::SigningKey;
+        let root = SigningKey::from_bytes(&[seed; 32]);
+        let log = harmony_account::AccountLog::create(&root, [0u8; 32]).expect("log");
+        let key: [u8; 32] = signer.public().try_into().expect("32-byte key");
+        let cert = harmony_account::DeviceCert::issue(&log, &root, key, 0, "test").expect("cert");
+        harmony_crypto::DeviceCredential { log, cert }
+    };
+    let a_id = device(1, &a_signer);
+    let b_id = device(2, &b_signer);
 
     // A creates the channel and adds B.
     let mut group_a = ChannelGroup::create(&ch, &a_signer, &a_id).expect("create");
@@ -234,6 +231,7 @@ fn group_state_restart_roundtrip_b_still_decrypts() {
 fn profile(identity: u8, version: u64, name: &str) -> ProfileRecord {
     ProfileRecord {
         identity: IdentityId([identity; 32]),
+        device_key: [identity; 32],
         version,
         display_name: name.to_string(),
         color: "#abcdef".to_string(),
@@ -1043,4 +1041,34 @@ fn pending_commit_record_is_saved_and_cleared_with_the_group_state() {
     );
     mem.save_state(&ch, b"merged", None).expect("mem clear");
     assert_eq!(mem.load_pending_commit(&ch).expect("mem cleared"), None);
+}
+
+// Account records (identity v2) are an opaque overwrite cache that survives reopen.
+#[test]
+fn account_records_overwrite_and_survive_reopen() {
+    let a = IdentityId([1; 32]);
+    let b = IdentityId([2; 32]);
+
+    let mut mem = MemoryStore::new();
+    mem.put_account(&a, b"old").expect("put");
+    mem.put_account(&a, b"new").expect("overwrite");
+    mem.put_account(&b, b"other").expect("put b");
+    assert_eq!(
+        mem.list_accounts().expect("list"),
+        vec![(a.clone(), b"new".to_vec()), (b.clone(), b"other".to_vec())]
+    );
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("store.redb");
+    {
+        let mut store = RedbStore::open(&path).expect("open");
+        store.put_account(&a, b"old").expect("put");
+        store.put_account(&a, b"new").expect("overwrite");
+        store.put_account(&b, b"other").expect("put b");
+    }
+    let reopened = RedbStore::open(&path).expect("reopen");
+    assert_eq!(
+        reopened.list_accounts().expect("list"),
+        vec![(a, b"new".to_vec()), (b, b"other".to_vec())]
+    );
 }

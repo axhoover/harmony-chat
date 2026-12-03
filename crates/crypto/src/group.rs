@@ -462,6 +462,21 @@ impl ChannelGroup {
             .collect()
     }
 
+    /// Every leaf's full device credential (account log + cert), for leaves whose
+    /// binding verifies, as `(device_key, credential)`. The engine merges these
+    /// into its account cache, which is how a peer learns another account's
+    /// rotations and newly certified devices from the roster itself.
+    pub fn device_credentials(&self) -> Vec<([u8; 32], DeviceCredential)> {
+        self.group
+            .members()
+            .filter_map(|m| {
+                let device = self.verify_leaf(&m.credential, &m.signature_key).ok()?;
+                let cred = DeviceCredential::from_bytes(m.credential.serialized_content()).ok()?;
+                Some((device.device_key, cred))
+            })
+            .collect()
+    }
+
     /// The devices of each account, for UI ("Alice (2 devices)").
     pub fn devices_by_account(&self) -> BTreeMap<IdentityId, Vec<VerifiedDevice>> {
         let mut out: BTreeMap<IdentityId, Vec<VerifiedDevice>> = BTreeMap::new();

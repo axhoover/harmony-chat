@@ -1594,17 +1594,14 @@ fn inviter_detects_existing_member_and_re_add_errors() {
         "an outsider is not a member"
     );
 
-    // B's key package names B's identity; the runner's guard is
-    // `is_member(channel, key_package_identity(kp))`, which fires here.
-    assert_eq!(
-        a.engine.key_package_identity(&kp_b).expect("read identity"),
-        b.id,
-        "the key package names B's identity"
-    );
-    let invitee = a.engine.key_package_identity(&kp_b).expect("read identity");
+    // B's key package names B's device; the runner's guard is
+    // `has_device(channel, key_package_device(kp).device_key)`, which fires here.
+    let invitee = a.engine.key_package_device(&kp_b).expect("read device");
+    assert_eq!(invitee.identity, b.id, "the key package names B's account");
+    assert_eq!(invitee.device_key, b.engine.device_key());
     assert!(
-        a.engine.is_member(&ch, &invitee),
-        "the inbound key package is for an existing member -> skip the add"
+        a.engine.has_device(&ch, &invitee.device_key),
+        "the inbound key package is for a seated device -> skip the add"
     );
 
     // The WHY behind skipping: re-adding an existing member is the duplicate-key
@@ -2046,6 +2043,7 @@ fn forged_profiles_are_dropped() {
     // irrelevant here — the identity != sender check drops it first.
     let impersonation = ProfileRecord {
         identity: b.id.clone(),
+        device_key: a.engine.device_key(),
         version: 9,
         display_name: "not-really-bob".to_string(),
         color: "#123456".to_string(),
@@ -2073,6 +2071,7 @@ fn forged_profiles_are_dropped() {
     // a bogus signature. It passes the identity check, then fails verification.
     let bad_sig = ProfileRecord {
         identity: a.id.clone(),
+        device_key: a.engine.device_key(),
         version: 1,
         display_name: "alice".to_string(),
         color: "#abcdef".to_string(),
@@ -2178,8 +2177,11 @@ fn is_profile_update_for(step: &EngineStep, id: &IdentityId) -> bool {
 /// FetchAvatar to the SAME provider.
 #[test]
 fn pulled_profile_is_lww_and_triggers_avatar_fetch() {
-    let alice = node("alice");
+    let mut alice = node("alice");
     let mut bob = node("bob");
+    // Pulls happen for people we share a channel with, so Bob knows Alice's
+    // account (identity v2: a profile verifies against it).
+    found_and_add(&mut alice, &mut bob, &channel(), 1_000);
     let avatar = AvatarRef {
         hash: [1u8; 32],
         size: 100,
@@ -2234,12 +2236,16 @@ fn pulled_profile_is_lww_and_triggers_avatar_fetch() {
 /// cap is rejected at ingest, BEFORE any fetch — even with a valid signature.
 #[test]
 fn pulled_profile_with_oversize_avatar_is_rejected_before_fetch() {
-    let alice = node("alice");
+    let mut alice = node("alice");
     let mut bob = node("bob");
+    // Share a channel first, so Bob knows Alice's account and the record fails
+    // on its avatar cap rather than on an unknown signer.
+    found_and_add(&mut alice, &mut bob, &channel(), 1_000);
     // Hand-build a record with an oversize avatar and a VALID signature (sign_profile
     // would refuse to make this, so we sign the canonical bytes directly).
     let mut record = ProfileRecord {
         identity: alice.id.clone(),
+        device_key: alice.engine.device_key(),
         version: 1,
         display_name: "alice".to_string(),
         color: "#112233".to_string(),
@@ -2252,11 +2258,13 @@ fn pulled_profile_with_oversize_avatar_is_rejected_before_fetch() {
         }),
         signature: [0u8; 64],
     };
-    record.signature = alice
-        .engine
-        .keystore()
-        .sign(&record.signing_bytes())
-        .to_bytes();
+    record.signature = {
+        use harmony_identity::ed25519_dalek::{Signer, SigningKey};
+        let seed = alice.engine.keystore().export_device_seed();
+        SigningKey::from_bytes(&seed)
+            .sign(&record.signing_bytes())
+            .to_bytes()
+    };
     let bytes = postcard::to_allocvec(&record).expect("encode");
 
     let step = bob
@@ -2281,8 +2289,9 @@ fn pulled_profile_with_oversize_avatar_is_rejected_before_fetch() {
 /// (no AvatarUpdated, no panic); the correct bytes are accepted and surfaced.
 #[test]
 fn fetched_avatar_bytes_are_verified() {
-    let alice = node("alice");
+    let mut alice = node("alice");
     let mut bob = node("bob");
+    found_and_add(&mut alice, &mut bob, &channel(), 1_000);
     let avatar_bytes = b"the-real-avatar-bytes".to_vec();
     let hash = *blake3::hash(&avatar_bytes).as_bytes();
     let avatar = AvatarRef {
@@ -2325,6 +2334,7 @@ fn pulled_profile_with_bad_signature_is_rejected() {
     let mut bob = node("bob");
     let record = ProfileRecord {
         identity: alice.id.clone(),
+        device_key: alice.engine.device_key(),
         version: 1,
         display_name: "alice".to_string(),
         color: "#112233".to_string(),

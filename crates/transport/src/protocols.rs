@@ -7,10 +7,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use harmony_attestation::{
-    Attestation, AttestationHandshake, AttestationSigner, ChallengeSource, HandshakeOut,
-    VerifiedBindings, CHALLENGE_LEN,
+    Attestation, AttestationHandshake, AttestationSigner, AttestedPeer, ChallengeSource,
+    HandshakeOut, VerifiedBindings, VerifiedDevice, CHALLENGE_LEN,
 };
-use harmony_core_types::IdentityId;
+use harmony_core_types::{DeviceId, IdentityId};
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use iroh::protocol::{AcceptError, ProtocolHandler};
 use iroh::SecretKey;
@@ -120,20 +120,20 @@ impl ProtocolHandler for ProfileProtocol {
 /// `ed25519-dalek` major iroh/noq resolve.
 pub type DynSigner = Arc<dyn AttestationSigner + Send + Sync>;
 
-/// An inbound media frame, tagged with the AUTHENTICATED sender identity.
+/// An inbound media frame, tagged with the AUTHENTICATED sending device.
 ///
 /// Unlike [`IncomingFrame::sender`] / [`DirectFrame::sender`] (raw, self-asserted
-/// transport ids), `sender` here is the messaging [`IdentityId`] PROVEN by the
-/// connection's mutual attestation handshake — the `EndpointId` ↔ `IdentityId`
-/// binding (RFC 9605 §7.2) that `Engine::handle_media_inbound` needs to enforce
-/// its per-sender SFrame check. A frame is only ever emitted on an attested
-/// connection, so this identity is trustworthy, not a claim.
-///
-/// [`IdentityId`]: harmony_core_types::IdentityId
+/// transport ids), `sender` here is the device PROVEN by the connection's mutual
+/// attestation handshake — the `EndpointId` ↔ device binding (RFC 9605 §7.2) that
+/// `Engine::handle_media_inbound` needs to enforce its per-sender SFrame check (each
+/// device is its own MLS leaf, so its own KID). A frame is only ever emitted on an
+/// attested connection, so the device and its account are trustworthy, not claims.
 #[derive(Clone, Debug)]
 pub struct MediaInbound {
-    /// The attested messaging identity of the frame's sender.
-    pub sender: IdentityId,
+    /// The attested device that sent the frame.
+    pub sender: DeviceId,
+    /// The account that device belongs to (from its verified credential).
+    pub identity: IdentityId,
     /// The opaque (already-encrypted) frame payload, exactly as sent.
     pub frame: Vec<u8>,
 }
@@ -247,7 +247,7 @@ pub(crate) async fn run_attestation(
     local_endpoint_id: [u8; 32],
     signer: &DynSigner,
     bindings: &Arc<Mutex<VerifiedBindings>>,
-) -> Result<IdentityId, TransportError> {
+) -> Result<VerifiedDevice, TransportError> {
     let peer_endpoint_id = *connection.remote_id().as_bytes();
 
     let (mut send, mut recv) = if is_dialer {
@@ -302,7 +302,7 @@ pub(crate) async fn run_attestation(
     let peer_attestation_bytes = read_framed(&mut recv, MAX_HANDSHAKE_MSG_BYTES).await?;
     let peer_attestation = Attestation::from_bytes(&peer_attestation_bytes)
         .map_err(|e| TransportError::MediaAttestation(e.to_string()))?;
-    let identity = handshake
+    let device = handshake
         .on_peer_attestation(&peer_attestation, peer_endpoint_id)
         .map_err(|e| TransportError::MediaAttestation(e.to_string()))?;
     if !handshake.is_complete() {
@@ -313,9 +313,15 @@ pub(crate) async fn run_attestation(
 
     // Record the authenticated binding (the conflict guard lives inside `record`).
     lock(bindings)
-        .record(peer_endpoint_id, identity.clone())
+        .record(
+            peer_endpoint_id,
+            AttestedPeer {
+                identity: device.identity.clone(),
+                device_key: device.device_key,
+            },
+        )
         .map_err(|e| TransportError::MediaAttestation(e.to_string()))?;
-    Ok(identity)
+    Ok(device)
 }
 
 /// [`ProtocolHandler`] for [`MEDIA_ALPN`]: a LONG-LIVED handler (unlike the
@@ -403,7 +409,8 @@ impl ProtocolHandler for MediaProtocol {
                     if self
                         .inbox
                         .send(MediaInbound {
-                            sender: sender.clone(),
+                            sender: sender.device_id,
+                            identity: sender.identity.clone(),
                             frame,
                         })
                         .await

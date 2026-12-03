@@ -21,6 +21,9 @@ publish.workspace = true
 harmony-core-types.workspace = true
 harmony-ordering.workspace = true
 harmony-identity.workspace = true
+# Identity v2 account model: the per-account cache of logs, device certs and
+# revocations the receive path checks senders against.
+harmony-account.workspace = true
 harmony-crypto.workspace = true
 harmony-relay.workspace = true
 harmony-store.workspace = true

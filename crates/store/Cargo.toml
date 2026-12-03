@@ -23,6 +23,7 @@ thiserror.workspace = true
 # it persists opaque blobs.
 [dev-dependencies]
 harmony-crypto.workspace = true
+harmony-account.workspace = true
 openmls_basic_credential = "=0.5.0"
 openmls_traits = "=0.5.0"
 tempfile = "3.27.0"

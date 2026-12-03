@@ -4,13 +4,13 @@
 //!
 //! These live in-crate (not in `tests/engine.rs`) because manufacturing a
 //! persisted-while-pending group blob needs the crypto layer directly
-//! (`ChannelGroup` + `signer_from_identity`) seeded into a `MemoryStore` so
+//! (`ChannelGroup` + `signer_from_device`) seeded into a `MemoryStore` so
 //! `Engine::new`'s revive loop reads it back. Deterministic + offline: the OpenMLS
 //! material is random per run, but every assertion is on a deterministic OUTCOME
 //! (pending-commit flag, and whether a fresh commit can stage).
 
 use harmony_core_types::ChannelId;
-use harmony_crypto::{signer_from_identity, ChannelGroup};
+use harmony_crypto::{signer_from_device, ChannelGroup};
 use harmony_identity::Keystore;
 use harmony_store::{GroupStateStore, MemoryStore};
 
@@ -26,11 +26,11 @@ fn channel() -> ChannelId {
 /// (mirroring `Engine::new`) so the revived member is real (its leaf identity ==
 /// the engine's `me`, satisfying the leaf-binding rule).
 fn store_with_orphaned_pending(keystore: &Keystore, channel: &ChannelId) -> MemoryStore {
-    let me = keystore.identity();
-    let seed = keystore.export_signing_seed();
-    let signer = signer_from_identity(&seed, &me);
+    let seed = keystore.export_device_seed();
+    let signer = signer_from_device(&seed, &keystore.device_key());
+    let credential = keystore.credential().expect("credential");
 
-    let mut group = ChannelGroup::create(channel, &signer, &me).expect("create group");
+    let mut group = ChannelGroup::create(channel, &signer, &credential).expect("create group");
     // Stage a self-update without merging it -> the provider storage (which
     // `save_state` snapshots) now carries a pending commit.
     let _commit = group.self_update(&signer).expect("stage pending commit");

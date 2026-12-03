@@ -21,12 +21,19 @@
 //! no OpenMLS type directly (`harmony-crypto` re-exports the one signer type the
 //! engine must hold and owns the signer constructor). See CLAUDE.md.
 //!
-//! # Identity binding
-//! The MLS signature key IS the keystore's long-term Ed25519 key, and the MLS
-//! credential identity bytes ARE the [`IdentityId`]. The engine derives an MLS
-//! signer once at construction via [`harmony_crypto::signer_from_identity`] over
-//! the keystore's exported seed (the ONLY place that secret leaves the keystore),
-//! binding channel membership to the harmony identity.
+//! # Identity binding (identity v2)
+//! Each DEVICE is its own MLS leaf. The leaf's signature key is the keystore's
+//! device key, and its credential is the device's self-contained
+//! `DeviceCredential` (the account log plus a root-signed cert for that key), so
+//! MLS authenticates a frame to an ACCOUNT ([`IdentityId`]) and a device. The
+//! engine derives its MLS signer once at construction via
+//! [`harmony_crypto::signer_from_device`] over the keystore's exported device seed
+//! (the ONLY place that secret leaves the keystore).
+//!
+//! The engine keeps a cache of other accounts (learned from roster credentials and
+//! `AppPayload::Account` records, persisted through `AccountStore`) and drops any
+//! frame from a device its account has revoked; one designated member then removes
+//! the revoked leaves. See `docs/identity.md`.
 //!
 //! # Finalization (the settle window)
 //! A locally-issued membership/self-update commit is staged PENDING, not merged.

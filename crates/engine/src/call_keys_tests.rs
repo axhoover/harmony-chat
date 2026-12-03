@@ -8,7 +8,7 @@
 //! group size, KID values, base_key LENGTH, round-trip success/failure), exactly as
 //! the handoff requires.
 
-use harmony_core_types::{ChannelId, IdentityId};
+use harmony_core_types::{ChannelId, DeviceId, IdentityId};
 use harmony_identity::Keystore;
 use harmony_media_keys::mls_kid;
 use harmony_media_sframe::{BaseKeyProvider, CipherSuite, FrameProtector, Kid};
@@ -23,6 +23,8 @@ use crate::{Engine, EngineConfig, EngineStep, KeyExchange};
 struct Node {
     engine: Engine<MemoryStore>,
     id: IdentityId,
+    /// This node's device: the media plane's (and the call keys') peer id.
+    dev: DeviceId,
 }
 
 fn node_with(name: &str, config: EngineConfig) -> Node {
@@ -30,6 +32,7 @@ fn node_with(name: &str, config: EngineConfig) -> Node {
     let path = dir.path().join("keystore.json");
     let keystore = Keystore::create(&path, name, "correct horse").expect("create keystore");
     let id = keystore.identity();
+    let dev = keystore.device_id();
     let engine = Engine::new(
         keystore,
         MemoryStore::new(),
@@ -37,7 +40,7 @@ fn node_with(name: &str, config: EngineConfig) -> Node {
         crate::test_relay_instance(),
     )
     .expect("engine::new");
-    Node { engine, id }
+    Node { engine, id, dev }
 }
 
 fn node(name: &str) -> Node {
@@ -135,7 +138,7 @@ fn initial_epoch_holds_base_key_and_local_kid() {
     // local_kid == mls_kid(leaf 0, epoch, ctx 0, group_size 1, E=8).
     assert_eq!(local_kid, mls_kid(0, epoch, 0, 1, 8).unwrap());
     // The roster (just us) is mapped, and our self-entry equals our local kid.
-    assert_eq!(peers.get(&a.id).copied(), Some(local_kid));
+    assert_eq!(peers.get(&a.dev).copied(), Some(local_kid));
     assert_eq!(peers.len(), 1);
 }
 
@@ -190,8 +193,8 @@ fn membership_add_maps_peer_kids_with_binding_invariant() {
     assert_eq!(b_peers.len(), 2);
 
     // BINDING INVARIANT: A's expected KID for B == B's own local KID, and vice versa.
-    assert_eq!(a_peers.get(&b.id).copied(), Some(b_local));
-    assert_eq!(b_peers.get(&a.id).copied(), Some(a_local));
+    assert_eq!(a_peers.get(&b.dev).copied(), Some(b_local));
+    assert_eq!(b_peers.get(&a.dev).copied(), Some(a_local));
 }
 
 // === 4. Foreign commit convergence: same epoch, byte-identical base_key ===
@@ -244,7 +247,7 @@ fn cross_member_round_trip_both_directions() {
     };
     let pt_b = {
         let (a_prot, _, a_peers) = a.engine.call_keys(&ch).unwrap();
-        let expected_b = a_peers.get(&b.id).copied().expect("a knows b's kid");
+        let expected_b = a_peers.get(&b.dev).copied().expect("a knows b's kid");
         a_prot.unprotect(epoch, expected_b, &ct_b).unwrap()
     };
     assert_eq!(pt_b, b"voice from bob");
@@ -256,7 +259,7 @@ fn cross_member_round_trip_both_directions() {
     };
     let pt_a = {
         let (b_prot, _, b_peers) = b.engine.call_keys(&ch).unwrap();
-        let expected_a = b_peers.get(&a.id).copied().expect("b knows a's kid");
+        let expected_a = b_peers.get(&a.dev).copied().expect("b knows a's kid");
         b_prot.unprotect(epoch, expected_a, &ct_a).unwrap()
     };
     assert_eq!(pt_a, b"voice from alice");
@@ -416,7 +419,7 @@ fn kid_layout_is_deterministic_across_runs() {
         let ch = channel();
         found_and_add(&mut a, &mut b, &ch, 1_000);
         let (prot, a_local, a_peers) = a.engine.call_keys(&ch).unwrap();
-        let b_kid = a_peers.get(&b.id).copied().unwrap();
+        let b_kid = a_peers.get(&b.dev).copied().unwrap();
         let base_len = prot.provider().base_key(1, a_local).unwrap().len();
         (a_local, b_kid, base_len)
     }

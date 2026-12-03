@@ -588,6 +588,11 @@ fn two_devices_of_one_account_are_one_member_with_two_leaves() {
     assert_eq!(group_a.group_size(), 3);
     assert_eq!(group_a.devices_by_account()[&b.identity].len(), 2);
     assert!(group_a.has_device(&b2.device_key()));
+    let creds = group_a.device_credentials();
+    assert_eq!(creds.len(), 3);
+    assert!(creds
+        .iter()
+        .any(|(key, cred)| *key == b2.device_key() && cred == &b2.cred));
 
     // A message from the second device is attributed to B's account and
     // carries the second device's key.
