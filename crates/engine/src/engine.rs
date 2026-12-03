@@ -29,7 +29,7 @@ use harmony_relay::{
 };
 use harmony_store::{
     ChannelPeerStore, ChannelTopicStore, GroupStateStore, MediaCounterStore, MessageLog,
-    ProfileStore, RelayMarkStore,
+    ProfileStore, RelayMarkStore, WriteBatch,
 };
 use serde::{Deserialize, Serialize};
 
@@ -488,7 +488,8 @@ where
         + MediaCounterStore
         + ProfileStore
         + ChannelPeerStore
-        + ChannelTopicStore,
+        + ChannelTopicStore
+        + WriteBatch,
 {
     /// Build an engine from an unlocked keystore and durable stores.
     ///
@@ -615,6 +616,17 @@ where
     /// The decrypted, totally-ordered message history for `channel`.
     pub fn history(&self, channel: &ChannelId) -> Result<Vec<Message>, EngineError> {
         Ok(self.store.history(channel)?)
+    }
+
+    /// One logged message by id, or `None` if it is not in `channel`'s log. Prefer
+    /// this over searching [`Self::history`]: it decodes only the matching row and
+    /// searches newest-first (see [`MessageLog::get`]).
+    pub fn message(
+        &self,
+        channel: &ChannelId,
+        message: &MessageId,
+    ) -> Result<Option<Message>, EngineError> {
+        Ok(self.store.get(channel, message)?)
     }
 
     /// The current MLS epoch for an active channel (for tests / diagnostics).
@@ -1245,6 +1257,28 @@ where
         Ok(step)
     }
 
+    /// Run `f` with every store write it makes coalesced into ONE durable sync
+    /// ([`WriteBatch`]): a sent or received message used to cost one fsync for the
+    /// log append plus one for the MLS state snapshot (and a flushed send queue one
+    /// per message). Safe because this engine is sans-io: `f`'s effects (outbound
+    /// frames, events) leave only through the returned value, which is handed back
+    /// only AFTER `end_batch` made the writes durable — so a frame whose ratchet
+    /// advance was batched is never transmitted before that advance is on disk
+    /// (the reason `dispatch_send` persists before emitting). If the sync fails the
+    /// step is dropped and the error returned, exactly as a failed per-write
+    /// persist did before. `f`'s own error takes precedence over a sync error.
+    fn batched<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<T, EngineError>,
+    ) -> Result<T, EngineError> {
+        self.store.begin_batch();
+        let result = f(self);
+        let synced = self.store.end_batch();
+        let value = result?;
+        synced?;
+        Ok(value)
+    }
+
     /// Send text to a channel, kept forever (no auto-deletion). Shorthand for
     /// [`Self::send_text_with_lifetime`] with `lifetime_ms = None`.
     pub fn send_text(
@@ -1385,6 +1419,17 @@ where
     /// [`Engine::dispatch_send`]). See [`Engine::send_text_with_lifetime`] for the
     /// disappearing-message semantics.
     fn send_content(
+        &mut self,
+        channel: &ChannelId,
+        content: Content,
+        lifetime_ms: Option<u64>,
+        now_ms: u64,
+    ) -> Result<EngineStep, EngineError> {
+        self.batched(|engine| engine.send_content_unbatched(channel, content, lifetime_ms, now_ms))
+    }
+
+    /// The body of [`Self::send_content`], run inside its store write batch.
+    fn send_content_unbatched(
         &mut self,
         channel: &ChannelId,
         content: Content,
@@ -1537,13 +1582,18 @@ where
         message: &MessageId,
         now_ms: u64,
     ) -> Result<EngineStep, EngineError> {
+        self.batched(|engine| engine.resend_unbatched(channel, message, now_ms))
+    }
+
+    /// The body of [`Self::resend`], run inside its store write batch.
+    fn resend_unbatched(
+        &mut self,
+        channel: &ChannelId,
+        message: &MessageId,
+        now_ms: u64,
+    ) -> Result<EngineStep, EngineError> {
         let mut step = EngineStep::default();
-        let found = self
-            .store
-            .history(channel)?
-            .into_iter()
-            .find(|m| &m.id == message);
-        if let Some(message) = found {
+        if let Some(message) = self.store.get(channel, message)? {
             self.dispatch_send(channel, message, now_ms, &mut step)?;
         }
         Ok(step)
@@ -1558,6 +1608,17 @@ where
     /// never try to fetch our own file. Returns [`EngineError::InvalidFile`] (and
     /// changes nothing) if the ref is invalid.
     pub fn send_file(
+        &mut self,
+        channel: &ChannelId,
+        file: FileRef,
+        lifetime_ms: Option<u64>,
+        now_ms: u64,
+    ) -> Result<EngineStep, EngineError> {
+        self.batched(|engine| engine.send_file_unbatched(channel, file, lifetime_ms, now_ms))
+    }
+
+    /// The body of [`Self::send_file`], run inside its store write batch.
+    fn send_file_unbatched(
         &mut self,
         channel: &ChannelId,
         file: FileRef,
@@ -1595,34 +1656,35 @@ where
 
     /// Intent: if `message` on `channel` is a [`Content::File`] whose BYTES we do not
     /// hold locally, emit a [`FileEffect::FetchFile`] to pull them from `peer`. Pure:
-    /// no state change. The host calls this on receiving a file message (auto-fetch
-    /// when the author is reachable) and on a click-to-fetch. A no-op if the message
-    /// is unknown, is not a file, or we already hold the bytes.
+    /// no state change. The host calls this on a click-to-fetch (it has only the id).
+    /// A no-op if the message is unknown, is not a file, or we already hold the bytes.
+    /// A host that already holds the [`FileRef`] (a live-received file message)
+    /// should call [`Self::fetch_file_ref_if_missing`] and skip the log lookup.
     pub fn fetch_file_if_missing(
         &mut self,
         channel: &ChannelId,
         message: &MessageId,
         peer: PeerHint,
     ) -> Result<EngineStep, EngineError> {
-        let mut step = EngineStep::default();
-        let file = self
-            .store
-            .history(channel)?
-            .into_iter()
-            .find(|m| &m.id == message)
-            .and_then(|m| match m.content {
-                Content::File(file) => Some(file),
-                _ => None,
-            });
-        if let Some(file) = file {
-            if !self.available_files.contains(&file.hash) {
-                step.file_io.push(FileEffect::FetchFile {
-                    provider: peer,
-                    file,
-                });
-            }
+        match self.store.get(channel, message)?.map(|m| m.content) {
+            Some(Content::File(file)) => Ok(self.fetch_file_ref_if_missing(file, peer)),
+            _ => Ok(EngineStep::default()),
         }
-        Ok(step)
+    }
+
+    /// Intent: emit a [`FileEffect::FetchFile`] for `file` from `peer` unless we
+    /// already hold its BYTES. Pure (no state change, no store access). The host
+    /// calls this with the [`FileRef`] of a file message it just received; `file`
+    /// is the logged ref, so it is trusted exactly as much as that message.
+    pub fn fetch_file_ref_if_missing(&self, file: FileRef, peer: PeerHint) -> EngineStep {
+        let mut step = EngineStep::default();
+        if !self.available_files.contains(&file.hash) {
+            step.file_io.push(FileEffect::FetchFile {
+                provider: peer,
+                file,
+            });
+        }
+        step
     }
 
     /// Ingest file bytes a fetch produced for `hash`. Re-validates BLAKE3(bytes) ==
@@ -2275,6 +2337,17 @@ where
         bytes: &[u8],
         now_ms: u64,
     ) -> Result<EngineStep, EngineError> {
+        self.batched(|engine| engine.handle_inbound_unbatched(channel, sender_hint, bytes, now_ms))
+    }
+
+    /// The body of [`Self::handle_inbound`], run inside its store write batch.
+    fn handle_inbound_unbatched(
+        &mut self,
+        channel: &ChannelId,
+        sender_hint: &IdentityId,
+        bytes: &[u8],
+        now_ms: u64,
+    ) -> Result<EngineStep, EngineError> {
         // Deliberately untrusted: the authenticated originator always comes from
         // crypto, never from the transport neighbour.
         let _ = sender_hint;
@@ -2315,6 +2388,11 @@ where
     /// past the settle window, resolve any passive same-epoch foreign-commit settle
     /// buffers past the passive window (HIGH-1), then prune the relay buffer.
     pub fn tick(&mut self, now_ms: u64) -> Result<EngineStep, EngineError> {
+        self.batched(|engine| engine.tick_unbatched(now_ms))
+    }
+
+    /// The body of [`Self::tick`], run inside its store write batch.
+    fn tick_unbatched(&mut self, now_ms: u64) -> Result<EngineStep, EngineError> {
         let mut step = EngineStep::default();
         let settle = self.config.settle_window_ms;
         let ready: Vec<ChannelId> = self
@@ -2488,6 +2566,18 @@ where
     /// responder run it names, but a caller that applies batches from anyone lets
     /// anyone force replay work.
     pub fn apply_catch_up(
+        &mut self,
+        channel: &ChannelId,
+        frame: &[u8],
+        now_ms: u64,
+    ) -> Result<CatchUpApplied, EngineError> {
+        // A batch replays many frames (each a log append + ratchet snapshot) and
+        // persists the cursor: coalesce them all into ONE durable sync, exactly as
+        // `handle_inbound` does for a gossip-carried batch.
+        self.batched(|engine| engine.apply_catch_up_unbatched(channel, frame, now_ms))
+    }
+
+    fn apply_catch_up_unbatched(
         &mut self,
         channel: &ChannelId,
         frame: &[u8],

@@ -853,3 +853,144 @@ fn expiry_backfill_marker_prevents_rerun() {
     assert!(reopened.delete_expired(50_000).expect("sweep").is_empty());
     assert_eq!(reopened.history(&ch).expect("hist").len(), 1);
 }
+
+// === get: one message by id ===
+
+/// `get` returns exactly the row with that id (decoding only it), `None` for an
+/// absent id or the same id asked of another channel, on both backends — and the
+/// redb answer survives a reopen.
+#[test]
+fn get_finds_one_message_by_id_on_both_backends() {
+    let ch = channel();
+    let other = ChannelId("other".to_string());
+    let rows = vec![
+        msg(&ch, 1, 1, [1; 32]),
+        msg(&ch, 2, 2, [2; 32]),
+        msg(&ch, 1, 3, [3; 32]),
+        // Same logical time as a `ch` row but in another channel.
+        msg(&other, 1, 2, [9; 32]),
+    ];
+    // `Message` has no `PartialEq`; compare the identifying fields.
+    let key = |m: Option<Message>| m.map(|m| (m.channel.0, m.id.0, m.time.logical));
+    let want = |m: &Message| Some((m.channel.0.clone(), m.id.0, m.time.logical));
+    let check = |store: &dyn MessageLog| {
+        let get = |c: &ChannelId, id: u8| key(store.get(c, &MessageId([id; 32])).expect("get"));
+        assert_eq!(get(&ch, 2), want(&rows[1]));
+        assert_eq!(get(&ch, 3), want(&rows[2]));
+        assert_eq!(get(&ch, 1), want(&rows[0]));
+        assert_eq!(get(&ch, 7), None);
+        // An id that exists only in ANOTHER channel is not found here.
+        assert_eq!(get(&ch, 9), None);
+        assert_eq!(get(&other, 9), want(&rows[3]));
+    };
+
+    let mut mem = MemoryStore::new();
+    for m in &rows {
+        mem.append(m.clone()).expect("append");
+    }
+    check(&mem);
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("store.redb");
+    {
+        let mut store = RedbStore::open(&path).expect("open");
+        for m in &rows {
+            store.append(m.clone()).expect("append");
+        }
+        check(&store);
+    }
+    check(&RedbStore::open(&path).expect("reopen"));
+}
+
+// === WriteBatch: one durable sync per batch ===
+
+/// Outside a batch every trait write is its own durable commit; inside one, the
+/// writes cost NOTHING durable until the outermost `end_batch`, which makes them
+/// all durable with ONE commit. Batched writes are visible to reads immediately,
+/// and survive a reopen once the batch ended.
+#[test]
+fn write_batch_coalesces_into_one_durable_commit() {
+    use std::sync::atomic::Ordering;
+    let ch = channel();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("store.redb");
+    {
+        let mut store = RedbStore::open(&path).expect("open");
+        let commits = store.durable_commit_counter();
+
+        store.append(msg(&ch, 1, 1, [1; 32])).expect("append");
+        store.save_state(&ch, b"state-1").expect("save");
+        assert_eq!(commits.load(Ordering::Relaxed), 2, "unbatched: one each");
+
+        store.begin_batch();
+        store.append(msg(&ch, 1, 2, [2; 32])).expect("append");
+        store.save_state(&ch, b"state-2").expect("save");
+        store
+            .save_marks(
+                &ch,
+                &[RelayMark {
+                    instance: [3; 16],
+                    seq: 7,
+                }],
+            )
+            .expect("mark");
+        // Visible to reads inside the batch, with no durable commit yet.
+        assert_eq!(ids(&store.history(&ch).expect("history")).len(), 2);
+        assert_eq!(store.load_state(&ch).expect("load"), b"state-2");
+        assert_eq!(commits.load(Ordering::Relaxed), 2);
+        store.end_batch().expect("end");
+        assert_eq!(commits.load(Ordering::Relaxed), 3, "the batch synced once");
+
+        // An empty batch (or one whose only write was a duplicate append, which
+        // aborts) owes no sync.
+        store.begin_batch();
+        store.append(msg(&ch, 1, 2, [2; 32])).expect("dup append");
+        store.end_batch().expect("end");
+        assert_eq!(commits.load(Ordering::Relaxed), 3);
+    }
+    let reopened = RedbStore::open(&path).expect("reopen");
+    assert_eq!(
+        ids(&reopened.history(&ch).expect("history")),
+        vec![[1; 32], [2; 32]]
+    );
+    assert_eq!(reopened.load_state(&ch).expect("load"), b"state-2");
+    assert_eq!(
+        reopened.load_marks(&ch).expect("mark"),
+        vec![RelayMark {
+            instance: [3; 16],
+            seq: 7
+        }]
+    );
+}
+
+/// Batches nest: only the OUTERMOST `end_batch` syncs, and an unbalanced extra
+/// `end_batch` is a harmless no-op (writes after it are durable individually).
+#[test]
+fn write_batch_nests_and_tolerates_unbalanced_end() {
+    use std::sync::atomic::Ordering;
+    let ch = channel();
+    let (_dir, mut store) = temp_store();
+    let commits = store.durable_commit_counter();
+
+    store.begin_batch();
+    store.begin_batch();
+    store.save_state(&ch, b"a").expect("save");
+    store.end_batch().expect("inner end");
+    assert_eq!(
+        commits.load(Ordering::Relaxed),
+        0,
+        "inner end does not sync"
+    );
+    store.save_state(&ch, b"b").expect("save");
+    store.end_batch().expect("outer end");
+    assert_eq!(commits.load(Ordering::Relaxed), 1);
+
+    store.end_batch().expect("unbalanced end is a no-op");
+    store.save_state(&ch, b"c").expect("save");
+    assert_eq!(
+        commits.load(Ordering::Relaxed),
+        2,
+        "back to per-write durability"
+    );
+    assert_eq!(store.load_state(&ch).expect("load"), b"c");
+}
