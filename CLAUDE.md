@@ -31,6 +31,11 @@ Message plane:
                   each hot entry point (`send_*`, `handle_inbound`, `apply_catch_up`, `tick`, `resend`) in one, so a
                   sent/received message costs ONE fsync, made before the step (and its outbound
                   frame) is returned — keep effects out of a batch until `end_batch` succeeds.
+                  Inside a batch the engine's `persist_group` only MARKS the channel dirty; the
+                  blob (whole OpenMLS storage, grows with member count) is written ONCE per dirty
+                  channel just before `end_batch` (`flush_dirty_groups`), so a catch-up batch of N
+                  frames rewrites it once, not N times. A just-staged commit is the exception
+                  (`persist_staged` writes at once so a failure can still roll it back).
                   A channel's group state is saved TOGETHER with the engine's record of any commit
                   staged in it (`save_state(channel, blob, pending_commit)`, one txn), so a restart
                   RESUMES an in-flight commit instead of discarding it (DEFERRED.md #6c).

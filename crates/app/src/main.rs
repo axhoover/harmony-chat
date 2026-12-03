@@ -7158,4 +7158,93 @@ mod tests {
         // Missing target -> None (renders ‹message deleted›).
         assert!(reply_preview(&list, &MessageId([99; 32]), name_of).is_none());
     }
+
+    /// Timing probe, not a correctness test: the app-side cost of ONE inbound chat
+    /// message at 1k and 10k history (dedup scan + sorted insert + the full
+    /// `build_feed` re-fold the next render does). Run with
+    /// `cargo test --release -p harmony-app -- --ignored --nocapture inbound_message_cost`.
+    #[test]
+    #[ignore]
+    fn inbound_message_cost_probe() {
+        use std::time::Instant;
+        let me = IdentityId([9; 32]);
+        let profiles = HashMap::new();
+        let send_status = HashMap::new();
+        for n in [1_000u64, 10_000] {
+            // 90% text, 10% reactions on recent messages; distinct 32-byte ids.
+            let id = |i: u64| {
+                let mut b = [0u8; 32];
+                b[..8].copy_from_slice(&i.to_be_bytes());
+                MessageId(b)
+            };
+            let mut list: Vec<Message> = (0..n)
+                .map(|i| {
+                    let content = if i % 10 == 9 {
+                        Content::Reaction(Reaction {
+                            target: id(i - 1),
+                            emoji: EmojiRef::Unicode("👍".into()),
+                            op: ReactionOp::Add,
+                        })
+                    } else {
+                        Content::Text(format!("history message {i} with a normal length"))
+                    };
+                    Message {
+                        id: id(i),
+                        channel: ChannelId("general".into()),
+                        author: IdentityId([(i % 7) as u8; 32]),
+                        time: SendTime {
+                            logical: i + 1,
+                            wall_clock_ms: 1_000 + i,
+                        },
+                        content,
+                        lifetime_ms: None,
+                    }
+                })
+                .collect();
+            let reps = 50u32;
+            let (mut ingest, mut feed, mut reactions) = (0.0f64, 0.0f64, 0.0f64);
+            for r in 0..u64::from(reps) {
+                let m = Message {
+                    id: id(n + r),
+                    channel: ChannelId("general".into()),
+                    author: IdentityId([1; 32]),
+                    time: SendTime {
+                        logical: n + r + 1,
+                        wall_clock_ms: 1_000 + n + r,
+                    },
+                    content: Content::Text("a new message".into()),
+                    lifetime_ms: None,
+                };
+                let t = Instant::now();
+                let present = list.iter().any(|x| x.id == m.id);
+                insert_message(&mut list, m);
+                std::hint::black_box(present);
+                ingest += t.elapsed().as_secs_f64();
+                let first = list.len().saturating_sub(FEED_WINDOW_MESSAGES);
+                let t = Instant::now();
+                std::hint::black_box(build_feed(
+                    &list,
+                    &me,
+                    "me",
+                    "#fff",
+                    "",
+                    &profiles,
+                    &send_status,
+                    &[],
+                    first,
+                ));
+                feed += t.elapsed().as_secs_f64();
+                let t = Instant::now();
+                std::hint::black_box(fold_reactions(&list, &me, |_| String::new()));
+                reactions += t.elapsed().as_secs_f64();
+            }
+            let per = |x: f64| x * 1e3 / f64::from(reps);
+            println!(
+                "{n:>6} msgs: ingest {:.3} ms, build_feed {:.3} ms (of which fold_reactions {:.3} ms)",
+                per(ingest),
+                per(feed),
+                per(reactions)
+            );
+        }
+    }
 }

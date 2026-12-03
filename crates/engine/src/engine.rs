@@ -1,7 +1,7 @@
 //! The `Engine` itself: the sans-io state machine, its per-channel state, the
 //! SFrame call-key derivation, and the inbound/outbound payload helpers.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use harmony_core_types::{
     validate_custom_emoji, validate_status_custom, AppPayload, AvatarRef, CallEvent, ChannelId,
@@ -519,6 +519,14 @@ pub struct Engine<S> {
     /// In-memory only: a restart starts empty and re-fetches on demand (the durable
     /// blob store, not this set, is the byte cache).
     available_files: HashSet<[u8; 32]>,
+    /// Nesting depth of [`Self::batched`]; `> 0` while a store write batch is open.
+    batch_depth: u32,
+    /// Channels whose group state changed inside the open batch and has not been
+    /// written yet (see [`Self::persist_group`]). Written once each by
+    /// [`Self::flush_dirty_groups`] just before the outermost batch ends, so a
+    /// catch-up batch of N frames writes the (whole-group-sized) state blob once,
+    /// not N times. Always empty outside a batch.
+    dirty_groups: BTreeSet<ChannelId>,
     config: EngineConfig,
 }
 
@@ -606,8 +614,8 @@ where
                     None => group.discard_pending_commit()?,
                 }
             }
-            for message in store.history(&channel)? {
-                clock.observe(message.time.logical);
+            if let Some(logical) = store.max_logical(&channel)? {
+                clock.observe(logical);
             }
             // Derive call keys for the revived epoch. Best-effort: there is no
             // `EngineStep` to surface a Warning into during construction, and the
@@ -655,6 +663,8 @@ where
             witnessed_epoch: HashMap::new(),
             sync_emitted: HashMap::new(),
             available_files: HashSet::new(),
+            batch_depth: 0,
+            dirty_groups: BTreeSet::new(),
             config,
         })
     }
@@ -1358,17 +1368,52 @@ where
     /// advance was batched is never transmitted before that advance is on disk
     /// (the reason `dispatch_send` persists before emitting). If the sync fails the
     /// step is dropped and the error returned, exactly as a failed per-write
-    /// persist did before. `f`'s own error takes precedence over a sync error.
+    /// persist did before. `f`'s own error takes precedence over a flush or sync
+    /// error.
+    ///
+    /// Group-state snapshots changed inside the batch are written ONCE per channel,
+    /// at the end ([`Self::flush_dirty_groups`]), before the sync. That is the same
+    /// durability as writing each one as it happens (none is durable before the
+    /// sync, and no effect leaves before it), but a batch that advances a channel's
+    /// ratchet many times (a catch-up replay) rewrites the blob once, not per frame.
+    /// The flush runs even when `f` fails: the in-memory ratchet may have advanced
+    /// before the failure, and persisting it is what prevents secret reuse.
     fn batched<T>(
         &mut self,
         f: impl FnOnce(&mut Self) -> Result<T, EngineError>,
     ) -> Result<T, EngineError> {
         self.store.begin_batch();
+        self.batch_depth = self.batch_depth.saturating_add(1);
         let result = f(self);
+        self.batch_depth = self.batch_depth.saturating_sub(1);
+        let flushed = if self.batch_depth == 0 {
+            self.flush_dirty_groups()
+        } else {
+            Ok(())
+        };
         let synced = self.store.end_batch();
         let value = result?;
+        flushed?;
         synced?;
         Ok(value)
+    }
+
+    /// Write the group state of every channel [`Self::persist_group`] marked dirty
+    /// in the batch now ending. A channel that is no longer active (left, or
+    /// re-joining) is skipped: leaving deletes its state, and writing it back here
+    /// would resurrect it. Every dirty channel is attempted; the first error is
+    /// returned.
+    fn flush_dirty_groups(&mut self) -> Result<(), EngineError> {
+        let mut first_err = None;
+        for channel in std::mem::take(&mut self.dirty_groups) {
+            if !matches!(self.channels.get(&channel), Some(ChannelEntry::Active(_))) {
+                continue;
+            }
+            if let Err(e) = self.write_group(&channel) {
+                first_err.get_or_insert(e);
+            }
+        }
+        first_err.map_or(Ok(()), Err)
     }
 
     /// Send text to a channel, kept forever (no auto-deletion). Shorthand for
@@ -2221,6 +2266,7 @@ where
     pub fn leave_channel(&mut self, channel: &ChannelId) -> Result<EngineStep, EngineError> {
         // Drop in-memory membership and per-channel bookkeeping.
         self.channels.remove(channel);
+        self.dirty_groups.remove(channel);
         self.behind.remove(channel);
         self.witnessed_epoch.remove(channel);
         self.sync_emitted.remove(channel);
@@ -3590,6 +3636,22 @@ where
     /// the record of any commit staged in it ([`PendingCommitRecord`]; one store
     /// transaction, so the two never disagree on disk — DEFERRED.md #6c).
     fn persist_group(&mut self, channel: &ChannelId) -> Result<(), EngineError> {
+        if self.batch_depth > 0 {
+            // Written once at the end of the batch (see `batched`).
+            if !matches!(self.channels.get(channel), Some(ChannelEntry::Active(_))) {
+                return Err(EngineError::Inconsistent(
+                    "persist_group called for a non-active channel",
+                ));
+            }
+            self.dirty_groups.insert(channel.clone());
+            return Ok(());
+        }
+        self.write_group(channel)
+    }
+
+    /// Write `channel`'s group state (and its pending-commit record) to the store
+    /// now, regardless of any open batch.
+    fn write_group(&mut self, channel: &ChannelId) -> Result<(), EngineError> {
         let (blob, record) = match self.channels.get(channel) {
             Some(ChannelEntry::Active(a)) => {
                 let record = match &a.pending {
@@ -3610,6 +3672,9 @@ where
             }
         };
         self.store.save_state(channel, &blob, record.as_deref())?;
+        // This write covers any deferred one for the channel. Only on success: a
+        // failed write leaves the channel dirty, so the batch-end flush retries it.
+        self.dirty_groups.remove(channel);
         Ok(())
     }
 
@@ -3619,7 +3684,9 @@ where
     /// rolled back (nothing was broadcast yet) and the error returned, leaving the
     /// channel as it was before the call.
     fn persist_staged(&mut self, channel: &ChannelId) -> Result<(), EngineError> {
-        let Err(e) = self.persist_group(channel) else {
+        // Written NOW, not deferred to the batch end: a failure must be seen here,
+        // while the staging can still be rolled back.
+        let Err(e) = self.write_group(channel) else {
             return Ok(());
         };
         if let Some(ChannelEntry::Active(a)) = self.channels.get_mut(channel) {

@@ -1044,3 +1044,37 @@ fn pending_commit_record_is_saved_and_cleared_with_the_group_state() {
     mem.save_state(&ch, b"merged", None).expect("mem clear");
     assert_eq!(mem.load_pending_commit(&ch).expect("mem cleared"), None);
 }
+
+// `max_logical` reads only the channel's last row: highest logical time, scoped
+// per channel, `None` for an empty channel; same answer on both backends.
+#[test]
+fn max_logical_is_the_highest_logical_time_per_channel() {
+    let ch = channel();
+    let other = ChannelId("other".to_string());
+    // A channel name that sorts right after "general" must not leak into it.
+    let neighbour = ChannelId("generalx".to_string());
+    let appended = vec![
+        msg(&ch, 1, 7, [7; 32]),
+        msg(&ch, 1, 42, [1; 32]),
+        msg(&ch, 1, 3, [9; 32]),
+        msg(&other, 1, 100, [2; 32]),
+        msg(&neighbour, 1, 500, [3; 32]),
+    ];
+    let mut mem = MemoryStore::new();
+    let (_dir, mut redb) = temp_store();
+    assert_eq!(mem.max_logical(&ch).expect("mem"), None);
+    assert_eq!(redb.max_logical(&ch).expect("redb"), None);
+    for m in &appended {
+        mem.append(m.clone()).expect("mem append");
+        redb.append(m.clone()).expect("redb append");
+    }
+    for store in [&mem as &dyn MessageLog, &redb as &dyn MessageLog] {
+        assert_eq!(store.max_logical(&ch).expect("max"), Some(42));
+        assert_eq!(store.max_logical(&other).expect("max"), Some(100));
+        assert_eq!(store.max_logical(&neighbour).expect("max"), Some(500));
+        assert_eq!(
+            store.max_logical(&ChannelId("empty".into())).expect("max"),
+            None
+        );
+    }
+}

@@ -116,6 +116,8 @@ pub struct RedbStore {
     batch_dirty: AtomicBool,
     /// See [`Self::durable_commit_counter`].
     durable_commits: Arc<AtomicU64>,
+    /// See [`Self::group_state_write_counter`].
+    group_state_writes: Arc<AtomicU64>,
 }
 
 impl RedbStore {
@@ -144,6 +146,7 @@ impl RedbStore {
             batch_depth: 0,
             batch_dirty: AtomicBool::new(false),
             durable_commits: Arc::new(AtomicU64::new(0)),
+            group_state_writes: Arc::new(AtomicU64::new(0)),
         };
         store.backfill_expiry_index()?;
         Ok(store)
@@ -180,6 +183,15 @@ impl RedbStore {
     /// behaviour.
     pub fn durable_commit_counter(&self) -> Arc<AtomicU64> {
         Arc::clone(&self.durable_commits)
+    }
+
+    /// A shared counter of the group-state snapshots ([`GroupStateStore::save_state`])
+    /// written since `open`, durable or batched. Each one rewrites the channel's
+    /// whole MLS state blob, which grows with the member count, so tests and
+    /// benchmarks pin how many a call makes. Diagnostic only, like
+    /// [`Self::durable_commit_counter`].
+    pub fn group_state_write_counter(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.group_state_writes)
     }
 
     /// One-time migration (#33): a DB written before [`EXPIRY_INDEX`] existed has
@@ -274,6 +286,25 @@ impl MessageLog for RedbStore {
             out.push(decode_message(value.value())?);
         }
         Ok(out)
+    }
+
+    fn max_logical(&self, channel: &ChannelId) -> Result<Option<u64>, StoreError> {
+        let txn = self.db.begin_read().map_err(backend)?;
+        let table = txn.open_table(MESSAGES).map_err(backend)?;
+        let (lo, hi) = channel_bounds(&channel.0);
+        // Keys sort by (channel, logical, id), so the channel's last row carries
+        // its highest logical time. Decode just that one row.
+        let last = table
+            .range(lo.as_slice()..=hi.as_slice())
+            .map_err(backend)?
+            .next_back();
+        match last {
+            Some(entry) => {
+                let (_key, value) = entry.map_err(backend)?;
+                Ok(Some(decode_message(value.value())?.time.logical))
+            }
+            None => Ok(None),
+        }
     }
 
     fn get(&self, channel: &ChannelId, message: &MessageId) -> Result<Option<Message>, StoreError> {
@@ -443,6 +474,7 @@ impl GroupStateStore for RedbStore {
             }
         }
         self.commit_txn(txn)?;
+        self.group_state_writes.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 

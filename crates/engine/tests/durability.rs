@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use harmony_core_types::{ChannelId, IdentityId};
-use harmony_engine::{Engine, EngineConfig, EngineStep, KeyExchange, RelayInstance};
+use harmony_engine::{Engine, EngineConfig, EngineEvent, EngineStep, KeyExchange, RelayInstance};
 use harmony_identity::Keystore;
 use harmony_store::RedbStore;
 
@@ -30,7 +30,16 @@ fn relay_instance() -> RelayInstance {
 struct Node {
     engine: Engine<RedbStore>,
     commits: Arc<AtomicU64>,
-    _dir: tempfile::TempDir,
+    state_writes: Arc<AtomicU64>,
+    dir: tempfile::TempDir,
+}
+
+fn config() -> EngineConfig {
+    EngineConfig {
+        settle_window_ms: 1_000,
+        passive_settle_window_ms: 1,
+        ..EngineConfig::default()
+    }
 }
 
 fn node(name: &str) -> Node {
@@ -39,16 +48,13 @@ fn node(name: &str) -> Node {
         Keystore::create(dir.path().join("keystore.json"), name, "pw").expect("keystore");
     let store = RedbStore::open(dir.path().join("db.redb")).expect("store");
     let commits = store.durable_commit_counter();
-    let config = EngineConfig {
-        settle_window_ms: 1_000,
-        passive_settle_window_ms: 1,
-        ..EngineConfig::default()
-    };
-    let engine = Engine::new(keystore, store, config, relay_instance()).expect("engine");
+    let state_writes = store.group_state_write_counter();
+    let engine = Engine::new(keystore, store, config(), relay_instance()).expect("engine");
     Node {
         engine,
         commits,
-        _dir: dir,
+        state_writes,
+        dir,
     }
 }
 
@@ -132,8 +138,81 @@ fn applying_a_direct_catch_up_batch_costs_one_durable_commit() {
         .expect("a non-empty batch");
 
     let before = b.commits.load(Ordering::Relaxed);
+    let writes_before = b.state_writes.load(Ordering::Relaxed);
     let applied = b.engine.apply_catch_up(&ch, &batch, 20_000).expect("apply");
     assert_eq!(delta(&b.commits, before), 1, "one sync for the whole batch");
+    // Every replayed frame advances Bob's receive ratchet, but the (member-count
+    // sized) group-state blob is written ONCE, at the end of the batch.
+    assert_eq!(
+        delta(&b.state_writes, writes_before),
+        1,
+        "one group-state write for the whole batch"
+    );
     assert!(applied.follow_up.is_none());
     assert_eq!(b.engine.history(&ch).expect("history").len(), 3);
+}
+
+#[test]
+fn group_state_written_at_batch_end_is_the_final_state() {
+    // The deferred write must capture the state AFTER the last frame of the batch:
+    // a Bob revived from disk right after a catch-up must NOT re-deliver the
+    // replayed frames (a stale ratchet would), and must decrypt Alice's next one.
+    let ch = ChannelId("general".to_string());
+    let mut a = node("alice");
+    let mut b = node("bob");
+    a.engine.create_channel(&ch).expect("create");
+    let kp = key_exchange(&b.engine.publish_key_package(&ch).expect("kp"), false);
+    a.engine.add_member(&ch, &kp, 1_000).expect("add");
+    let welcome = key_exchange(&a.engine.tick(6_000).expect("tick"), true);
+    b.engine
+        .join_from_welcome(&ch, &welcome, 6_000)
+        .expect("join");
+    let missed: Vec<Vec<u8>> = (0..3u64)
+        .map(|i| {
+            let step = a.engine.send_text(&ch, "missed", 10_000 + i).expect("send");
+            step.outbound.first().expect("frame").frame.clone()
+        })
+        .collect();
+    let request = b.engine.request_catch_up(&ch).expect("request");
+    let req_frame = &request.outbound.first().expect("request frame").frame;
+    let batch = a
+        .engine
+        .answer_catch_up(&ch, req_frame)
+        .expect("answer")
+        .expect("a non-empty batch");
+    b.engine.apply_catch_up(&ch, &batch, 20_000).expect("apply");
+
+    // "Restart" Bob from what is on disk.
+    let (keystore, store) = b.engine.into_parts();
+    drop(store);
+    let store = RedbStore::open(b.dir.path().join("db.redb")).expect("reopen");
+    let mut revived = Engine::new(keystore, store, config(), relay_instance()).expect("revive");
+    assert_eq!(revived.history(&ch).expect("history").len(), 3);
+
+    // A replayed frame is not delivered again: its generation's key is consumed
+    // in the persisted ratchet. (A snapshot from before the batch would decrypt
+    // and re-deliver it.)
+    let alice = a.engine.identity().clone();
+    for frame in &missed {
+        if let Ok(step) = revived.handle_inbound(&ch, &alice, frame, 21_000) {
+            assert!(
+                !step
+                    .events
+                    .iter()
+                    .any(|e| matches!(e, EngineEvent::MessageReceived(_))),
+                "a frame applied before the restart was delivered again"
+            );
+        }
+    }
+    assert_eq!(revived.history(&ch).expect("history").len(), 3);
+
+    // And the next live message decrypts.
+    let next = a
+        .engine
+        .send_text(&ch, "after restart", 22_000)
+        .expect("send");
+    revived
+        .handle_inbound(&ch, &alice, &next.outbound[0].frame, 22_000)
+        .expect("receive after restart");
+    assert_eq!(revived.history(&ch).expect("history").len(), 4);
 }

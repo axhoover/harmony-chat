@@ -95,7 +95,7 @@
 //! reach [`Relay::apply_batch`] (the runner applies a direct-channel batch only
 //! from a peer it asked; the gossip overlay is members-only, DEFERRED.md #105).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use harmony_core_types::{ChannelId, IdentityId};
 use harmony_store::{RelayMark, RelayMarkStore, StoreError};
@@ -216,7 +216,9 @@ struct Entry {
 struct ChannelBuffer {
     next_seq: u64,
     buffered_bytes: usize,
-    entries: Vec<Entry>,
+    /// A deque so evicting at the front (the common case at the byte cap) is
+    /// O(1), not a shift of every buffered frame.
+    entries: VecDeque<Entry>,
 }
 
 /// Evict OLDEST-first from `buf` until its buffered bytes are within `cap`. The
@@ -235,7 +237,9 @@ fn evict_over_cap(buf: &mut ChannelBuffer, cap: usize) {
             .iter()
             .position(|e| e.kind == FrameKind::App)
             .unwrap_or(0);
-        let removed = buf.entries.remove(idx);
+        let Some(removed) = buf.entries.remove(idx) else {
+            break;
+        };
         buf.buffered_bytes = buf.buffered_bytes.saturating_sub(removed.bytes.len());
     }
 }
@@ -406,7 +410,7 @@ impl Relay {
         let seq = buf.next_seq;
         if self.enabled {
             buf.buffered_bytes = buf.buffered_bytes.saturating_add(bytes.len());
-            buf.entries.push(Entry {
+            buf.entries.push_back(Entry {
                 seq,
                 buffered_at_ms: now_ms,
                 kind,
@@ -540,8 +544,9 @@ impl Relay {
         let after = if requested > head { 0 } else { requested };
         // `entries` is seq-ascending, so the window is a suffix.
         let start = buf.entries.partition_point(|e| e.seq <= after);
-        let pending = buf.entries.get(start..).unwrap_or_default();
-        if pending.is_empty() {
+        let pending = buf.entries.range(start..);
+        let pending_len = pending.len();
+        if pending_len == 0 {
             return Ok(None);
         }
 
@@ -560,7 +565,7 @@ impl Relay {
         let fixed = frame_relay(&empty)?.len().saturating_sub(1);
         let mut frames_len = 0usize;
         let mut taken = 0usize;
-        for entry in pending.iter().take(MAX_CATCH_UP_BATCH_FRAMES) {
+        for entry in pending.clone().take(MAX_CATCH_UP_BATCH_FRAMES) {
             let next_frames_len = frames_len.saturating_add(buffered_frame_len(entry));
             let next_count = taken.saturating_add(1);
             let size = fixed
@@ -573,7 +578,6 @@ impl Relay {
             taken = next_count;
         }
         let frames = pending
-            .iter()
             .take(taken)
             .map(|e| BufferedFrame {
                 seq: e.seq,
@@ -586,7 +590,7 @@ impl Relay {
             head,
             after,
             frames,
-            more: taken < pending.len(),
+            more: taken < pending_len,
         }))
     }
 
