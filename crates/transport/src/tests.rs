@@ -1093,16 +1093,16 @@ async fn local_mode_refuses_a_classical_only_peer() -> Result<(), Box<dyn std::e
     let dial = |provider| {
         let server_addr = server_addr.clone();
         async move {
-        let ep = Endpoint::builder(presets::Minimal)
-            .secret_key(SecretKey::generate())
-            .crypto_provider(provider)
-            .relay_mode(RelayMode::Disabled)
-            .clear_ip_transports()
-            .bind_addr((Ipv4Addr::LOCALHOST, 0))?
-            .bind()
-            .await?;
-        let res = timeout(TEST_TIMEOUT, ep.connect(server_addr, DIRECT_ALPN)).await;
-        Ok::<_, Box<dyn std::error::Error>>(matches!(res, Ok(Ok(_))))
+            let ep = Endpoint::builder(presets::Minimal)
+                .secret_key(SecretKey::generate())
+                .crypto_provider(provider)
+                .relay_mode(RelayMode::Disabled)
+                .clear_ip_transports()
+                .bind_addr((Ipv4Addr::LOCALHOST, 0))?
+                .bind()
+                .await?;
+            let res = timeout(TEST_TIMEOUT, ep.connect(server_addr, DIRECT_ALPN)).await;
+            Ok::<_, Box<dyn std::error::Error>>(matches!(res, Ok(Ok(_))))
         }
     };
 

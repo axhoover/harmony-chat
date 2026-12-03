@@ -549,8 +549,7 @@ impl ChannelGroup {
         match processed.content() {
             ProcessedMessageContent::OwnPrivateMessage => return Err(CryptoError::DecryptFailed),
             ProcessedMessageContent::OwnPendingCommit => return Err(CryptoError::OwnCommit),
-            ProcessedMessageContent::StagedCommitMessage(_)
-                if matches!(processed.sender(), Sender::Member(i) if *i == self.group.own_leaf_index()) =>
+            ProcessedMessageContent::StagedCommitMessage(_) if matches!(processed.sender(), Sender::Member(i) if *i == self.group.own_leaf_index()) =>
             {
                 return Err(CryptoError::OwnCommit);
             }

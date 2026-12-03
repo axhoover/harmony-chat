@@ -110,8 +110,7 @@ impl SupportedKxGroup for HybridX25519MlKem768 {
 
         let classical = x25519().start_and_complete(classical_share)?;
 
-        let encoded: Array<u8, _> =
-            Array::try_from(pq_share).map_err(|_| INVALID_KEY_SHARE)?;
+        let encoded: Array<u8, _> = Array::try_from(pq_share).map_err(|_| INVALID_KEY_SHARE)?;
         // `new` performs the FIPS 203 §7.2 encapsulation-key (modulus) check.
         let encaps_key = EncapsulationKey768::new(&encoded).map_err(|_| INVALID_KEY_SHARE)?;
         // FIPS 203 ML-KEM.Encaps: `m` is 32 fresh bytes from the OS RNG.

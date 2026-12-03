@@ -35,9 +35,9 @@ use crate::protocols::{
     MediaProtocol, ProfileProtocol, ServedProfiles, MEDIA_HANDSHAKE_TIMEOUT,
 };
 use crate::{
-    channel_topic, lock, TopicKey, BLOB_GC_INTERVAL, DIRECT_ACK, DIRECT_ALPN, GOSSIP_MAX_MESSAGE_BYTES,
-    INBOUND_CAPACITY,
-    MAX_MEDIA_FRAME_BYTES, MAX_PROFILE_BYTES, MEDIA_ALPN, MEDIA_MAX_INFLIGHT_STREAMS, PROFILE_ALPN,
+    channel_topic, lock, TopicKey, BLOB_GC_INTERVAL, DIRECT_ACK, DIRECT_ALPN,
+    GOSSIP_MAX_MESSAGE_BYTES, INBOUND_CAPACITY, MAX_MEDIA_FRAME_BYTES, MAX_PROFILE_BYTES,
+    MEDIA_ALPN, MEDIA_MAX_INFLIGHT_STREAMS, PROFILE_ALPN,
 };
 
 /// Per-channel state we keep after joining its gossip topic.

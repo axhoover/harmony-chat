@@ -102,10 +102,14 @@ const RECENT_MESSAGE_MS: u64 = 5 * 60_000;
 /// carried with the Welcome (DEFERRED.md #105) — a deliberate compat break: a v3 peer
 /// derives a different topic and cannot decode the keyed Welcome — then 5 for custom
 /// emoji (DEFERRED.md #90): the framed `CONTENT_KIND_EMOJI` content kind and the nested
-/// `EmojiRef::Custom` reaction variant (which an older peer drops, by the refresh rule).
+/// `EmojiRef::Custom` reaction variant (which an older peer drops, by the refresh rule)
+/// — then 6 for the post-quantum move (docs/post-quantum.md): the hybrid X-Wing MLS
+/// ciphersuite, the hybrid X25519MLKEM768 TLS group, AES-256-GCM SFrame and a 256 KiB
+/// gossip cap. A hard break: a v5 peer cannot join or read a v6 channel at all (so it
+/// never even sees this beat; the bump records the generation).
 /// It is the monotonic skew signal, NOT the `MessageId` scheme (which stays
 /// content-addressed and unchanged across versions).
-pub const PROTOCOL_VERSION: u32 = 5;
+pub const PROTOCOL_VERSION: u32 = 6;
 
 /// Bounded trust on a peer's ADVERTISED protocol version (mirrors
 /// [`EPOCH_BEHIND_LOOKAHEAD`]). A `VersionBeat` is self-asserted by the (authenticated)

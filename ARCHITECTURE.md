@@ -147,7 +147,9 @@ by guessing.** `add_member`/`remove_member`/`self_update` each leave a *pending*
 (staged, requiring an explicit `merge_pending`); a foreign commit arriving for the same
 epoch while one is pending surfaces as `Incoming::Conflict`, not an error. It also
 exposes an opaque additive surface for the media bridge (`export_secret`,
-`current_epoch`, `own_leaf_index`, …) that leaks no OpenMLS type.
+`current_epoch`, `own_leaf_index`, …) that leaks no OpenMLS type. The ciphersuite is the
+post-quantum hybrid `MLS_128_MLKEM768X25519_AES256GCM_SHA384_Ed25519` (X-Wing KEM); see
+[docs/post-quantum.md](docs/post-quantum.md).
 
 ### `relay` — commit-conflict resolver + store-and-forward
 Two jobs. (1) **Resolver:** concurrent MLS commits collide (no central orderer), so the
@@ -178,7 +180,9 @@ attested per-frame media carrier (see media plane). The transport endpoint key i
 **separate** Ed25519 key from the messaging `IdentityId`, persisted across restarts so
 a connection string survives a restart. `NetMode` (`HARMONY_NET=local|internet`) picks
 loopback-only vs. iroh's public relays + discovery; relayed traffic leaks metadata
-only (every frame is already ciphertext).
+only (every frame is already ciphertext). Every connection's TLS 1.3 handshake uses the
+post-quantum hybrid group X25519MLKEM768 (`pq_tls.rs`), and the gossip message cap is
+256 KiB so post-quantum MLS commits fit.
 
 ### `engine` — the headless message core (sans-io)
 Wires it all together with no I/O. Owns channel lifecycle, message send/receive,
