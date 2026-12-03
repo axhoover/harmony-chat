@@ -1,18 +1,25 @@
 //! The durable [`redb`]-backed store. One database file; each trait maps to a
 //! distinct table. Every logical write is one committed transaction at redb's
 //! default `Durability::Immediate`, so a crash mid-write cannot leave half-written
-//! ratchet state on disk.
+//! ratchet state on disk. Inside a [`WriteBatch`] the trait writes commit with
+//! `Durability::None` and the outermost `end_batch` issues ONE `Immediate` commit,
+//! which (per redb) makes every preceding non-durable commit durable with it: one
+//! fsync per batch instead of one per write.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 
 use harmony_core_types::{ChannelId, IdentityId, Message, MessageId, ProfileRecord};
-use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
+use redb::{
+    Database, Durability, ReadableDatabase, ReadableTable, TableDefinition, WriteTransaction,
+};
 
 use crate::error::{backend, serialization};
 use crate::{
     channel_bounds, decode_message, expiry_index_key, media_counter_key, message_key,
     ChannelPeerStore, ChannelTopicStore, GroupStateStore, MediaCounterStore, MessageLog,
-    ProfileStore, RelayMark, RelayMarkStore, StoreError, EXPIRY_PREFIX_LEN,
+    ProfileStore, RelayMark, RelayMarkStore, StoreError, WriteBatch, EXPIRY_PREFIX_LEN,
 };
 
 const MESSAGES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("messages");
@@ -97,6 +104,14 @@ const CHANNEL_TOPIC_KEYS: TableDefinition<&str, &[u8]> = TableDefinition::new("c
 /// persistence trait over distinct tables in that file.
 pub struct RedbStore {
     db: Database,
+    /// [`WriteBatch`] nesting depth; `> 0` ⇒ trait writes commit non-durably.
+    batch_depth: u32,
+    /// Whether a non-durable commit happened in the current batch (so the
+    /// outermost `end_batch` must sync). Atomic only so `commit_txn` can take
+    /// `&self`; the store is single-owner.
+    batch_dirty: AtomicBool,
+    /// See [`Self::durable_commit_counter`].
+    durable_commits: Arc<AtomicU64>,
 }
 
 impl RedbStore {
@@ -119,9 +134,47 @@ impl RedbStore {
             txn.open_table(META).map_err(backend)?;
         }
         txn.commit().map_err(backend)?;
-        let store = Self { db };
+        let store = Self {
+            db,
+            batch_depth: 0,
+            batch_dirty: AtomicBool::new(false),
+            durable_commits: Arc::new(AtomicU64::new(0)),
+        };
         store.backfill_expiry_index()?;
         Ok(store)
+    }
+
+    /// Begin a write transaction for a trait write: durable (`Immediate`, redb's
+    /// default) outside a batch, non-durable (`None`) inside one. Pair with
+    /// [`Self::commit_txn`].
+    fn write_txn(&self) -> Result<WriteTransaction, StoreError> {
+        let mut txn = self.db.begin_write().map_err(backend)?;
+        if self.batch_depth > 0 {
+            txn.set_durability(Durability::None).map_err(backend)?;
+        }
+        Ok(txn)
+    }
+
+    /// Commit a transaction from [`Self::write_txn`]. Inside a batch this records
+    /// that the outermost `end_batch` owes a sync; outside one it is a durable
+    /// commit (one fsync) and is counted in [`Self::durable_commit_counter`].
+    fn commit_txn(&self, txn: WriteTransaction) -> Result<(), StoreError> {
+        txn.commit().map_err(backend)?;
+        if self.batch_depth > 0 {
+            self.batch_dirty.store(true, Ordering::Relaxed);
+        } else {
+            self.durable_commits.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    /// A shared counter of the DURABLE commits (each one fsync) this store's trait
+    /// writes have made since `open`: one per un-batched write, one per batch that
+    /// wrote anything. Diagnostic only (tests and benchmarks hold a clone of the
+    /// `Arc` after moving the store into an engine); nothing reads it to decide
+    /// behaviour.
+    pub fn durable_commit_counter(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.durable_commits)
     }
 
     /// One-time migration (#33): a DB written before [`EXPIRY_INDEX`] existed has
@@ -172,7 +225,7 @@ impl MessageLog for RedbStore {
         // A finite-lifetime message also earns an expiry-index entry; keep-forever
         // (`None`) messages are never indexed. Computed before the txn (pure).
         let expiry_key = message.expires_at().map(|exp| expiry_index_key(exp, &key));
-        let txn = self.db.begin_write().map_err(backend)?;
+        let txn = self.write_txn()?;
         let inserted;
         {
             let mut table = txn.open_table(MESSAGES).map_err(backend)?;
@@ -196,7 +249,7 @@ impl MessageLog for RedbStore {
                 let mut index = txn.open_table(EXPIRY_INDEX).map_err(backend)?;
                 index.insert(ekey.as_slice(), ()).map_err(backend)?;
             }
-            txn.commit().map_err(backend)?;
+            self.commit_txn(txn)?;
         } else {
             txn.abort().map_err(backend)?;
         }
@@ -219,7 +272,7 @@ impl MessageLog for RedbStore {
     }
 
     fn remove(&mut self, channel: &ChannelId, message: &MessageId) -> Result<(), StoreError> {
-        let txn = self.db.begin_write().map_err(backend)?;
+        let txn = self.write_txn()?;
         // (MESSAGES key, this row's expiry-index key if it had a finite lifetime).
         let mut victim: Option<(Vec<u8>, Option<Vec<u8>>)> = None;
         {
@@ -251,7 +304,7 @@ impl MessageLog for RedbStore {
                 let mut index = txn.open_table(EXPIRY_INDEX).map_err(backend)?;
                 index.remove(ekey.as_slice()).map_err(backend)?;
             }
-            txn.commit().map_err(backend)?;
+            self.commit_txn(txn)?;
         } else {
             txn.abort().map_err(backend)?;
         }
@@ -259,7 +312,7 @@ impl MessageLog for RedbStore {
     }
 
     fn clear_channel(&mut self, channel: &ChannelId) -> Result<(), StoreError> {
-        let txn = self.db.begin_write().map_err(backend)?;
+        let txn = self.write_txn()?;
         {
             let mut table = txn.open_table(MESSAGES).map_err(backend)?;
             let mut index = txn.open_table(EXPIRY_INDEX).map_err(backend)?;
@@ -285,12 +338,12 @@ impl MessageLog for RedbStore {
                 }
             }
         }
-        txn.commit().map_err(backend)?;
+        self.commit_txn(txn)?;
         Ok(())
     }
 
     fn delete_expired(&mut self, now_ms: u64) -> Result<Vec<(ChannelId, MessageId)>, StoreError> {
-        let txn = self.db.begin_write().map_err(backend)?;
+        let txn = self.write_txn()?;
         let mut removed = Vec::new();
         let changed;
         {
@@ -330,7 +383,7 @@ impl MessageLog for RedbStore {
         // Commit when anything changed (rows and/or index entries were removed); abort
         // a no-op sweep to avoid a pointless write, mirroring the prior behavior.
         if changed {
-            txn.commit().map_err(backend)?;
+            self.commit_txn(txn)?;
         } else {
             txn.abort().map_err(backend)?;
         }
@@ -340,12 +393,12 @@ impl MessageLog for RedbStore {
 
 impl GroupStateStore for RedbStore {
     fn save_state(&mut self, channel: &ChannelId, blob: &[u8]) -> Result<(), StoreError> {
-        let txn = self.db.begin_write().map_err(backend)?;
+        let txn = self.write_txn()?;
         {
             let mut table = txn.open_table(GROUP_STATE).map_err(backend)?;
             table.insert(channel.0.as_str(), blob).map_err(backend)?;
         }
-        txn.commit().map_err(backend)?;
+        self.commit_txn(txn)?;
         Ok(())
     }
 
@@ -370,24 +423,24 @@ impl GroupStateStore for RedbStore {
     }
 
     fn delete_state(&mut self, channel: &ChannelId) -> Result<(), StoreError> {
-        let txn = self.db.begin_write().map_err(backend)?;
+        let txn = self.write_txn()?;
         {
             let mut table = txn.open_table(GROUP_STATE).map_err(backend)?;
             table.remove(channel.0.as_str()).map_err(backend)?;
         }
-        txn.commit().map_err(backend)?;
+        self.commit_txn(txn)?;
         Ok(())
     }
 }
 
 impl ChannelPeerStore for RedbStore {
     fn save_peers(&mut self, channel: &ChannelId, blob: &[u8]) -> Result<(), StoreError> {
-        let txn = self.db.begin_write().map_err(backend)?;
+        let txn = self.write_txn()?;
         {
             let mut table = txn.open_table(CHANNEL_PEERS).map_err(backend)?;
             table.insert(channel.0.as_str(), blob).map_err(backend)?;
         }
-        txn.commit().map_err(backend)?;
+        self.commit_txn(txn)?;
         Ok(())
     }
 
@@ -401,26 +454,26 @@ impl ChannelPeerStore for RedbStore {
     }
 
     fn delete_peers(&mut self, channel: &ChannelId) -> Result<(), StoreError> {
-        let txn = self.db.begin_write().map_err(backend)?;
+        let txn = self.write_txn()?;
         {
             let mut table = txn.open_table(CHANNEL_PEERS).map_err(backend)?;
             table.remove(channel.0.as_str()).map_err(backend)?;
         }
-        txn.commit().map_err(backend)?;
+        self.commit_txn(txn)?;
         Ok(())
     }
 }
 
 impl ChannelTopicStore for RedbStore {
     fn save_topic_key(&mut self, channel: &ChannelId, key: &[u8; 32]) -> Result<(), StoreError> {
-        let txn = self.db.begin_write().map_err(backend)?;
+        let txn = self.write_txn()?;
         {
             let mut table = txn.open_table(CHANNEL_TOPIC_KEYS).map_err(backend)?;
             table
                 .insert(channel.0.as_str(), key.as_slice())
                 .map_err(backend)?;
         }
-        txn.commit().map_err(backend)?;
+        self.commit_txn(txn)?;
         Ok(())
     }
 
@@ -440,12 +493,12 @@ impl ChannelTopicStore for RedbStore {
     }
 
     fn delete_topic_key(&mut self, channel: &ChannelId) -> Result<(), StoreError> {
-        let txn = self.db.begin_write().map_err(backend)?;
+        let txn = self.write_txn()?;
         {
             let mut table = txn.open_table(CHANNEL_TOPIC_KEYS).map_err(backend)?;
             table.remove(channel.0.as_str()).map_err(backend)?;
         }
-        txn.commit().map_err(backend)?;
+        self.commit_txn(txn)?;
         Ok(())
     }
 }
@@ -453,14 +506,14 @@ impl ChannelTopicStore for RedbStore {
 impl RelayMarkStore for RedbStore {
     fn save_marks(&mut self, channel: &ChannelId, marks: &[RelayMark]) -> Result<(), StoreError> {
         let bytes = encode_relay_marks(marks);
-        let txn = self.db.begin_write().map_err(backend)?;
+        let txn = self.write_txn()?;
         {
             let mut table = txn.open_table(RELAY_CURSORS).map_err(backend)?;
             table
                 .insert(channel.0.as_str(), bytes.as_slice())
                 .map_err(backend)?;
         }
-        txn.commit().map_err(backend)?;
+        self.commit_txn(txn)?;
         Ok(())
     }
 
@@ -488,12 +541,12 @@ impl RelayMarkStore for RedbStore {
     }
 
     fn delete_marks(&mut self, channel: &ChannelId) -> Result<(), StoreError> {
-        let txn = self.db.begin_write().map_err(backend)?;
+        let txn = self.write_txn()?;
         {
             let mut table = txn.open_table(RELAY_CURSORS).map_err(backend)?;
             table.remove(channel.0.as_str()).map_err(backend)?;
         }
-        txn.commit().map_err(backend)?;
+        self.commit_txn(txn)?;
         Ok(())
     }
 }
@@ -507,14 +560,14 @@ impl MediaCounterStore for RedbStore {
         reserved: u64,
     ) -> Result<(), StoreError> {
         let key = media_counter_key(&channel.0, epoch, kid);
-        let txn = self.db.begin_write().map_err(backend)?;
+        let txn = self.write_txn()?;
         {
             let mut table = txn.open_table(MEDIA_COUNTERS).map_err(backend)?;
             table.insert(key.as_slice(), reserved).map_err(backend)?;
         }
         // Commit at redb's default Immediate durability: the reservation is on disk
         // before this returns, which is exactly what makes reserve-before-use sound.
-        txn.commit().map_err(backend)?;
+        self.commit_txn(txn)?;
         Ok(())
     }
 
@@ -539,7 +592,7 @@ impl MediaCounterStore for RedbStore {
 impl ProfileStore for RedbStore {
     fn upsert_profile(&mut self, record: ProfileRecord) -> Result<(), StoreError> {
         let key = record.identity.0;
-        let txn = self.db.begin_write().map_err(backend)?;
+        let txn = self.write_txn()?;
         let mut wrote = false;
         {
             let mut table = txn.open_table(PROFILES).map_err(backend)?;
@@ -561,7 +614,7 @@ impl ProfileStore for RedbStore {
             }
         }
         if wrote {
-            txn.commit().map_err(backend)?;
+            self.commit_txn(txn)?;
         } else {
             txn.abort().map_err(backend)?;
         }
@@ -630,6 +683,34 @@ impl RedbStore {
             }
         }
         txn.commit().map_err(backend)?;
+        Ok(())
+    }
+}
+
+impl WriteBatch for RedbStore {
+    fn begin_batch(&mut self) {
+        self.batch_depth = self.batch_depth.saturating_add(1);
+    }
+
+    fn end_batch(&mut self) -> Result<(), StoreError> {
+        match self.batch_depth {
+            // Unbalanced end: nothing is batched, every write was already durable.
+            0 => return Ok(()),
+            1 => {}
+            _ => {
+                self.batch_depth -= 1;
+                return Ok(());
+            }
+        }
+        self.batch_depth = 0;
+        if !self.batch_dirty.swap(false, Ordering::Relaxed) {
+            return Ok(());
+        }
+        // An EMPTY `Immediate` commit: redb persists every prior `Durability::None`
+        // commit along with it (one fsync for the whole batch).
+        let txn = self.db.begin_write().map_err(backend)?;
+        txn.commit().map_err(backend)?;
+        self.durable_commits.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 }
