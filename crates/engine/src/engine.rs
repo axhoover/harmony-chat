@@ -2564,6 +2564,18 @@ where
         frame: &[u8],
         now_ms: u64,
     ) -> Result<CatchUpApplied, EngineError> {
+        // A batch replays many frames (each a log append + ratchet snapshot) and
+        // persists the cursor: coalesce them all into ONE durable sync, exactly as
+        // `handle_inbound` does for a gossip-carried batch.
+        self.batched(|engine| engine.apply_catch_up_unbatched(channel, frame, now_ms))
+    }
+
+    fn apply_catch_up_unbatched(
+        &mut self,
+        channel: &ChannelId,
+        frame: &[u8],
+        now_ms: u64,
+    ) -> Result<CatchUpApplied, EngineError> {
         let msg = match decode_frame(frame)? {
             InboundFrame::Relay(msg @ RelayMsg::CatchUpBatch { .. }) => msg,
             _ => return Err(EngineError::UnexpectedFrame("catch-up batch")),

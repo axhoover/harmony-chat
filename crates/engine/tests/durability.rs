@@ -18,8 +18,8 @@ use harmony_engine::{Engine, EngineConfig, EngineStep, KeyExchange, RelayInstanc
 use harmony_identity::Keystore;
 use harmony_store::RedbStore;
 
-/// A [`RelayInstance`] unique within this process, standing in for the host's
-/// fresh-from-the-CSPRNG instance per [`Engine::new`].
+/// A distinct [`RelayInstance`] per engine construction, standing in for the
+/// runner's fresh-from-the-OS-RNG one.
 fn relay_instance() -> RelayInstance {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     let mut bytes = [0u8; 16];
@@ -99,5 +99,41 @@ fn chat_send_and_receive_each_cost_one_durable_commit() {
         // ignored by the engine.)
         assert_eq!(delta(&b.commits, before), 1, "receive {i}");
     }
+    assert_eq!(b.engine.history(&ch).expect("history").len(), 3);
+}
+
+/// A DIRECT catch-up batch replays every frame it carries (each a log append +
+/// receive-ratchet snapshot) and persists the cursor: all of it costs ONE
+/// durable commit, the same budget as a single live receive.
+#[test]
+fn applying_a_direct_catch_up_batch_costs_one_durable_commit() {
+    let ch = ChannelId("general".to_string());
+    let mut a = node("alice");
+    let mut b = node("bob");
+    a.engine.create_channel(&ch).expect("create");
+    let kp = key_exchange(&b.engine.publish_key_package(&ch).expect("kp"), false);
+    a.engine.add_member(&ch, &kp, 1_000).expect("add");
+    let welcome = key_exchange(&a.engine.tick(6_000).expect("tick"), true);
+    b.engine
+        .join_from_welcome(&ch, &welcome, 6_000)
+        .expect("join");
+
+    // Bob misses three messages; Alice's relay buffers them.
+    for i in 0..3u64 {
+        a.engine.send_text(&ch, "missed", 10_000 + i).expect("send");
+    }
+
+    let request = b.engine.request_catch_up(&ch).expect("request");
+    let req_frame = &request.outbound.first().expect("request frame").frame;
+    let batch = a
+        .engine
+        .answer_catch_up(&ch, req_frame)
+        .expect("answer")
+        .expect("a non-empty batch");
+
+    let before = b.commits.load(Ordering::Relaxed);
+    let applied = b.engine.apply_catch_up(&ch, &batch, 20_000).expect("apply");
+    assert_eq!(delta(&b.commits, before), 1, "one sync for the whole batch");
+    assert!(applied.follow_up.is_none());
     assert_eq!(b.engine.history(&ch).expect("history").len(), 3);
 }

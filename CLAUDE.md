@@ -28,7 +28,7 @@ Message plane:
                   one-time marker-gated backfill for old DBs) — ANY new MESSAGES-removal path MUST
                   also clean that message's index entry (see DEFERRED.md #33). Writes are
                   individually durable EXCEPT inside a `WriteBatch` (begin/end): the engine wraps
-                  each hot entry point (`send_*`, `handle_inbound`, `tick`, `resend`) in one, so a
+                  each hot entry point (`send_*`, `handle_inbound`, `apply_catch_up`, `tick`, `resend`) in one, so a
                   sent/received message costs ONE fsync, made before the step (and its outbound
                   frame) is returned — keep effects out of a batch until `end_batch` succeeds.
 - `relay`       — commit-conflict RESOLVER + store-and-forward (every online peer =
