@@ -92,19 +92,28 @@ pub(crate) const DIRECT_ALPN: &[u8] = b"harmony/direct/0";
 /// unboundedly; a larger payload is never delivered.
 pub const MAX_DIRECT_BYTES: usize = 1024 * 1024;
 
-/// iroh-gossip's per-message cap. We do not override it
-/// (`Gossip::builder().max_message_size`), so it is the library default; it
-/// counts the whole encoded protocol message, of which our payload is one field.
-pub const GOSSIP_MAX_MESSAGE_BYTES: usize = iroh_gossip::proto::DEFAULT_MAX_MESSAGE_SIZE;
+/// The per-message cap we configure on iroh-gossip
+/// (`Gossip::builder().max_message_size`): 256 KiB, up from the library's 4 KiB
+/// default. It counts the whole encoded protocol message, of which our payload is
+/// one field, and every peer must use the same value (a receiver drops a larger
+/// frame).
+///
+/// Why so large: MLS handshake frames ride gossip, and with the post-quantum
+/// X-Wing ciphersuite every HPKE public key is 1 216 bytes and every HPKE
+/// ciphertext 1 120 bytes (vs 32 / 32 with DHKEM-X25519). Measured on the pinned
+/// OpenMLS: an add commit is ~5.5 KB in a 2-member channel, ~26 KB at 16 members
+/// and ~85 KB at 64, so the old 4 KiB cap would refuse every commit. 256 KiB
+/// keeps add commits deliverable up to roughly 200 members (DEFERRED.md #108).
+/// The read side only buffers what a frame actually carries, so a bigger cap
+/// costs nothing for ordinary small chat frames.
+pub const GOSSIP_MAX_MESSAGE_BYTES: usize = 256 * 1024;
 
 /// The largest broadcast payload we rely on fitting [`GOSSIP_MAX_MESSAGE_BYTES`].
 /// iroh-gossip spends some of that cap on its own framing (message id, enum tags,
-/// length prefix, delivery scope) and rejects an encoding `>=` the cap; against
-/// the pinned `iroh-gossip =0.101.0` the largest payload that crosses the overlay
-/// is 4057 bytes (measured over loopback). 128 bytes below the cap keeps ~90
-/// bytes of headroom for framing changes in a future iroh-gossip;
-/// `broadcast_of_the_max_payload_is_delivered` checks this bound against the
-/// real library.
+/// length prefix, delivery scope) and rejects an encoding `>=` the cap; 128 bytes
+/// below the cap leaves room for that framing (it measured 39 bytes against the
+/// pinned `iroh-gossip =0.101.0`); `broadcast_of_the_max_payload_is_delivered`
+/// checks this bound against the real library.
 pub const MAX_GOSSIP_PAYLOAD_BYTES: usize = GOSSIP_MAX_MESSAGE_BYTES - 128;
 
 /// Single ack byte the receiver writes back so the sender knows its payload
@@ -168,11 +177,13 @@ pub(crate) const MAX_HANDSHAKE_MSG_BYTES: usize = 1024;
 mod config;
 mod error;
 mod iroh;
+mod pq_tls;
 mod protocols;
 
 pub use config::{IncomingFrame, NetMode, PeerAddr, Transport};
 pub use error::TransportError;
 pub use iroh::IrohTransport;
+pub use pq_tls::{crypto_provider as pq_crypto_provider, X25519MLKEM768};
 pub use protocols::{DirectFrame, DynSigner, MediaInbound};
 
 /// A channel's 32-byte random **topic key** (DEFERRED.md #105).
