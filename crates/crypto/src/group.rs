@@ -228,8 +228,11 @@ pub struct ChannelGroup {
     /// not re-verify the account log and cert signatures every time. Only ever
     /// holds credentials that passed [`verify_leaf_binding`] against the exact
     /// signature key in the key; bounded by [`MAX_VERIFIED_CACHE`].
-    verified: Mutex<HashMap<(Vec<u8>, Vec<u8>), VerifiedDevice>>,
+    verified: Mutex<VerifiedCache>,
 }
+
+/// `(credential bytes, signature key)` -> the device they verified as.
+type VerifiedCache = HashMap<(Vec<u8>, Vec<u8>), VerifiedDevice>;
 
 /// Cap on the verified-credential cache (cleared when full; it only saves work).
 const MAX_VERIFIED_CACHE: usize = 1024;
