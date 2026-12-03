@@ -242,6 +242,12 @@ pub enum AppPayload {
     /// store-and-forward. A peer too old to know this payload's wire kind skips it
     /// (the plain online dot still works), so it stays cross-version safe.
     Status(StatusBeat),
+    /// An ephemeral screen-share start/stop signal (see [`ScreenShareBeat`]). Rides
+    /// the app rail like [`Self::Status`] on its OWN wire kind — authenticated to its
+    /// sender, confidential to the channel, NEVER logged and NEVER buffered for
+    /// store-and-forward. Lets a viewer drop a sharer's tile the moment they stop,
+    /// instead of after the idle timeout (DEFERRED.md #85a).
+    ScreenShare(ScreenShareBeat),
 }
 
 /// An ephemeral presence heartbeat one member broadcasts on a channel: "I am
@@ -337,6 +343,30 @@ pub struct StatusBeat {
     pub state: PresenceState,
     /// An optional free-text status message (empty = none). Capped/validated.
     pub custom: String,
+    /// The sender's wall-clock millis when it emitted the beat (reorder tiebreak only).
+    pub sent_ms: u64,
+}
+
+/// An ephemeral screen-share transition one member broadcasts on a channel: "I
+/// started sharing my screen" (`sharing = true`) or "I stopped" (`sharing = false`).
+/// Sent ONCE per transition by the sharer's runner, never periodically. Rides the MLS
+/// app rail like [`StatusBeat`] (authenticated to its sender, confidential to the
+/// channel) and, like it, is NEVER written to the message log and NEVER observed by
+/// the store-and-forward relay: a stale share state must never replay to a
+/// catching-up peer.
+///
+/// The video itself still rides the media plane; this beat only carries the
+/// transition, so a viewer can clear the tile the moment the sharer stops instead of
+/// waiting for the idle timeout. Delivery is best-effort: if the beat is lost the
+/// viewer falls back to that timeout.
+///
+/// `sent_ms` is the sender's wall-clock stamp, a reorder tiebreak only (so a
+/// late-arriving "started" cannot undo a newer "stopped"); never a message-ordering
+/// authority.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScreenShareBeat {
+    /// Whether the sender is now sharing its screen on this channel.
+    pub sharing: bool,
     /// The sender's wall-clock millis when it emitted the beat (reorder tiebreak only).
     pub sent_ms: u64,
 }
@@ -501,6 +531,21 @@ mod tests {
                 assert_eq!(b.sent_ms, 7);
             }
             other => panic!("expected Status, got {other:?}"),
+        }
+    }
+
+    /// An [`AppPayload::ScreenShare`] round-trips through postcard intact.
+    #[test]
+    fn app_payload_screen_share_round_trips() {
+        let beat = ScreenShareBeat {
+            sharing: false,
+            sent_ms: 42,
+        };
+        let bytes = postcard::to_allocvec(&AppPayload::ScreenShare(beat)).expect("encode");
+        let back: AppPayload = postcard::from_bytes(&bytes).expect("decode");
+        match back {
+            AppPayload::ScreenShare(b) => assert_eq!(b, beat),
+            other => panic!("expected ScreenShare, got {other:?}"),
         }
     }
 

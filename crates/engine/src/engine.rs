@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use harmony_core_types::{
     validate_status_custom, AppPayload, AvatarRef, CallEvent, ChannelId, Content, EmojiRef,
     FileRef, IdentityId, Message, MessageId, PresenceBeat, PresenceState, ProfileRecord, Reaction,
-    ReactionOp, SendTime, StatusBeat, VersionBeat, MAX_MESSAGE_CONTENT_BYTES,
+    ReactionOp, ScreenShareBeat, SendTime, StatusBeat, VersionBeat, MAX_MESSAGE_CONTENT_BYTES,
 };
 use harmony_crypto::{
     frame_meta, identity_in_key_package, signer_from_identity, ChannelGroup, CryptoError, Incoming,
@@ -99,10 +99,11 @@ const RECENT_MESSAGE_MS: u64 = 5 * 60_000;
 /// SKIPPABLE manual-status kind `KIND_STATUS`=5 was added (presence-status milestone),
 /// then 4 when channel gossip topics became keyed by a per-channel random topic key
 /// carried with the Welcome (DEFERRED.md #105) — a deliberate compat break: a v3 peer
-/// derives a different topic and cannot decode the keyed Welcome.
+/// derives a different topic and cannot decode the keyed Welcome — then 5 when the
+/// SKIPPABLE screen-share start/stop kind `KIND_SCREEN_SHARE`=6 was added (#85a).
 /// It is the monotonic skew signal, NOT the `MessageId` scheme (which stays
 /// content-addressed and unchanged across versions).
-pub const PROTOCOL_VERSION: u32 = 4;
+pub const PROTOCOL_VERSION: u32 = 5;
 
 /// Bounded trust on a peer's ADVERTISED protocol version (mirrors
 /// [`EPOCH_BEHIND_LOOKAHEAD`]). A `VersionBeat` is self-asserted by the (authenticated)
@@ -440,6 +441,12 @@ pub struct Engine<S> {
     /// [`Self::presence`]: never persisted, logged, or relay-observed. Reorder-guarded
     /// by the beat's `sent_ms`; drives the FLIP-ONLY [`EngineEvent::StatusChanged`].
     status: HashMap<ChannelId, HashMap<IdentityId, MemberStatus>>,
+    /// Per-channel, per-member last-applied screen-share state (from
+    /// [`ScreenShareBeat`]s, ours included): `(sharing, sent_ms)`. In-memory only and
+    /// ephemeral, exactly like [`Self::status`]: never persisted, logged, or
+    /// relay-observed. Reorder-guarded by `sent_ms`; drives
+    /// [`EngineEvent::ScreenShareChanged`] (DEFERRED.md #85a).
+    screen_share: HashMap<ChannelId, HashMap<IdentityId, (bool, u64)>>,
     /// Per-channel, per-member last-advertised wire-protocol version (from inbound
     /// [`VersionBeat`]s; Compat-M3, DEFERRED.md #93). The recorded value derives the
     /// "is this peer AHEAD of us?" boolean, so [`EngineEvent::PeerVersionAhead`] stays
@@ -593,6 +600,7 @@ where
             avatar_owners: HashMap::new(),
             presence: HashMap::new(),
             status: HashMap::new(),
+            screen_share: HashMap::new(),
             peer_protocols: HashMap::new(),
             last_expiry_sweep_ms: 0,
             pending_sends: HashMap::new(),
@@ -1846,6 +1854,46 @@ where
         Ok(broadcast_live(channel, &mls))
     }
 
+    /// Broadcast that we STARTED (`sharing = true`) or STOPPED (`sharing = false`)
+    /// sharing our screen on `channel` (DEFERRED.md #85a). The runner calls it once per
+    /// transition, never periodically. Mirrors [`Self::send_status`]: encrypts an
+    /// [`AppPayload::ScreenShare`] app frame, emits a single `origin`-less live
+    /// [`Outbound`], is NOT logged and NOT relay-observed (a stale share state must
+    /// never replay to a catching-up peer), and is a no-op (empty step) for a channel
+    /// we are not an active member of.
+    ///
+    /// The step also carries our OWN [`EngineEvent::ScreenShareChanged`] (applied
+    /// through the same reorder guard as an inbound beat), so the local UI clears the
+    /// self-preview tile on stop as promptly as a viewer clears the remote one.
+    ///
+    /// COST: `encrypt_app` advances our MLS application ratchet, so we persist the
+    /// group state (same rule as [`Self::send_presence`]).
+    pub fn send_screen_share(
+        &mut self,
+        channel: &ChannelId,
+        sharing: bool,
+        now_ms: u64,
+    ) -> Result<EngineStep, EngineError> {
+        let beat = ScreenShareBeat {
+            sharing,
+            sent_ms: now_ms,
+        };
+        let plaintext = encode_payload(&AppPayload::ScreenShare(beat))?;
+        let mls = {
+            let active = match self.channels.get_mut(channel) {
+                Some(ChannelEntry::Active(a)) => a,
+                _ => return Ok(EngineStep::default()),
+            };
+            active.group.encrypt_app(&self.signer, &plaintext)?
+        };
+        // Ratchet advanced; persist it. NOT appended to the log, NOT relay-observed.
+        self.persist_group(channel)?;
+        let mut step = broadcast_live(channel, &mls);
+        let me = self.me.clone();
+        self.apply_screen_share(channel, &me, beat, &mut step);
+        Ok(step)
+    }
+
     /// A snapshot of `channel`'s per-member presence: `(identity, online)` for every
     /// member we have heard a beat from this session. A member we have not heard
     /// from is absent (the UI renders it as unknown). Read-only; ephemeral.
@@ -2003,6 +2051,40 @@ where
         }
     }
 
+    /// Apply a [`ScreenShareBeat`] from `sender` on `channel` (inbound, or our own
+    /// from [`Self::send_screen_share`]) and emit [`EngineEvent::ScreenShareChanged`]
+    /// when it is accepted. A beat is accepted when it is the first we have from
+    /// `sender` or is stamped STRICTLY later than the last accepted one, so a
+    /// late-arriving older "started" never undoes a newer "stopped".
+    ///
+    /// Unlike [`Self::apply_status`], every accepted beat emits, not only a change of
+    /// value. Beats are sent once per transition (never periodically), so this cannot
+    /// flood; and if a sharer's "started" beat was lost, its later "stopped" still
+    /// reaches the UI instead of being swallowed as a no-change. Pure in-memory; never
+    /// logs/stores/relays.
+    fn apply_screen_share(
+        &mut self,
+        channel: &ChannelId,
+        sender: &IdentityId,
+        beat: ScreenShareBeat,
+        step: &mut EngineStep,
+    ) {
+        let members = self.screen_share.entry(channel.clone()).or_default();
+        let accepted = match members.get(sender) {
+            Some(&(_, last_ms)) => beat.sent_ms > last_ms,
+            None => true,
+        };
+        if !accepted {
+            return;
+        }
+        members.insert(sender.clone(), (beat.sharing, beat.sent_ms));
+        step.events.push(EngineEvent::ScreenShareChanged {
+            channel: channel.clone(),
+            identity: sender.clone(),
+            sharing: beat.sharing,
+        });
+    }
+
     /// Leave `channel`, purging ALL local state for it: in-memory membership (any
     /// active group or pending join), the relay's buffers/cursor, and every durable
     /// per-channel record — group-state snapshot, message history, relay mark, and
@@ -2028,6 +2110,7 @@ where
         self.announced.remove(channel);
         self.presence.remove(channel);
         self.status.remove(channel);
+        self.screen_share.remove(channel);
         self.peer_protocols.remove(channel);
         self.pending_sends.remove(channel);
         // Drop the relay's in-memory state (buffer, ack marks, catch-up cursors).
@@ -3073,6 +3156,15 @@ where
                             step,
                         );
                     }
+                    AppPayload::ScreenShare(beat) => {
+                        // Ephemeral screen-share transition (#85a). Record it
+                        // (reorder-guarded by `sent_ms`) and surface ScreenShareChanged
+                        // so a viewer drops the tile at once on stop. Like presence:
+                        // NEVER logged, NEVER relay-observed. `sender` is
+                        // MLS-authenticated, so a member can only announce its OWN
+                        // share state. Not a liveness signal.
+                        self.apply_screen_share(channel, &sender, beat, step);
+                    }
                 }
             }
             LiveAction::Applied { committer } => {
@@ -3910,6 +4002,10 @@ const KIND_VERSION: u32 = 4;
 /// manual Active/Away/Dnd + custom overlay never breaks an older peer's presence
 /// (Tier-0) interop — they just keep showing the plain online dot.
 const KIND_STATUS: u32 = 5;
+/// The screen-share start/stop path (DEFERRED.md #85a). body =
+/// postcard([`ScreenShareBeat`]). SKIPPABLE like [`KIND_STATUS`]: a peer that does not
+/// know it skips the frame and falls back to the idle-timeout tile removal.
+const KIND_SCREEN_SHARE: u32 = 6;
 
 /// Canonical wire encoding of an [`AppPayload`] (the plaintext that is encrypted
 /// into an app frame): `[APP_PAYLOAD_V2] ‖ postcard(AppEnvelope{ kind, body })`,
@@ -3922,6 +4018,7 @@ fn encode_payload(payload: &AppPayload) -> Result<Vec<u8>, EngineError> {
         AppPayload::Presence(beat) => (KIND_PRESENCE, postcard_body(beat)?),
         AppPayload::Version(beat) => (KIND_VERSION, postcard_body(beat)?),
         AppPayload::Status(beat) => (KIND_STATUS, postcard_body(beat)?),
+        AppPayload::ScreenShare(beat) => (KIND_SCREEN_SHARE, postcard_body(beat)?),
     };
     let frame = postcard::to_allocvec(&AppEnvelope { kind, body })
         .map_err(|e| EngineError::Serialization(e.to_string()))?;
@@ -4018,6 +4115,7 @@ fn decode_envelope(envelope: &AppEnvelope) -> Result<Option<AppPayload>, EngineE
         KIND_PRESENCE => AppPayload::Presence(decode_body(&envelope.body)?),
         KIND_VERSION => AppPayload::Version(decode_body(&envelope.body)?),
         KIND_STATUS => AppPayload::Status(decode_body(&envelope.body)?),
+        KIND_SCREEN_SHARE => AppPayload::ScreenShare(decode_body(&envelope.body)?),
         // The framed chat-extension path (Compat-M2). A MALFORMED `WireMessage` is a
         // typed error like any known kind's bad body; but an unknown (or undecodable)
         // INNER `content_kind` degrades to a `Content::Unknown` placeholder, NOT an
@@ -4232,6 +4330,24 @@ mod payload_codec_tests {
                 assert_eq!(b.sent_ms, 54_321);
             }
             other => panic!("expected Some(Status), got {other:?}"),
+        }
+    }
+
+    /// #85a: a [`ScreenShareBeat`] rides its OWN append-only wire kind
+    /// (`KIND_SCREEN_SHARE`=6) and round-trips.
+    #[test]
+    fn round_trips_screen_share() {
+        let beat = ScreenShareBeat {
+            sharing: true,
+            sent_ms: 77,
+        };
+        let bytes = encode_payload(&AppPayload::ScreenShare(beat)).expect("encode");
+        assert_eq!(bytes[0], APP_PAYLOAD_V2, "we always emit V2");
+        let envelope: AppEnvelope = postcard::from_bytes(&bytes[1..]).expect("envelope");
+        assert_eq!(envelope.kind, KIND_SCREEN_SHARE);
+        match decode_payload(&bytes).expect("decode") {
+            Some(AppPayload::ScreenShare(b)) => assert_eq!(b, beat),
+            other => panic!("expected Some(ScreenShare), got {other:?}"),
         }
     }
 

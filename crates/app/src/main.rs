@@ -745,6 +745,11 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
         return;
     };
 
+    // When each sender last explicitly STOPPED sharing (#85a), so a frame that lands just
+    // after its stop signal does not re-show the tile (see `SCREEN_STOP_GRACE_MS`). Local
+    // to the pump: nothing renders from it.
+    let mut screen_stopped: HashMap<(ChannelId, IdentityId), u64> = HashMap::new();
+
     while let Some(event) = rx.recv().await {
         match event {
             EngineEvent::MessageReceived(message) => {
@@ -888,6 +893,7 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 ui.sharing.write().remove(&channel);
                 ui.screen_sharers.write().remove(&channel);
                 ui.screen_last_seen.write().remove(&channel);
+                screen_stopped.retain(|(c, _), _| c != &channel);
                 if ui.focused_share.peek().as_ref().map(|(c, _)| c) == Some(&channel) {
                     ui.focused_share.set(None);
                 }
@@ -1062,6 +1068,44 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                     .or_default()
                     .insert(identity, StatusView { state, custom });
             }
+            // A member started/stopped sharing their screen (#85a; ours too, from the
+            // runner's own send). On STOP, drop their <video> tile now instead of waiting
+            // for the idle prune, and hold back any straggler frame for a short grace. A
+            // START only lifts that grace: the tile itself still appears on the first frame.
+            EngineEvent::ScreenShareChanged {
+                channel,
+                identity,
+                sharing,
+            } => {
+                if sharing {
+                    screen_stopped.remove(&(channel, identity));
+                } else {
+                    {
+                        let mut seen = ui.screen_last_seen.write();
+                        if let Some(senders) = seen.get_mut(&channel) {
+                            senders.remove(&identity);
+                            if senders.is_empty() {
+                                seen.remove(&channel);
+                            }
+                        }
+                    }
+                    let shown = ui
+                        .screen_sharers
+                        .peek()
+                        .get(&channel)
+                        .is_some_and(|s| s.contains(&identity));
+                    if shown {
+                        let mut sharers = ui.screen_sharers.write();
+                        if let Some(senders) = sharers.get_mut(&channel) {
+                            senders.remove(&identity);
+                            if senders.is_empty() {
+                                sharers.remove(&channel);
+                            }
+                        }
+                    }
+                    screen_stopped.insert((channel, identity), screen::now_ms());
+                }
+            }
             // A call participant started/stopped talking (runner-side debounced VAD).
             // Drives the call view's speaking ring; purely local (never propagated).
             EngineEvent::SpeakingChanged {
@@ -1122,6 +1166,16 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 data,
                 ..
             } => {
+                // A straggler frame just after this sender's explicit stop: ignore it so
+                // the tile does not reappear (#85a). Past the grace, forget the stop.
+                let key = (channel.clone(), sender.clone());
+                let now = screen::now_ms();
+                if let Some(&stopped_at) = screen_stopped.get(&key) {
+                    if screen::frame_within_stop_grace(Some(stopped_at), now) {
+                        continue;
+                    }
+                    screen_stopped.remove(&key);
+                }
                 let is_self = sender == session.me;
                 let len = data.len();
                 let id = screen.push(data);
