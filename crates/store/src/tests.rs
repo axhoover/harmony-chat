@@ -201,10 +201,10 @@ fn group_state_restart_roundtrip_b_still_decrypts() {
     {
         let mut store = RedbStore::open(&path).expect("open");
         store
-            .save_state(&ch, &group_a.save_state().expect("a save"))
+            .save_state(&ch, &group_a.save_state().expect("a save"), None)
             .expect("persist a");
         store
-            .save_state(&ch, &group_b.save_state().expect("b save"))
+            .save_state(&ch, &group_b.save_state().expect("b save"), None)
             .expect("persist b");
     }
 
@@ -554,7 +554,9 @@ fn per_channel_deletes_purge_one_channel_and_spare_others() {
         for c in [&ch, &other] {
             store.append(msg(c, 1, 1, [1; 32])).expect("append a");
             store.append(msg(c, 1, 2, [2; 32])).expect("append b");
-            store.save_state(c, b"group-state").expect("state");
+            store
+                .save_state(c, b"group-state", Some(b"pending"))
+                .expect("state");
             store.save_marks(c, &[mark(42)]).expect("mark");
             store.save_peers(c, b"peers").expect("peers");
         }
@@ -572,6 +574,7 @@ fn per_channel_deletes_purge_one_channel_and_spare_others() {
         ));
         assert!(store.load_marks(&ch).expect("mark").is_empty());
         assert_eq!(store.load_peers(&ch).expect("peers"), None);
+        assert_eq!(store.load_pending_commit(&ch).expect("pending"), None);
         // `list_channels` no longer reports it (the durable "we left" signal).
         assert_eq!(
             store.list_channels().expect("channels"),
@@ -588,6 +591,13 @@ fn per_channel_deletes_purge_one_channel_and_spare_others() {
     assert_eq!(reopened.history(&other).expect("history").len(), 2);
     assert_eq!(reopened.load_state(&other).expect("state"), b"group-state");
     assert_eq!(reopened.load_marks(&other).expect("mark"), vec![mark(42)]);
+    assert_eq!(
+        reopened
+            .load_pending_commit(&other)
+            .expect("pending")
+            .as_deref(),
+        Some(&b"pending"[..])
+    );
     assert_eq!(
         reopened.load_peers(&other).expect("peers").as_deref(),
         Some(&b"peers"[..])
@@ -919,12 +929,12 @@ fn write_batch_coalesces_into_one_durable_commit() {
         let commits = store.durable_commit_counter();
 
         store.append(msg(&ch, 1, 1, [1; 32])).expect("append");
-        store.save_state(&ch, b"state-1").expect("save");
+        store.save_state(&ch, b"state-1", None).expect("save");
         assert_eq!(commits.load(Ordering::Relaxed), 2, "unbatched: one each");
 
         store.begin_batch();
         store.append(msg(&ch, 1, 2, [2; 32])).expect("append");
-        store.save_state(&ch, b"state-2").expect("save");
+        store.save_state(&ch, b"state-2", None).expect("save");
         store
             .save_marks(
                 &ch,
@@ -974,23 +984,63 @@ fn write_batch_nests_and_tolerates_unbalanced_end() {
 
     store.begin_batch();
     store.begin_batch();
-    store.save_state(&ch, b"a").expect("save");
+    store.save_state(&ch, b"a", None).expect("save");
     store.end_batch().expect("inner end");
     assert_eq!(
         commits.load(Ordering::Relaxed),
         0,
         "inner end does not sync"
     );
-    store.save_state(&ch, b"b").expect("save");
+    store.save_state(&ch, b"b", None).expect("save");
     store.end_batch().expect("outer end");
     assert_eq!(commits.load(Ordering::Relaxed), 1);
 
     store.end_batch().expect("unbalanced end is a no-op");
-    store.save_state(&ch, b"c").expect("save");
+    store.save_state(&ch, b"c", None).expect("save");
     assert_eq!(
         commits.load(Ordering::Relaxed),
         2,
         "back to per-write durability"
     );
     assert_eq!(store.load_state(&ch).expect("load"), b"c");
+}
+
+/// The pending-commit record travels WITH the group-state blob: it survives a
+/// reopen, and a save without one clears it, so the record on disk always
+/// describes the blob saved with it (DEFERRED.md #6c). Both stores agree.
+#[test]
+fn pending_commit_record_is_saved_and_cleared_with_the_group_state() {
+    let ch = channel();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("store.redb");
+    {
+        let mut store = RedbStore::open(&path).expect("open");
+        assert_eq!(store.load_pending_commit(&ch).expect("none yet"), None);
+        store
+            .save_state(&ch, b"staged", Some(b"record"))
+            .expect("save with record");
+    }
+    let mut reopened = RedbStore::open(&path).expect("reopen");
+    assert_eq!(reopened.load_state(&ch).expect("state"), b"staged");
+    assert_eq!(
+        reopened
+            .load_pending_commit(&ch)
+            .expect("record")
+            .as_deref(),
+        Some(&b"record"[..])
+    );
+    reopened
+        .save_state(&ch, b"merged", None)
+        .expect("save without record");
+    assert_eq!(reopened.load_pending_commit(&ch).expect("cleared"), None);
+
+    let mut mem = MemoryStore::new();
+    mem.save_state(&ch, b"staged", Some(b"record"))
+        .expect("mem save");
+    assert_eq!(
+        mem.load_pending_commit(&ch).expect("mem record").as_deref(),
+        Some(&b"record"[..])
+    );
+    mem.save_state(&ch, b"merged", None).expect("mem clear");
+    assert_eq!(mem.load_pending_commit(&ch).expect("mem cleared"), None);
 }

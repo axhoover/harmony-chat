@@ -2,7 +2,7 @@
 
 use harmony_core_types::ChannelId;
 use openmls::group::MlsGroupStateError;
-use openmls::prelude::{ProcessMessageError, ValidationError};
+use openmls::prelude::{ProcessMessageError, StageCommitError, ValidationError};
 use thiserror::Error;
 
 /// Errors surfaced at the crypto boundary.
@@ -48,6 +48,14 @@ pub enum CryptoError {
     /// impersonating leaf was detected and refused. See `wire::verify_leaf_binding`.
     #[error("leaf credential identity does not match its signature key")]
     LeafIdentityMismatch,
+    /// A Commit authored by OUR OWN leaf arrived for our current epoch while we no
+    /// longer hold it staged (OpenMLS cannot process a member's own Commit: only the
+    /// author's staged copy can be merged). It reaches us only via a replay (catch-up
+    /// or a relayed echo) of a Commit we issued before losing its staged state, so it
+    /// is a benign skip, never fatal, and the caller decides what it implies. Group
+    /// state is untouched.
+    #[error("commit was authored by this member and is no longer staged locally")]
+    OwnCommit,
     /// Any other OpenMLS error, wrapped as a string so raw MLS types never
     /// leak across the boundary.
     #[error("mls error: {0}")]
@@ -92,6 +100,7 @@ pub(crate) fn classify_process_error<S: core::fmt::Display>(
         | ProcessMessageError::ValidationError(ValidationError::CannotDecryptOwnMessage) => {
             CryptoError::DecryptFailed
         }
+        ProcessMessageError::InvalidCommit(StageCommitError::OwnCommit) => CryptoError::OwnCommit,
         other => CryptoError::mls(other),
     }
 }
