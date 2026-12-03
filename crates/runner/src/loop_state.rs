@@ -861,10 +861,14 @@ impl LoopState {
                 let _ = reply.send(result);
             }
             Command::StartScreenShare { channel, reply } => {
-                let _ = reply.send(self.do_start_screen_share(engine, channel));
+                let result = self.do_start_screen_share(engine, channel.clone());
+                if result.is_ok() {
+                    self.announce_screen_share(engine, &channel, true).await;
+                }
+                let _ = reply.send(result);
             }
             Command::StopScreenShare { channel, reply } => {
-                self.do_stop_screen_share(channel);
+                self.do_stop_screen_share(engine, channel).await;
                 let _ = reply.send(());
             }
             Command::StartSelfTest { reply } => {
@@ -2334,8 +2338,11 @@ impl LoopState {
         // Drop the audio device loop (stops capture + playback for this call). No-op when
         // no backend was wired. `do_leave` reaches this via [`Self::do_end_call`].
         self.media_io.remove(&channel);
-        // Stop any screen share on this channel too (its Drop stops the capture stream).
-        self.screen_io.remove(&channel);
+        // Stop any screen share on this channel too (its Drop stops the capture stream),
+        // and tell the viewers. Still a member here (see the Leave note above).
+        if self.screen_io.remove(&channel).is_some() {
+            self.announce_screen_share(engine, &channel, false).await;
+        }
         self.call_stats.remove(&channel);
         // Drop active-speaker tracking for the channel (no flip events needed — the UI
         // clears the channel's speaking set on end_call / leave).
@@ -2646,11 +2653,33 @@ impl LoopState {
     }
 
     /// Stop sharing our screen on `channel`: drop the [`ScreenShareIo`] (its `Drop` signals
-    /// the worker to stop, which drops its capture, stopping the stream). Idempotent — a
-    /// no-op if not sharing there.
-    fn do_stop_screen_share(&mut self, channel: ChannelId) {
+    /// the worker to stop, which drops its capture, stopping the stream), then broadcast the
+    /// stop so viewers drop our tile at once (DEFERRED.md #85a). Idempotent — a no-op (and
+    /// no beat) if not sharing there.
+    async fn do_stop_screen_share<S: RunnerStore>(
+        &mut self,
+        engine: &mut Engine<S>,
+        channel: ChannelId,
+    ) {
         if self.screen_io.remove(&channel).is_some() {
             tracing::info!(?channel, "screen share stopped");
+            self.announce_screen_share(engine, &channel, false).await;
+        }
+    }
+
+    /// Broadcast a screen-share transition on `channel` over the message plane
+    /// ([`Engine::send_screen_share`]; DEFERRED.md #85a) and drain the step, which also
+    /// carries our own `ScreenShareChanged` for the local UI. Best-effort: a failure only
+    /// means viewers fall back to the idle timeout, so it is logged, never surfaced.
+    async fn announce_screen_share<S: RunnerStore>(
+        &mut self,
+        engine: &mut Engine<S>,
+        channel: &ChannelId,
+        sharing: bool,
+    ) {
+        match engine.send_screen_share(channel, sharing, now_ms()) {
+            Ok(step) => self.drain(step).await,
+            Err(e) => tracing::warn!(error = %e, ?channel, sharing, "screen-share beat failed"),
         }
     }
 

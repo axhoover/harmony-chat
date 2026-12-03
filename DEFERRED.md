@@ -647,12 +647,13 @@ classify as chat for unread + mentions and can themselves be reacted to.
     next periodic IDR). A real deployment wants the encoder to track available bandwidth and adapt
     resolution/fps/quality — and VideoToolbox exposes `DataRateLimits` / dynamic `AverageBitRate` to do it
     cheaply on the macOS HW path.
-85. **Screen-share start/stop is IMPLICIT (idle-timeout); off-thread encode SHIPPED.**
-    (a) There is no explicit on-wire "started/stopped sharing" signal in M1: a viewer shows a sharer's
-    `<video>` on the FIRST `ScreenFrame` and hides it after a ~2 s idle timeout (or on roster removal /
-    end-call). A dropped final frame just means the tile lingers up to the timeout. An explicit signal
-    (a `CallEvent` variant, or a marker frame) would make stop instant and let the UI label "X is
-    sharing" before the first frame. (b) **SHIPPED (milestone `screen-hwencode`):** the H.264 encode no
+85. **Screen-share start/stop signal SHIPPED; off-thread encode SHIPPED.**
+    (a) **SHIPPED:** an explicit "started/stopped sharing" beat (`ScreenShareBeat`, skippable kind
+    `KIND_SCREEN_SHARE`=6, ephemeral like presence/status) is sent once per transition, and a viewer drops
+    the tile the moment the sharer stops, ignoring straggler frames for a 1 s grace. The ~2 s idle timeout
+    remains as the fallback when the beat is lost. STILL DEFERRED: the tile still APPEARS on the first
+    frame (the UI does not yet label "X is sharing" before video arrives), and a late joiner learns of a
+    share only from its frames (the beat is not re-advertised). (b) **SHIPPED (milestone `screen-hwencode`):** the H.264 encode no
     longer runs inline on the runner loop — each share owns a dedicated worker thread
     (`run_screen_worker`) that captures+encodes and ships finished segments over a bounded channel into
     `on_screen_segment`; the worker is signalled to stop (an `AtomicBool`) + detached on
