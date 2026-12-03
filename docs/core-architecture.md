@@ -359,14 +359,14 @@ The single `mpsc<EngineEvent>` to the app splits in two:
 
 ---
 
-## 8. Spaces (pending decision)
+## 8. Spaces (decided: one MLS group per server)
 
 Discord groups channels into servers with shared membership and roles. Today a channel is
 an MLS group with its own gossip topic, topic key and catch-up stream, so joining a server
 of `n` channels would cost `n` KeyPackages, `n` add-commits and `n` Welcomes from an online
 inviter, and post-quantum commits are 5 to 85 KB each.
 
-The option this document recommends is **Space = one MLS group**: one group, one topic,
+Alex chose (2026-12-03) **Space = one MLS group**: one group, one topic,
 one catch-up stream and one key schedule per space; a channel becomes a `channel_id`
 field of each op inside the space (the `Op.channel` field above already carries it).
 Channels are created by a `ChannelMeta` op, so they cost nothing in MLS. Roles that
@@ -380,8 +380,9 @@ group scoped to the space. The cost is that every member receives all traffic of
 which is fine at the group sizes MLS targets here (DEFERRED #108 notes the ~200-member
 commit-size limit).
 
-The alternatives are to keep one group per channel with a client-side folder, or to defer.
-The choice is Alex's; sections 3 to 7 are written to be neutral to it.
+The rejected alternatives were one group per channel with a client-side folder, and
+deferring. With identity v2 (PR #21), linking or revoking a device is one commit per group,
+so per-server groups also keep device management cheap.
 
 ---
 
@@ -411,7 +412,7 @@ app-polish and identity v2 (#21) PRs so that no two threads rewrite the same fil
 | B2 | **Per-key MLS storage** (§6): OpenMLS `StorageProvider` over redb, dirty-entry writes in the batch; one redb transaction per `WriteBatch`; `blob_refs` index. Coordinated with the post-quantum thread (`crypto`). | storage break |
 | C | **Signal lane.** `k_sig` derivation, `SignalFrame`, `RelayMsg::Signal`, merged `MemberState`, typing on the lane; delete the four beat kinds. | wire break |
 | D | **Model + runner services.** New `harmony-model` crate with the folds moved out of `app`; `Effect` lanes; runner services; split state/media event streams. | none visible |
-| E | **Spaces**, if chosen (§8). | wire + storage break |
+| E | **Spaces** (§8). | wire + storage break |
 
 After E, the planned features land as op kinds: pins, threads, channel categories,
 roles and moderation, and the offline key-package directory (DEFERRED #8).
@@ -422,9 +423,8 @@ version beat are rewritten in PR B to describe the op registry instead.
 
 ## 11. Open questions
 
-1. Spaces (§8): Alex's decision.
-2. Whether signal-lane per-epoch forward secrecy (§5) is acceptable for typing and
+1. Whether signal-lane per-epoch forward secrecy (§5) is acceptable for typing and
    presence. The recommendation is yes; message content keeps MLS per-message secrecy.
-3. Whether to raise the 3 KiB inline text cap now that gossip frames carry 256 KiB.
+2. Whether to raise the 3 KiB inline text cap now that gossip frames carry 256 KiB.
    Raising it to, for example, 16 KiB would remove most `message.txt` fallbacks; catch-up
    byte budgets already bound batch sizes.
