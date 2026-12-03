@@ -216,6 +216,16 @@ pub enum EngineEvent {
         state: PresenceState,
         custom: String,
     },
+    /// `identity` is typing in `channel`: an inbound [`harmony_core_types::TypingBeat`]
+    /// (authenticated to `identity` by MLS). Pushed for EVERY beat, because each one
+    /// renews the indicator; the app shows `identity` as typing for a short window
+    /// after the newest beat and clears it when a message from them arrives. Senders
+    /// repeat a beat at most every few seconds, so this is low-rate. Ephemeral —
+    /// never logged or relayed.
+    Typing {
+        channel: ChannelId,
+        identity: IdentityId,
+    },
     /// A member STARTED (`sharing = true`) or STOPPED (`sharing = false`) sharing
     /// their screen on `channel` (DEFERRED.md #85a). Engine-emitted from an accepted
     /// [`harmony_core_types::ScreenShareBeat`] (authenticated to `identity` by MLS),
@@ -444,6 +454,14 @@ pub enum EngineError {
          never re-transmitted"
     )]
     UnsendableContent(u32),
+    /// An edit or delete named a message that cannot be revised: it is not in our
+    /// log (or has expired), it is someone else's, or its kind cannot be edited.
+    #[error("cannot {action} that message: {reason}")]
+    NotRevisable {
+        /// `"edit"` or `"delete"`.
+        action: &'static str,
+        reason: &'static str,
+    },
     #[error("invalid profile: {0}")]
     InvalidProfile(String),
     #[error("invalid file: {0}")]

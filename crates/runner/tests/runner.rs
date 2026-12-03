@@ -253,7 +253,9 @@ fn text_of(ev: &EngineEvent) -> Option<(&harmony_core_types::IdentityId, &str)> 
             | Content::Call(_)
             | Content::Reaction(_)
             | Content::Unknown { .. }
-            | Content::Emoji(_) => None,
+            | Content::Emoji(_)
+            | Content::Edit { .. }
+            | Content::Delete { .. } => None,
         },
         _ => None,
     }
@@ -495,7 +497,9 @@ async fn offline_catch_up_capstone() {
                 Content::Call(_)
                 | Content::Reaction(_)
                 | Content::Unknown { .. }
-                | Content::Emoji(_) => String::new(),
+                | Content::Emoji(_)
+                | Content::Edit { .. }
+                | Content::Delete { .. } => String::new(),
             })
             .collect()
     };
@@ -583,7 +587,9 @@ async fn restart_continuity() {
             Content::Call(_)
             | Content::Reaction(_)
             | Content::Unknown { .. }
-            | Content::Emoji(_) => String::new(),
+            | Content::Emoji(_)
+            | Content::Edit { .. }
+            | Content::Delete { .. } => String::new(),
         })
         .collect();
     assert_eq!(texts.len(), 2, "the log survived the restart: {texts:?}");
@@ -707,7 +713,9 @@ async fn reconnect_after_restart_pulls_offline_messages() {
             Content::Call(_)
             | Content::Reaction(_)
             | Content::Unknown { .. }
-            | Content::Emoji(_) => String::new(),
+            | Content::Emoji(_)
+            | Content::Edit { .. }
+            | Content::Delete { .. } => String::new(),
         })
         .collect();
     assert_eq!(
@@ -1335,7 +1343,9 @@ async fn reconnect_member_issues_no_add() {
             Content::Call(_)
             | Content::Reaction(_)
             | Content::Unknown { .. }
-            | Content::Emoji(_) => String::new(),
+            | Content::Emoji(_)
+            | Content::Edit { .. }
+            | Content::Delete { .. } => String::new(),
         })
         .collect();
     assert_eq!(

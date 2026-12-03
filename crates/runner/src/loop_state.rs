@@ -392,6 +392,9 @@ pub(crate) struct LoopState {
     /// Per-channel wall-clock ms of the last chat message WE sent there. A message
     /// announces our liveness, so it defers the next periodic heartbeat.
     pub(crate) last_self_msg_ms: HashMap<ChannelId, u64>,
+    /// Per-channel wall-clock ms of the last typing beat WE sent there (the throttle
+    /// anchor for [`Command::Typing`]; see [`should_send_typing`]).
+    pub(crate) last_typing_ms: HashMap<ChannelId, u64>,
     /// `now_ms` of the last blob GC keep-set push to the transport (throttle anchor).
     pub(crate) last_protect_refresh_ms: u64,
     /// Channels with an ACTIVE local media call (set by [`Self::do_start_call`], cleared
@@ -596,6 +599,25 @@ pub(crate) fn should_send_version(
     match last_ms {
         None => true,
         Some(last) => now_ms.saturating_sub(last) >= interval_ms,
+    }
+}
+
+/// Pure decision for whether a keystroke on a channel should send a typing beat:
+/// yes when we have never beaten there, when at least `interval_ms` passed since the
+/// last beat, or when we sent a message after it (receivers clear the indicator on
+/// that message, so the next draft must announce itself again at once).
+pub(crate) fn should_send_typing(
+    last_typing_ms: Option<u64>,
+    last_message_ms: Option<u64>,
+    now_ms: u64,
+    interval_ms: u64,
+) -> bool {
+    match last_typing_ms {
+        None => true,
+        Some(last) => {
+            now_ms.saturating_sub(last) >= interval_ms
+                || last_message_ms.is_some_and(|sent| sent >= last)
+        }
     }
 }
 
@@ -876,6 +898,53 @@ impl LoopState {
                     Err(e) => Err(RunnerError::Engine(e)),
                 };
                 let _ = reply.send(result);
+            }
+            Command::EditMessage {
+                channel,
+                target,
+                text,
+                mentions,
+                reply,
+            } => {
+                let result = match engine.send_edit(&channel, target, &text, mentions, now_ms()) {
+                    Ok(step) => {
+                        self.drain(step).await;
+                        Ok(())
+                    }
+                    Err(e) => Err(RunnerError::Engine(e)),
+                };
+                let _ = reply.send(result);
+            }
+            Command::DeleteForEveryone {
+                channel,
+                target,
+                reply,
+            } => {
+                let result = match engine.send_delete(&channel, target, now_ms()) {
+                    Ok(step) => {
+                        self.drain(step).await;
+                        Ok(())
+                    }
+                    Err(e) => Err(RunnerError::Engine(e)),
+                };
+                let _ = reply.send(result);
+            }
+            Command::Typing { channel } => {
+                let now = now_ms();
+                if should_send_typing(
+                    self.last_typing_ms.get(&channel).copied(),
+                    self.last_self_msg_ms.get(&channel).copied(),
+                    now,
+                    crate::TYPING_BEAT_INTERVAL_MS,
+                ) {
+                    match engine.send_typing(&channel, now) {
+                        Ok(step) => {
+                            self.last_typing_ms.insert(channel, now);
+                            self.drain(step).await;
+                        }
+                        Err(e) => tracing::debug!("typing beat failed: {e}"),
+                    }
+                }
             }
             Command::AddCustomEmoji {
                 channel,
@@ -4109,6 +4178,23 @@ mod tests {
         assert_eq!(media_restore_action(Some(0)), MediaRestore::ResumeAt(0));
         // No reservation (legacy DB / never sent this epoch) -> the epoch-advance fallback.
         assert_eq!(media_restore_action(None), MediaRestore::GateRekey);
+    }
+
+    /// The typing-beat throttle: first keystroke beats, repeats wait for the
+    /// interval, and a sent message re-arms it.
+    #[test]
+    fn should_send_typing_throttles_but_rearms_after_a_message() {
+        // First keystroke on a channel always beats.
+        assert!(should_send_typing(None, None, 1_000, 4_000));
+        // Within the interval: no beat.
+        assert!(!should_send_typing(Some(1_000), None, 4_999, 4_000));
+        assert!(!should_send_typing(Some(1_000), Some(500), 4_999, 4_000));
+        // At the interval: beat again.
+        assert!(should_send_typing(Some(1_000), None, 5_000, 4_000));
+        // We sent a message after the last beat: the next keystroke beats at once.
+        assert!(should_send_typing(Some(1_000), Some(2_000), 2_100, 4_000));
+        // A backwards clock never panics and simply waits.
+        assert!(!should_send_typing(Some(9_000), None, 1_000, 4_000));
     }
 
     /// The Compat-M3 version-beat throttle: `force` always sends (a (re)connect);
