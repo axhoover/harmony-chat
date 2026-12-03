@@ -20,6 +20,13 @@ pub trait MessageLog {
     /// `(logical timestamp, MessageId bytes)`.
     fn history(&self, channel: &ChannelId) -> Result<Vec<Message>, StoreError>;
 
+    /// The message with id `message` in `channel`, or `None` if absent. Cheaper
+    /// than searching [`Self::history`]: it decodes only the matching row (the id
+    /// is the tail of every row key) and searches NEWEST-first, so a lookup of a
+    /// recent message — the common case (an incoming file, a resend) — touches
+    /// only the last few keys.
+    fn get(&self, channel: &ChannelId, message: &MessageId) -> Result<Option<Message>, StoreError>;
+
     /// Remove a single message by id from `channel`, if present. Idempotent: a
     /// missing id is a silent no-op. Used to discard a FAILED local send (see
     /// `Engine::delete_message`) — there is no retraction of messages others hold.

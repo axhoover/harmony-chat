@@ -618,6 +618,17 @@ where
         Ok(self.store.history(channel)?)
     }
 
+    /// One logged message by id, or `None` if it is not in `channel`'s log. Prefer
+    /// this over searching [`Self::history`]: it decodes only the matching row and
+    /// searches newest-first (see [`MessageLog::get`]).
+    pub fn message(
+        &self,
+        channel: &ChannelId,
+        message: &MessageId,
+    ) -> Result<Option<Message>, EngineError> {
+        Ok(self.store.get(channel, message)?)
+    }
+
     /// The current MLS epoch for an active channel (for tests / diagnostics).
     pub fn epoch(&self, channel: &ChannelId) -> Option<u64> {
         match self.channels.get(channel) {
@@ -1582,12 +1593,7 @@ where
         now_ms: u64,
     ) -> Result<EngineStep, EngineError> {
         let mut step = EngineStep::default();
-        let found = self
-            .store
-            .history(channel)?
-            .into_iter()
-            .find(|m| &m.id == message);
-        if let Some(message) = found {
+        if let Some(message) = self.store.get(channel, message)? {
             self.dispatch_send(channel, message, now_ms, &mut step)?;
         }
         Ok(step)
@@ -1650,34 +1656,35 @@ where
 
     /// Intent: if `message` on `channel` is a [`Content::File`] whose BYTES we do not
     /// hold locally, emit a [`FileEffect::FetchFile`] to pull them from `peer`. Pure:
-    /// no state change. The host calls this on receiving a file message (auto-fetch
-    /// when the author is reachable) and on a click-to-fetch. A no-op if the message
-    /// is unknown, is not a file, or we already hold the bytes.
+    /// no state change. The host calls this on a click-to-fetch (it has only the id).
+    /// A no-op if the message is unknown, is not a file, or we already hold the bytes.
+    /// A host that already holds the [`FileRef`] (a live-received file message)
+    /// should call [`Self::fetch_file_ref_if_missing`] and skip the log lookup.
     pub fn fetch_file_if_missing(
         &mut self,
         channel: &ChannelId,
         message: &MessageId,
         peer: PeerHint,
     ) -> Result<EngineStep, EngineError> {
-        let mut step = EngineStep::default();
-        let file = self
-            .store
-            .history(channel)?
-            .into_iter()
-            .find(|m| &m.id == message)
-            .and_then(|m| match m.content {
-                Content::File(file) => Some(file),
-                _ => None,
-            });
-        if let Some(file) = file {
-            if !self.available_files.contains(&file.hash) {
-                step.file_io.push(FileEffect::FetchFile {
-                    provider: peer,
-                    file,
-                });
-            }
+        match self.store.get(channel, message)?.map(|m| m.content) {
+            Some(Content::File(file)) => Ok(self.fetch_file_ref_if_missing(file, peer)),
+            _ => Ok(EngineStep::default()),
         }
-        Ok(step)
+    }
+
+    /// Intent: emit a [`FileEffect::FetchFile`] for `file` from `peer` unless we
+    /// already hold its BYTES. Pure (no state change, no store access). The host
+    /// calls this with the [`FileRef`] of a file message it just received; `file`
+    /// is the logged ref, so it is trusted exactly as much as that message.
+    pub fn fetch_file_ref_if_missing(&self, file: FileRef, peer: PeerHint) -> EngineStep {
+        let mut step = EngineStep::default();
+        if !self.available_files.contains(&file.hash) {
+            step.file_io.push(FileEffect::FetchFile {
+                provider: peer,
+                file,
+            });
+        }
+        step
     }
 
     /// Ingest file bytes a fetch produced for `hash`. Re-validates BLAKE3(bytes) ==

@@ -53,6 +53,16 @@ impl MessageLog for MemoryStore {
             .collect())
     }
 
+    fn get(&self, channel: &ChannelId, message: &MessageId) -> Result<Option<Message>, StoreError> {
+        let (lo, hi) = channel_bounds(&channel.0);
+        Ok(self
+            .messages
+            .range(lo..=hi)
+            .rev()
+            .find(|(_, m)| m.id == *message)
+            .map(|(_, m)| m.clone()))
+    }
+
     fn remove(&mut self, channel: &ChannelId, message: &MessageId) -> Result<(), StoreError> {
         let (lo, hi) = channel_bounds(&channel.0);
         let key = self
