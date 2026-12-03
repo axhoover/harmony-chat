@@ -83,8 +83,15 @@ pub enum KeyExchange {
     /// A Welcome inviting a new member to `channel`, released once our add-commit
     /// finalized. Deliver `bytes` to the invitee's [`Engine::join_from_welcome`].
     /// We do not surface the invitee id — the crypto layer does not expose it; the
-    /// deliverer knows its target out of band.
-    Welcome { channel: ChannelId, bytes: Vec<u8> },
+    /// deliverer knows its target out of band, or passed it as the opaque `route`
+    /// to [`Engine::add_member_routed`]. The route is persisted with the pending
+    /// commit, so it survives a restart between staging the add and releasing the
+    /// Welcome (DEFERRED.md #6c).
+    Welcome {
+        channel: ChannelId,
+        bytes: Vec<u8>,
+        route: Option<PeerHint>,
+    },
 }
 
 /// Opaque transport addressing for ONE peer, threaded through the engine without
@@ -93,7 +100,7 @@ pub enum KeyExchange {
 /// when it issues a [`Engine::refresh_profile`] and decodes them back when it
 /// handles the matching [`ProfileEffect`]. To the engine they are just bytes it
 /// receives and echoes.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PeerHint(pub Vec<u8>);
 
 /// Profile / avatar effects: out-of-channel pulls and content-addressed blob I/O
@@ -364,7 +371,7 @@ pub enum EngineEvent {
 
 /// What a locally-issued, still-pending commit was FOR. Returned in
 /// [`EngineEvent::CommitRejected`] so the host can choose to re-originate.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum CommitIntent {
     /// Add the member described by these published KeyPackage bytes.
     AddMember { key_package: Vec<u8> },

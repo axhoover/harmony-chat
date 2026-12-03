@@ -3427,7 +3427,14 @@ impl LoopState {
             // Welcome is still pending.
             self.welcome_dest
                 .insert(channel.clone(), invite.reply.clone());
-            match engine.add_member(channel, &invite.key_package, now_ms()) {
+            // The route rides the engine's durable pending-commit record too, so the
+            // Welcome still finds the invitee if we restart before it finalizes.
+            match engine.add_member_routed(
+                channel,
+                &invite.key_package,
+                Some(crate::encode_peer(&invite.reply)),
+                now_ms(),
+            ) {
                 Ok(step) => {
                     self.drain(step).await;
                     return; // One add in flight; the rest wait for it to finalize.
@@ -3671,7 +3678,15 @@ impl LoopState {
                     }
                 }
             }
-            KeyExchange::Welcome { channel, bytes } => match self.welcome_dest.remove(&channel) {
+            KeyExchange::Welcome {
+                channel,
+                bytes,
+                route,
+            } => match self
+                .welcome_dest
+                .remove(&channel)
+                .or_else(|| route.as_ref().and_then(crate::decode_peer))
+            {
                 // The newcomer needs the channel's topic key to reach the overlay
                 // (#105); hand out exactly the key we are subscribed under.
                 Some(dest) => match self.topic_keys.get(&channel).cloned() {

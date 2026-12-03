@@ -31,6 +31,9 @@ Message plane:
                   each hot entry point (`send_*`, `handle_inbound`, `apply_catch_up`, `tick`, `resend`) in one, so a
                   sent/received message costs ONE fsync, made before the step (and its outbound
                   frame) is returned — keep effects out of a batch until `end_batch` succeeds.
+                  A channel's group state is saved TOGETHER with the engine's record of any commit
+                  staged in it (`save_state(channel, blob, pending_commit)`, one txn), so a restart
+                  RESUMES an in-flight commit instead of discarding it (DEFERRED.md #6c).
 - `relay`       — commit-conflict RESOLVER + store-and-forward (every online peer =
                   partial Delivery Service).
 - `transport`   — iroh endpoint, iroh-gossip channels, iroh-blobs files, media carrier.

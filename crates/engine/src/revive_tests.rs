@@ -51,10 +51,15 @@ fn store_with_orphaned_pending(keystore: &Keystore, channel: &ChannelId) -> Memo
     );
 
     let mut store = MemoryStore::new();
-    store.save_state(channel, &blob).expect("seed group state");
+    store
+        .save_state(channel, &blob, None)
+        .expect("seed group state");
     store
 }
 
+/// FALLBACK path (a staged commit WITHOUT its pending-commit record, which the engine
+/// always saves alongside — so only a corrupt store gets here; the normal path
+/// RESUMES the commit, see `restart_mid_commit_*` in `tests/engine.rs`).
 /// On revive, the engine discards the orphaned crypto pending commit so the channel
 /// is NOT wedged: `has_pending_commit` is false AND a fresh `self_update` succeeds
 /// (before the fix, OpenMLS would refuse the second pending commit forever).

@@ -204,8 +204,11 @@ sequenceDiagram
 - The loser's *commit* is rolled back; its *intent* is not retried automatically.
 - An uncontested commit is merged after the 30 s settle window (`Engine::tick`).
 - **Known boundaries** (all in DEFERRED #6): three or more competitors, a partition where
-  each side commits several times, a winning commit that reaches a passive peer after its
-  3 s window, and a restarted committer whose orphaned commit was already applied elsewhere.
+  each side commits several times, and a winning commit that reaches a passive peer after its
+  3 s window.
+- A commit staged before a restart is saved with the group state (with what it was for) and
+  resumed on relaunch: re-broadcast, settle window restarted, and finalized at once if
+  catch-up replays it back (the network already applied it). See DEFERRED #6c.
   In each case peers can end up on different branches with the same epoch number, and
   nothing currently detects that.
 
