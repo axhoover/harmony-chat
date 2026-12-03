@@ -142,6 +142,14 @@ pub(crate) struct ScreenSegmentMsg {
 /// backpressure onto capture (it blocks briefly when full) rather than building latency.
 pub(crate) const SCREEN_SEGMENT_BUFFER: usize = 4;
 
+/// Upper bound on the clean-quit goodbye broadcast in the shutdown path. Together
+/// with [`TASKS_SHUTDOWN_TIMEOUT`] and the transport's own bounded teardown, this
+/// keeps a shutdown from ever hanging on an unresponsive peer.
+const GOODBYE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Upper bound on aborting and reaping the detached helper tasks on shutdown.
+const TASKS_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Backoff delays BEFORE each retry of a key-exchange direct dial ([`LoopState::direct_send`]).
 /// The first attempt fires immediately; on failure each entry is the wait before the next try,
 /// so this `[1s, 2s, 4s, 8s]` schedule is FIVE attempts total (1 + 4 retries) over ≈ 15 s.
@@ -757,14 +765,30 @@ pub(crate) async fn run_loop<S: RunnerStore>(
     // Best-effort goodbye: tell every channel we are going offline BEFORE we tear
     // the transport down, so peers flip our dot immediately instead of waiting for
     // the staleness sweep.
-    state.broadcast_goodbye(&mut engine).await;
+    // BOUNDED: a gossip send queue backed up behind a stalled peer must not keep us
+    // from exiting; the goodbye is only a hint (peers fall back to the staleness sweep).
+    if tokio::time::timeout(GOODBYE_TIMEOUT, state.broadcast_goodbye(&mut engine))
+        .await
+        .is_err()
+    {
+        tracing::warn!(timeout = ?GOODBYE_TIMEOUT, "goodbye broadcast timed out on shutdown");
+    }
     // CLEAN SHUTDOWN nonce-safety: persist the EXACT current send counter per active
     // channel so a graceful restart resumes with ZERO wasted counters (only a CRASH
     // burns the reserved tail). The exact counter is still `>=` every used value (it is
     // the next-to-emit), so it is a safe reservation.
     state.persist_media_counters_on_shutdown(&mut engine);
     // Clean teardown: abort detached helpers, then close the transport.
-    state.tasks.shutdown().await;
+    // Bounded too: `JoinSet::shutdown` aborts every helper and then awaits each one,
+    // so a helper parked in non-cancellable work would otherwise hold the exit. Past
+    // the deadline the set is dropped, which aborts whatever is left.
+    if tokio::time::timeout(TASKS_SHUTDOWN_TIMEOUT, state.tasks.shutdown())
+        .await
+        .is_err()
+    {
+        tracing::warn!(timeout = ?TASKS_SHUTDOWN_TIMEOUT, "helper tasks did not stop in time");
+    }
+    // The transport bounds its own teardown (router, then endpoint close).
     state.transport.shutdown().await;
 }
 
