@@ -782,6 +782,11 @@ pub(crate) enum Command {
         hash: [u8; 32],
         reply: oneshot::Sender<Option<Vec<u8>>>,
     },
+    /// Whether a file blob is COMPLETE in the LOCAL store, without reading it.
+    HasFile {
+        hash: [u8; 32],
+        reply: oneshot::Sender<bool>,
+    },
     AddMember {
         channel: ChannelId,
         key_package: Vec<u8>,
@@ -1222,6 +1227,13 @@ impl RunnerHandle {
     pub async fn file_bytes(&self, hash: [u8; 32]) -> Result<Option<Vec<u8>>, RunnerError> {
         self.request(|reply| Command::FileBytes { hash, reply })
             .await
+    }
+
+    /// Whether we hold a file blob COMPLETE in the LOCAL store. A metadata lookup:
+    /// no bytes are read, so the GUI can decide to render an attachment (which then
+    /// streams by hash over `harmony-file`) without holding the file in memory.
+    pub async fn has_file(&self, hash: [u8; 32]) -> Result<bool, RunnerError> {
+        self.request(|reply| Command::HasFile { hash, reply }).await
     }
 
     /// Read JUST the byte range `[offset, offset + len)` of a locally-held blob,

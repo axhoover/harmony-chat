@@ -171,7 +171,7 @@ fn App() -> Element {
         presence: use_signal(HashMap::new),
         member_status: use_signal(HashMap::new),
         offline_notices: use_signal(HashMap::new),
-        file_bytes: use_signal(HashMap::new),
+        files_held: use_signal(HashSet::new),
         file_state: use_signal(HashMap::new),
         notice: use_signal(|| None),
         send_status: use_signal(HashMap::new),
@@ -827,7 +827,7 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 }
                 if let Some(hash) = file_hash {
                     let handle = session.handle.clone();
-                    spawn(async move { load_file_bytes(ui, &handle, hash).await });
+                    spawn(async move { mark_file_if_held(ui, &handle, hash).await });
                 }
                 ensure_channel_listed(ui, &channel);
             }
@@ -939,7 +939,7 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
             // File bytes are now available locally (auto-fetched on receipt, or a
             // click-to-fetch completed): load them so the attachment renders in place.
             EngineEvent::FileAvailable { hash } => {
-                load_file_bytes(ui, &session.handle, hash).await;
+                mark_file_if_held(ui, &session.handle, hash).await;
             }
             // A file fetch failed (sender offline / timed out): drop the "downloading"
             // state to a "couldn't download · try again" affordance.
@@ -2763,21 +2763,38 @@ fn show_older_messages(mut ui: Ui) {
 fn Feed() -> Element {
     let ui = use_context::<Ui>();
 
-    // Auto-scroll the feed to the bottom on any message change or channel switch.
-    // This hook must run every render, so it precedes the early returns below.
-    // Reading the signals inside subscribes the effect to them; `requestAnimationFrame`
-    // scrolls after layout. If no feed is mounted the JS is a no-op.
+    // Keep the feed pinned to the newest message — but only when that is where the
+    // reader is. This hook must run every render, so it precedes the early returns
+    // below. Reading the signals inside subscribes the effect to them; the decision
+    // (`feed_scroll`) is pure: a channel switch or our own new message always jumps to
+    // the bottom, another new message only if the reader was already at the bottom
+    // (tracked in JS by a passive scroll listener), and a change in some OTHER channel
+    // does nothing. `requestAnimationFrame` scrolls after layout; no feed = no-op.
     let messages = ui.messages;
     let selected = ui.selected;
+    let last_seen = use_hook(|| std::rc::Rc::new(std::cell::RefCell::new(None)));
     use_effect(move || {
-        let _ = selected.read();
-        let _ = messages.read();
+        let channel = selected.read().clone();
+        let map = messages.read();
+        let last = channel
+            .as_ref()
+            .and_then(|c| map.get(c))
+            .and_then(|list| list.last());
+        let me = ui.session.peek().as_ref().map(|s| s.me.clone());
+        let now = channel.clone().map(|c| (c, last.map(|m| m.id.clone())));
+        let force = feed_scroll(
+            last_seen.borrow().as_ref(),
+            now.as_ref(),
+            last.map(|m| &m.author),
+            me.as_ref(),
+        );
+        *last_seen.borrow_mut() = now;
+        drop(map);
+        let Some(force) = force else {
+            return;
+        };
         spawn(async move {
-            let _ = document::eval(
-                "requestAnimationFrame(() => { const f = document.querySelector('.feed'); \
-                 if (f) f.scrollTop = f.scrollHeight; })",
-            )
-            .await;
+            let _ = document::eval(&feed_scroll_js(force)).await;
         });
     });
 
@@ -2792,33 +2809,28 @@ fn Feed() -> Element {
         };
     };
 
-    let settings = ui.settings.read().clone();
+    let settings = ui.settings.read();
     let my_name = local_display_name(&settings, &session.username);
-    let list = ui
-        .messages
-        .read()
-        .get(&channel)
-        .cloned()
-        .unwrap_or_default();
-    let offline_notices = ui
-        .offline_notices
-        .read()
-        .get(&channel)
-        .cloned()
-        .unwrap_or_default();
+    // Borrow the channel's history in place: a channel can hold thousands of
+    // messages, and cloning them on every render cost more than folding them.
+    let messages = ui.messages.read();
+    let list: &[Message] = messages.get(&channel).map_or(&[], Vec::as_slice);
+    let notices = ui.offline_notices.read();
+    let offline_notices: &[OfflineNotice] = notices.get(&channel).map_or(&[], Vec::as_slice);
     // Render only the newest `feed_window` messages (see `FEED_WINDOW_MESSAGES`).
     let first_shown = list.len().saturating_sub(*ui.feed_window.read());
     let items = build_feed(
-        &list,
+        list,
         &session.me,
         &my_name,
         &settings.message_color,
         &settings.status,
         &ui.profiles.read(),
         &ui.send_status.read(),
-        &offline_notices,
+        offline_notices,
         first_shown,
     );
+    drop((messages, notices, settings));
     // The call participant view sits above the feed while we are in this channel's call
     // (per-user volume + active-speaker indicators); it renders nothing otherwise.
     let in_call = ui.calls.read().contains(&channel);
@@ -3235,17 +3247,6 @@ fn MsgLine(
     }
 }
 
-/// A file attachment in the feed. If we hold the bytes locally (`file_bytes`),
-/// render them inline — an image/video streamed by hash over the `harmony-file` asset
-/// protocol (no per-render base64; see `file_asset`), or a download card for other
-/// types. Otherwise show a placeholder
-/// Largest NON-PREVIEWABLE file we still offer as a base64 `data:` download card. Above
-/// this — but still within the `MAX_FILE_BYTES` send cap — a held file shows "too large
-/// to display" + a native Save instead, since a data URI of it would be enormous and lag
-/// the webview (see DEFERRED.md). Image/video no longer hit this gate — they stream via
-/// the `harmony-file` protocol (DEFERRED.md #38), so large media previews regardless.
-const INLINE_RENDER_MAX_BYTES: u64 = 16 * 1024 * 1024;
-
 /// Bytes read+written per step when streaming a held file to disk via the native
 /// Save dialog. Matches the `harmony-file` Range window (#24): large enough to keep
 /// disk throughput up, small enough that a multi-hundred-MiB save never holds the
@@ -3341,15 +3342,35 @@ fn save_file_to_disk(ui: Ui, hash: [u8; 32], name: String, size: u64) {
     });
 }
 
-/// card: a spinner while a click-to-fetch is in flight, else a Download button that
+/// A file attachment in the feed. If the blob is held locally (`files_held`, a set of
+/// hashes — the app never holds file BYTES), render it: an image/video streamed by hash
+/// over the `harmony-file` asset protocol (see `file_asset`), or a card whose Save…
+/// streams the blob to disk in bounded chunks (`save_file_to_disk`). Otherwise show a
+/// placeholder card: a spinner while a click-to-fetch is in flight, else a Download button that
 /// asks the runner to pull the bytes from the sender (auto-fetch already tried on
 /// live receipt; this covers a sender who was offline then).
 #[component]
 fn FileAttachment(channel: ChannelId, id: MessageId, file: FileRef) -> Element {
     let ui = use_context::<Ui>();
     let hash = file.hash;
-    let have_bytes = ui.file_bytes.read().contains_key(&hash);
+    let have_bytes = ui.files_held.read().contains(&hash);
     let state = ui.file_state.read().get(&hash).copied();
+    // History loaded at startup (or a channel join) carries file refs whose blobs may
+    // already be on disk from an earlier run; ask the runner once per mounted card. A
+    // metadata lookup (`has_file`), so it never reads the file.
+    use_hook(move || {
+        if !ui.files_held.peek().contains(&hash) && ui.file_state.peek().get(&hash).is_none() {
+            if let Some(session) = ui.session.peek().clone() {
+                // Only ever ADD to the held set here: a click-to-fetch started
+                // meanwhile owns `file_state`, so this check must not clear it.
+                spawn(async move {
+                    if let Ok(true) = session.handle.has_file(hash).await {
+                        ui.files_held.clone().write().insert(hash);
+                    }
+                });
+            }
+        }
+    });
     let size = profile::human_size(file.size);
     let icon = if file.is_image() {
         "🖼"
@@ -3377,37 +3398,23 @@ fn FileAttachment(channel: ChannelId, id: MessageId, file: FileRef) -> Element {
                 video { class: "file-video", controls: true, src: file_asset::file_src(&hash, &file.mime, file.size) }
             };
         }
-        // Non-previewable types: a base64 data-URI download card, still gated so we never
-        // build a huge data URI for a large file (native Save instead). With image/video
-        // off this path, the gate now only bounds the download-card data URI.
-        if file.size > INLINE_RENDER_MAX_BYTES {
-            let save_name = file.name.clone();
-            let save_size = file.size;
-            return rsx! {
-                div { class: "file-card",
-                    span { class: "file-icon", "{icon}" }
-                    span { class: "file-meta",
-                        span { class: "file-name", "{file.name}" }
-                        span { class: "file-size", "{size} · too large to display" }
-                    }
-                    button {
-                        class: "file-dl btn",
-                        onclick: move |_| save_file_to_disk(ui, hash, save_name.clone(), save_size),
-                        "Save…"
-                    }
-                }
-            };
-        }
-        let bytes = ui.file_bytes.read().get(&hash).cloned().unwrap_or_default();
-        let uri = profile::file_data_uri(&file.mime, &bytes);
+        // Non-previewable types: a card whose Save… streams the blob to disk in bounded
+        // chunks. No `data:` URI: one would re-encode the whole file (up to
+        // `MAX_FILE_BYTES`) to base64 on every render and push it into the webview.
+        let save_name = file.name.clone();
+        let save_size = file.size;
         return rsx! {
-            a { class: "file-card", href: "{uri}", download: "{file.name}", title: "Download",
+            div { class: "file-card",
                 span { class: "file-icon", "{icon}" }
                 span { class: "file-meta",
                     span { class: "file-name", "{file.name}" }
                     span { class: "file-size", "{size}" }
                 }
-                span { class: "file-dl", "Download" }
+                button {
+                    class: "file-dl btn",
+                    onclick: move |_| save_file_to_disk(ui, hash, save_name.clone(), save_size),
+                    "Save…"
+                }
             }
         };
     }
@@ -3446,8 +3453,8 @@ fn FileAttachment(channel: ChannelId, id: MessageId, file: FileRef) -> Element {
                         spawn(async move {
                             // Already on disk (e.g. after a cache clear)? Re-load it
                             // locally — no network fetch, even if the sender is offline.
-                            if let Ok(Some(bytes)) = session.handle.file_bytes(hash).await {
-                                ui.file_bytes.clone().write().insert(hash, bytes);
+                            if let Ok(true) = session.handle.has_file(hash).await {
+                                ui.files_held.clone().write().insert(hash);
                                 ui.file_state.clone().write().remove(&hash);
                                 return;
                             }
@@ -4639,14 +4646,14 @@ fn SettingsPopup() -> Element {
             div { class: "settings-section",
                 h3 { "Storage" }
                 p { class: "settings-hint",
-                    "Downloaded images and files are cached on disk and reclaimed automatically when their message expires. Use this to drop the in-memory cache now and let storage be reclaimed shortly — files still on disk reload on demand."
+                    "Downloaded images and files are cached on disk and reclaimed automatically when their message expires. Use this to forget which files are cached and let storage be reclaimed shortly — files still on disk reload on demand."
                 }
                 div { class: "settings-row",
                     label { "Cached files" }
                     button {
                         class: "btn-ghost",
                         onclick: move |_| {
-                            ui.file_bytes.clone().write().clear();
+                            ui.files_held.clone().write().clear();
                             ui.file_state.clone().write().clear();
                             show_notice(
                                 ui,
@@ -5634,6 +5641,53 @@ fn fold_reactions(
     out
 }
 
+/// How far (px) from the bottom the reader may be and still count as "at the bottom",
+/// so a new message keeps the feed pinned. Covers sub-pixel rounding and a short
+/// line or two of drift.
+const FEED_STICK_PX: u32 = 80;
+
+/// Decide whether the feed should scroll after a change to the message state.
+///
+/// `prev` / `now` are the selected channel and its newest message id before and after
+/// the change. Returns `None` when nothing the reader sees moved (a message in another
+/// channel, or no channel selected), `Some(true)` to jump to the bottom unconditionally
+/// (we switched channel, or the new newest message is OUR OWN), and `Some(false)` to
+/// jump only if the reader was already at the bottom. Pure, so it is unit-tested.
+fn feed_scroll(
+    prev: Option<&(ChannelId, Option<MessageId>)>,
+    now: Option<&(ChannelId, Option<MessageId>)>,
+    newest_author: Option<&IdentityId>,
+    me: Option<&IdentityId>,
+) -> Option<bool> {
+    let now = now?;
+    match prev {
+        Some(prev) if prev.0 == now.0 => {
+            if prev.1 == now.1 || now.1.is_none() {
+                None
+            } else {
+                Some(newest_author.is_some() && newest_author == me)
+            }
+        }
+        _ => Some(true),
+    }
+}
+
+/// The JS that applies a [`feed_scroll`] decision after layout. On first use it hooks
+/// a passive scroll listener on the feed that records whether the reader is within
+/// [`FEED_STICK_PX`] of the bottom. Content growth fires no scroll event, so the flag
+/// still describes where the reader was BEFORE the new message arrived.
+fn feed_scroll_js(force: bool) -> String {
+    format!(
+        "requestAnimationFrame(() => {{ const f = document.querySelector('.feed'); \
+         if (!f) return; \
+         if (!f.__hfInit) {{ f.__hfInit = true; f.__hfStick = true; \
+           f.addEventListener('scroll', () => {{ \
+             f.__hfStick = f.scrollHeight - f.scrollTop - f.clientHeight <= {FEED_STICK_PX}; \
+           }}, {{ passive: true }}); }} \
+         if ({force} || f.__hfStick) f.scrollTop = f.scrollHeight; }})"
+    )
+}
+
 /// Build the rendered feed from the channel's sorted messages: runs of an author's
 /// chat lines ([`FeedItem::Group`]) interleaved with standalone call-status lines
 /// ([`FeedItem::System`]). Consecutive same-author chat messages group Discord-style;
@@ -6055,6 +6109,74 @@ mod tests {
             })
             .collect();
         assert_eq!(kinds, vec!["group", "system", "group", "system"]);
+    }
+
+    #[test]
+    fn feed_scroll_jumps_on_switch_or_own_message_and_ignores_other_channels() {
+        let a = ChannelId("a".to_string());
+        let b = ChannelId("b".to_string());
+        let me = IdentityId([1; 32]);
+        let them = IdentityId([2; 32]);
+        let at = |c: &ChannelId, id: Option<u8>| (c.clone(), id.map(|i| MessageId([i; 32])));
+        // First render, or a channel switch: always jump.
+        assert_eq!(
+            feed_scroll(None, Some(&at(&a, Some(1))), Some(&them), Some(&me)),
+            Some(true)
+        );
+        assert_eq!(
+            feed_scroll(Some(&at(&a, Some(1))), Some(&at(&b, None)), None, Some(&me)),
+            Some(true)
+        );
+        // Nothing selected: nothing to scroll.
+        assert_eq!(
+            feed_scroll(Some(&at(&a, Some(1))), None, None, Some(&me)),
+            None
+        );
+        // Same channel, same newest message (a change elsewhere): leave the reader be.
+        assert_eq!(
+            feed_scroll(
+                Some(&at(&a, Some(1))),
+                Some(&at(&a, Some(1))),
+                Some(&them),
+                Some(&me)
+            ),
+            None
+        );
+        // Our own new message: jump even if scrolled up.
+        assert_eq!(
+            feed_scroll(
+                Some(&at(&a, Some(1))),
+                Some(&at(&a, Some(2))),
+                Some(&me),
+                Some(&me)
+            ),
+            Some(true)
+        );
+        // Someone else's: only if already at the bottom.
+        assert_eq!(
+            feed_scroll(
+                Some(&at(&a, Some(1))),
+                Some(&at(&a, Some(2))),
+                Some(&them),
+                Some(&me)
+            ),
+            Some(false)
+        );
+        // The channel emptied (e.g. its last message expired): nothing to pin to.
+        assert_eq!(
+            feed_scroll(Some(&at(&a, Some(1))), Some(&at(&a, None)), None, Some(&me)),
+            None
+        );
+        // No session yet: not "our own".
+        assert_eq!(
+            feed_scroll(
+                Some(&at(&a, Some(1))),
+                Some(&at(&a, Some(2))),
+                Some(&them),
+                None
+            ),
+            Some(false)
+        );
     }
 
     /// The feed window (`first_shown`): messages before it emit NOTHING (no lines,

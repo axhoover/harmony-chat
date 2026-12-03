@@ -354,7 +354,8 @@ reconnect (reconnect keeps the running CTR — `ConnectivityUp` is deliberately 
   names no OpenMLS type; `crypto` names no SFrame type. The only bridge is `media-keys`.
 - **Avatar/file bytes never propagate.** Only content-addressed refs travel; bytes move solely
   via explicit on-demand blob fetch and render from the local `harmony-file` asset protocol
-  (inline image/video and avatars) or a self-contained `data:` URI (other file types).
+  (inline image/video and avatars), or stream to disk via **Save…** (other file types). The GUI
+  tracks only which hashes are held locally (`has_file`), never the bytes.
 - **`crypto` surfaces commit conflicts; it never guesses an order.** `relay` resolves them
   deterministically by hash.
 - **Sans-io cores stay pure.** No I/O, clock, or randomness in `engine`/`media-core`/the pure

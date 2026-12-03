@@ -13,21 +13,7 @@
 //!
 //! [`Message`]: harmony_core_types::Message
 
-use base64::Engine as _;
 use harmony_core_types::IdentityId;
-
-/// Build a `data:{mime};base64,{b64}` URI an `<img>`/`<video>` renders a file
-/// attachment from. Self-contained (no network request): the bytes are the
-/// endpoint of an explicit blob fetch and are never re-propagated. `mime` empty falls back to a generic binary type.
-pub fn file_data_uri(mime: &str, bytes: &[u8]) -> String {
-    let mime = if mime.is_empty() {
-        "application/octet-stream"
-    } else {
-        mime
-    };
-    let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
-    format!("data:{mime};base64,{b64}")
-}
 
 /// A human-readable byte size (e.g. `820 B`, `12.3 KB`, `4.1 MB`) for a file card.
 pub fn human_size(bytes: u64) -> String {
