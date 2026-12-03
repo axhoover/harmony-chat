@@ -610,6 +610,15 @@ impl IrohTransport {
         guard.extend(hashes.into_iter().map(Hash::from));
     }
 
+    /// Add ONE hash to the GC keep-set (see [`Self::set_protected_blobs`]), leaving
+    /// the rest as is. For a blob that just became referenced (a file we sent or
+    /// fetched, a fetched avatar): cheaper than recomputing the whole set, which
+    /// means decoding every stored message. The host's next full
+    /// `set_protected_blobs` replaces the set, dropping it again once unreferenced.
+    pub fn protect_blob(&self, hash: [u8; 32]) {
+        lock(&self.protected_blobs).insert(Hash::from(hash));
+    }
+
     /// Fetch the blob `hash` from a single `provider`, returning its bytes.
     ///
     /// `expected_len` is the length the caller already committed to (an

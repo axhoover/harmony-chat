@@ -1507,7 +1507,8 @@ impl LoopState {
                 let step = engine.on_avatar_fetched(hash, &bytes);
                 self.drain(step).await;
                 // The freshly-fetched avatar is referenced (a cached profile); keep it.
-                self.refresh_protected_blobs(engine);
+                // Just this hash: a full recompute decodes the whole message log.
+                self.transport.protect_blob(hash);
             }
             Internal::AvatarFetchFailed { hash, reason } => {
                 let step = engine.on_avatar_fetch_failed(hash, reason);
@@ -1525,10 +1526,11 @@ impl LoopState {
                 }]);
             }
             Internal::FileFetched { hash } => {
+                // Protect the freshly-fetched file before the next GC could sweep it.
+                // Just this hash: a full recompute decodes the whole message log.
+                self.transport.protect_blob(hash);
                 let step = engine.on_file_fetched(hash);
                 self.drain(step).await;
-                // Protect the freshly-fetched file before the next GC could sweep it.
-                self.refresh_protected_blobs(engine);
             }
             Internal::FileFetchFailed { hash, reason } => {
                 let step = engine.on_file_fetch_failed(hash, reason);
@@ -2043,6 +2045,9 @@ impl LoopState {
         harmony_core_types::validate_custom_emoji(&name, &provisional)
             .map_err(|e| RunnerError::Engine(harmony_engine::EngineError::CustomEmoji(e)))?;
         let hash = self.transport.serve_blob(file.bytes).await?;
+        // Protect the just-served image before the next GC could sweep it (the
+        // periodic full refresh drops it again if the send never lands).
+        self.transport.protect_blob(hash);
         let image = FileRef {
             hash,
             size,
@@ -2053,8 +2058,6 @@ impl LoopState {
             .send_custom_emoji(&channel, &name, image, ReactionOp::Add, now_ms())
             .map_err(RunnerError::Engine)?;
         self.drain(step).await;
-        // Protect the just-served image before the next GC could sweep it.
-        self.refresh_protected_blobs(engine);
         Ok(())
     }
 
@@ -2079,6 +2082,9 @@ impl LoopState {
         let mime = mime_for_name(&file.name);
         // Serve (and pin) the bytes; the engine only ever sees the resulting ref.
         let hash = self.transport.serve_blob(file.bytes).await?;
+        // Protect the just-served blob before the next GC could sweep it (the
+        // periodic full refresh drops it again if the send never lands).
+        self.transport.protect_blob(hash);
         let file_ref = FileRef {
             hash,
             size,
@@ -2091,8 +2097,6 @@ impl LoopState {
                 // A sent file announces our liveness too (defers the next beat).
                 self.last_self_msg_ms.insert(channel.clone(), now);
                 self.drain(step).await;
-                // Protect the just-served blob before the next GC could sweep it.
-                self.refresh_protected_blobs(engine);
                 Ok(())
             }
             Err(e) => Err(RunnerError::Engine(e)),
