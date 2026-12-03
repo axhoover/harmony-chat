@@ -165,7 +165,10 @@ tie-break. No wall-clock time.
 A `redb`-backed durable, ordered message log plus persisted MLS group snapshots,
 relay marks, learned-peer address books, and the profile cache. Defines the
 `MessageLog`/`GroupStateStore`/`RelayMarkStore`/`ChannelPeerStore`/`ChannelTopicStore`/`ProfileStore`
-traits; ships a `RedbStore` and an in-memory `MemoryStore` for tests.
+traits; ships a `RedbStore` and an in-memory `MemoryStore` for tests. A `WriteBatch`
+coalesces several writes into ONE durable commit (redb `Durability::None` commits made
+durable by a closing `Immediate` one); the engine batches each send/receive/tick call, so
+a chat message costs one fsync instead of two, synced before its outbound frame leaves.
 
 ### `transport` — iroh endpoint, gossip, blobs, media carrier
 The network. iroh-gossip topics per channel (message rail; each topic is keyed by the
