@@ -267,6 +267,14 @@ Ed25519, consistent with the identity scheme until DEFERRED #107 (ML-DSA) lands;
 encryption is 256-bit symmetric, so harvest-now-decrypt-later is not a concern. The relay
 gets a separate `RelayMsg::Signal` frame type, which store-and-forward never buffers.
 
+**With multi-device identity (draft PR #21, `docs/identity.md`).** If `IdentityId` becomes
+an account hash with one MLS leaf per device, `sk_id` above is the sending device's
+signing key: the receiver takes the leaf's device credential at epoch `E`, verifies `sig`
+under that device key, and attributes the signal to the account the credential names.
+`MemberState` is then per device, and the model merges an account's devices (online if any
+device is online). Ops are unaffected: `author` is the account, checked against the
+sender leaf's credential.
+
 This is the only change in this plan that adds cryptographic construction. It needs the
 same scrutiny as the attestation protocol (DEFERRED #1) and is listed for the trust-model
 document.
@@ -393,8 +401,8 @@ variant and a runner service.
 
 ## 10. Migration plan
 
-Each step is one PR, sequenced after the in-flight post-quantum and app-polish PRs so that
-no two threads rewrite the same file at once.
+Each step is one PR, sequenced after the in-flight post-quantum (#18), profiling (#20),
+app-polish and identity v2 (#21) PRs so that no two threads rewrite the same file at once.
 
 | PR | Contents | Behaviour change |
 |---|---|---|
