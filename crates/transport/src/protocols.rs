@@ -211,7 +211,26 @@ async fn read_framed(recv: &mut RecvStream, max: usize) -> Result<Vec<u8>, Trans
 #[cfg(not(test))]
 pub(crate) const MEDIA_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 #[cfg(test)]
-pub(crate) const MEDIA_HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(300);
+pub(crate) const MEDIA_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Upper bound on concurrent, not-yet-attested INBOUND media handshakes (anti-DoS,
+/// DEFERRED.md #101). [`MEDIA_HANDSHAKE_TIMEOUT`] bounds how long each one lives;
+/// this bounds how many live at once, so a peer opening connections at rate R can
+/// no longer hold ~R x timeout accept tasks (and their sockets) on a public
+/// endpoint. A connection that arrives while every slot is taken is CLOSED at once
+/// (reason [`MEDIA_HANDSHAKE_BUSY`]) rather than queued, because queueing would park
+/// the very tasks this cap exists to bound. A real call has one handshake per
+/// participant, re-dialled on failure, so 32 is far above honest use; a flood can
+/// still delay honest handshakes until it stops (liveness, which is out of the
+/// threat model), but never exhaust the host.
+#[cfg(not(test))]
+pub(crate) const MAX_CONCURRENT_MEDIA_HANDSHAKES: usize = 32;
+#[cfg(test)]
+pub(crate) const MAX_CONCURRENT_MEDIA_HANDSHAKES: usize = 2;
+
+/// QUIC close reason for an inbound media connection refused because
+/// [`MAX_CONCURRENT_MEDIA_HANDSHAKES`] handshakes are already in flight.
+pub(crate) const MEDIA_HANDSHAKE_BUSY: &[u8] = b"media handshake capacity";
 
 /// Run the MUTUAL attestation handshake over a single control bi stream and
 /// return the peer's AUTHENTICATED identity, recording the binding in `bindings`.
@@ -309,6 +328,9 @@ pub(crate) struct MediaProtocol {
     pub(crate) signer: DynSigner,
     pub(crate) bindings: Arc<Mutex<VerifiedBindings>>,
     pub(crate) local_endpoint_id: [u8; 32],
+    /// One permit per in-flight inbound handshake, [`MAX_CONCURRENT_MEDIA_HANDSHAKES`]
+    /// in total. Held only while attesting; an attested connection gives it back.
+    pub(crate) handshake_slots: Arc<tokio::sync::Semaphore>,
 }
 
 // `ProtocolHandler` requires `Debug`, but the injected signer is a trait object
@@ -324,6 +346,15 @@ impl std::fmt::Debug for MediaProtocol {
 impl ProtocolHandler for MediaProtocol {
     async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
         let peer_endpoint_id = *connection.remote_id().as_bytes();
+
+        // 0. Admission (DEFERRED.md #101): take a handshake slot or refuse at once.
+        //    Never wait for one — a waiting task is exactly what the cap bounds.
+        let Ok(slot) = Arc::clone(&self.handshake_slots).try_acquire_owned() else {
+            connection.close(0u32.into(), MEDIA_HANDSHAKE_BUSY);
+            return Err(AcceptError::from_err(TransportError::MediaAttestation(
+                "too many media handshakes in flight".to_string(),
+            )));
+        };
 
         // 1. Mutual attestation (accepter role). This records the authenticated
         //    binding; the returned identity IS `VerifiedBindings::identity_for(
@@ -355,6 +386,9 @@ impl ProtocolHandler for MediaProtocol {
                 )));
             }
         };
+        // Attested: the slot covers only the unauthenticated phase, so a long-lived
+        // call connection does not hold one.
+        drop(slot);
 
         // 2. One frame per uni stream, tagged with the attested sender, until the
         //    connection closes.

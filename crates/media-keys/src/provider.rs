@@ -29,6 +29,10 @@ pub struct MlsBaseKeyProvider {
     suite: CipherSuite,
     e_bits: u32,
     keys: BTreeMap<u64, Zeroizing<Vec<u8>>>,
+    /// One past the highest epoch ever EVICTED (0 = none yet). Inserting an epoch
+    /// below this is refused ([`MediaKeysError::EpochEvicted`]): its send counter
+    /// may already have been pruned from the protector (DEFERRED.md #102).
+    evicted_floor: u64,
 }
 
 impl MlsBaseKeyProvider {
@@ -38,6 +42,7 @@ impl MlsBaseKeyProvider {
             suite,
             e_bits,
             keys: BTreeMap::new(),
+            evicted_floor: 0,
         }
     }
 
@@ -60,6 +65,9 @@ impl MlsBaseKeyProvider {
         epoch: u64,
         base_key: Zeroizing<Vec<u8>>,
     ) -> Result<(), MediaKeysError> {
+        if epoch < self.evicted_floor {
+            return Err(MediaKeysError::EpochEvicted);
+        }
         match self.keys.get(&epoch) {
             Some(existing) if existing.as_slice() != base_key.as_slice() => {
                 return Err(MediaKeysError::EpochKeyConflict);
@@ -86,7 +94,7 @@ impl MlsBaseKeyProvider {
             .filter(|&e| e != newest_epoch && epoch_low_of(e, self.e_bits) == newest_low)
             .collect();
         for e in ambiguous {
-            self.keys.remove(&e);
+            self.evict(e);
         }
 
         let cap = window_size(self.e_bits);
@@ -96,8 +104,14 @@ impl MlsBaseKeyProvider {
             let Some(&oldest) = self.keys.keys().next() else {
                 break;
             };
-            self.keys.remove(&oldest);
+            self.evict(oldest);
         }
+    }
+
+    /// Remove `epoch`'s key and raise [`Self::evicted_floor`] past it.
+    fn evict(&mut self, epoch: u64) {
+        self.keys.remove(&epoch);
+        self.evicted_floor = self.evicted_floor.max(epoch.saturating_add(1));
     }
 
     /// How many epochs are currently cached (for tests / introspection).

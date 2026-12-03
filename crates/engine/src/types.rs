@@ -216,6 +216,19 @@ pub enum EngineEvent {
         state: PresenceState,
         custom: String,
     },
+    /// A member STARTED (`sharing = true`) or STOPPED (`sharing = false`) sharing
+    /// their screen on `channel` (DEFERRED.md #85a). Engine-emitted from an accepted
+    /// [`harmony_core_types::ScreenShareBeat`] (authenticated to `identity` by MLS),
+    /// and for OUR OWN transitions from [`crate::Engine::send_screen_share`]. Beats
+    /// are sent once per transition, so this is pushed once per accepted beat (a
+    /// late older-stamped beat is dropped). The app drops the member's `<video>` tile
+    /// at once on `false`; the video itself still rides the media plane. Ephemeral —
+    /// never logged or relayed.
+    ScreenShareChanged {
+        channel: ChannelId,
+        identity: IdentityId,
+        sharing: bool,
+    },
     /// We founded or joined `channel` (it is now active).
     ChannelJoined(ChannelId),
     /// We LEFT `channel`: all local state for it (membership, history, relay

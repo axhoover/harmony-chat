@@ -209,8 +209,9 @@ P-frames, so a human MUST run this):**
    live, even with no remote peer.
 7. **Watcher controls:** on B, hover A's video → **⤢ Expand** blows it up and hides the other
    tiles (Minimize returns); **double-click** the video for true OS fullscreen.
-8. **Stop:** press **🖥 Stop sharing** on A; A's tile on B reverts to the avatar within ~2 s
-   (the idle-timeout — there is no explicit stop signal in M2).
+8. **Stop:** press **🖥 Stop sharing** on A; A's tile on B reverts to the avatar AT ONCE (the
+   explicit stop signal, #85a; it falls back to the ~2 s idle-timeout only if that signal is lost).
+   A's own self-preview tile also clears at once.
 9. End-call / leave / A going offline also drops A's video tile.
 10. **Cross-OS view:** a LINUX peer (no capture support) still SEES a macOS/Windows peer's share
     (render is the cross-platform `<video>`/MSE path); it just cannot originate one (the Share
@@ -230,7 +231,7 @@ MUST run this). Mirrors the macOS checklist; the Windows-specific deltas:**
    Windows-captured share and a Windows peer decodes a macOS one.
 4. **Mid-call re-sync / loss recovery / stop:** same as macOS items 3/4/8 (periodic IDR re-syncs a
    late joiner ≤ ~2 s; a dropped P-frame freezes then recovers at the next keyframe; Stop reverts the
-   tile within ~2 s on the idle-timeout).
+   tile at once via the explicit stop signal, #85a).
 5. **Downscale sanity:** on a high-DPI / >720p monitor the shared video must look correct (the v1 CPU
    nearest-neighbour downscale to the capped height) — no skew/tearing/wrong-aspect (a stride-handling
    bug in the staging-texture row copy would show as a sheared image).
@@ -332,6 +333,16 @@ that still binds new work:
   online→offline transition appends a SUBTLE, once-per-transition grey "X went offline" feed line
   (`build_feed`, offline only — no "online" line). Adding `KIND_STATUS` bumped `PROTOCOL_VERSION` 2→3.
   See DEFERRED.md #96.
+- **Screen-share start/stop rides a SKIPPABLE beat on the message plane (#85a).** The runner sends an
+  ephemeral `AppPayload::ScreenShare(ScreenShareBeat { sharing, sent_ms })` on its own kind
+  `KIND_SCREEN_SHARE`=6 ONCE per transition (`Engine::send_screen_share`: on a successful start, and on
+  stop / end-call / leave while sharing) — never periodically, never logged, never relay-observed. The
+  engine applies it reorder-guarded by `sent_ms` (a strictly newer stamp wins) and emits
+  `EngineEvent::ScreenShareChanged` per ACCEPTED beat, not flip-only, so a lost "started" cannot swallow
+  the next "stopped"; our own send also carries our own event. The app drops the sender's `<video>` tile at
+  once on `false` and ignores that sender's frames for `SCREEN_STOP_GRACE_MS` (a straggler frame can land
+  after the stop, since the video rides the media plane); a `true` lifts the grace. The tile still APPEARS
+  on the first frame, and the idle-timeout stays as the fallback. Bumped `PROTOCOL_VERSION` 5→6.
 - **Reactions ride the `Content::Reaction` rail, folded APP-SIDE (M3).** A reaction is a
   logged `Content::Reaction(Reaction { target, emoji: EmojiRef, op: ReactionOp })` that
   rides `AppPayload::Chat(Message)` exactly like `Content::Call`, so it INHERITS the
@@ -430,7 +441,7 @@ MUST preserve:
   group's exporter, and transport TLS uses X25519MLKEM768 (above). Never reintroduce a classical-only
   key agreement or a 128-bit-key default. SIGNATURES are still Ed25519 (identity, MLS, profiles,
   attestation, iroh endpoints) — a known, deferred gap (DEFERRED.md #107), not a today-exposure.
-  PQ commits are large (~5.5 KB at 2 members, ~85 KB at 64), hence the 256 KiB gossip cap (#108).
+  PQ commits are large (~5.5 KB at 2 members, ~85 KB at 64), hence the 256 KiB gossip cap (#108). The move was a hard wire break: `PROTOCOL_VERSION` 6→7.
 - **NONCE-SAFETY.** SFrame resets its AES-CTR counter to 0 per `(epoch, kid)`; that is
   safe ONLY because a fresh MLS epoch yields a fresh exporter secret → fresh `base_key`,
   so CTR=0 never recurs under a key that already used it (GCM nonce reuse is catastrophic

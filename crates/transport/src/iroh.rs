@@ -32,7 +32,8 @@ use crate::config::{IncomingFrame, NetMode, PeerAddr, Transport};
 use crate::error::TransportError;
 use crate::protocols::{
     run_attestation, DirectFrame, DirectProtocol, DynSigner, MediaConn, MediaInbound,
-    MediaProtocol, ProfileProtocol, ServedProfiles, MEDIA_HANDSHAKE_TIMEOUT,
+    MediaProtocol, ProfileProtocol, ServedProfiles, MAX_CONCURRENT_MEDIA_HANDSHAKES,
+    MEDIA_HANDSHAKE_TIMEOUT,
 };
 use crate::{
     channel_topic, lock, TopicKey, BLOB_GC_INTERVAL, DIRECT_ACK, DIRECT_ALPN,
@@ -294,6 +295,9 @@ impl IrohTransport {
                     signer: Arc::clone(&attestation_signer),
                     bindings: Arc::clone(&verified_bindings),
                     local_endpoint_id,
+                    handshake_slots: Arc::new(tokio::sync::Semaphore::new(
+                        MAX_CONCURRENT_MEDIA_HANDSHAKES,
+                    )),
                 },
             )
             .spawn();
