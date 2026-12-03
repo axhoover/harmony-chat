@@ -105,7 +105,7 @@ storage and crypto needs.
 |---|---|---|---|---|---|
 | **Control** | MLS commits, proposals, catch-up request/batch | MLS handshake / relay framing | group state | yes (commits) | epoch chain |
 | **Op** | post, edit, delete, react, emoji def, call join/leave, pin | MLS application message | yes | yes | Lamport + id |
-| **Record** | signed `ProfileRecord` | MLS application message | cache (LWW) | no | LWW by record version |
+| **Record** | signed `ProfileRecord`, account log records (identity v2, PR #21) | MLS application message | cache (LWW) | no | LWW by record version |
 | **Signal** | member state (presence, status, protocol version, screen-share), typing | signal lane (§5) | never | never | LWW by `sent_ms` per sender |
 
 ### 3.1 The op envelope
@@ -156,7 +156,7 @@ correct. This is a hard requirement for every future op kind and is checked by a
 permutation property test in `model`.
 
 The app-frame plaintext becomes `[FRAME_V3] ‖ postcard(AppFrame)` with
-`enum AppFrame { Op(Op), Record(ProfileRecord) }`. `APP_PAYLOAD_V1`, `APP_PAYLOAD_V2`,
+`enum AppFrame { Op(Op), Profile(ProfileRecord), Account(AccountRecord) }` (the account record replaces PR #21's `KIND_ACCOUNT`). `APP_PAYLOAD_V1`, `APP_PAYLOAD_V2`,
 `AppEnvelope`, `WireMessage`, `KIND_*`, `CONTENT_KIND_*` and `Content::Unknown` are
 deleted. `MAX_MESSAGE_CONTENT_BYTES` becomes a cap on `body` per kind; the gossip frame cap
 is 256 KiB after the post-quantum change, so the 3 KiB text cap can be revisited (§9).
