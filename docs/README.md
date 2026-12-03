@@ -12,6 +12,7 @@ file references (`crate/src/file.rs`) point at the code that backs each claim. D
 | [Keys and identity](keys-and-identity.md) | Every key in the system: how it is generated, where it lives, what protects it, and what it signs or encrypts. |
 | [Post-quantum status](post-quantum.md) | Which primitives resist a future quantum computer, which do not yet, and why. |
 | [Trust model](trust-model.md) | Actors, trust boundaries, assumptions, what each party can and cannot do, and the open security findings. |
+| [Core architecture (proposed)](core-architecture.md) | The target design for the core (op log, signal lane, read-model crate, runner services, spaces) and the PR-by-PR migration plan. |
 
 These complement, and do not replace, the existing top-level documents:
 

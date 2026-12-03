@@ -7,7 +7,7 @@ use harmony_core_types::{
     validate_custom_emoji, validate_status_custom, AppPayload, AvatarRef, CallEvent, ChannelId,
     Content, EmojiChange, EmojiRef, FileRef, IdentityId, Message, MessageId, PresenceBeat,
     PresenceState, ProfileRecord, Reaction, ReactionOp, ScreenShareBeat, SendTime, StatusBeat,
-    VersionBeat, MAX_MESSAGE_CONTENT_BYTES,
+    TypingBeat, VersionBeat, MAX_MESSAGE_CONTENT_BYTES,
 };
 use harmony_crypto::{
     frame_meta, identity_in_key_package, signer_from_identity, ChannelGroup, CryptoError, Incoming,
@@ -107,10 +107,12 @@ const RECENT_MESSAGE_MS: u64 = 5 * 60_000;
 /// (#85a) — then 7 for the post-quantum move (docs/post-quantum.md): the hybrid X-Wing
 /// MLS ciphersuite, the hybrid X25519MLKEM768 TLS group, AES-256-GCM SFrame and a 256 KiB
 /// gossip cap. A hard break: a v6 peer cannot join or read a v7 channel at all (so it
-/// never even sees this beat; the bump records the generation).
+/// never even sees this beat; the bump records the generation) — then 8 for
+/// message edit/delete (`CONTENT_KIND_EDIT`/`CONTENT_KIND_DELETE`) and the skippable typing beat
+/// (`KIND_TYPING`=7).
 /// It is the monotonic skew signal, NOT the `MessageId` scheme (which stays
 /// content-addressed and unchanged across versions).
-pub const PROTOCOL_VERSION: u32 = 7;
+pub const PROTOCOL_VERSION: u32 = 8;
 
 /// Bounded trust on a peer's ADVERTISED protocol version (mirrors
 /// [`EPOCH_BEHIND_LOOKAHEAD`]). A `VersionBeat` is self-asserted by the (authenticated)
@@ -1585,6 +1587,143 @@ where
         )
     }
 
+    /// Edit one of our OWN earlier messages on `channel`: replace its text with
+    /// `text` (+ the @-mentions captured for it) by sending a logged
+    /// [`Content::Edit`]. Only text, mention and reply messages can be edited
+    /// ([`Content::is_editable`]), and only by their author; anything else is refused
+    /// with [`EngineError::NotRevisable`] before the clock ticks. The edit inherits
+    /// the target's REMAINING auto-delete window, so edited text never outlives the
+    /// message it replaces. The app folds edits from the log (newest wins).
+    pub fn send_edit(
+        &mut self,
+        channel: &ChannelId,
+        target: MessageId,
+        text: &str,
+        mentions: Vec<IdentityId>,
+        now_ms: u64,
+    ) -> Result<EngineStep, EngineError> {
+        let original = self.own_revisable(channel, &target, "edit", now_ms)?;
+        if !original.content.is_editable() {
+            return Err(EngineError::NotRevisable {
+                action: "edit",
+                reason: "only text messages can be edited",
+            });
+        }
+        let lifetime = remaining_lifetime(&original, now_ms);
+        self.send_content(
+            channel,
+            Content::Edit {
+                target,
+                text: text.to_string(),
+                mentions,
+            },
+            lifetime,
+            now_ms,
+        )
+    }
+
+    /// Delete one of our OWN earlier messages on `channel` for everyone: send a
+    /// logged [`Content::Delete`] (so peers, including ones that catch up later,
+    /// hide it) and erase the target and our edits of it from our own log. Only a
+    /// chat line ([`Content::is_chat_line`]) we authored can be deleted; anything
+    /// else is refused with [`EngineError::NotRevisable`] before the clock ticks.
+    /// The delete inherits the target's remaining auto-delete window.
+    ///
+    /// Peers that hold the message erase it too when the delete arrives (see
+    /// [`Self::erase_deleted`]), but a deletion cannot reach a copy someone already
+    /// saved elsewhere, and the relay still replays the target's ciphertext to a
+    /// catching-up peer, which then hides it because the delete follows.
+    pub fn send_delete(
+        &mut self,
+        channel: &ChannelId,
+        target: MessageId,
+        now_ms: u64,
+    ) -> Result<EngineStep, EngineError> {
+        let original = self.own_revisable(channel, &target, "delete", now_ms)?;
+        if !original.content.is_chat_line() {
+            return Err(EngineError::NotRevisable {
+                action: "delete",
+                reason: "only chat messages can be deleted",
+            });
+        }
+        let lifetime = remaining_lifetime(&original, now_ms);
+        self.batched(|engine| {
+            let mut step = engine.send_content_unbatched(
+                channel,
+                Content::Delete {
+                    target: target.clone(),
+                },
+                lifetime,
+                now_ms,
+            )?;
+            engine.erase_deleted(channel, &original, &mut step)?;
+            Ok(step)
+        })
+    }
+
+    /// The message `target` from our own log, if WE authored it and it has not
+    /// expired; otherwise [`EngineError::NotRevisable`]. Shared by edit and delete.
+    fn own_revisable(
+        &self,
+        channel: &ChannelId,
+        target: &MessageId,
+        action: &'static str,
+        now_ms: u64,
+    ) -> Result<Message, EngineError> {
+        let original = self
+            .store
+            .get(channel, target)?
+            .filter(|m| !m.is_expired(now_ms))
+            .ok_or(EngineError::NotRevisable {
+                action,
+                reason: "it is not in this channel's history",
+            })?;
+        if original.author != self.me {
+            return Err(EngineError::NotRevisable {
+                action,
+                reason: "it was sent by someone else",
+            });
+        }
+        Ok(original)
+    }
+
+    /// Erase a deleted message `target` from `channel`'s log, together with every
+    /// [`Content::Edit`] of it by its author, and surface one
+    /// [`EngineEvent::MessageDeleted`] per erased row. The [`Content::Delete`] itself
+    /// stays logged, so a later redelivery of the target is still hidden (the app
+    /// folds it away). Only called once the delete's author is known to be the
+    /// target's author.
+    fn erase_deleted(
+        &mut self,
+        channel: &ChannelId,
+        target: &Message,
+        step: &mut EngineStep,
+    ) -> Result<(), EngineError> {
+        // Deletions are rare user actions, so one scan for the target's edits is fine.
+        let edits: Vec<MessageId> = self
+            .store
+            .history(channel)?
+            .into_iter()
+            .filter(|m| {
+                m.author == target.author
+                    && matches!(&m.content, Content::Edit { target: t, .. } if *t == target.id)
+            })
+            .map(|m| m.id)
+            .collect();
+        for id in std::iter::once(target.id.clone()).chain(edits) {
+            self.store.remove(channel, &id)?;
+            // Never resurrect it from the deferred-send queue either.
+            if let Some(queued) = self.pending_sends.get_mut(channel) {
+                queued.retain(|m| m.id != id);
+            }
+            step.events.push(EngineEvent::MessageDeleted {
+                channel: channel.clone(),
+                message: id,
+            });
+        }
+        Ok(())
+    }
+
     /// Shared send body for any [`Content`]: tick Lamport, build a content-addressed
     /// [`Message`] stamped with `lifetime_ms`, local-echo it into our own log, and
     /// dispatch it (broadcast now, or defer past a pending commit — see
@@ -2019,6 +2158,31 @@ where
         Ok(broadcast_live(channel, &mls))
     }
 
+    /// Broadcast an ephemeral "I am typing" beat on `channel` (see [`TypingBeat`]).
+    /// Mirrors [`Self::send_status`]: one `origin`-less live [`Outbound`], NOT logged
+    /// and NOT relay-observed, and a no-op (empty step) for a channel we are not an
+    /// active member of. The caller throttles how often it beats (the runner sends
+    /// at most one per channel every few seconds).
+    ///
+    /// COST: like every ephemeral beat it advances our MLS application ratchet, so we
+    /// persist the group state.
+    pub fn send_typing(
+        &mut self,
+        channel: &ChannelId,
+        now_ms: u64,
+    ) -> Result<EngineStep, EngineError> {
+        let plaintext = encode_payload(&AppPayload::Typing(TypingBeat { sent_ms: now_ms }))?;
+        let mls = {
+            let active = match self.channels.get_mut(channel) {
+                Some(ChannelEntry::Active(a)) => a,
+                _ => return Ok(EngineStep::default()),
+            };
+            active.group.encrypt_app(&self.signer, &plaintext)?
+        };
+        self.persist_group(channel)?;
+        Ok(broadcast_live(channel, &mls))
+    }
+
     /// Broadcast that we STARTED (`sharing = true`) or STOPPED (`sharing = false`)
     /// sharing our screen on `channel` (DEFERRED.md #85a). The runner calls it once per
     /// transition, never periodically. Mirrors [`Self::send_status`]: encrypts an
@@ -2438,6 +2602,20 @@ where
     ) -> Result<Outbound, EngineError> {
         let plaintext = encode_payload(payload)?;
         self.encrypt_plaintext_for_test(channel, &plaintext)
+    }
+
+    /// Test-only: the content-addressed [`MessageId`] the engine derives for a
+    /// message, so a test can craft a frame whose id passes the receive-side
+    /// recompute and exercise the checks behind it. `#[doc(hidden)]`; production
+    /// code never calls it.
+    #[doc(hidden)]
+    pub fn message_id_for_test(
+        author: &IdentityId,
+        channel: &ChannelId,
+        logical: u64,
+        content: &Content,
+    ) -> Result<MessageId, EngineError> {
+        message_id(author, channel, logical, content)
     }
 
     /// Test-only: mint a live frame carrying a V2 [`AppEnvelope`] with an
@@ -3297,7 +3475,21 @@ where
                         let recent =
                             now_ms.saturating_sub(message.time.wall_clock_ms) <= RECENT_MESSAGE_MS;
                         let stamp = message.time.wall_clock_ms;
+                        // A delete-for-everyone erases its target (and the author's
+                        // edits of it) from our log, but only when the delete's
+                        // author wrote the target: `sender` is MLS-authenticated, so
+                        // nobody can erase someone else's message.
+                        let erase = match &message.content {
+                            Content::Delete { target } => self
+                                .store
+                                .get(channel, target)?
+                                .filter(|t| t.author == sender && t.content.is_chat_line()),
+                            _ => None,
+                        };
                         step.events.push(EngineEvent::MessageReceived(message));
+                        if let Some(target) = erase {
+                            self.erase_deleted(channel, &target, step)?;
+                        }
                         if recent {
                             self.apply_presence(channel, &sender, true, stamp, now_ms, step);
                         }
@@ -3330,6 +3522,15 @@ where
                         // advanced + persisted above. Deliberately does NOT touch
                         // presence state — a version beat is not a liveness signal.
                         self.apply_peer_version(channel, &sender, beat.protocol, step);
+                    }
+                    AppPayload::Typing(_) => {
+                        // Ephemeral typing beat: surface it (the app times the
+                        // indicator with its own clock). NEVER logged, NEVER
+                        // relay-observed; not a presence signal either.
+                        step.events.push(EngineEvent::Typing {
+                            channel: channel.clone(),
+                            identity: sender.clone(),
+                        });
                     }
                     AppPayload::Status(beat) => {
                         // Ephemeral manual-status overlay. Record it (reorder-guarded
@@ -4233,6 +4434,21 @@ const CONTENT_KIND_REPLY: u32 = 0;
 /// A [`Content::Emoji`] custom-emoji set change (DEFERRED.md #90); the framed body is
 /// `postcard(EmojiChange)`.
 const CONTENT_KIND_EMOJI: u32 = 1;
+/// A [`Content::Edit`] of the author's own message; the framed body is
+/// `postcard(EditBody)`.
+const CONTENT_KIND_EDIT: u32 = 2;
+/// A [`Content::Delete`] of the author's own message; the framed body is
+/// `postcard(MessageId)` (the target).
+const CONTENT_KIND_DELETE: u32 = 3;
+
+/// The framed body of a [`Content::Edit`] under [`CONTENT_KIND_EDIT`]: the edited
+/// message's id, its new text, and the @-mention ids captured for that text.
+#[derive(Serialize, Deserialize)]
+struct EditBody {
+    target: MessageId,
+    text: String,
+    mentions: Vec<IdentityId>,
+}
 
 /// The framed body of a [`Content::Reply`] carried under [`CONTENT_KIND_REPLY`]: the
 /// reply's target id, the body text, and the captured @-mention ids. This is the
@@ -4282,6 +4498,9 @@ const KIND_STATUS: u32 = 5;
 /// postcard([`ScreenShareBeat`]). SKIPPABLE like [`KIND_STATUS`]: a peer that does not
 /// know it skips the frame and falls back to the idle-timeout tile removal.
 const KIND_SCREEN_SHARE: u32 = 6;
+/// An ephemeral typing beat: body = postcard([`TypingBeat`]). SKIPPABLE like
+/// [`KIND_STATUS`].
+const KIND_TYPING: u32 = 7;
 
 /// Canonical wire encoding of an [`AppPayload`] (the plaintext that is encrypted
 /// into an app frame): `[APP_PAYLOAD_V2] ‖ postcard(AppEnvelope{ kind, body })`,
@@ -4295,6 +4514,7 @@ fn encode_payload(payload: &AppPayload) -> Result<Vec<u8>, EngineError> {
         AppPayload::Version(beat) => (KIND_VERSION, postcard_body(beat)?),
         AppPayload::Status(beat) => (KIND_STATUS, postcard_body(beat)?),
         AppPayload::ScreenShare(beat) => (KIND_SCREEN_SHARE, postcard_body(beat)?),
+        AppPayload::Typing(beat) => (KIND_TYPING, postcard_body(beat)?),
     };
     let frame = postcard::to_allocvec(&AppEnvelope { kind, body })
         .map_err(|e| EngineError::Serialization(e.to_string()))?;
@@ -4312,6 +4532,19 @@ fn encode_payload(payload: &AppPayload) -> Result<Vec<u8>, EngineError> {
 /// DEFERRED.md #93). The DECODE-ONLY [`Content::Unknown`] placeholder is refused
 /// outright (re-emitting its raw bytes would corrupt the content-addressed id).
 fn encode_chat_body(message: &Message) -> Result<(u32, Vec<u8>), EngineError> {
+    // Frame the stable header + a length-delimited content body under `content_kind`.
+    let framed = |content_kind: u32, content_body: Vec<u8>| {
+        let wire = WireMessage {
+            id: message.id.clone(),
+            channel: message.channel.clone(),
+            author: message.author.clone(),
+            time: message.time,
+            lifetime_ms: message.lifetime_ms,
+            content_kind,
+            content_body,
+        };
+        Ok((KIND_CHAT_EXT, postcard_body(&wire)?))
+    };
     match &message.content {
         Content::Unknown { kind, .. } => Err(EngineError::UnsendableContent(*kind)),
         // A reply is the first variant to ride the framed extension path: frame the
@@ -4320,36 +4553,30 @@ fn encode_chat_body(message: &Message) -> Result<(u32, Vec<u8>), EngineError> {
             reply_to,
             text,
             mentions,
-        } => {
-            let content_body = postcard_body(&ReplyBody {
+        } => framed(
+            CONTENT_KIND_REPLY,
+            postcard_body(&ReplyBody {
                 reply_to: reply_to.clone(),
                 text: text.clone(),
                 mentions: mentions.clone(),
-            })?;
-            let wire = WireMessage {
-                id: message.id.clone(),
-                channel: message.channel.clone(),
-                author: message.author.clone(),
-                time: message.time,
-                lifetime_ms: message.lifetime_ms,
-                content_kind: CONTENT_KIND_REPLY,
-                content_body,
-            };
-            Ok((KIND_CHAT_EXT, postcard_body(&wire)?))
-        }
+            })?,
+        ),
         // A custom-emoji set change rides the framed path too (#90).
-        Content::Emoji(change) => {
-            let wire = WireMessage {
-                id: message.id.clone(),
-                channel: message.channel.clone(),
-                author: message.author.clone(),
-                time: message.time,
-                lifetime_ms: message.lifetime_ms,
-                content_kind: CONTENT_KIND_EMOJI,
-                content_body: postcard_body(change)?,
-            };
-            Ok((KIND_CHAT_EXT, postcard_body(&wire)?))
-        }
+        Content::Emoji(change) => framed(CONTENT_KIND_EMOJI, postcard_body(change)?),
+        // Edits and deletes of the author's own messages.
+        Content::Edit {
+            target,
+            text,
+            mentions,
+        } => framed(
+            CONTENT_KIND_EDIT,
+            postcard_body(&EditBody {
+                target: target.clone(),
+                text: text.clone(),
+                mentions: mentions.clone(),
+            })?,
+        ),
+        Content::Delete { target } => framed(CONTENT_KIND_DELETE, postcard_body(target)?),
         // The legacy content set stays on `KIND_CHAT` (no regression).
         Content::Text(_)
         | Content::File(_)
@@ -4405,6 +4632,7 @@ fn decode_envelope(envelope: &AppEnvelope) -> Result<Option<AppPayload>, EngineE
         KIND_VERSION => AppPayload::Version(decode_body(&envelope.body)?),
         KIND_STATUS => AppPayload::Status(decode_body(&envelope.body)?),
         KIND_SCREEN_SHARE => AppPayload::ScreenShare(decode_body(&envelope.body)?),
+        KIND_TYPING => AppPayload::Typing(decode_body(&envelope.body)?),
         // The framed chat-extension path (Compat-M2). A MALFORMED `WireMessage` is a
         // typed error like any known kind's bad body; but an unknown (or undecodable)
         // INNER `content_kind` degrades to a `Content::Unknown` placeholder, NOT an
@@ -4466,6 +4694,24 @@ fn decode_framed_content(content_kind: u32, content_body: Vec<u8>) -> Content {
                 raw: content_body,
             },
         },
+        CONTENT_KIND_EDIT => match decode_body::<EditBody>(&content_body) {
+            Ok(edit) => Content::Edit {
+                target: edit.target,
+                text: edit.text,
+                mentions: edit.mentions,
+            },
+            Err(_) => Content::Unknown {
+                kind: content_kind,
+                raw: content_body,
+            },
+        },
+        CONTENT_KIND_DELETE => match decode_body::<MessageId>(&content_body) {
+            Ok(target) => Content::Delete { target },
+            Err(_) => Content::Unknown {
+                kind: content_kind,
+                raw: content_body,
+            },
+        },
         // An unknown framed `content_kind` (a newer peer's variant): the placeholder.
         _ => Content::Unknown {
             kind: content_kind,
@@ -4478,6 +4724,16 @@ fn decode_framed_content(content_kind: u32, content_body: Vec<u8>) -> Content {
 /// a typed [`EngineError`], never a panic.
 fn decode_body<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, EngineError> {
     postcard::from_bytes(body).map_err(|e| EngineError::Serialization(e.to_string()))
+}
+
+/// The lifetime an edit or delete of `target` carries so it expires exactly when
+/// `target` does: `None` when `target` is kept forever, else the window left between
+/// `now_ms` and `target`'s expiry (stamped from `now_ms`, so it lands on the same
+/// instant). The caller has already refused an expired target.
+fn remaining_lifetime(target: &Message, now_ms: u64) -> Option<u64> {
+    target
+        .expires_at()
+        .map(|at| at.saturating_sub(now_ms).max(1))
 }
 
 /// Build a [`EngineEvent::ProfileUpdated`] from an accepted record.
@@ -4907,6 +5163,63 @@ mod payload_codec_tests {
             }
             other => panic!("expected Some(Chat), got {other:?}"),
         }
+    }
+
+    /// Edits and deletes ride the framed `KIND_CHAT_EXT` path under their own content
+    /// kinds and round-trip intact.
+    #[test]
+    fn edit_and_delete_ride_framed_kinds_and_round_trip() {
+        let target = MessageId([3u8; 32]);
+        let cases = [
+            (
+                Content::Edit {
+                    target: target.clone(),
+                    text: "fixed typo".to_string(),
+                    mentions: vec![IdentityId([5u8; 32])],
+                },
+                CONTENT_KIND_EDIT,
+            ),
+            (
+                Content::Delete {
+                    target: target.clone(),
+                },
+                CONTENT_KIND_DELETE,
+            ),
+        ];
+        for (content, kind) in cases {
+            let message = Message {
+                content: content.clone(),
+                ..sample_message()
+            };
+            let bytes = encode_payload(&AppPayload::Chat(message.clone())).expect("encode");
+            let envelope: AppEnvelope = postcard::from_bytes(&bytes[1..]).expect("envelope");
+            assert_eq!(envelope.kind, KIND_CHAT_EXT);
+            let wire: WireMessage = postcard::from_bytes(&envelope.body).expect("wire");
+            assert_eq!(wire.content_kind, kind);
+            match decode_payload(&bytes).expect("decode") {
+                Some(AppPayload::Chat(m)) => {
+                    assert_eq!(m.id, message.id);
+                    assert_eq!(
+                        postcard::to_allocvec(&m.content).expect("enc"),
+                        postcard::to_allocvec(&content).expect("enc"),
+                    );
+                }
+                other => panic!("expected Some(Chat), got {other:?}"),
+            }
+        }
+    }
+
+    /// A typing beat rides its own skippable kind and round-trips.
+    #[test]
+    fn round_trips_typing() {
+        let bytes =
+            encode_payload(&AppPayload::Typing(TypingBeat { sent_ms: 42 })).expect("encode");
+        let envelope: AppEnvelope = postcard::from_bytes(&bytes[1..]).expect("envelope");
+        assert_eq!(envelope.kind, KIND_TYPING);
+        assert!(matches!(
+            decode_payload(&bytes).expect("decode"),
+            Some(AppPayload::Typing(TypingBeat { sent_ms: 42 }))
+        ));
     }
 
     /// `encode_payload` REFUSES to wire-send a `Content::Unknown` (it is a decode-only

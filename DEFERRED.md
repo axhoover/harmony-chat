@@ -233,6 +233,32 @@ classify as chat for unread + mentions and can themselves be reacted to.
     helpers (`reply_preview` / `content_snippet` / `truncate_snippet`) and the framed encode/decode are
     unit-tested.
 
+## Edit, delete-for-everyone, typing indicators (`core-types` / `engine` / `runner` / `harmony-app`)
+
+Shipped (2026-12): an author edits (✎, or Up in an empty composer) or deletes (🗑, confirm inline;
+Shift-click skips it) their own messages; members see "X is typing…". Edit/Delete are logged framed
+`Content` (`CONTENT_KIND_EDIT`/`CONTENT_KIND_DELETE`), folded app-side (`revisions.rs`); typing is an
+ephemeral skippable `KIND_TYPING` beat. See CLAUDE.md for the invariants. Limits:
+
+113. **Deletion is best-effort erasure, not a guarantee.** Online members erase the target (and the
+     author's edits of it) from their local log when the delete arrives, and late joiners hide it. But
+     relay buffers keep replaying the target's CIPHERTEXT until their TTL (it folds away on arrival, and
+     the engine does not re-erase a target that lands after its delete — the row stays on disk, hidden),
+     an edit that arrives after its target was erased stays as an orphan row, and nothing can recall a
+     copy a peer already saved, screenshotted or exported. There is no edit history ("show previous
+     versions") and no moderator delete of OTHER members' messages (needs a roles/permissions model).
+114. **An edit box has no autocomplete.** Editing keeps the @-mentions whose `@Name` survives in the
+     new text but cannot add one (no `@`/`:` menu in the edit box), and an edit never NOTIFIES: the
+     mention badge/inbox keep using the original message's mentions. An over-cap edit is refused with a
+     toast (a new long message falls back to `message.txt`; an edit cannot). Build-and-run validation
+     only for the webview edit box / confirm (item 16); the folds and engine paths are unit-tested.
+115. **Typing beats cost one MLS generation each.** At most one per channel every
+     `TYPING_BEAT_INTERVAL_MS` (4 s) while a draft is non-empty, so a long typing session adds ~15
+     generations a minute to the sender's ratchet (the same cost class as presence beats; see the
+     forward-ratchet note on `PresenceBeat`). Receivers time the indicator with their OWN clock and do
+     not rate-limit a member who floods beats (it only refreshes one map entry). The "Show when I'm
+     typing" setting turns our beats off.
+
 ## User profiles + avatars
 
 19. **DONE** — presence is unsigned/ephemeral, not a signed record (delivered by item 17).

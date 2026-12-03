@@ -253,7 +253,9 @@ fn text_of(ev: &EngineEvent) -> Option<(&harmony_core_types::IdentityId, &str)> 
             | Content::Call(_)
             | Content::Reaction(_)
             | Content::Unknown { .. }
-            | Content::Emoji(_) => None,
+            | Content::Emoji(_)
+            | Content::Edit { .. }
+            | Content::Delete { .. } => None,
         },
         _ => None,
     }
@@ -302,6 +304,51 @@ async fn two_peers_live_message() {
     b.handle.shutdown().await;
     timeout(T, a.join).await.expect("a ended").expect("a clean");
     timeout(T, b.join).await.expect("b ended").expect("b clean");
+}
+
+/// Shutdown is BOUNDED even when a neighbour vanished without closing anything: B's
+/// runner task is aborted (its endpoint is dropped with no QUIC close and no
+/// gossip goodbye), so A's goodbye, gossip `Disconnect` and connection close all
+/// target a peer that will never answer. A's runner must still end well inside the
+/// shutdown budget (goodbye 2 s + helpers 2 s + router 8 s + endpoint close 3 s),
+/// rather than waiting on the dead peer.
+#[tokio::test]
+async fn shutdown_is_bounded_after_a_neighbour_vanishes() {
+    init_tracing();
+    let a = spawn_peer("alice").await;
+    let b = spawn_peer("bob").await;
+    let mut a_events = a.handle.events().expect("a events");
+    let mut b_events = b.handle.events().expect("b events");
+    let ch = channel();
+
+    timeout(T, a.handle.create_channel(ch.clone()))
+        .await
+        .expect("create timeout")
+        .expect("create ok");
+    timeout(
+        T,
+        b.handle
+            .join_channel(ch.clone(), vec![a.handle.local_peer_addr()]),
+    )
+    .await
+    .expect("join timeout")
+    .expect("join ok");
+    wait_for(&mut b_events, "B joined (vanish)", |e| is_joined(e, &ch)).await;
+    timeout(T, b.handle.send_text(ch.clone(), "here".to_string()))
+        .await
+        .expect("send timeout")
+        .expect("send ok");
+    wait_for(&mut a_events, "A got here", |e| is_text(e, "here")).await;
+
+    // B disappears abruptly: abort, never a clean shutdown.
+    b.join.abort();
+    let _ = b.join.await;
+
+    a.handle.shutdown().await;
+    timeout(Duration::from_secs(16), a.join)
+        .await
+        .expect("A's shutdown must stay within its bounded budget")
+        .expect("a clean");
 }
 
 // =============================================================================
@@ -495,7 +542,9 @@ async fn offline_catch_up_capstone() {
                 Content::Call(_)
                 | Content::Reaction(_)
                 | Content::Unknown { .. }
-                | Content::Emoji(_) => String::new(),
+                | Content::Emoji(_)
+                | Content::Edit { .. }
+                | Content::Delete { .. } => String::new(),
             })
             .collect()
     };
@@ -583,7 +632,9 @@ async fn restart_continuity() {
             Content::Call(_)
             | Content::Reaction(_)
             | Content::Unknown { .. }
-            | Content::Emoji(_) => String::new(),
+            | Content::Emoji(_)
+            | Content::Edit { .. }
+            | Content::Delete { .. } => String::new(),
         })
         .collect();
     assert_eq!(texts.len(), 2, "the log survived the restart: {texts:?}");
@@ -707,7 +758,9 @@ async fn reconnect_after_restart_pulls_offline_messages() {
             Content::Call(_)
             | Content::Reaction(_)
             | Content::Unknown { .. }
-            | Content::Emoji(_) => String::new(),
+            | Content::Emoji(_)
+            | Content::Edit { .. }
+            | Content::Delete { .. } => String::new(),
         })
         .collect();
     assert_eq!(
@@ -1335,7 +1388,9 @@ async fn reconnect_member_issues_no_add() {
             Content::Call(_)
             | Content::Reaction(_)
             | Content::Unknown { .. }
-            | Content::Emoji(_) => String::new(),
+            | Content::Emoji(_)
+            | Content::Edit { .. }
+            | Content::Delete { .. } => String::new(),
         })
         .collect();
     assert_eq!(
