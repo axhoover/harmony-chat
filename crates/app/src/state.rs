@@ -93,6 +93,15 @@ pub(crate) struct ReplyTarget {
     pub(crate) snippet: String,
 }
 
+/// The message being edited in place (the ✎ affordance or Up-arrow in an empty
+/// composer): which message, and the edit box's current text.
+#[derive(Clone, PartialEq)]
+pub(crate) struct EditDraft {
+    pub(crate) channel: ChannelId,
+    pub(crate) id: MessageId,
+    pub(crate) text: String,
+}
+
 /// The open click-to-view peer profile card. The card RENDERS from the live
 /// `profiles` map (so it updates in place as `ProfileUpdated` / `AvatarUpdated`
 /// arrive); this just holds whose card it is and the transient refresh state.
@@ -243,6 +252,14 @@ pub(crate) struct Ui {
     /// any. Set by the ↩ hover affordance on a message; rendered as a banner above the
     /// composer textarea; cleared on send / ✕ / Esc / channel switch.
     pub(crate) replying_to: Signal<Option<ReplyTarget>>,
+    /// The message being edited in place, if any. Cleared on save, Esc, or a
+    /// channel switch.
+    pub(crate) editing: Signal<Option<EditDraft>>,
+    /// The own message awaiting a delete-for-everyone confirmation, if any (an
+    /// inline confirm on its line).
+    pub(crate) delete_confirm: Signal<Option<MessageId>>,
+    /// Per channel, who is typing and until when (wall-clock ms; see `typing.rs`).
+    pub(crate) typing: Signal<HashMap<ChannelId, HashMap<IdentityId, u64>>>,
     /// A channel awaiting a leave confirmation, if any (the confirm modal is open).
     pub(crate) leave_confirm: Signal<Option<ChannelId>>,
     /// The channel currently being dragged in the rail to reorder, if any.

@@ -2641,3 +2641,159 @@ select:focus {
 .feed-older:hover {
   color: var(--text);
 }
+
+/* ===================== Edit / delete own messages ===================== */
+/* Hover affordances on our OWN lines, continuing the row left of ↩: ✎ then 🗑. */
+.edit-btn,
+.delete-btn {
+  position: absolute;
+  top: -12px;
+  font-size: 15px;
+  line-height: 1;
+  padding: 4px 9px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text-muted);
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.1s ease;
+}
+
+.edit-btn {
+  right: 80px;
+}
+
+.delete-btn {
+  right: 120px;
+}
+
+.msg-line:hover .edit-btn,
+.msg-line:hover .delete-btn {
+  opacity: 1;
+}
+
+.edit-btn:hover {
+  color: var(--text);
+  border-color: var(--accent);
+}
+
+.delete-btn:hover {
+  color: var(--danger);
+  border-color: var(--danger);
+}
+
+/* "(edited)" after an edited body. */
+.msg-edited {
+  font-size: 11px;
+  color: var(--text-muted);
+  margin-left: 4px;
+  align-self: flex-end;
+}
+
+/* The in-place edit box replaces the line's body. */
+.edit-box {
+  flex-basis: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 2px 0 4px;
+}
+
+.edit-input {
+  width: 100%;
+  box-sizing: border-box;
+  resize: none;
+  font: inherit;
+  color: var(--text);
+  background: var(--surface-2);
+  border: 1px solid var(--accent);
+  border-radius: 8px;
+  padding: 8px 10px;
+  outline: none;
+}
+
+.edit-hint {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.link-btn {
+  font: inherit;
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--accent);
+  cursor: pointer;
+}
+
+.link-btn:hover {
+  text-decoration: underline;
+}
+
+/* The inline "delete for everyone?" confirm under one of our lines. */
+.delete-confirm {
+  flex-basis: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 4px 0;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--danger);
+  background: var(--surface-2);
+  font-size: 12px;
+  color: var(--text);
+}
+
+.msg-action.danger {
+  background: var(--danger);
+  color: #fff;
+}
+
+.msg-action.danger:hover {
+  filter: brightness(1.1);
+  background: var(--danger);
+}
+
+/* ===================== Typing indicator ===================== */
+/* "X is typing…", just above the input's left edge. Below the sync pill and the
+   autocomplete so either wins when both show. */
+.composer-typing {
+  position: absolute;
+  bottom: calc(100% - 2px);
+  left: 28px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-muted);
+  pointer-events: none;
+  z-index: 10;
+}
+
+.typing-dots {
+  display: inline-flex;
+  gap: 3px;
+}
+
+.typing-dots span {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--text-muted);
+  animation: typing-bounce 1.2s ease-in-out infinite;
+}
+
+.typing-dots span:nth-child(2) {
+  animation-delay: 0.15s;
+}
+
+.typing-dots span:nth-child(3) {
+  animation-delay: 0.3s;
+}
+
+@keyframes typing-bounce {
+  0%, 60%, 100% { transform: translateY(0); opacity: 0.4; }
+  30% { transform: translateY(-3px); opacity: 1; }
+}
