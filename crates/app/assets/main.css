@@ -2548,3 +2548,79 @@ select:focus {
   background: var(--accent, #7c3aed);
   transition: width 0.2s linear;
 }
+
+/* ===================== Custom emoji (#90) ===================== */
+.md-custom-emoji {
+  height: 1.4em;
+  width: auto;
+  max-width: 3em;
+  vertical-align: -0.3em;
+  object-fit: contain;
+}
+
+.reaction-custom {
+  height: 16px;
+  width: auto;
+  max-width: 32px;
+  object-fit: contain;
+}
+
+.autocomplete-custom-emoji {
+  width: 18px;
+  height: 18px;
+  flex-shrink: 0;
+  object-fit: contain;
+}
+
+.autocomplete-custom-emoji + .autocomplete-label {
+  color: var(--text-muted);
+  font-family: ui-monospace, monospace;
+  font-size: 13px;
+}
+
+.react-picker-section {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+  padding: 0 2px;
+}
+
+.react-picker-custom {
+  position: relative;
+  display: inline-flex;
+}
+
+.react-picker-custom-img {
+  width: 22px;
+  height: 22px;
+  object-fit: contain;
+  display: block;
+}
+
+.react-picker-remove {
+  position: absolute;
+  top: -4px;
+  right: -4px;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  font-size: 11px;
+  line-height: 16px;
+  background: var(--surface-2);
+  color: var(--text-muted);
+  cursor: pointer;
+  opacity: 0;
+}
+
+.react-picker-custom:hover .react-picker-remove,
+.react-picker-remove:focus-visible {
+  opacity: 1;
+}
+
+.react-picker-add {
+  align-self: flex-start;
+  font-size: 13px;
+}

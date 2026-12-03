@@ -2,7 +2,7 @@
 //! display fold, notices, and the small `Ui`-mutating actions. No `rsx!` here —
 //! these are functions over the shared state in `crate::state`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 
@@ -363,6 +363,30 @@ pub(crate) async fn refresh_file_held(mut ui: Ui, handle: &RunnerHandle, hash: [
     if let Ok(true) = handle.has_file(hash).await {
         ui.files_held.write().insert(hash);
         ui.file_state.write().remove(&hash);
+    }
+}
+
+/// The file hash a message makes us want locally, if any: a file attachment, the
+/// image of a custom emoji added to the channel's set, or the image of a custom-emoji
+/// reaction (#90). Pure.
+pub(crate) fn wanted_file_hash(message: &Message) -> Option<[u8; 32]> {
+    match &message.content {
+        Content::File(file) => Some(file.hash),
+        Content::Emoji(change) => Some(change.image.hash),
+        Content::Reaction(reaction) => reaction.emoji.custom().map(|(_, image)| image.hash),
+        _ => None,
+    }
+}
+
+/// Mark held every file `list` wants (see [`wanted_file_hash`]) that the local store
+/// already holds, so attachments and custom emoji from earlier runs render without a
+/// click. Metadata lookups only; no bytes are read.
+pub(crate) async fn seed_files_held(ui: Ui, handle: &RunnerHandle, list: &[Message]) {
+    let mut seen = HashSet::new();
+    for hash in list.iter().filter_map(wanted_file_hash) {
+        if seen.insert(hash) && !ui.files_held.peek().contains(&hash) {
+            refresh_file_held(ui, handle, hash).await;
+        }
     }
 }
 

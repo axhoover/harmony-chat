@@ -9,8 +9,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use harmony_core_types::{
-    AvatarRef, CallEvent, ChannelId, Content, FileRef, IdentityId, MessageId, PresenceState,
-    ProfileRecord,
+    validate_custom_emoji, AvatarRef, CallEvent, ChannelId, Content, FileRef, IdentityId,
+    MessageId, PresenceState, ProfileRecord, ReactionOp,
 };
 use harmony_engine::{
     Engine, EngineEvent, EngineStep, FileEffect, KeyExchange, OutboundMedia, ProfileEffect,
@@ -870,6 +870,35 @@ impl LoopState {
                         // defers the next periodic heartbeat on this channel —
                         // matching SendText / SendMention.
                         self.last_self_msg_ms.insert(channel.clone(), now);
+                        self.drain(step).await;
+                        Ok(())
+                    }
+                    Err(e) => Err(RunnerError::Engine(e)),
+                };
+                let _ = reply.send(result);
+            }
+            Command::AddCustomEmoji {
+                channel,
+                name,
+                file,
+                reply,
+            } => {
+                let _ = reply.send(self.do_add_custom_emoji(engine, channel, name, file).await);
+            }
+            Command::RemoveCustomEmoji {
+                channel,
+                name,
+                image,
+                reply,
+            } => {
+                let result = match engine.send_custom_emoji(
+                    &channel,
+                    &name,
+                    image,
+                    ReactionOp::Remove,
+                    now_ms(),
+                ) {
+                    Ok(step) => {
                         self.drain(step).await;
                         Ok(())
                     }
@@ -1893,6 +1922,45 @@ impl LoopState {
         Ok(())
     }
 
+    /// Upload a custom emoji (DEFERRED.md #90): validate the name and image BEFORE
+    /// serving anything, serve (and pin) the image as a blob, then send the
+    /// [`Content::Emoji`] add carrying only its [`FileRef`]. Blob work happens here (the
+    /// impure shell); the engine only ever sees the metadata.
+    async fn do_add_custom_emoji<S: RunnerStore>(
+        &mut self,
+        engine: &mut Engine<S>,
+        channel: ChannelId,
+        name: String,
+        file: RawFile,
+    ) -> Result<(), RunnerError> {
+        let mime = mime_for_name(&file.name);
+        let size = file.bytes.len() as u64;
+        // Validate name, type and size BEFORE serving, so an invalid emoji never
+        // lands in the blob store. The real hash is filled in once served.
+        let provisional = FileRef {
+            hash: [0; 32],
+            size,
+            name: file.name.clone(),
+            mime: mime.clone(),
+        };
+        harmony_core_types::validate_custom_emoji(&name, &provisional)
+            .map_err(|e| RunnerError::Engine(harmony_engine::EngineError::CustomEmoji(e)))?;
+        let hash = self.transport.serve_blob(file.bytes).await?;
+        let image = FileRef {
+            hash,
+            size,
+            name: file.name,
+            mime,
+        };
+        let step = engine
+            .send_custom_emoji(&channel, &name, image, ReactionOp::Add, now_ms())
+            .map_err(RunnerError::Engine)?;
+        self.drain(step).await;
+        // Protect the just-served image before the next GC could sweep it.
+        self.refresh_protected_blobs(engine);
+        Ok(())
+    }
+
     /// Serve a staged file as a (pinned, durable) blob, then send a `Content::File`
     /// message carrying only its [`FileRef`]. Blob work happens HERE (the impure
     /// shell); the engine only ever sees the metadata. The size cap is checked up
@@ -2111,17 +2179,29 @@ impl LoopState {
     /// effects; the bytes rejoin via the internal channel and emit `FileAvailable`.
     fn auto_fetch_files<S: RunnerStore>(&mut self, engine: &mut Engine<S>, step: &EngineStep) {
         let me = engine.identity().clone();
-        // The event carries the logged FileRef, so no log lookup is needed.
+        // The event carries the logged FileRef, so no log lookup is needed. A remote
+        // peer's file, or the image of a custom emoji it added or reacted with.
         let files: Vec<(FileRef, IdentityId)> = step
             .events
             .iter()
             .filter_map(|event| match event {
-                EngineEvent::MessageReceived(message) => match &message.content {
-                    Content::File(file) if message.author != me => {
-                        Some((file.clone(), message.author.clone()))
-                    }
-                    _ => None,
-                },
+                EngineEvent::MessageReceived(message) if message.author != me => {
+                    // A file attachment, or a custom-emoji image (#90) from the
+                    // channel's emoji set or a reaction. An emoji is fetched only if it
+                    // validates (an oversize or non-image ref is never pulled).
+                    let file = match &message.content {
+                        Content::File(file) => Some(file),
+                        Content::Emoji(change) => Some(&change.image)
+                            .filter(|image| validate_custom_emoji(&change.name, image).is_ok()),
+                        Content::Reaction(reaction) => reaction
+                            .emoji
+                            .custom()
+                            .filter(|(name, image)| validate_custom_emoji(name, image).is_ok())
+                            .map(|(_, image)| image),
+                        _ => None,
+                    };
+                    file.map(|file| (file.clone(), message.author.clone()))
+                }
                 _ => None,
             })
             .collect();

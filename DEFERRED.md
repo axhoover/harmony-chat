@@ -155,12 +155,17 @@ tooltip) hang under each message, and clicking a chip toggles your own reaction.
 M2's pure `filter_emoji_candidates` (as a click-only popover). `EmojiRef` is the abstraction reactions key
 off, ready for a custom-emoji append (item 90).
 
-90. **Custom (uploaded) emoji are not built — `EmojiRef::Custom` is the append-ready slot.** Only
-    `EmojiRef::Unicode(String)` (the full glyph) exists; `EmojiRef` is an APPEND-ONLY enum so a later
-    milestone adds `Custom { name: String, blob: FileRef }` (a content-addressed image on the existing
-    blob rail) WITHOUT a redesign — everything already keys off `EmojiRef`, not a raw `String`. The app's
-    chip/fold path already skips a glyph-less ref (`EmojiRef::unicode()` → `None`), so a future Custom
-    reaction degrades cleanly until the upload + render path lands.
+90. **Custom (uploaded) emoji: SHIPPED as a channel-shared set.** A member adds an emoji from the react
+    picker (“＋ Add emoji”; the file name becomes `:name:`); it is a logged framed `Content::Emoji` and the
+    image a blob the others auto-fetch. It works in reactions (`EmojiRef::Custom`), in the react picker, in
+    the composer's `:` autocomplete, and as `:name:` in message text (display-only substitution). The
+    adder can remove it (× in the picker). STILL DEFERRED: (a) a RENAME UI (the name comes from the file
+    name); (b) LATE JOINERS see the set only as far as their history reaches (the set is folded from the
+    log, so it shares the late-joiner/expiry history gap; uses in reactions still render because they are
+    self-describing, but `:name:` in text stays literal); (c) no moderation beyond "only the adder removes"
+    (there are no channel roles); (d) a custom name equal to a built-in shortcode never replaces the
+    built-in in text; (e) an older peer DROPS a message carrying `EmojiRef::Custom` (nested variant on the
+    legacy rail) — accepted under the refresh rule, with `PROTOCOL_VERSION` bumped.
 91. **Reaction catch-up shares the lurker gap; a pre-M3 peer silently drops reactions.** Reactions ride
     store-and-forward like chat, so an offline peer replays them and reconstructs IDENTICAL counts —
     subject to the SAME lurker gap as chat (items 3 / 12). And a peer running a build older than M3 cannot

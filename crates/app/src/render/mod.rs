@@ -15,7 +15,7 @@ pub mod markdown;
 
 use dioxus::prelude::*;
 
-use markdown::{Align, Block, Inline, MentionTarget};
+use markdown::{Align, Block, CustomEmojiTarget, Inline, MentionTarget};
 
 /// Render a message body (plain wire text) as a typed markdown subtree.
 ///
@@ -23,10 +23,17 @@ use markdown::{Align, Block, Inline, MentionTarget};
 /// message; an empty vec (the common case — a plain `Content::Text`) skips the
 /// mention pass entirely. Resolving at render time means a rename desyncs the
 /// highlight but never the notification (the captured ids live on the wire).
+/// `emoji` are the channel custom emoji (#90) this text names and that can render
+/// now; empty skips that pass.
 #[component]
-pub fn Markdown(text: String, mentions: Vec<MentionTarget>) -> Element {
+pub fn Markdown(
+    text: String,
+    mentions: Vec<MentionTarget>,
+    emoji: Vec<CustomEmojiTarget>,
+) -> Element {
     let mut blocks = markdown::render(&text);
     markdown::apply_mentions(&mut blocks, &mentions);
+    markdown::apply_custom_emoji(&mut blocks, &emoji);
     rsx! {
         div { class: "msg-text md",
             { render_blocks(&blocks) }
@@ -185,6 +192,10 @@ fn render_inline(inline: &Inline) -> Element {
     match inline {
         Inline::Text(s) => rsx! { "{s}" },
         Inline::Emoji(s) => rsx! { span { class: "md-emoji", "{s}" } },
+        // A channel custom emoji (#90): the image, with `:name:` as its alt + tooltip.
+        Inline::CustomEmoji { name, src } => rsx! {
+            img { class: "md-custom-emoji", src: "{src}", alt: ":{name}:", title: ":{name}:" }
+        },
         Inline::Code(s) => rsx! { code { class: "md-code", "{s}" } },
         Inline::Strong(children) => rsx! { strong { { render_inlines(children) } } },
         Inline::Emphasis(children) => rsx! { em { { render_inlines(children) } } },

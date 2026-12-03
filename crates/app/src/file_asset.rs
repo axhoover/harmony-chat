@@ -344,7 +344,7 @@ fn decode_mime(seg: &str) -> Option<String> {
 }
 
 /// Lower-hex of a 32-byte blob hash (64 chars). Inverse of [`hash_from_hex`].
-fn hash_to_hex(hash: &[u8; 32]) -> String {
+pub(crate) fn hash_to_hex(hash: &[u8; 32]) -> String {
     let mut s = String::with_capacity(64);
     for b in hash {
         s.push_str(&format!("{b:02x}"));

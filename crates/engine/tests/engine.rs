@@ -3099,6 +3099,120 @@ fn on_file_fetch_failed_surfaces_file_unavailable() {
     )));
 }
 
+/// The first `MessageReceived` event's whole message.
+fn received_message(step: &EngineStep) -> Option<Message> {
+    step.events.iter().find_map(|e| match e {
+        EngineEvent::MessageReceived(m) => Some(m.clone()),
+        _ => None,
+    })
+}
+
+fn emoji_image(tag: u8) -> FileRef {
+    FileRef {
+        hash: [tag; 32],
+        size: 4_096,
+        name: format!("{tag}.png"),
+        mime: "image/png".to_string(),
+    }
+}
+
+/// #90: a custom-emoji add reaches the other member as a logged `Content::Emoji`, and
+/// a reaction with a custom emoji round-trips; both keep their images in the blob GC
+/// keep-set on the receiver.
+#[test]
+fn custom_emoji_add_and_reaction_reach_the_peer_and_protect_the_image() {
+    let ch = channel();
+    let mut a = node("alice");
+    let mut b = node("bob");
+    found_and_add(&mut a, &mut b, &ch, 1_000);
+
+    let added = a
+        .engine
+        .send_custom_emoji(&ch, "parrot", emoji_image(1), ReactionOp::Add, 2_000)
+        .expect("send emoji");
+    let got = deliver_all(&added, &mut b, &a.id, 2_000);
+    let change = received_message(&got).expect("B receives the emoji change");
+    assert!(matches!(
+        &change.content,
+        Content::Emoji(c) if c.name == "parrot" && c.image == emoji_image(1) && c.op == ReactionOp::Add
+    ));
+    assert_eq!(change.lifetime_ms, None, "the emoji set never auto-deletes");
+
+    let text = a.engine.send_text(&ch, "hi :parrot:", 3_000).expect("text");
+    let got = deliver_all(&text, &mut b, &a.id, 3_000);
+    let target = received_message(&got).expect("B gets the text").id;
+    let react = b
+        .engine
+        .send_reaction(
+            &ch,
+            target,
+            EmojiRef::Custom {
+                name: "parrot".to_string(),
+                image: emoji_image(2),
+            },
+            ReactionOp::Add,
+            4_000,
+        )
+        .expect("react");
+    let got = deliver_all(&react, &mut a, &b.id, 4_000);
+    assert!(matches!(
+        received_message(&got).map(|m| m.content),
+        Some(Content::Reaction(r)) if r.emoji.custom().map(|(_, i)| i.hash) == Some([2; 32])
+    ));
+
+    let keep = b.engine.referenced_blob_hashes();
+    assert!(
+        keep.contains(&[1; 32]),
+        "the channel emoji image is protected"
+    );
+    assert!(
+        keep.contains(&[2; 32]),
+        "a reaction's custom image is protected"
+    );
+}
+
+/// #90: an invalid custom emoji is refused before anything is sent: a bad name, a
+/// non-image, or an oversize image, both as a set change and as a reaction.
+#[test]
+fn invalid_custom_emoji_is_refused_before_sending() {
+    let ch = channel();
+    let mut a = node("alice");
+    let mut b = node("bob");
+    found_and_add(&mut a, &mut b, &ch, 1_000);
+    let before = a.engine.history(&ch).expect("history").len();
+
+    let mut big = emoji_image(1);
+    big.size = harmony_core_types::MAX_CUSTOM_EMOJI_BYTES + 1;
+    let mut pdf = emoji_image(1);
+    pdf.mime = "application/pdf".to_string();
+    for (name, image) in [("Bad Name", emoji_image(1)), ("big", big), ("pdf", pdf)] {
+        let err = a
+            .engine
+            .send_custom_emoji(&ch, name, image.clone(), ReactionOp::Add, 2_000)
+            .expect_err("invalid emoji");
+        assert!(matches!(err, EngineError::CustomEmoji(_)), "{err:?}");
+        let err = a
+            .engine
+            .send_reaction(
+                &ch,
+                MessageId([1; 32]),
+                EmojiRef::Custom {
+                    name: name.to_string(),
+                    image,
+                },
+                ReactionOp::Add,
+                2_000,
+            )
+            .expect_err("invalid custom reaction");
+        assert!(matches!(err, EngineError::CustomEmoji(_)), "{err:?}");
+    }
+    assert_eq!(
+        a.engine.history(&ch).expect("history").len(),
+        before,
+        "nothing was logged"
+    );
+}
+
 /// The blob GC keep-set tracks file hashes (from live messages) + avatar hashes
 /// (from profiles), and an expired file's hash drops out once it is swept — so its
 /// bytes become reclaimable while avatars and live files stay protected.

@@ -2,8 +2,8 @@
 //! key-exchange artifacts, effect lanes, and error type it carries.
 
 use harmony_core_types::{
-    AvatarRef, ChannelId, FileRef, IdentityId, Message, MessageId, PresenceState, ProfileRecord,
-    StatusError,
+    AvatarRef, ChannelId, CustomEmojiError, FileRef, IdentityId, Message, MessageId, PresenceState,
+    ProfileRecord, StatusError,
 };
 use harmony_crypto::CryptoError;
 use harmony_media_core::{MediaCoreError, OutboundMedia, TrackId};
@@ -411,6 +411,8 @@ pub enum EngineError {
     Serialization(String),
     #[error("invalid custom status: {0}")]
     Status(#[from] StatusError),
+    #[error("invalid custom emoji: {0}")]
+    CustomEmoji(#[from] CustomEmojiError),
     #[error(
         "message content is too large to broadcast inline: {len} bytes exceeds the \
          {max}-byte gossip-frame cap; send it as a file attachment instead (#7)"

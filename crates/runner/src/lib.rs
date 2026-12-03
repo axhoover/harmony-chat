@@ -93,8 +93,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use harmony_core_types::{
-    AvatarMime, ChannelId, EmojiRef, IdentityId, Message, MessageId, PresenceState, ProfileRecord,
-    ReactionOp, AVATAR_TARGET_DIM, MAX_AVATAR_BYTES,
+    AvatarMime, ChannelId, EmojiRef, FileRef, IdentityId, Message, MessageId, PresenceState,
+    ProfileRecord, ReactionOp, AVATAR_TARGET_DIM, MAX_AVATAR_BYTES,
 };
 use harmony_engine::{Engine, EngineEvent, PeerHint, TrackId};
 use harmony_store::{
@@ -758,6 +758,24 @@ pub(crate) enum Command {
         op: ReactionOp,
         reply: oneshot::Sender<Result<(), RunnerError>>,
     },
+    /// Upload `file` as a custom emoji called `name` and add it to `channel`'s shared
+    /// emoji set (DEFERRED.md #90): validate, serve the image from our blob store,
+    /// then send the [`Content::Emoji`] add.
+    AddCustomEmoji {
+        channel: ChannelId,
+        name: String,
+        file: RawFile,
+        reply: oneshot::Sender<Result<(), RunnerError>>,
+    },
+    /// Remove the custom emoji `name` (whose image is `image`) from `channel`'s shared
+    /// set (DEFERRED.md #90). Only the member who added it can remove it; receivers
+    /// ignore anyone else's remove.
+    RemoveCustomEmoji {
+        channel: ChannelId,
+        name: String,
+        image: FileRef,
+        reply: oneshot::Sender<Result<(), RunnerError>>,
+    },
     /// Send a reply: the body `text` (with optional captured @-mentions) quoting the
     /// `reply_to` target message (a [`Content::Reply`]). Mirrors `SendMention`; rides
     /// the FRAMED cross-version path so an older peer placeholders it (Compat-M2). The
@@ -1175,6 +1193,43 @@ impl RunnerHandle {
             target,
             emoji,
             op,
+            reply,
+        })
+        .await?
+    }
+
+    /// Upload `file` (PNG/GIF/WebP/JPEG, at most
+    /// [`MAX_CUSTOM_EMOJI_BYTES`](harmony_core_types::MAX_CUSTOM_EMOJI_BYTES)) as the
+    /// custom emoji `:name:` in `channel`'s shared set (DEFERRED.md #90). The image is
+    /// served from our blob store and fetched on demand by the other members; only its
+    /// [`FileRef`] travels. An invalid name or image is a typed error and sends nothing.
+    pub async fn add_custom_emoji(
+        &self,
+        channel: ChannelId,
+        name: String,
+        file: RawFile,
+    ) -> Result<(), RunnerError> {
+        self.request(|reply| Command::AddCustomEmoji {
+            channel,
+            name,
+            file,
+            reply,
+        })
+        .await?
+    }
+
+    /// Remove the custom emoji `:name:` (image `image`) from `channel`'s shared set
+    /// (DEFERRED.md #90). Takes effect only if we are the member who added it.
+    pub async fn remove_custom_emoji(
+        &self,
+        channel: ChannelId,
+        name: String,
+        image: FileRef,
+    ) -> Result<(), RunnerError> {
+        self.request(|reply| Command::RemoveCustomEmoji {
+            channel,
+            name,
+            image,
             reply,
         })
         .await?

@@ -4,9 +4,10 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use harmony_core_types::{
-    validate_status_custom, AppPayload, AvatarRef, CallEvent, ChannelId, Content, EmojiRef,
-    FileRef, IdentityId, Message, MessageId, PresenceBeat, PresenceState, ProfileRecord, Reaction,
-    ReactionOp, SendTime, StatusBeat, VersionBeat, MAX_MESSAGE_CONTENT_BYTES,
+    validate_custom_emoji, validate_status_custom, AppPayload, AvatarRef, CallEvent, ChannelId,
+    Content, EmojiChange, EmojiRef, FileRef, IdentityId, Message, MessageId, PresenceBeat,
+    PresenceState, ProfileRecord, Reaction, ReactionOp, SendTime, StatusBeat, VersionBeat,
+    MAX_MESSAGE_CONTENT_BYTES,
 };
 use harmony_crypto::{
     frame_meta, identity_in_key_package, signer_from_identity, ChannelGroup, CryptoError, Incoming,
@@ -99,10 +100,12 @@ const RECENT_MESSAGE_MS: u64 = 5 * 60_000;
 /// SKIPPABLE manual-status kind `KIND_STATUS`=5 was added (presence-status milestone),
 /// then 4 when channel gossip topics became keyed by a per-channel random topic key
 /// carried with the Welcome (DEFERRED.md #105) — a deliberate compat break: a v3 peer
-/// derives a different topic and cannot decode the keyed Welcome.
+/// derives a different topic and cannot decode the keyed Welcome — then 5 for custom
+/// emoji (DEFERRED.md #90): the framed `CONTENT_KIND_EMOJI` content kind and the nested
+/// `EmojiRef::Custom` reaction variant (which an older peer drops, by the refresh rule).
 /// It is the monotonic skew signal, NOT the `MessageId` scheme (which stays
 /// content-addressed and unchanged across versions).
-pub const PROTOCOL_VERSION: u32 = 4;
+pub const PROTOCOL_VERSION: u32 = 5;
 
 /// Bounded trust on a peer's ADVERTISED protocol version (mirrors
 /// [`EPOCH_BEHIND_LOOKAHEAD`]). A `VersionBeat` is self-asserted by the (authenticated)
@@ -1010,8 +1013,21 @@ where
         for channel in self.active_channels() {
             if let Ok(history) = self.store.history(&channel) {
                 for message in history {
-                    if let Content::File(file) = message.content {
-                        keep.insert(file.hash);
+                    match message.content {
+                        Content::File(file) => {
+                            keep.insert(file.hash);
+                        }
+                        // Custom-emoji images (#90), from the channel's emoji set and
+                        // from reactions that carry one.
+                        Content::Emoji(change) => {
+                            keep.insert(change.image.hash);
+                        }
+                        Content::Reaction(reaction) => {
+                            if let Some((_, image)) = reaction.emoji.custom() {
+                                keep.insert(image.hash);
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -1373,9 +1389,41 @@ where
         op: ReactionOp,
         now_ms: u64,
     ) -> Result<EngineStep, EngineError> {
+        // A custom emoji must be valid before anything is ticked or sent (#90); every
+        // receiver re-validates before fetching or showing it.
+        if let Some((name, image)) = emoji.custom() {
+            validate_custom_emoji(name, image)?;
+        }
         self.send_content(
             channel,
             Content::Reaction(Reaction { target, emoji, op }),
+            None,
+            now_ms,
+        )
+    }
+
+    /// Add a custom emoji to, or remove it from, `channel`'s shared emoji set
+    /// (DEFERRED.md #90) by sending a logged [`Content::Emoji`]. The image must already
+    /// be served from our blob store (the runner does that); only its [`FileRef`]
+    /// travels. Validated with [`validate_custom_emoji`] before anything is ticked or
+    /// sent. Never auto-deletes (`lifetime_ms` is `None`): the set must outlive the
+    /// chat around it. The engine never folds the set; the app does, from the log.
+    pub fn send_custom_emoji(
+        &mut self,
+        channel: &ChannelId,
+        name: &str,
+        image: FileRef,
+        op: ReactionOp,
+        now_ms: u64,
+    ) -> Result<EngineStep, EngineError> {
+        validate_custom_emoji(name, &image)?;
+        self.send_content(
+            channel,
+            Content::Emoji(EmojiChange {
+                name: name.to_string(),
+                image,
+                op,
+            }),
             None,
             now_ms,
         )
@@ -3866,6 +3914,9 @@ struct WireMessage {
 /// path. A [`Content::Reply`] is the new top-level variant that rides it, so a
 /// pre-Reply peer placeholders the message instead of dropping it.
 const CONTENT_KIND_REPLY: u32 = 0;
+/// A [`Content::Emoji`] custom-emoji set change (DEFERRED.md #90); the framed body is
+/// `postcard(EmojiChange)`.
+const CONTENT_KIND_EMOJI: u32 = 1;
 
 /// The framed body of a [`Content::Reply`] carried under [`CONTENT_KIND_REPLY`]: the
 /// reply's target id, the body text, and the captured @-mention ids. This is the
@@ -3962,6 +4013,19 @@ fn encode_chat_body(message: &Message) -> Result<(u32, Vec<u8>), EngineError> {
                 lifetime_ms: message.lifetime_ms,
                 content_kind: CONTENT_KIND_REPLY,
                 content_body,
+            };
+            Ok((KIND_CHAT_EXT, postcard_body(&wire)?))
+        }
+        // A custom-emoji set change rides the framed path too (#90).
+        Content::Emoji(change) => {
+            let wire = WireMessage {
+                id: message.id.clone(),
+                channel: message.channel.clone(),
+                author: message.author.clone(),
+                time: message.time,
+                lifetime_ms: message.lifetime_ms,
+                content_kind: CONTENT_KIND_EMOJI,
+                content_body: postcard_body(change)?,
             };
             Ok((KIND_CHAT_EXT, postcard_body(&wire)?))
         }
@@ -4067,6 +4131,14 @@ fn decode_framed_content(content_kind: u32, content_body: Vec<u8>) -> Content {
                 text: reply.text,
                 mentions: reply.mentions,
             },
+            Err(_) => Content::Unknown {
+                kind: content_kind,
+                raw: content_body,
+            },
+        },
+        // A custom-emoji set change (#90); an undecodable body is a placeholder too.
+        CONTENT_KIND_EMOJI => match decode_body::<EmojiChange>(&content_body) {
+            Ok(change) => Content::Emoji(change),
             Err(_) => Content::Unknown {
                 kind: content_kind,
                 raw: content_body,
@@ -4456,6 +4528,42 @@ mod payload_codec_tests {
                     }
                     other => panic!("expected Reply, got {other:?}"),
                 }
+            }
+            other => panic!("expected Some(Chat), got {other:?}"),
+        }
+    }
+
+    /// #90: a custom-emoji set change rides the framed `KIND_CHAT_EXT` path under
+    /// `CONTENT_KIND_EMOJI` and round-trips with its header intact.
+    #[test]
+    fn emoji_change_rides_framed_kind_chat_ext_and_round_trips() {
+        let change = EmojiChange {
+            name: "party_parrot".to_string(),
+            image: FileRef {
+                hash: [7u8; 32],
+                size: 2_048,
+                name: "party_parrot.gif".to_string(),
+                mime: "image/gif".to_string(),
+            },
+            op: ReactionOp::Add,
+        };
+        let message = Message {
+            content: Content::Emoji(change.clone()),
+            ..sample_message()
+        };
+        let bytes = encode_payload(&AppPayload::Chat(message.clone())).expect("encode");
+        let envelope: AppEnvelope = postcard::from_bytes(&bytes[1..]).expect("envelope");
+        assert_eq!(envelope.kind, KIND_CHAT_EXT);
+        let wire: WireMessage = postcard::from_bytes(&envelope.body).expect("wire message");
+        assert_eq!(wire.content_kind, CONTENT_KIND_EMOJI);
+        match decode_payload(&bytes).expect("decode") {
+            Some(AppPayload::Chat(m)) => {
+                assert_eq!(m.id, message.id);
+                assert!(
+                    matches!(&m.content, Content::Emoji(c) if *c == change),
+                    "{:?}",
+                    m.content
+                );
             }
             other => panic!("expected Some(Chat), got {other:?}"),
         }

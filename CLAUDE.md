@@ -243,7 +243,7 @@ that still binds new work:
 - **`Content` variant indices are FROZEN** — each postcard discriminant is part of the
   content-addressed `MessageId` and of stored rows, so APPEND new variants only, never
   reorder/renumber (`Text`=0 / `File`=1 / `Call`=2 / `Mention`=3 / `Reaction`=4 /
-  `Unknown`=5 / `Reply`=6). The messaging-UX milestones extend `Content` this way
+  `Unknown`=5 / `Reply`=6 / `Emoji`=7). The messaging-UX milestones extend `Content` this way
   (structured @-mentions shipped via `Content::Mention { text, mentions: Vec<IdentityId> }`,
   captured exactly at compose time; the receive path is unchanged because it rides
   `AppPayload::Chat(Message)` like any chat — see DEFERRED.md for the trailing-token /
@@ -340,8 +340,19 @@ that still binds new work:
   Add inserts the reactor, Remove removes; last op per key wins" and converges with NO
   conflict resolution / version field / LWW. Everything reaction (fold, counts, chips,
   toggle, picker) is APP-SIDE. `EmojiRef` is the ABSTRACTION reactions key off (not a raw
-  `String`): an append-only enum that is `Unicode(String)` today and gains
-  `Custom { name, blob: FileRef }` in a later custom-emoji milestone WITHOUT a redesign.
+  `String`): an append-only enum, `Unicode(String)`=0 / `Custom { name, image: FileRef }`=1.
+- **Custom emoji are a channel-SHARED set, folded APP-SIDE (#90).** Any member adds one with a logged
+  `Content::Emoji(EmojiChange { name, image: FileRef, op })` (=7) on the FRAMED path
+  (`CONTENT_KIND_EMOJI`=1), sent with NO lifetime; the image is a blob served by the adder and
+  auto-fetched by the others (`auto_fetch_files`), never inline. The app folds the ordered log
+  (`custom_emoji::fold_custom_emoji`): the FIRST `Add` of a name in log order wins, and only that
+  owner's `Remove` (same image) frees it. Uses are SELF-DESCRIBING: a reaction carries
+  `EmojiRef::Custom { name, image }`, so it renders without the set; message text stays plain
+  `:name:` and the DISPLAY-ONLY `render::markdown::apply_custom_emoji` pass swaps in the image for
+  names in the set whose image is held (never in code; built-in shortcodes win). EVERY side runs
+  `validate_custom_emoji` (`[a-z0-9_]{2,32}`, PNG/GIF/WebP/JPEG, ≤ 256 KiB): the engine before
+  sending, the runner before serving/fetching, the app before showing. Images are kept by the blob GC
+  via `referenced_blob_hashes`.
 - **The composer autocomplete is ONE shared two-trigger menu** (app-only, `crates/app`).
   `@` lists members and `:` lists emoji shortcodes through the SAME `AcItem` rows + keyboard
   nav + open/close; only the candidate SOURCE and the INSERTION differ (a member inserts

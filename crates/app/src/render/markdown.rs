@@ -65,6 +65,11 @@ pub enum Inline {
     /// resolve pass degrades it to plain `[^name]` text — so a rendered `FootnoteRef`
     /// always points at a real definition.
     FootnoteRef { number: usize, name: String },
+    /// A channel CUSTOM emoji (DEFERRED.md #90), produced by the
+    /// [`apply_custom_emoji`] post-pass from a literal `:name:` in a text run. `src`
+    /// is the image URL the caller resolved (the local `harmony-file` path); the view
+    /// renders an `<img>` with `:name:` as its alt/title.
+    CustomEmoji { name: String, src: String },
 }
 
 /// Per-column text alignment for a [`Block::Table`]. A view-local mirror of
@@ -87,6 +92,15 @@ pub enum Align {
 pub struct MentionTarget {
     pub name: String,
     pub is_me: bool,
+}
+
+/// A channel custom emoji the [`apply_custom_emoji`] pass may substitute for a
+/// literal `:name:` (DEFERRED.md #90). The caller lists only emoji it can render now
+/// (image held locally), with `src` already resolved.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CustomEmojiTarget {
+    pub name: String,
+    pub src: String,
 }
 
 /// A block (line-or-more) render node.
@@ -1007,6 +1021,122 @@ fn longest_mention_at<'a>(
     best.map(|(t, _)| t)
 }
 
+// ----------------------------------------------------------------------------
+// Custom-emoji post-pass (`:name:` → a channel's uploaded emoji, #90)
+// ----------------------------------------------------------------------------
+
+/// Apply the custom-emoji pass across a whole block tree IN PLACE: every
+/// [`Inline::Text`] run is re-split on `:name:` tokens naming one of `targets` (see
+/// [`split_custom_emoji`]). Like [`apply_mentions`] it never touches code (inline or
+/// block), which stays verbatim. Built-in shortcodes were already substituted by the
+/// text-run scan, so a custom emoji that reuses a built-in name never replaces it. A
+/// no-op when `targets` is empty.
+pub fn apply_custom_emoji(blocks: &mut [Block], targets: &[CustomEmojiTarget]) {
+    if targets.is_empty() {
+        return;
+    }
+    for block in blocks {
+        apply_custom_emoji_block(block, targets);
+    }
+}
+
+fn apply_custom_emoji_block(block: &mut Block, targets: &[CustomEmojiTarget]) {
+    match block {
+        Block::Paragraph(inlines) | Block::Heading(inlines) => {
+            apply_custom_emoji_inlines(inlines, targets)
+        }
+        Block::CodeBlock { .. } => {}
+        Block::BlockQuote(inner) => apply_custom_emoji(inner, targets),
+        Block::List { items, .. } => {
+            for item in items {
+                apply_custom_emoji(item, targets);
+            }
+        }
+        Block::Table { head, rows, .. } => {
+            for cell in head {
+                apply_custom_emoji_inlines(cell, targets);
+            }
+            for row in rows {
+                for cell in row {
+                    apply_custom_emoji_inlines(cell, targets);
+                }
+            }
+        }
+        Block::FootnoteDefs(defs) => {
+            for def in defs {
+                apply_custom_emoji(&mut def.blocks, targets);
+            }
+        }
+    }
+}
+
+fn apply_custom_emoji_inlines(inlines: &mut Vec<Inline>, targets: &[CustomEmojiTarget]) {
+    let mut out: Vec<Inline> = Vec::with_capacity(inlines.len());
+    for inline in std::mem::take(inlines) {
+        match inline {
+            Inline::Text(t) => out.extend(split_custom_emoji(&t, targets)),
+            Inline::Strong(mut c) => {
+                apply_custom_emoji_inlines(&mut c, targets);
+                out.push(Inline::Strong(c));
+            }
+            Inline::Emphasis(mut c) => {
+                apply_custom_emoji_inlines(&mut c, targets);
+                out.push(Inline::Emphasis(c));
+            }
+            Inline::Strike(mut c) => {
+                apply_custom_emoji_inlines(&mut c, targets);
+                out.push(Inline::Strike(c));
+            }
+            Inline::Link { href, mut children } => {
+                apply_custom_emoji_inlines(&mut children, targets);
+                out.push(Inline::Link { href, children });
+            }
+            other => out.push(other),
+        }
+    }
+    *inlines = out;
+}
+
+/// Split one text run into [`Inline::Text`] and [`Inline::CustomEmoji`] nodes on
+/// `:name:` tokens whose `name` is one of `targets`. PURE and total. A token is a
+/// `:`, then one or more shortcode chars ([`is_shortcode_char`]), then `:`; a token
+/// naming no target stays literal text, and its closing `:` may open the next token
+/// (so `:a::b:` finds both). Returns a single `Text` when nothing matches.
+pub fn split_custom_emoji(text: &str, targets: &[CustomEmojiTarget]) -> Vec<Inline> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = Vec::new();
+    let mut literal = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == ':' {
+            let mut j = i + 1;
+            while j < chars.len() && is_shortcode_char(chars[j]) {
+                j += 1;
+            }
+            if j > i + 1 && j < chars.len() && chars[j] == ':' {
+                let name: String = chars[i + 1..j].iter().collect();
+                if let Some(target) = targets.iter().find(|t| t.name == name) {
+                    if !literal.is_empty() {
+                        out.push(Inline::Text(std::mem::take(&mut literal)));
+                    }
+                    out.push(Inline::CustomEmoji {
+                        name,
+                        src: target.src.clone(),
+                    });
+                    i = j + 1;
+                    continue;
+                }
+            }
+        }
+        literal.push(chars[i]);
+        i += 1;
+    }
+    if !literal.is_empty() || out.is_empty() {
+        out.push(Inline::Text(literal));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1748,7 +1878,66 @@ mod tests {
                 Inline::TaskMarker(checked) => out.push_str(if *checked { "[x] " } else { "[ ] " }),
                 Inline::FootnoteRef { number, .. } => out.push_str(&format!("[{number}]")),
                 Inline::SoftBreak | Inline::HardBreak => out.push(' '),
+                Inline::CustomEmoji { name, .. } => out.push_str(&format!(":{name}:")),
             }
         }
+    }
+
+    // (#90) custom emoji: a held channel emoji replaces its `:name:` in text, but
+    // never inside code, never an unknown name, and never a built-in shortcode.
+    fn party() -> Vec<CustomEmojiTarget> {
+        vec![CustomEmojiTarget {
+            name: "party_parrot".to_string(),
+            src: "/harmony-file/x/1/ab".to_string(),
+        }]
+    }
+
+    #[test]
+    fn custom_emoji_split_finds_known_tokens_only() {
+        let got = split_custom_emoji("hi :party_parrot: and :nope: ok", &party());
+        assert_eq!(
+            got,
+            vec![
+                Inline::Text("hi ".to_string()),
+                Inline::CustomEmoji {
+                    name: "party_parrot".to_string(),
+                    src: "/harmony-file/x/1/ab".to_string()
+                },
+                Inline::Text(" and :nope: ok".to_string()),
+            ]
+        );
+        // Adjacent tokens share no colon problem; an empty input stays one Text.
+        let twice = split_custom_emoji(":party_parrot::party_parrot:", &party());
+        assert_eq!(twice.len(), 2);
+        assert_eq!(
+            split_custom_emoji("", &party()),
+            vec![Inline::Text(String::new())]
+        );
+        assert_eq!(
+            split_custom_emoji("::", &party()),
+            vec![Inline::Text("::".to_string())]
+        );
+    }
+
+    #[test]
+    fn custom_emoji_pass_skips_code_and_builtins() {
+        let mut blocks = render("`:party_parrot:` and :party_parrot: and :rocket:");
+        apply_custom_emoji(&mut blocks, &party());
+        let Some(Block::Paragraph(inlines)) = blocks.first() else {
+            panic!("expected a paragraph, got {blocks:?}");
+        };
+        assert!(matches!(&inlines[0], Inline::Code(c) if c == ":party_parrot:"));
+        assert_eq!(
+            inlines
+                .iter()
+                .filter(|i| matches!(i, Inline::CustomEmoji { .. }))
+                .count(),
+            1,
+            "only the text-run token is substituted: {inlines:?}"
+        );
+        assert!(
+            inlines.iter().any(|i| matches!(i, Inline::Emoji(_))),
+            "the built-in :rocket: stays a unicode emoji: {inlines:?}"
+        );
     }
 }
