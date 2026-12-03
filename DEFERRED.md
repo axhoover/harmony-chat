@@ -882,16 +882,15 @@ classify as chat for unread + mentions and can themselves be reacted to.
      project doesn't have; (b) attaching RUNTIME LOGS (the app logs to stderr/`HARMONY_DATA_DIR`, not
      captured in-app — the user pastes them manually for now); (c) richer auto-context (recent feed/error
      state) without leaking message content; (d) a non-GitHub fallback for users without a GitHub account.
-101. **Media attestation handshake TIMEOUT shipped; a CONCURRENCY cap is deferred (attestation M1 residual).**
-     Each media (`MEDIA_ALPN`) attestation handshake is now bounded by `MEDIA_HANDSHAKE_TIMEOUT`
-     (`transport/src/protocols.rs`, 10 s prod) at both the inbound `MediaProtocol::accept` and the
-     outbound `connect_media` site — so a slow-loris peer that opens the control stream but stalls can no
-     longer park an accept task FOREVER (the security-sweep finding). RESIDUAL: there is no cap on the
-     NUMBER of concurrent not-yet-attested handshakes, so a sustained connection rate R holds ~R × timeout
-     concurrent accept tasks + their FDs on a public `NetMode::Internet` endpoint (each cheap and
-     self-reaping, but non-trivial at scale). Deferred fix: a bounded semaphore over in-flight unattested
-     handshakes and/or a tighter prod timeout. (The per-handshake timeout is the contained mitigation; the
-     count cap is the further hardening.)
+101. **DONE (media handshake timeout + concurrency cap).** Each media (`MEDIA_ALPN`) attestation handshake
+     is bounded by `MEDIA_HANDSHAKE_TIMEOUT` (`transport/src/protocols.rs`, 10 s prod) at both the inbound
+     `MediaProtocol::accept` and the outbound `connect_media` site, so a slow-loris peer cannot park a task
+     forever. The NUMBER of concurrent not-yet-attested INBOUND handshakes is now capped too:
+     `MediaProtocol` holds a semaphore of `MAX_CONCURRENT_MEDIA_HANDSHAKES` (32) permits, taken at the top
+     of `accept` and released once the peer is attested (or the handshake fails / times out). A connection
+     that arrives with every permit taken is closed AT ONCE with reason `media handshake capacity`, never
+     queued (a queued task is what the cap bounds). Residual: a sustained flood can still keep honest
+     handshakes out while it lasts (liveness, outside the threat model); there is no per-peer fairness.
 
 102. **SFrame per-epoch protector maps are not reclaimed (slow leak — sweep audit #4 Low-3).** The send
      counter map (`enc_ctr`) and receive anti-replay windows (`recv_windows`) in
