@@ -276,6 +276,25 @@ impl MessageLog for RedbStore {
         Ok(out)
     }
 
+    fn get(&self, channel: &ChannelId, message: &MessageId) -> Result<Option<Message>, StoreError> {
+        let txn = self.db.begin_read().map_err(backend)?;
+        let table = txn.open_table(MESSAGES).map_err(backend)?;
+        let (lo, hi) = channel_bounds(&channel.0);
+        // The key ends in the 32-byte id (see `message_key`), so match on the key
+        // and decode only the hit. Newest-first: lookups are almost always recent.
+        for entry in table
+            .range(lo.as_slice()..=hi.as_slice())
+            .map_err(backend)?
+            .rev()
+        {
+            let (key, value) = entry.map_err(backend)?;
+            if key.value().ends_with(&message.0) {
+                return decode_message(value.value()).map(Some);
+            }
+        }
+        Ok(None)
+    }
+
     fn remove(&mut self, channel: &ChannelId, message: &MessageId) -> Result<(), StoreError> {
         let txn = self.write_txn()?;
         // (MESSAGES key, this row's expiry-index key if it had a finite lifetime).
@@ -290,6 +309,10 @@ impl MessageLog for RedbStore {
                 .map_err(backend)?
             {
                 let (key, value) = entry.map_err(backend)?;
+                // The key ends in the id (see `get`): decode only the hit.
+                if !key.value().ends_with(&message.0) {
+                    continue;
+                }
                 let m = decode_message(value.value())?;
                 if m.id == *message {
                     let mkey = key.value().to_vec();

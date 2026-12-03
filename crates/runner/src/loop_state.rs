@@ -803,6 +803,9 @@ impl LoopState {
             Command::FileBytes { hash, reply } => {
                 let _ = reply.send(self.transport.read_blob(hash).await);
             }
+            Command::HasFile { hash, reply } => {
+                let _ = reply.send(self.transport.has_blob(hash).await);
+            }
             Command::AddMember {
                 channel,
                 key_package,
@@ -1838,11 +1841,7 @@ impl LoopState {
         channel: ChannelId,
         message: MessageId,
     ) -> Result<(), RunnerError> {
-        let author = engine
-            .history(&channel)?
-            .into_iter()
-            .find(|m| m.id == message)
-            .map(|m| m.author);
+        let author = engine.message(&channel, &message)?.map(|m| m.author);
         if let Some(author) = author {
             if let Some(peer) = self.resolve_provider(engine, &author) {
                 let step = engine.fetch_file_if_missing(&channel, &message, encode_peer(&peer))?;
@@ -2009,30 +2008,25 @@ impl LoopState {
     /// effects; the bytes rejoin via the internal channel and emit `FileAvailable`.
     fn auto_fetch_files<S: RunnerStore>(&mut self, engine: &mut Engine<S>, step: &EngineStep) {
         let me = engine.identity().clone();
-        let files: Vec<(ChannelId, MessageId, IdentityId)> = step
+        // The event carries the logged FileRef, so no log lookup is needed.
+        let files: Vec<(FileRef, IdentityId)> = step
             .events
             .iter()
             .filter_map(|event| match event {
                 EngineEvent::MessageReceived(message) => match &message.content {
-                    Content::File(_) if message.author != me => Some((
-                        message.channel.clone(),
-                        message.id.clone(),
-                        message.author.clone(),
-                    )),
+                    Content::File(file) if message.author != me => {
+                        Some((file.clone(), message.author.clone()))
+                    }
                     _ => None,
                 },
                 _ => None,
             })
             .collect();
-        for (channel, message, author) in files {
+        for (file, author) in files {
             if let Some(peer) = self.resolve_provider(engine, &author) {
-                match engine.fetch_file_if_missing(&channel, &message, encode_peer(&peer)) {
-                    Ok(step) => {
-                        for effect in step.file_io {
-                            self.dispatch_file_effect(effect);
-                        }
-                    }
-                    Err(e) => tracing::warn!(error = %e, "auto file fetch failed"),
+                let step = engine.fetch_file_ref_if_missing(file, encode_peer(&peer));
+                for effect in step.file_io {
+                    self.dispatch_file_effect(effect);
                 }
             }
         }

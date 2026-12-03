@@ -864,6 +864,54 @@ fn expiry_backfill_marker_prevents_rerun() {
     assert_eq!(reopened.history(&ch).expect("hist").len(), 1);
 }
 
+// === get: one message by id ===
+
+/// `get` returns exactly the row with that id (decoding only it), `None` for an
+/// absent id or the same id asked of another channel, on both backends — and the
+/// redb answer survives a reopen.
+#[test]
+fn get_finds_one_message_by_id_on_both_backends() {
+    let ch = channel();
+    let other = ChannelId("other".to_string());
+    let rows = vec![
+        msg(&ch, 1, 1, [1; 32]),
+        msg(&ch, 2, 2, [2; 32]),
+        msg(&ch, 1, 3, [3; 32]),
+        // Same logical time as a `ch` row but in another channel.
+        msg(&other, 1, 2, [9; 32]),
+    ];
+    // `Message` has no `PartialEq`; compare the identifying fields.
+    let key = |m: Option<Message>| m.map(|m| (m.channel.0, m.id.0, m.time.logical));
+    let want = |m: &Message| Some((m.channel.0.clone(), m.id.0, m.time.logical));
+    let check = |store: &dyn MessageLog| {
+        let get = |c: &ChannelId, id: u8| key(store.get(c, &MessageId([id; 32])).expect("get"));
+        assert_eq!(get(&ch, 2), want(&rows[1]));
+        assert_eq!(get(&ch, 3), want(&rows[2]));
+        assert_eq!(get(&ch, 1), want(&rows[0]));
+        assert_eq!(get(&ch, 7), None);
+        // An id that exists only in ANOTHER channel is not found here.
+        assert_eq!(get(&ch, 9), None);
+        assert_eq!(get(&other, 9), want(&rows[3]));
+    };
+
+    let mut mem = MemoryStore::new();
+    for m in &rows {
+        mem.append(m.clone()).expect("append");
+    }
+    check(&mem);
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("store.redb");
+    {
+        let mut store = RedbStore::open(&path).expect("open");
+        for m in &rows {
+            store.append(m.clone()).expect("append");
+        }
+        check(&store);
+    }
+    check(&RedbStore::open(&path).expect("reopen"));
+}
+
 // === WriteBatch: one durable sync per batch ===
 
 /// Outside a batch every trait write is its own durable commit; inside one, the

@@ -44,6 +44,8 @@ pub(crate) fn select_channel(mut ui: Ui, channel: ChannelId) {
         .map(|msgs| msgs.iter().map(|m| m.time.logical).max().unwrap_or(0))
         .unwrap_or(0);
     mark_read(ui, &channel, high);
+    // A freshly opened channel renders only its newest page again.
+    ui.feed_window.set(crate::FEED_WINDOW_MESSAGES);
     ui.selected.set(Some(channel));
     ui.show_settings.set(false);
 }
@@ -340,9 +342,6 @@ pub(crate) async fn refresh_members(mut ui: Ui, handle: &RunnerHandle, channel: 
     }
 }
 
-/// Load a file's bytes from the runner into the UI's `file_bytes` map (best
-/// effort) so the attachment renders, and clear any in-flight fetch flag. `None`
-/// (not held locally) leaves the placeholder/download affordance in place.
 /// Show a transient notice toast and auto-dismiss it after a few seconds (it is
 /// also closeable). A later notice replaces this one; the timer only clears the
 /// message it set, so it never wipes a newer toast early.
@@ -356,11 +355,16 @@ pub(crate) fn show_notice(mut ui: Ui, message: String) {
     });
 }
 
-pub(crate) async fn load_file_bytes(mut ui: Ui, handle: &RunnerHandle, hash: [u8; 32]) {
-    if let Ok(Some(bytes)) = handle.file_bytes(hash).await {
-        ui.file_bytes.write().insert(hash, bytes);
+/// Record that a file's blob is held locally (best effort) so its attachment renders,
+/// and clear any in-flight fetch flag. Asks the runner with `has_file`, a metadata
+/// lookup: the app never loads file BYTES (the `harmony-file` protocol and the
+/// streamed Save… read them from disk on demand). Not held leaves the
+/// placeholder/download affordance in place.
+pub(crate) async fn mark_file_if_held(mut ui: Ui, handle: &RunnerHandle, hash: [u8; 32]) {
+    if let Ok(true) = handle.has_file(hash).await {
+        ui.files_held.write().insert(hash);
     }
-    // Clear any in-flight/failed state now that we (may) hold the bytes.
+    // Clear any in-flight/failed state now that we (may) hold the blob.
     ui.file_state.write().remove(&hash);
 }
 

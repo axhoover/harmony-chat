@@ -3025,6 +3025,30 @@ fn file_fetch_lifecycle() {
         .iter()
         .any(|e| matches!(e, FileEffect::FetchFile { file, .. } if file.hash == hash)));
 
+    // The ref-based variant (what the runner uses for a live-received file, with no
+    // log lookup) agrees.
+    let by_ref = b.engine.fetch_file_ref_if_missing(
+        b.engine
+            .message(&ch, &msg)
+            .expect("lookup")
+            .and_then(|m| match m.content {
+                Content::File(f) => Some(f),
+                _ => None,
+            })
+            .expect("logged file message"),
+        hint.clone(),
+    );
+    assert!(by_ref
+        .file_io
+        .iter()
+        .any(|e| matches!(e, FileEffect::FetchFile { file, .. } if file.hash == hash)));
+    // An unknown id is a no-op.
+    let none = b
+        .engine
+        .fetch_file_if_missing(&ch, &MessageId([0xee; 32]), hint.clone())
+        .expect("unknown id");
+    assert!(none.file_io.is_empty());
+
     // The bytes arrive and verify -> FileAvailable.
     let s2 = b.engine.on_file_fetched(hash, &bytes);
     assert!(s2
@@ -3038,6 +3062,19 @@ fn file_fetch_lifecycle() {
         .fetch_file_if_missing(&ch, &msg, hint)
         .expect("fetch-if-missing again");
     assert!(s3.file_io.is_empty());
+    assert!(b
+        .engine
+        .fetch_file_ref_if_missing(
+            FileRef {
+                hash,
+                size: bytes.len() as u64,
+                name: "doc.bin".to_string(),
+                mime: String::new(),
+            },
+            PeerHint(vec![1]),
+        )
+        .file_io
+        .is_empty());
 
     // The sender already holds its own file: it never emits a fetch for it.
     let a_msg = first_file_id(&a, &ch);

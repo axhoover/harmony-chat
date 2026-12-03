@@ -453,7 +453,9 @@ MUST preserve:
   capped per `206` to a 4 MiB window, so a large `<video>` seeks without buffering the whole file
   (#24); avatars render from the SAME `harmony-file` path keyed by their hash (the runner's
   `AvatarImage` is a ref, not bytes), so one person's avatar is loaded + decoded ONCE however many
-  times it appears; other file types still render as self-contained `data:` URIs. The native **Save…**
+  times it appears; other file types show a card whose **Save…** streams them to disk. The app holds
+  only a SET of held hashes (`ui.files_held`, filled via the runner's metadata-only `has_file`), never
+  file bytes, so a received file never costs its size in app memory. The native **Save…**
   path streams the SAME way — `save_file_to_disk` reads the blob in `SAVE_CHUNK_BYTES` (4 MiB) steps
   (`read_blob_range` → incremental `write_all`), never buffering the whole file (#24). Any path that
   puts avatar/file bytes on the propagation path (gossip, store-and-forward, a record) is a bug.
