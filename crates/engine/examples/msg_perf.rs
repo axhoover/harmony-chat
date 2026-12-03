@@ -14,9 +14,18 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use harmony_core_types::{ChannelId, IdentityId};
-use harmony_engine::{Engine, EngineConfig, EngineStep, KeyExchange};
+use harmony_engine::{Engine, EngineConfig, EngineStep, KeyExchange, RelayInstance};
 use harmony_identity::Keystore;
 use harmony_store::{GroupStateStore, RedbStore};
+
+/// A [`RelayInstance`] unique within this process, standing in for the host's
+/// fresh-from-the-CSPRNG instance per [`Engine::new`].
+fn relay_instance() -> RelayInstance {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let mut bytes = [0u8; 16];
+    bytes[..8].copy_from_slice(&NEXT.fetch_add(1, Ordering::Relaxed).to_be_bytes());
+    RelayInstance(bytes)
+}
 
 fn config() -> EngineConfig {
     EngineConfig {
@@ -43,7 +52,7 @@ fn node(name: &str) -> Node {
     let id = ks.identity();
     let store = RedbStore::open(dir.path().join("db.redb")).expect("store");
     let commits = store.durable_commit_counter();
-    let engine = Engine::new(ks, store, config()).expect("engine");
+    let engine = Engine::new(ks, store, config(), relay_instance()).expect("engine");
     Node {
         engine,
         id,
@@ -162,7 +171,7 @@ fn main() {
     let t = Instant::now();
     let store = RedbStore::open(dir.path().join("db.redb")).unwrap();
     let blob = store.load_state(&ch).unwrap().len();
-    let engine = Engine::new(ks, store, config()).unwrap();
+    let engine = Engine::new(ks, store, config(), relay_instance()).unwrap();
     let revive = t.elapsed();
     println!(
         "keystore unlock                         {:>8.3}ms",

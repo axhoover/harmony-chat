@@ -86,9 +86,26 @@ pub(crate) const TOPIC_DOMAIN: &[u8] = b"harmony-channel-topic:v2\0";
 /// disjoint from gossip's. Transport stays opaque — it never interprets the blob.
 pub(crate) const DIRECT_ALPN: &[u8] = b"harmony/direct/0";
 
-/// Upper bound on a single direct payload (a KeyPackage / Welcome is a few KB).
-/// Caps `read_to_end` so a peer cannot make us buffer unboundedly.
-pub(crate) const MAX_DIRECT_BYTES: usize = 1024 * 1024;
+/// Upper bound on a single direct payload (a KeyPackage / Welcome is a few KB; a
+/// catch-up batch is byte-bounded well under this, see the engine's
+/// `catch_up_direct_budget`). Caps `read_to_end` so a peer cannot make us buffer
+/// unboundedly; a larger payload is never delivered.
+pub const MAX_DIRECT_BYTES: usize = 1024 * 1024;
+
+/// iroh-gossip's per-message cap. We do not override it
+/// (`Gossip::builder().max_message_size`), so it is the library default; it
+/// counts the whole encoded protocol message, of which our payload is one field.
+pub const GOSSIP_MAX_MESSAGE_BYTES: usize = iroh_gossip::proto::DEFAULT_MAX_MESSAGE_SIZE;
+
+/// The largest broadcast payload we rely on fitting [`GOSSIP_MAX_MESSAGE_BYTES`].
+/// iroh-gossip spends some of that cap on its own framing (message id, enum tags,
+/// length prefix, delivery scope) and rejects an encoding `>=` the cap; against
+/// the pinned `iroh-gossip =0.101.0` the largest payload that crosses the overlay
+/// is 4057 bytes (measured over loopback). 128 bytes below the cap keeps ~90
+/// bytes of headroom for framing changes in a future iroh-gossip;
+/// `broadcast_of_the_max_payload_is_delivered` checks this bound against the
+/// real library.
+pub const MAX_GOSSIP_PAYLOAD_BYTES: usize = GOSSIP_MAX_MESSAGE_BYTES - 128;
 
 /// Single ack byte the receiver writes back so the sender knows its payload
 /// reached the inbox before the connection is torn down (prevents truncation).

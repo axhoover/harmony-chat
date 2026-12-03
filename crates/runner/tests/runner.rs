@@ -20,8 +20,8 @@ use harmony_engine::{Engine, EngineConfig, EngineEvent};
 use harmony_identity::Keystore;
 use harmony_media_io::{frames_rms, AudioSink, AudioSource, ToneSource};
 use harmony_runner::{
-    CallStats, DynMediaBackend, MediaBackend, MediaTrackId, RawImage, Runner, RunnerConfig,
-    RunnerError, RunnerHandle, CALL_SCREEN_TRACK, CALL_VOICE_TRACK,
+    fresh_relay_instance, CallStats, DynMediaBackend, MediaBackend, MediaTrackId, RawImage, Runner,
+    RunnerConfig, RunnerError, RunnerHandle, CALL_SCREEN_TRACK, CALL_VOICE_TRACK,
 };
 use harmony_store::{ChannelTopicStore, RedbStore};
 use harmony_transport::{IrohTransport, NetMode};
@@ -117,7 +117,13 @@ async fn spawn_peer_cfg(name: &str, config: EngineConfig) -> Peer {
     let keystore = Keystore::create(&keystore_path, name, PASSWORD).expect("create keystore");
     let id = keystore.identity();
     let store = RedbStore::open(&store_path).expect("open store");
-    let engine = Engine::new(keystore, store, config).expect("engine::new");
+    let engine = Engine::new(
+        keystore,
+        store,
+        config,
+        fresh_relay_instance().expect("rng"),
+    )
+    .expect("engine::new");
     let transport = IrohTransport::spawn(
         NetMode::Local,
         None,
@@ -166,7 +172,13 @@ async fn restart_peer_cfg(peer: Peer, config: EngineConfig) -> Peer {
         .unlock_with_password(PASSWORD)
         .expect("unlock");
     let store = RedbStore::open(&store_path).expect("reopen store");
-    let engine = Engine::new(keystore, store, config).expect("rebuild engine");
+    let engine = Engine::new(
+        keystore,
+        store,
+        config,
+        fresh_relay_instance().expect("rng"),
+    )
+    .expect("rebuild engine");
     let transport = IrohTransport::spawn(
         NetMode::Local,
         None,
@@ -402,7 +414,13 @@ async fn offline_catch_up_capstone() {
         .unlock_with_password(PASSWORD)
         .expect("unlock c");
     let store = RedbStore::open(&c_store).expect("reopen c store");
-    let engine = Engine::new(keystore, store, engine_config()).expect("rebuild c");
+    let engine = Engine::new(
+        keystore,
+        store,
+        engine_config(),
+        fresh_relay_instance().expect("rng"),
+    )
+    .expect("rebuild c");
     let transport = IrohTransport::spawn(
         NetMode::Local,
         None,
@@ -1820,12 +1838,18 @@ async fn set_own_profile_validates_and_yields_a_view() {
         .expect("own view present");
     assert_eq!(view.display_name, "alice");
     assert_eq!(view.status, "here");
-    let image = view.avatar.expect("own view carries avatar bytes");
+    let image = view.avatar.expect("own view carries the held avatar");
     assert_eq!(image.mime, AvatarMime::Png);
-    assert!(
-        !image.bytes.is_empty(),
-        "the view-model exposes the served avatar bytes"
-    );
+    // The view carries the REF (not the bytes); the bytes it points at are held
+    // locally and readable by that hash (what the GUI's asset protocol serves).
+    let bytes = timeout(T, a.handle.file_bytes(image.hash))
+        .await
+        .expect("bytes timeout")
+        .expect("bytes ok")
+        .expect("the referenced avatar bytes are held locally");
+    assert!(!bytes.is_empty());
+    assert_eq!(bytes.len(), image.size as usize);
+    assert_eq!(blake3::hash(&bytes).as_bytes(), &image.hash);
 
     a.handle.shutdown().await;
     timeout(T, a.join).await.expect("a ended").expect("a clean");
@@ -1923,7 +1947,13 @@ async fn own_avatar_is_reserved_from_disk_after_restart() {
     let keystore = Keystore::create(&keystore_path, "alice", PASSWORD).expect("create ks");
     let a_id = keystore.identity();
     let store = RedbStore::open(&store_path).expect("open store");
-    let engine = Engine::new(keystore, store, engine_config()).expect("engine");
+    let engine = Engine::new(
+        keystore,
+        store,
+        engine_config(),
+        fresh_relay_instance().expect("rng"),
+    )
+    .expect("engine");
     let transport = IrohTransport::spawn(
         NetMode::Local,
         None,
@@ -1965,7 +1995,13 @@ async fn own_avatar_is_reserved_from_disk_after_restart() {
         .unlock_with_password(PASSWORD)
         .expect("unlock");
     let store = RedbStore::open(&store_path).expect("reopen store");
-    let engine = Engine::new(keystore, store, engine_config()).expect("rebuild engine");
+    let engine = Engine::new(
+        keystore,
+        store,
+        engine_config(),
+        fresh_relay_instance().expect("rng"),
+    )
+    .expect("rebuild engine");
     let transport = IrohTransport::spawn(
         NetMode::Local,
         None,
@@ -2078,8 +2114,14 @@ async fn avatar_auto_fetches_from_a_channel_announce() {
     let image = view
         .avatar
         .expect("B holds A's avatar bytes (auto-fetched)");
+    assert_eq!(image.hash, hash, "the view references the fetched avatar");
+    let bytes = timeout(T, b.handle.file_bytes(image.hash))
+        .await
+        .expect("bytes timeout")
+        .expect("bytes ok")
+        .expect("B holds the referenced avatar bytes");
     assert_eq!(
-        blake3::hash(&image.bytes).as_bytes(),
+        blake3::hash(&bytes).as_bytes(),
         &hash,
         "the auto-fetched bytes hash to the referenced avatar"
     );
@@ -2678,7 +2720,13 @@ async fn spawn_peer_with_media(name: &str, backend: DynMediaBackend) -> Peer {
     let keystore = Keystore::create(&keystore_path, name, PASSWORD).expect("create keystore");
     let id = keystore.identity();
     let store = RedbStore::open(&store_path).expect("open store");
-    let engine = Engine::new(keystore, store, engine_config()).expect("engine::new");
+    let engine = Engine::new(
+        keystore,
+        store,
+        engine_config(),
+        fresh_relay_instance().expect("rng"),
+    )
+    .expect("engine::new");
     let transport = IrohTransport::spawn(
         NetMode::Local,
         None,

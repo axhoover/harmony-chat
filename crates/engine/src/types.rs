@@ -425,4 +425,33 @@ pub enum EngineError {
     CommitInFlight(ChannelId),
     #[error("engine state inconsistency: {0}")]
     Inconsistent(&'static str),
+    /// A relay-control message named a different channel than the one it
+    /// arrived on (the gossip topic, or the direct envelope's channel). Serving
+    /// or applying it would cross channels, so it is dropped.
+    #[error("catch-up message for channel {named:?} arrived on channel {carrier:?}")]
+    CatchUpChannelMismatch {
+        /// The channel the frame arrived on.
+        carrier: ChannelId,
+        /// The channel the relay message names.
+        named: ChannelId,
+    },
+    /// A frame handed to a direct catch-up entry point was not the kind it
+    /// expects ([`Engine::answer_catch_up`] takes a request,
+    /// [`Engine::apply_catch_up`] a batch).
+    #[error("expected a {0} frame")]
+    UnexpectedFrame(&'static str),
+}
+
+/// The result of [`Engine::apply_catch_up`] (a batch received over the direct
+/// channel).
+#[derive(Debug, Default)]
+pub struct CatchUpApplied {
+    /// Effects of replaying the batch's frames, handled like any other step
+    /// (events to surface, frames to broadcast).
+    pub step: EngineStep,
+    /// When the responder has more past this window, the relay-framed catch-up
+    /// request to send BACK TO THAT SAME PEER over the direct channel, so a
+    /// far-behind peer pulls window by window (DEFERRED.md #103). `None` when the
+    /// batch finished the catch-up or made no progress.
+    pub follow_up: Option<Vec<u8>>,
 }

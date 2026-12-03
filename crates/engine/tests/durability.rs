@@ -14,9 +14,18 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use harmony_core_types::{ChannelId, IdentityId};
-use harmony_engine::{Engine, EngineConfig, EngineStep, KeyExchange};
+use harmony_engine::{Engine, EngineConfig, EngineStep, KeyExchange, RelayInstance};
 use harmony_identity::Keystore;
 use harmony_store::RedbStore;
+
+/// A [`RelayInstance`] unique within this process, standing in for the host's
+/// fresh-from-the-CSPRNG instance per [`Engine::new`].
+fn relay_instance() -> RelayInstance {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let mut bytes = [0u8; 16];
+    bytes[..8].copy_from_slice(&NEXT.fetch_add(1, Ordering::Relaxed).to_be_bytes());
+    RelayInstance(bytes)
+}
 
 struct Node {
     engine: Engine<RedbStore>,
@@ -35,7 +44,7 @@ fn node(name: &str) -> Node {
         passive_settle_window_ms: 1,
         ..EngineConfig::default()
     };
-    let engine = Engine::new(keystore, store, config).expect("engine");
+    let engine = Engine::new(keystore, store, config, relay_instance()).expect("engine");
     Node {
         engine,
         commits,

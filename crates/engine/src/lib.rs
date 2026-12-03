@@ -51,7 +51,7 @@ mod config;
 mod engine;
 mod types;
 
-pub use config::EngineConfig;
+pub use config::{EngineConfig, CATCH_UP_DIRECT_BUDGET, CATCH_UP_GOSSIP_BUDGET};
 pub use engine::{Engine, PROTOCOL_VERSION};
 pub use types::*;
 
@@ -59,12 +59,28 @@ pub use types::*;
 /// it when overriding [`EngineConfig::call_cipher_suite`].
 pub use harmony_media_sframe::CipherSuite as CallCipherSuite;
 
+/// The identity of one run of this peer's store-and-forward buffer, re-exported so
+/// a host can mint one for [`Engine::new`] (fresh from the OS CSPRNG per
+/// construction; see its docs).
+pub use harmony_relay::RelayInstance;
+
 /// Media-plane public types re-exported for the runner (the carrier shell): a media
 /// track id, its wire kind, an outbound media datagram + its recipients, and the
 /// SFrame [`Kid`] (the RFC 9605 §5.2 sender key id, surfaced by [`Engine::media_send_ctr`]
 /// for durable send-counter persistence). These carry ONLY opaque bytes + ids /
 /// scalars — no `media-core` internal type leaks.
 pub use harmony_media_core::{Kid, OutboundMedia, TrackId, TrackKind};
+
+/// A [`RelayInstance`] unique within this test process, standing in for the
+/// host's fresh-from-the-CSPRNG instance per [`Engine::new`].
+#[cfg(test)]
+pub(crate) fn test_relay_instance() -> RelayInstance {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let mut bytes = [0u8; 16];
+    bytes[..8].copy_from_slice(&NEXT.fetch_add(1, Ordering::Relaxed).to_be_bytes());
+    RelayInstance(bytes)
+}
 
 #[cfg(test)]
 mod call_keys_tests;

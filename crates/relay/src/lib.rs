@@ -13,9 +13,10 @@
 //!   bytes that every peer computes identically. This is implemented.
 //! - **Two — store-and-forward ([`store_forward`], [`wire`]).** Every online peer
 //!   BUFFERS a channel's ordered encrypted + handshake stream so an offline peer
-//!   can PULL "everything after my high-water mark" on return and replay it in
-//!   the one order that decrypts. Implemented: the [`Relay`] buffer, per-channel
-//!   catch-up marks (persisted via `harmony-store`), the [`RelayMsg`] wire
+//!   can PULL "everything I have not applied" on return and replay it in the
+//!   one order that decrypts. Implemented: the [`Relay`] buffer, per-(channel,
+//!   responder instance) catch-up cursors (persisted via `harmony-store`),
+//!   byte-bounded windowed batches, the [`RelayMsg`] wire
 //!   vocabulary + framing, and explicit (timer-free) GC. The iroh wiring and the
 //!   *when-to-prune* / finalization timing policy are engine glue, still later.
 //!
@@ -48,11 +49,11 @@ mod wire;
 
 pub use resolver::{resolve_epoch, CommitBytes, Outcome, RelayError};
 pub use store_forward::{
-    FrameKind, Relay, StoreForwardError, DEFAULT_MAX_BUFFERED_BYTES_PER_CHANNEL, DEFAULT_TTL_MS,
-    MAX_CATCH_UP_BATCH_FRAMES,
+    AppliedBatch, FrameKind, Relay, StoreForwardError, DEFAULT_MAX_BUFFERED_BYTES_PER_CHANNEL,
+    DEFAULT_TTL_MS, MAX_CATCH_UP_BATCH_FRAMES, MAX_CATCH_UP_CURSORS,
 };
 pub use winner::{winner, CommitId};
 pub use wire::{
-    decode_frame, frame_live, frame_relay, BufferedFrame, InboundFrame, RelayMsg, WireError,
-    TAG_LIVE, TAG_RELAY,
+    decode_frame, frame_live, frame_relay, BufferedFrame, CatchUpCursor, InboundFrame,
+    RelayInstance, RelayMsg, WireError, TAG_LIVE, TAG_RELAY,
 };

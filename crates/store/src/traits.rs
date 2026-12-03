@@ -38,30 +38,45 @@ pub trait MessageLog {
     fn delete_expired(&mut self, now_ms: u64) -> Result<Vec<(ChannelId, MessageId)>, StoreError>;
 }
 
-/// Durable per-channel store-and-forward high-water marks for `harmony-relay`.
+/// One persisted catch-up cursor: "of the frames the responder run `instance`
+/// numbered on this channel, everything up to and including `seq` is applied".
 ///
-/// The mark is the *catch-up cursor*: the highest buffering-peer sequence number
-/// this node has already applied for a channel. On rejoin the relay asks for
-/// "everything after my mark", so persisting it means a restarted peer does NOT
-/// re-request a channel's entire history. The opaque per-channel frame buffers
-/// themselves are intentionally NOT persisted (memory-only in the relay). The
-/// mark is per-(this peer, channel); it never conflates progress across channels.
+/// `instance` is the opaque 16-byte id of ONE run of ONE responder's relay
+/// buffer (`harmony_relay::RelayInstance`). Sequence numbers are only
+/// comparable within one instance, which is why a cursor is keyed by it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RelayMark {
+    /// The responder run whose numbering `seq` refers to.
+    pub instance: [u8; 16],
+    /// The highest of that instance's seqs this node has applied.
+    pub seq: u64,
+}
+
+/// Durable per-channel store-and-forward catch-up cursors for `harmony-relay`.
+///
+/// A channel holds a small ordered SET of [`RelayMark`]s, one per responder run
+/// this node has caught up from (most recently used first). On rejoin the relay
+/// sends them all and each responder resumes from its own entry, so persisting
+/// them means a restarted peer does NOT re-request history it already applied.
+/// The opaque per-channel frame buffers themselves are intentionally NOT
+/// persisted (memory-only in the relay). Cursors are per channel; they never
+/// conflate progress across channels.
 pub trait RelayMarkStore {
-    /// Persist (overwriting any prior value) the catch-up mark for `channel`.
-    /// One atomic write. Idempotent re-writes of the same value are fine.
-    fn save_mark(&mut self, channel: &ChannelId, mark: u64) -> Result<(), StoreError>;
+    /// Replace `channel`'s cursor set with `marks` (in the given order). One
+    /// atomic write.
+    fn save_marks(&mut self, channel: &ChannelId, marks: &[RelayMark]) -> Result<(), StoreError>;
 
-    /// Load the catch-up mark for `channel`, or `0` if none was ever saved
-    /// (`0` == "caught up to nothing", i.e. request from the very beginning).
-    fn load_mark(&self, channel: &ChannelId) -> Result<u64, StoreError>;
+    /// Load `channel`'s cursor set in saved order, or an empty set if none was
+    /// ever saved (empty == "caught up to nothing").
+    fn load_marks(&self, channel: &ChannelId) -> Result<Vec<RelayMark>, StoreError>;
 
-    /// Every `(channel, mark)` pair currently persisted. Used by the relay to
-    /// warm its in-memory cursor cache at startup.
-    fn list_marks(&self) -> Result<Vec<(ChannelId, u64)>, StoreError>;
+    /// Every channel's persisted cursor set. Used by the relay to warm its
+    /// in-memory cursors at startup.
+    fn list_marks(&self) -> Result<Vec<(ChannelId, Vec<RelayMark>)>, StoreError>;
 
-    /// Delete `channel`'s catch-up mark. Idempotent: a missing mark is a no-op.
-    /// Used when leaving a channel so a re-join later starts catch-up afresh.
-    fn delete_mark(&mut self, channel: &ChannelId) -> Result<(), StoreError>;
+    /// Delete `channel`'s cursor set. Idempotent: a missing set is a no-op. Used
+    /// when leaving a channel so a re-join later starts catch-up afresh.
+    fn delete_marks(&mut self, channel: &ChannelId) -> Result<(), StoreError>;
 }
 
 /// Durable per-`(channel, epoch, kid)` SFrame **send-counter reservation** for the

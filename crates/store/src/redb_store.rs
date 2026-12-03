@@ -19,7 +19,7 @@ use crate::error::{backend, serialization};
 use crate::{
     channel_bounds, decode_message, expiry_index_key, media_counter_key, message_key,
     ChannelPeerStore, ChannelTopicStore, GroupStateStore, MediaCounterStore, MessageLog,
-    ProfileStore, RelayMarkStore, StoreError, WriteBatch, EXPIRY_PREFIX_LEN,
+    ProfileStore, RelayMark, RelayMarkStore, StoreError, WriteBatch, EXPIRY_PREFIX_LEN,
 };
 
 const MESSAGES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("messages");
@@ -37,9 +37,53 @@ const META: TableDefinition<&str, u64> = TableDefinition::new("meta");
 /// Marker key (in [`META`]) recording that the one-time [`EXPIRY_INDEX`] backfill has
 /// run for this DB. Present ⇒ never full-scan MESSAGES to rebuild the index again.
 const EXPIRY_BACKFILL_MARKER: &str = "expiry_index_backfilled";
-/// Per-channel relay catch-up marks. Key is the channel name; value is the
-/// `u64` high-water mark (redb has a native `u64` value impl, no postcard).
-const RELAY_MARKS: TableDefinition<&str, u64> = TableDefinition::new("relay_marks");
+/// Per-channel relay catch-up cursor sets (trust-model F1). Key is the channel
+/// name; value is the cursors in saved order, each a fixed
+/// [`RELAY_MARK_RECORD_LEN`]-byte record (see [`encode_relay_marks`]). The table
+/// name is new: the old single-`u64` `relay_marks` table is not read (no
+/// backward compatibility; a stale one in an old DB file is simply ignored).
+const RELAY_CURSORS: TableDefinition<&str, &[u8]> = TableDefinition::new("relay_cursors");
+
+/// Bytes per persisted [`RelayMark`]: the 16-byte instance id, then the `u64`
+/// seq big-endian.
+const RELAY_MARK_RECORD_LEN: usize = 16 + 8;
+
+/// Encode a cursor set as concatenated fixed-length records, in order.
+fn encode_relay_marks(marks: &[RelayMark]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(marks.len().saturating_mul(RELAY_MARK_RECORD_LEN));
+    for mark in marks {
+        out.extend_from_slice(&mark.instance);
+        out.extend_from_slice(&mark.seq.to_be_bytes());
+    }
+    out
+}
+
+/// Decode [`encode_relay_marks`]'s output. A length that is not a whole number of
+/// records is [`StoreError::Corrupt`].
+fn decode_relay_marks(bytes: &[u8]) -> Result<Vec<RelayMark>, StoreError> {
+    let (records, rest) = bytes.as_chunks::<RELAY_MARK_RECORD_LEN>();
+    if !rest.is_empty() {
+        return Err(StoreError::Corrupt(format!(
+            "relay cursor set of {} bytes is not a multiple of {RELAY_MARK_RECORD_LEN}",
+            bytes.len()
+        )));
+    }
+    Ok(records
+        .iter()
+        .map(|record| {
+            // Fixed-size copies out of a fixed-size record: lengths are exact.
+            let (instance_bytes, seq_bytes) = record.split_at(16);
+            let mut instance = [0u8; 16];
+            instance.copy_from_slice(instance_bytes);
+            let mut seq = [0u8; 8];
+            seq.copy_from_slice(seq_bytes);
+            RelayMark {
+                instance,
+                seq: u64::from_be_bytes(seq),
+            }
+        })
+        .collect())
+}
 /// Per-`(channel, epoch, kid)` SFrame send-counter reservations (the ACTIVE
 /// nonce-safety half). Key is the composite [`media_counter_key`] byte string; value
 /// is the `u64` reserve-ahead high-water (redb's native `u64`, no postcard).
@@ -81,7 +125,7 @@ impl RedbStore {
         {
             txn.open_table(MESSAGES).map_err(backend)?;
             txn.open_table(GROUP_STATE).map_err(backend)?;
-            txn.open_table(RELAY_MARKS).map_err(backend)?;
+            txn.open_table(RELAY_CURSORS).map_err(backend)?;
             txn.open_table(MEDIA_COUNTERS).map_err(backend)?;
             txn.open_table(PROFILES).map_err(backend)?;
             txn.open_table(CHANNEL_PEERS).map_err(backend)?;
@@ -460,41 +504,46 @@ impl ChannelTopicStore for RedbStore {
 }
 
 impl RelayMarkStore for RedbStore {
-    fn save_mark(&mut self, channel: &ChannelId, mark: u64) -> Result<(), StoreError> {
+    fn save_marks(&mut self, channel: &ChannelId, marks: &[RelayMark]) -> Result<(), StoreError> {
+        let bytes = encode_relay_marks(marks);
         let txn = self.write_txn()?;
         {
-            let mut table = txn.open_table(RELAY_MARKS).map_err(backend)?;
-            table.insert(channel.0.as_str(), mark).map_err(backend)?;
+            let mut table = txn.open_table(RELAY_CURSORS).map_err(backend)?;
+            table
+                .insert(channel.0.as_str(), bytes.as_slice())
+                .map_err(backend)?;
         }
         self.commit_txn(txn)?;
         Ok(())
     }
 
-    fn load_mark(&self, channel: &ChannelId) -> Result<u64, StoreError> {
+    fn load_marks(&self, channel: &ChannelId) -> Result<Vec<RelayMark>, StoreError> {
         let txn = self.db.begin_read().map_err(backend)?;
-        let table = txn.open_table(RELAY_MARKS).map_err(backend)?;
-        Ok(table
-            .get(channel.0.as_str())
-            .map_err(backend)?
-            .map(|v| v.value())
-            .unwrap_or(0))
+        let table = txn.open_table(RELAY_CURSORS).map_err(backend)?;
+        match table.get(channel.0.as_str()).map_err(backend)? {
+            Some(value) => decode_relay_marks(value.value()),
+            None => Ok(Vec::new()),
+        }
     }
 
-    fn list_marks(&self) -> Result<Vec<(ChannelId, u64)>, StoreError> {
+    fn list_marks(&self) -> Result<Vec<(ChannelId, Vec<RelayMark>)>, StoreError> {
         let txn = self.db.begin_read().map_err(backend)?;
-        let table = txn.open_table(RELAY_MARKS).map_err(backend)?;
+        let table = txn.open_table(RELAY_CURSORS).map_err(backend)?;
         let mut out = Vec::new();
         for entry in table.iter().map_err(backend)? {
             let (key, value) = entry.map_err(backend)?;
-            out.push((ChannelId(key.value().to_string()), value.value()));
+            out.push((
+                ChannelId(key.value().to_string()),
+                decode_relay_marks(value.value())?,
+            ));
         }
         Ok(out)
     }
 
-    fn delete_mark(&mut self, channel: &ChannelId) -> Result<(), StoreError> {
+    fn delete_marks(&mut self, channel: &ChannelId) -> Result<(), StoreError> {
         let txn = self.write_txn()?;
         {
-            let mut table = txn.open_table(RELAY_MARKS).map_err(backend)?;
+            let mut table = txn.open_table(RELAY_CURSORS).map_err(backend)?;
             table.remove(channel.0.as_str()).map_err(backend)?;
         }
         self.commit_txn(txn)?;

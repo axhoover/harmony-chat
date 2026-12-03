@@ -529,13 +529,20 @@ pub enum RunnerError {
 // Acceptance #4 pins this with a destructuring assertion in the tests below; if a
 // protocol field is ever added here, that test stops compiling.
 
-/// Decoded avatar image bytes, ready for the GUI to render (e.g. as a base64 data
-/// URI). The bytes are the endpoint of a fetch/serve — surfacing them here never
-/// puts them back on any propagation path (the 1A CORE INVARIANT).
+/// A LOCALLY-HELD avatar image, as the GUI needs it to render: the content address
+/// (`hash`), byte length and encoding — NOT the bytes. Present only when the blob is
+/// held completely in the local store, so the GUI can point an `<img>` at the
+/// `harmony-file` asset protocol by hash and the webview loads (and caches) the image
+/// once, instead of every rendered avatar carrying its own base64 copy. The bytes are
+/// the endpoint of a fetch/serve — nothing here puts them back on any propagation
+/// path (the 1A CORE INVARIANT).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AvatarImage {
     pub mime: AvatarMime,
-    pub bytes: Vec<u8>,
+    /// BLAKE3 hash of the avatar bytes (the blob-store key).
+    pub hash: [u8; 32],
+    /// Exact byte length of the avatar bytes.
+    pub size: u32,
 }
 
 /// A peer's (or our own) display profile as the GUI needs it: the render-relevant
@@ -1701,6 +1708,7 @@ impl Runner {
             pending_invites: HashMap::new(),
             keypackage_dest: HashMap::new(),
             catch_up_peers: HashMap::new(),
+            catch_up_asks: crate::catch_up::CatchUpAsks::default(),
             tasks: JoinSet::new(),
             connectivity_timeout: config.connectivity_timeout,
             catch_up_attempts: config.catch_up_attempts.max(1),
@@ -1768,7 +1776,9 @@ impl Runner {
     }
 }
 
+mod catch_up;
 mod loop_state;
+pub use crate::catch_up::fresh_relay_instance;
 use crate::loop_state::{run_loop, LoopState};
 
 /// Per-call observability counters, exposed by [`RunnerHandle::call_stats`]. A plain
@@ -1901,7 +1911,11 @@ mod tests {
             avatar,
         } = view;
         if let Some(image) = avatar {
-            let AvatarImage { mime: _, bytes: _ } = image;
+            let AvatarImage {
+                mime: _,
+                hash: _,
+                size: _,
+            } = image;
         }
         let RawImage {
             bytes: _,

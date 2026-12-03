@@ -207,8 +207,9 @@ detached Ed25519 over a canonical encoding) rides the `AppPayload` rail and is c
 durably. **CORE INVARIANT: avatar/file *bytes* never propagate.** Only the record and
 its content-addressed `AvatarRef`/`FileRef` (BLAKE3 hash + size + mime) travel; the
 bytes move solely via an explicit, on-demand iroh-blobs fetch keyed by hash. The GUI
-renders fetched bytes as a self-contained `data:` URI so the webview never re-fetches
-or re-propagates them.
+renders a held avatar from the LOCAL `harmony-file` asset protocol by hash (a webview-only
+read of the local blob store, never the network), so the bytes are never re-propagated and
+each avatar is decoded once however many feed lines show it.
 
 ### Presence
 Per-member online/offline, driven by an ephemeral `AppPayload::Presence` heartbeat on
@@ -355,7 +356,8 @@ reconnect (reconnect keeps the running CTR — `ConnectivityUp` is deliberately 
 - **Two-plane separation.** `media-core` names no MLS/gossip/store/iroh type; `media-sframe`
   names no OpenMLS type; `crypto` names no SFrame type. The only bridge is `media-keys`.
 - **Avatar/file bytes never propagate.** Only content-addressed refs travel; bytes move solely
-  via explicit on-demand blob fetch and render as self-contained `data:` URIs.
+  via explicit on-demand blob fetch and render from the local `harmony-file` asset protocol
+  (inline image/video and avatars) or a self-contained `data:` URI (other file types).
 - **`crypto` surfaces commit conflicts; it never guesses an order.** `relay` resolves them
   deterministically by hash.
 - **Sans-io cores stay pure.** No I/O, clock, or randomness in `engine`/`media-core`/the pure

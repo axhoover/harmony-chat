@@ -135,29 +135,38 @@ sequenceDiagram
     participant B as Returning peer
     participant A as Online member (buffering)
     Note over B: reconnect, or just joined
-    B->>B: Relay::make_catch_up_request → since = local_mark[channel]
-    B->>A: direct/0: KxEnvelope { from, CatchUpRequest { channel, since } }
-    Note over A: learn_peer(from)<br/>Relay::handle_request: frames with seq > since,<br/>oldest first, at most 8192
-    A->>B: direct/0: KxEnvelope { from, CatchUpBatch { channel, frames } }
-    Note over B: Relay::apply_batch: sort by seq,<br/>local_mark = max(local_mark, max seq)
-    loop each frame in seq order
+    B->>B: Relay::make_catch_up_request → cursors[channel]<br/>(one per responder run, most recent first, ≤ 16)
+    B->>B: CatchUpAsks::record(channel, A's endpoint)
+    B->>A: direct/0: KxEnvelope { from, CatchUpRequest { channel, cursors } }
+    Note over A: drop unless from.endpoint == QUIC peer<br/>Relay::handle_request: since = cursors[A.instance] (0 if absent,<br/>0 if above A's head); oldest frames > since<br/>that fit 512 KiB (direct) or 3 968 B (gossip)
+    A->>B: direct/0: KxEnvelope { from, CatchUpBatch { channel, instance, head, after, frames, more } }
+    Note over B: drop unless A is a peer we asked (≤ 60 s)<br/>Relay::apply_batch: reset cursor if > head;<br/>ignore if after > cursor; cursor = last seq
+    loop each new frame in seq order
         B->>B: process_live (commits advance the epoch before the messages encrypted under it)
     end
-    B->>B: persist local_mark
+    B->>B: persist cursors[channel]
+    opt more && cursor advanced
+        B->>A: direct/0: next CatchUpRequest (repeat)
+    end
 ```
 
 If the runner has no recorded bootstrap peer for the channel, the request is broadcast on
-gossip instead, and every member that hears it broadcasts its batch back on gossip
-(`crates/engine/src/engine.rs`, `handle_inbound`).
+gossip instead; every member with something to send broadcasts a gossip-sized batch back,
+and a requester that advanced on a `more` batch broadcasts the next request
+(`crates/engine/src/engine.rs`, `handle_inbound`). Members that are not asking also see
+those batches; one that starts past their own cursor is ignored, never applied with a gap.
 
 Pruning: an application frame is dropped once every identity that has originated on the
 channel has been seen originating past it; a commit is dropped only once every current
 roster member has (implicit acknowledgement via `Relay::observe`, keyed by the
 MLS-authenticated sender). The 3-day TTL is the backstop.
 
-The `seq` numbers in a batch are the *responder's* local counter, while `local_mark` is a
-single number per channel on the requester. The consequences are discussed in
-[trust-model.md, finding F1](trust-model.md#6-findings).
+A `seq` is only meaningful within the responder run that assigned it: each run of each
+peer's relay has a random 16-byte `RelayInstance` (minted at every start), and a requester
+keeps one cursor per `(channel, instance)`. A restarted responder is a new instance, so its
+fresh low numbers are never compared with a cursor for its previous run or for another
+peer (trust-model.md, finding F1, fixed). Losing a cursor only re-fetches frames already
+applied, which replay skips harmlessly.
 
 ## 5. Membership change and commit conflict resolution
 
@@ -298,8 +307,10 @@ tag 0x00   TAG_LIVE:  body = TLS-serialized MLSMessage
                       Commit    → PublicMessage (plaintext, signed; PURE_PLAINTEXT policy)
                       app data  → PrivateMessage (encrypted)
 tag 0x01   TAG_RELAY: body = postcard(RelayMsg)
-                      CatchUpRequest { channel, since: u64 }
-                      CatchUpBatch   { channel, frames: [BufferedFrame { seq: u64, bytes }] }
+                      CatchUpRequest { channel, cursors: [CatchUpCursor { instance: [u8; 16], seq: u64 }] }  (≤ 16)
+                      CatchUpBatch   { channel, instance: [u8; 16], head: u64, after: u64,
+                                       frames: [BufferedFrame { seq: u64, bytes }], more: bool }
+                      A batch is byte-bounded to its carrier (≤ 3 968 B on gossip).
 ```
 
 Relay control messages are **not** encrypted or signed (`crates/relay/src/wire.rs`).

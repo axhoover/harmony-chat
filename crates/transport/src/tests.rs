@@ -129,6 +129,37 @@ async fn two_endpoint_round_trip() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// A broadcast of exactly [`MAX_GOSSIP_PAYLOAD_BYTES`] crosses the real
+/// iroh-gossip overlay intact: the engine sizes catch-up batches to this bound
+/// (DEFERRED.md #103), so it must never exceed what gossip actually delivers.
+#[tokio::test]
+async fn broadcast_of_the_max_payload_is_delivered() -> Result<(), Box<dyn std::error::Error>> {
+    let alice = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
+    let bob = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
+    let alice_addr = alice.local_peer_addr();
+    let bob_addr = bob.local_peer_addr();
+    let general = channel("general");
+    alice
+        .join_channel(&general, &key(1), std::slice::from_ref(&bob_addr))
+        .await?;
+    bob.join_channel(&general, &key(1), std::slice::from_ref(&alice_addr))
+        .await?;
+    let mut bob_inbox = bob.subscribe();
+    timeout(TEST_TIMEOUT, alice.wait_joined(&general)).await??;
+    timeout(TEST_TIMEOUT, bob.wait_joined(&general)).await??;
+
+    // Incompressible-looking content so nothing could shortcut the size.
+    let payload: Vec<u8> = (0..MAX_GOSSIP_PAYLOAD_BYTES)
+        .map(|i| (i.wrapping_mul(31) % 251) as u8)
+        .collect();
+    alice.broadcast(&general, payload.clone()).await?;
+    let frame = timeout(TEST_TIMEOUT, bob_inbox.recv())
+        .await?
+        .ok_or("inbound channel closed before a frame arrived")?;
+    assert_eq!(frame.bytes, payload, "the max-size payload arrives intact");
+    Ok(())
+}
+
 /// A directly-addressed blob reaches exactly the addressed peer's direct
 /// inbox, tagged with the sender's endpoint key, with no gossip topic joined
 /// at all.

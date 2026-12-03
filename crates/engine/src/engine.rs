@@ -25,7 +25,7 @@ use harmony_media_sframe::{CipherSuite, Kid, SframeProtector};
 use harmony_ordering::LamportClock;
 use harmony_relay::{
     decode_frame, frame_live, frame_relay, resolve_epoch, winner, CommitId, FrameKind,
-    InboundFrame, Outcome, Relay, RelayMsg,
+    InboundFrame, Outcome, Relay, RelayInstance, RelayMsg,
 };
 use harmony_store::{
     ChannelPeerStore, ChannelTopicStore, GroupStateStore, MediaCounterStore, MessageLog,
@@ -35,8 +35,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::EngineConfig;
 use crate::types::{
-    CommitIntent, EngineError, EngineEvent, EngineStep, FileEffect, KeyExchange, Outbound,
-    PeerHint, ProfileEffect,
+    CatchUpApplied, CommitIntent, EngineError, EngineEvent, EngineStep, FileEffect, KeyExchange,
+    Outbound, PeerHint, ProfileEffect,
 };
 
 /// Minimum gap (ms) between re-issuing a catch-up for the SAME behind-epoch on a
@@ -498,7 +498,19 @@ where
     /// relay catch-up cursors from the [`RelayMarkStore`], and seeds the Lamport
     /// clock past the highest logical time already in the durable log so a restart
     /// never re-issues a timestamp it already used.
-    pub fn new(keystore: Keystore, store: S, config: EngineConfig) -> Result<Self, EngineError> {
+    ///
+    /// `relay_instance` names this run's store-and-forward numbering. It MUST be
+    /// fresh for every construction, minted by the host from the OS CSPRNG (the
+    /// engine itself has no randomness): peers key their catch-up cursors by it,
+    /// so reusing one across a restart would make them compare this run's fresh
+    /// sequence numbers against their cursors for the previous run and skip
+    /// frames (trust-model F1).
+    pub fn new(
+        keystore: Keystore,
+        store: S,
+        config: EngineConfig,
+        relay_instance: RelayInstance,
+    ) -> Result<Self, EngineError> {
         let me = keystore.identity();
         // The ONLY place the long-term secret leaves the keystore: a zeroizing
         // export, consumed immediately to build the MLS signer, then dropped.
@@ -507,8 +519,8 @@ where
             signer_from_identity(&seed, &me)
         };
 
-        let mut relay = Relay::with_config(config.relay_enabled, config.ttl_ms);
-        relay.load_marks(&store)?;
+        let mut relay = Relay::with_config(relay_instance, config.relay_enabled, config.ttl_ms);
+        relay.load_cursors(&store)?;
 
         let mut clock = LamportClock::new();
         let mut channels = HashMap::new();
@@ -1126,8 +1138,9 @@ where
         Ok(step)
     }
 
-    /// Ask the channel for everything after our high-water mark (e.g. on
-    /// reconnect). Emits a single relay-control [`Outbound`].
+    /// Ask the channel for everything we have not applied (e.g. on reconnect).
+    /// Emits a single relay-control [`Outbound`] carrying our per-responder
+    /// cursors; the runner broadcasts it or sends it point-to-point.
     pub fn request_catch_up(&self, channel: &ChannelId) -> Result<EngineStep, EngineError> {
         let mut step = EngineStep::default();
         self.push_catch_up_request(channel, &mut step)?;
@@ -2017,12 +2030,12 @@ where
         self.status.remove(channel);
         self.peer_protocols.remove(channel);
         self.pending_sends.remove(channel);
-        // Drop the relay's in-memory state (buffer, ack marks, catch-up cursor).
+        // Drop the relay's in-memory state (buffer, ack marks, catch-up cursors).
         self.relay.forget_channel(channel);
         // Purge the durable per-channel records. Each delete is idempotent.
         self.store.clear_channel(channel)?;
         self.store.delete_state(channel)?;
-        self.store.delete_mark(channel)?;
+        self.store.delete_marks(channel)?;
         self.store.delete_peers(channel)?;
         self.store.delete_topic_key(channel)?;
         let mut step = EngineStep::default();
@@ -2339,21 +2352,21 @@ where
             }
             InboundFrame::Relay(msg) => match msg {
                 RelayMsg::CatchUpRequest { .. } => {
-                    // Answer with the frames the requester is missing (empty if we
-                    // have opted out of relaying), broadcast back on the channel.
-                    let batch = self.relay.handle_request(&msg)?;
-                    step.outbound
-                        .push(Outbound::broadcast(channel.clone(), frame_relay(&batch)?));
+                    // Answer with the oldest window the requester is missing, sized
+                    // to ONE gossip message, broadcast back on the channel. Nothing
+                    // to send (opted out, or the requester is current) sends nothing.
+                    let budget = self.config.catch_up_gossip_budget;
+                    if let Some(batch) = self.serve_catch_up(channel, &msg, budget)? {
+                        step.outbound
+                            .push(Outbound::broadcast(channel.clone(), batch));
+                    }
                 }
                 RelayMsg::CatchUpBatch { .. } => {
-                    // Replay the missing frames IN SEQ ORDER through the SAME live
-                    // handling, so a replayed commit advances the epoch BEFORE the
-                    // app frame encrypted to it.
-                    let frames = self.relay.apply_batch(msg)?;
-                    for mls in frames {
-                        self.process_live(channel, mls, FrameSource::CatchUp, now_ms, &mut step)?;
+                    // Replay, then ask again if the responder has more (a request
+                    // broadcast reaches it the same way its batch reached us).
+                    if self.replay_catch_up(channel, msg, now_ms, &mut step)? {
+                        self.push_catch_up_request(channel, &mut step)?;
                     }
-                    self.relay.persist_marks(&mut self.store)?;
                 }
             },
         }
@@ -2516,6 +2529,111 @@ where
                 true
             }
         }
+    }
+
+    /// Answer a catch-up request that arrived over the DIRECT channel (the runner's
+    /// point-to-point carrier). `frame` is the relay-framed request; returns the
+    /// relay-framed batch to send BACK to the requester, sized to
+    /// [`EngineConfig::catch_up_direct_budget`], or `None` when there is nothing to
+    /// send (relaying disabled, or the requester is current).
+    pub fn answer_catch_up(
+        &self,
+        channel: &ChannelId,
+        frame: &[u8],
+    ) -> Result<Option<Vec<u8>>, EngineError> {
+        let msg = match decode_frame(frame)? {
+            InboundFrame::Relay(msg @ RelayMsg::CatchUpRequest { .. }) => msg,
+            _ => return Err(EngineError::UnexpectedFrame("catch-up request")),
+        };
+        self.serve_catch_up(channel, &msg, self.config.catch_up_direct_budget)
+    }
+
+    /// Apply a catch-up batch that arrived over the DIRECT channel. Replays its
+    /// frames in order exactly like [`Self::handle_inbound`] would, and returns a
+    /// follow-up request for the same peer when it has more (see
+    /// [`CatchUpApplied::follow_up`]).
+    ///
+    /// The engine cannot tell who sent `frame`: the CALLER must only pass a batch
+    /// from a peer it asked (trust-model F1). A forged batch cannot inject content
+    /// (MLS authenticates every frame) and can only move the cursor of the
+    /// responder run it names, but a caller that applies batches from anyone lets
+    /// anyone force replay work.
+    pub fn apply_catch_up(
+        &mut self,
+        channel: &ChannelId,
+        frame: &[u8],
+        now_ms: u64,
+    ) -> Result<CatchUpApplied, EngineError> {
+        let msg = match decode_frame(frame)? {
+            InboundFrame::Relay(msg @ RelayMsg::CatchUpBatch { .. }) => msg,
+            _ => return Err(EngineError::UnexpectedFrame("catch-up batch")),
+        };
+        let mut step = EngineStep::default();
+        let more = self.replay_catch_up(channel, msg, now_ms, &mut step)?;
+        let follow_up = if more {
+            Some(frame_relay(&self.relay.make_catch_up_request(channel))?)
+        } else {
+            None
+        };
+        // Replayed commits may have caught us up (flip-only, as in handle_inbound).
+        self.emit_sync_if_changed(channel, &mut step);
+        Ok(CatchUpApplied { step, follow_up })
+    }
+
+    /// Refuse a relay message that names a different channel than the one it
+    /// arrived on: serving it would leak one channel's buffer onto another's
+    /// carrier, and applying it would move one channel's cursor while replaying
+    /// its frames against another channel's group.
+    fn check_relay_channel(carrier: &ChannelId, msg: &RelayMsg) -> Result<(), EngineError> {
+        let named = match msg {
+            RelayMsg::CatchUpRequest { channel, .. } | RelayMsg::CatchUpBatch { channel, .. } => {
+                channel
+            }
+        };
+        if named == carrier {
+            Ok(())
+        } else {
+            Err(EngineError::CatchUpChannelMismatch {
+                carrier: carrier.clone(),
+                named: named.clone(),
+            })
+        }
+    }
+
+    /// Serve `req` from our buffer under `budget` bytes, returning the framed batch.
+    fn serve_catch_up(
+        &self,
+        channel: &ChannelId,
+        req: &RelayMsg,
+        budget: usize,
+    ) -> Result<Option<Vec<u8>>, EngineError> {
+        Self::check_relay_channel(channel, req)?;
+        match self.relay.handle_request(req, budget)? {
+            Some(batch) => Ok(Some(frame_relay(&batch)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Replay a catch-up batch's new frames IN SEQ ORDER through the SAME live
+    /// handling (so a replayed commit advances the epoch BEFORE the app frame
+    /// encrypted to it), persist the cursor if it moved, and report whether to
+    /// ask the responder for more.
+    fn replay_catch_up(
+        &mut self,
+        channel: &ChannelId,
+        batch: RelayMsg,
+        now_ms: u64,
+        step: &mut EngineStep,
+    ) -> Result<bool, EngineError> {
+        Self::check_relay_channel(channel, &batch)?;
+        let applied = self.relay.apply_batch(batch)?;
+        for mls in applied.frames {
+            self.process_live(channel, mls, FrameSource::CatchUp, now_ms, step)?;
+        }
+        if applied.cursors_changed {
+            self.relay.persist_cursors(channel, &mut self.store)?;
+        }
+        Ok(applied.ask_more)
     }
 
     fn push_catch_up_request(

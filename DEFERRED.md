@@ -350,7 +350,7 @@ classify as chat for unread + mentions and can themselves be reacted to.
     `/harmony-file/<b64-mime>/<size>/<hex>` and the handler streams the blob bytes by hash from the
     local store with HTTP `Range` support (200/206), removing both the per-render base64 `data:` clone
     AND the 16 MiB inline cap for image/video, and letting large video stream/seek. Non-previewable
-    types keep the gated data-URI download card; avatars still use data URIs (tiny). The handler now
+    types keep the gated data-URI download card; avatars now render from the same path by hash. The handler now
     does a TRUE ranged DISK read (#24): a `Range` request reads only its span via `read_blob_range`
     (no whole-blob handler cache — the old bounded ~64 MiB whole-file cache was removed), and each
     `206` is capped to a 4 MiB streaming window so an open-ended `bytes=0-` from a media element never
@@ -904,16 +904,17 @@ classify as chat for unread + mentions and can themselves be reacted to.
      half) and a revived epoch gets a fresh `base_key`, so a pruned old-epoch counter is never needed
      again; keep a generous window so late-but-valid reordered frames still find their replay window.
 
-103. **Catch-up reply carrier chunking (sweep audit #5a residual R1).** `Relay::handle_request` now caps a
-     served `CatchUpBatch` at `MAX_CATCH_UP_BATCH_FRAMES` (8192) and serves the oldest `>since` window
-     first, so a far-behind peer advances incrementally over repeated requests (and `apply_batch` rejects
-     an over-cap inbound batch). BUT the cap is FRAME-COUNT, not BYTE-bounded, while catch-up replies ride
-     the ~4 KiB gossip overlay with no sub-4 KiB chunking — so a served window whose frames sum past the
-     carrier limit still can't be delivered in one message, and a far-behind peer on a busy channel could
-     stall. Pre-existing (predates + is orthogonal to the #5a frame caps; the relay-layer window advances
-     correctly). Fix: make the served window BYTE-bounded to the carrier (chunk catch-up replies under the
-     gossip frame cap) so incremental catch-up always makes progress. A catch-up LIVENESS item, not a
-     security one.
+103. **DONE (byte-bounded catch-up).** `Relay::handle_request` was frame-capped (8192) but not
+     byte-bounded, so a window past the carrier's size (≈4 KiB gossip, 1 MiB direct) could never
+     be delivered and a far-behind peer stalled. Now every served batch is sized to its carrier with
+     exact postcard accounting (`EngineConfig::catch_up_gossip_budget` = 3 968 B, under the measured
+     4 057 B iroh-gossip payload limit; `catch_up_direct_budget` = 512 KiB), the oldest window first,
+     with a `more` flag. A requester whose cursor advanced on a `more` batch asks the same responder
+     again (direct: `CatchUpApplied::follow_up`; gossip: a follow-up broadcast), so catch-up always
+     makes progress. A single frame larger than the budget is served alone rather than skipped
+     (an MLS frame cannot be split); engine tests show the worst case (a max-size message on a
+     30-scalar channel name) is a 3 672 B one-frame gossip batch. Shipped together with trust-model
+     F1 (per-responder-run cursors), see `docs/trust-model.md`.
 
 104. **Attestation binding cross-erase is LATENT until the datagram rail (sweep audit #1 L1).** The shared
      `VerifiedBindings` store (`crates/attestation/src/bindings.rs`) plus `forget_endpoint`

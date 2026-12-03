@@ -389,6 +389,16 @@ that still binds new work:
   (never in an invite link). A joiner subscribes the overlay on Welcome and holds the join step until
   the first neighbour. A member with no stored key is refused (`RunnerError::MissingTopicKey`), never
   put on a fallback topic. See DEFERRED.md #105.
+- **Catch-up cursors are keyed by RESPONDER RUN, and batches are BYTE-BOUNDED (F1 + #103).** A
+  relay `seq` is only meaningful within the run that assigned it, so `Engine::new` takes a
+  `RelayInstance` that MUST be fresh per construction (`harmony_runner::fresh_relay_instance`, OS
+  RNG); requesters keep one cursor per `(channel, instance)` (≤ `MAX_CATCH_UP_CURSORS`, LRU) and
+  persist them via `RelayMarkStore`. A batch carries `instance`/`head`/`after`/`more`: never apply
+  one that would leave a gap (`after` > our cursor), reset an impossible cursor (> `head`), and
+  serve every window within the carrier's byte budget (`catch_up_gossip_budget` /
+  `catch_up_direct_budget`), following `more`. The runner applies a DIRECT batch only from an
+  endpoint it asked (`catch_up::CatchUpAsks`) and answers a request only to its authenticated
+  sender. Losing a cursor must only ever cause a re-fetch, never a skip.
 - **Flag, don't silently work around,** anything that touches the three hard problems
   above or the invariants below.
 
@@ -438,7 +448,9 @@ MUST preserve:
   HTTP `Range`-capable, alongside `harmony-screen`; a `Range` request reads ONLY that span off
   disk (transport `read_blob_range` → iroh-blobs `export_ranges`, runner `Command::ReadBlobRange`),
   capped per `206` to a 4 MiB window, so a large `<video>` seeks without buffering the whole file
-  (#24); avatars + other file types still render as self-contained `data:` URIs. The native **Save…**
+  (#24); avatars render from the SAME `harmony-file` path keyed by their hash (the runner's
+  `AvatarImage` is a ref, not bytes), so one person's avatar is loaded + decoded ONCE however many
+  times it appears; other file types still render as self-contained `data:` URIs. The native **Save…**
   path streams the SAME way — `save_file_to_disk` reads the blob in `SAVE_CHUNK_BYTES` (4 MiB) steps
   (`read_blob_range` → incremental `write_all`), never buffering the whole file (#24). Any path that
   puts avatar/file bytes on the propagation path (gossip, store-and-forward, a record) is a bug.

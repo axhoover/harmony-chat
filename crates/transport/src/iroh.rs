@@ -706,6 +706,17 @@ impl IrohTransport {
             .map(|bytes| bytes.to_vec())
     }
 
+    /// Whether we hold `hash` COMPLETELY in the local blob store. A metadata-only
+    /// lookup: no blob bytes are read (unlike `read_blob(..).is_some()`), and a
+    /// partially-synced blob or a store error reads as `false`. Does not touch the
+    /// network.
+    pub async fn has_blob(&self, hash: [u8; 32]) -> bool {
+        matches!(
+            self.blobs.blobs().status(Hash::from(hash)).await,
+            Ok(BlobStatus::Complete { .. })
+        )
+    }
+
     /// Read JUST the byte range `[offset, offset + len)` of a LOCAL blob WITHOUT
     /// loading the whole blob into memory — the streaming read behind the
     /// `harmony-file` asset protocol (DEFERRED.md #24/#38).
