@@ -20,8 +20,8 @@ use harmony_engine::{Engine, EngineConfig, EngineEvent};
 use harmony_identity::Keystore;
 use harmony_media_io::{frames_rms, AudioSink, AudioSource, ToneSource};
 use harmony_runner::{
-    fresh_relay_instance, CallStats, DynMediaBackend, MediaBackend, MediaTrackId, RawImage, Runner,
-    RunnerConfig, RunnerError, RunnerHandle, CALL_SCREEN_TRACK, CALL_VOICE_TRACK,
+    fresh_relay_instance, CallStats, DynMediaBackend, MediaBackend, MediaTrackId, RawFile,
+    RawImage, Runner, RunnerConfig, RunnerError, RunnerHandle, CALL_SCREEN_TRACK, CALL_VOICE_TRACK,
 };
 use harmony_store::{ChannelTopicStore, RedbStore};
 use harmony_transport::{IrohTransport, NetMode};
@@ -252,7 +252,8 @@ fn text_of(ev: &EngineEvent) -> Option<(&harmony_core_types::IdentityId, &str)> 
             Content::File(_)
             | Content::Call(_)
             | Content::Reaction(_)
-            | Content::Unknown { .. } => None,
+            | Content::Unknown { .. }
+            | Content::Emoji(_) => None,
         },
         _ => None,
     }
@@ -491,7 +492,10 @@ async fn offline_catch_up_capstone() {
                 Content::File(f) => f.name.clone(),
                 Content::Mention { text, .. } => text.clone(),
                 Content::Reply { text, .. } => text.clone(),
-                Content::Call(_) | Content::Reaction(_) | Content::Unknown { .. } => String::new(),
+                Content::Call(_)
+                | Content::Reaction(_)
+                | Content::Unknown { .. }
+                | Content::Emoji(_) => String::new(),
             })
             .collect()
     };
@@ -576,7 +580,10 @@ async fn restart_continuity() {
             Content::File(f) => f.name.clone(),
             Content::Mention { text, .. } => text.clone(),
             Content::Reply { text, .. } => text.clone(),
-            Content::Call(_) | Content::Reaction(_) | Content::Unknown { .. } => String::new(),
+            Content::Call(_)
+            | Content::Reaction(_)
+            | Content::Unknown { .. }
+            | Content::Emoji(_) => String::new(),
         })
         .collect();
     assert_eq!(texts.len(), 2, "the log survived the restart: {texts:?}");
@@ -697,7 +704,10 @@ async fn reconnect_after_restart_pulls_offline_messages() {
             Content::File(f) => f.name.clone(),
             Content::Mention { text, .. } => text.clone(),
             Content::Reply { text, .. } => text.clone(),
-            Content::Call(_) | Content::Reaction(_) | Content::Unknown { .. } => String::new(),
+            Content::Call(_)
+            | Content::Reaction(_)
+            | Content::Unknown { .. }
+            | Content::Emoji(_) => String::new(),
         })
         .collect();
     assert_eq!(
@@ -1322,7 +1332,10 @@ async fn reconnect_member_issues_no_add() {
             Content::File(f) => f.name.clone(),
             Content::Mention { text, .. } => text.clone(),
             Content::Reply { text, .. } => text.clone(),
-            Content::Call(_) | Content::Reaction(_) | Content::Unknown { .. } => String::new(),
+            Content::Call(_)
+            | Content::Reaction(_)
+            | Content::Unknown { .. }
+            | Content::Emoji(_) => String::new(),
         })
         .collect();
     assert_eq!(
@@ -1468,6 +1481,91 @@ async fn two_concurrent_joiners_are_both_admitted() {
 fn is_profile(ev: &EngineEvent, who: &IdentityId, name: &str) -> bool {
     matches!(ev, EngineEvent::ProfileUpdated { identity, display_name, .. }
         if identity == who && display_name == name)
+}
+
+/// #24: a received file is auto-fetched INTO THE LOCAL STORE with throttled progress
+/// reports, then `FileAvailable`; the receiver can confirm it holds the file without
+/// reading its bytes (`has_file`), and the bytes read back byte-identically.
+#[tokio::test]
+async fn received_file_streams_into_the_store_with_progress() {
+    init_tracing();
+    let a = spawn_peer("alice").await;
+    let b = spawn_peer("bob").await;
+    let mut b_events = b.handle.events().expect("b events");
+    let ch = channel();
+    let a_addr = a.handle.local_peer_addr();
+    timeout(T, a.handle.create_channel(ch.clone()))
+        .await
+        .expect("create timeout")
+        .expect("create ok");
+    timeout(T, b.handle.join_channel(ch.clone(), vec![a_addr]))
+        .await
+        .expect("join timeout")
+        .expect("join ok");
+    wait_for(&mut b_events, "B joined (file)", |e| is_joined(e, &ch)).await;
+
+    // ~1.2 MiB: several bao chunk groups, so the fetch reports progress.
+    let bytes = b"harmony-file-progress-".repeat(55_000);
+    let hash = *blake3::hash(&bytes).as_bytes();
+    let total = bytes.len() as u64;
+    timeout(
+        T,
+        a.handle.send_file(
+            ch.clone(),
+            RawFile {
+                bytes: bytes.clone(),
+                name: "notes.bin".to_string(),
+            },
+            None,
+        ),
+    )
+    .await
+    .expect("send timeout")
+    .expect("send ok");
+
+    let mut progress = Vec::new();
+    timeout(T, async {
+        loop {
+            match b_events.recv().await {
+                Some(EngineEvent::FileProgress {
+                    hash: h,
+                    received,
+                    total: t,
+                }) if h == hash => {
+                    assert_eq!(t, total, "progress carries the FileRef size");
+                    progress.push(received);
+                }
+                Some(EngineEvent::FileAvailable { hash: h }) if h == hash => return,
+                Some(_) => continue,
+                None => panic!("event stream closed before FileAvailable"),
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for the file to arrive");
+
+    assert!(!progress.is_empty(), "the fetch reported progress");
+    assert!(
+        progress.windows(2).all(|w| w[0] <= w[1]),
+        "progress never goes backwards: {progress:?}"
+    );
+    assert!(progress.iter().all(|&n| n <= total), "{progress:?}");
+    assert!(
+        timeout(T, b.handle.has_file(hash))
+            .await
+            .expect("has_file timeout")
+            .expect("has_file ok"),
+        "B holds the file completely"
+    );
+    let read = timeout(T, b.handle.file_bytes(hash))
+        .await
+        .expect("read timeout")
+        .expect("read ok")
+        .expect("B holds the file bytes");
+    assert_eq!(read, bytes, "the streamed file reads back byte-identically");
+
+    a.handle.shutdown().await;
+    b.handle.shutdown().await;
 }
 
 /// Over a warmed-up mesh, `set_profile` propagates a name/colour to the other

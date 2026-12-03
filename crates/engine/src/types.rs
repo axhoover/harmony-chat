@@ -2,8 +2,8 @@
 //! key-exchange artifacts, effect lanes, and error type it carries.
 
 use harmony_core_types::{
-    AvatarRef, ChannelId, FileRef, IdentityId, Message, MessageId, PresenceState, ProfileRecord,
-    StatusError,
+    AvatarRef, ChannelId, CustomEmojiError, FileRef, IdentityId, Message, MessageId, PresenceState,
+    ProfileRecord, StatusError,
 };
 use harmony_crypto::CryptoError;
 use harmony_media_core::{MediaCoreError, OutboundMedia, TrackId};
@@ -283,6 +283,17 @@ pub enum EngineEvent {
     /// attachment of any [`Content::File`] message referencing `hash`. The engine
     /// never holds the bytes — the UI reads them from the blob store by hash.
     FileAvailable { hash: [u8; 32] },
+    /// A file fetch for `hash` has received `received` of `total` bytes so far
+    /// (DEFERRED.md #24). RUNNER-emitted (the engine never sees transport progress),
+    /// like [`Self::SpeakingChanged`]; throttled at the source to a few per second,
+    /// plus the final report. `received` counts only bytes pulled in this fetch, so a
+    /// resumed fetch can finish below `total`; [`Self::FileAvailable`] is the
+    /// authoritative "done".
+    FileProgress {
+        hash: [u8; 32],
+        received: u64,
+        total: u64,
+    },
     /// A file fetch for `hash` could not be completed (provider unreachable — the
     /// sender is likely offline — timed out, or the bytes failed verification). A
     /// SOFT signal: the UI clears the in-flight "downloading" state and offers a
@@ -407,6 +418,8 @@ pub enum EngineError {
     Serialization(String),
     #[error("invalid custom status: {0}")]
     Status(#[from] StatusError),
+    #[error("invalid custom emoji: {0}")]
+    CustomEmoji(#[from] CustomEmojiError),
     #[error(
         "message content is too large to broadcast inline: {len} bytes exceeds the \
          {max}-byte gossip-frame cap; send it as a file attachment instead (#7)"

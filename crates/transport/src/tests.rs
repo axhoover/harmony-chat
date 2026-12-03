@@ -385,9 +385,54 @@ async fn serve_then_fetch_file_round_trips() -> Result<(), Box<dyn std::error::E
     let hash = alice.serve_blob(payload.clone()).await?;
 
     let len = payload.len() as u64;
-    let fetched = timeout(TEST_TIMEOUT, bob.fetch_file(&alice_addr, hash, len)).await??;
+    let mut reports = Vec::new();
+    timeout(
+        TEST_TIMEOUT,
+        bob.fetch_file(&alice_addr, hash, len, |n| reports.push(n)),
+    )
+    .await??;
+    // The fetch lands in the local store; nothing was handed back in memory.
+    assert!(
+        bob.has_blob(hash).await,
+        "the fetched blob is held completely"
+    );
+    let fetched = bob
+        .read_blob(hash)
+        .await
+        .ok_or("fetched blob is readable")?;
     assert_eq!(fetched, payload, "fetched file bytes are byte-identical");
     assert_eq!(blake3::hash(&fetched).as_bytes(), &hash);
+    // Progress is cumulative, never decreasing, and never past the committed size.
+    assert!(!reports.is_empty(), "a remote fetch reports progress");
+    assert!(reports.windows(2).all(|w| w[0] <= w[1]), "{reports:?}");
+    assert!(reports.iter().all(|&n| n <= len), "{reports:?}");
+    Ok(())
+}
+
+/// A `FileRef` that UNDERSTATES the blob's size cannot make us pull the whole blob:
+/// the fetch aborts once more than the committed size has arrived, and the blob is
+/// not held completely afterwards.
+#[tokio::test]
+async fn fetch_file_aborts_past_the_committed_size() -> Result<(), Box<dyn std::error::Error>> {
+    let alice = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
+    let bob = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
+    let payload = b"understated".repeat(50_000);
+    let hash = alice.serve_blob(payload.clone()).await?;
+
+    let lie = 1_024;
+    let result = timeout(
+        TEST_TIMEOUT,
+        bob.fetch_file(&alice.local_peer_addr(), hash, lie, |_| {}),
+    )
+    .await?;
+    assert!(
+        matches!(result, Err(TransportError::BlobLength { .. })),
+        "{result:?}"
+    );
+    assert!(
+        !bob.has_blob(hash).await,
+        "the oversize blob was not completed"
+    );
     Ok(())
 }
 
@@ -457,6 +502,7 @@ async fn fetch_file_rejects_oversize_commitment() -> Result<(), Box<dyn std::err
             &alice.local_peer_addr(),
             [7u8; 32],
             harmony_core_types::MAX_FILE_BYTES + 1,
+            |_| {},
         )
         .await;
     assert!(matches!(result, Err(TransportError::BlobLength { .. })));

@@ -93,8 +93,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use harmony_core_types::{
-    AvatarMime, ChannelId, EmojiRef, IdentityId, Message, MessageId, PresenceState, ProfileRecord,
-    ReactionOp, AVATAR_TARGET_DIM, MAX_AVATAR_BYTES,
+    AvatarMime, ChannelId, EmojiRef, FileRef, IdentityId, Message, MessageId, PresenceState,
+    ProfileRecord, ReactionOp, AVATAR_TARGET_DIM, MAX_AVATAR_BYTES,
 };
 use harmony_engine::{Engine, EngineEvent, PeerHint, TrackId};
 use harmony_store::{
@@ -264,11 +264,18 @@ pub(crate) const PRESENCE_CHECK_INTERVAL: Duration = Duration::from_secs(60);
 /// appear at once, while still replying within a few seconds.
 pub(crate) const PRESENCE_REPLY_DEBOUNCE_MS: u64 = 4_000;
 
-/// How long a file blob fetch may run before we give up and report it failed.
-/// Bounds a dial to an OFFLINE sender (iroh's own dial timeout is much longer), so
-/// the UI shows "couldn't download · try again" promptly instead of hanging on
-/// "downloading…", and a stuck dial does not linger against the shared endpoint.
+/// How long a file blob fetch may go WITHOUT PROGRESS before we give up and report it
+/// failed: no first byte within this long of starting (a dial to an OFFLINE sender —
+/// iroh's own dial timeout is much longer), or a stall this long mid-transfer. It is a
+/// stall bound, not a total bound, so a large file on a slow link still completes
+/// (DEFERRED.md #24); the UI shows "couldn't download · try again" promptly instead of
+/// hanging on "downloading…", and a stuck dial does not linger against the endpoint.
 pub(crate) const FILE_FETCH_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Minimum gap between two [`EngineEvent::FileProgress`] reports for one fetch, so a
+/// fast transfer does not flood the UI event channel. The final 100% report is not
+/// throttled.
+pub(crate) const FILE_PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Minimum gap between periodic recomputes of the blob GC keep-set (the hashes the
 /// transport must protect: files referenced by a live message + avatars). It scans
@@ -751,6 +758,24 @@ pub(crate) enum Command {
         op: ReactionOp,
         reply: oneshot::Sender<Result<(), RunnerError>>,
     },
+    /// Upload `file` as a custom emoji called `name` and add it to `channel`'s shared
+    /// emoji set (DEFERRED.md #90): validate, serve the image from our blob store,
+    /// then send the [`Content::Emoji`] add.
+    AddCustomEmoji {
+        channel: ChannelId,
+        name: String,
+        file: RawFile,
+        reply: oneshot::Sender<Result<(), RunnerError>>,
+    },
+    /// Remove the custom emoji `name` (whose image is `image`) from `channel`'s shared
+    /// set (DEFERRED.md #90). Only the member who added it can remove it; receivers
+    /// ignore anyone else's remove.
+    RemoveCustomEmoji {
+        channel: ChannelId,
+        name: String,
+        image: FileRef,
+        reply: oneshot::Sender<Result<(), RunnerError>>,
+    },
     /// Send a reply: the body `text` (with optional captured @-mentions) quoting the
     /// `reply_to` target message (a [`Content::Reply`]). Mirrors `SendMention`; rides
     /// the FRAMED cross-version path so an older peer placeholders it (Compat-M2). The
@@ -784,7 +809,8 @@ pub(crate) enum Command {
         hash: [u8; 32],
         reply: oneshot::Sender<Option<Vec<u8>>>,
     },
-    /// Whether a file blob is COMPLETE in the LOCAL store, without reading it.
+    /// Whether the LOCAL store holds the blob `hash` completely. A metadata lookup:
+    /// no blob bytes are read (DEFERRED.md #24).
     HasFile {
         hash: [u8; 32],
         reply: oneshot::Sender<bool>,
@@ -1017,9 +1043,17 @@ pub(crate) enum Internal {
     AvatarFetched { hash: [u8; 32], bytes: Vec<u8> },
     /// An avatar fetch for `hash` failed; let the engine surface a diagnostic.
     AvatarFetchFailed { hash: [u8; 32], reason: String },
-    /// File bytes for `hash` were fetched + transport-verified; feed them to the
-    /// engine for its own hash re-verification.
-    FileFetched { hash: [u8; 32], bytes: Vec<u8> },
+    /// The file blob `hash` was fetched into the local store, bao-verified and
+    /// size-checked by the transport; tell the engine it is available. The bytes stay
+    /// in the store (DEFERRED.md #24).
+    FileFetched { hash: [u8; 32] },
+    /// A file fetch for `hash` has received `received` of `total` bytes. Forwarded as a
+    /// runner-emitted [`EngineEvent::FileProgress`]; throttled at the source.
+    FileProgress {
+        hash: [u8; 32],
+        received: u64,
+        total: u64,
+    },
     /// A file fetch for `hash` failed; let the engine surface a diagnostic.
     FileFetchFailed { hash: [u8; 32], reason: String },
     /// A profile-record pull for `identity` failed (provider unreachable, or it held
@@ -1164,6 +1198,43 @@ impl RunnerHandle {
         .await?
     }
 
+    /// Upload `file` (PNG/GIF/WebP/JPEG, at most
+    /// [`MAX_CUSTOM_EMOJI_BYTES`](harmony_core_types::MAX_CUSTOM_EMOJI_BYTES)) as the
+    /// custom emoji `:name:` in `channel`'s shared set (DEFERRED.md #90). The image is
+    /// served from our blob store and fetched on demand by the other members; only its
+    /// [`FileRef`] travels. An invalid name or image is a typed error and sends nothing.
+    pub async fn add_custom_emoji(
+        &self,
+        channel: ChannelId,
+        name: String,
+        file: RawFile,
+    ) -> Result<(), RunnerError> {
+        self.request(|reply| Command::AddCustomEmoji {
+            channel,
+            name,
+            file,
+            reply,
+        })
+        .await?
+    }
+
+    /// Remove the custom emoji `:name:` (image `image`) from `channel`'s shared set
+    /// (DEFERRED.md #90). Takes effect only if we are the member who added it.
+    pub async fn remove_custom_emoji(
+        &self,
+        channel: ChannelId,
+        name: String,
+        image: FileRef,
+    ) -> Result<(), RunnerError> {
+        self.request(|reply| Command::RemoveCustomEmoji {
+            channel,
+            name,
+            image,
+            reply,
+        })
+        .await?
+    }
+
     /// Send a reply on `channel`: the body `text` (with the EXACT @-mention ids the
     /// author captured) quoting the `reply_to` target message. Mirrors
     /// [`Self::send_mention`] (a [`Content::Reply`] on the same chat rail); it rides the
@@ -1231,9 +1302,9 @@ impl RunnerHandle {
             .await
     }
 
-    /// Whether we hold a file blob COMPLETE in the LOCAL store. A metadata lookup:
-    /// no bytes are read, so the GUI can decide to render an attachment (which then
-    /// streams by hash over `harmony-file`) without holding the file in memory.
+    /// Whether the LOCAL store holds the blob `hash` completely, WITHOUT reading its
+    /// bytes (DEFERRED.md #24). Use it to decide whether an attachment can render or
+    /// be saved; read the bytes themselves with [`Self::read_blob_range`].
     pub async fn has_file(&self, hash: [u8; 32]) -> Result<bool, RunnerError> {
         self.request(|reply| Command::HasFile { hash, reply }).await
     }

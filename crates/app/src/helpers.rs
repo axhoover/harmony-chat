@@ -2,7 +2,7 @@
 //! display fold, notices, and the small `Ui`-mutating actions. No `rsx!` here —
 //! these are functions over the shared state in `crate::state`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 
@@ -355,17 +355,48 @@ pub(crate) fn show_notice(mut ui: Ui, message: String) {
     });
 }
 
-/// Record that a file's blob is held locally (best effort) so its attachment renders,
-/// and clear any in-flight fetch flag. Asks the runner with `has_file`, a metadata
-/// lookup: the app never loads file BYTES (the `harmony-file` protocol and the
-/// streamed Save… read them from disk on demand). Not held leaves the
-/// placeholder/download affordance in place.
-pub(crate) async fn mark_file_if_held(mut ui: Ui, handle: &RunnerHandle, hash: [u8; 32]) {
+/// Record whether the local store holds the file `hash` completely (a metadata lookup;
+/// no bytes are read, DEFERRED.md #24). When it does, mark it held and clear any
+/// in-flight/failed state so the attachment renders in place.
+pub(crate) async fn refresh_file_held(mut ui: Ui, handle: &RunnerHandle, hash: [u8; 32]) {
     if let Ok(true) = handle.has_file(hash).await {
         ui.files_held.write().insert(hash);
+        ui.file_state.write().remove(&hash);
     }
-    // Clear any in-flight/failed state now that we (may) hold the blob.
-    ui.file_state.write().remove(&hash);
+}
+
+/// The file hash a message makes us want locally, if any: a file attachment, the
+/// image of a custom emoji added to the channel's set, or the image of a custom-emoji
+/// reaction (#90). Pure.
+pub(crate) fn wanted_file_hash(message: &Message) -> Option<[u8; 32]> {
+    match &message.content {
+        Content::File(file) => Some(file.hash),
+        Content::Emoji(change) => Some(change.image.hash),
+        Content::Reaction(reaction) => reaction.emoji.custom().map(|(_, image)| image.hash),
+        _ => None,
+    }
+}
+
+/// Mark held every file `list` wants (see [`wanted_file_hash`]) that the local store
+/// already holds, so attachments and custom emoji from earlier runs render without a
+/// click. Metadata lookups only; no bytes are read.
+pub(crate) async fn seed_files_held(ui: Ui, handle: &RunnerHandle, list: &[Message]) {
+    let mut seen = HashSet::new();
+    for hash in list.iter().filter_map(wanted_file_hash) {
+        if seen.insert(hash) && !ui.files_held.peek().contains(&hash) {
+            refresh_file_held(ui, handle, hash).await;
+        }
+    }
+}
+
+/// Whole-number percent of a download, clamped to `0..=100`. An unknown total (`0`)
+/// reads as 0%. Pure; drives the attachment progress bar (DEFERRED.md #24).
+pub(crate) fn progress_percent(received: u64, total: u64) -> u8 {
+    if total == 0 {
+        return 0;
+    }
+    let pct = u128::from(received.min(total)) * 100 / u128::from(total);
+    u8::try_from(pct).unwrap_or(100)
 }
 
 /// Seed the per-member presence snapshot for `channel` from the runner (best
@@ -769,6 +800,20 @@ mod tests {
 
     const ME: [u8; 32] = [9; 32];
     const OTHER: [u8; 32] = [1; 32];
+
+    /// #24: download percent is clamped to 0..=100, rounds down, and reads an unknown
+    /// total as 0% (never a division by zero).
+    #[test]
+    fn progress_percent_is_clamped_and_total() {
+        assert_eq!(progress_percent(0, 0), 0);
+        assert_eq!(progress_percent(5, 0), 0);
+        assert_eq!(progress_percent(0, 1_000), 0);
+        assert_eq!(progress_percent(999, 1_000), 99);
+        assert_eq!(progress_percent(1_000, 1_000), 100);
+        assert_eq!(progress_percent(5_000, 1_000), 100, "over-report clamps");
+        assert_eq!(progress_percent(u64::MAX, u64::MAX), 100, "no overflow");
+        assert_eq!(progress_percent(u64::MAX / 2, u64::MAX), 49);
+    }
 
     fn message(logical: u64, id: u8, author: [u8; 32], content: Content) -> Message {
         Message {
