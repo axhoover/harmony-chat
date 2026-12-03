@@ -174,6 +174,11 @@ pub type DynScreenBackend = Arc<dyn ScreenBackend>;
 /// (DEFERRED.md #84/#85).
 pub const SCREEN_SHARE_FPS: u32 = 30;
 
+/// The least time (ms) between two typing beats we send on one channel while the
+/// composer holds a draft. Receivers show a member as typing for a little longer
+/// than this after their newest beat, so a steady typist never flickers off.
+pub const TYPING_BEAT_INTERVAL_MS: u64 = 4_000;
+
 /// User-selectable screen-share quality: the capture's max height (e.g. 720 or 1080) and the
 /// capture/encode frame rate (e.g. 30 or 60). Held by the runner (set at runtime via
 /// [`RunnerHandle::set_screen_quality`], mirroring [`RunnerHandle::set_ttl_ms`]) and read by
@@ -788,6 +793,26 @@ pub(crate) enum Command {
         lifetime_ms: Option<u64>,
         reply: oneshot::Sender<Result<(), RunnerError>>,
     },
+    /// Edit one of our own earlier messages (a [`Content::Edit`]).
+    EditMessage {
+        channel: ChannelId,
+        target: MessageId,
+        text: String,
+        mentions: Vec<IdentityId>,
+        reply: oneshot::Sender<Result<(), RunnerError>>,
+    },
+    /// Delete one of our own earlier messages for everyone (a [`Content::Delete`]).
+    DeleteForEveryone {
+        channel: ChannelId,
+        target: MessageId,
+        reply: oneshot::Sender<Result<(), RunnerError>>,
+    },
+    /// Our composer on `channel` holds a draft: broadcast a typing beat unless one
+    /// went out within [`TYPING_BEAT_INTERVAL_MS`] (and we have not sent a message
+    /// since). Fire-and-forget.
+    Typing {
+        channel: ChannelId,
+    },
     /// Send a file attachment: serve the bytes as a blob, then broadcast a
     /// [`Content::File`] message carrying only the [`FileRef`] metadata.
     SendFile {
@@ -1257,6 +1282,50 @@ impl RunnerHandle {
             reply,
         })
         .await?
+    }
+
+    /// Edit one of our own earlier messages on `channel`: replace its text with
+    /// `text` (+ the captured @-mention ids). Refused with the engine's
+    /// `NotRevisable` error for someone else's message or a file.
+    pub async fn edit_message(
+        &self,
+        channel: ChannelId,
+        target: MessageId,
+        text: String,
+        mentions: Vec<IdentityId>,
+    ) -> Result<(), RunnerError> {
+        self.request(|reply| Command::EditMessage {
+            channel,
+            target,
+            text,
+            mentions,
+            reply,
+        })
+        .await?
+    }
+
+    /// Delete one of our own earlier messages on `channel` for everyone: peers hide
+    /// it, and every peer erases it from its local history. Distinct from
+    /// [`Self::delete_message`], which only discards a local failed send.
+    pub async fn delete_for_everyone(
+        &self,
+        channel: ChannelId,
+        target: MessageId,
+    ) -> Result<(), RunnerError> {
+        self.request(|reply| Command::DeleteForEveryone {
+            channel,
+            target,
+            reply,
+        })
+        .await?
+    }
+
+    /// Tell the runner our composer on `channel` holds a draft. Call it on every
+    /// keystroke: the runner throttles the actual beats (at most one per
+    /// [`TYPING_BEAT_INTERVAL_MS`] per channel). Fire-and-forget: a stopped runner is
+    /// ignored.
+    pub fn typing(&self, channel: ChannelId) {
+        let _ = self.commands.try_send(Command::Typing { channel });
     }
 
     /// Send a file attachment with an auto-deletion window: the runner serves the
@@ -1807,6 +1876,7 @@ impl Runner {
             status_state: PresenceState::Active,
             status_custom: String::new(),
             last_self_msg_ms: HashMap::new(),
+            last_typing_ms: HashMap::new(),
             last_protect_refresh_ms: 0,
             media_channels: HashSet::new(),
             media_peers: HashMap::new(),
