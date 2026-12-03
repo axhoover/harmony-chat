@@ -37,8 +37,9 @@ mod wire;
 
 pub use error::CryptoError;
 pub use group::{frame_meta, ChannelGroup, FrameMeta, Incoming, PendingMember};
+pub use harmony_account::{DeviceCredential, VerifiedDevice};
 pub use openmls_basic_credential::SignatureKeyPair;
-pub use wire::{identity_in_key_package, signer_from_identity};
+pub use wire::{device_in_key_package, signer_from_device};
 
 /// The mandatory-to-implement ciphersuite. Ed25519 signatures match our long-term
 /// identity key type (see `harmony-identity` / `core-types`). Shared by group

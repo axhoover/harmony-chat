@@ -7,6 +7,7 @@
 
 use crate::{PRF_SALT_LEN, PW_SALT_LEN, XNONCE_LEN};
 
+use harmony_account::AccountRecord;
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 
@@ -51,6 +52,8 @@ impl core::fmt::Display for FactorId {
 pub enum FactorKind {
     Password,
     Passkey,
+    /// "Stay signed in": a random KEK held in the OS secret store.
+    Keychain,
 }
 
 /// A ciphertext sealed with XChaCha20-Poly1305: random 24-byte nonce plus the
@@ -84,6 +87,9 @@ pub(crate) struct PkParams {
 pub(crate) enum FactorParams {
     Password(PwParams),
     Passkey(PkParams),
+    /// The KEK is random and lives in the OS keychain under this factor's id;
+    /// nothing else to store.
+    Keychain,
 }
 
 impl FactorParams {
@@ -91,6 +97,7 @@ impl FactorParams {
         match self {
             FactorParams::Password(_) => FactorKind::Password,
             FactorParams::Passkey(_) => FactorKind::Passkey,
+            FactorParams::Keychain => FactorKind::Keychain,
         }
     }
 }
@@ -104,19 +111,43 @@ pub(crate) struct Factor {
     pub(crate) wrapped_dek: SealedBox,
 }
 
-/// The full keystore document.
+/// The full keystore document (format 2: identity v2, `docs/identity.md` §6.1).
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct KeystoreFile {
     pub(crate) format_version: u32,
     /// Cosmetic display name. NOT a security boundary: there is no server, no
-    /// uniqueness, and it is not authenticated. The real identity is the key.
+    /// uniqueness, and it is not authenticated.
     pub(crate) username: String,
-    /// Cleartext Ed25519 public key — this *is* the public identity.
-    pub(crate) identity_pubkey: [u8; 32],
-    /// Ed25519 private key (32-byte seed) sealed under the DEK.
-    pub(crate) wrapped_privkey: SealedBox,
+    /// The account id (hash of the inception event), readable while locked.
+    pub(crate) identity: [u8; 32],
+    /// This device's Ed25519 public key (its MLS leaf signature key).
+    pub(crate) device_pubkey: [u8; 32],
+    /// The account's public record as this device last knew it. Public data,
+    /// re-verified on every load; the device's own cert must be live in it.
+    pub(crate) account: AccountRecord,
+    /// Device signing seed sealed under the DEK.
+    pub(crate) wrapped_device_key: SealedBox,
+    /// Current root seed `R_k` sealed under the DEK, with its sequence `k`
+    /// (decision D1: every linked device holds the root). `None` only if this
+    /// device was linked without it.
+    pub(crate) wrapped_root_key: Option<(u32, SealedBox)>,
     /// One wrapped-DEK blob per enabled unlock factor; any one unlocks.
     pub(crate) factors: Vec<Factor>,
+}
+
+impl KeystoreFile {
+    /// `identity ‖ device_pubkey`: bound into every AAD so no sealed blob can be
+    /// moved to another keystore or another device.
+    pub(crate) fn binding(&self) -> Vec<u8> {
+        binding(&self.identity, &self.device_pubkey)
+    }
+}
+
+pub(crate) fn binding(identity: &[u8; 32], device_pubkey: &[u8; 32]) -> Vec<u8> {
+    let mut b = Vec::with_capacity(64);
+    b.extend_from_slice(identity);
+    b.extend_from_slice(device_pubkey);
+    b
 }
 
 /// Public, non-secret summary of a configured factor (for UI / management).

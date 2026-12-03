@@ -19,7 +19,7 @@
 /// offset 0 and appends only fixed-length raw fields, no MLS `SignContent`
 /// serialization can equal a valid attestation message. See the `cross_protocol_*`
 /// acceptance tests.
-pub const ATTEST_DOMAIN: &[u8] = b"harmony-endpoint-attestation-v1";
+pub const ATTEST_DOMAIN: &[u8] = b"harmony-endpoint-attestation-v2";
 
 /// Length of a transport endpoint id (an opaque Ed25519 public key; this crate
 /// does NOT depend on the transport, so it is treated as raw bytes).

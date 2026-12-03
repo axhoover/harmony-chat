@@ -42,6 +42,17 @@ pub(crate) struct Kek([u8; KEY_LEN]);
 impl Kek {
     /// A zeroed KEK to be filled in-place by a KDF, avoiding an intermediate
     /// copy of derived key material on the stack.
+    /// A fresh random KEK (the OS-keychain factor).
+    pub(crate) fn random() -> Self {
+        let mut bytes = [0u8; KEY_LEN];
+        OsRng.fill_bytes(&mut bytes);
+        Self(bytes)
+    }
+
+    pub(crate) fn from_bytes(bytes: [u8; KEY_LEN]) -> Self {
+        Self(bytes)
+    }
+
     pub(crate) fn zeroed() -> Self {
         Self([0u8; KEY_LEN])
     }

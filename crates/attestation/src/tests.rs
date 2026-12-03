@@ -11,21 +11,33 @@
 )]
 
 use ed25519_dalek::{Signer, SigningKey};
+use harmony_account::{AccountLog, DeviceCert, DeviceCredential};
 use harmony_core_types::IdentityId;
 
 use crate::*;
 
-/// A signer over a FIXED Ed25519 key (deterministic signatures). `sign_raw` models
-/// that the SAME long-term key also signs other (e.g. MLS) content elsewhere —
-/// used only by the cross-protocol separation test.
+/// A device of a fixed account (deterministic keys and signatures). `sign_raw`
+/// models that the SAME device key also signs other (e.g. MLS) content
+/// elsewhere — used only by the cross-protocol separation test.
 struct FakeSigner {
     sk: SigningKey,
+    identity: IdentityId,
+    credential: Vec<u8>,
 }
 
 impl FakeSigner {
     fn from_seed(seed: u8) -> Self {
+        let root = SigningKey::from_bytes(&[seed; 32]);
+        let sk = SigningKey::from_bytes(&[seed.wrapping_add(100); 32]);
+        let log = AccountLog::create(&root, [0u8; 32]).unwrap();
+        let cert =
+            DeviceCert::issue(&log, &root, sk.verifying_key().to_bytes(), 0, "test").unwrap();
+        let identity = log.identity();
+        let credential = DeviceCredential { log, cert }.to_bytes().unwrap();
         Self {
-            sk: SigningKey::from_bytes(&[seed; 32]),
+            sk,
+            identity,
+            credential,
         }
     }
 
@@ -37,13 +49,24 @@ impl FakeSigner {
 impl AttestationSigner for FakeSigner {
     fn attest(&self, endpoint_id: [u8; 32], challenge: [u8; 32]) -> Attestation {
         Attestation {
-            identity_id: self.sk.verifying_key().to_bytes(),
+            credential: self.credential.clone(),
             signature: self.sign_raw(&encode_message(endpoint_id, challenge)),
         }
     }
 
     fn identity(&self) -> IdentityId {
-        IdentityId(self.sk.verifying_key().to_bytes())
+        self.identity.clone()
+    }
+
+    fn device_key(&self) -> [u8; 32] {
+        self.sk.verifying_key().to_bytes()
+    }
+}
+
+fn peer(s: &FakeSigner) -> AttestedPeer {
+    AttestedPeer {
+        identity: s.identity(),
+        device_key: s.device_key(),
     }
 }
 
@@ -89,12 +112,12 @@ fn golden_message_encoding() {
     let m = encode_message(endpoint, challenge);
 
     let mut expected = Vec::new();
-    expected.extend_from_slice(b"harmony-endpoint-attestation-v1");
+    expected.extend_from_slice(b"harmony-endpoint-attestation-v2");
     expected.extend_from_slice(&[0x11u8; 32]);
     expected.extend_from_slice(&[0x22u8; 32]);
 
     assert_eq!(m, expected);
-    assert_eq!(ATTEST_DOMAIN, b"harmony-endpoint-attestation-v1");
+    assert_eq!(ATTEST_DOMAIN, b"harmony-endpoint-attestation-v2");
     assert_eq!(ATTEST_DOMAIN.len(), 31);
     assert_eq!(MESSAGE_LEN, 95);
     assert_eq!(m.len(), MESSAGE_LEN);
@@ -109,10 +132,9 @@ fn round_trip_yields_signer_identity() {
     let endpoint = [0xABu8; 32];
     let challenge = [0xCDu8; 32];
     let att = signer.attest(endpoint, challenge);
-    assert_eq!(
-        verify(&att, endpoint, challenge).unwrap(),
-        signer.identity()
-    );
+    let device = verify(&att, endpoint, challenge).unwrap();
+    assert_eq!(device.identity, signer.identity());
+    assert_eq!(device.device_key, signer.device_key());
 }
 
 // 3. Endpoint mismatch (core property): a different endpoint than was signed fails.
@@ -150,31 +172,39 @@ fn identity_possession_required() {
     let endpoint = [0x03u8; 32];
     let challenge = [0x04u8; 32];
     let mut att = z.attest(endpoint, challenge);
-    // Swap in Y's identity over Z's signature: it neither matches Y's key nor Z's.
-    att.identity_id = y.identity().0;
+    // Swap in Y's credential over Z's signature: it does not verify under Y's
+    // device key.
+    att.credential = y.attest(endpoint, challenge).credential;
     assert_eq!(
         verify(&att, endpoint, challenge),
         Err(AttestError::BadSignature)
     );
 }
 
-// 6. Malformed identity (non-canonical point) -> MalformedKey, no panic.
+// 6. A garbage or tampered credential is rejected, no panic.
 #[test]
-fn malformed_identity_is_rejected_without_panic() {
-    // ~half of all y-coordinates have no valid x, so a short deterministic search
-    // over constant byte patterns finds one that is not a canonical Ed25519 point.
-    let bad = (0u8..=255)
-        .map(|seed| [seed; 32])
-        .find(|candidate| ed25519_dalek::VerifyingKey::from_bytes(candidate).is_err())
-        .expect("some constant byte pattern is not a valid Ed25519 point");
+fn malformed_or_tampered_credential_is_rejected_without_panic() {
     let att = Attestation {
-        identity_id: bad,
+        credential: vec![1, 2, 3],
         signature: [0u8; 64],
     };
     assert_eq!(
         verify(&att, [0u8; 32], [0u8; 32]),
-        Err(AttestError::MalformedKey)
+        Err(AttestError::MalformedArtifact)
     );
+    // A credential whose cert names a different device key than the one that
+    // signs: re-point the cert at another key, breaking the root signature.
+    let signer = FakeSigner::from_seed(7);
+    let mut cred = DeviceCredential::from_bytes(&signer.credential).unwrap();
+    cred.cert.body.device_key = FakeSigner::from_seed(8).device_key();
+    let att = Attestation {
+        credential: cred.to_bytes().unwrap(),
+        signature: signer.sign_raw(&encode_message([0u8; 32], [0u8; 32])),
+    };
+    assert!(matches!(
+        verify(&att, [0u8; 32], [0u8; 32]),
+        Err(AttestError::Credential(_))
+    ));
 }
 
 // 7. Tampered / non-canonical signature -> verify_strict rejects.
@@ -235,7 +265,7 @@ fn cross_protocol_domain_separation() {
     mls_msg.extend_from_slice(b"MLS 1.0 FramedContentTBS");
     mls_msg.extend_from_slice(&[0xCDu8; 16]);
     let att = Attestation {
-        identity_id: signer.identity().0,
+        credential: signer.credential.clone(),
         signature: signer.sign_raw(&mls_msg),
     };
     assert_eq!(
@@ -265,18 +295,24 @@ fn mutual_handshake_completes_both_sides() {
 
     // Each verifies the peer's attestation against the peer's authenticated endpoint.
     assert_eq!(
-        a.on_peer_attestation(&b_att, b_endpoint).unwrap(),
+        a.on_peer_attestation(&b_att, b_endpoint).unwrap().identity,
         b_signer.identity()
     );
     assert_eq!(
-        b.on_peer_attestation(&a_att, a_endpoint).unwrap(),
+        b.on_peer_attestation(&a_att, a_endpoint).unwrap().identity,
         a_signer.identity()
     );
 
     assert!(a.is_complete());
     assert!(b.is_complete());
-    assert_eq!(a.verified_peer(), Some(b_signer.identity()));
-    assert_eq!(b.verified_peer(), Some(a_signer.identity()));
+    assert_eq!(
+        a.verified_peer().map(|d| d.device_key),
+        Some(b_signer.device_key())
+    );
+    assert_eq!(
+        b.verified_peer().map(|d| d.device_key),
+        Some(a_signer.device_key())
+    );
 }
 
 // 10. Handshake replay: an attestation over a stale/foreign challenge is rejected.
@@ -297,40 +333,51 @@ fn handshake_rejects_replayed_foreign_challenge() {
     assert_eq!(a.verified_peer(), None);
 }
 
-// 11. VerifiedBindings: both-direction lookup, conflict guard, rotation, forget.
+// 11. VerifiedBindings: lookup, conflict guard, rotation, multi-device, forget.
 #[test]
 fn verified_bindings_record_lookup_conflict_forget() {
-    let id1 = FakeSigner::from_seed(1).identity();
-    let id2 = FakeSigner::from_seed(2).identity();
+    let s1 = FakeSigner::from_seed(1);
+    let s2 = FakeSigner::from_seed(2);
+    let p1 = peer(&s1);
+    let p2 = peer(&s2);
     let ep1 = [0x11u8; 32];
     let ep2 = [0x22u8; 32];
+    let ep3 = [0x33u8; 32];
     let mut b = VerifiedBindings::new();
 
-    b.record(ep1, id1.clone()).unwrap();
-    assert_eq!(b.identity_for(ep1), Some(id1.clone())); // inbound
-    assert_eq!(b.endpoint_for(&id1), Some(ep1)); // outbound
+    b.record(ep1, p1.clone()).unwrap();
+    assert_eq!(b.identity_for(ep1), Some(s1.identity()));
+    assert_eq!(b.endpoint_for_device(&p1.device_key), Some(ep1));
 
     // Idempotent re-record of the same pair.
-    b.record(ep1, id1.clone()).unwrap();
+    b.record(ep1, p1.clone()).unwrap();
 
-    // Conflict: a different identity for an already-bound endpoint -> unchanged.
+    // Conflict: a different device for an already-bound endpoint -> unchanged.
     assert_eq!(
-        b.record(ep1, id2.clone()),
+        b.record(ep1, p2.clone()),
         Err(AttestError::IdentityConflict)
     );
-    assert_eq!(b.identity_for(ep1), Some(id1.clone()));
-    assert_eq!(b.endpoint_for(&id2), None);
+    assert_eq!(b.peer_for(ep1), Some(&p1));
+    assert_eq!(b.endpoint_for_device(&p2.device_key), None);
 
-    // Rotation: the same identity re-attests on a new endpoint; the old is dropped.
-    b.record(ep2, id1.clone()).unwrap();
-    assert_eq!(b.endpoint_for(&id1), Some(ep2));
+    // Rotation: the same device re-attests on a new endpoint; the old is dropped.
+    b.record(ep2, p1.clone()).unwrap();
+    assert_eq!(b.endpoint_for_device(&p1.device_key), Some(ep2));
     assert_eq!(b.identity_for(ep1), None);
-    assert_eq!(b.identity_for(ep2), Some(id1.clone()));
 
-    // Forget removes both directions.
+    // A second device of the SAME account binds its own endpoint alongside.
+    let other_device = AttestedPeer {
+        identity: s1.identity(),
+        device_key: [0x77u8; 32],
+    };
+    b.record(ep3, other_device).unwrap();
+    assert_eq!(b.endpoints_for(&s1.identity()), vec![ep2, ep3]);
+
+    // Forget removes both directions for that endpoint only.
     b.forget_endpoint(ep2);
     assert_eq!(b.identity_for(ep2), None);
-    assert_eq!(b.endpoint_for(&id1), None);
+    assert_eq!(b.endpoint_for_device(&p1.device_key), None);
+    assert_eq!(b.endpoints_for(&s1.identity()), vec![ep3]);
 }
 
 // 12. Determinism: identical artifacts/outcomes across repeats; postcard round-trips.
@@ -345,18 +392,21 @@ fn deterministic_and_panic_free() {
     let att2 = signer.attest(endpoint, challenge);
     assert_eq!(att1, att2);
     assert_eq!(
-        verify(&att1, endpoint, challenge).unwrap(),
+        verify(&att1, endpoint, challenge).unwrap().identity,
         signer.identity()
     );
 
-    // Postcard artifact round-trips exactly, with the expected golden layout:
-    // 32 raw identity bytes, then a length-prefixed 64-byte signature blob.
-    let bytes = att1.to_bytes().unwrap();
-    assert_eq!(bytes.len(), 32 + 1 + 64);
-    assert_eq!(&bytes[..32], &att1.identity_id);
-    assert_eq!(bytes[32], 64u8);
-    assert_eq!(&bytes[33..97], &att1.signature);
+    // Postcard artifact round-trips exactly and ends with the length-prefixed
+    // 64-byte signature; trailing bytes are refused.
+    let mut bytes = att1.to_bytes().unwrap();
+    assert_eq!(bytes[bytes.len() - 65], 64u8);
+    assert_eq!(&bytes[bytes.len() - 64..], &att1.signature);
     assert_eq!(Attestation::from_bytes(&bytes).unwrap(), att1);
+    bytes.push(0);
+    assert_eq!(
+        Attestation::from_bytes(&bytes),
+        Err(AttestError::MalformedArtifact)
+    );
 }
 
 // Artifact decoding is panic-free on malformed/truncated input.

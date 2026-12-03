@@ -8,6 +8,9 @@ publish.workspace = true
 
 [dependencies]
 harmony-core-types.workspace = true
+# Identity v2: leaves carry a self-contained DeviceCredential (account log +
+# root-signed device cert); its verification lives in the pure account crate.
+harmony-account.workspace = true
 openmls = "=0.8.1"
 openmls_basic_credential = "=0.5.0"
 openmls_rust_crypto = "=0.5.1"
@@ -19,6 +22,10 @@ zeroize = "=1.9.0"
 # TODO(integration): `cargo add openmls openmls_rust_crypto`.
 # If you switch the channel model to Signal Sender Keys instead of MLS, this is
 # the ONLY crate that should need to change. See CLAUDE.md.
+
+[dev-dependencies]
+ed25519-dalek = { version = "=2.2.0", features = ["rand_core"] }
+rand_core = { version = "0.6.4", features = ["getrandom"] }
 
 [lints]
 workspace = true

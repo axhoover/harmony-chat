@@ -91,8 +91,10 @@ pub enum ProfileError {
     AvatarTooLarge,
     #[error("profile signature did not verify")]
     BadSignature,
-    #[error("profile identity is not a valid Ed25519 verifying key")]
+    #[error("profile device key is not a valid Ed25519 verifying key")]
     BadVerifyingKey,
+    #[error("profile was signed by a device that is not a live device of its account")]
+    DeviceNotLive,
 }
 
 /// Validate the two free-text profile fields against the documented caps. Counts
@@ -142,9 +144,12 @@ pub fn is_valid_hex_color(color: &str) -> bool {
 /// (author-incremented, last-writer-wins).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProfileRecord {
-    /// Whose profile this is. MUST equal the MLS-authenticated sender; the public
-    /// key that verifies [`signature`](Self::signature).
+    /// Whose profile this is (the account). MUST equal the account of the
+    /// MLS-authenticated sender.
     pub identity: IdentityId,
+    /// The DEVICE key that signed this record. Must be a live device of
+    /// `identity` in the verifier's cached account state (identity v2).
+    pub device_key: [u8; 32],
     /// Author-incremented sequence number. Last-writer-wins: a record is accepted
     /// only if its version is strictly greater than the cached one.
     pub version: u64,
@@ -160,7 +165,7 @@ pub struct ProfileRecord {
     /// Reference to the author's avatar image, if any. Carries the content hash /
     /// size / mime — NEVER the bytes (see [`AvatarRef`]). `None` means no avatar.
     pub avatar: Option<AvatarRef>,
-    /// Detached Ed25519 signature over [`Self::signing_bytes`].
+    /// Detached Ed25519 signature by `device_key` over [`Self::signing_bytes`].
     #[serde(with = "sig64")]
     pub signature: [u8; 64],
 }
@@ -172,47 +177,42 @@ impl ProfileRecord {
     /// so a record signed on one machine verifies on every other and out of band.
     ///
     /// # Cross-protocol domain separation (DEFERRED.md #25)
-    /// The SAME long-term Ed25519 key signs THREE things — a profile record (these
+    /// The SAME device Ed25519 key signs THREE things — a profile record (these
     /// bytes), an attestation challenge, and MLS `SignContent` — so a profile
     /// signature must never be confusable with an MLS or attestation signature made
     /// by the same key. Separation is anchored at OFFSET 0 by the fixed ASCII prefix
-    /// `b"harmony-profile-record:v1"`, which makes the three signing spaces disjoint:
+    /// `b"harmony-profile-record:v2"`, which makes the three signing spaces disjoint:
     /// - **vs MLS (RFC 9420 §5.1.2):** MLS signs `tls_serialize(SignContent { label,
     ///   content })` where `label = "MLS 1.0 " + Label` (openmls 0.8.1
     ///   `LABEL_PREFIX = "MLS 1.0 "`, the same constant the attestation crate's
     ///   `ATTEST_DOMAIN` doc cites). Every MLS-signed byte string therefore begins
     ///   with a short TLS/QUIC varint length prefix (`<= 0x3F` for openmls's short
     ///   labels) immediately followed by the literal `"MLS 1.0 "`. This output begins
-    ///   with `0x68` (`'h'`) and the raw string `"harmony-profile-record:v1"` — no
+    ///   with `0x68` (`'h'`) and the raw string `"harmony-profile-record:v2"` — no
     ///   length prefix, no `"MLS 1.0 "` — so no MLS `SignContent` serialization can
     ///   ever equal it (their first bytes already differ: `0x68 > 0x3F`).
     /// - **vs attestation:** the attestation domain is `b"harmony-endpoint-attestation
-    ///   -v1"` (also a raw concatenation at offset 0); it is a distinct ASCII string
+    ///   -v2"` (also a raw concatenation at offset 0); it is a distinct ASCII string
     ///   and neither domain is a prefix of the other.
+    /// - **vs account statements:** device certs / revocations are signed by ROOT
+    ///   keys, never by a device key, under their own `harmony-device-*` domains.
     ///
-    /// This is the PROOF half of #25. The hand-rolled prefix is retained rather than
-    /// migrated to a more explicit scheme because changing this signing input would
-    /// invalidate every existing signature across versions (a cross-version break) —
-    /// so any such migration is deferred to the next `ProfileRecord` version bump,
-    /// where the format breaks anyway. The `profile_signing_domain_separation` test
-    /// pins the load-bearing prefixes.
+    /// The `profile_signing_domain_separation` test pins the load-bearing prefixes.
     pub fn signing_bytes(&self) -> Vec<u8> {
         // Domain separator first, then fixed-width numerics and length-prefixed
         // strings. Mirrors the engine's content-addressing discipline.
         let mut out = Vec::with_capacity(64 + self.display_name.len() + self.color.len());
-        out.extend_from_slice(b"harmony-profile-record:v1");
+        out.extend_from_slice(b"harmony-profile-record:v2");
         out.extend_from_slice(&self.identity.0);
+        out.extend_from_slice(&self.device_key);
         out.extend_from_slice(&self.version.to_le_bytes());
         push_str(&mut out, &self.display_name);
         push_str(&mut out, &self.color);
         push_str(&mut out, &self.status);
         out.extend_from_slice(&self.updated_ms.to_le_bytes());
         // The avatar is appended ONLY when present, with a 1-byte present-marker
-        // then its fixed-width fields. A record with `avatar: None` therefore
-        // produces byte-identical signing input to a record that predates avatars,
-        // so its existing signature stays valid (no format break). The marker plus
-        // the length-delimited fields above make every distinct record map to a
-        // distinct byte string (no `None`/`Some` collision).
+        // then its fixed-width fields. The marker plus the length-delimited fields
+        // above make every distinct record map to a distinct byte string.
         if let Some(avatar) = &self.avatar {
             out.push(1);
             out.extend_from_slice(&avatar.hash);

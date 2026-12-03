@@ -46,8 +46,12 @@ pub enum CryptoError {
     /// We REJECT any such leaf on receipt — on add, when a commit would seat/rotate
     /// it, and when joining a group from a Welcome — so this error means an
     /// impersonating leaf was detected and refused. See `wire::verify_leaf_binding`.
-    #[error("leaf credential identity does not match its signature key")]
+    #[error("leaf credential's device key does not match its signature key")]
     LeafIdentityMismatch,
+    /// A leaf's credential is not a valid device credential (undecodable, bad
+    /// account log, or a device certificate that does not verify / is retired).
+    #[error("invalid leaf credential: {0}")]
+    InvalidCredential(String),
     /// A Commit authored by OUR OWN leaf arrived for our current epoch while we no
     /// longer hold it staged (OpenMLS cannot process a member's own Commit: only the
     /// author's staged copy can be merged). It reaches us only via a replay (catch-up

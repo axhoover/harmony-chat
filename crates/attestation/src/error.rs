@@ -21,7 +21,7 @@ use thiserror::Error;
 pub enum AttestError {
     /// The claimed `identity_id` is not a canonical Ed25519 verifying key (it does
     /// not decompress to a valid curve point). Caught BEFORE any signature work.
-    #[error("attestation identity is not a valid Ed25519 verifying key")]
+    #[error("attestation device key is not a valid Ed25519 verifying key")]
     MalformedKey,
 
     /// `verify_strict` rejected the signature over the reconstructed message.
@@ -39,6 +39,10 @@ pub enum AttestError {
     /// held: the endpoint is already bound to a DIFFERENT identity. The store is
     /// left unchanged (mirrors the `media-keys` insert guard — never silently
     /// overwrite an established binding).
-    #[error("endpoint is already bound to a different identity")]
+    /// The carried device credential is invalid (bad account log or cert).
+    #[error("attestation credential is invalid: {0}")]
+    Credential(harmony_account::AccountError),
+
+    #[error("endpoint is already bound to a different device")]
     IdentityConflict,
 }

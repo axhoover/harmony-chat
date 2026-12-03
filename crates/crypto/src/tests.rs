@@ -5,38 +5,49 @@
 //! eventually will — so we can prove ordering/conflict behavior with no I/O.
 
 use super::*;
+use harmony_account::DeviceCredential;
 use harmony_core_types::{ChannelId, IdentityId};
 use openmls::prelude::SignatureScheme;
 
-/// A test peer: a harmony identity plus the caller-provided MLS signer. In
-/// production the signer is derived from `harmony-identity`; here it is ephemeral.
-/// The identity bytes are what end up in the MLS credential.
-///
-/// SECURITY (#1): with the leaf-identity binding now enforced on receipt, an HONEST
-/// peer's identity MUST equal its signer's public key — exactly what production's
-/// `signer_from_identity` / `credential_with_key` produce. So we DERIVE the identity
-/// from the freshly generated signer rather than picking arbitrary bytes (an
-/// arbitrary identity would now be — correctly — rejected as an impersonating leaf).
+/// A test peer: one DEVICE of an account. Each peer gets its own random
+/// account (root key) and device signer; `cred` is the device credential the
+/// leaf carries. In production the keys come from `harmony-identity`.
 struct Peer {
     identity: IdentityId,
     signer: SignatureKeyPair,
+    cred: DeviceCredential,
+    root: ed25519_dalek::SigningKey,
 }
 
 impl Peer {
-    /// `_seed` only keeps call sites readable and visually distinct; each peer's
-    /// identity is its own randomly generated signer's public key (distinct per peer
-    /// with overwhelming probability), so the binding `credential == signature_key`
-    /// holds for every honest peer.
+    /// `_seed` only keeps call sites readable and visually distinct.
     fn new(_seed: u8) -> Self {
+        let root = ed25519_dalek::SigningKey::generate(&mut rand_core::OsRng);
+        let log = harmony_account::AccountLog::create(&root, [0u8; 32]).expect("account");
+        Self::device_of(root, log)
+    }
+
+    /// Another device of the SAME account as `self`.
+    fn second_device(&self) -> Self {
+        Self::device_of(self.root.clone(), self.cred.log.clone())
+    }
+
+    fn device_of(root: ed25519_dalek::SigningKey, log: harmony_account::AccountLog) -> Self {
         let signer =
             SignatureKeyPair::new(SignatureScheme::ED25519).expect("generate ed25519 signer");
-        let identity = IdentityId(
-            signer
-                .public()
-                .try_into()
-                .expect("ed25519 public key is 32 bytes"),
-        );
-        Self { identity, signer }
+        let key: [u8; 32] = signer.public().try_into().expect("32-byte key");
+        let cert = harmony_account::DeviceCert::issue(&log, &root, key, 0, "test").expect("cert");
+        let identity = log.identity();
+        Self {
+            identity,
+            signer,
+            cred: DeviceCredential { log, cert },
+            root,
+        }
+    }
+
+    fn device_key(&self) -> [u8; 32] {
+        self.cred.cert.body.device_key
     }
 }
 
@@ -48,11 +59,11 @@ fn channel() -> ChannelId {
 /// published key package. Returns both live groups, in lock-step.
 fn two_member_group(a: &Peer, b: &Peer) -> (ChannelGroup, ChannelGroup) {
     let ch = channel();
-    let mut group_a = ChannelGroup::create(&ch, &a.signer, &a.identity).expect("create");
+    let mut group_a = ChannelGroup::create(&ch, &a.signer, &a.cred).expect("create");
 
     let pending_b = PendingMember::new(&ch);
     let kp_b = pending_b
-        .publish_key_package(&b.signer, &b.identity)
+        .publish_key_package(&b.signer, &b.cred)
         .expect("publish key package");
 
     let (_commit, welcome) = group_a.add_member(&a.signer, &kp_b).expect("add member b");
@@ -79,7 +90,9 @@ fn add_member_join_and_roundtrip_both_directions() {
         .encrypt_app(&a.signer, b"hello from a")
         .expect("a encrypts");
     match group_b.process_incoming(&frame).expect("b processes") {
-        Incoming::Application { plaintext, sender } => {
+        Incoming::Application {
+            plaintext, sender, ..
+        } => {
             assert_eq!(plaintext, b"hello from a");
             // The authenticated sender is A's harmony identity.
             assert_eq!(sender, a.identity);
@@ -92,7 +105,9 @@ fn add_member_join_and_roundtrip_both_directions() {
         .encrypt_app(&b.signer, b"hi back from b")
         .expect("b encrypts");
     match group_a.process_incoming(&frame).expect("a processes") {
-        Incoming::Application { plaintext, sender } => {
+        Incoming::Application {
+            plaintext, sender, ..
+        } => {
             assert_eq!(plaintext, b"hi back from b");
             assert_eq!(sender, b.identity);
         }
@@ -148,7 +163,7 @@ fn concurrent_commits_detected_not_corrupting() {
     // A adds C; B and C converge to the same epoch.
     let pending_c = PendingMember::new(&ch);
     let kp_c = pending_c
-        .publish_key_package(&c.signer, &c.identity)
+        .publish_key_package(&c.signer, &c.cred)
         .expect("publish c");
     let (commit_add_c, welcome_c) = group_a.add_member(&a.signer, &kp_c).expect("add c");
     group_a.merge_pending().expect("a merges the add-c");
@@ -233,7 +248,9 @@ fn concurrent_commits_detected_not_corrupting() {
         .process_incoming(&frame)
         .expect("c decrypts on winning branch")
     {
-        Incoming::Application { plaintext, sender } => {
+        Incoming::Application {
+            plaintext, sender, ..
+        } => {
             assert_eq!(plaintext, b"winning branch lives");
             assert_eq!(sender, a.identity);
         }
@@ -257,61 +274,68 @@ fn is_member_reflects_group_membership() {
 }
 
 #[test]
-fn identity_in_key_package_reads_the_credential_identity() {
+fn device_in_key_package_reads_the_credential_device() {
     let b = Peer::new(7);
     let pending = PendingMember::new(&channel());
     let kp = pending
-        .publish_key_package(&b.signer, &b.identity)
+        .publish_key_package(&b.signer, &b.cred)
         .expect("publish key package");
 
-    // The unverified read recovers exactly the identity the package was built for.
-    let read = identity_in_key_package(&kp).expect("read identity");
-    assert_eq!(read, b.identity);
+    // The read recovers exactly the account and device the package was built for.
+    let read = device_in_key_package(&kp).expect("read device");
+    assert_eq!(read.identity, b.identity);
+    assert_eq!(read.device_key, b.device_key());
 
     // Garbage bytes are a typed error, never a panic.
     assert!(matches!(
-        identity_in_key_package(b"not a key package"),
+        device_in_key_package(b"not a key package"),
         Err(CryptoError::Mls(_))
     ));
 }
 
 // === SECURITY (#1): leaf-identity binding (credential == signature_key) ===
 
-/// Craft a KeyPackage whose leaf BasicCredential is `spoofed_identity` but whose
-/// leaf signature key belongs to `attacker_signer` — a VALID, self-signed leaf that
-/// nonetheless impersonates another identity. This is exactly the modified-client
-/// attack #1 closes: `publish_key_package` puts the (caller-chosen) identity in the
-/// credential while signing the leaf with the (different) attacker key, so MLS sees a
-/// well-formed leaf whose credential != signature_key.
-fn spoofed_key_package(attacker: &Peer, spoofed_identity: &IdentityId) -> Vec<u8> {
+/// Craft a KeyPackage whose leaf carries the VICTIM's valid device credential
+/// but is signed by the attacker's key — a well-formed, self-signed leaf that
+/// impersonates another account. Exactly the modified-client attack #1 closes.
+fn spoofed_key_package(attacker: &Peer, victim: &Peer) -> Vec<u8> {
     PendingMember::new(&channel())
-        .publish_key_package(&attacker.signer, spoofed_identity)
+        .spoofed_key_package(&attacker.signer, &victim.cred)
         .expect("publish spoofed key package")
 }
 
 #[test]
-fn verify_leaf_binding_matches_only_when_credential_equals_key() {
+fn verify_leaf_binding_requires_a_credential_certifying_the_key() {
     use openmls::prelude::{BasicCredential, Credential};
 
-    let identity = IdentityId([5u8; 32]);
-    let credential: Credential = BasicCredential::new(identity.0.to_vec()).into();
+    let p = Peer::new(1);
+    let credential: Credential = BasicCredential::new(p.cred.to_bytes().unwrap()).into();
 
-    // Equal credential/key -> Ok (the honest case: credential bytes ARE the key).
-    assert!(crate::wire::verify_leaf_binding(&credential, &identity.0).is_ok());
+    // The honest case: the credential certifies the leaf's key.
+    let device = crate::wire::verify_leaf_binding(&credential, &p.device_key()).unwrap();
+    assert_eq!(device.identity, p.identity);
 
     // A different signature key -> rejected as an identity mismatch.
-    let other_key = [6u8; 32];
     assert!(matches!(
-        crate::wire::verify_leaf_binding(&credential, &other_key),
+        crate::wire::verify_leaf_binding(&credential, &[6u8; 32]),
         Err(CryptoError::LeafIdentityMismatch)
     ));
 
-    // A credential whose content is not 32 bytes is not one of ours -> typed Mls
-    // error, never a panic. (A 3-byte "key" is likewise not 32 bytes.)
-    let malformed: Credential = BasicCredential::new(vec![1, 2, 3]).into();
+    // A raw 32-byte key as the credential (the v1 format) is not a device
+    // credential -> typed error, never a panic.
+    let v1: Credential = BasicCredential::new(p.device_key().to_vec()).into();
     assert!(matches!(
-        crate::wire::verify_leaf_binding(&malformed, &[1, 2, 3]),
-        Err(CryptoError::Mls(_))
+        crate::wire::verify_leaf_binding(&v1, &p.device_key()),
+        Err(CryptoError::InvalidCredential(_))
+    ));
+
+    // A cert re-pointed at another key breaks the root signature.
+    let mut forged = p.cred.clone();
+    forged.cert.body.device_key = [7u8; 32];
+    let forged: Credential = BasicCredential::new(forged.to_bytes().unwrap()).into();
+    assert!(matches!(
+        crate::wire::verify_leaf_binding(&forged, &[7u8; 32]),
+        Err(CryptoError::InvalidCredential(_))
     ));
 }
 
@@ -321,10 +345,10 @@ fn add_member_rejects_credential_signature_key_mismatch() {
     let attacker = Peer::new(9);
     let victim = Peer::new(2);
     let ch = channel();
-    let mut group_a = ChannelGroup::create(&ch, &a.signer, &a.identity).expect("create");
+    let mut group_a = ChannelGroup::create(&ch, &a.signer, &a.cred).expect("create");
 
     // A KeyPackage that claims to be `victim` but is signed by the attacker's key.
-    let kp_spoof = spoofed_key_package(&attacker, &victim.identity);
+    let kp_spoof = spoofed_key_package(&attacker, &victim);
 
     // The add MUST be refused with LeafIdentityMismatch, before any commit is made.
     match group_a.add_member(&a.signer, &kp_spoof) {
@@ -336,7 +360,7 @@ fn add_member_rejects_credential_signature_key_mismatch() {
     assert!(group_a.is_member(&a.identity));
     assert!(!group_a.is_member(&victim.identity));
     let kp_b = PendingMember::new(&ch)
-        .publish_key_package(&victim.signer, &victim.identity)
+        .publish_key_package(&victim.signer, &victim.cred)
         .expect("honest kp");
     group_a
         .add_member(&a.signer, &kp_b)
@@ -354,7 +378,7 @@ fn processing_a_commit_that_seats_a_spoofed_leaf_is_rejected() {
     // attacker), bypassing its own add gate, and broadcasts the resulting commit.
     let attacker = Peer::new(9);
     let victim = Peer::new(7);
-    let kp_spoof = spoofed_key_package(&attacker, &victim.identity);
+    let kp_spoof = spoofed_key_package(&attacker, &victim);
     let commit = group_a
         .add_member_unchecked_for_test(&a.signer, &kp_spoof)
         .expect("malicious client seats the spoofed leaf");
@@ -384,10 +408,10 @@ fn joining_a_welcome_that_carries_a_spoofed_leaf_is_rejected() {
     let victim = Peer::new(7);
     let b = Peer::new(2);
     let ch = channel();
-    let mut group_a = ChannelGroup::create(&ch, &a.signer, &a.identity).expect("create");
+    let mut group_a = ChannelGroup::create(&ch, &a.signer, &a.cred).expect("create");
 
     // A (malicious) seats a spoofed leaf into its OWN tree.
-    let kp_spoof = spoofed_key_package(&attacker, &victim.identity);
+    let kp_spoof = spoofed_key_package(&attacker, &victim);
     group_a
         .add_member_unchecked_for_test(&a.signer, &kp_spoof)
         .expect("malicious client seats the spoofed leaf");
@@ -396,7 +420,7 @@ fn joining_a_welcome_that_carries_a_spoofed_leaf_is_rejected() {
     // ratchet tree, which now contains the spoofed leaf.
     let pending_b = PendingMember::new(&ch);
     let kp_b = pending_b
-        .publish_key_package(&b.signer, &b.identity)
+        .publish_key_package(&b.signer, &b.cred)
         .expect("honest kp b");
     let (_commit, welcome) = group_a.add_member(&a.signer, &kp_b).expect("add b");
     group_a.merge_pending().expect("a merges add-b");
@@ -419,7 +443,7 @@ fn reprocessing_a_stale_commit_is_a_typed_error_and_changes_nothing() {
     let c = Peer::new(3);
     let pending_c = PendingMember::new(&channel());
     let kp_c = pending_c
-        .publish_key_package(&c.signer, &c.identity)
+        .publish_key_package(&c.signer, &c.cred)
         .expect("publish c");
     let (commit, _welcome) = group_a.add_member(&a.signer, &kp_c).expect("add c");
     group_a.merge_pending().expect("a merges the add");
@@ -445,7 +469,9 @@ fn reprocessing_a_stale_commit_is_a_typed_error_and_changes_nothing() {
         .encrypt_app(&a.signer, b"still fine")
         .expect("a encrypts");
     match group_b.process_incoming(&frame).expect("b processes") {
-        Incoming::Application { plaintext, sender } => {
+        Incoming::Application {
+            plaintext, sender, ..
+        } => {
             assert_eq!(plaintext, b"still fine");
             assert_eq!(sender, a.identity);
         }
@@ -463,7 +489,7 @@ fn reprocessing_a_stale_commit_is_a_typed_error_and_changes_nothing() {
 fn save_state_round_trips_a_staged_pending_commit() {
     let a = Peer::new(1);
     let ch = channel();
-    let mut group = ChannelGroup::create(&ch, &a.signer, &a.identity).expect("create");
+    let mut group = ChannelGroup::create(&ch, &a.signer, &a.cred).expect("create");
 
     // Stage a self-update WITHOUT merging it -> a pending commit now lives in the
     // provider storage that `save_state` snapshots.
@@ -530,4 +556,103 @@ fn own_commit_replayed_back_is_a_typed_own_commit_error() {
         other => panic!("expected OwnCommit after discard, got {other:?}"),
     }
     assert_eq!(group_a.epoch(), epoch);
+}
+
+// === Identity v2: several devices (leaves) per account ===
+
+#[test]
+fn two_devices_of_one_account_are_one_member_with_two_leaves() {
+    let a = Peer::new(1);
+    let b = Peer::new(2);
+    let b2 = b.second_device();
+    assert_eq!(b2.identity, b.identity);
+    let (mut group_a, mut group_b) = two_member_group(&a, &b);
+
+    // A adds B's second device; both of B's devices end up in the group.
+    let pending = PendingMember::new(&channel());
+    let kp = pending.publish_key_package(&b2.signer, &b2.cred).unwrap();
+    assert_eq!(
+        device_in_key_package(&kp).unwrap().device_key,
+        b2.device_key()
+    );
+    let (commit, welcome) = group_a.add_member(&a.signer, &kp).unwrap();
+    group_a.merge_pending().unwrap();
+    group_b.process_incoming(&commit).unwrap();
+    let mut group_b2 = pending.join_from_welcome(&welcome).unwrap();
+
+    assert_eq!(group_a.members(), {
+        let mut m = vec![a.identity.clone(), b.identity.clone()];
+        m.sort();
+        m
+    });
+    assert_eq!(group_a.group_size(), 3);
+    assert_eq!(group_a.devices_by_account()[&b.identity].len(), 2);
+    assert!(group_a.has_device(&b2.device_key()));
+
+    // A message from the second device is attributed to B's account and
+    // carries the second device's key.
+    let frame = group_b2.encrypt_app(&b2.signer, b"from the phone").unwrap();
+    match group_a.process_incoming(&frame).unwrap() {
+        Incoming::Application {
+            sender,
+            sender_device,
+            ..
+        } => {
+            assert_eq!(sender, b.identity);
+            assert_eq!(sender_device, b2.device_key());
+        }
+        other => panic!("expected application, got {other:?}"),
+    }
+
+    // leaf -> device lookup.
+    let leaf = group_a.leaf_index_of_device(&b2.device_key()).unwrap();
+    assert_eq!(
+        group_a.leaf_device(leaf).unwrap().device_key,
+        b2.device_key()
+    );
+
+    // Revoking just the phone removes one leaf in one commit; B stays a member.
+    let commit = group_a
+        .remove_devices(&a.signer, &[b2.device_key()])
+        .unwrap();
+    group_a.merge_pending().unwrap();
+    group_b.process_incoming(&commit).unwrap();
+    assert!(group_a.is_member(&b.identity));
+    assert!(!group_a.has_device(&b2.device_key()));
+    assert_eq!(group_a.group_size(), 2);
+    assert_eq!(group_a.epoch(), group_b.epoch());
+}
+
+#[test]
+fn removing_an_account_removes_all_its_leaves_in_one_commit() {
+    let a = Peer::new(1);
+    let b = Peer::new(2);
+    let b2 = b.second_device();
+    let (mut group_a, _group_b) = two_member_group(&a, &b);
+    let kp = PendingMember::new(&channel())
+        .publish_key_package(&b2.signer, &b2.cred)
+        .unwrap();
+    group_a.add_member(&a.signer, &kp).unwrap();
+    group_a.merge_pending().unwrap();
+    let before = group_a.epoch();
+
+    group_a.remove_member(&a.signer, &b.identity).unwrap();
+    group_a.merge_pending().unwrap();
+    assert_eq!(group_a.epoch(), before + 1, "one commit");
+    assert!(!group_a.is_member(&b.identity));
+    assert_eq!(group_a.group_size(), 1);
+    assert!(matches!(
+        group_a.remove_member(&a.signer, &b.identity),
+        Err(CryptoError::NotAMember(_))
+    ));
+}
+
+#[test]
+fn a_signer_that_does_not_match_the_credential_cannot_build_a_leaf() {
+    let a = Peer::new(1);
+    let b = Peer::new(2);
+    assert!(matches!(
+        ChannelGroup::create(&channel(), &a.signer, &b.cred),
+        Err(CryptoError::LeafIdentityMismatch)
+    ));
 }
