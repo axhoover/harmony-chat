@@ -97,10 +97,6 @@ use harmony_core_types::{
     ProfileRecord, ReactionOp, AVATAR_TARGET_DIM, MAX_AVATAR_BYTES,
 };
 use harmony_engine::{Engine, EngineEvent, PeerHint, TrackId};
-use harmony_store::{
-    ChannelPeerStore, ChannelTopicStore, GroupStateStore, MediaCounterStore, MessageLog,
-    ProfileStore, RelayMarkStore, WriteBatch,
-};
 use harmony_transport::{IrohTransport, PeerAddr, TopicKey, Transport, TransportError};
 
 /// Re-exported media-plane track types so a host can drive [`RunnerHandle::send_media`]
@@ -402,32 +398,8 @@ pub(crate) fn hex32(bytes: &[u8; 32]) -> String {
 
 /// Trait alias for the durable stores the engine is generic over, plus the
 /// `Send + 'static` the runner's task needs.
-pub trait RunnerStore:
-    MessageLog
-    + GroupStateStore
-    + RelayMarkStore
-    + MediaCounterStore
-    + ProfileStore
-    + ChannelPeerStore
-    + ChannelTopicStore
-    + WriteBatch
-    + Send
-    + 'static
-{
-}
-impl<S> RunnerStore for S where
-    S: MessageLog
-        + GroupStateStore
-        + RelayMarkStore
-        + MediaCounterStore
-        + ProfileStore
-        + ChannelPeerStore
-        + ChannelTopicStore
-        + WriteBatch
-        + Send
-        + 'static
-{
-}
+pub trait RunnerStore: harmony_engine::EngineStore + Send + 'static {}
+impl<S> RunnerStore for S where S: harmony_engine::EngineStore + Send + 'static {}
 
 /// Tunables for the runner shell (distinct from [`harmony_engine::EngineConfig`],
 /// which the caller bakes into the [`Engine`] it hands to [`Runner::spawn`]).
@@ -697,7 +669,7 @@ pub(crate) enum KxArtifact {
 pub(crate) struct PendingInvite {
     /// The would-be member's identity, read from their key package. Lets us skip a
     /// redundant add if the identity is admitted before its turn comes up.
-    pub(crate) invitee: IdentityId,
+    pub(crate) invitee: [u8; 32],
     /// Their published KeyPackage bytes, fed to [`Engine::add_member`].
     pub(crate) key_package: Vec<u8>,
     /// Where to send the Welcome once this add's commit finalizes.

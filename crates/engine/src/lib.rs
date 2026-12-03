@@ -59,7 +59,7 @@ mod engine;
 mod types;
 
 pub use config::{EngineConfig, CATCH_UP_DIRECT_BUDGET, CATCH_UP_GOSSIP_BUDGET};
-pub use engine::{Engine, PROTOCOL_VERSION};
+pub use engine::{Engine, EngineStore, PROTOCOL_VERSION};
 pub use types::*;
 
 /// The SFrame cipher suite selector for media calls, re-exported so a host can name

@@ -4,7 +4,7 @@
 use harmony_account::AccountError;
 use harmony_core_types::{
     AvatarRef, ChannelId, CustomEmojiError, DeviceId, FileRef, IdentityId, Message, MessageId,
-    PresenceState, ProfileRecord, StatusError,
+    PresenceState, StatusError,
 };
 use harmony_crypto::CryptoError;
 use harmony_identity::IdentityError;
@@ -115,9 +115,14 @@ pub struct PeerHint(pub Vec<u8>);
 #[derive(Clone, Debug)]
 pub enum ProfileEffect {
     /// Make our latest signed record answerable to profile pulls. The runner
-    /// registers `record` (postcard) under our [`IdentityId`] on the transport's
-    /// profile responder. Re-emitted whenever our profile changes.
-    PublishOwnProfileRecord { record: ProfileRecord },
+    /// registers `answer` (opaque, engine-encoded: the record plus our account
+    /// record, so a puller who shares no channel with us can still verify it)
+    /// under our [`IdentityId`] on the transport's profile responder. Re-emitted
+    /// whenever our profile or our account changes.
+    PublishOwnProfileRecord {
+        identity: IdentityId,
+        answer: Vec<u8>,
+    },
     /// Pull `identity`'s latest record directly from `peer`. The runner fetches the
     /// opaque record bytes and feeds them into [`Engine::on_profile_record_received`].
     RequestProfileRecord {

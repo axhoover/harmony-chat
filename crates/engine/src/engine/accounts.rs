@@ -13,6 +13,16 @@
 
 use super::*;
 
+/// What our profile responder answers a pull with: the signed profile plus our
+/// account record, so a puller who shares no channel with us (and so has not
+/// learned our account from a roster) can still verify the device signature.
+#[derive(Serialize, Deserialize)]
+struct ProfileAnswer {
+    profile: ProfileRecord,
+    /// `AccountRecord::to_bytes()` of the profile's account.
+    account: Vec<u8>,
+}
+
 /// Largest account record we broadcast inline. A record rides one gossip frame,
 /// so it shares the inline-content budget; an account with enough devices and
 /// revocations to exceed it is not announced (DEFERRED.md #99 notes the blob-rail
@@ -75,9 +85,65 @@ impl<S: EngineStore> Engine<S> {
         Ok(step)
     }
 
-    /// Broadcast our account record on every active channel (deduped per channel).
+    /// Our pull answer (profile + account record), or `None` before we have set
+    /// a profile. The runner publishes it on start-up; changes re-emit it as
+    /// [`ProfileEffect::PublishOwnProfileRecord`].
+    pub fn own_profile_answer(&self) -> Option<Vec<u8>> {
+        self.encode_profile_answer(self.own_profile()?).ok()
+    }
+
+    /// Encode `profile` as a pull answer carrying OUR account record. Production
+    /// passes our own profile ([`Self::own_profile_answer`]); tests use it to hand
+    /// another engine a hand-built record.
+    pub fn encode_profile_answer(&self, profile: ProfileRecord) -> Result<Vec<u8>, EngineError> {
+        let account = self.keystore.account().to_record().to_bytes()?;
+        postcard::to_allocvec(&ProfileAnswer { profile, account })
+            .map_err(|e| EngineError::Serialization(e.to_string()))
+    }
+
+    /// Decode a pulled [`ProfileAnswer`], merging its account record first (only
+    /// when it is the profile's own account) so the profile can verify. Returns
+    /// the profile, or `None` (with a warning) when the answer is undecodable.
+    pub(super) fn ingest_profile_answer(
+        &mut self,
+        bytes: &[u8],
+        step: &mut EngineStep,
+    ) -> Result<Option<ProfileRecord>, EngineError> {
+        let answer: ProfileAnswer = match postcard::from_bytes(bytes) {
+            Ok(answer) => answer,
+            Err(e) => {
+                step.events.push(EngineEvent::Warning(format!(
+                    "undecodable profile record pulled from a peer: {e}"
+                )));
+                return Ok(None);
+            }
+        };
+        match AccountRecord::from_bytes(&answer.account) {
+            Ok(record) if record.log.identity() == answer.profile.identity => {
+                if let Err(reason) = self.merge_account_record(&record, step)? {
+                    step.events.push(EngineEvent::Warning(format!(
+                        "pulled account record rejected: {reason}"
+                    )));
+                }
+            }
+            _ => step.events.push(EngineEvent::Warning(
+                "pulled profile came without a usable account record".to_string(),
+            )),
+        }
+        Ok(Some(answer.profile))
+    }
+
+    /// Broadcast our account record on every active channel (deduped per channel),
+    /// and re-publish our pull answer so it carries the new record.
     fn announce_own_account(&mut self, now_ms: u64) -> Result<EngineStep, EngineError> {
         let mut step = EngineStep::default();
+        if let Some(answer) = self.own_profile_answer() {
+            step.profile_io
+                .push(ProfileEffect::PublishOwnProfileRecord {
+                    identity: self.me.clone(),
+                    answer,
+                });
+        }
         for channel in self.active_channels() {
             self.maybe_announce_account(&channel, now_ms, &mut step)?;
         }
@@ -159,31 +225,49 @@ impl<S: EngineStore> Engine<S> {
             });
             return Ok(());
         }
+        if let Err(reason) = self.merge_account_record(&record, step)? {
+            step.events.push(EngineEvent::Dropped {
+                channel: channel.clone(),
+                reason,
+            });
+        }
+        Ok(())
+    }
+
+    /// Merge a decoded account record into our state (the keystore for our own
+    /// account, the cache otherwise). `Ok(Err(reason))` when the record does not
+    /// verify or does not merge; storage failures are real errors.
+    fn merge_account_record(
+        &mut self,
+        record: &AccountRecord,
+        step: &mut EngineStep,
+    ) -> Result<Result<(), String>, EngineError> {
+        let identity = record.log.identity();
         if identity == self.me {
-            match self.keystore.merge_account(&record) {
-                Ok(out) => self.after_own_merge(out, step),
-                Err(e) => step.events.push(EngineEvent::Dropped {
-                    channel: channel.clone(),
-                    reason: format!("our own account record did not merge: {e}"),
-                }),
-            }
-            return Ok(());
+            return Ok(match self.keystore.merge_account(record) {
+                Ok(out) => {
+                    self.after_own_merge(out, step);
+                    Ok(())
+                }
+                Err(e) => Err(format!("our own account record did not merge: {e}")),
+            });
         }
         let merged = match self.accounts.get_mut(&identity) {
-            Some(state) => state.merge(&record).map(|out| (out, false)),
-            None => AccountState::from_record(&record).map(|state| {
+            Some(state) => state.merge(record).map(|out| (out, false)),
+            None => AccountState::from_record(record).map(|state| {
                 self.accounts.insert(identity.clone(), state);
                 (MergeOutcome::default(), true)
             }),
         };
         match merged {
-            Ok((out, new)) => self.after_peer_merge(&identity, out, new, step)?,
-            Err(e) => step.events.push(EngineEvent::Dropped {
-                channel: channel.clone(),
-                reason: format!("account record for {identity:?} rejected: {e}"),
-            }),
+            Ok((out, new)) => {
+                self.after_peer_merge(&identity, out, new, step)?;
+                Ok(Ok(()))
+            }
+            Err(e) => Ok(Err(format!(
+                "account record for {identity:?} rejected: {e}"
+            ))),
         }
-        Ok(())
     }
 
     /// Persist another account's state after a merge that changed it (or that

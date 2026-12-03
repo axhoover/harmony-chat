@@ -95,6 +95,8 @@ struct Peer {
     join: JoinHandle<()>,
     /// Identity id, captured for author assertions and restart re-spawns.
     id: harmony_core_types::IdentityId,
+    /// This peer's device (its media-plane id).
+    device: harmony_core_types::DeviceId,
     keystore_path: PathBuf,
     store_path: PathBuf,
     /// Held so the tempdir (keystore + store files) outlives the peer.
@@ -116,6 +118,7 @@ async fn spawn_peer_cfg(name: &str, config: EngineConfig) -> Peer {
 
     let keystore = Keystore::create(&keystore_path, name, PASSWORD).expect("create keystore");
     let id = keystore.identity();
+    let device = keystore.device_id();
     let store = RedbStore::open(&store_path).expect("open store");
     let engine = Engine::new(
         keystore,
@@ -127,7 +130,7 @@ async fn spawn_peer_cfg(name: &str, config: EngineConfig) -> Peer {
     let transport = IrohTransport::spawn(
         NetMode::Local,
         None,
-        std::sync::Arc::new(engine.keystore().attestation_signer()),
+        std::sync::Arc::new(engine.keystore().attestation_signer().expect("signer")),
     )
     .await
     .expect("spawn transport");
@@ -137,6 +140,7 @@ async fn spawn_peer_cfg(name: &str, config: EngineConfig) -> Peer {
         handle,
         join,
         id,
+        device,
         keystore_path,
         store_path,
         _dir: dir,
@@ -156,6 +160,7 @@ async fn restart_peer_cfg(peer: Peer, config: EngineConfig) -> Peer {
         handle,
         join,
         id,
+        device,
         keystore_path,
         store_path,
         _dir,
@@ -182,7 +187,7 @@ async fn restart_peer_cfg(peer: Peer, config: EngineConfig) -> Peer {
     let transport = IrohTransport::spawn(
         NetMode::Local,
         None,
-        std::sync::Arc::new(engine.keystore().attestation_signer()),
+        std::sync::Arc::new(engine.keystore().attestation_signer().expect("signer")),
     )
     .await
     .expect("respawn transport");
@@ -192,6 +197,7 @@ async fn restart_peer_cfg(peer: Peer, config: EngineConfig) -> Peer {
         handle,
         join,
         id,
+        device,
         keystore_path,
         store_path,
         _dir,
@@ -425,7 +431,7 @@ async fn offline_catch_up_capstone() {
     let transport = IrohTransport::spawn(
         NetMode::Local,
         None,
-        std::sync::Arc::new(engine.keystore().attestation_signer()),
+        std::sync::Arc::new(engine.keystore().attestation_signer().expect("signer")),
     )
     .await
     .expect("respawn c transport");
@@ -1095,6 +1101,7 @@ async fn stop_peer(peer: Peer) -> (PathBuf, Peer) {
         handle,
         join,
         id,
+        device,
         keystore_path,
         store_path,
         _dir,
@@ -1110,6 +1117,7 @@ async fn stop_peer(peer: Peer) -> (PathBuf, Peer) {
         // Already awaited; `restart_peer` awaits this trivially finished task.
         join: tokio::spawn(async {}),
         id,
+        device,
         keystore_path,
         store_path,
         _dir,
@@ -2065,7 +2073,7 @@ async fn own_avatar_is_reserved_from_disk_after_restart() {
     let transport = IrohTransport::spawn(
         NetMode::Local,
         None,
-        std::sync::Arc::new(engine.keystore().attestation_signer()),
+        std::sync::Arc::new(engine.keystore().attestation_signer().expect("signer")),
     )
     .await
     .expect("transport");
@@ -2113,7 +2121,7 @@ async fn own_avatar_is_reserved_from_disk_after_restart() {
     let transport = IrohTransport::spawn(
         NetMode::Local,
         None,
-        std::sync::Arc::new(engine.keystore().attestation_signer()),
+        std::sync::Arc::new(engine.keystore().attestation_signer().expect("signer")),
     )
     .await
     .expect("respawn transport");
@@ -2446,18 +2454,18 @@ async fn media_frame_from_non_member_is_dropped() {
     let carol_transport = IrohTransport::spawn(
         NetMode::Local,
         None,
-        std::sync::Arc::new(carol_keystore.attestation_signer()),
+        std::sync::Arc::new(carol_keystore.attestation_signer().expect("signer")),
     )
     .await
     .expect("carol transport");
     let b_addr = b.handle.local_peer_addr();
-    timeout(T, carol_transport.connect_media(&b_addr, b.id.clone()))
+    timeout(T, carol_transport.connect_media(&b_addr, b.device))
         .await
         .expect("carol connect timeout")
         .expect("carol attested to B");
     for _ in 0..3 {
         carol_transport
-            .send_media_frame(b.id.clone(), b"forged-from-non-member".to_vec())
+            .send_media_frame(b.device, b"forged-from-non-member".to_vec())
             .await
             .expect("carol send");
     }
@@ -2827,6 +2835,7 @@ async fn spawn_peer_with_media(name: &str, backend: DynMediaBackend) -> Peer {
 
     let keystore = Keystore::create(&keystore_path, name, PASSWORD).expect("create keystore");
     let id = keystore.identity();
+    let device = keystore.device_id();
     let store = RedbStore::open(&store_path).expect("open store");
     let engine = Engine::new(
         keystore,
@@ -2838,7 +2847,7 @@ async fn spawn_peer_with_media(name: &str, backend: DynMediaBackend) -> Peer {
     let transport = IrohTransport::spawn(
         NetMode::Local,
         None,
-        std::sync::Arc::new(engine.keystore().attestation_signer()),
+        std::sync::Arc::new(engine.keystore().attestation_signer().expect("signer")),
     )
     .await
     .expect("spawn transport");
@@ -2849,6 +2858,7 @@ async fn spawn_peer_with_media(name: &str, backend: DynMediaBackend) -> Peer {
         handle,
         join,
         id,
+        device,
         keystore_path,
         store_path,
         _dir: dir,

@@ -2156,7 +2156,9 @@ fn pulled_record(node: &Node, name: &str, version: u64, avatar: Option<AvatarRef
         .keystore()
         .sign_profile(name, "#112233", "hi", avatar, version, 1_000)
         .expect("sign profile");
-    postcard::to_allocvec(&record).expect("encode record")
+    node.engine
+        .encode_profile_answer(record)
+        .expect("encode answer")
 }
 
 fn fetch_avatar_effect(step: &EngineStep) -> Option<AvatarRef> {
@@ -2177,11 +2179,8 @@ fn is_profile_update_for(step: &EngineStep, id: &IdentityId) -> bool {
 /// FetchAvatar to the SAME provider.
 #[test]
 fn pulled_profile_is_lww_and_triggers_avatar_fetch() {
-    let mut alice = node("alice");
+    let alice = node("alice");
     let mut bob = node("bob");
-    // Pulls happen for people we share a channel with, so Bob knows Alice's
-    // account (identity v2: a profile verifies against it).
-    found_and_add(&mut alice, &mut bob, &channel(), 1_000);
     let avatar = AvatarRef {
         hash: [1u8; 32],
         size: 100,
@@ -2236,11 +2235,8 @@ fn pulled_profile_is_lww_and_triggers_avatar_fetch() {
 /// cap is rejected at ingest, BEFORE any fetch — even with a valid signature.
 #[test]
 fn pulled_profile_with_oversize_avatar_is_rejected_before_fetch() {
-    let mut alice = node("alice");
+    let alice = node("alice");
     let mut bob = node("bob");
-    // Share a channel first, so Bob knows Alice's account and the record fails
-    // on its avatar cap rather than on an unknown signer.
-    found_and_add(&mut alice, &mut bob, &channel(), 1_000);
     // Hand-build a record with an oversize avatar and a VALID signature (sign_profile
     // would refuse to make this, so we sign the canonical bytes directly).
     let mut record = ProfileRecord {
@@ -2265,7 +2261,7 @@ fn pulled_profile_with_oversize_avatar_is_rejected_before_fetch() {
             .sign(&record.signing_bytes())
             .to_bytes()
     };
-    let bytes = postcard::to_allocvec(&record).expect("encode");
+    let bytes = alice.engine.encode_profile_answer(record).expect("encode");
 
     let step = bob
         .engine
@@ -2289,9 +2285,8 @@ fn pulled_profile_with_oversize_avatar_is_rejected_before_fetch() {
 /// (no AvatarUpdated, no panic); the correct bytes are accepted and surfaced.
 #[test]
 fn fetched_avatar_bytes_are_verified() {
-    let mut alice = node("alice");
+    let alice = node("alice");
     let mut bob = node("bob");
-    found_and_add(&mut alice, &mut bob, &channel(), 1_000);
     let avatar_bytes = b"the-real-avatar-bytes".to_vec();
     let hash = *blake3::hash(&avatar_bytes).as_bytes();
     let avatar = AvatarRef {
@@ -2343,7 +2338,7 @@ fn pulled_profile_with_bad_signature_is_rejected() {
         avatar: None,
         signature: [7u8; 64], // not a valid signature over the record
     };
-    let bytes = postcard::to_allocvec(&record).expect("encode");
+    let bytes = alice.engine.encode_profile_answer(record).expect("encode");
     let step = bob
         .engine
         .on_profile_record_received(&bytes, PeerHint(vec![1]))

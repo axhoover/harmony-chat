@@ -2471,10 +2471,13 @@ impl<S: EngineStore> Engine<S> {
         step.events.push(profile_updated_event(&record));
         // Make the record answerable to direct profile pulls (record ONLY — never
         // avatar bytes; see the CORE INVARIANT).
-        step.profile_io
-            .push(ProfileEffect::PublishOwnProfileRecord {
-                record: record.clone(),
-            });
+        if let Some(answer) = self.own_profile_answer() {
+            step.profile_io
+                .push(ProfileEffect::PublishOwnProfileRecord {
+                    identity: self.me.clone(),
+                    answer,
+                });
+        }
         // Announce to every active channel. The dedup mark re-broadcasts on later
         // membership growth, so new joiners still learn us (see `maybe_announce`).
         let channels: Vec<ChannelId> = self
@@ -3950,14 +3953,9 @@ impl<S: EngineStore> Engine<S> {
         provider: PeerHint,
     ) -> Result<EngineStep, EngineError> {
         let mut step = EngineStep::default();
-        let record: ProfileRecord = match postcard::from_bytes(bytes) {
-            Ok(record) => record,
-            Err(e) => {
-                step.events.push(EngineEvent::Warning(format!(
-                    "undecodable profile record pulled from a peer: {e}"
-                )));
-                return Ok(step);
-            }
+        let record = match self.ingest_profile_answer(bytes, &mut step)? {
+            Some(record) => record,
+            None => return Ok(step),
         };
         match self.evaluate_record(&record) {
             ProfileVerdict::Reject(reason) => {

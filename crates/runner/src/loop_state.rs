@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use harmony_core_types::{
-    validate_custom_emoji, AvatarRef, CallEvent, ChannelId, Content, FileRef, IdentityId,
+    validate_custom_emoji, AvatarRef, CallEvent, ChannelId, Content, DeviceId, FileRef, IdentityId,
     MessageId, PresenceState, ProfileRecord, ReactionOp,
 };
 use harmony_engine::{
@@ -37,7 +37,7 @@ pub(crate) struct MediaCallIo {
     /// The single local-mic encoder for this call.
     encoder: OpusVoiceCodec,
     /// Per-remote-sender decoders, created on first frame (Opus is stateful per stream).
-    decoders: BTreeMap<IdentityId, OpusVoiceCodec>,
+    decoders: BTreeMap<DeviceId, OpusVoiceCodec>,
     /// Per-remote-sender decoded-PCM STAGING FIFO (milestone media-mixer). Instead of
     /// playing each decoded/concealed frame straight to the sink — which interleaves and
     /// garbles 2+ simultaneous speakers — [`LoopState::play_media_events`] pushes the
@@ -47,7 +47,11 @@ pub(crate) struct MediaCallIo {
     /// between media-core's per-sender release timing and the fixed mix cadence; it never
     /// blocks. A departed sender's entry is pruned on roster shrink (see
     /// [`LoopState::sync_all_media_connections`]).
-    staged: BTreeMap<IdentityId, VecDeque<Vec<i16>>>,
+    staged: BTreeMap<DeviceId, VecDeque<Vec<i16>>>,
+    /// The account each remote device in [`Self::staged`] belongs to (from the
+    /// engine's media events), so per-person volume and the speaking indicator,
+    /// which the UI keys by account, can be applied per device stream.
+    owners: BTreeMap<DeviceId, IdentityId>,
     /// The injected capture source (the mic). Polled once per 20 ms capture tick.
     source: Box<dyn AudioSource + Send>,
     /// The injected playback sink (the speaker). Fed ONE mixed frame per mix-pump tick.
@@ -60,13 +64,13 @@ impl MediaCallIo {
     /// then dropped. Takes the `decoders` field directly (not `&mut self`) so the
     /// caller can borrow the disjoint `staged` field afterward.
     fn ensure_decoder<'a>(
-        decoders: &'a mut BTreeMap<IdentityId, OpusVoiceCodec>,
-        sender: &IdentityId,
+        decoders: &'a mut BTreeMap<DeviceId, OpusVoiceCodec>,
+        sender: &DeviceId,
     ) -> Option<&'a mut OpusVoiceCodec> {
         if !decoders.contains_key(sender) {
             match OpusVoiceCodec::new() {
                 Ok(dec) => {
-                    decoders.insert(sender.clone(), dec);
+                    decoders.insert(*sender, dec);
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, "voice decoder init failed; frame dropped");
@@ -82,11 +86,11 @@ impl MediaCallIo {
     /// frame, never a block). Takes the `staged` field directly so it composes with a
     /// disjoint `decoders` borrow at the call site.
     fn push_staged(
-        staged: &mut BTreeMap<IdentityId, VecDeque<Vec<i16>>>,
-        sender: &IdentityId,
+        staged: &mut BTreeMap<DeviceId, VecDeque<Vec<i16>>>,
+        sender: &DeviceId,
         frame: &[i16],
     ) {
-        let fifo = staged.entry(sender.clone()).or_default();
+        let fifo = staged.entry(*sender).or_default();
         if fifo.len() >= VOICE_STAGING_CAP {
             fifo.pop_front();
         }
@@ -398,10 +402,12 @@ pub(crate) struct LoopState {
     /// by [`Self::do_end_call`] / leave). Drives outbound dispatch, inbound channel
     /// attribution, and which channels get media connections established.
     pub(crate) media_channels: HashSet<ChannelId>,
-    /// Per-media-active-channel: the OTHER members we have dialed a media connection to.
-    /// Diffed against the live roster each tick (and on reconnect) so a new member is
-    /// connected and a departed one is `disconnect_media`'d. Excludes self.
-    pub(crate) media_peers: HashMap<ChannelId, HashSet<IdentityId>>,
+    /// Per-media-active-channel: the OTHER DEVICES we have dialed a media connection to
+    /// (each MLS leaf is its own media peer), with the account each belongs to. Diffed
+    /// against the live roster each tick (and on reconnect) so a new device is connected
+    /// and a departed one is `disconnect_media`'d. Excludes this device (but includes our
+    /// own other devices).
+    pub(crate) media_peers: HashMap<ChannelId, BTreeMap<DeviceId, IdentityId>>,
     /// ACTIVE nonce-safety gate (DEFERRED.md): channels revived from the
     /// persisted store at STARTUP, mapped to their persisted MLS epoch. Media MUST NOT
     /// be sent on such a channel until its epoch advances past this (a fresh epoch =>
@@ -432,12 +438,13 @@ pub(crate) struct LoopState {
     /// local, listening-side preference that never touches capture, the wire, or any
     /// peer. `0.0` locally mutes that speaker; `~2.0` boosts.
     pub(crate) volumes: BTreeMap<IdentityId, f32>,
-    /// Per-channel, per-sender debounced ACTIVE-SPEAKER state (milestone call-ui),
+    /// Per-channel, per-sender-DEVICE debounced ACTIVE-SPEAKER state (milestone call-ui;
+    /// an account is speaking while any of its devices is, see [`Self::on_mix_tick`]),
     /// driven from the PRE-gain decoded energy each [`Self::on_mix_tick`]. A flip emits
     /// [`EngineEvent::SpeakingChanged`] (never per tick). An entry is created on the
     /// first frame from a sender and pruned when their staging is dropped (roster shrink
     /// / `end_call`). Empty without an audio backend (no PCM exists to measure).
-    pub(crate) speaking: BTreeMap<ChannelId, BTreeMap<IdentityId, VadState>>,
+    pub(crate) speaking: BTreeMap<ChannelId, BTreeMap<DeviceId, VadState>>,
     /// Per-channel debounced SELF active-speaker state, driven from our OWN captured mic
     /// energy each [`Self::on_capture_tick`] (so the user gets feedback their mic is live).
     /// Kept SEPARATE from [`Self::speaking`] (which on_mix_tick owns for remote senders) so
@@ -599,6 +606,22 @@ pub(crate) fn should_send_version(
     }
 }
 
+/// Fold per-device speaking state into per-account state: an account is speaking
+/// while ANY of its devices is. Devices whose owner is unknown are skipped.
+pub(crate) fn speaking_accounts(
+    vad: &BTreeMap<DeviceId, VadState>,
+    owners: &BTreeMap<DeviceId, IdentityId>,
+) -> BTreeMap<IdentityId, bool> {
+    let mut out: BTreeMap<IdentityId, bool> = BTreeMap::new();
+    for (device, state) in vad {
+        if let Some(owner) = owners.get(device) {
+            let entry = out.entry(owner.clone()).or_insert(false);
+            *entry |= state.speaking;
+        }
+    }
+    out
+}
+
 /// Translate inbound SCREEN-track [`EngineEvent::MediaFrame`]s into the GUI-facing
 /// [`EngineEvent::ScreenFrame`] (milestone screen-share), passing every other event
 /// through unchanged. Consuming the vec by value lets the (potentially ~MB) fMP4 `payload`
@@ -616,6 +639,7 @@ pub(crate) fn map_screen_frames(events: Vec<EngineEvent>) -> Vec<EngineEvent> {
                 frame_seq,
                 keyframe,
                 payload,
+                ..
             } if track == CALL_SCREEN_TRACK => {
                 // SCREEN-DIAG (temporary): inbound seq + keyframe. A JUMP in frame_seq is a
                 // dropped frame; a `keyframe=true` after a jump is a drop-to-keyframe re-sync
@@ -709,7 +733,7 @@ pub(crate) async fn run_loop<S: RunnerStore>(
     // re-publish the persisted record to the profile responder (so peers can pull it
     // before any edit) and re-serve its avatar bytes from disk. BEFORE serving any
     // request. Read the engine synchronously so the await holds no `&Engine` borrow.
-    let own_profile = engine.own_profile();
+    let own_profile = engine.own_profile().zip(engine.own_profile_answer());
     state.restore_own_profile(own_profile).await;
     // Publish the initial blob GC keep-set BEFORE the store's first GC run (one
     // interval out), so revived files/avatars are protected from the first sweep.
@@ -1298,7 +1322,7 @@ impl LoopState {
         engine: &mut Engine<S>,
         inbound: MediaInbound,
     ) {
-        let MediaInbound { sender, frame } = inbound;
+        let MediaInbound { sender, frame, .. } = inbound;
         let channel = match self.attribute_media_channel(engine, &sender) {
             Some(channel) => channel,
             None => {
@@ -1324,12 +1348,12 @@ impl LoopState {
     fn attribute_media_channel<S: RunnerStore>(
         &self,
         engine: &Engine<S>,
-        sender: &IdentityId,
+        sender: &DeviceId,
     ) -> Option<ChannelId> {
         let matches: Vec<ChannelId> = self
             .media_channels
             .iter()
-            .filter(|channel| engine.is_member(channel, sender))
+            .filter(|channel| engine.device_owner(channel, sender).is_some())
             .cloned()
             .collect();
         if matches.len() > 1 {
@@ -1457,13 +1481,8 @@ impl LoopState {
                 // reconnect must not trigger the post-restart nonce-safety re-key (that
                 // is a process-RESTART concern, DEFERRED.md).
                 if self.media_channels.contains(&channel) {
-                    let me = engine.identity().clone();
-                    let members: Vec<IdentityId> = engine
-                        .members(&channel)
-                        .into_iter()
-                        .filter(|m| *m != me)
-                        .collect();
-                    self.media_connect_members(&channel, members.iter().cloned());
+                    let members: Vec<(DeviceId, IdentityId)> = engine.peer_devices(&channel);
+                    self.media_connect_members(&channel, members.iter().map(|(d, _)| *d));
                     self.media_peers
                         .insert(channel.clone(), members.into_iter().collect());
                 }
@@ -1538,8 +1557,8 @@ impl LoopState {
             let Some(peers) = self.media_peers.get(channel) else {
                 continue;
             };
-            for identity in peers {
-                if let Some(rtt) = self.transport.media_rtt(identity) {
+            for (device, identity) in peers {
+                if let Some(rtt) = self.transport.media_rtt(device) {
                     events.push(EngineEvent::PeerRtt {
                         channel: channel.clone(),
                         identity: identity.clone(),
@@ -2246,22 +2265,16 @@ impl LoopState {
     }
 
     /// On startup, restore the in-memory transport state a restart wiped for our OWN
-    /// persisted profile: re-publish the record to the profile responder (so peers
-    /// can pull it before we make any edit), then re-serve its avatar bytes from
-    /// disk. Takes the OWNED record (read synchronously) so it does not hold a
+    /// persisted profile: re-publish the pull answer (record + account record) to
+    /// the profile responder (so peers can pull it before we make any edit), then
+    /// re-serve its avatar bytes from disk. Takes the OWNED record (read synchronously) so it does not hold a
     /// `&Engine` borrow across its `.await`s. A no-op if we have set no profile.
-    async fn restore_own_profile(&mut self, record: Option<ProfileRecord>) {
-        let Some(record) = record else {
+    async fn restore_own_profile(&mut self, own: Option<(ProfileRecord, Vec<u8>)>) {
+        let Some((record, answer)) = own else {
             return;
         };
-        match postcard::to_allocvec(&record) {
-            Ok(bytes) => self
-                .transport
-                .publish_profile_record(record.identity.0, bytes),
-            Err(e) => {
-                tracing::warn!(error = %e, "could not re-publish own profile record on startup")
-            }
-        }
+        self.transport
+            .publish_profile_record(record.identity.0, answer);
         self.reserve_own_avatar(record.avatar).await;
     }
 
@@ -2309,13 +2322,8 @@ impl LoopState {
     /// move ONLY through [`IrohTransport::fetch_blob`] here — never the record path.
     fn dispatch_profile_effect(&mut self, effect: ProfileEffect) {
         match effect {
-            ProfileEffect::PublishOwnProfileRecord { record } => {
-                match postcard::to_allocvec(&record) {
-                    Ok(bytes) => self
-                        .transport
-                        .publish_profile_record(record.identity.0, bytes),
-                    Err(e) => tracing::warn!(error = %e, "could not encode own profile record"),
-                }
+            ProfileEffect::PublishOwnProfileRecord { identity, answer } => {
+                self.transport.publish_profile_record(identity.0, answer);
             }
             ProfileEffect::RequestProfileRecord { identity, peer } => {
                 let Some(addr) = decode_peer(&peer) else {
@@ -2436,13 +2444,8 @@ impl LoopState {
         let _ = self.ensure_media_ready(engine, &channel).await;
         // Dial every current other member (receiving is automatic via the transport's
         // accept loop once that member dials us).
-        let me = engine.identity().clone();
-        let members: Vec<IdentityId> = engine
-            .members(&channel)
-            .into_iter()
-            .filter(|m| *m != me)
-            .collect();
-        self.media_connect_members(&channel, members.iter().cloned());
+        let members: Vec<(DeviceId, IdentityId)> = engine.peer_devices(&channel);
+        self.media_connect_members(&channel, members.iter().map(|(device, _)| *device));
         // Wire the audio device loop for this call, if a backend is injected. The codec
         // is the real `OpusVoiceCodec` (deterministic, fine offline); only the DEVICE
         // (source/sink) is injected. A codec-construction failure WARNS and leaves the
@@ -2457,6 +2460,7 @@ impl LoopState {
                             encoder,
                             decoders: BTreeMap::new(),
                             staged: BTreeMap::new(),
+                            owners: BTreeMap::new(),
                             source: backend.capture(),
                             sink: backend.playback(),
                         },
@@ -2496,10 +2500,10 @@ impl LoopState {
             }
         }
         if let Some(peers) = self.media_peers.remove(&channel) {
-            for member in peers {
+            for device in peers.into_keys() {
                 let transport = Arc::clone(&self.transport);
                 self.tasks
-                    .spawn(async move { transport.disconnect_media(member).await });
+                    .spawn(async move { transport.disconnect_media(device).await });
             }
         }
         // Drop the audio device loop (stops capture + playback for this call). No-op when
@@ -2922,7 +2926,7 @@ impl LoopState {
     fn media_connect_members(
         &mut self,
         channel: &ChannelId,
-        members: impl Iterator<Item = IdentityId>,
+        members: impl Iterator<Item = DeviceId>,
     ) {
         let candidates = self
             .catch_up_peers
@@ -2939,14 +2943,14 @@ impl LoopState {
             let candidates = candidates.clone();
             self.tasks.spawn(async move {
                 for addr in candidates {
-                    match transport.connect_media(&addr, member.clone()).await {
+                    match transport.connect_media(&addr, member).await {
                         Ok(()) => return, // attested as the expected member
                         Err(e) => {
                             tracing::trace!(error = %e, "media dial candidate failed; trying next");
                         }
                     }
                 }
-                tracing::debug!("no reachable, attesting media address for a call member");
+                tracing::debug!("no reachable, attesting media address for a call device");
             });
         }
     }
@@ -2957,7 +2961,6 @@ impl LoopState {
     /// a membership change surfaces as an event that carries no identity, so the runner
     /// diffs the roster here instead. Steady state (no change) does no work.
     fn sync_all_media_connections<S: RunnerStore>(&mut self, engine: &Engine<S>) {
-        let me = engine.identity().clone();
         let channels: Vec<ChannelId> = self.media_channels.iter().cloned().collect();
         let mut speaking_events: Vec<EngineEvent> = Vec::new();
         for channel in channels {
@@ -2972,48 +2975,64 @@ impl LoopState {
                 self.speaking.remove(&channel);
                 self.self_vad.remove(&channel);
                 if let Some(peers) = self.media_peers.remove(&channel) {
-                    for member in peers {
+                    for device in peers.into_keys() {
                         let transport = Arc::clone(&self.transport);
                         self.tasks
-                            .spawn(async move { transport.disconnect_media(member).await });
+                            .spawn(async move { transport.disconnect_media(device).await });
                     }
                 }
                 continue;
             }
-            let current: HashSet<IdentityId> = engine
-                .members(&channel)
-                .into_iter()
-                .filter(|m| *m != me)
-                .collect();
+            let current: BTreeMap<DeviceId, IdentityId> =
+                engine.peer_devices(&channel).into_iter().collect();
             let previous = self.media_peers.get(&channel).cloned().unwrap_or_default();
-            let added: Vec<IdentityId> = current.difference(&previous).cloned().collect();
+            let added: Vec<DeviceId> = current
+                .keys()
+                .filter(|d| !previous.contains_key(*d))
+                .copied()
+                .collect();
             if !added.is_empty() {
                 self.media_connect_members(&channel, added.into_iter());
             }
-            for member in previous.difference(&current).cloned() {
-                // A departed speaker stops contributing to the mix and stops leaking
-                // memory: drop its per-sender decoder + staging FIFO (milestone
-                // media-mixer). Its already-staged frames are discarded, not played out.
+            let departed: Vec<(DeviceId, IdentityId)> = previous
+                .into_iter()
+                .filter(|(d, _)| !current.contains_key(d))
+                .collect();
+            for (device, owner) in departed {
+                // A departed device stops contributing to the mix and stops leaking
+                // memory: drop its decoder + staging FIFO (milestone media-mixer). Its
+                // already-staged frames are discarded, not played out.
+                let mut owners = BTreeMap::new();
                 if let Some(io) = self.media_io.get_mut(&channel) {
-                    io.decoders.remove(&member);
-                    io.staged.remove(&member);
+                    io.decoders.remove(&device);
+                    io.staged.remove(&device);
+                    owners = io.owners.clone();
+                    io.owners.remove(&device);
                 }
-                // Drop its VAD state too; if it was mid-speech, flip the indicator off
-                // so the UI does not leave a departed member glowing (milestone call-ui).
+                owners.entry(device).or_insert_with(|| owner.clone());
+                // Drop its VAD state too; if that silences its account, flip the
+                // indicator off so the UI does not leave a departed member glowing.
                 if let Some(vad) = self.speaking.get_mut(&channel) {
-                    if let Some(prev) = vad.remove(&member) {
-                        if prev.speaking {
-                            speaking_events.push(EngineEvent::SpeakingChanged {
-                                channel: channel.clone(),
-                                identity: member.clone(),
-                                speaking: false,
-                            });
-                        }
+                    let was = speaking_accounts(vad, &owners)
+                        .get(&owner)
+                        .copied()
+                        .unwrap_or(false);
+                    vad.remove(&device);
+                    let now = speaking_accounts(vad, &owners)
+                        .get(&owner)
+                        .copied()
+                        .unwrap_or(false);
+                    if was && !now {
+                        speaking_events.push(EngineEvent::SpeakingChanged {
+                            channel: channel.clone(),
+                            identity: owner.clone(),
+                            speaking: false,
+                        });
                     }
                 }
                 let transport = Arc::clone(&self.transport);
                 self.tasks
-                    .spawn(async move { transport.disconnect_media(member).await });
+                    .spawn(async move { transport.disconnect_media(device).await });
             }
             self.media_peers.insert(channel, current);
         }
@@ -3021,7 +3040,7 @@ impl LoopState {
     }
 
     /// Dispatch one [`OutboundMedia`] over the attested media carrier: send the SAME
-    /// opaque (already-SFrame-encrypted) frame to each recipient identity as a detached,
+    /// opaque (already-SFrame-encrypted) frame to each recipient device as a detached,
     /// fire-and-forget task (real-time — a failed/slow send must never block the loop).
     /// A recipient with no attested connection yet
     /// ([`TransportError::NoMediaConnection`]) drops the frame (the connection is still
@@ -3236,7 +3255,8 @@ impl LoopState {
             match event {
                 EngineEvent::MediaFrame {
                     channel,
-                    sender,
+                    sender: owner,
+                    device: sender,
                     track,
                     payload,
                     ..
@@ -3245,6 +3265,7 @@ impl LoopState {
                         Some(io) => io,
                         None => continue,
                     };
+                    io.owners.insert(*sender, owner.clone());
                     // Decode into an exactly-`FRAME_SAMPLES` buffer (libopus treats
                     // `out.len()` as the max frame size), then stage the PCM. The decoder
                     // borrow ends at `.decode(..)`, so `push_staged` can take the disjoint
@@ -3278,7 +3299,7 @@ impl LoopState {
                 }
                 EngineEvent::MediaLoss {
                     channel,
-                    sender,
+                    device: sender,
                     track,
                     ..
                 } if *track == CALL_VOICE_TRACK => {
@@ -3344,32 +3365,38 @@ impl LoopState {
         for (channel, io) in self.media_io.iter_mut() {
             // Pop one frame per sender that has audio staged this slot, keyed by sender
             // (so gain + VAD can be attributed; an empty FIFO yields nothing).
-            let mut popped: Vec<(IdentityId, Vec<i16>)> = Vec::new();
+            let mut popped: Vec<(DeviceId, Vec<i16>)> = Vec::new();
             for (sender, fifo) in io.staged.iter_mut() {
                 if let Some(frame) = fifo.pop_front() {
-                    popped.push((sender.clone(), frame));
+                    popped.push((*sender, frame));
                 }
             }
 
-            // Active-speaker VAD over the PRE-gain energy. Tick every sender we currently
-            // track (a frame this slot OR a live VadState): a frame-less sender ticks at
-            // energy 0, which lets a held "speaking" state expire to silent.
+            // Active-speaker VAD over the PRE-gain energy, per DEVICE stream. Tick every
+            // device we currently track (a frame this slot OR a live VadState): a
+            // frame-less device ticks at energy 0, which lets a held "speaking" state
+            // expire to silent. The UI shows ACCOUNTS, so an account is speaking while
+            // any of its devices is, and only a flip of that aggregate is emitted.
             let vad = self.speaking.entry(channel.clone()).or_default();
-            let mut senders: BTreeSet<IdentityId> = popped.iter().map(|(s, _)| s.clone()).collect();
-            senders.extend(vad.keys().cloned());
+            let before = speaking_accounts(vad, &io.owners);
+            let mut senders: BTreeSet<DeviceId> = popped.iter().map(|(s, _)| *s).collect();
+            senders.extend(vad.keys().copied());
             for sender in senders {
                 let energy = popped
                     .iter()
                     .find(|(s, _)| s == &sender)
                     .map_or(0.0, |(_, f)| frame_rms(f));
                 let prev = vad.get(&sender).copied().unwrap_or_default();
-                let (next, changed) = speaking_next(prev, energy, now);
-                vad.insert(sender.clone(), next);
-                if changed {
+                let (next, _) = speaking_next(prev, energy, now);
+                vad.insert(sender, next);
+            }
+            let after = speaking_accounts(vad, &io.owners);
+            for (identity, speaking) in &after {
+                if before.get(identity).copied().unwrap_or(false) != *speaking {
                     speaking_events.push(EngineEvent::SpeakingChanged {
                         channel: channel.clone(),
-                        identity: sender,
-                        speaking: next.speaking,
+                        identity: identity.clone(),
+                        speaking: *speaking,
                     });
                 }
             }
@@ -3381,7 +3408,12 @@ impl LoopState {
             let gained: Vec<(&[i16], f32)> = popped
                 .iter()
                 .map(|(sender, frame)| {
-                    let gain = self.volumes.get(sender).copied().unwrap_or(DEFAULT_VOLUME);
+                    let gain = io
+                        .owners
+                        .get(sender)
+                        .and_then(|owner| self.volumes.get(owner))
+                        .copied()
+                        .unwrap_or(DEFAULT_VOLUME);
                     (frame.as_slice(), gain)
                 })
                 .collect();
@@ -3552,21 +3584,23 @@ impl LoopState {
         key_package: Vec<u8>,
         reply: PeerAddr,
     ) {
-        // Unverified read of the would-be member's identity (the real add in
-        // `Engine::add_member` re-validates the package). Undecodable -> drop.
-        let invitee = match engine.key_package_identity(&key_package) {
-            Ok(id) => id,
+        // Read the would-be member's DEVICE (its credential verifies; the package's
+        // own signature is re-checked by the real add in `Engine::add_member`).
+        // Undecodable or invalid -> drop.
+        let invitee = match engine.key_package_device(&key_package) {
+            Ok(device) => device.device_key,
             Err(e) => {
                 tracing::warn!(error = %e, channel = ?channel, "undecodable key package; ignoring join request");
                 return;
             }
         };
-        // BUG 1 (inviter side): an identity already in the group is RECONNECTING,
-        // not joining new. Re-adding it errors, so skip the add entirely.
-        if engine.is_member(&channel, &invitee) {
+        // BUG 1 (inviter side): a device already seated is RECONNECTING, not joining
+        // new. Re-adding it errors, so skip the add entirely. (A NEW device of an
+        // existing member is added: each device is its own leaf.)
+        if engine.has_device(&channel, &invitee) {
             tracing::info!(
                 channel = ?channel,
-                "key package from an existing member; skipping add (reconnect, not a new join)"
+                "key package from a seated device; skipping add (reconnect, not a new join)"
             );
             return;
         }
@@ -3611,8 +3645,8 @@ impl LoopState {
             // Re-check at issue time: a duplicate request, or an add via another
             // path, may have admitted this identity while it waited. Re-adding a
             // member fails the duplicate-key check, so skip it (BUG 1 backstop).
-            if engine.is_member(channel, &invite.invitee) {
-                tracing::info!(channel = ?channel, "queued invitee already a member; skipping add");
+            if engine.has_device(channel, &invite.invitee) {
+                tracing::info!(channel = ?channel, "queued invitee already seated; skipping add");
                 continue;
             }
             // Record where THIS add's Welcome goes, ATOMICALLY with issuing it. The
