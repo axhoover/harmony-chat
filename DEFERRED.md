@@ -690,12 +690,13 @@ ephemeral skippable `KIND_TYPING` beat. See CLAUDE.md for the invariants. Limits
     next periodic IDR). A real deployment wants the encoder to track available bandwidth and adapt
     resolution/fps/quality — and VideoToolbox exposes `DataRateLimits` / dynamic `AverageBitRate` to do it
     cheaply on the macOS HW path.
-85. **Screen-share start/stop is IMPLICIT (idle-timeout); off-thread encode SHIPPED.**
-    (a) There is no explicit on-wire "started/stopped sharing" signal in M1: a viewer shows a sharer's
-    `<video>` on the FIRST `ScreenFrame` and hides it after a ~2 s idle timeout (or on roster removal /
-    end-call). A dropped final frame just means the tile lingers up to the timeout. An explicit signal
-    (a `CallEvent` variant, or a marker frame) would make stop instant and let the UI label "X is
-    sharing" before the first frame. (b) **SHIPPED (milestone `screen-hwencode`):** the H.264 encode no
+85. **Screen-share start/stop signal SHIPPED; off-thread encode SHIPPED.**
+    (a) **SHIPPED:** an explicit "started/stopped sharing" beat (`ScreenShareBeat`, skippable kind
+    `KIND_SCREEN_SHARE`=6, ephemeral like presence/status) is sent once per transition, and a viewer drops
+    the tile the moment the sharer stops, ignoring straggler frames for a 1 s grace. The ~2 s idle timeout
+    remains as the fallback when the beat is lost. STILL DEFERRED: the tile still APPEARS on the first
+    frame (the UI does not yet label "X is sharing" before video arrives), and a late joiner learns of a
+    share only from its frames (the beat is not re-advertised). (b) **SHIPPED (milestone `screen-hwencode`):** the H.264 encode no
     longer runs inline on the runner loop — each share owns a dedicated worker thread
     (`run_screen_worker`) that captures+encodes and ships finished segments over a bounded channel into
     `on_screen_segment`; the worker is signalled to stop (an `AtomicBool`) + detached on
@@ -925,27 +926,27 @@ ephemeral skippable `KIND_TYPING` beat. See CLAUDE.md for the invariants. Limits
      project doesn't have; (b) attaching RUNTIME LOGS (the app logs to stderr/`HARMONY_DATA_DIR`, not
      captured in-app — the user pastes them manually for now); (c) richer auto-context (recent feed/error
      state) without leaking message content; (d) a non-GitHub fallback for users without a GitHub account.
-101. **Media attestation handshake TIMEOUT shipped; a CONCURRENCY cap is deferred (attestation M1 residual).**
-     Each media (`MEDIA_ALPN`) attestation handshake is now bounded by `MEDIA_HANDSHAKE_TIMEOUT`
-     (`transport/src/protocols.rs`, 10 s prod) at both the inbound `MediaProtocol::accept` and the
-     outbound `connect_media` site — so a slow-loris peer that opens the control stream but stalls can no
-     longer park an accept task FOREVER (the security-sweep finding). RESIDUAL: there is no cap on the
-     NUMBER of concurrent not-yet-attested handshakes, so a sustained connection rate R holds ~R × timeout
-     concurrent accept tasks + their FDs on a public `NetMode::Internet` endpoint (each cheap and
-     self-reaping, but non-trivial at scale). Deferred fix: a bounded semaphore over in-flight unattested
-     handshakes and/or a tighter prod timeout. (The per-handshake timeout is the contained mitigation; the
-     count cap is the further hardening.)
+101. **DONE (media handshake timeout + concurrency cap).** Each media (`MEDIA_ALPN`) attestation handshake
+     is bounded by `MEDIA_HANDSHAKE_TIMEOUT` (`transport/src/protocols.rs`, 10 s prod) at both the inbound
+     `MediaProtocol::accept` and the outbound `connect_media` site, so a slow-loris peer cannot park a task
+     forever. The NUMBER of concurrent not-yet-attested INBOUND handshakes is now capped too:
+     `MediaProtocol` holds a semaphore of `MAX_CONCURRENT_MEDIA_HANDSHAKES` (32) permits, taken at the top
+     of `accept` and released once the peer is attested (or the handshake fails / times out). A connection
+     that arrives with every permit taken is closed AT ONCE with reason `media handshake capacity`, never
+     queued (a queued task is what the cap bounds). Residual: a sustained flood can still keep honest
+     handshakes out while it lasts (liveness, outside the threat model); there is no per-peer fairness.
 
-102. **SFrame per-epoch protector maps are not reclaimed (slow leak — sweep audit #4 Low-3).** The send
-     counter map (`enc_ctr`) and receive anti-replay windows (`recv_windows`) in
-     `media-sframe/src/protector.rs`, plus the base-key map in `media-keys`' `MlsBaseKeyProvider`, grow by
-     one entry per `(epoch, kid)` and are never pruned — a slow leak over a long-lived channel with many
-     epoch advances (membership changes / self-updates), not per-frame. DEFERRED from the #5a lows batch
-     because the clean fix crosses the one-way `media-keys`→`media-sframe` bridge (a `prune_below(epoch)`
-     on the provider + protector, called on epoch advance, keeping a bounded recent-epoch window). Safe to
-     prune superseded epochs: the engine refuses to send under a superseded epoch (nonce-safety passive
-     half) and a revived epoch gets a fresh `base_key`, so a pruned old-epoch counter is never needed
-     again; keep a generous window so late-but-valid reordered frames still find their replay window.
+102. **DONE (bounded SFrame per-epoch state).** The protector's send counters (`enc_ctr`) and receive
+     replay windows (`recv_windows`) grew by one entry per `(epoch, kid)` forever. Now, after every epoch
+     insert, the engine calls `SframeProtector::prune_unkeyed`, which drops each pair whose base key the
+     provider no longer holds, so both maps are bounded by `MlsBaseKeyProvider`'s existing `2^E`-epoch
+     window (256 by default; that window already bounded the base keys). The one-way bridge is unchanged:
+     the protector asks its generic `BaseKeyProvider`, it never names `media-keys`. Nonce-safe: `seal`
+     looks up the key before taking a counter, so a pruned pair can never seal again, and the provider now
+     refuses to re-provision an epoch at or below one it evicted (`MediaKeysError::EpochEvicted`), so a
+     pruned counter can never restart at 0 under a used key. Residual: the DURABLE reserve-ahead table
+     (`MediaCounterStore`, one row per `(channel, epoch, kid)` that sent media) is still never pruned; it
+     grows only on epochs where we actually sent media, and can be pruned the same way later.
 
 103. **DONE (byte-bounded catch-up).** `Relay::handle_request` was frame-capped (8192) but not
      byte-bounded, so a window past the carrier's size (≈4 KiB gossip, 1 MiB direct) could never
