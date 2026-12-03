@@ -14,22 +14,11 @@
 //! [`Message`]: harmony_core_types::Message
 
 use base64::Engine as _;
-use harmony_core_types::{AvatarMime, IdentityId};
-
-/// Build the `data:{mime};base64,{b64}` URI an `<img>` renders an avatar from. Pure
-/// and total: a view component feeds this `(mime, bytes)` from a held
-/// `AvatarImage`. We render avatars as a self-contained data URI (NOT a fetched
-/// url) so the webview never makes a network request and the bytes stay the
-/// endpoint of the explicit blob fetch — they are never re-propagated.
-pub fn avatar_data_uri(mime: AvatarMime, bytes: &[u8]) -> String {
-    let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
-    format!("data:{};base64,{}", mime.media_type(), b64)
-}
+use harmony_core_types::IdentityId;
 
 /// Build a `data:{mime};base64,{b64}` URI an `<img>`/`<video>` renders a file
-/// attachment from. Same self-contained, no-network rationale as
-/// [`avatar_data_uri`]: the bytes are the endpoint of an explicit blob fetch and
-/// are never re-propagated. `mime` empty falls back to a generic binary type.
+/// attachment from. Self-contained (no network request): the bytes are the
+/// endpoint of an explicit blob fetch and are never re-propagated. `mime` empty falls back to a generic binary type.
 pub fn file_data_uri(mime: &str, bytes: &[u8]) -> String {
     let mime = if mime.is_empty() {
         "application/octet-stream"
@@ -210,24 +199,5 @@ mod tests {
         assert_eq!(avatar_initial("  ⟂bob", &i), 'B');
         // No usable name char -> first hex digit of the identity label.
         assert_eq!(avatar_initial("", &i), 'a');
-    }
-
-    /// Acceptance #5: the data-URI helper produces the exact `data:{mime};base64,…`
-    /// string for known bytes (golden). `[0,1,2]` base64-encodes to `AAEC`.
-    #[test]
-    fn avatar_data_uri_is_a_stable_golden() {
-        assert_eq!(
-            avatar_data_uri(AvatarMime::Png, &[0, 1, 2]),
-            "data:image/png;base64,AAEC"
-        );
-        assert_eq!(
-            avatar_data_uri(AvatarMime::Webp, &[0, 1, 2]),
-            "data:image/webp;base64,AAEC"
-        );
-        // Empty bytes still yield a well-formed (payload-less) data URI.
-        assert_eq!(
-            avatar_data_uri(AvatarMime::Png, &[]),
-            "data:image/png;base64,"
-        );
     }
 }

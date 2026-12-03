@@ -1947,7 +1947,7 @@ fn conn_indicator(connected: Option<bool>) -> (&'static str, &'static str) {
 fn AvatarCircle(color: String, initial: char, avatar: Option<AvatarImage>) -> Element {
     match avatar {
         Some(image) => {
-            let uri = profile::avatar_data_uri(image.mime, &image.bytes);
+            let uri = file_asset::avatar_src(&image);
             rsx! { img { class: "avatar avatar-img", src: "{uri}", alt: "avatar" } }
         }
         None => rsx! {
@@ -4314,7 +4314,7 @@ fn SettingsPopup() -> Element {
                         // profile cache) or the fallback initial circle.
                         match own_avatar.clone() {
                             Some(image) => {
-                                let uri = profile::avatar_data_uri(image.mime, &image.bytes);
+                                let uri = file_asset::avatar_src(&image);
                                 rsx! { img { class: "avatar-preview avatar-img", src: "{uri}", alt: "avatar" } }
                             }
                             None => {
@@ -4874,7 +4874,7 @@ fn ProfileCardPanel() -> Element {
                     div { class: "card-avatar-wrap",
                         match avatar {
                             Some(image) => {
-                                let uri = profile::avatar_data_uri(image.mime, &image.bytes);
+                                let uri = file_asset::avatar_src(&image);
                                 rsx! { img { class: "card-avatar avatar-img", src: "{uri}", alt: "avatar" } }
                             }
                             None => rsx! {

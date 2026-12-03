@@ -350,7 +350,7 @@ classify as chat for unread + mentions and can themselves be reacted to.
     `/harmony-file/<b64-mime>/<size>/<hex>` and the handler streams the blob bytes by hash from the
     local store with HTTP `Range` support (200/206), removing both the per-render base64 `data:` clone
     AND the 16 MiB inline cap for image/video, and letting large video stream/seek. Non-previewable
-    types keep the gated data-URI download card; avatars still use data URIs (tiny). The handler now
+    types keep the gated data-URI download card; avatars now render from the same path by hash. The handler now
     does a TRUE ranged DISK read (#24): a `Range` request reads only its span via `read_blob_range`
     (no whole-blob handler cache — the old bounded ~64 MiB whole-file cache was removed), and each
     `206` is capped to a 4 MiB streaming window so an open-ended `bytes=0-` from a media element never
