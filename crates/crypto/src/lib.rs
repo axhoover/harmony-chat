@@ -44,7 +44,7 @@ pub use wire::{identity_in_key_package, signer_from_identity};
 /// identity key type (see `harmony-identity` / `core-types`). Shared by group
 /// creation and the signer, so it lives in the crate that owns the MLS constant.
 pub(crate) const CIPHERSUITE: Ciphersuite =
-    Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519;
+    Ciphersuite::MLS_128_MLKEM768X25519_AES256GCM_SHA384_Ed25519;
 
 #[cfg(test)]
 mod tests;

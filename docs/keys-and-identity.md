@@ -38,7 +38,7 @@ flowchart TD
     SKID -->|"Sig over 'harmony-endpoint-attestation-v1' ‖ EndpointId ‖ challenge"| ATT["Media attestation"]
 
     subgraph MLSGroup["Per channel: MLS group state (OpenMLS)"]
-        HPKE["leaf HPKE key (X25519)<br/>rotated only by our own commits"]
+        HPKE["leaf HPKE key (X-Wing: ML-KEM-768 + X25519)<br/>rotated only by our own commits"]
         EPOCH["epoch secret E"]
         ENC["encryption secret → secret tree<br/>→ per-sender ratchets"]
         EXP["exporter secret E"]
@@ -66,10 +66,11 @@ password-only because `PlatformPrfEvaluator` returns `UnsupportedFactor`
 | `KEK_pw` | 256-bit, Argon2id | derived at unlock | not stored (salt and parameters stored) | the password | wrapping the DEK | on password change (DEK is re-wrapped) |
 | `KEK_pk` | 256-bit, HKDF | would be derived at unlock | not stored | the authenticator | wrapping the DEK | not implemented |
 | `sk_ep` | Ed25519 | `endpoint_key::load_or_create` | `endpoint_key`, raw 32 bytes | file mode `0600` on Unix only | QUIC/TLS endpoint authentication | never; deleting the file makes a new one |
-| KeyPackage init key | X25519 (HPKE) | `publish_key_package` | OpenMLS storage, in `store.redb` | nothing | decrypting the Welcome | single use |
-| Leaf HPKE key | X25519 | at join, and on own commits with an update path | OpenMLS storage, in `store.redb` | nothing | decrypting path secrets in others' commits | only when *this* member commits |
-| Epoch secrets | 32 B (`KDF.Nh` of SHA-256, suite 0x0001) | each commit | OpenMLS storage, in `store.redb` | nothing | message keys, exporter | every epoch |
-| SFrame `base_key_E` | 16 B | on each epoch change | memory only | process memory, `Zeroizing` | deriving per-KID SFrame keys | every epoch |
+| QUIC session keys | X25519MLKEM768 (hybrid ML-KEM-768 + X25519) ephemeral TLS 1.3 key exchange | per connection | memory only | nothing | encrypting everything on an iroh connection (blobs, direct frames, gossip, media carrier) | per connection |
+| KeyPackage init key | X-Wing (ML-KEM-768 + X25519, HPKE) | `publish_key_package` | OpenMLS storage, in `store.redb` | nothing | decrypting the Welcome | single use |
+| Leaf HPKE key | X-Wing (ML-KEM-768 + X25519) | at join, and on own commits with an update path | OpenMLS storage, in `store.redb` | nothing | decrypting path secrets in others' commits | only when *this* member commits |
+| Epoch secrets | 48 B (`KDF.Nh` of SHA-384, suite 0x004E) | each commit | OpenMLS storage, in `store.redb` | nothing | message keys, exporter | every epoch |
+| SFrame `base_key_E` | 32 B (AES-256-GCM suite 0x0005) | on each epoch change | memory only | process memory, `Zeroizing` | deriving per-KID SFrame keys | every epoch |
 | SFrame send counter | u64 | per `(channel, E, KID)` | `store.redb`, reserved in blocks of 1024 | not secret | nonce uniqueness | resets with each new `base_key` |
 | Attestation challenge | 32 random bytes | per media handshake | memory only | not secret | freshness | per handshake |
 | Blob hash | BLAKE3-256 | per file/avatar | messages, `store.redb`, `blobs/` | MLS encryption while in a message | addressing, and in practice read access to the blob | n/a |

@@ -5,11 +5,16 @@ use harmony_relay::DEFAULT_TTL_MS;
 
 use crate::engine::MEDIA_MAX_DATAGRAM_PAYLOAD;
 
-/// Default [`EngineConfig::catch_up_gossip_budget`]: 3 968 bytes, which is
-/// `harmony_transport::MAX_GOSSIP_PAYLOAD_BYTES` (iroh-gossip's 4 096-byte message
-/// cap minus 128 bytes for its own framing). The engine does not depend on the
-/// transport, so the runner's tests pin the two together.
-pub const CATCH_UP_GOSSIP_BUDGET: usize = 4096 - 128;
+/// Default [`EngineConfig::catch_up_gossip_budget`]: 32 KiB. A gossip catch-up
+/// batch is broadcast to the whole channel overlay, so it stays far below
+/// `harmony_transport::MAX_GOSSIP_PAYLOAD_BYTES` (the 256 KiB gossip cap minus
+/// framing) to keep that fan-out cheap; a far-behind peer uses the direct carrier
+/// ([`CATCH_UP_DIRECT_BUDGET`]). 32 KiB still holds several post-quantum commits
+/// (~5-26 KB each in channels of up to 16 members), and a single larger commit is
+/// always served alone (a batch includes its first frame whatever its size), which
+/// the gossip cap covers. The engine does not depend on the transport, so the
+/// runner's tests pin the two together.
+pub const CATCH_UP_GOSSIP_BUDGET: usize = 32 * 1024;
 
 /// Default [`EngineConfig::catch_up_direct_budget`]: 512 KiB, half of the direct
 /// channel's 1 MiB payload cap (`harmony_transport::MAX_DIRECT_BYTES`). The other
@@ -62,7 +67,11 @@ pub struct EngineConfig {
     /// The SFrame cipher suite used to key media calls (RFC 9605 §4.5). It is NOT
     /// carried on the wire (SFrame decrypt takes the suite as a parameter), so it
     /// MUST be identical across every peer in a call. Drives the exported `base_key`
-    /// length ([`CipherSuite::nk`]). Default: `AES_128_GCM_SHA256_128` (0x0004).
+    /// length ([`CipherSuite::nk`]). Default: `AES_256_GCM_SHA512_128` (0x0005): a
+    /// 256-bit AEAD key keeps a ~128-bit margin against Grover's quadratic speed-up,
+    /// matching the AES-256 the post-quantum MLS ciphersuite uses and CNSA 2.0's
+    /// symmetric requirement. The 16-byte tag and 12-byte nonce are unchanged, so the
+    /// per-frame overhead is the same as 0x0004.
     pub call_cipher_suite: CipherSuite,
     /// The epoch reorder-window width `E` (bits) of the RFC 9605 §5.2 KID structure
     /// (`epoch mod 2^E` is folded into every KID). Because it shapes the on-wire KID
@@ -99,8 +108,8 @@ impl Default for EngineConfig {
             passive_settle_window_ms: 3_000,
             ttl_ms: DEFAULT_TTL_MS,
             relay_enabled: true,
-            // RFC 9605 §4.5 default suite; a per-deployment constant (see field doc).
-            call_cipher_suite: CipherSuite::Aes128GcmSha256Tag128,
+            // AES-256-GCM: a per-deployment constant (see field doc).
+            call_cipher_suite: CipherSuite::Aes256GcmSha512Tag128,
             call_epoch_bits: 8,
             // LARGE: no fragmentation; whole frame per transport stream (see field doc).
             media_max_datagram_payload: MEDIA_MAX_DATAGRAM_PAYLOAD,

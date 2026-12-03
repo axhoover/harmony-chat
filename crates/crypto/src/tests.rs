@@ -531,3 +531,4 @@ fn own_commit_replayed_back_is_a_typed_own_commit_error() {
     }
     assert_eq!(group_a.epoch(), epoch);
 }
+

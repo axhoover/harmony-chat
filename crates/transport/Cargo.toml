@@ -51,6 +51,16 @@ futures-lite = "2"
 serde = { workspace = true, features = ["derive"] }
 iroh-blobs = "=0.103.1"
 
+# Post-quantum hybrid TLS key exchange (X25519MLKEM768) for every iroh QUIC
+# connection; see `src/pq_tls.rs`. rustls is pinned to the version iroh already
+# resolves, with only the ring provider iroh's default `tls-ring` feature uses (so
+# no aws-lc). `ml-kem` is RustCrypto's pure-Rust FIPS 203 implementation, the same
+# crate OpenMLS's RustCrypto provider uses for X-Wing: `getrandom` for OS-RNG key
+# generation, `hazmat` for encapsulation with caller-drawn OS randomness (so an RNG
+# failure is an error, not a panic), `zeroize` to wipe decapsulation keys.
+rustls = { version = "=0.23.47", default-features = false, features = ["ring", "std"] }
+ml-kem = { version = "=0.3.4", features = ["getrandom", "hazmat", "zeroize"] }
+
 [dev-dependencies]
 # A fixed-key `AttestationSigner` for the loopback media tests, mirroring
 # `harmony-identity`'s real signer (keys are built from fixed seeds via

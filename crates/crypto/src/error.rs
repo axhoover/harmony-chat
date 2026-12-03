@@ -89,18 +89,21 @@ pub(crate) fn classify_process_error<S: core::fmt::Display>(
         ProcessMessageError::GroupStateError(MlsGroupStateError::UseAfterEviction) => {
             CryptoError::NotAMember(channel.clone())
         }
-        // Application ciphertext we cannot open (corrupt, or epoch secrets gone),
-        // or our OWN application frame replayed back to us during catch-up (its
-        // single-use decryption key was consumed when we sent it — RFC 9420's
-        // deletion schedule). All are a benign skip, never fatal: the frame is
-        // already in our own log, and catch-up replay must stay idempotent so a
-        // behind peer that re-pulls from seq 0 can recover.
+        // Application ciphertext we cannot open (corrupt, or epoch secrets gone).
+        // A benign skip, never fatal, so catch-up replay stays idempotent and a
+        // behind peer that re-pulls from seq 0 can recover. (Our OWN application
+        // frame replayed back is an `Ok(OwnPrivateMessage)` in OpenMLS 0.9 and is
+        // mapped to the same skip in `ChannelGroup::process_incoming`.)
         ProcessMessageError::ValidationError(ValidationError::UnableToDecrypt(_))
-        | ProcessMessageError::ValidationError(ValidationError::NoPastEpochData)
-        | ProcessMessageError::ValidationError(ValidationError::CannotDecryptOwnMessage) => {
+        | ProcessMessageError::ValidationError(ValidationError::NoPastEpochData) => {
             CryptoError::DecryptFailed
         }
-        ProcessMessageError::InvalidCommit(StageCommitError::OwnCommit) => CryptoError::OwnCommit,
+        // Our own Commit (it carries an UpdatePath) replayed back after we no longer
+        // hold it staged: OpenMLS verified it as ours but cannot stage a path it
+        // encrypted to the others. Same typed skip as before (DEFERRED.md #6c).
+        ProcessMessageError::InvalidCommit(StageCommitError::OwnCommitMismatch) => {
+            CryptoError::OwnCommit
+        }
         other => CryptoError::mls(other),
     }
 }
