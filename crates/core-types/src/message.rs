@@ -91,6 +91,11 @@ pub enum Content {
         text: String,
         mentions: Vec<crate::IdentityId>,
     },
+    /// A change to the channel's shared custom-emoji set (DEFERRED.md #90): see
+    /// [`EmojiChange`]. Logged and store-and-forwarded like any chat message, folded
+    /// app-side; never shown as a feed line. A NEW top-level variant, so it rides the
+    /// FRAMED `KIND_CHAT_EXT` path (`CONTENT_KIND_EMOJI`).
+    Emoji(EmojiChange),
 }
 
 // NOTE: the `Content` variant ORDER is FROZEN: each postcard variant index is part
@@ -98,30 +103,109 @@ pub enum Content {
 // / `Call`=2 / `Mention`=3 / `Reaction`=4 / `Unknown`=5 / `Reply`=6 can never be
 // renumbered. Append new variants only.
 
-/// An abstract reference to an emoji in a [`Reaction`]. The glyph itself is the
-/// canonical aggregation key, so reactions key off `EmojiRef`, not a raw `String`.
-///
-/// APPEND-ONLY enum: a future custom-emoji milestone will append a
-/// `Custom { name: String, blob: FileRef }` variant (a content-addressed
-/// [`FileRef`](crate::FileRef) to the uploaded image), so everything already keys off
-/// `EmojiRef` and that variant slots in WITHOUT a redesign. Only [`EmojiRef::Unicode`]
-/// is built now; do NOT reorder existing variants (the postcard index rides the wire).
+/// The abstract emoji a reaction keys off. APPEND-ONLY: the variant order rides the
+/// wire (postcard encodes the variant index inside [`Reaction`]), so never
+/// reorder/renumber — `Unicode`=0 / `Custom`=1.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum EmojiRef {
     /// A standard Unicode emoji, stored as its FULL glyph (e.g. "👍"). The glyph is
     /// the aggregation key, so the same emoji always folds together.
     Unicode(String),
+    /// A custom (uploaded) emoji (DEFERRED.md #90): its `:name:` and a
+    /// content-addressed [`FileRef`](crate::FileRef) to the small image. The ref is
+    /// SELF-DESCRIBING, so a reaction renders even for a peer that never saw the
+    /// emoji's [`EmojiChange`] (the image is fetched on demand like any file). The
+    /// whole `(name, image)` pair is the aggregation key, so two different images that
+    /// share a name fold as different emoji. Validate with [`validate_custom_emoji`].
+    Custom { name: String, image: crate::FileRef },
 }
 
 impl EmojiRef {
-    /// The display glyph if this is a Unicode emoji. A future `Custom` variant would
-    /// resolve via its blob instead, so callers go through this accessor rather than
-    /// matching the variant directly (keeping them forward-compatible).
+    /// The display glyph if this is a Unicode emoji; `None` for a custom emoji, which
+    /// renders from its image instead (see [`Self::custom`]).
     pub fn unicode(&self) -> Option<&str> {
         match self {
             EmojiRef::Unicode(glyph) => Some(glyph),
+            EmojiRef::Custom { .. } => None,
         }
     }
+
+    /// The `(name, image)` of a custom emoji; `None` for a Unicode emoji.
+    pub fn custom(&self) -> Option<(&str, &crate::FileRef)> {
+        match self {
+            EmojiRef::Unicode(_) => None,
+            EmojiRef::Custom { name, image } => Some((name, image)),
+        }
+    }
+}
+
+/// Shortest custom-emoji name, in characters.
+pub const CUSTOM_EMOJI_NAME_MIN: usize = 2;
+/// Longest custom-emoji name, in characters.
+pub const CUSTOM_EMOJI_NAME_MAX: usize = 32;
+/// Largest custom-emoji image, in bytes (256 KiB). Emoji render at chip size, so a
+/// small cap keeps every auto-fetch cheap.
+pub const MAX_CUSTOM_EMOJI_BYTES: u64 = 256 * 1024;
+/// The image types a custom emoji may use (rendered by the webview's `<img>`).
+pub const CUSTOM_EMOJI_MIMES: &[&str] = &["image/png", "image/gif", "image/webp", "image/jpeg"];
+
+/// Why a custom emoji failed validation. Pure and panic-free.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
+pub enum CustomEmojiError {
+    #[error("emoji names are 2 to 32 characters")]
+    NameLength,
+    #[error("emoji names use only a-z, 0-9 and _")]
+    NameChars,
+    #[error("emoji images must be PNG, GIF, WebP or JPEG")]
+    NotAnImage,
+    #[error("emoji images must be at most 256 KiB")]
+    TooLarge,
+    #[error("emoji image is empty")]
+    Empty,
+}
+
+/// Validate a custom emoji's `name` and `image`: a name of
+/// [`CUSTOM_EMOJI_NAME_MIN`]..=[`CUSTOM_EMOJI_NAME_MAX`] characters from `[a-z0-9_]`
+/// (so `:name:` is an unambiguous token in text), and an image of a
+/// [`CUSTOM_EMOJI_MIMES`] type no larger than [`MAX_CUSTOM_EMOJI_BYTES`]. Both the
+/// sender and every receiver run it: an invalid emoji is never sent, fetched or shown.
+/// Pure; the first violation wins.
+pub fn validate_custom_emoji(name: &str, image: &crate::FileRef) -> Result<(), CustomEmojiError> {
+    let len = name.chars().count();
+    if !(CUSTOM_EMOJI_NAME_MIN..=CUSTOM_EMOJI_NAME_MAX).contains(&len) {
+        return Err(CustomEmojiError::NameLength);
+    }
+    if !name
+        .chars()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+    {
+        return Err(CustomEmojiError::NameChars);
+    }
+    if !CUSTOM_EMOJI_MIMES.contains(&image.mime.as_str()) {
+        return Err(CustomEmojiError::NotAnImage);
+    }
+    if image.size == 0 {
+        return Err(CustomEmojiError::Empty);
+    }
+    if image.size > MAX_CUSTOM_EMOJI_BYTES {
+        return Err(CustomEmojiError::TooLarge);
+    }
+    Ok(())
+}
+
+/// Adds a custom emoji to, or removes it from, a channel's shared emoji set
+/// (DEFERRED.md #90), carried as a logged [`Content::Emoji`]. The set is FOLDED
+/// APP-SIDE from the ordered log, like reactions: an `Add` claims `name` for `image`
+/// if the name is free (the first claim in log order wins, so every peer converges);
+/// a `Remove` frees it only when sent by the member whose `Add` holds it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmojiChange {
+    /// The `:name:` (validated by [`validate_custom_emoji`]).
+    pub name: String,
+    /// The image, by content hash (fetched on demand, never carried inline).
+    pub image: crate::FileRef,
+    /// Add to or remove from the channel's set.
+    pub op: ReactionOp,
 }
 
 /// Whether a [`Reaction`] ADDS or REMOVES the reactor's emoji on the target. Each
@@ -512,6 +596,55 @@ mod tests {
         let bytes = postcard::to_allocvec(&beat).expect("encode");
         let back: StatusBeat = postcard::from_bytes(&bytes).expect("decode");
         assert_eq!(back, beat);
+    }
+
+    /// #90: custom-emoji validation accepts the documented names/types/sizes and
+    /// rejects each violation with its typed reason.
+    #[test]
+    fn custom_emoji_validation() {
+        let image = |mime: &str, size: u64| crate::FileRef {
+            hash: [1; 32],
+            size,
+            name: "e.png".to_string(),
+            mime: mime.to_string(),
+        };
+        let png = image("image/png", 1_000);
+        assert_eq!(validate_custom_emoji("ok_2", &png), Ok(()));
+        assert_eq!(
+            validate_custom_emoji(&"a".repeat(CUSTOM_EMOJI_NAME_MAX), &png),
+            Ok(())
+        );
+        assert_eq!(
+            validate_custom_emoji("a", &png),
+            Err(CustomEmojiError::NameLength)
+        );
+        assert_eq!(
+            validate_custom_emoji(&"a".repeat(CUSTOM_EMOJI_NAME_MAX + 1), &png),
+            Err(CustomEmojiError::NameLength)
+        );
+        for bad in ["Caps", "has-dash", "has space", "émoji", "a:b"] {
+            assert_eq!(
+                validate_custom_emoji(bad, &png),
+                Err(CustomEmojiError::NameChars),
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            validate_custom_emoji("svg", &image("image/svg+xml", 10)),
+            Err(CustomEmojiError::NotAnImage)
+        );
+        assert_eq!(
+            validate_custom_emoji("empty", &image("image/png", 0)),
+            Err(CustomEmojiError::Empty)
+        );
+        assert_eq!(
+            validate_custom_emoji("max", &image("image/gif", MAX_CUSTOM_EMOJI_BYTES)),
+            Ok(())
+        );
+        assert_eq!(
+            validate_custom_emoji("big", &image("image/gif", MAX_CUSTOM_EMOJI_BYTES + 1)),
+            Err(CustomEmojiError::TooLarge)
+        );
     }
 
     /// An [`AppPayload::Status`] round-trips through postcard intact.

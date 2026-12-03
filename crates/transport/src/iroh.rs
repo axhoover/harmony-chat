@@ -16,6 +16,7 @@ use iroh::endpoint::presets;
 use iroh::protocol::Router;
 use iroh::{Endpoint, RelayMode, SecretKey};
 use iroh_blobs::api::proto::BlobStatus;
+use iroh_blobs::api::remote::GetProgressItem;
 use iroh_blobs::api::Store;
 use iroh_blobs::store::fs::options::Options;
 use iroh_blobs::store::fs::FsStore;
@@ -642,20 +643,33 @@ impl IrohTransport {
         Ok(bytes.to_vec())
     }
 
-    /// Fetch a FILE blob `hash` from `provider`. Like [`Self::fetch_blob`] but
-    /// capped at [`MAX_FILE_BYTES`](harmony_core_types::MAX_FILE_BYTES) (not the
-    /// smaller avatar cap), for general attachments. `expected_len` is the
-    /// [`FileRef`](harmony_core_types::FileRef)'s committed size; it is rejected up
-    /// front if it exceeds the cap, and the fetched bytes are rejected on a
-    /// length-or-hash mismatch. iroh-blobs bao-verifies the stream against `hash` as
-    /// it arrives, so we never buffer more than the hash's true preimage. Fetched
-    /// blobs are left UNtagged (a collectable cache).
+    /// Fetch a FILE blob `hash` from `provider` INTO THE LOCAL BLOB STORE, without
+    /// ever holding the whole file in memory (DEFERRED.md #24). Like
+    /// [`Self::fetch_blob`] but capped at
+    /// [`MAX_FILE_BYTES`](harmony_core_types::MAX_FILE_BYTES) (not the smaller avatar
+    /// cap), for general attachments. On success the blob is held COMPLETELY in the
+    /// local store; read it with [`Self::read_blob_range`]. Fetched blobs are left
+    /// UNtagged (a collectable cache).
+    ///
+    /// `expected_len` is the [`FileRef`](harmony_core_types::FileRef)'s committed
+    /// size. It is rejected up front if it exceeds the cap. iroh-blobs bao-verifies
+    /// the stream against `hash` as it arrives (the hash also commits to the true
+    /// size), so no unverified byte is ever stored; the fetch is ABORTED as soon as
+    /// more than `expected_len` payload bytes have arrived (a sender whose `FileRef`
+    /// understates the size cannot make us pull an unbounded blob), and the stored
+    /// size is re-checked against `expected_len` at the end.
+    ///
+    /// `on_progress` is called with the CUMULATIVE number of payload bytes received
+    /// in this request, as iroh-blobs reports them (bytes already held locally are not
+    /// re-downloaded, so they are not counted). It is called from inside this future,
+    /// so it must not block.
     pub async fn fetch_file(
         &self,
         provider: &PeerAddr,
         hash: [u8; 32],
         expected_len: u64,
-    ) -> Result<Vec<u8>, TransportError> {
+        mut on_progress: impl FnMut(u64),
+    ) -> Result<(), TransportError> {
         // Bound the commitment up front; BlobLength's fields are u32, and the cap is
         // well under u32::MAX, so the saturating conversion only matters past it.
         let report_len = u32::try_from(expected_len).unwrap_or(u32::MAX);
@@ -672,27 +686,44 @@ impl IrohTransport {
             .connect(addr, iroh_blobs::ALPN)
             .await
             .map_err(|e| TransportError::Blob(e.to_string()))?;
-        self.blobs
-            .remote()
-            .fetch(connection, hash)
-            .await
-            .map_err(|e| TransportError::Blob(e.to_string()))?;
-        let bytes = self
-            .blobs
-            .blobs()
-            .get_bytes(hash)
-            .await
-            .map_err(|e| TransportError::Blob(e.to_string()))?;
-        if bytes.len() as u64 != expected_len {
-            return Err(TransportError::BlobLength {
+        let mut progress = self.blobs.remote().fetch(connection, hash).stream();
+        loop {
+            match progress.next().await {
+                Some(GetProgressItem::Progress(received)) => {
+                    if received > expected_len {
+                        // Dropping the stream drops the request: stop pulling bytes
+                        // the FileRef never committed to.
+                        return Err(TransportError::BlobLength {
+                            expected: report_len,
+                            got: u32::try_from(received).unwrap_or(u32::MAX),
+                        });
+                    }
+                    on_progress(received);
+                }
+                Some(GetProgressItem::Done(_)) => break,
+                Some(GetProgressItem::Error(e)) => {
+                    return Err(TransportError::Blob(e.to_string()));
+                }
+                None => {
+                    return Err(TransportError::Blob(
+                        "blob fetch ended without completing".to_string(),
+                    ));
+                }
+            }
+        }
+        // The bao-verified blob is now in the store; confirm it is COMPLETE and of the
+        // committed size (a metadata lookup, no bytes read).
+        match self.blobs.blobs().status(hash).await {
+            Ok(BlobStatus::Complete { size }) if size == expected_len => Ok(()),
+            Ok(BlobStatus::Complete { size }) => Err(TransportError::BlobLength {
                 expected: report_len,
-                got: u32::try_from(bytes.len()).unwrap_or(u32::MAX),
-            });
+                got: u32::try_from(size).unwrap_or(u32::MAX),
+            }),
+            Ok(_) => Err(TransportError::Blob(
+                "blob fetch finished but the blob is incomplete".to_string(),
+            )),
+            Err(e) => Err(TransportError::Blob(e.to_string())),
         }
-        if Hash::new(&bytes) != hash {
-            return Err(TransportError::BlobHash);
-        }
-        Ok(bytes.to_vec())
     }
 
     /// Read a blob's bytes from the LOCAL store (an avatar/file we serve or have

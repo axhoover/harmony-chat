@@ -160,12 +160,17 @@ tooltip) hang under each message, and clicking a chip toggles your own reaction.
 M2's pure `filter_emoji_candidates` (as a click-only popover). `EmojiRef` is the abstraction reactions key
 off, ready for a custom-emoji append (item 90).
 
-90. **Custom (uploaded) emoji are not built — `EmojiRef::Custom` is the append-ready slot.** Only
-    `EmojiRef::Unicode(String)` (the full glyph) exists; `EmojiRef` is an APPEND-ONLY enum so a later
-    milestone adds `Custom { name: String, blob: FileRef }` (a content-addressed image on the existing
-    blob rail) WITHOUT a redesign — everything already keys off `EmojiRef`, not a raw `String`. The app's
-    chip/fold path already skips a glyph-less ref (`EmojiRef::unicode()` → `None`), so a future Custom
-    reaction degrades cleanly until the upload + render path lands.
+90. **Custom (uploaded) emoji: SHIPPED as a channel-shared set.** A member adds an emoji from the react
+    picker (“＋ Add emoji”; the file name becomes `:name:`); it is a logged framed `Content::Emoji` and the
+    image a blob the others auto-fetch. It works in reactions (`EmojiRef::Custom`), in the react picker, in
+    the composer's `:` autocomplete, and as `:name:` in message text (display-only substitution). The
+    adder can remove it (× in the picker). STILL DEFERRED: (a) a RENAME UI (the name comes from the file
+    name); (b) LATE JOINERS see the set only as far as their history reaches (the set is folded from the
+    log, so it shares the late-joiner/expiry history gap; uses in reactions still render because they are
+    self-describing, but `:name:` in text stays literal); (c) no moderation beyond "only the adder removes"
+    (there are no channel roles); (d) a custom name equal to a built-in shortcode never replaces the
+    built-in in text; (e) an older peer DROPS a message carrying `EmojiRef::Custom` (nested variant on the
+    legacy rail) — accepted under the refresh rule, with `PROTOCOL_VERSION` bumped.
 91. **Reaction catch-up shares the lurker gap; a pre-M3 peer silently drops reactions.** Reactions ride
     store-and-forward like chat, so an offline peer replays them and reconstructs IDENTICAL counts —
     subject to the SAME lurker gap as chat (items 3 / 12). And a peer running a build older than M3 cannot
@@ -243,7 +248,7 @@ classify as chat for unread + mentions and can themselves be reacted to.
 23. **Abuse / rate-limiting beyond the field caps.** No rate-limiting of profile pulls or blob
     fetches, no quota on distinct cached avatars, no backpressure on `set_profile` spam. Costs only
     local resources today; revisit under adversarial load.
-24. **File-transfer progress + streaming.** The blob rail (durable `FsStore`, `FileRef` wire type,
+24. **File-transfer progress + streaming: SHIPPED (download side).** The blob rail (durable `FsStore`, `FileRef` wire type,
     GC) shipped, and BOTH the inline-render SERVE path and the native **Save…** path now STREAM via
     genuine ranged disk reads. RENDER: the `harmony-file` handler answers a `Range` request through
     `read_blob_range` (transport `export_ranges` reading ONLY the covering bao chunks, bridged by
@@ -253,12 +258,17 @@ classify as chat for unread + mentions and can themselves be reacted to.
     incremental `write_all` to the rfd-chosen path), so a multi-hundred-MiB save never holds the
     whole file in RAM either — a read/write failure removes the partial file instead of saving a
     truncated one. The 300 MiB-in-RAM costs (the whole-blob render-handler cache, now deleted; the
-    save-side `file_bytes` buffer, now gone) are both gone, and so is the receive-time
-    availability map: the GUI keeps only a set of held hashes (`ui.files_held`, via the runner's
-    metadata-only `has_file`), and a non-previewable file shows a streamed **Save…** card instead
-    of a base64 `data:` download link. STILL missing / still whole-reading: progress reporting,
-    and the no-`Range` `<img>` request, which the `harmony-file` handler answers with a whole-blob
-    read (images are usually small).
+    save-side `file_bytes` buffer, now gone) are both gone. RECEIVE (shipped): `fetch_file` streams
+    the blob INTO the store and returns no bytes (aborting once more than the `FileRef` size has
+    arrived); the runner emits throttled `EngineEvent::FileProgress` (≤ 4/s plus the final one) and
+    fails a fetch only after `FILE_FETCH_TIMEOUT` with NO progress, so a large file on a slow link is
+    no longer cut off at 20 s total; the app keeps a `files_held` hash set (`has_file`, a metadata
+    lookup) instead of whole bytes, shows a progress bar on the pending card, and offers Save… for
+    every non-previewable file (the data-URI card is gone). An `<img>` (no `Range`) is still read
+    whole, so it is capped at `MAX_UNRANGED_READ_BYTES` (32 MiB; larger images get the Save card).
+    STILL missing: UPLOAD-side progress (the sender only imports locally; peers pull at their own
+    pace, so there is no single upload to report), and resuming a partial download across a restart
+    is whatever iroh-blobs does for a partial blob (it skips ranges already held) with no UI for it.
 
 ## Profile UI
 
