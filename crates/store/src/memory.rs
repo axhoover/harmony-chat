@@ -7,7 +7,8 @@ use harmony_core_types::{ChannelId, IdentityId, Message, MessageId, ProfileRecor
 
 use crate::{
     channel_bounds, media_counter_key, message_key, ChannelPeerStore, ChannelTopicStore,
-    GroupStateStore, MediaCounterStore, MessageLog, ProfileStore, RelayMarkStore, StoreError,
+    GroupStateStore, MediaCounterStore, MessageLog, ProfileStore, RelayMark, RelayMarkStore,
+    StoreError,
 };
 
 /// In-memory implementation of every persistence trait, for tests.
@@ -17,7 +18,7 @@ pub struct MemoryStore {
     /// `BTreeMap` yields the `(logical, MessageId)` total order directly.
     messages: BTreeMap<Vec<u8>, Message>,
     group_state: BTreeMap<String, Vec<u8>>,
-    relay_marks: BTreeMap<String, u64>,
+    relay_marks: BTreeMap<String, Vec<RelayMark>>,
     /// Keyed by the same composite byte key as `RedbStore` (`media_counter_key`).
     media_counters: BTreeMap<Vec<u8>, u64>,
     profiles: BTreeMap<[u8; 32], ProfileRecord>,
@@ -149,24 +150,28 @@ impl ChannelTopicStore for MemoryStore {
 }
 
 impl RelayMarkStore for MemoryStore {
-    fn save_mark(&mut self, channel: &ChannelId, mark: u64) -> Result<(), StoreError> {
-        self.relay_marks.insert(channel.0.clone(), mark);
+    fn save_marks(&mut self, channel: &ChannelId, marks: &[RelayMark]) -> Result<(), StoreError> {
+        self.relay_marks.insert(channel.0.clone(), marks.to_vec());
         Ok(())
     }
 
-    fn load_mark(&self, channel: &ChannelId) -> Result<u64, StoreError> {
-        Ok(self.relay_marks.get(&channel.0).copied().unwrap_or(0))
+    fn load_marks(&self, channel: &ChannelId) -> Result<Vec<RelayMark>, StoreError> {
+        Ok(self
+            .relay_marks
+            .get(&channel.0)
+            .cloned()
+            .unwrap_or_default())
     }
 
-    fn list_marks(&self) -> Result<Vec<(ChannelId, u64)>, StoreError> {
+    fn list_marks(&self) -> Result<Vec<(ChannelId, Vec<RelayMark>)>, StoreError> {
         Ok(self
             .relay_marks
             .iter()
-            .map(|(k, v)| (ChannelId(k.clone()), *v))
+            .map(|(k, v)| (ChannelId(k.clone()), v.clone()))
             .collect())
     }
 
-    fn delete_mark(&mut self, channel: &ChannelId) -> Result<(), StoreError> {
+    fn delete_marks(&mut self, channel: &ChannelId) -> Result<(), StoreError> {
         self.relay_marks.remove(&channel.0);
         Ok(())
     }

@@ -3,10 +3,10 @@
 //! up on rejoin.
 //!
 //! Live frames still PUSH to online peers (that is `harmony-transport`); this
-//! adds the PULL catch-up path. A returning peer asks for "everything after my
-//! high-water mark" ([`Relay::make_catch_up_request`]); buffering peers reply
-//! with the missing frames ([`Relay::handle_request`]); the returning peer
-//! replays them in order ([`Relay::apply_batch`]).
+//! adds the PULL catch-up path. A returning peer asks for "everything I have not
+//! applied" ([`Relay::make_catch_up_request`]); buffering peers reply with the
+//! missing frames ([`Relay::handle_request`]); the returning peer replays them in
+//! order ([`Relay::apply_batch`]).
 //!
 //! # The one ordering invariant
 //! An application frame is encrypted to a SPECIFIC epoch. Replaying it before the
@@ -16,22 +16,51 @@
 //! order at [`Relay::observe`] time, and are replayed in that exact sequence.
 //! Never separate or reorder them.
 //!
-//! # Per-(peer, channel) marks, never global
-//! A peer rejoins one channel at a time and tracks progress independently per
-//! channel: the high-water mark is keyed by channel. A single global cursor would
-//! be a bug (catching up on one channel would skip another's backlog). Marks are
-//! persisted via [`RelayMarkStore`] so they survive restart (a restarted peer
-//! does not re-request a whole channel's history).
+//! # Cursors are per (channel, responder instance), never global
+//! A buffering peer numbers a channel's frames with ITS OWN counter, in ITS OWN
+//! receive order, and the counter restarts whenever that peer restarts (buffers
+//! are memory-only). So a sequence number means nothing outside the run that
+//! assigned it. Each run is a [`RelayInstance`] (16 random bytes the host mints
+//! at construction), and a requester keeps one cursor per `(channel, instance)`
+//! — at most [`MAX_CATCH_UP_CURSORS`] per channel, least recently used evicted.
+//! A single per-channel high-water mark compared one peer's numbers against
+//! another's: after catching up from A (at 5 000) a peer asked a restarted C
+//! (at 300) for "after 5 000" and silently skipped C's frames (trust-model F1).
 //!
-//! # Buffers are memory-only; only marks persist (a deliberate choice)
-//! The per-channel frame buffers live in memory; only the tiny per-channel marks
-//! are persisted. Store-and-forward is best-effort and redundant across every
+//! Losing a cursor (eviction, a fresh instance) only re-fetches frames already
+//! applied, which is harmless: replay is idempotent (a replayed frame fails to
+//! decrypt or is a stale commit, and is skipped). Skipping a frame is the one
+//! outcome this layer must never produce, so every rule below errs toward
+//! re-fetching:
+//! - A batch carries the cursor it was served from (`after`). One whose `after`
+//!   is above our own cursor for that instance would leave a gap, so it is
+//!   ignored (on gossip it may answer another member's request).
+//! - A batch carries its instance's `head` (highest seq assigned). Our cursor
+//!   above `head` is impossible for that instance (forged), so it resets to 0
+//!   rather than staying stuck above every future frame.
+//!
+//! Cursors are persisted via [`RelayMarkStore`] so they survive restart (a
+//! restarted peer does not re-request history it already applied).
+//!
+//! # Batches are byte-bounded; a far-behind peer pulls window by window
+//! A served batch must fit the carrier it rides (gossip caps a message at
+//! ~4 KiB; the direct channel at 1 MiB), so [`Relay::handle_request`] takes a
+//! byte budget and serves the OLDEST window that fits, setting `more` when frames
+//! remain. [`Relay::apply_batch`] reports that the requester should ask again
+//! (only when the batch advanced its cursor, so a stale duplicate cannot loop).
+//! DEFERRED.md #103.
+//!
+//! # Buffers are memory-only; only cursors persist (a deliberate choice)
+//! The per-channel frame buffers live in memory; only the tiny cursor sets are
+//! persisted. Store-and-forward is best-effort and redundant across every
 //! online peer, so a restarted peer simply re-buffers live traffic going forward
 //! and serves less history — any other still-online peer covers the gap.
 //! Persisting opaque buffers durably on every [`Relay::observe`] would add heavy
 //! per-frame write amplification on top of the message log and group-state
-//! snapshots for no correctness gain. The marks, by contrast, MUST survive
-//! restart, so those alone are persisted.
+//! snapshots for no correctness gain. The cursors, by contrast, MUST survive
+//! restart, so those alone are persisted. Because a restart starts a NEW
+//! [`RelayInstance`], nobody's cursor for the old run is ever compared against
+//! the new run's numbering.
 //!
 //! # Garbage collection: implicit-ack + TTL backstop, caller-driven
 //! [`Relay::prune`] drops a buffered frame when EITHER its acked-by-all threshold
@@ -60,15 +89,19 @@
 //! ignored — MLS authentication rejects them downstream in `harmony-crypto`.
 //! Suppression / malicious reordering by a buffering peer is OUT of scope (a
 //! withholding peer costs only liveness). We do NOT authenticate buffered content
-//! here.
+//! here. Batches themselves are unauthenticated too, so the CURSOR is the asset
+//! to protect: a forged batch can only move the cursor of the instance it names,
+//! an impossible cursor self-heals (`head`), and the host decides which batches
+//! reach [`Relay::apply_batch`] (the runner applies a direct-channel batch only
+//! from a peer it asked; the gossip overlay is members-only, DEFERRED.md #105).
 
 use std::collections::HashMap;
 
 use harmony_core_types::{ChannelId, IdentityId};
-use harmony_store::{RelayMarkStore, StoreError};
+use harmony_store::{RelayMark, RelayMarkStore, StoreError};
 use thiserror::Error;
 
-use crate::wire::{BufferedFrame, RelayMsg};
+use crate::wire::{frame_relay, BufferedFrame, CatchUpCursor, RelayInstance, RelayMsg, WireError};
 
 /// Milliseconds in one day.
 const MS_PER_DAY: u64 = 24 * 60 * 60 * 1000;
@@ -94,6 +127,15 @@ pub const DEFAULT_MAX_BUFFERED_BYTES_PER_CHANNEL: usize = 64 * 1024 * 1024;
 /// controlled work an inbound batch can force.
 pub const MAX_CATCH_UP_BATCH_FRAMES: usize = 8192;
 
+/// Most catch-up cursors kept (and sent) per channel: one per responder run this
+/// node caught up from recently. Each peer restart mints a new
+/// [`RelayInstance`], so the set would otherwise grow without bound; the least
+/// recently used cursor is evicted, which only costs a re-fetch of frames already
+/// applied from that run. A request carrying more is rejected
+/// ([`StoreForwardError::TooManyCursors`]), which also bounds a request's size
+/// (16 x ~26 bytes) well under the gossip frame cap.
+pub const MAX_CATCH_UP_CURSORS: usize = 16;
+
 /// Errors from the store-and-forward layer.
 ///
 /// Distinct from the resolver's `RelayError` — these only cover
@@ -111,8 +153,7 @@ pub enum StoreForwardError {
     /// [`Relay::apply_batch`] was handed a batch with more than
     /// [`MAX_CATCH_UP_BATCH_FRAMES`] frames — a malicious/oversized batch. Rejected
     /// (never truncated, which would skip real history and corrupt the seq mark)
-    /// before any sort/allocation; nothing is applied and the local mark is
-    /// unchanged.
+    /// before any allocation; nothing is applied and no cursor moves.
     #[error("catch-up batch too large: {frames} frames exceeds the cap of {max}")]
     BatchTooLarge {
         /// The oversized batch's frame count.
@@ -120,8 +161,25 @@ pub enum StoreForwardError {
         /// The enforced cap ([`MAX_CATCH_UP_BATCH_FRAMES`]).
         max: usize,
     },
-    /// Persisting or loading catch-up marks via [`RelayMarkStore`] failed.
-    #[error("relay mark persistence failed")]
+    /// [`Relay::handle_request`] was handed a request with more than
+    /// [`MAX_CATCH_UP_CURSORS`] cursors. Nothing is served.
+    #[error("catch-up request carries {cursors} cursors; the cap is {max}")]
+    TooManyCursors {
+        /// The request's cursor count.
+        cursors: usize,
+        /// The enforced cap ([`MAX_CATCH_UP_CURSORS`]).
+        max: usize,
+    },
+    /// [`Relay::apply_batch`] was handed a batch whose frames are not strictly
+    /// ascending within `(after, head]`. An honest responder never sends one;
+    /// nothing is applied and no cursor moves.
+    #[error("malformed catch-up batch: frames are not strictly ascending within (after, head]")]
+    MalformedBatch,
+    /// Encoding a served batch (to measure it against the byte budget) failed.
+    #[error("catch-up batch encoding failed")]
+    Wire(#[from] WireError),
+    /// Persisting or loading catch-up cursors via [`RelayMarkStore`] failed.
+    #[error("relay cursor persistence failed")]
     Store(#[from] StoreError),
 }
 
@@ -182,14 +240,40 @@ fn evict_over_cap(buf: &mut ChannelBuffer, cap: usize) {
     }
 }
 
+/// One in-memory catch-up cursor plus its last-use stamp (for LRU eviction and
+/// for ordering the request, most recently used first).
+#[derive(Clone, Copy, Debug)]
+struct CursorSlot {
+    instance: RelayInstance,
+    seq: u64,
+    touched: u64,
+}
+
+/// The outcome of [`Relay::apply_batch`].
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct AppliedBatch {
+    /// The frames not yet applied, IN SEQ ORDER, for the caller to feed to
+    /// `harmony-crypto`. Empty when the batch was ignored or all duplicates.
+    pub frames: Vec<Vec<u8>>,
+    /// The responder holds more, and this batch advanced our cursor: ask that
+    /// responder again ([`Relay::make_catch_up_request`]) to pull the next window.
+    pub ask_more: bool,
+    /// The channel's cursor set changed; persist it
+    /// ([`Relay::persist_cursors`]).
+    pub cursors_changed: bool,
+}
+
 /// A node's store-and-forward state: per-channel buffers, per-(member, channel)
-/// implicit-ack marks, this node's per-channel catch-up cursor, and the relay
-/// opt-out / TTL settings.
+/// implicit-ack marks, this node's per-(channel, responder instance) catch-up
+/// cursors, and the relay opt-out / TTL settings.
 ///
 /// All methods are synchronous and network-free; the only outside contact is the
 /// injected [`RelayMarkStore`] in [`Relay::load_marks`] / [`Relay::persist_marks`],
 /// which is itself offline.
 pub struct Relay {
+    /// This run's identity: names the numbering of every seq this relay assigns
+    /// (see [`RelayInstance`]). Supplied by the host; never persisted.
+    instance: RelayInstance,
     /// BUFFER-BY-DEFAULT opt-out. When `false`, this peer does not buffer/serve
     /// replays for others (it still tracks its OWN catch-up cursor and applies
     /// batches): [`Relay::handle_request`] returns an empty batch and
@@ -205,33 +289,40 @@ pub struct Relay {
     /// Per channel, the highest seq each known member has originated (their
     /// implicit-ack mark). Inner-map keys are the channel's known members.
     acked: HashMap<ChannelId, HashMap<IdentityId, u64>>,
-    /// This node's per-channel catch-up cursor (high-water mark). Cached in
-    /// memory; flushed to / warmed from a [`RelayMarkStore`].
-    local_mark: HashMap<ChannelId, u64>,
-}
-
-impl Default for Relay {
-    fn default() -> Self {
-        Self::new()
-    }
+    /// This node's catch-up cursors: per channel, at most
+    /// [`MAX_CATCH_UP_CURSORS`] responder instances. Cached in memory; flushed to
+    /// / warmed from a [`RelayMarkStore`].
+    cursors: HashMap<ChannelId, Vec<CursorSlot>>,
+    /// Monotonic stamp for [`CursorSlot::touched`].
+    touch_clock: u64,
 }
 
 impl Relay {
-    /// A relay with the defaults: buffering ENABLED, TTL [`DEFAULT_TTL_MS`].
-    pub fn new() -> Self {
-        Self::with_config(true, DEFAULT_TTL_MS)
+    /// A relay for the run `instance` with the defaults: buffering ENABLED, TTL
+    /// [`DEFAULT_TTL_MS`]. `instance` MUST be fresh for every construction (the
+    /// host mints it from the OS CSPRNG): reusing one across a restart makes
+    /// requesters compare the new run's seqs against cursors for the old run.
+    pub fn new(instance: RelayInstance) -> Self {
+        Self::with_config(instance, true, DEFAULT_TTL_MS)
     }
 
-    /// A relay with an explicit opt-out flag and TTL.
-    pub fn with_config(enabled: bool, ttl_ms: u64) -> Self {
+    /// A relay for the run `instance` with an explicit opt-out flag and TTL.
+    pub fn with_config(instance: RelayInstance, enabled: bool, ttl_ms: u64) -> Self {
         Self {
+            instance,
             enabled,
             ttl_ms,
             max_buffered_bytes: DEFAULT_MAX_BUFFERED_BYTES_PER_CHANNEL,
             channels: HashMap::new(),
             acked: HashMap::new(),
-            local_mark: HashMap::new(),
+            cursors: HashMap::new(),
+            touch_clock: 0,
         }
+    }
+
+    /// This run's [`RelayInstance`].
+    pub fn instance(&self) -> RelayInstance {
+        self.instance
     }
 
     /// Whether this peer buffers/serves replays for others.
@@ -335,101 +426,252 @@ impl Relay {
         seq
     }
 
-    /// Build a catch-up request for `channel` from this node's persisted/cached
-    /// high-water mark: "send me everything after `since`."
+    /// Build a catch-up request for `channel`: "send me everything I have not
+    /// applied". Carries every cursor this node holds for the channel, most
+    /// recently used first (at most [`MAX_CATCH_UP_CURSORS`]); a responder with no
+    /// entry serves from its oldest buffered frame.
     pub fn make_catch_up_request(&self, channel: &ChannelId) -> RelayMsg {
         RelayMsg::CatchUpRequest {
             channel: channel.clone(),
-            since: self.local_mark.get(channel).copied().unwrap_or(0),
+            cursors: self.cursors_mru(channel),
         }
     }
 
-    /// Answer a [`RelayMsg::CatchUpRequest`] with a [`RelayMsg::CatchUpBatch`] of
-    /// the buffered frames with `seq > since`, in seq order, capped at
-    /// [`MAX_CATCH_UP_BATCH_FRAMES`].
-    ///
-    /// The cap serves the OLDEST `seq > since` window first (entries are
-    /// seq-ascending, so a simple `take`); a far-behind peer advances its mark and
-    /// re-requests for the next window, catching up incrementally rather than in one
-    /// oversized message. This bounds the served allocation symmetrically with the
-    /// apply-side guard in [`Relay::apply_batch`].
-    ///
-    /// Returns an EMPTY batch (not an error) when `relay_enabled == false`: an
-    /// opted-out peer is reachable but serves no history. Errors only if handed a
-    /// message that is not a request.
-    pub fn handle_request(&self, req: &RelayMsg) -> Result<RelayMsg, StoreForwardError> {
-        let (channel, since) = match req {
-            RelayMsg::CatchUpRequest { channel, since } => (channel, *since),
-            RelayMsg::CatchUpBatch { .. } => return Err(StoreForwardError::NotARequest),
-        };
-        let frames = if self.enabled {
-            self.channels
-                .get(channel)
-                .map(|buf| {
-                    buf.entries
-                        .iter()
-                        .filter(|e| e.seq > since)
-                        .take(MAX_CATCH_UP_BATCH_FRAMES)
-                        .map(|e| BufferedFrame {
-                            seq: e.seq,
-                            bytes: e.bytes.clone(),
-                        })
-                        .collect()
-                })
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        Ok(RelayMsg::CatchUpBatch {
-            channel: channel.clone(),
-            frames,
-        })
+    /// The cursor this node holds for `(channel, instance)`, if any.
+    pub fn cursor(&self, channel: &ChannelId, instance: &RelayInstance) -> Option<u64> {
+        self.cursors
+            .get(channel)?
+            .iter()
+            .find(|slot| slot.instance == *instance)
+            .map(|slot| slot.seq)
     }
 
-    /// Apply a [`RelayMsg::CatchUpBatch`]: return the missing frames' opaque bytes
-    /// IN SEQ ORDER for the caller to feed into `harmony-crypto`, and advance this
-    /// node's high-water mark.
+    /// `channel`'s cursors, most recently used first.
+    fn cursors_mru(&self, channel: &ChannelId) -> Vec<CatchUpCursor> {
+        let mut slots = self.cursors.get(channel).cloned().unwrap_or_default();
+        slots.sort_by_key(|slot| std::cmp::Reverse(slot.touched));
+        slots
+            .into_iter()
+            .take(MAX_CATCH_UP_CURSORS)
+            .map(|slot| CatchUpCursor {
+                instance: slot.instance,
+                seq: slot.seq,
+            })
+            .collect()
+    }
+
+    /// Set the cursor for `(channel, instance)` to `seq` and mark it most
+    /// recently used, evicting the least recently used cursor if the channel is
+    /// at [`MAX_CATCH_UP_CURSORS`].
+    fn set_cursor(&mut self, channel: &ChannelId, instance: RelayInstance, seq: u64) {
+        self.touch_clock = self.touch_clock.saturating_add(1);
+        let touched = self.touch_clock;
+        let slots = self.cursors.entry(channel.clone()).or_default();
+        if let Some(slot) = slots.iter_mut().find(|slot| slot.instance == instance) {
+            slot.seq = seq;
+            slot.touched = touched;
+            return;
+        }
+        if slots.len() >= MAX_CATCH_UP_CURSORS {
+            if let Some(lru) = slots
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, slot)| slot.touched)
+                .map(|(idx, _)| idx)
+            {
+                slots.swap_remove(lru);
+            }
+        }
+        slots.push(CursorSlot {
+            instance,
+            seq,
+            touched,
+        });
+    }
+
+    /// Answer a [`RelayMsg::CatchUpRequest`] with this run's
+    /// [`RelayMsg::CatchUpBatch`]: the oldest window of buffered frames past the
+    /// requester's cursor for [`Self::instance`], whose framed wire size
+    /// (`TAG_RELAY ‖ postcard(batch)`, exactly what [`frame_relay`] emits) is at
+    /// most `max_bytes`, and at most [`MAX_CATCH_UP_BATCH_FRAMES`] frames.
     ///
-    /// Frames at or below the current mark are skipped (idempotent re-apply), but
-    /// the mark still advances to the highest seq seen. Persist the new mark with
-    /// [`Relay::persist_marks`] when convenient; losing that flush only re-fetches
-    /// already-applied frames later, which is harmless.
+    /// - The requester's cursor is its entry for this instance, or 0 if it has
+    ///   none. A cursor ABOVE this run's head is impossible for this run, so the
+    ///   window starts from 0 instead (the batch's `head` tells the requester to
+    ///   reset); a requester never stays stuck above every frame.
+    /// - The window is cut at the budget and `more` is set when frames remain, so
+    ///   the requester pulls the rest window by window (DEFERRED.md #103). The
+    ///   FIRST frame is always included even if it alone exceeds `max_bytes`: an
+    ///   MLS frame cannot be split, and skipping it would lose it. The host sizes
+    ///   budgets so a frame that crossed a carrier also fits a one-frame batch on
+    ///   it.
     ///
-    /// A batch with more than [`MAX_CATCH_UP_BATCH_FRAMES`] frames is REJECTED with
-    /// [`StoreForwardError::BatchTooLarge`] BEFORE any sort/allocation, so a
-    /// malicious peer cannot force unbounded work. Rejection applies nothing and
-    /// leaves the local mark unchanged (truncating would skip real history and
-    /// corrupt the mark); a far-behind peer catches up over repeated requests.
-    pub fn apply_batch(&mut self, batch: RelayMsg) -> Result<Vec<Vec<u8>>, StoreForwardError> {
-        let (channel, mut frames) = match batch {
-            RelayMsg::CatchUpBatch { channel, frames } => (channel, frames),
+    /// Returns `Ok(None)` when there is nothing to send: relaying is disabled
+    /// (`relay_enabled == false`), the channel has no buffer, or the requester is
+    /// already up to date. An empty answer carries no information the requester
+    /// needs, so none is sent. Errors if handed something other than a request,
+    /// or a request with more than [`MAX_CATCH_UP_CURSORS`] cursors.
+    pub fn handle_request(
+        &self,
+        req: &RelayMsg,
+        max_bytes: usize,
+    ) -> Result<Option<RelayMsg>, StoreForwardError> {
+        let (channel, cursors) = match req {
+            RelayMsg::CatchUpRequest { channel, cursors } => (channel, cursors),
+            RelayMsg::CatchUpBatch { .. } => return Err(StoreForwardError::NotARequest),
+        };
+        if cursors.len() > MAX_CATCH_UP_CURSORS {
+            return Err(StoreForwardError::TooManyCursors {
+                cursors: cursors.len(),
+                max: MAX_CATCH_UP_CURSORS,
+            });
+        }
+        if !self.enabled {
+            return Ok(None);
+        }
+        let Some(buf) = self.channels.get(channel) else {
+            return Ok(None);
+        };
+        let head = buf.next_seq;
+        let requested = cursors
+            .iter()
+            .find(|cursor| cursor.instance == self.instance)
+            .map_or(0, |cursor| cursor.seq);
+        let after = if requested > head { 0 } else { requested };
+        // `entries` is seq-ascending, so the window is a suffix.
+        let start = buf.entries.partition_point(|e| e.seq <= after);
+        let pending = buf.entries.get(start..).unwrap_or_default();
+        if pending.is_empty() {
+            return Ok(None);
+        }
+
+        // Exact size accounting. The encoded batch with NO frames costs
+        // `empty_len` bytes, one of which is the frames-vec length varint (0).
+        // With `n` frames that varint costs `varint_len(n)` and each frame adds
+        // its own encoding; every other field is independent of the window.
+        let empty = RelayMsg::CatchUpBatch {
+            channel: channel.clone(),
+            instance: self.instance,
+            head,
+            after,
+            frames: Vec::new(),
+            more: false,
+        };
+        let fixed = frame_relay(&empty)?.len().saturating_sub(1);
+        let mut frames_len = 0usize;
+        let mut taken = 0usize;
+        for entry in pending.iter().take(MAX_CATCH_UP_BATCH_FRAMES) {
+            let next_frames_len = frames_len.saturating_add(buffered_frame_len(entry));
+            let next_count = taken.saturating_add(1);
+            let size = fixed
+                .saturating_add(varint_len(next_count as u64))
+                .saturating_add(next_frames_len);
+            if taken > 0 && size > max_bytes {
+                break;
+            }
+            frames_len = next_frames_len;
+            taken = next_count;
+        }
+        let frames = pending
+            .iter()
+            .take(taken)
+            .map(|e| BufferedFrame {
+                seq: e.seq,
+                bytes: e.bytes.clone(),
+            })
+            .collect();
+        Ok(Some(RelayMsg::CatchUpBatch {
+            channel: channel.clone(),
+            instance: self.instance,
+            head,
+            after,
+            frames,
+            more: taken < pending.len(),
+        }))
+    }
+
+    /// Apply a [`RelayMsg::CatchUpBatch`]: return the frames not yet applied, IN
+    /// SEQ ORDER, for the caller to feed into `harmony-crypto`, and advance the
+    /// cursor for the batch's instance.
+    ///
+    /// Let `cur` be our cursor for the batch's instance (0 if none):
+    /// - `cur > head` is impossible for that instance (a forged cursor), so `cur`
+    ///   resets to 0 and the reset is recorded.
+    /// - `after > cur`: applying would skip `(cur, after]`, so the batch is
+    ///   IGNORED (on gossip it answers another member's request). Nothing is
+    ///   returned and the cursor does not move (beyond a reset).
+    /// - Otherwise the frames with `seq > cur` are returned, the cursor moves to
+    ///   the last frame's seq, and [`AppliedBatch::ask_more`] is set iff the
+    ///   responder has `more` AND this batch advanced the cursor (a duplicate
+    ///   cannot trigger a request loop).
+    ///
+    /// Rejected without touching any cursor: a batch over
+    /// [`MAX_CATCH_UP_BATCH_FRAMES`] frames (checked before any per-frame work,
+    /// [`StoreForwardError::BatchTooLarge`]), and one whose frames are not
+    /// strictly ascending within `(after, head]`
+    /// ([`StoreForwardError::MalformedBatch`]). Truncating or sorting either
+    /// would risk skipping real history. Persist a change with
+    /// [`Relay::persist_cursors`]; losing that flush only re-fetches frames
+    /// already applied, which is harmless.
+    pub fn apply_batch(&mut self, batch: RelayMsg) -> Result<AppliedBatch, StoreForwardError> {
+        let (channel, instance, head, after, frames, more) = match batch {
+            RelayMsg::CatchUpBatch {
+                channel,
+                instance,
+                head,
+                after,
+                frames,
+                more,
+            } => (channel, instance, head, after, frames, more),
             RelayMsg::CatchUpRequest { .. } => return Err(StoreForwardError::NotABatch),
         };
-        // Reject an oversized batch before sorting or pre-sizing the output Vec:
-        // the per-frame loop (and the engine's downstream `process_live` over every
-        // frame) is the attacker-controlled work this guards. Reject, never
-        // truncate — a truncated batch would skip real history and corrupt the mark.
+        // Reject an oversized batch before the per-frame loop: that loop (and the
+        // engine's downstream `process_live` over every frame) is the attacker-
+        // controlled work this guards.
         if frames.len() > MAX_CATCH_UP_BATCH_FRAMES {
             return Err(StoreForwardError::BatchTooLarge {
                 frames: frames.len(),
                 max: MAX_CATCH_UP_BATCH_FRAMES,
             });
         }
-        // The buffering peer already sends in order, but never trust ordering off
-        // the wire: replay order is the invariant this whole layer protects.
-        frames.sort_by_key(|f| f.seq);
-
-        let start = self.local_mark.get(&channel).copied().unwrap_or(0);
-        let mut mark = start;
-        let mut out = Vec::with_capacity(frames.len());
-        for f in frames {
-            if f.seq > start {
-                out.push(f.bytes);
+        // Replay order is the invariant this layer protects, so never repair an
+        // out-of-order batch: reject it.
+        let mut prev = after;
+        for frame in &frames {
+            if frame.seq <= prev || frame.seq > head {
+                return Err(StoreForwardError::MalformedBatch);
             }
-            mark = mark.max(f.seq);
+            prev = frame.seq;
         }
-        self.local_mark.insert(channel, mark);
-        Ok(out)
+
+        let held = self.cursor(&channel, &instance);
+        let reset = held.is_some_and(|seq| seq > head);
+        let cur = if reset { 0 } else { held.unwrap_or(0) };
+        if after > cur {
+            if reset {
+                self.set_cursor(&channel, instance, 0);
+            }
+            return Ok(AppliedBatch {
+                frames: Vec::new(),
+                ask_more: false,
+                cursors_changed: reset,
+            });
+        }
+        let last = frames.last().map_or(cur, |frame| frame.seq);
+        let out: Vec<Vec<u8>> = frames
+            .into_iter()
+            .filter(|frame| frame.seq > cur)
+            .map(|frame| frame.bytes)
+            .collect();
+        let advanced = last > cur;
+        if advanced || reset {
+            self.set_cursor(&channel, instance, last.max(cur));
+        }
+        Ok(AppliedBatch {
+            frames: out,
+            ask_more: more && advanced,
+            cursors_changed: advanced || reset,
+        })
     }
 
     /// Garbage-collect buffered frames: drop any frame that is acked-by-all (per
@@ -491,34 +733,111 @@ impl Relay {
     }
 
     /// Warm this node's in-memory catch-up cursors from a [`RelayMarkStore`] at
-    /// startup. Merges (takes the max) so it is safe to call over existing state.
-    pub fn load_marks(&mut self, store: &impl RelayMarkStore) -> Result<(), StoreForwardError> {
-        for (channel, mark) in store.list_marks()? {
-            let slot = self.local_mark.entry(channel).or_insert(0);
-            *slot = (*slot).max(mark);
+    /// startup, REPLACING any in-memory cursors for the listed channels. Each
+    /// stored set is in most-recently-used-first order (as
+    /// [`Self::persist_cursors`] writes it) and keeps that order; a stored set
+    /// longer than [`MAX_CATCH_UP_CURSORS`] keeps its most recent entries.
+    pub fn load_cursors(&mut self, store: &impl RelayMarkStore) -> Result<(), StoreForwardError> {
+        for (channel, marks) in store.list_marks()? {
+            self.cursors.remove(&channel);
+            // Oldest first, so the most recently used ends up with the highest stamp.
+            for mark in marks.iter().take(MAX_CATCH_UP_CURSORS).rev() {
+                self.set_cursor(&channel, RelayInstance(mark.instance), mark.seq);
+            }
         }
         Ok(())
     }
 
-    /// Flush this node's catch-up cursors to a [`RelayMarkStore`] so they survive
-    /// restart. The caller chooses cadence (e.g. after applying a batch); GC and
-    /// persistence are both explicit, caller-driven calls in this crate.
-    pub fn persist_marks(&self, store: &mut impl RelayMarkStore) -> Result<(), StoreForwardError> {
-        for (channel, mark) in &self.local_mark {
-            store.save_mark(channel, *mark)?;
-        }
+    /// Flush `channel`'s catch-up cursors to a [`RelayMarkStore`] (most recently
+    /// used first) so they survive restart. The caller chooses cadence (e.g.
+    /// after applying a batch that reported [`AppliedBatch::cursors_changed`]).
+    pub fn persist_cursors(
+        &self,
+        channel: &ChannelId,
+        store: &mut impl RelayMarkStore,
+    ) -> Result<(), StoreForwardError> {
+        let marks: Vec<RelayMark> = self
+            .cursors_mru(channel)
+            .into_iter()
+            .map(|cursor| RelayMark {
+                instance: cursor.instance.0,
+                seq: cursor.seq,
+            })
+            .collect();
+        store.save_marks(channel, &marks)?;
         Ok(())
     }
 
     /// Drop ALL in-memory state for `channel`: its frame buffer, the per-member
-    /// implicit-ack marks, and this node's catch-up cursor. Used when LEAVING a
+    /// implicit-ack marks, and this node's catch-up cursors. Used when LEAVING a
     /// channel — the relay stops buffering/serving and tracking it. Idempotent: a
     /// channel with no state is a no-op. Note this clears only the memory-only
-    /// state; the durable catch-up mark is deleted via [`RelayMarkStore::delete_mark`]
+    /// state; the durable cursors are deleted via [`RelayMarkStore::delete_marks`]
     /// by the caller (the engine), since the relay never deletes from a store.
     pub fn forget_channel(&mut self, channel: &ChannelId) {
         self.channels.remove(channel);
         self.acked.remove(channel);
-        self.local_mark.remove(channel);
+        self.cursors.remove(channel);
+    }
+}
+
+/// Bytes postcard spends on `value` as a varint (LEB128: 7 bits per byte, at
+/// least one byte).
+fn varint_len(value: u64) -> usize {
+    let bits = (u64::BITS - value.leading_zeros()) as usize;
+    bits.div_ceil(7).max(1)
+}
+
+/// Bytes one [`BufferedFrame`] built from `entry` adds to an encoded batch:
+/// `varint(seq) ‖ varint(len) ‖ bytes`.
+fn buffered_frame_len(entry: &Entry) -> usize {
+    varint_len(entry.seq)
+        .saturating_add(varint_len(entry.bytes.len() as u64))
+        .saturating_add(entry.bytes.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn varint_len_matches_postcard_at_every_boundary() {
+        for value in [
+            0u64,
+            1,
+            127,
+            128,
+            16_383,
+            16_384,
+            (1 << 21) - 1,
+            1 << 21,
+            u64::from(u32::MAX),
+            u64::MAX,
+        ] {
+            let encoded = postcard::to_allocvec(&value).expect("encode");
+            assert_eq!(varint_len(value), encoded.len(), "value {value}");
+        }
+    }
+
+    #[test]
+    fn buffered_frame_len_matches_postcard() {
+        for (seq, len) in [(1u64, 0usize), (127, 127), (128, 128), (300, 20_000)] {
+            let entry = Entry {
+                seq,
+                buffered_at_ms: 0,
+                kind: FrameKind::App,
+                bytes: vec![0xAB; len],
+            };
+            let frame = BufferedFrame {
+                seq,
+                bytes: entry.bytes.clone(),
+            };
+            let encoded = postcard::to_allocvec(&frame).expect("encode");
+            assert_eq!(
+                buffered_frame_len(&entry),
+                encoded.len(),
+                "seq {seq} len {len}"
+            );
+        }
     }
 }

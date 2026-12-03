@@ -30,7 +30,13 @@ fn node_with(name: &str, config: EngineConfig) -> Node {
     let path = dir.path().join("keystore.json");
     let keystore = Keystore::create(&path, name, "correct horse").expect("create keystore");
     let id = keystore.identity();
-    let engine = Engine::new(keystore, MemoryStore::new(), config).expect("engine::new");
+    let engine = Engine::new(
+        keystore,
+        MemoryStore::new(),
+        config,
+        crate::test_relay_instance(),
+    )
+    .expect("engine::new");
     Node { engine, id }
 }
 

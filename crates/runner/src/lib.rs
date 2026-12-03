@@ -1706,6 +1706,7 @@ impl Runner {
             pending_invites: HashMap::new(),
             keypackage_dest: HashMap::new(),
             catch_up_peers: HashMap::new(),
+            catch_up_asks: crate::catch_up::CatchUpAsks::default(),
             tasks: JoinSet::new(),
             connectivity_timeout: config.connectivity_timeout,
             catch_up_attempts: config.catch_up_attempts.max(1),
@@ -1773,7 +1774,9 @@ impl Runner {
     }
 }
 
+mod catch_up;
 mod loop_state;
+pub use crate::catch_up::fresh_relay_instance;
 use crate::loop_state::{run_loop, LoopState};
 
 /// Per-call observability counters, exposed by [`RunnerHandle::call_stats`]. A plain

@@ -523,7 +523,11 @@ async fn build_session(
             ttl_ms,
             ..EngineConfig::default()
         };
-        let engine = Engine::new(keystore, store, config).map_err(|e| format!("engine: {e}"))?;
+        // A fresh store-and-forward run id every start (peers key catch-up cursors by it).
+        let relay_instance =
+            harmony_runner::fresh_relay_instance().map_err(|e| format!("rng: {e}"))?;
+        let engine = Engine::new(keystore, store, config, relay_instance)
+            .map_err(|e| format!("engine: {e}"))?;
         Ok((engine, me, username))
     })
     .await

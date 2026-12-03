@@ -485,6 +485,60 @@ fn media_counter_roundtrip_overwrite_and_absent() {
     );
 }
 
+/// A one-entry cursor for the relay-mark tests.
+fn mark(seq: u64) -> RelayMark {
+    RelayMark {
+        instance: [9; 16],
+        seq,
+    }
+}
+
+// A channel's catch-up cursor SET round-trips through redb in saved order,
+// survives a reopen, is replaced wholesale by a later save, and is listed per
+// channel (trust-model F1: cursors are keyed by responder instance).
+#[test]
+fn relay_cursor_sets_round_trip_in_order_and_survive_reopen() {
+    let ch = channel();
+    let other = ChannelId("other".to_string());
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("store.redb");
+    let first = vec![
+        RelayMark {
+            instance: [1; 16],
+            seq: u64::MAX,
+        },
+        RelayMark {
+            instance: [2; 16],
+            seq: 0,
+        },
+        RelayMark {
+            instance: [3; 16],
+            seq: 300,
+        },
+    ];
+    {
+        let mut store = RedbStore::open(&path).expect("open");
+        assert!(store.load_marks(&ch).expect("empty").is_empty());
+        store.save_marks(&ch, &first).expect("save");
+        store.save_marks(&other, &[mark(7)]).expect("save other");
+        assert_eq!(store.load_marks(&ch).expect("load"), first);
+    }
+    let mut store = RedbStore::open(&path).expect("reopen");
+    assert_eq!(store.load_marks(&ch).expect("reload"), first);
+    // A later save REPLACES the set (it is not merged).
+    store.save_marks(&ch, &[mark(5)]).expect("replace");
+    assert_eq!(store.load_marks(&ch).expect("replaced"), vec![mark(5)]);
+    let mut listed = store.list_marks().expect("list");
+    listed.sort_by(|a, b| a.0 .0.cmp(&b.0 .0));
+    assert_eq!(
+        listed,
+        vec![(ch.clone(), vec![mark(5)]), (other, vec![mark(7)])]
+    );
+    // An empty set is a valid value (distinct from "never saved" only in storage).
+    store.save_marks(&ch, &[]).expect("save empty");
+    assert!(store.load_marks(&ch).expect("empty set").is_empty());
+}
+
 // Leaving a channel: the per-channel deletes purge that channel's messages, group
 // state, relay mark, and peers — and leave a sibling channel untouched. Verified to
 // survive a reopen (it is a real on-disk delete, not just an in-memory drop).
@@ -501,14 +555,14 @@ fn per_channel_deletes_purge_one_channel_and_spare_others() {
             store.append(msg(c, 1, 1, [1; 32])).expect("append a");
             store.append(msg(c, 1, 2, [2; 32])).expect("append b");
             store.save_state(c, b"group-state").expect("state");
-            store.save_mark(c, 42).expect("mark");
+            store.save_marks(c, &[mark(42)]).expect("mark");
             store.save_peers(c, b"peers").expect("peers");
         }
 
         // Leave `ch`: purge everything for it.
         store.clear_channel(&ch).expect("clear messages");
         store.delete_state(&ch).expect("delete state");
-        store.delete_mark(&ch).expect("delete mark");
+        store.delete_marks(&ch).expect("delete mark");
         store.delete_peers(&ch).expect("delete peers");
 
         assert!(store.history(&ch).expect("history").is_empty());
@@ -516,7 +570,7 @@ fn per_channel_deletes_purge_one_channel_and_spare_others() {
             store.load_state(&ch),
             Err(StoreError::NotFound(_))
         ));
-        assert_eq!(store.load_mark(&ch).expect("mark"), 0);
+        assert!(store.load_marks(&ch).expect("mark").is_empty());
         assert_eq!(store.load_peers(&ch).expect("peers"), None);
         // `list_channels` no longer reports it (the durable "we left" signal).
         assert_eq!(
@@ -533,7 +587,7 @@ fn per_channel_deletes_purge_one_channel_and_spare_others() {
     let reopened = RedbStore::open(&path).expect("reopen");
     assert_eq!(reopened.history(&other).expect("history").len(), 2);
     assert_eq!(reopened.load_state(&other).expect("state"), b"group-state");
-    assert_eq!(reopened.load_mark(&other).expect("mark"), 42);
+    assert_eq!(reopened.load_marks(&other).expect("mark"), vec![mark(42)]);
     assert_eq!(
         reopened.load_peers(&other).expect("peers").as_deref(),
         Some(&b"peers"[..])

@@ -18,10 +18,21 @@ use harmony_core_types::{
 };
 use harmony_engine::{
     CommitIntent, Engine, EngineConfig, EngineError, EngineEvent, EngineStep, FileEffect,
-    KeyExchange, Outbound, PeerHint, ProfileEffect, PROTOCOL_VERSION,
+    KeyExchange, Outbound, PeerHint, ProfileEffect, RelayInstance, PROTOCOL_VERSION,
 };
 use harmony_identity::Keystore;
 use harmony_store::MemoryStore;
+
+/// A [`RelayInstance`] unique within this test binary, standing in for the host's
+/// fresh-from-the-CSPRNG instance per [`Engine::new`] (a rebuilt engine is a new
+/// run and gets a new one, exactly like a restarted app).
+fn relay_instance() -> RelayInstance {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let mut bytes = [0u8; 16];
+    bytes[..8].copy_from_slice(&NEXT.fetch_add(1, Ordering::Relaxed).to_be_bytes());
+    RelayInstance(bytes)
+}
 
 /// Small settle window so a single `tick` past the issue time finalizes. The passive
 /// foreign-commit settle window (HIGH-1) is TINY (1 ms) so a `tick` just past a live
@@ -52,7 +63,8 @@ fn node(name: &str) -> Node {
     let path = dir.path().join("keystore.json");
     let keystore = Keystore::create(&path, name, "correct horse").expect("create keystore");
     let id = keystore.identity();
-    let engine = Engine::new(keystore, MemoryStore::new(), config()).expect("engine::new");
+    let engine =
+        Engine::new(keystore, MemoryStore::new(), config(), relay_instance()).expect("engine::new");
     Node { engine, id }
 }
 
@@ -1292,7 +1304,7 @@ fn restart_revives_group_state_and_keeps_decrypting() {
     let b_id = b.id.clone();
     let (keystore, store) = b.engine.into_parts();
     let mut b = Node {
-        engine: Engine::new(keystore, store, config()).expect("rebuild"),
+        engine: Engine::new(keystore, store, config(), relay_instance()).expect("rebuild"),
         id: b_id,
     };
 
@@ -1337,7 +1349,7 @@ fn restart_after_send_does_not_rewind_the_sender_ratchet() {
     let b_id = b.id.clone();
     let (keystore, store) = b.engine.into_parts();
     let mut b = Node {
-        engine: Engine::new(keystore, store, config()).expect("rebuild"),
+        engine: Engine::new(keystore, store, config(), relay_instance()).expect("rebuild"),
         id: b_id,
     };
 
@@ -1732,7 +1744,7 @@ fn recovered_epoch_survives_restart() {
     let b_id = b.id.clone();
     let (keystore, store) = b.engine.into_parts();
     let mut b = Node {
-        engine: Engine::new(keystore, store, config()).expect("rebuild"),
+        engine: Engine::new(keystore, store, config(), relay_instance()).expect("rebuild"),
         id: b_id,
     };
     assert_eq!(
@@ -2012,7 +2024,7 @@ fn profiles_survive_restart() {
     let b_id = b.id.clone();
     let (keystore, store) = b.engine.into_parts();
     let b = Node {
-        engine: Engine::new(keystore, store, config()).expect("rebuild"),
+        engine: Engine::new(keystore, store, config(), relay_instance()).expect("rebuild"),
         id: b_id,
     };
 
@@ -3544,6 +3556,10 @@ fn spoofed_commit_in_catch_up_batch_is_dropped_and_batch_continues() {
     // Build a catch-up batch with the spoofed commit FIRST, the honest chat SECOND.
     let batch = RelayMsg::CatchUpBatch {
         channel: ch.clone(),
+        instance: relay_instance(),
+        head: 9_002,
+        after: 0,
+        more: false,
         frames: vec![
             BufferedFrame {
                 seq: 9_001,
@@ -4005,6 +4021,10 @@ fn catch_up_batch_commit_is_not_buffered() {
     // commit THEN the app frame encrypted to epoch 2, in seq order.
     let batch = RelayMsg::CatchUpBatch {
         channel: ch.clone(),
+        instance: relay_instance(),
+        head: 1_002,
+        after: 0,
+        more: false,
         frames: vec![
             BufferedFrame {
                 seq: 1_001,
@@ -4246,4 +4266,313 @@ fn passive_peer_defers_send_while_settle_buffer_open() {
         Some((&b.id, "sent mid-settle")),
         "A decrypts the flushed message at the converged epoch"
     );
+}
+
+// === Store-and-forward catch-up: per-responder cursors (trust-model F1) and
+// === byte-bounded windows (DEFERRED.md #103)
+
+/// Every `MessageReceived` text in `step`, in order.
+fn texts(step: &EngineStep) -> Vec<String> {
+    step.events
+        .iter()
+        .filter_map(|e| match e {
+            EngineEvent::MessageReceived(Message {
+                content: Content::Text(text),
+                ..
+            }) => Some(text.clone()),
+            EngineEvent::MessageReceived(Message {
+                content: Content::Reply { text, .. },
+                ..
+            }) => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A founds `ch` and adds B then C; all three end at epoch 2 in lock-step.
+fn trio(ch: &ChannelId) -> (Node, Node, Node) {
+    let mut a = node("alice");
+    let mut b = node("bob");
+    let mut c = node("carol");
+    found_and_add(&mut a, &mut b, ch, 1_000);
+    let kp_c = first_key_package(&c.engine.publish_key_package(ch).expect("kp c"));
+    let add_c = a.engine.add_member(ch, &kp_c, 2_000).expect("add c");
+    deliver_all(&add_c, &mut b, &a.id, 2_000);
+    b.engine.tick(3_000).expect("settle b");
+    let finalized = a.engine.tick(4_000).expect("tick");
+    let welcome = first_welcome(&finalized);
+    c.engine
+        .join_from_welcome(ch, &welcome, 4_000)
+        .expect("c joins");
+    assert_eq!(c.engine.epoch(ch), Some(2));
+    (a, b, c)
+}
+
+/// Rebuild `n`'s engine over its own store and keystore: a restart, which is a new
+/// relay run (a fresh [`RelayInstance`]) with an empty in-memory buffer.
+fn restart(n: Node, config: EngineConfig) -> Node {
+    let id = n.id.clone();
+    let (keystore, store) = n.engine.into_parts();
+    Node {
+        engine: Engine::new(keystore, store, config, relay_instance()).expect("restart"),
+        id,
+    }
+}
+
+/// `requester` pulls everything `responder` has for it over the DIRECT entry
+/// points, following `follow_up` exactly as the runner does. Returns the
+/// accumulated replay effects and the number of batches it took.
+fn direct_catch_up(
+    requester: &mut Node,
+    responder: &Node,
+    ch: &ChannelId,
+    now_ms: u64,
+) -> (EngineStep, usize) {
+    let request = requester.engine.request_catch_up(ch).expect("request");
+    let mut frame = request.outbound[0].frame.clone();
+    let mut acc = EngineStep::default();
+    let mut batches = 0;
+    while let Some(batch) = responder
+        .engine
+        .answer_catch_up(ch, &frame)
+        .expect("answer")
+    {
+        batches += 1;
+        assert!(batches < 10_000, "catch-up must terminate");
+        let applied = requester
+            .engine
+            .apply_catch_up(ch, &batch, now_ms)
+            .expect("apply");
+        absorb(&mut acc, applied.step);
+        match applied.follow_up {
+            Some(next) => frame = next,
+            None => break,
+        }
+    }
+    (acc, batches)
+}
+
+/// F1, honest case: C catches up from B, then B RESTARTS (its buffer counter starts
+/// over) and relays new traffic. With one per-channel mark C asked the restarted B
+/// for "after <old seq>" and got nothing; per-run cursors pull all of it.
+#[test]
+fn catch_up_from_a_restarted_member_misses_nothing() {
+    let ch = channel();
+    let (mut a, mut b, mut c) = trio(&ch);
+
+    // C is offline; B hears five messages live.
+    for i in 0..5u64 {
+        let sent = a
+            .engine
+            .send_text(&ch, &format!("before {i}"), 5_000 + i)
+            .expect("send");
+        deliver_all(&sent, &mut b, &a.id, 5_000 + i);
+    }
+    let (got, _) = direct_catch_up(&mut c, &b, &ch, 6_000);
+    assert_eq!(
+        texts(&got),
+        (0..5).map(|i| format!("before {i}")).collect::<Vec<_>>()
+    );
+
+    // B restarts and hears two more; C is still offline.
+    let mut b = restart(b, config());
+    for i in 0..2u64 {
+        let sent = a
+            .engine
+            .send_text(&ch, &format!("after {i}"), 7_000 + i)
+            .expect("send");
+        deliver_all(&sent, &mut b, &a.id, 7_000 + i);
+    }
+    let (got, _) = direct_catch_up(&mut c, &b, &ch, 8_000);
+    assert_eq!(
+        texts(&got),
+        vec!["after 0".to_string(), "after 1".to_string()],
+        "the restarted member's frames are not skipped"
+    );
+    // And once current, there is nothing more to send.
+    let request = c.engine.request_catch_up(&ch).expect("request");
+    assert!(b
+        .engine
+        .answer_catch_up(&ch, &request.outbound[0].frame)
+        .expect("answer")
+        .is_none());
+}
+
+/// #103 over the direct channel: a small budget splits the backlog into many
+/// windows, every batch fits the budget, and following `follow_up` delivers every
+/// message once, in order.
+#[test]
+fn direct_catch_up_is_byte_bounded_and_completes_through_follow_ups() {
+    let ch = channel();
+    let (mut a, b, mut c) = trio(&ch);
+    let budget = 2_000;
+    let mut b = restart(
+        b,
+        EngineConfig {
+            catch_up_direct_budget: budget,
+            ..config()
+        },
+    );
+    let mut expected = Vec::new();
+    for i in 0..30u64 {
+        let text = format!("message {i} {}", "x".repeat(200));
+        let sent = a.engine.send_text(&ch, &text, 5_000 + i).expect("send");
+        deliver_all(&sent, &mut b, &a.id, 5_000 + i);
+        expected.push(text);
+    }
+
+    let request = c.engine.request_catch_up(&ch).expect("request");
+    let mut frame = request.outbound[0].frame.clone();
+    let mut got = EngineStep::default();
+    let mut batches = 0;
+    while let Some(batch) = b.engine.answer_catch_up(&ch, &frame).expect("answer") {
+        assert!(
+            batch.len() <= budget,
+            "batch {batches} is {} bytes",
+            batch.len()
+        );
+        batches += 1;
+        let applied = c.engine.apply_catch_up(&ch, &batch, 9_000).expect("apply");
+        absorb(&mut got, applied.step);
+        match applied.follow_up {
+            Some(next) => frame = next,
+            None => break,
+        }
+    }
+    assert_eq!(texts(&got), expected);
+    assert!(
+        batches >= 5,
+        "the budget forced several windows, got {batches}"
+    );
+}
+
+/// The largest `n` for which `send(n)` is accepted (a rejected send mutates
+/// nothing, so probing is safe).
+fn largest_accepted(mut send: impl FnMut(usize) -> Result<EngineStep, EngineError>) -> EngineStep {
+    for n in (1..=MAX_MESSAGE_CONTENT_BYTES).rev() {
+        match send(n) {
+            Ok(step) => return step,
+            Err(EngineError::MessageTooLarge { .. }) => continue,
+            Err(e) => panic!("unexpected send error: {e:?}"),
+        }
+    }
+    panic!("no size accepted");
+}
+
+/// #103 over gossip with worst-case frames: the longest channel name (30 four-byte
+/// scalars, which is also the MLS group id inside every frame) and messages at the
+/// content cap. Every served batch fits the default gossip budget, carries at least
+/// one frame, and the requester's follow-up broadcasts pull everything.
+#[test]
+fn gossip_catch_up_fits_max_size_frames_and_completes_through_follow_ups() {
+    let ch = ChannelId("\u{1D11E}".repeat(30));
+    let (mut a, mut b, mut c) = trio(&ch);
+    let mut expected = Vec::new();
+    for i in 0..6u64 {
+        let now = 5_000 + i;
+        let sent = if i % 2 == 0 {
+            largest_accepted(|n| {
+                a.engine
+                    .send_text_with_lifetime(&ch, &"t".repeat(n), Some(u64::MAX), now)
+            })
+        } else {
+            let reply_to = MessageId([7; 32]);
+            largest_accepted(|n| {
+                a.engine
+                    .send_reply(&ch, reply_to.clone(), &"r".repeat(n), Vec::new(), None, now)
+            })
+        };
+        expected.extend(texts(&sent));
+        deliver_all(&sent, &mut b, &a.id, now);
+    }
+    assert_eq!(expected.len(), 6);
+
+    let mut to_b = c.engine.request_catch_up(&ch).expect("request");
+    let mut got = EngineStep::default();
+    let mut batches = 0;
+    loop {
+        let served = deliver_all(&to_b, &mut b, &c.id, 9_000);
+        let Some(out) = served.outbound.first() else {
+            break;
+        };
+        assert_eq!(served.outbound.len(), 1);
+        assert!(
+            out.frame.len() <= harmony_engine::CATCH_UP_GOSSIP_BUDGET,
+            "a {}-byte batch would not cross gossip",
+            out.frame.len()
+        );
+        match harmony_relay::decode_frame(&out.frame).expect("decode") {
+            harmony_relay::InboundFrame::Relay(harmony_relay::RelayMsg::CatchUpBatch {
+                frames,
+                ..
+            }) => assert!(!frames.is_empty()),
+            other => panic!("expected a batch, got {other:?}"),
+        }
+        batches += 1;
+        assert!(batches < 100, "catch-up must terminate");
+        let replayed = deliver_all(&served, &mut c, &b.id, 9_000);
+        absorb(
+            &mut got,
+            EngineStep {
+                events: replayed.events,
+                ..EngineStep::default()
+            },
+        );
+        // The only frame C emits is its follow-up request.
+        to_b = EngineStep {
+            outbound: replayed.outbound,
+            ..EngineStep::default()
+        };
+        if to_b.outbound.is_empty() {
+            break;
+        }
+    }
+    assert_eq!(texts(&got), expected, "every max-size message arrives once");
+    assert!(batches >= 6, "about one max-size frame per gossip batch");
+}
+
+/// A relay message naming another channel than the one it arrived on is refused
+/// (it would serve one channel's buffer onto another's carrier, or move one
+/// channel's cursor while replaying against another's group), and the direct entry
+/// points refuse the wrong message kind.
+#[test]
+fn catch_up_messages_are_bound_to_their_carrier_channel() {
+    let ch = channel();
+    let other = ChannelId("other".to_string());
+    let (mut a, mut b, mut c) = trio(&ch);
+    a.engine.create_channel(&other).expect("other");
+    let sent = a.engine.send_text(&ch, "hi", 5_000).expect("send");
+    deliver_all(&sent, &mut b, &a.id, 5_000);
+
+    let request = c.engine.request_catch_up(&ch).expect("request");
+    let frame = &request.outbound[0].frame;
+    assert!(matches!(
+        b.engine.handle_inbound(&other, &c.id, frame, 6_000),
+        Err(EngineError::CatchUpChannelMismatch { .. })
+    ));
+    assert!(matches!(
+        b.engine.answer_catch_up(&other, frame),
+        Err(EngineError::CatchUpChannelMismatch { .. })
+    ));
+
+    let batch = b
+        .engine
+        .answer_catch_up(&ch, frame)
+        .expect("answer")
+        .expect("a batch");
+    assert!(matches!(
+        c.engine.apply_catch_up(&other, &batch, 6_000),
+        Err(EngineError::CatchUpChannelMismatch { .. })
+    ));
+    assert!(matches!(
+        b.engine.answer_catch_up(&ch, &batch),
+        Err(EngineError::UnexpectedFrame(_))
+    ));
+    assert!(matches!(
+        c.engine.apply_catch_up(&ch, frame, 6_000),
+        Err(EngineError::UnexpectedFrame(_))
+    ));
+    // The refusals moved nothing: the real batch still applies.
+    let applied = c.engine.apply_catch_up(&ch, &batch, 6_000).expect("apply");
+    assert_eq!(texts(&applied.step), vec!["hi".to_string()]);
 }

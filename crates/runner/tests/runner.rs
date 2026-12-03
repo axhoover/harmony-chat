@@ -20,8 +20,8 @@ use harmony_engine::{Engine, EngineConfig, EngineEvent};
 use harmony_identity::Keystore;
 use harmony_media_io::{frames_rms, AudioSink, AudioSource, ToneSource};
 use harmony_runner::{
-    CallStats, DynMediaBackend, MediaBackend, MediaTrackId, RawImage, Runner, RunnerConfig,
-    RunnerError, RunnerHandle, CALL_SCREEN_TRACK, CALL_VOICE_TRACK,
+    fresh_relay_instance, CallStats, DynMediaBackend, MediaBackend, MediaTrackId, RawImage, Runner,
+    RunnerConfig, RunnerError, RunnerHandle, CALL_SCREEN_TRACK, CALL_VOICE_TRACK,
 };
 use harmony_store::{ChannelTopicStore, RedbStore};
 use harmony_transport::{IrohTransport, NetMode};
@@ -117,7 +117,13 @@ async fn spawn_peer_cfg(name: &str, config: EngineConfig) -> Peer {
     let keystore = Keystore::create(&keystore_path, name, PASSWORD).expect("create keystore");
     let id = keystore.identity();
     let store = RedbStore::open(&store_path).expect("open store");
-    let engine = Engine::new(keystore, store, config).expect("engine::new");
+    let engine = Engine::new(
+        keystore,
+        store,
+        config,
+        fresh_relay_instance().expect("rng"),
+    )
+    .expect("engine::new");
     let transport = IrohTransport::spawn(
         NetMode::Local,
         None,
@@ -166,7 +172,13 @@ async fn restart_peer_cfg(peer: Peer, config: EngineConfig) -> Peer {
         .unlock_with_password(PASSWORD)
         .expect("unlock");
     let store = RedbStore::open(&store_path).expect("reopen store");
-    let engine = Engine::new(keystore, store, config).expect("rebuild engine");
+    let engine = Engine::new(
+        keystore,
+        store,
+        config,
+        fresh_relay_instance().expect("rng"),
+    )
+    .expect("rebuild engine");
     let transport = IrohTransport::spawn(
         NetMode::Local,
         None,
@@ -402,7 +414,13 @@ async fn offline_catch_up_capstone() {
         .unlock_with_password(PASSWORD)
         .expect("unlock c");
     let store = RedbStore::open(&c_store).expect("reopen c store");
-    let engine = Engine::new(keystore, store, engine_config()).expect("rebuild c");
+    let engine = Engine::new(
+        keystore,
+        store,
+        engine_config(),
+        fresh_relay_instance().expect("rng"),
+    )
+    .expect("rebuild c");
     let transport = IrohTransport::spawn(
         NetMode::Local,
         None,
@@ -1929,7 +1947,13 @@ async fn own_avatar_is_reserved_from_disk_after_restart() {
     let keystore = Keystore::create(&keystore_path, "alice", PASSWORD).expect("create ks");
     let a_id = keystore.identity();
     let store = RedbStore::open(&store_path).expect("open store");
-    let engine = Engine::new(keystore, store, engine_config()).expect("engine");
+    let engine = Engine::new(
+        keystore,
+        store,
+        engine_config(),
+        fresh_relay_instance().expect("rng"),
+    )
+    .expect("engine");
     let transport = IrohTransport::spawn(
         NetMode::Local,
         None,
@@ -1971,7 +1995,13 @@ async fn own_avatar_is_reserved_from_disk_after_restart() {
         .unlock_with_password(PASSWORD)
         .expect("unlock");
     let store = RedbStore::open(&store_path).expect("reopen store");
-    let engine = Engine::new(keystore, store, engine_config()).expect("rebuild engine");
+    let engine = Engine::new(
+        keystore,
+        store,
+        engine_config(),
+        fresh_relay_instance().expect("rng"),
+    )
+    .expect("rebuild engine");
     let transport = IrohTransport::spawn(
         NetMode::Local,
         None,
@@ -2690,7 +2720,13 @@ async fn spawn_peer_with_media(name: &str, backend: DynMediaBackend) -> Peer {
     let keystore = Keystore::create(&keystore_path, name, PASSWORD).expect("create keystore");
     let id = keystore.identity();
     let store = RedbStore::open(&store_path).expect("open store");
-    let engine = Engine::new(keystore, store, engine_config()).expect("engine::new");
+    let engine = Engine::new(
+        keystore,
+        store,
+        engine_config(),
+        fresh_relay_instance().expect("rng"),
+    )
+    .expect("engine::new");
     let transport = IrohTransport::spawn(
         NetMode::Local,
         None,

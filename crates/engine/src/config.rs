@@ -5,6 +5,19 @@ use harmony_relay::DEFAULT_TTL_MS;
 
 use crate::engine::MEDIA_MAX_DATAGRAM_PAYLOAD;
 
+/// Default [`EngineConfig::catch_up_gossip_budget`]: 3 968 bytes, which is
+/// `harmony_transport::MAX_GOSSIP_PAYLOAD_BYTES` (iroh-gossip's 4 096-byte message
+/// cap minus 128 bytes for its own framing). The engine does not depend on the
+/// transport, so the runner's tests pin the two together.
+pub const CATCH_UP_GOSSIP_BUDGET: usize = 4096 - 128;
+
+/// Default [`EngineConfig::catch_up_direct_budget`]: 512 KiB, half of the direct
+/// channel's 1 MiB payload cap (`harmony_transport::MAX_DIRECT_BYTES`). The other
+/// half is room for the runner's envelope around the batch (the reply-to address
+/// and the artifact framing), with a wide margin. Large windows keep a
+/// far-behind peer's catch-up to a few round trips.
+pub const CATCH_UP_DIRECT_BUDGET: usize = 512 * 1024;
+
 #[derive(Clone, Debug)]
 pub struct EngineConfig {
     /// How long (ms) a locally-issued commit must sit uncontested before
@@ -44,7 +57,7 @@ pub struct EngineConfig {
     /// Store-and-forward TTL backstop (ms), handed to [`Relay`].
     pub ttl_ms: u64,
     /// Whether this peer buffers & serves replays for others (it still tracks its
-    /// own catch-up cursor either way). See [`Relay::relay_enabled`].
+    /// own catch-up cursors either way). See [`Relay::relay_enabled`].
     pub relay_enabled: bool,
     /// The SFrame cipher suite used to key media calls (RFC 9605 §4.5). It is NOT
     /// carried on the wire (SFrame decrypt takes the suite as a parameter), so it
@@ -64,6 +77,16 @@ pub struct EngineConfig {
     /// `MAX_MEDIA_FRAME_BYTES` wire cap. Tests that exercise `media-core`'s
     /// fragmentation/reassembly set this small.
     pub media_max_datagram_payload: usize,
+    /// Byte budget for a catch-up batch this peer SERVES over the gossip overlay
+    /// (a request that arrived via [`Engine::handle_inbound`]): the whole framed
+    /// batch (`TAG_RELAY ‖ postcard(batch)`) is at most this, so it fits one gossip
+    /// message. A far-behind requester pulls the rest window by window
+    /// (DEFERRED.md #103). Default: [`CATCH_UP_GOSSIP_BUDGET`].
+    pub catch_up_gossip_budget: usize,
+    /// Byte budget for a catch-up batch this peer serves over the DIRECT channel
+    /// ([`Engine::answer_catch_up`]). Must leave room under the direct payload cap
+    /// for the runner's envelope. Default: [`CATCH_UP_DIRECT_BUDGET`].
+    pub catch_up_direct_budget: usize,
 }
 
 impl Default for EngineConfig {
@@ -81,6 +104,8 @@ impl Default for EngineConfig {
             call_epoch_bits: 8,
             // LARGE: no fragmentation; whole frame per transport stream (see field doc).
             media_max_datagram_payload: MEDIA_MAX_DATAGRAM_PAYLOAD,
+            catch_up_gossip_budget: CATCH_UP_GOSSIP_BUDGET,
+            catch_up_direct_budget: CATCH_UP_DIRECT_BUDGET,
         }
     }
 }
