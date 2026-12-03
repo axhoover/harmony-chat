@@ -44,6 +44,8 @@ pub(crate) fn select_channel(mut ui: Ui, channel: ChannelId) {
         .map(|msgs| msgs.iter().map(|m| m.time.logical).max().unwrap_or(0))
         .unwrap_or(0);
     mark_read(ui, &channel, high);
+    // A freshly opened channel renders only its newest page again.
+    ui.feed_window.set(crate::FEED_WINDOW_MESSAGES);
     ui.selected.set(Some(channel));
     ui.show_settings.set(false);
 }
@@ -340,9 +342,6 @@ pub(crate) async fn refresh_members(mut ui: Ui, handle: &RunnerHandle, channel: 
     }
 }
 
-/// Load a file's bytes from the runner into the UI's `file_bytes` map (best
-/// effort) so the attachment renders, and clear any in-flight fetch flag. `None`
-/// (not held locally) leaves the placeholder/download affordance in place.
 /// Show a transient notice toast and auto-dismiss it after a few seconds (it is
 /// also closeable). A later notice replaces this one; the timer only clears the
 /// message it set, so it never wipes a newer toast early.

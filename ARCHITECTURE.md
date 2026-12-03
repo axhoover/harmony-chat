@@ -358,7 +358,8 @@ reconnect (reconnect keeps the running CTR — `ConnectivityUp` is deliberately 
 - **Avatar/file bytes never propagate.** Only content-addressed refs travel; bytes move solely
   via explicit on-demand blob fetch, which streams them into the local blob store (never
   into app memory), and render from the local `harmony-file` asset protocol (inline
-  image/video and avatars) or save to disk in chunks (other file types).
+  image/video and avatars) or stream to disk via **Save…** (other file types). The GUI
+  tracks only which hashes are held locally (`has_file`), never the bytes.
 - **`crypto` surfaces commit conflicts; it never guesses an order.** `relay` resolves them
   deterministically by hash.
 - **Sans-io cores stay pure.** No I/O, clock, or randomness in `engine`/`media-core`/the pure
