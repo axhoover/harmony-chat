@@ -1,8 +1,7 @@
 //! Inline-media RENDER plumbing, app side (DEFERRED.md #38 — streamed inline media).
 //!
-//! Inline images/videos USED to render from a `data:{mime};base64,…` URI built by
-//! [`crate::profile::file_data_uri`] and cloned PER render, which capped inline preview at
-//! 16 MiB ([`crate::INLINE_RENDER_MAX_BYTES`]) and bloated the webview. They now render
+//! Inline images/videos USED to render from a `data:{mime};base64,…` URI rebuilt PER
+//! render, which capped inline preview at 16 MiB and bloated the webview. They now render
 //! from a custom `harmony-file` asset protocol: the `<img>`/`<video>` `src` is
 //! [`file_src`] and [`serve`] streams the blob bytes by hash straight from the local
 //! store — no per-render base64, no inline cap, and a `<video>` issues HTTP `Range`
@@ -40,7 +39,7 @@ use dioxus::desktop::{wry, AssetRequest, RequestAsyncResponder};
 use harmony_runner::{AvatarImage, RunnerHandle};
 
 /// Content-Type used when the URL carries no decodable mime (best-effort; the hash is the
-/// load-bearing part). Matches the empty-mime fallback in [`crate::profile::file_data_uri`].
+/// load-bearing part). The usual generic binary type.
 const DEFAULT_MIME: &str = "application/octet-stream";
 
 /// The most bytes ONE `206` response may carry. A media element's first request is

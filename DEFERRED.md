@@ -248,10 +248,12 @@ classify as chat for unread + mentions and can themselves be reacted to.
     incremental `write_all` to the rfd-chosen path), so a multi-hundred-MiB save never holds the
     whole file in RAM either — a read/write failure removes the partial file instead of saving a
     truncated one. The 300 MiB-in-RAM costs (the whole-blob render-handler cache, now deleted; the
-    save-side `file_bytes` buffer, now gone) are both gone. STILL missing / still whole-reading:
-    progress reporting; the no-`Range` `<img>` render (small images, a `data:` URI); and the
-    receive-time availability map (`ui.file_bytes`, backing the `have_bytes` gate + the
-    non-previewable data-URI download card) still holds whole bytes.
+    save-side `file_bytes` buffer, now gone) are both gone, and so is the receive-time
+    availability map: the GUI keeps only a set of held hashes (`ui.files_held`, via the runner's
+    metadata-only `has_file`), and a non-previewable file shows a streamed **Save…** card instead
+    of a base64 `data:` download link. STILL missing / still whole-reading: progress reporting,
+    and the no-`Range` `<img>` request, which the `harmony-file` handler answers with a whole-blob
+    read (images are usually small).
 
 ## Profile UI
 

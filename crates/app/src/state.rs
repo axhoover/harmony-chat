@@ -185,15 +185,18 @@ pub(crate) struct Ui {
     /// `wall_clock_ms`. Ephemeral + session-only (never logged, never propagated);
     /// cleared for a channel on `ChannelLeft`.
     pub(crate) offline_notices: Signal<HashMap<ChannelId, Vec<OfflineNotice>>>,
-    /// Locally-held file-attachment bytes, keyed by content hash — the endpoint of a
-    /// fetch/serve, rendered as a self-contained data URI (never re-propagated).
-    /// Loaded when a `FileAvailable` arrives or when a received file's bytes are
-    /// already on disk. Absent = not held yet (show a placeholder / download button).
-    pub(crate) file_bytes: Signal<HashMap<[u8; 32], Vec<u8>>>,
+    /// Content hashes of file attachments whose blob is COMPLETE in the local store.
+    /// Only the hash: the bytes stay on disk and render by hash over the
+    /// `harmony-file` protocol (or stream to disk via Save…), so a received file
+    /// never costs its size in app memory. Filled on `FileAvailable`, on a live
+    /// receipt of an already-held file, and lazily when an attachment card mounts
+    /// (history from an earlier run). Absent = not known to be held (placeholder /
+    /// download button).
+    pub(crate) files_held: Signal<HashSet<[u8; 32]>>,
     /// Per-file-hash fetch state (in flight / failed) for files whose bytes we do
     /// NOT yet hold. Drives the placeholder: a spinner while fetching, a "couldn't
     /// download · try again" affordance on failure. Absent (and no bytes) = offer a
-    /// plain Download. Cleared once the bytes arrive (`file_bytes`).
+    /// plain Download. Cleared once the blob is held (`files_held`).
     pub(crate) file_state: Signal<HashMap<[u8; 32], FileFetchState>>,
     /// A transient notice toast (e.g. "file too large"), or `None`. Auto-dismisses
     /// after a few seconds and is closeable. See [`show_notice`].
@@ -308,4 +311,8 @@ pub(crate) struct Ui {
     /// fullscreen (we drive fullscreen ourselves — WKWebView blocks the JS Fullscreen API).
     /// Cleared by the close button / double-click / Esc / the sharer stopping.
     pub(crate) fullscreen_share: Signal<Option<IdentityId>>,
+    /// How many of the selected channel's newest messages the feed renders (the
+    /// feed window). Starts at [`crate::FEED_WINDOW_MESSAGES`], grows a page per
+    /// "Show older messages", and resets when a channel is selected.
+    pub(crate) feed_window: Signal<usize>,
 }
