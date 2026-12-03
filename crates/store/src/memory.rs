@@ -8,7 +8,7 @@ use harmony_core_types::{ChannelId, IdentityId, Message, MessageId, ProfileRecor
 use crate::{
     channel_bounds, media_counter_key, message_key, ChannelPeerStore, ChannelTopicStore,
     GroupStateStore, MediaCounterStore, MessageLog, ProfileStore, RelayMark, RelayMarkStore,
-    StoreError,
+    StoreError, WriteBatch,
 };
 
 /// In-memory implementation of every persistence trait, for tests.
@@ -32,6 +32,9 @@ impl MemoryStore {
         Self::default()
     }
 }
+
+/// Nothing is durable in memory, so batching is a no-op.
+impl WriteBatch for MemoryStore {}
 
 impl MessageLog for MemoryStore {
     fn append(&mut self, message: Message) -> Result<(), StoreError> {
