@@ -1,8 +1,8 @@
 //! Inline-media RENDER plumbing, app side (DEFERRED.md #38 — streamed inline media).
 //!
-//! Inline images/videos USED to render from a `data:{mime};base64,…` URI built by
-//! [`crate::profile::file_data_uri`] and cloned PER render, which capped inline preview at
-//! 16 MiB ([`crate::INLINE_RENDER_MAX_BYTES`]) and bloated the webview. They now render
+//! Inline images/videos USED to render from a `data:{mime};base64,…` URI cloned PER
+//! render, which capped inline preview at
+//! 16 MiB and bloated the webview. They now render
 //! from a custom `harmony-file` asset protocol: the `<img>`/`<video>` `src` is
 //! [`file_src`] and [`serve`] streams the blob bytes by hash straight from the local
 //! store — no per-render base64, no inline cap, and a `<video>` issues HTTP `Range`
@@ -28,7 +28,9 @@
 //! [`harmony_runner::RunnerHandle::read_blob_range`] (a genuine ranged disk read), so a
 //! seeking `<video>` never buffers the whole file in RAM — there is NO whole-blob cache.
 //! A request with no `Range` (an `<img>`, or a video's rare no-Range probe) reads the
-//! whole blob via `file_bytes`; images are small, and a `<video>` always sends a `Range`.
+//! whole blob via `file_bytes`, so it is refused (`413`) above
+//! [`MAX_UNRANGED_READ_BYTES`]; the feed only renders an `<img>` up to that size, and a
+//! `<video>` always sends a `Range`.
 //!
 //! The webview streaming itself is build-and-run validated (DEFERRED.md #16): only the
 //! pure URL/`Range`/response math is unit-tested here.
@@ -40,7 +42,7 @@ use dioxus::desktop::{wry, AssetRequest, RequestAsyncResponder};
 use harmony_runner::{AvatarImage, RunnerHandle};
 
 /// Content-Type used when the URL carries no decodable mime (best-effort; the hash is the
-/// load-bearing part). Matches the empty-mime fallback in [`crate::profile::file_data_uri`].
+/// load-bearing part).
 const DEFAULT_MIME: &str = "application/octet-stream";
 
 /// The most bytes ONE `206` response may carry. A media element's first request is
@@ -50,6 +52,12 @@ const DEFAULT_MIME: &str = "application/octet-stream";
 /// the whole file. 4 MiB is large enough for smooth progressive playback, small enough
 /// that even several concurrent reads stay modest.
 const MAX_RANGE_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
+
+/// The largest blob a request WITHOUT a `Range` may read whole (DEFERRED.md #24). An
+/// `<img>` never sends a `Range`, so this bounds the RAM one image render can take; the
+/// feed shows a larger image as a Save card instead of previewing it inline. A request
+/// whose URL carries no size is treated as over the cap.
+pub(crate) const MAX_UNRANGED_READ_BYTES: u64 = 32 * 1024 * 1024;
 
 /// Shared, thread-safe state for the `harmony-file` custom asset protocol. Holds the
 /// [`RunnerHandle`] [`serve`] uses to read blob bytes off the webview thread (populated
@@ -165,6 +173,9 @@ pub(crate) fn serve(assets: &FileAssets, request: &AssetRequest, responder: Requ
             }
             // No `Range`: a full read. Images are small; a `<video>` always sends a Range
             // so it never lands here and never buffers whole.
+            None if !total.is_some_and(|t| t <= MAX_UNRANGED_READ_BYTES) => {
+                respond_status(responder, 413);
+            }
             None => match handle.file_bytes(hash).await {
                 Ok(Some(bytes)) => {
                     if let Some(resp) = build_full(&bytes, &mime) {

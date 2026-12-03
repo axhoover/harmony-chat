@@ -1687,19 +1687,13 @@ where
         step
     }
 
-    /// Ingest file bytes a fetch produced for `hash`. Re-validates BLAKE3(bytes) ==
-    /// `hash` (the length was already enforced by the transport's `fetch_file`
-    /// against the [`FileRef`] size). On success marks the file locally available and
-    /// emits [`EngineEvent::FileAvailable`]; on a hash mismatch drops the bytes with a
-    /// diagnostic [`EngineEvent::Warning`] and changes nothing. Never panics.
-    pub fn on_file_fetched(&mut self, hash: [u8; 32], bytes: &[u8]) -> EngineStep {
+    /// A fetch for `hash` completed: the runner's transport pulled the blob into the
+    /// local store, bao-verified against `hash` as it streamed and size-checked against
+    /// the [`FileRef`] (`harmony_transport::IrohTransport::fetch_file`). The bytes never
+    /// pass through the engine (DEFERRED.md #24), so there is nothing left to verify
+    /// here: mark the file locally available and emit [`EngineEvent::FileAvailable`].
+    pub fn on_file_fetched(&mut self, hash: [u8; 32]) -> EngineStep {
         let mut step = EngineStep::default();
-        if blake3::hash(bytes).as_bytes() != &hash {
-            step.events.push(EngineEvent::Warning(
-                "fetched file bytes failed hash verification; discarded".to_string(),
-            ));
-            return step;
-        }
         self.available_files.insert(hash);
         step.events.push(EngineEvent::FileAvailable { hash });
         step

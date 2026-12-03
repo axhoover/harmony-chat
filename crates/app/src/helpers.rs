@@ -356,12 +356,24 @@ pub(crate) fn show_notice(mut ui: Ui, message: String) {
     });
 }
 
-pub(crate) async fn load_file_bytes(mut ui: Ui, handle: &RunnerHandle, hash: [u8; 32]) {
-    if let Ok(Some(bytes)) = handle.file_bytes(hash).await {
-        ui.file_bytes.write().insert(hash, bytes);
+/// Record whether the local store holds the file `hash` completely (a metadata lookup;
+/// no bytes are read, DEFERRED.md #24). When it does, mark it held and clear any
+/// in-flight/failed state so the attachment renders in place.
+pub(crate) async fn refresh_file_held(mut ui: Ui, handle: &RunnerHandle, hash: [u8; 32]) {
+    if let Ok(true) = handle.has_file(hash).await {
+        ui.files_held.write().insert(hash);
+        ui.file_state.write().remove(&hash);
     }
-    // Clear any in-flight/failed state now that we (may) hold the bytes.
-    ui.file_state.write().remove(&hash);
+}
+
+/// Whole-number percent of a download, clamped to `0..=100`. An unknown total (`0`)
+/// reads as 0%. Pure; drives the attachment progress bar (DEFERRED.md #24).
+pub(crate) fn progress_percent(received: u64, total: u64) -> u8 {
+    if total == 0 {
+        return 0;
+    }
+    let pct = u128::from(received.min(total)) * 100 / u128::from(total);
+    u8::try_from(pct).unwrap_or(100)
 }
 
 /// Seed the per-member presence snapshot for `channel` from the runner (best
@@ -765,6 +777,20 @@ mod tests {
 
     const ME: [u8; 32] = [9; 32];
     const OTHER: [u8; 32] = [1; 32];
+
+    /// #24: download percent is clamped to 0..=100, rounds down, and reads an unknown
+    /// total as 0% (never a division by zero).
+    #[test]
+    fn progress_percent_is_clamped_and_total() {
+        assert_eq!(progress_percent(0, 0), 0);
+        assert_eq!(progress_percent(5, 0), 0);
+        assert_eq!(progress_percent(0, 1_000), 0);
+        assert_eq!(progress_percent(999, 1_000), 99);
+        assert_eq!(progress_percent(1_000, 1_000), 100);
+        assert_eq!(progress_percent(5_000, 1_000), 100, "over-report clamps");
+        assert_eq!(progress_percent(u64::MAX, u64::MAX), 100, "no overflow");
+        assert_eq!(progress_percent(u64::MAX / 2, u64::MAX), 49);
+    }
 
     fn message(logical: u64, id: u8, author: [u8; 32], content: Content) -> Message {
         Message {

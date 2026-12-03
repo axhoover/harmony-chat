@@ -356,8 +356,9 @@ reconnect (reconnect keeps the running CTR — `ConnectivityUp` is deliberately 
 - **Two-plane separation.** `media-core` names no MLS/gossip/store/iroh type; `media-sframe`
   names no OpenMLS type; `crypto` names no SFrame type. The only bridge is `media-keys`.
 - **Avatar/file bytes never propagate.** Only content-addressed refs travel; bytes move solely
-  via explicit on-demand blob fetch and render from the local `harmony-file` asset protocol
-  (inline image/video and avatars) or a self-contained `data:` URI (other file types).
+  via explicit on-demand blob fetch, which streams them into the local blob store (never
+  into app memory), and render from the local `harmony-file` asset protocol (inline
+  image/video and avatars) or save to disk in chunks (other file types).
 - **`crypto` surfaces commit conflicts; it never guesses an order.** `relay` resolves them
   deterministically by hash.
 - **Sans-io cores stay pure.** No I/O, clock, or randomness in `engine`/`media-core`/the pure

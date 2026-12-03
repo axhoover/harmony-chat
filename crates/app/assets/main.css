@@ -2531,3 +2531,20 @@ select:focus {
 .settings-content .settings-section h3 {
   margin-top: 0;
 }
+
+/* Download progress on a pending file card (#24). */
+.file-progress {
+  display: block;
+  height: 4px;
+  margin-top: 4px;
+  border-radius: 2px;
+  background: var(--accent-soft, rgba(124, 58, 237, 0.15));
+  overflow: hidden;
+}
+
+.file-progress-bar {
+  display: block;
+  height: 100%;
+  background: var(--accent, #7c3aed);
+  transition: width 0.2s linear;
+}

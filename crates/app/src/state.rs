@@ -143,8 +143,9 @@ pub(crate) enum SendStatus {
 /// Fetch state of a file attachment whose bytes we do not yet hold locally.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FileFetchState {
-    /// A fetch is in flight (the spinner).
-    Fetching,
+    /// A fetch is in flight: `received` of `total` bytes so far (from the runner's
+    /// throttled `FileProgress`; both 0 until the first report).
+    Fetching { received: u64, total: u64 },
     /// The last fetch failed (sender likely offline) — offer a retry.
     Failed,
 }
@@ -185,15 +186,16 @@ pub(crate) struct Ui {
     /// `wall_clock_ms`. Ephemeral + session-only (never logged, never propagated);
     /// cleared for a channel on `ChannelLeft`.
     pub(crate) offline_notices: Signal<HashMap<ChannelId, Vec<OfflineNotice>>>,
-    /// Locally-held file-attachment bytes, keyed by content hash — the endpoint of a
-    /// fetch/serve, rendered as a self-contained data URI (never re-propagated).
-    /// Loaded when a `FileAvailable` arrives or when a received file's bytes are
-    /// already on disk. Absent = not held yet (show a placeholder / download button).
-    pub(crate) file_bytes: Signal<HashMap<[u8; 32], Vec<u8>>>,
-    /// Per-file-hash fetch state (in flight / failed) for files whose bytes we do
-    /// NOT yet hold. Drives the placeholder: a spinner while fetching, a "couldn't
-    /// download · try again" affordance on failure. Absent (and no bytes) = offer a
-    /// plain Download. Cleared once the bytes arrive (`file_bytes`).
+    /// Content hashes of the file attachments held COMPLETELY in the local blob store.
+    /// Only the fact is kept here, never the bytes (DEFERRED.md #24): images and videos
+    /// stream from the store over the `harmony-file` protocol and other files are saved
+    /// by streaming to disk. Set when a `FileAvailable` arrives or when a received
+    /// file is already on disk. Absent = not held yet (show a placeholder / download).
+    pub(crate) files_held: Signal<HashSet<[u8; 32]>>,
+    /// Per-file-hash fetch state (in flight with progress / failed) for files we do
+    /// NOT yet hold. Drives the placeholder: a progress bar while fetching, a "couldn't
+    /// download · try again" affordance on failure. Absent (and not held) = offer a
+    /// plain Download. Cleared once the file is held (`files_held`).
     pub(crate) file_state: Signal<HashMap<[u8; 32], FileFetchState>>,
     /// A transient notice toast (e.g. "file too large"), or `None`. Auto-dismisses
     /// after a few seconds and is closeable. See [`show_notice`].

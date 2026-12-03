@@ -162,6 +162,98 @@ const DIRECT_SEND_BACKOFF: &[Duration] = &[
     Duration::from_secs(8),
 ];
 
+/// Rate-limits one fetch's progress reports (DEFERRED.md #24): the first report, the
+/// final one (`received >= total`), and otherwise at most one per `interval`. Pure
+/// apart from the caller-supplied `now`, so it is unit-tested deterministically.
+struct ProgressThrottle {
+    interval: Duration,
+    last: Option<Instant>,
+}
+
+impl ProgressThrottle {
+    fn new(interval: Duration) -> Self {
+        Self {
+            interval,
+            last: None,
+        }
+    }
+
+    /// Whether a report of `received` of `total` bytes at `now` should go out. Records
+    /// `now` as the last report time when it returns `true`.
+    fn should_report(&mut self, now: Instant, received: u64, total: u64) -> bool {
+        let due = received >= total
+            || self
+                .last
+                .is_none_or(|last| now.saturating_duration_since(last) >= self.interval);
+        if due {
+            self.last = Some(now);
+        }
+        due
+    }
+}
+
+/// Fetch one file blob into the local store (DEFERRED.md #24), reporting throttled
+/// progress as [`Internal::FileProgress`] and giving up when the transfer makes NO
+/// progress for [`FILE_FETCH_TIMEOUT`] (a stall bound, not a total bound, so a large
+/// file on a slow link still finishes). Returns the outcome to feed back to the loop.
+/// Progress is sent with `try_send`: a report dropped on a full channel only costs a
+/// UI tick, never the fetch.
+async fn fetch_file_with_progress(
+    transport: &IrohTransport,
+    addr: &PeerAddr,
+    file: &FileRef,
+    internal: &mpsc::Sender<Internal>,
+) -> Internal {
+    let hash = file.hash;
+    let total = file.size;
+    let start = Instant::now();
+    let elapsed_ms =
+        |at: Instant| u64::try_from(at.duration_since(start).as_millis()).unwrap_or(u64::MAX);
+    // Milliseconds since `start` of the last progress report from the transport.
+    let last_progress_ms = std::sync::atomic::AtomicU64::new(0);
+    let mut throttle = ProgressThrottle::new(FILE_PROGRESS_INTERVAL);
+    let fetch = transport.fetch_file(addr, hash, total, |received| {
+        let now = Instant::now();
+        last_progress_ms.store(elapsed_ms(now), Ordering::Relaxed);
+        if throttle.should_report(now, received, total) {
+            let _ = internal.try_send(Internal::FileProgress {
+                hash,
+                received,
+                total,
+            });
+        }
+    });
+    let stall_ms = u64::try_from(FILE_FETCH_TIMEOUT.as_millis()).unwrap_or(u64::MAX);
+    let stalled = async {
+        let mut tick = tokio::time::interval(Duration::from_millis(500));
+        loop {
+            tick.tick().await;
+            let idle =
+                elapsed_ms(Instant::now()).saturating_sub(last_progress_ms.load(Ordering::Relaxed));
+            if idle >= stall_ms {
+                return last_progress_ms.load(Ordering::Relaxed) == 0;
+            }
+        }
+    };
+    tokio::select! {
+        result = fetch => match result {
+            Ok(()) => Internal::FileFetched { hash },
+            Err(e) => Internal::FileFetchFailed {
+                hash,
+                reason: e.to_string(),
+            },
+        },
+        never_started = stalled => Internal::FileFetchFailed {
+            hash,
+            reason: if never_started {
+                "timed out (sender may be offline)".to_string()
+            } else {
+                "the download stalled".to_string()
+            },
+        },
+    }
+}
+
 /// Run one screen-share's capture→encode loop on a dedicated thread (milestone
 /// screen-hwencode). OWNS the `capture` + `encoder`; paces at `fps` (Instant-based); pulls the
 /// LATEST captured frame each tick (backpressure is at the INPUT — a slow encode just skips
@@ -803,6 +895,9 @@ impl LoopState {
             Command::FileBytes { hash, reply } => {
                 let _ = reply.send(self.transport.read_blob(hash).await);
             }
+            Command::HasFile { hash, reply } => {
+                let _ = reply.send(self.transport.has_blob(hash).await);
+            }
             Command::AddMember {
                 channel,
                 key_package,
@@ -1292,8 +1387,19 @@ impl LoopState {
                 let step = engine.on_avatar_fetch_failed(hash, reason);
                 self.drain(step).await;
             }
-            Internal::FileFetched { hash, bytes } => {
-                let step = engine.on_file_fetched(hash, &bytes);
+            Internal::FileProgress {
+                hash,
+                received,
+                total,
+            } => {
+                self.drain_events(vec![EngineEvent::FileProgress {
+                    hash,
+                    received,
+                    total,
+                }]);
+            }
+            Internal::FileFetched { hash } => {
+                let step = engine.on_file_fetched(hash);
                 self.drain(step).await;
                 // Protect the freshly-fetched file before the next GC could sweep it.
                 self.refresh_protected_blobs(engine);
@@ -2203,27 +2309,8 @@ impl LoopState {
                 let transport = Arc::clone(&self.transport);
                 let internal = self.internal_tx.clone();
                 self.tasks.spawn(async move {
-                    // Bound the fetch: dialing an offline sender otherwise hangs far
-                    // longer than a user will wait, and pins endpoint resources.
-                    let outcome = match tokio::time::timeout(
-                        FILE_FETCH_TIMEOUT,
-                        transport.fetch_file(&addr, file.hash, file.size),
-                    )
-                    .await
-                    {
-                        Ok(Ok(bytes)) => Internal::FileFetched {
-                            hash: file.hash,
-                            bytes,
-                        },
-                        Ok(Err(e)) => Internal::FileFetchFailed {
-                            hash: file.hash,
-                            reason: e.to_string(),
-                        },
-                        Err(_) => Internal::FileFetchFailed {
-                            hash: file.hash,
-                            reason: "timed out (sender may be offline)".to_string(),
-                        },
-                    };
+                    let outcome =
+                        fetch_file_with_progress(&transport, &addr, &file, &internal).await;
                     let _ = internal.send(outcome).await;
                 });
             }
@@ -3801,6 +3888,24 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #24: the first report always goes out, later ones at most once per interval,
+    /// and the final (complete) report is never throttled.
+    #[test]
+    fn progress_throttle_rate_limits_but_always_reports_first_and_last() {
+        let t0 = Instant::now();
+        let mut throttle = ProgressThrottle::new(Duration::from_millis(250));
+        assert!(throttle.should_report(t0, 10, 1_000), "first report");
+        assert!(!throttle.should_report(t0 + Duration::from_millis(100), 20, 1_000));
+        assert!(!throttle.should_report(t0 + Duration::from_millis(249), 30, 1_000));
+        assert!(throttle.should_report(t0 + Duration::from_millis(250), 40, 1_000));
+        // The interval restarts from the last report that went out.
+        assert!(!throttle.should_report(t0 + Duration::from_millis(400), 50, 1_000));
+        assert!(
+            throttle.should_report(t0 + Duration::from_millis(401), 1_000, 1_000),
+            "the final report is never throttled"
+        );
+    }
 
     /// `frame_rms` is 0 for silence/empty and tracks amplitude for a constant signal.
     #[test]

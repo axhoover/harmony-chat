@@ -2990,8 +2990,8 @@ fn near_cap_message_is_accepted() {
 }
 
 /// `fetch_file_if_missing` emits a fetch until the bytes are held; `on_file_fetched`
-/// (good bytes) marks them available and emits `FileAvailable`, after which the
-/// fetch is a no-op. A hash mismatch is rejected with no `FileAvailable`.
+/// marks them available and emits `FileAvailable`, after which the fetch is a no-op.
+/// (Hash and size verification happen in the transport while streaming.)
 #[test]
 fn file_fetch_lifecycle() {
     let ch = channel();
@@ -3050,7 +3050,7 @@ fn file_fetch_lifecycle() {
     assert!(none.file_io.is_empty());
 
     // The bytes arrive and verify -> FileAvailable.
-    let s2 = b.engine.on_file_fetched(hash, &bytes);
+    let s2 = b.engine.on_file_fetched(hash);
     assert!(s2
         .events
         .iter()
@@ -3083,24 +3083,6 @@ fn file_fetch_lifecycle() {
         .fetch_file_if_missing(&ch, &a_msg, PeerHint(vec![9]))
         .expect("sender fetch-if-missing");
     assert!(sa.file_io.is_empty());
-}
-
-/// `on_file_fetched` rejects bytes whose BLAKE3 does not match the requested hash.
-#[test]
-fn on_file_fetched_rejects_a_hash_mismatch() {
-    let mut a = node("alice");
-    // No channel needed: this is a pure verification path.
-    let step = a
-        .engine
-        .on_file_fetched([0u8; 32], b"these bytes do not hash to zero");
-    assert!(step
-        .events
-        .iter()
-        .all(|e| !matches!(e, EngineEvent::FileAvailable { .. })));
-    assert!(step
-        .events
-        .iter()
-        .any(|e| matches!(e, EngineEvent::Warning(_))));
 }
 
 /// A failed fetch surfaces a soft `FileUnavailable` (carrying the hash) so the UI

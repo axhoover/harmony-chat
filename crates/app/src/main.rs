@@ -171,7 +171,7 @@ fn App() -> Element {
         presence: use_signal(HashMap::new),
         member_status: use_signal(HashMap::new),
         offline_notices: use_signal(HashMap::new),
-        file_bytes: use_signal(HashMap::new),
+        files_held: use_signal(HashSet::new),
         file_state: use_signal(HashMap::new),
         notice: use_signal(|| None),
         send_status: use_signal(HashMap::new),
@@ -826,7 +826,7 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 }
                 if let Some(hash) = file_hash {
                     let handle = session.handle.clone();
-                    spawn(async move { load_file_bytes(ui, &handle, hash).await });
+                    spawn(async move { refresh_file_held(ui, &handle, hash).await });
                 }
                 ensure_channel_listed(ui, &channel);
             }
@@ -938,7 +938,20 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
             // File bytes are now available locally (auto-fetched on receipt, or a
             // click-to-fetch completed): load them so the attachment renders in place.
             EngineEvent::FileAvailable { hash } => {
-                load_file_bytes(ui, &session.handle, hash).await;
+                refresh_file_held(ui, &session.handle, hash).await;
+            }
+            // Download progress for a file we do not hold yet (#24; auto-fetch on receipt
+            // or a click-to-fetch). Drives the attachment's progress bar.
+            EngineEvent::FileProgress {
+                hash,
+                received,
+                total,
+            } => {
+                if !ui.files_held.peek().contains(&hash) {
+                    ui.file_state
+                        .write()
+                        .insert(hash, FileFetchState::Fetching { received, total });
+                }
             }
             // A file fetch failed (sender offline / timed out): drop the "downloading"
             // state to a "couldn't download · try again" affordance.
@@ -3165,17 +3178,6 @@ fn MsgLine(
     }
 }
 
-/// A file attachment in the feed. If we hold the bytes locally (`file_bytes`),
-/// render them inline — an image/video streamed by hash over the `harmony-file` asset
-/// protocol (no per-render base64; see `file_asset`), or a download card for other
-/// types. Otherwise show a placeholder
-/// Largest NON-PREVIEWABLE file we still offer as a base64 `data:` download card. Above
-/// this — but still within the `MAX_FILE_BYTES` send cap — a held file shows "too large
-/// to display" + a native Save instead, since a data URI of it would be enormous and lag
-/// the webview (see DEFERRED.md). Image/video no longer hit this gate — they stream via
-/// the `harmony-file` protocol (DEFERRED.md #38), so large media previews regardless.
-const INLINE_RENDER_MAX_BYTES: u64 = 16 * 1024 * 1024;
-
 /// Bytes read+written per step when streaming a held file to disk via the native
 /// Save dialog. Matches the `harmony-file` Range window (#24): large enough to keep
 /// disk throughput up, small enough that a multi-hundred-MiB save never holds the
@@ -3271,14 +3273,17 @@ fn save_file_to_disk(ui: Ui, hash: [u8; 32], name: String, size: u64) {
     });
 }
 
-/// card: a spinner while a click-to-fetch is in flight, else a Download button that
-/// asks the runner to pull the bytes from the sender (auto-fetch already tried on
-/// live receipt; this covers a sender who was offline then).
+/// A file attachment in the feed. If the local store holds the file (`files_held`),
+/// an image or video renders inline, streamed by hash over the `harmony-file` asset
+/// protocol, and any other file shows a card whose Save… streams it to disk (#24).
+/// Otherwise a placeholder card shows the download progress while a fetch is in flight,
+/// else a Download button that asks the runner to pull the bytes from the sender
+/// (auto-fetch already tried on live receipt; this covers a sender who was offline then).
 #[component]
 fn FileAttachment(channel: ChannelId, id: MessageId, file: FileRef) -> Element {
     let ui = use_context::<Ui>();
     let hash = file.hash;
-    let have_bytes = ui.file_bytes.read().contains_key(&hash);
+    let held = ui.files_held.read().contains(&hash);
     let state = ui.file_state.read().get(&hash).copied();
     let size = profile::human_size(file.size);
     let icon = if file.is_image() {
@@ -3289,12 +3294,12 @@ fn FileAttachment(channel: ChannelId, id: MessageId, file: FileRef) -> Element {
         "📄"
     };
 
-    if have_bytes {
+    if held {
         // Image/video stream by hash over the `harmony-file` asset protocol — no
-        // per-render base64 clone, no inline-size cap, and a <video> can Range-seek
-        // (DEFERRED.md #38). `have_bytes` still gates it: a true `have_bytes` means the
-        // blob is in the local store, so the handler's read will find it.
-        if file.is_image() {
+        // per-render base64 clone and no bytes held in app memory; a <video> Range-seeks
+        // (DEFERRED.md #38, #24). An <img> issues no Range, so its read is whole: images
+        // above `MAX_UNRANGED_READ_BYTES` get the Save card instead of an inline preview.
+        if file.is_image() && file.size <= file_asset::MAX_UNRANGED_READ_BYTES {
             let src = file_asset::file_src(&hash, &file.mime, file.size);
             return rsx! {
                 a { class: "file-link", href: "{src}", download: "{file.name}", title: "{file.name}",
@@ -3307,37 +3312,22 @@ fn FileAttachment(channel: ChannelId, id: MessageId, file: FileRef) -> Element {
                 video { class: "file-video", controls: true, src: file_asset::file_src(&hash, &file.mime, file.size) }
             };
         }
-        // Non-previewable types: a base64 data-URI download card, still gated so we never
-        // build a huge data URI for a large file (native Save instead). With image/video
-        // off this path, the gate now only bounds the download-card data URI.
-        if file.size > INLINE_RENDER_MAX_BYTES {
-            let save_name = file.name.clone();
-            let save_size = file.size;
-            return rsx! {
-                div { class: "file-card",
-                    span { class: "file-icon", "{icon}" }
-                    span { class: "file-meta",
-                        span { class: "file-name", "{file.name}" }
-                        span { class: "file-size", "{size} · too large to display" }
-                    }
-                    button {
-                        class: "file-dl btn",
-                        onclick: move |_| save_file_to_disk(ui, hash, save_name.clone(), save_size),
-                        "Save…"
-                    }
-                }
-            };
-        }
-        let bytes = ui.file_bytes.read().get(&hash).cloned().unwrap_or_default();
-        let uri = profile::file_data_uri(&file.mime, &bytes);
+        // Everything else: a card whose native Save… streams the blob to disk in
+        // chunks, never holding the whole file in memory (#24).
+        let save_name = file.name.clone();
+        let save_size = file.size;
         return rsx! {
-            a { class: "file-card", href: "{uri}", download: "{file.name}", title: "Download",
+            div { class: "file-card",
                 span { class: "file-icon", "{icon}" }
                 span { class: "file-meta",
                     span { class: "file-name", "{file.name}" }
                     span { class: "file-size", "{size}" }
                 }
-                span { class: "file-dl", "Download" }
+                button {
+                    class: "file-dl btn",
+                    onclick: move |_| save_file_to_disk(ui, hash, save_name.clone(), save_size),
+                    "Save…"
+                }
             }
         };
     }
@@ -3347,6 +3337,13 @@ fn FileAttachment(channel: ChannelId, id: MessageId, file: FileRef) -> Element {
     let fetch_label = match state {
         Some(FileFetchState::Failed) => "Try again",
         _ => "Download",
+    };
+    // Download progress (#24): the runner's throttled reports, against the FileRef size.
+    let progress = match state {
+        Some(FileFetchState::Fetching { received, .. }) => {
+            Some(progress_percent(received, file.size))
+        }
+        _ => None,
     };
 
     rsx! {
@@ -3362,9 +3359,19 @@ fn FileAttachment(channel: ChannelId, id: MessageId, file: FileRef) -> Element {
                         span { class: "file-size", "{size}" }
                     },
                 }
+                if let Some(pct) = progress {
+                    span {
+                        class: "file-progress",
+                        role: "progressbar",
+                        "aria-valuemin": "0",
+                        "aria-valuemax": "100",
+                        "aria-valuenow": "{pct}",
+                        span { class: "file-progress-bar", style: "width: {pct}%" }
+                    }
+                }
             }
-            if state == Some(FileFetchState::Fetching) {
-                span { class: "file-dl loading", "Downloading…" }
+            if let Some(pct) = progress {
+                span { class: "file-dl loading", "Downloading… {pct}%" }
             } else {
                 button {
                     class: "file-dl btn",
@@ -3374,15 +3381,22 @@ fn FileAttachment(channel: ChannelId, id: MessageId, file: FileRef) -> Element {
                         };
                         let (ch, mid) = (channel.clone(), id.clone());
                         spawn(async move {
-                            // Already on disk (e.g. after a cache clear)? Re-load it
-                            // locally — no network fetch, even if the sender is offline.
-                            if let Ok(Some(bytes)) = session.handle.file_bytes(hash).await {
-                                ui.file_bytes.clone().write().insert(hash, bytes);
+                            // Already on disk (e.g. a re-open after a failed attempt)?
+                            // Mark it held locally — no network fetch, even if the
+                            // sender is offline.
+                            if let Ok(true) = session.handle.has_file(hash).await {
+                                ui.files_held.clone().write().insert(hash);
                                 ui.file_state.clone().write().remove(&hash);
                                 return;
                             }
                             // Not held locally: pull it from the sender.
-                            ui.file_state.clone().write().insert(hash, FileFetchState::Fetching);
+                            ui.file_state.clone().write().insert(
+                                hash,
+                                FileFetchState::Fetching {
+                                    received: 0,
+                                    total: file.size,
+                                },
+                            );
                             if let Err(e) = session.handle.fetch_file(ch, mid).await {
                                 tracing::warn!("fetch_file failed: {e}");
                             }
@@ -3819,7 +3833,6 @@ enum SettingsCategory {
     Profile,
     Audio,
     Delivery,
-    Storage,
     Advanced,
     Connection,
 }
@@ -3834,7 +3847,6 @@ impl SettingsCategory {
             SettingsCategory::Profile => "profile",
             SettingsCategory::Audio => "audio",
             SettingsCategory::Delivery => "delivery",
-            SettingsCategory::Storage => "storage",
             SettingsCategory::Advanced => "advanced",
             SettingsCategory::Connection => "connection",
         }
@@ -3856,7 +3868,6 @@ const SETTINGS_CATEGORIES: &[(SettingsCategory, &str)] = &[
     (SettingsCategory::Profile, "Profile"),
     (SettingsCategory::Audio, "Audio & video"),
     (SettingsCategory::Delivery, "Delivery"),
-    (SettingsCategory::Storage, "Storage"),
     (SettingsCategory::Advanced, "Advanced"),
     (SettingsCategory::Connection, "Connection"),
 ];
@@ -4559,32 +4570,6 @@ fn SettingsPopup() -> Element {
                         for (key , label , _) in crate::settings::MESSAGE_LIFETIME_PRESETS {
                             option { value: "{key}", "{label}" }
                         }
-                    }
-                }
-            }
-            }
-
-            // --- Storage ---
-            div { id: "settings-storage", class: "settings-anchor",
-            div { class: "settings-section",
-                h3 { "Storage" }
-                p { class: "settings-hint",
-                    "Downloaded images and files are cached on disk and reclaimed automatically when their message expires. Use this to drop the in-memory cache now and let storage be reclaimed shortly — files still on disk reload on demand."
-                }
-                div { class: "settings-row",
-                    label { "Cached files" }
-                    button {
-                        class: "btn-ghost",
-                        onclick: move |_| {
-                            ui.file_bytes.clone().write().clear();
-                            ui.file_state.clone().write().clear();
-                            show_notice(
-                                ui,
-                                "Cached files cleared. Stored copies are reclaimed automatically."
-                                    .to_string(),
-                            );
-                        },
-                        "Clear cached files"
                     }
                 }
             }

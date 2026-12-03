@@ -238,7 +238,7 @@ classify as chat for unread + mentions and can themselves be reacted to.
 23. **Abuse / rate-limiting beyond the field caps.** No rate-limiting of profile pulls or blob
     fetches, no quota on distinct cached avatars, no backpressure on `set_profile` spam. Costs only
     local resources today; revisit under adversarial load.
-24. **File-transfer progress + streaming.** The blob rail (durable `FsStore`, `FileRef` wire type,
+24. **File-transfer progress + streaming: SHIPPED (download side).** The blob rail (durable `FsStore`, `FileRef` wire type,
     GC) shipped, and BOTH the inline-render SERVE path and the native **Save…** path now STREAM via
     genuine ranged disk reads. RENDER: the `harmony-file` handler answers a `Range` request through
     `read_blob_range` (transport `export_ranges` reading ONLY the covering bao chunks, bridged by
@@ -248,10 +248,17 @@ classify as chat for unread + mentions and can themselves be reacted to.
     incremental `write_all` to the rfd-chosen path), so a multi-hundred-MiB save never holds the
     whole file in RAM either — a read/write failure removes the partial file instead of saving a
     truncated one. The 300 MiB-in-RAM costs (the whole-blob render-handler cache, now deleted; the
-    save-side `file_bytes` buffer, now gone) are both gone. STILL missing / still whole-reading:
-    progress reporting; the no-`Range` `<img>` render (small images, a `data:` URI); and the
-    receive-time availability map (`ui.file_bytes`, backing the `have_bytes` gate + the
-    non-previewable data-URI download card) still holds whole bytes.
+    save-side `file_bytes` buffer, now gone) are both gone. RECEIVE (shipped): `fetch_file` streams
+    the blob INTO the store and returns no bytes (aborting once more than the `FileRef` size has
+    arrived); the runner emits throttled `EngineEvent::FileProgress` (≤ 4/s plus the final one) and
+    fails a fetch only after `FILE_FETCH_TIMEOUT` with NO progress, so a large file on a slow link is
+    no longer cut off at 20 s total; the app keeps a `files_held` hash set (`has_file`, a metadata
+    lookup) instead of whole bytes, shows a progress bar on the pending card, and offers Save… for
+    every non-previewable file (the data-URI card is gone). An `<img>` (no `Range`) is still read
+    whole, so it is capped at `MAX_UNRANGED_READ_BYTES` (32 MiB; larger images get the Save card).
+    STILL missing: UPLOAD-side progress (the sender only imports locally; peers pull at their own
+    pace, so there is no single upload to report), and resuming a partial download across a restart
+    is whatever iroh-blobs does for a partial blob (it skips ranges already held) with no UI for it.
 
 ## Profile UI
 
