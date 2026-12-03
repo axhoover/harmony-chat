@@ -41,6 +41,21 @@ pub(crate) const SCREEN_SHARE_SUPPORTED: bool =
 /// not flap the tile.
 pub(crate) const SCREEN_IDLE_TIMEOUT_MS: u64 = 2000;
 
+/// After a sender's explicit "stopped sharing" signal (DEFERRED.md #85a), frames from
+/// that sender are ignored for this long. The stop rides the message plane and the video
+/// the media plane, so a last frame can land just AFTER the stop; without this grace it
+/// would re-show the tile until the idle timeout. A "started sharing" signal lifts the
+/// grace at once, so a quick re-share is held back by at most this window.
+pub(crate) const SCREEN_STOP_GRACE_MS: u64 = 1000;
+
+/// Whether a screen frame arriving at `now_ms` should be ignored because its sender
+/// explicitly stopped sharing at `stopped_at_ms` less than [`SCREEN_STOP_GRACE_MS`] ago.
+/// `None` (no recent stop) never ignores. Pure; a clock that went backwards (`now_ms <
+/// stopped_at_ms`) counts as inside the grace.
+pub(crate) fn frame_within_stop_grace(stopped_at_ms: Option<u64>, now_ms: u64) -> bool {
+    stopped_at_ms.is_some_and(|t| now_ms.saturating_sub(t) < SCREEN_STOP_GRACE_MS)
+}
+
 /// Wall-clock milliseconds since the Unix epoch (the app's local time source for the
 /// screen-sharer idle prune). Saturates to 0 on a pre-epoch clock.
 pub(crate) fn now_ms() -> u64 {
@@ -309,5 +324,28 @@ impl ScreenCapture for NullScreenCapture {
     }
     fn dimensions(&self) -> (u32, u32) {
         (1280, 720)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A frame inside the grace after a stop is ignored; at or past the grace, or with no
+    /// stop on record, it is shown.
+    #[test]
+    fn stop_grace_window() {
+        assert!(!frame_within_stop_grace(None, 5_000));
+        assert!(frame_within_stop_grace(Some(5_000), 5_000));
+        assert!(frame_within_stop_grace(
+            Some(5_000),
+            5_000 + SCREEN_STOP_GRACE_MS - 1
+        ));
+        assert!(!frame_within_stop_grace(
+            Some(5_000),
+            5_000 + SCREEN_STOP_GRACE_MS
+        ));
+        // A backwards clock stays inside the grace rather than underflowing.
+        assert!(frame_within_stop_grace(Some(5_000), 4_000));
     }
 }

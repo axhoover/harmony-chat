@@ -685,3 +685,33 @@ fn aead_failure_does_not_advance_replay_window() {
         Err(ProtectError::Replay)
     );
 }
+
+/// DEFERRED.md #102: `prune_unkeyed` drops exactly the send counters and replay
+/// windows of `(epoch, kid)` pairs the provider no longer keys, and keeps the rest
+/// (with their counters intact, so a kept pair never restarts at CTR 0).
+#[test]
+fn prune_unkeyed_drops_only_pairs_without_a_base_key() {
+    let mut keys = InMemoryBaseKeys::new();
+    keys.insert(1, Kid(7), vec![1u8; 16]);
+    keys.insert(2, Kid(7), vec![2u8; 16]);
+    let mut protector = SframeProtector::new(CipherSuite::Aes128GcmSha256Tag128, keys);
+    for epoch in [1u64, 2] {
+        let ct = protector.seal(epoch, 7, b"x").expect("seal");
+        protector.open(epoch, 7, &ct).expect("open");
+    }
+    assert_eq!(protector.tracked_pairs(), (2, 2));
+    assert_eq!(protector.prune_unkeyed(), 0, "every pair is still keyed");
+
+    // Re-provision only epoch 2 (epoch 1's key is gone).
+    let mut only_two = InMemoryBaseKeys::new();
+    only_two.insert(2, Kid(7), vec![2u8; 16]);
+    *protector.provider_mut() = only_two;
+    assert_eq!(protector.prune_unkeyed(), 2, "epoch 1's counter and window");
+    assert_eq!(protector.tracked_pairs(), (1, 1));
+    assert_eq!(
+        protector.current_ctr(2, Kid(7)),
+        1,
+        "epoch 2's counter kept"
+    );
+    assert!(protector.seal(1, 7, b"y").is_err(), "epoch 1 cannot seal");
+}

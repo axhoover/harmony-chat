@@ -31,6 +31,13 @@ pub enum MediaKeysError {
     /// the IDENTICAL bytes is a no-op `Ok`, not this error.
     #[error("refused to redefine an epoch's base key with different bytes (nonce-safety guard)")]
     EpochKeyConflict,
+    /// [`crate::MlsBaseKeyProvider::insert_epoch`] was asked to provision an epoch
+    /// at or below one it already EVICTED. Refused: the protector drops an evicted
+    /// epoch's send counter (DEFERRED.md #102), so re-keying that epoch would
+    /// restart its CTR at 0 under a key it may already have used (nonce-safety).
+    /// Epochs only move forward, so a correct caller never hits this.
+    #[error("refused to re-provision an evicted epoch's base key (nonce-safety guard)")]
+    EpochEvicted,
     /// A group size of `0` was supplied to the §5.2 KID structure. A group we
     /// belong to always has `>= 1` member.
     #[error("group size must be >= 1")]

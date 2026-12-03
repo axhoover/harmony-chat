@@ -203,6 +203,54 @@ impl<K: BaseKeyProvider> SframeProtector<K> {
         guard.get(&(epoch, kid.0)).copied().unwrap_or(0)
     }
 
+    /// Drop the send counter and replay window of every `(epoch, kid)` whose base
+    /// key the provider no longer holds (DEFERRED.md #102), so both maps stay as
+    /// small as the provider's own bounded epoch window instead of growing by one
+    /// entry per `(epoch, kid)` forever. Returns how many entries were dropped.
+    ///
+    /// NONCE-SAFE by construction: [`Self::seal`] looks the base key up BEFORE it
+    /// takes a counter, so an `(epoch, kid)` without a key can never seal again, and
+    /// its dropped counter can never restart at 0 under a key it used — PROVIDED the
+    /// provider never re-provisions an epoch it evicted (`MlsBaseKeyProvider`
+    /// refuses that, `EpochEvicted`). Receive-side, a frame for such a pair already
+    /// fails `MissingBaseKey` before the replay window is consulted. Call after the
+    /// provider changed (e.g. a new epoch inserted). A poisoned lock recovers the
+    /// inner map rather than panicking.
+    pub fn prune_unkeyed(&self) -> usize {
+        let keys = &self.keys;
+        let mut dropped = 0usize;
+        {
+            let mut ctrs = match self.enc_ctr.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            let before = ctrs.len();
+            ctrs.retain(|&(epoch, kid), _| keys.base_key(epoch, Kid(kid)).is_some());
+            dropped = dropped.saturating_add(before - ctrs.len());
+        }
+        let mut windows = match self.recv_windows.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let before = windows.len();
+        windows.retain(|&(epoch, kid), _| keys.base_key(epoch, Kid(kid)).is_some());
+        dropped.saturating_add(before - windows.len())
+    }
+
+    /// How many `(epoch, kid)` send counters and replay windows are held (tests /
+    /// introspection for [`Self::prune_unkeyed`]).
+    pub fn tracked_pairs(&self) -> (usize, usize) {
+        let ctrs = match self.enc_ctr.lock() {
+            Ok(g) => g.len(),
+            Err(poisoned) => poisoned.into_inner().len(),
+        };
+        let windows = match self.recv_windows.lock() {
+            Ok(g) => g.len(),
+            Err(poisoned) => poisoned.into_inner().len(),
+        };
+        (ctrs, windows)
+    }
+
     /// Seed `(epoch, kid)`'s send counter to the MAX of its current value and `ctr`.
     /// MONOTONIC by construction: seeding can only move the counter FORWARD, never
     /// back — a backward (stale/duplicate) restore is ignored, so it can never lower a

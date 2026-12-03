@@ -13,8 +13,9 @@
 
 use harmony_core_types::{
     AppPayload, AvatarMime, AvatarRef, CallEvent, ChannelId, Content, EmojiRef, FileRef,
-    IdentityId, Message, MessageId, PresenceState, ProfileRecord, Reaction, ReactionOp, StatusBeat,
-    VersionBeat, MAX_AVATAR_BYTES, MAX_MESSAGE_CONTENT_BYTES, STATUS_CUSTOM_MAX_SCALARS,
+    IdentityId, Message, MessageId, PresenceState, ProfileRecord, Reaction, ReactionOp,
+    ScreenShareBeat, StatusBeat, VersionBeat, MAX_AVATAR_BYTES, MAX_MESSAGE_CONTENT_BYTES,
+    STATUS_CUSTOM_MAX_SCALARS,
 };
 use harmony_engine::{
     CommitIntent, Engine, EngineConfig, EngineError, EngineEvent, EngineStep, FileEffect,
@@ -763,6 +764,112 @@ fn absurd_peer_version_does_not_warn() {
         1,
         "a believable newer version still warns exactly once"
     );
+}
+
+/// The `(identity, sharing)` of every `ScreenShareChanged` event in `step`.
+fn screen_share_changes(step: &EngineStep) -> Vec<(IdentityId, bool)> {
+    step.events
+        .iter()
+        .filter_map(|e| match e {
+            EngineEvent::ScreenShareChanged {
+                identity, sharing, ..
+            } => Some((identity.clone(), *sharing)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// #85a: `send_screen_share` broadcasts one live frame and also reports OUR OWN
+/// transition locally; the receiver surfaces `ScreenShareChanged` naming the sender.
+/// Neither side logs it (ephemeral, like presence/status).
+#[test]
+fn screen_share_start_and_stop_reach_the_viewer() {
+    let ch = channel();
+    let mut a = node("alice");
+    let mut b = node("bob");
+    found_and_add(&mut a, &mut b, &ch, 1_000);
+    let a_history = a.engine.history(&ch).expect("history").len();
+    let b_history = b.engine.history(&ch).expect("history").len();
+
+    let start = a
+        .engine
+        .send_screen_share(&ch, true, 5_000)
+        .expect("send start");
+    assert_eq!(start.outbound.len(), 1, "one live frame");
+    assert_eq!(
+        screen_share_changes(&start),
+        vec![(a.id.clone(), true)],
+        "the sender's own step reports its start"
+    );
+    let got = deliver_all(&start, &mut b, &a.id, 5_000);
+    assert_eq!(screen_share_changes(&got), vec![(a.id.clone(), true)]);
+
+    let stop = a
+        .engine
+        .send_screen_share(&ch, false, 6_000)
+        .expect("send stop");
+    assert_eq!(screen_share_changes(&stop), vec![(a.id.clone(), false)]);
+    let got = deliver_all(&stop, &mut b, &a.id, 6_000);
+    assert_eq!(screen_share_changes(&got), vec![(a.id.clone(), false)]);
+
+    assert_eq!(
+        a.engine.history(&ch).expect("history").len(),
+        a_history,
+        "the sender does not log a screen-share beat"
+    );
+    assert_eq!(
+        b.engine.history(&ch).expect("history").len(),
+        b_history,
+        "the receiver does not log a screen-share beat"
+    );
+}
+
+/// #85a: a late-arriving OLDER "started" beat never undoes a newer "stopped" one
+/// (reorder guard on `sent_ms`), while a repeat stop with a newer stamp still emits
+/// (so a lost "started" cannot swallow the next "stopped").
+#[test]
+fn screen_share_beats_are_reorder_guarded() {
+    let ch = channel();
+    let mut a = node("alice");
+    let mut b = node("bob");
+    found_and_add(&mut a, &mut b, &ch, 1_000);
+
+    let mint = |a: &mut Node, sharing: bool, sent_ms: u64| {
+        a.engine
+            .encrypt_payload_for_test(
+                &ch,
+                &AppPayload::ScreenShare(ScreenShareBeat { sharing, sent_ms }),
+            )
+            .expect("mint screen-share beat")
+    };
+    // Minted in send order (start@5000, then stop@6000), delivered REVERSED.
+    let start = mint(&mut a, true, 5_000);
+    let stop = mint(&mut a, false, 6_000);
+
+    let got = deliver_all(&one(stop), &mut b, &a.id, 6_100);
+    assert_eq!(screen_share_changes(&got), vec![(a.id.clone(), false)]);
+    let got = deliver_all(&one(start), &mut b, &a.id, 6_200);
+    assert!(
+        screen_share_changes(&got).is_empty(),
+        "an older start arriving after a newer stop is dropped"
+    );
+
+    // A newer stop (its start was lost) still reaches the UI.
+    let stop_again = mint(&mut a, false, 9_000);
+    let got = deliver_all(&one(stop_again), &mut b, &a.id, 9_000);
+    assert_eq!(screen_share_changes(&got), vec![(a.id.clone(), false)]);
+}
+
+/// #85a: off-channel `send_screen_share` is a quiet no-op (empty step), like
+/// `send_status`, so the runner can call it without a membership pre-check.
+#[test]
+fn screen_share_on_an_unknown_channel_is_a_no_op() {
+    let mut a = node("alice");
+    let step = a
+        .engine
+        .send_screen_share(&ChannelId("nowhere".to_string()), false, 1_000)
+        .expect("no error");
+    assert!(step.outbound.is_empty() && step.events.is_empty());
 }
 
 /// Counts the `StatusChanged` events in `step`.
