@@ -1,6 +1,6 @@
 # Identity v2: accounts, devices, rotation and recovery
 
-Status: **proposed** (December 2026). Replaces the single-key identity described in
+Status: **accepted, in progress** (December 2026). Replaces the single-key identity described in
 [keys-and-identity.md](keys-and-identity.md) §1–3. Tracks DEFERRED #10, #11, #22, #60, #98
 and #99; leaves #107 (ML-DSA) deferred but makes it a local change. Notation follows the
 [docs index](README.md#notation).
@@ -33,7 +33,7 @@ flowchart TD
         ROT["Rotation event k (recovery)<br/>reveals Rk, commits H(Rk+1), signed by Rk"]
         INC --> ROT
     end
-    PHRASE["Recovery phrase (24 words)<br/>= seed of the NEXT root key"] -.->|"derives"| ROT
+    PHRASE["Recovery phrase (24 words)<br/>= seed E of every root key"] -.->|"derives R_k"| ROT
     R["current root key Rk<br/>(signs device certs + revocations only)"]
     Account --> R
     R -->|"DeviceCert"| D1["device key d1<br/>(laptop)"]
@@ -48,7 +48,7 @@ Three kinds of key, each with one job:
 | Key | Alg (now) | Lives | Signs | How often |
 |---|---|---|---|---|
 | Root key `R_k` | Ed25519, tagged | each linked device (§6, decision D1), sealed under the keystore DEK | device certificates, device revocations | on link / revoke only |
-| Next root key `R_{k+1}` | Ed25519, tagged | **nowhere on disk**; derived from the recovery phrase | the rotation event that recovers the account | once, at recovery |
+| Next root key `R_{k+1}` | Ed25519, tagged | **nowhere on disk**; derived from the recovery phrase `E` | the rotation event that recovers the account | once, at recovery |
 | Device key `d` | Ed25519 | one device only, sealed under the keystore DEK | MLS (KeyPackages, commits, every message), profile records, media attestation, signal lane | every message |
 
 The person is the **account**. A **device** is one install with its own keystore and its
@@ -70,14 +70,13 @@ pub enum RootKey { Ed25519([u8; 32]) /* , MlDsa65(..), Hybrid(..) */ }
 pub struct Inception {
     pub root: RootKey,              // R_0
     pub next: [u8; 32],             // H_next(R_1): commitment to the recovery key
-    pub created_ms: u64,
 }
 
 pub struct Rotation {
     pub seq: u32,                   // k >= 1
     pub prev: [u8; 32],             // hash of the previous event
     pub root: RootKey,              // R_k; H_next(R_k) MUST equal the previous `next`
-    pub next: [u8; 32],             // H_next(R_{k+1}): the NEW recovery commitment
+    pub next: [u8; 32],             // H_next(R_{k+1})
     pub sig: Vec<u8>,               // by R_k over the event
 }
 
@@ -91,8 +90,8 @@ root is ML-DSA has a 32-byte id like any other.
 
 **Rotation is only possible with the pre-committed next key.** A thief who steals a device
 (and so the current root `R_k`) cannot rotate the account, because rotation must reveal a
-key whose hash was committed in the previous event, and that key exists only as the
-recovery phrase. The owner, holding the phrase, can always rotate the thief out.
+key whose hash was committed in the previous event, and that key can only be derived from
+the recovery phrase (§3.2). The owner, holding the phrase, can always rotate the thief out.
 
 A rotation is *recovery*: it ends every device certificate issued under earlier roots
 (§3.3). There is no routine "rotate the root for hygiene" operation; root keys sign rarely
@@ -105,18 +104,28 @@ case where a leaked phrase is not fixable by the owner, and it is stated in the 
 
 ### 3.2 Recovery phrase
 
-At account creation the app generates `R_1`'s 32-byte seed, shows it once as a 24-word
-BIP-39 mnemonic ([BIP-39](https://github.com/bitcoin/bips/blob/master/bip-0039.mediawiki)),
-stores only `H_next(R_1)`, and discards the seed. Recovering:
+At account creation the app draws a 256-bit secret `E` from the OS RNG and shows it once
+as a 24-word BIP-39 mnemonic ([BIP-39](https://github.com/bitcoin/bips/blob/master/bip-0039.mediawiki)).
+Every root key is derived from it:
+`R_k = Ed25519(BLAKE3-derive_key("… recovery root key v1", E ‖ u32le(k)))`. Devices store
+only the current root `R_k`, never `E`, so a device cannot derive `R_{k+1}`.
 
-1. On any device, "Recover account" asks for the phrase, derives `R_1`, generates a fresh
-   `R_2` (a new phrase), and signs `Rotation { seq: 1, root: R_1, next: H(R_2) }`.
-2. It issues itself a new device certificate under `R_1` and publishes the new log.
-3. Peers that verify the rotation drop every leaf whose certificate predates it (§5.4),
-   and the recovered device is re-invited to channels like any new device (§4.3).
+Account events carry no timestamps and Ed25519 signing is deterministic, so the log up to
+any `k` is a pure function of `E`. One phrase lasts the account's lifetime, and recovery
+works offline:
+
+1. "Recover account" asks for the phrase and rebuilds the log up to the highest sequence
+   it knows (0 on a fresh install), then rotates to the next sequence and certifies itself
+   as a new device under that root.
+2. Rebuilt events are byte-identical to the ones peers already hold, so this never forks.
+   If peers turn out to be at a higher sequence (an earlier recovery), the device is still
+   in recovery mode and rotates once more past it, retiring that recovery's devices too.
+3. Peers that see the rotation drop every leaf whose certificate predates it (§5.4), and the
+   recovered device is re-invited to channels like any new device (§4.3).
 
 The phrase is a backstop for "lost every device" and "a device was stolen". It is never
-needed for day-to-day use and never typed on a device except to recover.
+needed for day-to-day use and never typed on a device except to recover. Since it derives
+every root, a leaked phrase is full account compromise; this is stated in §9.
 
 ### 3.3 Device certificates and revocation
 
@@ -327,18 +336,17 @@ This design is the reason #107 can stay deferred safely:
 |---|---|---|
 | Device stolen, keystore unlocked | Permanent impersonation | Impersonation until any other device revokes it, or the phrase recovers the account |
 | Keystore file + password lost | Identity lost | Recover from phrase, or link from another device |
-| Recovery phrase leaked | n/a | Attacker can rotate the account; owner can rotate back only if they act first. Forks resolve by lowest hash and are surfaced. Stated as an accepted risk. |
+| Recovery phrase leaked | n/a | Full account compromise: the attacker can derive every future root. Forks resolve by lowest hash and are surfaced; the owner's only remedy is a new account. Stated as an accepted risk. |
 | Root key compromised (D1: on every device) | n/a | Attacker can add or revoke devices until the owner recovers with the phrase |
 | Classical signature broken (CRQC) | All identities forgeable | Same, until roots move to ML-DSA (#107), which is now a local change |
 
-## 10. Decisions for Alex
+## 10. Decisions (Alex, 2026-12-03)
 
-- **D1. Where the root key lives.** On every linked device (any device can link and revoke)
-  vs. only on the first device vs. only in the recovery phrase.
-- **D2. History on a new device.** Transfer the decrypted history over the link vs. start
-  empty (MLS-only, Signal's default).
-- **D3. Unlock factors in this PR.** Password + opt-in "stay signed in" via the OS keychain,
-  with passkeys after packaging and a domain.
+- **D1. Root key on every linked device.** Any device can link and revoke; the recovery
+  phrase is the backstop.
+- **D2. History transfers over the link.** A new device gets the decrypted history.
+- **D3. Unlock: password + opt-in "stay signed in"** via the OS keychain; passkeys after
+  packaging and a domain.
 
 ## 11. Implementation plan (one PR, commits per layer)
 

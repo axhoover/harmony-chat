@@ -1,0 +1,21 @@
+[package]
+name = "harmony-account"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Pure, sans-io account model: account log (pre-rotation), device certificates, revocations, and the mergeable account record."
+
+[dependencies]
+harmony-core-types.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+# Same pins as the rest of the workspace so one version of each resolves.
+ed25519-dalek = { version = "=2.2.0", features = ["rand_core", "zeroize"] }
+blake3 = "=1.8.5"
+postcard = { version = "=1.1.3", features = ["use-std"] }
+zeroize = "1.9.0"
+
+[lints]
+workspace = true
