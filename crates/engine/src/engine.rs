@@ -358,6 +358,11 @@ fn derive_call_keys(
         .protector_mut()
         .provider_mut()
         .insert_epoch(epoch, base_key)?;
+    // The insert may have evicted old epochs from the provider's bounded window:
+    // drop their SFrame send counters + replay windows too (DEFERRED.md #102), so
+    // per-(epoch, kid) state stays bounded on a long-lived channel. Nonce-safe: an
+    // evicted epoch can neither seal again nor be re-provisioned (`EpochEvicted`).
+    call_keys.media.protector_mut().prune_unkeyed();
 
     // Recompute KIDs from live membership. `group_size` sizes the §5.2 sender-index
     // field; `context` is 0 (one logical stream per sender this milestone).
