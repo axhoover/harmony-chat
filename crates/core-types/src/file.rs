@@ -9,9 +9,8 @@ use thiserror::Error;
 /// metadata is ever broadcast. 300 MiB still fits a `u32`, so transport length checks
 /// stay exact. Image/video now PREVIEW at any size by streaming over the `harmony-file`
 /// asset protocol (no inline-byte cap; DEFERRED.md #38); only non-previewable types
-/// fall back to a download card. NOTE: a transfer still buffers the whole file in RAM
-/// (DEFERRED.md #24), so a 300 MiB send/receive costs ~300 MiB until streaming-transfer
-/// lands.
+/// fall back to a download card. A RECEIVE streams into the blob store (DEFERRED.md
+/// #24); a SEND still hands the whole file to the runner in memory.
 pub const MAX_FILE_BYTES: u64 = 300 * 1024 * 1024;
 /// Maximum file-name length in UTF-8 bytes (display + download hint only).
 pub const MAX_FILE_NAME_BYTES: usize = 255;
@@ -28,7 +27,7 @@ pub const MAX_MIME_BYTES: usize = 127;
 /// `size` is their exact length (a fetch rejects a mismatch); `name` is the original
 /// filename (display + download); `mime` is the IANA media type for rendering
 /// (`image/*` and `video/*` render inline), or empty if unknown.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
 pub struct FileRef {
     pub hash: [u8; 32],
     pub size: u64,

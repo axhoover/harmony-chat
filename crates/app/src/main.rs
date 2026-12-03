@@ -23,6 +23,7 @@
 //! actions call handle methods via `spawn`. The UI thread never blocks.
 
 mod connstr;
+mod custom_emoji;
 mod endpoint_key;
 mod invite;
 mod paths;
@@ -38,8 +39,8 @@ use dioxus::desktop::{use_asset_handler, Config, LogicalSize, WindowBuilder};
 use dioxus::prelude::*;
 
 use harmony_core_types::{
-    CallEvent, ChannelId, Content, EmojiRef, FileRef, IdentityId, Message, MessageId,
-    PresenceState, ReactionOp, MAX_FILE_BYTES, MAX_MESSAGE_CONTENT_BYTES,
+    validate_custom_emoji, CallEvent, ChannelId, Content, EmojiRef, FileRef, IdentityId, Message,
+    MessageId, PresenceState, ReactionOp, MAX_FILE_BYTES, MAX_MESSAGE_CONTENT_BYTES,
     STATUS_CUSTOM_MAX_SCALARS,
 };
 use harmony_engine::{Engine, EngineConfig, EngineEvent};
@@ -680,6 +681,8 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 // The mention badge (#89) is recomputed the same way, so an unread
                 // mention survives a restart too.
                 seed_mentions(ui, ch, &history, &session.me);
+                // Attachments and custom emoji already on disk render without a click.
+                seed_files_held(ui, &session.handle, &history).await;
                 ui.messages.write().insert(ch.clone(), history);
             }
             refresh_epoch(ui, &session.handle, ch).await;
@@ -763,13 +766,11 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                     Content::Call(kind) => Some(*kind),
                     _ => None,
                 };
-                // A file message: try to load its bytes now (our own send already
-                // holds them; a previously-fetched file is on disk). If absent, the
-                // runner's live auto-fetch will deliver `FileAvailable` later.
-                let file_hash = match &message.content {
-                    Content::File(file) => Some(file.hash),
-                    _ => None,
-                };
+                // A file message or a custom-emoji image (#90): mark it held now if the
+                // store has it (our own send already does; a previously-fetched file is
+                // on disk). If absent, the runner's live auto-fetch will deliver
+                // `FileAvailable` later.
+                let file_hash = wanted_file_hash(&message);
                 // A `Content::Unknown` placeholder (an unsupported future message
                 // type) counts as a delivered chat for UNREAD purposes — you GOT a
                 // message and should see it (and the prompt to update) — but it is
@@ -827,7 +828,7 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 }
                 if let Some(hash) = file_hash {
                     let handle = session.handle.clone();
-                    spawn(async move { mark_file_if_held(ui, &handle, hash).await });
+                    spawn(async move { refresh_file_held(ui, &handle, hash).await });
                 }
                 ensure_channel_listed(ui, &channel);
             }
@@ -857,6 +858,7 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                     // as the startup repopulation above): recompute, never increment.
                     seed_unread(ui, &channel, &history, &session.me);
                     seed_mentions(ui, &channel, &history, &session.me);
+                    seed_files_held(ui, &session.handle, &history).await;
                     ui.messages.write().insert(channel.clone(), history);
                 }
                 refresh_epoch(ui, &session.handle, &channel).await;
@@ -939,7 +941,20 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
             // File bytes are now available locally (auto-fetched on receipt, or a
             // click-to-fetch completed): load them so the attachment renders in place.
             EngineEvent::FileAvailable { hash } => {
-                mark_file_if_held(ui, &session.handle, hash).await;
+                refresh_file_held(ui, &session.handle, hash).await;
+            }
+            // Download progress for a file we do not hold yet (#24; auto-fetch on receipt
+            // or a click-to-fetch). Drives the attachment's progress bar.
+            EngineEvent::FileProgress {
+                hash,
+                received,
+                total,
+            } => {
+                if !ui.files_held.peek().contains(&hash) {
+                    ui.file_state
+                        .write()
+                        .insert(hash, FileFetchState::Fetching { received, total });
+                }
             }
             // A file fetch failed (sender offline / timed out): drop the "downloading"
             // state to a "couldn't download · try again" affordance.
@@ -2318,6 +2333,24 @@ fn ReactPickerOverlay() -> Element {
     } else {
         filter_emoji_candidates(&q, REACT_PICKER_CAP)
     };
+    // The channel's custom emoji (#90) matching the search, shown above the built-ins.
+    // Only those whose image is held can be shown (and so picked).
+    let customs: Vec<custom_emoji::ChannelEmoji> = {
+        let set = ui
+            .messages
+            .read()
+            .get(&picker.channel)
+            .map(|list| custom_emoji::fold_custom_emoji(list))
+            .unwrap_or_default();
+        let held = ui.files_held.read();
+        custom_emoji::filter_custom_emoji(&set, &q, REACT_PICKER_CAP)
+            .into_iter()
+            .filter(|e| held.contains(&e.image.hash))
+            .cloned()
+            .collect()
+    };
+    let me = ui.session.read().as_ref().map(|s| s.me.clone());
+    let add_channel = picker.channel.clone();
 
     rsx! {
         div {
@@ -2346,7 +2379,76 @@ fn ReactPickerOverlay() -> Element {
                         }
                     },
                 }
-                if candidates.is_empty() {
+                if !customs.is_empty() {
+                    div { class: "react-picker-section", "Channel emoji" }
+                    div { class: "react-picker-grid",
+                        for e in customs.iter() {
+                            {
+                                let ch = picker.channel.clone();
+                                let tgt = picker.target.clone();
+                                let emoji = EmojiRef::Custom {
+                                    name: e.name.clone(),
+                                    image: e.image.clone(),
+                                };
+                                let src = file_asset::file_src(&e.image.hash, &e.image.mime, e.image.size);
+                                let mine = me.as_ref() == Some(&e.owner);
+                                let (rm_ch, rm_name, rm_image) = (picker.channel.clone(), e.name.clone(), e.image.clone());
+                                rsx! {
+                                    span { key: "{e.name}", class: "react-picker-custom",
+                                        button {
+                                            class: "react-picker-emoji",
+                                            title: ":{e.name}:",
+                                            onclick: move |_| {
+                                                let Some(session) = ui.session.peek().clone() else {
+                                                    return;
+                                                };
+                                                let (ch, tgt, emoji) = (ch.clone(), tgt.clone(), emoji.clone());
+                                                // Close inside the task (see the built-in grid below).
+                                                spawn(async move {
+                                                    if let Err(e) = session
+                                                        .handle
+                                                        .send_reaction(ch, tgt, emoji, ReactionOp::Add)
+                                                        .await
+                                                    {
+                                                        tracing::warn!("send reaction failed: {e}");
+                                                    }
+                                                    ui.react_picker.clone().set(None);
+                                                });
+                                            },
+                                            img { class: "react-picker-custom-img", src: "{src}", alt: ":{e.name}:" }
+                                        }
+                                        // Only the member who added an emoji can remove it.
+                                        if mine {
+                                            button {
+                                                class: "react-picker-remove",
+                                                title: "Remove :{e.name}: from this channel",
+                                                onclick: move |ev| {
+                                                    ev.stop_propagation();
+                                                    let Some(session) = ui.session.peek().clone() else {
+                                                        return;
+                                                    };
+                                                    let (ch, name, image) = (rm_ch.clone(), rm_name.clone(), rm_image.clone());
+                                                    dioxus::core::spawn_forever(async move {
+                                                        if let Err(e) = session
+                                                            .handle
+                                                            .remove_custom_emoji(ch, name, image)
+                                                            .await
+                                                        {
+                                                            tracing::warn!("remove custom emoji failed: {e}");
+                                                            show_notice(ui, "Couldn't remove that emoji.".to_string());
+                                                        }
+                                                    });
+                                                },
+                                                "×"
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if candidates.is_empty() && customs.is_empty() {
                     div { class: "react-picker-empty", "No emoji match." }
                 }
                 div { class: "react-picker-grid",
@@ -2387,7 +2489,86 @@ fn ReactPickerOverlay() -> Element {
                         }
                     }
                 }
+                button {
+                    class: "react-picker-add btn-ghost",
+                    title: "Upload a PNG, GIF, WebP or JPEG (up to 256 KB); its file name becomes :name:",
+                    onclick: move |_| {
+                        let Some(session) = ui.session.peek().clone() else {
+                            return;
+                        };
+                        let channel = add_channel.clone();
+                        ui.react_picker.clone().set(None);
+                        // `spawn_forever`: the picker is already closing, and a task
+                        // spawned in its scope would be cancelled with it.
+                        dioxus::core::spawn_forever(async move {
+                            add_custom_emoji_from_dialog(ui, session.handle.clone(), channel).await;
+                        });
+                    },
+                    "＋ Add emoji"
+                }
             }
+        }
+    }
+}
+
+/// Pick an image file and add it to `channel`'s shared custom-emoji set (#90), named
+/// after the file (see [`custom_emoji::emoji_name_from_file`]). Every failure is a
+/// notice toast: a bad name or file, a name already taken in the channel, or a send
+/// error. The runner re-validates before serving anything.
+async fn add_custom_emoji_from_dialog(
+    ui: Ui,
+    handle: harmony_runner::RunnerHandle,
+    channel: ChannelId,
+) {
+    let Some(file) = rfd::AsyncFileDialog::new()
+        .set_title("Add a custom emoji")
+        .add_filter("Image", &["png", "gif", "webp", "jpg", "jpeg"])
+        .pick_file()
+        .await
+    else {
+        return; // user cancelled
+    };
+    let file_name = file.file_name();
+    let Some(name) = custom_emoji::emoji_name_from_file(&file_name) else {
+        show_notice(
+            ui,
+            format!("“{file_name}” can't be an emoji name: use at least 2 letters or digits."),
+        );
+        return;
+    };
+    let taken = ui
+        .messages
+        .peek()
+        .get(&channel)
+        .is_some_and(|list| custom_emoji::fold_custom_emoji(list).contains_key(&name));
+    if taken {
+        show_notice(
+            ui,
+            format!("This channel already has an emoji called :{name}:."),
+        );
+        return;
+    }
+    let bytes = file.read().await;
+    if bytes.len() as u64 > harmony_core_types::MAX_CUSTOM_EMOJI_BYTES {
+        show_notice(
+            ui,
+            format!(
+                "“{file_name}” is too large ({}). Emoji can be at most {}.",
+                profile::human_size(bytes.len() as u64),
+                profile::human_size(harmony_core_types::MAX_CUSTOM_EMOJI_BYTES),
+            ),
+        );
+        return;
+    }
+    let raw = RawFile {
+        bytes,
+        name: file_name,
+    };
+    match handle.add_custom_emoji(channel, name.clone(), raw).await {
+        Ok(()) => show_notice(ui, format!("Added :{name}: to this channel.")),
+        Err(e) => {
+            tracing::warn!("add custom emoji failed: {e}");
+            show_notice(ui, format!("Couldn't add that emoji: {e}"));
         }
     }
 }
@@ -2601,6 +2782,7 @@ fn content_snippet(content: &Content) -> String {
         Content::Call(_) => "started a call".to_string(),
         Content::Reaction(_) => "reaction".to_string(),
         Content::Unknown { .. } => "unsupported message".to_string(),
+        Content::Emoji(change) => format!(":{}:", change.name),
     };
     raw.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -2672,6 +2854,9 @@ struct Line {
     /// The reaction chips attached to THIS message, folded from the channel's
     /// ordered [`Content::Reaction`] stream (see [`fold_reactions`]). Empty = none.
     reactions: Vec<ReactionChip>,
+    /// The channel custom emoji (#90) whose `:name:` appears in this line's text, so
+    /// the render can substitute the ones whose image is held. Empty = none.
+    emoji: Vec<custom_emoji::ChannelEmoji>,
 }
 
 /// One reaction chip on a message: an emoji glyph, how many distinct reactors chose
@@ -2680,6 +2865,10 @@ struct Line {
 /// is the engine's; the app only folds the log into counts.
 #[derive(Clone, PartialEq)]
 struct ReactionChip {
+    /// The emoji itself (a click toggles exactly this one).
+    emoji: EmojiRef,
+    /// The display glyph for a Unicode emoji; empty for a custom one (#90), which
+    /// renders from its image (or as `:name:` until the image is held).
     glyph: String,
     count: usize,
     reacted_by_me: bool,
@@ -2901,6 +3090,7 @@ fn Feed() -> Element {
                                                 send: line.send,
                                                 mentions_me: line.mentions_me,
                                                 reactions: line.reactions.clone(),
+                                                emoji: line.emoji.clone(),
                                             }
                                         }
                                     }
@@ -3060,8 +3250,22 @@ fn MsgLine(
     send: Option<SendStatus>,
     mentions_me: bool,
     reactions: Vec<ReactionChip>,
+    emoji: Vec<custom_emoji::ChannelEmoji>,
 ) -> Element {
     let ui = use_context::<Ui>();
+    // Channel custom emoji this line names whose image we hold (#90); one not held
+    // yet stays literal `:name:` text until its auto-fetch lands.
+    let emoji_targets: Vec<render::markdown::CustomEmojiTarget> = {
+        let held = ui.files_held.read();
+        emoji
+            .iter()
+            .filter(|e| held.contains(&e.image.hash))
+            .map(|e| render::markdown::CustomEmojiTarget {
+                name: e.name.clone(),
+                src: file_asset::file_src(&e.image.hash, &e.image.mime, e.image.size),
+            })
+            .collect()
+    };
     let line_class = match send {
         Some(SendStatus::Sending) => "msg-line sending",
         Some(SendStatus::Failed) => "msg-line failed",
@@ -3113,7 +3317,9 @@ fn MsgLine(
                 "☺"
             }
             match body {
-                LineBody::Text(text, mentions) => rsx! { render::Markdown { text, mentions } },
+                LineBody::Text(text, mentions) => rsx! {
+                    render::Markdown { text, mentions, emoji: emoji_targets.clone() }
+                },
                 LineBody::File(file) => rsx! {
                     FileAttachment { channel: channel.clone(), id: id.clone(), file }
                 },
@@ -3137,7 +3343,7 @@ fn MsgLine(
                                     div { class: "reply-quote deleted", "‹message deleted›" }
                                 },
                             }
-                            render::Markdown { text, mentions }
+                            render::Markdown { text, mentions, emoji: emoji_targets.clone() }
                         }
                     }
                 }
@@ -3199,7 +3405,27 @@ fn MsgLine(
                         {
                             let chip_ch = channel.clone();
                             let chip_id = id.clone();
-                            let glyph = chip.glyph.clone();
+                            let chip_emoji = chip.emoji.clone();
+                            // A custom emoji (#90) shows its image once held, else
+                            // `:name:`; a Unicode one its glyph.
+                            let chip_key = match chip.emoji.custom() {
+                                Some((name, image)) => {
+                                    format!("{name}-{}", file_asset::hash_to_hex(&image.hash))
+                                }
+                                None => chip.glyph.clone(),
+                            };
+                            let chip_image = chip.emoji.custom().and_then(|(name, image)| {
+                                ui.files_held.read().contains(&image.hash).then(|| {
+                                    (
+                                        name.to_string(),
+                                        file_asset::file_src(&image.hash, &image.mime, image.size),
+                                    )
+                                })
+                            });
+                            let chip_label = match chip.emoji.custom() {
+                                Some((name, _)) => format!(":{name}:"),
+                                None => chip.glyph.clone(),
+                            };
                             let op = if chip.reacted_by_me {
                                 ReactionOp::Remove
                             } else {
@@ -3213,29 +3439,36 @@ fn MsgLine(
                             let tip = chip.reactors.join(", ");
                             rsx! {
                                 button {
-                                    key: "{chip.glyph}",
+                                    key: "{chip_key}",
                                     class: "{chip_class}",
                                     title: "{tip}",
                                     onclick: move |_| {
                                         let Some(session) = ui.session.peek().clone() else {
                                             return;
                                         };
-                                        let (ch, tgt, g) = (
+                                        let (ch, tgt, emoji) = (
                                             chip_ch.clone(),
                                             chip_id.clone(),
-                                            glyph.clone(),
+                                            chip_emoji.clone(),
                                         );
                                         spawn(async move {
                                             if let Err(e) = session
                                                 .handle
-                                                .send_reaction(ch, tgt, EmojiRef::Unicode(g), op)
+                                                .send_reaction(ch, tgt, emoji, op)
                                                 .await
                                             {
                                                 tracing::warn!("toggle reaction failed: {e}");
                                             }
                                         });
                                     },
-                                    span { class: "reaction-glyph", "{chip.glyph}" }
+                                    match &chip_image {
+                                        Some((name, src)) => rsx! {
+                                            img { class: "reaction-custom", src: "{src}", alt: ":{name}:" }
+                                        },
+                                        None => rsx! {
+                                            span { class: "reaction-glyph", "{chip_label}" }
+                                        },
+                                    }
                                     span { class: "reaction-count", "{chip.count}" }
                                 }
                             }
@@ -3342,18 +3575,17 @@ fn save_file_to_disk(ui: Ui, hash: [u8; 32], name: String, size: u64) {
     });
 }
 
-/// A file attachment in the feed. If the blob is held locally (`files_held`, a set of
-/// hashes — the app never holds file BYTES), render it: an image/video streamed by hash
-/// over the `harmony-file` asset protocol (see `file_asset`), or a card whose Save…
-/// streams the blob to disk in bounded chunks (`save_file_to_disk`). Otherwise show a
-/// placeholder card: a spinner while a click-to-fetch is in flight, else a Download button that
-/// asks the runner to pull the bytes from the sender (auto-fetch already tried on
-/// live receipt; this covers a sender who was offline then).
+/// A file attachment in the feed. If the local store holds the file (`files_held`),
+/// an image or video renders inline, streamed by hash over the `harmony-file` asset
+/// protocol, and any other file shows a card whose Save… streams it to disk (#24).
+/// Otherwise a placeholder card shows the download progress while a fetch is in flight,
+/// else a Download button that asks the runner to pull the bytes from the sender
+/// (auto-fetch already tried on live receipt; this covers a sender who was offline then).
 #[component]
 fn FileAttachment(channel: ChannelId, id: MessageId, file: FileRef) -> Element {
     let ui = use_context::<Ui>();
     let hash = file.hash;
-    let have_bytes = ui.files_held.read().contains(&hash);
+    let held = ui.files_held.read().contains(&hash);
     let state = ui.file_state.read().get(&hash).copied();
     // History loaded at startup (or a channel join) carries file refs whose blobs may
     // already be on disk from an earlier run; ask the runner once per mounted card. A
@@ -3380,12 +3612,12 @@ fn FileAttachment(channel: ChannelId, id: MessageId, file: FileRef) -> Element {
         "📄"
     };
 
-    if have_bytes {
+    if held {
         // Image/video stream by hash over the `harmony-file` asset protocol — no
-        // per-render base64 clone, no inline-size cap, and a <video> can Range-seek
-        // (DEFERRED.md #38). `have_bytes` still gates it: a true `have_bytes` means the
-        // blob is in the local store, so the handler's read will find it.
-        if file.is_image() {
+        // per-render base64 clone and no bytes held in app memory; a <video> Range-seeks
+        // (DEFERRED.md #38, #24). An <img> issues no Range, so its read is whole: images
+        // above `MAX_UNRANGED_READ_BYTES` get the Save card instead of an inline preview.
+        if file.is_image() && file.size <= file_asset::MAX_UNRANGED_READ_BYTES {
             let src = file_asset::file_src(&hash, &file.mime, file.size);
             return rsx! {
                 a { class: "file-link", href: "{src}", download: "{file.name}", title: "{file.name}",
@@ -3398,9 +3630,8 @@ fn FileAttachment(channel: ChannelId, id: MessageId, file: FileRef) -> Element {
                 video { class: "file-video", controls: true, src: file_asset::file_src(&hash, &file.mime, file.size) }
             };
         }
-        // Non-previewable types: a card whose Save… streams the blob to disk in bounded
-        // chunks. No `data:` URI: one would re-encode the whole file (up to
-        // `MAX_FILE_BYTES`) to base64 on every render and push it into the webview.
+        // Everything else: a card whose native Save… streams the blob to disk in
+        // chunks, never holding the whole file in memory (#24).
         let save_name = file.name.clone();
         let save_size = file.size;
         return rsx! {
@@ -3425,6 +3656,13 @@ fn FileAttachment(channel: ChannelId, id: MessageId, file: FileRef) -> Element {
         Some(FileFetchState::Failed) => "Try again",
         _ => "Download",
     };
+    // Download progress (#24): the runner's throttled reports, against the FileRef size.
+    let progress = match state {
+        Some(FileFetchState::Fetching { received, .. }) => {
+            Some(progress_percent(received, file.size))
+        }
+        _ => None,
+    };
 
     rsx! {
         div { class: "file-card pending",
@@ -3439,9 +3677,19 @@ fn FileAttachment(channel: ChannelId, id: MessageId, file: FileRef) -> Element {
                         span { class: "file-size", "{size}" }
                     },
                 }
+                if let Some(pct) = progress {
+                    span {
+                        class: "file-progress",
+                        role: "progressbar",
+                        "aria-valuemin": "0",
+                        "aria-valuemax": "100",
+                        "aria-valuenow": "{pct}",
+                        span { class: "file-progress-bar", style: "width: {pct}%" }
+                    }
+                }
             }
-            if state == Some(FileFetchState::Fetching) {
-                span { class: "file-dl loading", "Downloading…" }
+            if let Some(pct) = progress {
+                span { class: "file-dl loading", "Downloading… {pct}%" }
             } else {
                 button {
                     class: "file-dl btn",
@@ -3451,15 +3699,22 @@ fn FileAttachment(channel: ChannelId, id: MessageId, file: FileRef) -> Element {
                         };
                         let (ch, mid) = (channel.clone(), id.clone());
                         spawn(async move {
-                            // Already on disk (e.g. after a cache clear)? Re-load it
-                            // locally — no network fetch, even if the sender is offline.
+                            // Already on disk (e.g. a re-open after a failed attempt)?
+                            // Mark it held locally — no network fetch, even if the
+                            // sender is offline.
                             if let Ok(true) = session.handle.has_file(hash).await {
                                 ui.files_held.clone().write().insert(hash);
                                 ui.file_state.clone().write().remove(&hash);
                                 return;
                             }
                             // Not held locally: pull it from the sender.
-                            ui.file_state.clone().write().insert(hash, FileFetchState::Fetching);
+                            ui.file_state.clone().write().insert(
+                                hash,
+                                FileFetchState::Fetching {
+                                    received: 0,
+                                    total: file.size,
+                                },
+                            );
                             if let Err(e) = session.handle.fetch_file(ch, mid).await {
                                 tracing::warn!("fetch_file failed: {e}");
                             }
@@ -3794,6 +4049,9 @@ fn Composer(channel: ChannelId) -> Element {
                                 AcLead::Glyph(glyph) => rsx! {
                                     span { class: "autocomplete-glyph", "{glyph}" }
                                 },
+                                AcLead::Image(src) => rsx! {
+                                    img { class: "autocomplete-custom-emoji", src: "{src}", alt: "" }
+                                },
                             }
                             span { class: "autocomplete-label", "{item.label}" }
                         }
@@ -3896,7 +4154,6 @@ enum SettingsCategory {
     Profile,
     Audio,
     Delivery,
-    Storage,
     Advanced,
     Connection,
 }
@@ -3911,7 +4168,6 @@ impl SettingsCategory {
             SettingsCategory::Profile => "profile",
             SettingsCategory::Audio => "audio",
             SettingsCategory::Delivery => "delivery",
-            SettingsCategory::Storage => "storage",
             SettingsCategory::Advanced => "advanced",
             SettingsCategory::Connection => "connection",
         }
@@ -3933,7 +4189,6 @@ const SETTINGS_CATEGORIES: &[(SettingsCategory, &str)] = &[
     (SettingsCategory::Profile, "Profile"),
     (SettingsCategory::Audio, "Audio & video"),
     (SettingsCategory::Delivery, "Delivery"),
-    (SettingsCategory::Storage, "Storage"),
     (SettingsCategory::Advanced, "Advanced"),
     (SettingsCategory::Connection, "Connection"),
 ];
@@ -4641,32 +4896,6 @@ fn SettingsPopup() -> Element {
             }
             }
 
-            // --- Storage ---
-            div { id: "settings-storage", class: "settings-anchor",
-            div { class: "settings-section",
-                h3 { "Storage" }
-                p { class: "settings-hint",
-                    "Downloaded images and files are cached on disk and reclaimed automatically when their message expires. Use this to forget which files are cached and let storage be reclaimed shortly — files still on disk reload on demand."
-                }
-                div { class: "settings-row",
-                    label { "Cached files" }
-                    button {
-                        class: "btn-ghost",
-                        onclick: move |_| {
-                            ui.files_held.clone().write().clear();
-                            ui.file_state.clone().write().clear();
-                            show_notice(
-                                ui,
-                                "Cached files cleared. Stored copies are reclaimed automatically."
-                                    .to_string(),
-                            );
-                        },
-                        "Clear cached files"
-                    }
-                }
-            }
-            }
-
             // --- Custom CSS (display-only; layered over the bundled theme) ---
             div { id: "settings-advanced", class: "settings-anchor",
             div { class: "settings-section",
@@ -5172,6 +5401,8 @@ enum AcLead {
     Dot(String),
     /// An emoji glyph (the unicode the row inserts).
     Glyph(String),
+    /// A channel custom emoji's image URL (#90).
+    Image(String),
 }
 
 /// One uniform autocomplete row, regardless of trigger. `insert` is spliced into
@@ -5199,6 +5430,17 @@ impl AcItem {
             label: c.name.clone(),
             insert: format!("@{} ", c.name),
             mention: Some((c.name, c.identity)),
+        }
+    }
+
+    /// A channel custom-emoji row (#90): its image as lead, `:name:` as label, and
+    /// `:name:` inserted (the text stays plain; the feed substitutes the image).
+    fn custom_emoji(e: &custom_emoji::ChannelEmoji, src: String) -> Self {
+        AcItem {
+            lead: AcLead::Image(src),
+            label: format!(":{}:", e.name),
+            insert: format!(":{}:", e.name),
+            mention: None,
         }
     }
 
@@ -5360,10 +5602,31 @@ fn build_ac_items(ui: Ui, roster_channel: &ChannelId, value: &str, caret: usize)
             .map(AcItem::member)
             .collect()
     } else if let Some(active) = active_emoji_query(value, caret) {
-        filter_emoji_candidates(&active.query, EMOJI_MENU_CAP)
-            .into_iter()
-            .map(AcItem::emoji)
-            .collect()
+        // The channel's custom emoji (#90) whose image is held come first, then the
+        // built-in emoji fill the rest of the menu.
+        let set = ui
+            .messages
+            .peek()
+            .get(roster_channel)
+            .map(|list| custom_emoji::fold_custom_emoji(list))
+            .unwrap_or_default();
+        let held = ui.files_held.peek();
+        let mut items: Vec<AcItem> =
+            custom_emoji::filter_custom_emoji(&set, &active.query, EMOJI_MENU_CAP)
+                .into_iter()
+                .filter(|e| held.contains(&e.image.hash))
+                .map(|e| {
+                    let src = file_asset::file_src(&e.image.hash, &e.image.mime, e.image.size);
+                    AcItem::custom_emoji(e, src)
+                })
+                .collect();
+        let rest = EMOJI_MENU_CAP.saturating_sub(items.len());
+        items.extend(
+            filter_emoji_candidates(&active.query, rest)
+                .into_iter()
+                .map(AcItem::emoji),
+        );
+        items
     } else {
         Vec::new()
     }
@@ -5621,12 +5884,16 @@ fn fold_reactions(
                 if reactor_ids.is_empty() {
                     return None;
                 }
-                // A glyph-less (future Custom) emoji can't render in M3 — skip it.
-                let glyph = emoji.unicode()?.to_string();
+                // A custom emoji (#90) must validate, or it is never shown.
+                if let Some((name, image)) = emoji.custom() {
+                    validate_custom_emoji(name, image).ok()?;
+                }
+                let glyph = emoji.unicode().unwrap_or_default().to_string();
                 let reacted_by_me = reactor_ids.iter().any(|r| r == me);
                 let count = reactor_ids.len();
                 let reactors = reactor_ids.iter().map(&name_of).collect();
                 Some(ReactionChip {
+                    emoji,
                     glyph,
                     count,
                     reacted_by_me,
@@ -5745,6 +6012,8 @@ fn build_feed(
     // target's chips to its rendered line below. The same ordered log on every peer
     // yields identical chips (single-writer keys, no conflict resolution).
     let reactions = fold_reactions(list, me, name_of);
+    // The channel's shared custom-emoji set (#90), folded once for the whole feed.
+    let emoji_set = custom_emoji::fold_custom_emoji(list);
 
     for (index, message) in list.iter().enumerate() {
         // Outside the feed window: fold state only, emit nothing (see doc).
@@ -5798,7 +6067,9 @@ fn build_feed(
         // A reaction is NOT a feed line: it is folded into chips attached to its
         // target message (see `reactions` below), never rendered standalone. Skip it
         // like a silent interior call event — and WITHOUT breaking author grouping.
-        if matches!(message.content, Content::Reaction(_)) {
+        // A custom-emoji set change (#90) is folded into the channel's emoji set the
+        // same way and never shown as a line either.
+        if matches!(message.content, Content::Reaction(_) | Content::Emoji(_)) {
             continue;
         }
 
@@ -5851,7 +6122,7 @@ fn build_feed(
             // muted "unsupported message" line, still attributed to its author.
             Content::Unknown { .. } => LineBody::Unsupported,
             // Handled above; keep the match total without re-emitting.
-            Content::Call(_) | Content::Reaction(_) => continue,
+            Content::Call(_) | Content::Reaction(_) | Content::Emoji(_) => continue,
         };
         // Send status applies only to our own messages; a peer's is always normal.
         let send = if &message.author == me {
@@ -5866,6 +6137,12 @@ fn build_feed(
             send,
             mentions_me,
             reactions: reactions.get(&message.id).cloned().unwrap_or_default(),
+            emoji: match &message.content {
+                Content::Text(text)
+                | Content::Mention { text, .. }
+                | Content::Reply { text, .. } => custom_emoji::emoji_named_in(&emoji_set, text),
+                _ => Vec::new(),
+            },
         };
 
         if current_author.as_ref() == Some(&message.author) {
@@ -6274,6 +6551,7 @@ mod tests {
                 Content::Call(_) => "<call>",
                 Content::Reaction(_) => "<reaction>",
                 Content::Unknown { .. } => "<unsupported>",
+                Content::Emoji(_) => "<emoji>",
             })
             .collect()
     }
@@ -6702,6 +6980,60 @@ mod tests {
         let chips = folded.get(&MessageId([1; 32])).expect("chips");
         assert_eq!(chips[0].count, 1);
         assert!(!chips[0].reacted_by_me);
+    }
+
+    /// #90: a custom-emoji reaction folds into its own chip (keyed by name AND image,
+    /// with no glyph), and an invalid custom emoji never produces a chip.
+    #[test]
+    fn fold_reactions_handles_custom_emoji() {
+        let me = IdentityId([10; 32]);
+        let name_of = |id: &IdentityId| format!("user{}", id.0[0]);
+        let image = |tag: u8, size: u64| FileRef {
+            hash: [tag; 32],
+            size,
+            name: "e.png".to_string(),
+            mime: "image/png".to_string(),
+        };
+        let custom = |id: u8, author: u8, name: &str, img: FileRef| {
+            let mut m = reaction_msg(id, author, 1, "", ReactionOp::Add);
+            m.content = Content::Reaction(Reaction {
+                target: MessageId([1; 32]),
+                emoji: EmojiRef::Custom {
+                    name: name.to_string(),
+                    image: img,
+                },
+                op: ReactionOp::Add,
+            });
+            m
+        };
+        let list = vec![
+            msg(1_000, 1, 1, "hi"),
+            custom(20, 10, "parrot", image(1, 100)),
+            custom(21, 11, "parrot", image(1, 100)),
+            // Same name, different image: a different emoji.
+            custom(22, 11, "parrot", image(2, 100)),
+            // Oversize image: invalid, never shown.
+            custom(
+                23,
+                11,
+                "huge",
+                image(3, harmony_core_types::MAX_CUSTOM_EMOJI_BYTES + 1),
+            ),
+        ];
+        let folded = fold_reactions(&list, &me, name_of);
+        let chips = folded.get(&MessageId([1; 32])).expect("chips");
+        assert_eq!(chips.len(), 2, "two valid custom emoji");
+        assert_eq!(chips[0].count, 2);
+        assert!(chips[0].reacted_by_me);
+        assert!(chips[0].glyph.is_empty(), "a custom chip has no glyph");
+        assert_eq!(
+            chips[0]
+                .emoji
+                .custom()
+                .map(|(n, i)| (n.to_string(), i.hash)),
+            Some(("parrot".to_string(), [1; 32]))
+        );
+        assert_eq!(chips[1].count, 1);
     }
 
     /// `content_snippet` collapses interior whitespace/newlines to single spaces and
