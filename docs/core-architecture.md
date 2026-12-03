@@ -43,6 +43,19 @@ an MLS application message: `encrypt_app` advances the sender's ratchet and
 write per beat, per channel, and receivers burn a ratchet generation too. Typing
 indicators (in flight in another thread) multiply this.
 
+**Group state is rewritten whole.** The serialized OpenMLS state is one blob per channel,
+rewritten on every ratchet step. Measured with real OpenMLS and redb
+(`engine/examples/core_perf.rs`, profiling thread, 2026-12-03), for group size `G`:
+
+| `G` | 2 | 10 | 50 | 128 |
+|---|---|---|---|---|
+| group-state blob | 7 KB | 18 KB | 64 KB | 143 KB |
+| bytes written per sent message | 72 KB | 96 KB | 192 KB | 320 KB |
+| bytes written per presence beat | 20 KB | 44 KB | 140 KB | 268 KB |
+
+At `G = 50`, `persist_group` is 34% of send+receive CPU, Ed25519 sign+verify 33% and log
+append 12%. Write cost per message therefore grows linearly in `G`.
+
 **The read model is rebuilt in the GUI.** Reactions, custom emoji, unread counts and the
 feed are folded in `app` from the full message list. That logic cannot be tested without
 the GUI crate, cannot be reused by a headless client or bot, and is recomputed rather
@@ -271,6 +284,16 @@ document.
   counters, peers and profiles keep their current tables and `WriteBatch` semantics (one
   fsync per entry point).
 * **Signals are never stored.** This removes the per-beat group-state write.
+* **Per-key MLS storage.** Replace the whole-blob group-state save with an OpenMLS
+  `StorageProvider` backed by a redb table keyed by OpenMLS storage key, so a ratchet step
+  writes only the entries it changed, inside the caller's `WriteBatch`. This makes the write
+  cost per message roughly independent of `G` (today linear, table in §1). The
+  pending-commit record stays in the same transaction as the group entries it describes,
+  preserving the #6c guarantee. This touches `crypto` and `store`, so it is sequenced
+  with the post-quantum work.
+* **Blob-reference index.** `referenced_blob_hashes` decodes the whole history today
+  (32 ms at 50k messages). A `blob_refs: hash → refcount` table maintained on op insert and
+  erase answers it without a scan and keeps blob GC cheap.
 
 ---
 
@@ -369,6 +392,7 @@ no two threads rewrite the same file at once.
 |---|---|---|
 | A | This document. | none |
 | B | **Engine modules + op wire.** Commit 1: mechanical split of `engine.rs` (§7.1). Commit 2: `Op`/`AppFrame` codec, `send_op`, op validation table, store schema with `targets` and the version gate; delete V1/V2 envelope, dual chat path, `Content::Unknown`, legacy decode, backfills; fold `Edit`/`Delete` from the app-polish PR into op kinds. Bumps `PROTOCOL_VERSION`. | wire + storage break (allowed) |
+| B2 | **Per-key MLS storage** (§6): OpenMLS `StorageProvider` over redb, dirty-entry writes in the batch; `blob_refs` index. Coordinated with the post-quantum thread (`crypto`). | storage break |
 | C | **Signal lane.** `k_sig` derivation, `SignalFrame`, `RelayMsg::Signal`, merged `MemberState`, typing on the lane; delete the four beat kinds. | wire break |
 | D | **Model + runner services.** New `harmony-model` crate with the folds moved out of `app`; `Effect` lanes; runner services; split state/media event streams. | none visible |
 | E | **Spaces**, if chosen (§8). | wire + storage break |
