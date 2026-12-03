@@ -392,7 +392,8 @@ that still binds new work:
   stay usable (a queued send rides the existing "sending…" path). Do NOT repurpose the `behind`
   rate-limit map for this — it is cleared on any successful frame and is NOT a durable behind signal.
 - **A message over `MAX_MESSAGE_CONTENT_BYTES` rides the BLOB rail, not gossip (#7).** Gossip
-  caps frames at ~4 KiB, so an over-cap chat message can't broadcast inline: the app sends a long
+  frames were capped at ~4 KiB when this was built (the cap is now 256 KiB, raised for post-quantum
+  commits — DEFERRED.md #108 — but the 3072-byte inline chat limit was kept), so an over-cap chat message is not broadcast inline: the app sends a long
   paste as a `message.txt` attachment via the EXISTING `send_file` path (Discord-style), and the
   engine HARD-GUARDS it — `send_content` rejects any content whose postcard size exceeds
   `MAX_MESSAGE_CONTENT_BYTES` (`core-types`, = 3072) with `EngineError::MessageTooLarge`, before
@@ -439,6 +440,13 @@ planes — every crate, the keying chain, the carrier, the call loop — lives i
 **[ARCHITECTURE.md](ARCHITECTURE.md)**. These are the load-bearing invariants any change
 MUST preserve:
 
+- **POST-QUANTUM KEY EXCHANGE everywhere (docs/post-quantum.md).** Channels use the hybrid MLS
+  suite `MLS_128_MLKEM768X25519_AES256GCM_SHA384_Ed25519` (X-Wing KEM; `crypto::CIPHERSUITE`, OpenMLS
+  feature `draft-ietf-mls-pq-ciphersuites`), SFrame defaults to AES-256-GCM (0x0005) keyed from that
+  group's exporter, and transport TLS uses X25519MLKEM768 (above). Never reintroduce a classical-only
+  key agreement or a 128-bit-key default. SIGNATURES are still Ed25519 (identity, MLS, profiles,
+  attestation, iroh endpoints) — a known, deferred gap (DEFERRED.md #107), not a today-exposure.
+  PQ commits are large (~5.5 KB at 2 members, ~85 KB at 64), hence the 256 KiB gossip cap (#108). The move was a hard wire break: `PROTOCOL_VERSION` 6→7.
 - **NONCE-SAFETY.** SFrame resets its AES-CTR counter to 0 per `(epoch, kid)`; that is
   safe ONLY because a fresh MLS epoch yields a fresh exporter secret → fresh `base_key`,
   so CTR=0 never recurs under a key that already used it (GCM nonce reuse is catastrophic
@@ -635,6 +643,11 @@ a different thing from the `harmony-relay` crate above.
   (loopback-only); `Internet` enables iroh's default public (n0) relays plus mDNS +
   DNS/pkarr discovery. So in the default mode some traffic may transit n0's relays when a
   direct path can't be punched.
+- **Every iroh connection uses the post-quantum HYBRID TLS 1.3 group X25519MLKEM768**
+  (`transport/src/pq_tls.rs`, ML-KEM-768 + X25519 on the ring provider). `Local` mode offers ONLY
+  that group (so the loopback tests prove the PQ handshake); `Internet` puts it first and keeps
+  classical groups solely as a fallback for non-harmony relay/pkarr HTTPS. Blob bytes, the topic key
+  beside a Welcome, and catch-up ride this layer, so do NOT add a classical-only path.
 - This costs METADATA only, never confidentiality: every frame is already MLS ciphertext
   before it reaches `transport`. A relay sees endpoint ids, sizes, and timing — not
   plaintext, and not the messaging identity (the iroh endpoint key is a transport key,

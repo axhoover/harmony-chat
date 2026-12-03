@@ -29,7 +29,10 @@ compromised device, and protecting message history at rest.
 ## 2. Assumptions
 
 - A1. The user's operating system and the app binary are not compromised.
-- A2. OpenMLS, iroh, RustCrypto, and `ed25519-dalek` are correct.
+- A2. OpenMLS, iroh, rustls/ring, RustCrypto (including `ml-kem` and `x-wing`), and `ed25519-dalek` are correct.
+- A2a. For confidentiality against a future quantum adversary: ML-KEM-768 *or* X25519 holds
+  (both MLS and transport key agreement are hybrids). Authentication assumes Ed25519 holds,
+  i.e. no quantum computer at attack time ([post-quantum.md](post-quantum.md), DEFERRED #107).
 - A3. Users obtain invite links over a channel they trust, and the inviter they reach is the
   person they meant to reach. Nothing in the app checks this (section 6, F2).
 - A4. Channel names are not secret, and should be assumed to be guessable.

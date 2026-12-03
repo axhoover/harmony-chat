@@ -531,3 +531,32 @@ fn own_commit_replayed_back_is_a_typed_own_commit_error() {
     }
     assert_eq!(group_a.epoch(), epoch);
 }
+
+/// The channel ciphersuite is the post-quantum hybrid (X-Wing KEM) suite, and its
+/// signature scheme matches the Ed25519 identity signer. Pins the PQ choice so a
+/// refactor cannot silently fall back to a classical-only KEM.
+#[test]
+fn ciphersuite_is_the_post_quantum_hybrid() {
+    use openmls::prelude::{Ciphersuite, HpkeKemType};
+    assert_eq!(
+        CIPHERSUITE,
+        Ciphersuite::MLS_128_MLKEM768X25519_AES256GCM_SHA384_Ed25519
+    );
+    assert_eq!(
+        CIPHERSUITE.hpke_kem_algorithm(),
+        HpkeKemType::XWingKemDraft6
+    );
+    assert_eq!(CIPHERSUITE.signature_algorithm(), SignatureScheme::ED25519);
+
+    // And the groups really run on it end to end (a KeyPackage carries an X-Wing
+    // init key: 1 216-byte encapsulation key, far above a 32-byte X25519 key).
+    let a = Peer::new(1);
+    let kp = PendingMember::new(&channel())
+        .publish_key_package(&a.signer, &a.identity)
+        .expect("key package");
+    assert!(
+        kp.len() > 2 * 1216,
+        "KeyPackage holds two X-Wing keys: {}",
+        kp.len()
+    );
+}

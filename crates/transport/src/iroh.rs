@@ -36,8 +36,9 @@ use crate::protocols::{
     MEDIA_HANDSHAKE_TIMEOUT,
 };
 use crate::{
-    channel_topic, lock, TopicKey, BLOB_GC_INTERVAL, DIRECT_ACK, DIRECT_ALPN, INBOUND_CAPACITY,
-    MAX_MEDIA_FRAME_BYTES, MAX_PROFILE_BYTES, MEDIA_ALPN, MEDIA_MAX_INFLIGHT_STREAMS, PROFILE_ALPN,
+    channel_topic, lock, TopicKey, BLOB_GC_INTERVAL, DIRECT_ACK, DIRECT_ALPN,
+    GOSSIP_MAX_MESSAGE_BYTES, INBOUND_CAPACITY, MAX_MEDIA_FRAME_BYTES, MAX_PROFILE_BYTES,
+    MEDIA_ALPN, MEDIA_MAX_INFLIGHT_STREAMS, PROFILE_ALPN,
 };
 
 /// Per-channel state we keep after joining its gossip topic.
@@ -190,6 +191,10 @@ impl IrohTransport {
             // so the ONLY bound socket is loopback — nothing touches the network.
             NetMode::Local => Endpoint::builder(presets::Minimal)
                 .secret_key(secret_key)
+                // Loopback mode talks only to other harmony peers, so it offers the
+                // post-quantum hybrid group ALONE: every Local-mode connection (and
+                // so every loopback test) proves the X25519MLKEM768 handshake works.
+                .crypto_provider(crate::pq_tls::hybrid_only_crypto_provider())
                 .relay_mode(RelayMode::Disabled)
                 .clear_ip_transports()
                 .bind_addr((Ipv4Addr::LOCALHOST, 0))
@@ -203,6 +208,9 @@ impl IrohTransport {
             // each other directly.
             NetMode::Internet => Endpoint::builder(presets::N0)
                 .secret_key(secret_key)
+                // Post-quantum hybrid key exchange first (see `pq_tls`); classical
+                // groups only as a fallback for non-harmony relay/pkarr servers.
+                .crypto_provider(crate::pq_tls::crypto_provider())
                 .address_lookup(MdnsAddressLookup::builder())
                 .bind()
                 .await
@@ -219,7 +227,9 @@ impl IrohTransport {
             .map_err(|e| TransportError::Bind(Box::new(e)))?
             .add(lookup.clone());
 
-        let gossip = Gossip::builder().spawn(endpoint.clone());
+        let gossip = Gossip::builder()
+            .max_message_size(GOSSIP_MAX_MESSAGE_BYTES)
+            .spawn(endpoint.clone());
 
         // The direct-delivery inbox: its protocol handler fans accepted blobs
         // into a single receiver, mirroring the gossip inbound channel.

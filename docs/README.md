@@ -10,6 +10,7 @@ file references (`crate/src/file.rs`) point at the code that backs each claim. D
 | [System overview](system-overview.md) | What the components are, how they depend on each other, what runs where, and what is stored on disk. |
 | [Protocol flows](protocol-flows.md) | Step-by-step sequence diagrams for create, invite/join, send, catch-up, commit conflicts, profiles, files, and calls, plus the wire formats. |
 | [Keys and identity](keys-and-identity.md) | Every key in the system: how it is generated, where it lives, what protects it, and what it signs or encrypts. |
+| [Post-quantum status](post-quantum.md) | Which primitives resist a future quantum computer, which do not yet, and why. |
 | [Trust model](trust-model.md) | Actors, trust boundaries, assumptions, what each party can and cannot do, and the open security findings. |
 
 These complement, and do not replace, the existing top-level documents:

@@ -22,7 +22,7 @@ use crate::error::CryptoError;
 /// with the group ciphersuite.
 pub fn signer_from_identity(seed: &[u8; 32], identity: &IdentityId) -> SignatureKeyPair {
     // ED25519 is the signature scheme of CIPHERSUITE
-    // (MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519); they must stay in lock-step.
+    // (MLS_128_MLKEM768X25519_AES256GCM_SHA384_Ed25519); they must stay in lock-step.
     SignatureKeyPair::from_raw(SignatureScheme::ED25519, seed.to_vec(), identity.0.to_vec())
 }
 

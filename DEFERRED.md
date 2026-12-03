@@ -973,3 +973,24 @@ classify as chat for unread + mentions and can themselves be reacted to.
      unreachable VPN-tunnel addrs, or let the user pin a relay / force the relay path when direct fails —
      ideally upstream in iroh's net-report, or via a `transport` policy. Low priority (a VPN is an opt-in
      user choice and a clear workaround exists). Surfaced during the macOS↔Windows cross-OS bring-up.
+
+## Post-quantum cryptography (see docs/post-quantum.md)
+
+107. **Post-quantum SIGNATURES (ML-DSA) are deferred; only key exchange is PQ.** Channels use the hybrid
+     X-Wing MLS suite `MLS_128_MLKEM768X25519_AES256GCM_SHA384_Ed25519` and every iroh connection the
+     hybrid X25519MLKEM768 TLS group, so today's traffic resists harvest-now-decrypt-later. Signatures
+     (MLS leaf/message signatures, `IdentityId`, signed profiles, media attestation, iroh `EndpointId`)
+     are still Ed25519: a forgery needs a quantum computer at attack time, so this is a
+     migrate-before-a-CRQC item, not a today-exposure. Moving needs: `IdentityId` becomes a hash of an
+     ML-DSA public key (1 312-2 592 B), `verify_leaf_binding` compares `H(signature_key)`, an ML-DSA
+     MLS suite (OpenMLS has `..._MLDSA44` with the X-Wing KEM), ~2.4 KB more per chat message
+     (ML-DSA-44 signature vs 64 B), and iroh endpoint auth stays Ed25519 until upstream offers more.
+     OpenMLS has no hybrid Ed25519+ML-DSA signature. Also open: the MLS suite code point (`0x004E`) is
+     OpenMLS's provisional value for draft-ietf-mls-pq-ciphersuites TBD2 and will change on IANA
+     assignment (a coordinated wire break).
+108. **Large channels: PQ commits outgrow the gossip cap at ~200 members.** X-Wing keys (1 216 B) and
+     ciphertexts (1 120 B) make an add commit ~5.5 KB at 2 members, ~26 KB at 16 and ~85 KB at 64
+     (Welcomes slightly larger; they ride the 1 MiB direct channel). `GOSSIP_MAX_MESSAGE_BYTES` is 256 KiB,
+     so add commits stay deliverable up to roughly 200 members; beyond that a commit's broadcast fails.
+     Options when needed: commit by reference on the blob rail (broadcast a hash, fetch the bytes),
+     path-less add commits (`add_members_without_update`, smaller but less PCS), or a larger cap.
