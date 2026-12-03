@@ -24,8 +24,8 @@ thiserror.workspace = true
 [dev-dependencies]
 harmony-crypto.workspace = true
 harmony-account.workspace = true
-openmls_basic_credential = "=0.5.0"
-openmls_traits = "=0.5.0"
+openmls_basic_credential = "=0.6.0"
+openmls_traits = "=0.6.0"
 tempfile = "3.27.0"
 
 [lints]

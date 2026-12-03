@@ -41,11 +41,17 @@ pub use harmony_account::{DeviceCredential, VerifiedDevice};
 pub use openmls_basic_credential::SignatureKeyPair;
 pub use wire::{device_in_key_package, signer_from_device};
 
-/// The mandatory-to-implement ciphersuite. Ed25519 signatures match our long-term
-/// identity key type (see `harmony-identity` / `core-types`). Shared by group
+/// The one ciphersuite every channel uses: the post-quantum HYBRID suite
+/// `MLS_128_MLKEM768X25519_AES256GCM_SHA384_Ed25519` (draft-ietf-mls-pq-ciphersuites
+/// TBD2; OpenMLS's provisional code point `0x004E`). Its HPKE KEM is X-Wing
+/// (ML-KEM-768 + X25519, KEM id `0x647a`), so every KeyPackage, UpdatePath and Welcome
+/// stays confidential unless BOTH ML-KEM-768 and X25519 are broken — the harvest-now,
+/// decrypt-later defence. AEAD AES-256-GCM, KDF HKDF-SHA-384. Signatures stay Ed25519
+/// to match the long-term identity key (`harmony-identity` / `core-types`); moving
+/// them to ML-DSA is DEFERRED.md #107. See `docs/post-quantum.md`. Shared by group
 /// creation and the signer, so it lives in the crate that owns the MLS constant.
 pub(crate) const CIPHERSUITE: Ciphersuite =
-    Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519;
+    Ciphersuite::MLS_128_MLKEM768X25519_AES256GCM_SHA384_Ed25519;
 
 #[cfg(test)]
 mod tests;

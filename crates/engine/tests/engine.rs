@@ -45,7 +45,7 @@ fn config() -> EngineConfig {
         passive_settle_window_ms: 1,
         ttl_ms: 60_000,
         relay_enabled: true,
-        // Call-key fields keep their documented defaults (GCM-128, E=8).
+        // Call-key fields keep their documented defaults (AES-256-GCM, E=8).
         ..EngineConfig::default()
     }
 }
@@ -4712,8 +4712,12 @@ fn largest_accepted(mut send: impl FnMut(usize) -> Result<EngineStep, EngineErro
 fn gossip_catch_up_fits_max_size_frames_and_completes_through_follow_ups() {
     let ch = ChannelId("\u{1D11E}".repeat(30));
     let (mut a, mut b, mut c) = trio(&ch);
+    // Enough max-size (~3.3 KB) frames to overflow at least two default budgets, so
+    // the follow-up path is exercised whatever the budget is.
+    let count = (2 * harmony_engine::CATCH_UP_GOSSIP_BUDGET / MAX_MESSAGE_CONTENT_BYTES + 2) as u64;
     let mut expected = Vec::new();
-    for i in 0..6u64 {
+    let mut total_bytes = 0usize;
+    for i in 0..count {
         let now = 5_000 + i;
         let sent = if i % 2 == 0 {
             largest_accepted(|n| {
@@ -4728,9 +4732,10 @@ fn gossip_catch_up_fits_max_size_frames_and_completes_through_follow_ups() {
             })
         };
         expected.extend(texts(&sent));
+        total_bytes += sent.outbound.iter().map(|o| o.frame.len()).sum::<usize>();
         deliver_all(&sent, &mut b, &a.id, now);
     }
-    assert_eq!(expected.len(), 6);
+    assert_eq!(expected.len() as u64, count);
 
     let mut to_b = c.engine.request_catch_up(&ch).expect("request");
     let mut got = EngineStep::default();
@@ -4773,7 +4778,11 @@ fn gossip_catch_up_fits_max_size_frames_and_completes_through_follow_ups() {
         }
     }
     assert_eq!(texts(&got), expected, "every max-size message arrives once");
-    assert!(batches >= 6, "about one max-size frame per gossip batch");
+    let min_batches = total_bytes.div_ceil(harmony_engine::CATCH_UP_GOSSIP_BUDGET);
+    assert!(
+        batches >= min_batches.max(2),
+        "{batches} batches for {total_bytes} bytes: windows must be cut at the budget"
+    );
 }
 
 /// A relay message naming another channel than the one it arrived on is refused

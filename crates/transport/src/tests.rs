@@ -1072,6 +1072,7 @@ async fn media_stalled_handshake_is_reaped_not_parked() -> Result<(), Box<dyn st
     // address works with no discovery.
     let attacker = Endpoint::builder(presets::Minimal)
         .secret_key(SecretKey::generate())
+        .crypto_provider(crate::pq_tls::hybrid_only_crypto_provider())
         .relay_mode(RelayMode::Disabled)
         .clear_ip_transports()
         .bind_addr((Ipv4Addr::LOCALHOST, 0))?
@@ -1111,6 +1112,7 @@ async fn media_unattested_handshakes_are_capped() -> Result<(), Box<dyn std::err
     let server_addr = server.local_peer_addr().to_endpoint_addr()?;
     let attacker = Endpoint::builder(presets::Minimal)
         .secret_key(SecretKey::generate())
+        .crypto_provider(crate::pq_tls::hybrid_only_crypto_provider())
         .relay_mode(RelayMode::Disabled)
         .clear_ip_transports()
         .bind_addr((Ipv4Addr::LOCALHOST, 0))?
@@ -1165,6 +1167,47 @@ async fn media_unattested_handshakes_are_capped() -> Result<(), Box<dyn std::err
         close_reason(&err).as_deref(),
         Some(&b"attestation timed out"[..]),
         "a slot freed by the reaper admits the next handshake"
+    );
+    Ok(())
+}
+
+/// NetMode::Local negotiates ONLY the post-quantum hybrid X25519MLKEM768 group: a
+/// peer offering only classical key exchange cannot complete a QUIC handshake with
+/// it, while a hybrid-capable peer (every other Local-mode test) can. This is what
+/// proves the loopback suite exercises the PQ handshake end to end through iroh.
+#[tokio::test(flavor = "multi_thread")]
+async fn local_mode_refuses_a_classical_only_peer() -> Result<(), Box<dyn std::error::Error>> {
+    use ::iroh::endpoint::presets;
+    use ::iroh::{Endpoint, RelayMode, SecretKey};
+    use std::net::Ipv4Addr;
+
+    let server = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
+    let server_addr = server.local_peer_addr().to_endpoint_addr()?;
+
+    let dial = |provider| {
+        let server_addr = server_addr.clone();
+        async move {
+            let ep = Endpoint::builder(presets::Minimal)
+                .secret_key(SecretKey::generate())
+                .crypto_provider(provider)
+                .relay_mode(RelayMode::Disabled)
+                .clear_ip_transports()
+                .bind_addr((Ipv4Addr::LOCALHOST, 0))?
+                .bind()
+                .await?;
+            let res = timeout(TEST_TIMEOUT, ep.connect(server_addr, DIRECT_ALPN)).await;
+            Ok::<_, Box<dyn std::error::Error>>(matches!(res, Ok(Ok(_))))
+        }
+    };
+
+    let classical = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    assert!(
+        !dial(classical).await?,
+        "a classical-only (X25519/P-256/P-384) peer must not complete a handshake"
+    );
+    assert!(
+        dial(crate::pq_tls::hybrid_only_crypto_provider()).await?,
+        "a hybrid X25519MLKEM768 peer must connect"
     );
     Ok(())
 }

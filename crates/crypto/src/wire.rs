@@ -19,6 +19,8 @@ use crate::error::CryptoError;
 /// device's credential certifies. The signature scheme is pinned to the crate's
 /// `CIPHERSUITE` Ed25519 so the signer can never disagree with the group.
 pub fn signer_from_device(seed: &[u8; 32], device_key: &[u8; 32]) -> SignatureKeyPair {
+    // ED25519 is the signature scheme of CIPHERSUITE
+    // (MLS_128_MLKEM768X25519_AES256GCM_SHA384_Ed25519); they must stay in lock-step.
     SignatureKeyPair::from_raw(SignatureScheme::ED25519, seed.to_vec(), device_key.to_vec())
 }
 

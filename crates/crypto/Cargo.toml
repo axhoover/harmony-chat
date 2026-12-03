@@ -11,9 +11,9 @@ harmony-core-types.workspace = true
 # Identity v2: leaves carry a self-contained DeviceCredential (account log +
 # root-signed device cert); its verification lives in the pure account crate.
 harmony-account.workspace = true
-openmls = "=0.8.1"
-openmls_basic_credential = "=0.5.0"
-openmls_rust_crypto = "=0.5.1"
+openmls = { version = "=0.9.2", features = ["draft-ietf-mls-pq-ciphersuites"] }
+openmls_basic_credential = "=0.6.0"
+openmls_rust_crypto = { version = "=0.6.0", features = ["draft-ietf-mls-pq-ciphersuites"] }
 thiserror.workspace = true
 # Exported MLS secrets (RFC 9420 §8.5) cross the boundary wrapped in `Zeroizing`
 # so the media-plane SFrame key bridge (`harmony-media-keys`) never copies raw

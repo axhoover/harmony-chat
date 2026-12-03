@@ -134,7 +134,7 @@ fn initial_epoch_holds_base_key_and_local_kid() {
         .provider()
         .base_key(epoch, local_kid)
         .expect("base_key for current epoch");
-    assert_eq!(base.len(), CipherSuite::Aes128GcmSha256Tag128.nk());
+    assert_eq!(base.len(), EngineConfig::default().call_cipher_suite.nk());
     // local_kid == mls_kid(leaf 0, epoch, ctx 0, group_size 1, E=8).
     assert_eq!(local_kid, mls_kid(0, epoch, 0, 1, 8).unwrap());
     // The roster (just us) is mapped, and our self-entry equals our local kid.
@@ -374,6 +374,18 @@ fn export_length_matches_the_configured_suite() {
         let (prot, kid, _) = gcm.engine.call_keys(&ch).unwrap();
         let base = prot.provider().base_key(0, kid).unwrap();
         assert_eq!(base.len(), 16, "GCM-128 base_key is Nk = 16");
+    }
+
+    let mut gcm256 = node_with("gcm256", config());
+    gcm256.engine.create_channel(&ch).expect("create");
+    {
+        let (prot, kid, _) = gcm256.engine.call_keys(&ch).unwrap();
+        let base = prot.provider().base_key(0, kid).unwrap();
+        assert_eq!(
+            base.len(),
+            32,
+            "the default suite is AES-256-GCM: base_key is Nk = 32"
+        );
     }
 
     let mut ctr = node_with(

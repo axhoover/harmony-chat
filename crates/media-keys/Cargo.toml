@@ -30,7 +30,7 @@ thiserror.workspace = true
 # `SignatureScheme`. OpenMLS is therefore a TEST-ONLY dependency — the production
 # surface above keeps OpenMLS out of `harmony-media-keys`. `harmony-core-types`
 # supplies `IdentityId` for the test credentials.
-openmls = "=0.8.1"
+openmls = { version = "=0.9.2", features = ["draft-ietf-mls-pq-ciphersuites"] }
 harmony-core-types.workspace = true
 # Test members are real account devices (a root, a log, a device cert).
 harmony-account.workspace = true
