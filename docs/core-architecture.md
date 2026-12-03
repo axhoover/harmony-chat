@@ -1,0 +1,390 @@
+# Core architecture: target design and migration plan
+
+Status: **proposed** (December 2026). This document describes where the core of
+harmony-chat should go so that Discord-class features (many channels, edits, pins,
+threads, roles, typing, rich presence) can be added cheaply on a purely peer-to-peer
+substrate. It does not describe shipped behaviour; [ARCHITECTURE.md](../ARCHITECTURE.md)
+and the other files in this folder do. Notation follows [docs/README.md](README.md).
+
+The project is a refresh with no installed users (decision of 2026-12-02), so this
+design breaks wire and storage compatibility on purpose and deletes the compat layer
+instead of extending it. Security invariants (nonce safety, sender binding, author ==
+MLS sender, bytes never propagate, at most one concurrent commit) are kept unchanged.
+
+---
+
+## 1. What strains today
+
+Measured at `main` = `8f0cc60`:
+
+| Hot spot | Size | Symptom |
+|---|---|---|
+| `engine/src/engine.rs` | 4 858 lines, one `impl Engine` | Membership, sync, chat, presence, profiles, files, calls and the wire codec share one file and one struct. Every feature thread edits it, so parallel work conflicts. |
+| `runner/src/loop_state.rs` | 4 393 lines | One `LoopState` with ~90 methods; `Command` has one variant per feature verb. |
+| `app/src/main.rs` | 7 161 lines | Holds protocol-adjacent folds (`fold_reactions`, `build_feed`, custom-emoji fold, unread) next to view code. |
+
+**Cost of one new feature.** Adding a logged feature (for example a reaction) touches six
+places in four crates: a `Content` variant (`core-types`), an `encode_chat_body` /
+`decode_framed_content` arm and a `send_*` method (`engine`), a `Command` variant and a
+`RunnerHandle` method (`runner`), and a fold plus view (`app`). Adding an ephemeral feature
+(presence, version, status, screen-share, typing) adds an `AppPayload` variant, a
+`KIND_*` constant, a `send_*` and an `apply_*` method, an `EngineEvent` variant and a
+runner timer.
+
+**Two wire paths.** Chat content rides either the legacy `KIND_CHAT` body
+(`postcard(Message)`) or the framed `KIND_CHAT_EXT` body (`WireMessage`), chosen per
+`Content` variant, plus a read-only `APP_PAYLOAD_V1` decoder. With no deployed peers,
+the dual path is pure cost.
+
+**Ephemeral beats are expensive.** Each presence, version, status or screen-share beat is
+an MLS application message: `encrypt_app` advances the sender's ratchet and
+`persist_group` rewrites the whole serialized group state to redb
+(`engine.rs`, `send_presence`). A member therefore pays one ratchet step and one group-state
+write per beat, per channel, and receivers burn a ratchet generation too. Typing
+indicators (in flight in another thread) multiply this.
+
+**The read model is rebuilt in the GUI.** Reactions, custom emoji, unread counts and the
+feed are folded in `app` from the full message list. That logic cannot be tested without
+the GUI crate, cannot be reused by a headless client or bot, and is recomputed rather
+than updated incrementally.
+
+---
+
+## 2. Target layering
+
+```
+  app (Dioxus)            renders views; holds only UI state
+    │  ViewEvent / queries
+  runner                  async shell: services, timers, carriers; owns Engine + Model
+    │            │
+  engine        model     engine: sans-io protocol kernel (MLS, commits, sync, codec)
+    │            │        model:  pure folds from the op log to read models (NEW crate)
+    ├── crypto, relay, store, ordering, media-keys, ...
+  core-types              ops, signals, records, ids (wire vocabulary)
+```
+
+Three rules define the layers:
+
+1. **`engine` knows the protocol, not the features.** It encrypts, orders, persists,
+   replicates and authenticates *ops* and *signals* generically. It validates an op only
+   where validation is needed for safety (size cap, author == MLS sender, content address).
+   It has no per-feature `send_*` method for logged features.
+2. **`model` knows the features, not the protocol.** It is a pure crate
+   (`harmony-model`, depends only on `core-types`) that folds ops into per-channel read
+   models and emits deltas. Every feature's semantics (what an edit means, who may delete,
+   how reactions count) lives here, with deterministic unit tests.
+3. **`runner` wires, `app` draws.** The runner owns one `Engine` and one `Model`, feeds every
+   applied op to the model, and forwards model deltas to the app. The app keeps only UI
+   state (selection, drafts, scroll, open popovers).
+
+---
+
+## 3. Wire model: ops, records, signals, control
+
+Every frame on a channel's gossip topic is one of four classes. Today they are mixed in
+one `AppPayload` enum; the target separates them because they have different delivery,
+storage and crypto needs.
+
+| Class | Examples | Encrypted by | Logged | Store-and-forward | Ordered |
+|---|---|---|---|---|---|
+| **Control** | MLS commits, proposals, catch-up request/batch | MLS handshake / relay framing | group state | yes (commits) | epoch chain |
+| **Op** | post, edit, delete, react, emoji def, call join/leave, pin | MLS application message | yes | yes | Lamport + id |
+| **Record** | signed `ProfileRecord` | MLS application message | cache (LWW) | no | LWW by record version |
+| **Signal** | member state (presence, status, protocol version, screen-share), typing | signal lane (§5) | never | never | LWW by `sent_ms` per sender |
+
+### 3.1 The op envelope
+
+All logged content becomes one type. It replaces `Message`, `Content`, `WireMessage`,
+`KIND_CHAT` and `KIND_CHAT_EXT`.
+
+```rust
+/// core-types. One logged, content-addressed, replicated operation.
+pub struct Op {
+    pub id: OpId,                    // H(domain ‖ header ‖ kind ‖ body), see below
+    pub channel: ChannelId,
+    pub author: IdentityId,          // MUST equal the authenticated MLS sender
+    pub lamport: u64,
+    pub wall_ms: u64,                // display only, never used for ordering
+    pub lifetime_ms: Option<u64>,    // auto-delete window; not part of the id
+    pub kind: OpKind,                // u16, append-only registry
+    pub body: Vec<u8>,               // postcard of the kind's body type
+}
+```
+
+`OpId = H("harmony-op:v1" ‖ len(channel) ‖ channel ‖ author ‖ lamport_le ‖ kind_le ‖ body)`.
+The receiver recomputes `OpId` from the decoded fields and drops a mismatch, so the id is
+self-certifying (today the framed path trusts the header's id). Keeping `body` as opaque
+bytes inside the envelope means a peer that does not know `kind` still stores, orders,
+replicates and expires the op, and the model renders an "unsupported" placeholder for it;
+this is the only forward-compat mechanism we keep, because it is free.
+
+Initial kind registry. The key consolidation is that one `Post` replaces `Text`,
+`Mention`, `Reply` and `File`, since a Discord message is text plus optional mentions,
+reply target and attachments.
+
+| `OpKind` | Body | Fold rule (in `model`) |
+|---|---|---|
+| 0 `Post` | `{ text, mentions: Vec<IdentityId>, reply_to: Option<OpId>, attachments: Vec<FileRef> }` | Inserted at `(lamport, id)`. |
+| 1 `Edit` | `{ target: OpId, text, mentions }` | Applies only if `author == target.author`; the edit with max `(lamport, id)` wins. |
+| 2 `Delete` | `{ target: OpId }` | Applies only if `author == target.author` (moderators later, §8). Tombstone dominates every edit and reaction of the target. The engine also erases the target's bytes from the log. |
+| 3 `React` | `{ target: OpId, emoji: EmojiRef, add: bool }` | Key `(target, emoji, author)`; max `(lamport, id)` per key wins. |
+| 4 `EmojiDef` | `{ name, image: FileRef, add: bool }` | Name owned by the `Add` with min `(lamport, id)`; only the owner's `Remove` frees it. |
+| 5 `Call` | `{ join: bool }` | Feed line only. |
+| 6.. | reserved: `Pin`, `ThreadOpen`, `ChannelMeta`, `Role`, ... | |
+
+**Fold rules are functions of the op set, not of arrival order.** Every rule above picks a
+winner by min or max over `(lamport, id)`, which is a total order. A model built from any
+permutation of the same ops is therefore identical, so catch-up batches, live frames and
+restarts can apply ops in whatever order they arrive and incremental application is
+correct. This is a hard requirement for every future op kind and is checked by a
+permutation property test in `model`.
+
+The app-frame plaintext becomes `[FRAME_V3] ‖ postcard(AppFrame)` with
+`enum AppFrame { Op(Op), Record(ProfileRecord) }`. `APP_PAYLOAD_V1`, `APP_PAYLOAD_V2`,
+`AppEnvelope`, `WireMessage`, `KIND_*`, `CONTENT_KIND_*` and `Content::Unknown` are
+deleted. `MAX_MESSAGE_CONTENT_BYTES` becomes a cap on `body` per kind; the gossip frame cap
+is 256 KiB after the post-quantum change, so the 3 KiB text cap can be revisited (§9).
+
+### 3.2 Engine surface
+
+The per-feature methods (`send_text`, `send_text_with_lifetime`, `send_mention`,
+`send_reaction`, `send_custom_emoji`, `send_reply`, `send_call_event`, and the in-flight
+`send_edit` / `send_delete`) collapse to:
+
+```rust
+impl<S> Engine<S> {
+    pub fn send_op(&mut self, channel: &ChannelId, kind: OpKind, body: Vec<u8>,
+                   lifetime_ms: Option<u64>, now_ms: u64) -> Result<EngineStep, EngineError>;
+    pub fn send_signal(&mut self, channel: &ChannelId, signal: Signal, now_ms: u64)
+                   -> Result<EngineStep, EngineError>;
+}
+```
+
+Typed helpers (`Post::new(...).into_op_body()`) live in `core-types` so callers never
+hand-encode postcard. Engine-side checks that a feature still needs (for example
+`validate_custom_emoji` before sending) move to a per-kind `validate(kind, body)` table in
+`core-types`, run by the engine on send and by the model on receive.
+
+`EngineEvent::MessageReceived(Message)` / `MessageSent` / `MessageDeleted` become
+`OpApplied { op, origin: Local | Remote }`, `OpSendState { id, state }` and `OpErased { id }`.
+
+---
+
+## 4. State model: the `harmony-model` crate
+
+```rust
+pub struct Model { channels: HashMap<ChannelId, ChannelModel>, members: MemberDirectory }
+
+impl Model {
+    pub fn apply_op(&mut self, op: &Op) -> Vec<Delta>;         // idempotent per OpId
+    pub fn erase(&mut self, channel: &ChannelId, id: &OpId) -> Vec<Delta>;
+    pub fn apply_signal(&mut self, ch: &ChannelId, from: &IdentityId, s: &Signal) -> Vec<Delta>;
+    pub fn window(&self, ch: &ChannelId, before: Option<Cursor>, n: usize) -> Vec<PostView>;
+}
+```
+
+`ChannelModel` holds the posts index ordered by `(lamport, id)`, the per-target revision,
+tombstone and reaction state, the channel emoji set, the unread watermark and the per-member
+signal state. `Delta` is a small enum (`PostInserted`, `PostChanged`, `PostRemoved`,
+`EmojiSetChanged`, `MemberChanged`, `UnreadChanged`) that the runner forwards to the app.
+
+What moves in: `fold_reactions`, `custom_emoji::fold_custom_emoji`,
+`helpers::unread_after`, the revision fold (`revisions.rs`, being added by the app-polish
+thread), the online/offline transition logic behind "X went offline", and the data half
+of `build_feed` (grouping, reply previews). The app keeps the visual half.
+
+**Lazy loading.** The model does not need the whole log in memory. It loads a window of
+posts plus every op that targets a post in that window, using a store index
+(§6, `targets`). Scrolling up asks for the previous window.
+
+---
+
+## 5. Signal lane: ephemeral state without the MLS ratchet
+
+Signals are member-state broadcasts that must be confidential to the channel and
+authentic to the sender, but need neither per-message forward secrecy nor durable state.
+They move off the MLS application ratchet onto a stateless lane keyed from the epoch.
+
+**Key.** Per epoch `E`, `k_sig[E] = MLS-Exporter("harmony signal v1", channel, 32)`.
+Derived alongside the SFrame base key in the existing epoch-transition hook. The label is
+distinct from SFrame's, so the keys are independent.
+
+**Frame.**
+
+```
+SignalFrame = E ‖ leaf ‖ n ‖ AEAD_{k_sig[E]}( postcard(SignedSignal) ; aad = "harmony-signal" ‖ channel ‖ E ‖ leaf )
+SignedSignal = { body: Signal, sent_ms, sig = Sig_{sk_id}("harmony-signal-sig:v1" ‖ channel ‖ E ‖ postcard(body) ‖ sent_ms) }
+```
+
+AEAD is XChaCha20-Poly1305 with a fresh random 192-bit nonce `n`, so the lane holds no
+counter and needs no persistence (the chance of any nonce collision after 2^48 frames
+under one key is below 2^-96). The receiver maps `leaf` to its `IdentityId` through the MLS
+roster at epoch `E` and verifies `sig` under that identity, so a member cannot forge
+another member's state (a group-shared key alone would allow that). Stale or replayed
+signals are rejected by the per-sender `sent_ms` LWW guard that presence already uses;
+cross-epoch replay fails because `k_sig[E]` differs per epoch.
+
+**Body.**
+
+```rust
+pub enum Signal {
+    State(MemberState),          // replaces Presence, Version, Status, ScreenShare beats
+    Typing { active: bool },     // replaces the in-flight KIND_TYPING beat
+}
+pub struct MemberState {
+    pub online: bool, pub availability: PresenceState, pub custom: Option<String>,
+    pub sharing_screen: bool, pub protocol: u32,
+}
+```
+
+One `MemberState` beat replaces up to four separate MLS messages. It is sent on change
+and on the existing heartbeat cadence.
+
+**Cost, per beat.** Today: one MLS encrypt (sender ratchet step), one full group-state
+serialization and redb write at the sender, and one ratchet step at every receiver. After:
+one Ed25519 signature and one XChaCha20-Poly1305 encryption at the sender, one verify and
+one decrypt at each receiver, and no disk write anywhere.
+
+**Trade-offs, stated.** Signals have per-epoch, not per-message, forward secrecy: a member
+who later leaks `k_sig[E]` exposes that epoch's presence and typing traffic. Signatures are
+Ed25519, consistent with the identity scheme until DEFERRED #107 (ML-DSA) lands; the
+encryption is 256-bit symmetric, so harvest-now-decrypt-later is not a concern. The relay
+gets a separate `RelayMsg::Signal` frame type, which store-and-forward never buffers.
+
+This is the only change in this plan that adds cryptographic construction. It needs the
+same scrutiny as the attestation protocol (DEFERRED #1) and is listed for the trust-model
+document.
+
+---
+
+## 6. Storage
+
+* **Schema version.** One `meta` table holds `SCHEMA_VERSION`. On mismatch the store
+  refuses to open with a typed error and the app offers to wipe the data directory. No
+  migrations and no backfills (the legacy `Message` decode path and the expiry-index
+  backfill marker are deleted).
+* **Tables.** `ops: (channel, lamport, id) → Op`, `op_by_id: id → (channel, lamport)`,
+  `targets: (channel, target_id, id) → ()` for edits, deletes and reactions, and the existing
+  `expiry_index`. Every op-removal path removes the row from all four in one transaction
+  (the same rule CLAUDE.md states for `expiry_index`).
+* **Unchanged.** Group state with its pending-commit record, relay marks, topic keys, media
+  counters, peers and profiles keep their current tables and `WriteBatch` semantics (one
+  fsync per entry point).
+* **Signals are never stored.** This removes the per-beat group-state write.
+
+---
+
+## 7. Engine, effects and runner structure
+
+### 7.1 Engine modules
+
+`engine.rs` is split by concern into `impl Engine` blocks in separate files. The struct
+and invariants do not change.
+
+| Module | Owns |
+|---|---|
+| `engine/mod.rs` | `Engine` struct, construction, revival, write batching, accessors |
+| `lifecycle.rs` | create, join from Welcome, leave, KeyPackage publish |
+| `commit.rs` | add/remove/self-update, settle windows, finalize, resolver glue, pending-commit persistence |
+| `inbound.rs` | `handle_inbound`, `process_live`, behind detection |
+| `sync.rs` | catch-up serve/apply, deferred sends and flush |
+| `ops.rs` | `send_op`, op validation, receive path, erase and expiry sweep |
+| `signals.rs` | signal lane send/receive, member-state LWW |
+| `profile.rs`, `files.rs` | records, avatar and file effects |
+| `call.rs` | call keys, media lane, SFrame counter reserve |
+| `codec.rs` | `AppFrame` and `SignalFrame` encode/decode |
+
+### 7.2 Effects
+
+`EngineStep` grows one lane per feature (`outbound`, `key_exchange`, `profile_io`,
+`file_io`, `media`). It becomes `events` plus one ordered `effects: Vec<Effect>`, where
+`Effect` names the carrier: `Broadcast`, `Direct` (key exchange, catch-up),
+`BlobFetch`, `BlobServe`, `Media`. A new feature that needs a carrier adds an `Effect`
+variant only if it needs a new carrier, which is rare.
+
+### 7.3 Runner services and event streams
+
+`LoopState` is split into services, each a struct with its own state and an
+`on_command` / `on_tick` / `on_event`, owned by a thin loop: `membership` (create, join,
+invites, key exchange), `sync` (catch-up scheduling, reconnect), `signals` (heartbeat,
+typing throttle), `profiles`, `files`, `call` (voice, mixer, VAD, ping) and `screen`.
+`Command` and `RunnerHandle` are grouped the same way, and the logged-feature verbs reduce
+to `RunnerHandle::send_op`.
+
+The single `mpsc<EngineEvent>` to the app splits in two:
+
+* **State stream** (lossless, bounded): model `Delta`s, channel and membership events,
+  sync state, errors.
+* **Media stream** (lossy, newest-wins per sender): `ScreenFrame`, `SpeakingChanged`,
+  `PeerRtt`. A slow GUI then drops stale video segments instead of delaying chat.
+
+---
+
+## 8. Spaces (pending decision)
+
+Discord groups channels into servers with shared membership and roles. Today a channel is
+an MLS group with its own gossip topic, topic key and catch-up stream, so joining a server
+of `n` channels would cost `n` KeyPackages, `n` add-commits and `n` Welcomes from an online
+inviter, and post-quantum commits are 5 to 85 KB each.
+
+The option this document recommends is **Space = one MLS group**: one group, one topic,
+one catch-up stream and one key schedule per space; a channel becomes a `channel_id`
+field of each op inside the space (the `Op.channel` field above already carries it).
+Channels are created by a `ChannelMeta` op, so they cost nothing in MLS. Roles that
+gate membership (who may add, remove or change roles) live in an application-defined MLS
+group-context extension (RFC 9420 §12.1.7, `GroupContextExtensions` proposal), so they are
+fixed per epoch and every member agrees on them exactly as it agrees on the roster; the
+engine refuses to apply a commit whose committer lacks the needed role in the current
+epoch's extension. Roles that only gate ops (who may pin or delete others' posts) are
+checked by the `model` fold against that same extension. A private channel later becomes a separate MLS
+group scoped to the space. The cost is that every member receives all traffic of the space,
+which is fine at the group sizes MLS targets here (DEFERRED #108 notes the ~200-member
+commit-size limit).
+
+The alternatives are to keep one group per channel with a client-side folder, or to defer.
+The choice is Alex's; sections 3 to 7 are written to be neutral to it.
+
+---
+
+## 9. Adding a feature after this lands
+
+A new logged feature (example: pins):
+
+1. `core-types`: add `OpKind::Pin = n`, a `PinBody`, and its validator entry.
+2. `model`: add the fold (set-based rule) and its permutation test, plus a `Delta`.
+3. `app`: render it and call `send_op`.
+
+No change in `engine`, `runner`, `store`, `relay` or the wire codec. A new ephemeral feature
+adds a `Signal` variant, a model handler and a view. A new carrier (rare) adds an `Effect`
+variant and a runner service.
+
+---
+
+## 10. Migration plan
+
+Each step is one PR, sequenced after the in-flight post-quantum and app-polish PRs so that
+no two threads rewrite the same file at once.
+
+| PR | Contents | Behaviour change |
+|---|---|---|
+| A | This document. | none |
+| B | **Engine modules + op wire.** Commit 1: mechanical split of `engine.rs` (§7.1). Commit 2: `Op`/`AppFrame` codec, `send_op`, op validation table, store schema with `targets` and the version gate; delete V1/V2 envelope, dual chat path, `Content::Unknown`, legacy decode, backfills; fold `Edit`/`Delete` from the app-polish PR into op kinds. Bumps `PROTOCOL_VERSION`. | wire + storage break (allowed) |
+| C | **Signal lane.** `k_sig` derivation, `SignalFrame`, `RelayMsg::Signal`, merged `MemberState`, typing on the lane; delete the four beat kinds. | wire break |
+| D | **Model + runner services.** New `harmony-model` crate with the folds moved out of `app`; `Effect` lanes; runner services; split state/media event streams. | none visible |
+| E | **Spaces**, if chosen (§8). | wire + storage break |
+
+After E, the planned features land as op kinds: pins, threads, channel categories,
+roles and moderation, and the offline key-package directory (DEFERRED #8).
+
+Each PR keeps `cargo xtask ci` green and adds tests with every behaviour change, per
+CLAUDE.md. CLAUDE.md's rules about frozen `Content` indices, the dual chat path and the
+version beat are rewritten in PR B to describe the op registry instead.
+
+## 11. Open questions
+
+1. Spaces (§8): Alex's decision.
+2. Whether signal-lane per-epoch forward secrecy (§5) is acceptable for typing and
+   presence. The recommendation is yes; message content keeps MLS per-message secrecy.
+3. Whether to raise the 3 KiB inline text cap now that gossip frames carry 256 KiB.
+   Raising it to, for example, 16 KiB would remove most `message.txt` fallbacks; catch-up
+   byte budgets already bound batch sizes.
