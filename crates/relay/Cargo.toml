@@ -27,8 +27,8 @@ thiserror.workspace = true
 # touches OpenMLS. Pinned EXACT to match harmony-crypto. `tempfile` backs the
 # restart test that proves persisted catch-up marks survive a store reopen.
 [dev-dependencies]
-openmls = "=0.8.1"
-openmls_basic_credential = "=0.5.0"
+openmls = { version = "=0.9.2", features = ["draft-ietf-mls-pq-ciphersuites"] }
+openmls_basic_credential = "=0.6.0"
 tempfile = "3.27.0"
 
 [lints]
