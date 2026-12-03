@@ -294,6 +294,9 @@ pub struct Settings {
     /// Screen-share capture/encode frame rate (`30` or `60`). Pairs with
     /// [`Self::screen_max_height`] in the runner's [`harmony_runner::ScreenQuality`].
     pub screen_fps: u32,
+    /// Let channel members see when we are typing (sends the ephemeral typing beat).
+    /// A LOCAL preference; when off we send no beats but still see others typing.
+    pub show_typing: bool,
 }
 
 impl Default for Settings {
@@ -316,6 +319,7 @@ impl Default for Settings {
             last_read: BTreeMap::new(),
             screen_max_height: DEFAULT_SCREEN_HEIGHT,
             screen_fps: DEFAULT_SCREEN_FPS,
+            show_typing: true,
         }
     }
 }
@@ -430,6 +434,7 @@ mod tests {
             last_read: BTreeMap::from([("general".to_string(), 42), ("random".to_string(), 7)]),
             screen_max_height: 720,
             screen_fps: 60,
+            show_typing: false,
         };
         save(&path, &original).expect("save");
         assert_eq!(load(&path), original);
