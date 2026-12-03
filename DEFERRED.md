@@ -35,20 +35,25 @@ rather than renumbered. Shipped-feature design rationale lives in
    Two subgroups that each build several commits during a real partition won't reconcile — only single
    concurrent commits converge. The unifying gap is that a peer cannot detect it is on a DIVERGENT branch
    that shares the same epoch NUMBER as the canonical one: catch-up keys off the epoch number, so a
-   wrong-branch-same-number peer never triggers it and silently drops the canonical traffic. Three
-   residuals all reduce to this one missing primitive (fork detection — comparing a predecessor /
+   wrong-branch-same-number peer never triggers it and silently drops the canonical traffic. Two
+   residuals reduce to this one missing primitive (fork detection — comparing a predecessor /
    confirmed-transcript / ratchet-tree hash, not just the number):
      - **(a)** the original multi-commit partition (two subgroups, several commits each);
      - **(b) HIGH-1 window residual** — a passive peer whose `passive_settle_window_ms` closes BEFORE the
        min-hash winner arrives applies the loser (reachable by ordinary latency, not just suppression);
        see `EngineConfig::passive_settle_window_ms` and `Engine::resolve_passive_settle`;
-     - **(c) restarted-committer divergence** — after `Engine::new` discards an orphaned pending commit
-       (the MEDIUM-1 un-wedge), a peer at clean E whose own commit was already applied by the network
-       (now at E+1) can issue + finalize a NEW commit at E → a divergent E+1′ if it commits BEFORE any
-       E+1 frame arrives (right after revive `witnessed_epoch` is empty, so `is_behind` is false). A
-       partial mitigation short of full fork detection: gate the commit entry points on `is_behind` and/or
-       proactively pull catch-up on revive for a channel whose orphan was discarded.
-   Until fork detection lands, all three are accepted, documented boundaries (single concurrent commits
+     - **(c) DONE — restarted-committer divergence.** A commit staged before a restart used to be
+       discarded on revive (the MEDIUM-1 un-wedge), so a peer whose commit the network had already
+       applied could mint a different E+1′ — and could never process its own commit when catch-up replayed
+       it (OpenMLS refuses a member's own commit; that error aborted the batch). Now the engine saves a
+       `PendingCommitRecord` (commit bytes, intent, Welcome + its host route) in the SAME store transaction
+       as the group-state blob that holds the commit staged, and `Engine::new` RESUMES it: the first
+       `tick` re-broadcasts it and restarts its settle window (as if we had been offline), and our own
+       commit replayed back by catch-up finalizes it (`CryptoError::OwnCommit` → `OwnCommitConfirmed`).
+       Residual: a blob with a staged commit but no readable record (a corrupt store) is still discarded,
+       with the old fork risk; and a resumed commit that meets a competitor resolves by the usual hash
+       tie-break, so a competitor the network finalized while we were down is the (b)/late-arrival case.
+   Until fork detection lands, (a) and (b) are accepted, documented boundaries (single concurrent commits
    under honest, timely delivery DO converge).
 7. **DONE (A3, blob-ify)** — Gossip's ~4 KiB frame cap. A chat message whose framed bytes would
    exceed the cap can't be broadcast live, so an over-cap message now rides the SAME proven

@@ -213,17 +213,43 @@ struct MemberStatus {
 }
 
 /// A locally-issued, staged-but-unmerged commit awaiting finalization.
+///
+/// DURABLE (DEFERRED.md #6c): every save of the channel's group state also saves
+/// this record ([`PendingCommitRecord`], same store transaction), so a restart that
+/// revives a blob with a staged commit also revives what it was for and RESUMES it
+/// (see [`Engine::new`]) instead of discarding it — discarding risked a fork when
+/// the network had already applied it, and left us unable to ever process our own
+/// commit when catch-up replayed it back.
 struct PendingCommit {
     /// The exact wire bytes of our staged commit (used as our entry in the
     /// resolver's contested set, and buffered into the relay once finalized).
     commit_bytes: Vec<u8>,
     /// What the commit was for, so a loser can re-originate.
     intent: CommitIntent,
-    /// `now_ms` at which we issued it (settle-window anchor).
+    /// `now_ms` at which we issued it (settle-window anchor). For a commit revived
+    /// at restart this is re-anchored by the first [`Engine::tick`] (see
+    /// [`Self::revived`]).
     issued_at_ms: u64,
     /// The Welcome to release once an `AddMember` commit is finalized; `None` for
     /// remove / self-update.
     welcome: Option<Vec<u8>>,
+    /// The host's opaque route for `welcome` (see [`Engine::add_member_routed`]).
+    welcome_route: Option<PeerHint>,
+    /// Revived from disk at restart and not yet re-armed: the first
+    /// [`Engine::tick`] restarts its settle window from that tick's `now_ms` (the
+    /// old anchor is from a previous run, and while we were down we could not hear
+    /// a competitor) and re-broadcasts it, exactly as if we had been offline.
+    revived: bool,
+}
+
+/// The on-disk form of a [`PendingCommit`]: what the commit was for, saved with the
+/// group-state blob that holds it staged. Opaque to the store.
+#[derive(Serialize, Deserialize)]
+struct PendingCommitRecord {
+    commit_bytes: Vec<u8>,
+    intent: CommitIntent,
+    welcome: Option<Vec<u8>>,
+    welcome_route: Option<PeerHint>,
 }
 
 /// A PASSIVE peer's buffer of same-epoch FOREIGN commits, collected over the
@@ -539,29 +565,42 @@ where
         for channel in store.list_channels()? {
             let blob = store.load_state(&channel)?;
             let mut group = ChannelGroup::load_state(&channel, &blob)?;
-            // Orphan-reconciliation invariant (MEDIUM-1): on revive the engine holds
-            // NO `PendingCommit` record — it is in-memory only (commit bytes / intent /
-            // welcome), lost on restart. So a crypto pending commit that survived into
-            // the persisted group blob (staged via self_update/add/remove, then the app
-            // closed/crashed inside the settle window before merge/discard) is ALWAYS
-            // orphaned: staged but never finalized locally, with no engine record to
-            // ever finalize it. Discard it to roll `group` back to its clean base epoch
-            // E — leaving it would WEDGE the channel (OpenMLS refuses a second pending
-            // commit, so every future add/remove/self_update fails and nothing finalizes
-            // the orphan). Rollback ≠ intent (the resolver's documented rule): the user
-            // re-issues. Heal-via-catch-up (USUALLY, not always): if the orphaned commit
-            // HAD been broadcast and a peer applied it, that peer is at E+1, and our next
-            // inbound frame at E+1 trips the Behind/catch-up path, which re-delivers the
-            // canonical commit so we converge. RESIDUAL (DEFERRED.md #6): if we issue +
-            // finalize a NEW commit at clean E BEFORE any E+1 frame arrives (right after
-            // revive `witnessed_epoch` is empty, so `is_behind` is false), we reach a
-            // divergent E+1′ with the SAME epoch number as the network's E+1 — which
-            // catch-up cannot detect (it keys off the epoch NUMBER). That is the same
-            // same-epoch-fork class as the HIGH-1 window residual; fully closing it needs
-            // fork detection (predecessor / transcript / tree-hash), the deferred #6 work.
-            // Un-wedging is still strictly better than the permanent wedge it replaces.
+            // Staged-commit revival (DEFERRED.md #6c). A commit we staged (via
+            // add/remove/self_update) is saved with the group state, together with
+            // its PendingCommitRecord, the moment it is staged; so a blob that comes
+            // back with a staged commit normally comes back with its record too, and
+            // we RESUME it: the first `tick` restarts its settle window and
+            // re-broadcasts it, and from there it finalizes, wins, or loses exactly
+            // as if we had merely been offline. Resuming (rather than discarding, as
+            // before) matters when the network had already APPLIED the commit: our
+            // E+1 is then the network's E+1 — catch-up replaying our own commit back
+            // finalizes it ([`LiveAction::OwnCommitConfirmed`]) — whereas a discard
+            // left us unable to process our own commit ever again and free to fork
+            // the epoch with a NEW commit at E.
+            //
+            // A staged commit WITHOUT a readable record cannot be resumed (we do not
+            // know its intent or Welcome); that only happens for a corrupt store, as
+            // the record is written in the same transaction as the blob. Discard it
+            // so the channel is not wedged (OpenMLS refuses a second pending commit),
+            // the pre-#6c behaviour, with its fork residual (DEFERRED.md #6).
+            let mut pending = None;
             if group.has_pending_commit() {
-                group.discard_pending_commit()?;
+                let record = store
+                    .load_pending_commit(&channel)?
+                    .and_then(|bytes| postcard::from_bytes::<PendingCommitRecord>(&bytes).ok());
+                match record {
+                    Some(record) => {
+                        pending = Some(PendingCommit {
+                            commit_bytes: record.commit_bytes,
+                            intent: record.intent,
+                            issued_at_ms: 0,
+                            welcome: record.welcome,
+                            welcome_route: record.welcome_route,
+                            revived: true,
+                        });
+                    }
+                    None => group.discard_pending_commit()?,
+                }
             }
             for message in store.history(&channel)? {
                 clock.observe(message.time.logical);
@@ -584,7 +623,7 @@ where
                 channel,
                 ChannelEntry::Active(Box::new(ActiveChannel {
                     group,
-                    pending: None,
+                    pending,
                     foreign_settle: None,
                     call_keys,
                 })),
@@ -1061,7 +1100,7 @@ where
         }
         let group = ChannelGroup::create(channel, &self.signer, &self.me)?;
         let blob = group.save_state()?;
-        self.store.save_state(channel, &blob)?;
+        self.store.save_state(channel, &blob, None)?;
         self.channels.insert(
             channel.clone(),
             ChannelEntry::Active(Box::new(ActiveChannel {
@@ -1131,7 +1170,7 @@ where
         };
         let group = pending.join_from_welcome(welcome)?;
         let blob = group.save_state()?;
-        self.store.save_state(channel, &blob)?;
+        self.store.save_state(channel, &blob, None)?;
         self.channels.insert(
             channel.clone(),
             ChannelEntry::Active(Box::new(ActiveChannel {
@@ -1180,6 +1219,20 @@ where
         key_package: &[u8],
         now_ms: u64,
     ) -> Result<EngineStep, EngineError> {
+        self.add_member_routed(channel, key_package, None, now_ms)
+    }
+
+    /// [`Self::add_member`], carrying the host's opaque `route` for the eventual
+    /// Welcome (where to deliver it). The route is persisted with the pending commit
+    /// and handed back on [`KeyExchange::Welcome::route`], so the Welcome still
+    /// reaches the invitee if we restart before the add finalizes.
+    pub fn add_member_routed(
+        &mut self,
+        channel: &ChannelId,
+        key_package: &[u8],
+        route: Option<PeerHint>,
+        now_ms: u64,
+    ) -> Result<EngineStep, EngineError> {
         let commit = {
             // Direct field access (not a `&mut self` helper) so `self.signer` can
             // be borrowed disjointly from `self.channels`.
@@ -1198,9 +1251,12 @@ where
                 },
                 issued_at_ms: now_ms,
                 welcome: Some(welcome),
+                welcome_route: route,
+                revived: false,
             });
             commit
         };
+        self.persist_staged(channel)?;
         let mut step = broadcast_live(channel, &commit);
         // Our own commit is now pending: the epoch is in flux until it finalizes.
         self.emit_sync_if_changed(channel, &mut step);
@@ -1231,9 +1287,12 @@ where
                 },
                 issued_at_ms: now_ms,
                 welcome: None,
+                welcome_route: None,
+                revived: false,
             });
             commit
         };
+        self.persist_staged(channel)?;
         let mut step = broadcast_live(channel, &commit);
         // Our own commit is now pending: the epoch is in flux until it finalizes.
         self.emit_sync_if_changed(channel, &mut step);
@@ -1261,9 +1320,12 @@ where
                 intent: CommitIntent::SelfUpdate,
                 issued_at_ms: now_ms,
                 welcome: None,
+                welcome_route: None,
+                revived: false,
             });
             commit
         };
+        self.persist_staged(channel)?;
         let mut step = broadcast_live(channel, &commit);
         // Our own commit is now pending: the epoch is in flux until it finalizes.
         self.emit_sync_if_changed(channel, &mut step);
@@ -2482,6 +2544,22 @@ where
     /// The body of [`Self::tick`], run inside its store write batch.
     fn tick_unbatched(&mut self, now_ms: u64) -> Result<EngineStep, EngineError> {
         let mut step = EngineStep::default();
+        // Re-arm commits revived from disk at restart (DEFERRED.md #6c): restart the
+        // settle window from now (we could not hear a competitor while down) and
+        // re-broadcast, so peers still at the base epoch see it; a peer that already
+        // applied it ignores the stale copy. Done once, on the first tick.
+        for (channel, entry) in self.channels.iter_mut() {
+            if let ChannelEntry::Active(a) = entry {
+                if let Some(p) = a.pending.as_mut().filter(|p| p.revived) {
+                    p.revived = false;
+                    p.issued_at_ms = now_ms;
+                    step.outbound.push(Outbound::broadcast(
+                        channel.clone(),
+                        frame_live(&p.commit_bytes),
+                    ));
+                }
+            }
+        }
         let settle = self.config.settle_window_ms;
         let ready: Vec<ChannelId> = self
             .channels
@@ -2883,6 +2961,7 @@ where
                             (Outcome::LocalWon, Some(p)) => LiveAction::Won {
                                 commit_bytes: p.commit_bytes,
                                 welcome: p.welcome,
+                                welcome_route: p.welcome_route,
                             },
                             (Outcome::LocalLost, Some(p)) => LiveAction::Lost {
                                 committer,
@@ -2927,6 +3006,29 @@ where
                              binding violation (possible impersonation)"
                         )));
                         LiveAction::Nothing
+                    }
+                    // Our own commit, replayed back (DEFERRED.md #6c). If CATCH-UP served
+                    // the very commit we hold staged, a peer buffered it, and peers buffer
+                    // a commit only once they APPLIED it (the winner, never a loser or a
+                    // still-settling competitor), so the network has it: finalize.
+                    // Anything else (a live echo proves nothing; or we no longer hold it:
+                    // a corrupt-store discard, a superseded attempt) is a benign skip;
+                    // never abort a catch-up batch over it.
+                    Err(CryptoError::OwnCommit) => {
+                        if matches!(source, FrameSource::CatchUp)
+                            && active
+                                .pending
+                                .as_ref()
+                                .is_some_and(|p| p.commit_bytes == mls)
+                        {
+                            LiveAction::OwnCommitConfirmed
+                        } else {
+                            step.events.push(EngineEvent::Warning(format!(
+                                "skipped our own commit replayed on channel {channel:?}: \
+                                 it is not the commit we hold staged"
+                            )));
+                            LiveAction::Nothing
+                        }
                     }
                     Err(e) => return Err(EngineError::Crypto(e)),
                 },
@@ -3187,6 +3289,7 @@ where
             LiveAction::Won {
                 commit_bytes,
                 welcome,
+                welcome_route,
             } => {
                 // Our own commit won; buffer OUR commit bytes (not the loser's
                 // incoming frame) as the epoch-advancing frame.
@@ -3202,6 +3305,7 @@ where
                     step.key_exchange.push(KeyExchange::Welcome {
                         channel: channel.clone(),
                         bytes,
+                        route: welcome_route,
                     });
                 }
                 // Our add finalized: re-announce so the new member learns us
@@ -3209,6 +3313,12 @@ where
                 self.maybe_announce(channel, now_ms, step)?;
                 // The epoch advanced: flush any sends held back while pending.
                 self.flush_pending_sends(channel, now_ms, step)?;
+            }
+            LiveAction::OwnCommitConfirmed => {
+                // The network applied the commit we staged before a restart (a peer
+                // buffered it and replayed it to us): it is canonical, so finalize it
+                // now rather than waiting out the settle window.
+                self.finalize_pending(channel, now_ms, step)?;
             }
             LiveAction::Lost { committer, intent } => {
                 // `mls` IS the winning foreign commit (crypto returns the inbound
@@ -3375,7 +3485,7 @@ where
         now_ms: u64,
         step: &mut EngineStep,
     ) -> Result<(), EngineError> {
-        let (commit_bytes, welcome) = {
+        let (commit_bytes, welcome, welcome_route) = {
             let active = match self.channels.get_mut(channel) {
                 Some(ChannelEntry::Active(a)) => a,
                 _ => return Err(EngineError::NotJoined(channel.clone())),
@@ -3385,7 +3495,7 @@ where
                 None => return Ok(()),
             };
             active.group.merge_pending()?;
-            (pending.commit_bytes, pending.welcome)
+            (pending.commit_bytes, pending.welcome, pending.welcome_route)
         };
         self.relay
             .observe(channel, &self.me, now_ms, FrameKind::Commit, commit_bytes);
@@ -3399,6 +3509,7 @@ where
             step.key_exchange.push(KeyExchange::Welcome {
                 channel: channel.clone(),
                 bytes,
+                route: welcome_route,
             });
         }
         // An uncontested add just finalized: re-announce so the new member learns
@@ -3432,18 +3543,51 @@ where
         }
     }
 
-    /// Snapshot a channel's MLS group state and persist it durably.
+    /// Snapshot a channel's MLS group state and persist it durably, together with
+    /// the record of any commit staged in it ([`PendingCommitRecord`]; one store
+    /// transaction, so the two never disagree on disk — DEFERRED.md #6c).
     fn persist_group(&mut self, channel: &ChannelId) -> Result<(), EngineError> {
-        let blob = match self.channels.get(channel) {
-            Some(ChannelEntry::Active(a)) => a.group.save_state()?,
+        let (blob, record) = match self.channels.get(channel) {
+            Some(ChannelEntry::Active(a)) => {
+                let record = match &a.pending {
+                    Some(p) => Some(postcard_body(&PendingCommitRecord {
+                        commit_bytes: p.commit_bytes.clone(),
+                        intent: p.intent.clone(),
+                        welcome: p.welcome.clone(),
+                        welcome_route: p.welcome_route.clone(),
+                    })?),
+                    None => None,
+                };
+                (a.group.save_state()?, record)
+            }
             _ => {
                 return Err(EngineError::Inconsistent(
                     "persist_group called for a non-active channel",
                 ))
             }
         };
-        self.store.save_state(channel, &blob)?;
+        self.store.save_state(channel, &blob, record.as_deref())?;
         Ok(())
+    }
+
+    /// Persist a commit we JUST staged (add/remove/self_update) before its bytes
+    /// leave as an outbound step, so a crash at any later point revives it with its
+    /// record and resumes it (DEFERRED.md #6c). If the write fails the staging is
+    /// rolled back (nothing was broadcast yet) and the error returned, leaving the
+    /// channel as it was before the call.
+    fn persist_staged(&mut self, channel: &ChannelId) -> Result<(), EngineError> {
+        let Err(e) = self.persist_group(channel) else {
+            return Ok(());
+        };
+        if let Some(ChannelEntry::Active(a)) = self.channels.get_mut(channel) {
+            a.pending = None;
+            if a.group.discard_pending_commit().is_err() {
+                return Err(EngineError::Inconsistent(
+                    "a staged commit could not be persisted, nor rolled back",
+                ));
+            }
+        }
+        Err(e)
     }
 
     /// Verify and (last-writer-wins) accept an inbound [`ProfileRecord`] decoded
@@ -3827,7 +3971,11 @@ enum LiveAction {
     Won {
         commit_bytes: Vec<u8>,
         welcome: Option<Vec<u8>>,
+        welcome_route: Option<PeerHint>,
     },
+    /// Catch-up replayed back OUR OWN commit — byte-identical to the one we hold
+    /// staged. A peer buffered it, i.e. applied it: finalize it now (DEFERRED.md #6c).
+    OwnCommitConfirmed,
     Lost {
         committer: IdentityId,
         intent: CommitIntent,
