@@ -73,10 +73,12 @@ rather than renumbered. Shipped-feature design rationale lives in
    there's no offline "leave a key package for later" store.
 9. **Runner is network-tested only.** Its correctness rests on loopback integration tests, not a
    deterministic suite (correct for an I/O shell, but thinner coverage than the core).
-10. **Keystore unlock is password-only in practice.** The platform-passkey path
-    (`PlatformPrfEvaluator`) is still stubbed — "passkey login" isn't real yet.
-11. **No key rotation / device management / account recovery.** Lose the keystore, lose the
-    identity.
+10. **Passkey unlock is still a stub (password and OS-keychain "stay signed in" are real).** The
+    platform-passkey path (`PlatformPrfEvaluator`) returns `UnsupportedFactor`. A synced passkey needs
+    an associated domain and a signed build, so it waits for packaging (docs/identity.md §6.4). In
+    identity v2 a passkey would only unlock the local keystore; linking carries an account to a new device.
+11. **DONE (identity v2, docs/identity.md)** — accounts with per-device keys and MLS leaves, device
+    linking and revocation, a recovery phrase with KERI-style pre-rotation. Residual limits: #109–#112.
 
 ## GUI (`harmony-app`)
 
@@ -242,9 +244,9 @@ classify as chat for unread + mentions and can themselves be reacted to.
 21. **Confidential / encrypted avatars for private channels.** v1 avatars are integrity-only and
     public-by-reach. A private channel wants the bytes (and maybe the record) encrypted to the
     membership — rides the same work as items 2/12.
-22. **Re-signing profiles on key rotation.** A `ProfileRecord` is signed by (and its `identity`
-    IS) the long-term key; there's no rotation story (item 11), so no story for re-signing under a
-    new key. Decide alongside rotation.
+22. **DONE (identity v2)** — a `ProfileRecord` is signed by one of the account's DEVICES and verified
+    against the account record (carried with an out-of-band pull as `ProfileAnswer`), so rotation and
+    revocation need no re-signing: a record signed by a now-invalid device simply stops verifying.
 23. **Abuse / rate-limiting beyond the field caps.** No rate-limiting of profile pulls or blob
     fetches, no quota on distinct cached avatars, no backpressure on `set_profile` spam. Costs only
     local resources today; revisit under adversarial load.
@@ -849,44 +851,17 @@ classify as chat for unread + mentions and can themselves be reacted to.
 
 ## Identity / login (passkey, stay-logged-in, multi-device)
 
-98. **Stay-logged-in (skip the password on relaunch) — DEFERRED (chose to wait for the passkey work #99,
-    which gives a better unlock story; revisit then).** The keystore wraps ONE random
-    DEK (which encrypts the long-term identity key) with swappable UNLOCK FACTORS — Argon2id over a password
-    OR HKDF over a passkey PRF — keeping `IdentityId` stable across factors (`crates/identity/src/secret.rs`,
-    `format.rs`). "Stay logged in" persists the unlock so a relaunch needs no password. SECURITY TRADEOFF:
-    any persisted unlock weakens at-rest protection (the password's whole job is to encrypt the keystore at
-    rest); so it must be OPT-IN and the persisted secret must be protected. LEADING design (a fork to settle):
-    add a third "device" factor whose KEK is a random secret stored in the OS SECURE STORE (macOS Keychain /
-    Windows Credential Manager / Linux Secret Service, via the `keyring` crate) — on launch, if the secret is
-    present, unwrap the DEK without a prompt; toggling the setting off removes the factor + deletes the
-    keychain entry. This REUSES the multi-factor machinery and is the standard mitigation (the secret is
-    OS-login/enclave-protected). Cheaper alternative (no dep): a device-token FILE → effectively plaintext at
-    rest (disk access = full account access) — honest but weak. A `keyring` dep needs a `cargo deny` license
-    check. This is the poor-man's stepping stone toward #99 (a passkey factor wraps the same DEK).
+98. **DONE (identity v2)** — "stay signed in": an opt-in keychain factor whose KEK is a random secret
+    in the OS secret store (`keyring` 4: macOS Keychain, Windows Credential Manager, Linux Secret
+    Service over pure-Rust zbus). The gate checkbox enables it; unchecking it on a password unlock
+    removes it; Settings → Devices → "Sign out and quit" deletes the secret without unlocking
+    (`LockedKeystore::forget_keychain`). Where no secret store exists the app falls back to the
+    password. Trade-off stated in docs/trust-model.md F18.
 
-99. **Shared identity across devices via a synced passkey (THE BIG PROJECT — end-goal articulation).**
-    VISION: ONE identity (the long-term Ed25519 key / `IdentityId`) usable on ALL of a user's devices,
-    unlocked by a PASSKEY that the platform syncs across devices (iCloud Keychain / Google Password Manager /
-    a roaming security key). Build directly on the EXISTING multi-factor keystore (one DEK wrapped by factors;
-    a passkey factor already exists in `format.rs` — only `PlatformPrfEvaluator` is stubbed, #10). LAYERS,
-    roughly in order:
-    1. **Real passkey unlock (single device)** — implement `PlatformPrfEvaluator` (#10): a passkey PRF
-       assertion → KEK → unwrap the DEK. Replaces "passkey login isn't real yet."
-    2. **Passkey as the cross-device identity carrier** — the SAME synced passkey evaluates the SAME PRF →
-       SAME KEK → SAME DEK → SAME identity, on every device THAT HAS THE KEYSTORE FILE.
-    3. **Keystore provisioning to a new device** — the new device (holding the passkey) must OBTAIN the
-       wrapped-DEK keystore. It is encrypted at rest, so it can travel over an untrusted channel: options are
-       a P2P device-pairing/provisioning flow, an (encrypted) keystore sync, or platform file sync.
-    4. **Multi-device MLS membership (the HARD part; ties #11)** — an MLS identity is a LEAF in the group, and
-       one credential live on multiple devices at once is non-trivial (MLS expects one leaf per device-with-
-       its-own-ratchet, with per-leaf forward secrecy). Likely model: each device = its OWN MLS leaf under one
-       ACCOUNT — a device list signed by the long-term identity, messages from any device attributed to the
-       account (the Signal per-device-keys pattern) — rather than sharing one leaf's ratchet state (concurrent-
-       send + FS hazards). Needs device management + revocation + account recovery (all #11).
-    END-GOAL: sign in on a new device with the passkey → your identity + channels appear and the devices stay
-    in sync. MUCH larger than the current milestones; sequenced AFTER more optimizations/features. The
-    single-leaf-per-device decision (layer 4) is the load-bearing fork to settle when we start. Related:
-    #10 (passkey stub), #11 (device mgmt / rotation / recovery), #98 (stay-logged-in stepping stone).
+99. **DONE except the passkey layer (identity v2).** One account on many devices now works: each
+    device is its own MLS leaf under one account (layer 4), and a new device is provisioned by LINKING
+    from an existing one (layer 3: a one-shot PQ-TLS channel, confirmation number, root + history
+    handoff). What remains is layers 1–2, the synced passkey as an unlock factor (#10).
 
 ## Bug reporting
 
@@ -994,3 +969,27 @@ classify as chat for unread + mentions and can themselves be reacted to.
      so add commits stay deliverable up to roughly 200 members; beyond that a commit's broadcast fails.
      Options when needed: commit by reference on the blob rail (broadcast a hash, fetch the bytes),
      path-less add commits (`add_members_without_update`, smaller but less PCS), or a larger cap.
+
+## Identity v2 residuals (see docs/identity.md §12)
+
+109. **Leaf credentials are not refreshed after a rotation.** A device that rotates in place
+     (`Keystore::rotate_with_phrase`) re-certifies itself under the new root, but its existing leaves
+     still carry the old `DeviceCredential` (old log + cert). Peers accept its frames because the
+     engine checks validity against the cached account record, not the leaf; but the leaf itself
+     stays stale until an MLS Update swaps the credential, which is not built. (Every OTHER device is
+     retired by a rotation by design and must be linked again.)
+110. **Account records ride inline, capped at `MAX_MESSAGE_CONTENT_BYTES` (3 KiB).** A record with
+     many devices or revocations is not announced (`MAX_ACCOUNT_ANNOUNCE_BYTES`). The gossip cap is
+     now 256 KiB (#108), so the cap could simply be raised, or the record could ride the blob rail
+     like a long message.
+111. **Revoked leaves wait for the designated member.** Frames from a revoked device are dropped at
+     once by every peer that holds the record, but its leaves are removed only when the designated
+     member (the lowest-leaf valid device of the affected account, else the lowest overall) next
+     ticks. If that device stays offline, the leaf lingers (encrypting to it continues). A fallback
+     designee after a timeout would close this; it must keep the single-concurrent-commit invariant.
+112. **Recovery does not learn the newest log first.** `Keystore::recover` is offline: it rotates one
+     past the highest sequence it knows (0 on a fresh install). If an earlier recovery already
+     rotated further, the new device sits under a retired root and peers drop its frames; the app
+     does not yet re-run recovery against the newer log it then sees. Also not built: a QR code for
+     link codes, an OS deep link for `harmony://link/`, and transferring profile / custom-emoji caches
+     over the link (they refill from peers).

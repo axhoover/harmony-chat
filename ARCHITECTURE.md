@@ -126,19 +126,23 @@ Membership changes (add/remove/self-update) ride the same rail but produce MLS
 ## Message plane — design records
 
 ### `core-types` — pure domain
-The shared vocabulary: `IdentityId` (an Ed25519 public key), `ChannelId`, `Message`
+The shared vocabulary: `IdentityId` (an account: the hash of its log's inception event), `DeviceId`
+(one device of an account), `ChannelId`, `Message`
 + content-addressed `MessageId`, `Content` (text/file), `AppPayload` (the versioned
 `Chat | Profile | Presence` app-rail envelope), and the signed `ProfileRecord` +
 `AvatarRef`. No heavy deps. Field caps (name/status lengths, avatar/file size limits)
 and their validators live here so every crate enforces the same limits.
 
-### `identity` — long-term keys, passkey-gated
-A platform passkey (Touch ID / Windows Hello) unlocks a locally-stored long-term
-Ed25519 keystore; **the passkey is not the messaging key** — WebAuthn can only sign
-challenges, not do key agreement, so it merely gates access to the real key. The app
-is its own Relying Party. Also hosts the real `AttestationSigner` (signs only
-domain-tagged endpoint↔identity attestations, never arbitrary bytes) and
-`sign_profile`/`verify_profile`.
+### `account` + `identity` — accounts, devices, the keystore (identity v2)
+`account` is the pure model (docs/identity.md): a KERI-style account log whose roots derive
+from a recovery phrase with pre-rotation, root-signed device certificates and revocations
+folded into an `AccountState`, and the self-contained `DeviceCredential` every MLS leaf and
+media attestation carries. `identity` is the keystore around it: this device's key and the
+account root sealed under a DEK, wrapped per unlock factor (password; an OS-keychain
+"stay signed in" secret; a passkey PRF, still stubbed). **A passkey is not the messaging
+key**: WebAuthn only signs challenges, so it would merely gate the keystore. Also hosts the
+real `AttestationSigner` and `sign_profile`/`verify_profile`. A new device gets the account
+by LINKING from an existing one (`transport::link`, `runner::link`).
 
 ### `crypto` — the OpenMLS wrapper (a channel == an MLS group)
 The only crate that changes if the channel model is ever swapped. Each public channel
@@ -274,7 +278,7 @@ indices. Caches one `base_key` per epoch with a reorder-window eviction. **NONCE
 
 ### `attestation` — endpoint ↔ identity binding
 A pure, sans-io challenge-response that produces an authenticated `EndpointId ↔
-IdentityId` binding, closing the media plane's sender-auth gap (RFC 9605 §7.2): SFrame has
+(IdentityId, device)` binding, closing the media plane's sender-auth gap (RFC 9605 §7.2): SFrame has
 no per-sender auth, the transport authenticates only the iroh *endpoint* key, and that is a
 **separate** key from the messaging identity. Mutual handshake (both sides prove and
 verify), domain-separated so an attestation can never collide with an MLS-signed message,

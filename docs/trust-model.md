@@ -14,12 +14,13 @@ to here are traced in [protocol-flows.md](protocol-flows.md) and the keys in
 | ID | Goal | Mechanism |
 |---|---|---|
 | G1 | Only current channel members can read channel messages. | MLS application encryption ([RFC 9420](https://www.rfc-editor.org/rfc/rfc9420)). |
-| G2 | A message attributed to identity X was written by X. | MLS signature; engine drops `message.author ≠ sender`; leaf binding `credential = signature key`. |
+| G2 | A message attributed to account X was written by one of X's devices that X currently certifies. | MLS signature; leaf credential = device certificate under X's current root, checked on every trusted leaf; engine drops `message.author ≠ sender` and frames from devices that are not valid under X's known account record. |
 | G3 | A message cannot be altered, moved to another channel, or given another message's id. | MLS AEAD; engine checks `message.channel` and recomputes `MessageId`. |
 | G4 | All members agree on the membership and key schedule. | MLS commits plus the coordinator-free tie-break in `relay`. |
 | G5 | Only current members can hear or see a call, and media attributed to X came from X. | SFrame keyed from the MLS exporter; attested media connections; KID-to-sender check; anti-replay window. |
 | G6 | Members who were offline receive what they missed, in an order they can decrypt. | Store-and-forward catch-up. |
-| G7 | The long-term identity key is useless to someone who copies the device's files without the password. | Envelope-encrypted keystore. |
+| G7 | The device key and account root are useless to someone who copies the device's files without the password (or the OS-keychain secret, if "stay signed in" is on). | Envelope-encrypted keystore. |
+| G9 | Losing a device does not lose the account, and a stolen device can be cut off. | Device revocation by any other device; recovery phrase rotation ([identity.md](identity.md) §3). |
 | G8 | Profiles (name, colour, avatar reference) are written only by their owner. | Ed25519 signature over the record; record identity must equal MLS sender. |
 
 Explicit non-goals today: hiding *who* talks to whom (metadata privacy), resisting a peer
@@ -59,7 +60,7 @@ compromised device, and protecting message history at rest.
 flowchart LR
     subgraph Device["Trust boundary: your device"]
         subgraph Unlocked["Requires the password"]
-            SK["sk_id"]
+            SK["device key + account root"]
         end
         subgraph Plain["Readable by anyone with file access"]
             DB["store.redb<br/>history + MLS secrets"]
@@ -99,7 +100,7 @@ address in every direct-channel envelope, and the iroh-blobs and profile servers
 | Read message content | ✘ (◐ by joining, F2) | ✔ from its join onward | ✘ | ✔ history; ◐ live traffic (F4) |
 | Read past messages from before it joined | ✘ | ✘ | ✘ | ✔ |
 | See who is in a channel, and joins/leaves | ✔ (plaintext commits, DEFERRED #2) | ✔ | ◐ if it can see gossip | ✔ |
-| Send a message as someone else | ✘ | ✘ | ✘ | ✘ (no `sk_id`) |
+| Send a message as someone else | ✘ | ✘ | ✘ | ✘ (no device key) |
 | Pretend to be someone else by display name | ◐ after joining | ✔ (F9) | ✘ | ✘ |
 | Add a member | ✘ (◐ it can add *itself*, F2) | ✔ | ✘ | ✘ |
 | Remove any member | ✘ | ✔ via the runner API, no UI (F6) | ✘ | ✘ |
@@ -290,7 +291,23 @@ explicit.
 ### F13. Password change does not revoke old copies (Low, new)
 
 The DEK is stable, so an old `keystore.json` still opens with the old password. Re-sealing
-`sk_id` under a fresh DEK on password change would fix it.
+the device key and root under a fresh DEK on password change would fix it.
+
+### F18. Identity v2 trade-offs (accepted)
+
+Decided with the design in [identity.md](identity.md) §9–10:
+
+- **The root key is on every linked device** (decision D1), so any one stolen, unlocked
+  device can certify or revoke devices until the owner recovers with the phrase.
+- **A leaked recovery phrase is full account compromise**: it derives every future root.
+- **"Stay signed in"** puts a keystore-unlocking secret in the OS secret store, so an
+  attacker with the user's OS session unlocks the keystore without the password.
+- **Revocation is not instant**: peers drop a revoked device's frames once they hold the
+  updated record, which reaches them through channels they share with the account; leaves
+  are removed later by the designated member (DEFERRED #111).
+- **Link codes** grant nothing alone: a third party who dials with a seen code shows the new
+  device a different confirmation number, and the existing device only sends the root after
+  its own user confirms.
 
 ### F14 to F17. Already tracked
 

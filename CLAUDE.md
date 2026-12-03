@@ -19,7 +19,12 @@ deliberately unbuilt see **[DEFERRED.md](DEFERRED.md)**.
 ## Crate map (who owns what — keep these boundaries)
 Message plane:
 - `core-types`  — pure domain types (message/channel/identity/profile/time). NO heavy deps.
-- `identity`    — long-term Ed25519 keys + passkey-gated keystore unlock; the real attestation signer.
+- `account`     — PURE identity-v2 account model (no I/O): the KERI-style account log (inception,
+                  pre-rotation, recovery), root-signed device certs + revocations, `AccountRecord` merge,
+                  and the self-contained `DeviceCredential` an MLS leaf / attestation carries.
+- `identity`    — the keystore: this device's key, the account root (on every linked device), the
+                  recovery phrase, unlock factors (password / OS-keychain "stay signed in" / passkey stub);
+                  the real attestation signer.
 - `crypto`      — OpenMLS wrapper. The ONLY crate that changes if we swap the
                   channel model (e.g. to Signal Sender Keys).
 - `ordering`    — Lamport clock & causal order. Pure, deterministic, well-tested.
@@ -184,6 +189,20 @@ Real-device audio cannot be CI-verified. After CI is green, a human runs this on
 **Linux:** real-device audio is DEFERRED (no test machine). Leave it CI-built + unit-tested only;
 do NOT claim it works. When a machine is available, mirror the Windows checklist (ALSA/PulseAudio
 device names will be noisy — see DEFERRED.md).
+
+**Identity v2 / device linking (CI has no GUI — a human MUST run this once per release):**
+1. Fresh data dir → **New account** → the 24-word recovery phrase shows ONCE; "I wrote it down" enters.
+2. Second instance (separate `HARMONY_DATA_DIR`) → **Link to an existing account** → a `harmony://link/…`
+   code shows. On the first instance: Settings → Devices → paste → both screens show the SAME 6-digit
+   number → confirm on both. The new instance opens with the same channels and their history and posts
+   as the same person; Settings → Devices lists both.
+3. A wrong / expired (>5 min) code fails cleanly on both sides; "No, cancel" on either side aborts.
+4. Remove the second device from the first: the second shows "This device was signed out"; peers stop
+   showing its messages; "Erase this device and quit" wipes it.
+5. **Stay signed in** checked → relaunch skips the password (macOS Keychain / Windows Credential
+   Manager / Linux Secret Service); Settings → Devices → "Sign out and quit" → relaunch asks again.
+6. **Recover with phrase** on a fresh data dir with the phrase from step 1, then rejoin a channel by
+   invite → once the old devices see the rotated record (they share that channel) they are signed out.
 
 **Screen share (macOS, inter-frame M2 — CI has no display + cannot verify webview MSE rendering of
 P-frames, so a human MUST run this):**
@@ -427,6 +446,22 @@ that still binds new work:
   sender. Losing a cursor must only ever cause a re-fetch, never a skip.
 - **Flag, don't silently work around,** anything that touches the three hard problems
   above or the invariants below.
+
+- **Identity v2: an ACCOUNT has many DEVICES, each its OWN MLS leaf (docs/identity.md).** `IdentityId`
+  = BLAKE3 of the account log's inception (NOT a public key). Every device has its own Ed25519 key,
+  certified by the account's current ROOT; the leaf's `BasicCredential` is postcard(`DeviceCredential
+  { log, cert }`), verified on every leaf we trust (add, commit, Welcome) and the leaf signature key MUST
+  equal the cert's device key. Messages are authored by the ACCOUNT (any of its leaves); media, SFrame
+  KIDs, attestation and the transport media map are keyed per `DeviceId`. Account records (log + certs +
+  revocations) ride `KIND_ACCOUNT`=7, broadcast + relay-observed like profiles, and are cached in the
+  engine (`AccountStore`); the cache is the RECEIVE-TIME boundary: a frame whose signing device is not
+  Valid under the sender's known record is DROPPED (account records themselves are exempt so a
+  revocation can arrive). Revoked leaves are removed by ONE designated member (the lowest-leaf valid
+  device of the affected account, else the lowest overall) to keep the single-concurrent-commit
+  invariant. Linking (`transport::link` + `runner::link`) is a one-shot PQ-TLS channel authenticated by
+  a code secret + a 6-digit confirmation number; it carries the cert, the record, the ROOT (decision D1),
+  the channel list and the HISTORY (D2). `PROTOCOL_VERSION` 7→8. Never trust an identity that did not
+  come from a verified credential, and never let a device's leaf in without a live cert.
 
 ## The two planes & design records
 Voice/video calls ride a media plane that is SEPARATE from and PARALLEL to the message

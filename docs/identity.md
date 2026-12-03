@@ -1,6 +1,6 @@
 # Identity v2: accounts, devices, rotation and recovery
 
-Status: **accepted, in progress** (December 2026). Replaces the single-key identity described in
+Status: **implemented** (December 2026; known limits in §12). Replaces the single-key identity described in
 [keys-and-identity.md](keys-and-identity.md) §1–3. Tracks DEFERRED #10, #11, #22, #60, #98
 and #99; leaves #107 (ML-DSA) deferred but makes it a local change. Notation follows the
 [docs index](README.md#notation).
@@ -167,7 +167,8 @@ pub struct AccountRecord {
 The account record rides the existing record rail, beside `ProfileRecord`: announced on
 join, on any change, and to new members; cached durably per identity; merged as the union
 of statements (monotone, so a stale record can never undo a newer revocation). The
-record is bounded: at most 16 live devices and 64 retained revocations per account.
+record is bounded: at most 16 live devices, 256 revocations and 64 rotations per account
+(`crates/account/src/lib.rs`).
 
 ## 4. MLS: one leaf per device
 
@@ -271,26 +272,34 @@ version moves to 2 and the v1 reader is deleted, per the no-backward-compatibili
 
 ### 6.2 Linking a device
 
-1. The new device `B` generates its device key and shows a **link code**:
-   `harmony://link/<endpoint addr>/<32-byte one-time secret>`, as text and a QR code.
-2. On device `A`, "Link a device" takes the code, dials `B` over a dedicated ALPN, and both
-   sides prove knowledge of the secret with an HMAC over the handshake transcript
-   (both endpoint ids). A wrong code fails closed; the secret is single-use and expires
-   after 5 minutes.
-3. Both screens show a 6-digit confirmation number derived from the transcript; the user
-   confirms they match.
-4. `A` signs `B`'s `DeviceCert`, sends `B` the account record and (decision D1) the root
-   key, and runs §4.3 to add `B` to every channel.
+1. The new device `B` generates its device key, binds a throwaway endpoint for the dedicated
+   `harmony/link/1` ALPN, and shows a **link code**:
+   `harmony://link/<base64url(postcard(LinkCode { addr, secret }))>`, where `secret` is 32
+   random bytes (`crates/transport/src/link.rs`). QR display is not built yet.
+2. On device `A`, Settings → Devices takes the code and dials `B` from its own throwaway
+   endpoint. With transcript `T = "harmony-link:v1\0" ‖ ep_A ‖ ep_B`, `A` sends
+   `BLAKE3-keyed(secret, "dialer" ‖ T)` and `B` answers with the `"listener"` tag; each side
+   checks the other's tag in constant time. A wrong code fails closed on both sides; the
+   listener accepts one connection and expires after 5 minutes.
+3. Both screens show `BLAKE3-keyed(secret, "confirm" ‖ T)` reduced to 6 digits. Because `T`
+   names the dialer's endpoint, a third party who dialed with a stolen code shows `B` a
+   different number. `B` sends its offer (device key, label); `A`'s user confirms.
+4. `A` certifies `B`'s key (announcing the updated record on every channel) and sends the
+   grant: the account record, the root (decision D1), the username, the channel list with
+   `A`'s address as bootstrap, and its settings, then the history (§6.3). `B`'s user confirms
+   the number too before the grant is used; `B` writes its keystore, imports the history and
+   joins each channel through §4.3, bootstrapping from `A`.
 
-The link channel is an authenticated QUIC connection with the hybrid post-quantum key
-exchange from PR #18, plus the shared secret, so the root key never crosses an
-unauthenticated or classical-only channel.
+Both throwaway endpoints use the same TLS providers as the main transport, so the link is
+an authenticated QUIC connection with the hybrid post-quantum key exchange from PR #18, plus
+the shared secret: the root key never crosses an unauthenticated or classical-only channel.
 
 ### 6.3 What else the link carries
 
-Settings (theme, per-user volumes, last-read markers, status), the custom-emoji and
-profile caches, and the decrypted message history (decision D2). Blobs are fetched lazily
-by hash as now.
+The settings file (minus the audio device choice, which is per machine) and the decrypted
+message history of every channel (decision D2), in ordered chunks of about 1 MiB. Profile
+and custom-emoji caches are not carried: they refill from peers as on any join. Blobs are
+fetched lazily by hash as now.
 
 ### 6.4 Unlock factors
 
@@ -367,3 +376,19 @@ lands second rebases. Recommended order: this PR first, because PR B's op envelo
    "stay signed in".
 7. Docs: rewrite keys-and-identity.md and trust-model.md for v2; close DEFERRED #10/#11/
    #22/#60/#98/#99 or update them; keep #107.
+
+## 12. Known limits (as implemented)
+
+- **Leaf credentials are not refreshed after a rotation.** A device that rotates in place
+  keeps its old credential in existing leaves; peers accept it through the account record,
+  but an MLS Update carrying the new credential is not built (DEFERRED #109).
+- **Account records are announced inline**, capped at `MAX_MESSAGE_CONTENT_BYTES` (3 KiB), so
+  a record with many devices or revocations is not announced; it needs the blob
+  rail (DEFERRED #110).
+- **The designated remover must be online.** A revoked device's frames are dropped at once,
+  but its leaves leave a channel only when that channel's designated member commits
+  (DEFERRED #111).
+- **Recovery is offline-first.** `Keystore::recover` rotates one past the highest sequence it
+  knows, which is 0 on a fresh install. If an earlier recovery already rotated further, the
+  new device's certificate sits under a retired root, so peers drop its frames, and the app
+  does not yet re-run recovery against the newer log it then learns (DEFERRED #112).

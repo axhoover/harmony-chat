@@ -32,7 +32,8 @@ Used consistently across all four documents.
 | `Sig_k(m)` | Ed25519 signature ([RFC 8032](https://www.rfc-editor.org/rfc/rfc8032)) over `m` under private key `k`. |
 | `AEAD_k(m; aad)` | Authenticated encryption of `m` under key `k` with associated data `aad`. |
 | `sk_X`, `pk_X` | Private and public halves of key `X`. |
-| `IdentityId` | The 32-byte Ed25519 public key `pk_id` of a user's long-term identity. |
+| `IdentityId` | A 32-byte account id: the BLAKE3 hash of the account log's inception event ([identity.md](identity.md)). |
+| `DeviceId` | A 16-byte id of one device of an account: a hash of its device key. |
 | `EndpointId` | The 32-byte Ed25519 public key `pk_ep` of an iroh transport endpoint. |
 | `E` | An MLS epoch number. |
 | `ChannelId` | A channel's name (a UTF-8 string). It is also the MLS `GroupId`. |
