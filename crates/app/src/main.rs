@@ -203,6 +203,7 @@ fn App() -> Element {
         screen_last_seen: use_signal(HashMap::new),
         focused_share: use_signal(|| None),
         fullscreen_share: use_signal(|| None),
+        feed_window: use_signal(|| FEED_WINDOW_MESSAGES),
     };
     use_context_provider(|| ui);
 
@@ -2689,6 +2690,9 @@ struct ReactionChip {
 /// "Call ended"), derived from the folded [`CallEvent`] stream. It breaks author
 /// grouping and renders grey.
 struct SystemLine {
+    /// A render key that stays the same for this line across feed rebuilds (see
+    /// [`FeedItem::key`]).
+    key: String,
     time: String,
     text: String,
 }
@@ -2698,6 +2702,61 @@ struct SystemLine {
 enum FeedItem {
     Group(Group),
     System(SystemLine),
+}
+
+impl FeedItem {
+    /// A render key that is STABLE across rebuilds: a group is keyed by its first
+    /// line's message id, a system line by its source (see [`SystemLine::key`]). An
+    /// index key would shift every item by one each time the feed window
+    /// ([`FEED_WINDOW_MESSAGES`]) slides, forcing every rendered item to re-diff.
+    fn key(&self) -> String {
+        match self {
+            FeedItem::Group(group) => group
+                .lines
+                .first()
+                .map(|line| format!("g{}", short_hex(&line.id.0)))
+                .unwrap_or_default(),
+            FeedItem::System(line) => line.key.clone(),
+        }
+    }
+}
+
+/// The first 8 bytes of a 32-byte id as hex: plenty to key a channel's feed items.
+fn short_hex(bytes: &[u8; 32]) -> String {
+    bytes[..8].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// How many of a channel's most recent messages the feed renders at first. Older
+/// ones stay loaded (reactions, reply previews and call state still fold over the
+/// whole log) but are not turned into DOM until the user asks for them with "Show
+/// older messages", which widens the window by this much again. Keeps a long
+/// channel's render cost and webview DOM size bounded instead of growing with its
+/// whole history.
+pub(crate) const FEED_WINDOW_MESSAGES: usize = 150;
+
+/// Widen the feed window by one page of older messages, keeping the message the user
+/// is looking at in place: the newly rendered history appears ABOVE it, so without
+/// this the viewport would stay at the same `scrollTop` and jump into the new rows.
+/// The distance from the bottom is recorded before the render and restored after it.
+fn show_older_messages(mut ui: Ui) {
+    spawn(async move {
+        let _ = document::eval(
+            "{ const f = document.querySelector('.feed'); \
+               if (f) window.__harmonyFeedFromBottom = f.scrollHeight - f.scrollTop; }",
+        )
+        .await;
+        let wider = ui.feed_window.peek().saturating_add(FEED_WINDOW_MESSAGES);
+        ui.feed_window.set(wider);
+        // Two frames: the first lets Dioxus apply the edits, the second runs after
+        // the resulting layout.
+        let _ = document::eval(
+            "requestAnimationFrame(() => requestAnimationFrame(() => { \
+               const f = document.querySelector('.feed'); \
+               const d = window.__harmonyFeedFromBottom; \
+               if (f && typeof d === 'number') f.scrollTop = f.scrollHeight - d; }))",
+        )
+        .await;
+    });
 }
 
 #[component]
@@ -2747,6 +2806,8 @@ fn Feed() -> Element {
         .get(&channel)
         .cloned()
         .unwrap_or_default();
+    // Render only the newest `feed_window` messages (see `FEED_WINDOW_MESSAGES`).
+    let first_shown = list.len().saturating_sub(*ui.feed_window.read());
     let items = build_feed(
         &list,
         &session.me,
@@ -2756,6 +2817,7 @@ fn Feed() -> Element {
         &ui.profiles.read(),
         &ui.send_status.read(),
         &offline_notices,
+        first_shown,
     );
     // The call participant view sits above the feed while we are in this channel's call
     // (per-user volume + active-speaker indicators); it renders nothing otherwise.
@@ -2767,13 +2829,20 @@ fn Feed() -> Element {
                 CallView { channel: channel.clone() }
             }
             div { class: "feed",
+                if first_shown > 0 {
+                    button {
+                        class: "feed-older",
+                        onclick: move |_| show_older_messages(ui),
+                        "Show older messages ({first_shown} more)"
+                    }
+                }
                 if items.is_empty() {
                     div { class: "feed-empty", "No messages yet. Say hello." }
                 }
-                for (i, item) in items.iter().enumerate() {
+                for item in items.iter() {
                     match item {
                         FeedItem::System(line) => rsx! {
-                            div { key: "{i}", class: "msg-system",
+                            div { key: "{line.key}", class: "msg-system",
                                 span { class: "msg-system-text", "{line.text}" }
                                 span { class: "msg-time mono", "{line.time}" }
                             }
@@ -2781,8 +2850,9 @@ fn Feed() -> Element {
                         FeedItem::Group(group) => {
                             let on_avatar = group.identity.clone();
                             let on_name = group.identity.clone();
+                            let key = item.key();
                             rsx! {
-                                div { key: "{i}", class: "msg-group",
+                                div { key: "{key}", class: "msg-group",
                                     div {
                                         class: "avatar-click",
                                         title: "View profile",
@@ -5576,6 +5646,11 @@ fn fold_reactions(
 /// — interior joins/leaves stay silent (matching the chosen start/end verbosity). The
 /// fold is over the same ordered log every peer holds, so the lines are deterministic
 /// and identical across peers.
+///
+/// Only messages at index `>= first_shown` in `list` produce items (the feed window,
+/// see [`FEED_WINDOW_MESSAGES`]); earlier ones still feed the call-state, reaction and
+/// reply-preview folds, so a shown line renders exactly as it would in a full build.
+/// Offline notices timed before the first shown message are dropped with them.
 // A pure render fold over many independent display inputs (the local profile fields,
 // the profile/send-status maps, and the local offline notices); bundling them into a
 // struct would not make the call sites clearer.
@@ -5589,6 +5664,7 @@ fn build_feed(
     profiles: &HashMap<IdentityId, ProfileView>,
     send_status: &HashMap<MessageId, SendStatus>,
     offline_notices: &[OfflineNotice],
+    first_shown: usize,
 ) -> Vec<FeedItem> {
     let mut items: Vec<FeedItem> = Vec::new();
     let mut current_author: Option<IdentityId> = None;
@@ -5616,17 +5692,22 @@ fn build_feed(
     // yields identical chips (single-writer keys, no conflict resolution).
     let reactions = fold_reactions(list, me, name_of);
 
-    for message in list {
+    for (index, message) in list.iter().enumerate() {
+        // Outside the feed window: fold state only, emit nothing (see doc).
+        let shown = index >= first_shown;
         // Flush any offline notices that belong before this message in the timeline.
         while notice_idx < notices.len()
             && notices[notice_idx].wall_clock_ms <= message.time.wall_clock_ms
         {
             let n = notices[notice_idx];
-            items.push(FeedItem::System(SystemLine {
-                time: fmt_time(n.wall_clock_ms),
-                text: format!("{} went offline", name_of(&n.identity)),
-            }));
-            current_author = None;
+            if shown {
+                items.push(FeedItem::System(SystemLine {
+                    key: format!("n{notice_idx}"),
+                    time: fmt_time(n.wall_clock_ms),
+                    text: format!("{} went offline", name_of(&n.identity)),
+                }));
+                current_author = None;
+            }
             notice_idx += 1;
         }
 
@@ -5646,13 +5727,17 @@ fn build_feed(
                     (was_active && in_call.is_empty()).then(|| "Call ended".to_string())
                 }
             };
-            if let Some(text) = text {
+            if let Some(text) = text.filter(|_| shown) {
                 items.push(FeedItem::System(SystemLine {
+                    key: format!("c{}", short_hex(&message.id.0)),
                     time: fmt_time(message.time.wall_clock_ms),
                     text,
                 }));
                 current_author = None;
             }
+            continue;
+        }
+        if !shown {
             continue;
         }
 
@@ -5770,6 +5855,7 @@ fn build_feed(
     while notice_idx < notices.len() {
         let n = notices[notice_idx];
         items.push(FeedItem::System(SystemLine {
+            key: format!("n{notice_idx}"),
             time: fmt_time(n.wall_clock_ms),
             text: format!("{} went offline", name_of(&n.identity)),
         }));
@@ -5884,7 +5970,17 @@ mod tests {
             call_msg(1_300, 4, 13, 1, CallEvent::Leave), // call still active -> silent
             call_msg(1_400, 5, 14, 2, CallEvent::Leave), // closes the call -> "ended"
         ];
-        let items = build_feed(&list, &me, "me", "#fff", "", &profiles, &send_status, &[]);
+        let items = build_feed(
+            &list,
+            &me,
+            "me",
+            "#fff",
+            "",
+            &profiles,
+            &send_status,
+            &[],
+            0,
+        );
 
         let systems: Vec<&str> = items
             .iter()
@@ -5938,6 +6034,7 @@ mod tests {
             &profiles,
             &send_status,
             &notices,
+            0,
         );
         let systems: Vec<&str> = items
             .iter()
@@ -5958,6 +6055,91 @@ mod tests {
             })
             .collect();
         assert_eq!(kinds, vec!["group", "system", "group", "system"]);
+    }
+
+    /// The feed window (`first_shown`): messages before it emit NOTHING (no lines,
+    /// no call lines, no earlier offline notices), yet still drive the folds, so the
+    /// shown tail renders exactly as in a full build. Item keys are identical in both
+    /// builds, so sliding the window never re-keys a still-shown item.
+    #[test]
+    fn build_feed_window_folds_hidden_messages_but_emits_only_the_tail() {
+        let me = IdentityId([9; 32]);
+        let profiles = HashMap::new();
+        let send_status = HashMap::new();
+        let list = vec![
+            msg(1_000, 1, 1, "hidden one"),
+            // Opens a call BEFORE the window ...
+            call_msg(2_000, 2, 2, 5, CallEvent::Join),
+            msg(3_000, 3, 3, "hidden two"),
+            msg(4_000, 4, 4, "shown one"),
+            // ... which closes INSIDE it: "Call ended" must still be detected.
+            call_msg(5_000, 5, 5, 5, CallEvent::Leave),
+            msg(6_000, 6, 6, "shown two"),
+        ];
+        let notices = vec![
+            // Before the window: dropped with the hidden messages.
+            OfflineNotice {
+                wall_clock_ms: 1_500,
+                identity: IdentityId([1; 32]),
+            },
+            // Inside the window: kept.
+            OfflineNotice {
+                wall_clock_ms: 5_500,
+                identity: IdentityId([1; 32]),
+            },
+        ];
+        let build = |first| {
+            build_feed(
+                &list,
+                &me,
+                "me",
+                "#fff",
+                "",
+                &profiles,
+                &send_status,
+                &notices,
+                first,
+            )
+        };
+        let shape = |items: &[FeedItem]| -> Vec<String> {
+            items
+                .iter()
+                .map(|i| match i {
+                    FeedItem::Group(g) => format!("group:{}", g.lines.len()),
+                    FeedItem::System(s) => s.text.clone(),
+                })
+                .collect()
+        };
+        let windowed = build(3);
+        assert_eq!(
+            shape(&windowed),
+            vec![
+                "group:1".to_string(),
+                "Call ended".to_string(),
+                format!(
+                    "{} went offline",
+                    profile::short_label(&IdentityId([1; 32]))
+                ),
+                "group:1".to_string(),
+            ]
+        );
+        // Every windowed item after the first has the SAME key as in the full build.
+        // (The first group may be the tail of a longer group the window cut, which
+        // is then keyed by its first SHOWN line — the only item a slide re-keys.)
+        let full = build(0);
+        let full_keys: Vec<String> = full.iter().map(FeedItem::key).collect();
+        for item in windowed.iter().skip(1) {
+            assert!(full_keys.contains(&item.key()), "stable key {}", item.key());
+        }
+        // Keys are unique within a build (they key the rendered list).
+        let mut keys = full_keys.clone();
+        keys.sort();
+        keys.dedup();
+        assert_eq!(keys.len(), full_keys.len());
+        // A window past the end shows nothing but still never panics.
+        assert!(build(list.len() + 10)
+            .iter()
+            .all(|i| !matches!(i, FeedItem::Group(_))));
     }
 
     fn texts(list: &[Message]) -> Vec<&str> {

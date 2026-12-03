@@ -308,4 +308,8 @@ pub(crate) struct Ui {
     /// fullscreen (we drive fullscreen ourselves — WKWebView blocks the JS Fullscreen API).
     /// Cleared by the close button / double-click / Esc / the sharer stopping.
     pub(crate) fullscreen_share: Signal<Option<IdentityId>>,
+    /// How many of the selected channel's newest messages the feed renders (the
+    /// feed window). Starts at [`crate::FEED_WINDOW_MESSAGES`], grows a page per
+    /// "Show older messages", and resets when a channel is selected.
+    pub(crate) feed_window: Signal<usize>,
 }

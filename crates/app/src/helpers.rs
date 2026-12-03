@@ -44,6 +44,8 @@ pub(crate) fn select_channel(mut ui: Ui, channel: ChannelId) {
         .map(|msgs| msgs.iter().map(|m| m.time.logical).max().unwrap_or(0))
         .unwrap_or(0);
     mark_read(ui, &channel, high);
+    // A freshly opened channel renders only its newest page again.
+    ui.feed_window.set(crate::FEED_WINDOW_MESSAGES);
     ui.selected.set(Some(channel));
     ui.show_settings.set(false);
 }
