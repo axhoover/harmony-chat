@@ -326,7 +326,7 @@ that still binds new work:
   and with `online = false` as the goodbye; a receiver that missed a change converges within one
   heartbeat. Each field keeps its own reorder guard and FLIP-ONLY event (`apply_member_state` →
   `PresenceChanged` / `PeerVersionAhead` / `StatusChanged` / `ScreenShareChanged`); a beat with an
-  invalid `custom` is dropped whole with a `Warning`. Signals are sealed and sealed by `crypto::ChannelGroup::seal_signal`
+  invalid `custom` is dropped whole with a `Warning`. Signals are sealed by `crypto::ChannelGroup::seal_signal`
   (`crates/crypto/src/signal.rs`): key = MLS exporter `"harmony signal v1"` per epoch,
   XChaCha20-Poly1305 with a random 192-bit nonce (no counter, no persistence), and an Ed25519
   signature by the sending leaf's key inside the ciphertext, bound to group id, epoch and leaf. The
