@@ -54,6 +54,6 @@ pub use store_forward::{
 };
 pub use winner::{winner, CommitId};
 pub use wire::{
-    decode_frame, frame_live, frame_relay, BufferedFrame, CatchUpCursor, InboundFrame,
-    RelayInstance, RelayMsg, WireError, TAG_LIVE, TAG_RELAY,
+    decode_frame, frame_live, frame_relay, frame_signal, BufferedFrame, CatchUpCursor,
+    InboundFrame, RelayInstance, RelayMsg, WireError, TAG_LIVE, TAG_RELAY, TAG_SIGNAL,
 };

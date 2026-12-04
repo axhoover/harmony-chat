@@ -1,93 +1,72 @@
 //! Ephemeral member signals: presence, protocol version, manual status, typing and
-//! screen-share beats (never logged, never relay-observed).
+//! screen-share beats. They ride the per-epoch signal lane (`harmony-crypto`'s
+//! `seal_signal` / `open_signal`), not the MLS application ratchet: no ratchet step,
+//! no group-state write, never logged, never relay-observed.
 
 use super::*;
 
 impl<S: EngineStore> Engine<S> {
-    /// Broadcast an ephemeral presence beat on `channel`: `online` true for a
-    /// periodic heartbeat, false for a clean-quit goodbye. Encrypts an
-    /// [`AppPayload::Presence`] app frame and emits a single live [`Outbound`] with
-    /// NO `origin` (so it carries no send-outcome tracking). It is NOT logged and
-    /// NOT observed by the relay — presence is ephemeral and meaningless once stale.
-    ///
-    /// A no-op (empty step) for a channel we are not an active member of, so the
-    /// runner can beat every active channel without pre-checking membership.
-    ///
-    /// COST: `encrypt_app` advances our MLS application ratchet, so we persist the
-    /// group state (same rule as [`Self::send_text`]) to avoid a restart rewinding
-    /// it. Each beat therefore costs one ratchet generation + one state snapshot;
-    /// see [`PresenceBeat`] for the catch-up interaction this implies.
+    /// Seal `signal` on `channel`'s signal lane and broadcast it: one `origin`-less
+    /// live [`Outbound`] tagged `TAG_SIGNAL`. No MLS ratchet step, no group-state
+    /// write, never logged, never relay-observed. A no-op (empty step) for a
+    /// channel we are not an active member of, so the runner can beat every channel
+    /// without a membership pre-check.
+    fn send_signal(
+        &mut self,
+        channel: &ChannelId,
+        signal: &Signal,
+    ) -> Result<EngineStep, EngineError> {
+        let body = encode_signal(signal)?;
+        let frame = match self.channels.get_mut(channel) {
+            Some(ChannelEntry::Active(a)) => a.group.seal_signal(&self.signer, &body)?,
+            _ => return Ok(EngineStep::default()),
+        };
+        let mut step = EngineStep::default();
+        step.outbound
+            .push(Outbound::broadcast(channel.clone(), frame_signal(&frame)));
+        Ok(step)
+    }
+
+    /// Broadcast a presence beat on `channel`: `online` true for a periodic
+    /// heartbeat, false for a clean-quit goodbye. A [`Signal`] (see
+    /// [`Self::send_signal`]).
     pub fn send_presence(
         &mut self,
         channel: &ChannelId,
         online: bool,
         now_ms: u64,
     ) -> Result<EngineStep, EngineError> {
-        let beat = PresenceBeat {
-            online,
-            sent_ms: now_ms,
-        };
-        let plaintext = encode_payload(&AppPayload::Presence(beat))?;
-        let mls = {
-            let active = match self.channels.get_mut(channel) {
-                Some(ChannelEntry::Active(a)) => a,
-                _ => return Ok(EngineStep::default()),
-            };
-            active.group.encrypt_app(&self.signer, &plaintext)?
-        };
-        // Ratchet advanced; persist it. NOT appended to the log, NOT relay-observed.
-        self.persist_group(channel)?;
-        Ok(broadcast_live(channel, &mls))
+        self.send_signal(
+            channel,
+            &Signal::Presence(PresenceBeat {
+                online,
+                sent_ms: now_ms,
+            }),
+        )
     }
 
-    /// Broadcast our wire-protocol-version advertisement on `channel` (Compat-M3,
-    /// DEFERRED.md #93): encrypts an [`AppPayload::Version`] app frame carrying
-    /// [`PROTOCOL_VERSION`] and emits a single live [`Outbound`] with NO `origin`.
-    /// Mirrors [`Self::send_presence`] exactly — it is NOT logged and NOT observed by
-    /// the relay (ephemeral; a stale version advertisement must never replay to a
-    /// catching-up peer), and a no-op (empty step) for a channel we are not an active
-    /// member of, so the runner can advertise on every active channel without a
-    /// membership pre-check. `now_ms` is accepted for signature symmetry with the
-    /// presence/heartbeat plumbing the runner calls it alongside; a version beat
-    /// carries no timestamp of its own.
-    ///
-    /// COST: `encrypt_app` advances our MLS application ratchet, so we persist the
-    /// group state (same rule as [`Self::send_presence`]).
+    /// Broadcast our wire-protocol generation ([`PROTOCOL_VERSION`]) on `channel`,
+    /// so a peer on an older build can warn its user to update. A [`Signal`].
+    /// `now_ms` is unused (a version beat carries no timestamp) and kept for
+    /// symmetry with the other beats.
     pub fn send_version(
         &mut self,
         channel: &ChannelId,
         now_ms: u64,
     ) -> Result<EngineStep, EngineError> {
-        let _ = now_ms; // no per-beat timestamp; param mirrors send_presence
-        let plaintext = encode_payload(&AppPayload::Version(VersionBeat {
-            protocol: PROTOCOL_VERSION,
-        }))?;
-        let mls = {
-            let active = match self.channels.get_mut(channel) {
-                Some(ChannelEntry::Active(a)) => a,
-                _ => return Ok(EngineStep::default()),
-            };
-            active.group.encrypt_app(&self.signer, &plaintext)?
-        };
-        // Ratchet advanced; persist it. NOT appended to the log, NOT relay-observed.
-        self.persist_group(channel)?;
-        Ok(broadcast_live(channel, &mls))
+        let _ = now_ms;
+        self.send_signal(
+            channel,
+            &Signal::Version(VersionBeat {
+                protocol: PROTOCOL_VERSION,
+            }),
+        )
     }
 
-    /// Broadcast our MANUAL status on `channel`: the chosen [`PresenceState`] + an
-    /// optional `custom` message (a presentation overlay on the auto online/offline
-    /// dot). Mirrors [`Self::send_presence`] exactly — encrypts an
-    /// [`AppPayload::Status`] app frame, emits a single `origin`-less live
-    /// [`Outbound`], is NOT logged and NOT relay-observed (ephemeral; a stale status
-    /// must never replay to a catching-up peer), and is a no-op (empty step) for a
-    /// channel we are not an active member of.
-    ///
-    /// `custom` is validated against its caps + control-char rule
-    /// ([`validate_status_custom`]) BEFORE any ratchet generation; an invalid custom
-    /// returns [`EngineError::Status`] and emits nothing.
-    ///
-    /// COST: `encrypt_app` advances our MLS application ratchet, so we persist the
-    /// group state (same rule as [`Self::send_presence`]).
+    /// Broadcast our MANUAL status on `channel`: the chosen [`PresenceState`] and an
+    /// optional `custom` message. A [`Signal`]. `custom` is validated first
+    /// ([`validate_status_custom`]); an invalid one returns [`EngineError::Status`]
+    /// and sends nothing.
     pub fn send_status(
         &mut self,
         channel: &ChannelId,
@@ -96,63 +75,31 @@ impl<S: EngineStore> Engine<S> {
         now_ms: u64,
     ) -> Result<EngineStep, EngineError> {
         validate_status_custom(custom)?;
-        let beat = StatusBeat {
-            state,
-            custom: custom.to_string(),
-            sent_ms: now_ms,
-        };
-        let plaintext = encode_payload(&AppPayload::Status(beat))?;
-        let mls = {
-            let active = match self.channels.get_mut(channel) {
-                Some(ChannelEntry::Active(a)) => a,
-                _ => return Ok(EngineStep::default()),
-            };
-            active.group.encrypt_app(&self.signer, &plaintext)?
-        };
-        // Ratchet advanced; persist it. NOT appended to the log, NOT relay-observed.
-        self.persist_group(channel)?;
-        Ok(broadcast_live(channel, &mls))
+        self.send_signal(
+            channel,
+            &Signal::Status(StatusBeat {
+                state,
+                custom: custom.to_string(),
+                sent_ms: now_ms,
+            }),
+        )
     }
 
-    /// Broadcast an ephemeral "I am typing" beat on `channel` (see [`TypingBeat`]).
-    /// Mirrors [`Self::send_status`]: one `origin`-less live [`Outbound`], NOT logged
-    /// and NOT relay-observed, and a no-op (empty step) for a channel we are not an
-    /// active member of. The caller throttles how often it beats (the runner sends
-    /// at most one per channel every few seconds).
-    ///
-    /// COST: like every ephemeral beat it advances our MLS application ratchet, so we
-    /// persist the group state.
+    /// Broadcast an "I am typing" beat on `channel` (see [`TypingBeat`]). A
+    /// [`Signal`]; the caller throttles how often it beats.
     pub fn send_typing(
         &mut self,
         channel: &ChannelId,
         now_ms: u64,
     ) -> Result<EngineStep, EngineError> {
-        let plaintext = encode_payload(&AppPayload::Typing(TypingBeat { sent_ms: now_ms }))?;
-        let mls = {
-            let active = match self.channels.get_mut(channel) {
-                Some(ChannelEntry::Active(a)) => a,
-                _ => return Ok(EngineStep::default()),
-            };
-            active.group.encrypt_app(&self.signer, &plaintext)?
-        };
-        self.persist_group(channel)?;
-        Ok(broadcast_live(channel, &mls))
+        self.send_signal(channel, &Signal::Typing(TypingBeat { sent_ms: now_ms }))
     }
 
     /// Broadcast that we STARTED (`sharing = true`) or STOPPED (`sharing = false`)
-    /// sharing our screen on `channel` (DEFERRED.md #85a). The runner calls it once per
-    /// transition, never periodically. Mirrors [`Self::send_status`]: encrypts an
-    /// [`AppPayload::ScreenShare`] app frame, emits a single `origin`-less live
-    /// [`Outbound`], is NOT logged and NOT relay-observed (a stale share state must
-    /// never replay to a catching-up peer), and is a no-op (empty step) for a channel
-    /// we are not an active member of.
-    ///
-    /// The step also carries our OWN [`EngineEvent::ScreenShareChanged`] (applied
-    /// through the same reorder guard as an inbound beat), so the local UI clears the
-    /// self-preview tile on stop as promptly as a viewer clears the remote one.
-    ///
-    /// COST: `encrypt_app` advances our MLS application ratchet, so we persist the
-    /// group state (same rule as [`Self::send_presence`]).
+    /// sharing our screen on `channel` (DEFERRED.md #85a), once per transition. A
+    /// [`Signal`]. The step also carries our OWN [`EngineEvent::ScreenShareChanged`]
+    /// (through the same reorder guard as an inbound beat), so the local UI clears
+    /// the self-preview tile on stop as promptly as a viewer clears the remote one.
     pub fn send_screen_share(
         &mut self,
         channel: &ChannelId,
@@ -163,20 +110,87 @@ impl<S: EngineStore> Engine<S> {
             sharing,
             sent_ms: now_ms,
         };
-        let plaintext = encode_payload(&AppPayload::ScreenShare(beat))?;
-        let mls = {
-            let active = match self.channels.get_mut(channel) {
-                Some(ChannelEntry::Active(a)) => a,
-                _ => return Ok(EngineStep::default()),
-            };
-            active.group.encrypt_app(&self.signer, &plaintext)?
-        };
-        // Ratchet advanced; persist it. NOT appended to the log, NOT relay-observed.
-        self.persist_group(channel)?;
-        let mut step = broadcast_live(channel, &mls);
-        let me = self.me.clone();
-        self.apply_screen_share(channel, &me, beat, &mut step);
+        let mut step = self.send_signal(channel, &Signal::ScreenShare(beat))?;
+        if !step.outbound.is_empty() {
+            let me = self.me.clone();
+            self.apply_screen_share(channel, &me, beat, &mut step);
+        }
         Ok(step)
+    }
+
+    /// Receive one signal-lane frame on `channel`: open it (decrypt + verify the
+    /// sending device's signature), check the device is still valid for its
+    /// account, and apply the [`Signal`]. A signal under an epoch we hold no key for
+    /// is ignored silently (signals repeat); one that fails authentication is a
+    /// [`EngineEvent::Dropped`]. Pure in-memory: nothing is stored or relayed.
+    pub(super) fn process_signal(
+        &mut self,
+        channel: &ChannelId,
+        frame: &[u8],
+        now_ms: u64,
+        step: &mut EngineStep,
+    ) -> Result<(), EngineError> {
+        let opened = match self.channels.get_mut(channel) {
+            Some(ChannelEntry::Active(a)) => a.group.open_signal(frame),
+            _ => return Ok(()),
+        };
+        let opened = match opened {
+            Ok(opened) => opened,
+            Err(CryptoError::SignalEpochUnknown(_)) => return Ok(()),
+            Err(e) => {
+                step.events.push(EngineEvent::Dropped {
+                    channel: channel.clone(),
+                    reason: format!("signal: {e}"),
+                });
+                return Ok(());
+            }
+        };
+        let sender = opened.device.identity.clone();
+        if !self.device_is_valid(&sender, &opened.device.device_key) {
+            step.events.push(EngineEvent::Dropped {
+                channel: channel.clone(),
+                reason: format!("signal from a revoked device of {sender:?}"),
+            });
+            return Ok(());
+        }
+        // An unknown signal kind (a newer peer's) is skipped quietly: it repeats on
+        // every beat, so a warning would flood.
+        let Some(signal) = decode_signal(&opened.body)? else {
+            return Ok(());
+        };
+        match signal {
+            Signal::Presence(beat) => {
+                self.apply_presence(channel, &sender, beat.online, beat.sent_ms, now_ms, step);
+            }
+            // Not a liveness signal; only the skew banner.
+            Signal::Version(beat) => self.apply_peer_version(channel, &sender, beat.protocol, step),
+            Signal::Typing(_) => step.events.push(EngineEvent::Typing {
+                channel: channel.clone(),
+                identity: sender,
+            }),
+            Signal::Status(beat) => {
+                // SECURITY (Item D): the caps and control-char rules run on send;
+                // re-check on receipt so a modified client cannot render over-cap or
+                // control-bearing text under its name.
+                if let Err(e) = validate_status_custom(&beat.custom) {
+                    step.events.push(EngineEvent::Warning(format!(
+                        "dropped an invalid status from {sender:?} on channel {channel:?}: {e}"
+                    )));
+                    return Ok(());
+                }
+                self.apply_status(
+                    channel,
+                    &sender,
+                    beat.state,
+                    beat.custom,
+                    beat.sent_ms,
+                    step,
+                );
+            }
+            // A member can only announce its OWN share state (the device signed it).
+            Signal::ScreenShare(beat) => self.apply_screen_share(channel, &sender, beat, step),
+        }
+        Ok(())
     }
 
     /// A snapshot of `channel`'s per-member presence: `(identity, online)` for every

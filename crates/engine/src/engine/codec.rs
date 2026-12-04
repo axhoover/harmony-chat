@@ -36,14 +36,11 @@ pub(super) struct AppEnvelope {
 }
 
 /// Append-only registry of [`AppEnvelope`] kinds. Never reorder or renumber.
+/// (Kinds 3 to 7 were the ephemeral beats, which moved to the signal lane in
+/// protocol 11; a frame still carrying one is skipped like any unknown kind.)
 pub(super) const KIND_CHAT: u32 = 0; // body = postcard(WireMessage)
 pub(super) const KIND_PROFILE: u32 = 1; // body = postcard(ProfileRecord)
 pub(super) const KIND_ACCOUNT: u32 = 2; // body = postcard(AccountAnnounce)
-pub(super) const KIND_PRESENCE: u32 = 3; // body = postcard(PresenceBeat)
-pub(super) const KIND_VERSION: u32 = 4; // body = postcard(VersionBeat)
-pub(super) const KIND_STATUS: u32 = 5; // body = postcard(StatusBeat)
-pub(super) const KIND_SCREEN_SHARE: u32 = 6; // body = postcard(ScreenShareBeat)
-pub(super) const KIND_TYPING: u32 = 7; // body = postcard(TypingBeat)
 
 /// The wire form of a logged chat [`Message`]. Only the fields the receiver cannot
 /// derive travel: the author is the MLS sender, the channel is the arrival group,
@@ -249,11 +246,6 @@ pub(super) fn encode_payload(payload: &AppPayload) -> Result<Vec<u8>, EngineErro
         }
         AppPayload::Profile(record) => (KIND_PROFILE, postcard_body(record)?),
         AppPayload::Account(announce) => (KIND_ACCOUNT, postcard_body(announce)?),
-        AppPayload::Presence(beat) => (KIND_PRESENCE, postcard_body(beat)?),
-        AppPayload::Version(beat) => (KIND_VERSION, postcard_body(beat)?),
-        AppPayload::Status(beat) => (KIND_STATUS, postcard_body(beat)?),
-        AppPayload::ScreenShare(beat) => (KIND_SCREEN_SHARE, postcard_body(beat)?),
-        AppPayload::Typing(beat) => (KIND_TYPING, postcard_body(beat)?),
     };
     encode_envelope(kind, body)
 }
@@ -325,11 +317,6 @@ pub(super) fn decode_payload(
         }
         KIND_PROFILE => AppPayload::Profile(decode_body(body)?),
         KIND_ACCOUNT => AppPayload::Account(decode_body(body)?),
-        KIND_PRESENCE => AppPayload::Presence(decode_body(body)?),
-        KIND_VERSION => AppPayload::Version(decode_body(body)?),
-        KIND_STATUS => AppPayload::Status(decode_body(body)?),
-        KIND_SCREEN_SHARE => AppPayload::ScreenShare(decode_body(body)?),
-        KIND_TYPING => AppPayload::Typing(decode_body(body)?),
         _ => return Ok(None),
     };
     Ok(Some(payload))
@@ -345,6 +332,56 @@ pub(super) fn is_account_frame(bytes: &[u8]) -> bool {
         }
         _ => false,
     }
+}
+
+/// The leading byte of every signal-lane body (the bytes `harmony-crypto` seals).
+pub(super) const SIGNAL_VERSION: u8 = 1;
+
+/// Append-only registry of signal kinds: `SIGNAL_VERSION ‖ postcard(AppEnvelope {
+/// kind, body })`, so a signal kind a peer does not know is skipped, like an
+/// envelope kind. Never reorder or renumber.
+pub(super) mod signal_kinds {
+    pub(in crate::engine) const PRESENCE: u32 = 0; // postcard(PresenceBeat)
+    pub(in crate::engine) const VERSION: u32 = 1; // postcard(VersionBeat)
+    pub(in crate::engine) const STATUS: u32 = 2; // postcard(StatusBeat)
+    pub(in crate::engine) const SCREEN_SHARE: u32 = 3; // postcard(ScreenShareBeat)
+    pub(in crate::engine) const TYPING: u32 = 4; // postcard(TypingBeat)
+}
+
+/// Encode a [`Signal`] into the body the signal lane seals.
+pub(super) fn encode_signal(signal: &Signal) -> Result<Vec<u8>, EngineError> {
+    use signal_kinds as k;
+    let (kind, body) = match signal {
+        Signal::Presence(beat) => (k::PRESENCE, postcard_body(beat)?),
+        Signal::Version(beat) => (k::VERSION, postcard_body(beat)?),
+        Signal::Status(beat) => (k::STATUS, postcard_body(beat)?),
+        Signal::ScreenShare(beat) => (k::SCREEN_SHARE, postcard_body(beat)?),
+        Signal::Typing(beat) => (k::TYPING, postcard_body(beat)?),
+    };
+    let frame = postcard_body(&AppEnvelope { kind, body })?;
+    let mut out = Vec::with_capacity(1 + frame.len());
+    out.push(SIGNAL_VERSION);
+    out.extend_from_slice(&frame);
+    Ok(out)
+}
+
+/// Inverse of [`encode_signal`]: `Ok(None)` for a signal kind we do not know, a
+/// typed error for a bad version byte or a malformed body.
+pub(super) fn decode_signal(bytes: &[u8]) -> Result<Option<Signal>, EngineError> {
+    use signal_kinds as k;
+    let envelope: AppEnvelope = match bytes.split_first() {
+        Some((&SIGNAL_VERSION, frame)) => decode_body(frame)?,
+        _ => return Err(EngineError::Serialization("bad signal version".into())),
+    };
+    let body = &envelope.body;
+    Ok(Some(match envelope.kind {
+        k::PRESENCE => Signal::Presence(decode_body(body)?),
+        k::VERSION => Signal::Version(decode_body(body)?),
+        k::STATUS => Signal::Status(decode_body(body)?),
+        k::SCREEN_SHARE => Signal::ScreenShare(decode_body(body)?),
+        k::TYPING => Signal::Typing(decode_body(body)?),
+        _ => return Ok(None),
+    }))
 }
 
 /// Postcard-decode a body into a known type; a malformed body is a typed
@@ -519,7 +556,7 @@ mod payload_codec_tests {
         }
     }
 
-    /// Every non-chat kind round-trips under its registry number.
+    /// The non-chat envelope kinds round-trip under their registry numbers.
     #[test]
     fn non_chat_kinds_round_trip() {
         let profile = ProfileRecord {
@@ -533,45 +570,71 @@ mod payload_codec_tests {
             avatar: None,
             signature: [0u8; 64],
         };
+        let payload = AppPayload::Profile(profile);
+        let bytes = encode_payload(&payload).expect("encode");
+        let envelope: AppEnvelope = decode_body(&bytes[1..]).expect("envelope");
+        assert_eq!(envelope.kind, KIND_PROFILE);
+        let got = decode_payload(&bytes, origin(&channel(), &author()))
+            .expect("decode")
+            .expect("known kind");
+        assert_eq!(format!("{got:?}"), format!("{payload:?}"));
+    }
+
+    /// Every signal kind round-trips under its registry number; an unknown signal
+    /// kind is skipped and a bad version byte is a typed error.
+    #[test]
+    fn signals_round_trip() {
         let cases = vec![
-            (KIND_PROFILE, AppPayload::Profile(profile)),
             (
-                KIND_PRESENCE,
-                AppPayload::Presence(PresenceBeat {
+                signal_kinds::PRESENCE,
+                Signal::Presence(PresenceBeat {
                     online: true,
                     sent_ms: 12_345,
                 }),
             ),
             (
-                KIND_VERSION,
-                AppPayload::Version(VersionBeat { protocol: 7 }),
+                signal_kinds::VERSION,
+                Signal::Version(VersionBeat { protocol: 7 }),
             ),
             (
-                KIND_STATUS,
-                AppPayload::Status(StatusBeat {
+                signal_kinds::STATUS,
+                Signal::Status(StatusBeat {
                     state: PresenceState::Away,
                     custom: "brb ☕".to_string(),
                     sent_ms: 54_321,
                 }),
             ),
             (
-                KIND_SCREEN_SHARE,
-                AppPayload::ScreenShare(ScreenShareBeat {
+                signal_kinds::SCREEN_SHARE,
+                Signal::ScreenShare(ScreenShareBeat {
                     sharing: true,
                     sent_ms: 77,
                 }),
             ),
-            (KIND_TYPING, AppPayload::Typing(TypingBeat { sent_ms: 42 })),
+            (
+                signal_kinds::TYPING,
+                Signal::Typing(TypingBeat { sent_ms: 42 }),
+            ),
         ];
-        for (kind, payload) in cases {
-            let bytes = encode_payload(&payload).expect("encode");
+        for (kind, signal) in cases {
+            let bytes = encode_signal(&signal).expect("encode");
+            assert_eq!(bytes[0], SIGNAL_VERSION);
             let envelope: AppEnvelope = decode_body(&bytes[1..]).expect("envelope");
             assert_eq!(envelope.kind, kind);
-            let got = decode_payload(&bytes, origin(&channel(), &author()))
-                .expect("decode")
-                .expect("known kind");
-            assert_eq!(format!("{got:?}"), format!("{payload:?}"));
+            let got = decode_signal(&bytes).expect("decode").expect("known");
+            assert_eq!(format!("{got:?}"), format!("{signal:?}"));
         }
+        let mut unknown = vec![SIGNAL_VERSION];
+        unknown.extend(
+            postcard_body(&AppEnvelope {
+                kind: 99,
+                body: vec![1],
+            })
+            .expect("env"),
+        );
+        assert!(matches!(decode_signal(&unknown), Ok(None)));
+        assert!(decode_signal(&[9, 0, 0]).is_err());
+        assert!(decode_signal(&[]).is_err());
     }
 
     /// An envelope kind we do not know is skipped, never an error.
@@ -589,7 +652,7 @@ mod payload_codec_tests {
     /// byte (including the retired 1 and 2) and an empty frame are typed errors.
     #[test]
     fn malformed_frames_are_typed_errors() {
-        let bad_body = encode_envelope(KIND_PRESENCE, vec![0xff]).expect("env");
+        let bad_body = encode_envelope(KIND_PROFILE, vec![0xff]).expect("env");
         let frames: Vec<Vec<u8>> = vec![
             bad_body,
             vec![FRAME_VERSION, 0xff, 0xff, 0xff, 0xff, 0xff],

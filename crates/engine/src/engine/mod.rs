@@ -8,7 +8,7 @@ use harmony_core_types::{
     validate_custom_emoji, validate_status_custom, AccountAnnounce, AppPayload, AvatarRef,
     CallEvent, ChannelId, Content, DeviceId, EmojiChange, EmojiRef, FileRef, IdentityId, Message,
     MessageId, PresenceBeat, PresenceState, ProfileRecord, Reaction, ReactionOp, ScreenShareBeat,
-    SendTime, StatusBeat, TypingBeat, VersionBeat, MAX_MESSAGE_CONTENT_BYTES,
+    SendTime, Signal, StatusBeat, TypingBeat, VersionBeat, MAX_MESSAGE_CONTENT_BYTES,
 };
 use harmony_crypto::{
     device_in_key_package, frame_meta, signer_from_device, ChannelGroup, CryptoError,
@@ -26,8 +26,8 @@ use harmony_media_keys::{derive_base_key, mls_kid, MlsBaseKeyProvider, MlsEpochE
 use harmony_media_sframe::{CipherSuite, Kid, SframeProtector};
 use harmony_ordering::LamportClock;
 use harmony_relay::{
-    decode_frame, frame_live, frame_relay, resolve_epoch, winner, CommitId, FrameKind,
-    InboundFrame, Outcome, Relay, RelayInstance, RelayMsg,
+    decode_frame, frame_live, frame_relay, frame_signal, resolve_epoch, winner, CommitId,
+    FrameKind, InboundFrame, Outcome, Relay, RelayInstance, RelayMsg,
 };
 use harmony_store::{
     AccountStore, ChannelPeerStore, ChannelTopicStore, GroupStateStore, MediaCounterStore,
@@ -128,8 +128,10 @@ const RECENT_MESSAGE_MS: u64 = 5 * 60_000;
 /// (#90); 6 the screen-share beat (#85a); 7 the post-quantum suites; 8 edit/delete and
 /// typing; 9 identity v2. 10 is the single chat path (frame version 3): every logged
 /// message is a `(content_kind, content_body)` pair, and the message id, author and
-/// channel are derived by the receiver instead of carried on the wire.
-pub const PROTOCOL_VERSION: u32 = 10;
+/// channel are derived by the receiver instead of carried on the wire. 11 moved the
+/// ephemeral beats (presence, version, status, screen share, typing) off the MLS
+/// application ratchet onto the signal lane (`TAG_SIGNAL`).
+pub const PROTOCOL_VERSION: u32 = 11;
 
 /// Bounded trust on a peer's ADVERTISED protocol version (mirrors
 /// [`EPOCH_BEHIND_LOOKAHEAD`]). A `VersionBeat` is self-asserted by the (authenticated)

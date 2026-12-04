@@ -275,6 +275,13 @@ under that device key, and attributes the signal to the account the credential n
 device is online). Ops are unaffected: `author` is the account, checked against the
 sender leaf's credential.
 
+**As built (PR C).** The frame is `E ‖ leaf ‖ nonce ‖ AEAD(sig ‖ body)` with the
+signature inside the ciphertext and both the AAD and the signature bound to the MLS group
+id, `E` and `leaf`; it travels as a `TAG_SIGNAL` relay frame rather than a `RelayMsg`
+variant. The previous epoch is accepted only from a device that still has a leaf now.
+The beats keep their separate kinds for now (merging into `MemberState` moved to PR D).
+`docs/protocol-flows.md` §9 has the exact byte layout.
+
 This is the only change in this plan that adds cryptographic construction. It needs the
 same scrutiny as the attestation protocol (DEFERRED #1) and is listed for the trust-model
 document.
@@ -410,7 +417,7 @@ app-polish and identity v2 (#21) PRs so that no two threads rewrite the same fil
 | A | This document. | none |
 | B | **Engine modules + one chat wire path.** Mechanical split of `engine.rs` (§7.1); one framed `KIND_CHAT` body `(content_kind, content_body)` with receiver-derived id, author and channel; delete the V1/V2 forms, the dual chat path, the `Content::Unknown` id exemption, the legacy row decode and the expiry backfill; store schema version gate. `PROTOCOL_VERSION` 10. | wire + storage break (allowed) |
 | B2 | **Per-key MLS storage** (§6): OpenMLS `StorageProvider` over redb, dirty-entry writes in the batch; one redb transaction per `WriteBatch`; `blob_refs` index. Coordinated with the post-quantum thread (`crypto`). | storage break |
-| C | **Signal lane.** `k_sig` derivation, `SignalFrame`, `RelayMsg::Signal`, merged `MemberState`, typing on the lane; delete the four beat kinds. | wire break |
+| C | **Signal lane.** `k_sig` derivation, sealed frames on `TAG_SIGNAL`, all five beats (presence, version, status, screen share, typing) on the lane with their own kind registry; the beat envelope kinds deleted. Merging the beats into one `MemberState` moved to D, where the runner's beat scheduling becomes a service. `PROTOCOL_VERSION` 11. | wire break |
 | D | **Model + runner services.** New `harmony-model` crate with the folds moved out of `app`; `Effect` lanes; runner services; split state/media event streams. Also the parts of the op envelope (§3.1) deferred from B: one `Post` kind for text/mention/reply, a generic `send_op`, the op validation table and the `targets` index. | wire + storage break |
 | E | **Spaces** (§8). | wire + storage break |
 

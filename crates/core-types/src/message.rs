@@ -338,63 +338,48 @@ impl core::fmt::Debug for MessageId {
     }
 }
 
-/// What an MLS *application* frame carries, once decrypted.
-///
-/// An app frame carries one `AppPayload`, of which chat is the first variant and
-/// self-verifying signed records (a [`ProfileRecord`]) plus ephemeral presence are
-/// the rest. The encrypted-and-framed wire form is owned by `harmony-engine` (which
-/// versions it with a leading format byte so new variants can be added without
-/// breaking old peers); this type is just the in-memory shape that gets
-/// (de)serialized. Only chat is logged; a [`ProfileRecord`] updates the profile
-/// cache and presence drives the online indicator.
+/// What an MLS *application* frame carries, once decrypted: the LOGGED and
+/// RECORD traffic of a channel. The encrypted-and-framed wire form is owned by
+/// `harmony-engine`; this is just the in-memory shape. Ephemeral member state rides
+/// the separate signal lane instead (see [`Signal`]).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum AppPayload {
-    /// A chat message (the existing path): logged and surfaced to the UI.
+    /// A chat message: logged and surfaced to the UI.
     Chat(Message),
     /// A self-verifying profile announcement (last-writer-wins, signed by the
     /// announcing identity). Updates the profile cache; never logged as chat.
     Profile(ProfileRecord),
-    /// An ephemeral presence heartbeat (see [`PresenceBeat`]). Drives the
-    /// per-member online/offline indicator. NEVER logged and NEVER buffered for
-    /// store-and-forward — presence is meaningless once stale.
-    Presence(PresenceBeat),
-    /// An ephemeral wire-protocol-version advertisement (see [`VersionBeat`]).
-    /// Rides the app rail like [`Self::Presence`] — authenticated to its sender,
-    /// confidential to the channel, NEVER logged and NEVER buffered for
-    /// store-and-forward. Drives the cross-version "a peer is on a newer build"
-    /// warning (Compat-M3, DEFERRED.md #93); a peer too old to know this payload's
-    /// wire kind simply skips it (the whole point of the skippable envelope).
-    Version(VersionBeat),
-    /// An ephemeral manual-status advertisement (see [`StatusBeat`]): a member's
-    /// chosen [`PresenceState`] + optional custom message. Rides the app rail like
-    /// [`Self::Presence`] on its OWN skippable wire kind — authenticated to its
-    /// sender, confidential to the channel, NEVER logged and NEVER buffered for
-    /// store-and-forward. A peer too old to know this payload's wire kind skips it
-    /// (the plain online dot still works), so it stays cross-version safe.
-    Status(StatusBeat),
-    /// An ephemeral screen-share start/stop signal (see [`ScreenShareBeat`]). Rides
-    /// the app rail like [`Self::Status`] on its OWN wire kind — authenticated to its
-    /// sender, confidential to the channel, NEVER logged and NEVER buffered for
-    /// store-and-forward. Lets a viewer drop a sharer's tile the moment they stop,
-    /// instead of after the idle timeout (DEFERRED.md #85a).
-    ScreenShare(ScreenShareBeat),
     /// A member's ACCOUNT RECORD (identity v2: account log, device certificates and
     /// revocations), so the channel learns that member's rotations and revoked
     /// devices. Self-authenticating (every statement in it is signed by an account
     /// root), so it is safe to relay; like [`Self::Profile`] it is broadcast live and
     /// buffered for catch-up, and the receiver persists the merged result.
     Account(AccountAnnounce),
-    /// An ephemeral "I am typing" beat (see [`TypingBeat`]). Rides the app rail like
-    /// [`Self::Presence`] on its OWN skippable wire kind: authenticated to its sender,
-    /// NEVER logged and NEVER buffered for store-and-forward.
+}
+
+/// Ephemeral member state, carried on the per-epoch SIGNAL LANE rather than the
+/// MLS application ratchet: confidential to the channel, signed by the sending
+/// device, NEVER logged and NEVER buffered for store-and-forward (meaningless once
+/// stale). Sending one costs no ratchet step and no group-state write.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum Signal {
+    /// A presence heartbeat or goodbye (see [`PresenceBeat`]).
+    Presence(PresenceBeat),
+    /// The sender's wire-protocol generation (see [`VersionBeat`]).
+    Version(VersionBeat),
+    /// The sender's manual availability and custom message (see [`StatusBeat`]).
+    Status(StatusBeat),
+    /// The sender started or stopped sharing its screen (see [`ScreenShareBeat`]).
+    ScreenShare(ScreenShareBeat),
+    /// The sender is typing (see [`TypingBeat`]).
     Typing(TypingBeat),
 }
 
 /// An ephemeral "I am typing in this channel" beat. The sender repeats it at most
 /// every few seconds while its composer holds a draft; a receiver shows the sender
 /// as typing for a short window after the newest beat, and stops as soon as a
-/// message from them arrives. Like [`PresenceBeat`] it is authenticated to its sender
-/// (MLS app rail), NEVER logged and NEVER relayed for catch-up.
+/// message from them arrives. A [`Signal`]: authenticated to its sender, NEVER logged
+/// and NEVER relayed for catch-up.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TypingBeat {
     /// The sender's wall-clock millis when it emitted the beat (diagnostic only; the
@@ -404,18 +389,12 @@ pub struct TypingBeat {
 
 /// An ephemeral presence heartbeat one member broadcasts on a channel: "I am
 /// online" (sent periodically) or "I am going offline" (a best-effort goodbye on
-/// a clean quit/logout). It rides the MLS app rail like chat, so it is
-/// authenticated to its sender (no separate identity↔transport mapping needed)
-/// and confidential to the channel membership — but, unlike chat, it is NEVER
-/// written to the message log and NEVER observed by the store-and-forward relay.
+/// a clean quit/logout). A [`Signal`]: authenticated to its sending device and
+/// confidential to the channel membership, but NEVER written to the message log and
+/// NEVER observed by the store-and-forward relay.
 ///
 /// Liveness is also inferred from ABSENCE: a member whose last beat is older than
 /// the receiver's freshness window is treated as offline even without a goodbye.
-///
-/// NOTE (cost): because this rides the MLS application ratchet, every beat consumes
-/// one of the sender's application generations. A peer offline long enough to miss
-/// very many of a chatty sender's beats may exceed OpenMLS's forward-ratchet window
-/// when later catching up that sender's chat (see DEFERRED.md).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PresenceBeat {
     /// Whether the sender is online. `false` is the best-effort goodbye.
@@ -427,18 +406,13 @@ pub struct PresenceBeat {
 }
 
 /// An ephemeral wire-protocol-version advertisement one member broadcasts on a
-/// channel: "the build I am running speaks wire generation N". Like
-/// [`PresenceBeat`], it rides the MLS app rail (authenticated to its sender,
-/// confidential to the channel membership), is NEVER written to the message log,
-/// and is NEVER observed by the store-and-forward relay — a version advertisement
-/// is meaningless once stale and must never replay to a catching-up peer.
+/// channel: "the build I am running speaks wire generation N". A [`Signal`], like
+/// [`PresenceBeat`]: never logged, never replayed to a catching-up peer.
 ///
 /// It exists purely so peers can DETECT skew: a receiver that sees a `protocol`
 /// HIGHER than its own engine's `PROTOCOL_VERSION` knows a peer is on a newer wire
 /// it may not fully understand, and warns its user to update (Compat-M3,
-/// DEFERRED.md #93). Carrying it as its OWN skippable app-payload kind (rather than
-/// a field on [`PresenceBeat`]) is what keeps it cross-version safe: a peer too old
-/// to know the kind skips the whole frame instead of failing to decode presence.
+/// DEFERRED.md #93).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VersionBeat {
     /// The sender's wire-protocol generation (the engine's `PROTOCOL_VERSION`).
@@ -461,7 +435,7 @@ pub const STATUS_CUSTOM_MAX_BYTES: usize = 320;
 ///
 /// DISTINCT from the profile `status` bio (a long-lived self-description on
 /// [`ProfileRecord`]): this is an ephemeral, per-session availability hint carried on
-/// the SAME app rail as presence, never logged or relayed.
+/// the signal lane like presence, never logged or relayed.
 ///
 /// APPEND-ONLY: the variant order rides the wire (postcard encodes the variant index
 /// inside [`StatusBeat`]), so never reorder/renumber — `Active`=0 / `Away`=1 / `Dnd`=2.
@@ -501,9 +475,9 @@ pub struct StatusBeat {
 
 /// An ephemeral screen-share transition one member broadcasts on a channel: "I
 /// started sharing my screen" (`sharing = true`) or "I stopped" (`sharing = false`).
-/// Sent ONCE per transition by the sharer's runner, never periodically. Rides the MLS
-/// app rail like [`StatusBeat`] (authenticated to its sender, confidential to the
-/// channel) and, like it, is NEVER written to the message log and NEVER observed by
+/// Sent ONCE per transition by the sharer's runner, never periodically. A [`Signal`]
+/// like [`StatusBeat`] (authenticated to its sender, confidential to the channel) and,
+/// like it, is NEVER written to the message log and NEVER observed by
 /// the store-and-forward relay: a stale share state must never replay to a
 /// catching-up peer.
 ///
@@ -725,18 +699,18 @@ mod tests {
         );
     }
 
-    /// An [`AppPayload::Status`] round-trips through postcard intact.
+    /// A [`Signal::Status`] round-trips through postcard intact.
     #[test]
-    fn app_payload_status_round_trips() {
-        let payload = AppPayload::Status(StatusBeat {
+    fn signal_status_round_trips() {
+        let payload = Signal::Status(StatusBeat {
             state: PresenceState::Away,
             custom: "brb".to_string(),
             sent_ms: 7,
         });
         let bytes = postcard::to_allocvec(&payload).expect("encode");
-        let back: AppPayload = postcard::from_bytes(&bytes).expect("decode");
+        let back: Signal = postcard::from_bytes(&bytes).expect("decode");
         match back {
-            AppPayload::Status(b) => {
+            Signal::Status(b) => {
                 assert_eq!(b.state, PresenceState::Away);
                 assert_eq!(b.custom, "brb");
                 assert_eq!(b.sent_ms, 7);
@@ -745,17 +719,17 @@ mod tests {
         }
     }
 
-    /// An [`AppPayload::ScreenShare`] round-trips through postcard intact.
+    /// A [`Signal::ScreenShare`] round-trips through postcard intact.
     #[test]
-    fn app_payload_screen_share_round_trips() {
+    fn signal_screen_share_round_trips() {
         let beat = ScreenShareBeat {
             sharing: false,
             sent_ms: 42,
         };
-        let bytes = postcard::to_allocvec(&AppPayload::ScreenShare(beat)).expect("encode");
-        let back: AppPayload = postcard::from_bytes(&bytes).expect("decode");
+        let bytes = postcard::to_allocvec(&Signal::ScreenShare(beat)).expect("encode");
+        let back: Signal = postcard::from_bytes(&bytes).expect("decode");
         match back {
-            AppPayload::ScreenShare(b) => assert_eq!(b, beat),
+            Signal::ScreenShare(b) => assert_eq!(b, beat),
             other => panic!("expected ScreenShare, got {other:?}"),
         }
     }

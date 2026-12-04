@@ -64,6 +64,14 @@ pub enum CryptoError {
     /// leak across the boundary.
     #[error("mls error: {0}")]
     Mls(String),
+    /// A signal-lane frame for an epoch we hold no signal key for (ahead of us, or
+    /// older than the previous epoch). Benign: signals repeat, so callers ignore it.
+    #[error("no signal key for epoch {0}")]
+    SignalEpochUnknown(u64),
+    /// A signal-lane frame that failed authentication or the sender rules (see
+    /// `ChannelGroup::open_signal`).
+    #[error("signal rejected: {0}")]
+    SignalRejected(String),
 }
 
 impl CryptoError {

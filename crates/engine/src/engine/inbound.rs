@@ -35,6 +35,9 @@ impl<S: EngineStore> Engine<S> {
             InboundFrame::Live(mls) => {
                 self.process_live(channel, mls, FrameSource::Live, now_ms, &mut step)?;
             }
+            InboundFrame::Signal(frame) => {
+                self.process_signal(channel, &frame, now_ms, &mut step)?;
+            }
             InboundFrame::Relay(msg) => match msg {
                 RelayMsg::CatchUpRequest { .. } => {
                     // Answer with the oldest window the requester is missing, sized
@@ -548,81 +551,6 @@ impl<S: EngineStore> Engine<S> {
                     }
                     AppPayload::Account(announce) => {
                         self.handle_account_announce(channel, &announce.record, step)?;
-                    }
-                    AppPayload::Presence(beat) => {
-                        // Ephemeral: update the live presence map and surface any
-                        // change. NEVER logged, NEVER relay-observed (so catch-up
-                        // never replays a stale beat). `sender` is MLS-authenticated,
-                        // so presence binds to identity without a transport mapping.
-                        // The receive ratchet already advanced + persisted above.
-                        self.apply_presence(
-                            channel,
-                            &sender,
-                            beat.online,
-                            beat.sent_ms,
-                            now_ms,
-                            step,
-                        );
-                    }
-                    AppPayload::Version(beat) => {
-                        // Ephemeral version advertisement (Compat-M3, #93). Record the
-                        // sender's wire generation and surface a FLIP-ONLY
-                        // PeerVersionAhead if it is newer than ours. Like presence:
-                        // NEVER logged, NEVER relay-observed (so catch-up never replays
-                        // a stale version). `sender` is MLS-authenticated, so the
-                        // warning binds to a real identity. The receive ratchet already
-                        // advanced + persisted above. Deliberately does NOT touch
-                        // presence state — a version beat is not a liveness signal.
-                        self.apply_peer_version(channel, &sender, beat.protocol, step);
-                    }
-                    AppPayload::Typing(_) => {
-                        // Ephemeral typing beat: surface it (the app times the
-                        // indicator with its own clock). NEVER logged, NEVER
-                        // relay-observed; not a presence signal either.
-                        step.events.push(EngineEvent::Typing {
-                            channel: channel.clone(),
-                            identity: sender.clone(),
-                        });
-                    }
-                    AppPayload::Status(beat) => {
-                        // Ephemeral manual-status overlay. Record it (reorder-guarded
-                        // by `sent_ms`) and surface a FLIP-ONLY StatusChanged. Like
-                        // presence: NEVER logged, NEVER relay-observed (so catch-up
-                        // never replays a stale status). `sender` is MLS-authenticated,
-                        // so the overlay binds to a real identity. The receive ratchet
-                        // already advanced + persisted above. Deliberately does NOT
-                        // touch presence — a status beat is not a liveness signal (the
-                        // online dot stays driven by presence alone).
-                        //
-                        // SECURITY (Item D, audit #3): the caps + control-char rules in
-                        // `validate_status_custom` run only on SEND. A malicious member
-                        // could ship over-cap / control-bearing text to be rendered
-                        // under their name. RE-VALIDATE on receipt and DROP a bad beat
-                        // rather than store it raw (honest peers always conform).
-                        if let Err(e) = validate_status_custom(&beat.custom) {
-                            step.events.push(EngineEvent::Warning(format!(
-                                "dropped an invalid status from {sender:?} on channel \
-                                 {channel:?}: {e}"
-                            )));
-                            return Ok(());
-                        }
-                        self.apply_status(
-                            channel,
-                            &sender,
-                            beat.state,
-                            beat.custom,
-                            beat.sent_ms,
-                            step,
-                        );
-                    }
-                    AppPayload::ScreenShare(beat) => {
-                        // Ephemeral screen-share transition (#85a). Record it
-                        // (reorder-guarded by `sent_ms`) and surface ScreenShareChanged
-                        // so a viewer drops the tile at once on stop. Like presence:
-                        // NEVER logged, NEVER relay-observed. `sender` is
-                        // MLS-authenticated, so a member can only announce its OWN
-                        // share state. Not a liveness signal.
-                        self.apply_screen_share(channel, &sender, beat, step);
                     }
                 }
             }

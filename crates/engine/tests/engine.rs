@@ -14,7 +14,7 @@
 use harmony_core_types::{
     AppPayload, AvatarMime, AvatarRef, CallEvent, ChannelId, Content, EmojiRef, FileRef,
     IdentityId, Message, MessageId, PresenceState, ProfileRecord, Reaction, ReactionOp,
-    ScreenShareBeat, StatusBeat, VersionBeat, MAX_AVATAR_BYTES, MAX_MESSAGE_CONTENT_BYTES,
+    ScreenShareBeat, Signal, StatusBeat, VersionBeat, MAX_AVATAR_BYTES, MAX_MESSAGE_CONTENT_BYTES,
     STATUS_CUSTOM_MAX_SCALARS,
 };
 use harmony_engine::{
@@ -645,9 +645,9 @@ fn newer_peer_version_warns_flip_only() {
     // 1. A beat AT our own version: not ahead, so nothing is surfaced.
     let same = a
         .engine
-        .encrypt_payload_for_test(
+        .seal_signal_for_test(
             &ch,
-            &AppPayload::Version(VersionBeat {
+            &Signal::Version(VersionBeat {
                 protocol: PROTOCOL_VERSION,
             }),
         )
@@ -662,9 +662,9 @@ fn newer_peer_version_warns_flip_only() {
     // 2. A beat ABOVE our version: exactly one warning, naming A and the version.
     let ahead = a
         .engine
-        .encrypt_payload_for_test(
+        .seal_signal_for_test(
             &ch,
-            &AppPayload::Version(VersionBeat {
+            &Signal::Version(VersionBeat {
                 protocol: PROTOCOL_VERSION + 1,
             }),
         )
@@ -683,9 +683,9 @@ fn newer_peer_version_warns_flip_only() {
     // 3. A SECOND beat at the SAME ahead version: flip-only, so nothing more.
     let ahead_again = a
         .engine
-        .encrypt_payload_for_test(
+        .seal_signal_for_test(
             &ch,
-            &AppPayload::Version(VersionBeat {
+            &Signal::Version(VersionBeat {
                 protocol: PROTOCOL_VERSION + 1,
             }),
         )
@@ -712,10 +712,7 @@ fn absurd_peer_version_does_not_warn() {
     // 1. A forged, implausibly-high version: out of the lookahead band -> no banner.
     let absurd = a
         .engine
-        .encrypt_payload_for_test(
-            &ch,
-            &AppPayload::Version(VersionBeat { protocol: u32::MAX }),
-        )
+        .seal_signal_for_test(&ch, &Signal::Version(VersionBeat { protocol: u32::MAX }))
         .expect("mint absurd-version beat");
     let got = deliver_all(&one(absurd), &mut b, &a.id, 5_000);
     assert_eq!(
@@ -727,9 +724,9 @@ fn absurd_peer_version_does_not_warn() {
     // 2. A far-but-finite version (PROTOCOL_VERSION + 100) is also out of band.
     let far = a
         .engine
-        .encrypt_payload_for_test(
+        .seal_signal_for_test(
             &ch,
-            &AppPayload::Version(VersionBeat {
+            &Signal::Version(VersionBeat {
                 protocol: PROTOCOL_VERSION + 100,
             }),
         )
@@ -744,9 +741,9 @@ fn absurd_peer_version_does_not_warn() {
     // 3. A plausible +1 still warns (the legit upgrade case is unaffected).
     let plausible = a
         .engine
-        .encrypt_payload_for_test(
+        .seal_signal_for_test(
             &ch,
-            &AppPayload::Version(VersionBeat {
+            &Signal::Version(VersionBeat {
                 protocol: PROTOCOL_VERSION + 1,
             }),
         )
@@ -829,9 +826,9 @@ fn screen_share_beats_are_reorder_guarded() {
 
     let mint = |a: &mut Node, sharing: bool, sent_ms: u64| {
         a.engine
-            .encrypt_payload_for_test(
+            .seal_signal_for_test(
                 &ch,
-                &AppPayload::ScreenShare(ScreenShareBeat { sharing, sent_ms }),
+                &Signal::ScreenShare(ScreenShareBeat { sharing, sent_ms }),
             )
             .expect("mint screen-share beat")
     };
@@ -884,9 +881,9 @@ fn inbound_status_change_is_flip_only() {
     // 1. First status (Away + custom): a change — exactly one event, naming A.
     let away = a
         .engine
-        .encrypt_payload_for_test(
+        .seal_signal_for_test(
             &ch,
-            &AppPayload::Status(StatusBeat {
+            &Signal::Status(StatusBeat {
                 state: PresenceState::Away,
                 custom: "brb".to_string(),
                 sent_ms: 5_000,
@@ -908,9 +905,9 @@ fn inbound_status_change_is_flip_only() {
     // 2. An IDENTICAL repeat beat (newer stamp): no change, so nothing is emitted.
     let same = a
         .engine
-        .encrypt_payload_for_test(
+        .seal_signal_for_test(
             &ch,
-            &AppPayload::Status(StatusBeat {
+            &Signal::Status(StatusBeat {
                 state: PresenceState::Away,
                 custom: "brb".to_string(),
                 sent_ms: 6_000,
@@ -927,9 +924,9 @@ fn inbound_status_change_is_flip_only() {
     // 3. A different state (Dnd, custom cleared): one more change event.
     let dnd = a
         .engine
-        .encrypt_payload_for_test(
+        .seal_signal_for_test(
             &ch,
-            &AppPayload::Status(StatusBeat {
+            &Signal::Status(StatusBeat {
                 state: PresenceState::Dnd,
                 custom: String::new(),
                 sent_ms: 7_000,
@@ -1057,9 +1054,9 @@ fn version_beat_is_not_logged_or_relayed() {
     // A advertises a NEWER version; B receives it live (C is "offline" and misses it).
     let beat = a
         .engine
-        .encrypt_payload_for_test(
+        .seal_signal_for_test(
             &ch,
-            &AppPayload::Version(VersionBeat {
+            &Signal::Version(VersionBeat {
                 protocol: PROTOCOL_VERSION + 1,
             }),
         )
@@ -3764,7 +3761,7 @@ fn spoofed_commit_in_catch_up_batch_is_dropped_and_batch_continues() {
         .expect("honest send");
     let honest_mls = match decode_frame(&honest.outbound[0].frame).expect("decode honest") {
         InboundFrame::Live(mls) => mls,
-        InboundFrame::Relay(_) => panic!("expected a live frame"),
+        other => panic!("expected a live frame, got {other:?}"),
     };
 
     // Build a catch-up batch with the spoofed commit FIRST, the honest chat SECOND.
@@ -3893,7 +3890,7 @@ fn inbound_status_with_invalid_custom_is_dropped() {
     };
     let frame = a
         .engine
-        .encrypt_payload_for_test(&ch, &AppPayload::Status(bad))
+        .seal_signal_for_test(&ch, &Signal::Status(bad))
         .expect("encrypt bad status");
     let out = deliver_all(&one(frame), &mut b, &a.id, 5_000);
     assert!(
@@ -3917,7 +3914,7 @@ fn inbound_status_with_invalid_custom_is_dropped() {
     };
     let frame2 = a
         .engine
-        .encrypt_payload_for_test(&ch, &AppPayload::Status(good))
+        .seal_signal_for_test(&ch, &Signal::Status(good))
         .expect("encrypt valid status");
     let out2 = deliver_all(&one(frame2), &mut b, &a.id, 6_000);
     assert!(
@@ -3945,7 +3942,7 @@ fn first_live_mls(step: &EngineStep) -> Vec<u8> {
     let frame = &step.outbound.first().expect("an outbound frame").frame;
     match decode_frame(frame).expect("decode frame") {
         InboundFrame::Live(mls) => mls,
-        InboundFrame::Relay(_) => panic!("expected a live frame"),
+        other => panic!("expected a live frame, got {other:?}"),
     }
 }
 
@@ -5119,4 +5116,58 @@ fn typing_beat_is_surfaced_and_not_logged() {
     )));
     assert!(a.engine.history(&ch).expect("history").is_empty());
     assert!(b.engine.history(&ch).expect("history").is_empty());
+}
+
+// === Signal lane ===
+
+/// Beats ride the signal lane: tagged `TAG_SIGNAL`, delivered as events, and never
+/// in the log. A member removed by a commit can no longer inject one, even sealed
+/// under the epoch it still held.
+#[test]
+fn signals_are_delivered_and_a_removed_member_cannot_send_them() {
+    let ch = channel();
+    let mut a = node("alice");
+    let mut b = node("bob");
+    found_and_add(&mut a, &mut b, &ch, 1_000);
+
+    let beat = b.engine.send_presence(&ch, true, 5_000).expect("presence");
+    assert_eq!(beat.outbound.len(), 1);
+    assert_eq!(beat.outbound[0].frame[0], harmony_relay::TAG_SIGNAL);
+    let got = deliver_all(&beat, &mut a, &b.id, 5_000);
+    assert!(got.events.iter().any(|e| matches!(
+        e,
+        EngineEvent::PresenceChanged { identity, online: true, .. } if identity == &b.id
+    )));
+    let typing = b.engine.send_typing(&ch, 5_100).expect("typing");
+    let got = deliver_all(&typing, &mut a, &b.id, 5_100);
+    assert!(got
+        .events
+        .iter()
+        .any(|e| matches!(e, EngineEvent::Typing { identity, .. } if identity == &b.id)));
+    assert!(a.engine.history(&ch).expect("history").is_empty());
+
+    // B seals a goodbye while still a member; A then removes B.
+    let held = b.engine.send_presence(&ch, false, 6_000).expect("held");
+    a.engine.remove_member(&ch, &b.id, 7_000).expect("remove b");
+    a.engine.tick(9_000).expect("finalize");
+
+    for (step, now) in [
+        (held, 10_000),
+        (
+            b.engine
+                .send_status(&ch, PresenceState::Dnd, "", 10_100)
+                .expect("s"),
+            10_100,
+        ),
+    ] {
+        let out = deliver_all(&step, &mut a, &b.id, now);
+        assert!(
+            out.events.iter().any(is_dropped),
+            "a removed member's signal is dropped"
+        );
+        assert!(!out.events.iter().any(|e| matches!(
+            e,
+            EngineEvent::PresenceChanged { .. } | EngineEvent::StatusChanged { .. }
+        )));
+    }
 }

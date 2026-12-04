@@ -15,6 +15,7 @@ use openmls_rust_crypto::OpenMlsRustCrypto;
 use zeroize::Zeroizing;
 
 use crate::error::{classify_process_error, CryptoError};
+use crate::signal::SignalCache;
 use crate::wire::{credential_with_key, decode_kv, encode_kv, verify_leaf_binding};
 use crate::CIPHERSUITE;
 use harmony_account::{DeviceCredential, VerifiedDevice};
@@ -223,7 +224,9 @@ impl PendingMember {
 pub struct ChannelGroup {
     channel: ChannelId,
     group: MlsGroup,
-    provider: OpenMlsRustCrypto,
+    pub(crate) provider: OpenMlsRustCrypto,
+    /// The signal lane's per-epoch keys and rosters (`signal.rs`), in memory only.
+    pub(crate) signals: SignalCache,
     /// Credential bytes -> verified device, so the per-message sender check does
     /// not re-verify the account log and cert signatures every time. Only ever
     /// holds credentials that passed [`verify_leaf_binding`] against the exact
@@ -264,6 +267,7 @@ impl ChannelGroup {
             channel,
             group,
             provider,
+            signals: SignalCache::default(),
             verified: Mutex::new(HashMap::new()),
         }
     }
@@ -605,6 +609,7 @@ impl ChannelGroup {
     /// our staged Commit — a `self_update`, `add_member`, or `remove_member` — won
     /// its epoch. No-op if nothing is pending.
     pub fn merge_pending(&mut self) -> Result<(), CryptoError> {
+        self.remember_signal_epoch();
         self.group
             .merge_pending_commit(&self.provider)
             .map_err(CryptoError::mls)
@@ -730,6 +735,7 @@ impl ChannelGroup {
                 // impersonating leaf is REJECTED outright and our state is never
                 // advanced onto a spoofed-identity epoch.
                 verify_staged_commit_bindings(&staged)?;
+                self.remember_signal_epoch();
                 self.group
                     .merge_staged_commit(&self.provider, *staged)
                     .map_err(CryptoError::mls)?;

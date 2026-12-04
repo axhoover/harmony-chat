@@ -19,6 +19,24 @@ impl<S: EngineStore> Engine<S> {
         self.encrypt_plaintext_for_test(channel, &plaintext)
     }
 
+    /// Test-only: seal an arbitrary [`Signal`] on `channel`'s signal lane as us,
+    /// bypassing the send-side validation (e.g. an over-cap status), so a test can
+    /// exercise the receive-side checks. `#[doc(hidden)]`; production never calls it.
+    #[doc(hidden)]
+    pub fn seal_signal_for_test(
+        &mut self,
+        channel: &ChannelId,
+        signal: &Signal,
+    ) -> Result<Outbound, EngineError> {
+        let body = encode_signal(signal)?;
+        let active = match self.channels.get_mut(channel) {
+            Some(ChannelEntry::Active(a)) => a,
+            _ => return Err(EngineError::NotJoined(channel.clone())),
+        };
+        let frame = active.group.seal_signal(&self.signer, &body)?;
+        Ok(Outbound::broadcast(channel.clone(), frame_signal(&frame)))
+    }
+
     /// Test-only: the content-addressed [`MessageId`] the engine derives for a
     /// message, so a test can predict the id a receiver will compute. `#[doc(hidden)]`; production
     /// code never calls it.

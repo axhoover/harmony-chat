@@ -331,16 +331,29 @@ Any other leading byte is a typed decode error; no older form is read.
 | 0 | `KIND_CHAT` | `WireMessage { time, lifetime_ms, content_kind: u32, content_body: Vec<u8> }` | yes |
 | 1 | `KIND_PROFILE` | `postcard(ProfileRecord)` | cached; relayed best-effort |
 | 2 | `KIND_ACCOUNT` | `postcard(AccountAnnounce)` | cached; relayed |
-| 3 | `KIND_PRESENCE` | `postcard(PresenceBeat)` | no |
-| 4 | `KIND_VERSION` | `postcard(VersionBeat { protocol })` | no |
-| 5 | `KIND_STATUS` | `postcard(StatusBeat { state, custom, sent_ms })` | no |
-| 6 | `KIND_SCREEN_SHARE` | `postcard(ScreenShareBeat { sharing, sent_ms })` | no |
-| 7 | `KIND_TYPING` | `postcard(TypingBeat { sent_ms })` | no |
 
 `content_kind` (`codec::content_kinds`): 0 `Text`, 1 `File`, 2 `Call`, 3 `Mention`,
 4 `Reaction`, 5 `Reply`, 6 `Emoji`, 7 `Edit`, 8 `Delete`. An unknown envelope `kind` is
 skipped with a warning; an unknown `content_kind`, or a body that does not decode
-canonically, becomes a stored `Content::Unknown` placeholder. `PROTOCOL_VERSION` is 10.
+canonically, becomes a stored `Content::Unknown` placeholder. `PROTOCOL_VERSION` is 11.
+
+### Signal lane (`TAG_SIGNAL` = 0x02)
+
+Ephemeral member state (presence, version, status, screen share, typing) does not ride the
+MLS application ratchet. Its frame, sealed by `crates/crypto/src/signal.rs`:
+
+```
+k_sig[E] = MLS-Exporter("harmony signal v1", group_id, 32)
+frame    = u64be(E) ‖ u32be(leaf) ‖ nonce[24] ‖ XChaCha20-Poly1305_{k_sig[E]}(sig[64] ‖ body ; aad)
+aad      = "harmony-signal-aad:v1" ‖ u64be(len gid) ‖ gid ‖ u64be(E) ‖ u32be(leaf)
+sig      = Ed25519_leaf("harmony-signal-sig:v1" ‖ u64be(len gid) ‖ gid ‖ u64be(E) ‖ u32be(leaf) ‖ body)
+body     = 0x01 ‖ postcard(AppEnvelope { kind, body })   kinds: 0 Presence, 1 Version, 2 Status,
+                                                          3 ScreenShare, 4 Typing
+```
+
+The receiver accepts epoch `E` = current, or the previous epoch from a device that still
+has a leaf now; verifies `sig` under the leaf's key in that epoch's roster; drops a revoked
+device; and never buffers or logs the frame.
 
 ### Message identity
 

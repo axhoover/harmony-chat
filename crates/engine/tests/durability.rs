@@ -13,7 +13,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use harmony_core_types::{ChannelId, IdentityId};
+use harmony_core_types::{ChannelId, IdentityId, PresenceState};
 use harmony_engine::{Engine, EngineConfig, EngineEvent, EngineStep, KeyExchange, RelayInstance};
 use harmony_identity::Keystore;
 use harmony_store::RedbStore;
@@ -215,4 +215,56 @@ fn group_state_written_at_batch_end_is_the_final_state() {
         .handle_inbound(&ch, &alice, &next.outbound[0].frame, 22_000)
         .expect("receive after restart");
     assert_eq!(revived.history(&ch).expect("history").len(), 4);
+}
+
+/// Ephemeral beats ride the signal lane: sending or receiving one writes NOTHING
+/// (no durable commit, no group-state snapshot) on either side, yet still delivers.
+#[test]
+fn signals_cost_no_disk_writes() {
+    let ch = ChannelId("general".to_string());
+    let mut a = node("alice");
+    let mut b = node("bob");
+    a.engine.create_channel(&ch).expect("create");
+    let kp = key_exchange(&b.engine.publish_key_package(&ch).expect("kp"), false);
+    a.engine.add_member(&ch, &kp, 1_000).expect("add");
+    let welcome = key_exchange(&a.engine.tick(6_000).expect("tick"), true);
+    b.engine
+        .join_from_welcome(&ch, &welcome, 6_000)
+        .expect("join");
+
+    let (a_commits, a_writes) = (
+        a.commits.load(Ordering::Relaxed),
+        a.state_writes.load(Ordering::Relaxed),
+    );
+    let (b_commits, b_writes) = (
+        b.commits.load(Ordering::Relaxed),
+        b.state_writes.load(Ordering::Relaxed),
+    );
+    let mut events = 0;
+    for i in 0..5u64 {
+        let now = 10_000 + i;
+        let mut steps = vec![
+            a.engine.send_presence(&ch, true, now).expect("presence"),
+            a.engine.send_typing(&ch, now).expect("typing"),
+            a.engine.send_version(&ch, now).expect("version"),
+            a.engine
+                .send_status(&ch, PresenceState::Away, "out", now)
+                .expect("status"),
+        ];
+        for step in steps.drain(..) {
+            for out in &step.outbound {
+                let got = b
+                    .engine
+                    .handle_inbound(&out.channel, &IdentityId([0; 32]), &out.frame, now)
+                    .expect("receive");
+                events += got.events.len();
+            }
+        }
+    }
+    assert_eq!(delta(&a.commits, a_commits), 0, "sender commits");
+    assert_eq!(delta(&a.state_writes, a_writes), 0, "sender state writes");
+    assert_eq!(delta(&b.commits, b_commits), 0, "receiver commits");
+    assert_eq!(delta(&b.state_writes, b_writes), 0, "receiver state writes");
+    // First presence + first status flip, and one typing event per beat.
+    assert!(events >= 7, "signals were delivered ({events} events)");
 }

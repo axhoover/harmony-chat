@@ -107,8 +107,9 @@ rather than renumbered. Shipped-feature design rationale lives in
 16. **GUI is not integration-tested.** Only the pure bits are unit-tested (settings round-trip,
     colour-from-identity, connection-string codec); the rendering/wiring is validated by building
     + launching (consistent with item 9).
-17. **DONE** — per-member presence over an ephemeral `AppPayload::Presence` heartbeat on the MLS
-    app rail (online/offline/unknown dot, staleness sweep). (See ARCHITECTURE.md.)
+17. **DONE** — per-member presence over an ephemeral heartbeat (online/offline/unknown dot,
+    staleness sweep); since protocol 11 it rides the signal lane, not the MLS app rail. (See
+    ARCHITECTURE.md.)
 
 ## Markdown rendering (`harmony-app`, display-only)
 

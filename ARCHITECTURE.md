@@ -220,12 +220,13 @@ read of the local blob store, never the network), so the bytes are never re-prop
 each avatar is decoded once however many feed lines show it.
 
 ### Presence
-Per-member online/offline, driven by an ephemeral `AppPayload::Presence` heartbeat on
-the **MLS app rail** (authenticated to its MLS sender, confidential to the channel).
+Per-member online/offline, driven by an ephemeral `Signal::Presence` heartbeat on the
+**signal lane** (`crypto/src/signal.rs`: a per-epoch MLS-exporter key, XChaCha20-Poly1305,
+signed by the sending device; confidential to the channel, authentic to the sender).
 Event-driven (beat on reconnect, on first message, on learning a peer came online) with
 a periodic sweep; a staleness timeout flips a quiet member offline. Beats are never
-logged and never buffered for catch-up. Trade-off: each beat advances the sender's MLS
-ratchet (a write + a generation per beat) — fine for small groups.
+logged and never buffered for catch-up, and since protocol 11 they cost no MLS ratchet
+step and no disk write (status, version, screen-share and typing ride the same lane).
 
 ### Message auto-deletion
 Per-message `lifetime_ms` (author-stamped, `None` = forever). Every peer deletes once

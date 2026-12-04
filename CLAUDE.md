@@ -267,12 +267,12 @@ that still binds new work:
 - **Keep the crate boundaries above** — especially the two-plane separation and the
   one-way `media-keys` bridge (no OpenMLS type into `media-sframe`; no SFrame label
   into `crypto`).
-- **The app-frame wire is ONE versioned, kind-tagged envelope (frame version 3, protocol v10).**
+- **The app-frame wire is ONE versioned, kind-tagged envelope (frame version 3, protocol v11).**
   The post-decrypt plaintext is `[FRAME_VERSION=3] ‖ postcard(AppEnvelope { kind: u32, body })`
   (`crates/engine/src/engine/codec.rs`, the ONLY app-frame decoder; `relay` forwards opaque
   ciphertext and `store` logs typed `Message`s). Envelope kinds are an APPEND-ONLY registry
-  (`KIND_CHAT`=0 / `KIND_PROFILE`=1 / `KIND_ACCOUNT`=2 / `KIND_PRESENCE`=3 / `KIND_VERSION`=4 /
-  `KIND_STATUS`=5 / `KIND_SCREEN_SHARE`=6 / `KIND_TYPING`=7): never reorder or renumber, and new
+  (`KIND_CHAT`=0 / `KIND_PROFILE`=1 / `KIND_ACCOUNT`=2; 3 to 7 were the beats, now retired to the
+  signal lane below): never reorder or renumber, and new
   wire info rides a NEW kind, NEVER a positional field on an existing wire struct. A kind this build
   does not know is SKIPPED (`decode_payload` → `Ok(None)`, one `Warning`, the ratchet still
   advances). The version byte is the hard boundary: any other value is a typed error, and no older
@@ -293,11 +293,29 @@ that still binds new work:
   `encode_payload` refuses to send it (`EngineError::UnsendableContent`). A new NESTED variant
   inside an existing body (e.g. a new `EmojiRef` inside `Reaction`) makes that body non-decodable
   on an older peer, so it degrades to the placeholder too.
+- **Ephemeral member state rides the SIGNAL LANE, not the MLS application ratchet (protocol v11).**
+  Presence, version, status, screen-share and typing beats are `core_types::Signal`s, encoded as
+  `[SIGNAL_VERSION=1] ‖ postcard(AppEnvelope { kind, body })` with their own append-only registry
+  (`codec::signal_kinds`: `PRESENCE`=0 / `VERSION`=1 / `STATUS`=2 / `SCREEN_SHARE`=3 / `TYPING`=4;
+  an unknown kind is skipped quietly) and sealed by `crypto::ChannelGroup::seal_signal`
+  (`crates/crypto/src/signal.rs`): key = MLS exporter `"harmony signal v1"` per epoch,
+  XChaCha20-Poly1305 with a random 192-bit nonce (no counter, no persistence), and an Ed25519
+  signature by the sending leaf's key inside the ciphertext, bound to group id, epoch and leaf. The
+  frame goes out as `TAG_SIGNAL`=0x02 (`relay::frame_signal`), which store-and-forward NEVER
+  buffers. `open_signal` verifies under the leaf's key in that epoch's roster (one member cannot
+  forge another's state), rejects our own leaf, accepts the PREVIOUS epoch only from a device that
+  still has a leaf now (a removed member cannot keep talking), and returns
+  `CryptoError::SignalEpochUnknown` for anything else (ignored: signals repeat). The engine then
+  checks `device_is_valid` (revocation) and applies the beat exactly as before. A beat costs one
+  signature + one AEAD and NO ratchet step, NO group-state write and NO fsync on either side
+  (`tests/durability.rs::signals_cost_no_disk_writes`). Forward secrecy for signals is per EPOCH,
+  not per message (accepted for ephemeral state; chat keeps MLS's). This is the one new
+  cryptographic construction in the core plan: treat changes to it like the attestation protocol.
 - **Peers advertise a protocol VERSION and the UI warns on skew.**
-  `harmony_engine::PROTOCOL_VERSION: u32` (= 10) is this build's wire generation; **BUMP IT ON
-  EVERY WIRE-FORMAT CHANGE** (a new envelope kind, a new `content_kinds` entry, any change to an
-  existing wire struct). It is advertised in an ephemeral `AppPayload::Version(VersionBeat {
-  protocol })` on `KIND_VERSION` (never logged, never relay-observed), sent alongside each ONLINE
+  `harmony_engine::PROTOCOL_VERSION: u32` (= 11) is this build's wire generation; **BUMP IT ON
+  EVERY WIRE-FORMAT CHANGE** (a new envelope or signal kind, a new `content_kinds` entry, any change
+  to an existing wire struct). It is advertised in a `Signal::Version(VersionBeat {
+  protocol })` (never logged, never relay-observed), sent alongside each ONLINE
   presence heartbeat (`Engine::send_version`, drained in `beat_channel`). On receipt the engine
   records the sender's version per `(channel, identity)` and, when it is `> PROTOCOL_VERSION` and
   NEWLY ahead, emits a FLIP-ONLY `EngineEvent::PeerVersionAhead`; the app shows a dismissible
@@ -307,11 +325,10 @@ that still binds new work:
   or an unversioned database that holds data, with `StoreError::SchemaMismatch`. There are NO
   migrations or backfills: **BUMP `SCHEMA_VERSION` on any change to a stored layout**, including
   any change to `Message`/`Content` (stored as postcard).
-- **Presence carries a MANUAL STATE + custom message on a NEW SKIPPABLE kind (presence-status).**
+- **Presence carries a MANUAL STATE + custom message on its own signal kind (presence-status).**
   A member's manual availability (`PresenceState::{Active,Away,Dnd}` in `core-types`) + an optional
-  capped, control-char-free `custom` message rides an ephemeral `AppPayload::Status(StatusBeat { state,
-  custom, sent_ms })` on its OWN append-only skippable kind `KIND_STATUS`=5 — so a pre-status peer SKIPS
-  it via M1's unknown-kind path (`Ok(None)`) and just shows the plain online dot (Tier-0 unbroken). It is
+  capped, control-char-free `custom` message rides an ephemeral `Signal::Status(StatusBeat { state,
+  custom, sent_ms })` (signal kind `STATUS`). It is
   a PRESENTATION overlay on the AUTO online/offline dot the heartbeat decides — shown only while a peer is
   ONLINE (offline/unknown wins; manual state is ignored when they are gone). DISTINCT from the signed
   `ProfileRecord.status` bio (durable self-description); status is EPHEMERAL — like presence/version it is
@@ -323,11 +340,10 @@ that still binds new work:
   (serde-default), seeds it via `set_status` on start, colours the members-sidebar dot
   (`helpers::member_dot`: Active=green/Away=amber/Dnd=red, offline-wins) + shows the custom line, and on an
   online→offline transition appends a SUBTLE, once-per-transition grey "X went offline" feed line
-  (`build_feed`, offline only — no "online" line). Adding `KIND_STATUS` bumped `PROTOCOL_VERSION` 2→3.
+  (`build_feed`, offline only — no "online" line).
   See DEFERRED.md #96.
-- **Screen-share start/stop rides a SKIPPABLE beat on the message plane (#85a).** The runner sends an
-  ephemeral `AppPayload::ScreenShare(ScreenShareBeat { sharing, sent_ms })` on its own kind
-  `KIND_SCREEN_SHARE`=6 ONCE per transition (`Engine::send_screen_share`: on a successful start, and on
+- **Screen-share start/stop rides a signal on the message plane (#85a).** The runner sends an
+  ephemeral `Signal::ScreenShare(ScreenShareBeat { sharing, sent_ms })` ONCE per transition (`Engine::send_screen_share`: on a successful start, and on
   stop / end-call / leave while sharing) — never periodically, never logged, never relay-observed. The
   engine applies it reorder-guarded by `sent_ms` (a strictly newer stamp wins) and emits
   `EngineEvent::ScreenShareChanged` per ACCEPTED beat, not flip-only, so a lost "started" cannot swallow
@@ -370,13 +386,12 @@ that still binds new work:
   it from the local log (`Engine::erase_deleted`, one `MessageDeleted` each), keeping the `Delete` row
   so a later redelivery stays hidden. Erasure is best-effort: it cannot reach copies a peer saved
   elsewhere, and relay buffers still replay the old ciphertext (which then folds away).
-- **Typing indicators ride a SKIPPABLE ephemeral kind (`KIND_TYPING`=7).** `AppPayload::Typing(
-  TypingBeat { sent_ms })` is never logged nor relay-observed, like presence. The runner throttles
+- **Typing indicators ride the signal lane.** `Signal::Typing(TypingBeat { sent_ms })` is never
+  logged nor relay-observed, like presence. The runner throttles
   beats per channel (`should_send_typing`: at most one per `TYPING_BEAT_INTERVAL_MS`, re-armed by our
   own send); the engine surfaces each received beat as `EngineEvent::Typing` (per beat, not
   flip-only — each renews the indicator); the app shows a member for `TYPING_SHOW_MS` after their
   newest beat and clears them when their message lands. `Settings.show_typing` turns OUR beats off.
-  Adding edit/delete/typing bumped `PROTOCOL_VERSION` 7→8.
 - **The composer autocomplete is ONE shared two-trigger menu** (app-only, `crates/app`).
   `@` lists members and `:` lists emoji shortcodes through the SAME `AcItem` rows + keyboard
   nav + open/close; only the candidate SOURCE and the INSERTION differ (a member inserts
