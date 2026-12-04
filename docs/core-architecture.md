@@ -418,7 +418,8 @@ app-polish and identity v2 (#21) PRs so that no two threads rewrite the same fil
 | B | **Engine modules + one chat wire path.** Mechanical split of `engine.rs` (§7.1); one framed `KIND_CHAT` body `(content_kind, content_body)` with receiver-derived id, author and channel; delete the V1/V2 forms, the dual chat path, the `Content::Unknown` id exemption, the legacy row decode and the expiry backfill; store schema version gate. `PROTOCOL_VERSION` 10. | wire + storage break (allowed) |
 | B2 | **Per-key MLS storage** (§6): OpenMLS `StorageProvider` over redb, dirty-entry writes in the batch; one redb transaction per `WriteBatch`; `blob_refs` index. Coordinated with the post-quantum thread (`crypto`). | storage break |
 | C | **Signal lane.** `k_sig` derivation, sealed frames on `TAG_SIGNAL`, all five beats (presence, version, status, screen share, typing) on the lane with their own kind registry; the beat envelope kinds deleted. Merging the beats into one `MemberState` moved to D, where the runner's beat scheduling becomes a service. `PROTOCOL_VERSION` 11. | wire break |
-| D | **Model + runner services.** New `harmony-model` crate with the folds moved out of `app`; `Effect` lanes; runner services; split state/media event streams. Also the parts of the op envelope (§3.1) deferred from B: one `Post` kind for text/mention/reply, a generic `send_op`, the op validation table and the `targets` index. | wire + storage break |
+| D1 | **Ops + model.** One `Post` kind for text/file/mention/reply; `content_kinds` renumbered to the §3.1 registry; a generic `send_op` replacing every `send_*`; the per-kind `Content::validate` table (engine on send, model on receive); store `id` and `targets` indexes with order-independent delete erasure; the new `harmony-model` crate with the reaction, revision, custom-emoji, call and unread folds moved out of `app`, checked by a permutation test. `PROTOCOL_VERSION` 12, store schema 2. | wire + storage break |
+| D2 | **Effects + runner services.** `Effect` lanes (§7.2); runner services and split state/media event streams (§7.3); the beats merged into one `MemberState`; the incremental `Model` with `Delta`s and lazy windows (§4). | event/API change |
 | E | **Spaces** (§8). | wire + storage break |
 
 After E, the planned features land as op kinds: pins, threads, channel categories,
@@ -433,6 +434,15 @@ properties (the wire carries no id, author or channel; ids are hashed over the w
 unknown kinds are placeholders that keep their id). Collapsing `Message`/`Content` into
 `Op` and adding `send_op` touches every `send_*` method and every app fold, which is the
 same code PR D moves into `harmony-model`, so it lands there once instead of twice.
+
+**What D1 kept from today's types, and why.** D1 did not rename `Message`/`MessageId` to
+`Op`/`OpId`, and the op body is still a typed `Content` enum with a `Content::Unknown { kind,
+raw }` fallback rather than opaque bytes. The typed body already gives what §3.1 wanted from
+opaque bytes: an unknown kind is stored, ordered, replicated, expired and hashed to the sender's
+id like any other op. The rename would touch every file for no behaviour change. `send_op` takes a
+`Content` rather than `(OpKind, Vec<u8>)`, so callers never hand-encode postcard. The `harmony-model`
+folds are batch functions over a channel's ops (`ChannelModel::build`); the incremental `Model`
+with `Delta`s and lazy windows (§4) is D2, together with the event-stream split that feeds it.
 
 ## 11. Open questions
 

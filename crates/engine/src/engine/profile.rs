@@ -347,7 +347,7 @@ impl<S: EngineStore> Engine<S> {
         self.relay
             .observe(channel, &self.me, now_ms, FrameKind::App, mls.clone());
         // A profile announce is an app frame too: `encrypt_app` advanced the sender
-        // ratchet, so persist it or a restart rewinds it (same rule as `send_text`).
+        // ratchet, so persist it or a restart rewinds it (same rule as `send_op`).
         self.persist_group(channel)?;
         step.outbound
             .push(Outbound::broadcast(channel.clone(), frame_live(&mls)));

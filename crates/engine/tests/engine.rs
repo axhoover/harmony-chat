@@ -12,10 +12,10 @@
 //! is provable without spinning up iroh or a window.
 
 use harmony_core_types::{
-    AppPayload, AvatarMime, AvatarRef, CallEvent, ChannelId, Content, EmojiRef, FileRef,
-    IdentityId, Message, MessageId, PresenceState, ProfileRecord, Reaction, ReactionOp,
-    ScreenShareBeat, Signal, StatusBeat, VersionBeat, MAX_AVATAR_BYTES, MAX_MESSAGE_CONTENT_BYTES,
-    STATUS_CUSTOM_MAX_SCALARS,
+    AppPayload, AvatarMime, AvatarRef, CallEvent, ChannelId, Content, EmojiChange, EmojiRef,
+    FileRef, IdentityId, Message, MessageId, Post, PresenceState, ProfileRecord, Reaction,
+    ReactionOp, ScreenShareBeat, Signal, StatusBeat, VersionBeat, MAX_AVATAR_BYTES,
+    MAX_MESSAGE_CONTENT_BYTES, STATUS_CUSTOM_MAX_SCALARS,
 };
 use harmony_engine::{
     CommitIntent, Engine, EngineConfig, EngineError, EngineEvent, EngineStep, FileEffect,
@@ -122,9 +122,9 @@ fn received(step: &EngineStep) -> Option<(&IdentityId, &str)> {
     step.events.iter().find_map(|e| match e {
         EngineEvent::MessageReceived(Message {
             author,
-            content: Content::Text(text),
+            content: Content::Post(post),
             ..
-        }) => Some((author, text.as_str())),
+        }) => Some((author, post.text.as_str())),
         _ => None,
     })
 }
@@ -216,7 +216,10 @@ fn two_party_happy_path() {
     assert_eq!(b.engine.epoch(&ch), Some(1));
 
     // A sends; the local echo is authored by A.
-    let sent = a.engine.send_text(&ch, "hello bob", 5_000).expect("send");
+    let sent = a
+        .engine
+        .send_op(&ch, Content::Post(Post::text("hello bob")), None, 5_000)
+        .expect("send");
     assert_eq!(received(&sent), Some((&a.id, "hello bob")));
 
     // B receives it with the correct author (verified against the MLS sender).
@@ -227,7 +230,10 @@ fn two_party_happy_path() {
     let history = b.engine.history(&ch).expect("history");
     assert_eq!(history.len(), 1);
     assert_eq!(history[0].author, a.id);
-    assert!(matches!(&history[0].content, Content::Text(t) if t == "hello bob"));
+    assert!(history[0]
+        .content
+        .text_and_mentions()
+        .is_some_and(|(t, _)| t == "hello bob"));
 }
 
 /// A call presence signal ([`Content::Call`]) rides the SAME rail as chat: it
@@ -243,7 +249,7 @@ fn call_event_propagates_like_chat() {
     // A "joins the call": the local echo is a Content::Call(Join) authored by A.
     let sent = a
         .engine
-        .send_call_event(&ch, CallEvent::Join, 5_000)
+        .send_op(&ch, Content::Call(CallEvent::Join), None, 5_000)
         .expect("send call join");
     let echoed = sent.events.iter().find_map(|e| match e {
         EngineEvent::MessageReceived(m) => Some(m),
@@ -287,7 +293,12 @@ fn mention_propagates_and_claimed_author_is_ignored() {
     let mentions = vec![b.id.clone()];
     let sent = a
         .engine
-        .send_mention(&ch, "hey @bob", mentions.clone(), None, 5_000)
+        .send_op(
+            &ch,
+            Content::Post(Post::text("hey @bob").with_mentions(mentions.clone())),
+            None,
+            5_000,
+        )
         .expect("send mention");
 
     // B receives it: identical text + identical id list, MLS-verified author.
@@ -301,11 +312,10 @@ fn mention_propagates_and_claimed_author_is_ignored() {
         })
         .expect("delivered");
     assert_eq!(received.author, a.id);
-    assert!(matches!(
-        &received.content,
-        Content::Mention { text, mentions: ms }
-            if text == "hey @bob" && ms == &mentions
-    ));
+    assert_eq!(
+        received.content,
+        Content::Post(Post::text("hey @bob").with_mentions(mentions.clone()))
+    );
 
     // Claimed author: A crafts a Mention claiming to be authored by B. The wire
     // carries no author, so the receiver attributes it to the MLS sender (A).
@@ -317,10 +327,7 @@ fn mention_propagates_and_claimed_author_is_ignored() {
             logical: 99,
             wall_clock_ms: 6_000,
         },
-        content: Content::Mention {
-            text: "i am bob".to_string(),
-            mentions: vec![a.id.clone()],
-        },
+        content: Content::Post(Post::text("i am bob").with_mentions(vec![a.id.clone()])),
         lifetime_ms: None,
     };
     let frame = a
@@ -351,7 +358,7 @@ fn unknown_app_kind_is_skipped_then_recovers() {
     // A real chat first, so B's log baseline is exactly one message.
     let first = a
         .engine
-        .send_text(&ch, "before", 5_000)
+        .send_op(&ch, Content::Post(Post::text("before")), None, 5_000)
         .expect("send before");
     deliver_all(&first, &mut b, &a.id, 5_000);
     assert_eq!(b.engine.history(&ch).expect("history").len(), 1);
@@ -391,7 +398,10 @@ fn unknown_app_kind_is_skipped_then_recovers() {
 
     // The receive ratchet advanced THROUGH the skipped frame, so the next real
     // chat from A still decodes and lands (the engine was not wedged).
-    let after = a.engine.send_text(&ch, "after", 7_000).expect("send after");
+    let after = a
+        .engine
+        .send_op(&ch, Content::Post(Post::text("after")), None, 7_000)
+        .expect("send after");
     let got = deliver_all(&after, &mut b, &a.id, 7_000);
     assert_eq!(received(&got), Some((&a.id, "after")));
     assert_eq!(
@@ -440,7 +450,7 @@ fn framed_unknown_content_becomes_placeholder_and_forwards() {
             logical: 7,
             wall_clock_ms: 8_000,
         },
-        content: Content::Text(String::new()),
+        content: Content::Post(Post::text(String::new())),
         lifetime_ms: None,
     };
     let framed = a
@@ -527,7 +537,7 @@ fn unknown_content_is_attributed_to_the_mls_sender() {
             logical: 3,
             wall_clock_ms: 5_000,
         },
-        content: Content::Text(String::new()),
+        content: Content::Post(Post::text(String::new())),
         lifetime_ms: None,
     };
     let framed = a
@@ -553,7 +563,7 @@ fn reply_propagates_and_claimed_author_is_ignored() {
     // A sends an original message, then replies to it (mentioning B by exact id).
     let _ = a
         .engine
-        .send_text(&ch, "original", 5_000)
+        .send_op(&ch, Content::Post(Post::text("original")), None, 5_000)
         .expect("send original");
     let target_id = a
         .engine
@@ -566,11 +576,13 @@ fn reply_propagates_and_claimed_author_is_ignored() {
     let mentions = vec![b.id.clone()];
     let sent = a
         .engine
-        .send_reply(
+        .send_op(
             &ch,
-            target_id.clone(),
-            "agreed @bob",
-            mentions.clone(),
+            Content::Post(
+                Post::text("agreed @bob")
+                    .with_mentions(mentions.clone())
+                    .replying_to(target_id.clone()),
+            ),
             None,
             6_000,
         )
@@ -587,11 +599,12 @@ fn reply_propagates_and_claimed_author_is_ignored() {
         })
         .expect("delivered reply");
     assert_eq!(received.author, a.id);
-    assert!(
-        matches!(
-            &received.content,
-            Content::Reply { reply_to, text, mentions: ms }
-                if reply_to == &target_id && text == "agreed @bob" && ms == &mentions
+    assert_eq!(
+        received.content,
+        Content::Post(
+            Post::text("agreed @bob")
+                .with_mentions(mentions.clone())
+                .replying_to(target_id.clone())
         ),
         "the reply reconstructs identically through the framed path"
     );
@@ -605,11 +618,11 @@ fn reply_propagates_and_claimed_author_is_ignored() {
             logical: 99,
             wall_clock_ms: 7_000,
         },
-        content: Content::Reply {
-            reply_to: target_id.clone(),
-            text: "i am bob".to_string(),
-            mentions: vec![a.id.clone()],
-        },
+        content: Content::Post(
+            Post::text("i am bob")
+                .with_mentions(vec![a.id.clone()])
+                .replying_to(target_id.clone()),
+        ),
         lifetime_ms: None,
     };
     let frame = a
@@ -1093,7 +1106,7 @@ fn version_beat_is_not_logged_or_relayed() {
     );
 }
 
-/// A reaction ([`Content::Reaction`]) rides the SAME rail as chat: A's `send_reaction`
+/// A reaction ([`Content::Reaction`]) rides the SAME rail as chat: A's reaction `send_op`
 /// carries its target/emoji/op to B with the MLS-verified author, and a frame whose
 /// self-declared author != MLS sender is dropped (the sender binding is
 /// content-agnostic — a reaction is just another chat payload, never interpreted by
@@ -1110,11 +1123,14 @@ fn reaction_propagates_and_claimed_author_is_ignored() {
     let target = MessageId([42u8; 32]);
     let sent = a
         .engine
-        .send_reaction(
+        .send_op(
             &ch,
-            target.clone(),
-            EmojiRef::Unicode("👍".to_string()),
-            ReactionOp::Add,
+            Content::Reaction(Reaction {
+                target: target.clone(),
+                emoji: EmojiRef::Unicode("👍".to_string()),
+                op: ReactionOp::Add,
+            }),
+            None,
             5_000,
         )
         .expect("send reaction");
@@ -1208,7 +1224,12 @@ fn concurrent_commits_converge_and_still_message() {
     // Engine-level proof on top of the resolver: they STILL message afterwards.
     let sent = a
         .engine
-        .send_text(&ch, "after convergence", 6_000)
+        .send_op(
+            &ch,
+            Content::Post(Post::text("after convergence")),
+            None,
+            6_000,
+        )
         .expect("send");
     let got = deliver_all(&sent, &mut b, &a.id, 6_000);
     assert_eq!(received(&got), Some((&a.id, "after convergence")));
@@ -1344,7 +1365,12 @@ fn catch_up_replays_commit_then_app_frame_in_order() {
     // and this frame.
     let sent = a
         .engine
-        .send_text(&ch, "after C went away", 8_000)
+        .send_op(
+            &ch,
+            Content::Post(Post::text("after C went away")),
+            None,
+            8_000,
+        )
         .expect("send");
     deliver_all(&sent, &mut b, &a.id, 8_000);
     assert_eq!(carol.engine.epoch(&ch), Some(2), "C is still behind");
@@ -1366,9 +1392,10 @@ fn catch_up_replays_commit_then_app_frame_in_order() {
     );
     assert_eq!(received(&applied), Some((&a.id, "after C went away")));
     let history = carol.engine.history(&ch).expect("history");
-    assert!(history
-        .iter()
-        .any(|m| matches!(&m.content, Content::Text(t) if t == "after C went away")));
+    assert!(history.iter().any(|m| m
+        .content
+        .text_and_mentions()
+        .is_some_and(|(t, _)| t == "after C went away")));
 }
 
 // === 6. Restart ===
@@ -1383,7 +1410,12 @@ fn restart_revives_group_state_and_keeps_decrypting() {
     // A message before the restart, persisted into B's log.
     let sent = a
         .engine
-        .send_text(&ch, "before restart", 5_000)
+        .send_op(
+            &ch,
+            Content::Post(Post::text("before restart")),
+            None,
+            5_000,
+        )
         .expect("send");
     deliver_all(&sent, &mut b, &a.id, 5_000);
     assert_eq!(b.engine.history(&ch).expect("history").len(), 1);
@@ -1405,7 +1437,7 @@ fn restart_revives_group_state_and_keeps_decrypting() {
     // A sends AFTER the restart; B — reconstructed purely from disk — decrypts.
     let sent = a
         .engine
-        .send_text(&ch, "after restart", 6_000)
+        .send_op(&ch, Content::Post(Post::text("after restart")), None, 6_000)
         .expect("send");
     let got = deliver_all(&sent, &mut b, &a.id, 6_000);
     assert_eq!(received(&got), Some((&a.id, "after restart")));
@@ -1414,7 +1446,7 @@ fn restart_revives_group_state_and_keeps_decrypting() {
 
 /// A peer that SENT before a restart must still send decryptably AFTER it.
 ///
-/// `send_text` advances the MLS sender ratchet (a secret-tree generation the
+/// `send_op` advances the MLS sender ratchet (a secret-tree generation the
 /// receiver consumes once and then refuses to re-accept, for forward secrecy).
 /// That advance must be persisted: if only COMMITS persist group state, a restart
 /// reloads the ratchet from the last commit and REWINDS it, so the next send
@@ -1431,7 +1463,10 @@ fn restart_after_send_does_not_rewind_the_sender_ratchet() {
 
     // B sends BEFORE restarting — advancing B's sender ratchet; A consumes that
     // generation. (No commit happens here, so without the fix this advance is lost.)
-    let sent = b.engine.send_text(&ch, "b-before", 5_000).expect("send");
+    let sent = b
+        .engine
+        .send_op(&ch, Content::Post(Post::text("b-before")), None, 5_000)
+        .expect("send");
     let got = deliver_all(&sent, &mut a, &b.id, 5_000);
     assert_eq!(received(&got), Some((&b.id, "b-before")));
 
@@ -1446,7 +1481,10 @@ fn restart_after_send_does_not_rewind_the_sender_ratchet() {
     // B sends AGAIN. With the ratchet correctly persisted this uses a FRESH
     // generation and A decrypts it; with the rewind bug it reuses "b-before"'s
     // generation and A rejects it as undecryptable (no MessageReceived).
-    let sent = b.engine.send_text(&ch, "b-after", 6_000).expect("send");
+    let sent = b
+        .engine
+        .send_op(&ch, Content::Post(Post::text("b-after")), None, 6_000)
+        .expect("send");
     let got = deliver_all(&sent, &mut a, &b.id, 6_000);
     assert_eq!(
         received(&got),
@@ -1455,7 +1493,7 @@ fn restart_after_send_does_not_rewind_the_sender_ratchet() {
     );
 }
 
-/// `send_text` tags its outbound frame with the message id (so the async shell can
+/// `send_op` tags its outbound frame with the message id (so the async shell can
 /// report that send's outcome), and `delete_message` removes a locally-held message
 /// from the log and announces it — the durable half of discarding a failed send.
 #[test]
@@ -1466,7 +1504,7 @@ fn send_tags_origin_and_delete_message_removes_it() {
 
     let step = a
         .engine
-        .send_text(&ch, "to-be-deleted", 1_000)
+        .send_op(&ch, Content::Post(Post::text("to-be-deleted")), None, 1_000)
         .expect("send");
     assert_eq!(step.outbound.len(), 1, "exactly one broadcast frame");
     let id = step.outbound[0]
@@ -1513,12 +1551,15 @@ fn membership_and_authorship_are_bound_to_the_keystore_identity() {
     // directions (the engine drops any frame whose author != MLS-authed sender).
     let from_a = a
         .engine
-        .send_text(&ch, "from alice", 5_000)
+        .send_op(&ch, Content::Post(Post::text("from alice")), None, 5_000)
         .expect("a send");
     let at_b = deliver_all(&from_a, &mut b, &a.id, 5_000);
     assert_eq!(received(&at_b), Some((&a.id, "from alice")));
 
-    let from_b = b.engine.send_text(&ch, "from bob", 6_000).expect("b send");
+    let from_b = b
+        .engine
+        .send_op(&ch, Content::Post(Post::text("from bob")), None, 6_000)
+        .expect("b send");
     let at_a = deliver_all(&from_b, &mut a, &b.id, 6_000);
     assert_eq!(received(&at_a), Some((&b.id, "from bob")));
 
@@ -1534,7 +1575,7 @@ fn membership_and_authorship_are_bound_to_the_keystore_identity() {
     // After the removal takes effect, B can no longer decrypt A's messages.
     let after = a
         .engine
-        .send_text(&ch, "members only", 10_000)
+        .send_op(&ch, Content::Post(Post::text("members only")), None, 10_000)
         .expect("send");
     let at_b = deliver_all(&after, &mut b, &a.id, 10_000);
     assert!(received(&at_b).is_none(), "evicted B cannot read on");
@@ -1656,7 +1697,7 @@ fn strand_b_behind_at_epoch1(
     for (i, t) in [(1, 7_000), (2, 7_100), (3, 7_200)] {
         let m = b
             .engine
-            .send_text(ch, &format!("b-msg-{i}"), t)
+            .send_op(ch, Content::Post(Post::text(format!("b-msg-{i}"))), None, t)
             .expect("b send at epoch 1");
         deliver_all(&m, a, &b.id, t);
     }
@@ -1685,7 +1726,12 @@ fn strand_b_behind_at_epoch1(
     // A speaks at epoch 2; this is the frame whose cleartext epoch (2) tells B it
     // is behind. Buffered by A's relay (seq advances), not yet delivered to B.
     a.engine
-        .send_text(ch, "after C joined", 10_000)
+        .send_op(
+            ch,
+            Content::Post(Post::text("after C joined")),
+            None,
+            10_000,
+        )
         .expect("a send at epoch 2")
 }
 
@@ -1742,18 +1788,21 @@ fn behind_peer_detects_missed_commit_and_recovers() {
         "B caught up across the missed commit (it was NOT pruned)"
     );
     assert_eq!(received(&applied), Some((&a.id, "after C joined")));
-    assert!(b
-        .engine
-        .history(&ch)
-        .expect("history")
-        .iter()
-        .any(|m| matches!(&m.content, Content::Text(t) if t == "after C joined")));
+    assert!(b.engine.history(&ch).expect("history").iter().any(|m| m
+        .content
+        .text_and_mentions()
+        .is_some_and(|(t, _)| t == "after C joined")));
 
     // The field symptom was 'lost the ability to send'. B can SEND again now, and A
     // (at the same epoch) receives it.
     let reply = b
         .engine
-        .send_text(&ch, "b can speak again", 12_000)
+        .send_op(
+            &ch,
+            Content::Post(Post::text("b can speak again")),
+            None,
+            12_000,
+        )
         .expect("b send after recovery");
     let at_a = deliver_all(&reply, &mut a, &b.id, 12_000);
     assert_eq!(received(&at_a), Some((&b.id, "b can speak again")));
@@ -1843,7 +1892,7 @@ fn recovered_epoch_survives_restart() {
     // And B — rebuilt purely from disk — still decrypts A's epoch-2 traffic.
     let after = a
         .engine
-        .send_text(&ch, "post-restart", 13_000)
+        .send_op(&ch, Content::Post(Post::text("post-restart")), None, 13_000)
         .expect("a send");
     let got = deliver_all(&after, &mut b, &a.id, 13_000);
     assert_eq!(received(&got), Some((&a.id, "post-restart")));
@@ -2369,7 +2418,9 @@ fn leave_channel_purges_local_state_and_spares_others() {
         .save_topic_key(&other, &[8u8; 32])
         .expect("save other key");
 
-    a.engine.send_text(&ch, "hello", 5_000).expect("send");
+    a.engine
+        .send_op(&ch, Content::Post(Post::text("hello")), None, 5_000)
+        .expect("send");
     assert_eq!(a.engine.history(&ch).expect("history").len(), 1);
     assert_eq!(a.engine.epoch(&ch), Some(1));
 
@@ -2518,7 +2569,10 @@ fn recent_message_marks_sender_online() {
     assert_eq!(presence_of(&a, &ch, &b.id), None);
 
     // B sends a message stamped now; A receives it now -> B is marked online.
-    let sent = b.engine.send_text(&ch, "hi alice", 5_000).expect("send");
+    let sent = b
+        .engine
+        .send_op(&ch, Content::Post(Post::text("hi alice")), None, 5_000)
+        .expect("send");
     let at_a = deliver_all(&sent, &mut a, &b.id, 5_000);
     assert!(at_a
         .events
@@ -2537,7 +2591,10 @@ fn stale_message_does_not_mark_sender_online() {
     found_and_add(&mut a, &mut b, &ch, 1_000);
 
     // B's message is stamped at 5_000 but only reaches A 10 minutes later.
-    let sent = b.engine.send_text(&ch, "old news", 5_000).expect("send");
+    let sent = b
+        .engine
+        .send_op(&ch, Content::Post(Post::text("old news")), None, 5_000)
+        .expect("send");
     let at_a = deliver_all(&sent, &mut a, &b.id, 5_000 + 10 * 60_000);
 
     // The message is still received and logged, but presence is untouched.
@@ -2624,7 +2681,12 @@ fn auto_delete_sweeps_expired_message() {
     // Lives only 1s (sent at wall 10_000 -> expires at 11_000).
     let sent = a
         .engine
-        .send_text_with_lifetime(&ch, "self destruct", Some(1_000), 10_000)
+        .send_op(
+            &ch,
+            Content::Post(Post::text("self destruct")),
+            Some(1_000),
+            10_000,
+        )
         .expect("send");
     let id = first_received_id(&sent);
     assert_eq!(a.engine.history(&ch).expect("history").len(), 1);
@@ -2644,7 +2706,7 @@ fn forever_message_is_never_swept() {
     found_and_add(&mut a, &mut b, &ch, 1_000);
 
     a.engine
-        .send_text_with_lifetime(&ch, "permanent", None, 10_000)
+        .send_op(&ch, Content::Post(Post::text("permanent")), None, 10_000)
         .expect("send");
     let step = a.engine.tick(10_000_000).expect("tick far future");
     assert!(deleted_ids(&step).is_empty());
@@ -2663,7 +2725,12 @@ fn expired_inbound_message_is_dropped() {
     // Sent at wall 5_000, lifetime 1s -> expires at 6_000; reaches B at 10_000.
     let sent = a
         .engine
-        .send_text_with_lifetime(&ch, "ephemeral", Some(1_000), 5_000)
+        .send_op(
+            &ch,
+            Content::Post(Post::text("ephemeral")),
+            Some(1_000),
+            5_000,
+        )
         .expect("send");
     let got = deliver_all(&sent, &mut b, &a.id, 10_000);
     assert!(received(&got).is_none());
@@ -2680,7 +2747,12 @@ fn message_within_lifetime_is_delivered() {
 
     let sent = a
         .engine
-        .send_text_with_lifetime(&ch, "still good", Some(1_000_000), 5_000)
+        .send_op(
+            &ch,
+            Content::Post(Post::text("still good")),
+            Some(1_000_000),
+            5_000,
+        )
         .expect("send");
     let got = deliver_all(&sent, &mut b, &a.id, 6_000);
     assert_eq!(received(&got), Some((&a.id, "still good")));
@@ -2709,7 +2781,12 @@ fn send_during_pending_add_flushes_at_new_epoch() {
     // A sends while the commit is pending: it must be QUEUED, not on the wire.
     let queued = a
         .engine
-        .send_text(&ch, "during the add", 2_000)
+        .send_op(
+            &ch,
+            Content::Post(Post::text("during the add")),
+            None,
+            2_000,
+        )
         .expect("send");
     assert!(
         queued.outbound.is_empty(),
@@ -2749,7 +2826,10 @@ fn resend_re_encrypts_at_the_current_epoch() {
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000); // both at epoch 1
 
-    let sent = a.engine.send_text(&ch, "msg", 5_000).expect("send");
+    let sent = a
+        .engine
+        .send_op(&ch, Content::Post(Post::text("msg")), None, 5_000)
+        .expect("send");
     let id = first_received_id(&sent);
     deliver_all(&sent, &mut b, &a.id, 5_000); // B has "msg" at epoch 1
 
@@ -2782,7 +2862,10 @@ fn delete_while_queued_is_not_flushed() {
     let kp = first_key_package(&b.engine.publish_key_package(&ch).expect("kp"));
     a.engine.add_member(&ch, &kp, 1_000).expect("add b");
 
-    let queued = a.engine.send_text(&ch, "oops", 2_000).expect("send");
+    let queued = a
+        .engine
+        .send_op(&ch, Content::Post(Post::text("oops")), None, 2_000)
+        .expect("send");
     let id = first_received_id(&queued);
     assert!(queued.outbound.is_empty());
 
@@ -2845,7 +2928,7 @@ fn send_while_behind_defers_then_flushes_on_catch_up() {
     // B sends while behind: LOCAL-ECHOED but QUEUED — NO outbound at the stale epoch.
     let queued = b
         .engine
-        .send_text(&ch, "while behind", 10_100)
+        .send_op(&ch, Content::Post(Post::text("while behind")), None, 10_100)
         .expect("send while behind");
     assert!(
         queued.outbound.is_empty(),
@@ -2943,7 +3026,10 @@ fn steady_state_send_is_immediate_and_not_syncing() {
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000); // epoch 1, lockstep
 
-    let sent = a.engine.send_text(&ch, "hello", 5_000).expect("send");
+    let sent = a
+        .engine
+        .send_op(&ch, Content::Post(Post::text("hello")), None, 5_000)
+        .expect("send");
     assert!(
         sent.outbound.iter().any(|o| o.origin.is_some()),
         "a steady-state send must go out immediately, not be deferred"
@@ -2968,7 +3054,7 @@ fn steady_state_send_is_immediate_and_not_syncing() {
 fn received_file(step: &EngineStep, hash: &[u8; 32]) -> bool {
     step.events.iter().any(|e| {
         matches!(e, EngineEvent::MessageReceived(m)
-            if matches!(&m.content, Content::File(f) if &f.hash == hash))
+            if m.content.file_refs().iter().any(|f| &f.hash == hash))
     })
 }
 
@@ -2978,7 +3064,7 @@ fn first_file_id(node: &Node, ch: &ChannelId) -> MessageId {
         .history(ch)
         .expect("history")
         .into_iter()
-        .find(|m| matches!(m.content, Content::File(_)))
+        .find(|m| !m.content.file_refs().is_empty())
         .map(|m| m.id)
         .expect("a file message in history")
 }
@@ -3002,7 +3088,7 @@ fn send_file_delivers_metadata_only() {
     };
     let sent = a
         .engine
-        .send_file(&ch, file, None, 5_000)
+        .send_op(&ch, Content::Post(Post::file(file)), None, 5_000)
         .expect("send file");
     // Local echo is a File message; it goes out as a normal tagged outbound.
     assert!(received_file(&sent, &hash));
@@ -3011,15 +3097,14 @@ fn send_file_delivers_metadata_only() {
     // B receives the file METADATA and logs it.
     let got = deliver_all(&sent, &mut b, &a.id, 5_000);
     assert!(received_file(&got, &hash));
-    assert!(b
-        .engine
-        .history(&ch)
-        .expect("history")
+    assert!(b.engine.history(&ch).expect("history").iter().any(|m| m
+        .content
+        .file_refs()
         .iter()
-        .any(|m| matches!(&m.content, Content::File(f) if f.hash == hash)));
+        .any(|f| f.hash == hash)));
 }
 
-/// #7 hard guard: a `Content::Text` whose postcard size exceeds
+/// #7 hard guard: a post whose postcard size exceeds
 /// `MAX_MESSAGE_CONTENT_BYTES` is rejected with `EngineError::MessageTooLarge` and
 /// mutates NOTHING — no log append and no Lamport tick consumed (proven by the next
 /// valid send keeping a consecutive logical timestamp).
@@ -3030,7 +3115,10 @@ fn oversize_message_is_rejected_without_mutating_state() {
     a.engine.create_channel(&ch).expect("create");
 
     // A small send first: it takes the next Lamport tick and lands in the log.
-    let ok = a.engine.send_text(&ch, "hi", 1_000).expect("small send");
+    let ok = a
+        .engine
+        .send_op(&ch, Content::Post(Post::text("hi")), None, 1_000)
+        .expect("small send");
     let first_logical = received_logical(&ok).expect("a received echo");
     assert_eq!(a.engine.history(&ch).expect("history").len(), 1);
 
@@ -3039,7 +3127,7 @@ fn oversize_message_is_rejected_without_mutating_state() {
     let huge = "x".repeat(MAX_MESSAGE_CONTENT_BYTES + 1);
     let err = a
         .engine
-        .send_text(&ch, &huge, 2_000)
+        .send_op(&ch, Content::Post(Post::text(&huge)), None, 2_000)
         .expect_err("oversize must be rejected");
     assert!(
         matches!(
@@ -3057,13 +3145,13 @@ fn oversize_message_is_rejected_without_mutating_state() {
     // is logical = first_logical + 1 (consecutive), not +2.
     let ok2 = a
         .engine
-        .send_text(&ch, "ok", 3_000)
+        .send_op(&ch, Content::Post(Post::text("ok")), None, 3_000)
         .expect("post-reject send");
     assert_eq!(received_logical(&ok2), Some(first_logical + 1));
     assert_eq!(a.engine.history(&ch).expect("history").len(), 2);
 }
 
-/// #7 hard guard: a `Content::Text` whose full postcard size is just UNDER the cap
+/// #7 hard guard: a post whose full postcard size is just UNDER the cap
 /// is accepted and logged normally (the guard is an upper bound, not an off-by-one
 /// rejection of borderline-but-legal messages).
 #[test]
@@ -3072,13 +3160,13 @@ fn near_cap_message_is_accepted() {
     let mut a = node("alice");
     a.engine.create_channel(&ch).expect("create");
 
-    // postcard(Content::Text(String)) overhead is the variant tag (1 byte) + a
+    // postcard(Content::Post(Post::text(String))) overhead is the variant tag (1 byte) + a
     // length varint (2 bytes for lengths in 128..16384); 8 bytes of slack keeps the
     // full encoding safely <= the cap.
     let body = "y".repeat(MAX_MESSAGE_CONTENT_BYTES - 8);
     let ok = a
         .engine
-        .send_text(&ch, &body, 1_000)
+        .send_op(&ch, Content::Post(Post::text(&body)), None, 1_000)
         .expect("near-cap send is accepted");
     assert!(received(&ok).is_some());
     assert_eq!(a.engine.history(&ch).expect("history").len(), 1);
@@ -3104,7 +3192,7 @@ fn file_fetch_lifecycle() {
     };
     let sent = a
         .engine
-        .send_file(&ch, file, None, 5_000)
+        .send_op(&ch, Content::Post(Post::file(file)), None, 5_000)
         .expect("send file");
     deliver_all(&sent, &mut b, &a.id, 5_000);
     let msg = first_file_id(&b, &ch);
@@ -3126,10 +3214,7 @@ fn file_fetch_lifecycle() {
         b.engine
             .message(&ch, &msg)
             .expect("lookup")
-            .and_then(|m| match m.content {
-                Content::File(f) => Some(f),
-                _ => None,
-            })
+            .and_then(|m| m.content.file_refs().first().map(|f| (*f).clone()))
             .expect("logged file message"),
         hint.clone(),
     );
@@ -3223,7 +3308,16 @@ fn custom_emoji_add_and_reaction_reach_the_peer_and_protect_the_image() {
 
     let added = a
         .engine
-        .send_custom_emoji(&ch, "parrot", emoji_image(1), ReactionOp::Add, 2_000)
+        .send_op(
+            &ch,
+            Content::Emoji(EmojiChange {
+                name: "parrot".to_string(),
+                image: emoji_image(1),
+                op: ReactionOp::Add,
+            }),
+            None,
+            2_000,
+        )
         .expect("send emoji");
     let got = deliver_all(&added, &mut b, &a.id, 2_000);
     let change = received_message(&got).expect("B receives the emoji change");
@@ -3233,19 +3327,25 @@ fn custom_emoji_add_and_reaction_reach_the_peer_and_protect_the_image() {
     ));
     assert_eq!(change.lifetime_ms, None, "the emoji set never auto-deletes");
 
-    let text = a.engine.send_text(&ch, "hi :parrot:", 3_000).expect("text");
+    let text = a
+        .engine
+        .send_op(&ch, Content::Post(Post::text("hi :parrot:")), None, 3_000)
+        .expect("text");
     let got = deliver_all(&text, &mut b, &a.id, 3_000);
     let target = received_message(&got).expect("B gets the text").id;
     let react = b
         .engine
-        .send_reaction(
+        .send_op(
             &ch,
-            target,
-            EmojiRef::Custom {
-                name: "parrot".to_string(),
-                image: emoji_image(2),
-            },
-            ReactionOp::Add,
+            Content::Reaction(Reaction {
+                target,
+                emoji: EmojiRef::Custom {
+                    name: "parrot".to_string(),
+                    image: emoji_image(2),
+                },
+                op: ReactionOp::Add,
+            }),
+            None,
             4_000,
         )
         .expect("react");
@@ -3283,23 +3383,35 @@ fn invalid_custom_emoji_is_refused_before_sending() {
     for (name, image) in [("Bad Name", emoji_image(1)), ("big", big), ("pdf", pdf)] {
         let err = a
             .engine
-            .send_custom_emoji(&ch, name, image.clone(), ReactionOp::Add, 2_000)
+            .send_op(
+                &ch,
+                Content::Emoji(EmojiChange {
+                    name: name.to_string(),
+                    image: image.clone(),
+                    op: ReactionOp::Add,
+                }),
+                None,
+                2_000,
+            )
             .expect_err("invalid emoji");
-        assert!(matches!(err, EngineError::CustomEmoji(_)), "{err:?}");
+        assert!(matches!(err, EngineError::InvalidContent(_)), "{err:?}");
         let err = a
             .engine
-            .send_reaction(
+            .send_op(
                 &ch,
-                MessageId([1; 32]),
-                EmojiRef::Custom {
-                    name: name.to_string(),
-                    image,
-                },
-                ReactionOp::Add,
+                Content::Reaction(Reaction {
+                    target: MessageId([1; 32]),
+                    emoji: EmojiRef::Custom {
+                        name: name.to_string(),
+                        image,
+                    },
+                    op: ReactionOp::Add,
+                }),
+                None,
                 2_000,
             )
             .expect_err("invalid custom reaction");
-        assert!(matches!(err, EngineError::CustomEmoji(_)), "{err:?}");
+        assert!(matches!(err, EngineError::InvalidContent(_)), "{err:?}");
     }
     assert_eq!(
         a.engine.history(&ch).expect("history").len(),
@@ -3342,7 +3454,7 @@ fn referenced_blob_hashes_drops_expired_files() {
     };
     // Sent at wall 3_000, lifetime 1s -> expires at 4_000.
     a.engine
-        .send_file(&ch, file, Some(1_000), 3_000)
+        .send_op(&ch, Content::Post(Post::file(file)), Some(1_000), 3_000)
         .expect("send file");
 
     let keep = a.engine.referenced_blob_hashes();
@@ -3379,7 +3491,7 @@ fn claimed_message_id_is_ignored() {
             logical: 5,
             wall_clock_ms: 5_000,
         },
-        content: Content::Text("forged id".to_string()),
+        content: Content::Post(Post::text("forged id".to_string())),
         lifetime_ms: None,
     };
     let frame = a
@@ -3393,7 +3505,7 @@ fn claimed_message_id_is_ignored() {
         &a.id,
         &ch,
         5,
-        &Content::Text("forged id".to_string()),
+        &Content::Post(Post::text("forged id".to_string())),
     )
     .expect("id");
     assert_eq!(hist[0].id, expected, "the receiver computed the id");
@@ -3411,7 +3523,10 @@ fn forged_id_cannot_censor_a_real_message() {
     found_and_add(&mut a, &mut b, &ch, 1_000);
 
     // A real message lands in B's log; capture its (logical, id).
-    let real = a.engine.send_text(&ch, "real msg", 5_000).expect("send");
+    let real = a
+        .engine
+        .send_op(&ch, Content::Post(Post::text("real msg")), None, 5_000)
+        .expect("send");
     deliver_all(&real, &mut b, &a.id, 5_000);
     let stored = b.engine.history(&ch).expect("history");
     assert_eq!(stored.len(), 1);
@@ -3427,7 +3542,7 @@ fn forged_id_cannot_censor_a_real_message() {
             logical: real_logical,
             wall_clock_ms: 6_000,
         },
-        content: Content::Text("CENSORED".to_string()),
+        content: Content::Post(Post::text("CENSORED".to_string())),
         lifetime_ms: None,
     };
     let frame = a
@@ -3440,14 +3555,16 @@ fn forged_id_cannot_censor_a_real_message() {
     let after = b.engine.history(&ch).expect("history");
     assert_eq!(after.len(), 2);
     assert!(
-        after
-            .iter()
-            .any(|m| m.id == real_id && matches!(&m.content, Content::Text(t) if t == "real msg")),
+        after.iter().any(|m| m.id == real_id
+            && m.content
+                .text_and_mentions()
+                .is_some_and(|(t, _)| t == "real msg")),
         "the real message was NOT replaced"
     );
-    assert!(after
-        .iter()
-        .any(|m| m.id != real_id && matches!(&m.content, Content::Text(t) if t == "CENSORED")));
+    assert!(after.iter().any(|m| m.id != real_id
+        && m.content
+            .text_and_mentions()
+            .is_some_and(|(t, _)| t == "CENSORED")));
 }
 
 /// Cross-channel binding: a message is logged in the channel whose MLS group carried
@@ -3466,7 +3583,7 @@ fn chat_lands_in_the_arrival_channel() {
     a.engine.create_channel(&other).expect("create other");
     let echo = a
         .engine
-        .send_text(&other, "planted", 5_000)
+        .send_op(&other, Content::Post(Post::text("planted")), None, 5_000)
         .expect("send on other");
     let planted = echo
         .events
@@ -3527,7 +3644,7 @@ fn wrong_group_frame_does_not_poison_behind_or_trigger_catch_up() {
                     logical: 1,
                     wall_clock_ms: 6_000,
                 },
-                content: Content::Text("from another group".to_string()),
+                content: Content::Post(Post::text("from another group".to_string())),
                 lifetime_ms: None,
             }),
         )
@@ -3553,7 +3670,10 @@ fn wrong_group_frame_does_not_poison_behind_or_trigger_catch_up() {
     );
 
     // And B can SEND immediately — the send is NOT deferred into pending_sends.
-    let sent = b.engine.send_text(&ch, "still sends", 7_000).expect("send");
+    let sent = b
+        .engine
+        .send_op(&ch, Content::Post(Post::text("still sends")), None, 7_000)
+        .expect("send");
     assert!(
         !sent.outbound.is_empty(),
         "the send goes out live, proving it was not stalled by the injected frame"
@@ -3590,7 +3710,10 @@ fn crafted_high_epoch_never_stalls_sends_even_with_interleaved_commits() {
         !b.engine.is_syncing(&ch),
         "a forged out-of-window epoch must NOT pin syncing / mark behind"
     );
-    let sent = b.engine.send_text(&ch, "still sends", 7_000).expect("send");
+    let sent = b
+        .engine
+        .send_op(&ch, Content::Post(Post::text("still sends")), None, 7_000)
+        .expect("send");
     assert!(
         !sent.outbound.is_empty(),
         "the send goes out live — NOT deferred by the forged epoch"
@@ -3615,7 +3738,7 @@ fn crafted_high_epoch_never_stalls_sends_even_with_interleaved_commits() {
     );
     let sent2 = b
         .engine
-        .send_text(&ch, "after commit", 15_000)
+        .send_op(&ch, Content::Post(Post::text("after commit")), None, 15_000)
         .expect("send");
     assert!(
         !sent2.outbound.is_empty(),
@@ -3647,7 +3770,12 @@ fn deferred_send_is_never_flushed_at_a_stale_epoch_by_a_tick() {
     // B's send is deferred (local-echoed, nothing on the wire).
     let queued = b
         .engine
-        .send_text(&ch, "queued while behind", 10_100)
+        .send_op(
+            &ch,
+            Content::Post(Post::text("queued while behind")),
+            None,
+            10_100,
+        )
         .expect("send while behind");
     assert!(
         queued.outbound.is_empty(),
@@ -3710,7 +3838,7 @@ fn genuine_behind_defers_then_flushes_on_catch_up_commit() {
     // B sends while behind -> deferred.
     let queued = b
         .engine
-        .send_text(&ch, "deferred", 10_100)
+        .send_op(&ch, Content::Post(Post::text("deferred")), None, 10_100)
         .expect("send while behind");
     assert!(queued.outbound.is_empty(), "deferred while behind");
 
@@ -3757,7 +3885,12 @@ fn spoofed_commit_in_catch_up_batch_is_dropped_and_batch_continues() {
     );
     let honest = a
         .engine
-        .send_text(&ch, "after the spoof", 5_000)
+        .send_op(
+            &ch,
+            Content::Post(Post::text("after the spoof")),
+            None,
+            5_000,
+        )
         .expect("honest send");
     let honest_mls = match decode_frame(&honest.outbound[0].frame).expect("decode honest") {
         InboundFrame::Live(mls) => mls,
@@ -3799,12 +3932,10 @@ fn spoofed_commit_in_catch_up_batch_is_dropped_and_batch_continues() {
         Some((&a.id, "after the spoof")),
         "the honest frame AFTER the spoofed one still applied (the batch continued)"
     );
-    assert!(b
-        .engine
-        .history(&ch)
-        .expect("history")
-        .iter()
-        .any(|m| matches!(&m.content, Content::Text(t) if t == "after the spoof")));
+    assert!(b.engine.history(&ch).expect("history").iter().any(|m| m
+        .content
+        .text_and_mentions()
+        .is_some_and(|(t, _)| t == "after the spoof")));
     assert_eq!(
         b.engine.epoch(&ch),
         Some(1),
@@ -4041,7 +4172,12 @@ fn passive_peer_converges_on_min_hash_winner_loser_first() {
     // could not decrypt this — so a successful decrypt proves C converged on W, not L.
     let sent = a
         .engine
-        .send_text(&ch, "on the winner branch", 12_000)
+        .send_op(
+            &ch,
+            Content::Post(Post::text("on the winner branch")),
+            None,
+            12_000,
+        )
         .expect("a send");
     let got = deliver_all(&sent, &mut c, &a.id, 12_000);
     assert_eq!(
@@ -4089,7 +4225,12 @@ fn passive_peer_converges_on_min_hash_winner_winner_first() {
 
     let sent = a
         .engine
-        .send_text(&ch, "winner first too", 12_000)
+        .send_op(
+            &ch,
+            Content::Post(Post::text("winner first too")),
+            None,
+            12_000,
+        )
         .expect("a send");
     let got = deliver_all(&sent, &mut c, &a.id, 12_000);
     assert_eq!(received(&got), Some((&a.id, "winner first too")));
@@ -4152,7 +4293,12 @@ fn passive_settle_skips_forged_low_hash_and_applies_authentic_winner() {
     assert_eq!(a.engine.epoch(&ch), Some(3));
     let sent = a
         .engine
-        .send_text(&ch, "authentic branch", 16_000)
+        .send_op(
+            &ch,
+            Content::Post(Post::text("authentic branch")),
+            None,
+            16_000,
+        )
         .expect("a send");
     let got = deliver_all(&sent, &mut c, &a.id, 16_000);
     assert_eq!(received(&got), Some((&a.id, "authentic branch")));
@@ -4199,7 +4345,7 @@ fn uncontested_foreign_commit_applies_after_settle() {
 
     let sent = a
         .engine
-        .send_text(&ch, "post commit", 11_000)
+        .send_op(&ch, Content::Post(Post::text("post commit")), None, 11_000)
         .expect("send");
     let got = deliver_all(&sent, &mut b, &a.id, 11_000);
     assert_eq!(received(&got), Some((&a.id, "post commit")));
@@ -4224,7 +4370,7 @@ fn catch_up_batch_commit_is_not_buffered() {
     a.engine.tick(7_000).expect("a finalize"); // A -> epoch 2
     let sent = a
         .engine
-        .send_text(&ch, "after commit", 8_000)
+        .send_op(&ch, Content::Post(Post::text("after commit")), None, 8_000)
         .expect("send");
     let app_mls = first_live_mls(&sent);
 
@@ -4329,7 +4475,7 @@ fn passive_settle_discards_buffer_when_epoch_advanced() {
     // And C is on the winner branch: it decrypts A's epoch-3 traffic (never applied L).
     let sent = a
         .engine
-        .send_text(&ch, "winner only", 12_000)
+        .send_op(&ch, Content::Post(Post::text("winner only")), None, 12_000)
         .expect("send");
     let got = deliver_all(&sent, &mut c, &a.id, 12_000);
     assert_eq!(received(&got), Some((&a.id, "winner only")));
@@ -4379,7 +4525,7 @@ fn all_forged_settle_buffer_applies_nothing_and_warns() {
     // A is not wedged: it still decrypts a normal epoch-1 message afterward.
     let sent = b
         .engine
-        .send_text(&ch, "still works", 7_000)
+        .send_op(&ch, Content::Post(Post::text("still works")), None, 7_000)
         .expect("b send");
     let got = deliver_all(&sent, &mut a, &b.id, 7_000);
     assert_eq!(received(&got), Some((&b.id, "still works")));
@@ -4443,7 +4589,12 @@ fn passive_peer_defers_send_while_settle_buffer_open() {
     // B sends WHILE the buffer is open -> deferred (local echo only, nothing on the wire).
     let queued = b
         .engine
-        .send_text(&ch, "sent mid-settle", 2_150)
+        .send_op(
+            &ch,
+            Content::Post(Post::text("sent mid-settle")),
+            None,
+            2_150,
+        )
         .expect("send mid-settle");
     assert!(
         queued.outbound.is_empty(),
@@ -4488,13 +4639,9 @@ fn texts(step: &EngineStep) -> Vec<String> {
         .iter()
         .filter_map(|e| match e {
             EngineEvent::MessageReceived(Message {
-                content: Content::Text(text),
+                content: Content::Post(post),
                 ..
-            }) => Some(text.clone()),
-            EngineEvent::MessageReceived(Message {
-                content: Content::Reply { text, .. },
-                ..
-            }) => Some(text.clone()),
+            }) => Some(post.text.clone()),
             _ => None,
         })
         .collect()
@@ -4575,7 +4722,12 @@ fn catch_up_from_a_restarted_member_misses_nothing() {
     for i in 0..5u64 {
         let sent = a
             .engine
-            .send_text(&ch, &format!("before {i}"), 5_000 + i)
+            .send_op(
+                &ch,
+                Content::Post(Post::text(format!("before {i}"))),
+                None,
+                5_000 + i,
+            )
             .expect("send");
         deliver_all(&sent, &mut b, &a.id, 5_000 + i);
     }
@@ -4590,7 +4742,12 @@ fn catch_up_from_a_restarted_member_misses_nothing() {
     for i in 0..2u64 {
         let sent = a
             .engine
-            .send_text(&ch, &format!("after {i}"), 7_000 + i)
+            .send_op(
+                &ch,
+                Content::Post(Post::text(format!("after {i}"))),
+                None,
+                7_000 + i,
+            )
             .expect("send");
         deliver_all(&sent, &mut b, &a.id, 7_000 + i);
     }
@@ -4627,7 +4784,10 @@ fn direct_catch_up_is_byte_bounded_and_completes_through_follow_ups() {
     let mut expected = Vec::new();
     for i in 0..30u64 {
         let text = format!("message {i} {}", "x".repeat(200));
-        let sent = a.engine.send_text(&ch, &text, 5_000 + i).expect("send");
+        let sent = a
+            .engine
+            .send_op(&ch, Content::Post(Post::text(&text)), None, 5_000 + i)
+            .expect("send");
         deliver_all(&sent, &mut b, &a.id, 5_000 + i);
         expected.push(text);
     }
@@ -4687,14 +4847,26 @@ fn gossip_catch_up_fits_max_size_frames_and_completes_through_follow_ups() {
         let now = 5_000 + i;
         let sent = if i % 2 == 0 {
             largest_accepted(|n| {
-                a.engine
-                    .send_text_with_lifetime(&ch, &"t".repeat(n), Some(u64::MAX), now)
+                a.engine.send_op(
+                    &ch,
+                    Content::Post(Post::text("t".repeat(n))),
+                    Some(u64::MAX),
+                    now,
+                )
             })
         } else {
             let reply_to = MessageId([7; 32]);
             largest_accepted(|n| {
-                a.engine
-                    .send_reply(&ch, reply_to.clone(), &"r".repeat(n), Vec::new(), None, now)
+                a.engine.send_op(
+                    &ch,
+                    Content::Post(
+                        Post::text("r".repeat(n))
+                            .with_mentions(Vec::new())
+                            .replying_to(reply_to.clone()),
+                    ),
+                    None,
+                    now,
+                )
             })
         };
         expected.extend(texts(&sent));
@@ -4761,7 +4933,10 @@ fn catch_up_messages_are_bound_to_their_carrier_channel() {
     let other = ChannelId("other".to_string());
     let (mut a, mut b, mut c) = trio(&ch);
     a.engine.create_channel(&other).expect("other");
-    let sent = a.engine.send_text(&ch, "hi", 5_000).expect("send");
+    let sent = a
+        .engine
+        .send_op(&ch, Content::Post(Post::text("hi")), None, 5_000)
+        .expect("send");
     deliver_all(&sent, &mut b, &a.id, 5_000);
 
     let request = c.engine.request_catch_up(&ch).expect("request");
@@ -4834,7 +5009,10 @@ fn restart_mid_commit_resumes_the_staged_commit() {
     assert_eq!(a.engine.epoch(&ch), Some(2));
     assert_eq!(b.engine.epoch(&ch), Some(2));
 
-    let sent = b.engine.send_text(&ch, "converged", 62_000).expect("send");
+    let sent = b
+        .engine
+        .send_op(&ch, Content::Post(Post::text("converged")), None, 62_000)
+        .expect("send");
     let at_a = deliver_all(&sent, &mut a, &b.id, 62_000);
     assert_eq!(received(&at_a), Some((&b.id, "converged")));
 }
@@ -4860,7 +5038,10 @@ fn restart_mid_commit_finalizes_when_catch_up_replays_our_own_commit() {
     assert!(b.engine.has_pending_commit(&ch));
 
     // A talks at epoch 2; B is behind and pulls catch-up from A.
-    let sent = a.engine.send_text(&ch, "at 2", 9_000).expect("send");
+    let sent = a
+        .engine
+        .send_op(&ch, Content::Post(Post::text("at 2")), None, 9_000)
+        .expect("send");
     deliver_all(&sent, &mut b, &a.id, 9_000);
     let request = b.engine.request_catch_up(&ch).expect("request");
     let batch = deliver_all(&request, &mut a, &b.id, 9_500);
@@ -4871,7 +5052,10 @@ fn restart_mid_commit_finalizes_when_catch_up_replays_our_own_commit() {
     assert_eq!(b.engine.epoch(&ch), Some(2), "B is on A's branch");
     assert_eq!(received(&applied), Some((&a.id, "at 2")));
 
-    let reply = b.engine.send_text(&ch, "back", 10_000).expect("send");
+    let reply = b
+        .engine
+        .send_op(&ch, Content::Post(Post::text("back")), None, 10_000)
+        .expect("send");
     let at_a = deliver_all(&reply, &mut a, &b.id, 10_000);
     assert_eq!(received(&at_a), Some((&b.id, "back")));
 }
@@ -4931,13 +5115,25 @@ fn edit_then_delete_for_everyone_reaches_the_peer_and_erases_the_target() {
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000);
 
-    let sent = a.engine.send_text(&ch, "helo", 5_000).expect("send");
+    let sent = a
+        .engine
+        .send_op(&ch, Content::Post(Post::text("helo")), None, 5_000)
+        .expect("send");
     deliver_all(&sent, &mut b, &a.id, 5_000);
     let target = last_logged(&a, &ch).id;
 
     let edit = a
         .engine
-        .send_edit(&ch, target.clone(), "hello @bob", vec![b.id.clone()], 6_000)
+        .send_op(
+            &ch,
+            Content::Edit {
+                target: target.clone(),
+                text: "hello @bob".to_string(),
+                mentions: vec![b.id.clone()],
+            },
+            None,
+            6_000,
+        )
         .expect("edit");
     let got = deliver_all(&edit, &mut b, &a.id, 6_000);
     let received = got
@@ -4958,7 +5154,14 @@ fn edit_then_delete_for_everyone_reaches_the_peer_and_erases_the_target() {
 
     let delete = a
         .engine
-        .send_delete(&ch, target.clone(), 7_000)
+        .send_op(
+            &ch,
+            Content::Delete {
+                target: target.clone(),
+            },
+            None,
+            7_000,
+        )
         .expect("delete");
     assert_eq!(
         deleted_ids(&delete),
@@ -4975,6 +5178,127 @@ fn edit_then_delete_for_everyone_reaches_the_peer_and_erases_the_target() {
     }
 }
 
+/// Erasure does not depend on arrival order: when a delete reaches B BEFORE its
+/// target and the target's edit (catch-up reorders frames), B never logs or
+/// surfaces either of them; only the delete is kept.
+#[test]
+fn a_delete_that_arrives_first_still_erases_its_target_and_edits() {
+    let ch = channel();
+    let mut a = node("alice");
+    let mut b = node("bob");
+    found_and_add(&mut a, &mut b, &ch, 1_000);
+
+    let post = a
+        .engine
+        .send_op(&ch, Content::Post(Post::text("oops")), None, 5_000)
+        .expect("send");
+    let target = last_logged(&a, &ch).id;
+    let edit = a
+        .engine
+        .send_op(
+            &ch,
+            Content::Edit {
+                target: target.clone(),
+                text: "oops!".to_string(),
+                mentions: vec![],
+            },
+            None,
+            6_000,
+        )
+        .expect("edit");
+    let delete = a
+        .engine
+        .send_op(
+            &ch,
+            Content::Delete {
+                target: target.clone(),
+            },
+            None,
+            7_000,
+        )
+        .expect("delete");
+
+    let first = deliver_all(&delete, &mut b, &a.id, 7_000);
+    assert!(deleted_ids(&first).is_empty(), "nothing to erase yet");
+    for late in [&post, &edit] {
+        let got = deliver_all(late, &mut b, &a.id, 7_500);
+        assert!(
+            !got.events
+                .iter()
+                .any(|e| matches!(e, EngineEvent::MessageReceived(_))),
+            "a deleted post or its edit is never surfaced"
+        );
+    }
+    let history = b.engine.history(&ch).expect("history");
+    assert_eq!(history.len(), 1, "only the delete is logged");
+    assert!(matches!(&history[0].content, Content::Delete { target: t } if *t == target));
+    // The late frames still advanced B's clock, so B's next send orders after them.
+    let next = b
+        .engine
+        .send_op(&ch, Content::Post(Post::text("ok")), None, 8_000)
+        .expect("send");
+    assert!(received_logical(&next).expect("echo") > history[0].time.logical);
+}
+
+/// `send_op` runs the validation table and refuses the decode-only placeholder,
+/// both before the clock ticks or anything is logged or sent.
+#[test]
+fn send_op_refuses_invalid_and_placeholder_content_without_side_effects() {
+    let ch = channel();
+    let mut a = node("alice");
+    a.engine.create_channel(&ch).expect("create");
+    let first = a
+        .engine
+        .send_op(&ch, Content::Post(Post::text("one")), None, 5_000)
+        .expect("send");
+    let before = received_logical(&first).expect("echo");
+
+    let empty = a
+        .engine
+        .send_op(&ch, Content::Post(Post::default()), None, 5_100);
+    assert!(
+        matches!(
+            empty,
+            Err(EngineError::InvalidContent(
+                harmony_core_types::ContentError::EmptyPost
+            ))
+        ),
+        "{empty:?}"
+    );
+    let bad_emoji = a.engine.send_op(
+        &ch,
+        Content::Reaction(Reaction {
+            target: MessageId([1u8; 32]),
+            emoji: EmojiRef::Unicode(String::new()),
+            op: ReactionOp::Add,
+        }),
+        None,
+        5_200,
+    );
+    assert!(matches!(bad_emoji, Err(EngineError::InvalidContent(_))));
+    let unknown = a.engine.send_op(
+        &ch,
+        Content::Unknown {
+            kind: 77,
+            raw: vec![1, 2],
+        },
+        None,
+        5_300,
+    );
+    assert!(matches!(unknown, Err(EngineError::UnsendableContent(77))));
+
+    assert_eq!(a.engine.history(&ch).expect("history").len(), 1);
+    let next = a
+        .engine
+        .send_op(&ch, Content::Post(Post::text("two")), None, 5_400)
+        .expect("send");
+    assert_eq!(
+        received_logical(&next),
+        Some(before + 1),
+        "no refused op consumed a tick"
+    );
+}
+
 /// Edit and delete are refused for a message we did not write, for a missing
 /// message, and (for edit) for a file, all before anything is sent.
 #[test]
@@ -4984,29 +5308,50 @@ fn edit_and_delete_are_refused_for_foreign_missing_or_file_messages() {
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000);
 
-    let sent = a.engine.send_text(&ch, "mine", 5_000).expect("send");
+    let sent = a
+        .engine
+        .send_op(&ch, Content::Post(Post::text("mine")), None, 5_000)
+        .expect("send");
     deliver_all(&sent, &mut b, &a.id, 5_000);
     let alices = last_logged(&b, &ch).id;
 
     let refused =
         |r: Result<EngineStep, EngineError>| matches!(r, Err(EngineError::NotRevisable { .. }));
-    assert!(refused(b.engine.send_edit(
+    assert!(refused(b.engine.send_op(
         &ch,
-        alices.clone(),
-        "x",
-        vec![],
+        Content::Edit {
+            target: alices.clone(),
+            text: "x".to_string(),
+            mentions: vec![]
+        },
+        None,
         6_000
     )));
-    assert!(refused(b.engine.send_delete(&ch, alices.clone(), 6_000)));
+    assert!(refused(b.engine.send_op(
+        &ch,
+        Content::Delete {
+            target: alices.clone()
+        },
+        None,
+        6_000
+    )));
     let missing = MessageId([7u8; 32]);
-    assert!(refused(a.engine.send_edit(
+    assert!(refused(a.engine.send_op(
         &ch,
-        missing.clone(),
-        "x",
-        vec![],
+        Content::Edit {
+            target: missing.clone(),
+            text: "x".to_string(),
+            mentions: vec![]
+        },
+        None,
         6_000
     )));
-    assert!(refused(a.engine.send_delete(&ch, missing, 6_000)));
+    assert!(refused(a.engine.send_op(
+        &ch,
+        Content::Delete { target: missing },
+        None,
+        6_000
+    )));
 
     let file = FileRef {
         hash: [9u8; 32],
@@ -5015,19 +5360,22 @@ fn edit_and_delete_are_refused_for_foreign_missing_or_file_messages() {
         mime: "text/plain".to_string(),
     };
     a.engine
-        .send_file(&ch, file, None, 6_500)
+        .send_op(&ch, Content::Post(Post::file(file)), None, 6_500)
         .expect("send file");
     let file_id = last_logged(&a, &ch).id;
-    assert!(refused(a.engine.send_edit(
+    assert!(refused(a.engine.send_op(
         &ch,
-        file_id.clone(),
-        "x",
-        vec![],
+        Content::Edit {
+            target: file_id.clone(),
+            text: "x".to_string(),
+            mentions: vec![]
+        },
+        None,
         7_000
     )));
     // A file can still be deleted.
     a.engine
-        .send_delete(&ch, file_id, 7_000)
+        .send_op(&ch, Content::Delete { target: file_id }, None, 7_000)
         .expect("delete file");
     // Nothing refused reached B's log.
     assert_eq!(b.engine.history(&ch).expect("history").len(), 1);
@@ -5043,7 +5391,10 @@ fn a_delete_for_someone_elses_message_erases_nothing() {
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000);
 
-    let sent = b.engine.send_text(&ch, "bob's", 5_000).expect("send");
+    let sent = b
+        .engine
+        .send_op(&ch, Content::Post(Post::text("bob's")), None, 5_000)
+        .expect("send");
     deliver_all(&sent, &mut a, &b.id, 5_000);
     let bobs = last_logged(&b, &ch).id;
 
@@ -5084,17 +5435,35 @@ fn an_edit_inherits_the_targets_remaining_lifetime() {
     found_and_add(&mut a, &mut b, &ch, 1_000);
 
     a.engine
-        .send_text_with_lifetime(&ch, "brief", Some(10_000), 5_000)
+        .send_op(&ch, Content::Post(Post::text("brief")), Some(10_000), 5_000)
         .expect("send");
     let target = last_logged(&a, &ch);
     a.engine
-        .send_edit(&ch, target.id.clone(), "briefer", vec![], 8_000)
+        .send_op(
+            &ch,
+            Content::Edit {
+                target: target.id.clone(),
+                text: "briefer".to_string(),
+                mentions: vec![],
+            },
+            None,
+            8_000,
+        )
         .expect("edit");
     let edit = last_logged(&a, &ch);
     assert_eq!(edit.expires_at(), target.expires_at());
     // Once the target has expired it can no longer be edited.
     assert!(matches!(
-        a.engine.send_edit(&ch, target.id, "late", vec![], 15_000),
+        a.engine.send_op(
+            &ch,
+            Content::Edit {
+                target: target.id,
+                text: "late".to_string(),
+                mentions: vec![]
+            },
+            None,
+            15_000
+        ),
         Err(EngineError::NotRevisable { .. })
     ));
 }

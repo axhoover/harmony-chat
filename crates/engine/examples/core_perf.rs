@@ -16,7 +16,9 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use harmony_core_types::{ChannelId, Content, FileRef, IdentityId, Message, MessageId, SendTime};
+use harmony_core_types::{
+    ChannelId, Content, FileRef, IdentityId, Message, MessageId, Post, SendTime,
+};
 use harmony_crypto::ChannelGroup;
 use harmony_engine::{Engine, EngineConfig, EngineStep, KeyExchange, RelayInstance};
 use harmony_identity::Keystore;
@@ -138,7 +140,7 @@ fn section_group(sizes: &[usize]) {
         "state blob",
         "kv save",
         "kv load",
-        "send_text",
+        "send_op (text)",
         "recv",
         "presence",
         "add_member",
@@ -180,7 +182,12 @@ fn section_group(sizes: &[usize]) {
             let t = Instant::now();
             let step = a
                 .engine
-                .send_text(&ch, &format!("message {i} with some body text"), now)
+                .send_op(
+                    &ch,
+                    Content::Post(Post::text(format!("message {i} with some body text"))),
+                    None,
+                    now,
+                )
                 .unwrap();
             send.push(t.elapsed());
             written += wchar() - w0;
@@ -234,7 +241,14 @@ fn section_catchup(g: usize, n: usize) {
         now += 10;
         let _ = a
             .engine
-            .send_text(&ch, &format!("missed message {i} with some body text"), now)
+            .send_op(
+                &ch,
+                Content::Post(Post::text(format!(
+                    "missed message {i} with some body text"
+                ))),
+                None,
+                now,
+            )
             .unwrap();
     }
     println!(
@@ -283,16 +297,16 @@ fn section_catchup(g: usize, n: usize) {
 
 fn synthetic(ch: &ChannelId, author: &IdentityId, i: u64, logical: u64) -> Message {
     let content = if i.is_multiple_of(100) {
-        Content::File(FileRef {
+        Content::Post(Post::file(FileRef {
             hash: *blake3::hash(&i.to_le_bytes()).as_bytes(),
             size: 1024,
             name: format!("file{i}.png"),
             mime: "image/png".into(),
-        })
+        }))
     } else {
-        Content::Text(format!(
+        Content::Post(Post::text(format!(
             "synthetic history message {i} with a typical body length"
-        ))
+        )))
     };
     let mut seed = i.to_le_bytes().to_vec();
     seed.extend_from_slice(ch.0.as_bytes());
@@ -413,7 +427,12 @@ fn send_loop(a: &mut Node, b: &mut Node, ch: &ChannelId, now: &mut u64, n: usize
         *now += 10;
         let step = a
             .engine
-            .send_text(ch, &format!("message {i} with some body text"), *now)
+            .send_op(
+                ch,
+                Content::Post(Post::text(format!("message {i} with some body text"))),
+                None,
+                *now,
+            )
             .unwrap();
         deliver(&step, &from, b, *now);
     }

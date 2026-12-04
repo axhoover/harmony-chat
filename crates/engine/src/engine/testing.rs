@@ -4,7 +4,7 @@ use super::*;
 
 impl<S: EngineStore> Engine<S> {
     /// Test-only: encrypt an arbitrary [`AppPayload`] into a live [`Outbound`] on
-    /// `channel`, bypassing [`Self::send_text`] / [`Self::set_profile`]. This is
+    /// `channel`, bypassing [`Self::send_op`] / [`Self::set_profile`]. This is
     /// the ONLY way a test can mint a frame that is MLS-authenticated as us yet
     /// carries a crafted (e.g. forged) payload — exactly what the receive-side
     /// verification is meant to reject. It is `#[doc(hidden)]` and exists purely

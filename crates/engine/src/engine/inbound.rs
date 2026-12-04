@@ -515,6 +515,13 @@ impl<S: EngineStore> Engine<S> {
                         if message.is_expired(now_ms) {
                             return Ok(());
                         }
+                        // A post (or an edit of one) whose author already deleted it
+                        // arrived after the delete (catch-up reorders): never log or
+                        // surface it, so erasure holds in either arrival order.
+                        if self.already_deleted(channel, &message)? {
+                            self.clock.observe(message.time.logical);
+                            return Ok(());
+                        }
                         self.store.append(message.clone())?;
                         self.relay
                             .observe(channel, &sender, now_ms, FrameKind::App, mls);

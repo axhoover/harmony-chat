@@ -9,8 +9,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use harmony_core_types::{
-    validate_custom_emoji, AvatarRef, CallEvent, ChannelId, Content, DeviceId, FileRef, IdentityId,
-    MessageId, PresenceState, ProfileRecord, ReactionOp,
+    AvatarRef, CallEvent, ChannelId, Content, DeviceId, EmojiChange, FileRef, IdentityId,
+    MessageId, Post, PresenceState, ProfileRecord, ReactionOp,
 };
 use harmony_engine::{
     Engine, EngineEvent, EngineStep, FileEffect, KeyExchange, OutboundMedia, ProfileEffect,
@@ -856,120 +856,18 @@ impl LoopState {
             Command::LeaveChannel { channel, reply } => {
                 let _ = reply.send(self.do_leave(engine, channel).await);
             }
-            Command::SendText {
+            Command::SendOp {
                 channel,
-                text,
+                content,
                 lifetime_ms,
                 reply,
             } => {
                 let now = now_ms();
-                let result = match engine.send_text_with_lifetime(&channel, &text, lifetime_ms, now)
-                {
+                let result = match engine.send_op(&channel, content, lifetime_ms, now) {
                     Ok(step) => {
-                        // A sent message announces our liveness, so it defers the
-                        // next periodic heartbeat on this channel.
+                        // Any op announces our liveness, so it defers the next
+                        // periodic heartbeat on this channel (and re-arms typing).
                         self.last_self_msg_ms.insert(channel.clone(), now);
-                        self.drain(step).await;
-                        Ok(())
-                    }
-                    Err(e) => Err(RunnerError::Engine(e)),
-                };
-                let _ = reply.send(result);
-            }
-            Command::SendMention {
-                channel,
-                text,
-                mentions,
-                lifetime_ms,
-                reply,
-            } => {
-                let now = now_ms();
-                let result = match engine.send_mention(&channel, &text, mentions, lifetime_ms, now)
-                {
-                    Ok(step) => {
-                        // Like any send, an @-mention announces our liveness, so it
-                        // defers the next periodic heartbeat on this channel.
-                        self.last_self_msg_ms.insert(channel.clone(), now);
-                        self.drain(step).await;
-                        Ok(())
-                    }
-                    Err(e) => Err(RunnerError::Engine(e)),
-                };
-                let _ = reply.send(result);
-            }
-            Command::SendReaction {
-                channel,
-                target,
-                emoji,
-                op,
-                reply,
-            } => {
-                let now = now_ms();
-                let result = match engine.send_reaction(&channel, target, emoji, op, now) {
-                    Ok(step) => {
-                        // A reaction is a liveness signal too (it rides the chat rail
-                        // like any send), so it defers the next periodic heartbeat —
-                        // matching SendText / SendMention.
-                        self.last_self_msg_ms.insert(channel.clone(), now);
-                        self.drain(step).await;
-                        Ok(())
-                    }
-                    Err(e) => Err(RunnerError::Engine(e)),
-                };
-                let _ = reply.send(result);
-            }
-            Command::SendReply {
-                channel,
-                reply_to,
-                text,
-                mentions,
-                lifetime_ms,
-                reply,
-            } => {
-                let now = now_ms();
-                let result = match engine.send_reply(
-                    &channel,
-                    reply_to,
-                    &text,
-                    mentions,
-                    lifetime_ms,
-                    now,
-                ) {
-                    Ok(step) => {
-                        // Like any send, a reply announces our liveness, so it
-                        // defers the next periodic heartbeat on this channel —
-                        // matching SendText / SendMention.
-                        self.last_self_msg_ms.insert(channel.clone(), now);
-                        self.drain(step).await;
-                        Ok(())
-                    }
-                    Err(e) => Err(RunnerError::Engine(e)),
-                };
-                let _ = reply.send(result);
-            }
-            Command::EditMessage {
-                channel,
-                target,
-                text,
-                mentions,
-                reply,
-            } => {
-                let result = match engine.send_edit(&channel, target, &text, mentions, now_ms()) {
-                    Ok(step) => {
-                        self.drain(step).await;
-                        Ok(())
-                    }
-                    Err(e) => Err(RunnerError::Engine(e)),
-                };
-                let _ = reply.send(result);
-            }
-            Command::DeleteForEveryone {
-                channel,
-                target,
-                reply,
-            } => {
-                let result = match engine.send_delete(&channel, target, now_ms()) {
-                    Ok(step) => {
                         self.drain(step).await;
                         Ok(())
                     }
@@ -1001,27 +899,6 @@ impl LoopState {
                 reply,
             } => {
                 let _ = reply.send(self.do_add_custom_emoji(engine, channel, name, file).await);
-            }
-            Command::RemoveCustomEmoji {
-                channel,
-                name,
-                image,
-                reply,
-            } => {
-                let result = match engine.send_custom_emoji(
-                    &channel,
-                    &name,
-                    image,
-                    ReactionOp::Remove,
-                    now_ms(),
-                ) {
-                    Ok(step) => {
-                        self.drain(step).await;
-                        Ok(())
-                    }
-                    Err(e) => Err(RunnerError::Engine(e)),
-                };
-                let _ = reply.send(result);
             }
             Command::SendFile {
                 channel,
@@ -2086,8 +1963,9 @@ impl LoopState {
             name: file.name.clone(),
             mime: mime.clone(),
         };
-        harmony_core_types::validate_custom_emoji(&name, &provisional)
-            .map_err(|e| RunnerError::Engine(harmony_engine::EngineError::CustomEmoji(e)))?;
+        harmony_core_types::validate_custom_emoji(&name, &provisional).map_err(|e| {
+            RunnerError::Engine(harmony_engine::EngineError::InvalidContent(e.into()))
+        })?;
         let hash = self.transport.serve_blob(file.bytes).await?;
         // Protect the just-served image before the next GC could sweep it (the
         // periodic full refresh drops it again if the send never lands).
@@ -2098,15 +1976,20 @@ impl LoopState {
             name: file.name,
             mime,
         };
+        let add = Content::Emoji(EmojiChange {
+            name,
+            image,
+            op: ReactionOp::Add,
+        });
         let step = engine
-            .send_custom_emoji(&channel, &name, image, ReactionOp::Add, now_ms())
+            .send_op(&channel, add, None, now_ms())
             .map_err(RunnerError::Engine)?;
         self.drain(step).await;
         Ok(())
     }
 
-    /// Serve a staged file as a (pinned, durable) blob, then send a `Content::File`
-    /// message carrying only its [`FileRef`]. Blob work happens HERE (the impure
+    /// Serve a staged file as a (pinned, durable) blob, then send a post attaching
+    /// only its [`FileRef`]. Blob work happens HERE (the impure
     /// shell); the engine only ever sees the metadata. The size cap is checked up
     /// front so we never serve an oversize blob.
     async fn do_send_file<S: RunnerStore>(
@@ -2136,7 +2019,8 @@ impl LoopState {
             mime,
         };
         let now = now_ms();
-        match engine.send_file(&channel, file_ref, lifetime_ms, now) {
+        let post = Content::Post(Post::file(file_ref));
+        match engine.send_op(&channel, post, lifetime_ms, now) {
             Ok(step) => {
                 // A sent file announces our liveness too (defers the next beat).
                 self.last_self_msg_ms.insert(channel.clone(), now);
@@ -2330,24 +2214,19 @@ impl LoopState {
             .events
             .iter()
             .filter_map(|event| match event {
-                EngineEvent::MessageReceived(message) if message.author != me => {
-                    // A file attachment, or a custom-emoji image (#90) from the
-                    // channel's emoji set or a reaction. An emoji is fetched only if it
-                    // validates (an oversize or non-image ref is never pulled).
-                    let file = match &message.content {
-                        Content::File(file) => Some(file),
-                        Content::Emoji(change) => Some(&change.image)
-                            .filter(|image| validate_custom_emoji(&change.name, image).is_ok()),
-                        Content::Reaction(reaction) => reaction
-                            .emoji
-                            .custom()
-                            .filter(|(name, image)| validate_custom_emoji(name, image).is_ok())
-                            .map(|(_, image)| image),
-                        _ => None,
-                    };
-                    file.map(|file| (file.clone(), message.author.clone()))
-                }
+                EngineEvent::MessageReceived(message) if message.author != me => Some(message),
                 _ => None,
+            })
+            // Attachments, or a custom-emoji image (#90) from the channel's emoji set
+            // or a reaction. Only an op that passes the validation table is fetched
+            // (an oversize or non-image emoji is never pulled).
+            .filter(|message| message.content.validate().is_ok())
+            .flat_map(|message| {
+                message
+                    .content
+                    .file_refs()
+                    .into_iter()
+                    .map(|file| (file.clone(), message.author.clone()))
             })
             .collect();
         for (file, author) in files {
@@ -2654,7 +2533,7 @@ impl LoopState {
         channel: &ChannelId,
         kind: CallEvent,
     ) {
-        match engine.send_call_event(channel, kind, now_ms()) {
+        match engine.send_op(channel, Content::Call(kind), None, now_ms()) {
             Ok(step) => self.drain(step).await,
             Err(e) => {
                 tracing::warn!(error = %e, ?channel, ?kind, "could not broadcast call event")

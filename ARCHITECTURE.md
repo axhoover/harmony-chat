@@ -80,8 +80,9 @@ testable offline.
 
 ## How a text message flows, end to end
 
-1. **App → runner.** The user types and the GUI calls `RunnerHandle::send_text`.
-2. **Runner → engine.** The runner forwards it to `Engine::send_text`, which wraps it
+1. **App → runner.** The user types and the GUI builds a `Content::Post` and calls `RunnerHandle::send_op`.
+2. **Runner → engine.** The runner forwards it to `Engine::send_op`, which validates it
+   (`Content::validate`), wraps it
    in an `AppPayload::Chat`, encrypts the bytes to the channel's MLS group (`crypto`),
    appends it to the durable log (`store`), local-echoes it, and returns an
    `EngineStep` whose `outbound` lane holds the ciphertext + recipients.
@@ -206,8 +207,10 @@ display-only view-models so the GUI never sees a protocol type.
 ### `app` — the Dioxus desktop GUI
 Thin. Drives the `RunnerHandle`, renders the event stream. Channel rail with
 unread/call indicators, message feed (markdown + emoji rendered at view time, wire stays
-plain `Content::Text`), member list with presence, profile cards, a settings popup, and
-the call controls. Holds no protocol logic and never sees a `ProfileRecord`.
+a post's plain text), member list with presence, profile cards, a settings popup, and
+the call controls. Holds no protocol logic and never sees a `ProfileRecord`. What it shows (edits, deletes,
+reactions, the custom-emoji set, call lines, unread counts) comes from the pure,
+order-independent folds in `harmony-model`.
 
 ### Signed profiles + avatars
 A self-verifying `ProfileRecord` (name/colour/status/avatar-ref, last-writer-wins,
@@ -235,7 +238,7 @@ log on a throttled tick, and the store migrates pre-feature rows transparently. 
 of the content-addressed `MessageId`.
 
 ### Files
-`Content::File` carries only `FileRef` metadata; bytes move via the same on-demand blob
+A post's `attachments` carry only `FileRef` metadata; bytes move via the same on-demand blob
 fetch as avatars (the CORE INVARIANT, generalized), now over a durable on-disk
 `FsStore`. Blob GC is **protect-callback** based: a periodic sweep keeps only the
 hashes the engine still references (live message files + cached avatars) and reaps the

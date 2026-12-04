@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use harmony_core_types::{ChannelId, IdentityId};
+use harmony_core_types::{ChannelId, Content, IdentityId, Post};
 use harmony_engine::{Engine, EngineConfig, EngineStep, KeyExchange, RelayInstance};
 use harmony_identity::Keystore;
 use harmony_store::{GroupStateStore, RedbStore};
@@ -131,7 +131,10 @@ fn main() {
         now += 10;
         let text = format!("message number {i} with a little bit of body text");
         let t = Instant::now();
-        let step = a.engine.send_text(&ch, &text, now).unwrap();
+        let step = a
+            .engine
+            .send_op(&ch, Content::Post(Post::text(text)), None, now)
+            .unwrap();
         send.push(t.elapsed());
         for out in &step.outbound {
             let t = Instant::now();

@@ -8,8 +8,8 @@
 
 use super::*;
 use harmony_core_types::{
-    AvatarMime, AvatarRef, ChannelId, Content, IdentityId, Message, MessageId, ProfileRecord,
-    SendTime,
+    AvatarMime, AvatarRef, ChannelId, Content, EmojiRef, IdentityId, Message, MessageId, Post,
+    ProfileRecord, Reaction, ReactionOp, SendTime,
 };
 
 fn channel() -> ChannelId {
@@ -27,7 +27,7 @@ fn msg(channel: &ChannelId, author: u8, logical: u64, id: [u8; 32]) -> Message {
             logical,
             wall_clock_ms: 0,
         },
-        content: Content::Text(format!("logical={logical}")),
+        content: Content::Post(Post::text(format!("logical={logical}"))),
         lifetime_ms: None,
     }
 }
@@ -616,7 +616,7 @@ fn expiring(channel: &ChannelId, id: u8, wall_ms: u64, lifetime_ms: Option<u64>)
             logical: u64::from(id),
             wall_clock_ms: wall_ms,
         },
-        content: Content::Text(format!("m{id}")),
+        content: Content::Post(Post::text(format!("m{id}"))),
         lifetime_ms,
     }
 }
@@ -861,6 +861,109 @@ fn get_finds_one_message_by_id_on_both_backends() {
         check(&store);
     }
     check(&RedbStore::open(&path).expect("reopen"));
+}
+
+/// A message in `channel` that targets `target` with `content(target)`.
+fn dependant(
+    channel: &ChannelId,
+    logical: u64,
+    id: u8,
+    content: Content,
+    lifetime_ms: Option<u64>,
+) -> Message {
+    Message {
+        id: MessageId([id; 32]),
+        channel: channel.clone(),
+        author: IdentityId([1; 32]),
+        time: SendTime {
+            logical,
+            wall_clock_ms: 0,
+        },
+        content,
+        lifetime_ms,
+    }
+}
+
+/// `targeting` lists exactly the edits, deletes and reactions of one message, in
+/// `(logical, id)` order and scoped to its channel, on both backends; a reply is not
+/// a dependant. On redb, every removal path (remove, expiry sweep, clear) drops the
+/// id and targets index entries with the row.
+#[test]
+fn targeting_lists_dependants_and_every_removal_cleans_the_indexes() {
+    let ch = channel();
+    let other = ChannelId("other".to_string());
+    let target = MessageId([1; 32]);
+    let edit = |text: &str| Content::Edit {
+        target: target.clone(),
+        text: text.to_string(),
+        mentions: Vec::new(),
+    };
+    let rows = vec![
+        msg(&ch, 1, 1, [1; 32]),
+        dependant(&ch, 5, 5, edit("b"), None),
+        dependant(&ch, 3, 3, edit("a"), Some(10)),
+        dependant(
+            &ch,
+            4,
+            4,
+            Content::Reaction(Reaction {
+                target: target.clone(),
+                emoji: EmojiRef::Unicode("👍".to_string()),
+                op: ReactionOp::Add,
+            }),
+            None,
+        ),
+        dependant(
+            &ch,
+            6,
+            6,
+            Content::Post(Post::text("re").replying_to(target.clone())),
+            None,
+        ),
+        // Same target id, another channel: not a dependant here.
+        dependant(&other, 2, 2, edit("x"), None),
+    ];
+    let dependants = |store: &dyn MessageLog| -> Vec<u8> {
+        store
+            .targeting(&ch, &target)
+            .expect("targeting")
+            .iter()
+            .map(|m| m.id.0[0])
+            .collect()
+    };
+
+    let mut mem = MemoryStore::new();
+    for m in &rows {
+        mem.append(m.clone()).expect("append");
+    }
+    assert_eq!(dependants(&mem), vec![3, 4, 5]);
+
+    let (_dir, mut store) = temp_store();
+    for m in &rows {
+        store.append(m.clone()).expect("append");
+    }
+    assert_eq!(dependants(&store), vec![3, 4, 5]);
+    // 6 rows; 4 of them (3 here, 1 in `other`) have a target.
+    assert_eq!(store.test_index_lens().expect("lens"), (6, 4));
+    // A redelivery adds nothing.
+    store.append(rows[1].clone()).expect("append");
+    assert_eq!(store.test_index_lens().expect("lens"), (6, 4));
+
+    store.remove(&ch, &MessageId([5; 32])).expect("remove");
+    assert_eq!(dependants(&store), vec![3, 4]);
+    assert_eq!(store.test_index_lens().expect("lens"), (5, 3));
+    assert!(store.get(&ch, &MessageId([5; 32])).expect("get").is_none());
+
+    // The edit at logical 3 expires at wall 0 + 10 ms.
+    let swept = store.delete_expired(10).expect("sweep");
+    assert_eq!(swept, vec![(ch.clone(), MessageId([3; 32]))]);
+    assert_eq!(dependants(&store), vec![4]);
+    assert_eq!(store.test_index_lens().expect("lens"), (4, 2));
+
+    store.clear_channel(&ch).expect("clear");
+    assert!(dependants(&store).is_empty());
+    assert_eq!(store.test_index_lens().expect("lens"), (1, 1));
+    assert_eq!(store.test_expiry_index_len().expect("len"), 0);
 }
 
 // === WriteBatch: one durable sync per batch ===

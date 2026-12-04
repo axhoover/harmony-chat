@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::{hex_short, FileRef, ProfileRecord};
+use crate::{hex_short, ProfileRecord};
 
 /// The maximum postcard-encoded size, in bytes, of a [`Content`] we will broadcast
 /// INLINE on the message plane. Kept CONSERVATIVELY under the ~4 KiB iroh-gossip
@@ -24,130 +24,220 @@ pub struct SendTime {
     pub wall_clock_ms: u64,
 }
 
-/// Application-level message content, before encryption.
+/// The most files one [`Post`] may attach.
+pub const MAX_POST_ATTACHMENTS: usize = 10;
+/// The most members one [`Post`] or [`Content::Edit`] may @-mention.
+pub const MAX_MENTIONS: usize = 64;
+/// The longest Unicode emoji glyph a reaction may carry, in bytes (a long ZWJ
+/// sequence such as a family with skin tones is about 40).
+pub const MAX_EMOJI_GLYPH_BYTES: usize = 64;
+
+/// Logged, replicated channel content (an "op"), before encryption.
 ///
-/// `Call` rides the SAME ordered, encrypted message rail as chat so call presence
-/// propagates (online + store-and-forward) without a separate plane: each peer folds
-/// the [`CallEvent`] stream to derive who is in a channel's call and to render the
-/// grey "started a call" / "Call ended" status lines.
+/// Every variant rides the same ordered, encrypted, store-and-forwarded rail and is
+/// authored by the MLS-authenticated sender. A person reads only [`Content::Post`]
+/// as a feed line; the others fold onto posts or onto channel state in
+/// `harmony-model` (edits, deletes, reactions, the custom-emoji set, call presence).
 ///
-/// The variant order is a STORAGE detail (the store logs `postcard(Message)` behind a
-/// schema version), not a wire contract: on the wire each variant is a numbered
+/// The variant order is a STORAGE detail (the store logs `postcard(Message)` behind
+/// a schema version), not a wire contract: on the wire each variant is a numbered
 /// `content_kind` from `harmony-engine`'s append-only registry, and the message id
 /// hashes those wire bytes.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Content {
-    Text(String),
-    /// A file attachment: only this METADATA ([`FileRef`]) travels on the wire (and
-    /// is logged); the bytes move out of band via an explicit, on-demand blob fetch
-    /// keyed by [`FileRef::hash`] — exactly like an avatar.
-    File(FileRef),
-    /// A voice-call presence signal (the author joined or left the channel's call).
-    Call(CallEvent),
-    /// A chat message that @-mentions one or more members. `text` is the display
-    /// string the author typed (it contains the `@DisplayName` runs); `mentions`
-    /// is the EXACT set of [`IdentityId`]s the author selected from the composer
-    /// autocomplete, captured at compose time (no fuzzy name-matching). Receivers
-    /// flag "you were mentioned" by membership in `mentions`; the visual highlight
-    /// is resolved at display time (id -> current name), so a rename after send may
-    /// drop the HIGHLIGHT but never the NOTIFICATION.
-    Mention {
-        text: String,
-        mentions: Vec<crate::IdentityId>,
-    },
-    /// A reaction to another message (the local user added or removed an emoji on a
-    /// target). Rides the SAME `AppPayload::Chat` rail as any chat message, so it
-    /// inherits authentication (author == MLS sender), local echo, ordering, and
-    /// store-and-forward — the engine never folds or interprets it. Each
-    /// `(target, emoji, reactor)` key is SINGLE-WRITER (only the reactor ever mutates
-    /// its own entry), so the app folds the ordered stream (Add inserts the reactor,
-    /// Remove removes; the last op per key wins) with NO conflict resolution. See
-    /// [`Reaction`].
-    Reaction(Reaction),
-    /// A placeholder for a wire content kind this build does NOT understand (or a
-    /// body that does not decode canonically), produced ONLY LOCALLY on decode, so a
-    /// future message TYPE renders as a visible "unsupported message" line instead of
-    /// vanishing. `kind` is the wire `content_kind`; `raw` is the exact wire body, kept
-    /// so the placeholder persists in causal order and hashes to the sender's id.
-    ///
-    /// NEVER constructed on the send path and NEVER written to the wire:
-    /// `harmony-engine` refuses to encode it.
-    Unknown {
-        kind: u32,
-        raw: Vec<u8>,
-    },
-    /// A reply that quotes another message (Signal/Discord-style). `reply_to` is the
-    /// [`MessageId`] of the target; `text` is the reply body the author typed (it may
-    /// contain `@DisplayName` runs) and `mentions` is the EXACT set of [`IdentityId`]s
-    /// the author selected from the composer autocomplete (captured at compose time,
-    /// exactly like [`Content::Mention`]). The display quotes the target above the body
-    /// (clickable to JUMP to it) and shows `‹message deleted›` when the target is gone.
-    Reply {
-        reply_to: MessageId,
-        text: String,
-        mentions: Vec<crate::IdentityId>,
-    },
-    /// A change to the channel's shared custom-emoji set (DEFERRED.md #90): see
-    /// [`EmojiChange`]. Logged and store-and-forwarded like any chat message, folded
-    /// app-side; never shown as a feed line.
-    Emoji(EmojiChange),
-    /// The author replaces the text of one of their OWN earlier messages (`target`)
-    /// with `text` (+ the @-mentions captured for it). Logged and store-and-forwarded
-    /// like any chat message, folded APP-SIDE: the newest edit (by the author's
-    /// Lamport clock) of a target wins, and an edit only applies when its author is
-    /// the target's author (author == MLS sender, so nobody can edit someone else's
-    /// message). Never shown as its own feed line.
+    /// A chat message: text, @-mentions, an optional reply target and attachments.
+    Post(Post),
+    /// The author replaces the text of one of their OWN earlier posts (`target`)
+    /// with `text` (+ the @-mentions captured for it). Folded in `harmony-model`: an
+    /// edit applies only when its author is the target's author, and the edit with
+    /// the greatest `(logical, id)` wins.
     Edit {
         target: MessageId,
         text: String,
         mentions: Vec<crate::IdentityId>,
     },
-    /// The author deletes one of their OWN earlier messages (`target`) for everyone.
-    /// Logged and store-and-forwarded so a peer that receives the target later still
-    /// hides it; the engine also erases the target (and its edits) from the local log
-    /// when the delete's author is the target's author. Never shown as a feed line.
-    Delete {
-        target: MessageId,
-    },
+    /// The author deletes one of their OWN earlier posts (`target`) for everyone.
+    /// Logged so a peer that receives the target later still hides it; the engine
+    /// also erases the target (and its edits) from the local log when the delete's
+    /// author is the target's author.
+    Delete { target: MessageId },
+    /// A reaction to a post: see [`Reaction`].
+    Reaction(Reaction),
+    /// A change to the channel's shared custom-emoji set (DEFERRED.md #90): see
+    /// [`EmojiChange`].
+    Emoji(EmojiChange),
+    /// A voice-call presence transition (the author joined or left the call).
+    Call(CallEvent),
+    /// A placeholder for a wire content kind this build does NOT understand (or a
+    /// body that does not decode canonically), produced ONLY on decode, so a future
+    /// op kind renders as a visible "unsupported message" line instead of vanishing.
+    /// `kind` is the wire `content_kind`; `raw` is the exact wire body, kept so the
+    /// placeholder persists in causal order and hashes to the sender's id.
+    ///
+    /// NEVER constructed on the send path and NEVER written to the wire:
+    /// `harmony-engine` refuses to encode it.
+    Unknown { kind: u32, raw: Vec<u8> },
+}
+
+/// A chat message (Discord-style): text with optional @-mentions, an optional
+/// quoted reply target, and optional file attachments.
+///
+/// `mentions` is the EXACT set of identities the author picked from the composer
+/// autocomplete (no fuzzy name matching): receivers flag "you were mentioned" by
+/// membership, and the highlight is resolved at display time (id to current name),
+/// so a rename after send may drop the highlight but never the notification. Only
+/// each attachment's [`FileRef`](crate::FileRef) travels; bytes move by on-demand
+/// blob fetch.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Post {
+    pub text: String,
+    pub mentions: Vec<crate::IdentityId>,
+    pub reply_to: Option<MessageId>,
+    pub attachments: Vec<crate::FileRef>,
+}
+
+impl Post {
+    /// A plain text post.
+    pub fn text(text: impl Into<String>) -> Self {
+        Post {
+            text: text.into(),
+            ..Post::default()
+        }
+    }
+
+    /// A post carrying one file and no text.
+    pub fn file(file: crate::FileRef) -> Self {
+        Post {
+            attachments: vec![file],
+            ..Post::default()
+        }
+    }
+
+    /// This post with `mentions` captured for its text.
+    pub fn with_mentions(mut self, mentions: Vec<crate::IdentityId>) -> Self {
+        self.mentions = mentions;
+        self
+    }
+
+    /// This post as a reply quoting `target`.
+    pub fn replying_to(mut self, target: MessageId) -> Self {
+        self.reply_to = Some(target);
+        self
+    }
+}
+
+/// Why a [`Content`] failed validation ([`Content::validate`]).
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+pub enum ContentError {
+    #[error("a message needs text or an attachment")]
+    EmptyPost,
+    #[error("a message can attach at most {MAX_POST_ATTACHMENTS} files")]
+    TooManyAttachments,
+    #[error("a message can mention at most {MAX_MENTIONS} members")]
+    TooManyMentions,
+    #[error("invalid attachment: {0}")]
+    File(#[from] crate::FileError),
+    #[error("invalid custom emoji: {0}")]
+    CustomEmoji(#[from] CustomEmojiError),
+    #[error("a reaction needs one emoji of at most {MAX_EMOJI_GLYPH_BYTES} bytes")]
+    BadEmoji,
 }
 
 impl Content {
-    /// Whether this content is a chat message a person reads as a feed line: text,
-    /// a file, a mention or a reply. Call signals, reactions, custom-emoji changes,
-    /// edits, deletes and unknown placeholders are not.
-    pub fn is_chat_line(&self) -> bool {
-        matches!(
-            self,
-            Content::Text(_) | Content::File(_) | Content::Mention { .. } | Content::Reply { .. }
-        )
-    }
-
-    /// Whether the author may EDIT this content with a [`Content::Edit`]: text, a
-    /// mention or a reply (a file's metadata is not editable).
-    pub fn is_editable(&self) -> bool {
-        matches!(
-            self,
-            Content::Text(_) | Content::Mention { .. } | Content::Reply { .. }
-        )
-    }
-
-    /// The `(text, mentions)` a person reads in this content, for the editable kinds;
-    /// `None` otherwise.
-    pub fn text_and_mentions(&self) -> Option<(&str, &[crate::IdentityId])> {
+    /// The per-kind validation table. The engine runs it before sending (so an
+    /// invalid op is never ticked, echoed or broadcast) and `harmony-model` runs it
+    /// on every op it folds (so a misbehaving peer's invalid op changes nothing).
+    /// Pure and total. A [`Content::Unknown`] placeholder is valid here: it is inert
+    /// and the engine refuses to SEND it separately.
+    pub fn validate(&self) -> Result<(), ContentError> {
         match self {
-            Content::Text(text) => Some((text, &[])),
-            Content::Mention { text, mentions } | Content::Reply { text, mentions, .. } => {
-                Some((text, mentions))
+            Content::Post(post) => {
+                if post.text.is_empty() && post.attachments.is_empty() {
+                    return Err(ContentError::EmptyPost);
+                }
+                if post.attachments.len() > MAX_POST_ATTACHMENTS {
+                    return Err(ContentError::TooManyAttachments);
+                }
+                if post.mentions.len() > MAX_MENTIONS {
+                    return Err(ContentError::TooManyMentions);
+                }
+                for file in &post.attachments {
+                    file.validate()?;
+                }
+                Ok(())
             }
+            Content::Edit { mentions, .. } => {
+                if mentions.len() > MAX_MENTIONS {
+                    return Err(ContentError::TooManyMentions);
+                }
+                Ok(())
+            }
+            Content::Reaction(reaction) => match &reaction.emoji {
+                EmojiRef::Unicode(glyph) => {
+                    if glyph.is_empty() || glyph.len() > MAX_EMOJI_GLYPH_BYTES {
+                        return Err(ContentError::BadEmoji);
+                    }
+                    Ok(())
+                }
+                EmojiRef::Custom { name, image } => Ok(validate_custom_emoji(name, image)?),
+            },
+            Content::Emoji(change) => Ok(validate_custom_emoji(&change.name, &change.image)?),
+            Content::Delete { .. } | Content::Call(_) | Content::Unknown { .. } => Ok(()),
+        }
+    }
+
+    /// The post, if this content is one (the only kind a person reads as a line).
+    pub fn post(&self) -> Option<&Post> {
+        match self {
+            Content::Post(post) => Some(post),
             _ => None,
         }
     }
-}
 
-// NOTE: the `Content` variant ORDER is FROZEN: each postcard variant index is part
-// of the content-addressed [`MessageId`] and of stored rows, so `Text`=0 / `File`=1
-// / `Call`=2 / `Mention`=3 / `Reaction`=4 / `Unknown`=5 / `Reply`=6 / `Emoji`=7 /
-// `Edit`=8 / `Delete`=9 can never be renumbered. Append new variants only.
+    /// Whether this content is a chat line a person reads: a [`Content::Post`].
+    pub fn is_chat_line(&self) -> bool {
+        matches!(self, Content::Post(_))
+    }
+
+    /// Whether the author may EDIT this content with a [`Content::Edit`]: a post
+    /// with text (an attachment-only post has no text to edit).
+    pub fn is_editable(&self) -> bool {
+        matches!(self, Content::Post(post) if !post.text.is_empty())
+    }
+
+    /// The `(text, mentions)` a person reads in this content: a post's; `None`
+    /// otherwise.
+    pub fn text_and_mentions(&self) -> Option<(&str, &[crate::IdentityId])> {
+        self.post()
+            .map(|post| (post.text.as_str(), post.mentions.as_slice()))
+    }
+
+    /// The op this content revises or reacts to (an edit's, delete's or reaction's
+    /// target), which the store indexes so the target's dependants are found without
+    /// a scan. A reply's quoted post is not a target: deleting it leaves the reply.
+    pub fn target(&self) -> Option<&MessageId> {
+        match self {
+            Content::Edit { target, .. } | Content::Delete { target } => Some(target),
+            Content::Reaction(reaction) => Some(&reaction.target),
+            _ => None,
+        }
+    }
+
+    /// The blobs this content references: a post's attachments, a custom emoji's
+    /// image (as a set change or a reaction). Used for blob GC and auto-fetch.
+    pub fn file_refs(&self) -> Vec<&crate::FileRef> {
+        match self {
+            Content::Post(post) => post.attachments.iter().collect(),
+            Content::Emoji(change) => vec![&change.image],
+            Content::Reaction(reaction) => reaction
+                .emoji
+                .custom()
+                .map(|(_, image)| vec![image])
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        }
+    }
+}
 
 /// The abstract emoji a reaction keys off. APPEND-ONLY: the variant order rides the
 /// wire (postcard encodes the variant index inside [`Reaction`]), so never
@@ -269,7 +359,7 @@ pub enum ReactionOp {
 /// [`Message`] author) `op`s `emoji` on `target`. The reactor is authenticated by the
 /// same author==MLS-sender binding as any chat message, so a peer cannot forge
 /// someone else's reaction.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Reaction {
     /// The message being reacted to. A reaction whose target is missing or is not a
     /// chat message folds onto nothing and renders nothing.
@@ -298,7 +388,7 @@ pub enum CallEvent {
 /// of the content-addressed [`MessageId`] (which hashes only author/channel/logical
 /// /content), so a message's identity does not depend on its lifetime; only its
 /// author can send it (author == MLS sender), so no one else can re-stamp it.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Message {
     pub id: MessageId,
     pub channel: crate::ChannelId,
@@ -306,8 +396,7 @@ pub struct Message {
     pub time: SendTime,
     pub content: Content,
     /// Auto-deletion window in ms since [`SendTime::wall_clock_ms`]; `None` = keep
-    /// forever. MUST stay the LAST field so its postcard encoding only appends to
-    /// the pre-lifetime layout (see the store's legacy-decode migration).
+    /// forever.
     pub lifetime_ms: Option<u64>,
 }
 
@@ -329,7 +418,7 @@ impl Message {
 }
 
 /// Content-addressed message id (e.g. BLAKE3 of the canonical encoding).
-#[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct MessageId(pub [u8; 32]);
 
 impl core::fmt::Debug for MessageId {
@@ -539,86 +628,6 @@ pub fn validate_status_custom(custom: &str) -> Result<(), StatusError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::IdentityId;
-
-    /// The FROZEN `Content` postcard discriminants ride the wire + the content-addressed
-    /// id, so they must never move. Postcard encodes an enum variant as a leading varint
-    /// tag; assert each current variant's tag, with `Reply` pinned at 6.
-    #[test]
-    fn content_variant_tags_are_frozen() {
-        let cases: [(Content, u8); 7] = [
-            (Content::Text(String::new()), 0),
-            (
-                Content::File(FileRef {
-                    hash: [0u8; 32],
-                    size: 0,
-                    name: String::new(),
-                    mime: String::new(),
-                }),
-                1,
-            ),
-            (Content::Call(CallEvent::Join), 2),
-            (
-                Content::Mention {
-                    text: String::new(),
-                    mentions: Vec::new(),
-                },
-                3,
-            ),
-            (
-                Content::Reaction(Reaction {
-                    target: MessageId([0u8; 32]),
-                    emoji: EmojiRef::Unicode("👍".to_string()),
-                    op: ReactionOp::Add,
-                }),
-                4,
-            ),
-            (
-                Content::Unknown {
-                    kind: 0,
-                    raw: Vec::new(),
-                },
-                5,
-            ),
-            (
-                Content::Reply {
-                    reply_to: MessageId([0u8; 32]),
-                    text: String::new(),
-                    mentions: Vec::new(),
-                },
-                6,
-            ),
-        ];
-        for (content, tag) in cases {
-            let bytes = postcard::to_allocvec(&content).expect("encode");
-            assert_eq!(bytes[0], tag, "variant tag must stay frozen: {content:?}");
-        }
-    }
-
-    /// A `Content::Reply` round-trips through postcard intact (reply_to / text /
-    /// mentions all survive).
-    #[test]
-    fn reply_round_trips() {
-        let reply = Content::Reply {
-            reply_to: MessageId([9u8; 32]),
-            text: "agreed, @bob".to_string(),
-            mentions: vec![IdentityId([4u8; 32])],
-        };
-        let bytes = postcard::to_allocvec(&reply).expect("encode");
-        let back: Content = postcard::from_bytes(&bytes).expect("decode");
-        match back {
-            Content::Reply {
-                reply_to,
-                text,
-                mentions,
-            } => {
-                assert_eq!(reply_to, MessageId([9u8; 32]));
-                assert_eq!(text, "agreed, @bob");
-                assert_eq!(mentions, vec![IdentityId([4u8; 32])]);
-            }
-            other => panic!("expected Reply, got {other:?}"),
-        }
-    }
 
     /// [`PresenceState`] round-trips and its variant indices are pinned (they ride the
     /// wire inside a [`StatusBeat`]): `Active`=0 / `Away`=1 / `Dnd`=2.

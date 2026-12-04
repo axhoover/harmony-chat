@@ -47,6 +47,9 @@ Message plane:
                   partial Delivery Service).
 - `transport`   — iroh endpoint, iroh-gossip channels, iroh-blobs files, media carrier.
 - `engine`      — headless sans-io client core that wires it all together.
+- `model`       — `harmony-model`: PURE, order-independent folds of a channel's op log into what a
+                  person sees (edits/deletes, reactions, the custom-emoji set, call lines, unread +
+                  mentions). Depends on `core-types` only; the app renders its output.
 - `runner`      — async shell: owns the engine, drives transport, schedules timers. NO protocol logic.
 
 Media plane (SEPARATE from and PARALLEL to the message plane):
@@ -267,7 +270,7 @@ that still binds new work:
 - **Keep the crate boundaries above** — especially the two-plane separation and the
   one-way `media-keys` bridge (no OpenMLS type into `media-sframe`; no SFrame label
   into `crypto`).
-- **The app-frame wire is ONE versioned, kind-tagged envelope (frame version 3, protocol v11).**
+- **The app-frame wire is ONE versioned, kind-tagged envelope (frame version 3, protocol v12).**
   The post-decrypt plaintext is `[FRAME_VERSION=3] ‖ postcard(AppEnvelope { kind: u32, body })`
   (`crates/engine/src/engine/codec.rs`, the ONLY app-frame decoder; `relay` forwards opaque
   ciphertext and `store` logs typed `Message`s). Envelope kinds are an APPEND-ONLY registry
@@ -279,9 +282,16 @@ that still binds new work:
   frame form is read (refresh rule: no deployed peers).
 - **Every logged message rides `KIND_CHAT` as `WireMessage { time, lifetime_ms, content_kind,
   content_body }`, and the RECEIVER derives its id, author and channel.** `content_kind` is from
-  the append-only `codec::content_kinds` registry (`TEXT`=0 / `FILE`=1 / `CALL`=2 / `MENTION`=3 /
-  `REACTION`=4 / `REPLY`=5 / `EMOJI`=6 / `EDIT`=7 / `DELETE`=8); a new `Content` variant takes
-  the next number and adds an arm to `encode_content` + `decode_content`. The `Content` enum's own
+  the append-only `codec::content_kinds` registry (`POST`=0 / `EDIT`=1 / `DELETE`=2 /
+  `REACTION`=3 / `EMOJI`=4 / `CALL`=5; renumbered at protocol v12 when Text/File/Mention/Reply
+  merged into ONE `Post { text, mentions, reply_to, attachments }`); a new `Content` variant takes
+  the next number and adds an arm to `encode_content` + `decode_content`, plus a row in
+  `Content::validate` (the per-kind rules: non-empty post, ≤ `MAX_POST_ATTACHMENTS` files, ≤
+  `MAX_MENTIONS`, valid file refs, valid custom emoji, a sane unicode glyph). Every send goes through
+  ONE engine entry point, `Engine::send_op(channel, Content, lifetime_ms, now_ms)`, which refuses
+  `Unknown` and anything `validate` rejects BEFORE any clock tick / ratchet step / local echo, and
+  applies the edit/delete ownership check; the receiving folds (`harmony-model`) skip an op that
+  fails `validate`, so both ends agree on what counts. The `Content` enum's own
   order is a STORAGE detail (behind the store's schema version), not a wire contract. The author is
   the MLS-authenticated sender's account, the channel is the group the frame arrived on, and
   `MessageId = BLAKE3("harmony-message-id:v2" ‖ author ‖ len‖channel ‖ logical ‖ content_kind ‖
@@ -293,7 +303,7 @@ that still binds new work:
   `encode_payload` refuses to send it (`EngineError::UnsendableContent`). A new NESTED variant
   inside an existing body (e.g. a new `EmojiRef` inside `Reaction`) makes that body non-decodable
   on an older peer, so it degrades to the placeholder too.
-- **Ephemeral member state rides the SIGNAL LANE, not the MLS application ratchet (protocol v11).**
+- **Ephemeral member state rides the SIGNAL LANE, not the MLS application ratchet (since protocol v11).**
   Presence, version, status, screen-share and typing beats are `core_types::Signal`s, encoded as
   `[SIGNAL_VERSION=1] ‖ postcard(AppEnvelope { kind, body })` with their own append-only registry
   (`codec::signal_kinds`: `PRESENCE`=0 / `VERSION`=1 / `STATUS`=2 / `SCREEN_SHARE`=3 / `TYPING`=4;
@@ -312,7 +322,7 @@ that still binds new work:
   not per message (accepted for ephemeral state; chat keeps MLS's). This is the one new
   cryptographic construction in the core plan: treat changes to it like the attestation protocol.
 - **Peers advertise a protocol VERSION and the UI warns on skew.**
-  `harmony_engine::PROTOCOL_VERSION: u32` (= 11) is this build's wire generation; **BUMP IT ON
+  `harmony_engine::PROTOCOL_VERSION: u32` (= 12) is this build's wire generation; **BUMP IT ON
   EVERY WIRE-FORMAT CHANGE** (a new envelope or signal kind, a new `content_kinds` entry, any change
   to an existing wire struct). It is advertised in a `Signal::Version(VersionBeat {
   protocol })` (never logged, never relay-observed), sent alongside each ONLINE
@@ -324,7 +334,11 @@ that still binds new work:
   stamps a new database with `SCHEMA_VERSION` in the `meta` table and refuses any other version,
   or an unversioned database that holds data, with `StoreError::SchemaMismatch`. There are NO
   migrations or backfills: **BUMP `SCHEMA_VERSION` on any change to a stored layout**, including
-  any change to `Message`/`Content` (stored as postcard).
+  any change to `Message`/`Content` (stored as postcard). (= 2: the `Post` kind plus two index tables,
+  `MESSAGE_IDS` (id → logical, so `get`/`remove` never scan) and `TARGETS` (target → the edits,
+  deletes and reactions that name it, `MessageLog::targeting`). Like `expiry_index`, EVERY
+  MESSAGES-removal path must clean both; `redb_store::LogTables` keeps the row and all three indexes
+  in one write and is the only way the store touches them.)
 - **Presence carries a MANUAL STATE + custom message on its own signal kind (presence-status).**
   A member's manual availability (`PresenceState::{Active,Away,Dnd}` in `core-types`) + an optional
   capped, control-char-free `custom` message rides an ephemeral `Signal::Status(StatusBeat { state,
@@ -351,22 +365,29 @@ that still binds new work:
   once on `false` and ignores that sender's frames for `SCREEN_STOP_GRACE_MS` (a straggler frame can land
   after the stop, since the video rides the media plane); a `true` lifts the grace. The tile still APPEARS
   on the first frame, and the idle-timeout stays as the fallback. Bumped `PROTOCOL_VERSION` 5→6.
-- **Reactions ride the `Content::Reaction` rail, folded APP-SIDE (M3).** A reaction is a
+- **What a person sees is a PURE FOLD of the op log, in `harmony-model`.** Edits, deletes,
+  reactions, the custom-emoji set, call lines and unread/mention counts are folded by
+  `harmony_model::ChannelModel::build(ops)` and its helpers (`fold_revisions`, `fold_custom_emoji`,
+  `unread_after`, ...), which the app calls and never re-implements. Every fold is ORDER-INDEPENDENT:
+  it sorts by `OrderKey = (logical, MessageId)` or keeps a per-key max, so two peers that hold the
+  same set of ops show the same thing whatever order the ops arrived in. `tests.rs::
+  every_fold_is_independent_of_arrival_order` checks this over random permutations; any new fold
+  MUST be added to it. The crate depends on `core-types` only (no I/O, no engine).
+- **Reactions ride the `Content::Reaction` rail, folded in `harmony-model` (M3).** A reaction is a
   logged `Content::Reaction(Reaction { target, emoji: EmojiRef, op: ReactionOp })` that
   rides `AppPayload::Chat(Message)` exactly like `Content::Call`, so it INHERITS the
   content-addressed id, local echo, defer-behind-pending-commit, store-and-forward, AND
   the author==MLS-sender binding for free — the engine NEVER folds or interprets it
-  (`Engine::send_reaction` is the only new engine method; the receive path is unchanged).
+  (it is sent with `send_op`; the receive path is unchanged).
   Each `(target, emoji, reactor)` key is SINGLE-WRITER (only the reactor mutates its own
-  entry), so the app fold (`fold_reactions`, in `crates/app`) is "process the ordered log;
-  Add inserts the reactor, Remove removes; last op per key wins" and converges with NO
-  conflict resolution / version field / LWW. Everything reaction (fold, counts, chips,
-  toggle, picker) is APP-SIDE. `EmojiRef` is the ABSTRACTION reactions key off (not a raw
+  entry), so the fold (`harmony_model::ChannelModel`'s `reactions`) is "the op with the largest
+  `OrderKey` per key wins: Add means reacted, Remove means not" and converges with NO conflict
+  resolution / version field. Chips, toggle and picker stay APP-SIDE. `EmojiRef` is the ABSTRACTION reactions key off (not a raw
   `String`): an append-only enum, `Unicode(String)`=0 / `Custom { name, image: FileRef }`=1.
 - **Custom emoji are a channel-SHARED set, folded APP-SIDE (#90).** Any member adds one with a logged
-  `Content::Emoji(EmojiChange { name, image: FileRef, op })` (content kind `EMOJI`=6), sent with NO lifetime; the image is a blob served by the adder and
-  auto-fetched by the others (`auto_fetch_files`), never inline. The app folds the ordered log
-  (`custom_emoji::fold_custom_emoji`): the FIRST `Add` of a name in log order wins, and only that
+  `Content::Emoji(EmojiChange { name, image: FileRef, op })` (content kind `EMOJI`=4), sent with NO lifetime; the image is a blob served by the adder and
+  auto-fetched by the others (`auto_fetch_files`), never inline. `harmony_model::fold_custom_emoji` folds the log
+  in `OrderKey` order: the FIRST `Add` of a name wins, and only that
   owner's `Remove` (same image) frees it. Uses are SELF-DESCRIBING: a reaction carries
   `EmojiRef::Custom { name, image }`, so it renders without the set; message text stays plain
   `:name:` and the DISPLAY-ONLY `render::markdown::apply_custom_emoji` pass swaps in the image for
@@ -374,17 +395,19 @@ that still binds new work:
   `validate_custom_emoji` (`[a-z0-9_]{2,32}`, PNG/GIF/WebP/JPEG, ≤ 256 KiB): the engine before
   sending, the runner before serving/fetching, the app before showing. Images are kept by the blob GC
   via `referenced_blob_hashes`.
-- **Edit and delete-for-everyone are logged `Content`, folded APP-SIDE.**
-  `Content::Edit { target, text, mentions }` (content kind `EDIT`=7) and `Content::Delete {
-  target }` (`DELETE`=8) ride `AppPayload::Chat` like reactions, so they inherit the
-  author==MLS-sender binding, local echo and store-and-forward. `Engine::send_edit` / `send_delete`
-  refuse (`EngineError::NotRevisable`) a target that is missing/expired, someone else's, or (edit) not
-  text; each inherits the target's REMAINING lifetime so revised text never outlives the original. The
-  app fold (`revisions::fold_revisions`) only honours an edit/delete whose author IS the target's
+- **Edit and delete-for-everyone are logged `Content`, folded in `harmony-model`.**
+  `Content::Edit { target, text, mentions }` (content kind `EDIT`=1) and `Content::Delete {
+  target }` (`DELETE`=2) ride `AppPayload::Chat` like reactions, so they inherit the
+  author==MLS-sender binding, local echo and store-and-forward. `send_op` refuses
+  (`EngineError::NotRevisable`) an edit/delete whose target is missing/expired, someone else's, or
+  (edit) not a post with text; each inherits the target's REMAINING lifetime so revised text never
+  outlives the original. The fold (`harmony_model::fold_revisions`) only honours an edit/delete whose author IS the target's
   author; the newest edit by Lamport clock wins; a delete hides its target in either arrival order.
   On a delete from the target's author the ENGINE also erases the target and that author's edits of
   it from the local log (`Engine::erase_deleted`, one `MessageDeleted` each), keeping the `Delete` row
-  so a later redelivery stays hidden. Erasure is best-effort: it cannot reach copies a peer saved
+  so a later redelivery stays hidden. Erasure is ORDER-INDEPENDENT: a `Delete` that lands before its
+  target erases whatever the `TARGETS` index already holds, and a target or edit that lands after a
+  matching `Delete` is never stored (`Engine::already_deleted`, checked in the inbound path). Erasure is best-effort: it cannot reach copies a peer saved
   elsewhere, and relay buffers still replay the old ciphertext (which then folds away).
 - **Typing indicators ride the signal lane.** `Signal::Typing(TypingBeat { sent_ms })` is never
   logged nor relay-observed, like presence. The runner throttles
@@ -395,8 +418,8 @@ that still binds new work:
 - **The composer autocomplete is ONE shared two-trigger menu** (app-only, `crates/app`).
   `@` lists members and `:` lists emoji shortcodes through the SAME `AcItem` rows + keyboard
   nav + open/close; only the candidate SOURCE and the INSERTION differ (a member inserts
-  `@Name ` and records an id for the send; an emoji inserts the unicode GLYPH and is plain
-  `Content::Text`). Keep the pure helpers (`active_*_query` / `filter_*_candidates`) reusable —
+  `@Name ` and records an id for the send; an emoji inserts the unicode GLYPH into the post's
+  plain text). Keep the pure helpers (`active_*_query` / `filter_*_candidates`) reusable —
   M3's react picker reuses `filter_emoji_candidates` (maps a chosen glyph straight to an
   `EmojiRef::Unicode`), though as a click-only popover, not the keyboard-nav composer menu.
 - **A send DEFERS on a pending commit OR being BEHIND; the syncing event is FLIP-ONLY (M4).**
@@ -415,19 +438,19 @@ that still binds new work:
   frames were capped at ~4 KiB when this was built (the cap is now 256 KiB, raised for post-quantum
   commits — DEFERRED.md #108 — but the 3072-byte inline chat limit was kept), so an over-cap chat message is not broadcast inline: the app sends a long
   paste as a `message.txt` attachment via the EXISTING `send_file` path (Discord-style), and the
-  engine HARD-GUARDS it — `send_content` rejects any content whose postcard size exceeds
+  engine HARD-GUARDS it — `send_op` rejects any content whose postcard size exceeds
   `MAX_MESSAGE_CONTENT_BYTES` (`core-types`, = 3072) with `EngineError::MessageTooLarge`, before
   any clock tick / ratchet generation / local echo. No new transport protocol (transport-level
   fragmentation was deliberately NOT taken). See DEFERRED.md #7.
 - **Per-channel UNREAD persists APP-SIDE via a last-read watermark (#74).** Unread is a pure UI
   concern, so the durable marker is a per-channel last-read Lamport LOGICAL clock in
   `Settings.last_read` (NOT a protocol surface — no engine/runner/store/wire change). The rail badge
-  is recomputed on startup from the marker (`helpers::unread_after`, a pure tested helper: chat
-  `Text`/`File`/`Mention`, not-own, logical > marker), and the marker is advanced FORWARD-only when a
+  is recomputed on startup from the marker (`harmony_model::unread_after`, a pure tested helper: a
+  `Post`, not-own, logical > marker), and the marker is advanced FORWARD-only when a
   channel is VIEWED (opened, or a message arrives while it is selected). Live in-session increment for
   a non-selected channel is unchanged. See DEFERRED.md #74.
 - **Chat renders markdown DISPLAY-ONLY (app-side, `crates/app/src/render`).** The wire stays
-  plain `Content::Text`; `render::markdown` is a PURE, panic-free transform (text → `Block` tree),
+  a post's plain `text`; `render::markdown` is a PURE, panic-free transform (text → `Block` tree),
   mapped to TYPED rsx elements (NEVER an HTML string / `dangerous_inner_html`). It now renders GFM
   **tables** (`Block::Table { aligns, head, rows }` + per-column `Align`) and read-only **task
   lists** (`Inline::TaskMarker(bool)` → a disabled checkbox); footnotes stay deferred (#18). Any

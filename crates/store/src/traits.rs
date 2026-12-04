@@ -26,12 +26,20 @@ pub trait MessageLog {
     /// decoding the whole history.
     fn max_logical(&self, channel: &ChannelId) -> Result<Option<u64>, StoreError>;
 
-    /// The message with id `message` in `channel`, or `None` if absent. Cheaper
-    /// than searching [`Self::history`]: it decodes only the matching row (the id
-    /// is the tail of every row key) and searches NEWEST-first, so a lookup of a
-    /// recent message — the common case (an incoming file, a resend) — touches
-    /// only the last few keys.
+    /// The message with id `message` in `channel`, or `None` if absent. Served
+    /// from an id index: one lookup, never a scan of the channel.
     fn get(&self, channel: &ChannelId, message: &MessageId) -> Result<Option<Message>, StoreError>;
+
+    /// Every logged message in `channel` whose [`Content::target`] is `target` (its
+    /// edits, deletes and reactions), in `(logical, id)` order. Served from an index,
+    /// never a scan of the channel.
+    ///
+    /// [`Content::target`]: harmony_core_types::Content::target
+    fn targeting(
+        &self,
+        channel: &ChannelId,
+        target: &MessageId,
+    ) -> Result<Vec<Message>, StoreError>;
 
     /// Remove a single message by id from `channel`, if present. Idempotent: a
     /// missing id is a silent no-op. Used to discard a FAILED local send (see

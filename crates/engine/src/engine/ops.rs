@@ -4,241 +4,67 @@
 use super::*;
 
 impl<S: EngineStore> Engine<S> {
-    /// Send text to a channel, kept forever (no auto-deletion). Shorthand for
-    /// [`Self::send_text_with_lifetime`] with `lifetime_ms = None`.
-    pub fn send_text(
+    /// Send one logged op ([`Content`]) to `channel`: validate it, tick Lamport,
+    /// build its content-addressed [`Message`] stamped with `lifetime_ms` (`None` =
+    /// keep forever), LOCAL-ECHO it into our own log, and broadcast it (or defer it
+    /// behind a pending commit, see [`Self::dispatch_send`]). Every logged feature
+    /// (posts, files, replies, mentions, reactions, custom emoji, call presence,
+    /// edits and deletes) goes through here.
+    ///
+    /// Checks, all before the clock ticks so a refusal changes nothing:
+    /// - [`Content::validate`] (the per-kind table; [`EngineError::InvalidContent`]);
+    /// - a [`Content::Unknown`] placeholder is never sent
+    ///   ([`EngineError::UnsendableContent`]);
+    /// - the encoded content fits inline ([`EngineError::MessageTooLarge`], #7);
+    /// - an edit or delete must name one of OUR posts that is still in the log, and an
+    ///   edit a post with text ([`EngineError::NotRevisable`]). Either one ignores
+    ///   `lifetime_ms` and inherits the target's REMAINING window, so revised text
+    ///   never outlives the post. A delete also erases the target and our edits of
+    ///   it from our own log at once (see [`Self::erase_deleted`]).
+    ///
+    /// A post's attachments are recorded as locally held: the runner serves their
+    /// bytes before calling this, so we never try to fetch our own file.
+    pub fn send_op(
         &mut self,
         channel: &ChannelId,
-        text: &str,
-        now_ms: u64,
-    ) -> Result<EngineStep, EngineError> {
-        self.send_text_with_lifetime(channel, text, None, now_ms)
-    }
-
-    /// Send text to a channel with an author-chosen auto-deletion window: tick
-    /// Lamport, build a content-addressed [`Message`] stamped with `lifetime_ms`
-    /// (`None` = keep forever), encrypt it, LOCAL-ECHO it into our own log, buffer
-    /// it for store-and-forward, and emit the live [`Outbound`]. Every peer (and we
-    /// ourselves) deletes the message once the window elapses — see the
-    /// [`Engine::tick`] expiry sweep and the receive-path expiry drop.
-    pub fn send_text_with_lifetime(
-        &mut self,
-        channel: &ChannelId,
-        text: &str,
+        content: Content,
         lifetime_ms: Option<u64>,
         now_ms: u64,
     ) -> Result<EngineStep, EngineError> {
-        self.send_content(
-            channel,
-            Content::Text(text.to_string()),
-            lifetime_ms,
-            now_ms,
-        )
-    }
-
-    /// Send a voice-call presence signal ([`Content::Call`]) on `channel`. Rides the
-    /// SAME ordered, encrypted rail as chat (local-echo + store-and-forward), so call
-    /// presence converges for offline peers too. Kept forever (`lifetime_ms = None`):
-    /// it is a small status record, and the app folds the Join/Leave stream to derive
-    /// who is in the call and to render the "started a call" / "Call ended" lines.
-    pub fn send_call_event(
-        &mut self,
-        channel: &ChannelId,
-        kind: CallEvent,
-        now_ms: u64,
-    ) -> Result<EngineStep, EngineError> {
-        self.send_content(channel, Content::Call(kind), None, now_ms)
-    }
-
-    /// Send an @-mention message ([`Content::Mention`]) on `channel`: the display
-    /// `text` plus the EXACT [`IdentityId`]s the author selected at compose time.
-    /// Rides the SAME path as [`Self::send_text_with_lifetime`] (local-echo +
-    /// store-and-forward + the disappearing-message window). The RECEIVE path needs
-    /// no change: a `Content::Mention` is just another `AppPayload::Chat(Message)`,
-    /// so the author==MLS-sender binding (see `process_live`), the expiry drop, store
-    /// append, and store-and-forward all apply unchanged — the engine never
-    /// interprets `mentions` (it is rendered/flagged entirely in the app).
-    pub fn send_mention(
-        &mut self,
-        channel: &ChannelId,
-        text: &str,
-        mentions: Vec<IdentityId>,
-        lifetime_ms: Option<u64>,
-        now_ms: u64,
-    ) -> Result<EngineStep, EngineError> {
-        self.send_content(
-            channel,
-            Content::Mention {
-                text: text.to_string(),
-                mentions,
-            },
-            lifetime_ms,
-            now_ms,
-        )
-    }
-
-    /// Send a reaction ([`Content::Reaction`]) on `channel`: the local user `op`s
-    /// `emoji` on `target`. Rides the SAME local-echo + store-and-forward path as
-    /// [`Self::send_mention`]; `lifetime_ms` is `None` — a reaction has no independent
-    /// auto-delete, and an orphaned reaction (its target later expired or was deleted)
-    /// just folds onto a missing target and renders nothing.
-    ///
-    /// The RECEIVE path is ALREADY COMPLETE and needs no change: a `Content::Reaction`
-    /// is just another `AppPayload::Chat(Message)`, so the author==MLS-sender binding
-    /// (see [`Self::process_live`]) authenticates the reactor for free, `history()`
-    /// returns it, and store / store-and-forward apply unchanged. The engine NEVER
-    /// folds or interprets reactions — the app derives counts/chips from the ordered
-    /// log (each `(target, emoji, reactor)` key is single-writer, so it converges with
-    /// no conflict resolution).
-    pub fn send_reaction(
-        &mut self,
-        channel: &ChannelId,
-        target: MessageId,
-        emoji: EmojiRef,
-        op: ReactionOp,
-        now_ms: u64,
-    ) -> Result<EngineStep, EngineError> {
-        // A custom emoji must be valid before anything is ticked or sent (#90); every
-        // receiver re-validates before fetching or showing it.
-        if let Some((name, image)) = emoji.custom() {
-            validate_custom_emoji(name, image)?;
+        if let Content::Unknown { kind, .. } = &content {
+            return Err(EngineError::UnsendableContent(*kind));
         }
-        self.send_content(
-            channel,
-            Content::Reaction(Reaction { target, emoji, op }),
-            None,
-            now_ms,
-        )
-    }
-
-    /// Add a custom emoji to, or remove it from, `channel`'s shared emoji set
-    /// (DEFERRED.md #90) by sending a logged [`Content::Emoji`]. The image must already
-    /// be served from our blob store (the runner does that); only its [`FileRef`]
-    /// travels. Validated with [`validate_custom_emoji`] before anything is ticked or
-    /// sent. Never auto-deletes (`lifetime_ms` is `None`): the set must outlive the
-    /// chat around it. The engine never folds the set; the app does, from the log.
-    pub fn send_custom_emoji(
-        &mut self,
-        channel: &ChannelId,
-        name: &str,
-        image: FileRef,
-        op: ReactionOp,
-        now_ms: u64,
-    ) -> Result<EngineStep, EngineError> {
-        validate_custom_emoji(name, &image)?;
-        self.send_content(
-            channel,
-            Content::Emoji(EmojiChange {
-                name: name.to_string(),
-                image,
-                op,
-            }),
-            None,
-            now_ms,
-        )
-    }
-
-    /// Send a reply ([`Content::Reply`]) on `channel`: the body `text` (with optional
-    /// captured @-mentions) quoting the `reply_to` target. Rides the SAME local-echo +
-    /// store-and-forward path as [`Self::send_mention`], so it inherits the
-    /// content-addressed id, author==MLS-sender binding, and disappearing-message
-    /// window for free.
-    ///
-    /// An older peer that does not know the reply kind shows a [`Content::Unknown`]
-    /// placeholder instead of dropping it.
-    pub fn send_reply(
-        &mut self,
-        channel: &ChannelId,
-        reply_to: MessageId,
-        text: &str,
-        mentions: Vec<IdentityId>,
-        lifetime_ms: Option<u64>,
-        now_ms: u64,
-    ) -> Result<EngineStep, EngineError> {
-        self.send_content(
-            channel,
-            Content::Reply {
-                reply_to,
-                text: text.to_string(),
-                mentions,
-            },
-            lifetime_ms,
-            now_ms,
-        )
-    }
-
-    /// Edit one of our OWN earlier messages on `channel`: replace its text with
-    /// `text` (+ the @-mentions captured for it) by sending a logged
-    /// [`Content::Edit`]. Only text, mention and reply messages can be edited
-    /// ([`Content::is_editable`]), and only by their author; anything else is refused
-    /// with [`EngineError::NotRevisable`] before the clock ticks. The edit inherits
-    /// the target's REMAINING auto-delete window, so edited text never outlives the
-    /// message it replaces. The app folds edits from the log (newest wins).
-    pub fn send_edit(
-        &mut self,
-        channel: &ChannelId,
-        target: MessageId,
-        text: &str,
-        mentions: Vec<IdentityId>,
-        now_ms: u64,
-    ) -> Result<EngineStep, EngineError> {
-        let original = self.own_revisable(channel, &target, "edit", now_ms)?;
-        if !original.content.is_editable() {
-            return Err(EngineError::NotRevisable {
-                action: "edit",
-                reason: "only text messages can be edited",
-            });
+        content.validate()?;
+        match &content {
+            Content::Edit { target, .. } => {
+                let original = self.own_revisable(channel, target, "edit", now_ms)?;
+                if !original.content.is_editable() {
+                    return Err(EngineError::NotRevisable {
+                        action: "edit",
+                        reason: "only messages with text can be edited",
+                    });
+                }
+                let lifetime = remaining_lifetime(&original, now_ms);
+                self.send_content(channel, content, lifetime, now_ms)
+            }
+            Content::Delete { target } => {
+                let original = self.own_revisable(channel, target, "delete", now_ms)?;
+                if !original.content.is_chat_line() {
+                    return Err(EngineError::NotRevisable {
+                        action: "delete",
+                        reason: "only chat messages can be deleted",
+                    });
+                }
+                let lifetime = remaining_lifetime(&original, now_ms);
+                self.batched(|engine| {
+                    let mut step =
+                        engine.send_content_unbatched(channel, content, lifetime, now_ms)?;
+                    engine.erase_deleted(channel, &original, &mut step)?;
+                    Ok(step)
+                })
+            }
+            _ => self.send_content(channel, content, lifetime_ms, now_ms),
         }
-        let lifetime = remaining_lifetime(&original, now_ms);
-        self.send_content(
-            channel,
-            Content::Edit {
-                target,
-                text: text.to_string(),
-                mentions,
-            },
-            lifetime,
-            now_ms,
-        )
-    }
-
-    /// Delete one of our OWN earlier messages on `channel` for everyone: send a
-    /// logged [`Content::Delete`] (so peers, including ones that catch up later,
-    /// hide it) and erase the target and our edits of it from our own log. Only a
-    /// chat line ([`Content::is_chat_line`]) we authored can be deleted; anything
-    /// else is refused with [`EngineError::NotRevisable`] before the clock ticks.
-    /// The delete inherits the target's remaining auto-delete window.
-    ///
-    /// Peers that hold the message erase it too when the delete arrives (see
-    /// [`Self::erase_deleted`]), but a deletion cannot reach a copy someone already
-    /// saved elsewhere, and the relay still replays the target's ciphertext to a
-    /// catching-up peer, which then hides it because the delete follows.
-    pub fn send_delete(
-        &mut self,
-        channel: &ChannelId,
-        target: MessageId,
-        now_ms: u64,
-    ) -> Result<EngineStep, EngineError> {
-        let original = self.own_revisable(channel, &target, "delete", now_ms)?;
-        if !original.content.is_chat_line() {
-            return Err(EngineError::NotRevisable {
-                action: "delete",
-                reason: "only chat messages can be deleted",
-            });
-        }
-        let lifetime = remaining_lifetime(&original, now_ms);
-        self.batched(|engine| {
-            let mut step = engine.send_content_unbatched(
-                channel,
-                Content::Delete {
-                    target: target.clone(),
-                },
-                lifetime,
-                now_ms,
-            )?;
-            engine.erase_deleted(channel, &original, &mut step)?;
-            Ok(step)
-        })
     }
 
     /// The message `target` from our own log, if WE authored it and it has not
@@ -279,15 +105,12 @@ impl<S: EngineStore> Engine<S> {
         target: &Message,
         step: &mut EngineStep,
     ) -> Result<(), EngineError> {
-        // Deletions are rare user actions, so one scan for the target's edits is fine.
+        // The store's targets index lists the target's dependants without a scan.
         let edits: Vec<MessageId> = self
             .store
-            .history(channel)?
+            .targeting(channel, &target.id)?
             .into_iter()
-            .filter(|m| {
-                m.author == target.author
-                    && matches!(&m.content, Content::Edit { target: t, .. } if *t == target.id)
-            })
+            .filter(|m| m.author == target.author && matches!(m.content, Content::Edit { .. }))
             .map(|m| m.id)
             .collect();
         for id in std::iter::once(target.id.clone()).chain(edits) {
@@ -304,11 +127,32 @@ impl<S: EngineStore> Engine<S> {
         Ok(())
     }
 
-    /// Shared send body for any [`Content`]: tick Lamport, build a content-addressed
-    /// [`Message`] stamped with `lifetime_ms`, local-echo it into our own log, and
-    /// dispatch it (broadcast now, or defer past a pending commit — see
-    /// [`Engine::dispatch_send`]). See [`Engine::send_text_with_lifetime`] for the
-    /// disappearing-message semantics.
+    /// Whether `message` is a post, or an edit of a post, that its author has
+    /// already deleted: a [`Content::Delete`] by the same author targeting it is in
+    /// our log (found through the store's targets index). The receive path drops
+    /// such a message instead of logging it, so a delete erases its target whatever
+    /// order the two arrive in.
+    pub(super) fn already_deleted(
+        &self,
+        channel: &ChannelId,
+        message: &Message,
+    ) -> Result<bool, EngineError> {
+        let target = match &message.content {
+            Content::Post(_) => &message.id,
+            Content::Edit { target, .. } => target,
+            _ => return Ok(false),
+        };
+        Ok(self
+            .store
+            .targeting(channel, target)?
+            .iter()
+            .any(|m| m.author == message.author && matches!(m.content, Content::Delete { .. })))
+    }
+
+    /// Shared send body for any [`Content`] once [`Self::send_op`] checked it: tick
+    /// Lamport, build a content-addressed [`Message`] stamped with `lifetime_ms`,
+    /// local-echo it into our own log, and dispatch it (broadcast now, or defer past
+    /// a pending commit — see [`Engine::dispatch_send`]).
     pub(super) fn send_content(
         &mut self,
         channel: &ChannelId,
@@ -348,6 +192,13 @@ impl<S: EngineStore> Engine<S> {
         }
         let logical = self.clock.tick();
         let id = message_id(&self.me, channel, logical, &content)?;
+        // We hold our own attachments' bytes already (the runner served them); never
+        // fetch them.
+        if let Content::Post(post) = &content {
+            for file in &post.attachments {
+                self.available_files.insert(file.hash);
+            }
+        }
         let message = Message {
             id,
             channel: channel.clone(),
@@ -400,77 +251,27 @@ impl<S: EngineStore> Engine<S> {
         Ok(step)
     }
 
-    /// Send a file attachment: only the [`FileRef`] metadata travels on the wire
-    /// (and is logged) — the bytes were already served as a blob by the runner and
-    /// move out of band on demand. Validates the ref (caps), builds a
-    /// [`Content::File`] [`Message`] stamped with `lifetime_ms`, local-echoes it, and
-    /// dispatches it (queued behind a pending commit, same as text — see
-    /// [`Self::dispatch_send`]). Records the file hash as locally available so we
-    /// never try to fetch our own file. Returns [`EngineError::InvalidFile`] (and
-    /// changes nothing) if the ref is invalid.
-    pub fn send_file(
-        &mut self,
-        channel: &ChannelId,
-        file: FileRef,
-        lifetime_ms: Option<u64>,
-        now_ms: u64,
-    ) -> Result<EngineStep, EngineError> {
-        self.batched(|engine| engine.send_file_unbatched(channel, file, lifetime_ms, now_ms))
-    }
-
-    /// The body of [`Self::send_file`], run inside its store write batch.
-    pub(super) fn send_file_unbatched(
-        &mut self,
-        channel: &ChannelId,
-        file: FileRef,
-        lifetime_ms: Option<u64>,
-        now_ms: u64,
-    ) -> Result<EngineStep, EngineError> {
-        if !matches!(self.channels.get(channel), Some(ChannelEntry::Active(_))) {
-            return Err(EngineError::NotJoined(channel.clone()));
-        }
-        file.validate()
-            .map_err(|e| EngineError::InvalidFile(e.to_string()))?;
-        let logical = self.clock.tick();
-        let content = Content::File(file.clone());
-        let id = message_id(&self.me, channel, logical, &content)?;
-        let message = Message {
-            id,
-            channel: channel.clone(),
-            author: self.me.clone(),
-            time: SendTime {
-                logical,
-                wall_clock_ms: now_ms,
-            },
-            content,
-            lifetime_ms,
-        };
-        // We hold our own file's bytes already; never fetch them.
-        self.available_files.insert(file.hash);
-        self.store.append(message.clone())?;
-        let mut step = EngineStep::default();
-        step.events
-            .push(EngineEvent::MessageReceived(message.clone()));
-        self.dispatch_send(channel, message, now_ms, &mut step)?;
-        Ok(step)
-    }
-
-    /// Intent: if `message` on `channel` is a [`Content::File`] whose BYTES we do not
-    /// hold locally, emit a [`FileEffect::FetchFile`] to pull them from `peer`. Pure:
-    /// no state change. The host calls this on a click-to-fetch (it has only the id).
-    /// A no-op if the message is unknown, is not a file, or we already hold the bytes.
-    /// A host that already holds the [`FileRef`] (a live-received file message)
-    /// should call [`Self::fetch_file_ref_if_missing`] and skip the log lookup.
+    /// Intent: for each blob `message` on `channel` references ([`Content::file_refs`]:
+    /// a post's attachments, a custom emoji's image) whose BYTES we do not hold
+    /// locally, emit a [`FileEffect::FetchFile`] to pull it from `peer`. Pure: no
+    /// state change. The host calls this on a click-to-fetch (it has only the id). A
+    /// no-op if the message is unknown, references no blob, or we hold them all. A
+    /// host that already holds the [`FileRef`] (a live-received post) should call
+    /// [`Self::fetch_file_ref_if_missing`] and skip the log lookup.
     pub fn fetch_file_if_missing(
         &mut self,
         channel: &ChannelId,
         message: &MessageId,
         peer: PeerHint,
     ) -> Result<EngineStep, EngineError> {
-        match self.store.get(channel, message)?.map(|m| m.content) {
-            Some(Content::File(file)) => Ok(self.fetch_file_ref_if_missing(file, peer)),
-            _ => Ok(EngineStep::default()),
+        let mut step = EngineStep::default();
+        if let Some(message) = self.store.get(channel, message)? {
+            for file in message.content.file_refs() {
+                let fetch = self.fetch_file_ref_if_missing(file.clone(), peer.clone());
+                step.file_io.extend(fetch.file_io);
+            }
         }
+        Ok(step)
     }
 
     /// Intent: emit a [`FileEffect::FetchFile`] for `file` from `peer` unless we

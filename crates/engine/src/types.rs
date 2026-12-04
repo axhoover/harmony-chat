@@ -3,7 +3,7 @@
 
 use harmony_account::AccountError;
 use harmony_core_types::{
-    AvatarRef, ChannelId, CustomEmojiError, DeviceId, FileRef, IdentityId, Message, MessageId,
+    AvatarRef, ChannelId, ContentError, DeviceId, FileRef, IdentityId, Message, MessageId,
     PresenceState, StatusError,
 };
 use harmony_crypto::CryptoError;
@@ -34,7 +34,7 @@ pub struct EngineStep {
     /// (see [`ProfileEffect`]). Empty for every non-profile call.
     pub profile_io: Vec<ProfileEffect>,
     /// File-attachment side effects: on-demand blob fetches for a received
-    /// [`Content::File`]. The runner dispatches each to `harmony-transport` (see
+    /// post's attachments (or a custom emoji's image). The runner dispatches each to `harmony-transport` (see
     /// [`FileEffect`]). Empty for every non-file call.
     pub file_io: Vec<FileEffect>,
     /// Media-plane datagrams to fan out: one [`OutboundMedia`] per fragment, each
@@ -55,7 +55,7 @@ pub struct Outbound {
     /// message); feed verbatim into a peer's [`Engine::handle_inbound`].
     pub frame: Vec<u8>,
     /// The id of the user-visible chat message this frame carries, if any.
-    /// `Some` ONLY for a local [`Engine::send_text`], so the runner can report
+    /// `Some` ONLY for a local [`Engine::send_op`], so the runner can report
     /// that message's send outcome ([`EngineEvent::MessageSent`] /
     /// [`EngineEvent::MessageSendFailed`]) back to the UI. `None` for relay,
     /// commit, profile-announce, and catch-up frames — they carry no single
@@ -324,7 +324,7 @@ pub enum EngineEvent {
     },
     /// The file bytes for `hash` are now available locally (fetched + verified:
     /// BLAKE3 == the [`FileRef`] hash). The UI can now render/download the
-    /// attachment of any [`Content::File`] message referencing `hash`. The engine
+    /// attachment of any post referencing `hash`. The engine
     /// never holds the bytes — the UI reads them from the blob store by hash.
     FileAvailable { hash: [u8; 32] },
     /// A file fetch for `hash` has received `received` of `total` bytes so far
@@ -476,8 +476,11 @@ pub enum EngineError {
     DeviceNotValid,
     #[error("invalid custom status: {0}")]
     Status(#[from] StatusError),
-    #[error("invalid custom emoji: {0}")]
-    CustomEmoji(#[from] CustomEmojiError),
+    /// The op failed the per-kind validation table ([`Content::validate`]).
+    ///
+    /// [`Content::validate`]: harmony_core_types::Content::validate
+    #[error("invalid message: {0}")]
+    InvalidContent(#[from] ContentError),
     #[error(
         "message content is too large to broadcast inline: {len} bytes exceeds the \
          {max}-byte gossip-frame cap; send it as a file attachment instead (#7)"
@@ -499,8 +502,6 @@ pub enum EngineError {
     },
     #[error("invalid profile: {0}")]
     InvalidProfile(String),
-    #[error("invalid file: {0}")]
-    InvalidFile(String),
     #[error("not joined to channel {0:?}")]
     NotJoined(ChannelId),
     #[error("already have channel {0:?}")]

@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use harmony_core_types::{AvatarMime, ChannelId, Content, IdentityId};
+use harmony_core_types::{AvatarMime, ChannelId, Content, IdentityId, Post};
 use harmony_engine::{Engine, EngineConfig, EngineEvent};
 use harmony_identity::Keystore;
 use harmony_media_io::{frames_rms, AudioSink, AudioSource, ToneSource};
@@ -244,26 +244,37 @@ fn is_finalized(ev: &EngineEvent) -> bool {
     matches!(ev, EngineEvent::CommitFinalized { .. })
 }
 
+/// A plain text post.
+fn post(text: &str) -> Content {
+    Content::Post(Post::text(text))
+}
+
 fn is_text(ev: &EngineEvent, want: &str) -> bool {
     matches!(ev, EngineEvent::MessageReceived(m)
-        if matches!(&m.content, Content::Text(t) if t == want))
+        if m.content.text_and_mentions().is_some_and(|(t, _)| t == want))
 }
 
 fn text_of(ev: &EngineEvent) -> Option<(&harmony_core_types::IdentityId, &str)> {
     match ev {
-        EngineEvent::MessageReceived(m) => match &m.content {
-            Content::Text(t) => Some((&m.author, t.as_str())),
-            Content::Mention { text, .. } => Some((&m.author, text.as_str())),
-            Content::Reply { text, .. } => Some((&m.author, text.as_str())),
-            Content::File(_)
-            | Content::Call(_)
-            | Content::Reaction(_)
-            | Content::Unknown { .. }
-            | Content::Emoji(_)
-            | Content::Edit { .. }
-            | Content::Delete { .. } => None,
-        },
+        EngineEvent::MessageReceived(m) => m
+            .content
+            .text_and_mentions()
+            .map(|(text, _)| (&m.author, text)),
         _ => None,
+    }
+}
+
+/// What a person reads in a logged message: a post's text, else its first
+/// attachment's name; empty for any other op.
+fn line_text(m: &harmony_core_types::Message) -> String {
+    match m.content.post() {
+        Some(post) if !post.text.is_empty() => post.text.clone(),
+        Some(post) => post
+            .attachments
+            .first()
+            .map(|f| f.name.clone())
+            .unwrap_or_default(),
+        None => String::new(),
     }
 }
 
@@ -296,7 +307,7 @@ async fn two_peers_live_message() {
     // B becomes an active member only once A's Welcome lands.
     wait_for(&mut b_events, "B joined (two-peer)", |e| is_joined(e, &ch)).await;
 
-    timeout(T, a.handle.send_text(ch.clone(), "hello".to_string()))
+    timeout(T, a.handle.send_op(ch.clone(), post("hello"), None))
         .await
         .expect("send timeout")
         .expect("send ok");
@@ -340,7 +351,7 @@ async fn shutdown_is_bounded_after_a_neighbour_vanishes() {
     .expect("join timeout")
     .expect("join ok");
     wait_for(&mut b_events, "B joined (vanish)", |e| is_joined(e, &ch)).await;
-    timeout(T, b.handle.send_text(ch.clone(), "here".to_string()))
+    timeout(T, b.handle.send_op(ch.clone(), post("here"), None))
         .await
         .expect("send timeout")
         .expect("send ok");
@@ -413,7 +424,7 @@ async fn offline_catch_up_capstone() {
     // receive it confirms A buffered C as an originator, so A will serve C's
     // catch-up. (This is the implicit-ack GC working as designed — a lurker that
     // never originates is covered only by the TTL backstop.)
-    timeout(T, c.handle.send_text(ch.clone(), "c-was-here".to_string()))
+    timeout(T, c.handle.send_op(ch.clone(), post("c-was-here"), None))
         .await
         .expect("c send timeout")
         .expect("c send ok");
@@ -433,7 +444,7 @@ async fn offline_catch_up_capstone() {
 
     // While C is down: A issues a commit, waits for it to FINALIZE (so A is at the
     // new epoch and the commit is buffered IN ORDER), THEN sends app frames at the
-    // new epoch. Each `send_text(..).await` returns only after the engine has
+    // new epoch. Each `send_op(..).await` returns only after the engine has
     // appended + buffered that frame, so on return A's relay holds
     // [commit, m1, m2] in send order — exactly what C will replay.
     //
@@ -449,11 +460,11 @@ async fn offline_catch_up_capstone() {
         .expect("self_update ok");
     wait_for(&mut a_events, "A commit finalized", is_finalized).await;
 
-    timeout(T, a.handle.send_text(ch.clone(), "m1".to_string()))
+    timeout(T, a.handle.send_op(ch.clone(), post("m1"), None))
         .await
         .expect("m1 timeout")
         .expect("m1 ok");
-    timeout(T, a.handle.send_text(ch.clone(), "m2".to_string()))
+    timeout(T, a.handle.send_op(ch.clone(), post("m2"), None))
         .await
         .expect("m2 timeout")
         .expect("m2 ok");
@@ -538,22 +549,8 @@ async fn offline_catch_up_capstone() {
         .await
         .expect("c history timeout")
         .expect("c history ok");
-    let texts = |h: &[harmony_core_types::Message]| -> Vec<String> {
-        h.iter()
-            .map(|m| match &m.content {
-                Content::Text(t) => t.clone(),
-                Content::File(f) => f.name.clone(),
-                Content::Mention { text, .. } => text.clone(),
-                Content::Reply { text, .. } => text.clone(),
-                Content::Call(_)
-                | Content::Reaction(_)
-                | Content::Unknown { .. }
-                | Content::Emoji(_)
-                | Content::Edit { .. }
-                | Content::Delete { .. } => String::new(),
-            })
-            .collect()
-    };
+    let texts =
+        |h: &[harmony_core_types::Message]| -> Vec<String> { h.iter().map(line_text).collect() };
     // Identical ordered logs is the strongest end-state consistency check; it also
     // implies m1 precedes m2 in C's log, in the one order that decrypts.
     let a_texts = texts(&a_hist);
@@ -602,7 +599,7 @@ async fn restart_continuity() {
     wait_for(&mut b_events, "B joined (restart)", |e| is_joined(e, &ch)).await;
 
     // A message from A, received live by B...
-    timeout(T, a.handle.send_text(ch.clone(), "before".to_string()))
+    timeout(T, a.handle.send_op(ch.clone(), post("before"), None))
         .await
         .expect("send timeout")
         .expect("send ok");
@@ -611,7 +608,7 @@ async fn restart_continuity() {
     // ...and a message FROM B, so B is a known originator. (This both proves B can
     // send and, via the implicit-ack GC, makes A retain frames after B's last
     // activity for B to pull on its return — see the capstone for the same point.)
-    timeout(T, b.handle.send_text(ch.clone(), "from-b".to_string()))
+    timeout(T, b.handle.send_op(ch.clone(), post("from-b"), None))
         .await
         .expect("b send timeout")
         .expect("b send ok");
@@ -628,21 +625,7 @@ async fn restart_continuity() {
         .await
         .expect("history timeout")
         .expect("history ok");
-    let texts: Vec<String> = hist
-        .iter()
-        .map(|m| match &m.content {
-            Content::Text(t) => t.clone(),
-            Content::File(f) => f.name.clone(),
-            Content::Mention { text, .. } => text.clone(),
-            Content::Reply { text, .. } => text.clone(),
-            Content::Call(_)
-            | Content::Reaction(_)
-            | Content::Unknown { .. }
-            | Content::Emoji(_)
-            | Content::Edit { .. }
-            | Content::Delete { .. } => String::new(),
-        })
-        .collect();
+    let texts: Vec<String> = hist.iter().map(line_text).collect();
     assert_eq!(texts.len(), 2, "the log survived the restart: {texts:?}");
     assert!(texts.contains(&"before".to_string()) && texts.contains(&"from-b".to_string()));
 
@@ -652,7 +635,7 @@ async fn restart_continuity() {
         .await
         .expect("rejoin timeout")
         .expect("rejoin ok");
-    timeout(T, a.handle.send_text(ch.clone(), "after".to_string()))
+    timeout(T, a.handle.send_op(ch.clone(), post("after"), None))
         .await
         .expect("send2 timeout")
         .expect("send2 ok");
@@ -710,12 +693,12 @@ async fn reconnect_after_restart_pulls_offline_messages() {
     .await;
 
     // Both originate so A retains post-departure frames for B (implicit-ack GC).
-    timeout(T, a.handle.send_text(ch.clone(), "before".to_string()))
+    timeout(T, a.handle.send_op(ch.clone(), post("before"), None))
         .await
         .expect("send timeout")
         .expect("send ok");
     wait_for(&mut b_events, "B got before", |e| is_text(e, "before")).await;
-    timeout(T, b.handle.send_text(ch.clone(), "from-b".to_string()))
+    timeout(T, b.handle.send_op(ch.clone(), post("from-b"), None))
         .await
         .expect("b send timeout")
         .expect("b send ok");
@@ -729,7 +712,7 @@ async fn reconnect_after_restart_pulls_offline_messages() {
 
     // While B is rebuilt-but-not-reconnected, A sends a message B misses live. A is
     // the only other talker and B is a known originator, so A buffers it FOR B.
-    timeout(T, a.handle.send_text(ch.clone(), "while-away".to_string()))
+    timeout(T, a.handle.send_op(ch.clone(), post("while-away"), None))
         .await
         .expect("away send timeout")
         .expect("away send ok");
@@ -754,21 +737,7 @@ async fn reconnect_after_restart_pulls_offline_messages() {
         .await
         .expect("history timeout")
         .expect("history ok");
-    let texts: Vec<String> = hist
-        .iter()
-        .map(|m| match &m.content {
-            Content::Text(t) => t.clone(),
-            Content::File(f) => f.name.clone(),
-            Content::Mention { text, .. } => text.clone(),
-            Content::Reply { text, .. } => text.clone(),
-            Content::Call(_)
-            | Content::Reaction(_)
-            | Content::Unknown { .. }
-            | Content::Emoji(_)
-            | Content::Edit { .. }
-            | Content::Delete { .. } => String::new(),
-        })
-        .collect();
+    let texts: Vec<String> = hist.iter().map(line_text).collect();
     assert_eq!(
         texts.len(),
         3,
@@ -821,7 +790,7 @@ async fn reconnected_peer_can_still_send() {
     .await;
 
     // B sends BEFORE restarting — A consumes B's first sender-ratchet generation.
-    timeout(T, b.handle.send_text(ch.clone(), "b-before".to_string()))
+    timeout(T, b.handle.send_op(ch.clone(), post("b-before"), None))
         .await
         .expect("b1 send timeout")
         .expect("b1 send ok");
@@ -841,7 +810,7 @@ async fn reconnected_peer_can_still_send() {
     // peer's own broadcasts reach established members only once the mesh integrates
     // (see `restart_continuity` / `reconnect_member_issues_no_add`); this is a
     // transport timing concern, orthogonal to the ratchet bug under test here.
-    timeout(T, a.handle.send_text(ch.clone(), "warm".to_string()))
+    timeout(T, a.handle.send_op(ch.clone(), post("warm"), None))
         .await
         .expect("warm send timeout")
         .expect("warm send ok");
@@ -850,7 +819,7 @@ async fn reconnected_peer_can_still_send() {
     // B sends AGAIN. With the ratchet persisted this uses a fresh generation and A
     // decrypts it; with the rewind bug it reuses "b-before"'s generation and A
     // drops it as undecryptable (SecretReuseError) — the message never arrives.
-    timeout(T, b.handle.send_text(ch.clone(), "b-after".to_string()))
+    timeout(T, b.handle.send_op(ch.clone(), post("b-after"), None))
         .await
         .expect("b2 send timeout")
         .expect("b2 send ok");
@@ -883,7 +852,7 @@ async fn send_without_a_peer_is_reported_failed() {
         .expect("create timeout")
         .expect("create ok");
 
-    timeout(T, a.handle.send_text(ch.clone(), "nobody-home".to_string()))
+    timeout(T, a.handle.send_op(ch.clone(), post("nobody-home"), None))
         .await
         .expect("send timeout")
         .expect("send ok");
@@ -930,7 +899,7 @@ async fn send_with_a_connected_peer_is_reported_sent() {
         .expect("b join ok");
     wait_for(&mut b_events, "B joined (sent)", |e| is_joined(e, &ch)).await;
 
-    timeout(T, a.handle.send_text(ch.clone(), "hello".to_string()))
+    timeout(T, a.handle.send_op(ch.clone(), post("hello"), None))
         .await
         .expect("send timeout")
         .expect("send ok");
@@ -959,7 +928,7 @@ async fn delete_removes_a_failed_message() {
         .await
         .expect("create timeout")
         .expect("create ok");
-    timeout(T, a.handle.send_text(ch.clone(), "oops".to_string()))
+    timeout(T, a.handle.send_op(ch.clone(), post("oops"), None))
         .await
         .expect("send timeout")
         .expect("send ok");
@@ -1008,7 +977,7 @@ async fn resend_reattempts_a_failed_message() {
         .await
         .expect("create timeout")
         .expect("create ok");
-    timeout(T, a.handle.send_text(ch.clone(), "retry-me".to_string()))
+    timeout(T, a.handle.send_op(ch.clone(), post("retry-me"), None))
         .await
         .expect("send timeout")
         .expect("send ok");
@@ -1069,12 +1038,12 @@ async fn founder_reconnects_without_re_passing_peers() {
     .await;
 
     // Exchange both ways so the live mesh is established and B is a known originator.
-    timeout(T, a.handle.send_text(ch.clone(), "a1".to_string()))
+    timeout(T, a.handle.send_op(ch.clone(), post("a1"), None))
         .await
         .expect("a1 timeout")
         .expect("a1 ok");
     wait_for(&mut b_events, "B got a1", |e| is_text(e, "a1")).await;
-    timeout(T, b.handle.send_text(ch.clone(), "b1".to_string()))
+    timeout(T, b.handle.send_op(ch.clone(), post("b1"), None))
         .await
         .expect("b1 timeout")
         .expect("b1 ok");
@@ -1093,7 +1062,7 @@ async fn founder_reconnects_without_re_passing_peers() {
 
     // B sends; the reconnected founder receives it — proving it re-formed the mesh
     // from persisted peers alone.
-    timeout(T, b.handle.send_text(ch.clone(), "b2".to_string()))
+    timeout(T, b.handle.send_op(ch.clone(), post("b2"), None))
         .await
         .expect("b2 timeout")
         .expect("b2 ok");
@@ -1211,7 +1180,7 @@ async fn welcome_carries_the_founders_topic_key() {
         .expect("b join timeout")
         .expect("b join ok");
     wait_for(&mut b_events, "B joined (topic key)", |e| is_joined(e, &ch)).await;
-    timeout(T, a.handle.send_text(ch.clone(), "keyed".to_string()))
+    timeout(T, a.handle.send_op(ch.clone(), post("keyed"), None))
         .await
         .expect("send timeout")
         .expect("send ok");
@@ -1284,7 +1253,7 @@ async fn clean_shutdown_is_idempotent() {
 
     // A command after shutdown maps the closed channel onto a typed error.
     let err = handle
-        .send_text(channel(), "into the void".to_string())
+        .send_op(channel(), post("into the void"), None)
         .await
         .expect_err("command after shutdown must error");
     assert!(
@@ -1325,12 +1294,12 @@ async fn reconnect_member_issues_no_add() {
 
     // Exchange both directions so B is a known originator (its frames are retained
     // for catch-up) and the add has fully settled.
-    timeout(T, a.handle.send_text(ch.clone(), "before".to_string()))
+    timeout(T, a.handle.send_op(ch.clone(), post("before"), None))
         .await
         .expect("send timeout")
         .expect("send ok");
     wait_for(&mut b_events, "B got before", |e| is_text(e, "before")).await;
-    timeout(T, b.handle.send_text(ch.clone(), "from-b".to_string()))
+    timeout(T, b.handle.send_op(ch.clone(), post("from-b"), None))
         .await
         .expect("b send timeout")
         .expect("b send ok");
@@ -1359,7 +1328,7 @@ async fn reconnect_member_issues_no_add() {
     // via "from-b" before the restart; a freshly-rejoined peer's own broadcasts
     // reach established members only after the mesh re-integrates, so — like
     // `restart_continuity` — we assert the reliable receive direction here.)
-    timeout(T, a.handle.send_text(ch.clone(), "after".to_string()))
+    timeout(T, a.handle.send_op(ch.clone(), post("after"), None))
         .await
         .expect("send2 timeout")
         .expect("send2 ok");
@@ -1386,21 +1355,7 @@ async fn reconnect_member_issues_no_add() {
         .await
         .expect("history timeout")
         .expect("history ok");
-    let texts: Vec<String> = hist
-        .iter()
-        .map(|m| match &m.content {
-            Content::Text(t) => t.clone(),
-            Content::File(f) => f.name.clone(),
-            Content::Mention { text, .. } => text.clone(),
-            Content::Reply { text, .. } => text.clone(),
-            Content::Call(_)
-            | Content::Reaction(_)
-            | Content::Unknown { .. }
-            | Content::Emoji(_)
-            | Content::Edit { .. }
-            | Content::Delete { .. } => String::new(),
-        })
-        .collect();
+    let texts: Vec<String> = hist.iter().map(line_text).collect();
     assert_eq!(
         texts.len(),
         3,
@@ -1500,7 +1455,7 @@ async fn two_concurrent_joiners_are_both_admitted() {
     );
 
     // SEND proof: the in-lock-step joiner sends, and A receives it.
-    timeout(T, live_h.send_text(ch.clone(), "from-joiner".to_string()))
+    timeout(T, live_h.send_op(ch.clone(), post("from-joiner"), None))
         .await
         .expect("joiner send timeout")
         .expect("joiner send ok");
@@ -1510,7 +1465,7 @@ async fn two_concurrent_joiners_are_both_admitted() {
     .await;
 
     // RECEIVE proof: A broadcasts and the in-lock-step joiner gets it live.
-    timeout(T, a.handle.send_text(ch.clone(), "all-welcome".to_string()))
+    timeout(T, a.handle.send_op(ch.clone(), post("all-welcome"), None))
         .await
         .expect("send timeout")
         .expect("send ok");
@@ -1661,12 +1616,12 @@ async fn profile_propagates_over_the_wire() {
     wait_for(&mut b_events, "B joined (profile)", |e| is_joined(e, &ch)).await;
 
     // Warm the mesh BOTH ways so later profile broadcasts are reliably delivered.
-    timeout(T, a.handle.send_text(ch.clone(), "hi".to_string()))
+    timeout(T, a.handle.send_op(ch.clone(), post("hi"), None))
         .await
         .expect("a send timeout")
         .expect("a send ok");
     wait_for(&mut b_events, "B got hi", |e| is_text(e, "hi")).await;
-    timeout(T, b.handle.send_text(ch.clone(), "yo".to_string()))
+    timeout(T, b.handle.send_op(ch.clone(), post("yo"), None))
         .await
         .expect("b send timeout")
         .expect("b send ok");
@@ -2244,12 +2199,12 @@ async fn avatar_auto_fetches_from_a_channel_announce() {
     wait_for(&mut b_events, "B joined", |e| is_joined(e, &ch)).await;
 
     // Warm the mesh both ways so the later announce reliably reaches B.
-    timeout(T, a.handle.send_text(ch.clone(), "hi".to_string()))
+    timeout(T, a.handle.send_op(ch.clone(), post("hi"), None))
         .await
         .expect("a send timeout")
         .expect("a send ok");
     wait_for(&mut b_events, "B got hi", |e| is_text(e, "hi")).await;
-    timeout(T, b.handle.send_text(ch.clone(), "yo".to_string()))
+    timeout(T, b.handle.send_op(ch.clone(), post("yo"), None))
         .await
         .expect("b send timeout")
         .expect("b send ok");
@@ -2759,7 +2714,7 @@ async fn clean_restart_resumes_media_without_epoch_advance() {
 }
 
 /// 9. NO-BLOCK: a burst of media sends (dispatched fire-and-forget) never stalls
-///    command processing — a normal `send_text` still round-trips promptly after.
+///    command processing — a normal `send_op` still round-trips promptly after.
 #[tokio::test]
 async fn media_burst_does_not_block_the_loop() {
     init_tracing();
@@ -2788,10 +2743,10 @@ async fn media_burst_does_not_block_the_loop() {
     }
 
     // The loop is still responsive: a normal text message round-trips to B.
-    timeout(T, a.handle.send_text(ch.clone(), "still-here".to_string()))
+    timeout(T, a.handle.send_op(ch.clone(), post("still-here"), None))
         .await
-        .expect("send_text timeout")
-        .expect("send_text ok");
+        .expect("send_op timeout")
+        .expect("send_op ok");
     wait_for(
         &mut b_events,
         "B still receives chat after the media burst",
@@ -3527,7 +3482,7 @@ async fn a_linked_device_gets_history_joins_and_speaks_as_the_account() {
         T,
         laptop
             .handle
-            .send_text(ch.clone(), "before the phone".into()),
+            .send_op(ch.clone(), post("before the phone"), None),
     )
     .await
     .expect("send timeout")
@@ -3570,11 +3525,10 @@ async fn a_linked_device_gets_history_joins_and_speaks_as_the_account() {
 
     let mut store = RedbStore::open(dir.path().join("store.redb")).expect("store");
     state.import_history(&mut store).expect("import");
-    assert!(store
-        .history(&ch)
-        .expect("history")
-        .iter()
-        .any(|m| matches!(&m.content, Content::Text(t) if t == "before the phone")));
+    assert!(store.history(&ch).expect("history").iter().any(|m| m
+        .content
+        .text_and_mentions()
+        .is_some_and(|(t, _)| t == "before the phone")));
 
     let devices = laptop.handle.devices().await.expect("devices");
     assert_eq!(devices.devices.len(), 2, "the laptop now lists two devices");
@@ -3604,7 +3558,7 @@ async fn a_linked_device_gets_history_joins_and_speaks_as_the_account() {
     .expect("join ok");
     wait_for(&mut phone_events, "phone joined", |e| is_joined(e, &ch)).await;
 
-    timeout(T, phone.send_text(ch.clone(), "hi from my phone".into()))
+    timeout(T, phone.send_op(ch.clone(), post("hi from my phone"), None))
         .await
         .expect("send timeout")
         .expect("send ok");
