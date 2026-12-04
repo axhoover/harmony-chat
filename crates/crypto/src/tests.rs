@@ -690,3 +690,196 @@ fn ciphersuite_is_the_post_quantum_hybrid() {
         kp.len()
     );
 }
+
+// === Signal lane ===
+
+/// `a`, `b` and `c` in one group at the same epoch.
+fn three_member_group(a: &Peer, b: &Peer, c: &Peer) -> (ChannelGroup, ChannelGroup, ChannelGroup) {
+    let (mut group_a, mut group_b) = two_member_group(a, b);
+    let pending_c = PendingMember::new(&channel());
+    let kp_c = pending_c
+        .publish_key_package(&c.signer, &c.cred)
+        .expect("publish c");
+    let (commit, welcome) = group_a.add_member(&a.signer, &kp_c).expect("add c");
+    group_a.merge_pending().expect("a merges");
+    group_b.process_incoming(&commit).expect("b applies");
+    let group_c = pending_c.join_from_welcome(&welcome).expect("c joins");
+    (group_a, group_b, group_c)
+}
+
+/// Re-seal `frame`'s plaintext (signature included) under a different header, as a
+/// member holding the shared signal key could. Only the signature can catch it.
+fn reseal_with_leaf(group: &ChannelGroup, frame: &[u8], new_leaf: u32) -> Vec<u8> {
+    use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+    use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+    let key = group
+        .export_secret(SIGNAL_EXPORTER_LABEL, group.group_id(), 32)
+        .expect("key");
+    let cipher = XChaCha20Poly1305::new(key.as_slice().into());
+    let aad = |leaf: u32| {
+        let gid = group.group_id();
+        let mut aad = b"harmony-signal-aad:v1".to_vec();
+        aad.extend_from_slice(&(gid.len() as u64).to_be_bytes());
+        aad.extend_from_slice(gid);
+        aad.extend_from_slice(&frame[..8]);
+        aad.extend_from_slice(&leaf.to_be_bytes());
+        aad
+    };
+    let old_leaf = u32::from_be_bytes(frame[8..12].try_into().expect("leaf"));
+    let nonce = XNonce::from_slice(&frame[12..36]);
+    let plain = cipher
+        .decrypt(
+            nonce,
+            Payload {
+                msg: &frame[36..],
+                aad: &aad(old_leaf),
+            },
+        )
+        .expect("decrypt");
+    let ct = cipher
+        .encrypt(
+            nonce,
+            Payload {
+                msg: &plain,
+                aad: &aad(new_leaf),
+            },
+        )
+        .expect("encrypt");
+    let mut out = frame[..8].to_vec();
+    out.extend_from_slice(&new_leaf.to_be_bytes());
+    out.extend_from_slice(nonce);
+    out.extend_from_slice(&ct);
+    out
+}
+
+#[test]
+fn signal_round_trips_and_names_the_sending_device() {
+    let a = Peer::new(1);
+    let b = Peer::new(2);
+    let (mut group_a, mut group_b) = two_member_group(&a, &b);
+    let frame = group_a.seal_signal(&a.signer, b"online").expect("seal");
+    let opened = group_b.open_signal(&frame).expect("open");
+    assert_eq!(opened.body, b"online");
+    assert_eq!(opened.device.identity, a.identity);
+    assert_eq!(opened.device.device_key, a.device_key());
+    assert_eq!(opened.epoch, group_b.epoch());
+    // A fresh random nonce per frame: the same body never repeats on the wire.
+    let again = group_a.seal_signal(&a.signer, b"online").expect("seal");
+    assert_ne!(frame, again);
+}
+
+#[test]
+fn signal_does_not_touch_the_mls_ratchet_or_state() {
+    let a = Peer::new(1);
+    let b = Peer::new(2);
+    let (mut group_a, mut group_b) = two_member_group(&a, &b);
+    let before = group_a.save_state().expect("save");
+    for _ in 0..5 {
+        let frame = group_a.seal_signal(&a.signer, b"beat").expect("seal");
+        group_b.open_signal(&frame).expect("open");
+    }
+    assert_eq!(group_a.save_state().expect("save"), before);
+}
+
+#[test]
+fn tampered_signal_is_rejected() {
+    let a = Peer::new(1);
+    let b = Peer::new(2);
+    let (mut group_a, mut group_b) = two_member_group(&a, &b);
+    let frame = group_a.seal_signal(&a.signer, b"online").expect("seal");
+    for i in [9, 20, frame.len() - 1] {
+        let mut bad = frame.clone();
+        bad[i] ^= 1;
+        assert!(
+            matches!(
+                group_b.open_signal(&bad),
+                Err(CryptoError::SignalRejected(_))
+            ),
+            "byte {i}"
+        );
+    }
+    assert!(matches!(
+        group_b.open_signal(&frame[..40]),
+        Err(CryptoError::SignalRejected(_))
+    ));
+}
+
+#[test]
+fn a_member_cannot_forge_another_members_signal() {
+    let a = Peer::new(1);
+    let b = Peer::new(2);
+    let c = Peer::new(3);
+    let (mut group_a, mut group_b, mut group_c) = three_member_group(&a, &b, &c);
+    // C seals honestly, then re-seals the same bytes claiming A's leaf with the
+    // shared key. Decryption succeeds, but C's signature is not A's.
+    let frame = group_c.seal_signal(&c.signer, b"i am a").expect("seal");
+    let forged = reseal_with_leaf(&group_c, &frame, group_a.own_leaf_index());
+    assert!(matches!(
+        group_b.open_signal(&forged),
+        Err(CryptoError::SignalRejected(_))
+    ));
+    // The honest frame still opens as C's.
+    assert_eq!(
+        group_b.open_signal(&frame).expect("open").device.identity,
+        c.identity
+    );
+    // Our own frames are never accepted back.
+    let own = group_a.seal_signal(&a.signer, b"me").expect("seal");
+    assert!(matches!(
+        group_a.open_signal(&own),
+        Err(CryptoError::SignalRejected(_))
+    ));
+}
+
+#[test]
+fn signal_for_an_unknown_epoch_is_benign() {
+    let a = Peer::new(1);
+    let b = Peer::new(2);
+    let (mut group_a, mut group_b) = two_member_group(&a, &b);
+    let mut frame = group_a.seal_signal(&a.signer, b"x").expect("seal");
+    let ahead = group_b.epoch() + 5;
+    frame[..8].copy_from_slice(&ahead.to_be_bytes());
+    assert!(matches!(
+        group_b.open_signal(&frame),
+        Err(CryptoError::SignalEpochUnknown(e)) if e == ahead
+    ));
+}
+
+#[test]
+fn previous_epoch_signal_is_accepted_only_from_a_remaining_device() {
+    let a = Peer::new(1);
+    let b = Peer::new(2);
+    let c = Peer::new(3);
+    let (mut group_a, mut group_b, mut group_c) = three_member_group(&a, &b, &c);
+    // B and C seal at epoch E; then A removes C (epoch E+1) and B applies it.
+    let from_b = group_b.seal_signal(&b.signer, b"b at E").expect("seal b");
+    let from_c = group_c.seal_signal(&c.signer, b"c at E").expect("seal c");
+    let commit = group_a
+        .remove_member(&a.signer, &c.identity)
+        .expect("remove");
+    group_a.merge_pending().expect("merge");
+    group_b.process_incoming(&commit).expect("b applies");
+    assert_eq!(group_a.epoch(), group_b.epoch());
+
+    // B is still a member: its epoch-E signal lands within the grace.
+    let opened = group_a.open_signal(&from_b).expect("grace for b");
+    assert_eq!(opened.device.identity, b.identity);
+    assert_eq!(opened.epoch + 1, group_a.epoch());
+    // C has left: nothing it sealed under the old key is accepted any more.
+    assert!(matches!(
+        group_a.open_signal(&from_c),
+        Err(CryptoError::SignalRejected(_))
+    ));
+    assert!(matches!(
+        group_b.open_signal(&from_c),
+        Err(CryptoError::SignalRejected(_))
+    ));
+    // Two epochs on, the old key is gone entirely.
+    let update = group_a.self_update(&a.signer).expect("update");
+    group_a.merge_pending().expect("merge");
+    group_b.process_incoming(&update).expect("b applies");
+    assert!(matches!(
+        group_a.open_signal(&from_b),
+        Err(CryptoError::SignalEpochUnknown(_))
+    ));
+}

@@ -20,8 +20,11 @@
 //! - [`TAG_LIVE`] (`0x00`) — bytes `1..` are a live, opaque MLS frame, fed
 //!   straight to `harmony-crypto`.
 //! - [`TAG_RELAY`] (`0x01`) — bytes `1..` are a [`postcard`]-encoded [`RelayMsg`].
+//! - [`TAG_SIGNAL`] (`0x02`) — bytes `1..` are an opaque signal-lane frame
+//!   (ephemeral member state, `harmony-crypto`'s `open_signal`). Store-and-forward
+//!   NEVER buffers one: signals are meaningless once stale.
 //!
-//! [`frame_live`] / [`frame_relay`] add the tag on send; [`decode_frame`]
+//! [`frame_live`] / [`frame_relay`] / [`frame_signal`] add the tag on send; [`decode_frame`]
 //! strips and dispatches it on receive. The engine wires these around
 //! `harmony-transport`'s opaque `broadcast` / `subscribe`; this module stays
 //! network-agnostic (it never sees iroh) and so is unit-testable directly.
@@ -34,6 +37,8 @@ use thiserror::Error;
 pub const TAG_LIVE: u8 = 0x00;
 /// Discriminant byte for a [`postcard`]-encoded [`RelayMsg`] (relay control).
 pub const TAG_RELAY: u8 = 0x01;
+/// Discriminant byte for an opaque signal-lane frame (never buffered).
+pub const TAG_SIGNAL: u8 = 0x02;
 
 /// The identity of ONE run of ONE peer's relay buffer: 16 random bytes the host
 /// mints from the OS CSPRNG each time it constructs a [`crate::Relay`].
@@ -143,6 +148,8 @@ pub enum InboundFrame {
     Live(Vec<u8>),
     /// A decoded relay control message (the payload after the [`TAG_RELAY`] byte).
     Relay(RelayMsg),
+    /// An opaque signal-lane frame (the payload after the [`TAG_SIGNAL`] byte).
+    Signal(Vec<u8>),
 }
 
 /// Frame a live, opaque MLS frame for the wire: `TAG_LIVE ‖ mls_bytes`.
@@ -150,6 +157,14 @@ pub fn frame_live(mls_bytes: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(1 + mls_bytes.len());
     out.push(TAG_LIVE);
     out.extend_from_slice(mls_bytes);
+    out
+}
+
+/// Frame an opaque signal-lane frame for the wire: `TAG_SIGNAL ‖ bytes`.
+pub fn frame_signal(signal: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(1 + signal.len());
+    out.push(TAG_SIGNAL);
+    out.extend_from_slice(signal);
     out
 }
 
@@ -168,6 +183,7 @@ pub fn decode_frame(bytes: &[u8]) -> Result<InboundFrame, WireError> {
     let (tag, body) = bytes.split_first().ok_or(WireError::Empty)?;
     match *tag {
         TAG_LIVE => Ok(InboundFrame::Live(body.to_vec())),
+        TAG_SIGNAL => Ok(InboundFrame::Signal(body.to_vec())),
         TAG_RELAY => {
             let msg = postcard::from_bytes(body).map_err(|e| WireError::Codec(e.to_string()))?;
             Ok(InboundFrame::Relay(msg))
@@ -193,6 +209,16 @@ mod tests {
             InboundFrame::Live(bytes) => assert_eq!(bytes, mls),
             other => panic!("expected Live, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn signal_frame_round_trips_and_is_tagged_signal() {
+        let framed = frame_signal(b"sealed");
+        assert_eq!(framed[0], TAG_SIGNAL);
+        assert_eq!(
+            decode_frame(&framed).expect("decode"),
+            InboundFrame::Signal(b"sealed".to_vec())
+        );
     }
 
     #[test]

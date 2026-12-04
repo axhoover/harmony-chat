@@ -25,7 +25,7 @@
 //! Modules: [`mod@error`] (the boundary error + OpenMLS-error classifier),
 //! [`mod@wire`] (identity/credential helpers + the group-state snapshot codec),
 //! [`mod@group`] (the live [`ChannelGroup`] + [`PendingMember`] + inbound-frame
-//! classification).
+//! classification), [`mod@signal`] (the per-epoch signal lane for ephemeral state).
 //!
 //! [OpenMLS]: https://book.openmls.tech
 
@@ -33,12 +33,14 @@ use openmls::prelude::Ciphersuite;
 
 mod error;
 mod group;
+mod signal;
 mod wire;
 
 pub use error::CryptoError;
 pub use group::{frame_meta, ChannelGroup, FrameMeta, Incoming, PendingMember};
 pub use harmony_account::{DeviceCredential, VerifiedDevice};
 pub use openmls_basic_credential::SignatureKeyPair;
+pub use signal::{OpenedSignal, MAX_SIGNAL_BODY, SIGNAL_EXPORTER_LABEL};
 pub use wire::{device_in_key_package, signer_from_device};
 
 /// The one ciphersuite every channel uses: the post-quantum HYBRID suite
