@@ -24,12 +24,14 @@ use harmony_core_types::{Content, Message, MessageId};
 
 mod calls;
 mod emoji;
+mod incremental;
 mod reactions;
 mod revisions;
 mod unread;
 
 pub use calls::{fold_calls, CallFold, CallLine};
 pub use emoji::{emoji_named_in, filter_custom_emoji, fold_custom_emoji, ChannelEmoji, EmojiSet};
+pub use incremental::{ChannelModel, Delta};
 pub use reactions::{fold_reactions, ReactionGroup, Reactions};
 pub use revisions::{fold_revisions, last_editable, EditView, Revisions};
 pub use unread::{mentions, mentions_after, unread_after};
@@ -66,31 +68,6 @@ pub(crate) fn post_targets(
         .filter(|op| matches!(op.content, Content::Post(_)) && is_valid(op))
         .map(|op| (&op.id, (&op.author, op.content.is_editable())))
         .collect()
-}
-
-/// Every fold of one channel's ops, computed once for a render.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct ChannelModel {
-    /// Edits and deletes of posts by their authors.
-    pub revisions: Revisions,
-    /// Reactions on posts, grouped by emoji.
-    pub reactions: Reactions,
-    /// The channel's shared custom-emoji set (DEFERRED.md #90).
-    pub emoji: EmojiSet,
-    /// Call presence: who is in the call, and which ops open or close it.
-    pub calls: CallFold,
-}
-
-impl ChannelModel {
-    /// Fold `ops` (one channel's log, in ANY order) into its model.
-    pub fn build(ops: &[Message]) -> Self {
-        ChannelModel {
-            revisions: fold_revisions(ops),
-            reactions: fold_reactions(ops),
-            emoji: fold_custom_emoji(ops),
-            calls: fold_calls(ops),
-        }
-    }
 }
 
 #[cfg(test)]

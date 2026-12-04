@@ -6,9 +6,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use harmony_account::{AccountRecord, AccountState, DeviceStatus, MergeOutcome};
 use harmony_core_types::{
     validate_status_custom, AccountAnnounce, AppPayload, AvatarRef, CallEvent, ChannelId, Content,
-    DeviceId, EmojiChange, FileRef, IdentityId, Message, MessageId, Post, PresenceBeat,
-    PresenceState, ProfileRecord, Reaction, ScreenShareBeat, SendTime, Signal, StatusBeat,
-    TypingBeat, VersionBeat, MAX_MESSAGE_CONTENT_BYTES,
+    DeviceId, EmojiChange, FileRef, IdentityId, MemberState, Message, MessageId, Post,
+    PresenceState, ProfileRecord, Reaction, SendTime, Signal, TypingBeat,
+    MAX_MESSAGE_CONTENT_BYTES,
 };
 use harmony_crypto::{
     device_in_key_package, frame_meta, signer_from_device, ChannelGroup, CryptoError,
@@ -117,7 +117,7 @@ const PRESENCE_STALE_MS: u64 = 11 * 60_000;
 const RECENT_MESSAGE_MS: u64 = 5 * 60_000;
 
 /// This build's wire-protocol generation — the value advertised in every
-/// [`Engine::send_version`] beat and compared against inbound ones to detect skew
+/// [`MemberState`] beat and compared against inbound ones to detect skew
 /// (Compat-M3, DEFERRED.md #93). A peer that advertises a version GREATER than this
 /// is on a newer wire we may not fully understand, so we surface a flip-only
 /// [`EngineEvent::PeerVersionAhead`] and the UI prompts the user to update.
@@ -131,11 +131,13 @@ const RECENT_MESSAGE_MS: u64 = 5 * 60_000;
 /// channel are derived by the receiver instead of carried on the wire. 11 moved the
 /// ephemeral beats (presence, version, status, screen share, typing) off the MLS
 /// application ratchet onto the signal lane (`TAG_SIGNAL`). 12 replaced the text, file,
-/// mention and reply content kinds with one `Post` and renumbered the registry.
-pub const PROTOCOL_VERSION: u32 = 12;
+/// mention and reply content kinds with one `Post` and renumbered the registry. 13
+/// merged the presence, version, status and screen-share beats into one `MemberState`
+/// signal (kind 5; kinds 0 to 3 retired).
+pub const PROTOCOL_VERSION: u32 = 13;
 
 /// Bounded trust on a peer's ADVERTISED protocol version (mirrors
-/// [`EPOCH_BEHIND_LOOKAHEAD`]). A `VersionBeat` is self-asserted by the (authenticated)
+/// [`EPOCH_BEHIND_LOOKAHEAD`]). A beat's `protocol` is self-asserted by the (authenticated)
 /// sender, so a malicious member could claim `protocol = u32::MAX` and make the victim's
 /// UI show an "update to version 4294967295" banner for an impossible version. We only
 /// treat a peer as AHEAD when their version is within this many generations of ours —
@@ -512,26 +514,30 @@ pub struct Engine<S> {
     avatar_owners: HashMap<[u8; 32], IdentityId>,
     /// Per-channel, per-member presence (last heartbeat). In-memory only and
     /// ephemeral: a restart starts empty and re-learns presence from live beats.
-    /// Never persisted, never buffered for catch-up (see [`PresenceBeat`]).
+    /// Never persisted, never buffered for catch-up (see [`MemberState`]).
     presence: HashMap<ChannelId, HashMap<IdentityId, MemberPresence>>,
-    /// Per-channel, per-member MANUAL status (last [`StatusBeat`]): the presentation
+    /// Per-channel, per-member MANUAL status (from [`MemberState`] beats): the presentation
     /// overlay (Active/Away/Dnd + custom). In-memory only and ephemeral, exactly like
     /// [`Self::presence`]: never persisted, logged, or relay-observed. Reorder-guarded
     /// by the beat's `sent_ms`; drives the FLIP-ONLY [`EngineEvent::StatusChanged`].
     status: HashMap<ChannelId, HashMap<IdentityId, MemberStatus>>,
     /// Per-channel, per-member last-applied screen-share state (from
-    /// [`ScreenShareBeat`]s, ours included): `(sharing, sent_ms)`. In-memory only and
+    /// [`MemberState`] beats, ours included): `(sharing, sent_ms)`. In-memory only and
     /// ephemeral, exactly like [`Self::status`]: never persisted, logged, or
     /// relay-observed. Reorder-guarded by `sent_ms`; drives
     /// [`EngineEvent::ScreenShareChanged`] (DEFERRED.md #85a).
     screen_share: HashMap<ChannelId, HashMap<IdentityId, (bool, u64)>>,
     /// Per-channel, per-member last-advertised wire-protocol version (from inbound
-    /// [`VersionBeat`]s; Compat-M3, DEFERRED.md #93). The recorded value derives the
+    /// [`MemberState`] beats; Compat-M3, DEFERRED.md #93). The recorded value derives the
     /// "is this peer AHEAD of us?" boolean, so [`EngineEvent::PeerVersionAhead`] stays
     /// FLIP-ONLY (a repeat beat at the same version re-emits nothing). In-memory only
     /// and ephemeral, exactly like [`Self::presence`]: never persisted, logged, or
     /// relay-observed.
     peer_protocols: HashMap<ChannelId, HashMap<IdentityId, u32>>,
+    /// Our OWN manual availability and custom message, carried on every
+    /// [`MemberState`] beat we send (set by [`Engine::set_status`]; one value for all
+    /// channels). Ephemeral: a restart starts at `Active` until the host sets it again.
+    local_status: (PresenceState, String),
     /// `now_ms` of the last auto-deletion sweep, so [`Engine::tick`] throttles it
     /// to [`EXPIRY_SWEEP_INTERVAL_MS`] rather than scanning the log every tick.
     last_expiry_sweep_ms: u64,
@@ -711,6 +717,7 @@ impl<S: EngineStore> Engine<S> {
             status: HashMap::new(),
             screen_share: HashMap::new(),
             peer_protocols: HashMap::new(),
+            local_status: (PresenceState::Active, String::new()),
             last_expiry_sweep_ms: 0,
             pending_sends: HashMap::new(),
             witnessed_epoch: HashMap::new(),

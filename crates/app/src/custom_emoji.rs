@@ -2,9 +2,7 @@
 //! `harmony-model` (re-exported here so call sites keep one path); this module adds
 //! only what is GUI-specific: naming an uploaded image.
 
-pub(crate) use harmony_model::{
-    emoji_named_in, filter_custom_emoji, fold_custom_emoji, ChannelEmoji,
-};
+pub(crate) use harmony_model::{emoji_named_in, filter_custom_emoji, ChannelEmoji};
 
 /// A valid custom-emoji name derived from an uploaded file's name: the stem,
 /// lowercased, with every character outside `[a-z0-9_]` turned into `_`, runs of `_`

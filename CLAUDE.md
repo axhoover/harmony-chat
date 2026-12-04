@@ -313,10 +313,20 @@ that still binds new work:
   inside an existing body (e.g. a new `EmojiRef` inside `Reaction`) makes that body non-decodable
   on an older peer, so it degrades to the placeholder too.
 - **Ephemeral member state rides the SIGNAL LANE, not the MLS application ratchet (since protocol v11).**
-  Presence, version, status, screen-share and typing beats are `core_types::Signal`s, encoded as
-  `[SIGNAL_VERSION=1] ‖ postcard(AppEnvelope { kind, body })` with their own append-only registry
-  (`codec::signal_kinds`: `PRESENCE`=0 / `VERSION`=1 / `STATUS`=2 / `SCREEN_SHARE`=3 / `TYPING`=4;
-  an unknown kind is skipped quietly) and sealed by `crypto::ChannelGroup::seal_signal`
+  Since protocol v13 there are TWO signals: `Signal::State(MemberState { online, availability,
+  custom, sharing_screen, protocol, sent_ms })`, a member's WHOLE ephemeral state in one beat
+  (presence, manual status, screen share and protocol version), and `Signal::Typing(TypingBeat)`.
+  They are encoded as `[SIGNAL_VERSION=1] ‖ postcard(AppEnvelope { kind, body })` with their own
+  append-only registry (`codec::signal_kinds`: `TYPING`=4 / `STATE`=5; 0 to 3 were the separate
+  presence/version/status/screen-share beats, RETIRED, never reused; an unknown kind is skipped
+  quietly). `MemberState` is FROZEN so every later build can still read `protocol`: new member-state
+  information rides a NEW signal kind, never a new field. The beat is sent on every heartbeat
+  (`Engine::send_member_state`, from the runner's `beat_channel`: periodic sweep, (re)connect,
+  reply handshake), at once on a change (`Engine::set_status` + a beat; `Engine::send_screen_share`),
+  and with `online = false` as the goodbye; a receiver that missed a change converges within one
+  heartbeat. Each field keeps its own reorder guard and FLIP-ONLY event (`apply_member_state` →
+  `PresenceChanged` / `PeerVersionAhead` / `StatusChanged` / `ScreenShareChanged`); a beat with an
+  invalid `custom` is dropped whole with a `Warning`. Signals are sealed and sealed by `crypto::ChannelGroup::seal_signal`
   (`crates/crypto/src/signal.rs`): key = MLS exporter `"harmony signal v1"` per epoch,
   XChaCha20-Poly1305 with a random 192-bit nonce (no counter, no persistence), and an Ed25519
   signature by the sending leaf's key inside the ciphertext, bound to group id, epoch and leaf. The
@@ -325,17 +335,16 @@ that still binds new work:
   forge another's state), rejects our own leaf, accepts the PREVIOUS epoch only from a device that
   still has a leaf now (a removed member cannot keep talking), and returns
   `CryptoError::SignalEpochUnknown` for anything else (ignored: signals repeat). The engine then
-  checks `device_is_valid` (revocation) and applies the beat exactly as before. A beat costs one
+  checks `device_is_valid` (revocation) and applies the beat. A beat costs one
   signature + one AEAD and NO ratchet step, NO group-state write and NO fsync on either side
   (`tests/durability.rs::signals_cost_no_disk_writes`). Forward secrecy for signals is per EPOCH,
   not per message (accepted for ephemeral state; chat keeps MLS's). This is the one new
   cryptographic construction in the core plan: treat changes to it like the attestation protocol.
 - **Peers advertise a protocol VERSION and the UI warns on skew.**
-  `harmony_engine::PROTOCOL_VERSION: u32` (= 12) is this build's wire generation; **BUMP IT ON
+  `harmony_engine::PROTOCOL_VERSION: u32` (= 13) is this build's wire generation; **BUMP IT ON
   EVERY WIRE-FORMAT CHANGE** (a new envelope or signal kind, a new `content_kinds` entry, any change
-  to an existing wire struct). It is advertised in a `Signal::Version(VersionBeat {
-  protocol })` (never logged, never relay-observed), sent alongside each ONLINE
-  presence heartbeat (`Engine::send_version`, drained in `beat_channel`). On receipt the engine
+  to an existing wire struct). It is advertised as `MemberState::protocol` on every member-state
+  beat (never logged, never relay-observed). On receipt the engine
   records the sender's version per `(channel, identity)` and, when it is `> PROTOCOL_VERSION` and
   NEWLY ahead, emits a FLIP-ONLY `EngineEvent::PeerVersionAhead`; the app shows a dismissible
   "update" banner. Receiver-side only (capability negotiation stays deferred, #93/#61).
@@ -348,32 +357,33 @@ that still binds new work:
   deletes and reactions that name it, `MessageLog::targeting`). Like `expiry_index`, EVERY
   MESSAGES-removal path must clean both; `redb_store::LogTables` keeps the row and all three indexes
   in one write and is the only way the store touches them.)
-- **Presence carries a MANUAL STATE + custom message on its own signal kind (presence-status).**
+- **Presence carries a MANUAL STATE + custom message (presence-status).**
   A member's manual availability (`PresenceState::{Active,Away,Dnd}` in `core-types`) + an optional
-  capped, control-char-free `custom` message rides an ephemeral `Signal::Status(StatusBeat { state,
-  custom, sent_ms })` (signal kind `STATUS`). It is
+  capped, control-char-free `custom` message rides every `MemberState` beat (`availability`,
+  `custom`). It is
   a PRESENTATION overlay on the AUTO online/offline dot the heartbeat decides — shown only while a peer is
   ONLINE (offline/unknown wins; manual state is ignored when they are gone). DISTINCT from the signed
   `ProfileRecord.status` bio (durable self-description); status is EPHEMERAL — like presence/version it is
   NEVER logged and NEVER relay-observed, reorder-guarded by `sent_ms`, and drives a FLIP-ONLY
-  `EngineEvent::StatusChanged { channel, identity, state, custom }` (`Engine::send_status` /
-  `apply_status`, dropped on `leave_channel`). The runner holds the local choice, broadcasts on
-  `Command::SetStatus`/`RunnerHandle::set_status`, and re-advertises on (re)connect + the version-beat
-  cadence in `beat_channel`. The app persists the choice in `Settings.{status_state,status_custom}`
+  `EngineEvent::StatusChanged { channel, identity, state, custom }` (`apply_status`, dropped on
+  `leave_channel`). The ENGINE holds our local choice (`Engine::set_status`, validated); the runner
+  sets it on `Command::SetStatus`/`RunnerHandle::set_status` and beats every active channel at once
+  (`broadcast_status`); every later heartbeat repeats it. The app persists the choice in `Settings.{status_state,status_custom}`
   (serde-default), seeds it via `set_status` on start, colours the members-sidebar dot
   (`helpers::member_dot`: Active=green/Away=amber/Dnd=red, offline-wins) + shows the custom line, and on an
   online→offline transition appends a SUBTLE, once-per-transition grey "X went offline" feed line
   (`build_feed`, offline only — no "online" line).
   See DEFERRED.md #96.
-- **Screen-share start/stop rides a signal on the message plane (#85a).** The runner sends an
-  ephemeral `Signal::ScreenShare(ScreenShareBeat { sharing, sent_ms })` ONCE per transition (`Engine::send_screen_share`: on a successful start, and on
-  stop / end-call / leave while sharing) — never periodically, never logged, never relay-observed. The
-  engine applies it reorder-guarded by `sent_ms` (a strictly newer stamp wins) and emits
-  `EngineEvent::ScreenShareChanged` per ACCEPTED beat, not flip-only, so a lost "started" cannot swallow
-  the next "stopped"; our own send also carries our own event. The app drops the sender's `<video>` tile at
+- **Screen-share start/stop rides the member-state signal on the message plane (#85a).** The runner
+  calls `Engine::send_screen_share` on a successful start, and on stop / end-call / leave while
+  sharing: the engine records our share state for that channel and sends a `MemberState` beat at
+  once (`sharing_screen`); every later heartbeat repeats it. Never logged, never relay-observed. The
+  engine applies it reorder-guarded by `sent_ms` and emits `EngineEvent::ScreenShareChanged` only on
+  a CHANGE (a member never seen counts as not sharing), so a lost transition is corrected by the next
+  heartbeat; our own send also carries our own event. The app drops the sender's `<video>` tile at
   once on `false` and ignores that sender's frames for `SCREEN_STOP_GRACE_MS` (a straggler frame can land
   after the stop, since the video rides the media plane); a `true` lifts the grace. The tile still APPEARS
-  on the first frame, and the idle-timeout stays as the fallback. Bumped `PROTOCOL_VERSION` 5→6.
+  on the first frame, and the idle-timeout stays as the fallback.
 - **What a person sees is a PURE FOLD of the op log, in `harmony-model`.** Edits, deletes,
   reactions, the custom-emoji set, call lines and unread/mention counts are folded by
   `harmony_model::ChannelModel::build(ops)` and its helpers (`fold_revisions`, `fold_custom_emoji`,

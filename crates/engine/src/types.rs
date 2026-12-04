@@ -301,7 +301,7 @@ pub enum EngineEvent {
     /// A specific member's PER-MEMBER presence on `channel` changed: `online` is
     /// true when we have a fresh heartbeat from them, false when they sent a
     /// goodbye OR their last beat aged past the freshness window. Engine-emitted
-    /// from an inbound [`PresenceBeat`] (authenticated to `identity` by MLS) or the
+    /// from an inbound [`harmony_core_types::MemberState`] (signed by `identity`'s device) or the
     /// [`Engine::tick`] staleness sweep. Drives the members-sidebar dots. Distinct
     /// from [`Self::ConnectionChanged`], which is OUR OWN overlay connectivity.
     PresenceChanged {
@@ -311,8 +311,8 @@ pub enum EngineEvent {
     },
     /// A peer on `channel` advertised a wire-protocol version NEWER than ours: they
     /// run a build whose wire format this build may not fully understand (Compat-M3,
-    /// DEFERRED.md #93). Engine-emitted from an inbound [`harmony_core_types::VersionBeat`]
-    /// (authenticated to `identity` by MLS). FLIP-ONLY, like [`Self::PresenceChanged`]
+    /// DEFERRED.md #93). Engine-emitted from an inbound [`harmony_core_types::MemberState`]
+    /// (signed by `identity`'s device). FLIP-ONLY, like [`Self::PresenceChanged`]
     /// /[`Self::SpeakingChanged`]: pushed only when `identity` is NEWLY detected ahead,
     /// never per beat. Drives a non-blocking "a peer is on a newer version — update"
     /// banner. A LOCAL signal — never propagated. `peer_protocol` is the version they
@@ -324,8 +324,8 @@ pub enum EngineEvent {
     },
     /// A member's manual PRESENCE STATUS on `channel` changed: their chosen
     /// [`PresenceState`] and/or `custom` free-text message. Engine-emitted from an
-    /// inbound [`harmony_core_types::StatusBeat`] (authenticated to `identity` by
-    /// MLS). FLIP-ONLY, like [`Self::PresenceChanged`]: pushed only when the recorded
+    /// inbound [`harmony_core_types::MemberState`] (signed by `identity`'s
+    /// device). FLIP-ONLY, like [`Self::PresenceChanged`]: pushed only when the recorded
     /// `(state, custom)` actually changes (reorder-guarded by the beat's `sent_ms`),
     /// never per beat. A PRESENTATION overlay shown only while the member is online;
     /// distinct from the profile bio. The app colours the member's dot by `state`
@@ -347,11 +347,12 @@ pub enum EngineEvent {
         identity: IdentityId,
     },
     /// A member STARTED (`sharing = true`) or STOPPED (`sharing = false`) sharing
-    /// their screen on `channel` (DEFERRED.md #85a). Engine-emitted from an accepted
-    /// [`harmony_core_types::ScreenShareBeat`] (authenticated to `identity` by MLS),
-    /// and for OUR OWN transitions from [`crate::Engine::send_screen_share`]. Beats
-    /// are sent once per transition, so this is pushed once per accepted beat (a
-    /// late older-stamped beat is dropped). The app drops the member's `<video>` tile
+    /// their screen on `channel` (DEFERRED.md #85a). Engine-emitted when an inbound
+    /// [`harmony_core_types::MemberState`] (signed by `identity`'s device) CHANGES the
+    /// recorded share state, and for OUR OWN transitions from
+    /// [`crate::Engine::send_screen_share`]. FLIP-ONLY: every heartbeat repeats the
+    /// state, so this fires once per change, and a lost transition is corrected by the
+    /// next heartbeat (a late older-stamped beat is dropped). The app drops the member's `<video>` tile
     /// at once on `false`; the video itself still rides the media plane. Ephemeral —
     /// never logged or relayed.
     ScreenShareChanged {

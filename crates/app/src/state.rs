@@ -180,6 +180,12 @@ pub(crate) struct Ui {
     pub(crate) selected: Signal<Option<ChannelId>>,
     pub(crate) channels: Signal<Vec<ChannelId>>,
     pub(crate) messages: Signal<HashMap<ChannelId, Vec<Message>>>,
+    /// Per-channel folded view of `messages` (edits, deletes, reactions, the custom-emoji
+    /// set, call lines), kept current ONE op at a time so a render never re-folds the
+    /// whole history. Changed only together with `messages`, through
+    /// `set_channel_history` / `add_channel_message` / `remove_channel_message` /
+    /// `drop_channel_messages`.
+    pub(crate) models: Signal<HashMap<ChannelId, harmony_model::ChannelModel>>,
     pub(crate) epochs: Signal<HashMap<ChannelId, u64>>,
     /// Known peer profiles, keyed by identity. Drives author name/colour in the
     /// feed; a missing entry falls back to the deterministic identity-derived look.

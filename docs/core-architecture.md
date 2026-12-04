@@ -213,6 +213,21 @@ of `build_feed` (grouping, reply previews). The app keeps the visual half.
 posts plus every op that targets a post in that window, using a store index
 (§6, `targets`). Scrolling up asks for the previous window.
 
+*As built (D3):* the model is per channel: `ChannelModel::{build, apply, erase}` over
+`Message`s, with `apply` idempotent per id and both returning `Delta`s (`PostInserted`,
+`PostChanged`, `PostRemoved`, `EmojiSetChanged`, `CallsChanged`). It keeps a small index of
+the channel's ops by what they fold onto (per target post: its edits, deletes and
+reactions, each keyed by `OrderKey`; plus the emoji and call ops) and recomputes only the
+touched target. The batch folds stay as the reference, and
+`incremental_apply_and_erase_match_the_batch_folds_in_any_order` checks the two agree over
+random orders of applies, erases and re-applies. The app keeps one model per channel next
+to its message list (`helpers::{set_channel_history, add_channel_message,
+remove_channel_message}` change both together) and `build_feed` reads it, so a render no
+longer folds the whole channel: at 10,000 messages one render went from 3.7 ms to 0.8 ms
+in release (`inbound_message_cost_probe`). Not done yet: member signal state, unread and
+the `Delta` forwarding stay in the app, and lazy windows wait until channels outgrow
+memory (the app still holds each channel's whole log).
+
 ---
 
 ## 5. Signal lane: ephemeral state without the MLS ratchet
@@ -255,6 +270,14 @@ pub struct MemberState {
 
 One `MemberState` beat replaces up to four separate MLS messages. It is sent on change
 and on the existing heartbeat cadence.
+
+*As built (D3):* `Signal::State(MemberState { online, availability, custom,
+sharing_screen, protocol, sent_ms })` and `Signal::Typing(TypingBeat { sent_ms })`, signal
+kinds 5 and 4 (0 to 3 retired). The engine holds our own status (`set_status`) and per-channel
+share state (`send_screen_share`), so `send_member_state` always sends the whole state; the
+runner's separate version and status re-advertise throttles are gone. `MemberState` is
+frozen so `protocol` stays readable by every later build: new member-state information gets
+a new signal kind. `PROTOCOL_VERSION` 13.
 
 **Cost, per beat.** Today: one MLS encrypt (sender ratchet step), one full group-state
 serialization and redb write at the sender, and one ratchet step at every receiver. After:
@@ -441,7 +464,7 @@ app-polish and identity v2 (#21) PRs so that no two threads rewrite the same fil
 | C | **Signal lane.** `k_sig` derivation, sealed frames on `TAG_SIGNAL`, all five beats (presence, version, status, screen share, typing) on the lane with their own kind registry; the beat envelope kinds deleted. Merging the beats into one `MemberState` moved to D, where the runner's beat scheduling becomes a service. `PROTOCOL_VERSION` 11. | wire break |
 | D1 | **Ops + model.** One `Post` kind for text/file/mention/reply; `content_kinds` renumbered to the §3.1 registry; a generic `send_op` replacing every `send_*`; the per-kind `Content::validate` table (engine on send, model on receive); store `id` and `targets` indexes with order-independent delete erasure; the new `harmony-model` crate with the reaction, revision, custom-emoji, call and unread folds moved out of `app`, checked by a permutation test. `PROTOCOL_VERSION` 12, store schema 2. | wire + storage break |
 | D2 | **Effects + runner services.** `EngineStep { events, effects }` with one ordered `Effect` list (§7.2); the runner loop split into service modules, each owning its state; the app event stream split into a lossless state stream and a lossy media stream (§7.3). | runner/app API change |
-| D3 | **Incremental model.** The incremental `Model` with `Delta`s and lazy windows (§4), fed by the state stream; the beats merged into one `MemberState`. | event/API change (+ wire for `MemberState`) |
+| D3 | **Incremental model.** The incremental per-channel `ChannelModel` with `Delta`s (§4), kept by the app as ops land; the beats merged into one `MemberState` (§5). Lazy windows deferred. `PROTOCOL_VERSION` 13. | app API change + wire break |
 | E | **Spaces** (§8). | wire + storage break |
 
 After E, the planned features land as op kinds: pins, threads, channel categories,

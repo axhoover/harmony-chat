@@ -4,7 +4,7 @@
 
 use harmony_core_types::IdentityId;
 
-pub(crate) use harmony_model::{fold_revisions, last_editable, Revisions};
+pub(crate) use harmony_model::{last_editable, Revisions};
 
 /// The @-mentions to attach to an edited `text`: the ids from `previous` (the
 /// message's current mentions, each paired with the display name it rendered as)
