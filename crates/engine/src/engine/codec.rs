@@ -172,7 +172,9 @@ pub(super) fn decode_content(content_kind: u32, content_body: Vec<u8>) -> Conten
             text: b.text,
             mentions: b.mentions,
         }),
-        k::DELETE => decode_body::<MessageId>(&content_body).map(|target| Content::Delete { target }),
+        k::DELETE => {
+            decode_body::<MessageId>(&content_body).map(|target| Content::Delete { target })
+        }
         _ => Err(EngineError::UnsendableContent(content_kind)),
     };
     // Canonical form only: postcard ignores trailing bytes, so two different bodies
@@ -181,9 +183,7 @@ pub(super) fn decode_content(content_kind: u32, content_body: Vec<u8>) -> Conten
     // received bytes. A non-canonical body (never sent by an honest peer) stays an
     // inert placeholder.
     match decoded {
-        Ok(content)
-            if encode_content(&content).is_ok_and(|(_, canon)| canon == content_body) =>
-        {
+        Ok(content) if encode_content(&content).is_ok_and(|(_, canon)| canon == content_body) => {
             content
         }
         _ => Content::Unknown {
@@ -542,7 +542,10 @@ mod payload_codec_tests {
                     sent_ms: 12_345,
                 }),
             ),
-            (KIND_VERSION, AppPayload::Version(VersionBeat { protocol: 7 })),
+            (
+                KIND_VERSION,
+                AppPayload::Version(VersionBeat { protocol: 7 }),
+            ),
             (
                 KIND_STATUS,
                 AppPayload::Status(StatusBeat {
@@ -611,8 +614,8 @@ mod payload_codec_tests {
     fn detects_account_frames() {
         let account = encode_envelope(KIND_ACCOUNT, vec![0xff]).expect("env");
         assert!(is_account_frame(&account));
-        let chat = encode_payload(&AppPayload::Chat(message(Content::Text("x".into()))))
-            .expect("encode");
+        let chat =
+            encode_payload(&AppPayload::Chat(message(Content::Text("x".into())))).expect("encode");
         assert!(!is_account_frame(&chat));
         assert!(!is_account_frame(&[]));
     }

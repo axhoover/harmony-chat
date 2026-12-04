@@ -473,8 +473,7 @@ impl<S: EngineStore> Engine<S> {
                 // device's own record cannot un-revoke it (the merge is a 2P-set)
                 // and may carry statements we still lack.
                 if !self.device_is_valid(&sender, &sender_device) {
-                    let is_account =
-                        is_account_frame(&plaintext);
+                    let is_account = is_account_frame(&plaintext);
                     if !is_account {
                         step.events.push(EngineEvent::Dropped {
                             channel: channel.clone(),

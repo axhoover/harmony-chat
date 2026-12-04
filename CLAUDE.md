@@ -29,8 +29,7 @@ Message plane:
                   channel model (e.g. to Signal Sender Keys).
 - `ordering`    — Lamport clock & causal order. Pure, deterministic, well-tested.
 - `store`       — durable, ordered message log + persisted MLS state (redb). Auto-delete uses a
-                  secondary `expiry_index` (range-scanned by the sweep, not a full MESSAGES scan;
-                  one-time marker-gated backfill for old DBs) — ANY new MESSAGES-removal path MUST
+                  secondary `expiry_index` (range-scanned by the sweep, not a full MESSAGES scan) — ANY new MESSAGES-removal path MUST
                   also clean that message's index entry (see DEFERRED.md #33). Writes are
                   individually durable EXCEPT inside a `WriteBatch` (begin/end): the engine wraps
                   each hot entry point (`send_*`, `handle_inbound`, `apply_catch_up`, `tick`, `resend`) in one, so a
@@ -268,77 +267,46 @@ that still binds new work:
 - **Keep the crate boundaries above** — especially the two-plane separation and the
   one-way `media-keys` bridge (no OpenMLS type into `media-sframe`; no SFrame label
   into `crypto`).
-- **`Content` variant indices are FROZEN** — each postcard discriminant is part of the
-  content-addressed `MessageId` and of stored rows, so APPEND new variants only, never
-  reorder/renumber (`Text`=0 / `File`=1 / `Call`=2 / `Mention`=3 / `Reaction`=4 /
-  `Unknown`=5 / `Reply`=6 / `Emoji`=7 / `Edit`=8 / `Delete`=9). The messaging-UX milestones extend `Content` this way
-  (structured @-mentions shipped via `Content::Mention { text, mentions: Vec<IdentityId> }`,
-  captured exactly at compose time; the receive path is unchanged because it rides
-  `AppPayload::Chat(Message)` like any chat — see DEFERRED.md for the trailing-token /
-  rename-desync / no-inbox limits). `Content::Reply { reply_to, text, mentions }` (=6) is
-  the FIRST production use of the Compat-M2 framed path: as a NEW top-level variant it
-  rides `KIND_CHAT_EXT` (`CONTENT_KIND_REPLY`), NOT legacy `KIND_CHAT`, so a pre-Reply peer
-  renders it as the `Content::Unknown` "unsupported message" placeholder instead of
-  dropping it (see the framed-path bullet below).
-- **The app-frame wire codec is a versioned, kind-tagged, length-delimited ENVELOPE
-  (Compat-M1; cross-version contract).** The post-decrypt app-frame plaintext is
-  `[APP_PAYLOAD_V2] ‖ postcard(AppEnvelope{ kind: u32, body: Vec<u8> })`, where `body` is
-  the postcard of the INNER type for a `kind` in an APPEND-ONLY wire-kind registry
-  (`KIND_CHAT`=0 / `KIND_PROFILE`=1 / `KIND_PRESENCE`=2). Wire KINDS are APPEND-ONLY exactly
-  like the frozen `Content` indices — never reorder/renumber; **new wire info rides a NEW
-  skippable kind, NEVER a positional field on an existing wire struct.** An OLDER peer that
-  meets a top-level kind it doesn't know SKIPS it gracefully (`decode_payload` → `Ok(None)`;
-  `process_live` emits one `Warning`, the receive ratchet still advances) instead of dropping
-  the frame; a V2 peer also still READS the legacy flat `[APP_PAYLOAD_V1] ‖ postcard(AppPayload)`
-  form (we EMIT only V2). The leading VERSION byte is the HARD boundary (an unparseable future
-  byte is a typed drop); KINDS are the soft, skippable axis within V2. **Compat contract:**
-  Tier-0 core (chat/profile/presence) MUST always interop; Tier-1 additive kinds MAY
-  degrade-skip on older peers but must never break Tier-0; Tier-2 breaking = coordinated
-  version bump. `MessageId` is UNCHANGED — still blake3 over `postcard(Content)` (the envelope
-  is a TRANSPORT concern, the id a CONTENT concern). This is ENGINE-ONLY
-  (`crates/engine/src/engine.rs`); `relay` forwards opaque ciphertext and `store` logs typed
-  `Message`s, so neither decodes this envelope. Compat-M3 (version-skew warning) is deferred —
-  see DEFERRED.md #93.
-- **A NEW top-level `Content` variant MUST ride the FRAMED `KIND_CHAT_EXT`=3 path so older
-  peers render a placeholder, NOT drop (Compat-M2; DUAL-PATH).** The CURRENT content set
-  (`Text`/`File`/`Call`/`Mention`/`Reaction`) keeps riding the LEGACY `KIND_CHAT`=0 body =
-  `postcard(Message)` — UNCHANGED, so M1↔M2 chat has ZERO regression (reframing all chat would
-  break Tier-0 text interop, violating the compat contract). A FUTURE `Content` variant instead
-  sends on `KIND_CHAT_EXT`=3, whose body is a length-delimited `WireMessage { id, channel,
-  author, time, lifetime_ms, content_kind: u32, content_body: Vec<u8> }`: the STABLE header
-  decodes even when the content does not, and the postcard `Vec<u8>` prefix lets an older peer
-  walk PAST a `content_kind` it doesn't know and rebuild the message as
-  `Content::Unknown { kind, raw }` (index 5) — a visible "unsupported message" placeholder
-  instead of a silent loss. `Content::Unknown` is LOCAL/DECODE-ONLY: `encode_payload` refuses to
-  wire-send it (`EngineError::UnsendableContent`); it is storable so the placeholder persists in
-  order. `MessageId` is UNCHANGED — the header carries the real id and the receive path NEVER
-  recomputes it, so author==MLS-sender binding and content-addressing still hold. The
-  append-only FRAMED-content registry (`decode_framed_content`) was EMPTY through M2; the
-  **reply-to-message** feature is its FIRST entry — `CONTENT_KIND_REPLY`=0 carries
-  `Content::Reply { reply_to, text, mentions }` (=6), routed there by `encode_chat_body` and
-  decoded back by `decode_framed_content` (an undecodable/unknown framed kind still folds to
-  `Content::Unknown`). A future variant adds its own `content_kind` arm there AND routes its
-  send through the framed path, exactly as Reply does. **BOUNDARY:** framing is
-  at the TOP-LEVEL `Content` variant only — a new NESTED variant inside an EXISTING legacy
-  variant (e.g. `EmojiRef::Custom` inside `Reaction`) makes `postcard(Message)` fail
-  all-or-nothing on older peers, so that message DROPS (not placeholder). Add such a feature as a
-  NEW top-level framed variant, accept per-message drop, or bump (Tier-2). See DEFERRED.md #93.
-- **Peers advertise a protocol VERSION and the UI warns on skew (Compat-M3; the LAST #93 rung).**
-  `harmony_engine::PROTOCOL_VERSION: u32` (= 2, the V2-envelope / content-ext generation) is this
-  build's wire generation; **BUMP IT ON EVERY WIRE-FORMAT CHANGE** (a new `AppEnvelope` kind, a new
-  framed `content_kind`, any change to an existing wire struct). It is advertised in an ephemeral
-  `AppPayload::Version(VersionBeat { protocol })` that rides its OWN append-only SKIPPABLE kind
-  `KIND_VERSION`=4 — so a pre-M3 peer SKIPS it via M1's unknown-kind path (`Ok(None)`), never breaking
-  Tier-0. It is NOT a field on `PresenceBeat` (that would break cross-version presence decode, the very
-  bug #93 fixes). Like presence the beat is ephemeral: NEVER logged, NEVER relay-observed; the runner
-  sends it alongside each ONLINE presence heartbeat (`Engine::send_version`, drained in `beat_channel`).
-  On receipt the engine records the sender's version per `(channel, identity)` and, when it is
-  `> PROTOCOL_VERSION` and NEWLY ahead, emits a FLIP-ONLY `EngineEvent::PeerVersionAhead { channel,
-  identity, peer_protocol }` (never per beat, like `PresenceChanged`/`SpeakingChanged`); the app shows a
-  non-blocking, dismissible "a peer is on a newer version — update" banner. RECEIVER-SIDE ONLY (no
-  sender-side down-conversion — that + capability negotiation stay deferred, #93/#61). `MessageId`
-  UNCHANGED. No warning fires today (every peer is the same version); it lights up once a future change
-  bumps `PROTOCOL_VERSION` in a mixed deployment. See DEFERRED.md #93.
+- **The app-frame wire is ONE versioned, kind-tagged envelope (frame version 3, protocol v10).**
+  The post-decrypt plaintext is `[FRAME_VERSION=3] ‖ postcard(AppEnvelope { kind: u32, body })`
+  (`crates/engine/src/engine/codec.rs`, the ONLY app-frame decoder; `relay` forwards opaque
+  ciphertext and `store` logs typed `Message`s). Envelope kinds are an APPEND-ONLY registry
+  (`KIND_CHAT`=0 / `KIND_PROFILE`=1 / `KIND_ACCOUNT`=2 / `KIND_PRESENCE`=3 / `KIND_VERSION`=4 /
+  `KIND_STATUS`=5 / `KIND_SCREEN_SHARE`=6 / `KIND_TYPING`=7): never reorder or renumber, and new
+  wire info rides a NEW kind, NEVER a positional field on an existing wire struct. A kind this build
+  does not know is SKIPPED (`decode_payload` → `Ok(None)`, one `Warning`, the ratchet still
+  advances). The version byte is the hard boundary: any other value is a typed error, and no older
+  frame form is read (refresh rule: no deployed peers).
+- **Every logged message rides `KIND_CHAT` as `WireMessage { time, lifetime_ms, content_kind,
+  content_body }`, and the RECEIVER derives its id, author and channel.** `content_kind` is from
+  the append-only `codec::content_kinds` registry (`TEXT`=0 / `FILE`=1 / `CALL`=2 / `MENTION`=3 /
+  `REACTION`=4 / `REPLY`=5 / `EMOJI`=6 / `EDIT`=7 / `DELETE`=8); a new `Content` variant takes
+  the next number and adds an arm to `encode_content` + `decode_content`. The `Content` enum's own
+  order is a STORAGE detail (behind the store's schema version), not a wire contract. The author is
+  the MLS-authenticated sender's account, the channel is the group the frame arrived on, and
+  `MessageId = BLAKE3("harmony-message-id:v2" ‖ author ‖ len‖channel ‖ logical ‖ content_kind ‖
+  len‖content_body)` over the WIRE bytes (`message_id_raw`), so author binding, channel binding
+  and content addressing hold BY CONSTRUCTION (nothing to check, nothing to forge). An unknown
+  `content_kind`, or a body that does not decode CANONICALLY (re-encode must equal the bytes),
+  becomes `Content::Unknown { kind, raw }`: a visible "unsupported message" placeholder that is
+  stored, forwarded, and hashes to the sender's id. `Content::Unknown` is DECODE-ONLY:
+  `encode_payload` refuses to send it (`EngineError::UnsendableContent`). A new NESTED variant
+  inside an existing body (e.g. a new `EmojiRef` inside `Reaction`) makes that body non-decodable
+  on an older peer, so it degrades to the placeholder too.
+- **Peers advertise a protocol VERSION and the UI warns on skew.**
+  `harmony_engine::PROTOCOL_VERSION: u32` (= 10) is this build's wire generation; **BUMP IT ON
+  EVERY WIRE-FORMAT CHANGE** (a new envelope kind, a new `content_kinds` entry, any change to an
+  existing wire struct). It is advertised in an ephemeral `AppPayload::Version(VersionBeat {
+  protocol })` on `KIND_VERSION` (never logged, never relay-observed), sent alongside each ONLINE
+  presence heartbeat (`Engine::send_version`, drained in `beat_channel`). On receipt the engine
+  records the sender's version per `(channel, identity)` and, when it is `> PROTOCOL_VERSION` and
+  NEWLY ahead, emits a FLIP-ONLY `EngineEvent::PeerVersionAhead`; the app shows a dismissible
+  "update" banner. Receiver-side only (capability negotiation stays deferred, #93/#61).
+- **The store refuses a database from another schema (`store::SCHEMA_VERSION`).** `RedbStore::open`
+  stamps a new database with `SCHEMA_VERSION` in the `meta` table and refuses any other version,
+  or an unversioned database that holds data, with `StoreError::SchemaMismatch`. There are NO
+  migrations or backfills: **BUMP `SCHEMA_VERSION` on any change to a stored layout**, including
+  any change to `Message`/`Content` (stored as postcard).
 - **Presence carries a MANUAL STATE + custom message on a NEW SKIPPABLE kind (presence-status).**
   A member's manual availability (`PresenceState::{Active,Away,Dnd}` in `core-types`) + an optional
   capped, control-char-free `custom` message rides an ephemeral `AppPayload::Status(StatusBeat { state,
@@ -380,8 +348,7 @@ that still binds new work:
   toggle, picker) is APP-SIDE. `EmojiRef` is the ABSTRACTION reactions key off (not a raw
   `String`): an append-only enum, `Unicode(String)`=0 / `Custom { name, image: FileRef }`=1.
 - **Custom emoji are a channel-SHARED set, folded APP-SIDE (#90).** Any member adds one with a logged
-  `Content::Emoji(EmojiChange { name, image: FileRef, op })` (=7) on the FRAMED path
-  (`CONTENT_KIND_EMOJI`=1), sent with NO lifetime; the image is a blob served by the adder and
+  `Content::Emoji(EmojiChange { name, image: FileRef, op })` (content kind `EMOJI`=6), sent with NO lifetime; the image is a blob served by the adder and
   auto-fetched by the others (`auto_fetch_files`), never inline. The app folds the ordered log
   (`custom_emoji::fold_custom_emoji`): the FIRST `Add` of a name in log order wins, and only that
   owner's `Remove` (same image) frees it. Uses are SELF-DESCRIBING: a reaction carries
@@ -391,9 +358,9 @@ that still binds new work:
   `validate_custom_emoji` (`[a-z0-9_]{2,32}`, PNG/GIF/WebP/JPEG, ≤ 256 KiB): the engine before
   sending, the runner before serving/fetching, the app before showing. Images are kept by the blob GC
   via `referenced_blob_hashes`.
-- **Edit and delete-for-everyone are logged `Content` on the FRAMED path, folded APP-SIDE.**
-  `Content::Edit { target, text, mentions }` (=8, `CONTENT_KIND_EDIT`=2) and `Content::Delete {
-  target }` (=9, `CONTENT_KIND_DELETE`=3) ride `AppPayload::Chat` like reactions, so they inherit the
+- **Edit and delete-for-everyone are logged `Content`, folded APP-SIDE.**
+  `Content::Edit { target, text, mentions }` (content kind `EDIT`=7) and `Content::Delete {
+  target }` (`DELETE`=8) ride `AppPayload::Chat` like reactions, so they inherit the
   author==MLS-sender binding, local echo and store-and-forward. `Engine::send_edit` / `send_delete`
   refuse (`EngineError::NotRevisable`) a target that is missing/expired, someone else's, or (edit) not
   text; each inherits the target's REMAINING lifetime so revised text never outlives the original. The
@@ -477,7 +444,7 @@ that still binds new work:
   { log, cert }`), verified on every leaf we trust (add, commit, Welcome) and the leaf signature key MUST
   equal the cert's device key. Messages are authored by the ACCOUNT (any of its leaves); media, SFrame
   KIDs, attestation and the transport media map are keyed per `DeviceId`. Account records (log + certs +
-  revocations) ride `KIND_ACCOUNT`=8, broadcast + relay-observed like profiles, and are cached in the
+  revocations) ride `KIND_ACCOUNT`=2, broadcast + relay-observed like profiles, and are cached in the
   engine (`AccountStore`); the cache is the RECEIVE-TIME boundary: a frame whose signing device is not
   Valid under the sender's known record is DROPPED (account records themselves are exempt so a
   revocation can arrive). Revoked leaves are removed by ONE designated member (the lowest-leaf valid

@@ -8,7 +8,8 @@
 
 use super::*;
 use harmony_core_types::{
-    AvatarMime, AvatarRef, Content, IdentityId, Message, MessageId, ProfileRecord, SendTime,
+    AvatarMime, AvatarRef, ChannelId, Content, IdentityId, Message, MessageId, ProfileRecord,
+    SendTime,
 };
 
 fn channel() -> ChannelId {
@@ -653,53 +654,12 @@ fn delete_expired_removes_only_past_deadline() {
     }
 }
 
-/// A row written before `lifetime_ms` existed (the pre-feature postcard layout)
-/// decodes transparently to a `Message` with `lifetime_ms: None`; a current-layout
-/// row round-trips exactly. Pins the migration's try-new-then-legacy order.
-#[test]
-fn decode_message_upgrades_legacy_rows() {
-    /// Mirror of the pre-`lifetime_ms` on-disk layout (field order must match).
-    #[derive(serde::Serialize)]
-    struct OldShape {
-        id: MessageId,
-        channel: ChannelId,
-        author: IdentityId,
-        time: SendTime,
-        content: Content,
-    }
-
-    let ch = channel();
-    let old = OldShape {
-        id: MessageId([7; 32]),
-        channel: ch.clone(),
-        author: IdentityId([1; 32]),
-        time: SendTime {
-            logical: 7,
-            wall_clock_ms: 1_234,
-        },
-        content: Content::Text("legacy".to_string()),
-    };
-    let legacy_bytes = postcard::to_allocvec(&old).expect("encode old");
-    let decoded = decode_message(&legacy_bytes).expect("decode legacy");
-    assert_eq!(decoded.id, MessageId([7; 32]));
-    assert_eq!(decoded.time.wall_clock_ms, 1_234);
-    assert_eq!(decoded.lifetime_ms, None);
-
-    // A current-layout row (with the field) round-trips unchanged.
-    let mut current = expiring(&ch, 9, 1_000, Some(5_000));
-    current.content = Content::Text("current".to_string());
-    let current_bytes = postcard::to_allocvec(&current).expect("encode current");
-    let back = decode_message(&current_bytes).expect("decode current");
-    assert_eq!(back.id, current.id);
-    assert_eq!(back.lifetime_ms, Some(5_000));
-}
-
 // === Auto-deletion: the redb expiry INDEX (#33) ===
 //
 // The trait behavior is identical to the full-scan (covered above on both backends);
 // these pin the redb-only secondary index: only finite-lifetime messages are indexed,
 // the range bound is exclusive at `now+1`, the index drains exactly the due set and is
-// left with no stale entries, and a one-time backfill migrates a pre-index DB.
+// left with no stale entries.
 
 /// The expiry index holds an entry iff a message has a finite lifetime; the sweep
 /// range-scans it for `expires_at <= now`, removes exactly the due rows (returning the
@@ -795,71 +755,64 @@ fn remove_and_clear_channel_keep_the_expiry_index_consistent() {
     assert_eq!(store.test_expiry_index_len().expect("len"), 0);
 }
 
-/// One-time backfill: a DB whose MESSAGES predate the index (no entries, no marker) gets
-/// its index rebuilt on the next `open`, after which the sweep works normally.
+// === Schema version gate ===
+
+/// A new database is stamped with the current schema and reopens cleanly.
 #[test]
-fn expiry_backfill_rebuilds_index_for_pre_feature_db() {
+fn new_store_is_stamped_and_reopens() {
     let ch = channel();
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("store.redb");
     {
         let mut store = RedbStore::open(&path).expect("open");
-        store
-            .append(expiring(&ch, 1, 1_000, None))
-            .expect("forever");
-        store
-            .append(expiring(&ch, 3, 1_000, Some(2_000)))
-            .expect("early"); // exp 3_000
-        store
-            .append(expiring(&ch, 4, 1_000, Some(3_000)))
-            .expect("mid"); // exp 4_000
-                            // Simulate a pre-index DB: drop the index AND the backfill marker, leaving only
-                            // the MESSAGES rows on disk.
-        store.test_strip_expiry_index(true).expect("strip");
-        assert_eq!(store.test_expiry_index_len().expect("len"), 0);
+        store.append(expiring(&ch, 1, 1_000, None)).expect("append");
     }
-    // Reopen: the one-time backfill scans MESSAGES once and rebuilds the index.
-    let mut reopened = RedbStore::open(&path).expect("reopen");
-    assert_eq!(
-        reopened.test_expiry_index_len().expect("len"),
-        2,
-        "backfill indexes exactly the two finite-lifetime messages"
-    );
-    // The rebuilt index drives the sweep correctly (and the `now+1` bound holds).
-    let removed = reopened.delete_expired(3_500).expect("sweep");
-    assert_eq!(removed, vec![(ch.clone(), MessageId([3; 32]))]);
-    let removed = reopened.delete_expired(50_000).expect("late sweep");
-    assert_eq!(removed, vec![(ch.clone(), MessageId([4; 32]))]);
-    assert_eq!(ids(&reopened.history(&ch).expect("hist")), vec![[1; 32]]);
+    let reopened = RedbStore::open(&path).expect("reopen");
+    assert_eq!(reopened.history(&ch).expect("hist").len(), 1);
 }
 
-/// The backfill marker makes the migration run EXACTLY once: with the marker present
-/// (but the index artificially emptied), a reopen must NOT re-scan/rebuild — proven by
-/// the sweep finding nothing despite an expired row existing.
+/// A database written with another schema version is refused with a typed error,
+/// never read.
 #[test]
-fn expiry_backfill_marker_prevents_rerun() {
-    let ch = channel();
+fn other_schema_version_is_refused() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("store.redb");
     {
-        let mut store = RedbStore::open(&path).expect("open");
+        let store = RedbStore::open(&path).expect("open");
         store
-            .append(expiring(&ch, 3, 1_000, Some(2_000)))
-            .expect("early");
-        // Empty the index but KEEP the marker, mimicking an already-backfilled DB.
-        store.test_strip_expiry_index(false).expect("strip");
-        assert_eq!(store.test_expiry_index_len().expect("len"), 0);
+            .test_set_schema_version(Some(SCHEMA_VERSION + 1))
+            .expect("set");
     }
-    let mut reopened = RedbStore::open(&path).expect("reopen");
-    assert_eq!(
-        reopened.test_expiry_index_len().expect("len"),
-        0,
-        "marker present -> backfill does NOT re-scan or rebuild"
-    );
-    // With an (artificially) empty index and no re-backfill, the sweep finds nothing
-    // even though an expired MESSAGES row exists — proof the marker gated the run.
-    assert!(reopened.delete_expired(50_000).expect("sweep").is_empty());
-    assert_eq!(reopened.history(&ch).expect("hist").len(), 1);
+    assert!(matches!(
+        RedbStore::open(&path),
+        Err(StoreError::SchemaMismatch { found, expected })
+            if found == SCHEMA_VERSION + 1 && expected == SCHEMA_VERSION
+    ));
+}
+
+/// A database with data but no version predates the gate and is refused; an empty
+/// one without a version is simply stamped.
+#[test]
+fn unversioned_database_is_refused_only_when_it_holds_data() {
+    let ch = channel();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let empty = dir.path().join("empty.redb");
+    {
+        let store = RedbStore::open(&empty).expect("open");
+        store.test_set_schema_version(None).expect("clear");
+    }
+    RedbStore::open(&empty).expect("an empty unversioned database is stamped");
+
+    let old = dir.path().join("old.redb");
+    {
+        let mut store = RedbStore::open(&old).expect("open");
+        store.append(expiring(&ch, 1, 1_000, None)).expect("append");
+        store.test_set_schema_version(None).expect("clear");
+    }
+    assert!(matches!(
+        RedbStore::open(&old),
+        Err(StoreError::SchemaMismatch { found: 0, .. })
+    ));
 }
 
 // === get: one message by id ===

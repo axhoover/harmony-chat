@@ -82,7 +82,6 @@ pub enum Content {
     /// the author selected from the composer autocomplete (captured at compose time,
     /// exactly like [`Content::Mention`]). The display quotes the target above the body
     /// (clickable to JUMP to it) and shows `‹message deleted›` when the target is gone.
-
     Reply {
         reply_to: MessageId,
         text: String,
