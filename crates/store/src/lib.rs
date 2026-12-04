@@ -16,8 +16,7 @@
 //! serialized with [`postcard`]. The traits live in [`mod@traits`]; the two
 //! implementations in [`mod@redb_store`] (durable) and [`mod@memory`] (test fake).
 
-use harmony_core_types::{ChannelId, Content, IdentityId, Message, MessageId, SendTime};
-use serde::Deserialize;
+use harmony_core_types::Message;
 
 mod error;
 mod memory;
@@ -26,7 +25,7 @@ mod traits;
 
 pub use error::StoreError;
 pub use memory::MemoryStore;
-pub use redb_store::RedbStore;
+pub use redb_store::{RedbStore, SCHEMA_VERSION};
 pub use traits::*;
 
 // === Ordering key ===
@@ -100,44 +99,9 @@ pub(crate) fn media_counter_key(channel: &str, epoch: u64, kid: u64) -> Vec<u8> 
     key
 }
 
-// === Stored-message decode + legacy migration ===
-//
-// `Message` gained a trailing `lifetime_ms` field. Postcard is a sequential,
-// non-self-describing format, so a row written before the field lacks it and a
-// straight `Message` decode hits EOF. We try the CURRENT layout first (which
-// consumes the trailing field for new rows) and fall back to the PRE-LIFETIME
-// layout (`LegacyMessage`), defaulting `lifetime_ms` to `None` (keep forever).
-// The order is what makes this unambiguous; never the reverse.
-
-/// The pre-`lifetime_ms` shape of [`Message`], for decoding rows written before
-/// the auto-delete feature. Field order MUST match the old struct exactly.
-#[derive(Deserialize)]
-struct LegacyMessage {
-    id: MessageId,
-    channel: ChannelId,
-    author: IdentityId,
-    time: SendTime,
-    content: Content,
-}
-
-/// Decode a stored message value, transparently upgrading a pre-`lifetime_ms` row
-/// to a `Message` with `lifetime_ms: None`. Current-layout rows decode directly.
+/// Decode a stored message value. A row that does not decode is a typed error.
 pub(crate) fn decode_message(bytes: &[u8]) -> Result<Message, StoreError> {
-    match postcard::from_bytes::<Message>(bytes) {
-        Ok(message) => Ok(message),
-        Err(_) => {
-            let legacy: LegacyMessage =
-                postcard::from_bytes(bytes).map_err(error::serialization)?;
-            Ok(Message {
-                id: legacy.id,
-                channel: legacy.channel,
-                author: legacy.author,
-                time: legacy.time,
-                content: legacy.content,
-                lifetime_ms: None,
-            })
-        }
-    }
+    postcard::from_bytes::<Message>(bytes).map_err(error::serialization)
 }
 
 #[cfg(test)]

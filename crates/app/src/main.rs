@@ -3262,8 +3262,8 @@ enum LineBody {
         mentions: Vec<render::markdown::MentionTarget>,
     },
     /// A message whose CONTENT this build does not understand (a
-    /// [`Content::Unknown`] placeholder from the cross-version framed path — Compat-M2,
-    /// DEFERRED.md #93). Rendered as a muted "unsupported message — update" line,
+    /// [`Content::Unknown`] placeholder for a content kind from a newer build).
+    /// Rendered as a muted "unsupported message — update" line,
     /// still attributed to its author so you see WHO sent it and know to update.
     Unsupported,
 }

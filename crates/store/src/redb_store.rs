@@ -34,13 +34,16 @@ const PENDING_COMMITS: TableDefinition<&str, &[u8]> = TableDefinition::new("pend
 /// bounded range scan over `expires_at <= now` instead of a full MESSAGES scan. Only
 /// messages with a finite lifetime are indexed; keep-forever messages never appear.
 const EXPIRY_INDEX: TableDefinition<&[u8], ()> = TableDefinition::new("expiry_index");
-/// Tiny single-row meta table for store-internal one-time migration markers. Key is a
-/// sentinel string; value is an opaque `1`. Kept distinct from the per-channel tables
-/// so a marker key can never collide with a channel name.
+/// Store-internal metadata, keyed by a sentinel string. Kept distinct from the
+/// per-channel tables so a key can never collide with a channel name.
 const META: TableDefinition<&str, u64> = TableDefinition::new("meta");
-/// Marker key (in [`META`]) recording that the one-time [`EXPIRY_INDEX`] backfill has
-/// run for this DB. Present ⇒ never full-scan MESSAGES to rebuild the index again.
-const EXPIRY_BACKFILL_MARKER: &str = "expiry_index_backfilled";
+/// Key (in [`META`]) of the storage schema version the database was written with.
+const SCHEMA_VERSION_KEY: &str = "schema_version";
+/// The storage schema this build reads and writes. BUMP IT on any change to a
+/// stored layout (a table's key or value encoding, `postcard(Message)` included,
+/// so any change to `Message` or `Content`). There are no migrations: a database
+/// with another version is refused with [`StoreError::SchemaMismatch`].
+pub const SCHEMA_VERSION: u64 = 1;
 /// Per-channel relay catch-up cursor sets (trust-model F1). Key is the channel
 /// name; value is the cursors in saved order, each a fixed
 /// [`RELAY_MARK_RECORD_LEN`]-byte record (see [`encode_relay_marks`]). The table
@@ -144,6 +147,7 @@ impl RedbStore {
             txn.open_table(EXPIRY_INDEX).map_err(backend)?;
             txn.open_table(META).map_err(backend)?;
         }
+        check_schema(&txn)?;
         txn.commit().map_err(backend)?;
         let store = Self {
             db,
@@ -152,7 +156,6 @@ impl RedbStore {
             durable_commits: Arc::new(AtomicU64::new(0)),
             group_state_writes: Arc::new(AtomicU64::new(0)),
         };
-        store.backfill_expiry_index()?;
         Ok(store)
     }
 
@@ -197,46 +200,45 @@ impl RedbStore {
     pub fn group_state_write_counter(&self) -> Arc<AtomicU64> {
         Arc::clone(&self.group_state_writes)
     }
+}
 
-    /// One-time migration (#33): a DB written before [`EXPIRY_INDEX`] existed has
-    /// expiring messages that were never indexed. On first open since this feature,
-    /// full-scan MESSAGES once, index every message with a finite lifetime, and set
-    /// [`EXPIRY_BACKFILL_MARKER`] — all in ONE txn so a crash mid-backfill leaves the
-    /// marker unset and the migration retries cleanly. Once the marker is present this
-    /// is a single cheap `meta` lookup that does no MESSAGES scan, ever again.
-    fn backfill_expiry_index(&self) -> Result<(), StoreError> {
-        let txn = self.db.begin_write().map_err(backend)?;
-        let mut did_backfill = false;
-        {
-            let mut meta = txn.open_table(META).map_err(backend)?;
-            if meta.get(EXPIRY_BACKFILL_MARKER).map_err(backend)?.is_none() {
-                let messages = txn.open_table(MESSAGES).map_err(backend)?;
-                let mut index = txn.open_table(EXPIRY_INDEX).map_err(backend)?;
-                // Collect the index keys first (the iterator borrows MESSAGES
-                // immutably), then insert.
-                let mut to_index: Vec<Vec<u8>> = Vec::new();
-                for entry in messages.iter().map_err(backend)? {
-                    let (key, value) = entry.map_err(backend)?;
-                    let message = decode_message(value.value())?;
-                    if let Some(exp) = message.expires_at() {
-                        to_index.push(expiry_index_key(exp, key.value()));
-                    }
-                }
-                for ekey in &to_index {
-                    index.insert(ekey.as_slice(), ()).map_err(backend)?;
-                }
-                meta.insert(EXPIRY_BACKFILL_MARKER, 1u64).map_err(backend)?;
-                did_backfill = true;
+/// Check the database's schema version inside the opening transaction, stamping a
+/// brand-new database with [`SCHEMA_VERSION`]. A database with no version but with
+/// data predates the gate; it and one with another version are refused.
+fn check_schema(txn: &WriteTransaction) -> Result<(), StoreError> {
+    use redb::ReadableTableMetadata;
+    let mut meta = txn.open_table(META).map_err(backend)?;
+    let found = meta
+        .get(SCHEMA_VERSION_KEY)
+        .map_err(backend)?
+        .map(|v| v.value());
+    match found {
+        Some(SCHEMA_VERSION) => Ok(()),
+        Some(found) => Err(StoreError::SchemaMismatch {
+            found,
+            expected: SCHEMA_VERSION,
+        }),
+        None => {
+            let fresh = txn
+                .open_table(MESSAGES)
+                .map_err(backend)?
+                .is_empty()
+                .map_err(backend)?
+                && txn
+                    .open_table(GROUP_STATE)
+                    .map_err(backend)?
+                    .is_empty()
+                    .map_err(backend)?;
+            if !fresh {
+                return Err(StoreError::SchemaMismatch {
+                    found: 0,
+                    expected: SCHEMA_VERSION,
+                });
             }
+            meta.insert(SCHEMA_VERSION_KEY, SCHEMA_VERSION)
+                .map_err(backend)?;
+            Ok(())
         }
-        // Commit only when we set the marker; if it was already present nothing
-        // changed, so abort to avoid a pointless write.
-        if did_backfill {
-            txn.commit().map_err(backend)?;
-        } else {
-            txn.abort().map_err(backend)?;
-        }
-        Ok(())
     }
 }
 
@@ -779,26 +781,19 @@ impl RedbStore {
         Ok(table.len().map_err(backend)? as usize)
     }
 
-    /// Test-only: simulate a DB written before the expiry index existed by dropping
-    /// every index entry. When `clear_marker` is set, also remove the backfill marker
-    /// so the next `open` re-runs the one-time migration; when it is NOT, the marker
-    /// stays so a reopen must leave the (now-empty) index untouched.
-    pub(crate) fn test_strip_expiry_index(&self, clear_marker: bool) -> Result<(), StoreError> {
+    /// Test-only: overwrite (or, with `None`, remove) the stored schema version, to
+    /// simulate a database written by another build.
+    pub(crate) fn test_set_schema_version(&self, version: Option<u64>) -> Result<(), StoreError> {
         let txn = self.db.begin_write().map_err(backend)?;
         {
-            let mut index = txn.open_table(EXPIRY_INDEX).map_err(backend)?;
-            let keys: Vec<Vec<u8>> = index
-                .iter()
-                .map_err(backend)?
-                .map(|entry| entry.map(|(k, _)| k.value().to_vec()))
-                .collect::<Result<_, _>>()
-                .map_err(backend)?;
-            for key in keys {
-                index.remove(key.as_slice()).map_err(backend)?;
-            }
-            if clear_marker {
-                let mut meta = txn.open_table(META).map_err(backend)?;
-                meta.remove(EXPIRY_BACKFILL_MARKER).map_err(backend)?;
+            let mut meta = txn.open_table(META).map_err(backend)?;
+            match version {
+                Some(v) => {
+                    meta.insert(SCHEMA_VERSION_KEY, v).map_err(backend)?;
+                }
+                None => {
+                    meta.remove(SCHEMA_VERSION_KEY).map_err(backend)?;
+                }
             }
         }
         txn.commit().map_err(backend)?;

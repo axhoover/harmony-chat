@@ -784,8 +784,7 @@ pub(crate) enum Command {
         reply: oneshot::Sender<Result<(), RunnerError>>,
     },
     /// Send a reply: the body `text` (with optional captured @-mentions) quoting the
-    /// `reply_to` target message (a [`Content::Reply`]). Mirrors `SendMention`; rides
-    /// the FRAMED cross-version path so an older peer placeholders it (Compat-M2). The
+    /// `reply_to` target message (a [`Content::Reply`]). Mirrors `SendMention`. The
     /// `reply` oneshot is the command ack, distinct from the `reply_to` target id.
     SendReply {
         channel: ChannelId,

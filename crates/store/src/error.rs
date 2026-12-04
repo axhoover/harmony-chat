@@ -21,6 +21,11 @@ pub enum StoreError {
     /// Stored bytes are present but structurally invalid.
     #[error("corrupt data: {0}")]
     Corrupt(String),
+    /// The database was written by a build with a different storage schema. There
+    /// is no migration: the data directory must be reset (or opened by the build
+    /// that wrote it). `found` is 0 for a database from before the version gate.
+    #[error("store schema {found} is not supported (this build uses {expected}); reset the data directory")]
+    SchemaMismatch { found: u64, expected: u64 },
 }
 
 pub(crate) fn backend(e: impl core::fmt::Display) -> StoreError {

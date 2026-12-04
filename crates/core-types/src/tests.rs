@@ -343,7 +343,7 @@ fn content_line_editable_and_text_classification() {
 }
 
 /// `Content::Unknown` round-trips through postcard (the STORE path — it is the
-/// decode-only placeholder for an unsupported framed content kind, persisted in
+/// decode-only placeholder for an unsupported wire content kind, persisted in
 /// order so it survives a restart). It is NEVER wire-sent: `harmony-engine` refuses
 /// to encode it; this only pins that it serializes/deserializes for the log.
 #[test]

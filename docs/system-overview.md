@@ -251,7 +251,6 @@ Found while writing these documents. Each is a documentation bug, not a code bug
 | [README.md](../README.md) "Identity via passkey" | a platform passkey unlocks the key | unlock is password-only; `PlatformPrfEvaluator` returns `UnsupportedFactor` (`crates/identity/src/prf.rs`, DEFERRED #10) |
 | [ARCHITECTURE.md](../ARCHITECTURE.md) `runner` section and invariants | active nonce safety forces one `self_update` on restart | the default is durable counter reserve-ahead; the forced epoch advance is only the fallback (`crates/runner/src/lib.rs`, `RESERVE_BLOCK`) |
 | [ARCHITECTURE.md](../ARCHITECTURE.md) `media-screen` section | screen share is all-intra, "latest complete frame" | screen share is inter-frame with a periodic IDR and in-order delivery (M2) |
-| [CLAUDE.md](../CLAUDE.md) compat bullets | `MessageId` is BLAKE3 over `postcard(Content)` | `MessageId = H("harmony-message-id:v1" ‖ author ‖ len(channel) ‖ channel ‖ logical ‖ postcard(content))` (`crates/engine/src/engine.rs`, `message_id`) |
 | `crates/transport/src/lib.rs` module docs | "No store-and-forward, no offline buffering, no engine wiring" | the crate is wired; that note predates the relay milestone |
 
-The README and ARCHITECTURE entries are corrected alongside these documents; the CLAUDE.md and `transport` module-doc entries are left for a follow-up.
+The README and ARCHITECTURE entries are corrected alongside these documents; the `transport` module-doc entry is left for a follow-up.

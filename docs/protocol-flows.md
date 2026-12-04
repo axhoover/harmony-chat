@@ -114,14 +114,13 @@ sequenceDiagram
     E-->>R: EngineStep { outbound: TAG_LIVE ‖ ciphertext, events: local echo }
     R->>T: broadcast(topic, frame)
     T->>P: gossip delivery
-    Note over P: Engine::handle_inbound<br/>frame_meta: group id must match, epoch read from header<br/>MLS decrypt + verify signature → authenticated sender<br/>drop if message.author ≠ sender<br/>drop if message.channel ≠ arrival channel<br/>drop if wire id ≠ recomputed MessageId<br/>Lamport observe, append to log, Relay::observe
+    Note over P: Engine::handle_inbound<br/>frame_meta: group id must match, epoch read from header<br/>MLS decrypt + verify signature → authenticated sender<br/>author := sender, channel := arrival channel,<br/>id := MessageId over the received bytes<br/>Lamport observe, append to log, Relay::observe
     P-->>P: EngineEvent::Message → GUI
 ```
 
 A message longer than `MAX_MESSAGE_CONTENT_BYTES` (3072) is sent by the app as a
-`message.txt` file instead (DEFERRED #7). New top-level `Content` variants (currently only
-`Reply`) ride `KIND_CHAT_EXT` so older peers show a placeholder instead of dropping them
-(section 9).
+`message.txt` file instead (DEFERRED #7). A content kind the receiver does not know
+becomes a placeholder instead of being dropped (section 9).
 
 ## 4. Offline catch-up (store-and-forward)
 
@@ -322,31 +321,39 @@ Relay control messages are **not** encrypted or signed (`crates/relay/src/wire.r
 ### MLS application plaintext (inside a PrivateMessage)
 
 ```
-0x02 ‖ postcard(AppEnvelope { kind: u32, body: Vec<u8> })     (V2, emitted)
-0x01 ‖ postcard(AppPayload)                                    (V1, read-only)
+0x03 ‖ postcard(AppEnvelope { kind: u32, body: Vec<u8> })
 ```
+
+Any other leading byte is a typed decode error; no older form is read.
 
 | `kind` | Name | `body` | Logged / relayed |
 |---|---|---|---|
-| 0 | `KIND_CHAT` | `postcard(Message)` for `Text`, `File`, `Call`, `Mention`, `Reaction` | yes |
+| 0 | `KIND_CHAT` | `WireMessage { time, lifetime_ms, content_kind: u32, content_body: Vec<u8> }` | yes |
 | 1 | `KIND_PROFILE` | `postcard(ProfileRecord)` | cached; relayed best-effort |
-| 2 | `KIND_PRESENCE` | `postcard(PresenceBeat)` | no |
-| 3 | `KIND_CHAT_EXT` | `WireMessage { id, channel, author, time, lifetime_ms, content_kind, content_body }`; `content_kind` 0 = `Reply`, 1 = `Emoji`, 2 = `Edit`, 3 = `Delete` | yes |
+| 2 | `KIND_ACCOUNT` | `postcard(AccountAnnounce)` | cached; relayed |
+| 3 | `KIND_PRESENCE` | `postcard(PresenceBeat)` | no |
 | 4 | `KIND_VERSION` | `postcard(VersionBeat { protocol })` | no |
 | 5 | `KIND_STATUS` | `postcard(StatusBeat { state, custom, sent_ms })` | no |
 | 6 | `KIND_SCREEN_SHARE` | `postcard(ScreenShareBeat { sharing, sent_ms })` | no |
 | 7 | `KIND_TYPING` | `postcard(TypingBeat { sent_ms })` | no |
 
-An unknown `kind` is skipped with a warning.
-`PROTOCOL_VERSION` is 8.
+`content_kind` (`codec::content_kinds`): 0 `Text`, 1 `File`, 2 `Call`, 3 `Mention`,
+4 `Reaction`, 5 `Reply`, 6 `Emoji`, 7 `Edit`, 8 `Delete`. An unknown envelope `kind` is
+skipped with a warning; an unknown `content_kind`, or a body that does not decode
+canonically, becomes a stored `Content::Unknown` placeholder. `PROTOCOL_VERSION` is 10.
 
 ### Message identity
 
+The wire carries no id, author or channel. The receiver takes the author from the
+MLS-authenticated sender, the channel from the group the frame arrived on, and computes:
+
 ```
-MessageId = H("harmony-message-id:v1" ‖ author ‖ u64le(len(channel)) ‖ channel ‖ u64le(logical) ‖ postcard(content))
+MessageId = H("harmony-message-id:v2" ‖ author ‖ u64le(len(channel)) ‖ channel ‖ u64le(logical)
+              ‖ u32le(content_kind) ‖ u64le(len(content_body)) ‖ content_body)
 ```
 
-(`crates/engine/src/engine.rs`, `message_id`). Receivers recompute it and drop a mismatch.
+(`crates/engine/src/engine/codec.rs`, `message_id_raw`). The sender computes the same value
+for its local echo, so no check is needed and none can be bypassed.
 
 ### Direct channel (`harmony/direct/0`)
 
@@ -376,17 +383,13 @@ simplified format rather than extending these.
 
 | Path | Where | What it is for | Target design |
 |---|---|---|---|
-| V1 app-payload read path (`APP_PAYLOAD_V1`) | `crates/engine/src/engine.rs` | reading `0x01 ‖ postcard(AppPayload)` from pre-envelope peers | emit and accept one format only |
-| Dual chat path: `KIND_CHAT` vs framed `KIND_CHAT_EXT` | `encode_chat_body`, `decode_framed_content` | older peers render new `Content` variants as a placeholder instead of dropping them | one chat kind for all content |
-| `Content::Unknown` placeholder | `crates/core-types/src/message.rs` | the visible "unsupported message" for the dual path | removable with the dual path |
-| Frozen `Content` / wire-kind indices (append-only rule in CLAUDE.md) | `core-types`, `engine` | stored rows and old peers decode by index | may be renumbered once, at the refresh |
 | Version beat and skew banner (`KIND_VERSION`, `PROTOCOL_VERSION`, `PeerVersionAhead`) | `engine`, `runner`, `app` | warn when a peer runs a newer protocol | optional; a single version byte may suffice |
-| `LegacyMessage` decode for pre-`lifetime_ms` rows | `crates/store/src/lib.rs` | reading messages stored before auto-delete | delete |
-| One-time `expiry_index` backfill and its `META` marker | `crates/store/src/redb_store.rs` | indexing rows from databases older than the index (DEFERRED #33) | delete |
 | Deferred `ProfileRecord` signing-input migration (DEFERRED #25) | `crates/core-types/src/profile.rs` | waits for a record version bump to avoid invalidating stored signatures | can be done now |
 
-Removing a path is code work for the threads that own those features; this table only marks
-them. Several fixes in [trust-model.md §7](trust-model.md#7-recommendations) (per-channel
+The V1/V2 frame forms, the dual chat path, the legacy row decode and the expiry backfill
+were removed in the core-architecture PR B (frame version 3, store `SCHEMA_VERSION` 1).
+Removing the remaining paths is code work for the threads that own those features; this
+table only marks them. Several fixes in [trust-model.md §7](trust-model.md#7-recommendations) (per-channel
 secrets in the topic and `GroupId`, encrypted blobs) also become simpler without a
 migration story.
 

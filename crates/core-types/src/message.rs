@@ -30,6 +30,11 @@ pub struct SendTime {
 /// propagates (online + store-and-forward) without a separate plane: each peer folds
 /// the [`CallEvent`] stream to derive who is in a channel's call and to render the
 /// grey "started a call" / "Call ended" status lines.
+///
+/// The variant order is a STORAGE detail (the store logs `postcard(Message)` behind a
+/// schema version), not a wire contract: on the wire each variant is a numbered
+/// `content_kind` from `harmony-engine`'s append-only registry, and the message id
+/// hashes those wire bytes.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Content {
     Text(String),
@@ -59,17 +64,14 @@ pub enum Content {
     /// Remove removes; the last op per key wins) with NO conflict resolution. See
     /// [`Reaction`].
     Reaction(Reaction),
-    /// A placeholder for a framed content kind this build does NOT understand —
-    /// produced ONLY LOCALLY when DECODING an unsupported `KIND_CHAT_EXT` wire message
-    /// (Compat-M2 cross-version framing; DEFERRED.md #93), so a future message TYPE
-    /// renders as a visible "unsupported message" line instead of vanishing. `kind` is
-    /// the unknown framed `content_kind`; `raw` is its undecoded postcard body, kept so
-    /// the placeholder persists in causal order (it is storable like any `Content`).
+    /// A placeholder for a wire content kind this build does NOT understand (or a
+    /// body that does not decode canonically), produced ONLY LOCALLY on decode, so a
+    /// future message TYPE renders as a visible "unsupported message" line instead of
+    /// vanishing. `kind` is the wire `content_kind`; `raw` is the exact wire body, kept
+    /// so the placeholder persists in causal order and hashes to the sender's id.
     ///
-    /// NEVER constructed on the send path and NEVER written to the wire: `harmony-engine`
-    /// refuses to encode it. A peer reconstructs it from the framed wire form's stable
-    /// header (id/author/time/lifetime survive intact), so it keeps its real identity and
-    /// the author==MLS-sender binding.
+    /// NEVER constructed on the send path and NEVER written to the wire:
+    /// `harmony-engine` refuses to encode it.
     Unknown {
         kind: u32,
         raw: Vec<u8>,
@@ -80,12 +82,6 @@ pub enum Content {
     /// the author selected from the composer autocomplete (captured at compose time,
     /// exactly like [`Content::Mention`]). The display quotes the target above the body
     /// (clickable to JUMP to it) and shows `‹message deleted›` when the target is gone.
-    ///
-    /// As the FIRST top-level variant added since the Compat-M2 framed path shipped, a
-    /// Reply rides the FRAMED `KIND_CHAT_EXT` wire path (`CONTENT_KIND_REPLY`), NOT the
-    /// legacy `KIND_CHAT` — so a pre-Reply peer renders it as a [`Content::Unknown`]
-    /// placeholder instead of dropping the frame. See `harmony-engine`'s
-    /// `decode_framed_content` and DEFERRED.md #93.
     Reply {
         reply_to: MessageId,
         text: String,
@@ -93,16 +89,14 @@ pub enum Content {
     },
     /// A change to the channel's shared custom-emoji set (DEFERRED.md #90): see
     /// [`EmojiChange`]. Logged and store-and-forwarded like any chat message, folded
-    /// app-side; never shown as a feed line. A NEW top-level variant, so it rides the
-    /// FRAMED `KIND_CHAT_EXT` path (`CONTENT_KIND_EMOJI`).
+    /// app-side; never shown as a feed line.
     Emoji(EmojiChange),
     /// The author replaces the text of one of their OWN earlier messages (`target`)
     /// with `text` (+ the @-mentions captured for it). Logged and store-and-forwarded
     /// like any chat message, folded APP-SIDE: the newest edit (by the author's
     /// Lamport clock) of a target wins, and an edit only applies when its author is
     /// the target's author (author == MLS sender, so nobody can edit someone else's
-    /// message). Never shown as its own feed line. A NEW top-level variant, so it
-    /// rides the FRAMED `KIND_CHAT_EXT` path (`CONTENT_KIND_EDIT`).
+    /// message). Never shown as its own feed line.
     Edit {
         target: MessageId,
         text: String,
@@ -112,7 +106,6 @@ pub enum Content {
     /// Logged and store-and-forwarded so a peer that receives the target later still
     /// hides it; the engine also erases the target (and its edits) from the local log
     /// when the delete's author is the target's author. Never shown as a feed line.
-    /// Rides the FRAMED `KIND_CHAT_EXT` path (`CONTENT_KIND_DELETE`).
     Delete {
         target: MessageId,
     },

@@ -728,7 +728,12 @@ ephemeral skippable `KIND_TYPING` beat. See CLAUDE.md for the invariants. Limits
 ## Cross-version compatibility & in-app updates
 
 93. **Cross-version wire compatibility (mixed-version peers) — Compat-M1 + M2 + M3 DONE; the receiver-skip +
-    warn ladder is COMPLETE.** The project is built as "everyone updates together" (`Cargo.lock` committed,
+    warn ladder is COMPLETE.** **Superseded 2026-12-04 (core-architecture PR B, protocol v10):** the V1
+    flat form, the V2 dual chat path (`KIND_CHAT` + `KIND_CHAT_EXT`) and the frozen `Content` index
+    rule are gone. One frame version (3) carries every logged message as a `(content_kind,
+    content_body)` pair with receiver-derived id/author/channel; unknown kinds still skip and unknown
+    content kinds still become the placeholder. CLAUDE.md describes the current rules; the history
+    below is kept for context. The project is built as "everyone updates together" (`Cargo.lock` committed,
     no version negotiation), so two DIFFERENT app versions in one channel did NOT gracefully interoperate.
 
     **DONE (Compat-M1, 2026-06-19) — the `AppPayload` envelope layer.** The app-frame plaintext is now a
