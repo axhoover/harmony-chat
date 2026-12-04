@@ -8,7 +8,7 @@
 //! `dangerous_inner_html`.
 //!
 //! # Wire format is untouched
-//! Messages still travel as plain [`harmony_core_types::Content::Text`]. We only
+//! Messages still travel as plain post text ([`harmony_core_types::Post`]). We only
 //! reinterpret that text at view time, here.
 //!
 //! # Safety invariants enforced here (so the view layer can stay dumb)

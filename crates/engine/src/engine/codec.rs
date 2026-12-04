@@ -60,32 +60,15 @@ pub(super) struct WireMessage {
 /// Append-only registry of chat content kinds: the wire identity of each
 /// [`Content`] variant. Never reorder or renumber; a new variant takes the next
 /// number. The `Content` enum's own discriminants are a storage detail and do not
-/// reach the wire.
+/// reach the wire. (Protocol 12 renumbered the registry when `Post` replaced the
+/// separate text, file, mention and reply kinds; there were no deployed peers.)
 pub(super) mod content_kinds {
-    pub(in crate::engine) const TEXT: u32 = 0; // postcard(String)
-    pub(in crate::engine) const FILE: u32 = 1; // postcard(FileRef)
-    pub(in crate::engine) const CALL: u32 = 2; // postcard(CallEvent)
-    pub(in crate::engine) const MENTION: u32 = 3; // postcard(TextBody)
-    pub(in crate::engine) const REACTION: u32 = 4; // postcard(Reaction)
-    pub(in crate::engine) const REPLY: u32 = 5; // postcard(ReplyBody)
-    pub(in crate::engine) const EMOJI: u32 = 6; // postcard(EmojiChange)
-    pub(in crate::engine) const EDIT: u32 = 7; // postcard(EditBody)
-    pub(in crate::engine) const DELETE: u32 = 8; // postcard(MessageId)
-}
-
-/// Body of a [`Content::Mention`]: the text and the @-mentioned identities.
-#[derive(Serialize, Deserialize)]
-struct TextBody {
-    text: String,
-    mentions: Vec<IdentityId>,
-}
-
-/// Body of a [`Content::Reply`].
-#[derive(Serialize, Deserialize)]
-struct ReplyBody {
-    reply_to: MessageId,
-    text: String,
-    mentions: Vec<IdentityId>,
+    pub(in crate::engine) const POST: u32 = 0; // postcard(Post)
+    pub(in crate::engine) const EDIT: u32 = 1; // postcard(EditBody)
+    pub(in crate::engine) const DELETE: u32 = 2; // postcard(MessageId)
+    pub(in crate::engine) const REACTION: u32 = 3; // postcard(Reaction)
+    pub(in crate::engine) const EMOJI: u32 = 4; // postcard(EmojiChange)
+    pub(in crate::engine) const CALL: u32 = 5; // postcard(CallEvent)
 }
 
 /// Body of a [`Content::Edit`].
@@ -103,30 +86,7 @@ struct EditBody {
 pub(super) fn encode_content(content: &Content) -> Result<(u32, Vec<u8>), EngineError> {
     use content_kinds as k;
     Ok(match content {
-        Content::Text(text) => (k::TEXT, postcard_body(text)?),
-        Content::File(file) => (k::FILE, postcard_body(file)?),
-        Content::Call(event) => (k::CALL, postcard_body(event)?),
-        Content::Mention { text, mentions } => (
-            k::MENTION,
-            postcard_body(&TextBody {
-                text: text.clone(),
-                mentions: mentions.clone(),
-            })?,
-        ),
-        Content::Reaction(reaction) => (k::REACTION, postcard_body(reaction)?),
-        Content::Reply {
-            reply_to,
-            text,
-            mentions,
-        } => (
-            k::REPLY,
-            postcard_body(&ReplyBody {
-                reply_to: reply_to.clone(),
-                text: text.clone(),
-                mentions: mentions.clone(),
-            })?,
-        ),
-        Content::Emoji(change) => (k::EMOJI, postcard_body(change)?),
+        Content::Post(post) => (k::POST, postcard_body(post)?),
         Content::Edit {
             target,
             text,
@@ -140,6 +100,9 @@ pub(super) fn encode_content(content: &Content) -> Result<(u32, Vec<u8>), Engine
             })?,
         ),
         Content::Delete { target } => (k::DELETE, postcard_body(target)?),
+        Content::Reaction(reaction) => (k::REACTION, postcard_body(reaction)?),
+        Content::Emoji(change) => (k::EMOJI, postcard_body(change)?),
+        Content::Call(event) => (k::CALL, postcard_body(event)?),
         Content::Unknown { kind, raw } => (*kind, raw.clone()),
     })
 }
@@ -150,20 +113,7 @@ pub(super) fn encode_content(content: &Content) -> Result<(u32, Vec<u8>), Engine
 pub(super) fn decode_content(content_kind: u32, content_body: Vec<u8>) -> Content {
     use content_kinds as k;
     let decoded = match content_kind {
-        k::TEXT => decode_body::<String>(&content_body).map(Content::Text),
-        k::FILE => decode_body::<FileRef>(&content_body).map(Content::File),
-        k::CALL => decode_body::<CallEvent>(&content_body).map(Content::Call),
-        k::MENTION => decode_body::<TextBody>(&content_body).map(|b| Content::Mention {
-            text: b.text,
-            mentions: b.mentions,
-        }),
-        k::REACTION => decode_body::<Reaction>(&content_body).map(Content::Reaction),
-        k::REPLY => decode_body::<ReplyBody>(&content_body).map(|b| Content::Reply {
-            reply_to: b.reply_to,
-            text: b.text,
-            mentions: b.mentions,
-        }),
-        k::EMOJI => decode_body::<EmojiChange>(&content_body).map(Content::Emoji),
+        k::POST => decode_body::<Post>(&content_body).map(Content::Post),
         k::EDIT => decode_body::<EditBody>(&content_body).map(|b| Content::Edit {
             target: b.target,
             text: b.text,
@@ -172,6 +122,9 @@ pub(super) fn decode_content(content_kind: u32, content_body: Vec<u8>) -> Conten
         k::DELETE => {
             decode_body::<MessageId>(&content_body).map(|target| Content::Delete { target })
         }
+        k::REACTION => decode_body::<Reaction>(&content_body).map(Content::Reaction),
+        k::EMOJI => decode_body::<EmojiChange>(&content_body).map(Content::Emoji),
+        k::CALL => decode_body::<CallEvent>(&content_body).map(Content::Call),
         _ => Err(EngineError::UnsendableContent(content_kind)),
     };
     // Canonical form only: postcard ignores trailing bytes, so two different bodies
@@ -395,6 +348,7 @@ pub(super) fn decode_body<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result
 #[cfg(test)]
 mod payload_codec_tests {
     use super::*;
+    use harmony_core_types::{EmojiRef, ReactionOp};
 
     fn channel() -> ChannelId {
         ChannelId("general".to_string())
@@ -440,34 +394,31 @@ mod payload_codec_tests {
             name: "a.png".to_string(),
         };
         vec![
-            Content::Text("hi".to_string()),
-            Content::File(file.clone()),
-            Content::Call(CallEvent::Join),
-            Content::Mention {
+            Content::Post(Post {
                 text: "@bob hi".to_string(),
                 mentions: vec![IdentityId([4u8; 32])],
-            },
-            Content::Reaction(Reaction {
-                target: target.clone(),
-                emoji: EmojiRef::Unicode("👍".to_string()),
-                op: ReactionOp::Add,
-            }),
-            Content::Reply {
-                reply_to: target.clone(),
-                text: "yes".to_string(),
-                mentions: vec![],
-            },
-            Content::Emoji(EmojiChange {
-                name: "party".to_string(),
-                image: file,
-                op: ReactionOp::Add,
+                reply_to: Some(target.clone()),
+                attachments: vec![file.clone()],
             }),
             Content::Edit {
                 target: target.clone(),
                 text: "fixed".to_string(),
                 mentions: vec![],
             },
-            Content::Delete { target },
+            Content::Delete {
+                target: target.clone(),
+            },
+            Content::Reaction(Reaction {
+                target,
+                emoji: EmojiRef::Unicode("👍".to_string()),
+                op: ReactionOp::Add,
+            }),
+            Content::Emoji(EmojiChange {
+                name: "party".to_string(),
+                image: file,
+                op: ReactionOp::Add,
+            }),
+            Content::Call(CallEvent::Join),
         ]
     }
 
@@ -480,7 +431,7 @@ mod payload_codec_tests {
             let bytes = encode_payload(&AppPayload::Chat(sent.clone())).expect("encode");
             assert_eq!(bytes[0], FRAME_VERSION);
             let got = decode_chat(&bytes, &channel(), &author());
-            assert_eq!(format!("{got:?}"), format!("{sent:?}"));
+            assert_eq!(got, sent);
         }
     }
 
@@ -491,7 +442,7 @@ mod payload_codec_tests {
             .iter()
             .map(|c| encode_content(c).expect("encode").0)
             .collect();
-        assert_eq!(kinds, vec![0, 1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(kinds, vec![0, 1, 2, 3, 4, 5]);
     }
 
     /// The author and channel come from where the frame arrived, never from the
@@ -499,7 +450,7 @@ mod payload_codec_tests {
     /// different id, so a member cannot speak for another or plant rows elsewhere.
     #[test]
     fn author_and_channel_come_from_the_origin() {
-        let sent = message(Content::Text("hi".to_string()));
+        let sent = message(Content::Post(Post::text("hi")));
         let bytes = encode_payload(&AppPayload::Chat(sent.clone())).expect("encode");
         let mallory = IdentityId([8u8; 32]);
         let other = ChannelId("random".to_string());
@@ -545,13 +496,13 @@ mod payload_codec_tests {
     /// trailing bytes, is a placeholder too; it never takes a canonical id.
     #[test]
     fn malformed_or_non_canonical_body_is_a_placeholder() {
-        let mut padded = postcard_body(&"hi".to_string()).expect("body");
+        let mut padded = postcard_body(&Post::text("hi")).expect("body");
         padded.push(0x00);
         for body in [vec![0xff, 0xff, 0xff], padded] {
-            let content = decode_content(content_kinds::TEXT, body.clone());
+            let content = decode_content(content_kinds::POST, body.clone());
             assert!(matches!(
                 &content,
-                Content::Unknown { kind: content_kinds::TEXT, raw } if raw == &body
+                Content::Unknown { kind: content_kinds::POST, raw } if raw == &body
             ));
         }
     }
@@ -677,8 +628,8 @@ mod payload_codec_tests {
     fn detects_account_frames() {
         let account = encode_envelope(KIND_ACCOUNT, vec![0xff]).expect("env");
         assert!(is_account_frame(&account));
-        let chat =
-            encode_payload(&AppPayload::Chat(message(Content::Text("x".into())))).expect("encode");
+        let chat = encode_payload(&AppPayload::Chat(message(Content::Post(Post::text("x")))))
+            .expect("encode");
         assert!(!is_account_frame(&chat));
         assert!(!is_account_frame(&[]));
     }

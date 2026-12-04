@@ -7,7 +7,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use harmony_core_types::{ChannelId, Content, IdentityId};
+use harmony_core_types::{ChannelId, Content, IdentityId, Post};
 use harmony_engine::{
     Engine, EngineConfig, EngineError, EngineEvent, EngineStep, KeyExchange, RelayInstance,
 };
@@ -122,10 +122,10 @@ fn welcome(step: &EngineStep) -> Vec<u8> {
 
 fn text_from(step: &EngineStep) -> Option<(IdentityId, String)> {
     step.events.iter().find_map(|e| match e {
-        EngineEvent::MessageReceived(m) => match &m.content {
-            Content::Text(t) => Some((m.author.clone(), t.clone())),
-            _ => None,
-        },
+        EngineEvent::MessageReceived(m) => m
+            .content
+            .text_and_mentions()
+            .map(|(t, _)| (m.author.clone(), t.to_string())),
         _ => None,
     })
 }
@@ -198,7 +198,12 @@ fn a_second_device_joins_and_speaks_as_the_account() {
     // The phone's message is authored by the ACCOUNT.
     let sent = phone
         .engine
-        .send_text(&ch, "from my phone", 30_000)
+        .send_op(
+            &ch,
+            Content::Post(Post::text("from my phone")),
+            None,
+            30_000,
+        )
         .unwrap();
     let got = deliver(&sent, &mut bob, &phone.id, 30_000);
     assert_eq!(
@@ -238,7 +243,10 @@ fn a_revoked_device_is_dropped_then_removed_and_signed_out() {
     assert!(!bob.engine.device_is_valid(&laptop.id, &phone_key));
 
     // ... so the phone's frames are dropped before its leaf is even gone.
-    let sent = phone.engine.send_text(&ch, "still here?", 40_100).unwrap();
+    let sent = phone
+        .engine
+        .send_op(&ch, Content::Post(Post::text("still here?")), None, 40_100)
+        .unwrap();
     let got = deliver(&sent, &mut bob, &phone.id, 40_100);
     assert_eq!(text_from(&got), None, "a revoked device cannot speak");
     assert!(got

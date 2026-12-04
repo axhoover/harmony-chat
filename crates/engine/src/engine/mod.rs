@@ -5,10 +5,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use harmony_account::{AccountRecord, AccountState, DeviceStatus, MergeOutcome};
 use harmony_core_types::{
-    validate_custom_emoji, validate_status_custom, AccountAnnounce, AppPayload, AvatarRef,
-    CallEvent, ChannelId, Content, DeviceId, EmojiChange, EmojiRef, FileRef, IdentityId, Message,
-    MessageId, PresenceBeat, PresenceState, ProfileRecord, Reaction, ReactionOp, ScreenShareBeat,
-    SendTime, Signal, StatusBeat, TypingBeat, VersionBeat, MAX_MESSAGE_CONTENT_BYTES,
+    validate_status_custom, AccountAnnounce, AppPayload, AvatarRef, CallEvent, ChannelId, Content,
+    DeviceId, EmojiChange, FileRef, IdentityId, Message, MessageId, Post, PresenceBeat,
+    PresenceState, ProfileRecord, Reaction, ScreenShareBeat, SendTime, Signal, StatusBeat,
+    TypingBeat, VersionBeat, MAX_MESSAGE_CONTENT_BYTES,
 };
 use harmony_crypto::{
     device_in_key_package, frame_meta, signer_from_device, ChannelGroup, CryptoError,
@@ -130,8 +130,9 @@ const RECENT_MESSAGE_MS: u64 = 5 * 60_000;
 /// message is a `(content_kind, content_body)` pair, and the message id, author and
 /// channel are derived by the receiver instead of carried on the wire. 11 moved the
 /// ephemeral beats (presence, version, status, screen share, typing) off the MLS
-/// application ratchet onto the signal lane (`TAG_SIGNAL`).
-pub const PROTOCOL_VERSION: u32 = 11;
+/// application ratchet onto the signal lane (`TAG_SIGNAL`). 12 replaced the text, file,
+/// mention and reply content kinds with one `Post` and renumbered the registry.
+pub const PROTOCOL_VERSION: u32 = 12;
 
 /// Bounded trust on a peer's ADVERTISED protocol version (mirrors
 /// [`EPOCH_BEHIND_LOOKAHEAD`]). A `VersionBeat` is self-asserted by the (authenticated)
@@ -886,23 +887,10 @@ impl<S: EngineStore> Engine<S> {
         let mut keep = HashSet::new();
         for channel in self.active_channels() {
             if let Ok(history) = self.store.history(&channel) {
+                // Attachments, and custom-emoji images (#90) from the channel's
+                // emoji set and from reactions that carry one.
                 for message in history {
-                    match message.content {
-                        Content::File(file) => {
-                            keep.insert(file.hash);
-                        }
-                        // Custom-emoji images (#90), from the channel's emoji set and
-                        // from reactions that carry one.
-                        Content::Emoji(change) => {
-                            keep.insert(change.image.hash);
-                        }
-                        Content::Reaction(reaction) => {
-                            if let Some((_, image)) = reaction.emoji.custom() {
-                                keep.insert(image.hash);
-                            }
-                        }
-                        _ => {}
-                    }
+                    keep.extend(message.content.file_refs().into_iter().map(|f| f.hash));
                 }
             }
         }

@@ -20,7 +20,7 @@ use markdown::{Align, Block, CustomEmojiTarget, Inline, MentionTarget};
 /// Render a message body (plain wire text) as a typed markdown subtree.
 ///
 /// `mentions` are the resolved @-mention targets (id -> current name) for this
-/// message; an empty vec (the common case — a plain `Content::Text`) skips the
+/// message; an empty vec (the common case — a plain post) skips the
 /// mention pass entirely. Resolving at render time means a rename desyncs the
 /// highlight but never the notification (the captured ids live on the wire).
 /// `emoji` are the channel custom emoji (#90) this text names and that can render

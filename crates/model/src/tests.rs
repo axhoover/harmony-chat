@@ -1,0 +1,565 @@
+//! Deterministic tests for every fold, plus the permutation property: a model built
+//! from any arrival order of the same ops is identical.
+
+use super::*;
+use harmony_core_types::{
+    CallEvent, ChannelId, EmojiChange, EmojiRef, FileRef, IdentityId, Post, Reaction, ReactionOp,
+    SendTime, MAX_CUSTOM_EMOJI_BYTES,
+};
+
+const ALICE: u8 = 1;
+const BOB: u8 = 2;
+const CAROL: u8 = 3;
+
+fn who(author: u8) -> IdentityId {
+    IdentityId([author; 32])
+}
+
+fn id(tag: u8) -> MessageId {
+    MessageId([tag; 32])
+}
+
+fn op(tag: u8, author: u8, logical: u64, content: Content) -> Message {
+    Message {
+        id: id(tag),
+        channel: ChannelId("c".to_string()),
+        author: who(author),
+        time: SendTime {
+            logical,
+            // Deliberately NOT monotonic in `logical`, so no fold can lean on it.
+            wall_clock_ms: 10_000 - logical * 7,
+        },
+        content,
+        lifetime_ms: None,
+    }
+}
+
+fn text(tag: u8, author: u8, logical: u64, body: &str) -> Message {
+    op(tag, author, logical, Content::Post(Post::text(body)))
+}
+
+fn image(tag: u8) -> FileRef {
+    FileRef {
+        hash: [tag; 32],
+        size: 1_000,
+        name: format!("{tag}.png"),
+        mime: "image/png".to_string(),
+    }
+}
+
+fn file(tag: u8, author: u8, logical: u64) -> Message {
+    op(tag, author, logical, Content::Post(Post::file(image(tag))))
+}
+
+fn edit(tag: u8, author: u8, logical: u64, target: u8, body: &str) -> Message {
+    op(
+        tag,
+        author,
+        logical,
+        Content::Edit {
+            target: id(target),
+            text: body.to_string(),
+            mentions: Vec::new(),
+        },
+    )
+}
+
+fn delete(tag: u8, author: u8, logical: u64, target: u8) -> Message {
+    op(tag, author, logical, Content::Delete { target: id(target) })
+}
+
+fn react(tag: u8, author: u8, logical: u64, target: u8, glyph: &str, add: bool) -> Message {
+    op(
+        tag,
+        author,
+        logical,
+        Content::Reaction(Reaction {
+            target: id(target),
+            emoji: EmojiRef::Unicode(glyph.to_string()),
+            op: if add {
+                ReactionOp::Add
+            } else {
+                ReactionOp::Remove
+            },
+        }),
+    )
+}
+
+fn emoji(tag: u8, author: u8, logical: u64, name: &str, img: FileRef, add: bool) -> Message {
+    op(
+        tag,
+        author,
+        logical,
+        Content::Emoji(EmojiChange {
+            name: name.to_string(),
+            image: img,
+            op: if add {
+                ReactionOp::Add
+            } else {
+                ReactionOp::Remove
+            },
+        }),
+    )
+}
+
+fn call(tag: u8, author: u8, logical: u64, event: CallEvent) -> Message {
+    op(tag, author, logical, Content::Call(event))
+}
+
+// === Revisions ===
+
+#[test]
+fn newest_edit_by_the_author_wins() {
+    let list = vec![
+        edit(12, ALICE, 5, 1, "third"),
+        text(1, ALICE, 1, "first"),
+        edit(11, ALICE, 3, 1, "second"),
+    ];
+    let revisions = fold_revisions(&list);
+    assert_eq!(
+        revisions.current_text(&list[1]).map(|(t, _)| t),
+        Some("third")
+    );
+    assert_eq!(
+        revisions.edits.get(&id(1)).map(|e| e.edit_id.clone()),
+        Some(id(12))
+    );
+}
+
+#[test]
+fn edits_tie_on_logical_break_by_id() {
+    let list = vec![
+        text(1, ALICE, 1, "first"),
+        edit(20, ALICE, 4, 1, "lower id"),
+        edit(21, ALICE, 4, 1, "higher id"),
+    ];
+    let revisions = fold_revisions(&list);
+    assert_eq!(
+        revisions.current_text(&list[0]).map(|(t, _)| t),
+        Some("higher id")
+    );
+}
+
+#[test]
+fn someone_elses_edit_or_delete_is_ignored() {
+    let list = vec![
+        text(1, ALICE, 1, "alice's"),
+        edit(11, BOB, 2, 1, "bob was here"),
+        delete(12, BOB, 3, 1),
+    ];
+    let revisions = fold_revisions(&list);
+    assert_eq!(revisions, Revisions::default());
+    assert_eq!(
+        revisions.current_text(&list[0]).map(|(t, _)| t),
+        Some("alice's")
+    );
+}
+
+#[test]
+fn a_delete_hides_its_target_and_drops_its_edits() {
+    let list = vec![
+        delete(12, ALICE, 3, 1),
+        edit(11, ALICE, 2, 1, "edited"),
+        text(1, ALICE, 1, "gone"),
+    ];
+    let revisions = fold_revisions(&list);
+    assert!(revisions.is_deleted(&id(1)));
+    assert!(revisions.edits.is_empty());
+}
+
+#[test]
+fn edits_of_missing_or_attachment_only_posts_fold_onto_nothing() {
+    let list = vec![
+        file(1, ALICE, 1),
+        edit(11, ALICE, 2, 1, "not a text"),
+        edit(12, ALICE, 3, 9, "no such message"),
+    ];
+    assert!(fold_revisions(&list).edits.is_empty());
+    // An attachment-only post can still be deleted.
+    let list = vec![file(1, ALICE, 1), delete(11, ALICE, 2, 1)];
+    assert!(fold_revisions(&list).is_deleted(&id(1)));
+}
+
+#[test]
+fn last_editable_skips_deleted_foreign_and_attachment_only_posts() {
+    let list = vec![
+        text(1, ALICE, 1, "mine, older"),
+        text(2, ALICE, 2, "mine, deleted"),
+        delete(3, ALICE, 3, 2),
+        text(4, BOB, 4, "bob's"),
+        file(5, ALICE, 5),
+    ];
+    let revisions = fold_revisions(&list);
+    assert_eq!(
+        last_editable(&list, &revisions, &who(ALICE)).map(|m| m.id.clone()),
+        Some(id(1))
+    );
+    assert!(last_editable(&list, &revisions, &who(9)).is_none());
+}
+
+// === Reactions ===
+
+#[test]
+fn reactions_count_toggles_and_order_by_first_current_add() {
+    let list = vec![
+        text(1, ALICE, 1, "hi"),
+        react(10, BOB, 2, 1, "👍", true),
+        react(11, CAROL, 3, 1, "🎉", true),
+        react(12, ALICE, 4, 1, "👍", true),
+        react(13, BOB, 5, 1, "👍", false), // Bob toggles off
+        react(14, BOB, 6, 1, "😀", true),
+        react(15, CAROL, 7, 1, "😀", false), // removing what was never added
+    ];
+    let folded = fold_reactions(&list);
+    let groups = folded.get(&id(1)).expect("reactions on the post");
+    let summary: Vec<(String, Vec<IdentityId>)> = groups
+        .iter()
+        .map(|g| {
+            (
+                g.emoji.unicode().unwrap_or("").to_string(),
+                g.reactors.clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            ("🎉".to_string(), vec![who(CAROL)]),
+            ("👍".to_string(), vec![who(ALICE)]),
+            ("😀".to_string(), vec![who(BOB)]),
+        ]
+    );
+}
+
+#[test]
+fn reactions_on_missing_or_non_post_targets_or_invalid_fold_onto_nothing() {
+    let list = vec![
+        text(1, ALICE, 1, "hi"),
+        call(2, ALICE, 2, CallEvent::Join),
+        react(10, BOB, 3, 2, "👍", true), // a call op is not a post
+        react(11, BOB, 4, 9, "👍", true), // no such post
+        react(12, BOB, 5, 1, "", true),   // invalid (empty glyph)
+        op(
+            13,
+            BOB,
+            6,
+            Content::Reaction(Reaction {
+                target: id(1),
+                emoji: EmojiRef::Custom {
+                    name: "Bad Name".to_string(),
+                    image: image(7),
+                },
+                op: ReactionOp::Add,
+            }),
+        ),
+    ];
+    assert!(fold_reactions(&list).is_empty());
+}
+
+#[test]
+fn custom_emoji_reactions_group_by_name_and_image() {
+    let custom = |tag: u8, author: u8, logical: u64, img: u8| {
+        op(
+            tag,
+            author,
+            logical,
+            Content::Reaction(Reaction {
+                target: id(1),
+                emoji: EmojiRef::Custom {
+                    name: "parrot".to_string(),
+                    image: image(img),
+                },
+                op: ReactionOp::Add,
+            }),
+        )
+    };
+    let list = vec![
+        text(1, ALICE, 1, "hi"),
+        custom(10, BOB, 2, 7),
+        custom(11, CAROL, 3, 7),
+        custom(12, ALICE, 4, 8), // same name, other image: another group
+    ];
+    let groups = fold_reactions(&list).remove(&id(1)).expect("groups");
+    assert_eq!(groups.len(), 2);
+    assert_eq!(groups[0].reactors, vec![who(BOB), who(CAROL)]);
+    assert_eq!(groups[1].reactors, vec![who(ALICE)]);
+}
+
+// === Custom emoji ===
+
+#[test]
+fn first_claim_wins_and_only_the_owner_removes() {
+    let list = vec![
+        emoji(1, ALICE, 1, "parrot", image(1), true),
+        emoji(2, BOB, 2, "parrot", image(2), true), // taken -> ignored
+        emoji(3, BOB, 3, "parrot", image(1), false), // not the owner
+        emoji(4, ALICE, 4, "parrot", image(9), false), // wrong image
+    ];
+    let set = fold_custom_emoji(&list);
+    let held = set.get("parrot").expect("parrot held");
+    assert_eq!(held.image, image(1));
+    assert_eq!(held.owner, who(ALICE));
+
+    let mut list = list;
+    list.push(emoji(5, ALICE, 5, "parrot", image(1), false));
+    assert!(
+        fold_custom_emoji(&list).is_empty(),
+        "the owner's remove frees it"
+    );
+    list.push(emoji(6, BOB, 6, "parrot", image(2), true));
+    assert_eq!(
+        fold_custom_emoji(&list)
+            .get("parrot")
+            .map(|e| e.owner.clone()),
+        Some(who(BOB)),
+        "a freed name can be claimed again"
+    );
+}
+
+#[test]
+fn the_earliest_claim_wins_whatever_the_arrival_order() {
+    // Bob's claim arrives first but Alice's has the smaller (logical, id).
+    let list = vec![
+        emoji(2, BOB, 3, "parrot", image(2), true),
+        emoji(1, ALICE, 3, "parrot", image(1), true),
+    ];
+    assert_eq!(
+        fold_custom_emoji(&list)
+            .get("parrot")
+            .map(|e| e.owner.clone()),
+        Some(who(ALICE))
+    );
+}
+
+#[test]
+fn invalid_emoji_changes_never_enter_the_set() {
+    let mut big = image(3);
+    big.size = MAX_CUSTOM_EMOJI_BYTES + 1;
+    let mut svg = image(4);
+    svg.mime = "image/svg+xml".to_string();
+    let list = vec![
+        emoji(1, ALICE, 1, "Bad-Name", image(1), true),
+        emoji(2, ALICE, 2, "big", big, true),
+        emoji(3, ALICE, 3, "svg", svg, true),
+    ];
+    assert!(fold_custom_emoji(&list).is_empty());
+}
+
+#[test]
+fn filter_ranks_prefix_before_substring_and_caps() {
+    let list = vec![
+        emoji(1, ALICE, 1, "blob_cat", image(1), true),
+        emoji(2, ALICE, 2, "cat_jam", image(2), true),
+        emoji(3, ALICE, 3, "catto", image(3), true),
+        emoji(4, ALICE, 4, "dog", image(4), true),
+    ];
+    let set = fold_custom_emoji(&list);
+    let names = |v: Vec<&ChannelEmoji>| v.into_iter().map(|e| e.name.clone()).collect::<Vec<_>>();
+    assert_eq!(
+        names(filter_custom_emoji(&set, "CAT", 10)),
+        ["cat_jam", "catto", "blob_cat"]
+    );
+    assert_eq!(names(filter_custom_emoji(&set, "cat", 1)), ["cat_jam"]);
+    assert_eq!(filter_custom_emoji(&set, "", 10).len(), 4);
+    assert!(filter_custom_emoji(&set, "zzz", 10).is_empty());
+}
+
+#[test]
+fn emoji_named_in_finds_only_whole_tokens() {
+    let list = vec![
+        emoji(1, ALICE, 1, "cat", image(1), true),
+        emoji(2, ALICE, 2, "dog", image(2), true),
+    ];
+    let set = fold_custom_emoji(&list);
+    let names: Vec<String> = emoji_named_in(&set, "a :cat: and dog")
+        .into_iter()
+        .map(|e| e.name)
+        .collect();
+    assert_eq!(names, ["cat"]);
+    assert!(emoji_named_in(&set, "no colons here").is_empty());
+}
+
+// === Calls ===
+
+#[test]
+fn only_the_opening_join_and_closing_leave_earn_lines() {
+    let list = vec![
+        call(1, ALICE, 1, CallEvent::Join),
+        call(2, BOB, 2, CallEvent::Join),
+        call(3, ALICE, 3, CallEvent::Leave),
+        call(4, BOB, 4, CallEvent::Leave),
+        call(5, CAROL, 5, CallEvent::Leave), // nobody left to close
+        call(6, CAROL, 6, CallEvent::Join),
+    ];
+    let calls = fold_calls(&list);
+    assert_eq!(
+        calls.lines.get(&id(1)),
+        Some(&CallLine::Started(who(ALICE)))
+    );
+    assert_eq!(calls.lines.get(&id(4)), Some(&CallLine::Ended));
+    assert_eq!(
+        calls.lines.get(&id(6)),
+        Some(&CallLine::Started(who(CAROL)))
+    );
+    assert_eq!(calls.lines.len(), 3);
+    assert_eq!(
+        calls.participants.iter().cloned().collect::<Vec<_>>(),
+        vec![who(CAROL)]
+    );
+}
+
+// === Unread and mentions ===
+
+#[test]
+fn unread_counts_only_others_posts_above_the_watermark() {
+    let me = who(ALICE);
+    let mention = |tag: u8, author: u8, logical: u64, ids: Vec<IdentityId>| {
+        op(
+            tag,
+            author,
+            logical,
+            Content::Post(Post::text("@x").with_mentions(ids)),
+        )
+    };
+    let list = vec![
+        text(1, BOB, 1, "read"),
+        text(2, BOB, 3, "unread"),
+        text(3, ALICE, 4, "mine"),
+        file(4, CAROL, 5),
+        mention(5, BOB, 6, vec![me.clone()]),
+        mention(6, BOB, 7, vec![who(CAROL)]),
+        react(7, BOB, 8, 2, "👍", true),
+        call(8, BOB, 9, CallEvent::Join),
+        op(9, BOB, 10, Content::Post(Post::default())), // invalid: empty
+    ];
+    assert_eq!(unread_after(&list, 2, &me), 4);
+    assert_eq!(unread_after(&list, 99, &me), 0);
+    assert_eq!(unread_after(&[], 0, &me), 0);
+    assert_eq!(mentions_after(&list, 0, &me), 1);
+    assert_eq!(mentions_after(&list, 6, &me), 0);
+    assert!(mentions(&list[4], &me));
+    assert!(!mentions(&list[5], &me));
+    assert!(!mentions(&list[1], &me));
+    // A reply to my post that does not @-mention me is not a mention.
+    let reply = op(
+        10,
+        BOB,
+        11,
+        Content::Post(Post::text("re").replying_to(id(3))),
+    );
+    assert!(!mentions(&reply, &me));
+}
+
+// === The permutation property ===
+
+/// A deterministic shuffle (xorshift), so the test needs no RNG dependency and
+/// every run checks the same permutations.
+fn shuffled<T: Clone>(items: &[T], seed: u64) -> Vec<T> {
+    let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    let mut out = items.to_vec();
+    for i in (1..out.len()).rev() {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        let j = usize::try_from(state % (i as u64 + 1)).unwrap_or(0);
+        out.swap(i, j);
+    }
+    out
+}
+
+/// A channel exercising every fold at once, including the tricky cases: ties on
+/// `logical`, toggles, contested emoji names, a delete before its target, foreign
+/// revisions and invalid ops.
+fn mixed_log() -> Vec<Message> {
+    vec![
+        text(1, ALICE, 1, "hello"),
+        text(2, BOB, 1, "same clock as alice"),
+        edit(3, ALICE, 4, 1, "hello!"),
+        edit(4, ALICE, 4, 1, "hello!!"),
+        edit(5, BOB, 5, 1, "bob edits alice"),
+        delete(6, BOB, 6, 2),
+        delete(29, CAROL, 7, 1),
+        text(7, CAROL, 2, "carol"),
+        delete(8, CAROL, 2, 7),
+        edit(9, CAROL, 3, 7, "too late"),
+        react(10, BOB, 3, 1, "👍", true),
+        react(11, BOB, 7, 1, "👍", false),
+        react(12, BOB, 7, 1, "🎉", true),
+        react(13, CAROL, 7, 1, "🎉", true),
+        react(14, ALICE, 8, 2, "👍", true),
+        react(15, ALICE, 9, 2, "", true),
+        emoji(16, ALICE, 5, "parrot", image(1), true),
+        emoji(17, BOB, 5, "parrot", image(2), true),
+        emoji(18, ALICE, 9, "parrot", image(1), false),
+        emoji(19, BOB, 10, "parrot", image(2), true),
+        emoji(20, CAROL, 10, "Bad", image(3), true),
+        call(21, ALICE, 2, CallEvent::Join),
+        call(22, BOB, 3, CallEvent::Join),
+        call(23, ALICE, 4, CallEvent::Leave),
+        call(24, BOB, 5, CallEvent::Leave),
+        call(25, CAROL, 6, CallEvent::Join),
+        file(26, BOB, 11),
+        op(27, BOB, 12, Content::Post(Post::default())),
+        op(
+            28,
+            CAROL,
+            13,
+            Content::Unknown {
+                kind: 99,
+                raw: vec![1],
+            },
+        ),
+    ]
+}
+
+#[test]
+fn every_fold_is_independent_of_arrival_order() {
+    let log = mixed_log();
+    let reference = ChannelModel::build(&log);
+    // Sanity: the reference really exercises each fold.
+    assert_eq!(
+        reference.revisions.current_text(&log[0]).map(|(t, _)| t),
+        Some("hello!!")
+    );
+    assert!(
+        reference.revisions.is_deleted(&id(7)),
+        "deleted before it arrived"
+    );
+    assert!(
+        reference.revisions.is_deleted(&id(2)),
+        "bob deleted his own"
+    );
+    assert!(
+        !reference.revisions.is_deleted(&id(1)),
+        "carol cannot delete alice's"
+    );
+    assert_eq!(reference.reactions.get(&id(1)).map(Vec::len), Some(1));
+    assert_eq!(
+        reference.emoji.get("parrot").map(|e| e.owner.clone()),
+        Some(who(BOB))
+    );
+    assert_eq!(reference.calls.lines.len(), 3);
+    let me = who(ALICE);
+    for seed in 0..200 {
+        let permuted = shuffled(&log, seed);
+        assert_eq!(ChannelModel::build(&permuted), reference, "seed {seed}");
+        assert_eq!(
+            unread_after(&permuted, 1, &me),
+            unread_after(&log, 1, &me),
+            "seed {seed}"
+        );
+    }
+    // Reversed is the adversarial order for "first claim wins" rules.
+    let mut reversed = log.clone();
+    reversed.reverse();
+    assert_eq!(ChannelModel::build(&reversed), reference);
+}
+
+#[test]
+fn applying_a_subset_twice_is_idempotent() {
+    // A redelivered op (the same id twice) must not change any fold.
+    let log = mixed_log();
+    let mut doubled = log.clone();
+    doubled.extend(log.iter().take(12).cloned());
+    assert_eq!(ChannelModel::build(&doubled), ChannelModel::build(&log));
+}

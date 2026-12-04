@@ -6,6 +6,12 @@ code comments) cross-reference these numbers, so DONE items are kept as one-line
 rather than renumbered. Shipped-feature design rationale lives in
 [ARCHITECTURE.md](ARCHITECTURE.md).
 
+> **Names in older "Shipped" notes.** Protocol v12 merged `Content::Text` / `File` / `Mention` /
+> `Reply` into one `Content::Post`, replaced every `Engine::send_*` / `RunnerHandle::send_*` chat
+> method with `send_op`, and moved the app folds (`fold_reactions`, `fold_custom_emoji`,
+> `fold_revisions`, `unread_after`) into the `harmony-model` crate. Notes below that name the old
+> items describe the behaviour, which is unchanged; see CLAUDE.md for the current names.
+
 ## Security / correctness
 
 1. **Unaudited crypto, top to bottom (the headline caveat).** OpenMLS itself is

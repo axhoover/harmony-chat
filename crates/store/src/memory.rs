@@ -74,6 +74,22 @@ impl MessageLog for MemoryStore {
             .map(|(_, m)| m.clone()))
     }
 
+    fn targeting(
+        &self,
+        channel: &ChannelId,
+        target: &MessageId,
+    ) -> Result<Vec<Message>, StoreError> {
+        // The fake scans; the redb store answers from its targets index. The range is
+        // already in `(logical, id)` order.
+        let (lo, hi) = channel_bounds(&channel.0);
+        Ok(self
+            .messages
+            .range(lo..=hi)
+            .filter(|(_, m)| m.content.target() == Some(target))
+            .map(|(_, m)| m.clone())
+            .collect())
+    }
+
     fn remove(&mut self, channel: &ChannelId, message: &MessageId) -> Result<(), StoreError> {
         let (lo, hi) = channel_bounds(&channel.0);
         let key = self

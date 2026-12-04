@@ -6,7 +6,9 @@
 //!    order is a *total* order over `(logical timestamp, MessageId bytes)`:
 //!    Lamport timestamps can tie across peers, so the content-addressed
 //!    [`MessageId`] is the deterministic tiebreak. `append` is idempotent
-//!    (store-and-forward redelivers), and the order survives restart.
+//!    (store-and-forward redelivers), and the order survives restart. Three
+//!    secondary indexes ride along in the same transactions: by id, by target
+//!    (the edits, deletes and reactions of a message) and by expiry.
 //!
 //! 2. **MLS group state** — opaque snapshot blobs keyed by [`ChannelId`]. This
 //!    crate treats them as bytes and **does not depend on `openmls`**;
@@ -41,11 +43,38 @@ pub use traits::*;
 // happens to contain arbitrary bytes. Both store impls share this key.
 
 pub(crate) fn message_key(channel: &str, logical: u64, id: &[u8; 32]) -> Vec<u8> {
+    let mut key = channel_prefix(channel, 8 + 32);
+    key.extend_from_slice(&logical.to_be_bytes());
+    key.extend_from_slice(id);
+    key
+}
+
+/// `[channel_len: u32 BE][channel utf8]`, with room for `extra` more bytes: the
+/// shared prefix of every per-channel key, so each channel's keys form one
+/// contiguous range whatever bytes the channel name holds.
+pub(crate) fn channel_prefix(channel: &str, extra: usize) -> Vec<u8> {
     let chan = channel.as_bytes();
-    let mut key = Vec::with_capacity(4 + chan.len() + 8 + 32);
+    let mut key = Vec::with_capacity(4 + chan.len() + extra);
     key.extend_from_slice(&(chan.len() as u32).to_be_bytes());
     key.extend_from_slice(chan);
-    key.extend_from_slice(&logical.to_be_bytes());
+    key
+}
+
+/// Key of the redb id index: `channel_prefix ‖ message_id`, valued by the message's
+/// logical clock, so a lookup by id rebuilds the [`message_key`] without a scan.
+pub(crate) fn id_index_key(channel: &str, id: &[u8; 32]) -> Vec<u8> {
+    let mut key = channel_prefix(channel, 32);
+    key.extend_from_slice(id);
+    key
+}
+
+/// Key of the redb targets index: `channel_prefix ‖ target_id ‖ message_id`, one
+/// entry per op that revises or reacts to `target_id` (see
+/// [`Content::target`](harmony_core_types::Content::target)). A prefix range scan
+/// over `channel_prefix ‖ target_id` lists the target's dependants.
+pub(crate) fn target_index_key(channel: &str, target: &[u8; 32], id: &[u8; 32]) -> Vec<u8> {
+    let mut key = channel_prefix(channel, 64);
+    key.extend_from_slice(target);
     key.extend_from_slice(id);
     key
 }

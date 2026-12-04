@@ -93,8 +93,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use harmony_core_types::{
-    AvatarMime, ChannelId, EmojiRef, FileRef, IdentityId, Message, MessageId, PresenceState,
-    ProfileRecord, ReactionOp, AVATAR_TARGET_DIM, MAX_AVATAR_BYTES,
+    AvatarMime, ChannelId, Content, IdentityId, Message, MessageId, PresenceState, ProfileRecord,
+    AVATAR_TARGET_DIM, MAX_AVATAR_BYTES,
 };
 use harmony_engine::{Engine, EngineEvent, PeerHint, TrackId};
 use harmony_transport::{IrohTransport, PeerAddr, TopicKey, Transport, TransportError};
@@ -737,32 +737,15 @@ pub(crate) enum Command {
         channel: ChannelId,
         reply: oneshot::Sender<Result<(), RunnerError>>,
     },
-    SendText {
+    /// Send one logged op (a post, reaction, edit, delete, custom-emoji change, …)
+    /// via [`Engine::send_op`]. Any op announces our liveness, so it defers the next
+    /// periodic heartbeat on the channel. `lifetime_ms` is the author-chosen
+    /// auto-deletion window (`None` = keep forever; edits and deletes inherit their
+    /// target's instead).
+    SendOp {
         channel: ChannelId,
-        text: String,
-        /// Author-chosen auto-deletion window (`None` = keep forever).
+        content: Content,
         lifetime_ms: Option<u64>,
-        reply: oneshot::Sender<Result<(), RunnerError>>,
-    },
-    /// Send an @-mention message: the display `text` plus the EXACT identities the
-    /// author selected at compose time (a [`Content::Mention`]). Mirrors `SendText`;
-    /// receivers flag "you were mentioned" by membership in `mentions`.
-    SendMention {
-        channel: ChannelId,
-        text: String,
-        mentions: Vec<IdentityId>,
-        lifetime_ms: Option<u64>,
-        reply: oneshot::Sender<Result<(), RunnerError>>,
-    },
-    /// Send a reaction: the local user added/removed `emoji` on `target`. Mirrors
-    /// `SendMention` (a [`Content::Reaction`] on the same chat rail); receivers fold
-    /// the ordered reaction stream into per-emoji counts. No `lifetime_ms` — a
-    /// reaction has no independent auto-delete.
-    SendReaction {
-        channel: ChannelId,
-        target: MessageId,
-        emoji: EmojiRef,
-        op: ReactionOp,
         reply: oneshot::Sender<Result<(), RunnerError>>,
     },
     /// Upload `file` as a custom emoji called `name` and add it to `channel`'s shared
@@ -774,48 +757,14 @@ pub(crate) enum Command {
         file: RawFile,
         reply: oneshot::Sender<Result<(), RunnerError>>,
     },
-    /// Remove the custom emoji `name` (whose image is `image`) from `channel`'s shared
-    /// set (DEFERRED.md #90). Only the member who added it can remove it; receivers
-    /// ignore anyone else's remove.
-    RemoveCustomEmoji {
-        channel: ChannelId,
-        name: String,
-        image: FileRef,
-        reply: oneshot::Sender<Result<(), RunnerError>>,
-    },
-    /// Send a reply: the body `text` (with optional captured @-mentions) quoting the
-    /// `reply_to` target message (a [`Content::Reply`]). Mirrors `SendMention`. The
-    /// `reply` oneshot is the command ack, distinct from the `reply_to` target id.
-    SendReply {
-        channel: ChannelId,
-        reply_to: MessageId,
-        text: String,
-        mentions: Vec<IdentityId>,
-        lifetime_ms: Option<u64>,
-        reply: oneshot::Sender<Result<(), RunnerError>>,
-    },
-    /// Edit one of our own earlier messages (a [`Content::Edit`]).
-    EditMessage {
-        channel: ChannelId,
-        target: MessageId,
-        text: String,
-        mentions: Vec<IdentityId>,
-        reply: oneshot::Sender<Result<(), RunnerError>>,
-    },
-    /// Delete one of our own earlier messages for everyone (a [`Content::Delete`]).
-    DeleteForEveryone {
-        channel: ChannelId,
-        target: MessageId,
-        reply: oneshot::Sender<Result<(), RunnerError>>,
-    },
     /// Our composer on `channel` holds a draft: broadcast a typing beat unless one
     /// went out within [`TYPING_BEAT_INTERVAL_MS`] (and we have not sent a message
     /// since). Fire-and-forget.
     Typing {
         channel: ChannelId,
     },
-    /// Send a file attachment: serve the bytes as a blob, then broadcast a
-    /// [`Content::File`] message carrying only the [`FileRef`] metadata.
+    /// Send a file attachment: serve the bytes as a blob, then broadcast a post
+    /// attaching only its [`FileRef`](harmony_core_types::FileRef) metadata.
     SendFile {
         channel: ChannelId,
         file: RawFile,
@@ -1174,66 +1123,21 @@ impl RunnerHandle {
             .await?
     }
 
-    /// Send text to a channel, kept forever (no auto-deletion).
-    pub async fn send_text(&self, channel: ChannelId, text: String) -> Result<(), RunnerError> {
-        self.send_text_with_lifetime(channel, text, None).await
-    }
-
-    /// Send text with an author-chosen auto-deletion window (`lifetime_ms`): every
-    /// peer (and we ourselves) deletes the message once the window elapses. `None`
-    /// keeps it forever. The cap/validation is none beyond what the engine applies.
-    pub async fn send_text_with_lifetime(
+    /// Send one logged op to `channel` (see [`Engine::send_op`]): a post, reaction,
+    /// edit, delete, custom-emoji change, … `lifetime_ms` is the author-chosen
+    /// auto-deletion window (`None` = keep forever; an edit or delete inherits its
+    /// target's). The engine's typed error comes back unchanged (an invalid op, an
+    /// edit of someone else's message, an oversize post, …), and nothing was sent.
+    pub async fn send_op(
         &self,
         channel: ChannelId,
-        text: String,
+        content: Content,
         lifetime_ms: Option<u64>,
     ) -> Result<(), RunnerError> {
-        self.request(|reply| Command::SendText {
+        self.request(|reply| Command::SendOp {
             channel,
-            text,
+            content,
             lifetime_ms,
-            reply,
-        })
-        .await?
-    }
-
-    /// Send an @-mention message with an auto-deletion window: the display `text`
-    /// plus the EXACT identities the author selected from the composer autocomplete.
-    /// Mirrors [`Self::send_text_with_lifetime`] (a [`Content::Mention`] on the same
-    /// rail); the receiver flags "you were mentioned" by membership in `mentions`.
-    pub async fn send_mention(
-        &self,
-        channel: ChannelId,
-        text: String,
-        mentions: Vec<IdentityId>,
-        lifetime_ms: Option<u64>,
-    ) -> Result<(), RunnerError> {
-        self.request(|reply| Command::SendMention {
-            channel,
-            text,
-            mentions,
-            lifetime_ms,
-            reply,
-        })
-        .await?
-    }
-
-    /// Send a reaction on `channel`: the local user `op`s (adds/removes) `emoji` on
-    /// `target`. Mirrors [`Self::send_mention`] (a [`Content::Reaction`] on the same
-    /// chat rail); receivers fold the ordered reaction stream into per-emoji counts.
-    /// Toggling is the caller's choice of `op` (Remove if already reacted, else Add).
-    pub async fn send_reaction(
-        &self,
-        channel: ChannelId,
-        target: MessageId,
-        emoji: EmojiRef,
-        op: ReactionOp,
-    ) -> Result<(), RunnerError> {
-        self.request(|reply| Command::SendReaction {
-            channel,
-            target,
-            emoji,
-            op,
             reply,
         })
         .await?
@@ -1243,7 +1147,8 @@ impl RunnerHandle {
     /// [`MAX_CUSTOM_EMOJI_BYTES`](harmony_core_types::MAX_CUSTOM_EMOJI_BYTES)) as the
     /// custom emoji `:name:` in `channel`'s shared set (DEFERRED.md #90). The image is
     /// served from our blob store and fetched on demand by the other members; only its
-    /// [`FileRef`] travels. An invalid name or image is a typed error and sends nothing.
+    /// [`FileRef`](harmony_core_types::FileRef) travels. An invalid name or image is a typed error and sends nothing.
+    /// (Removing one is a plain [`Self::send_op`] of a [`Content::Emoji`] remove.)
     pub async fn add_custom_emoji(
         &self,
         channel: ChannelId,
@@ -1259,83 +1164,6 @@ impl RunnerHandle {
         .await?
     }
 
-    /// Remove the custom emoji `:name:` (image `image`) from `channel`'s shared set
-    /// (DEFERRED.md #90). Takes effect only if we are the member who added it.
-    pub async fn remove_custom_emoji(
-        &self,
-        channel: ChannelId,
-        name: String,
-        image: FileRef,
-    ) -> Result<(), RunnerError> {
-        self.request(|reply| Command::RemoveCustomEmoji {
-            channel,
-            name,
-            image,
-            reply,
-        })
-        .await?
-    }
-
-    /// Send a reply on `channel`: the body `text` (with the EXACT @-mention ids the
-    /// author captured) quoting the `reply_to` target message. Mirrors
-    /// [`Self::send_mention`] (a [`Content::Reply`] on the same chat rail); it rides the
-    /// cross-version FRAMED path so a pre-Reply peer renders an "unsupported message"
-    /// placeholder instead of dropping it.
-    pub async fn send_reply(
-        &self,
-        channel: ChannelId,
-        reply_to: MessageId,
-        text: String,
-        mentions: Vec<IdentityId>,
-        lifetime_ms: Option<u64>,
-    ) -> Result<(), RunnerError> {
-        self.request(|reply| Command::SendReply {
-            channel,
-            reply_to,
-            text,
-            mentions,
-            lifetime_ms,
-            reply,
-        })
-        .await?
-    }
-
-    /// Edit one of our own earlier messages on `channel`: replace its text with
-    /// `text` (+ the captured @-mention ids). Refused with the engine's
-    /// `NotRevisable` error for someone else's message or a file.
-    pub async fn edit_message(
-        &self,
-        channel: ChannelId,
-        target: MessageId,
-        text: String,
-        mentions: Vec<IdentityId>,
-    ) -> Result<(), RunnerError> {
-        self.request(|reply| Command::EditMessage {
-            channel,
-            target,
-            text,
-            mentions,
-            reply,
-        })
-        .await?
-    }
-
-    /// Delete one of our own earlier messages on `channel` for everyone: peers hide
-    /// it, and every peer erases it from its local history. Distinct from
-    /// [`Self::delete_message`], which only discards a local failed send.
-    pub async fn delete_for_everyone(
-        &self,
-        channel: ChannelId,
-        target: MessageId,
-    ) -> Result<(), RunnerError> {
-        self.request(|reply| Command::DeleteForEveryone {
-            channel,
-            target,
-            reply,
-        })
-        .await?
-    }
-
     /// Tell the runner our composer on `channel` holds a draft. Call it on every
     /// keystroke: the runner throttles the actual beats (at most one per
     /// [`TYPING_BEAT_INTERVAL_MS`] per channel). Fire-and-forget: a stopped runner is
@@ -1345,8 +1173,7 @@ impl RunnerHandle {
     }
 
     /// Send a file attachment with an auto-deletion window: the runner serves the
-    /// bytes as a blob and broadcasts a `Content::File` message carrying only the
-    /// metadata. Receivers fetch the bytes on demand. Returns the engine's typed
+    /// bytes as a blob and broadcasts a post attaching only the metadata. Receivers fetch the bytes on demand. Returns the engine's typed
     /// error if the file is invalid (e.g. over the size cap).
     pub async fn send_file(
         &self,

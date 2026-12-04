@@ -34,7 +34,7 @@ mod revisions;
 mod settings;
 mod typing;
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -42,8 +42,8 @@ use dioxus::desktop::{use_asset_handler, Config, LogicalSize, WindowBuilder};
 use dioxus::prelude::*;
 
 use harmony_core_types::{
-    validate_custom_emoji, CallEvent, ChannelId, Content, EmojiRef, FileRef, IdentityId, Message,
-    MessageId, PresenceState, ReactionOp, MAX_FILE_BYTES, MAX_MESSAGE_CONTENT_BYTES,
+    ChannelId, Content, EmojiChange, EmojiRef, FileRef, IdentityId, Message, MessageId, Post,
+    PresenceState, Reaction, ReactionOp, MAX_FILE_BYTES, MAX_MESSAGE_CONTENT_BYTES,
     STATUS_CUSTOM_MAX_SCALARS,
 };
 use harmony_engine::{Engine, EngineConfig, EngineEvent};
@@ -911,26 +911,19 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 // store has it (our own send already does; a previously-fetched file is
                 // on disk). If absent, the runner's live auto-fetch will deliver
                 // `FileAvailable` later.
-                let file_hash = wanted_file_hash(&message);
+                let file_hashes = wanted_file_hashes(&message);
                 // A `Content::Unknown` placeholder (an unsupported future message
                 // type) counts as a delivered chat for UNREAD purposes — you GOT a
                 // message and should see it (and the prompt to update) — but it is
                 // NOT a mention and NOT a reaction, so no mention/reaction logic runs.
-                let is_chat = matches!(
-                    message.content,
-                    Content::Text(_)
-                        | Content::File(_)
-                        | Content::Mention { .. }
-                        | Content::Reply { .. }
-                        | Content::Unknown { .. }
-                );
+                let is_chat = matches!(message.content, Content::Post(_) | Content::Unknown { .. });
                 // An edit is not a new line, but its send can still be pending or fail,
                 // and the edited line shows that.
                 let tracks_send = is_chat || matches!(message.content, Content::Edit { .. });
                 // Whether this message @-mentions US — the same check the feed and the
                 // inbox use — captured before the message moves into the log, so the
                 // per-channel mention badge (#89) can bump live alongside unread.
-                let mentions_me = message_mentions(&message, &session.me);
+                let mentions_me = harmony_model::mentions(&message, &session.me);
                 // Distinguish a FRESH local send from a re-receive (catch-up of our
                 // own old message already in the log) so only fresh sends go grey.
                 let already_present = ui
@@ -984,7 +977,7 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                         }
                     }
                 }
-                if let Some(hash) = file_hash {
+                for hash in file_hashes {
                     let handle = session.handle.clone();
                     spawn(async move { refresh_file_held(ui, &handle, hash).await });
                 }
@@ -2936,7 +2929,7 @@ fn ReactPickerOverlay() -> Element {
                                                 spawn(async move {
                                                     if let Err(e) = session
                                                         .handle
-                                                        .send_reaction(ch, tgt, emoji, ReactionOp::Add)
+                                                        .send_op(ch, Content::Reaction(Reaction { target: tgt, emoji, op: ReactionOp::Add }), None)
                                                         .await
                                                     {
                                                         tracing::warn!("send reaction failed: {e}");
@@ -2960,7 +2953,7 @@ fn ReactPickerOverlay() -> Element {
                                                     dioxus::core::spawn_forever(async move {
                                                         if let Err(e) = session
                                                             .handle
-                                                            .remove_custom_emoji(ch, name, image)
+                                                            .send_op(ch, Content::Emoji(EmojiChange { name, image, op: ReactionOp::Remove }), None)
                                                             .await
                                                         {
                                                             tracing::warn!("remove custom emoji failed: {e}");
@@ -3004,7 +2997,7 @@ fn ReactPickerOverlay() -> Element {
                                         spawn(async move {
                                             if let Err(e) = session
                                                 .handle
-                                                .send_reaction(ch, tgt, EmojiRef::Unicode(glyph), ReactionOp::Add)
+                                                .send_op(ch, Content::Reaction(Reaction { target: tgt, emoji: EmojiRef::Unicode(glyph), op: ReactionOp::Add }), None)
                                                 .await
                                             {
                                                 tracing::warn!("send reaction failed: {e}");
@@ -3243,28 +3236,30 @@ struct Group {
     lines: Vec<Line>,
 }
 
-/// What a rendered line carries: chat text (markdown) or a file attachment. A
-/// text line also carries its resolved @-mention targets (empty for a plain
-/// `Content::Text`), so the markdown view can highlight `@Name` runs.
+/// What a rendered line carries: a post (its quoted reply target, text as markdown
+/// and attachments) or the unsupported placeholder. A post also carries its resolved
+/// @-mention targets (empty for a plain post), so the markdown view can highlight
+/// `@Name` runs.
 #[derive(Clone, PartialEq)]
 enum LineBody {
-    Text(String, Vec<render::markdown::MentionTarget>),
-    File(FileRef),
-    /// A reply that quotes another message. `target` is the replied-to id (the jump
-    /// anchor); `preview` is the resolved quote (author + snippet) or `None` when the
-    /// target is gone / not in the loaded window (rendered as `‹message deleted›`,
-    /// not clickable). `text` + `mentions` are the reply body, rendered with the same
-    /// `@`-mention highlighting as a [`Content::Mention`].
-    Reply {
-        target: MessageId,
-        preview: Option<ReplyPreview>,
+    /// A post, as it reads now (its winning edit applied).
+    Post {
+        /// The quoted reply target, if this post replies: the replied-to id (the jump
+        /// anchor) and the resolved quote (author + snippet), or `None` when the
+        /// target is gone / not in the loaded window (rendered as `‹message deleted›`,
+        /// not clickable).
+        reply: Option<(MessageId, Option<ReplyPreview>)>,
+        /// The text (empty for an attachment-only post), rendered as markdown.
         text: String,
+        /// The captured @-mentions, resolved to current names for highlighting.
         mentions: Vec<render::markdown::MentionTarget>,
+        /// The attached files, each rendered as an inline image/video or a card.
+        attachments: Vec<FileRef>,
     },
-    /// A message whose CONTENT this build does not understand (a
-    /// [`Content::Unknown`] placeholder for a content kind from a newer build).
-    /// Rendered as a muted "unsupported message — update" line,
-    /// still attributed to its author so you see WHO sent it and know to update.
+    /// An op whose CONTENT this build does not understand (a [`Content::Unknown`]
+    /// placeholder for a kind from a newer build), or a post that fails validation.
+    /// Rendered as a muted "unsupported message — update" line, still attributed to
+    /// its author so you see WHO sent it and know to update.
     Unsupported,
 }
 
@@ -3313,10 +3308,7 @@ fn reply_preview(
 /// spaces so the preview always renders on one line.
 fn content_snippet(content: &Content) -> String {
     let raw = match content {
-        Content::Text(text) => text.clone(),
-        Content::Mention { text, .. } => text.clone(),
-        Content::Reply { text, .. } => text.clone(),
-        Content::File(file) => format!("📄 {}", file.name),
+        Content::Post(post) => post_snippet(&post.text, &post.attachments),
         Content::Call(_) => "started a call".to_string(),
         Content::Reaction(_) => "reaction".to_string(),
         Content::Unknown { .. } => "unsupported message".to_string(),
@@ -3332,12 +3324,21 @@ fn content_snippet(content: &Content) -> String {
 /// view-model rather than the raw [`Content`]).
 fn line_body_snippet(body: &LineBody) -> String {
     let raw = match body {
-        LineBody::Text(text, _) => text.clone(),
-        LineBody::Reply { text, .. } => text.clone(),
-        LineBody::File(file) => format!("📄 {}", file.name),
+        LineBody::Post {
+            text, attachments, ..
+        } => post_snippet(text, attachments),
         LineBody::Unsupported => "unsupported message".to_string(),
     };
     raw.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// What a post reads as in one line: its text, else its first attachment's name
+/// (with a page icon).
+fn post_snippet(text: &str, attachments: &[FileRef]) -> String {
+    match attachments.first() {
+        Some(file) if text.trim().is_empty() => format!("📄 {}", file.name),
+        _ => text.to_string(),
+    }
 }
 
 /// Truncate a snippet to at most `max` CHARS (not bytes — never splits a multi-byte
@@ -3392,7 +3393,7 @@ struct Line {
     /// "mentioned you". Display-derived (a rename can't change the captured ids).
     mentions_me: bool,
     /// The reaction chips attached to THIS message, folded from the channel's
-    /// ordered [`Content::Reaction`] stream (see [`fold_reactions`]). Empty = none.
+    /// ordered [`Content::Reaction`] stream (see [`harmony_model::fold_reactions`]). Empty = none.
     reactions: Vec<ReactionChip>,
     /// The channel custom emoji (#90) whose `:name:` appears in this line's text, so
     /// the render can substitute the ones whose image is held. Empty = none.
@@ -3929,15 +3930,9 @@ fn MsgLine(
                 }
             } else {
                 match body {
-                LineBody::Text(text, mentions) => rsx! {
-                    render::Markdown { text, mentions, emoji: emoji_targets.clone() }
-                },
-                LineBody::File(file) => rsx! {
-                    FileAttachment { channel: channel.clone(), id: id.clone(), file }
-                },
                 // A reply: the quoted preview of its target (clickable -> jump), then
-                // the reply body with @-mention highlighting.
-                LineBody::Reply { target, preview, text, mentions } => {
+                // the body (text with @-mention highlighting, then any attachments).
+                LineBody::Post { reply: Some((target, preview)), text, mentions, attachments } => {
                     let jump = msg_anchor(&target);
                     rsx! {
                         div { class: "reply-body",
@@ -3955,10 +3950,24 @@ fn MsgLine(
                                     div { class: "reply-quote deleted", "‹message deleted›" }
                                 },
                             }
-                            render::Markdown { text, mentions, emoji: emoji_targets.clone() }
+                            if !text.is_empty() {
+                                render::Markdown { text, mentions, emoji: emoji_targets.clone() }
+                            }
+                            for file in attachments {
+                                FileAttachment { channel: channel.clone(), id: id.clone(), file }
+                            }
                         }
                     }
                 }
+                // A plain post: its text, then any attachments.
+                LineBody::Post { reply: None, text, mentions, attachments } => rsx! {
+                    if !text.is_empty() {
+                        render::Markdown { text, mentions, emoji: emoji_targets.clone() }
+                    }
+                    for file in attachments {
+                        FileAttachment { channel: channel.clone(), id: id.clone(), file }
+                    }
+                },
                 LineBody::Unsupported => rsx! {
                     span { class: "msg-unsupported", "Unsupported message — update Harmony to view" }
                 },
@@ -4075,7 +4084,7 @@ fn MsgLine(
                                         spawn(async move {
                                             if let Err(e) = session
                                                 .handle
-                                                .send_reaction(ch, tgt, emoji, op)
+                                                .send_op(ch, Content::Reaction(Reaction { target: tgt, emoji, op }), None)
                                                 .await
                                             {
                                                 tracing::warn!("toggle reaction failed: {e}");
@@ -4108,7 +4117,11 @@ fn delete_for_everyone(ui: Ui, channel: ChannelId, id: MessageId) {
         return;
     };
     spawn(async move {
-        if let Err(e) = session.handle.delete_for_everyone(channel, id).await {
+        if let Err(e) = session
+            .handle
+            .send_op(channel, Content::Delete { target: id }, None)
+            .await
+        {
             tracing::warn!("delete for everyone failed: {e}");
             show_notice(ui, "Couldn't delete that message.".to_string());
         }
@@ -4154,7 +4167,15 @@ fn save_edit(
     spawn(async move {
         if let Err(e) = session
             .handle
-            .edit_message(channel, id, text, mentions)
+            .send_op(
+                channel,
+                Content::Edit {
+                    target: id,
+                    text,
+                    mentions,
+                },
+                None,
+            )
             .await
         {
             tracing::warn!("edit failed: {e}");
@@ -4681,25 +4702,16 @@ fn Composer(channel: ChannelId) -> Element {
         menu_open.set(false);
         ui.replying_to.clone().set(None);
         spawn(async move {
-            let result = if let Some(reply) = reply {
-                // A reply: rides `send_reply` (Content::Reply on the framed path),
-                // carrying any captured @-mentions exactly like `send_mention`.
-                session
-                    .handle
-                    .send_reply(channel, reply.id, text, mentions, lifetime)
-                    .await
-            } else if mentions.is_empty() {
-                // No mentions survived — the unchanged plain-text path.
-                session
-                    .handle
-                    .send_text_with_lifetime(channel, text, lifetime)
-                    .await
-            } else {
-                session
-                    .handle
-                    .send_mention(channel, text, mentions, lifetime)
-                    .await
-            };
+            // One post: the text, the @-mentions captured from the autocomplete,
+            // and the quoted reply target if the user is replying.
+            let mut post = Post::text(text).with_mentions(mentions);
+            if let Some(reply) = reply {
+                post = post.replying_to(reply.id);
+            }
+            let result = session
+                .handle
+                .send_op(channel, Content::Post(post), lifetime)
+                .await;
             if let Err(e) = result {
                 tracing::warn!("send failed: {e}");
             }
@@ -6313,7 +6325,7 @@ impl AcItem {
     }
 
     /// An emoji row: the glyph as lead, `:shortcode:` as label, the glyph inserted,
-    /// and no mention (a glyph is plain `Content::Text`).
+    /// and no mention (a glyph is plain post text).
     fn emoji(c: EmojiCandidate) -> Self {
         AcItem {
             lead: AcLead::Glyph(c.glyph.clone()),
@@ -6684,96 +6696,31 @@ fn filter_emoji_candidates(query: &str, cap: usize) -> Vec<EmojiCandidate> {
     out
 }
 
-/// Fold the ordered message `list` into per-target reaction chips (PURE — unit-tested
-/// without the GUI). A [`Content::Reaction`] carries `(target, emoji, op)` and is
-/// authored by its reactor; ops apply IN ORDER so the last op per `(reactor, emoji)`
-/// wins (Add inserts the reactor, Remove removes). Every `(target, emoji, reactor)`
-/// key is single-writer, so this converges identically on every peer with NO conflict
-/// resolution. Emojis appear in FIRST-reaction order; an emoji whose reactor set
-/// becomes empty is dropped. A reaction targeting a non-chat (Call/Reaction) or
-/// missing message is ignored. `name_of` resolves a reactor id to its display name for
-/// the chip tooltip.
-fn fold_reactions(
-    list: &[Message],
+/// Turn the model's reaction groups ([`harmony_model::fold_reactions`]) into the
+/// chips each line renders: the glyph (or custom image), the count, whether `me` is
+/// among the reactors (the toggle state), and the reactors' names for the tooltip.
+/// `name_of` resolves a reactor id to its display name. Pure.
+fn reaction_chips(
+    reactions: &harmony_model::Reactions,
     me: &IdentityId,
     name_of: impl Fn(&IdentityId) -> String,
 ) -> HashMap<MessageId, Vec<ReactionChip>> {
-    // Only chat messages (Text / File / Mention / Reply) can be reacted to; a reaction
-    // on a Call / Reaction / Unknown / missing message folds onto nothing.
-    let chat_targets: HashSet<&MessageId> = list
+    reactions
         .iter()
-        .filter(|m| {
-            matches!(
-                m.content,
-                Content::Text(_)
-                    | Content::File(_)
-                    | Content::Mention { .. }
-                    | Content::Reply { .. }
-            )
-        })
-        .map(|m| &m.id)
-        .collect();
-
-    // Per target: emojis in first-appearance order, each with its ordered reactor set.
-    let mut agg: HashMap<MessageId, Vec<(EmojiRef, Vec<IdentityId>)>> = HashMap::new();
-    for message in list {
-        let Content::Reaction(reaction) = &message.content else {
-            continue;
-        };
-        if !chat_targets.contains(&reaction.target) {
-            continue;
-        }
-        let reactor = message.author.clone();
-        let buckets = agg.entry(reaction.target.clone()).or_default();
-        let idx = match buckets.iter().position(|(e, _)| e == &reaction.emoji) {
-            Some(i) => i,
-            None => {
-                buckets.push((reaction.emoji.clone(), Vec::new()));
-                buckets.len() - 1
-            }
-        };
-        let reactors = &mut buckets[idx].1;
-        match reaction.op {
-            ReactionOp::Add => {
-                if !reactors.contains(&reactor) {
-                    reactors.push(reactor);
-                }
-            }
-            ReactionOp::Remove => reactors.retain(|r| r != &reactor),
-        }
-    }
-
-    // Convert to display chips: drop empty emojis, resolve glyph + reactor names.
-    let mut out: HashMap<MessageId, Vec<ReactionChip>> = HashMap::new();
-    for (target, buckets) in agg {
-        let chips: Vec<ReactionChip> = buckets
-            .into_iter()
-            .filter_map(|(emoji, reactor_ids)| {
-                if reactor_ids.is_empty() {
-                    return None;
-                }
-                // A custom emoji (#90) must validate, or it is never shown.
-                if let Some((name, image)) = emoji.custom() {
-                    validate_custom_emoji(name, image).ok()?;
-                }
-                let glyph = emoji.unicode().unwrap_or_default().to_string();
-                let reacted_by_me = reactor_ids.iter().any(|r| r == me);
-                let count = reactor_ids.len();
-                let reactors = reactor_ids.iter().map(&name_of).collect();
-                Some(ReactionChip {
-                    emoji,
-                    glyph,
-                    count,
-                    reacted_by_me,
-                    reactors,
+        .map(|(target, groups)| {
+            let chips = groups
+                .iter()
+                .map(|group| ReactionChip {
+                    emoji: group.emoji.clone(),
+                    glyph: group.emoji.unicode().unwrap_or_default().to_string(),
+                    count: group.reactors.len(),
+                    reacted_by_me: group.reactors.iter().any(|r| r == me),
+                    reactors: group.reactors.iter().map(&name_of).collect(),
                 })
-            })
-            .collect();
-        if !chips.is_empty() {
-            out.insert(target, chips);
-        }
-    }
-    out
+                .collect();
+            (target.clone(), chips)
+        })
+        .collect()
 }
 
 /// How far (px) from the bottom the reader may be and still count as "at the bottom",
@@ -6857,8 +6804,6 @@ fn build_feed(
 ) -> Vec<FeedItem> {
     let mut items: Vec<FeedItem> = Vec::new();
     let mut current_author: Option<IdentityId> = None;
-    // Running set of who is in the call, to detect the open/close transitions.
-    let mut in_call: BTreeSet<IdentityId> = BTreeSet::new();
     // LOCAL "X went offline" notices to interleave by wall-clock time (sorted
     // defensively; appended in arrival order, so already ~increasing). Folded in as
     // grey system lines exactly like the call open/close lines.
@@ -6879,11 +6824,13 @@ fn build_feed(
     // Fold the channel's reaction stream into per-target chips ONCE, then attach each
     // target's chips to its rendered line below. The same ordered log on every peer
     // yields identical chips (single-writer keys, no conflict resolution).
-    let reactions = fold_reactions(list, me, name_of);
-    // The channel's shared custom-emoji set (#90), folded once for the whole feed.
-    let emoji_set = custom_emoji::fold_custom_emoji(list);
-    // Edits and deletes of messages by their authors, folded once.
-    let revisions = revisions::fold_revisions(list);
+    // Every fold of the channel's ops (edits, deletes, reactions, the custom-emoji
+    // set and call transitions), computed once by `harmony-model`. The folds do not
+    // depend on the list's order, so the display order below is free.
+    let model = harmony_model::ChannelModel::build(list);
+    let reactions = reaction_chips(&model.reactions, me, name_of);
+    let emoji_set = &model.emoji;
+    let revisions = &model.revisions;
 
     for (index, message) in list.iter().enumerate() {
         // Outside the feed window: fold state only, emit nothing (see doc).
@@ -6904,22 +6851,14 @@ fn build_feed(
             notice_idx += 1;
         }
 
-        // A call signal renders as a standalone grey status line (and breaks author
-        // grouping), but only at a transition: the join that OPENS the call, or the
-        // leave that CLOSES it. The set fold stays correct even for silent interior ones.
-        if let Content::Call(kind) = &message.content {
-            let text = match kind {
-                CallEvent::Join => {
-                    let was_empty = in_call.is_empty();
-                    in_call.insert(message.author.clone());
-                    was_empty.then(|| format!("{} started a call", name_of(&message.author)))
-                }
-                CallEvent::Leave => {
-                    let was_active = !in_call.is_empty();
-                    in_call.remove(&message.author);
-                    (was_active && in_call.is_empty()).then(|| "Call ended".to_string())
-                }
-            };
+        // A call op renders as a standalone grey status line (and breaks author
+        // grouping), but only at a transition the model marked: the join that OPENS
+        // the call, or the leave that CLOSES it. Interior joins and leaves are silent.
+        if let Content::Call(_) = &message.content {
+            let text = model.calls.lines.get(&message.id).map(|line| match line {
+                harmony_model::CallLine::Started(who) => format!("{} started a call", name_of(who)),
+                harmony_model::CallLine::Ended => "Call ended".to_string(),
+            });
             if let Some(text) = text.filter(|_| shown) {
                 items.push(FeedItem::System(SystemLine {
                     key: format!("c{}", short_hex(&message.id.0)),
@@ -6964,40 +6903,36 @@ fn build_feed(
         };
 
         // Whether this message @-mentions US (the local identity). Computed from the
-        // CAPTURED ids via the SHARED `message_mentions` helper, so the feed highlight
+        // CAPTURED ids via the SHARED `harmony_model::mentions` helper, so the feed highlight
         // and the per-channel badge / inbox (#89) never diverge. Reliable even with
         // duplicate display names and unaffected by a later rename.
-        let mentions_me = message_mentions(message, me);
+        let mentions_me = harmony_model::mentions(message, me);
         // The text and @-mentions as they read now: the newest edit, else the
         // original (`None` for a file / placeholder).
         let current = revisions.current_text(message);
         let body = match &message.content {
-            // Text and @-mentions: resolve each captured id to its CURRENT display
-            // name (is_me when it targets us). A rename after send desyncs the
-            // highlight but the notification (id membership) is unaffected — see
-            // DEFERRED.md.
-            Content::Text(_) | Content::Mention { .. } => {
+            // A post: resolve each captured @-mention id to its CURRENT display name
+            // (is_me when it targets us; a rename after send desyncs the highlight but
+            // never the notification). A reply quotes its target above the text,
+            // resolved in the loaded list (None -> ‹message deleted›).
+            Content::Post(post) if harmony_model::is_valid(message) => {
                 let (text, ids) = current.unwrap_or_default();
-                LineBody::Text(text.to_string(), mention_targets(ids))
-            }
-            Content::File(file) => LineBody::File(file.clone()),
-            // A reply: render the quoted preview of its target above the body. Resolve
-            // the target in the loaded list (None -> ‹message deleted›); the body text
-            // highlights its captured @-mentions exactly like a Content::Mention.
-            Content::Reply { reply_to, .. } => {
-                let (text, ids) = current.unwrap_or_default();
-                let preview = reply_preview(list, &revisions, reply_to, name_of);
-                LineBody::Reply {
-                    target: reply_to.clone(),
-                    preview,
+                LineBody::Post {
+                    reply: post.reply_to.as_ref().map(|target| {
+                        (
+                            target.clone(),
+                            reply_preview(list, revisions, target, name_of),
+                        )
+                    }),
                     text: text.to_string(),
                     mentions: mention_targets(ids),
+                    attachments: post.attachments.clone(),
                 }
             }
-            // A content kind this build does not understand (a future message type,
-            // decoded to the placeholder on the cross-version framed path): render a
-            // muted "unsupported message" line, still attributed to its author.
-            Content::Unknown { .. } => LineBody::Unsupported,
+            // A content kind this build does not understand (a future op kind, decoded
+            // to the placeholder), or a post that fails validation: a muted
+            // "unsupported message" line, still attributed to its author.
+            Content::Post(_) | Content::Unknown { .. } => LineBody::Unsupported,
             // Handled above; keep the match total without re-emitting.
             Content::Call(_)
             | Content::Reaction(_)
@@ -7033,7 +6968,7 @@ fn build_feed(
             mentions_me,
             reactions: reactions.get(&message.id).cloned().unwrap_or_default(),
             emoji: match current {
-                Some((text, _)) => custom_emoji::emoji_named_in(&emoji_set, text),
+                Some((text, _)) => custom_emoji::emoji_named_in(emoji_set, text),
                 None => Vec::new(),
             },
             revise,
@@ -7131,7 +7066,7 @@ mod tests {
                 logical,
                 wall_clock_ms: wall_ms,
             },
-            content: Content::Text(text.to_string()),
+            content: Content::Post(Post::text(text)),
             lifetime_ms: None,
         }
     }
@@ -7249,6 +7184,60 @@ mod tests {
     /// Edits and deletes never render as lines and never break author grouping; an
     /// edited line shows the newest text with an "(edited)" tag and tracks the edit's
     /// send status; a deleted line disappears.
+    /// A post renders as one line carrying its quoted reply target, its text and
+    /// its attachments together; a post that fails validation (an empty one, which
+    /// no honest client sends) renders as the unsupported placeholder.
+    #[test]
+    fn build_feed_renders_a_reply_with_text_and_attachments() {
+        let me = IdentityId([0; 32]); // `msg` authors as [0; 32]
+        let file = FileRef {
+            hash: [5; 32],
+            size: 10,
+            name: "a.png".to_string(),
+            mime: "image/png".to_string(),
+        };
+        let mut reply = msg(1_100, 2, 2, "");
+        reply.content = Content::Post(Post {
+            text: "look".to_string(),
+            mentions: Vec::new(),
+            reply_to: Some(MessageId([1; 32])),
+            attachments: vec![file.clone()],
+        });
+        let mut empty = msg(1_200, 3, 3, "");
+        empty.content = Content::Post(Post::default());
+        let list = vec![msg(1_000, 1, 1, "original"), reply, empty];
+        let items = build_feed(
+            &list,
+            &me,
+            "me",
+            "#fff",
+            "",
+            &HashMap::new(),
+            &HashMap::new(),
+            &[],
+            0,
+        );
+        let FeedItem::Group(group) = &items[0] else {
+            panic!("expected a group");
+        };
+        assert_eq!(group.lines.len(), 3);
+        match &group.lines[1].body {
+            LineBody::Post {
+                reply: Some((target, Some(preview))),
+                text,
+                attachments,
+                ..
+            } => {
+                assert_eq!(target, &MessageId([1; 32]));
+                assert_eq!(preview.snippet, "original");
+                assert_eq!(text, "look");
+                assert_eq!(attachments, &vec![file]);
+            }
+            _ => panic!("expected a reply post"),
+        }
+        assert!(matches!(group.lines[2].body, LineBody::Unsupported));
+    }
+
     #[test]
     fn build_feed_applies_edits_and_hides_deleted_lines() {
         let me = IdentityId([0; 32]); // `msg` authors as [0; 32]
@@ -7296,8 +7285,8 @@ mod tests {
             .lines
             .iter()
             .map(|l| match &l.body {
-                LineBody::Text(t, _) => t.clone(),
-                _ => String::new(),
+                LineBody::Post { text, .. } => text.clone(),
+                LineBody::Unsupported => String::new(),
             })
             .collect();
         assert_eq!(bodies, vec!["hello".to_string(), "after".to_string()]);
@@ -7518,10 +7507,7 @@ mod tests {
     fn texts(list: &[Message]) -> Vec<&str> {
         list.iter()
             .map(|m| match &m.content {
-                Content::Text(t) => t.as_str(),
-                Content::File(f) => f.name.as_str(),
-                Content::Mention { text, .. } => text.as_str(),
-                Content::Reply { text, .. } => text.as_str(),
+                Content::Post(post) => post.text.as_str(),
                 Content::Call(_) => "<call>",
                 Content::Reaction(_) => "<reaction>",
                 Content::Unknown { .. } => "<unsupported>",
@@ -7891,11 +7877,12 @@ mod tests {
         }
     }
 
-    /// The reaction fold: per-emoji counts, `reacted_by_me`, toggle-off (last op per
-    /// `(reactor, emoji)` wins), an emoji whose set empties is dropped, first-reaction
-    /// chip order, and reactions on a non-chat / missing target are ignored.
+    /// The model's reaction fold rendered as chips: per-emoji counts, `reacted_by_me`,
+    /// toggle-off (the latest op per `(reactor, emoji)` wins), an emoji whose set
+    /// empties is dropped, chips in first-current-reaction order, and reactions on a
+    /// non-post / missing target are ignored.
     #[test]
-    fn fold_reactions_counts_toggles_and_orders() {
+    fn reaction_chips_count_toggles_and_order() {
         let me = IdentityId([10; 32]);
         let name_of = |id: &IdentityId| format!("user{}", id.0[0]);
         let list = vec![
@@ -7919,7 +7906,7 @@ mod tests {
             reaction_msg(29, 10, 99, "😮", ReactionOp::Add),
         ];
 
-        let folded = fold_reactions(&list, &me, name_of);
+        let folded = reaction_chips(&harmony_model::fold_reactions(&list), &me, name_of);
 
         // Target 1: 👍 then ❤️ in first-reaction order.
         let chips = folded.get(&MessageId([1; 32])).expect("target 1 chips");
@@ -7945,14 +7932,14 @@ mod tests {
 
     /// `reacted_by_me` is false when the local user is not among the reactors.
     #[test]
-    fn fold_reactions_reacted_by_me_is_false_for_others() {
+    fn reaction_chips_reacted_by_me_is_false_for_others() {
         let me = IdentityId([10; 32]);
         let name_of = |id: &IdentityId| format!("user{}", id.0[0]);
         let list = vec![
             msg(1_000, 1, 1, "hi"),
             reaction_msg(20, 11, 1, "👍", ReactionOp::Add),
         ];
-        let folded = fold_reactions(&list, &me, name_of);
+        let folded = reaction_chips(&harmony_model::fold_reactions(&list), &me, name_of);
         let chips = folded.get(&MessageId([1; 32])).expect("chips");
         assert_eq!(chips[0].count, 1);
         assert!(!chips[0].reacted_by_me);
@@ -7961,7 +7948,7 @@ mod tests {
     /// #90: a custom-emoji reaction folds into its own chip (keyed by name AND image,
     /// with no glyph), and an invalid custom emoji never produces a chip.
     #[test]
-    fn fold_reactions_handles_custom_emoji() {
+    fn reaction_chips_handle_custom_emoji() {
         let me = IdentityId([10; 32]);
         let name_of = |id: &IdentityId| format!("user{}", id.0[0]);
         let image = |tag: u8, size: u64| FileRef {
@@ -7996,7 +7983,7 @@ mod tests {
                 image(3, harmony_core_types::MAX_CUSTOM_EMOJI_BYTES + 1),
             ),
         ];
-        let folded = fold_reactions(&list, &me, name_of);
+        let folded = reaction_chips(&harmony_model::fold_reactions(&list), &me, name_of);
         let chips = folded.get(&MessageId([1; 32])).expect("chips");
         assert_eq!(chips.len(), 2, "two valid custom emoji");
         assert_eq!(chips[0].count, 2);
@@ -8017,22 +8004,13 @@ mod tests {
     #[test]
     fn content_snippet_collapses_and_labels_kinds() {
         assert_eq!(
-            content_snippet(&Content::Text("  hi\n  there  ".to_string())),
+            content_snippet(&Content::Post(Post::text("  hi\n  there  "))),
             "hi there"
         );
         assert_eq!(
-            content_snippet(&Content::Mention {
-                text: "yo @bob".to_string(),
-                mentions: vec![],
-            }),
-            "yo @bob"
-        );
-        assert_eq!(
-            content_snippet(&Content::Reply {
-                reply_to: MessageId([1; 32]),
-                text: "nested reply".to_string(),
-                mentions: vec![],
-            }),
+            content_snippet(&Content::Post(
+                Post::text("nested reply").replying_to(MessageId([1; 32]))
+            )),
             "nested reply"
         );
         let file = FileRef {
@@ -8041,7 +8019,14 @@ mod tests {
             name: "report.pdf".to_string(),
             mime: "application/pdf".to_string(),
         };
-        assert_eq!(content_snippet(&Content::File(file)), "📄 report.pdf");
+        assert_eq!(
+            content_snippet(&Content::Post(Post::file(file.clone()))),
+            "📄 report.pdf"
+        );
+        // A post with both text and a file reads as its text.
+        let mut captioned = Post::text("see attached");
+        captioned.attachments.push(file);
+        assert_eq!(content_snippet(&Content::Post(captioned)), "see attached");
         assert_eq!(
             content_snippet(&Content::Call(CallEvent::Join)),
             "started a call"
@@ -8120,7 +8105,9 @@ mod tests {
                             op: ReactionOp::Add,
                         })
                     } else {
-                        Content::Text(format!("history message {i} with a normal length"))
+                        Content::Post(Post::text(format!(
+                            "history message {i} with a normal length"
+                        )))
                     };
                     Message {
                         id: id(i),
@@ -8146,7 +8133,7 @@ mod tests {
                         logical: n + r + 1,
                         wall_clock_ms: 1_000 + n + r,
                     },
-                    content: Content::Text("a new message".into()),
+                    content: Content::Post(Post::text("a new message")),
                     lifetime_ms: None,
                 };
                 let t = Instant::now();
@@ -8169,7 +8156,7 @@ mod tests {
                 ));
                 feed += t.elapsed().as_secs_f64();
                 let t = Instant::now();
-                std::hint::black_box(fold_reactions(&list, &me, |_| String::new()));
+                std::hint::black_box(harmony_model::fold_reactions(&list));
                 reactions += t.elapsed().as_secs_f64();
             }
             let per = |x: f64| x * 1e3 / f64::from(reps);

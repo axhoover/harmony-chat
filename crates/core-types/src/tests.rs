@@ -251,95 +251,125 @@ fn file_ref_validates_and_round_trips() {
     let back: FileRef = postcard::from_bytes(&bytes).expect("deserialize");
     assert_eq!(f, back);
 
-    // File content round-trips through postcard (the wire encoding of a message).
-    let content = Content::File(f.clone());
+    // An attachment post round-trips through postcard (the store encoding).
+    let content = Content::Post(Post::file(f.clone()));
     let cbytes = postcard::to_allocvec(&content).expect("serialize content");
-    assert!(matches!(
-        postcard::from_bytes::<Content>(&cbytes),
-        Ok(Content::File(g)) if g == f
-    ));
+    assert_eq!(postcard::from_bytes::<Content>(&cbytes), Ok(content));
 }
 
-/// The `Content` variant ORDER is load-bearing: the postcard variant index is
-/// part of the content-addressed `MessageId` and of stored rows, so `Text`=0 /
-/// `File`=1 / `Call`=2 / `Mention`=3 / … / `Edit`=8 / `Delete`=9 must never be
-/// renumbered. This pins them.
+/// Which content kinds read as feed lines, can be edited, carry text, target
+/// another op and reference blobs.
 #[test]
-fn content_variant_indices_are_stable() {
-    assert_eq!(
-        postcard::to_allocvec(&Content::Text(String::new())).unwrap()[0],
-        0
-    );
-    assert_eq!(
-        postcard::to_allocvec(&Content::File(file_ref())).unwrap()[0],
-        1
-    );
-    assert_eq!(
-        postcard::to_allocvec(&Content::Call(CallEvent::Join)).unwrap()[0],
-        2
-    );
-    assert_eq!(
-        postcard::to_allocvec(&Content::Mention {
-            text: String::new(),
-            mentions: Vec::new(),
-        })
-        .unwrap()[0],
-        3
-    );
-    assert_eq!(
-        postcard::to_allocvec(&Content::Reaction(Reaction {
-            target: MessageId([0u8; 32]),
-            emoji: EmojiRef::Unicode("👍".to_string()),
-            op: ReactionOp::Add,
-        }))
-        .unwrap()[0],
-        4
-    );
-    assert_eq!(
-        postcard::to_allocvec(&Content::Unknown {
-            kind: 7,
-            raw: vec![1, 2, 3],
-        })
-        .unwrap()[0],
-        5
-    );
-    assert_eq!(
-        postcard::to_allocvec(&Content::Edit {
-            target: MessageId([0u8; 32]),
-            text: String::new(),
-            mentions: Vec::new(),
-        })
-        .unwrap()[0],
-        8
-    );
-    assert_eq!(
-        postcard::to_allocvec(&Content::Delete {
-            target: MessageId([0u8; 32]),
-        })
-        .unwrap()[0],
-        9
-    );
-}
-
-/// Which content kinds read as feed lines, can be edited, and carry text.
-#[test]
-fn content_line_editable_and_text_classification() {
+fn content_classification() {
     let target = MessageId([1u8; 32]);
-    let text = Content::Text("hi".to_string());
-    let file = Content::File(file_ref());
+    let text = Content::Post(Post::text("hi"));
+    let file = Content::Post(Post::file(file_ref()));
     let edit = Content::Edit {
         target: target.clone(),
         text: "x".to_string(),
         mentions: Vec::new(),
     };
-    let delete = Content::Delete { target };
+    let delete = Content::Delete {
+        target: target.clone(),
+    };
+    let reaction = Content::Reaction(Reaction {
+        target: target.clone(),
+        emoji: EmojiRef::Unicode("👍".to_string()),
+        op: ReactionOp::Add,
+    });
     assert!(text.is_chat_line() && text.is_editable());
     assert!(file.is_chat_line() && !file.is_editable());
     assert!(!edit.is_chat_line() && !edit.is_editable());
     assert!(!delete.is_chat_line() && !delete.is_editable());
     assert_eq!(text.text_and_mentions().map(|(t, _)| t), Some("hi"));
-    assert!(file.text_and_mentions().is_none());
     assert!(edit.text_and_mentions().is_none());
+    assert_eq!(text.target(), None);
+    assert_eq!(edit.target(), Some(&target));
+    assert_eq!(delete.target(), Some(&target));
+    assert_eq!(reaction.target(), Some(&target));
+    // A reply's quoted post is not a target (deleting it leaves the reply).
+    let reply = Content::Post(Post::text("re").replying_to(target));
+    assert_eq!(reply.target(), None);
+    assert_eq!(file.file_refs(), vec![&file_ref()]);
+    assert!(text.file_refs().is_empty());
+}
+
+/// The per-kind validation table.
+#[test]
+fn content_validation_table() {
+    let ok = |c: Content| assert_eq!(c.validate(), Ok(()));
+    ok(Content::Post(Post::text("hi")));
+    ok(Content::Post(Post::file(file_ref())));
+    ok(Content::Call(CallEvent::Join));
+    ok(Content::Unknown {
+        kind: 99,
+        raw: vec![1],
+    });
+    assert_eq!(
+        Content::Post(Post::default()).validate(),
+        Err(ContentError::EmptyPost)
+    );
+    let many = Post {
+        attachments: vec![file_ref(); MAX_POST_ATTACHMENTS + 1],
+        ..Post::default()
+    };
+    assert_eq!(
+        Content::Post(many).validate(),
+        Err(ContentError::TooManyAttachments)
+    );
+    let mentions = vec![IdentityId([3u8; 32]); MAX_MENTIONS + 1];
+    assert_eq!(
+        Content::Post(Post::text("x").with_mentions(mentions.clone())).validate(),
+        Err(ContentError::TooManyMentions)
+    );
+    assert_eq!(
+        Content::Edit {
+            target: MessageId([0u8; 32]),
+            text: "x".to_string(),
+            mentions,
+        }
+        .validate(),
+        Err(ContentError::TooManyMentions)
+    );
+    let mut bad_file = file_ref();
+    bad_file.size = MAX_FILE_BYTES + 1;
+    assert!(matches!(
+        Content::Post(Post::file(bad_file)).validate(),
+        Err(ContentError::File(_))
+    ));
+    let react = |emoji: EmojiRef| {
+        Content::Reaction(Reaction {
+            target: MessageId([0u8; 32]),
+            emoji,
+            op: ReactionOp::Add,
+        })
+        .validate()
+    };
+    assert_eq!(react(EmojiRef::Unicode("🎉".to_string())), Ok(()));
+    assert_eq!(
+        react(EmojiRef::Unicode(String::new())),
+        Err(ContentError::BadEmoji)
+    );
+    assert_eq!(
+        react(EmojiRef::Unicode("x".repeat(MAX_EMOJI_GLYPH_BYTES + 1))),
+        Err(ContentError::BadEmoji)
+    );
+    assert_eq!(
+        react(EmojiRef::Custom {
+            name: "Bad Name".to_string(),
+            image: file_ref(),
+        }),
+        Err(ContentError::CustomEmoji(CustomEmojiError::NameChars))
+    );
+    assert_eq!(
+        Content::Emoji(EmojiChange {
+            name: "x".to_string(),
+            image: file_ref(),
+            op: ReactionOp::Add,
+        })
+        .validate(),
+        Err(ContentError::CustomEmoji(CustomEmojiError::NameLength))
+    );
 }
 
 /// `Content::Unknown` round-trips through postcard (the STORE path — it is the
@@ -408,22 +438,18 @@ fn version_beat_round_trips() {
     assert!(matches!(back, Signal::Version(b) if b == beat));
 }
 
-/// A `Content::Mention` round-trips through postcard (its wire encoding inside a
-/// message), preserving the exact captured id list and the typed text.
+/// A post with mentions, a reply target and an attachment round-trips through
+/// postcard (the store encoding), preserving every field.
 #[test]
-fn mention_content_round_trips() {
-    let content = Content::Mention {
+fn post_round_trips() {
+    let content = Content::Post(Post {
         text: "hi @Ada and @Bob".to_string(),
         mentions: vec![IdentityId([1u8; 32]), IdentityId([2u8; 32])],
-    };
+        reply_to: Some(MessageId([9u8; 32])),
+        attachments: vec![file_ref()],
+    });
     let bytes = postcard::to_allocvec(&content).expect("serialize");
-    let back: Content = postcard::from_bytes(&bytes).expect("deserialize");
-    assert!(matches!(
-        back,
-        Content::Mention { text, mentions }
-            if text == "hi @Ada and @Bob"
-                && mentions == vec![IdentityId([1u8; 32]), IdentityId([2u8; 32])]
-    ));
+    assert_eq!(postcard::from_bytes::<Content>(&bytes), Ok(content));
 }
 
 /// A call event round-trips through postcard (its wire encoding inside a message),

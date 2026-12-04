@@ -101,13 +101,13 @@ sequenceDiagram
     participant T as Transport (gossip)
     participant P as Peer engine
     U->>App: types text
-    App->>R: RunnerHandle::send_text
-    R->>E: Engine::send_text(channel, text, lifetime, now_ms)
-    Note over E: reject if postcard(Content) > 3072 bytes<br/>logical = Lamport tick<br/>id = MessageId(author, channel, logical, content)
+    App->>R: RunnerHandle::send_op(Content::Post)
+    R->>E: Engine::send_op(channel, content, lifetime, now_ms)
+    Note over E: reject if Content::validate fails or postcard(Content) > 3072 bytes<br/>logical = Lamport tick<br/>id = MessageId(author, channel, logical, content)
     alt commit pending or behind (witnessed epoch > current)
         E->>E: queue in pending_sends (local echo now, encrypt later)
     else
-        E->>E: plaintext = 0x02 ‖ postcard(AppEnvelope { KIND_CHAT, postcard(Message) })
+        E->>E: plaintext = 0x03 ‖ postcard(AppEnvelope { KIND_CHAT, postcard(WireMessage) })
         E->>E: MLS encrypt → PrivateMessage at epoch E
     end
     E->>E: append to log, Relay::observe (buffer for others)
@@ -247,7 +247,7 @@ sequenceDiagram
     participant A as Author
     participant B as Recipient
     A->>A: Transport::serve_blob(bytes) → hash = H(bytes) (BLAKE3)
-    A->>B: gossip: MLS app message, Content::File(FileRef { hash, size, name, mime })
+    A->>B: gossip: MLS app message, Content::Post { attachments: [FileRef { hash, size, name, mime }] }
     Note over B: resolve_provider(author) = first learned peer<br/>on a channel shared with the author
     B->>A: iroh-blobs: GET hash
     A->>B: BLAKE3-verified stream of the blob

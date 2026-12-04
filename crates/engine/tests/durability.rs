@@ -13,7 +13,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use harmony_core_types::{ChannelId, IdentityId, PresenceState};
+use harmony_core_types::{ChannelId, Content, IdentityId, Post, PresenceState};
 use harmony_engine::{Engine, EngineConfig, EngineEvent, EngineStep, KeyExchange, RelayInstance};
 use harmony_identity::Keystore;
 use harmony_store::RedbStore;
@@ -89,7 +89,10 @@ fn chat_send_and_receive_each_cost_one_durable_commit() {
     for i in 0..3u64 {
         let now = 10_000 + i;
         let before = a.commits.load(Ordering::Relaxed);
-        let sent = a.engine.send_text(&ch, "hi", now).expect("send");
+        let sent = a
+            .engine
+            .send_op(&ch, Content::Post(Post::text("hi")), None, now)
+            .expect("send");
         // Log append + sender-ratchet snapshot: ONE sync, and it happened BEFORE
         // the outbound frame was handed back.
         assert_eq!(delta(&a.commits, before), 1, "send {i}");
@@ -126,7 +129,9 @@ fn applying_a_direct_catch_up_batch_costs_one_durable_commit() {
 
     // Bob misses three messages; Alice's relay buffers them.
     for i in 0..3u64 {
-        a.engine.send_text(&ch, "missed", 10_000 + i).expect("send");
+        a.engine
+            .send_op(&ch, Content::Post(Post::text("missed")), None, 10_000 + i)
+            .expect("send");
     }
 
     let request = b.engine.request_catch_up(&ch).expect("request");
@@ -169,7 +174,10 @@ fn group_state_written_at_batch_end_is_the_final_state() {
         .expect("join");
     let missed: Vec<Vec<u8>> = (0..3u64)
         .map(|i| {
-            let step = a.engine.send_text(&ch, "missed", 10_000 + i).expect("send");
+            let step = a
+                .engine
+                .send_op(&ch, Content::Post(Post::text("missed")), None, 10_000 + i)
+                .expect("send");
             step.outbound.first().expect("frame").frame.clone()
         })
         .collect();
@@ -209,7 +217,12 @@ fn group_state_written_at_batch_end_is_the_final_state() {
     // And the next live message decrypts.
     let next = a
         .engine
-        .send_text(&ch, "after restart", 22_000)
+        .send_op(
+            &ch,
+            Content::Post(Post::text("after restart")),
+            None,
+            22_000,
+        )
         .expect("send");
     revived
         .handle_inbound(&ch, &alice, &next.outbound[0].frame, 22_000)

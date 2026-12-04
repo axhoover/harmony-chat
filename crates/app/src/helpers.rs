@@ -50,60 +50,6 @@ pub(crate) fn select_channel(mut ui: Ui, channel: ChannelId) {
     ui.show_settings.set(false);
 }
 
-/// Count the UNREAD chat messages in `messages` given a per-channel last-read
-/// watermark: a message counts when its content is CHAT (`Text` / `File` / `Mention` /
-/// `Reply` — NOT a `Call` signal, `Reaction`, or `Unknown` placeholder), it is NOT our
-/// own, and its Lamport LOGICAL clock is strictly ABOVE `last_read_logical` (a tie at
-/// `==` is already read). Pure + deterministic — the backfill path uses it to recompute
-/// unread from the persisted marker on startup, so a badge survives a restart.
-pub(crate) fn unread_after(messages: &[Message], last_read_logical: u64, me: &IdentityId) -> u32 {
-    messages
-        .iter()
-        .filter(|m| {
-            &m.author != me
-                && m.time.logical > last_read_logical
-                && matches!(
-                    m.content,
-                    Content::Text(_)
-                        | Content::File(_)
-                        | Content::Mention { .. }
-                        | Content::Reply { .. }
-                )
-        })
-        .count() as u32
-}
-
-/// Whether `msg` @-mentions `me`: its content is a [`Content::Mention`] or
-/// [`Content::Reply`] whose CAPTURED `mentions` list contains `me`. The SINGLE source
-/// of truth for "mentions me", shared by the feed's per-line highlight
-/// (`build_feed`), the per-channel mention badge ([`mentions_after`]), and the inbox
-/// ([`collect_mentions`]), so they never diverge. This is the EXPLICIT @-mention list
-/// only — a reply that targets MY message but does not @-mention me is NOT a mention
-/// (see DEFERRED.md #89 scope). Pure + total.
-pub(crate) fn message_mentions(msg: &Message, me: &IdentityId) -> bool {
-    match &msg.content {
-        Content::Mention { mentions, .. } | Content::Reply { mentions, .. } => {
-            mentions.iter().any(|id| id == me)
-        }
-        _ => false,
-    }
-}
-
-/// Count messages in `messages` that @-mention `me` ([`message_mentions`]), are NOT
-/// authored by `me`, and whose Lamport LOGICAL clock is strictly ABOVE
-/// `last_read_logical`. Mirrors [`unread_after`] but counts only mentions-of-me, so a
-/// per-channel mention badge CLEARS exactly when the channel is viewed (the shared #74
-/// last-read watermark advances). Pure + deterministic — recomputed from the persisted
-/// marker on startup, so the badge survives a restart.
-pub(crate) fn mentions_after(messages: &[Message], last_read_logical: u64, me: &IdentityId) -> u32 {
-    messages
-        .iter()
-        .filter(|m| {
-            &m.author != me && m.time.logical > last_read_logical && message_mentions(m, me)
-        })
-        .count() as u32
-}
-
 /// One row in the aggregated mentions inbox: a single @-mention-of-me, with enough to
 /// render the row and to JUMP to it (select the channel + scroll to `#msg-<hex>`).
 #[derive(Clone, PartialEq)]
@@ -124,7 +70,8 @@ pub(crate) struct MentionEntry {
 pub(crate) const MENTION_INBOX_CAP: usize = 50;
 
 /// Collect recent @-mentions-of-`me` across ALL channels into one flat, newest-first
-/// list for the mentions inbox. A message qualifies when it [`message_mentions`] `me`
+/// list for the mentions inbox. A message qualifies when it mentions `me`
+/// ([`harmony_model::mentions`])
 /// and is NOT authored by `me`. Each row's `unread` flag is true when its logical clock
 /// is ABOVE that channel's last-read watermark in `last_read` (the #74 marker), so
 /// viewing a channel clears its inbox highlights too. Sorted newest-first by
@@ -141,7 +88,7 @@ pub(crate) fn collect_mentions(
     for (channel, list) in messages {
         let marker = last_read.get(&channel.0).copied().unwrap_or(0);
         for m in list {
-            if &m.author != me && message_mentions(m, me) {
+            if &m.author != me && harmony_model::mentions(m, me) {
                 out.push(MentionEntry {
                     channel: channel.clone(),
                     message_id: m.id.clone(),
@@ -208,7 +155,7 @@ pub(crate) fn mark_read(mut ui: Ui, channel: &ChannelId, logical: u64) {
 /// Seed the rail unread badge for `channel` from a freshly-loaded `history` and the
 /// persisted last-read marker. The BACKFILL path (startup repopulation + `ChannelJoined`):
 /// unlike a live frame it does NOT increment — it recomputes the count from the durable
-/// watermark via [`unread_after`]. Writes the count when non-zero, else clears any stale
+/// watermark via [`harmony_model::unread_after`]. Writes the count when non-zero, else clears any stale
 /// entry (e.g. a re-join after the channel was read elsewhere).
 pub(crate) fn seed_unread(mut ui: Ui, channel: &ChannelId, history: &[Message], me: &IdentityId) {
     let marker = ui
@@ -218,7 +165,7 @@ pub(crate) fn seed_unread(mut ui: Ui, channel: &ChannelId, history: &[Message], 
         .get(&channel.0)
         .copied()
         .unwrap_or(0);
-    let count = unread_after(history, marker, me);
+    let count = harmony_model::unread_after(history, marker, me);
     let mut map = ui.unread.write();
     if count > 0 {
         map.insert(channel.clone(), count);
@@ -230,7 +177,7 @@ pub(crate) fn seed_unread(mut ui: Ui, channel: &ChannelId, history: &[Message], 
 /// Seed the rail MENTION badge for `channel` from a freshly-loaded `history` and the
 /// persisted last-read marker — the mention analogue of [`seed_unread`] (the BACKFILL
 /// path: startup repopulation + `ChannelJoined`). Recomputes the count from the durable
-/// watermark via [`mentions_after`] (never increments), so a mention badge survives a
+/// watermark via [`harmony_model::mentions_after`] (never increments), so a mention badge survives a
 /// restart. Writes when non-zero, else clears any stale entry.
 pub(crate) fn seed_mentions(mut ui: Ui, channel: &ChannelId, history: &[Message], me: &IdentityId) {
     let marker = ui
@@ -240,7 +187,7 @@ pub(crate) fn seed_mentions(mut ui: Ui, channel: &ChannelId, history: &[Message]
         .get(&channel.0)
         .copied()
         .unwrap_or(0);
-    let count = mentions_after(history, marker, me);
+    let count = harmony_model::mentions_after(history, marker, me);
     let mut map = ui.mentions.write();
     if count > 0 {
         map.insert(channel.clone(), count);
@@ -365,24 +312,24 @@ pub(crate) async fn refresh_file_held(mut ui: Ui, handle: &RunnerHandle, hash: [
     }
 }
 
-/// The file hash a message makes us want locally, if any: a file attachment, the
-/// image of a custom emoji added to the channel's set, or the image of a custom-emoji
+/// The file hashes a message makes us want locally: a post's attachments, the image
+/// of a custom emoji added to the channel's set, or the image of a custom-emoji
 /// reaction (#90). Pure.
-pub(crate) fn wanted_file_hash(message: &Message) -> Option<[u8; 32]> {
-    match &message.content {
-        Content::File(file) => Some(file.hash),
-        Content::Emoji(change) => Some(change.image.hash),
-        Content::Reaction(reaction) => reaction.emoji.custom().map(|(_, image)| image.hash),
-        _ => None,
-    }
+pub(crate) fn wanted_file_hashes(message: &Message) -> Vec<[u8; 32]> {
+    message
+        .content
+        .file_refs()
+        .into_iter()
+        .map(|file| file.hash)
+        .collect()
 }
 
-/// Mark held every file `list` wants (see [`wanted_file_hash`]) that the local store
+/// Mark held every file `list` wants (see [`wanted_file_hashes`]) that the local store
 /// already holds, so attachments and custom emoji from earlier runs render without a
 /// click. Metadata lookups only; no bytes are read.
 pub(crate) async fn seed_files_held(ui: Ui, handle: &RunnerHandle, list: &[Message]) {
     let mut seen = HashSet::new();
-    for hash in list.iter().filter_map(wanted_file_hash) {
+    for hash in list.iter().flat_map(wanted_file_hashes) {
         if seen.insert(hash) && !ui.files_held.peek().contains(&hash) {
             refresh_file_held(ui, handle, hash).await;
         }
@@ -796,7 +743,7 @@ pub(crate) fn build_bug_report_url(version: &str, protocol: u32, os: &str, arch:
 #[cfg(test)]
 mod tests {
     use super::*;
-    use harmony_core_types::{EmojiRef, FileRef, MessageId, Reaction, ReactionOp, SendTime};
+    use harmony_core_types::{MessageId, Post, SendTime};
 
     const ME: [u8; 32] = [9; 32];
     const OTHER: [u8; 32] = [1; 32];
@@ -830,12 +777,7 @@ mod tests {
     }
 
     fn text(logical: u64, id: u8, author: [u8; 32]) -> Message {
-        message(logical, id, author, Content::Text("hi".to_string()))
-    }
-
-    #[test]
-    fn unread_after_empty_history_is_zero() {
-        assert_eq!(unread_after(&[], 0, &IdentityId(ME)), 0);
+        message(logical, id, author, Content::Post(Post::text("hi")))
     }
 
     #[test]
@@ -882,129 +824,15 @@ mod tests {
         assert_eq!(format_rtt(u32::MAX), "9999+ ms");
     }
 
-    #[test]
-    fn unread_after_counts_only_others_chat_above_marker() {
-        let me = IdentityId(ME);
-        let history = vec![
-            text(1, 1, OTHER), // <= marker (2) -> read
-            text(2, 2, OTHER), // == marker -> read (ties are read)
-            text(3, 3, OTHER), // > marker -> UNREAD
-            text(4, 4, ME),    // our own -> never unread
-            text(5, 5, OTHER), // > marker -> UNREAD
-        ];
-        // Marker at logical 2: messages 1 and 2 are read, our own 4 never counts,
-        // leaving 3 and 5.
-        assert_eq!(unread_after(&history, 2, &me), 2);
-        // Marker at/above the max -> nothing unread.
-        assert_eq!(unread_after(&history, 5, &me), 0);
-        assert_eq!(unread_after(&history, 99, &me), 0);
-        // Marker at 0 -> every other-authored chat above 0 (all four but our own #4).
-        assert_eq!(unread_after(&history, 0, &me), 4);
-    }
-
-    #[test]
-    fn unread_after_chat_kinds_count_noise_does_not() {
-        let me = IdentityId(ME);
-        let file = FileRef {
-            hash: [7; 32],
-            size: 1,
-            name: "a.txt".to_string(),
-            mime: "text/plain".to_string(),
-        };
-        let history = vec![
-            text(1, 1, OTHER), // Text -> counts
-            message(
-                2,
-                2,
-                OTHER,
-                Content::Mention {
-                    text: "@me hi".to_string(),
-                    mentions: vec![me.clone()],
-                },
-            ), // Mention -> counts
-            message(3, 3, OTHER, Content::File(file)), // File -> counts
-            message(4, 4, OTHER, Content::Call(CallEvent::Join)), // Call -> excluded
-            message(
-                5,
-                5,
-                OTHER,
-                Content::Reaction(Reaction {
-                    target: MessageId([1; 32]),
-                    emoji: EmojiRef::Unicode("👍".to_string()),
-                    op: ReactionOp::Add,
-                }),
-            ), // Reaction -> excluded
-            message(
-                6,
-                6,
-                OTHER,
-                Content::Unknown {
-                    kind: 42,
-                    raw: vec![1, 2, 3],
-                },
-            ), // Unknown placeholder -> excluded
-        ];
-        // Only the three chat kinds (Text/Mention/File) from another author count.
-        assert_eq!(unread_after(&history, 0, &me), 3);
-    }
-
     fn mention_of(logical: u64, id: u8, author: [u8; 32], mentions: &[[u8; 32]]) -> Message {
         message(
             logical,
             id,
             author,
-            Content::Mention {
-                text: "hey".to_string(),
-                mentions: mentions.iter().map(|m| IdentityId(*m)).collect(),
-            },
+            Content::Post(
+                Post::text("hey").with_mentions(mentions.iter().map(|m| IdentityId(*m)).collect()),
+            ),
         )
-    }
-
-    fn reply_of(logical: u64, id: u8, author: [u8; 32], mentions: &[[u8; 32]]) -> Message {
-        message(
-            logical,
-            id,
-            author,
-            Content::Reply {
-                reply_to: MessageId([0; 32]),
-                text: "re".to_string(),
-                mentions: mentions.iter().map(|m| IdentityId(*m)).collect(),
-            },
-        )
-    }
-
-    #[test]
-    fn message_mentions_matches_explicit_list_only() {
-        let me = IdentityId(ME);
-        // A Mention / Reply whose captured list contains me -> true; otherwise false.
-        assert!(message_mentions(&mention_of(1, 1, OTHER, &[ME]), &me));
-        assert!(!message_mentions(&mention_of(1, 1, OTHER, &[OTHER]), &me));
-        assert!(message_mentions(&reply_of(1, 1, OTHER, &[ME]), &me));
-        assert!(!message_mentions(&reply_of(1, 1, OTHER, &[OTHER]), &me));
-        // Plain chat is never a mention (the @-list, not the reply target, decides).
-        assert!(!message_mentions(&text(1, 1, OTHER), &me));
-    }
-
-    #[test]
-    fn mentions_after_counts_only_others_mentions_above_marker() {
-        let me = IdentityId(ME);
-        let history = vec![
-            mention_of(1, 1, OTHER, &[ME]),    // <= marker (2) -> read
-            mention_of(2, 2, OTHER, &[ME]),    // == marker -> read (ties are read)
-            mention_of(3, 3, OTHER, &[ME]),    // > marker -> UNREAD mention
-            mention_of(4, 4, ME, &[OTHER]),    // our OWN mention -> never counts
-            text(5, 5, OTHER),                 // plain text -> not a mention
-            mention_of(6, 6, OTHER, &[OTHER]), // mentions someone else, not me
-        ];
-        // Marker at 2: only #3 is an unread mention of me.
-        assert_eq!(mentions_after(&history, 2, &me), 1);
-        // Marker at 0: #1/#2/#3 (others' mentions of me); our own #4 and the not-me
-        // #6 never count, and the plain text #5 is not a mention.
-        assert_eq!(mentions_after(&history, 0, &me), 3);
-        // Marker at/above the max -> nothing.
-        assert_eq!(mentions_after(&history, 6, &me), 0);
-        // Empty history -> 0.
-        assert_eq!(mentions_after(&[], 0, &me), 0);
     }
 
     #[test]

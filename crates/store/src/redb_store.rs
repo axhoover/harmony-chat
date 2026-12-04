@@ -12,14 +12,15 @@ use std::sync::Arc;
 
 use harmony_core_types::{ChannelId, IdentityId, Message, MessageId, ProfileRecord};
 use redb::{
-    Database, Durability, ReadableDatabase, ReadableTable, TableDefinition, WriteTransaction,
+    Database, Durability, ReadableDatabase, ReadableTable, Table, TableDefinition, WriteTransaction,
 };
 
 use crate::error::{backend, serialization};
 use crate::{
-    channel_bounds, decode_message, expiry_index_key, media_counter_key, message_key, AccountStore,
-    ChannelPeerStore, ChannelTopicStore, GroupStateStore, MediaCounterStore, MessageLog,
-    ProfileStore, RelayMark, RelayMarkStore, StoreError, WriteBatch, EXPIRY_PREFIX_LEN,
+    channel_bounds, decode_message, expiry_index_key, id_index_key, media_counter_key, message_key,
+    target_index_key, AccountStore, ChannelPeerStore, ChannelTopicStore, GroupStateStore,
+    MediaCounterStore, MessageLog, ProfileStore, RelayMark, RelayMarkStore, StoreError, WriteBatch,
+    EXPIRY_PREFIX_LEN,
 };
 
 const MESSAGES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("messages");
@@ -34,6 +35,12 @@ const PENDING_COMMITS: TableDefinition<&str, &[u8]> = TableDefinition::new("pend
 /// bounded range scan over `expires_at <= now` instead of a full MESSAGES scan. Only
 /// messages with a finite lifetime are indexed; keep-forever messages never appear.
 const EXPIRY_INDEX: TableDefinition<&[u8], ()> = TableDefinition::new("expiry_index");
+/// Id index: [`id_index_key`] (`channel ‖ id`) -> the message's logical clock, so a
+/// lookup or removal by id finds the MESSAGES row without scanning the channel.
+const MESSAGE_IDS: TableDefinition<&[u8], u64> = TableDefinition::new("message_ids");
+/// Targets index: [`target_index_key`] (`channel ‖ target ‖ id`) -> `()`, one entry
+/// per edit, delete or reaction, so a message's dependants are a prefix range scan.
+const TARGETS: TableDefinition<&[u8], ()> = TableDefinition::new("targets");
 /// Store-internal metadata, keyed by a sentinel string. Kept distinct from the
 /// per-channel tables so a key can never collide with a channel name.
 const META: TableDefinition<&str, u64> = TableDefinition::new("meta");
@@ -43,7 +50,7 @@ const SCHEMA_VERSION_KEY: &str = "schema_version";
 /// stored layout (a table's key or value encoding, `postcard(Message)` included,
 /// so any change to `Message` or `Content`). There are no migrations: a database
 /// with another version is refused with [`StoreError::SchemaMismatch`].
-pub const SCHEMA_VERSION: u64 = 1;
+pub const SCHEMA_VERSION: u64 = 2;
 /// Per-channel relay catch-up cursor sets (trust-model F1). Key is the channel
 /// name; value is the cursors in saved order, each a fixed
 /// [`RELAY_MARK_RECORD_LEN`]-byte record (see [`encode_relay_marks`]). The table
@@ -145,6 +152,8 @@ impl RedbStore {
             txn.open_table(CHANNEL_PEERS).map_err(backend)?;
             txn.open_table(CHANNEL_TOPIC_KEYS).map_err(backend)?;
             txn.open_table(EXPIRY_INDEX).map_err(backend)?;
+            txn.open_table(MESSAGE_IDS).map_err(backend)?;
+            txn.open_table(TARGETS).map_err(backend)?;
             txn.open_table(META).map_err(backend)?;
         }
         check_schema(&txn)?;
@@ -242,36 +251,108 @@ fn check_schema(txn: &WriteTransaction) -> Result<(), StoreError> {
     }
 }
 
+/// The message log's row table and its three secondary indexes, opened together
+/// in one write transaction. Every insert and removal goes through [`Self::insert`]
+/// and [`Self::remove`], so a row and its index entries always commit atomically
+/// (an index never points at a missing row, nor misses a committed one). This is
+/// the ONE place a MESSAGES row is added or removed (DEFERRED.md #33).
+struct LogTables<'txn> {
+    messages: Table<'txn, &'static [u8], &'static [u8]>,
+    expiry: Table<'txn, &'static [u8], ()>,
+    ids: Table<'txn, &'static [u8], u64>,
+    targets: Table<'txn, &'static [u8], ()>,
+}
+
+impl<'txn> LogTables<'txn> {
+    fn open(txn: &'txn WriteTransaction) -> Result<Self, StoreError> {
+        Ok(Self {
+            messages: txn.open_table(MESSAGES).map_err(backend)?,
+            expiry: txn.open_table(EXPIRY_INDEX).map_err(backend)?,
+            ids: txn.open_table(MESSAGE_IDS).map_err(backend)?,
+            targets: txn.open_table(TARGETS).map_err(backend)?,
+        })
+    }
+
+    /// Insert `message` and its index entries. `false` (and no change) if a row
+    /// with its id is already present: ids are content-addressed, so a redelivery
+    /// maps to the identical row.
+    fn insert(&mut self, message: &Message) -> Result<bool, StoreError> {
+        let channel = &message.channel.0;
+        let id_key = id_index_key(channel, &message.id.0);
+        if self.ids.get(id_key.as_slice()).map_err(backend)?.is_some() {
+            return Ok(false);
+        }
+        let key = message_key(channel, message.time.logical, &message.id.0);
+        let value = postcard::to_allocvec(message).map_err(serialization)?;
+        self.messages
+            .insert(key.as_slice(), value.as_slice())
+            .map_err(backend)?;
+        self.ids
+            .insert(id_key.as_slice(), message.time.logical)
+            .map_err(backend)?;
+        // Only finite-lifetime messages are swept, so only they are indexed.
+        if let Some(at) = message.expires_at() {
+            let ekey = expiry_index_key(at, &key);
+            self.expiry.insert(ekey.as_slice(), ()).map_err(backend)?;
+        }
+        if let Some(target) = message.content.target() {
+            let tkey = target_index_key(channel, &target.0, &message.id.0);
+            self.targets.insert(tkey.as_slice(), ()).map_err(backend)?;
+        }
+        Ok(true)
+    }
+
+    /// Remove `message`'s row and every index entry derived from it. Idempotent.
+    fn remove(&mut self, message: &Message) -> Result<(), StoreError> {
+        let channel = &message.channel.0;
+        let key = message_key(channel, message.time.logical, &message.id.0);
+        self.messages.remove(key.as_slice()).map_err(backend)?;
+        let id_key = id_index_key(channel, &message.id.0);
+        self.ids.remove(id_key.as_slice()).map_err(backend)?;
+        if let Some(at) = message.expires_at() {
+            let ekey = expiry_index_key(at, &key);
+            self.expiry.remove(ekey.as_slice()).map_err(backend)?;
+        }
+        if let Some(target) = message.content.target() {
+            let tkey = target_index_key(channel, &target.0, &message.id.0);
+            self.targets.remove(tkey.as_slice()).map_err(backend)?;
+        }
+        Ok(())
+    }
+
+    /// The stored message with id `id` in `channel`, found through the id index.
+    fn get(&self, channel: &str, id: &[u8; 32]) -> Result<Option<Message>, StoreError> {
+        get_by_id(&self.ids, &self.messages, channel, id)
+    }
+}
+
+/// Read-side lookup by id: the id index gives the logical clock, which completes
+/// the MESSAGES key. Generic over redb's read-only and writable tables.
+fn get_by_id(
+    ids: &impl ReadableTable<&'static [u8], u64>,
+    messages: &impl ReadableTable<&'static [u8], &'static [u8]>,
+    channel: &str,
+    id: &[u8; 32],
+) -> Result<Option<Message>, StoreError> {
+    let id_key = id_index_key(channel, id);
+    let Some(logical) = ids.get(id_key.as_slice()).map_err(backend)? else {
+        return Ok(None);
+    };
+    let key = message_key(channel, logical.value(), id);
+    match messages.get(key.as_slice()).map_err(backend)? {
+        Some(value) => decode_message(value.value()).map(Some),
+        None => Ok(None),
+    }
+}
+
 impl MessageLog for RedbStore {
     fn append(&mut self, message: Message) -> Result<(), StoreError> {
-        let key = message_key(&message.channel.0, message.time.logical, &message.id.0);
-        // A finite-lifetime message also earns an expiry-index entry; keep-forever
-        // (`None`) messages are never indexed. Computed before the txn (pure).
-        let expiry_key = message.expires_at().map(|exp| expiry_index_key(exp, &key));
         let txn = self.write_txn()?;
-        let inserted;
-        {
-            let mut table = txn.open_table(MESSAGES).map_err(backend)?;
-            // Idempotency: a redelivered message is content-addressed, so it maps
-            // to the identical key. If present, do nothing.
-            if table.get(key.as_slice()).map_err(backend)?.is_some() {
-                inserted = false;
-            } else {
-                let value = postcard::to_allocvec(&message).map_err(serialization)?;
-                table
-                    .insert(key.as_slice(), value.as_slice())
-                    .map_err(backend)?;
-                inserted = true;
-            }
-        }
+        let inserted = {
+            let mut tables = LogTables::open(&txn)?;
+            tables.insert(&message)?
+        };
         if inserted {
-            // Maintain the expiry index in the SAME txn as the MESSAGES insert, so the
-            // row and its index entry commit atomically (the index never points at a
-            // not-yet-committed row, nor misses a committed one).
-            if let Some(ekey) = &expiry_key {
-                let mut index = txn.open_table(EXPIRY_INDEX).map_err(backend)?;
-                index.insert(ekey.as_slice(), ()).map_err(backend)?;
-            }
             self.commit_txn(txn)?;
         } else {
             txn.abort().map_err(backend)?;
@@ -315,60 +396,56 @@ impl MessageLog for RedbStore {
 
     fn get(&self, channel: &ChannelId, message: &MessageId) -> Result<Option<Message>, StoreError> {
         let txn = self.db.begin_read().map_err(backend)?;
-        let table = txn.open_table(MESSAGES).map_err(backend)?;
-        let (lo, hi) = channel_bounds(&channel.0);
-        // The key ends in the 32-byte id (see `message_key`), so match on the key
-        // and decode only the hit. Newest-first: lookups are almost always recent.
-        for entry in table
+        let ids = txn.open_table(MESSAGE_IDS).map_err(backend)?;
+        let messages = txn.open_table(MESSAGES).map_err(backend)?;
+        get_by_id(&ids, &messages, &channel.0, &message.0)
+    }
+
+    fn targeting(
+        &self,
+        channel: &ChannelId,
+        target: &MessageId,
+    ) -> Result<Vec<Message>, StoreError> {
+        let txn = self.db.begin_read().map_err(backend)?;
+        let targets = txn.open_table(TARGETS).map_err(backend)?;
+        let ids = txn.open_table(MESSAGE_IDS).map_err(backend)?;
+        let messages = txn.open_table(MESSAGES).map_err(backend)?;
+        let lo = target_index_key(&channel.0, &target.0, &[0x00; 32]);
+        let hi = target_index_key(&channel.0, &target.0, &[0xFF; 32]);
+        let mut out = Vec::new();
+        for entry in targets
             .range(lo.as_slice()..=hi.as_slice())
             .map_err(backend)?
-            .rev()
         {
-            let (key, value) = entry.map_err(backend)?;
-            if key.value().ends_with(&message.0) {
-                return decode_message(value.value()).map(Some);
+            let (key, _) = entry.map_err(backend)?;
+            // The dependant's id is the last 32 bytes of the key.
+            let Some(tail) = key.value().len().checked_sub(32) else {
+                continue;
+            };
+            let Ok(id) = <[u8; 32]>::try_from(&key.value()[tail..]) else {
+                continue;
+            };
+            if let Some(message) = get_by_id(&ids, &messages, &channel.0, &id)? {
+                out.push(message);
             }
         }
-        Ok(None)
+        out.sort_by(|a, b| (a.time.logical, &a.id).cmp(&(b.time.logical, &b.id)));
+        Ok(out)
     }
 
     fn remove(&mut self, channel: &ChannelId, message: &MessageId) -> Result<(), StoreError> {
         let txn = self.write_txn()?;
-        // (MESSAGES key, this row's expiry-index key if it had a finite lifetime).
-        let mut victim: Option<(Vec<u8>, Option<Vec<u8>>)> = None;
-        {
-            let mut table = txn.open_table(MESSAGES).map_err(backend)?;
-            let (lo, hi) = channel_bounds(&channel.0);
-            // The key embeds the logical clock, which we are not given here, so
-            // locate the row by scanning the channel range for the matching id.
-            for entry in table
-                .range(lo.as_slice()..=hi.as_slice())
-                .map_err(backend)?
-            {
-                let (key, value) = entry.map_err(backend)?;
-                // The key ends in the id (see `get`): decode only the hit.
-                if !key.value().ends_with(&message.0) {
-                    continue;
+        let removed = {
+            let mut tables = LogTables::open(&txn)?;
+            match tables.get(&channel.0, &message.0)? {
+                Some(found) => {
+                    tables.remove(&found)?;
+                    true
                 }
-                let m = decode_message(value.value())?;
-                if m.id == *message {
-                    let mkey = key.value().to_vec();
-                    let ekey = m.expires_at().map(|exp| expiry_index_key(exp, &mkey));
-                    victim = Some((mkey, ekey));
-                    break;
-                }
+                None => false,
             }
-            if let Some((key, _)) = &victim {
-                table.remove(key.as_slice()).map_err(backend)?;
-            }
-        }
-        if let Some((_, ekey)) = &victim {
-            // Keep the index consistent: a removed row must not leave a dangling
-            // index entry behind (same txn as the MESSAGES removal).
-            if let Some(ekey) = ekey {
-                let mut index = txn.open_table(EXPIRY_INDEX).map_err(backend)?;
-                index.remove(ekey.as_slice()).map_err(backend)?;
-            }
+        };
+        if removed {
             self.commit_txn(txn)?;
         } else {
             txn.abort().map_err(backend)?;
@@ -379,28 +456,22 @@ impl MessageLog for RedbStore {
     fn clear_channel(&mut self, channel: &ChannelId) -> Result<(), StoreError> {
         let txn = self.write_txn()?;
         {
-            let mut table = txn.open_table(MESSAGES).map_err(backend)?;
-            let mut index = txn.open_table(EXPIRY_INDEX).map_err(backend)?;
+            let mut tables = LogTables::open(&txn)?;
             let (lo, hi) = channel_bounds(&channel.0);
-            // Collect (MESSAGES key, expiry-index key?) first — the range iterator
-            // borrows MESSAGES immutably; removal needs a mutable borrow. Decoding each
-            // row recovers its expiry so the index never points at a gone row.
-            let mut victims: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::new();
-            for entry in table
+            // Decode first (the range borrows MESSAGES), then remove each row with
+            // its index entries.
+            let victims: Vec<Message> = tables
+                .messages
                 .range(lo.as_slice()..=hi.as_slice())
                 .map_err(backend)?
-            {
-                let (key, value) = entry.map_err(backend)?;
-                let m = decode_message(value.value())?;
-                let mkey = key.value().to_vec();
-                let ekey = m.expires_at().map(|exp| expiry_index_key(exp, &mkey));
-                victims.push((mkey, ekey));
-            }
-            for (mkey, ekey) in victims {
-                table.remove(mkey.as_slice()).map_err(backend)?;
-                if let Some(ekey) = ekey {
-                    index.remove(ekey.as_slice()).map_err(backend)?;
-                }
+                .map(|entry| {
+                    entry
+                        .map_err(backend)
+                        .and_then(|(_, value)| decode_message(value.value()))
+                })
+                .collect::<Result<_, _>>()?;
+            for message in &victims {
+                tables.remove(message)?;
             }
         }
         self.commit_txn(txn)?;
@@ -412,8 +483,7 @@ impl MessageLog for RedbStore {
         let mut removed = Vec::new();
         let changed;
         {
-            let mut index = txn.open_table(EXPIRY_INDEX).map_err(backend)?;
-            let mut messages = txn.open_table(MESSAGES).map_err(backend)?;
+            let mut tables = LogTables::open(&txn)?;
             // Range-scan the expiry index for keys with `expires_at <= now`. Index keys
             // are `expires_at BE ‖ message_key`, so the exclusive upper bound is the
             // 8-byte BE prefix of `now+1`: every real entry at `now+1` has a longer key
@@ -422,7 +492,8 @@ impl MessageLog for RedbStore {
             // `now >= expires_at`, i.e. `expires_at <= now` — the same set.) This is a
             // bounded scan over only the due entries, never a full MESSAGES scan.
             let high = now_ms.saturating_add(1).to_be_bytes();
-            let expired_keys: Vec<Vec<u8>> = index
+            let expired_keys: Vec<Vec<u8>> = tables
+                .expiry
                 .range(..high.as_slice())
                 .map_err(backend)?
                 .map(|entry| entry.map(|(k, _)| k.value().to_vec()))
@@ -432,17 +503,23 @@ impl MessageLog for RedbStore {
             for index_key in expired_keys {
                 // The MESSAGES key is the suffix after the 8-byte expiry prefix.
                 // (`get` not `[..]`: a malformed short key can never panic the sweep.)
-                if let Some(mkey) = index_key.get(EXPIRY_PREFIX_LEN..) {
-                    // `remove` returns the prior value, so one call both deletes the row
-                    // and hands back its bytes to recover (channel, id) for the caller.
-                    if let Some(value) = messages.remove(mkey).map_err(backend)? {
-                        let message = decode_message(value.value())?;
-                        removed.push((message.channel, message.id));
-                    }
+                let row = match index_key.get(EXPIRY_PREFIX_LEN..) {
+                    Some(mkey) => match tables.messages.get(mkey).map_err(backend)? {
+                        Some(value) => Some(decode_message(value.value())?),
+                        None => None,
+                    },
+                    None => None,
+                };
+                if let Some(message) = row {
+                    tables.remove(&message)?;
+                    removed.push((message.channel, message.id));
                 }
                 // Always drop the index entry — including a defensively-skipped or
                 // already-gone row — so the index self-heals and never re-returns it.
-                index.remove(index_key.as_slice()).map_err(backend)?;
+                tables
+                    .expiry
+                    .remove(index_key.as_slice())
+                    .map_err(backend)?;
             }
         }
         // Commit when anything changed (rows and/or index entries were removed); abort
@@ -779,6 +856,19 @@ impl RedbStore {
         let txn = self.db.begin_read().map_err(backend)?;
         let table = txn.open_table(EXPIRY_INDEX).map_err(backend)?;
         Ok(table.len().map_err(backend)? as usize)
+    }
+
+    /// Test-only: how many entries the id and targets indexes hold, so tests can
+    /// assert every removal path cleans them up.
+    pub(crate) fn test_index_lens(&self) -> Result<(usize, usize), StoreError> {
+        use redb::ReadableTableMetadata;
+        let txn = self.db.begin_read().map_err(backend)?;
+        let ids = txn.open_table(MESSAGE_IDS).map_err(backend)?;
+        let targets = txn.open_table(TARGETS).map_err(backend)?;
+        Ok((
+            ids.len().map_err(backend)? as usize,
+            targets.len().map_err(backend)? as usize,
+        ))
     }
 
     /// Test-only: overwrite (or, with `None`, remove) the stored schema version, to

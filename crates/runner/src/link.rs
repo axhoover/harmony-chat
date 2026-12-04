@@ -369,7 +369,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
     use super::*;
-    use harmony_core_types::{Content, IdentityId, MessageId, SendTime};
+    use harmony_core_types::{Content, IdentityId, MessageId, Post, SendTime};
     use harmony_transport::MAX_LINK_MESSAGE_BYTES;
 
     fn msg(i: u64, len: usize) -> Message {
@@ -381,7 +381,7 @@ mod tests {
                 logical: i,
                 wall_clock_ms: i,
             },
-            content: Content::Text("x".repeat(len)),
+            content: Content::Post(Post::text("x".repeat(len))),
             lifetime_ms: None,
         }
     }

@@ -3321,6 +3321,7 @@ dependencies = [
  "harmony-engine",
  "harmony-identity",
  "harmony-media-cpal",
+ "harmony-model",
  "harmony-runner",
  "harmony-screen",
  "harmony-store",
@@ -3486,6 +3487,13 @@ dependencies = [
  "subtle",
  "thiserror 2.0.21",
  "zeroize",
+]
+
+[[package]]
+name = "harmony-model"
+version = "0.1.1"
+dependencies = [
+ "harmony-core-types",
 ]
 
 [[package]]
