@@ -1,0 +1,1094 @@
+//! The `Engine` itself: the sans-io state machine, its per-channel state, the
+//! SFrame call-key derivation, and the inbound/outbound payload helpers.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+use harmony_account::{AccountRecord, AccountState, DeviceStatus, MergeOutcome};
+use harmony_core_types::{
+    validate_custom_emoji, validate_status_custom, AccountAnnounce, AppPayload, AvatarRef,
+    CallEvent, ChannelId, Content, DeviceId, EmojiChange, EmojiRef, FileRef, IdentityId, Message,
+    MessageId, PresenceBeat, PresenceState, ProfileRecord, Reaction, ReactionOp, ScreenShareBeat,
+    SendTime, StatusBeat, TypingBeat, VersionBeat, MAX_MESSAGE_CONTENT_BYTES,
+};
+use harmony_crypto::{
+    device_in_key_package, frame_meta, signer_from_device, ChannelGroup, CryptoError,
+    DeviceCredential, Incoming, PendingMember, SignatureKeyPair, VerifiedDevice,
+};
+use harmony_identity::{verify_profile, Keystore};
+// The MLS-exporter -> SFrame `base_key` bridge (`harmony-media-keys`) + the real
+// SFrame AEAD (`harmony-media-sframe`) + the sans-io media plane
+// (`harmony-media-core`). The engine derives each epoch's `base_key` into an
+// engine-owned `SframeProtector`, injects it into a per-channel `MediaEngine`, and
+// frames/routes opaque media datagrams through the `EngineStep.media` lane.
+// `CipherSuite` is re-exported below for `EngineConfig`.
+use harmony_media_core::{MediaConfig, MediaEngine, MediaEvent, TrackId, TrackKind};
+use harmony_media_keys::{derive_base_key, mls_kid, MlsBaseKeyProvider, MlsEpochExporter};
+use harmony_media_sframe::{CipherSuite, Kid, SframeProtector};
+use harmony_ordering::LamportClock;
+use harmony_relay::{
+    decode_frame, frame_live, frame_relay, resolve_epoch, winner, CommitId, FrameKind,
+    InboundFrame, Outcome, Relay, RelayInstance, RelayMsg,
+};
+use harmony_store::{
+    AccountStore, ChannelPeerStore, ChannelTopicStore, GroupStateStore, MediaCounterStore,
+    MessageLog, ProfileStore, RelayMarkStore, WriteBatch,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::config::EngineConfig;
+use crate::types::{
+    CatchUpApplied, CommitIntent, EngineError, EngineEvent, EngineStep, FileEffect, KeyExchange,
+    Outbound, PeerHint, ProfileEffect,
+};
+
+/// Every durable store the engine is generic over (a trait alias with a blanket
+/// impl, so any type implementing all of them qualifies).
+pub trait EngineStore:
+    MessageLog
+    + GroupStateStore
+    + RelayMarkStore
+    + MediaCounterStore
+    + ProfileStore
+    + AccountStore
+    + ChannelPeerStore
+    + ChannelTopicStore
+    + WriteBatch
+{
+}
+impl<S> EngineStore for S where
+    S: MessageLog
+        + GroupStateStore
+        + RelayMarkStore
+        + MediaCounterStore
+        + ProfileStore
+        + AccountStore
+        + ChannelPeerStore
+        + ChannelTopicStore
+        + WriteBatch
+{
+}
+
+/// Minimum gap (ms) between re-issuing a catch-up for the SAME behind-epoch on a
+/// channel. Behind-detection escalates immediately to a HIGHER target epoch, but a
+/// repeat at the same gap is suppressed until this cools down — so a burst of
+/// future-epoch frames (or a catch-up still in flight) does not spam requests. The
+/// runner additionally fires its own spaced attempts per request; this only bounds
+/// how often the ENGINE re-flags the same gap.
+const BEHIND_REQUEST_COOLDOWN_MS: u64 = 5_000;
+
+/// How many epochs AHEAD of our CURRENT epoch a witnessed cleartext epoch may be
+/// before we still TRUST it as a "we are behind" signal (SECURITY engine-1). The
+/// cleartext framing epoch is UNAUTHENTICATED, so a malicious peer can stamp any
+/// value (e.g. `u64::MAX`). Under the single-concurrent-commit invariant
+/// (DEFERRED.md #5) a genuine gap grows by exactly one epoch per resolved commit,
+/// so a real behind-frame is at most a few epochs ahead; a witnessed epoch MORE
+/// than this many ahead of ours is treated as crafted/unreachable and IGNORED for
+/// `is_behind` / deferral / the syncing UI, so it can neither stall our sends nor
+/// pin the composer. This BOUND — not the (publicly-satisfiable) group-id sanity
+/// filter — is the real defense against an injected high cleartext epoch. A
+/// generous-but-finite safety margin, NOT a catch-up SLA: a genuinely larger gap
+/// still recovers via the (deliberately unbounded) catch-up trigger; it simply
+/// stops DEFERRING beyond this many epochs (the message is still locally logged).
+const EPOCH_BEHIND_LOOKAHEAD: u64 = 16;
+
+/// DoS bound on a passive peer's same-epoch foreign-commit settle buffer (HIGH-1):
+/// the max distinct commits buffered before the window resolves. We buffer on an
+/// UNAUTHENTICATED cleartext peek ([`frame_meta`]), so a non-member can inject
+/// commit-shaped frames; when the buffer is full we keep only the LOWEST-hash
+/// commits (evicting the current max), so a flood of high-hash forged commits can
+/// never push out the genuine low-hash winner. Under the single-concurrent-commit
+/// invariant (DEFERRED.md #5) only TWO authentic competitors ever exist, so 32 is
+/// generous headroom. Even if the true winner were somehow evicted, the worst case
+/// is "apply nothing → stay behind → heal via catch-up" — never applying a
+/// non-winning AUTHENTIC commit (see [`Engine::resolve_passive_settle`]).
+const MAX_FOREIGN_SETTLE_COMMITS: usize = 32;
+
+/// How long (ms) after a member's last liveness signal (a presence beat OR a
+/// recent chat message) we keep treating them as online. Must exceed the runner's
+/// ~5-minute heartbeat cadence with slack for a dropped beat, so a member who is
+/// merely quiet (not gone) does not flap offline. A member who sends an explicit
+/// goodbye goes offline immediately, independent of this.
+const PRESENCE_STALE_MS: u64 = 11 * 60_000;
+
+/// How recent (ms) an inbound chat message's wall-clock stamp must be for it to
+/// count as a liveness signal that marks its sender online. A redelivered or
+/// catch-up message older than this updates presence for nobody (the sender may be
+/// long gone); only fresh traffic implies the sender is here now.
+const RECENT_MESSAGE_MS: u64 = 5 * 60_000;
+
+/// This build's wire-protocol generation — the value advertised in every
+/// [`Engine::send_version`] beat and compared against inbound ones to detect skew
+/// (Compat-M3, DEFERRED.md #93). A peer that advertises a version GREATER than this
+/// is on a newer wire we may not fully understand, so we surface a flip-only
+/// [`EngineEvent::PeerVersionAhead`] and the UI prompts the user to update.
+///
+/// BUMP THIS ON EVERY WIRE-FORMAT CHANGE (a new `AppEnvelope` kind, a new framed
+/// `content_kind`, any change to an existing wire struct). It started at 2 (the V2
+/// envelope + framed content-ext era, Compat-M1/M2) and is now 3 — bumped when the
+/// SKIPPABLE manual-status kind `KIND_STATUS`=5 was added (presence-status milestone),
+/// then 4 when channel gossip topics became keyed by a per-channel random topic key
+/// carried with the Welcome (DEFERRED.md #105) — a deliberate compat break: a v3 peer
+/// derives a different topic and cannot decode the keyed Welcome — then 5 for custom
+/// emoji (DEFERRED.md #90): the framed `CONTENT_KIND_EMOJI` content kind and the nested
+/// `EmojiRef::Custom` reaction variant (which an older peer drops, by the refresh rule) —
+/// then 6 when the SKIPPABLE screen-share start/stop kind `KIND_SCREEN_SHARE`=6 was added
+/// (#85a), then 7 for the post-quantum move (docs/post-quantum.md): the hybrid X-Wing
+/// MLS ciphersuite, the hybrid X25519MLKEM768 TLS group, AES-256-GCM SFrame and a 256 KiB
+/// gossip cap. A hard break: a v6 peer cannot join or read a v7 channel at all (so it
+/// never even sees this beat; the bump records the generation) — then 8 for
+/// message edit/delete (`CONTENT_KIND_EDIT`/`CONTENT_KIND_DELETE`) and the skippable typing beat
+/// (`KIND_TYPING`=7). Then 9 for identity v2 (accounts with per-device MLS leaves,
+/// device credentials in leaves and attestations, and the `KIND_ACCOUNT`=8 record): a v8
+/// peer cannot parse a v2 credential.
+/// It is the monotonic skew signal, NOT the `MessageId` scheme (which stays
+/// content-addressed and unchanged across versions).
+pub const PROTOCOL_VERSION: u32 = 9;
+
+/// Bounded trust on a peer's ADVERTISED protocol version (mirrors
+/// [`EPOCH_BEHIND_LOOKAHEAD`]). A `VersionBeat` is self-asserted by the (authenticated)
+/// sender, so a malicious member could claim `protocol = u32::MAX` and make the victim's
+/// UI show an "update to version 4294967295" banner for an impossible version. We only
+/// treat a peer as AHEAD when their version is within this many generations of ours —
+/// you do not jump 16 wire generations at once, so anything beyond is implausible and is
+/// IGNORED for the "ahead" / banner signal. This caps the absurd-version griefing to a
+/// believable window. It does NOT stop a member from falsely claiming `+1` (a plausible
+/// lie); that is an accepted residual — the banner is non-blocking + dismissible
+/// (DEFERRED.md #93).
+const MAX_VERSION_LOOKAHEAD: u32 = 16;
+
+/// Minimum gap (ms) between auto-deletion sweeps of the message log in
+/// [`Engine::tick`]. The host ticks far more often than this; the sweep is an
+/// O(log size) scan, so we throttle it. Bounds how long an expired message can
+/// linger past its deadline before it is purged (the display path filters expired
+/// messages immediately regardless).
+const EXPIRY_SWEEP_INTERVAL_MS: u64 = 30_000;
+
+/// Max bytes of one outbound media datagram payload, handed to every per-channel
+/// [`MediaEngine`]. Deliberately LARGE: the transport carrier rides one whole media
+/// frame per QUIC uni stream (the MoQ pattern, DEFERRED.md), so `media-core` must
+/// NOT fragment — each frame becomes exactly one [`OutboundMedia`] unit => one stream.
+/// This value MUST stay `<=` the transport's `MAX_MEDIA_FRAME_BYTES` (1 MiB) wire cap,
+/// with headroom for the 12-byte fragmentation header `media-core` prepends. 1 MB
+/// (just under the 1 MiB cap) covers a full screen keyframe without fragmenting.
+pub(crate) const MEDIA_MAX_DATAGRAM_PAYLOAD: usize = 1_000_000;
+
+/// Voice jitter-buffer target playout delay (ms): the FLOOR a received voice frame
+/// is held after arrival before release, smoothing jitter. The effective per-(sender,
+/// track) target adapts UP from this floor toward observed jitter, bounded by
+/// [`MEDIA_VOICE_MAX_ADAPTIVE_DELAY_MS`] (`media-core` owns the estimator — #72a).
+const MEDIA_VOICE_TARGET_DELAY_MS: u64 = 80;
+
+/// How far (ms) above [`MEDIA_VOICE_TARGET_DELAY_MS`] the adaptive jitter target may
+/// widen under sustained interarrival jitter (so the effective voice hold ranges over
+/// `[80, 280]` ms). Bounds worst-case added latency; `media-core` clamps to it.
+const MEDIA_VOICE_MAX_ADAPTIVE_DELAY_MS: u64 = 200;
+
+/// Drop an in-progress (partially reassembled) media frame this long (ms) after its
+/// first fragment arrived. A documented default.
+const MEDIA_INCOMPLETE_FRAME_DEADLINE_MS: u64 = 1_000;
+
+/// The [`MediaConfig`] every per-channel [`MediaEngine`] is built with: the
+/// `max_datagram_payload` comes from [`EngineConfig::media_max_datagram_payload`]
+/// (LARGE in production for whole-frame-per-stream, small in fragmentation tests);
+/// the jitter/GC defaults are the `MEDIA_*` constants.
+fn media_config(max_datagram_payload: usize) -> MediaConfig {
+    MediaConfig {
+        max_datagram_payload,
+        voice_target_delay_ms: MEDIA_VOICE_TARGET_DELAY_MS,
+        voice_max_adaptive_delay_ms: MEDIA_VOICE_MAX_ADAPTIVE_DELAY_MS,
+        incomplete_frame_deadline_ms: MEDIA_INCOMPLETE_FRAME_DEADLINE_MS,
+    }
+}
+
+/// The concrete per-channel media-plane engine: `media-core`'s [`MediaEngine`]
+/// injected with the engine-owned [`SframeProtector`] (whose base keys come from the
+/// MLS-derived [`MlsBaseKeyProvider`]). The engine OWNS this for the channel's life,
+/// so its send-side CTR and base-key cache persist across sends.
+type CallMediaEngine = MediaEngine<SframeProtector<MlsBaseKeyProvider>>;
+
+/// Per-channel behind-detection bookkeeping: the highest target epoch we have
+/// already issued a catch-up for, and when. Drives the idempotent / rate-limited
+/// re-issue rule (see [`Engine::should_flag_behind`]).
+struct BehindMark {
+    target_epoch: u64,
+    last_request_ms: u64,
+}
+
+/// Per-channel record of the last profile announcement we broadcast there, used
+/// to dedup so a join/membership burst does not re-announce the same profile to
+/// the same membership. We re-announce when our profile [`version`](Self::version)
+/// changes (a local edit) OR when a member appears who was not in
+/// [`roster`](Self::roster) at the last announce (a new joiner who must learn us).
+struct AnnounceMark {
+    version: u64,
+    roster: HashSet<IdentityId>,
+}
+
+/// One member's last-known presence on a channel: the latest beat's `online`
+/// flag, the sender's `sent_ms` (reorder guard — an older-stamped beat never
+/// overrides a newer state), and `last_seen_ms` (our local arrival time of the
+/// most recent beat, the staleness-sweep anchor).
+///
+/// (Named `MemberPresence`, not `PresenceState`, to avoid colliding with the
+/// core-types [`PresenceState`] enum — the MANUAL Active/Away/Dnd status, a
+/// distinct presentation overlay carried in [`MemberStatus`].)
+#[derive(Clone, Copy)]
+struct MemberPresence {
+    online: bool,
+    sent_ms: u64,
+    last_seen_ms: u64,
+}
+
+/// One member's last-known MANUAL status on a channel (the presentation overlay): the
+/// latest beat's [`PresenceState`] + `custom` message, plus the sender's `sent_ms`
+/// (reorder guard — an older-stamped beat never overrides a newer one). Mirrors
+/// [`MemberPresence`] but for the Active/Away/Dnd + custom overlay; ephemeral, never
+/// logged or relayed.
+#[derive(Clone)]
+struct MemberStatus {
+    state: PresenceState,
+    custom: String,
+    sent_ms: u64,
+}
+
+/// A locally-issued, staged-but-unmerged commit awaiting finalization.
+///
+/// DURABLE (DEFERRED.md #6c): every save of the channel's group state also saves
+/// this record ([`PendingCommitRecord`], same store transaction), so a restart that
+/// revives a blob with a staged commit also revives what it was for and RESUMES it
+/// (see [`Engine::new`]) instead of discarding it — discarding risked a fork when
+/// the network had already applied it, and left us unable to ever process our own
+/// commit when catch-up replayed it back.
+struct PendingCommit {
+    /// The exact wire bytes of our staged commit (used as our entry in the
+    /// resolver's contested set, and buffered into the relay once finalized).
+    commit_bytes: Vec<u8>,
+    /// What the commit was for, so a loser can re-originate.
+    intent: CommitIntent,
+    /// `now_ms` at which we issued it (settle-window anchor). For a commit revived
+    /// at restart this is re-anchored by the first [`Engine::tick`] (see
+    /// [`Self::revived`]).
+    issued_at_ms: u64,
+    /// The Welcome to release once an `AddMember` commit is finalized; `None` for
+    /// remove / self-update.
+    welcome: Option<Vec<u8>>,
+    /// The host's opaque route for `welcome` (see [`Engine::add_member_routed`]).
+    welcome_route: Option<PeerHint>,
+    /// Revived from disk at restart and not yet re-armed: the first
+    /// [`Engine::tick`] restarts its settle window from that tick's `now_ms` (the
+    /// old anchor is from a previous run, and while we were down we could not hear
+    /// a competitor) and re-broadcasts it, exactly as if we had been offline.
+    revived: bool,
+}
+
+/// The on-disk form of a [`PendingCommit`]: what the commit was for, saved with the
+/// group-state blob that holds it staged. Opaque to the store.
+#[derive(Serialize, Deserialize)]
+struct PendingCommitRecord {
+    commit_bytes: Vec<u8>,
+    intent: CommitIntent,
+    welcome: Option<Vec<u8>>,
+    welcome_route: Option<PeerHint>,
+}
+
+/// A PASSIVE peer's buffer of same-epoch FOREIGN commits, collected over the
+/// passive settle window so the resolve picks the BLAKE3 min-hash AUTHENTIC winner
+/// (converging with the committers) instead of applying whichever commit the network
+/// delivered first. HIGH-1 — closes same-epoch divergence by delivery reordering.
+struct ForeignSettle {
+    /// The contested epoch this buffer collects competitors FOR (our epoch when it
+    /// opened). If our epoch advances past it (catch-up or any other path) before the
+    /// window expires, the buffer is STALE and discarded — the honest winner is at the
+    /// old epoch we already moved past.
+    epoch: u64,
+    /// `now_ms` when the buffer opened (the settle anchor).
+    opened_at_ms: u64,
+    /// Raw wire bytes of each DISTINCT same-epoch foreign commit observed (deduped;
+    /// capped at [`MAX_FOREIGN_SETTLE_COMMITS`], keeping the lowest-hash on overflow).
+    commits: Vec<Vec<u8>>,
+}
+
+/// An active membership in a channel, plus any commit we have in flight for it and
+/// its SFrame call-key state (derived from the MLS key schedule; dormant until the
+/// media-frame milestone — see [`CallKeys`]).
+struct ActiveChannel {
+    group: ChannelGroup,
+    pending: Option<PendingCommit>,
+    /// PASSIVE-peer settle buffer: same-epoch foreign commits collected while we hold
+    /// NO local pending commit, resolved to the min-hash winner at window expiry
+    /// (HIGH-1). `None` in steady state. Mutually exclusive with [`Self::pending`] —
+    /// a local commit is refused while this is open (`CommitInFlight`).
+    foreign_settle: Option<ForeignSettle>,
+    /// Per-channel SFrame call keys, kept current with the MLS epoch. Built when the
+    /// channel becomes active and re-derived at every epoch-establishing transition.
+    call_keys: CallKeys,
+}
+
+/// Per-channel SFrame call-key state + the media-plane engine, bridged from the MLS
+/// key schedule (RFC 9605 §5.2 via `harmony-media-keys`).
+///
+/// PROTECTOR OWNERSHIP (the central design choice — DEFERRED.md). `MediaEngine`
+/// takes its [`FrameProtector`] BY VALUE, so the per-channel [`MediaEngine`] is the
+/// HOME of the engine-owned [`SframeProtector`]: its per-`(epoch, kid)` send counter
+/// and its [`MlsBaseKeyProvider`] base-key cache live there for the channel's whole
+/// life (so the CTR never rewinds across sends). On an epoch advance we push the new
+/// `base_key` into that owned provider via
+/// `media.protector_mut().provider_mut().insert_epoch(..)` — a media-core passthrough
+/// (`protector_mut`) chosen over a concrete `MediaEngine::insert_epoch`, which could
+/// not stay generic without `media-core` naming `MlsBaseKeyProvider` and cycling back
+/// to `media-keys`. `media-core`'s [`MediaEngine::local_kid`]/`set_local_kid` carry the
+/// local KID, so it is NOT duplicated here; we keep only `peer_kids`.
+struct CallKeys {
+    /// The call cipher suite ([`EngineConfig::call_cipher_suite`]); sizes the
+    /// exported `base_key` and the protector's AEAD.
+    suite: CipherSuite,
+    /// The §5.2 epoch reorder-window width ([`EngineConfig::call_epoch_bits`]); folded
+    /// into every KID and bounds the provider's epoch cache.
+    e_bits: u32,
+    /// The per-channel media-plane engine. Owns the [`SframeProtector`] and the local
+    /// KID; we drive its `set_epoch` / `set_local_kid` / `add_peer` / `remove_peer`
+    /// from the MLS epoch + membership on every advance (see [`derive_call_keys`]).
+    media: CallMediaEngine,
+    /// Each current DEVICE's expected KID at the current epoch (every MLS leaf has
+    /// its own) — passed as `sender_kid` to `unprotect` (the RFC §7.2 binding check)
+    /// on the receive path. Includes ourselves (harmless; `peer_kids[my device] ==
+    /// media.local_kid()`). Also the authoritative roster snapshot we diff against
+    /// to sync the media roster on an epoch advance.
+    peer_kids: BTreeMap<DeviceId, Kid>,
+    /// Which account each device in [`Self::peer_kids`] belongs to, so media
+    /// events can name the account as well as the device.
+    device_owner: BTreeMap<DeviceId, IdentityId>,
+    /// TEST-ONLY: force [`derive_call_keys`] to fail, so the deterministic
+    /// `media_lane_tests` can drive the staleness guard (a real OpenMLS group never
+    /// fails to export). Never set in non-test code.
+    #[cfg(test)]
+    fail_derivation: bool,
+}
+
+impl CallKeys {
+    /// A fresh call-key state for `suite`/`e_bits` with no base keys yet — the caller
+    /// runs [`derive_call_keys`] for the initial epoch immediately after. `me` is this
+    /// DEVICE, handed to the owned [`MediaEngine`] as its local [`PeerId`];
+    /// `max_datagram_payload` sizes its fragmentation (see [`media_config`]).
+    fn new(suite: CipherSuite, e_bits: u32, me: DeviceId, max_datagram_payload: usize) -> Self {
+        let protector = SframeProtector::new(suite, MlsBaseKeyProvider::new(suite, e_bits));
+        // local_kid Kid(0) is a placeholder; derive_call_keys re-stamps it for the
+        // initial epoch before any send.
+        let media = MediaEngine::new(me, Kid(0), media_config(max_datagram_payload), protector);
+        Self {
+            suite,
+            e_bits,
+            media,
+            peer_kids: BTreeMap::new(),
+            device_owner: BTreeMap::new(),
+            #[cfg(test)]
+            fail_derivation: false,
+        }
+    }
+}
+
+/// (Re)derive a channel's SFrame call keys for the group's CURRENT MLS epoch, refresh
+/// the local + per-member KIDs from live leaf indices (RFC 9605 §5.2), and drive the
+/// per-channel [`MediaEngine`] into lockstep (its epoch, local KID, and roster). Run
+/// at every epoch-establishing transition (create / join / own-commit finalize /
+/// foreign-commit apply / restart revival).
+///
+/// Idempotent at a stable epoch: re-inserting the same epoch's (byte-identical)
+/// `base_key` is a no-op `Ok` in the provider; the KIDs recompute to the same values.
+/// Leaf indices are stable across epochs — only each KID's epoch field changes (so
+/// every member is re-`add_peer`ed with its new-epoch KID, and the local KID is
+/// re-stamped).
+///
+/// PURE w.r.t. the message plane: it reads the group and mutates only `call_keys`,
+/// never the store / relay / clock. A derivation failure (an inactive group, the
+/// nonce-safety redefine-guard, a KID-field overflow) bubbles as a typed
+/// [`EngineError`]; the caller decides whether to surface it (it never corrupts
+/// message-plane state, which is already committed by the time this runs). On such a
+/// failure the [`MediaEngine`]'s epoch is left UNTOUCHED (behind the MLS epoch),
+/// which is exactly what [`Engine::send_media`]'s staleness guard detects.
+fn derive_call_keys(
+    group: &ChannelGroup,
+    call_keys: &mut CallKeys,
+    me: &DeviceId,
+) -> Result<(), EngineError> {
+    // TEST-ONLY staleness injection (a real OpenMLS group never fails to export).
+    #[cfg(test)]
+    if call_keys.fail_derivation {
+        return Err(harmony_media_keys::MediaKeysError::BadGroupSize.into());
+    }
+    let epoch = group.current_epoch();
+    // §5.2 base_key = MLS-Exporter("SFrame 1.0 Base Key", "", AEAD.Nk). The SFrame
+    // label lives entirely in `harmony-media-keys`; the engine never names it.
+    let base_key = derive_base_key(&MlsEpochExporter::new(group), call_keys.suite)?;
+    // Push it into the owned provider; the provider's passive nonce-safety guard
+    // refuses to redefine an epoch's base_key with different bytes. Done BEFORE any
+    // media-engine epoch move so a failure leaves the media epoch lagging (staleness).
+    call_keys
+        .media
+        .protector_mut()
+        .provider_mut()
+        .insert_epoch(epoch, base_key)?;
+    // The insert may have evicted old epochs from the provider's bounded window:
+    // drop their SFrame send counters + replay windows too (DEFERRED.md #102), so
+    // per-(epoch, kid) state stays bounded on a long-lived channel. Nonce-safe: an
+    // evicted epoch can neither seal again nor be re-provisioned (`EpochEvicted`).
+    call_keys.media.protector_mut().prune_unkeyed();
+
+    // Recompute KIDs from live membership. `group_size` sizes the §5.2 sender-index
+    // field; `context` is 0 (one logical stream per sender this milestone).
+    let gsize = group.group_size();
+    let local_kid = mls_kid(group.own_leaf_index(), epoch, 0, gsize, call_keys.e_bits)?;
+    let mut new_peer_kids: BTreeMap<DeviceId, Kid> = BTreeMap::new();
+    let mut owners: BTreeMap<DeviceId, IdentityId> = BTreeMap::new();
+    for (leaf, device) in group.devices() {
+        let kid = mls_kid(leaf, epoch, 0, gsize, call_keys.e_bits)?;
+        new_peer_kids.insert(device.device_id, kid);
+        owners.insert(device.device_id, device.identity);
+    }
+
+    // Drive the owned media engine into lockstep with the MLS epoch + membership.
+    // All KIDs (local + per-member) fold the new epoch's low bits, so EVERY member is
+    // re-keyed. The base_key is already inserted above; set the epoch the media engine
+    // protects/unprotects at, re-stamp our local KID, then sync the roster (which
+    // EXCLUDES self — `send_frame` fans out to the roster, and we never send to
+    // ourselves). A member that left the group is removed; everyone else is re-added
+    // with their new-epoch KID (a re-add just re-keys; in-flight reassembly survives,
+    // though a mid-rekey straggler from the prior epoch will fail `unprotect` and drop
+    // — DEFERRED.md).
+    call_keys.media.set_epoch(epoch);
+    call_keys.media.set_local_kid(local_kid);
+    let removed: Vec<DeviceId> = call_keys
+        .peer_kids
+        .keys()
+        .filter(|old| *old != me && !new_peer_kids.contains_key(*old))
+        .copied()
+        .collect();
+    for old in removed {
+        call_keys.media.remove_peer(old);
+    }
+    for (device, kid) in &new_peer_kids {
+        if device != me {
+            call_keys.media.add_peer(*device, *kid);
+        }
+    }
+    call_keys.peer_kids = new_peer_kids;
+    call_keys.device_owner = owners;
+    Ok(())
+}
+
+/// Per-channel state: either we have published a KeyPackage and await a Welcome,
+/// or we hold an active membership. Both arms are boxed — each wraps a heavy
+/// provider-backed OpenMLS value — to keep the enum (and the channel map) compact.
+enum ChannelEntry {
+    Joining(Box<PendingMember>),
+    Active(Box<ActiveChannel>),
+}
+
+/// The headless client core. Generic over the durable stores so tests inject
+/// `harmony_store::MemoryStore` and production injects `harmony_store::RedbStore`.
+pub struct Engine<S> {
+    keystore: Keystore,
+    me: IdentityId,
+    /// This device (identity v2): its id, public key, and the self-contained
+    /// credential (account log + root-signed cert) carried in our MLS leaves.
+    device: DeviceId,
+    device_key: [u8; 32],
+    credential: DeviceCredential,
+    signer: SignatureKeyPair,
+    /// Other accounts' verified state (log, live devices, revocations), learned
+    /// from roster credentials and [`AppPayload::Account`] records and persisted
+    /// via [`AccountStore`]. The receive path drops frames from any device this
+    /// cache does not hold as valid. Our OWN account lives in the keystore.
+    accounts: BTreeMap<IdentityId, AccountState>,
+    /// Per-channel dedup for our account-record announce: the hash of the record
+    /// last announced and the roster it reached (mirrors [`AnnounceMark`]).
+    account_announced: HashMap<ChannelId, ([u8; 32], HashSet<IdentityId>)>,
+    clock: LamportClock,
+    relay: Relay,
+    store: S,
+    channels: HashMap<ChannelId, ChannelEntry>,
+    /// Per-channel behind-detection state, for rate-limiting catch-up requests.
+    behind: HashMap<ChannelId, BehindMark>,
+    /// Per-channel profile-announcement dedup state (see [`AnnounceMark`]).
+    /// In-memory only: a restart simply re-announces on the next trigger.
+    announced: HashMap<ChannelId, AnnounceMark>,
+    /// Avatar content hashes whose BYTES we hold locally (our own served avatar +
+    /// any we have fetched and verified this session). Used to avoid re-fetching an
+    /// avatar we already have. In-memory only: a restart starts empty and re-fetches
+    /// on demand (the blob store, not this set, is the durable byte cache).
+    available_avatars: HashSet<[u8; 32]>,
+    /// Maps an avatar hash to the identity whose accepted record references it, so a
+    /// completed fetch can resolve the owner (to re-check size and emit the event).
+    avatar_owners: HashMap<[u8; 32], IdentityId>,
+    /// Per-channel, per-member presence (last heartbeat). In-memory only and
+    /// ephemeral: a restart starts empty and re-learns presence from live beats.
+    /// Never persisted, never buffered for catch-up (see [`PresenceBeat`]).
+    presence: HashMap<ChannelId, HashMap<IdentityId, MemberPresence>>,
+    /// Per-channel, per-member MANUAL status (last [`StatusBeat`]): the presentation
+    /// overlay (Active/Away/Dnd + custom). In-memory only and ephemeral, exactly like
+    /// [`Self::presence`]: never persisted, logged, or relay-observed. Reorder-guarded
+    /// by the beat's `sent_ms`; drives the FLIP-ONLY [`EngineEvent::StatusChanged`].
+    status: HashMap<ChannelId, HashMap<IdentityId, MemberStatus>>,
+    /// Per-channel, per-member last-applied screen-share state (from
+    /// [`ScreenShareBeat`]s, ours included): `(sharing, sent_ms)`. In-memory only and
+    /// ephemeral, exactly like [`Self::status`]: never persisted, logged, or
+    /// relay-observed. Reorder-guarded by `sent_ms`; drives
+    /// [`EngineEvent::ScreenShareChanged`] (DEFERRED.md #85a).
+    screen_share: HashMap<ChannelId, HashMap<IdentityId, (bool, u64)>>,
+    /// Per-channel, per-member last-advertised wire-protocol version (from inbound
+    /// [`VersionBeat`]s; Compat-M3, DEFERRED.md #93). The recorded value derives the
+    /// "is this peer AHEAD of us?" boolean, so [`EngineEvent::PeerVersionAhead`] stays
+    /// FLIP-ONLY (a repeat beat at the same version re-emits nothing). In-memory only
+    /// and ephemeral, exactly like [`Self::presence`]: never persisted, logged, or
+    /// relay-observed.
+    peer_protocols: HashMap<ChannelId, HashMap<IdentityId, u32>>,
+    /// `now_ms` of the last auto-deletion sweep, so [`Engine::tick`] throttles it
+    /// to [`EXPIRY_SWEEP_INTERVAL_MS`] rather than scanning the log every tick.
+    last_expiry_sweep_ms: u64,
+    /// Per-channel queue of our own messages that were sent while a local commit was
+    /// in flight: held back (already local-echoed + logged) and flushed — re-encrypted
+    /// at the new epoch — once the commit finalizes, so they are never encrypted to an
+    /// epoch a peer is about to supersede. See [`Engine::dispatch_send`].
+    pending_sends: HashMap<ChannelId, Vec<Message>>,
+    /// The HIGHEST MLS epoch we have WITNESSED on an inbound frame's cleartext framing
+    /// for a channel, folded up ONLY for values within [`EPOCH_BEHIND_LOOKAHEAD`] of our
+    /// current epoch (SECURITY engine-1 — a crafted/unreachable cleartext epoch is NOT
+    /// folded, so it can never poison this mark). Paired with the group's CURRENT epoch
+    /// it DERIVES "am I behind?" ([`Self::is_behind`]): witnessed > current means a peer
+    /// committed and we have not caught up yet. DERIVED, not a stored flag, so it
+    /// SELF-CLEARS the instant an applied commit brings current up to witnessed. Distinct
+    /// from [`Self::behind`], which is catch-up RATE-LIMIT bookkeeping (cleared on any
+    /// successful frame) and is NOT a durable behind signal. In-memory only: a restart
+    /// re-learns it from live frames (and a restarted peer's revived epoch is already
+    /// current for what it holds).
+    witnessed_epoch: HashMap<ChannelId, u64>,
+    /// Last [`EngineEvent::SyncStateChanged`] value we emitted per channel, so the
+    /// sync-state event is FLIP-ONLY (like `SpeakingChanged`): we push it only when
+    /// [`Self::is_syncing`] differs from this map (see [`Self::emit_sync_if_changed`]).
+    /// In-memory only.
+    sync_emitted: HashMap<ChannelId, bool>,
+    /// File content hashes whose BYTES we hold locally (a file we sent + any we have
+    /// fetched + verified this session). Avoids re-fetching a file we already have.
+    /// In-memory only: a restart starts empty and re-fetches on demand (the durable
+    /// blob store, not this set, is the byte cache).
+    available_files: HashSet<[u8; 32]>,
+    /// Nesting depth of [`Self::batched`]; `> 0` while a store write batch is open.
+    batch_depth: u32,
+    /// Channels whose group state changed inside the open batch and has not been
+    /// written yet (see [`Self::persist_group`]). Written once each by
+    /// [`Self::flush_dirty_groups`] just before the outermost batch ends, so a
+    /// catch-up batch of N frames writes the (whole-group-sized) state blob once,
+    /// not N times. Always empty outside a batch.
+    dirty_groups: BTreeSet<ChannelId>,
+    config: EngineConfig,
+}
+
+impl<S: EngineStore> Engine<S> {
+    /// Build an engine from an unlocked keystore and durable stores.
+    ///
+    /// Restart-aware: revives every channel whose group state is persisted (so a
+    /// restarted peer keeps decrypting WITHOUT re-pulling history), warms the
+    /// relay catch-up cursors from the [`RelayMarkStore`], and seeds the Lamport
+    /// clock past the highest logical time already in the durable log so a restart
+    /// never re-issues a timestamp it already used.
+    ///
+    /// `relay_instance` names this run's store-and-forward numbering. It MUST be
+    /// fresh for every construction, minted by the host from the OS CSPRNG (the
+    /// engine itself has no randomness): peers key their catch-up cursors by it,
+    /// so reusing one across a restart would make them compare this run's fresh
+    /// sequence numbers against their cursors for the previous run and skip
+    /// frames (trust-model F1).
+    pub fn new(
+        keystore: Keystore,
+        store: S,
+        config: EngineConfig,
+        relay_instance: RelayInstance,
+    ) -> Result<Self, EngineError> {
+        let me = keystore.identity();
+        let device = keystore.device_id();
+        let device_key = keystore.device_key();
+        let credential = keystore.credential()?;
+        // The ONLY place the device secret leaves the keystore: a zeroizing
+        // export, consumed immediately to build the MLS signer, then dropped.
+        let signer = {
+            let seed = keystore.export_device_seed();
+            signer_from_device(&seed, &device_key)
+        };
+        // Warm the account cache from disk. An undecodable or unverifiable row
+        // is skipped (the roster and fresh announces will re-teach it).
+        let mut accounts = BTreeMap::new();
+        for (identity, bytes) in store.list_accounts()? {
+            let state = AccountRecord::from_bytes(&bytes)
+                .and_then(|record| AccountState::from_record(&record));
+            if let Ok(state) = state {
+                if state.identity() == identity && identity != me {
+                    accounts.insert(identity, state);
+                }
+            }
+        }
+
+        let mut relay = Relay::with_config(relay_instance, config.relay_enabled, config.ttl_ms);
+        relay.load_cursors(&store)?;
+
+        let mut clock = LamportClock::new();
+        let mut channels = HashMap::new();
+        for channel in store.list_channels()? {
+            let blob = store.load_state(&channel)?;
+            let mut group = ChannelGroup::load_state(&channel, &blob)?;
+            // Staged-commit revival (DEFERRED.md #6c). A commit we staged (via
+            // add/remove/self_update) is saved with the group state, together with
+            // its PendingCommitRecord, the moment it is staged; so a blob that comes
+            // back with a staged commit normally comes back with its record too, and
+            // we RESUME it: the first `tick` restarts its settle window and
+            // re-broadcasts it, and from there it finalizes, wins, or loses exactly
+            // as if we had merely been offline. Resuming (rather than discarding, as
+            // before) matters when the network had already APPLIED the commit: our
+            // E+1 is then the network's E+1 — catch-up replaying our own commit back
+            // finalizes it ([`LiveAction::OwnCommitConfirmed`]) — whereas a discard
+            // left us unable to process our own commit ever again and free to fork
+            // the epoch with a NEW commit at E.
+            //
+            // A staged commit WITHOUT a readable record cannot be resumed (we do not
+            // know its intent or Welcome); that only happens for a corrupt store, as
+            // the record is written in the same transaction as the blob. Discard it
+            // so the channel is not wedged (OpenMLS refuses a second pending commit),
+            // the pre-#6c behaviour, with its fork residual (DEFERRED.md #6).
+            let mut pending = None;
+            if group.has_pending_commit() {
+                let record = store
+                    .load_pending_commit(&channel)?
+                    .and_then(|bytes| postcard::from_bytes::<PendingCommitRecord>(&bytes).ok());
+                match record {
+                    Some(record) => {
+                        pending = Some(PendingCommit {
+                            commit_bytes: record.commit_bytes,
+                            intent: record.intent,
+                            issued_at_ms: 0,
+                            welcome: record.welcome,
+                            welcome_route: record.welcome_route,
+                            revived: true,
+                        });
+                    }
+                    None => group.discard_pending_commit()?,
+                }
+            }
+            if let Some(logical) = store.max_logical(&channel)? {
+                clock.observe(logical);
+            }
+            // Derive call keys for the revived epoch. Best-effort: there is no
+            // `EngineStep` to surface a Warning into during construction, and the
+            // state is dormant, so a failure simply leaves this channel's keys to be
+            // (re)derived at the next epoch advance. NOTE: resuming a persisted group
+            // and sending media at the SAME epoch would replay CTR=0 under the same
+            // base_key — the runner MUST force an epoch advance before any media send
+            // on restart (the ACTIVE nonce-safety half, DEFERRED.md).
+            let mut call_keys = CallKeys::new(
+                config.call_cipher_suite,
+                config.call_epoch_bits,
+                device,
+                config.media_max_datagram_payload,
+            );
+            let _ = derive_call_keys(&group, &mut call_keys, &device);
+            channels.insert(
+                channel,
+                ChannelEntry::Active(Box::new(ActiveChannel {
+                    group,
+                    pending,
+                    foreign_settle: None,
+                    call_keys,
+                })),
+            );
+        }
+
+        let mut engine = Self {
+            keystore,
+            me,
+            device,
+            device_key,
+            credential,
+            signer,
+            accounts,
+            account_announced: HashMap::new(),
+            clock,
+            relay,
+            store,
+            channels,
+            behind: HashMap::new(),
+            announced: HashMap::new(),
+            available_avatars: HashSet::new(),
+            avatar_owners: HashMap::new(),
+            presence: HashMap::new(),
+            status: HashMap::new(),
+            screen_share: HashMap::new(),
+            peer_protocols: HashMap::new(),
+            last_expiry_sweep_ms: 0,
+            pending_sends: HashMap::new(),
+            witnessed_epoch: HashMap::new(),
+            sync_emitted: HashMap::new(),
+            available_files: HashSet::new(),
+            batch_depth: 0,
+            dirty_groups: BTreeSet::new(),
+            config,
+        };
+        // Learn every revived roster's accounts (rotations and devices certified
+        // while we were down). Best-effort: there is no step to warn into here.
+        let mut scratch = EngineStep::default();
+        for channel in engine.active_channels() {
+            engine.sync_roster_accounts(&channel, &mut scratch)?;
+        }
+        Ok(engine)
+    }
+
+    /// Our public messaging identity.
+    pub fn identity(&self) -> &IdentityId {
+        &self.me
+    }
+
+    /// The owned, unlocked keystore (for factor management by the host).
+    pub fn keystore(&self) -> &Keystore {
+        &self.keystore
+    }
+
+    /// The decrypted, totally-ordered message history for `channel`.
+    pub fn history(&self, channel: &ChannelId) -> Result<Vec<Message>, EngineError> {
+        Ok(self.store.history(channel)?)
+    }
+
+    /// One logged message by id, or `None` if it is not in `channel`'s log. Prefer
+    /// this over searching [`Self::history`]: it decodes only the matching row and
+    /// searches newest-first (see [`MessageLog::get`]).
+    pub fn message(
+        &self,
+        channel: &ChannelId,
+        message: &MessageId,
+    ) -> Result<Option<Message>, EngineError> {
+        Ok(self.store.get(channel, message)?)
+    }
+
+    /// The current MLS epoch for an active channel (for tests / diagnostics).
+    pub fn epoch(&self, channel: &ChannelId) -> Option<u64> {
+        match self.channels.get(channel) {
+            Some(ChannelEntry::Active(a)) => Some(a.group.epoch()),
+            _ => None,
+        }
+    }
+
+    /// Whether a locally-issued commit is currently in flight for `channel`.
+    pub fn has_pending_commit(&self, channel: &ChannelId) -> bool {
+        matches!(self.channels.get(channel), Some(ChannelEntry::Active(a)) if a.pending.is_some())
+    }
+
+    /// Whether `identity` is an ACTIVE member of `channel`.
+    ///
+    /// Lets the host tell a RECONNECTING peer (already in the group, e.g. revived
+    /// from its persisted store) apart from a NEW joiner: re-adding an existing
+    /// member fails MLS's duplicate-signature-key check, so the host must skip the
+    /// add for one that is already a member. A `Joining` (not-yet-welcomed) entry
+    /// is not yet a member, so this is `false` for it.
+    pub fn is_member(&self, channel: &ChannelId, identity: &IdentityId) -> bool {
+        matches!(self.channels.get(channel), Some(ChannelEntry::Active(a)) if a.group.is_member(identity))
+    }
+
+    /// The device a published KeyPackage presents: its credential is verified
+    /// (account log + root-signed cert for the leaf key), but the package's own
+    /// signature is not (the verifying add happens in [`Self::add_member`]). The
+    /// host pairs this with [`Self::has_device`] to tell a new device (of a new
+    /// or an existing member) from a redundant re-add of a device already seated.
+    pub fn key_package_device(&self, key_package: &[u8]) -> Result<VerifiedDevice, EngineError> {
+        Ok(device_in_key_package(key_package)?)
+    }
+
+    /// Whether this exact device has a leaf in `channel` (re-adding it would fail
+    /// MLS's duplicate-signature-key check).
+    pub fn has_device(&self, channel: &ChannelId, device_key: &[u8; 32]) -> bool {
+        matches!(self.channels.get(channel), Some(ChannelEntry::Active(a)) if a.group.has_device(device_key))
+    }
+
+    /// This device's id.
+    pub fn device_id(&self) -> DeviceId {
+        self.device
+    }
+
+    /// This device's public signing key.
+    pub fn device_key(&self) -> [u8; 32] {
+        self.device_key
+    }
+
+    /// The OTHER devices seated in `channel` (every leaf but ours), as
+    /// `(device, account)`: the media plane's call roster. Empty if inactive.
+    pub fn peer_devices(&self, channel: &ChannelId) -> Vec<(DeviceId, IdentityId)> {
+        match self.channels.get(channel) {
+            Some(ChannelEntry::Active(a)) => a
+                .group
+                .devices()
+                .into_iter()
+                .filter(|(_, d)| d.device_id != self.device)
+                .map(|(_, d)| (d.device_id, d.identity))
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The account a device seated in `channel` belongs to, or `None`.
+    pub fn device_owner(&self, channel: &ChannelId, device: &DeviceId) -> Option<IdentityId> {
+        match self.channels.get(channel) {
+            Some(ChannelEntry::Active(a)) => a
+                .group
+                .devices()
+                .into_iter()
+                .find(|(_, d)| &d.device_id == device)
+                .map(|(_, d)| d.identity),
+            _ => None,
+        }
+    }
+
+    /// The current roster of `channel`: the [`IdentityId`] of every active member,
+    /// or an empty vec if we are not an active member. Read-only (no MLS types
+    /// leak). The runner reads this to hand the relay the per-channel roster that
+    /// keys COMMIT retention (a member who joined but never originated must still be
+    /// able to pull the commit they missed); the engine also uses it internally
+    /// when pruning. See `harmony_relay::Relay::prune` and CLAUDE.md.
+    pub fn members(&self, channel: &ChannelId) -> Vec<IdentityId> {
+        match self.channels.get(channel) {
+            Some(ChannelEntry::Active(a)) => a.group.members(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The channels we are an ACTIVE member of (a Welcome-completed membership,
+    /// not a still-pending join). Lets a host repopulate its UI after a restart:
+    /// [`Engine::new`] revives exactly these from the persisted store.
+    pub fn active_channels(&self) -> Vec<ChannelId> {
+        self.channels
+            .iter()
+            .filter_map(|(id, entry)| match entry {
+                ChannelEntry::Active(_) => Some(id.clone()),
+                ChannelEntry::Joining(_) => None,
+            })
+            .collect()
+    }
+
+    /// The cached display profile for `identity`, or `None` if we have never
+    /// received (or set, for ourselves) one. Read-through to the durable
+    /// [`ProfileStore`]; a store read error surfaces as `None` (the UI falls back
+    /// to the deterministic identity-derived label/colour).
+    pub fn profile(&self, identity: &IdentityId) -> Option<ProfileRecord> {
+        self.store.get_profile(identity).ok().flatten()
+    }
+
+    /// Our own cached profile, if we have set one.
+    pub fn own_profile(&self) -> Option<ProfileRecord> {
+        self.profile(&self.me)
+    }
+
+    /// Every cached profile, for warming a UI's initial paint. A store read error
+    /// surfaces as an empty list.
+    pub fn profiles(&self) -> Vec<ProfileRecord> {
+        self.store.list_profiles().unwrap_or_default()
+    }
+
+    /// Every blob hash we must KEEP locally: the file referenced by any live message
+    /// (across all active channels) plus every cached avatar. The host hands this to
+    /// the transport's blob GC as the protect-set — so a file whose message has
+    /// EXPIRED (and is therefore no longer in the log) drops out and its bytes are
+    /// reclaimed, while a file still referenced by a live message stays. Read-only;
+    /// a store read error skips that source rather than failing.
+    pub fn referenced_blob_hashes(&self) -> HashSet<[u8; 32]> {
+        let mut keep = HashSet::new();
+        for channel in self.active_channels() {
+            if let Ok(history) = self.store.history(&channel) {
+                for message in history {
+                    match message.content {
+                        Content::File(file) => {
+                            keep.insert(file.hash);
+                        }
+                        // Custom-emoji images (#90), from the channel's emoji set and
+                        // from reactions that carry one.
+                        Content::Emoji(change) => {
+                            keep.insert(change.image.hash);
+                        }
+                        Content::Reaction(reaction) => {
+                            if let Some((_, image)) = reaction.emoji.custom() {
+                                keep.insert(image.hash);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        for profile in self.store.list_profiles().unwrap_or_default() {
+            if let Some(avatar) = profile.avatar {
+                keep.insert(avatar.hash);
+            }
+        }
+        keep
+    }
+
+    /// Update the store-and-forward TTL backstop (ms) at runtime, plumbing to the
+    /// [`Relay`]. Affects only how long *future*-buffered frames are retained; the
+    /// engine makes no relay/ordering decision here — it forwards the host's
+    /// preference to the relay it owns.
+    pub fn set_ttl_ms(&mut self, ttl_ms: u64) {
+        self.config.ttl_ms = ttl_ms;
+        self.relay.set_ttl_ms(ttl_ms);
+    }
+
+    /// Recover the owned keystore and store (e.g. to simulate a restart in tests,
+    /// or hand the durable store to a new engine instance).
+    pub fn into_parts(self) -> (Keystore, S) {
+        (self.keystore, self.store)
+    }
+
+    // === Channel operations (each returns an EngineStep of effects) ===
+
+    /// Run `f` with every store write it makes coalesced into ONE durable sync
+    /// ([`WriteBatch`]): a sent or received message used to cost one fsync for the
+    /// log append plus one for the MLS state snapshot (and a flushed send queue one
+    /// per message). Safe because this engine is sans-io: `f`'s effects (outbound
+    /// frames, events) leave only through the returned value, which is handed back
+    /// only AFTER `end_batch` made the writes durable — so a frame whose ratchet
+    /// advance was batched is never transmitted before that advance is on disk
+    /// (the reason `dispatch_send` persists before emitting). If the sync fails the
+    /// step is dropped and the error returned, exactly as a failed per-write
+    /// persist did before. `f`'s own error takes precedence over a flush or sync
+    /// error.
+    ///
+    /// Group-state snapshots changed inside the batch are written ONCE per channel,
+    /// at the end ([`Self::flush_dirty_groups`]), before the sync. That is the same
+    /// durability as writing each one as it happens (none is durable before the
+    /// sync, and no effect leaves before it), but a batch that advances a channel's
+    /// ratchet many times (a catch-up replay) rewrites the blob once, not per frame.
+    /// The flush runs even when `f` fails: the in-memory ratchet may have advanced
+    /// before the failure, and persisting it is what prevents secret reuse.
+    fn batched<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<T, EngineError>,
+    ) -> Result<T, EngineError> {
+        self.store.begin_batch();
+        self.batch_depth = self.batch_depth.saturating_add(1);
+        let result = f(self);
+        self.batch_depth = self.batch_depth.saturating_sub(1);
+        let flushed = if self.batch_depth == 0 {
+            self.flush_dirty_groups()
+        } else {
+            Ok(())
+        };
+        let synced = self.store.end_batch();
+        let value = result?;
+        flushed?;
+        synced?;
+        Ok(value)
+    }
+
+    /// Write the group state of every channel [`Self::persist_group`] marked dirty
+    /// in the batch now ending. A channel that is no longer active (left, or
+    /// re-joining) is skipped: leaving deletes its state, and writing it back here
+    /// would resurrect it. Every dirty channel is attempted; the first error is
+    /// returned.
+    fn flush_dirty_groups(&mut self) -> Result<(), EngineError> {
+        let mut first_err = None;
+        for channel in std::mem::take(&mut self.dirty_groups) {
+            if !matches!(self.channels.get(&channel), Some(ChannelEntry::Active(_))) {
+                continue;
+            }
+            if let Err(e) = self.write_group(&channel) {
+                first_err.get_or_insert(e);
+            }
+        }
+        first_err.map_or(Ok(()), Err)
+    }
+
+    /// Snapshot a channel's MLS group state and persist it durably, together with
+    /// the record of any commit staged in it ([`PendingCommitRecord`]; one store
+    /// transaction, so the two never disagree on disk — DEFERRED.md #6c).
+    fn persist_group(&mut self, channel: &ChannelId) -> Result<(), EngineError> {
+        if self.batch_depth > 0 {
+            // Written once at the end of the batch (see `batched`).
+            if !matches!(self.channels.get(channel), Some(ChannelEntry::Active(_))) {
+                return Err(EngineError::Inconsistent(
+                    "persist_group called for a non-active channel",
+                ));
+            }
+            self.dirty_groups.insert(channel.clone());
+            return Ok(());
+        }
+        self.write_group(channel)
+    }
+
+    /// Write `channel`'s group state (and its pending-commit record) to the store
+    /// now, regardless of any open batch.
+    fn write_group(&mut self, channel: &ChannelId) -> Result<(), EngineError> {
+        let (blob, record) = match self.channels.get(channel) {
+            Some(ChannelEntry::Active(a)) => {
+                let record = match &a.pending {
+                    Some(p) => Some(postcard_body(&PendingCommitRecord {
+                        commit_bytes: p.commit_bytes.clone(),
+                        intent: p.intent.clone(),
+                        welcome: p.welcome.clone(),
+                        welcome_route: p.welcome_route.clone(),
+                    })?),
+                    None => None,
+                };
+                (a.group.save_state()?, record)
+            }
+            _ => {
+                return Err(EngineError::Inconsistent(
+                    "persist_group called for a non-active channel",
+                ))
+            }
+        };
+        self.store.save_state(channel, &blob, record.as_deref())?;
+        // This write covers any deferred one for the channel. Only on success: a
+        // failed write leaves the channel dirty, so the batch-end flush retries it.
+        self.dirty_groups.remove(channel);
+        Ok(())
+    }
+
+    /// Persist a commit we JUST staged (add/remove/self_update) before its bytes
+    /// leave as an outbound step, so a crash at any later point revives it with its
+    /// record and resumes it (DEFERRED.md #6c). If the write fails the staging is
+    /// rolled back (nothing was broadcast yet) and the error returned, leaving the
+    /// channel as it was before the call.
+    fn persist_staged(&mut self, channel: &ChannelId) -> Result<(), EngineError> {
+        // Written NOW, not deferred to the batch end: a failure must be seen here,
+        // while the staging can still be rolled back.
+        let Err(e) = self.write_group(channel) else {
+            return Ok(());
+        };
+        if let Some(ChannelEntry::Active(a)) = self.channels.get_mut(channel) {
+            a.pending = None;
+            if a.group.discard_pending_commit().is_err() {
+                return Err(EngineError::Inconsistent(
+                    "a staged commit could not be persisted, nor rolled back",
+                ));
+            }
+        }
+        Err(e)
+    }
+}
+
+mod accounts;
+mod call;
+mod codec;
+mod commit;
+mod inbound;
+mod lifecycle;
+mod ops;
+mod profile;
+mod signals;
+mod sync;
+mod testing;
+use call::*;
+use codec::*;
+use commit::*;
+use inbound::*;
+use ops::*;
+
+/// One-line helper: an [`EngineStep`] that broadcasts a live MLS frame.
+fn broadcast_live(channel: &ChannelId, mls: &[u8]) -> EngineStep {
+    let mut step = EngineStep::default();
+    step.outbound
+        .push(Outbound::broadcast(channel.clone(), frame_live(mls)));
+    step
+}
