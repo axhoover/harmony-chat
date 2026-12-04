@@ -169,6 +169,7 @@ fn App() -> Element {
         selected: use_signal(|| None),
         channels: use_signal(Vec::new),
         messages: use_signal(HashMap::new),
+        models: use_signal(HashMap::new),
         epochs: use_signal(HashMap::new),
         profiles: use_signal(HashMap::new),
         members: use_signal(HashMap::new),
@@ -819,7 +820,7 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 seed_mentions(ui, ch, &history, &session.me);
                 // Attachments and custom emoji already on disk render without a click.
                 seed_files_held(ui, &session.handle, &history).await;
-                ui.messages.write().insert(ch.clone(), history);
+                set_channel_history(ui, ch, history);
             }
             refresh_epoch(ui, &session.handle, ch).await;
         }
@@ -943,10 +944,7 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                     .peek()
                     .get(&channel)
                     .is_some_and(|v| v.iter().any(|m| m.id == id));
-                {
-                    let mut map = ui.messages.write();
-                    insert_message(map.entry(channel.clone()).or_default(), message);
-                }
+                add_channel_message(ui, &channel, message);
                 // Fold a call presence signal into the per-channel participant set
                 // (drives the rail's active-call indicator + count).
                 if let Some(kind) = call_kind {
@@ -1038,9 +1036,7 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 if ui.delete_confirm.peek().as_ref() == Some(&message) {
                     ui.delete_confirm.set(None);
                 }
-                if let Some(list) = ui.messages.write().get_mut(&channel) {
-                    list.retain(|m| m.id != message);
-                }
+                remove_channel_message(ui, &channel, &message);
             }
             EngineEvent::ChannelJoined(channel) => {
                 ensure_channel_listed(ui, &channel);
@@ -1051,7 +1047,7 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                     seed_unread(ui, &channel, &history, &session.me);
                     seed_mentions(ui, &channel, &history, &session.me);
                     seed_files_held(ui, &session.handle, &history).await;
-                    ui.messages.write().insert(channel.clone(), history);
+                    set_channel_history(ui, &channel, history);
                 }
                 refresh_epoch(ui, &session.handle, &channel).await;
                 refresh_members(ui, &session.handle, &channel).await;
@@ -1063,7 +1059,7 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 // Drop every trace of the left channel from the UI; if it was the
                 // selected one, fall back to the first remaining channel (or none).
                 ui.channels.write().retain(|c| c != &channel);
-                ui.messages.write().remove(&channel);
+                drop_channel_messages(ui, &channel);
                 ui.epochs.write().remove(&channel);
                 ui.members.write().remove(&channel);
                 ui.presence.write().remove(&channel);
@@ -2871,10 +2867,10 @@ fn ReactPickerOverlay() -> Element {
     // Only those whose image is held can be shown (and so picked).
     let customs: Vec<custom_emoji::ChannelEmoji> = {
         let set = ui
-            .messages
+            .models
             .read()
             .get(&picker.channel)
-            .map(|list| custom_emoji::fold_custom_emoji(list))
+            .map(|model| model.emoji.clone())
             .unwrap_or_default();
         let held = ui.files_held.read();
         custom_emoji::filter_custom_emoji(&set, &q, REACT_PICKER_CAP)
@@ -3071,10 +3067,10 @@ async fn add_custom_emoji_from_dialog(
         return;
     };
     let taken = ui
-        .messages
+        .models
         .peek()
         .get(&channel)
-        .is_some_and(|list| custom_emoji::fold_custom_emoji(list).contains_key(&name));
+        .is_some_and(|model| model.emoji.contains_key(&name));
     if taken {
         show_notice(
             ui,
@@ -3584,8 +3580,12 @@ fn Feed() -> Element {
     let offline_notices: &[OfflineNotice] = notices.get(&channel).map_or(&[], Vec::as_slice);
     // Render only the newest `feed_window` messages (see `FEED_WINDOW_MESSAGES`).
     let first_shown = list.len().saturating_sub(*ui.feed_window.read());
+    let models = ui.models.read();
+    let empty_model = harmony_model::ChannelModel::default();
+    let model = models.get(&channel).unwrap_or(&empty_model);
     let items = build_feed(
         list,
+        model,
         &session.me,
         &my_name,
         &settings.message_color,
@@ -3595,7 +3595,7 @@ fn Feed() -> Element {
         offline_notices,
         first_shown,
     );
-    drop((messages, notices, settings));
+    drop((messages, models, notices, settings));
     // The call participant view sits above the feed while we are in this channel's call
     // (per-user volume + active-speaker indicators); it renders nothing otherwise.
     let in_call = ui.calls.read().contains(&channel);
@@ -4549,8 +4549,9 @@ fn edit_last_message(ui: Ui) -> Option<EditDraft> {
     let me = ui.session.peek().as_ref()?.me.clone();
     let messages = ui.messages.peek();
     let list = messages.get(&channel)?;
-    let revisions = revisions::fold_revisions(list);
-    let target = revisions::last_editable(list, &revisions, &me)?;
+    let models = ui.models.peek();
+    let revisions = &models.get(&channel)?.revisions;
+    let target = revisions::last_editable(list, revisions, &me)?;
     let text = revisions.current_text(target)?.0.to_string();
     Some(EditDraft {
         channel,
@@ -6497,10 +6498,10 @@ fn build_ac_items(ui: Ui, roster_channel: &ChannelId, value: &str, caret: usize)
         // The channel's custom emoji (#90) whose image is held come first, then the
         // built-in emoji fill the rest of the menu.
         let set = ui
-            .messages
+            .models
             .peek()
             .get(roster_channel)
-            .map(|list| custom_emoji::fold_custom_emoji(list))
+            .map(|model| model.emoji.clone())
             .unwrap_or_default();
         let held = ui.files_held.peek();
         let mut items: Vec<AcItem> =
@@ -6805,6 +6806,7 @@ fn feed_scroll_js(force: bool) -> String {
 #[allow(clippy::too_many_arguments)]
 fn build_feed(
     list: &[Message],
+    model: &harmony_model::ChannelModel,
     me: &IdentityId,
     my_name: &str,
     my_color: &str,
@@ -6833,13 +6835,10 @@ fn build_feed(
         }
     };
 
-    // Fold the channel's reaction stream into per-target chips ONCE, then attach each
-    // target's chips to its rendered line below. The same ordered log on every peer
-    // yields identical chips (single-writer keys, no conflict resolution).
     // Every fold of the channel's ops (edits, deletes, reactions, the custom-emoji
-    // set and call transitions), computed once by `harmony-model`. The folds do not
-    // depend on the list's order, so the display order below is free.
-    let model = harmony_model::ChannelModel::build(list);
+    // set and call transitions) is the caller's kept `harmony-model` model, updated
+    // one op at a time as ops land, so a render never re-folds the whole channel. The
+    // folds do not depend on the list's order, so the display order below is free.
     let reactions = reaction_chips(&model.reactions, me, name_of);
     let emoji_set = &model.emoji;
     let revisions = &model.revisions;
@@ -7161,6 +7160,7 @@ mod tests {
         ];
         let items = build_feed(
             &list,
+            &harmony_model::ChannelModel::build(&list),
             &me,
             "me",
             "#fff",
@@ -7220,6 +7220,7 @@ mod tests {
         let list = vec![msg(1_000, 1, 1, "original"), reply, empty];
         let items = build_feed(
             &list,
+            &harmony_model::ChannelModel::build(&list),
             &me,
             "me",
             "#fff",
@@ -7280,6 +7281,7 @@ mod tests {
         let send_status = HashMap::from([(MessageId([3; 32]), SendStatus::Sending)]);
         let items = build_feed(
             &list,
+            &harmony_model::ChannelModel::build(&list),
             &me,
             "me",
             "#fff",
@@ -7333,6 +7335,7 @@ mod tests {
         ];
         let items = build_feed(
             &list,
+            &harmony_model::ChannelModel::build(&list),
             &me,
             "me",
             "#fff",
@@ -7465,6 +7468,7 @@ mod tests {
         let build = |first| {
             build_feed(
                 &list,
+                &harmony_model::ChannelModel::build(&list),
                 &me,
                 "me",
                 "#fff",
@@ -8135,7 +8139,8 @@ mod tests {
                 })
                 .collect();
             let reps = 50u32;
-            let (mut ingest, mut feed, mut reactions) = (0.0f64, 0.0f64, 0.0f64);
+            let mut model = harmony_model::ChannelModel::build(&list);
+            let (mut ingest, mut feed, mut full_fold) = (0.0f64, 0.0f64, 0.0f64);
             for r in 0..u64::from(reps) {
                 let m = Message {
                     id: id(n + r),
@@ -8150,6 +8155,7 @@ mod tests {
                 };
                 let t = Instant::now();
                 let present = list.iter().any(|x| x.id == m.id);
+                std::hint::black_box(model.apply(&m));
                 insert_message(&mut list, m);
                 std::hint::black_box(present);
                 ingest += t.elapsed().as_secs_f64();
@@ -8157,6 +8163,7 @@ mod tests {
                 let t = Instant::now();
                 std::hint::black_box(build_feed(
                     &list,
+                    &model,
                     &me,
                     "me",
                     "#fff",
@@ -8168,15 +8175,15 @@ mod tests {
                 ));
                 feed += t.elapsed().as_secs_f64();
                 let t = Instant::now();
-                std::hint::black_box(harmony_model::fold_reactions(&list));
-                reactions += t.elapsed().as_secs_f64();
+                std::hint::black_box(harmony_model::ChannelModel::build(&list));
+                full_fold += t.elapsed().as_secs_f64();
             }
             let per = |x: f64| x * 1e3 / f64::from(reps);
             println!(
-                "{n:>6} msgs: ingest {:.3} ms, build_feed {:.3} ms (of which fold_reactions {:.3} ms)",
+                "{n:>6} msgs: ingest+apply {:.3} ms, build_feed {:.3} ms (a full re-fold would add {:.3} ms)",
                 per(ingest),
                 per(feed),
-                per(reactions)
+                per(full_fold)
             );
         }
     }

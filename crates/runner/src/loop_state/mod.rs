@@ -26,7 +26,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use harmony_core_types::{
     AvatarRef, CallEvent, ChannelId, Content, DeviceId, EmojiChange, FileRef, IdentityId,
-    MessageId, Post, PresenceState, ProfileRecord, ReactionOp,
+    MessageId, Post, ProfileRecord, ReactionOp,
 };
 use harmony_engine::{
     Effect, Engine, EngineEvent, EngineStep, FileEffect, KeyExchange, Outbound, OutboundMedia,
@@ -461,17 +461,14 @@ impl LoopState {
                 custom,
                 reply,
             } => {
-                // Validate the custom length up front (before storing) so an over-cap
-                // value is rejected without mutating our stored status. A valid value
-                // is stored and broadcast to every active channel now.
-                let result = match harmony_core_types::validate_status_custom(&custom) {
+                // The engine validates the custom message (an over-cap value changes
+                // nothing) and carries a valid one on every beat; announce it now.
+                let result = match engine.set_status(state, &custom) {
                     Ok(()) => {
-                        self.signals.status_state = state;
-                        self.signals.status_custom = custom;
                         self.broadcast_status(engine).await;
                         Ok(())
                     }
-                    Err(e) => Err(RunnerError::Engine(harmony_engine::EngineError::from(e))),
+                    Err(e) => Err(RunnerError::Engine(e)),
                 };
                 let _ = reply.send(result);
             }
@@ -814,10 +811,9 @@ impl LoopState {
                 self.drain_events(vec![EngineEvent::ProfileRefreshFailed { identity, reason }]);
             }
             Internal::ConnectivityUp(channel) => {
-                // We just (re)connected to this channel's overlay: announce we are
-                // online right away rather than waiting for the periodic sweep, and
-                // FORCE the version beat so a peer we newly reach learns our generation.
-                self.beat_channel(engine, &channel, true, true).await;
+                // We just (re)connected to this channel's overlay: announce our state
+                // right away rather than waiting for the periodic sweep.
+                self.beat_channel(engine, &channel, true).await;
                 // If a call is active here, the media connection(s) may have dropped
                 // with the overlay — re-dial + re-attest every current other member.
                 // `connect_media` replaces a live connection, so this is safe to repeat.
@@ -1185,44 +1181,6 @@ mod tests {
         assert!(should_send_typing(Some(1_000), Some(2_000), 2_100, 4_000));
         // A backwards clock never panics and simply waits.
         assert!(!should_send_typing(Some(9_000), None, 1_000, 4_000));
-    }
-
-    /// The Compat-M3 version-beat throttle: `force` always sends (a (re)connect);
-    /// otherwise the FIRST time always sends, and a repeat only after the interval.
-    #[test]
-    fn should_send_version_forces_first_and_throttles_repeats() {
-        let interval = 30 * 60 * 1000; // 30 min in ms
-
-        // force == true ALWAYS sends, regardless of how recently we last beat.
-        assert!(should_send_version(Some(1_000), 1_001, interval, true));
-        assert!(should_send_version(None, 0, interval, true));
-
-        // No prior version beat -> send (covers a freshly-active channel).
-        assert!(should_send_version(None, 5_000, interval, false));
-
-        // Within the interval since the last beat -> SKIP (the quiet-sweep throttle).
-        assert!(!should_send_version(
-            Some(1_000),
-            1_000 + interval - 1,
-            interval,
-            false
-        ));
-        // Exactly at / past the interval -> send again.
-        assert!(should_send_version(
-            Some(1_000),
-            1_000 + interval,
-            interval,
-            false
-        ));
-        assert!(should_send_version(
-            Some(1_000),
-            1_000 + interval + 1,
-            interval,
-            false
-        ));
-
-        // A clock that went backwards (saturating_sub -> 0) never spuriously fires.
-        assert!(!should_send_version(Some(10_000), 5_000, interval, false));
     }
 
     /// The OFF-THREAD screen encode pipeline (milestone screen-hwencode): driving

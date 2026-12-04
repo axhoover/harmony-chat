@@ -563,3 +563,105 @@ fn applying_a_subset_twice_is_idempotent() {
     doubled.extend(log.iter().take(12).cloned());
     assert_eq!(ChannelModel::build(&doubled), ChannelModel::build(&log));
 }
+
+// === The incremental model ===
+
+/// The batch folds over `ops`: the reference the incremental model must match.
+fn batch_views(ops: &[Message]) -> (Revisions, Reactions, EmojiSet, CallFold) {
+    (
+        fold_revisions(ops),
+        fold_reactions(ops),
+        fold_custom_emoji(ops),
+        fold_calls(ops),
+    )
+}
+
+fn views(model: &ChannelModel) -> (Revisions, Reactions, EmojiSet, CallFold) {
+    (
+        model.revisions.clone(),
+        model.reactions.clone(),
+        model.emoji.clone(),
+        model.calls.clone(),
+    )
+}
+
+#[test]
+fn incremental_apply_and_erase_match_the_batch_folds_in_any_order() {
+    let log = mixed_log();
+    for seed in 0..200 {
+        // Apply in a random order: equal to the batch folds over the whole log.
+        let order = shuffled(&log, seed);
+        let mut model = ChannelModel::default();
+        for op in &order {
+            model.apply(op);
+        }
+        assert_eq!(views(&model), batch_views(&log), "apply, seed {seed}");
+
+        // Erase a random half in another random order: equal to the batch folds over
+        // what is left, after every single erase.
+        let mut remaining = log.clone();
+        let erased: Vec<Message> = shuffled(&log, seed ^ 0xABCD)
+            .into_iter()
+            .take(log.len() / 2)
+            .collect();
+        for gone in &erased {
+            model.erase(&gone.id);
+            remaining.retain(|m| m.id != gone.id);
+            assert_eq!(
+                views(&model),
+                batch_views(&remaining),
+                "erase {:?}, seed {seed}",
+                gone.id
+            );
+        }
+
+        // Re-apply them: back to the whole log.
+        for op in &erased {
+            model.apply(op);
+        }
+        assert_eq!(views(&model), batch_views(&log), "reapply, seed {seed}");
+    }
+}
+
+#[test]
+fn deltas_name_what_changed() {
+    let mut model = ChannelModel::default();
+    // An edit whose post has not arrived changes nothing visible yet.
+    assert!(model.apply(&edit(2, ALICE, 3, 1, "edited")).is_empty());
+    // The post arrives: inserted, and its waiting edit now applies.
+    assert_eq!(
+        model.apply(&text(1, ALICE, 1, "hi")),
+        vec![Delta::PostInserted(id(1))]
+    );
+    assert_eq!(
+        model
+            .revisions
+            .current_text(&text(1, ALICE, 1, "hi"))
+            .map(|(t, _)| t),
+        Some("edited")
+    );
+    // A reaction changes the post; applying it again changes nothing.
+    let like = react(3, BOB, 4, 1, "👍", true);
+    assert_eq!(model.apply(&like), vec![Delta::PostChanged(id(1))]);
+    assert!(model.apply(&like).is_empty());
+    // A foreign delete changes nothing; the author's own delete does.
+    assert!(model.apply(&delete(4, BOB, 5, 1)).is_empty());
+    assert_eq!(
+        model.apply(&delete(5, ALICE, 6, 1)),
+        vec![Delta::PostChanged(id(1))]
+    );
+    // Emoji and call ops report their own deltas.
+    assert_eq!(
+        model.apply(&emoji(6, ALICE, 7, "parrot", image(1), true)),
+        vec![Delta::EmojiSetChanged]
+    );
+    assert_eq!(
+        model.apply(&call(7, ALICE, 8, CallEvent::Join)),
+        vec![Delta::CallsChanged]
+    );
+    // Erasing the post removes it and everything that hung off it.
+    assert_eq!(model.erase(&id(1)), vec![Delta::PostRemoved(id(1))]);
+    assert!(model.reactions.is_empty() && model.revisions.deleted.is_empty());
+    // Erasing something the model never held is a no-op.
+    assert!(model.erase(&id(99)).is_empty());
+}

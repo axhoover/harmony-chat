@@ -452,16 +452,50 @@ pub enum AppPayload {
 /// stale). Sending one costs no ratchet step and no group-state write.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Signal {
-    /// A presence heartbeat or goodbye (see [`PresenceBeat`]).
-    Presence(PresenceBeat),
-    /// The sender's wire-protocol generation (see [`VersionBeat`]).
-    Version(VersionBeat),
-    /// The sender's manual availability and custom message (see [`StatusBeat`]).
-    Status(StatusBeat),
-    /// The sender started or stopped sharing its screen (see [`ScreenShareBeat`]).
-    ScreenShare(ScreenShareBeat),
+    /// The sender's whole member state (see [`MemberState`]).
+    State(MemberState),
     /// The sender is typing (see [`TypingBeat`]).
     Typing(TypingBeat),
+}
+
+/// One member's whole ephemeral state on a channel, in ONE beat: whether it is
+/// online, its manual availability and custom message, whether it is sharing its
+/// screen there, and the wire-protocol generation it speaks. It replaces the four
+/// separate presence, version, status and screen-share beats.
+///
+/// The sender sends it on every heartbeat (so a receiver that missed a change
+/// converges within one heartbeat), at once whenever any field changes, and once
+/// with `online = false` as a best-effort goodbye on a clean quit. Liveness is also
+/// inferred from ABSENCE: a member whose last beat is older than the receiver's
+/// freshness window is treated as offline even without a goodbye.
+///
+/// `sent_ms` is the sender's wall-clock stamp, a reorder tiebreak only (so a
+/// late-arriving older beat cannot override a newer state); never a message-ordering
+/// authority. `custom` is capped at [`STATUS_CUSTOM_MAX_SCALARS`] scalars /
+/// [`STATUS_CUSTOM_MAX_BYTES`] bytes and must be control-char-free
+/// ([`validate_status_custom`], checked on send AND on receipt).
+///
+/// FROZEN: `protocol` must stay readable by every later build, so a peer on an older
+/// generation can still warn its user to update. New member-state information rides
+/// a NEW signal kind, never a new field here.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemberState {
+    /// Whether the sender is online. `false` is the best-effort goodbye.
+    pub online: bool,
+    /// The sender's chosen manual availability (a presentation overlay on `online`).
+    pub availability: PresenceState,
+    /// An optional free-text status message (empty = none). Capped/validated.
+    pub custom: String,
+    /// Whether the sender is sharing its screen on this channel. The video itself
+    /// rides the media plane; this lets a viewer clear the tile the moment the
+    /// sharer stops instead of waiting for the idle timeout.
+    pub sharing_screen: bool,
+    /// The sender's wire-protocol generation (the engine's `PROTOCOL_VERSION`), so a
+    /// receiver on an OLDER generation can warn its user to update (Compat-M3,
+    /// DEFERRED.md #93). Self-asserted; the receiver bounds how far ahead it believes.
+    pub protocol: u32,
+    /// The sender's wall-clock millis when it emitted the beat (reorder tiebreak only).
+    pub sent_ms: u64,
 }
 
 /// An ephemeral "I am typing in this channel" beat. The sender repeats it at most
@@ -476,40 +510,6 @@ pub struct TypingBeat {
     pub sent_ms: u64,
 }
 
-/// An ephemeral presence heartbeat one member broadcasts on a channel: "I am
-/// online" (sent periodically) or "I am going offline" (a best-effort goodbye on
-/// a clean quit/logout). A [`Signal`]: authenticated to its sending device and
-/// confidential to the channel membership, but NEVER written to the message log and
-/// NEVER observed by the store-and-forward relay.
-///
-/// Liveness is also inferred from ABSENCE: a member whose last beat is older than
-/// the receiver's freshness window is treated as offline even without a goodbye.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PresenceBeat {
-    /// Whether the sender is online. `false` is the best-effort goodbye.
-    pub online: bool,
-    /// The sender's wall-clock millis when it emitted the beat. A presence-ONLY
-    /// ordering tiebreak (so a late-arriving older beat cannot override a newer
-    /// state); never a message-ordering authority.
-    pub sent_ms: u64,
-}
-
-/// An ephemeral wire-protocol-version advertisement one member broadcasts on a
-/// channel: "the build I am running speaks wire generation N". A [`Signal`], like
-/// [`PresenceBeat`]: never logged, never replayed to a catching-up peer.
-///
-/// It exists purely so peers can DETECT skew: a receiver that sees a `protocol`
-/// HIGHER than its own engine's `PROTOCOL_VERSION` knows a peer is on a newer wire
-/// it may not fully understand, and warns its user to update (Compat-M3,
-/// DEFERRED.md #93).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct VersionBeat {
-    /// The sender's wire-protocol generation (the engine's `PROTOCOL_VERSION`).
-    /// Monotonic: a value greater than the receiver's own means the sender is on a
-    /// newer wire format.
-    pub protocol: u32,
-}
-
 /// Upper bound on a custom presence status, in Unicode scalar values. Short by
 /// design — it renders as a compact line under a member's name, distinct from (and
 /// much shorter than) the profile `status` bio ([`STATUS_MAX_SCALARS`](crate::STATUS_MAX_SCALARS)).
@@ -519,7 +519,7 @@ pub const STATUS_CUSTOM_MAX_SCALARS: usize = 80;
 pub const STATUS_CUSTOM_MAX_BYTES: usize = 320;
 
 /// A member's manual PRESENCE STATE: a PRESENTATION overlay on the automatic
-/// online/offline reachability the heartbeat ([`PresenceBeat`]) decides. Shown only
+/// online/offline reachability the heartbeat ([`MemberState::online`]) decides. Shown only
 /// while the member is online; [`Active`](Self::Active) is the default (no override).
 ///
 /// DISTINCT from the profile `status` bio (a long-lived self-description on
@@ -527,7 +527,7 @@ pub const STATUS_CUSTOM_MAX_BYTES: usize = 320;
 /// the signal lane like presence, never logged or relayed.
 ///
 /// APPEND-ONLY: the variant order rides the wire (postcard encodes the variant index
-/// inside [`StatusBeat`]), so never reorder/renumber — `Active`=0 / `Away`=1 / `Dnd`=2.
+/// inside [`MemberState`]), so never reorder/renumber — `Active`=0 / `Away`=1 / `Dnd`=2.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 pub enum PresenceState {
     /// Available — the default, equivalent to no manual override.
@@ -537,53 +537,6 @@ pub enum PresenceState {
     Away,
     /// Do not disturb.
     Dnd,
-}
-
-/// An ephemeral manual-status beat one member broadcasts on a channel: their chosen
-/// [`PresenceState`] plus an optional free-text `custom` message. Rides the MLS app
-/// rail like [`PresenceBeat`] — authenticated to its sender, confidential to the
-/// channel membership — but, like presence, is NEVER written to the message log and
-/// NEVER observed by the store-and-forward relay (a stale status must never replay to
-/// a catching-up peer). It rides its OWN skippable app-payload kind so a peer too old
-/// to know it simply skips the frame (the plain online dot still works).
-///
-/// `sent_ms` is the sender's wall-clock stamp, a presence-ONLY reorder tiebreak (so a
-/// late-arriving older-stamped beat cannot override a newer state); never a
-/// message-ordering authority. `custom` is capped at [`STATUS_CUSTOM_MAX_SCALARS`]
-/// scalars / [`STATUS_CUSTOM_MAX_BYTES`] bytes and must be control-char-free; the
-/// sender validates with [`validate_status_custom`] before broadcasting.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StatusBeat {
-    /// The sender's chosen manual state (presentation overlay on online/offline).
-    pub state: PresenceState,
-    /// An optional free-text status message (empty = none). Capped/validated.
-    pub custom: String,
-    /// The sender's wall-clock millis when it emitted the beat (reorder tiebreak only).
-    pub sent_ms: u64,
-}
-
-/// An ephemeral screen-share transition one member broadcasts on a channel: "I
-/// started sharing my screen" (`sharing = true`) or "I stopped" (`sharing = false`).
-/// Sent ONCE per transition by the sharer's runner, never periodically. A [`Signal`]
-/// like [`StatusBeat`] (authenticated to its sender, confidential to the channel) and,
-/// like it, is NEVER written to the message log and NEVER observed by
-/// the store-and-forward relay: a stale share state must never replay to a
-/// catching-up peer.
-///
-/// The video itself still rides the media plane; this beat only carries the
-/// transition, so a viewer can clear the tile the moment the sharer stops instead of
-/// waiting for the idle timeout. Delivery is best-effort: if the beat is lost the
-/// viewer falls back to that timeout.
-///
-/// `sent_ms` is the sender's wall-clock stamp, a reorder tiebreak only (so a
-/// late-arriving "started" cannot undo a newer "stopped"); never a message-ordering
-/// authority.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ScreenShareBeat {
-    /// Whether the sender is now sharing its screen on this channel.
-    pub sharing: bool,
-    /// The sender's wall-clock millis when it emitted the beat (reorder tiebreak only).
-    pub sent_ms: u64,
 }
 
 /// The opaque bytes of a postcard-encoded `harmony_account::AccountRecord`.
@@ -630,7 +583,7 @@ mod tests {
     use super::*;
 
     /// [`PresenceState`] round-trips and its variant indices are pinned (they ride the
-    /// wire inside a [`StatusBeat`]): `Active`=0 / `Away`=1 / `Dnd`=2.
+    /// wire inside a [`MemberState`]): `Active`=0 / `Away`=1 / `Dnd`=2.
     #[test]
     fn presence_state_round_trips_and_tags_are_frozen() {
         for (state, tag) in [
@@ -646,17 +599,22 @@ mod tests {
         assert_eq!(PresenceState::default(), PresenceState::Active);
     }
 
-    /// A [`StatusBeat`] round-trips through postcard intact (state / custom / sent_ms).
+    /// A [`Signal::State`] round-trips through postcard intact, every field.
     #[test]
-    fn status_beat_round_trips() {
-        let beat = StatusBeat {
-            state: PresenceState::Dnd,
+    fn member_state_round_trips() {
+        let state = MemberState {
+            online: true,
+            availability: PresenceState::Dnd,
             custom: "heads-down 🛠".to_string(),
+            sharing_screen: true,
+            protocol: 13,
             sent_ms: 99,
         };
-        let bytes = postcard::to_allocvec(&beat).expect("encode");
-        let back: StatusBeat = postcard::from_bytes(&bytes).expect("decode");
-        assert_eq!(back, beat);
+        let bytes = postcard::to_allocvec(&Signal::State(state.clone())).expect("encode");
+        match postcard::from_bytes::<Signal>(&bytes).expect("decode") {
+            Signal::State(back) => assert_eq!(back, state),
+            other => panic!("expected State, got {other:?}"),
+        }
     }
 
     /// #90: custom-emoji validation accepts the documented names/types/sizes and
@@ -706,41 +664,6 @@ mod tests {
             validate_custom_emoji("big", &image("image/gif", MAX_CUSTOM_EMOJI_BYTES + 1)),
             Err(CustomEmojiError::TooLarge)
         );
-    }
-
-    /// A [`Signal::Status`] round-trips through postcard intact.
-    #[test]
-    fn signal_status_round_trips() {
-        let payload = Signal::Status(StatusBeat {
-            state: PresenceState::Away,
-            custom: "brb".to_string(),
-            sent_ms: 7,
-        });
-        let bytes = postcard::to_allocvec(&payload).expect("encode");
-        let back: Signal = postcard::from_bytes(&bytes).expect("decode");
-        match back {
-            Signal::Status(b) => {
-                assert_eq!(b.state, PresenceState::Away);
-                assert_eq!(b.custom, "brb");
-                assert_eq!(b.sent_ms, 7);
-            }
-            other => panic!("expected Status, got {other:?}"),
-        }
-    }
-
-    /// A [`Signal::ScreenShare`] round-trips through postcard intact.
-    #[test]
-    fn signal_screen_share_round_trips() {
-        let beat = ScreenShareBeat {
-            sharing: false,
-            sent_ms: 42,
-        };
-        let bytes = postcard::to_allocvec(&Signal::ScreenShare(beat)).expect("encode");
-        let back: Signal = postcard::from_bytes(&bytes).expect("decode");
-        match back {
-            Signal::ScreenShare(b) => assert_eq!(b, beat),
-            other => panic!("expected ScreenShare, got {other:?}"),
-        }
     }
 
     /// Custom-status validation: empty and in-cap pass; over-scalar and

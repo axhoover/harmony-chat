@@ -1,5 +1,5 @@
-//! Ephemeral member signals: presence, protocol version, manual status, typing and
-//! screen-share beats. They ride the per-epoch signal lane (`harmony-crypto`'s
+//! Ephemeral member signals: one [`MemberState`] beat (presence, protocol version,
+//! manual status and screen share) and the typing beat. They ride the per-epoch signal lane (`harmony-crypto`'s
 //! `seal_signal` / `open_signal`), not the MLS application ratchet: no ratchet step,
 //! no group-state write, never logged, never relay-observed.
 
@@ -26,59 +26,42 @@ impl<S: EngineStore> Engine<S> {
         Ok(step)
     }
 
-    /// Broadcast a presence beat on `channel`: `online` true for a periodic
-    /// heartbeat, false for a clean-quit goodbye. A [`Signal`] (see
-    /// [`Self::send_signal`]).
-    pub fn send_presence(
+    /// Set our OWN manual availability and custom message, carried on every
+    /// [`MemberState`] beat we send from now on (all channels). `custom` is validated
+    /// first ([`validate_status_custom`]); an invalid one returns
+    /// [`EngineError::Status`] and changes nothing. Sends nothing: the host follows
+    /// with [`Self::send_member_state`] on each channel to announce the change now.
+    pub fn set_status(&mut self, state: PresenceState, custom: &str) -> Result<(), EngineError> {
+        validate_status_custom(custom)?;
+        self.local_status = (state, custom.to_string());
+        Ok(())
+    }
+
+    /// Broadcast our whole [`MemberState`] on `channel`: `online` true for a heartbeat
+    /// (or an immediate announcement of a change), false for a clean-quit goodbye. The
+    /// beat carries our manual status ([`Self::set_status`]), whether we share our
+    /// screen there ([`Self::send_screen_share`]) and our [`PROTOCOL_VERSION`]. A
+    /// [`Signal`] (see [`Self::send_signal`]).
+    pub fn send_member_state(
         &mut self,
         channel: &ChannelId,
         online: bool,
         now_ms: u64,
     ) -> Result<EngineStep, EngineError> {
+        let sharing_screen = self
+            .screen_share
+            .get(channel)
+            .and_then(|members| members.get(&self.me))
+            .is_some_and(|&(sharing, _)| sharing);
+        let (availability, custom) = self.local_status.clone();
         self.send_signal(
             channel,
-            &Signal::Presence(PresenceBeat {
+            &Signal::State(MemberState {
                 online,
-                sent_ms: now_ms,
-            }),
-        )
-    }
-
-    /// Broadcast our wire-protocol generation ([`PROTOCOL_VERSION`]) on `channel`,
-    /// so a peer on an older build can warn its user to update. A [`Signal`].
-    /// `now_ms` is unused (a version beat carries no timestamp) and kept for
-    /// symmetry with the other beats.
-    pub fn send_version(
-        &mut self,
-        channel: &ChannelId,
-        now_ms: u64,
-    ) -> Result<EngineStep, EngineError> {
-        let _ = now_ms;
-        self.send_signal(
-            channel,
-            &Signal::Version(VersionBeat {
+                availability,
+                custom,
+                sharing_screen,
                 protocol: PROTOCOL_VERSION,
-            }),
-        )
-    }
-
-    /// Broadcast our MANUAL status on `channel`: the chosen [`PresenceState`] and an
-    /// optional `custom` message. A [`Signal`]. `custom` is validated first
-    /// ([`validate_status_custom`]); an invalid one returns [`EngineError::Status`]
-    /// and sends nothing.
-    pub fn send_status(
-        &mut self,
-        channel: &ChannelId,
-        state: PresenceState,
-        custom: &str,
-        now_ms: u64,
-    ) -> Result<EngineStep, EngineError> {
-        validate_status_custom(custom)?;
-        self.send_signal(
-            channel,
-            &Signal::Status(StatusBeat {
-                state,
-                custom: custom.to_string(),
                 sent_ms: now_ms,
             }),
         )
@@ -94,26 +77,26 @@ impl<S: EngineStore> Engine<S> {
         self.send_signal(channel, &Signal::Typing(TypingBeat { sent_ms: now_ms }))
     }
 
-    /// Broadcast that we STARTED (`sharing = true`) or STOPPED (`sharing = false`)
-    /// sharing our screen on `channel` (DEFERRED.md #85a), once per transition. A
-    /// [`Signal`]. The step also carries our OWN [`EngineEvent::ScreenShareChanged`]
-    /// (through the same reorder guard as an inbound beat), so the local UI clears
-    /// the self-preview tile on stop as promptly as a viewer clears the remote one.
+    /// Record that we STARTED (`sharing = true`) or STOPPED (`sharing = false`)
+    /// sharing our screen on `channel` (DEFERRED.md #85a) and announce it at once with
+    /// a [`MemberState`] beat (later heartbeats repeat it). The step also carries our
+    /// OWN [`EngineEvent::ScreenShareChanged`] (through the same guard as an inbound
+    /// beat), so the local UI clears the self-preview tile on stop as promptly as a
+    /// viewer clears the remote one. A no-op for a channel we are not active in.
     pub fn send_screen_share(
         &mut self,
         channel: &ChannelId,
         sharing: bool,
         now_ms: u64,
     ) -> Result<EngineStep, EngineError> {
-        let beat = ScreenShareBeat {
-            sharing,
-            sent_ms: now_ms,
-        };
-        let mut step = self.send_signal(channel, &Signal::ScreenShare(beat))?;
-        if !step.outbound().is_empty() {
-            let me = self.me.clone();
-            self.apply_screen_share(channel, &me, beat, &mut step);
+        if !matches!(self.channels.get(channel), Some(ChannelEntry::Active(_))) {
+            return Ok(EngineStep::default());
         }
+        let mut own = EngineStep::default();
+        let me = self.me.clone();
+        self.apply_screen_share(channel, &me, sharing, now_ms, &mut own);
+        let mut step = self.send_member_state(channel, true, now_ms)?;
+        step.append(own);
         Ok(step)
     }
 
@@ -158,38 +141,47 @@ impl<S: EngineStore> Engine<S> {
             return Ok(());
         };
         match signal {
-            Signal::Presence(beat) => {
-                self.apply_presence(channel, &sender, beat.online, beat.sent_ms, now_ms, step);
-            }
-            // Not a liveness signal; only the skew banner.
-            Signal::Version(beat) => self.apply_peer_version(channel, &sender, beat.protocol, step),
             Signal::Typing(_) => step.events.push(EngineEvent::Typing {
                 channel: channel.clone(),
                 identity: sender,
             }),
-            Signal::Status(beat) => {
-                // SECURITY (Item D): the caps and control-char rules run on send;
-                // re-check on receipt so a modified client cannot render over-cap or
-                // control-bearing text under its name.
-                if let Err(e) = validate_status_custom(&beat.custom) {
-                    step.events.push(EngineEvent::Warning(format!(
-                        "dropped an invalid status from {sender:?} on channel {channel:?}: {e}"
-                    )));
-                    return Ok(());
-                }
-                self.apply_status(
-                    channel,
-                    &sender,
-                    beat.state,
-                    beat.custom,
-                    beat.sent_ms,
-                    step,
-                );
-            }
-            // A member can only announce its OWN share state (the device signed it).
-            Signal::ScreenShare(beat) => self.apply_screen_share(channel, &sender, beat, step),
+            Signal::State(state) => self.apply_member_state(channel, &sender, state, now_ms, step),
         }
         Ok(())
+    }
+
+    /// Apply one inbound [`MemberState`] from `sender` on `channel`: its liveness, its
+    /// protocol version, its manual status and its screen-share state, each through its
+    /// own reorder guard and flip-only event. A member can only announce its OWN state
+    /// (the sending device signed it).
+    fn apply_member_state(
+        &mut self,
+        channel: &ChannelId,
+        sender: &IdentityId,
+        state: MemberState,
+        now_ms: u64,
+        step: &mut EngineStep,
+    ) {
+        // SECURITY (Item D): the caps and control-char rules run on send; re-check on
+        // receipt so a modified client cannot render over-cap or control-bearing text
+        // under its name. The whole beat is dropped: it came from a broken sender.
+        if let Err(e) = validate_status_custom(&state.custom) {
+            step.events.push(EngineEvent::Warning(format!(
+                "dropped an invalid member state from {sender:?} on channel {channel:?}: {e}"
+            )));
+            return;
+        }
+        self.apply_presence(channel, sender, state.online, state.sent_ms, now_ms, step);
+        self.apply_peer_version(channel, sender, state.protocol, step);
+        self.apply_status(
+            channel,
+            sender,
+            state.availability,
+            state.custom,
+            state.sent_ms,
+            step,
+        );
+        self.apply_screen_share(channel, sender, state.sharing_screen, state.sent_ms, step);
     }
 
     /// A snapshot of `channel`'s per-member presence: `(identity, online)` for every
@@ -297,7 +289,7 @@ impl<S: EngineStore> Engine<S> {
         }
     }
 
-    /// Apply an inbound manual [`StatusBeat`] from `sender` on `channel`: record their
+    /// Apply `sender`'s manual status (from a [`MemberState`]) on `channel`: record their
     /// `(state, custom)` overlay — reorder-guarded by the beat's `sent_ms`, so a
     /// late-arriving older-stamped beat never overrides a newer one — and emit a
     /// FLIP-ONLY [`EngineEvent::StatusChanged`] when the recorded value actually
@@ -349,37 +341,34 @@ impl<S: EngineStore> Engine<S> {
         }
     }
 
-    /// Apply a [`ScreenShareBeat`] from `sender` on `channel` (inbound, or our own
-    /// from [`Self::send_screen_share`]) and emit [`EngineEvent::ScreenShareChanged`]
-    /// when it is accepted. A beat is accepted when it is the first we have from
-    /// `sender` or is stamped STRICTLY later than the last accepted one, so a
-    /// late-arriving older "started" never undoes a newer "stopped".
-    ///
-    /// Unlike [`Self::apply_status`], every accepted beat emits, not only a change of
-    /// value. Beats are sent once per transition (never periodically), so this cannot
-    /// flood; and if a sharer's "started" beat was lost, its later "stopped" still
-    /// reaches the UI instead of being swallowed as a no-change. Pure in-memory; never
-    /// logs/stores/relays.
+    /// Apply `sender`'s screen-share state on `channel` (from an inbound
+    /// [`MemberState`], or our own from [`Self::send_screen_share`]) and emit
+    /// [`EngineEvent::ScreenShareChanged`] when it CHANGES. A member we hold nothing for
+    /// counts as not sharing, so a heartbeat from someone who never shared emits
+    /// nothing. Reorder-guarded by `sent_ms` (an older beat never undoes a newer one).
+    /// Every heartbeat repeats the state, so a lost transition beat is corrected by the
+    /// next heartbeat. Pure in-memory; never logs/stores/relays.
     pub(super) fn apply_screen_share(
         &mut self,
         channel: &ChannelId,
         sender: &IdentityId,
-        beat: ScreenShareBeat,
+        sharing: bool,
+        sent_ms: u64,
         step: &mut EngineStep,
     ) {
         let members = self.screen_share.entry(channel.clone()).or_default();
-        let accepted = match members.get(sender) {
-            Some(&(_, last_ms)) => beat.sent_ms > last_ms,
-            None => true,
+        let previous = match members.get(sender) {
+            Some(&(_, last_ms)) if sent_ms < last_ms => return,
+            Some(&(was, _)) => was,
+            None => false,
         };
-        if !accepted {
-            return;
+        members.insert(sender.clone(), (sharing, sent_ms));
+        if sharing != previous {
+            step.events.push(EngineEvent::ScreenShareChanged {
+                channel: channel.clone(),
+                identity: sender.clone(),
+                sharing,
+            });
         }
-        members.insert(sender.clone(), (beat.sharing, beat.sent_ms));
-        step.events.push(EngineEvent::ScreenShareChanged {
-            channel: channel.clone(),
-            identity: sender.clone(),
-            sharing: beat.sharing,
-        });
     }
 }

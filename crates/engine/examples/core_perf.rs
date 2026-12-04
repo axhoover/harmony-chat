@@ -200,7 +200,7 @@ fn section_group(sizes: &[usize]) {
         for _ in 0..50 {
             now += 10;
             let t = Instant::now();
-            let _ = a.engine.send_presence(&ch, true, now).unwrap();
+            let _ = a.engine.send_member_state(&ch, true, now).unwrap();
             pres.push(t.elapsed());
         }
         let beat_written = (wchar() - w0) as f64 / 50.0 / 1024.0;

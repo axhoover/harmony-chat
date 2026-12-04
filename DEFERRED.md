@@ -704,8 +704,9 @@ ephemeral skippable `KIND_TYPING` beat. See CLAUDE.md for the invariants. Limits
     `KIND_SCREEN_SHARE`=6, ephemeral like presence/status) is sent once per transition, and a viewer drops
     the tile the moment the sharer stops, ignoring straggler frames for a 1 s grace. The ~2 s idle timeout
     remains as the fallback when the beat is lost. STILL DEFERRED: the tile still APPEARS on the first
-    frame (the UI does not yet label "X is sharing" before video arrives), and a late joiner learns of a
-    share only from its frames (the beat is not re-advertised). (b) **SHIPPED (milestone `screen-hwencode`):** the H.264 encode no
+    frame (the UI does not yet label "X is sharing" before video arrives). (Since protocol v13 the share
+    state rides every `MemberState` heartbeat, so a late joiner learns it within one presence interval and
+    a lost transition beat is corrected by the next heartbeat.) (b) **SHIPPED (milestone `screen-hwencode`):** the H.264 encode no
     longer runs inline on the runner loop — each share owns a dedicated worker thread
     (`run_screen_worker`) that captures+encodes and ships finished segments over a bounded channel into
     `on_screen_segment`; the worker is signalled to stop (an `AtomicBool`) + detached on
@@ -882,7 +883,8 @@ ephemeral skippable `KIND_TYPING` beat. See CLAUDE.md for the invariants. Limits
       ~30 min) plus an immediate broadcast on change and a force on (re)connect. A late joiner who connects
       mid-interval and to whom no change/reconnect beat fires could wait up to the interval to learn a quiet
       peer's status. Fine for a rarely-changing hint; a dedicated `status_interval` was not added to avoid
-      config surface.
+      config surface. **RESOLVED (protocol v13):** status now rides every `MemberState` heartbeat, so a late
+      joiner learns it within one presence interval; the throttle is gone.
     - **No status HISTORY / per-channel override**: one global status for all channels (the engine reports it
       per channel only because beats are per channel), and no "auto-away on idle" (manual only). Custom-status
       emoji is plain text (no shortcode picker like the composer's `:` menu).

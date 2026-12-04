@@ -32,6 +32,22 @@ pub struct EditView {
     order: OrderKey,
 }
 
+impl EditView {
+    pub(crate) fn new(
+        edit_id: MessageId,
+        text: &str,
+        mentions: &[IdentityId],
+        order: OrderKey,
+    ) -> Self {
+        EditView {
+            edit_id,
+            text: text.to_string(),
+            mentions: mentions.to_vec(),
+            order,
+        }
+    }
+}
+
 /// Every edit and delete that applies to a channel's posts.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Revisions {
