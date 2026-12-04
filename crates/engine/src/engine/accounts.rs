@@ -1,0 +1,445 @@
+//! Identity v2 on the engine: the cache of other accounts (logs, device certs,
+//! revocations), the account-record announce, the receive-time device check, and
+//! removal of revoked devices' leaves. See `docs/identity.md` §3–§5.
+//!
+//! Where account state comes from:
+//! - every leaf credential in a roster (learned on each epoch change, so a
+//!   rotation or a newly certified device is picked up from MLS itself);
+//! - [`AppPayload::Account`] records members broadcast (the only way a
+//!   REVOCATION travels, since a revoked device's own leaf still carries a valid
+//!   cert).
+//!
+//! Our OWN account lives in the keystore; records about it are merged there.
+
+use super::*;
+
+/// What our profile responder answers a pull with: the signed profile plus our
+/// account record, so a puller who shares no channel with us (and so has not
+/// learned our account from a roster) can still verify the device signature.
+#[derive(Serialize, Deserialize)]
+struct ProfileAnswer {
+    profile: ProfileRecord,
+    /// `AccountRecord::to_bytes()` of the profile's account.
+    account: Vec<u8>,
+}
+
+/// Largest account record we broadcast inline. A record rides one gossip frame,
+/// so it shares the inline-content budget; an account with enough devices and
+/// revocations to exceed it is not announced (DEFERRED.md #99 notes the blob-rail
+/// follow-up). Sixteen devices with short labels fit comfortably.
+const MAX_ACCOUNT_ANNOUNCE_BYTES: usize = MAX_MESSAGE_CONTENT_BYTES;
+
+impl<S: EngineStore> Engine<S> {
+    /// The cached state of another account, or `None` if we have not met it.
+    /// Our own account is [`Keystore::account`] (via [`Engine::keystore`]).
+    pub fn account_of(&self, identity: &IdentityId) -> Option<&AccountState> {
+        if identity == &self.me {
+            Some(self.keystore.account())
+        } else {
+            self.accounts.get(identity)
+        }
+    }
+
+    /// Whether the device `device_key` of `identity` is currently valid: certified
+    /// under the account's current root and not revoked. An account we hold no
+    /// state for counts as valid, because MLS only seats a leaf whose credential
+    /// verified on its own and we have learned of no revocation.
+    pub fn device_is_valid(&self, identity: &IdentityId, device_key: &[u8; 32]) -> bool {
+        match self.account_of(identity) {
+            Some(state) => state.status(device_key) == DeviceStatus::Valid,
+            None => true,
+        }
+    }
+
+    /// Certify another device of our account (the linking flow) and announce the
+    /// updated record on every channel. Requires this device to hold the root.
+    pub fn certify_device(
+        &mut self,
+        device_key: [u8; 32],
+        label: &str,
+        now_ms: u64,
+    ) -> Result<EngineStep, EngineError> {
+        self.keystore.certify_device(device_key, label)?;
+        self.announce_own_account(now_ms)
+    }
+
+    /// Revoke another device of our account and announce it on every channel.
+    /// Peers drop that device's frames once they see the record, and the
+    /// designated member removes its leaves (see [`Self::remove_revoked_leaves`]).
+    pub fn revoke_device(
+        &mut self,
+        device_key: [u8; 32],
+        now_ms: u64,
+    ) -> Result<EngineStep, EngineError> {
+        self.keystore.revoke_device(device_key)?;
+        let mut step = self.announce_own_account(now_ms)?;
+        step.events.push(EngineEvent::AccountChanged {
+            identity: self.me.clone(),
+            rotated: false,
+            revoked: vec![device_key],
+        });
+        // Start removing at once where we are the designated member.
+        for channel in self.active_channels() {
+            self.remove_revoked_leaves(&channel, now_ms, &mut step)?;
+        }
+        Ok(step)
+    }
+
+    /// Our pull answer (profile + account record), or `None` before we have set
+    /// a profile. The runner publishes it on start-up; changes re-emit it as
+    /// [`ProfileEffect::PublishOwnProfileRecord`].
+    pub fn own_profile_answer(&self) -> Option<Vec<u8>> {
+        self.encode_profile_answer(self.own_profile()?).ok()
+    }
+
+    /// Encode `profile` as a pull answer carrying OUR account record. Production
+    /// passes our own profile ([`Self::own_profile_answer`]); tests use it to hand
+    /// another engine a hand-built record.
+    pub fn encode_profile_answer(&self, profile: ProfileRecord) -> Result<Vec<u8>, EngineError> {
+        let account = self.keystore.account().to_record().to_bytes()?;
+        postcard::to_allocvec(&ProfileAnswer { profile, account })
+            .map_err(|e| EngineError::Serialization(e.to_string()))
+    }
+
+    /// Decode a pulled [`ProfileAnswer`], merging its account record first (only
+    /// when it is the profile's own account) so the profile can verify. Returns
+    /// the profile, or `None` (with a warning) when the answer is undecodable.
+    pub(super) fn ingest_profile_answer(
+        &mut self,
+        bytes: &[u8],
+        step: &mut EngineStep,
+    ) -> Result<Option<ProfileRecord>, EngineError> {
+        let answer: ProfileAnswer = match postcard::from_bytes(bytes) {
+            Ok(answer) => answer,
+            Err(e) => {
+                step.events.push(EngineEvent::Warning(format!(
+                    "undecodable profile record pulled from a peer: {e}"
+                )));
+                return Ok(None);
+            }
+        };
+        match AccountRecord::from_bytes(&answer.account) {
+            Ok(record) if record.log.identity() == answer.profile.identity => {
+                if let Err(reason) = self.merge_account_record(&record, step)? {
+                    step.events.push(EngineEvent::Warning(format!(
+                        "pulled account record rejected: {reason}"
+                    )));
+                }
+            }
+            _ => step.events.push(EngineEvent::Warning(
+                "pulled profile came without a usable account record".to_string(),
+            )),
+        }
+        Ok(Some(answer.profile))
+    }
+
+    /// Broadcast our account record on every active channel (deduped per channel),
+    /// and re-publish our pull answer so it carries the new record.
+    fn announce_own_account(&mut self, now_ms: u64) -> Result<EngineStep, EngineError> {
+        let mut step = EngineStep::default();
+        if let Some(answer) = self.own_profile_answer() {
+            step.profile_io
+                .push(ProfileEffect::PublishOwnProfileRecord {
+                    identity: self.me.clone(),
+                    answer,
+                });
+        }
+        for channel in self.active_channels() {
+            self.maybe_announce_account(&channel, now_ms, &mut step)?;
+        }
+        Ok(step)
+    }
+
+    /// Learn the accounts of every leaf seated in `channel` from their credentials:
+    /// each carries its account's log and the device's cert, so merging them picks
+    /// up rotations and newly certified devices. Credentials that no longer admit
+    /// (a cert retired by a rotation we know of, or a revoked device) teach nothing
+    /// new and are skipped.
+    pub(super) fn sync_roster_accounts(
+        &mut self,
+        channel: &ChannelId,
+        step: &mut EngineStep,
+    ) -> Result<(), EngineError> {
+        let credentials = match self.channels.get(channel) {
+            Some(ChannelEntry::Active(a)) => a.group.device_credentials(),
+            _ => return Ok(()),
+        };
+        for (device_key, credential) in credentials {
+            let identity = credential.log.identity();
+            if identity == self.me {
+                let record = AccountRecord {
+                    log: credential.log,
+                    devices: vec![credential.cert],
+                    revocations: Vec::new(),
+                };
+                if let Ok(out) = self.keystore.merge_account(&record) {
+                    self.after_own_merge(out, step);
+                }
+                continue;
+            }
+            let outcome = match self.accounts.get_mut(&identity) {
+                Some(state) => match state.admit(&credential, &device_key) {
+                    Ok((_, out)) => Some((out, false)),
+                    Err(_) => None,
+                },
+                None => match AccountState::admit_new(&credential, &device_key) {
+                    Ok((state, _)) => {
+                        self.accounts.insert(identity.clone(), state);
+                        Some((MergeOutcome::default(), true))
+                    }
+                    Err(_) => None,
+                },
+            };
+            if let Some((out, new)) = outcome {
+                self.after_peer_merge(&identity, out, new, step)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Handle an [`AppPayload::Account`] record received on `channel`. The record
+    /// is self-authenticating (every statement is root-signed), so any member may
+    /// relay it; we accept only accounts with a device seated in this channel,
+    /// which bounds the cache to people we actually share a channel with.
+    pub(super) fn handle_account_announce(
+        &mut self,
+        channel: &ChannelId,
+        bytes: &[u8],
+        step: &mut EngineStep,
+    ) -> Result<(), EngineError> {
+        let record = match AccountRecord::from_bytes(bytes) {
+            Ok(record) => record,
+            Err(e) => {
+                step.events.push(EngineEvent::Dropped {
+                    channel: channel.clone(),
+                    reason: format!("undecodable account record: {e}"),
+                });
+                return Ok(());
+            }
+        };
+        let identity = record.log.identity();
+        if !self.is_member(channel, &identity) {
+            step.events.push(EngineEvent::Dropped {
+                channel: channel.clone(),
+                reason: format!("account record for non-member {identity:?}"),
+            });
+            return Ok(());
+        }
+        if let Err(reason) = self.merge_account_record(&record, step)? {
+            step.events.push(EngineEvent::Dropped {
+                channel: channel.clone(),
+                reason,
+            });
+        }
+        Ok(())
+    }
+
+    /// Merge a decoded account record into our state (the keystore for our own
+    /// account, the cache otherwise). `Ok(Err(reason))` when the record does not
+    /// verify or does not merge; storage failures are real errors.
+    fn merge_account_record(
+        &mut self,
+        record: &AccountRecord,
+        step: &mut EngineStep,
+    ) -> Result<Result<(), String>, EngineError> {
+        let identity = record.log.identity();
+        if identity == self.me {
+            return Ok(match self.keystore.merge_account(record) {
+                Ok(out) => {
+                    self.after_own_merge(out, step);
+                    Ok(())
+                }
+                Err(e) => Err(format!("our own account record did not merge: {e}")),
+            });
+        }
+        let merged = match self.accounts.get_mut(&identity) {
+            Some(state) => state.merge(record).map(|out| (out, false)),
+            None => AccountState::from_record(record).map(|state| {
+                self.accounts.insert(identity.clone(), state);
+                (MergeOutcome::default(), true)
+            }),
+        };
+        match merged {
+            Ok((out, new)) => {
+                self.after_peer_merge(&identity, out, new, step)?;
+                Ok(Ok(()))
+            }
+            Err(e) => Ok(Err(format!(
+                "account record for {identity:?} rejected: {e}"
+            ))),
+        }
+    }
+
+    /// Persist another account's state after a merge that changed it (or that
+    /// created it: `new`), and surface what changed. Meeting an account for the
+    /// first time is not itself an event.
+    fn after_peer_merge(
+        &mut self,
+        identity: &IdentityId,
+        out: MergeOutcome,
+        new: bool,
+        step: &mut EngineStep,
+    ) -> Result<(), EngineError> {
+        if !new && !out.changed() {
+            return Ok(());
+        }
+        if let Some(state) = self.accounts.get(identity) {
+            let bytes = state.to_record().to_bytes()?;
+            self.store.put_account(identity, &bytes)?;
+        }
+        if out.forked {
+            step.events.push(EngineEvent::AccountForked {
+                identity: identity.clone(),
+            });
+        }
+        if out.rotated || !out.removed.is_empty() || !out.added.is_empty() {
+            step.events.push(EngineEvent::AccountChanged {
+                identity: identity.clone(),
+                rotated: out.rotated,
+                revoked: out.removed,
+            });
+        }
+        Ok(())
+    }
+
+    /// Surface a change to OUR account learned from a peer (the keystore already
+    /// persisted it). If it signed this device out, say so once.
+    fn after_own_merge(&mut self, out: MergeOutcome, step: &mut EngineStep) {
+        if !out.changed() {
+            return;
+        }
+        if out.forked {
+            step.events.push(EngineEvent::AccountForked {
+                identity: self.me.clone(),
+            });
+        }
+        step.events.push(EngineEvent::AccountChanged {
+            identity: self.me.clone(),
+            rotated: out.rotated,
+            revoked: out.removed,
+        });
+        if self.keystore.is_signed_out() {
+            step.events.push(EngineEvent::DeviceSignedOut);
+        }
+    }
+
+    /// Broadcast our account record to `channel`, deduped: skip when this exact
+    /// record already reached everyone currently in the roster. Buffered for
+    /// catch-up like a profile announce. A no-op for an inactive channel, a
+    /// signed-out device, or a record too large for one frame (warned).
+    pub(super) fn maybe_announce_account(
+        &mut self,
+        channel: &ChannelId,
+        now_ms: u64,
+        step: &mut EngineStep,
+    ) -> Result<(), EngineError> {
+        if self.keystore.is_signed_out() {
+            return Ok(());
+        }
+        let roster: HashSet<IdentityId> = match self.channels.get(channel) {
+            Some(ChannelEntry::Active(a)) => a.group.members().into_iter().collect(),
+            _ => return Ok(()),
+        };
+        let bytes = self.keystore.account().to_record().to_bytes()?;
+        if bytes.len() > MAX_ACCOUNT_ANNOUNCE_BYTES {
+            step.events.push(EngineEvent::Warning(format!(
+                "account record is {} bytes, over the {MAX_ACCOUNT_ANNOUNCE_BYTES}-byte \
+                 inline limit; not announced",
+                bytes.len()
+            )));
+            return Ok(());
+        }
+        let hash = *blake3::hash(&bytes).as_bytes();
+        if let Some((sent, reached)) = self.account_announced.get(channel) {
+            if *sent == hash && roster.is_subset(reached) {
+                return Ok(());
+            }
+        }
+        let plaintext = encode_payload(&AppPayload::Account(AccountAnnounce { record: bytes }))?;
+        let mls = match self.channels.get_mut(channel) {
+            Some(ChannelEntry::Active(a)) => a.group.encrypt_app(&self.signer, &plaintext)?,
+            _ => return Ok(()),
+        };
+        self.relay
+            .observe(channel, &self.me, now_ms, FrameKind::App, mls.clone());
+        // `encrypt_app` advanced our sender ratchet: persist it (as for chat).
+        self.persist_group(channel)?;
+        step.outbound
+            .push(Outbound::broadcast(channel.clone(), frame_live(&mls)));
+        self.account_announced
+            .insert(channel.clone(), (hash, roster));
+        Ok(())
+    }
+
+    /// Remove the leaves of devices that are no longer valid for their account
+    /// (revoked, or retired by a recovery rotation) from `channel`, if WE are the
+    /// designated member and no commit is in flight. Until a leaf is removed its
+    /// device still receives the group's keys, so this is what actually cuts a
+    /// stolen device off; dropping its frames only stops it from speaking.
+    ///
+    /// Exactly one member acts, so removal does not create competing commits
+    /// (the single-concurrent-commit invariant, DEFERRED.md #5): the lowest-leaf
+    /// valid device of the first affected account, or, if that account has no
+    /// valid device here, the lowest-leaf valid device of the channel. Members
+    /// with the same view pick the same one; if it is offline, removal waits
+    /// for it (documented liveness gap).
+    pub(super) fn remove_revoked_leaves(
+        &mut self,
+        channel: &ChannelId,
+        now_ms: u64,
+        step: &mut EngineStep,
+    ) -> Result<(), EngineError> {
+        let devices = match self.channels.get(channel) {
+            Some(ChannelEntry::Active(a)) if !commit_blocked(a) => a.group.devices(),
+            _ => return Ok(()),
+        };
+        let mut invalid: Vec<(u32, VerifiedDevice)> = Vec::new();
+        let mut valid: Vec<(u32, VerifiedDevice)> = Vec::new();
+        for (leaf, device) in devices {
+            if self.device_is_valid(&device.identity, &device.device_key) {
+                valid.push((leaf, device));
+            } else {
+                invalid.push((leaf, device));
+            }
+        }
+        if invalid.is_empty() {
+            return Ok(());
+        }
+        let mut affected: Vec<&IdentityId> = invalid.iter().map(|(_, d)| &d.identity).collect();
+        affected.sort();
+        let first = affected.first().copied();
+        let designee = valid
+            .iter()
+            .filter(|(_, d)| Some(&d.identity) == first)
+            .min_by_key(|(leaf, _)| *leaf)
+            .or_else(|| valid.iter().min_by_key(|(leaf, _)| *leaf))
+            .map(|(_, d)| d.device_key);
+        if designee != Some(self.device_key) {
+            return Ok(());
+        }
+        let keys: Vec<[u8; 32]> = invalid.iter().map(|(_, d)| d.device_key).collect();
+        let commit = {
+            let active = match self.channels.get_mut(channel) {
+                Some(ChannelEntry::Active(a)) => a,
+                _ => return Ok(()),
+            };
+            let commit = active.group.remove_devices(&self.signer, &keys)?;
+            active.pending = Some(PendingCommit {
+                commit_bytes: commit.clone(),
+                intent: CommitIntent::RemoveDevices {
+                    device_keys: keys.clone(),
+                },
+                issued_at_ms: now_ms,
+                welcome: None,
+                welcome_route: None,
+                revived: false,
+            });
+            commit
+        };
+        self.persist_staged(channel)?;
+        step.outbound
+            .push(Outbound::broadcast(channel.clone(), frame_live(&commit)));
+        self.emit_sync_if_changed(channel, step);
+        Ok(())
+    }
+}

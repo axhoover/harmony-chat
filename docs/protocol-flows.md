@@ -30,7 +30,7 @@ sequenceDiagram
     U->>App: Create channel "general"
     App->>R: RunnerHandle::create_channel
     R->>E: Engine::create_channel
-    Note over E: ChannelGroup::create<br/>GroupId = "general", one leaf (us)<br/>credential = IdentityId, signature key = pk_id
+    Note over E: ChannelGroup::create<br/>GroupId = "general", one leaf (us)<br/>credential = DeviceCredential { log, cert }, signature key = device key
     E->>E: persist MLS snapshot (store.redb)
     E-->>R: EngineStep { ChannelJoined }
     R->>T: join_channel(topic("general"), bootstrap = [])
@@ -53,17 +53,17 @@ sequenceDiagram
     participant M as Other members
     Note over J: User pastes invite link
     J->>J: Transport::join_channel(topic, bootstrap = [inviter])
-    J->>J: Engine::publish_key_package → KeyPackage signed by sk_id
+    J->>J: Engine::publish_key_package → KeyPackage signed by this device's key
     J->>I: direct/0: KxEnvelope { from: J's PeerAddr, KeyPackage }
     Note over I: on_direct → on_key_package<br/>read IdentityId from KeyPackage (unverified)<br/>skip if already a member<br/>queue, then pump_invites (one add at a time)
-    I->>I: Engine::add_member → validate KeyPackage, check credential == signature key
+    I->>I: Engine::add_member → validate KeyPackage, verify the device credential: cert under the log's current root, certified key == signature key
     Note over I: pending commit staged, Welcome held
     I->>M: gossip: TAG_LIVE ‖ Commit (MLS PublicMessage, plaintext)
-    Note over M: passive settle window (3 s), then apply commit<br/>verify every new leaf: credential == signature key
+    Note over M: passive settle window (3 s), then apply commit<br/>verify every new leaf's device credential
     Note over I: settle window (30 s) passes with no competing commit
     I->>I: Engine::tick → finalize_pending → merge commit, epoch E → E+1
     I->>J: direct/0: KxEnvelope { from: I's PeerAddr, Welcome } (to the "from" address J supplied)
-    J->>J: Engine::join_from_welcome<br/>decrypt Welcome with KeyPackage init key<br/>verify every leaf: credential == signature key
+    J->>J: Engine::join_from_welcome<br/>decrypt Welcome with KeyPackage init key<br/>verify every leaf's device credential
     J->>I: direct/0: CatchUpRequest (since = local mark)
     I->>J: direct/0: CatchUpBatch (buffered frames)
     J->>M: gossip: profile announce (MLS application message)
@@ -214,8 +214,9 @@ sequenceDiagram
 
 ## 6. Profiles
 
-A `ProfileRecord { identity, version, display_name, color, status, updated_ms, avatar, signature }`
-is signed by its owner: `signature = Sig_sk_id("harmony-profile-record:v1" ‖ canonical fields)`
+A `ProfileRecord { identity, device_key, version, display_name, color, status, updated_ms, avatar, signature }`
+is signed by one of its owner's devices: `signature = Sig_d("harmony-profile-record:v2" ‖ canonical fields)`,
+verified against the owner's account record
 (`crates/core-types/src/profile.rs`). It travels two ways:
 
 ```mermaid
@@ -277,13 +278,13 @@ sequenceDiagram
     A->>B: QUIC connect, ALPN harmony/media/0
     A->>B: challenge cA (32 random bytes)
     B->>A: challenge cB
-    A->>B: Attestation { pk_id(A), Sig_sk_id(A)("harmony-endpoint-attestation-v1" ‖ EndpointId(A) ‖ cB) }
-    B->>A: Attestation { pk_id(B), Sig_sk_id(B)("harmony-endpoint-attestation-v1" ‖ EndpointId(B) ‖ cA) }
-    Note over A,B: each verifies against the connection's authenticated remote EndpointId<br/>and its own challenge, then records EndpointId ↔ IdentityId.<br/>The dialer also checks the identity is the member it meant to reach.
+    A->>B: Attestation { credential(A), Sig_d(A)("harmony-endpoint-attestation-v2" ‖ EndpointId(A) ‖ cB) }
+    B->>A: Attestation { credential(B), Sig_d(B)("harmony-endpoint-attestation-v2" ‖ EndpointId(B) ‖ cA) }
+    Note over A,B: each verifies against the connection's authenticated remote EndpointId<br/>and its own challenge, then records EndpointId ↔ (IdentityId, device).<br/>The dialer also checks the device is the one it meant to reach.
     loop every 20 ms (voice) or every frame (screen)
         A->>A: Opus or H.264 encode → Engine::send_media → SFrame protect
         A->>B: one QUIC uni-stream per frame
-        Note over B: sender = attested IdentityId<br/>KID must equal KID(sender) for this epoch<br/>AEAD open, anti-replay window (64)<br/>jitter buffer or in-order screen release
+        Note over B: sender = attested device<br/>KID must equal KID(device) for this epoch<br/>AEAD open, anti-replay window (64)<br/>jitter buffer or in-order screen release
     end
 ```
 

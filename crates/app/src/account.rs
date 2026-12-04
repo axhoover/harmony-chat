@@ -1,0 +1,436 @@
+//! Identity v2 in the GUI: link codes, the OS keychain ("stay signed in"),
+//! the Settings device list (link a new device, revoke one) and the account
+//! alerts (this device was signed out; the account forked).
+//!
+//! Protocol stays in `harmony-runner::link` and the engine; this module only
+//! renders and routes.
+
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
+use dioxus::prelude::*;
+use harmony_identity::{IdentityError, SecretStore};
+use harmony_runner::link::{open_link, LinkRequest};
+use harmony_transport::{LinkCode, NetMode};
+use tokio::sync::oneshot;
+use zeroize::Zeroizing;
+
+use crate::state::{AccountAlert, Ui};
+
+/// The scheme + path prefix of a device-link code.
+const LINK_PREFIX: &str = "harmony://link/";
+
+/// Encode a link code as `harmony://link/<base64url(postcard)>`.
+pub(crate) fn encode_link_code(code: &LinkCode) -> Result<String, String> {
+    let bytes = postcard::to_allocvec(code).map_err(|e| e.to_string())?;
+    Ok(format!("{LINK_PREFIX}{}", URL_SAFE_NO_PAD.encode(bytes)))
+}
+
+/// Decode a `harmony://link/...` code (surrounding whitespace ignored).
+pub(crate) fn decode_link_code(text: &str) -> Result<LinkCode, String> {
+    let body = text
+        .trim()
+        .strip_prefix(LINK_PREFIX)
+        .ok_or_else(|| "That is not a device link code.".to_string())?;
+    let bytes = URL_SAFE_NO_PAD
+        .decode(body)
+        .map_err(|_| "The link code is damaged.".to_string())?;
+    postcard::from_bytes(&bytes).map_err(|_| "The link code is damaged.".to_string())
+}
+
+// === Stay signed in ===
+
+/// The service name entries live under in the OS secret store.
+const KEYCHAIN_SERVICE: &str = "harmony-chat";
+
+/// The OS secret store (macOS Keychain, Windows Credential Manager, the Linux
+/// Secret Service) behind "stay signed in". Where no store is available, `get`
+/// reports nothing (the password path still works) and `put` fails with a
+/// readable error.
+pub(crate) struct OsSecretStore;
+
+fn keychain_err(e: keyring::Error) -> IdentityError {
+    IdentityError::Keychain(e.to_string())
+}
+
+impl SecretStore for OsSecretStore {
+    fn put(&self, entry: &str, secret: &[u8; 32]) -> Result<(), IdentityError> {
+        keyring::Entry::new(KEYCHAIN_SERVICE, entry)
+            .map_err(keychain_err)?
+            .set_secret(secret)
+            .map_err(keychain_err)
+    }
+
+    fn get(&self, entry: &str) -> Result<Option<Zeroizing<[u8; 32]>>, IdentityError> {
+        let entry = match keyring::Entry::new(KEYCHAIN_SERVICE, entry) {
+            Ok(entry) => entry,
+            // No secret store on this system: behave as "not signed in".
+            Err(keyring::Error::NoDefaultStore) => return Ok(None),
+            Err(e) => return Err(keychain_err(e)),
+        };
+        match entry.get_secret() {
+            Ok(bytes) => {
+                let bytes = Zeroizing::new(bytes);
+                let secret: [u8; 32] = bytes.as_slice().try_into().map_err(|_| {
+                    IdentityError::Keychain("stored secret has the wrong length".into())
+                })?;
+                Ok(Some(Zeroizing::new(secret)))
+            }
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(e) => Err(keychain_err(e)),
+        }
+    }
+
+    fn delete(&self, entry: &str) -> Result<(), IdentityError> {
+        let entry = match keyring::Entry::new(KEYCHAIN_SERVICE, entry) {
+            Ok(entry) => entry,
+            Err(keyring::Error::NoDefaultStore) => return Ok(()),
+            Err(e) => return Err(keychain_err(e)),
+        };
+        match entry.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(e) => Err(keychain_err(e)),
+        }
+    }
+}
+
+// === Settings: devices ===
+
+/// Where the "link a new device" flow on an existing device is.
+#[derive(Clone, PartialEq)]
+enum LinkPhase {
+    Idle,
+    Dialing,
+    /// Waiting for the user to compare numbers.
+    Confirm {
+        number: String,
+        label: String,
+    },
+    Sending,
+    Done(String),
+    Failed(String),
+}
+
+fn short_key(key: &[u8; 32]) -> String {
+    key[..4].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Settings → Devices: this account's devices, link a new one, revoke one.
+#[component]
+pub(crate) fn DevicesSection() -> Element {
+    let ui = use_context::<Ui>();
+    let Some(session) = ui.session.read().clone() else {
+        return rsx! {};
+    };
+    // Re-read whenever the account changes (a link, a revoke, a peer's record).
+    let rev = *ui.devices_rev.read();
+    let devices = {
+        let handle = session.handle.clone();
+        use_resource(move || {
+            let handle = handle.clone();
+            async move {
+                let _ = rev;
+                handle.devices().await.ok()
+            }
+        })
+    };
+    let mut code_text = use_signal(String::new);
+    let mut phase = use_signal(|| LinkPhase::Idle);
+    let mut confirm_tx: Signal<Option<oneshot::Sender<bool>>> = use_signal(|| None);
+    let mut revoke_target: Signal<Option<([u8; 32], String)>> = use_signal(|| None);
+    let mut revoke_error = use_signal(String::new);
+
+    let start_link = {
+        let handle = session.handle.clone();
+        move |_| {
+            let code = match decode_link_code(&code_text.peek()) {
+                Ok(code) => code,
+                Err(message) => {
+                    phase.set(LinkPhase::Failed(message));
+                    return;
+                }
+            };
+            let handle = handle.clone();
+            let settings = ui.settings.peek().clone();
+            let mut devices_rev = ui.devices_rev;
+            phase.set(LinkPhase::Dialing);
+            spawn(async move {
+                let request: LinkRequest = match open_link(NetMode::from_env(), &code).await {
+                    Ok(request) => request,
+                    Err(e) => {
+                        phase.set(LinkPhase::Failed(format!("Could not link: {e}")));
+                        return;
+                    }
+                };
+                let (tx, rx) = oneshot::channel();
+                confirm_tx.set(Some(tx));
+                phase.set(LinkPhase::Confirm {
+                    number: request.confirmation(),
+                    label: request.label().to_string(),
+                });
+                if !rx.await.unwrap_or(false) {
+                    request.reject().await;
+                    phase.set(LinkPhase::Idle);
+                    return;
+                }
+                phase.set(LinkPhase::Sending);
+                let settings_json = serde_json::to_vec(&settings).unwrap_or_default();
+                let label = request.label().to_string();
+                match request.approve(&handle, settings_json).await {
+                    Ok(()) => {
+                        code_text.set(String::new());
+                        phase.set(LinkPhase::Done(format!("Linked “{label}”.")));
+                    }
+                    Err(e) => phase.set(LinkPhase::Failed(format!("Linking failed: {e}"))),
+                }
+                *devices_rev.write() += 1;
+            });
+        }
+    };
+    let mut answer = move |ok: bool| {
+        if let Some(tx) = confirm_tx.write().take() {
+            let _ = tx.send(ok);
+        }
+    };
+
+    let list = devices.read().clone().flatten();
+    let current = phase.read().clone();
+    rsx! {
+        div { class: "settings-section",
+            h3 { "Devices" }
+            p { class: "settings-hint",
+                "Every device listed here signs in as you. Linking a device gives it your account, your channels and their history."
+            }
+            match list {
+                None => rsx! { p { class: "settings-hint", "Loading…" } },
+                Some(own) => rsx! {
+                    for device in own.devices.clone() {
+                        div { class: "settings-row", key: "{short_key(&device.device_key)}",
+                            label {
+                                if device.label.is_empty() { "Unnamed device" } else { "{device.label}" }
+                                div { class: "settings-hint mono", "{short_key(&device.device_key)}" }
+                            }
+                            if device.device_key == own.this_device {
+                                span { class: "settings-hint", "This device" }
+                            } else if own.holds_root {
+                                button {
+                                    class: "btn-ghost",
+                                    onclick: {
+                                        let key = device.device_key;
+                                        let label = device.label.clone();
+                                        move |_| {
+                                            revoke_error.set(String::new());
+                                            revoke_target.set(Some((key, label.clone())));
+                                        }
+                                    },
+                                    "Remove"
+                                }
+                            }
+                        }
+                    }
+                    if own.holds_root {
+                        div { class: "settings-row",
+                            label {
+                                "Link a new device"
+                                div { class: "settings-hint",
+                                    "On the new device choose “Link to an existing account”, then paste its code here."
+                                }
+                            }
+                        }
+                        div { class: "connstr",
+                            input {
+                                r#type: "text",
+                                placeholder: "harmony://link/…",
+                                value: "{code_text}",
+                                autocomplete: "off",
+                                spellcheck: false,
+                                oninput: move |e| code_text.set(e.value()),
+                            }
+                            button {
+                                class: "btn-accent",
+                                disabled: !matches!(current, LinkPhase::Idle | LinkPhase::Done(_) | LinkPhase::Failed(_)),
+                                onclick: start_link,
+                                "Link"
+                            }
+                        }
+                    } else {
+                        p { class: "settings-hint",
+                            "This device cannot link or remove devices (it does not hold the account key)."
+                        }
+                    }
+                },
+            }
+            match current {
+                LinkPhase::Idle => rsx! {},
+                LinkPhase::Dialing => rsx! { p { class: "settings-hint", "Connecting to the new device…" } },
+                LinkPhase::Confirm { number, label } => rsx! {
+                    div { class: "link-confirm",
+                        p { "Does “{label}” show this number?" }
+                        div { class: "link-number mono", "{number}" }
+                        div { class: "modal-actions",
+                            button { class: "btn-ghost", onclick: move |_| answer(false), "No, cancel" }
+                            button { class: "btn-accent", onclick: move |_| answer(true), "Yes, link it" }
+                        }
+                    }
+                },
+                LinkPhase::Sending => rsx! { p { class: "settings-hint", "Sending your account and history…" } },
+                LinkPhase::Done(message) => rsx! { p { class: "settings-hint", "{message}" } },
+                LinkPhase::Failed(message) => rsx! { div { class: "gate-error", "{message}" } },
+            }
+        }
+        if let Some((key, label)) = revoke_target.read().clone() {
+            div { class: "modal-scrim", onclick: move |_| revoke_target.set(None),
+                div { class: "modal", onclick: move |e| e.stop_propagation(),
+                    h3 { "Remove “{label}”?" }
+                    p { class: "settings-hint",
+                        "That device is signed out everywhere: your contacts stop accepting its messages and it is removed from your channels. It keeps whatever it already downloaded."
+                    }
+                    div { class: "gate-error", "{revoke_error}" }
+                    div { class: "modal-actions",
+                        button { class: "btn-ghost", onclick: move |_| revoke_target.set(None), "Cancel" }
+                        button {
+                            class: "btn-danger",
+                            onclick: {
+                                let handle = session.handle.clone();
+                                let mut devices_rev = ui.devices_rev;
+                                move |_| {
+                                    let handle = handle.clone();
+                                    spawn(async move {
+                                        match handle.revoke_device(key).await {
+                                            Ok(()) => {
+                                                revoke_target.set(None);
+                                                *devices_rev.write() += 1;
+                                            }
+                                            Err(e) => revoke_error.set(format!("Could not remove: {e}")),
+                                        }
+                                    });
+                                }
+                            },
+                            "Remove device"
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// === Account alerts ===
+
+/// The blocking "this device was signed out" modal and the dismissible
+/// "account forked" banner.
+#[component]
+pub(crate) fn AccountAlertOverlay() -> Element {
+    let ui = use_context::<Ui>();
+    let Some(alert) = *ui.account_alert.read() else {
+        return rsx! {};
+    };
+    let mut erasing = use_signal(|| false);
+    let mut error = use_signal(String::new);
+    match alert {
+        AccountAlert::SignedOut => rsx! {
+            div { class: "modal-scrim",
+                div { class: "modal",
+                    h3 { "This device was signed out" }
+                    p { class: "settings-hint",
+                        "Another of your devices removed this one from your account. It can no longer send or receive messages as you. Erase it to start over, or link it again from a device you still use."
+                    }
+                    div { class: "gate-error", "{error}" }
+                    div { class: "modal-actions",
+                        button {
+                            class: "btn-danger",
+                            disabled: erasing(),
+                            onclick: move |_| {
+                                erasing.set(true);
+                                let session = ui.session.peek().clone();
+                                spawn(async move {
+                                    if let Some(session) = session {
+                                        session.handle.shutdown().await;
+                                    }
+                                    match crate::wipe_data_dir().await {
+                                        Ok(()) => std::process::exit(0),
+                                        Err(message) => {
+                                            error.set(message);
+                                            erasing.set(false);
+                                        }
+                                    }
+                                });
+                            },
+                            if erasing() { "Erasing…" } else { "Erase this device and quit" }
+                        }
+                    }
+                }
+            }
+        },
+        AccountAlert::Forked => rsx! {
+            div { class: "update-banner",
+                span { class: "update-banner-icon", "⚠" }
+                span { class: "update-banner-text",
+                    "Your account was recovered on two devices at once. If you did not do this, recover it again with your recovery phrase."
+                }
+                button {
+                    class: "update-banner-dismiss",
+                    title: "Dismiss",
+                    onclick: move |_| ui.account_alert.clone().set(None),
+                    "✕"
+                }
+            }
+        },
+    }
+}
+
+/// Settings → Account: sign out of "stay signed in" on this device.
+#[component]
+pub(crate) fn SignOutRow() -> Element {
+    let mut error = use_signal(String::new);
+    rsx! {
+        div { class: "settings-row",
+            label {
+                "Sign out"
+                div { class: "settings-hint",
+                    "Forget “stay signed in” on this device and quit. Your data stays; you will need your password next time."
+                }
+            }
+            button {
+                class: "btn-ghost",
+                onclick: move |_| {
+                    let result = crate::paths::keystore_path()
+                        .ok_or_else(|| "No data directory".to_string())
+                        .and_then(|path| harmony_identity::Keystore::open(path).map_err(|e| e.to_string()))
+                        .and_then(|locked| locked.forget_keychain(&OsSecretStore).map_err(|e| e.to_string()));
+                    match result {
+                        Ok(()) => std::process::exit(0),
+                        Err(message) => error.set(message),
+                    }
+                },
+                "Sign out and quit"
+            }
+        }
+        div { class: "gate-error", "{error}" }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+    use super::*;
+    use harmony_transport::PeerAddr;
+
+    #[test]
+    fn link_codes_round_trip_and_reject_junk() {
+        let code = LinkCode {
+            addr: PeerAddr {
+                endpoint_pubkey: [3; 32],
+                direct_addrs: vec!["127.0.0.1:4433".parse().unwrap()],
+                relay_url: None,
+            },
+            secret: [9; 32],
+        };
+        let text = encode_link_code(&code).unwrap();
+        assert!(text.starts_with("harmony://link/"));
+        assert_eq!(decode_link_code(&format!("  {text}\n")).unwrap(), code);
+        assert!(decode_link_code("harmony://join/abc").is_err());
+        assert!(decode_link_code("harmony://link/!!!").is_err());
+        assert!(decode_link_code("harmony://link/AAAA").is_err());
+    }
+}

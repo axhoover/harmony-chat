@@ -65,11 +65,10 @@ interoperates with OpenSSL 3.5's in both directions (checked by hand when it was
 
 **Signatures are still Ed25519 everywhere.** Moving them is a larger, separate change:
 
-- The identity model *is* an Ed25519 key: `IdentityId` is the 32-byte public key, the MLS
-  BasicCredential carries it, and `verify_leaf_binding` requires
-  `credential == signature_key`. An ML-DSA identity would make `IdentityId` a hash of a
-  1 312-2 592-byte public key, and every binding check, profile record, attestation and
-  stored row that names an identity would change with it.
+- Identity v2 ([identity.md](identity.md)) made this a local change: `IdentityId` is now a
+  hash of the account log's inception, and root keys are algorithm-tagged, so an ML-DSA (or
+  hybrid) root changes the account crate and the credential size, not every stored row.
+  Device keys are still the MLS leaf signature keys, so they move with the MLS suite.
 - OpenMLS's only ML-DSA suites pair it with a non-hybrid or different KEM
   (`MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44`, ML-DSA-65/87 with plain
   ML-KEM), and none combine Ed25519 with ML-DSA (no hybrid signature).

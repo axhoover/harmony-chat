@@ -33,6 +33,7 @@ allow = [
   "NCSA",                 # libfuzzer-sys via image -> ravif -> rav1e
   "CDLA-Permissive-2.0",  # CA root bundle: webpki-roots / webpki-root-certs
   "BSL-1.0",              # arboard Windows clipboard backend: clipboard-win + error-code
+  "CC0-1.0",              # bip39 + bitcoin_hashes + hex-conservative (recovery phrase, identity v2)
 ]
 
 [bans]

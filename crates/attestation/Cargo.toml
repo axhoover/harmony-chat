@@ -21,6 +21,8 @@ publish.workspace = true
 # panic-family denies, no I/O, no clock, no real RNG on the core path.
 [dependencies]
 harmony-core-types.workspace = true
+# The device credential an attestation carries, and its verification.
+harmony-account.workspace = true
 # Ed25519 verification only (verify_strict — RFC 8032 canonical/strict checks).
 # Pinned to the SAME version `harmony-identity` already uses, so the workspace
 # resolves one ed25519-dalek. No signing here; default features suffice.

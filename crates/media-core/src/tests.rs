@@ -19,7 +19,7 @@ const VOICE: TrackId = TrackId(0);
 const SCREEN: TrackId = TrackId(1);
 
 fn pid(b: u8) -> PeerId {
-    harmony_core_types::IdentityId([b; 32])
+    harmony_core_types::DeviceId([b; 16])
 }
 
 fn cfg(max_datagram_payload: usize, voice_target_delay_ms: u64, incomplete: u64) -> MediaConfig {

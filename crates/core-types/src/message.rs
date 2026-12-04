@@ -385,6 +385,12 @@ pub enum AppPayload {
     /// store-and-forward. Lets a viewer drop a sharer's tile the moment they stop,
     /// instead of after the idle timeout (DEFERRED.md #85a).
     ScreenShare(ScreenShareBeat),
+    /// A member's ACCOUNT RECORD (identity v2: account log, device certificates and
+    /// revocations), so the channel learns that member's rotations and revoked
+    /// devices. Self-authenticating (every statement in it is signed by an account
+    /// root), so it is safe to relay; like [`Self::Profile`] it is broadcast live and
+    /// buffered for catch-up, and the receiver persists the merged result.
+    Account(AccountAnnounce),
     /// An ephemeral "I am typing" beat (see [`TypingBeat`]). Rides the app rail like
     /// [`Self::Presence`] on its OWN skippable wire kind: authenticated to its sender,
     /// NEVER logged and NEVER buffered for store-and-forward.
@@ -522,6 +528,16 @@ pub struct ScreenShareBeat {
     pub sharing: bool,
     /// The sender's wall-clock millis when it emitted the beat (reorder tiebreak only).
     pub sent_ms: u64,
+}
+
+/// The opaque bytes of a postcard-encoded `harmony_account::AccountRecord`.
+///
+/// Opaque here so `core-types` stays free of the account crate's signature
+/// dependencies; the engine decodes and verifies it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountAnnounce {
+    /// `AccountRecord::to_bytes()`.
+    pub record: Vec<u8>,
 }
 
 /// Why a custom presence status failed validation. Pure and panic-free; no path here

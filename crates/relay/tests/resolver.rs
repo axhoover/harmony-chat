@@ -20,32 +20,29 @@ use harmony_relay::{resolve_epoch, winner, Outcome, RelayError};
 use openmls::prelude::SignatureScheme;
 use openmls_basic_credential::SignatureKeyPair;
 
-/// A test peer: a harmony identity plus an ephemeral MLS signer.
-///
-/// SECURITY (#1): the leaf-identity binding (credential == signature_key) is now
-/// enforced on receipt, so an honest peer's identity MUST equal its signer's public
-/// key — exactly what production's `signer_from_identity` produces. We derive the
-/// identity from the freshly generated signer (an arbitrary identity would now be
-/// correctly rejected as an impersonating leaf).
+/// A test peer: one device of its own account (a fresh root + log), with an
+/// ephemeral MLS signer certified as that device. The leaf's credential binds
+/// the signer to the account, exactly as `harmony-identity` does in production.
 struct Peer {
     identity: IdentityId,
     signer: SignatureKeyPair,
+    cred: harmony_account::DeviceCredential,
 }
 
 impl Peer {
-    /// `_seed` only keeps call sites readable/distinct; each peer's identity is its
-    /// own random signer's public key (distinct per peer with overwhelming
-    /// probability), so the binding holds for every honest peer.
+    /// `_seed` only keeps call sites readable/distinct.
     fn new(_seed: u8) -> Self {
+        let root = ed25519_dalek::SigningKey::generate(&mut rand_core::OsRng);
+        let log = harmony_account::AccountLog::create(&root, [0u8; 32]).expect("account");
         let signer =
             SignatureKeyPair::new(SignatureScheme::ED25519).expect("generate ed25519 signer");
-        let identity = IdentityId(
-            signer
-                .public()
-                .try_into()
-                .expect("ed25519 public key is 32 bytes"),
-        );
-        Self { identity, signer }
+        let key: [u8; 32] = signer.public().try_into().expect("32-byte key");
+        let cert = harmony_account::DeviceCert::issue(&log, &root, key, 0, "test").expect("cert");
+        Self {
+            identity: log.identity(),
+            signer,
+            cred: harmony_account::DeviceCredential { log, cert },
+        }
     }
 }
 
@@ -60,14 +57,13 @@ fn build_group(peers: &[&Peer]) -> Vec<ChannelGroup> {
     assert!(!peers.is_empty(), "need at least a creator");
     let ch = channel();
     let mut groups: Vec<ChannelGroup> = Vec::with_capacity(peers.len());
-    groups.push(
-        ChannelGroup::create(&ch, &peers[0].signer, &peers[0].identity).expect("create channel"),
-    );
+    groups
+        .push(ChannelGroup::create(&ch, &peers[0].signer, &peers[0].cred).expect("create channel"));
 
     for newcomer in &peers[1..] {
         let pending = PendingMember::new(&ch);
         let kp = pending
-            .publish_key_package(&newcomer.signer, &newcomer.identity)
+            .publish_key_package(&newcomer.signer, &newcomer.cred)
             .expect("publish key package");
 
         // The creator performs every setup add and merges it immediately — each

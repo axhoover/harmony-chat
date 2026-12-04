@@ -1594,17 +1594,14 @@ fn inviter_detects_existing_member_and_re_add_errors() {
         "an outsider is not a member"
     );
 
-    // B's key package names B's identity; the runner's guard is
-    // `is_member(channel, key_package_identity(kp))`, which fires here.
-    assert_eq!(
-        a.engine.key_package_identity(&kp_b).expect("read identity"),
-        b.id,
-        "the key package names B's identity"
-    );
-    let invitee = a.engine.key_package_identity(&kp_b).expect("read identity");
+    // B's key package names B's device; the runner's guard is
+    // `has_device(channel, key_package_device(kp).device_key)`, which fires here.
+    let invitee = a.engine.key_package_device(&kp_b).expect("read device");
+    assert_eq!(invitee.identity, b.id, "the key package names B's account");
+    assert_eq!(invitee.device_key, b.engine.device_key());
     assert!(
-        a.engine.is_member(&ch, &invitee),
-        "the inbound key package is for an existing member -> skip the add"
+        a.engine.has_device(&ch, &invitee.device_key),
+        "the inbound key package is for a seated device -> skip the add"
     );
 
     // The WHY behind skipping: re-adding an existing member is the duplicate-key
@@ -2046,6 +2043,7 @@ fn forged_profiles_are_dropped() {
     // irrelevant here — the identity != sender check drops it first.
     let impersonation = ProfileRecord {
         identity: b.id.clone(),
+        device_key: a.engine.device_key(),
         version: 9,
         display_name: "not-really-bob".to_string(),
         color: "#123456".to_string(),
@@ -2073,6 +2071,7 @@ fn forged_profiles_are_dropped() {
     // a bogus signature. It passes the identity check, then fails verification.
     let bad_sig = ProfileRecord {
         identity: a.id.clone(),
+        device_key: a.engine.device_key(),
         version: 1,
         display_name: "alice".to_string(),
         color: "#abcdef".to_string(),
@@ -2157,7 +2156,9 @@ fn pulled_record(node: &Node, name: &str, version: u64, avatar: Option<AvatarRef
         .keystore()
         .sign_profile(name, "#112233", "hi", avatar, version, 1_000)
         .expect("sign profile");
-    postcard::to_allocvec(&record).expect("encode record")
+    node.engine
+        .encode_profile_answer(record)
+        .expect("encode answer")
 }
 
 fn fetch_avatar_effect(step: &EngineStep) -> Option<AvatarRef> {
@@ -2240,6 +2241,7 @@ fn pulled_profile_with_oversize_avatar_is_rejected_before_fetch() {
     // would refuse to make this, so we sign the canonical bytes directly).
     let mut record = ProfileRecord {
         identity: alice.id.clone(),
+        device_key: alice.engine.device_key(),
         version: 1,
         display_name: "alice".to_string(),
         color: "#112233".to_string(),
@@ -2252,12 +2254,14 @@ fn pulled_profile_with_oversize_avatar_is_rejected_before_fetch() {
         }),
         signature: [0u8; 64],
     };
-    record.signature = alice
-        .engine
-        .keystore()
-        .sign(&record.signing_bytes())
-        .to_bytes();
-    let bytes = postcard::to_allocvec(&record).expect("encode");
+    record.signature = {
+        use harmony_identity::ed25519_dalek::{Signer, SigningKey};
+        let seed = alice.engine.keystore().export_device_seed();
+        SigningKey::from_bytes(&seed)
+            .sign(&record.signing_bytes())
+            .to_bytes()
+    };
+    let bytes = alice.engine.encode_profile_answer(record).expect("encode");
 
     let step = bob
         .engine
@@ -2325,6 +2329,7 @@ fn pulled_profile_with_bad_signature_is_rejected() {
     let mut bob = node("bob");
     let record = ProfileRecord {
         identity: alice.id.clone(),
+        device_key: alice.engine.device_key(),
         version: 1,
         display_name: "alice".to_string(),
         color: "#112233".to_string(),
@@ -2333,7 +2338,7 @@ fn pulled_profile_with_bad_signature_is_rejected() {
         avatar: None,
         signature: [7u8; 64], // not a valid signature over the record
     };
-    let bytes = postcard::to_allocvec(&record).expect("encode");
+    let bytes = alice.engine.encode_profile_answer(record).expect("encode");
     let step = bob
         .engine
         .on_profile_record_received(&bytes, PeerHint(vec![1]))

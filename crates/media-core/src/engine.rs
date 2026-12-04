@@ -142,8 +142,8 @@ impl<P: FrameProtector> MediaEngine<P> {
         self.peers.remove(&peer);
         let drop_keys: Vec<(PeerId, TrackId)> = self
             .receivers
-            .range((peer.clone(), TrackId(u8::MIN))..=(peer.clone(), TrackId(u8::MAX)))
-            .map(|(k, _)| k.clone())
+            .range((peer, TrackId(u8::MIN))..=(peer, TrackId(u8::MAX)))
+            .map(|(k, _)| *k)
             .collect();
         for key in &drop_keys {
             self.receivers.remove(key);
@@ -249,12 +249,12 @@ impl<P: FrameProtector> MediaEngine<P> {
             .track_kinds
             .get(&header.track)
             .ok_or(MediaCoreError::UnknownTrack)?;
-        let key = (sender.clone(), header.track);
+        let key = (sender, header.track);
 
         let completed = {
             let recv = self
                 .receivers
-                .entry(key.clone())
+                .entry(key)
                 .or_insert_with(|| TrackReceiver::new(kind));
             recv.accept(&header, payload, now_ms)?
         };
@@ -326,14 +326,14 @@ fn release_to_event(sender: &PeerId, track: TrackId, release: Release) -> MediaE
             keyframe,
             payload,
         } => MediaEvent::Frame {
-            sender: sender.clone(),
+            sender: *sender,
             track,
             frame_seq,
             keyframe,
             payload,
         },
         Release::Loss { missing_seq } => MediaEvent::Loss {
-            sender: sender.clone(),
+            sender: *sender,
             track,
             missing_seq,
         },

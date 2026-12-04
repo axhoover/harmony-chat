@@ -17,6 +17,11 @@ publish.workspace = true
 [dependencies]
 harmony-core-types.workspace = true
 harmony-engine.workspace = true
+# The device-link flow hands a certified device its record + root
+# (`RootGrant`, `PendingDevice`) and lists the account's devices.
+harmony-identity.workspace = true
+harmony-account.workspace = true
+zeroize = "1.9.0"
 harmony-transport.workspace = true
 # Pulled in for the durable-store trait bounds the engine is generic over.
 harmony-store.workspace = true

@@ -1,11 +1,13 @@
 //! The engine's public surface: the effect step it returns and the events,
 //! key-exchange artifacts, effect lanes, and error type it carries.
 
+use harmony_account::AccountError;
 use harmony_core_types::{
-    AvatarRef, ChannelId, CustomEmojiError, FileRef, IdentityId, Message, MessageId, PresenceState,
-    ProfileRecord, StatusError,
+    AvatarRef, ChannelId, CustomEmojiError, DeviceId, FileRef, IdentityId, Message, MessageId,
+    PresenceState, StatusError,
 };
 use harmony_crypto::CryptoError;
+use harmony_identity::IdentityError;
 use harmony_media_core::{MediaCoreError, OutboundMedia, TrackId};
 use harmony_media_keys::MediaKeysError;
 use harmony_relay::{RelayError, StoreForwardError, WireError};
@@ -113,9 +115,14 @@ pub struct PeerHint(pub Vec<u8>);
 #[derive(Clone, Debug)]
 pub enum ProfileEffect {
     /// Make our latest signed record answerable to profile pulls. The runner
-    /// registers `record` (postcard) under our [`IdentityId`] on the transport's
-    /// profile responder. Re-emitted whenever our profile changes.
-    PublishOwnProfileRecord { record: ProfileRecord },
+    /// registers `answer` (opaque, engine-encoded: the record plus our account
+    /// record, so a puller who shares no channel with us can still verify it)
+    /// under our [`IdentityId`] on the transport's profile responder. Re-emitted
+    /// whenever our profile or our account changes.
+    PublishOwnProfileRecord {
+        identity: IdentityId,
+        answer: Vec<u8>,
+    },
     /// Pull `identity`'s latest record directly from `peer`. The runner fetches the
     /// opaque record bytes and feeds them into [`Engine::on_profile_record_received`].
     RequestProfileRecord {
@@ -286,6 +293,20 @@ pub enum EngineEvent {
     /// profile cache (last-writer-wins). Carries the display fields so the UI can
     /// update its name/colour map without re-reading the store. Emitted for our
     /// OWN profile on [`Engine::set_profile`] too, so the local view stays in sync.
+    /// An account's state changed (identity v2): a device was certified or revoked,
+    /// or its root key rotated. `identity` may be our own account. `revoked` lists
+    /// device keys that stopped being valid; the UI refreshes its device lists.
+    AccountChanged {
+        identity: IdentityId,
+        rotated: bool,
+        revoked: Vec<[u8; 32]>,
+    },
+    /// Two incompatible histories of `identity`'s account were seen: someone holds
+    /// its recovery phrase. The lowest-hash branch was kept; surface a loud warning.
+    AccountForked { identity: IdentityId },
+    /// THIS device was revoked (or retired by a recovery rotation) by another of
+    /// our devices. The host should sign out and wipe local state.
+    DeviceSignedOut,
     ProfileUpdated {
         identity: IdentityId,
         display_name: String,
@@ -339,7 +360,10 @@ pub enum EngineEvent {
     /// playout instant arrived).
     MediaFrame {
         channel: ChannelId,
+        /// The sending account.
         sender: IdentityId,
+        /// The sending device (each device is its own decoder stream).
+        device: DeviceId,
         track: TrackId,
         frame_seq: u32,
         keyframe: bool,
@@ -352,6 +376,7 @@ pub enum EngineEvent {
     MediaLoss {
         channel: ChannelId,
         sender: IdentityId,
+        device: DeviceId,
         track: TrackId,
         missing_seq: u32,
     },
@@ -413,6 +438,8 @@ pub enum CommitIntent {
     RemoveMember { identity: IdentityId },
     /// Rotate our own leaf key.
     SelfUpdate,
+    /// Remove these revoked device leaves (identity v2).
+    RemoveDevices { device_keys: Vec<[u8; 32]> },
 }
 
 /// Typed engine errors, wrapping the source errors of every layer it drives.
@@ -439,6 +466,14 @@ pub enum EngineError {
     Wire(#[from] WireError),
     #[error("message serialization error: {0}")]
     Serialization(String),
+    #[error("keystore error: {0}")]
+    Identity(#[from] IdentityError),
+    #[error("account error: {0}")]
+    Account(#[from] AccountError),
+    /// The device is not a valid device of a channel member's account (revoked,
+    /// retired by a rotation, or never certified).
+    #[error("device is not valid for its account")]
+    DeviceNotValid,
     #[error("invalid custom status: {0}")]
     Status(#[from] StatusError),
     #[error("invalid custom emoji: {0}")]

@@ -170,19 +170,25 @@ pub(crate) const MAX_MEDIA_FRAME_BYTES: usize = 1024 * 1024;
 pub(crate) const MEDIA_MAX_INFLIGHT_STREAMS: usize = 64;
 
 /// Upper bound on one attestation-handshake control message (a 32-byte challenge
-/// or a ~97-byte postcard [`Attestation`]). Bounds the framed control-stream reads
+/// or a postcard [`Attestation`], which carries the sender's whole device
+/// credential, so up to `harmony_attestation::MAX_ARTIFACT_BYTES`). Bounds the framed control-stream reads
 /// so a peer cannot make us buffer unboundedly during setup.
-pub(crate) const MAX_HANDSHAKE_MSG_BYTES: usize = 1024;
+pub(crate) const MAX_HANDSHAKE_MSG_BYTES: usize = harmony_attestation::MAX_ARTIFACT_BYTES;
 
 mod config;
 mod error;
 mod iroh;
+mod link;
 mod pq_tls;
 mod protocols;
 
 pub use config::{IncomingFrame, NetMode, PeerAddr, Transport};
 pub use error::TransportError;
 pub use iroh::IrohTransport;
+pub use link::{
+    dial as dial_link, LinkCode, LinkListener, LinkSession, LINK_ALPN, LINK_CODE_TTL,
+    MAX_LINK_MESSAGE_BYTES,
+};
 pub use pq_tls::{crypto_provider as pq_crypto_provider, X25519MLKEM768};
 pub use protocols::{DirectFrame, DynSigner, MediaInbound};
 

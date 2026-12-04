@@ -29,8 +29,11 @@ pub trait AttestationSigner {
         challenge: [u8; CHALLENGE_LEN],
     ) -> Attestation;
 
-    /// The identity this signer attests for (its Ed25519 verifying-key bytes).
+    /// The account this signer attests for.
     fn identity(&self) -> IdentityId;
+
+    /// The device public key this signer signs with.
+    fn device_key(&self) -> [u8; 32];
 }
 
 /// A source of fresh, unpredictable per-attestation challenges. The verifier picks

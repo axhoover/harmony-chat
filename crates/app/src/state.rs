@@ -33,6 +33,15 @@ pub(crate) struct Session {
     pub(crate) devices: Arc<Mutex<DeviceSelection>>,
 }
 
+/// An account-level alert (identity v2).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AccountAlert {
+    /// Another of our devices revoked THIS one: it can no longer act as us.
+    SignedOut,
+    /// Two different rotations of our account were seen (recovered twice).
+    Forked,
+}
+
 /// Which modal overlay (if any) is open.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Modal {
@@ -331,4 +340,9 @@ pub(crate) struct Ui {
     /// feed window). Starts at [`crate::FEED_WINDOW_MESSAGES`], grows a page per
     /// "Show older messages", and resets when a channel is selected.
     pub(crate) feed_window: Signal<usize>,
+    /// An account alert to show (signed out / forked), if any.
+    pub(crate) account_alert: Signal<Option<AccountAlert>>,
+    /// Bumped whenever our account's device set may have changed, so the
+    /// Settings device list re-reads it.
+    pub(crate) devices_rev: Signal<u64>,
 }

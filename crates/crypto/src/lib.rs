@@ -37,8 +37,9 @@ mod wire;
 
 pub use error::CryptoError;
 pub use group::{frame_meta, ChannelGroup, FrameMeta, Incoming, PendingMember};
+pub use harmony_account::{DeviceCredential, VerifiedDevice};
 pub use openmls_basic_credential::SignatureKeyPair;
-pub use wire::{identity_in_key_package, signer_from_identity};
+pub use wire::{device_in_key_package, signer_from_device};
 
 /// The one ciphersuite every channel uses: the post-quantum HYBRID suite
 /// `MLS_128_MLKEM768X25519_AES256GCM_SHA384_Ed25519` (draft-ietf-mls-pq-ciphersuites

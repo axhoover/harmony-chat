@@ -6,7 +6,7 @@
 //! `remote_id()` in as the peer endpoint id.
 //!
 //! Each connection runs a MUTUAL exchange so BOTH sides end up with an
-//! authenticated `EndpointId <-> IdentityId` binding for the other:
+//! authenticated `EndpointId <-> device` binding for the other:
 //!
 //! 1. Each side [`start`](AttestationHandshake::start)s, emitting its own fresh
 //!    [`HandshakeOut::Challenge`].
@@ -22,7 +22,7 @@
 //! A side [`is_complete`](AttestationHandshake::is_complete) once it has both
 //! verified the peer AND emitted its own attestation.
 
-use harmony_core_types::IdentityId;
+use harmony_account::VerifiedDevice;
 
 use crate::artifact::Attestation;
 use crate::error::AttestError;
@@ -46,7 +46,7 @@ pub struct AttestationHandshake {
     /// it is what makes a replayed/foreign-challenge attestation fail.
     my_challenge: [u8; CHALLENGE_LEN],
     /// The peer's identity, once its attestation has verified.
-    verified_peer: Option<IdentityId>,
+    verified_peer: Option<VerifiedDevice>,
     /// Whether we have emitted our own attestation yet.
     sent_attestation: bool,
 }
@@ -85,20 +85,20 @@ impl AttestationHandshake {
 
     /// Verify the peer's attestation against its authenticated `peer_endpoint_id`
     /// (`remote_id()`) and the challenge WE chose. On success records and returns
-    /// the verified peer [`IdentityId`]; on failure returns a typed
+    /// the verified peer device; on failure returns a typed
     /// [`AttestError`] and records nothing.
     pub fn on_peer_attestation(
         &mut self,
         att: &Attestation,
         peer_endpoint_id: [u8; ENDPOINT_ID_LEN],
-    ) -> Result<IdentityId, AttestError> {
-        let identity = verify(att, peer_endpoint_id, self.my_challenge)?;
-        self.verified_peer = Some(identity.clone());
-        Ok(identity)
+    ) -> Result<VerifiedDevice, AttestError> {
+        let device = verify(att, peer_endpoint_id, self.my_challenge)?;
+        self.verified_peer = Some(device.clone());
+        Ok(device)
     }
 
     /// The peer's verified identity, if its attestation has been accepted.
-    pub fn verified_peer(&self) -> Option<IdentityId> {
+    pub fn verified_peer(&self) -> Option<VerifiedDevice> {
         self.verified_peer.clone()
     }
 

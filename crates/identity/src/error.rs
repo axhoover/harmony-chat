@@ -48,6 +48,30 @@ pub enum IdentityError {
     /// An internal cryptographic primitive failed unexpectedly (bad KDF
     /// parameters, serialization failure, AEAD encryption error). Not an auth
     /// failure.
+    #[error("the OS keychain secret did not unlock this keystore")]
+    KeychainRejected,
+
+    #[error("the OS keychain is unavailable: {0}")]
+    Keychain(String),
+
+    #[error("this device does not hold the account's root key")]
+    NoRootKey,
+
+    #[error("a device cannot revoke itself")]
+    CannotRevokeSelf,
+
+    #[error("recovery phrase is invalid")]
+    BadPhrase,
+
+    #[error("recovery phrase does not belong to this account")]
+    PhraseMismatch,
+
+    #[error("this device has been signed out (revoked or retired by recovery)")]
+    DeviceSignedOut,
+
+    #[error("account error: {0}")]
+    Account(#[from] harmony_account::AccountError),
+
     #[error("cryptographic operation failed")]
     Crypto,
 

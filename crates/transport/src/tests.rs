@@ -5,8 +5,9 @@ use super::*;
 use crate::protocols::{
     frame_message, MAX_CONCURRENT_MEDIA_HANDSHAKES, MEDIA_HANDSHAKE_BUSY, MEDIA_HANDSHAKE_TIMEOUT,
 };
+use harmony_account::{AccountLog, DeviceCert, DeviceCredential};
 use harmony_attestation::{Attestation, AttestationSigner, CHALLENGE_LEN};
-use harmony_core_types::IdentityId;
+use harmony_core_types::{DeviceId, IdentityId};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::timeout;
@@ -28,19 +29,35 @@ fn channel(name: &str) -> ChannelId {
 use ed25519_dalek::{Signer as _, SigningKey};
 use harmony_attestation::encode_message;
 
-/// A fixed-key, deterministic [`AttestationSigner`] over the seed `[seed; 32]`,
-/// mirroring `harmony-identity`'s real signer — it signs ONLY the domain-tagged
-/// attestation message, never arbitrary bytes.
+/// A fixed-key, deterministic [`AttestationSigner`] for one device of a fixed
+/// account over the seed `seed`, mirroring `harmony-identity`'s real signer — it
+/// signs ONLY the domain-tagged attestation message, never arbitrary bytes.
 struct FixedSigner {
     key: SigningKey,
     id: IdentityId,
+    credential: Vec<u8>,
 }
 
 impl FixedSigner {
     fn new(seed: u8) -> Self {
-        let key = SigningKey::from_bytes(&[seed; 32]);
-        let id = IdentityId(key.verifying_key().to_bytes());
-        Self { key, id }
+        let root = SigningKey::from_bytes(&[seed; 32]);
+        let key = SigningKey::from_bytes(&[seed.wrapping_add(100); 32]);
+        let built = AccountLog::create(&root, [0u8; 32]).and_then(|log| {
+            let cert = DeviceCert::issue(&log, &root, key.verifying_key().to_bytes(), 0, "test")?;
+            let id = log.identity();
+            Ok((id, DeviceCredential { log, cert }.to_bytes()?))
+        });
+        // Fixed seeds always build; an empty credential would only fail verification.
+        let (id, credential) = built.unwrap_or((IdentityId([seed; 32]), Vec::new()));
+        Self {
+            key,
+            id,
+            credential,
+        }
+    }
+
+    fn device(&self) -> DeviceId {
+        harmony_account::device_id(&self.key.verifying_key().to_bytes())
     }
 }
 
@@ -48,31 +65,37 @@ impl AttestationSigner for FixedSigner {
     fn attest(&self, endpoint_id: [u8; 32], challenge: [u8; 32]) -> Attestation {
         let message = encode_message(endpoint_id, challenge);
         Attestation {
-            identity_id: self.id.0,
+            credential: self.credential.clone(),
             signature: self.key.sign(&message).to_bytes(),
         }
     }
     fn identity(&self) -> IdentityId {
         self.id.clone()
     }
+    fn device_key(&self) -> [u8; 32] {
+        self.key.verifying_key().to_bytes()
+    }
 }
 
 /// A signer that produces a STRUCTURALLY-valid but cryptographically-INVALID
-/// attestation (a zero signature under a real identity key), so a verifier
+/// attestation (a zero signature under a real device credential), so a verifier
 /// rejects it — the "garbled handshake" peer.
 struct BadSigner {
-    id: IdentityId,
+    inner: FixedSigner,
 }
 
 impl AttestationSigner for BadSigner {
     fn attest(&self, _endpoint_id: [u8; 32], _challenge: [u8; 32]) -> Attestation {
         Attestation {
-            identity_id: self.id.0,
+            credential: self.inner.credential.clone(),
             signature: [0u8; 64],
         }
     }
     fn identity(&self) -> IdentityId {
-        self.id.clone()
+        self.inner.identity()
+    }
+    fn device_key(&self) -> [u8; 32] {
+        self.inner.device_key()
     }
 }
 
@@ -81,9 +104,9 @@ fn signer(seed: u8) -> DynSigner {
     Arc::new(FixedSigner::new(seed))
 }
 
-/// The `IdentityId` a [`signer`] over `seed` attests for.
-fn signer_identity(seed: u8) -> IdentityId {
-    FixedSigner::new(seed).id
+/// The device a [`signer`] over `seed` attests as.
+fn signer_device(seed: u8) -> DeviceId {
+    FixedSigner::new(seed).device()
 }
 
 /// Two in-process endpoints, manually bootstrapped to each other, round-trip
@@ -661,16 +684,16 @@ async fn media_attested_round_trip() -> Result<(), Box<dyn std::error::Error>> {
     let alice = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
     let bob = IrohTransport::spawn(NetMode::Local, None, signer(2)).await?;
     let bob_addr = bob.local_peer_addr();
-    let alice_id = signer_identity(1);
-    let bob_id = signer_identity(2);
+    let alice_id = signer_device(1);
+    let bob_id = signer_device(2);
 
     let mut bob_media = bob.subscribe_media();
-    timeout(TEST_TIMEOUT, alice.connect_media(&bob_addr, bob_id.clone())).await??;
+    timeout(TEST_TIMEOUT, alice.connect_media(&bob_addr, bob_id)).await??;
 
     let payload = b"opaque-sframe-ciphertext".to_vec();
     timeout(
         TEST_TIMEOUT,
-        alice.send_media_frame(bob_id.clone(), payload.clone()),
+        alice.send_media_frame(bob_id, payload.clone()),
     )
     .await??;
 
@@ -693,7 +716,7 @@ async fn media_rtt_some_when_connected_none_otherwise() -> Result<(), Box<dyn st
     let alice = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
     let bob = IrohTransport::spawn(NetMode::Local, None, signer(2)).await?;
     let bob_addr = bob.local_peer_addr();
-    let bob_id = signer_identity(2);
+    let bob_id = signer_device(2);
 
     // Before any media connection, there is nothing to measure.
     assert_eq!(
@@ -702,7 +725,7 @@ async fn media_rtt_some_when_connected_none_otherwise() -> Result<(), Box<dyn st
         "no media connection yet -> no RTT"
     );
 
-    timeout(TEST_TIMEOUT, alice.connect_media(&bob_addr, bob_id.clone())).await??;
+    timeout(TEST_TIMEOUT, alice.connect_media(&bob_addr, bob_id)).await??;
 
     assert!(
         alice.media_rtt(&bob_id).is_some(),
@@ -710,7 +733,7 @@ async fn media_rtt_some_when_connected_none_otherwise() -> Result<(), Box<dyn st
     );
     // A peer we never connected to stays None.
     assert_eq!(
-        alice.media_rtt(&signer_identity(9)),
+        alice.media_rtt(&signer_device(9)),
         None,
         "an absent peer yields None"
     );
@@ -725,10 +748,10 @@ async fn media_multi_frame_and_large_frame_intact() -> Result<(), Box<dyn std::e
     let alice = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
     let bob = IrohTransport::spawn(NetMode::Local, None, signer(2)).await?;
     let bob_addr = bob.local_peer_addr();
-    let bob_id = signer_identity(2);
+    let bob_id = signer_device(2);
 
     let mut bob_media = bob.subscribe_media();
-    timeout(TEST_TIMEOUT, alice.connect_media(&bob_addr, bob_id.clone())).await??;
+    timeout(TEST_TIMEOUT, alice.connect_media(&bob_addr, bob_id)).await??;
 
     let frames: Vec<Vec<u8>> = vec![
         b"frame-a".to_vec(),
@@ -737,11 +760,7 @@ async fn media_multi_frame_and_large_frame_intact() -> Result<(), Box<dyn std::e
         vec![0x5a; 64 * 1024], // ~64 KB simulated screen keyframe
     ];
     for frame in &frames {
-        timeout(
-            TEST_TIMEOUT,
-            alice.send_media_frame(bob_id.clone(), frame.clone()),
-        )
-        .await??;
+        timeout(TEST_TIMEOUT, alice.send_media_frame(bob_id, frame.clone())).await??;
     }
 
     let mut received: Vec<Vec<u8>> = Vec::new();
@@ -767,9 +786,9 @@ async fn media_identity_mismatch_is_rejected() -> Result<(), Box<dyn std::error:
     let alice = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
     let bob = IrohTransport::spawn(NetMode::Local, None, signer(2)).await?;
     let bob_addr = bob.local_peer_addr();
-    let wrong = signer_identity(3); // not Bob's identity (2)
+    let wrong = signer_device(3); // not Bob's identity (2)
 
-    let err = timeout(TEST_TIMEOUT, alice.connect_media(&bob_addr, wrong.clone()))
+    let err = timeout(TEST_TIMEOUT, alice.connect_media(&bob_addr, wrong))
         .await?
         .expect_err("a wrong expected identity must be rejected");
     assert!(
@@ -794,7 +813,7 @@ async fn media_attestation_failure_closes_and_survives() -> Result<(), Box<dyn s
     let alice = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
     // Bob's signer produces an invalid attestation.
     let bob_bad: DynSigner = Arc::new(BadSigner {
-        id: signer_identity(2),
+        inner: FixedSigner::new(2),
     });
     let bob = IrohTransport::spawn(NetMode::Local, None, bob_bad).await?;
     let bob_addr = bob.local_peer_addr();
@@ -802,7 +821,7 @@ async fn media_attestation_failure_closes_and_survives() -> Result<(), Box<dyn s
     let mut bob_media = bob.subscribe_media();
     let err = timeout(
         TEST_TIMEOUT,
-        alice.connect_media(&bob_addr, signer_identity(2)),
+        alice.connect_media(&bob_addr, signer_device(2)),
     )
     .await?
     .expect_err("a garbled handshake must fail");
@@ -822,7 +841,7 @@ async fn media_attestation_failure_closes_and_survives() -> Result<(), Box<dyn s
     let carol = IrohTransport::spawn(NetMode::Local, None, signer(3)).await?;
     timeout(
         TEST_TIMEOUT,
-        alice.connect_media(&carol.local_peer_addr(), signer_identity(3)),
+        alice.connect_media(&carol.local_peer_addr(), signer_device(3)),
     )
     .await??;
     Ok(())
@@ -834,29 +853,25 @@ async fn media_attestation_failure_closes_and_survives() -> Result<(), Box<dyn s
 async fn media_bidirectional_attested() -> Result<(), Box<dyn std::error::Error>> {
     let alice = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
     let bob = IrohTransport::spawn(NetMode::Local, None, signer(2)).await?;
-    let alice_id = signer_identity(1);
-    let bob_id = signer_identity(2);
+    let alice_id = signer_device(1);
+    let bob_id = signer_device(2);
     let alice_addr = alice.local_peer_addr();
     let bob_addr = bob.local_peer_addr();
 
     let mut alice_media = alice.subscribe_media();
     let mut bob_media = bob.subscribe_media();
 
-    timeout(TEST_TIMEOUT, alice.connect_media(&bob_addr, bob_id.clone())).await??;
-    timeout(
-        TEST_TIMEOUT,
-        bob.connect_media(&alice_addr, alice_id.clone()),
-    )
-    .await??;
+    timeout(TEST_TIMEOUT, alice.connect_media(&bob_addr, bob_id)).await??;
+    timeout(TEST_TIMEOUT, bob.connect_media(&alice_addr, alice_id)).await??;
 
     timeout(
         TEST_TIMEOUT,
-        alice.send_media_frame(bob_id.clone(), b"a->b".to_vec()),
+        alice.send_media_frame(bob_id, b"a->b".to_vec()),
     )
     .await??;
     timeout(
         TEST_TIMEOUT,
-        bob.send_media_frame(alice_id.clone(), b"b->a".to_vec()),
+        bob.send_media_frame(alice_id, b"b->a".to_vec()),
     )
     .await??;
 
@@ -880,7 +895,7 @@ async fn media_bidirectional_attested() -> Result<(), Box<dyn std::error::Error>
 async fn media_send_before_connect_is_typed_error() -> Result<(), Box<dyn std::error::Error>> {
     let alice = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
     let err = alice
-        .send_media_frame(signer_identity(2), b"no-conn".to_vec())
+        .send_media_frame(signer_device(2), b"no-conn".to_vec())
         .await
         .expect_err("send without connect must fail");
     assert!(
@@ -898,14 +913,14 @@ async fn media_frame_too_large_is_rejected_and_survives() -> Result<(), Box<dyn 
     let alice = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
     let bob = IrohTransport::spawn(NetMode::Local, None, signer(2)).await?;
     let bob_addr = bob.local_peer_addr();
-    let bob_id = signer_identity(2);
+    let bob_id = signer_device(2);
 
     let mut bob_media = bob.subscribe_media();
-    timeout(TEST_TIMEOUT, alice.connect_media(&bob_addr, bob_id.clone())).await??;
+    timeout(TEST_TIMEOUT, alice.connect_media(&bob_addr, bob_id)).await??;
 
     let too_big = vec![0u8; MAX_MEDIA_FRAME_BYTES + 1];
     let err = alice
-        .send_media_frame(bob_id.clone(), too_big)
+        .send_media_frame(bob_id, too_big)
         .await
         .expect_err("an over-cap frame must be rejected");
     assert!(
@@ -930,18 +945,18 @@ async fn media_disconnect_forgets_connection() -> Result<(), Box<dyn std::error:
     let alice = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
     let bob = IrohTransport::spawn(NetMode::Local, None, signer(2)).await?;
     let bob_addr = bob.local_peer_addr();
-    let bob_id = signer_identity(2);
+    let bob_id = signer_device(2);
 
     let mut bob_media = bob.subscribe_media();
-    timeout(TEST_TIMEOUT, alice.connect_media(&bob_addr, bob_id.clone())).await??;
+    timeout(TEST_TIMEOUT, alice.connect_media(&bob_addr, bob_id)).await??;
     timeout(
         TEST_TIMEOUT,
-        alice.send_media_frame(bob_id.clone(), b"pre-disconnect".to_vec()),
+        alice.send_media_frame(bob_id, b"pre-disconnect".to_vec()),
     )
     .await??;
     let _ = timeout(TEST_TIMEOUT, bob_media.recv()).await?;
 
-    alice.disconnect_media(bob_id.clone()).await;
+    alice.disconnect_media(bob_id).await;
 
     let err = alice
         .send_media_frame(bob_id, b"after".to_vec())
@@ -964,15 +979,17 @@ fn media_handshake_framing_is_golden() -> Result<(), Box<dyn std::error::Error>>
     expected_challenge.extend_from_slice(&challenge);
     assert_eq!(frame_message(&challenge)?, expected_challenge);
 
-    // A fixed attestation frames to [00 00 00 61] ++ its 97 postcard bytes
-    // (identity_id 32 raw, then 0x40 length-prefix + the 64 signature bytes).
+    // A fixed attestation frames to [00 00 00 4A] ++ its 74 postcard bytes
+    // (the 8-byte credential with its varint length 0x08, then 0x40 length-prefix
+    // + the 64 signature bytes).
     let att = Attestation {
-        identity_id: [0x11u8; 32],
+        credential: vec![0x11u8; 8],
         signature: [0x22u8; 64],
     };
     let body = att.to_bytes()?;
-    let mut expected_att = vec![0, 0, 0, 97];
-    expected_att.extend_from_slice(&[0x11u8; 32]);
+    let mut expected_att = vec![0, 0, 0, 74];
+    expected_att.push(0x08);
+    expected_att.extend_from_slice(&[0x11u8; 8]);
     expected_att.push(0x40);
     expected_att.extend_from_slice(&[0x22u8; 64]);
     assert_eq!(frame_message(&body)?, expected_att);
@@ -987,17 +1004,17 @@ async fn media_in_flight_streams_are_bounded() -> Result<(), Box<dyn std::error:
     let alice = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
     let bob = IrohTransport::spawn(NetMode::Local, None, signer(2)).await?;
     let bob_addr = bob.local_peer_addr();
-    let bob_id = signer_identity(2);
+    let bob_id = signer_device(2);
 
     let mut bob_media = bob.subscribe_media();
-    timeout(TEST_TIMEOUT, alice.connect_media(&bob_addr, bob_id.clone())).await??;
+    timeout(TEST_TIMEOUT, alice.connect_media(&bob_addr, bob_id)).await??;
 
     // Send well past the cap.
     let total = MEDIA_MAX_INFLIGHT_STREAMS + 10;
     for i in 0..total {
         timeout(
             TEST_TIMEOUT,
-            alice.send_media_frame(bob_id.clone(), vec![i as u8; 8]),
+            alice.send_media_frame(bob_id, vec![i as u8; 8]),
         )
         .await??;
     }

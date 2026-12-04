@@ -70,6 +70,8 @@ ml-kem = { version = "=0.3.4", features = ["getrandom", "hazmat", "zeroize"] }
 # `harmony-identity` signer as a trait object, so non-test transport names no
 # dalek type.
 ed25519-dalek = "=2.2.0"
+# Builds the fixed test accounts + device credentials the fake signer presents.
+harmony-account.workspace = true
 
 [lints]
 workspace = true

@@ -11,7 +11,7 @@
 //! [`Engine::call_keys`] surface and the `#[cfg(test)]` staleness hook, which an
 //! external integration crate cannot name.
 
-use harmony_core_types::{ChannelId, IdentityId};
+use harmony_core_types::{ChannelId, DeviceId, IdentityId};
 use harmony_identity::Keystore;
 use harmony_media_sframe::{BaseKeyProvider, FrameProtector};
 use harmony_store::MemoryStore;
@@ -25,6 +25,8 @@ use crate::{
 struct Node {
     engine: Engine<MemoryStore>,
     id: IdentityId,
+    /// This node's device: the media plane's (and the call keys') peer id.
+    dev: DeviceId,
 }
 
 fn node_with(name: &str, config: EngineConfig) -> Node {
@@ -32,6 +34,7 @@ fn node_with(name: &str, config: EngineConfig) -> Node {
     let path = dir.path().join("keystore.json");
     let keystore = Keystore::create(&path, name, "correct horse").expect("create keystore");
     let id = keystore.identity();
+    let dev = keystore.device_id();
     let engine = Engine::new(
         keystore,
         MemoryStore::new(),
@@ -39,7 +42,7 @@ fn node_with(name: &str, config: EngineConfig) -> Node {
         crate::test_relay_instance(),
     )
     .expect("engine::new");
-    Node { engine, id }
+    Node { engine, id, dev }
 }
 
 fn node(name: &str) -> Node {
@@ -200,7 +203,7 @@ fn lane_round_trip_two_members() {
     assert!(
         sent.media
             .iter()
-            .all(|m| m.recipients.contains(&b.id) && !m.recipients.contains(&a.id)),
+            .all(|m| m.recipients.contains(&b.dev) && !m.recipients.contains(&a.dev)),
         "every fragment fans out to B (and never to self)"
     );
 
@@ -210,7 +213,7 @@ fn lane_round_trip_two_members() {
     for dg in datagrams(&sent) {
         let step = b
             .engine
-            .handle_media_inbound(&ch, a.id.clone(), &dg, 10_000)
+            .handle_media_inbound(&ch, a.dev, &dg, 10_000)
             .expect("handle_media_inbound");
         assert_eq!(
             count_media_frames(&step),
@@ -257,7 +260,7 @@ fn multi_fragment_reassembles_to_one_frame() {
     for (i, dg) in frags.iter().enumerate() {
         let step = b
             .engine
-            .handle_media_inbound(&ch, a.id.clone(), dg, 10_000)
+            .handle_media_inbound(&ch, a.dev, dg, 10_000)
             .expect("inbound");
         if i + 1 < frags.len() {
             assert_eq!(count_media_frames(&step), 0, "incomplete: no frame yet");
@@ -296,7 +299,7 @@ fn binding_rejects_forged_and_non_roster_senders() {
     // (a) A non-roster sender → UnknownPeer inside media-core → Warning, no frame.
     let step = b
         .engine
-        .handle_media_inbound(&ch, carol.id.clone(), &dg, 10_000)
+        .handle_media_inbound(&ch, carol.dev, &dg, 10_000)
         .expect("inbound continues");
     assert_eq!(count_media_frames(&step), 0);
     assert!(step
@@ -308,7 +311,7 @@ fn binding_rejects_forged_and_non_roster_senders() {
     // binding (header KID != expected B KID) rejects it → Warning, no frame.
     let step = b
         .engine
-        .handle_media_inbound(&ch, b.id.clone(), &dg, 10_000)
+        .handle_media_inbound(&ch, b.dev, &dg, 10_000)
         .expect("inbound continues");
     assert_eq!(count_media_frames(&step), 0);
     assert!(step
@@ -318,7 +321,7 @@ fn binding_rejects_forged_and_non_roster_senders() {
 
     // (c) Control: the engine is still usable — the correctly-attributed frame lands.
     b.engine
-        .handle_media_inbound(&ch, a.id.clone(), &dg, 10_000)
+        .handle_media_inbound(&ch, a.dev, &dg, 10_000)
         .expect("inbound");
     let released = b.engine.tick(10_200).expect("tick");
     let (_, _, _, payload) = one_media_frame(&released);
@@ -361,7 +364,7 @@ fn epoch_change_rekeys_and_retains_window() {
         .expect("send at epoch 2");
     for dg in datagrams(&sent) {
         b.engine
-            .handle_media_inbound(&ch, a.id.clone(), &dg, 9_000)
+            .handle_media_inbound(&ch, a.dev, &dg, 9_000)
             .expect("inbound");
     }
     let released = b.engine.tick(9_200).expect("tick");
@@ -401,8 +404,8 @@ fn membership_change_updates_recipients() {
         .send_media(&ch, VOICE, b"hi-all", false, 10_000)
         .expect("send");
     let recipients = &sent.media.first().expect("a fragment").recipients;
-    assert!(recipients.contains(&b.id) && recipients.contains(&c.id));
-    assert!(!recipients.contains(&a.id));
+    assert!(recipients.contains(&b.dev) && recipients.contains(&c.dev));
+    assert!(!recipients.contains(&a.dev));
     assert_eq!(recipients.len(), 2);
 
     // Remove C → epoch advances → the media roster drops C.
@@ -419,11 +422,7 @@ fn membership_change_updates_recipients() {
         .send_media(&ch, VOICE, b"hi-bob", false, 18_000)
         .expect("send after remove");
     let recipients = &sent.media.first().expect("a fragment").recipients;
-    assert_eq!(
-        recipients,
-        &vec![b.id.clone()],
-        "only B remains a recipient"
-    );
+    assert_eq!(recipients, &vec![b.dev], "only B remains a recipient");
 }
 
 // === 6. Voice semantics surface as events (drop-old + loss-on-gap) ===
@@ -443,10 +442,7 @@ fn voice_drop_old_and_loss_surface_through_events() {
 
     // Deliver 0 and 2 (skip 1) at t=0; nothing due yet.
     for dg in f0.iter().chain(f2.iter()) {
-        let step = b
-            .engine
-            .handle_media_inbound(&ch, a.id.clone(), dg, 0)
-            .unwrap();
+        let step = b.engine.handle_media_inbound(&ch, a.dev, dg, 0).unwrap();
         assert_eq!(count_media_frames(&step), 0);
     }
     // Tick past the playout delay: frame 0 releases, the gap at 1 is declared lost,
@@ -475,10 +471,7 @@ fn voice_drop_old_and_loss_surface_through_events() {
 
     // DROP-OLD: re-deliver frame 0 now that playout has passed it → no new frame.
     for dg in &f0 {
-        let step = b
-            .engine
-            .handle_media_inbound(&ch, a.id.clone(), dg, 300)
-            .unwrap();
+        let step = b.engine.handle_media_inbound(&ch, a.dev, dg, 300).unwrap();
         assert_eq!(count_media_frames(&step), 0, "a too-late frame is dropped");
     }
     let step = b.engine.tick(500).unwrap();
@@ -505,9 +498,7 @@ fn tick_releases_voice_and_gcs_incomplete() {
     // (a) Voice: a delivered frame is released ONLY by a later tick.
     let f0 = datagrams(&a.engine.send_media(&ch, VOICE, b"v0", false, 0).unwrap());
     for dg in &f0 {
-        b.engine
-            .handle_media_inbound(&ch, a.id.clone(), dg, 0)
-            .unwrap();
+        b.engine.handle_media_inbound(&ch, a.dev, dg, 0).unwrap();
     }
     assert_eq!(
         count_media_frames(&b.engine.tick(10).unwrap()),
@@ -527,7 +518,7 @@ fn tick_releases_voice_and_gcs_incomplete() {
     let frags = datagrams(&a.engine.send_media(&ch, SCREEN, &big, true, 1_000).unwrap());
     assert!(frags.len() >= 2);
     b.engine
-        .handle_media_inbound(&ch, a.id.clone(), &frags[0], 1_000)
+        .handle_media_inbound(&ch, a.dev, &frags[0], 1_000)
         .unwrap();
     // Tick well past first_seen + incomplete_frame_deadline_ms (1000) → GC.
     let gc = b.engine.tick(2_500).unwrap();
@@ -536,7 +527,7 @@ fn tick_releases_voice_and_gcs_incomplete() {
     for dg in &frags[1..] {
         let step = b
             .engine
-            .handle_media_inbound(&ch, a.id.clone(), dg, 2_600)
+            .handle_media_inbound(&ch, a.dev, dg, 2_600)
             .unwrap();
         assert_eq!(
             count_media_frames(&step),
@@ -604,7 +595,7 @@ fn leaving_channel_drops_media_state() {
     ));
     assert!(matches!(
         a.engine
-            .handle_media_inbound(&ch, b.id.clone(), &[1, 2, 3], 11_000),
+            .handle_media_inbound(&ch, b.dev, &[1, 2, 3], 11_000),
         Err(EngineError::NotJoined(_))
     ));
     assert!(a
@@ -617,7 +608,7 @@ fn leaving_channel_drops_media_state() {
 
 #[test]
 fn media_lane_outcome_is_deterministic() {
-    fn run() -> (usize, Vec<IdentityId>, u32, Vec<u8>) {
+    fn run() -> (usize, Vec<DeviceId>, u32, Vec<u8>) {
         let ch = channel();
         let mut a = node("alice");
         let mut b = node("bob");
@@ -632,7 +623,7 @@ fn media_lane_outcome_is_deterministic() {
         let recipients = sent.media.first().unwrap().recipients.clone();
         for dg in datagrams(&sent) {
             b.engine
-                .handle_media_inbound(&ch, a.id.clone(), &dg, 10_000)
+                .handle_media_inbound(&ch, a.dev, &dg, 10_000)
                 .unwrap();
         }
         let released = b.engine.tick(10_200).unwrap();
@@ -670,18 +661,18 @@ fn media_lane_surface_is_opaque_bytes_and_ids() {
         .engine
         .send_media(&ch, VOICE, b"opaque", false, 10_000)
         .expect("send");
-    // Destructure OutboundMedia: recipients are IdentityId, datagram is opaque bytes.
+    // Destructure OutboundMedia: recipients are DeviceId, datagram is opaque bytes.
     for out in &sent.media {
         let crate::OutboundMedia {
             recipients,
             datagram,
         } = out;
-        let _ids: &Vec<IdentityId> = recipients;
+        let _ids: &Vec<DeviceId> = recipients;
         let _bytes: &Vec<u8> = datagram;
     }
     for dg in datagrams(&sent) {
         b.engine
-            .handle_media_inbound(&ch, a.id.clone(), &dg, 10_000)
+            .handle_media_inbound(&ch, a.dev, &dg, 10_000)
             .unwrap();
     }
     let released = b.engine.tick(10_200).unwrap();
@@ -691,6 +682,7 @@ fn media_lane_surface_is_opaque_bytes_and_ids() {
         if let EngineEvent::MediaFrame {
             channel,
             sender,
+            device,
             track,
             frame_seq,
             keyframe,
@@ -699,6 +691,7 @@ fn media_lane_surface_is_opaque_bytes_and_ids() {
         {
             let _c: &ChannelId = channel;
             let _s: &IdentityId = sender;
+            let _d: &DeviceId = device;
             let _t: &TrackId = track;
             let _q: &u32 = frame_seq;
             let _k: &bool = keyframe;

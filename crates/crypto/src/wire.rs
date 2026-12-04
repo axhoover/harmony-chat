@@ -1,9 +1,9 @@
-//! Boundary codecs: the identity↔MLS-credential helpers and the opaque
+//! Boundary codecs: the device-credential↔MLS-credential helpers and the opaque
 //! group-state snapshot encoding. Nothing here mutates a live group.
 
 use std::collections::HashMap;
 
-use harmony_core_types::IdentityId;
+use harmony_account::{AccountError, DeviceCredential, VerifiedDevice};
 use openmls::prelude::tls_codec::Deserialize as _;
 use openmls::prelude::{
     BasicCredential, Credential, CredentialWithKey, MlsMessageBodyIn, MlsMessageIn, SignatureScheme,
@@ -12,30 +12,27 @@ use openmls_basic_credential::SignatureKeyPair;
 
 use crate::error::CryptoError;
 
-/// Build the MLS signer for this crate's ciphersuite from a long-term Ed25519
-/// key exported by `harmony-identity`.
+/// Build the MLS signer for this crate's ciphersuite from a DEVICE's Ed25519
+/// key exported by `harmony-identity` (`Keystore::export_device_seed`).
 ///
-/// This closes the identity <-> MLS-signature binding seam: `seed` is the 32-byte
-/// Ed25519 private seed (from `Keystore::export_signing_seed`) and `identity` is
-/// the matching public key (also the credential identity). The signature scheme is
-/// pinned to the crate's `CIPHERSUITE` Ed25519 so the signer can never disagree
-/// with the group ciphersuite.
-pub fn signer_from_identity(seed: &[u8; 32], identity: &IdentityId) -> SignatureKeyPair {
+/// `device_key` is the matching public key: the leaf signature key that the
+/// device's credential certifies. The signature scheme is pinned to the crate's
+/// `CIPHERSUITE` Ed25519 so the signer can never disagree with the group.
+pub fn signer_from_device(seed: &[u8; 32], device_key: &[u8; 32]) -> SignatureKeyPair {
     // ED25519 is the signature scheme of CIPHERSUITE
     // (MLS_128_MLKEM768X25519_AES256GCM_SHA384_Ed25519); they must stay in lock-step.
-    SignatureKeyPair::from_raw(SignatureScheme::ED25519, seed.to_vec(), identity.0.to_vec())
+    SignatureKeyPair::from_raw(SignatureScheme::ED25519, seed.to_vec(), device_key.to_vec())
 }
 
-/// Read the harmony [`IdentityId`] a published KeyPackage was built for, WITHOUT
-/// verifying the package's signature.
+/// Read the DEVICE a published KeyPackage was built for, checking its
+/// credential (account log + device cert, bound to the leaf signature key) but
+/// NOT the KeyPackage signature.
 ///
-/// The credential identity bytes ARE the [`IdentityId`] (see [`credential_with_key`]).
-/// This is deliberately an UNVERIFIED read used only to make a routing/membership
-/// decision (is this would-be member already in the group?). The real
-/// `ChannelGroup::add_member` re-deserializes and VALIDATES the key package before it
-/// touches any group state, so a forged credential here can at worst make us SKIP an
-/// add — never admit an unverified member.
-pub fn identity_in_key_package(key_package_bytes: &[u8]) -> Result<IdentityId, CryptoError> {
+/// Used only for routing/membership decisions (is this device already in the
+/// group?). `ChannelGroup::add_member` re-deserializes and VALIDATES the key
+/// package before touching any group state, so a forged package here can at
+/// worst make us SKIP an add, never admit an unverified member.
+pub fn device_in_key_package(key_package_bytes: &[u8]) -> Result<VerifiedDevice, CryptoError> {
     let key_package = match MlsMessageIn::tls_deserialize_exact(key_package_bytes)
         .map_err(CryptoError::mls)?
         .extract()
@@ -44,66 +41,58 @@ pub fn identity_in_key_package(key_package_bytes: &[u8]) -> Result<IdentityId, C
         _ => return Err(CryptoError::Mls("expected a KeyPackage message".into())),
     };
     let credential = key_package.unverified_credential();
-    identity_from_credential(&credential.credential)
+    verify_leaf_binding(&credential.credential, credential.signature_key.as_slice())
 }
 
-/// Recover an [`IdentityId`] from an MLS-authenticated [`Credential`].
+/// Enforce harmony's leaf binding (identity v2): a leaf's BasicCredential MUST
+/// be a valid `DeviceCredential` — an account log and a device certificate
+/// signed by that account's current root — whose certified device key EQUALS the
+/// leaf's signature key. Returns the verified device (account + device key).
 ///
-/// The inverse of [`credential_with_key`]: we always issue BasicCredentials whose
-/// serialized content is exactly the 32 [`IdentityId`] bytes, so a processed
-/// message's credential deserializes straight back to the author's harmony
-/// identity. A credential whose content is not 32 bytes is not one of ours (or is
-/// malformed) and surfaces as a typed [`CryptoError`] rather than a panic.
-pub(crate) fn identity_from_credential(credential: &Credential) -> Result<IdentityId, CryptoError> {
-    let bytes: [u8; 32] = credential
-        .serialized_content()
-        .try_into()
-        .map_err(|_| CryptoError::Mls("credential identity is not 32 bytes".into()))?;
-    Ok(IdentityId(bytes))
-}
-
-/// Enforce harmony's leaf-identity binding: a leaf's BasicCredential identity MUST
-/// equal its leaf signature key. Both are the 32-byte Ed25519 identity public key.
+/// THIS IS THE SINGLE SOURCE OF TRUTH for the binding and the check that closes
+/// the in-group impersonation gap OpenMLS leaves open (SECURITY #1). OpenMLS
+/// verifies a leaf's signature against the leaf's OWN `signature_key` and checks
+/// only the credential's TYPE; it never interprets the credential. Because
+/// harmony attributes a leaf's traffic to the credential's account, a leaf whose
+/// credential names a victim's account but whose signature key is the
+/// attacker's would self-sign validly yet be attributed to the victim. Callers
+/// MUST run this on every leaf the group would ever trust (on add, when a commit
+/// seats/rotates a leaf, and when joining from a Welcome).
 ///
-/// THIS IS THE SINGLE SOURCE OF TRUTH for the binding and the one check that closes
-/// the in-group impersonation gap OpenMLS leaves open (SECURITY #1). OpenMLS verifies
-/// a leaf's signature against the leaf's OWN `signature_key` and validates only the
-/// credential's TYPE/capabilities — it never checks that the credential bytes equal
-/// the signature key. Because harmony derives the author [`IdentityId`] from the
-/// credential bytes ([`identity_from_credential`]), a leaf with `credential = victim`
-/// but `signature_key = attacker` would self-sign validly yet be attributed to the
-/// victim. Callers MUST run this on every leaf the group would ever trust (on add,
-/// when a commit seats/rotates a leaf, and when joining from a Welcome); once they
-/// do, `credential == signature_key == IdentityId` for every trusted leaf, so
-/// [`identity_from_credential`] is sound.
+/// Does NOT check revocation (the credential is self-contained, not fresh): the
+/// engine runs each device through its cached account state as well.
 ///
-/// Returns [`CryptoError::LeafIdentityMismatch`] on a mismatch, and a typed
-/// [`CryptoError::Mls`] for a credential whose content is not 32 bytes (a credential
-/// that is not one of ours). Never panics.
+/// Errors: [`CryptoError::LeafIdentityMismatch`] if the certified key is not the
+/// leaf's signature key; [`CryptoError::InvalidCredential`] for anything else
+/// (undecodable credential, bad log, bad or retired cert). Never panics.
 pub(crate) fn verify_leaf_binding(
     credential: &Credential,
     signature_key: &[u8],
-) -> Result<(), CryptoError> {
-    let credential_identity: [u8; 32] = credential
-        .serialized_content()
-        .try_into()
-        .map_err(|_| CryptoError::Mls("credential identity is not 32 bytes".into()))?;
-    if credential_identity.as_slice() != signature_key {
-        return Err(CryptoError::LeafIdentityMismatch);
-    }
-    Ok(())
+) -> Result<VerifiedDevice, CryptoError> {
+    let cred = DeviceCredential::from_bytes(credential.serialized_content())
+        .map_err(|e| CryptoError::InvalidCredential(e.to_string()))?;
+    cred.verify(signature_key).map_err(|e| match e {
+        AccountError::DeviceKeyMismatch => CryptoError::LeafIdentityMismatch,
+        other => CryptoError::InvalidCredential(other.to_string()),
+    })
 }
 
-/// Build the `CredentialWithKey` that binds an [`IdentityId`] to a signer's
-/// public key. The credential identity bytes ARE the harmony identity.
+/// Build the `CredentialWithKey` for this device's leaves: the credential bytes
+/// are its encoded `DeviceCredential`, the signature key its device key.
 pub(crate) fn credential_with_key(
     signer: &SignatureKeyPair,
-    identity: &IdentityId,
-) -> CredentialWithKey {
-    CredentialWithKey {
-        credential: BasicCredential::new(identity.0.to_vec()).into(),
-        signature_key: signer.public().into(),
+    credential: &DeviceCredential,
+) -> Result<CredentialWithKey, CryptoError> {
+    if credential.cert.body.device_key.as_slice() != signer.public() {
+        return Err(CryptoError::LeafIdentityMismatch);
     }
+    let bytes = credential
+        .to_bytes()
+        .map_err(|e| CryptoError::InvalidCredential(e.to_string()))?;
+    Ok(CredentialWithKey {
+        credential: BasicCredential::new(bytes).into(),
+        signature_key: signer.public().into(),
+    })
 }
 
 // === Group-state snapshot codec (PERSISTENCE PATH (A); see ChannelGroup) ===

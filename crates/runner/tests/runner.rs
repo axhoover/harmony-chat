@@ -95,6 +95,8 @@ struct Peer {
     join: JoinHandle<()>,
     /// Identity id, captured for author assertions and restart re-spawns.
     id: harmony_core_types::IdentityId,
+    /// This peer's device (its media-plane id).
+    device: harmony_core_types::DeviceId,
     keystore_path: PathBuf,
     store_path: PathBuf,
     /// Held so the tempdir (keystore + store files) outlives the peer.
@@ -116,6 +118,7 @@ async fn spawn_peer_cfg(name: &str, config: EngineConfig) -> Peer {
 
     let keystore = Keystore::create(&keystore_path, name, PASSWORD).expect("create keystore");
     let id = keystore.identity();
+    let device = keystore.device_id();
     let store = RedbStore::open(&store_path).expect("open store");
     let engine = Engine::new(
         keystore,
@@ -127,7 +130,7 @@ async fn spawn_peer_cfg(name: &str, config: EngineConfig) -> Peer {
     let transport = IrohTransport::spawn(
         NetMode::Local,
         None,
-        std::sync::Arc::new(engine.keystore().attestation_signer()),
+        std::sync::Arc::new(engine.keystore().attestation_signer().expect("signer")),
     )
     .await
     .expect("spawn transport");
@@ -137,6 +140,7 @@ async fn spawn_peer_cfg(name: &str, config: EngineConfig) -> Peer {
         handle,
         join,
         id,
+        device,
         keystore_path,
         store_path,
         _dir: dir,
@@ -156,6 +160,7 @@ async fn restart_peer_cfg(peer: Peer, config: EngineConfig) -> Peer {
         handle,
         join,
         id,
+        device,
         keystore_path,
         store_path,
         _dir,
@@ -182,7 +187,7 @@ async fn restart_peer_cfg(peer: Peer, config: EngineConfig) -> Peer {
     let transport = IrohTransport::spawn(
         NetMode::Local,
         None,
-        std::sync::Arc::new(engine.keystore().attestation_signer()),
+        std::sync::Arc::new(engine.keystore().attestation_signer().expect("signer")),
     )
     .await
     .expect("respawn transport");
@@ -192,6 +197,7 @@ async fn restart_peer_cfg(peer: Peer, config: EngineConfig) -> Peer {
         handle,
         join,
         id,
+        device,
         keystore_path,
         store_path,
         _dir,
@@ -472,7 +478,7 @@ async fn offline_catch_up_capstone() {
     let transport = IrohTransport::spawn(
         NetMode::Local,
         None,
-        std::sync::Arc::new(engine.keystore().attestation_signer()),
+        std::sync::Arc::new(engine.keystore().attestation_signer().expect("signer")),
     )
     .await
     .expect("respawn c transport");
@@ -1148,6 +1154,7 @@ async fn stop_peer(peer: Peer) -> (PathBuf, Peer) {
         handle,
         join,
         id,
+        device,
         keystore_path,
         store_path,
         _dir,
@@ -1163,6 +1170,7 @@ async fn stop_peer(peer: Peer) -> (PathBuf, Peer) {
         // Already awaited; `restart_peer` awaits this trivially finished task.
         join: tokio::spawn(async {}),
         id,
+        device,
         keystore_path,
         store_path,
         _dir,
@@ -2120,7 +2128,7 @@ async fn own_avatar_is_reserved_from_disk_after_restart() {
     let transport = IrohTransport::spawn(
         NetMode::Local,
         None,
-        std::sync::Arc::new(engine.keystore().attestation_signer()),
+        std::sync::Arc::new(engine.keystore().attestation_signer().expect("signer")),
     )
     .await
     .expect("transport");
@@ -2168,7 +2176,7 @@ async fn own_avatar_is_reserved_from_disk_after_restart() {
     let transport = IrohTransport::spawn(
         NetMode::Local,
         None,
-        std::sync::Arc::new(engine.keystore().attestation_signer()),
+        std::sync::Arc::new(engine.keystore().attestation_signer().expect("signer")),
     )
     .await
     .expect("respawn transport");
@@ -2501,18 +2509,18 @@ async fn media_frame_from_non_member_is_dropped() {
     let carol_transport = IrohTransport::spawn(
         NetMode::Local,
         None,
-        std::sync::Arc::new(carol_keystore.attestation_signer()),
+        std::sync::Arc::new(carol_keystore.attestation_signer().expect("signer")),
     )
     .await
     .expect("carol transport");
     let b_addr = b.handle.local_peer_addr();
-    timeout(T, carol_transport.connect_media(&b_addr, b.id.clone()))
+    timeout(T, carol_transport.connect_media(&b_addr, b.device))
         .await
         .expect("carol connect timeout")
         .expect("carol attested to B");
     for _ in 0..3 {
         carol_transport
-            .send_media_frame(b.id.clone(), b"forged-from-non-member".to_vec())
+            .send_media_frame(b.device, b"forged-from-non-member".to_vec())
             .await
             .expect("carol send");
     }
@@ -2882,6 +2890,7 @@ async fn spawn_peer_with_media(name: &str, backend: DynMediaBackend) -> Peer {
 
     let keystore = Keystore::create(&keystore_path, name, PASSWORD).expect("create keystore");
     let id = keystore.identity();
+    let device = keystore.device_id();
     let store = RedbStore::open(&store_path).expect("open store");
     let engine = Engine::new(
         keystore,
@@ -2893,7 +2902,7 @@ async fn spawn_peer_with_media(name: &str, backend: DynMediaBackend) -> Peer {
     let transport = IrohTransport::spawn(
         NetMode::Local,
         None,
-        std::sync::Arc::new(engine.keystore().attestation_signer()),
+        std::sync::Arc::new(engine.keystore().attestation_signer().expect("signer")),
     )
     .await
     .expect("spawn transport");
@@ -2904,6 +2913,7 @@ async fn spawn_peer_with_media(name: &str, backend: DynMediaBackend) -> Peer {
         handle,
         join,
         id,
+        device,
         keystore_path,
         store_path,
         _dir: dir,
@@ -3494,4 +3504,117 @@ async fn three_party_call_ui_speaking_and_local_volume() {
     timeout(T, a.join).await.expect("a ended").expect("a clean");
     timeout(T, b.join).await.expect("b ended").expect("b clean");
     timeout(T, c.join).await.expect("c ended").expect("c clean");
+}
+
+/// Identity v2 linking end to end: Alice's laptop links a new device over the
+/// link channel (both sides see the same number), the phone finishes its
+/// keystore as the SAME account, imports the channel history, joins the channel
+/// bootstrapping from the laptop, and speaks as Alice.
+#[tokio::test]
+async fn a_linked_device_gets_history_joins_and_speaks_as_the_account() {
+    use harmony_runner::link::{open_link, NewDeviceLink};
+    use harmony_store::MessageLog;
+
+    init_tracing();
+    let laptop = spawn_peer("alice").await;
+    let ch = channel();
+    let mut laptop_events = laptop.handle.events().expect("laptop events");
+    timeout(T, laptop.handle.create_channel(ch.clone()))
+        .await
+        .expect("create timeout")
+        .expect("create ok");
+    timeout(
+        T,
+        laptop
+            .handle
+            .send_text(ch.clone(), "before the phone".into()),
+    )
+    .await
+    .expect("send timeout")
+    .expect("send ok");
+
+    // The phone shows a code; the laptop dials it.
+    let phone_link = NewDeviceLink::start(NetMode::Local, "phone".into())
+        .await
+        .expect("start link");
+    let code = phone_link.code();
+    let phone_side = tokio::spawn(phone_link.connected());
+    let request = timeout(T, open_link(NetMode::Local, &code))
+        .await
+        .expect("dial timeout")
+        .expect("dial ok");
+    let linking = phone_side.await.expect("join").expect("phone connected");
+    assert_eq!(request.confirmation(), linking.confirmation());
+    assert_eq!(request.label(), "phone");
+
+    // Both users confirm.
+    let receiving = tokio::spawn(linking.receive());
+    timeout(
+        T,
+        request.approve(&laptop.handle, b"{\"theme\":\"dark\"}".to_vec()),
+    )
+    .await
+    .expect("approve timeout")
+    .expect("approve ok");
+    let linked = receiving.await.expect("join").expect("received");
+    assert_eq!(linked.username(), "alice");
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (keystore, state) = linked
+        .finish(dir.path().join("keystore.json"), PASSWORD)
+        .expect("finish keystore");
+    assert_eq!(keystore.identity(), laptop.id);
+    assert!(keystore.holds_root(), "decision D1: the root travels");
+    assert_eq!(state.channels, vec![ch.clone()]);
+    assert_eq!(state.settings, b"{\"theme\":\"dark\"}");
+
+    let mut store = RedbStore::open(dir.path().join("store.redb")).expect("store");
+    state.import_history(&mut store).expect("import");
+    assert!(store
+        .history(&ch)
+        .expect("history")
+        .iter()
+        .any(|m| matches!(&m.content, Content::Text(t) if t == "before the phone")));
+
+    let devices = laptop.handle.devices().await.expect("devices");
+    assert_eq!(devices.devices.len(), 2, "the laptop now lists two devices");
+
+    let engine = Engine::new(
+        keystore,
+        store,
+        engine_config(),
+        fresh_relay_instance().expect("rng"),
+    )
+    .expect("engine");
+    let transport = IrohTransport::spawn(
+        NetMode::Local,
+        None,
+        Arc::new(engine.keystore().attestation_signer().expect("signer")),
+    )
+    .await
+    .expect("transport");
+    let (phone, _phone_join) = Runner::spawn(engine, transport, runner_config());
+    let mut phone_events = phone.events().expect("phone events");
+    timeout(
+        T,
+        phone.join_channel(ch.clone(), vec![state.bootstrap.clone()]),
+    )
+    .await
+    .expect("join timeout")
+    .expect("join ok");
+    wait_for(&mut phone_events, "phone joined", |e| is_joined(e, &ch)).await;
+
+    timeout(T, phone.send_text(ch.clone(), "hi from my phone".into()))
+        .await
+        .expect("send timeout")
+        .expect("send ok");
+    let got = wait_for(&mut laptop_events, "laptop sees the phone", |e| {
+        is_text(e, "hi from my phone")
+    })
+    .await;
+    assert_eq!(
+        text_of(&got).map(|(a, _)| a.clone()),
+        Some(laptop.id.clone())
+    );
+    phone.shutdown().await;
 }

@@ -4,6 +4,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::AttestError;
 
+/// Largest artifact accepted: a maximal credential plus framing and signature.
+pub const MAX_ARTIFACT_BYTES: usize = harmony_account::MAX_CREDENTIAL_BYTES + 128;
+
 /// A prover's attestation: its claimed identity plus a signature over the
 /// domain-separated message (see [`crate::message::encode_message`]).
 ///
@@ -15,10 +18,11 @@ use crate::error::AttestError;
 /// artifact replayed against a different connection or a fresh challenge fails.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Attestation {
-    /// The claimed long-term identity: the Ed25519 verifying-key bytes that must
-    /// verify [`signature`](Self::signature).
-    pub identity_id: [u8; 32],
-    /// Detached Ed25519 signature over `ATTEST_DOMAIN || endpoint_id || challenge`.
+    /// The prover's postcard-encoded `DeviceCredential` (account log + device
+    /// cert). Self-contained: the verifier needs no lookup to check it.
+    pub credential: Vec<u8>,
+    /// Ed25519 signature by the credential's DEVICE key over the domain-tagged
+    /// message (see [`crate::encode_message`]).
     #[serde(with = "sig64")]
     pub signature: [u8; 64],
 }
@@ -37,7 +41,15 @@ impl Attestation {
     /// connection. Malformed/truncated input -> [`AttestError::MalformedArtifact`]
     /// (never a panic).
     pub fn from_bytes(bytes: &[u8]) -> Result<Attestation, AttestError> {
-        postcard::from_bytes(bytes).map_err(|_| AttestError::MalformedArtifact)
+        if bytes.len() > MAX_ARTIFACT_BYTES {
+            return Err(AttestError::MalformedArtifact);
+        }
+        let (att, rest) = postcard::take_from_bytes::<Attestation>(bytes)
+            .map_err(|_| AttestError::MalformedArtifact)?;
+        if !rest.is_empty() {
+            return Err(AttestError::MalformedArtifact);
+        }
+        Ok(att)
     }
 }
 

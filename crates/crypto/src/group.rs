@@ -15,16 +15,18 @@ use openmls_rust_crypto::OpenMlsRustCrypto;
 use zeroize::Zeroizing;
 
 use crate::error::{classify_process_error, CryptoError};
-use crate::wire::{
-    credential_with_key, decode_kv, encode_kv, identity_from_credential, verify_leaf_binding,
-};
+use crate::wire::{credential_with_key, decode_kv, encode_kv, verify_leaf_binding};
 use crate::CIPHERSUITE;
+use harmony_account::{DeviceCredential, VerifiedDevice};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Mutex;
 
 /// The result of feeding one inbound frame to [`ChannelGroup::process_incoming`].
 ///
-/// Every variant carries the MLS-**authenticated** originator's [`IdentityId`]
-/// (the `sender` / `committer`): the harmony identity in the signer's
-/// BasicCredential, verified by MLS during processing. This is NOT the transport
+/// Every variant carries the MLS-**authenticated** originator's account
+/// [`IdentityId`] (the `sender` / `committer`): the account named by the signing
+/// leaf's verified device credential (identity v2: one account, one leaf per
+/// device). This is NOT the transport
 /// neighbor that relayed the frame — it is the cryptographic author. The engine
 /// uses it to (a) set the store-and-forward `observe` origin to the true
 /// originator and (b) reject an application [`harmony_core_types::Message`] whose
@@ -35,13 +37,16 @@ pub enum Incoming {
     /// MLS-authenticated `sender` that produced it.
     Application {
         plaintext: Vec<u8>,
-        /// The authenticated originator (BasicCredential identity == IdentityId).
+        /// The authenticated originator's account.
         sender: IdentityId,
+        /// The authenticated originator's DEVICE key (its leaf signature key). The
+        /// engine checks it against its account cache (revocation).
+        sender_device: [u8; 32],
     },
     /// A handshake (Commit) was applied and group membership/state changed, plus
     /// the MLS-authenticated `committer` whose Commit was applied.
     MembershipChanged {
-        /// The authenticated committer (BasicCredential identity == IdentityId).
+        /// The authenticated committer's account.
         committer: IdentityId,
     },
     /// A foreign Commit arrived for the SAME epoch while our OWN Commit is still
@@ -138,18 +143,41 @@ impl PendingMember {
     pub fn publish_key_package(
         &self,
         signer: &SignatureKeyPair,
-        identity: &IdentityId,
+        credential: &DeviceCredential,
     ) -> Result<Vec<u8>, CryptoError> {
         let bundle = KeyPackage::builder()
             .build(
                 CIPHERSUITE,
                 &self.provider,
                 signer,
-                credential_with_key(signer, identity),
+                credential_with_key(signer, credential)?,
             )
             .map_err(CryptoError::mls)?;
         // Wrap in an `MlsMessage` so it deserializes symmetrically with the
         // other frames crossing the boundary.
+        MlsMessageOut::from(bundle.key_package().clone())
+            .tls_serialize_detached()
+            .map_err(CryptoError::mls)
+    }
+
+    /// TEST-ONLY: a KeyPackage whose credential is `victim`'s but whose
+    /// signature key is `attacker` (bypasses [`credential_with_key`]'s check).
+    #[doc(hidden)]
+    pub fn spoofed_key_package(
+        &self,
+        attacker: &SignatureKeyPair,
+        victim: &DeviceCredential,
+    ) -> Result<Vec<u8>, CryptoError> {
+        let bytes = victim
+            .to_bytes()
+            .map_err(|e| CryptoError::InvalidCredential(e.to_string()))?;
+        let cwk = openmls::prelude::CredentialWithKey {
+            credential: openmls::prelude::BasicCredential::new(bytes).into(),
+            signature_key: attacker.public().into(),
+        };
+        let bundle = KeyPackage::builder()
+            .build(CIPHERSUITE, &self.provider, attacker, cwk)
+            .map_err(CryptoError::mls)?;
         MlsMessageOut::from(bundle.key_package().clone())
             .tls_serialize_detached()
             .map_err(CryptoError::mls)
@@ -180,19 +208,14 @@ impl PendingMember {
             .into_group(&self.provider)
             .map_err(CryptoError::mls)?;
         // SECURITY (#1): the Welcome's ratchet tree is supplied by the (untrusted)
-        // inviter. OpenMLS verified each leaf's signature but NOT that its credential
-        // equals its signature key, so a malicious inviter could seed a leaf that
-        // impersonates another identity. Refuse to join a roster that contains any
-        // leaf violating the identity binding — every leaf we are about to trust
-        // must satisfy credential == signature_key.
+        // inviter. OpenMLS verified each leaf's signature but never interprets its
+        // credential, so a malicious inviter could seed a leaf that impersonates
+        // another account. Refuse to join a roster that contains any leaf whose
+        // device credential is invalid or does not certify its signature key.
         for member in group.members() {
             verify_leaf_binding(&member.credential, &member.signature_key)?;
         }
-        Ok(ChannelGroup {
-            channel: self.channel,
-            group,
-            provider: self.provider,
-        })
+        Ok(ChannelGroup::from_parts(self.channel, group, self.provider))
     }
 }
 
@@ -201,7 +224,18 @@ pub struct ChannelGroup {
     channel: ChannelId,
     group: MlsGroup,
     provider: OpenMlsRustCrypto,
+    /// Credential bytes -> verified device, so the per-message sender check does
+    /// not re-verify the account log and cert signatures every time. Only ever
+    /// holds credentials that passed [`verify_leaf_binding`] against the exact
+    /// signature key in the key; bounded by [`MAX_VERIFIED_CACHE`].
+    verified: Mutex<VerifiedCache>,
 }
+
+/// `(credential bytes, signature key)` -> the device they verified as.
+type VerifiedCache = HashMap<(Vec<u8>, Vec<u8>), VerifiedDevice>;
+
+/// Cap on the verified-credential cache (cleared when full; it only saves work).
+const MAX_VERIFIED_CACHE: usize = 1024;
 
 impl ChannelGroup {
     /// Create a brand-new channel (MLS group) with us as the sole member.
@@ -211,7 +245,7 @@ impl ChannelGroup {
     pub fn create(
         channel: &ChannelId,
         signer: &SignatureKeyPair,
-        identity: &IdentityId,
+        credential: &DeviceCredential,
     ) -> Result<Self, CryptoError> {
         let provider = OpenMlsRustCrypto::default();
         let group = MlsGroup::new_with_group_id(
@@ -219,14 +253,44 @@ impl ChannelGroup {
             signer,
             &create_config(),
             GroupId::from_slice(channel.0.as_bytes()),
-            credential_with_key(signer, identity),
+            credential_with_key(signer, credential)?,
         )
         .map_err(CryptoError::mls)?;
-        Ok(Self {
-            channel: channel.clone(),
+        Ok(Self::from_parts(channel.clone(), group, provider))
+    }
+
+    fn from_parts(channel: ChannelId, group: MlsGroup, provider: OpenMlsRustCrypto) -> Self {
+        Self {
+            channel,
             group,
             provider,
-        })
+            verified: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// [`verify_leaf_binding`] through the cache.
+    fn verify_leaf(
+        &self,
+        credential: &openmls::prelude::Credential,
+        signature_key: &[u8],
+    ) -> Result<VerifiedDevice, CryptoError> {
+        let key = (
+            credential.serialized_content().to_vec(),
+            signature_key.to_vec(),
+        );
+        if let Ok(cache) = self.verified.lock() {
+            if let Some(hit) = cache.get(&key) {
+                return Ok(hit.clone());
+            }
+        }
+        let device = verify_leaf_binding(credential, signature_key)?;
+        if let Ok(mut cache) = self.verified.lock() {
+            if cache.len() >= MAX_VERIFIED_CACHE {
+                cache.clear();
+            }
+            cache.insert(key, device.clone());
+        }
+        Ok(device)
     }
 
     /// The channel this group serves.
@@ -262,13 +326,13 @@ impl ChannelGroup {
     pub fn spoofed_add_commit_for_test(
         &mut self,
         signer: &SignatureKeyPair,
+        victim: &DeviceCredential,
     ) -> Result<Vec<u8>, CryptoError> {
-        // A fresh attacker key signs a leaf whose credential names a DIFFERENT
-        // (victim) identity: a well-formed but impersonating leaf.
+        // A fresh attacker key signs a leaf whose credential is the VICTIM's
+        // (valid) device credential: a well-formed but impersonating leaf.
         let attacker =
             SignatureKeyPair::new(CIPHERSUITE.signature_algorithm()).map_err(CryptoError::mls)?;
-        let victim = IdentityId([0x77; 32]);
-        let kp_spoof = PendingMember::new(&self.channel).publish_key_package(&attacker, &victim)?;
+        let kp_spoof = PendingMember::new(&self.channel).spoofed_key_package(&attacker, victim)?;
         let key_package = match MlsMessageIn::tls_deserialize_exact(&kp_spoof)
             .map_err(CryptoError::mls)?
             .extract()
@@ -336,42 +400,90 @@ impl ChannelGroup {
         self.group.own_leaf_index().u32()
     }
 
-    /// The leaf index of `id` (its BasicCredential is in the ratchet tree), as a
-    /// plain `u32`, or `None` if `id` is not a current member.
-    pub fn leaf_index_of(&self, id: &IdentityId) -> Option<u32> {
-        self.leaf_node_index_of(id).map(|i| i.u32())
+    /// The leaf index of a DEVICE (by its device key), as a plain `u32`, or
+    /// `None` if that device has no leaf in this group.
+    pub fn leaf_index_of_device(&self, device_key: &[u8; 32]) -> Option<u32> {
+        self.devices()
+            .into_iter()
+            .find(|(_, d)| &d.device_key == device_key)
+            .map(|(i, _)| i)
     }
 
-    /// The number of current members (always `>= 1` for a group we belong to).
-    /// The §5.2 KID structure sizes its sender-index field from this.
+    /// The verified device at `leaf_index`, if that leaf exists and its
+    /// credential verifies. The pure "leaf -> (device key, account)" lookup the
+    /// engine (and the planned signal lane) use; no credential type leaves.
+    pub fn leaf_device(&self, leaf_index: u32) -> Option<VerifiedDevice> {
+        let member = self.group.member_at(LeafNodeIndex::new(leaf_index))?;
+        self.verify_leaf(&member.credential, &member.signature_key)
+            .ok()
+    }
+
+    /// The number of current leaves (devices; always `>= 1` for a group we
+    /// belong to). The §5.2 KID structure sizes its sender-index field from this.
     pub fn group_size(&self) -> u32 {
-        self.group.members().count() as u32
+        u32::try_from(self.group.members().count()).unwrap_or(u32::MAX)
     }
 
-    /// Whether `identity` is currently a member of this group (its BasicCredential
-    /// appears in the ratchet tree).
+    /// Whether ANY device of `identity` has a leaf in this group.
     ///
-    /// The engine uses this to tell a RECONNECTING member apart from a NEW joiner:
-    /// re-adding an existing member fails MLS's duplicate-signature-key check, so
-    /// the add must be skipped for one that is already present.
+    /// The engine uses this to tell a RECONNECTING member apart from a NEW joiner.
     pub fn is_member(&self, identity: &IdentityId) -> bool {
-        self.leaf_node_index_of(identity).is_some()
+        self.devices().iter().any(|(_, d)| &d.identity == identity)
     }
 
-    /// The current roster: the harmony [`IdentityId`] of every active member, read
-    /// from the ratchet tree. Returned as plain identities (no MLS types) so a
-    /// non-crypto layer can consume it without depending on OpenMLS. A member whose
-    /// credential is not one of ours (not 32 bytes) is skipped, not a panic.
+    /// Whether this exact device has a leaf in this group (re-adding it would
+    /// fail MLS's duplicate-signature-key check).
+    pub fn has_device(&self, device_key: &[u8; 32]) -> bool {
+        self.leaf_index_of_device(device_key).is_some()
+    }
+
+    /// The current roster as ACCOUNTS: each member once, however many devices
+    /// it has here. Plain identities (no MLS types).
     pub fn members(&self) -> Vec<IdentityId> {
+        self.devices()
+            .into_iter()
+            .map(|(_, d)| d.identity)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
+    /// Every leaf with a valid device credential, as `(leaf_index, device)`.
+    /// SECURITY (#1): a leaf that fails the binding is never surfaced; the
+    /// seat-time gates already guarantee none exists.
+    pub fn devices(&self) -> Vec<(u32, VerifiedDevice)> {
         self.group
             .members()
-            // SECURITY (#1): never surface a leaf that violates the identity binding
-            // (credential != signature_key). The seat-time gates already guarantee
-            // none exists, but filtering here keeps the credential->identity mapping
-            // consistent even if that invariant were ever bypassed.
-            .filter(|m| verify_leaf_binding(&m.credential, &m.signature_key).is_ok())
-            .filter_map(|m| identity_from_credential(&m.credential).ok())
+            .filter_map(|m| {
+                self.verify_leaf(&m.credential, &m.signature_key)
+                    .ok()
+                    .map(|d| (m.index.u32(), d))
+            })
             .collect()
+    }
+
+    /// Every leaf's full device credential (account log + cert), for leaves whose
+    /// binding verifies, as `(device_key, credential)`. The engine merges these
+    /// into its account cache, which is how a peer learns another account's
+    /// rotations and newly certified devices from the roster itself.
+    pub fn device_credentials(&self) -> Vec<([u8; 32], DeviceCredential)> {
+        self.group
+            .members()
+            .filter_map(|m| {
+                let device = self.verify_leaf(&m.credential, &m.signature_key).ok()?;
+                let cred = DeviceCredential::from_bytes(m.credential.serialized_content()).ok()?;
+                Some((device.device_key, cred))
+            })
+            .collect()
+    }
+
+    /// The devices of each account, for UI ("Alice (2 devices)").
+    pub fn devices_by_account(&self) -> BTreeMap<IdentityId, Vec<VerifiedDevice>> {
+        let mut out: BTreeMap<IdentityId, Vec<VerifiedDevice>> = BTreeMap::new();
+        for (_, d) in self.devices() {
+            out.entry(d.identity.clone()).or_default().push(d);
+        }
+        out
     }
 
     /// Add a member from their published KeyPackage bytes.
@@ -402,12 +514,11 @@ impl ChannelGroup {
             _ => return Err(CryptoError::Mls("expected a KeyPackage message".into())),
         };
 
-        // SECURITY (#1): refuse to add a leaf whose BasicCredential identity does not
-        // equal its signature key. OpenMLS's `validate` checked the KeyPackage
-        // signature against its OWN signature key but never that credential ==
-        // signature_key, so an unchecked add could seat a leaf that impersonates
-        // another identity (its traffic would be attributed to the credential's
-        // IdentityId, not the key holder). Reject the add on any mismatch.
+        // SECURITY (#1): refuse to add a leaf whose device credential is invalid or
+        // does not certify its signature key. OpenMLS's `validate` checked the
+        // KeyPackage signature against its OWN signature key but never interprets
+        // the credential, so an unchecked add could seat a leaf that impersonates
+        // another account.
         let joining = key_package.leaf_node();
         verify_leaf_binding(joining.credential(), joining.signature_key().as_slice())?;
 
@@ -421,7 +532,7 @@ impl ChannelGroup {
         Ok((commit_bytes, welcome_bytes))
     }
 
-    /// Remove a member identified by their harmony [`IdentityId`].
+    /// Remove an ACCOUNT: every leaf of `identity` in ONE commit.
     ///
     /// Like [`Self::add_member`], this stages a *pending* Commit and does NOT merge
     /// it — a removal advances the epoch and races against concurrent Commits.
@@ -432,12 +543,42 @@ impl ChannelGroup {
         signer: &SignatureKeyPair,
         identity: &IdentityId,
     ) -> Result<Vec<u8>, CryptoError> {
-        let index = self
-            .leaf_node_index_of(identity)
-            .ok_or_else(|| CryptoError::NotAMember(self.channel.clone()))?;
+        let leaves: Vec<LeafNodeIndex> = self
+            .devices()
+            .into_iter()
+            .filter(|(_, d)| &d.identity == identity)
+            .map(|(i, _)| LeafNodeIndex::new(i))
+            .collect();
+        self.remove_leaves(signer, &leaves)
+    }
+
+    /// Remove DEVICES by key (a revoked or retired device), in ONE commit.
+    /// Unknown keys are skipped; nothing to remove is [`CryptoError::NotAMember`].
+    pub fn remove_devices(
+        &mut self,
+        signer: &SignatureKeyPair,
+        device_keys: &[[u8; 32]],
+    ) -> Result<Vec<u8>, CryptoError> {
+        let leaves: Vec<LeafNodeIndex> = self
+            .devices()
+            .into_iter()
+            .filter(|(_, d)| device_keys.contains(&d.device_key))
+            .map(|(i, _)| LeafNodeIndex::new(i))
+            .collect();
+        self.remove_leaves(signer, &leaves)
+    }
+
+    fn remove_leaves(
+        &mut self,
+        signer: &SignatureKeyPair,
+        leaves: &[LeafNodeIndex],
+    ) -> Result<Vec<u8>, CryptoError> {
+        if leaves.is_empty() {
+            return Err(CryptoError::NotAMember(self.channel.clone()));
+        }
         let (commit, _welcome, _group_info) = self
             .group
-            .remove_members(&self.provider, signer, &[index])
+            .remove_members(&self.provider, signer, leaves)
             .map_err(CryptoError::mls)?;
         commit.tls_serialize_detached().map_err(CryptoError::mls)
     }
@@ -556,19 +697,19 @@ impl ChannelGroup {
             _ => {}
         }
 
-        // The MLS-authenticated originator: the BasicCredential identity bytes ARE
-        // the harmony IdentityId. Extract it before `into_content` consumes the
-        // processed message, so every outcome can carry the verified author.
-        // SECURITY (#1): we do NOT blindly trust the credential bytes —
-        // `verified_sender_identity` re-checks the leaf-identity binding on the
-        // authenticated sender's leaf (defense-in-depth atop the add/commit/join
-        // gates) before deriving the IdentityId.
-        let originator = self.verified_sender_identity(&processed)?;
+        // The MLS-authenticated originator: the account and device named by the
+        // signing leaf's verified device credential. Extract it before
+        // `into_content` consumes the processed message. SECURITY (#1):
+        // `verified_sender` re-checks the binding on the authenticated sender's
+        // leaf (defense-in-depth atop the add/commit/join gates).
+        let device = self.verified_sender(&processed)?;
+        let originator = device.identity.clone();
 
         match processed.into_content() {
             ProcessedMessageContent::ApplicationMessage(app) => Ok(Incoming::Application {
                 plaintext: app.into_bytes(),
                 sender: originator,
+                sender_device: device.device_key,
             }),
             ProcessedMessageContent::StagedCommitMessage(staged) => {
                 if had_pending {
@@ -650,67 +791,41 @@ impl ChannelGroup {
         let group = MlsGroup::load(provider.storage(), &group_id)
             .map_err(CryptoError::mls)?
             .ok_or_else(|| CryptoError::NotAMember(channel.clone()))?;
-        Ok(Self {
-            channel: channel.clone(),
-            group,
-            provider,
-        })
+        Ok(Self::from_parts(channel.clone(), group, provider))
     }
 
-    /// Find a member's MLS leaf index by their harmony identity (the BasicCredential
-    /// identity bytes ARE the [`IdentityId`]). Returns the raw OpenMLS
-    /// [`LeafNodeIndex`] for internal use; the public `u32` accessor is
-    /// [`Self::leaf_index_of`].
-    fn leaf_node_index_of(&self, identity: &IdentityId) -> Option<LeafNodeIndex> {
-        self.group.members().find_map(|m| {
-            // SECURITY (#1): match only a leaf that ALSO satisfies the identity
-            // binding (credential == signature_key). The seat-time gates already
-            // ensure this; enforcing it in the lookup keeps the credential->index
-            // mapping from ever resolving to a spoofed leaf even if that invariant
-            // were bypassed.
-            if m.credential.serialized_content() == identity.0
-                && verify_leaf_binding(&m.credential, &m.signature_key).is_ok()
-            {
-                Some(m.index)
-            } else {
-                None
-            }
-        })
-    }
-
-    /// Derive the MLS-authenticated sender's harmony [`IdentityId`] AND re-verify the
-    /// leaf-identity binding on its leaf (SECURITY #1, defense-in-depth at the point
-    /// of use).
+    /// Derive the MLS-authenticated sender's verified device (account + device
+    /// key) AND re-verify the binding on its leaf (SECURITY #1, defense-in-depth
+    /// at the point of use).
     ///
-    /// The author/committer is read from the authenticated leaf credential. That is
-    /// only sound if the leaf's credential equals its signature key; the add / commit
-    /// / join gates guarantee that for every SEATED leaf, and this re-checks it
-    /// directly against the sender's live leaf whenever the frame is at our CURRENT
-    /// epoch (always true for commits, and for in-order application frames including
-    /// catch-up replay, where the commit advancing to that epoch was applied first).
-    /// For a rare past-epoch straggler the live tree no longer holds that exact leaf,
-    /// so we skip the direct re-check there and lean on the seat-time gates — never
-    /// trusting an unverified binding. (`max_past_epochs` is 0 here, so such a
-    /// straggler is in practice undecryptable and never reaches this point anyway.)
-    fn verified_sender_identity(
-        &self,
-        processed: &ProcessedMessage,
-    ) -> Result<IdentityId, CryptoError> {
-        let identity = identity_from_credential(processed.credential())?;
+    /// The author/committer is read from the authenticated leaf credential, which
+    /// is only sound if that credential certifies the key that signed. When the
+    /// frame is at our CURRENT epoch we check it directly against the sender's
+    /// live leaf. Anything else (a past-epoch straggler, a non-member sender) is
+    /// refused: `max_past_epochs` is 0 and we never use external joins, so an
+    /// honest frame never takes that path.
+    fn verified_sender(&self, processed: &ProcessedMessage) -> Result<VerifiedDevice, CryptoError> {
         if processed.epoch().as_u64() == self.group.epoch().as_u64() {
             if let Sender::Member(index) = processed.sender() {
                 let member = self
                     .group
                     .member_at(*index)
                     .ok_or(CryptoError::LeafIdentityMismatch)?;
-                verify_leaf_binding(&member.credential, &member.signature_key)?;
+                if member.credential.serialized_content()
+                    != processed.credential().serialized_content()
+                {
+                    return Err(CryptoError::LeafIdentityMismatch);
+                }
+                return self.verify_leaf(&member.credential, &member.signature_key);
             }
         }
-        Ok(identity)
+        // Not a member-sent frame at our current epoch: there is no live leaf to
+        // bind the signer to, so refuse rather than trust a carried credential.
+        Err(CryptoError::LeafIdentityMismatch)
     }
 }
 
-/// Enforce the leaf-identity binding (SECURITY #1) on every leaf a staged commit
+/// Enforce the leaf binding (SECURITY #1) on every leaf a staged commit
 /// would SEAT or ROTATE, BEFORE it is merged: the committer's update-path leaf, every
 /// added member's KeyPackage leaf, and every update-proposal leaf. These are exactly
 /// the leaves a commit can introduce or change (a Remove seats no leaf; an external

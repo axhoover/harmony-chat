@@ -1,28 +1,29 @@
-//! Identity & keystore: the long-term messaging key + multi-factor unlock.
+//! Identity & keystore (identity v2, `docs/identity.md`): this device's keys and
+//! its view of the account, sealed at rest behind multi-factor unlock.
 //!
 //! # Trust model (see CLAUDE.md hard-problem #2)
-//! The messaging identity is a generated **Ed25519** keypair, never stored in
-//! the clear. The public key bytes *are* the [`IdentityId`]; a passkey or a
-//! password only *unlocks* it — neither is the signing key.
+//! A person is an **account** (`harmony-account`): `IdentityId` is the hash of
+//! the account's inception event, not a key. Each install is a **device** with
+//! its own Ed25519 key — its MLS leaf signature key, and the key that signs its
+//! profile records and media attestations. The account's current **root** key
+//! certifies devices and revokes them; per decision D1 every linked device holds
+//! it. Every root is derived from the **recovery seed**, shown once as a 24-word
+//! phrase and never stored, so a stolen device cannot rotate the account.
 //!
-//! Storage uses **envelope encryption** so multiple unlock factors coexist
-//! cleanly:
-//! * a random 256-bit **DEK** encrypts the Ed25519 private key
-//!   (XChaCha20-Poly1305, AAD = format version + identity public key);
-//! * the *same* DEK is independently wrapped under one **KEK per factor**, one
-//!   blob each. Either factor unlocks; because the DEK is stable, the
-//!   `IdentityId` is stable across factors and across password changes.
+//! A password, OS-keychain secret, or passkey only *unlocks* the keystore;
+//! none is a signing key.
+//!
+//! Storage uses **envelope encryption** so multiple unlock factors coexist:
+//! * a random 256-bit **DEK** seals the device seed and the root seed
+//!   (XChaCha20-Poly1305, AAD = domain ‖ format version ‖ identity ‖ device key);
+//! * the *same* DEK is wrapped under one **KEK per factor**.
 //!
 //! Factors:
 //! * **Password** (always present): `KEK = Argon2id(password, salt, params)`.
-//!   The username is cosmetic — there is no server, no uniqueness, no
-//!   authentication of it; the real identity is the key.
-//! * **Passkey** (optional): `KEK = HKDF-SHA256(prf_output, info)`, where
-//!   `prf_output` comes from the WebAuthn PRF extension (CTAP2 `hmac-secret`)
-//!   over a stored per-credential salt. The PRF yields a stable high-entropy
-//!   secret, NOT the signing key. The app is its own Relying Party. The
-//!   authenticator interaction sits behind the [`PrfEvaluator`] trait; see
-//!   [`prf`] for the trait, the platform TODO, and what is stubbed.
+//! * **Keychain** ("stay signed in", opt-in): a random KEK held in the OS secret
+//!   store behind the [`SecretStore`] seam.
+//! * **Passkey**: `KEK = HKDF-SHA256(prf_output, info)` behind [`PrfEvaluator`];
+//!   the platform evaluator is still stubbed (DEFERRED #10).
 //!
 //! On any auth failure the keystore returns a typed [`IdentityError`] and
 //! releases nothing.
@@ -31,22 +32,32 @@ mod attest;
 mod crypto;
 mod error;
 mod format;
+mod keychain;
+mod phrase;
 mod prf;
 mod profile;
 mod secret;
 
+pub use crate::attest::KeystoreAttestationSigner;
 pub use crate::error::IdentityError;
 pub use crate::format::{FactorId, FactorInfo, FactorKind};
+pub use crate::keychain::{MemorySecretStore, SecretStore};
+pub use crate::phrase::RecoveryPhrase;
 pub use crate::prf::{PlatformPrfEvaluator, PrfEvaluator, PrfOutput};
 pub use crate::profile::verify_profile;
 pub use ed25519_dalek;
+pub use harmony_account;
 
-use crate::format::KeystoreFile;
-use crate::secret::Dek;
+use crate::format::{FactorParams, KeystoreFile};
+use crate::secret::{Dek, Kek};
 
 use ed25519_dalek::SigningKey;
-use harmony_core_types::IdentityId;
-use rand_core::OsRng;
+use harmony_account::{
+    AccountLog, AccountRecord, AccountState, DeviceCert, DeviceCredential, DeviceRevocation,
+    DeviceStatus, MergeOutcome, RecoverySeed,
+};
+use harmony_core_types::{DeviceId, IdentityId};
+use rand_core::{OsRng, RngCore};
 use std::fs::OpenOptions;
 use std::io::Write;
 #[cfg(unix)]
@@ -54,8 +65,9 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
-// On-disk format version.
-pub(crate) const FORMAT_VERSION: u32 = 1;
+// On-disk format version. Version 1 (single-key identity) is not read: the
+// project carries no backward compatibility (2026-12 refresh).
+pub(crate) const FORMAT_VERSION: u32 = 2;
 
 // Byte lengths (all keys/DEK are 256-bit; nonce is XChaCha20's 192-bit).
 pub(crate) const KEY_LEN: usize = 32;
@@ -71,13 +83,102 @@ pub(crate) const ARGON_M_COST: u32 = 19_456; // KiB == 19 MiB
 pub(crate) const ARGON_T_COST: u32 = 2;
 pub(crate) const ARGON_P_COST: u32 = 1;
 
-/// An unlocked keystore: holds the recovered DEK and signing key in zeroizing
-/// memory, and can persist factor changes back to disk.
+/// The root key a linking device hands to the device it links (decision D1),
+/// with the root sequence it belongs to. Zeroized on drop.
+pub struct RootGrant {
+    pub seq: u32,
+    pub seed: Zeroizing<[u8; KEY_LEN]>,
+}
+
+impl core::fmt::Debug for RootGrant {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("RootGrant")
+            .field("seq", &self.seq)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A device being linked: its key exists before it belongs to any account. It
+/// shows its public key (inside the link code), receives a certificate, the
+/// account record and the root from an existing device, then
+/// [`PendingDevice::finish`]es into a keystore.
+pub struct PendingDevice {
+    device_key: SigningKey,
+}
+
+impl core::fmt::Debug for PendingDevice {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("PendingDevice")
+            .field("device_key", &hex(&self.public_key()))
+            .finish()
+    }
+}
+
+impl PendingDevice {
+    /// Generate a fresh device key.
+    pub fn generate() -> Self {
+        PendingDevice {
+            device_key: SigningKey::generate(&mut OsRng),
+        }
+    }
+
+    /// The device's public key, to be certified.
+    pub fn public_key(&self) -> [u8; 32] {
+        self.device_key.verifying_key().to_bytes()
+    }
+
+    /// Become a keystore for the account in `record`, which must hold a live
+    /// certificate for this device. `root`, if given, must be the account's
+    /// current root.
+    pub fn finish(
+        self,
+        path: impl AsRef<Path>,
+        username: impl Into<String>,
+        password: &str,
+        record: &AccountRecord,
+        root: Option<RootGrant>,
+    ) -> Result<Keystore, IdentityError> {
+        let account = AccountState::from_record(record)?;
+        let root = match root {
+            Some(g) => {
+                let key = SigningKey::from_bytes(&g.seed);
+                if g.seq != account.log().seq() || !root_matches(account.log(), &key) {
+                    return Err(IdentityError::Account(
+                        harmony_account::AccountError::NotCurrentRoot,
+                    ));
+                }
+                Some((g.seq, key))
+            }
+            None => None,
+        };
+        Keystore::build_new(
+            path.as_ref(),
+            username.into(),
+            password,
+            self.device_key,
+            root,
+            account,
+            None,
+        )
+    }
+}
+
+fn root_matches(log: &AccountLog, key: &SigningKey) -> bool {
+    log.current_root() == &harmony_account::RootKey::from_ed25519(key)
+}
+
+/// An unlocked keystore: holds the DEK, the device key and (normally) the
+/// current root key in zeroizing memory, plus this device's view of the account.
 pub struct Keystore {
     path: PathBuf,
     file: KeystoreFile,
     dek: Dek,
-    signing_key: SigningKey,
+    device_key: SigningKey,
+    root: Option<(u32, SigningKey)>,
+    account: AccountState,
+    /// The phrase of a just-created or just-recovered account, held in memory
+    /// only until the UI takes it to show the user once.
+    new_phrase: Option<RecoveryPhrase>,
 }
 
 /// A keystore loaded from disk but still locked: only the cleartext public
@@ -87,14 +188,15 @@ pub struct LockedKeystore {
     file: KeystoreFile,
 }
 
-// Manual, redacting Debug impls: never expose the DEK or signing key. Only the
-// public identity and non-secret metadata are printed.
+// Manual, redacting Debug impls: never expose the DEK or any secret key.
 impl core::fmt::Debug for Keystore {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Keystore")
             .field("identity", &self.identity())
+            .field("device", &self.device_id())
             .field("username", &self.file.username)
             .field("factors", &self.file.factors.len())
+            .field("holds_root", &self.root.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -110,59 +212,136 @@ impl core::fmt::Debug for LockedKeystore {
 }
 
 impl Keystore {
-    /// First-run: generate a fresh identity + DEK, wrap the DEK under a password
-    /// factor, persist, and return the (already unlocked) keystore. Fails with
-    /// [`IdentityError::AlreadyExists`] if a file is already present.
+    /// First run: create a NEW ACCOUNT with this device as its first device,
+    /// wrap the DEK under a password factor, persist, and return the unlocked
+    /// keystore. The recovery phrase is available ONCE via
+    /// [`Keystore::take_recovery_phrase`] and is never written to disk. Fails
+    /// with [`IdentityError::AlreadyExists`] if a file is already present.
     ///
-    /// The target path is claimed ATOMICALLY (O_EXCL via `create_new`), so two
-    /// concurrent creates cannot both win and an existing keystore is never
-    /// overwritten — there is no check-then-write window. The file is written
-    /// owner-only (0600 on unix) and fsync'd before this returns.
+    /// The target path is claimed ATOMICALLY (O_EXCL via `create_new`) and the
+    /// file is written owner-only (0600 on unix) and fsync'd before this returns.
     pub fn create(
         path: impl AsRef<Path>,
         username: impl Into<String>,
         password: &str,
     ) -> Result<Keystore, IdentityError> {
-        let path = path.as_ref().to_path_buf();
+        let mut entropy = Zeroizing::new([0u8; 32]);
+        OsRng.fill_bytes(entropy.as_mut());
+        let seed = RecoverySeed::from_entropy(*entropy);
+        let phrase = RecoveryPhrase::from_seed(&seed)?;
+        let log = seed.log_at(0)?;
+        let root = seed.root(0);
+        let account = AccountState::new(log)?;
+        Keystore::build_new(
+            path.as_ref(),
+            username.into(),
+            password,
+            SigningKey::generate(&mut OsRng),
+            Some((0, root)),
+            account,
+            Some(phrase),
+        )
+    }
 
-        let signing_key = SigningKey::generate(&mut OsRng);
-        let identity_pubkey = signing_key.verifying_key().to_bytes();
+    /// Recover an account from its phrase onto THIS (new) device: rebuild the
+    /// log, rotate one past `newest_known` (the highest log for this account
+    /// seen from peers, or `None` offline), and certify this device under the
+    /// new root. Every device certified under an earlier root is retired.
+    ///
+    /// Rotation is recovery, so the same phrase keeps working; it is offered
+    /// again via [`Keystore::take_recovery_phrase`] as a reminder.
+    pub fn recover(
+        path: impl AsRef<Path>,
+        username: impl Into<String>,
+        password: &str,
+        phrase: &str,
+        newest_known: Option<&AccountLog>,
+    ) -> Result<Keystore, IdentityError> {
+        let seed = RecoveryPhrase::parse(phrase)?;
+        let (log, seq) = recovered_log(&seed, newest_known)?;
+        let root = seed.root(seq);
+        let account = AccountState::new(log)?;
+        let phrase = RecoveryPhrase::from_seed(&seed)?;
+        Keystore::build_new(
+            path.as_ref(),
+            username.into(),
+            password,
+            SigningKey::generate(&mut OsRng),
+            Some((seq, root)),
+            account,
+            Some(phrase),
+        )
+    }
+
+    fn build_new(
+        path: &Path,
+        username: String,
+        password: &str,
+        device_key: SigningKey,
+        root: Option<(u32, SigningKey)>,
+        mut account: AccountState,
+        new_phrase: Option<RecoveryPhrase>,
+    ) -> Result<Keystore, IdentityError> {
+        let device_pubkey = device_key.verifying_key().to_bytes();
+        let identity = account.identity().0;
+        // A brand-new or recovered account certifies its own device; a linked
+        // device arrives with its certificate already in the record.
+        if account.status(&device_pubkey) != DeviceStatus::Valid {
+            let (_, root_key) = root.as_ref().ok_or(IdentityError::DeviceSignedOut)?;
+            let cert = DeviceCert::issue(
+                account.log(),
+                root_key,
+                device_pubkey,
+                now_ms(),
+                default_device_label(),
+            )?;
+            account.apply_cert(&cert)?;
+        }
         let dek = Dek::random();
-
-        let wrapped_privkey = crypto::seal_privkey(FORMAT_VERSION, &signing_key, &dek)?;
+        let binding = format::binding(&identity, &device_pubkey);
+        let wrapped_device_key =
+            crypto::seal_device_key(FORMAT_VERSION, &binding, &device_key, &dek)?;
+        let wrapped_root_key = match &root {
+            Some((seq, key)) => Some((
+                *seq,
+                crypto::seal_root_key(FORMAT_VERSION, &binding, *seq, key, &dek)?,
+            )),
+            None => None,
+        };
         let factor = crypto::build_password_factor(
             FORMAT_VERSION,
-            &identity_pubkey,
+            &binding,
             &dek,
             password,
             FactorId::random(),
         )?;
-
         let file = KeystoreFile {
             format_version: FORMAT_VERSION,
-            username: username.into(),
-            identity_pubkey,
-            wrapped_privkey,
+            username,
+            identity,
+            device_pubkey,
+            account: account.to_record(),
+            wrapped_device_key,
+            wrapped_root_key,
             factors: vec![factor],
         };
-        create_exclusive(&path, &file)?;
-
+        create_exclusive(path, &file)?;
         Ok(Keystore {
-            path,
+            path: path.to_path_buf(),
             file,
             dek,
-            signing_key,
+            device_key,
+            root,
+            account,
+            new_phrase,
         })
     }
 
     /// Load a keystore from disk in its locked state.
     pub fn open(path: impl AsRef<Path>) -> Result<LockedKeystore, IdentityError> {
         let path = path.as_ref().to_path_buf();
-        // Best-effort at-rest migration (audit #5b Low-2): a keystore created by a
-        // pre-fix build keeps its old (likely 0644, world-readable) mode until the next
-        // persist. Re-tighten to owner-only on open so existing users are protected on
-        // upgrade, not only after a factor change. Best-effort: a failure (read-only fs,
-        // not the owner) must never block opening the keystore. No-op off unix.
+        // Best-effort: re-tighten to owner-only on open. A failure (read-only
+        // fs, not the owner) must never block opening the keystore. No-op off unix.
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -177,9 +356,19 @@ impl Keystore {
         Ok(LockedKeystore { path, file })
     }
 
-    /// The public messaging identity (Ed25519 public key bytes).
+    /// The account this device belongs to.
     pub fn identity(&self) -> IdentityId {
-        IdentityId(self.file.identity_pubkey)
+        IdentityId(self.file.identity)
+    }
+
+    /// This device's public key (its MLS leaf signature key).
+    pub fn device_key(&self) -> [u8; 32] {
+        self.file.device_pubkey
+    }
+
+    /// This device's short id.
+    pub fn device_id(&self) -> DeviceId {
+        harmony_account::device_id(&self.file.device_pubkey)
     }
 
     /// Cosmetic display name. Not a security boundary.
@@ -187,48 +376,168 @@ impl Keystore {
         &self.file.username
     }
 
-    /// Sign `msg` with the long-term identity key. Infallible once unlocked.
-    pub fn sign(&self, msg: &[u8]) -> ed25519_dalek::Signature {
-        use ed25519_dalek::Signer;
-        self.signing_key.sign(msg)
+    /// This device's self-contained credential (account log + its cert), as
+    /// carried in its MLS leaves and media attestations.
+    pub fn credential(&self) -> Result<DeviceCredential, IdentityError> {
+        let cert = self
+            .account
+            .to_record()
+            .devices
+            .into_iter()
+            .find(|c| c.body.device_key == self.file.device_pubkey)
+            .ok_or(IdentityError::DeviceSignedOut)?;
+        Ok(DeviceCredential {
+            log: self.account.log().clone(),
+            cert,
+        })
     }
 
-    /// Export the long-term Ed25519 **signing seed** (the 32-byte private scalar
-    /// seed) so a caller can build an MLS signer bound to this identity.
+    /// This device's verified view of its own account.
+    pub fn account(&self) -> &AccountState {
+        &self.account
+    }
+
+    /// Whether this device still holds the account's current root (can link
+    /// and revoke devices).
+    pub fn holds_root(&self) -> bool {
+        self.root.is_some()
+    }
+
+    /// The recovery phrase of a just-created or just-recovered account. Returns
+    /// it ONCE; it is never stored, so the UI must show it now.
+    pub fn take_recovery_phrase(&mut self) -> Option<RecoveryPhrase> {
+        self.new_phrase.take()
+    }
+
+    /// Sign with the DEVICE key. Crate-private: every signing context adds its
+    /// own domain prefix (profile, attestation); MLS signs via the exported seed.
+    pub(crate) fn sign_device(&self, msg: &[u8]) -> ed25519_dalek::Signature {
+        use ed25519_dalek::Signer;
+        self.device_key.sign(msg)
+    }
+
+    /// Export the DEVICE's Ed25519 signing seed so the caller can build the MLS
+    /// signer for this device's leaves (`SignatureKeyPair::from_raw`) without
+    /// this crate depending on `openmls`.
     ///
-    /// SENSITIVE — this is the ONLY place the long-term secret leaves the
-    /// keystore. The seed is returned wrapped in [`Zeroizing`] so it is wiped
-    /// from memory on drop; keep it borrowed only as long as needed and never
-    /// persist it. The matching *public* key is available (in the clear) via
-    /// [`Keystore::identity`]; together they construct an OpenMLS
-    /// `SignatureKeyPair` (e.g. via `SignatureKeyPair::from_raw`) WITHOUT this
-    /// crate having to depend on `openmls` — keeping the identity <-> MLS-signature
-    /// binding decided at the engine layer, exactly as `harmony-crypto` documents.
-    ///
-    /// The seed is the canonical Ed25519 private representation (the same bytes
-    /// `ed25519_dalek::SigningKey::to_bytes` returns), so a reconstructed signing
-    /// key reproduces this identity's public key verbatim.
-    pub fn export_signing_seed(&self) -> Zeroizing<[u8; KEY_LEN]> {
-        Zeroizing::new(self.signing_key.to_bytes())
+    /// SENSITIVE: returned in [`Zeroizing`]; keep it borrowed only as long as
+    /// needed and never persist it. The root key is never exported this way.
+    pub fn export_device_seed(&self) -> Zeroizing<[u8; KEY_LEN]> {
+        Zeroizing::new(self.device_key.to_bytes())
+    }
+
+    /// Hand the current root to a device being linked (decision D1).
+    pub fn grant_root(&self) -> Option<RootGrant> {
+        self.root.as_ref().map(|(seq, key)| RootGrant {
+            seq: *seq,
+            seed: Zeroizing::new(key.to_bytes()),
+        })
+    }
+
+    /// Certify another device of this account. Requires the root.
+    pub fn certify_device(
+        &mut self,
+        device_key: [u8; 32],
+        label: &str,
+    ) -> Result<DeviceCert, IdentityError> {
+        let (_, root) = self.root.as_ref().ok_or(IdentityError::NoRootKey)?;
+        let cert = DeviceCert::issue(self.account.log(), root, device_key, now_ms(), label)?;
+        self.account.apply_cert(&cert)?;
+        self.persist_account()?;
+        Ok(cert)
+    }
+
+    /// Revoke another device of this account. Requires the root. Refuses to
+    /// revoke THIS device (sign out by deleting the keystore instead).
+    pub fn revoke_device(
+        &mut self,
+        device_key: [u8; 32],
+    ) -> Result<DeviceRevocation, IdentityError> {
+        if device_key == self.file.device_pubkey {
+            return Err(IdentityError::CannotRevokeSelf);
+        }
+        let (_, root) = self.root.as_ref().ok_or(IdentityError::NoRootKey)?;
+        let rev = DeviceRevocation::issue(self.account.log(), root, device_key, now_ms())?;
+        self.account.apply_revocation(&rev)?;
+        self.persist_account()?;
+        Ok(rev)
+    }
+
+    /// Merge an account record for THIS account learned from a peer (e.g. a
+    /// device my other device linked or revoked). If a rotation elsewhere
+    /// retired our root, the root is dropped. Callers check
+    /// [`Keystore::is_signed_out`] afterwards.
+    pub fn merge_account(&mut self, record: &AccountRecord) -> Result<MergeOutcome, IdentityError> {
+        let out = self.account.merge(record)?;
+        if out.changed() {
+            if let Some((seq, key)) = &self.root {
+                if *seq != self.account.log().seq() || !root_matches(self.account.log(), key) {
+                    self.root = None;
+                    self.file.wrapped_root_key = None;
+                }
+            }
+            self.persist_account()?;
+        }
+        Ok(out)
+    }
+
+    /// Whether this device is no longer a live device of its account (it was
+    /// revoked, or a recovery elsewhere retired it).
+    pub fn is_signed_out(&self) -> bool {
+        self.account.status(&self.file.device_pubkey) != DeviceStatus::Valid
+    }
+
+    /// Take the account over again from THIS device with the phrase, rotating
+    /// past `newest_known` (used when peers reveal a later recovery than the
+    /// one this device made). This device keeps its key and is re-certified.
+    pub fn rotate_with_phrase(
+        &mut self,
+        phrase: &str,
+        newest_known: &AccountLog,
+    ) -> Result<(), IdentityError> {
+        let seed = RecoveryPhrase::parse(phrase)?;
+        if seed.identity()? != self.identity() {
+            return Err(IdentityError::PhraseMismatch);
+        }
+        let newest = AccountLog::choose(self.account.log(), newest_known)?
+            .log()
+            .clone();
+        let (log, seq) = recovered_log(&seed, Some(&newest))?;
+        let root = seed.root(seq);
+        let mut account = AccountState::new(log)?;
+        let cert = DeviceCert::issue(
+            account.log(),
+            &root,
+            self.file.device_pubkey,
+            now_ms(),
+            default_device_label(),
+        )?;
+        account.apply_cert(&cert)?;
+        let binding = self.file.binding();
+        self.file.wrapped_root_key = Some((
+            seq,
+            crypto::seal_root_key(self.file.format_version, &binding, seq, &root, &self.dek)?,
+        ));
+        self.root = Some((seq, root));
+        self.account = account;
+        self.persist_account()
+    }
+
+    fn persist_account(&mut self) -> Result<(), IdentityError> {
+        self.file.account = self.account.to_record();
+        persist(&self.path, &self.file)
     }
 
     /// Non-secret summary of the configured unlock factors.
     pub fn factors(&self) -> Vec<FactorInfo> {
-        self.file
-            .factors
-            .iter()
-            .map(|f| FactorInfo {
-                id: f.id,
-                kind: f.params.kind(),
-            })
-            .collect()
+        factor_infos(&self.file)
     }
 
     /// Add another password factor wrapping the same DEK. Returns its id.
     pub fn add_password_factor(&mut self, password: &str) -> Result<FactorId, IdentityError> {
         let factor = crypto::build_password_factor(
             self.file.format_version,
-            &self.file.identity_pubkey,
+            &self.file.binding(),
             &self.dek,
             password,
             FactorId::random(),
@@ -248,7 +557,7 @@ impl Keystore {
     ) -> Result<FactorId, IdentityError> {
         let factor = crypto::build_passkey_factor(
             self.file.format_version,
-            &self.file.identity_pubkey,
+            &self.file.binding(),
             &self.dek,
             prf,
             FactorId::random(),
@@ -259,17 +568,60 @@ impl Keystore {
         Ok(id)
     }
 
+    /// Turn on "stay signed in" (DEFERRED #98): mint a random KEK, store it in
+    /// the OS secret store under the new factor's id, and wrap the DEK under it.
+    /// The secret is written to the store BEFORE the factor is persisted, so a
+    /// crash leaves at worst an unused store entry, never a factor nothing
+    /// unlocks. Replaces any existing keychain factor.
+    pub fn enable_keychain(&mut self, store: &impl SecretStore) -> Result<FactorId, IdentityError> {
+        self.disable_keychain(store)?;
+        let id = FactorId::random();
+        let kek = Kek::random();
+        store.put(&keychain_entry(&self.file, id), kek.bytes())?;
+        let factor = crypto::build_keychain_factor(
+            self.file.format_version,
+            &self.file.binding(),
+            &self.dek,
+            &kek,
+            id,
+        )?;
+        self.file.factors.push(factor);
+        self.persist()?;
+        Ok(id)
+    }
+
+    /// Turn "stay signed in" off: drop the keychain factor, then delete its
+    /// store entry. No-op if it was not enabled.
+    pub fn disable_keychain(&mut self, store: &impl SecretStore) -> Result<(), IdentityError> {
+        let ids: Vec<FactorId> = self
+            .file
+            .factors
+            .iter()
+            .filter(|f| matches!(f.params, FactorParams::Keychain))
+            .map(|f| f.id)
+            .collect();
+        if ids.is_empty() {
+            return Ok(());
+        }
+        self.file
+            .factors
+            .retain(|f| !matches!(f.params, FactorParams::Keychain));
+        self.persist()?;
+        for id in ids {
+            store.delete(&keychain_entry(&self.file, id))?;
+        }
+        Ok(())
+    }
+
     /// Rotate the password: verify `current`, then re-wrap the DEK under a fresh
-    /// Argon2id KEK from `new` (new salt), keeping the factor id stable. The DEK
-    /// is unchanged so the `IdentityId` is unchanged; `current` no longer
-    /// unlocks afterwards. Wrong `current` -> [`IdentityError::BadPassword`],
-    /// nothing changed.
+    /// Argon2id KEK from `new` (new salt), keeping the factor id stable. Wrong
+    /// `current` -> [`IdentityError::BadPassword`], nothing changed.
     pub fn change_password(&mut self, current: &str, new: &str) -> Result<(), IdentityError> {
         let idx = crypto::find_password_factor(&self.file, current)?;
         let id = self.file.factors[idx].id;
         let factor = crypto::build_password_factor(
             self.file.format_version,
-            &self.file.identity_pubkey,
+            &self.file.binding(),
             &self.dek,
             new,
             id,
@@ -301,10 +653,75 @@ impl Keystore {
     }
 }
 
+/// The log to recover to: one rotation past `newest_known` (or past seq 0
+/// offline), checked to belong to the phrase's account.
+fn recovered_log(
+    seed: &RecoverySeed,
+    newest_known: Option<&AccountLog>,
+) -> Result<(AccountLog, u32), IdentityError> {
+    let known_seq = match newest_known {
+        Some(log) => {
+            log.verify()?;
+            // The phrase must derive exactly this history; otherwise it is a
+            // different account (or a forked log we cannot extend).
+            if seed.log_at(log.seq())? != *log {
+                return Err(IdentityError::PhraseMismatch);
+            }
+            log.seq()
+        }
+        None => 0,
+    };
+    let seq = known_seq.checked_add(1).ok_or(IdentityError::Crypto)?;
+    Ok((seed.log_at(seq)?, seq))
+}
+
+fn factor_infos(file: &KeystoreFile) -> Vec<FactorInfo> {
+    file.factors
+        .iter()
+        .map(|f| FactorInfo {
+            id: f.id,
+            kind: f.params.kind(),
+        })
+        .collect()
+}
+
+/// The OS secret-store entry name for a keychain factor: unique per device and
+/// factor, so two accounts or two installs never collide.
+fn keychain_entry(file: &KeystoreFile, id: FactorId) -> String {
+    format!(
+        "{}:{}:{}",
+        hex(&file.identity),
+        hex(&file.device_pubkey[..8]),
+        id
+    )
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+/// A cosmetic default label for this device ("macOS device").
+pub fn default_device_label() -> String {
+    let os = match std::env::consts::OS {
+        "macos" => "macOS",
+        "windows" => "Windows",
+        "linux" => "Linux",
+        other => other,
+    };
+    format!("{os} device")
+}
+
 impl LockedKeystore {
-    /// The cleartext public identity, readable while still locked.
+    /// The account id, readable while still locked.
     pub fn identity(&self) -> IdentityId {
-        IdentityId(self.file.identity_pubkey)
+        IdentityId(self.file.identity)
     }
 
     /// Cosmetic display name, readable while still locked.
@@ -313,43 +730,87 @@ impl LockedKeystore {
     }
 
     /// Non-secret summary of the configured unlock factors (e.g. so a UI can
-    /// offer "unlock with password" vs "unlock with passkey").
+    /// offer "unlock with password" vs "stay signed in").
     pub fn factors(&self) -> Vec<FactorInfo> {
-        self.file
-            .factors
-            .iter()
-            .map(|f| FactorInfo {
-                id: f.id,
-                kind: f.params.kind(),
-            })
-            .collect()
+        factor_infos(&self.file)
     }
 
     /// Unlock with a password. Wrong password -> [`IdentityError::BadPassword`]
     /// and nothing released (the handle stays locked; retry as needed).
     pub fn unlock_with_password(&self, password: &str) -> Result<Keystore, IdentityError> {
         let dek = crypto::unlock_password(&self.file, password)?;
-        let signing_key = crypto::recover_signing_key(&self.file, &dek)?;
-        Ok(Keystore {
-            path: self.path.clone(),
-            file: self.file.clone(),
-            dek,
-            signing_key,
-        })
+        self.finish_unlock(dek)
     }
 
     /// Unlock with a passkey by evaluating the PRF over the stored salt.
-    /// Rejected assertion / wrong PRF -> [`IdentityError::PasskeyRejected`] and
-    /// nothing released.
     pub fn unlock_with_passkey(&self, prf: &impl PrfEvaluator) -> Result<Keystore, IdentityError> {
         let dek = crypto::unlock_passkey(&self.file, prf)?;
-        let signing_key = crypto::recover_signing_key(&self.file, &dek)?;
-        Ok(Keystore {
+        self.finish_unlock(dek)
+    }
+
+    /// Sign out of "stay signed in" WITHOUT unlocking: delete the OS-store
+    /// secret of every keychain factor, so the next launch asks for the
+    /// password. The (now useless) factor stays in the file until the next
+    /// unlocked [`Keystore::disable_keychain`].
+    pub fn forget_keychain(&self, store: &impl SecretStore) -> Result<(), IdentityError> {
+        for factor in &self.file.factors {
+            if matches!(factor.params, FactorParams::Keychain) {
+                store.delete(&keychain_entry(&self.file, factor.id))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Unlock with the "stay signed in" secret from the OS store, if enabled.
+    /// `Ok(None)` when no keychain factor exists or the store has no entry (fall
+    /// back to the password); a present-but-wrong secret is an error.
+    pub fn unlock_with_keychain(
+        &self,
+        store: &impl SecretStore,
+    ) -> Result<Option<Keystore>, IdentityError> {
+        let Some(factor) = self
+            .file
+            .factors
+            .iter()
+            .find(|f| matches!(f.params, FactorParams::Keychain))
+        else {
+            return Ok(None);
+        };
+        let Some(secret) = store.get(&keychain_entry(&self.file, factor.id))? else {
+            return Ok(None);
+        };
+        let kek = Kek::from_bytes(*secret);
+        let dek = crypto::unlock_keychain(&self.file, factor.id, &kek)?;
+        self.finish_unlock(dek).map(Some)
+    }
+
+    fn finish_unlock(&self, dek: Dek) -> Result<Keystore, IdentityError> {
+        let device_key = crypto::open_device_key(&self.file, &dek)?;
+        let root = match &self.file.wrapped_root_key {
+            Some((seq, sealed)) => {
+                Some((*seq, crypto::open_root_key(&self.file, sealed, *seq, &dek)?))
+            }
+            None => None,
+        };
+        let account = AccountState::from_record(&self.file.account)?;
+        if account.identity().0 != self.file.identity {
+            return Err(IdentityError::Corrupt);
+        }
+        let root = root
+            .filter(|(seq, key)| *seq == account.log().seq() && root_matches(account.log(), key));
+        let ks = Keystore {
             path: self.path.clone(),
             file: self.file.clone(),
             dek,
-            signing_key,
-        })
+            device_key,
+            root,
+            account,
+            new_phrase: None,
+        };
+        if ks.is_signed_out() {
+            return Err(IdentityError::DeviceSignedOut);
+        }
+        Ok(ks)
     }
 }
 
@@ -463,7 +924,6 @@ fn tmp_path(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ed25519_dalek::Verifier;
     use sha2::{Digest, Sha256};
     use tempfile::tempdir;
 
@@ -657,40 +1117,258 @@ mod tests {
     }
 
     #[test]
-    fn signature_verifies_under_identity() {
+    fn exported_device_seed_is_the_credentialed_device_key() {
         let dir = tempdir().unwrap();
-        let path = ks_path(&dir);
-        let ks = Keystore::create(&path, "alice", "pw").unwrap();
-
-        let msg = b"harmony-chat: hello channel";
-        let sig = ks.sign(msg);
-
-        let id = ks.identity();
-        let vk = ed25519_dalek::VerifyingKey::from_bytes(&id.0).unwrap();
-        assert!(vk.verify(msg, &sig).is_ok());
-        assert!(vk.verify(b"tampered", &sig).is_err());
+        let ks = Keystore::create(ks_path(&dir), "alice", "pw").unwrap();
+        // The exported seed rebuilds the DEVICE key, which the credential
+        // certifies; the account id is NOT a key.
+        let rebuilt = SigningKey::from_bytes(&ks.export_device_seed());
+        assert_eq!(rebuilt.verifying_key().to_bytes(), ks.device_key());
+        assert_ne!(ks.device_key(), ks.identity().0);
+        let cred = ks.credential().unwrap();
+        let device = cred.verify(&ks.device_key()).unwrap();
+        assert_eq!(device.identity, ks.identity());
+        assert_eq!(device.device_id, ks.device_id());
+        // A signature by the rebuilt key verifies under the device key.
+        use ed25519_dalek::{Signer, Verifier};
+        let sig = rebuilt.sign(b"x");
+        let vk = ed25519_dalek::VerifyingKey::from_bytes(&ks.device_key()).unwrap();
+        assert!(vk.verify(b"x", &sig).is_ok());
     }
 
     #[test]
-    fn exported_seed_reconstructs_the_same_identity() {
+    fn recovery_phrase_is_offered_once_and_never_stored() {
         let dir = tempdir().unwrap();
         let path = ks_path(&dir);
-        let ks = Keystore::create(&path, "alice", "pw").unwrap();
+        let mut ks = Keystore::create(&path, "alice", "pw").unwrap();
+        let phrase = ks.take_recovery_phrase().unwrap();
+        assert_eq!(phrase.words().split(' ').count(), 24);
+        assert!(ks.take_recovery_phrase().is_none());
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        assert!(!on_disk.contains(phrase.words()));
+        // An unlocked reopen has no phrase.
+        let mut again = Keystore::open(&path)
+            .unwrap()
+            .unlock_with_password("pw")
+            .unwrap();
+        assert!(again.take_recovery_phrase().is_none());
+        assert!(again.holds_root());
+    }
+
+    #[test]
+    fn recover_offline_keeps_identity_and_retires_old_devices() {
+        let dir = tempdir().unwrap();
+        let mut old = Keystore::create(dir.path().join("old.json"), "alice", "pw").unwrap();
+        let phrase = old.take_recovery_phrase().unwrap();
+
+        // Messy typing is tolerated.
+        let typed = format!("  {}  ", phrase.words().to_uppercase().replace(' ', "   "));
+        let mut new =
+            Keystore::recover(dir.path().join("new.json"), "alice", "pw2", &typed, None).unwrap();
+        assert_eq!(new.identity(), old.identity());
+        assert_ne!(new.device_key(), old.device_key());
+        assert_eq!(new.account().log().seq(), 1);
+        assert!(new.take_recovery_phrase().is_some());
+
+        // The old device learns of the recovery: it is signed out and loses its root.
+        let out = old.merge_account(&new.account().to_record()).unwrap();
+        assert!(out.rotated);
+        assert!(old.is_signed_out());
+        assert!(!old.holds_root());
+        // And it stays signed out across a restart.
+        let err = Keystore::open(dir.path().join("old.json"))
+            .unwrap()
+            .unlock_with_password("pw")
+            .unwrap_err();
+        assert!(matches!(err, IdentityError::DeviceSignedOut));
+    }
+
+    #[test]
+    fn recover_past_a_newer_log_and_reject_foreign_phrases() {
+        let dir = tempdir().unwrap();
+        let mut a = Keystore::create(dir.path().join("a.json"), "alice", "pw").unwrap();
+        let phrase = a.take_recovery_phrase().unwrap();
+        let mut b = Keystore::create(dir.path().join("b.json"), "bob", "pw").unwrap();
+        let bob_phrase = b.take_recovery_phrase().unwrap();
+
+        // First recovery (seq 1), then a second device recovers PAST it (seq 2).
+        let r1 =
+            Keystore::recover(dir.path().join("r1.json"), "a", "pw", phrase.words(), None).unwrap();
+        let r2 = Keystore::recover(
+            dir.path().join("r2.json"),
+            "a",
+            "pw",
+            phrase.words(),
+            Some(r1.account().log()),
+        )
+        .unwrap();
+        assert_eq!(r2.account().log().seq(), 2);
+
+        // Bob's phrase is refused against Alice's log.
+        let err = Keystore::recover(
+            dir.path().join("x.json"),
+            "a",
+            "pw",
+            bob_phrase.words(),
+            Some(r1.account().log()),
+        )
+        .unwrap_err();
+        assert!(matches!(err, IdentityError::PhraseMismatch));
+
+        // r1 takes the account back from r2 in-session with the phrase.
+        let mut r1 = r1;
+        r1.rotate_with_phrase(phrase.words(), r2.account().log())
+            .unwrap();
+        assert_eq!(r1.account().log().seq(), 3);
+        assert!(!r1.is_signed_out());
+        assert!(r1.holds_root());
+        assert!(matches!(
+            r1.rotate_with_phrase(bob_phrase.words(), r2.account().log()),
+            Err(IdentityError::PhraseMismatch)
+        ));
+
+        // BIP-39 vectors: 23x "abandon" + "art" is the valid all-zero 256-bit
+        // phrase; 24x "abandon" fails the checksum.
+        let zero = ["abandon"; 23].join(" ") + " art";
+        assert!(Keystore::recover(dir.path().join("y.json"), "a", "pw", &zero, None).is_ok());
+        let bad = ["abandon"; 24].join(" ");
+        assert!(matches!(
+            Keystore::recover(dir.path().join("w.json"), "a", "pw", &bad, None),
+            Err(IdentityError::BadPhrase)
+        ));
+        assert!(matches!(
+            Keystore::recover(dir.path().join("z.json"), "a", "pw", "not a phrase", None),
+            Err(IdentityError::BadPhrase)
+        ));
+    }
+
+    #[test]
+    fn link_certify_and_revoke_a_second_device() {
+        let dir = tempdir().unwrap();
+        let mut laptop = Keystore::create(dir.path().join("l.json"), "alice", "pw").unwrap();
+
+        // The new device shows its key; the laptop certifies it and grants the root.
+        let pending = PendingDevice::generate();
+        laptop
+            .certify_device(pending.public_key(), "phone")
+            .unwrap();
+        let mut phone = pending
+            .finish(
+                dir.path().join("p.json"),
+                "alice",
+                "pw",
+                &laptop.account().to_record(),
+                laptop.grant_root(),
+            )
+            .unwrap();
+        assert_eq!(phone.identity(), laptop.identity());
+        assert!(phone.holds_root());
+        assert!(phone.take_recovery_phrase().is_none());
+        assert_eq!(phone.account().live_devices().len(), 2);
+
+        // Either device can revoke the other (D1); neither can revoke itself.
+        assert!(matches!(
+            phone.revoke_device(phone.device_key()),
+            Err(IdentityError::CannotRevokeSelf)
+        ));
+        let rev_record = {
+            phone.revoke_device(laptop.device_key()).unwrap();
+            phone.account().to_record()
+        };
+        laptop.merge_account(&rev_record).unwrap();
+        assert!(laptop.is_signed_out());
+
+        // A device that is not certified in the record cannot finish linking.
+        let stranger = PendingDevice::generate();
+        assert!(matches!(
+            stranger.finish(
+                dir.path().join("s.json"),
+                "alice",
+                "pw",
+                &phone.account().to_record(),
+                None,
+            ),
+            Err(IdentityError::DeviceSignedOut)
+        ));
+        // A grant for the wrong root is refused.
+        let other = Keystore::create(dir.path().join("o.json"), "o", "pw").unwrap();
+        let p2 = PendingDevice::generate();
+        phone.certify_device(p2.public_key(), "tablet").unwrap();
+        assert!(p2
+            .finish(
+                dir.path().join("t.json"),
+                "alice",
+                "pw",
+                &phone.account().to_record(),
+                other.grant_root(),
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn keychain_factor_unlocks_without_password_and_can_be_disabled() {
+        let dir = tempdir().unwrap();
+        let path = ks_path(&dir);
+        let store = MemorySecretStore::default();
+        let mut ks = Keystore::create(&path, "alice", "pw").unwrap();
         let id = ks.identity();
 
-        // The exported seed rebuilds a SigningKey whose public key IS the
-        // IdentityId — this is the seam the engine uses to bind the MLS signer.
-        let seed = ks.export_signing_seed();
-        let rebuilt = SigningKey::from_bytes(&seed);
-        assert_eq!(rebuilt.verifying_key().to_bytes(), id.0);
+        // Not enabled: no keychain unlock, fall back to the password.
+        assert!(Keystore::open(&path)
+            .unwrap()
+            .unlock_with_keychain(&store)
+            .unwrap()
+            .is_none());
 
-        // And it really is a usable signing key: a signature under the rebuilt
-        // key verifies against the public identity.
-        use ed25519_dalek::{Signer, Verifier};
-        let msg = b"bound to the harmony identity";
-        let sig = rebuilt.sign(msg);
-        let vk = ed25519_dalek::VerifyingKey::from_bytes(&id.0).unwrap();
-        assert!(vk.verify(msg, &sig).is_ok());
+        ks.enable_keychain(&store).unwrap();
+        let unlocked = Keystore::open(&path)
+            .unwrap()
+            .unlock_with_keychain(&store)
+            .unwrap()
+            .unwrap();
+        assert_eq!(unlocked.identity(), id);
+
+        // A different store (another machine) has no entry: falls back.
+        let elsewhere = MemorySecretStore::default();
+        assert!(Keystore::open(&path)
+            .unwrap()
+            .unlock_with_keychain(&elsewhere)
+            .unwrap()
+            .is_none());
+
+        // Re-enabling replaces the factor rather than stacking them.
+        ks.enable_keychain(&store).unwrap();
+        assert_eq!(
+            ks.factors()
+                .iter()
+                .filter(|f| f.kind == FactorKind::Keychain)
+                .count(),
+            1
+        );
+
+        // Signing out while locked forgets the secret: back to the password.
+        Keystore::open(&path)
+            .unwrap()
+            .forget_keychain(&store)
+            .unwrap();
+        assert!(Keystore::open(&path)
+            .unwrap()
+            .unlock_with_keychain(&store)
+            .unwrap()
+            .is_none());
+        ks.enable_keychain(&store).unwrap();
+
+        ks.disable_keychain(&store).unwrap();
+        assert!(Keystore::open(&path)
+            .unwrap()
+            .unlock_with_keychain(&store)
+            .unwrap()
+            .is_none());
+        // The password still works.
+        assert!(Keystore::open(&path)
+            .unwrap()
+            .unlock_with_password("pw")
+            .is_ok());
     }
 
     #[test]

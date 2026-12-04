@@ -10,7 +10,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use futures_lite::StreamExt;
 use harmony_attestation::VerifiedBindings;
-use harmony_core_types::{ChannelId, IdentityId};
+use harmony_core_types::{ChannelId, DeviceId};
 use iroh::address_lookup::MemoryLookup;
 use iroh::endpoint::presets;
 use iroh::protocol::Router;
@@ -133,7 +133,7 @@ pub struct IrohTransport {
     verified_bindings: Arc<Mutex<VerifiedBindings>>,
     /// Live attested OUTBOUND media connections, keyed by recipient identity (see
     /// [`Self::connect_media`] / [`Self::send_media_frame`]).
-    media_connections: Mutex<HashMap<IdentityId, MediaConn>>,
+    media_connections: Mutex<HashMap<DeviceId, MediaConn>>,
     /// Receiver half of the media inbox (see [`Self::subscribe_media`]).
     /// Single-consumer, handed out once, exactly like [`Self::subscribe`].
     media_inbox_rx: Mutex<Option<mpsc::Receiver<MediaInbound>>>,
@@ -196,37 +196,7 @@ impl IrohTransport {
             None => SecretKey::generate(),
         };
 
-        let endpoint = match mode {
-            // Loopback only, relays off, no discovery. `clear_ip_transports`
-            // drops the builder's default `0.0.0.0` + `[::]` unspecified sockets
-            // so the ONLY bound socket is loopback — nothing touches the network.
-            NetMode::Local => Endpoint::builder(presets::Minimal)
-                .secret_key(secret_key)
-                // Loopback mode talks only to other harmony peers, so it offers the
-                // post-quantum hybrid group ALONE: every Local-mode connection (and
-                // so every loopback test) proves the X25519MLKEM768 handshake works.
-                .crypto_provider(crate::pq_tls::hybrid_only_crypto_provider())
-                .relay_mode(RelayMode::Disabled)
-                .clear_ip_transports()
-                .bind_addr((Ipv4Addr::LOCALHOST, 0))
-                .map_err(|e| TransportError::Bind(Box::new(e)))?
-                .bind()
-                .await
-                .map_err(|e| TransportError::Bind(Box::new(e)))?,
-            // `presets::N0` already binds all interfaces, enables the n0 public
-            // relays (`default_relay_mode`), and wires DNS/pkarr address lookup
-            // for dial-by-EndpointId. We add mDNS so same-LAN peers also find
-            // each other directly.
-            NetMode::Internet => Endpoint::builder(presets::N0)
-                .secret_key(secret_key)
-                // Post-quantum hybrid key exchange first (see `pq_tls`); classical
-                // groups only as a fallback for non-harmony relay/pkarr servers.
-                .crypto_provider(crate::pq_tls::crypto_provider())
-                .address_lookup(MdnsAddressLookup::builder())
-                .bind()
-                .await
-                .map_err(|e| TransportError::Bind(Box::new(e)))?,
-        };
+        let endpoint = bind_endpoint(mode, secret_key, Vec::new()).await?;
 
         // Register a manual address book on the endpoint and keep a handle so
         // join_channel can teach it about bootstrap peers later. This is the
@@ -356,24 +326,7 @@ impl IrohTransport {
     /// net-report runs). The home-relay url is included when one exists, so even
     /// before direct addresses are known the peer is reachable via relay.
     pub fn local_peer_addr(&self) -> PeerAddr {
-        let endpoint_addr = self.endpoint.addr();
-        let mut direct_addrs: Vec<SocketAddr> = self
-            .endpoint
-            .bound_sockets()
-            .into_iter()
-            .filter(|socket| !socket.ip().is_unspecified())
-            .collect();
-        for addr in endpoint_addr.ip_addrs() {
-            if !direct_addrs.contains(addr) {
-                direct_addrs.push(*addr);
-            }
-        }
-        let relay_url = endpoint_addr.relay_urls().next().map(|url| url.to_string());
-        PeerAddr {
-            endpoint_pubkey: *self.endpoint.id().as_bytes(),
-            direct_addrs,
-            relay_url,
-        }
+        endpoint_peer_addr(&self.endpoint)
     }
 
     /// Join a channel's gossip topic, seeding the swarm with `bootstrap_peers`.
@@ -877,7 +830,7 @@ impl IrohTransport {
     // === Real-time media carrier (MEDIA_ALPN) ===
 
     /// Dial `to` over [`MEDIA_ALPN`], run the MUTUAL attestation handshake, verify
-    /// the attested identity is `expected`, and cache the connection for sending.
+    /// the attested DEVICE is `expected`, and cache the connection for sending.
     ///
     /// The dialed connection is ONE DIRECTION: we will SEND media frames over it;
     /// the peer receives. (For both directions each peer dials the other — see the
@@ -889,7 +842,7 @@ impl IrohTransport {
     pub async fn connect_media(
         &self,
         to: &PeerAddr,
-        expected: IdentityId,
+        expected: DeviceId,
     ) -> Result<(), TransportError> {
         let addr = to.to_endpoint_addr()?;
         let connection = self
@@ -914,7 +867,7 @@ impl IrohTransport {
         )
         .await
         {
-            Ok(Ok(identity)) => identity,
+            Ok(Ok(device)) => device,
             Ok(Err(error)) => {
                 connection.close(0u32.into(), b"attestation failed");
                 return Err(error);
@@ -927,14 +880,14 @@ impl IrohTransport {
             }
         };
 
-        // The attested identity MUST be who we meant to call.
-        if verified != expected {
+        // The attested device MUST be the one we meant to call.
+        if verified.device_id != expected {
             connection.close(0u32.into(), b"identity mismatch");
             lock(&self.verified_bindings).forget_endpoint(endpoint_id);
             return Err(TransportError::MediaIdentityMismatch);
         }
 
-        // Cache the connection keyed by recipient identity. Replacing an existing
+        // Cache the connection keyed by recipient device. Replacing an existing
         // one (a reconnect re-attests) closes the old.
         let replaced = lock(&self.media_connections).insert(
             expected,
@@ -962,7 +915,7 @@ impl IrohTransport {
     /// exceeds [`MAX_MEDIA_FRAME_BYTES`].
     pub async fn send_media_frame(
         &self,
-        to: IdentityId,
+        to: DeviceId,
         frame: Vec<u8>,
     ) -> Result<(), TransportError> {
         if frame.len() > MAX_MEDIA_FRAME_BYTES {
@@ -1019,7 +972,7 @@ impl IrohTransport {
     /// binding. The peer's accept loop ends cleanly when the connection closes.
     /// Subsequent [`Self::send_media_frame`] to `to` returns
     /// [`TransportError::NoMediaConnection`]. Idempotent.
-    pub async fn disconnect_media(&self, to: IdentityId) {
+    pub async fn disconnect_media(&self, to: DeviceId) {
         let removed = lock(&self.media_connections).remove(&to);
         if let Some(conn) = removed {
             conn.connection.close(0u32.into(), b"disconnect");
@@ -1038,7 +991,7 @@ impl IrohTransport {
     /// SELECTED for transmission (the one frames actually ride), falling back to any
     /// open path. Holds the `media_connections` lock only to snapshot the estimate,
     /// never across an await.
-    pub fn media_rtt(&self, to: &IdentityId) -> Option<Duration> {
+    pub fn media_rtt(&self, to: &DeviceId) -> Option<Duration> {
         let conns = lock(&self.media_connections);
         let conn = conns.get(to)?;
         let paths = conn.connection.paths();
@@ -1052,7 +1005,7 @@ impl IrohTransport {
     /// Test-only: number of retained in-flight media send streams to `to` (the
     /// bounded-backpressure invariant). Reachable from the in-crate test module.
     #[cfg(test)]
-    pub(crate) fn media_inflight_len(&self, to: &IdentityId) -> usize {
+    pub(crate) fn media_inflight_len(&self, to: &DeviceId) -> usize {
         lock(&self.media_connections)
             .get(to)
             .map(|conn| conn.inflight.len())
@@ -1121,5 +1074,71 @@ impl Transport for IrohTransport {
                 receiver
             }
         }
+    }
+}
+
+/// Build and bind an iroh endpoint for `mode` (see [`IrohTransport::spawn`] for
+/// what each mode means). `alpns` is set on the endpoint directly; the main
+/// transport passes none (its [`Router`] registers its protocols), the one-shot
+/// device-link endpoint passes [`crate::LINK_ALPN`].
+pub(crate) async fn bind_endpoint(
+    mode: NetMode,
+    secret_key: SecretKey,
+    alpns: Vec<Vec<u8>>,
+) -> Result<Endpoint, TransportError> {
+    let endpoint = match mode {
+        // Loopback only, relays off, no discovery. `clear_ip_transports`
+        // drops the builder's default `0.0.0.0` + `[::]` unspecified sockets
+        // so the ONLY bound socket is loopback — nothing touches the network.
+        NetMode::Local => Endpoint::builder(presets::Minimal)
+            .secret_key(secret_key)
+            // Loopback mode talks only to other harmony peers, so it offers the
+            // post-quantum hybrid group ALONE: every Local-mode connection (and
+            // so every loopback test) proves the X25519MLKEM768 handshake works.
+            .crypto_provider(crate::pq_tls::hybrid_only_crypto_provider())
+            .alpns(alpns)
+            .relay_mode(RelayMode::Disabled)
+            .clear_ip_transports()
+            .bind_addr((Ipv4Addr::LOCALHOST, 0))
+            .map_err(|e| TransportError::Bind(Box::new(e)))?
+            .bind()
+            .await
+            .map_err(|e| TransportError::Bind(Box::new(e)))?,
+        // `presets::N0` already binds all interfaces, enables the n0 public
+        // relays (`default_relay_mode`), and wires DNS/pkarr address lookup
+        // for dial-by-EndpointId. We add mDNS so same-LAN peers also find
+        // each other directly.
+        NetMode::Internet => Endpoint::builder(presets::N0)
+            .secret_key(secret_key)
+            // Post-quantum hybrid key exchange first (see `pq_tls`); classical
+            // groups only as a fallback for non-harmony relay/pkarr servers.
+            .crypto_provider(crate::pq_tls::crypto_provider())
+            .alpns(alpns)
+            .address_lookup(MdnsAddressLookup::builder())
+            .bind()
+            .await
+            .map_err(|e| TransportError::Bind(Box::new(e)))?,
+    };
+    Ok(endpoint)
+}
+
+/// This endpoint's dialable address (see [`IrohTransport::local_peer_addr`]).
+pub(crate) fn endpoint_peer_addr(endpoint: &Endpoint) -> PeerAddr {
+    let endpoint_addr = endpoint.addr();
+    let mut direct_addrs: Vec<SocketAddr> = endpoint
+        .bound_sockets()
+        .into_iter()
+        .filter(|socket| !socket.ip().is_unspecified())
+        .collect();
+    for addr in endpoint_addr.ip_addrs() {
+        if !direct_addrs.contains(addr) {
+            direct_addrs.push(*addr);
+        }
+    }
+    let relay_url = endpoint_addr.relay_urls().next().map(|url| url.to_string());
+    PeerAddr {
+        endpoint_pubkey: *endpoint.id().as_bytes(),
+        direct_addrs,
+        relay_url,
     }
 }

@@ -422,15 +422,16 @@ fn ed25519() -> SignatureKeyPair {
     SignatureKeyPair::new(SignatureScheme::ED25519).expect("generate ed25519 signer")
 }
 
-/// SECURITY (#1): an honest member's identity is its signer's public key, so the
-/// leaf-identity binding (credential == signature_key) holds and the add/join gates
-/// accept the leaf. (An arbitrary identity would now be correctly rejected.)
-fn identity_of(signer: &SignatureKeyPair) -> IdentityId {
-    IdentityId(
-        signer
-            .public()
-            .try_into()
-            .expect("ed25519 public key is 32 bytes"),
+/// Certify `signer` as the one device of a fresh account and return the
+/// account id with the device credential its MLS leaf carries.
+fn device_of(signer: &SignatureKeyPair) -> (IdentityId, harmony_account::DeviceCredential) {
+    let root = ed25519_dalek::SigningKey::generate(&mut rand_core::OsRng);
+    let log = harmony_account::AccountLog::create(&root, [0u8; 32]).expect("account");
+    let key: [u8; 32] = signer.public().try_into().expect("32-byte key");
+    let cert = harmony_account::DeviceCert::issue(&log, &root, key, 0, "test").expect("cert");
+    (
+        log.identity(),
+        harmony_account::DeviceCredential { log, cert },
     )
 }
 
@@ -441,13 +442,13 @@ fn two_member_group() -> (ChannelGroup, ChannelGroup, SignatureKeyPair, Identity
     let ch = channel();
     let a_signer = ed25519();
     let b_signer = ed25519();
-    let a_id = identity_of(&a_signer);
-    let b_id = identity_of(&b_signer);
+    let (a_id, a_cred) = device_of(&a_signer);
+    let (_b_id, b_cred) = device_of(&b_signer);
 
-    let mut group_a = ChannelGroup::create(&ch, &a_signer, &a_id).expect("create");
+    let mut group_a = ChannelGroup::create(&ch, &a_signer, &a_cred).expect("create");
     let pending_b = PendingMember::new(&ch);
     let kp_b = pending_b
-        .publish_key_package(&b_signer, &b_id)
+        .publish_key_package(&b_signer, &b_cred)
         .expect("publish key package");
     let (_commit, welcome) = group_a.add_member(&a_signer, &kp_b).expect("add b");
     group_a.merge_pending().expect("a merges the add");

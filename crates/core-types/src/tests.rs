@@ -22,6 +22,7 @@ fn channel_name_validation() {
 fn record() -> ProfileRecord {
     ProfileRecord {
         identity: IdentityId([0u8; 32]),
+        device_key: [5u8; 32],
         version: 1,
         display_name: "a".to_string(),
         color: "#000000".to_string(),
@@ -57,8 +58,9 @@ fn profile_record_postcard_round_trips() {
 fn signing_input_is_a_stable_golden() {
     let rec = record();
     let mut expected = Vec::new();
-    expected.extend_from_slice(b"harmony-profile-record:v1");
+    expected.extend_from_slice(b"harmony-profile-record:v2");
     expected.extend_from_slice(&[0u8; 32]); // identity
+    expected.extend_from_slice(&[5u8; 32]); // device_key
     expected.extend_from_slice(&1u64.to_le_bytes()); // version
     expected.extend_from_slice(&1u64.to_le_bytes()); // display_name len
     expected.push(b'a');
@@ -70,7 +72,7 @@ fn signing_input_is_a_stable_golden() {
     assert_eq!(rec.signing_bytes(), expected);
 }
 
-/// A `None` avatar appends nothing (so pre-avatar signatures stay valid); a
+/// A `None` avatar appends nothing; a
 /// `Some` avatar appends a marker + its fixed-width fields, and the two differ.
 #[test]
 fn avatar_extends_signing_input_only_when_present() {
@@ -98,12 +100,12 @@ fn avatar_extends_signing_input_only_when_present() {
 /// load-bearing prefixes; the full argument is on `ProfileRecord::signing_bytes`.
 #[test]
 fn profile_signing_domain_separation() {
-    const PROFILE_DOMAIN: &[u8] = b"harmony-profile-record:v1";
+    const PROFILE_DOMAIN: &[u8] = b"harmony-profile-record:v2";
     // openmls 0.8.1 LABEL_PREFIX (RFC 9420 §5.1.2: SignContent label = "MLS 1.0 " + Label).
     const MLS_LABEL_PREFIX: &[u8] = b"MLS 1.0 ";
     // Mirrors harmony_attestation::ATTEST_DOMAIN (hard-coded to keep core-types dep-free;
     // if either domain string ever changes, revisit this guard + the signing_bytes proof).
-    const ATTEST_DOMAIN: &[u8] = b"harmony-endpoint-attestation-v1";
+    const ATTEST_DOMAIN: &[u8] = b"harmony-endpoint-attestation-v2";
 
     let bytes = record().signing_bytes();
 

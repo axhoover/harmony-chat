@@ -8,6 +8,7 @@ publish.workspace = true
 
 [dependencies]
 harmony-core-types.workspace = true
+harmony-account.workspace = true
 # The keystore is the real `AttestationSigner`: it signs the domain-tagged
 # attestation message with the long-term key. This is the ONLY new signing
 # surface added — it can sign nothing but a domain-tagged attestation.
@@ -26,6 +27,7 @@ sha2 = "0.10.9"
 zeroize = { version = "1.9.0", features = ["derive"] }
 
 directories = "6.0.0"                                                # default app-data keystore path
+bip39 = { version = "=2.2.2", default-features = false, features = ["std", "zeroize"] }
 
 # TODO(integration): the real passkey factor needs a WebAuthn PRF / CTAP2
 # `hmac-secret` evaluator wired behind the `PrfEvaluator` trait (see src/prf.rs).

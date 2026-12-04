@@ -208,6 +208,63 @@ select:focus {
   text-decoration: underline;
 }
 
+/* Identity v2 onboarding: mode links, stay-signed-in, recovery phrase, link number. */
+.gate-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--text-muted);
+}
+
+.gate-check input {
+  width: auto;
+}
+
+.gate-links {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 4px 14px;
+  font-size: 13px;
+}
+
+.btn-link {
+  color: var(--accent);
+  text-decoration: underline;
+  padding: 0;
+}
+
+.recovery-phrase {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 14px;
+  line-height: 1.7;
+  word-spacing: 4px;
+  user-select: text;
+}
+
+.recovery-input {
+  width: 100%;
+  min-height: 84px;
+  resize: vertical;
+}
+
+.link-confirm {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 8px;
+}
+
+.link-number {
+  font-size: 32px;
+  font-weight: 700;
+  letter-spacing: 6px;
+  text-align: center;
+}
+
 /* Bottom-left escape hatch on the unlock gate: wipe all local data. Deliberately
    subtle (it is destructive), turning danger-coloured on hover. */
 .gate-reset {
