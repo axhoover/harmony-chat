@@ -20,7 +20,7 @@ Measured at `main` = `8f0cc60`:
 | Hot spot | Size | Symptom |
 |---|---|---|
 | `engine/src/engine.rs` | 4 858 lines, one `impl Engine` | Membership, sync, chat, presence, profiles, files, calls and the wire codec share one file and one struct. Every feature thread edits it, so parallel work conflicts. |
-| `runner/src/loop_state.rs` | 4 393 lines | One `LoopState` with ~90 methods; `Command` has one variant per feature verb. |
+| `runner/src/loop_state.rs` (before D2) | 4 393 lines | One `LoopState` with ~90 methods; `Command` has one variant per feature verb. |
 | `app/src/main.rs` | 7 161 lines | Holds protocol-adjacent folds (`fold_reactions`, `build_feed`, custom-emoji fold, unread) next to view code. |
 
 **Cost of one new feature.** Adding a logged feature (for example a reaction) touches six
@@ -348,6 +348,13 @@ and invariants do not change.
 `BlobFetch`, `BlobServe`, `Media`. A new feature that needs a carrier adds an `Effect`
 variant only if it needs a new carrier, which is rare.
 
+*As built (D2):* the variants are `Broadcast`, `KeyExchange`, `Profile`, `File` and
+`Media`. They name the feature rather than the bare carrier (`BlobFetch` / `Direct`)
+because the runner must know where a fetched blob's bytes go back to (avatar vs file vs
+record). The inner `ProfileEffect` / `FileEffect` enums keep that, and the runner
+dispatches the list in order with one `match`. Tests read typed views
+(`step.outbound()`, `step.key_exchange()`, ...).
+
 ### 7.3 Runner services and event streams
 
 `LoopState` is split into services, each a struct with its own state and an
@@ -363,6 +370,20 @@ The single `mpsc<EngineEvent>` to the app splits in two:
   sync state, errors.
 * **Media stream** (lossy, newest-wins per sender): `ScreenFrame`, `SpeakingChanged`,
   `PeerRtt`. A slow GUI then drops stale video segments instead of delaying chat.
+
+*As built (D2):* the state stream is an UNBOUNDED mpsc rather than a bounded one, because a
+bounded lossless channel would either block the protocol loop on a slow GUI or drop
+events again; state events are small and the app always drains them. The media stream
+(`harmony_runner::MediaEvents`) keeps the newest `SpeakingChanged` / `PeerRtt` per
+`(channel, identity)`, holds at most 120 screen segments / 32 MiB, and on overflow cuts
+the oldest sender back to its newest queued keyframe (or drops it and skips its P-frames
+until the next keyframe), so the app never gets a P-frame whose reference it lost. Raw
+voice `MediaFrame` / `MediaLoss` (already played by the runner) keep the newest 64. The app
+pump `select!`s over both, preferring the state stream. The services are one module per
+service under `runner/src/loop_state/`, each with its own state struct (`MembershipState`,
+`SyncState`, `SignalState`, `CallState`, `ScreenState`); `on_command` / `on_tick` stay in
+the loop and route to them. Grouping `Command` the same way was not done: it would rename
+every command for no behaviour change.
 
 ---
 
@@ -419,7 +440,8 @@ app-polish and identity v2 (#21) PRs so that no two threads rewrite the same fil
 | B2 | **Per-key MLS storage** (§6): OpenMLS `StorageProvider` over redb, dirty-entry writes in the batch; one redb transaction per `WriteBatch`; `blob_refs` index. Coordinated with the post-quantum thread (`crypto`). | storage break |
 | C | **Signal lane.** `k_sig` derivation, sealed frames on `TAG_SIGNAL`, all five beats (presence, version, status, screen share, typing) on the lane with their own kind registry; the beat envelope kinds deleted. Merging the beats into one `MemberState` moved to D, where the runner's beat scheduling becomes a service. `PROTOCOL_VERSION` 11. | wire break |
 | D1 | **Ops + model.** One `Post` kind for text/file/mention/reply; `content_kinds` renumbered to the §3.1 registry; a generic `send_op` replacing every `send_*`; the per-kind `Content::validate` table (engine on send, model on receive); store `id` and `targets` indexes with order-independent delete erasure; the new `harmony-model` crate with the reaction, revision, custom-emoji, call and unread folds moved out of `app`, checked by a permutation test. `PROTOCOL_VERSION` 12, store schema 2. | wire + storage break |
-| D2 | **Effects + runner services.** `Effect` lanes (§7.2); runner services and split state/media event streams (§7.3); the beats merged into one `MemberState`; the incremental `Model` with `Delta`s and lazy windows (§4). | event/API change |
+| D2 | **Effects + runner services.** `EngineStep { events, effects }` with one ordered `Effect` list (§7.2); the runner loop split into service modules, each owning its state; the app event stream split into a lossless state stream and a lossy media stream (§7.3). | runner/app API change |
+| D3 | **Incremental model.** The incremental `Model` with `Delta`s and lazy windows (§4), fed by the state stream; the beats merged into one `MemberState`. | event/API change (+ wire for `MemberState`) |
 | E | **Spaces** (§8). | wire + storage break |
 
 After E, the planned features land as op kinds: pins, threads, channel categories,

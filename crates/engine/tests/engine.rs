@@ -18,7 +18,7 @@ use harmony_core_types::{
     MAX_MESSAGE_CONTENT_BYTES, STATUS_CUSTOM_MAX_SCALARS,
 };
 use harmony_engine::{
-    CommitIntent, Engine, EngineConfig, EngineError, EngineEvent, EngineStep, FileEffect,
+    CommitIntent, Effect, Engine, EngineConfig, EngineError, EngineEvent, EngineStep, FileEffect,
     KeyExchange, Outbound, PeerHint, ProfileEffect, RelayInstance, PROTOCOL_VERSION,
 };
 use harmony_identity::Keystore;
@@ -79,7 +79,7 @@ fn channel() -> ChannelId {
 /// the resulting effects. `from` is the (untrusted) transport-neighbour hint.
 fn deliver_all(step: &EngineStep, to: &mut Node, from: &IdentityId, now_ms: u64) -> EngineStep {
     let mut acc = EngineStep::default();
-    for out in &step.outbound {
+    for out in step.outbound() {
         let produced = to
             .engine
             .handle_inbound(&out.channel, from, &out.frame, now_ms)
@@ -90,15 +90,11 @@ fn deliver_all(step: &EngineStep, to: &mut Node, from: &IdentityId, now_ms: u64)
 }
 
 fn absorb(acc: &mut EngineStep, step: EngineStep) {
-    acc.events.extend(step.events);
-    acc.outbound.extend(step.outbound);
-    acc.key_exchange.extend(step.key_exchange);
-    acc.profile_io.extend(step.profile_io);
-    acc.file_io.extend(step.file_io);
+    acc.append(step);
 }
 
 fn first_key_package(step: &EngineStep) -> Vec<u8> {
-    step.key_exchange
+    step.key_exchange()
         .iter()
         .find_map(|k| match k {
             KeyExchange::KeyPackage { bytes, .. } => Some(bytes.clone()),
@@ -108,7 +104,7 @@ fn first_key_package(step: &EngineStep) -> Vec<u8> {
 }
 
 fn first_welcome(step: &EngineStep) -> Vec<u8> {
-    step.key_exchange
+    step.key_exchange()
         .iter()
         .find_map(|k| match k {
             KeyExchange::Welcome { bytes, .. } => Some(bytes.clone()),
@@ -175,7 +171,7 @@ fn is_dropped(e: &EngineEvent) -> bool {
 /// `deliver_all` harness can shuttle it into a peer.
 fn one(out: Outbound) -> EngineStep {
     EngineStep {
-        outbound: vec![out],
+        effects: vec![Effect::Broadcast(out)],
         ..EngineStep::default()
     }
 }
@@ -798,7 +794,7 @@ fn screen_share_start_and_stop_reach_the_viewer() {
         .engine
         .send_screen_share(&ch, true, 5_000)
         .expect("send start");
-    assert_eq!(start.outbound.len(), 1, "one live frame");
+    assert_eq!(start.outbound().len(), 1, "one live frame");
     assert_eq!(
         screen_share_changes(&start),
         vec![(a.id.clone(), true)],
@@ -872,7 +868,7 @@ fn screen_share_on_an_unknown_channel_is_a_no_op() {
         .engine
         .send_screen_share(&ChannelId("nowhere".to_string()), false, 1_000)
         .expect("no error");
-    assert!(step.outbound.is_empty() && step.events.is_empty());
+    assert!(step.outbound().is_empty() && step.events.is_empty());
 }
 
 /// Counts the `StatusChanged` events in `step`.
@@ -984,7 +980,7 @@ fn send_status_rejects_over_cap_custom() {
         .send_status(&ch, PresenceState::Away, "brb", 5_000)
         .expect("in-cap status accepted");
     assert!(
-        !step.outbound.is_empty(),
+        !step.outbound().is_empty(),
         "an accepted status emits a live beat"
     );
 }
@@ -1506,8 +1502,8 @@ fn send_tags_origin_and_delete_message_removes_it() {
         .engine
         .send_op(&ch, Content::Post(Post::text("to-be-deleted")), None, 1_000)
         .expect("send");
-    assert_eq!(step.outbound.len(), 1, "exactly one broadcast frame");
-    let id = step.outbound[0]
+    assert_eq!(step.outbound().len(), 1, "exactly one broadcast frame");
+    let id = step.outbound()[0]
         .origin
         .clone()
         .expect("a chat send tags its frame with the message id");
@@ -1838,7 +1834,7 @@ fn past_epoch_commit_is_ignored_without_catch_up() {
         "a past-epoch commit must NOT be flagged behind"
     );
     assert!(
-        stale.outbound.is_empty(),
+        stale.outbound().is_empty(),
         "a stale commit must trigger NO catch-up request (no loop)"
     );
     assert_eq!(
@@ -2194,7 +2190,7 @@ fn pulled_record(node: &Node, name: &str, version: u64, avatar: Option<AvatarRef
 }
 
 fn fetch_avatar_effect(step: &EngineStep) -> Option<AvatarRef> {
-    step.profile_io.iter().find_map(|e| match e {
+    step.profile_io().iter().find_map(|e| match e {
         ProfileEffect::FetchAvatar { avatar, .. } => Some(*avatar),
         _ => None,
     })
@@ -2391,7 +2387,7 @@ fn refresh_profile_emits_request_effect() {
     let peer = PeerHint(vec![1, 2, 3]);
     let step = bob.engine.refresh_profile(&alice.id, peer.clone());
     assert!(
-        step.profile_io.iter().any(|e| matches!(
+        step.profile_io().iter().any(|e| matches!(
             e,
             ProfileEffect::RequestProfileRecord { identity, peer: p }
                 if identity == &alice.id && p == &peer
@@ -2493,7 +2489,7 @@ fn presence_beat_marks_online_then_goodbye_offline() {
     // B beats online; A learns B is online.
     let beat = b.engine.send_presence(&ch, true, 5_000).expect("beat");
     // A heartbeat is a live broadcast with no user-visible origin to track.
-    assert!(beat.outbound.iter().all(|o| o.origin.is_none()));
+    assert!(beat.outbound().iter().all(|o| o.origin.is_none()));
     let at_a = deliver_all(&beat, &mut a, &b.id, 5_000);
     assert_eq!(presence_changes(&at_a), vec![(b.id.clone(), true)]);
     assert_eq!(presence_of(&a, &ch, &b.id), Some(true));
@@ -2789,7 +2785,7 @@ fn send_during_pending_add_flushes_at_new_epoch() {
         )
         .expect("send");
     assert!(
-        queued.outbound.is_empty(),
+        queued.outbound().is_empty(),
         "a send during a pending commit must not go out at the soon-dead epoch"
     );
     // It is still local-echoed immediately (shown + logged).
@@ -2799,7 +2795,7 @@ fn send_during_pending_add_flushes_at_new_epoch() {
     let fin = a.engine.tick(1_000 + 5_000).expect("tick finalize");
     assert_eq!(a.engine.epoch(&ch), Some(1));
     assert!(
-        fin.outbound.iter().any(|o| o.origin.is_some()),
+        fin.outbound().iter().any(|o| o.origin.is_some()),
         "the queued send must flush as a tagged outbound at the new epoch"
     );
 
@@ -2843,7 +2839,7 @@ fn resend_re_encrypts_at_the_current_epoch() {
 
     // Resend with no commit pending: re-encrypts at epoch 2.
     let re = a.engine.resend(&ch, &id, 12_000).expect("resend");
-    assert!(re.outbound.iter().any(|o| o.origin == Some(id.clone())));
+    assert!(re.outbound().iter().any(|o| o.origin == Some(id.clone())));
 
     // B (at epoch 2) decrypts the re-encrypted frame. Stale epoch-1 bytes would not.
     let got = deliver_all(&re, &mut b, &a.id, 12_000);
@@ -2867,7 +2863,7 @@ fn delete_while_queued_is_not_flushed() {
         .send_op(&ch, Content::Post(Post::text("oops")), None, 2_000)
         .expect("send");
     let id = first_received_id(&queued);
-    assert!(queued.outbound.is_empty());
+    assert!(queued.outbound().is_empty());
 
     // Discard it while still queued.
     let del = a.engine.delete_message(&ch, &id).expect("delete");
@@ -2879,7 +2875,7 @@ fn delete_while_queued_is_not_flushed() {
     // Finalizing the add must NOT resurrect the deleted message.
     let fin = a.engine.tick(1_000 + 5_000).expect("tick finalize");
     assert!(
-        fin.outbound.iter().all(|o| o.origin.is_none()),
+        fin.outbound().iter().all(|o| o.origin.is_none()),
         "a deleted queued send must not flush"
     );
     assert!(a.engine.history(&ch).expect("history").is_empty());
@@ -2931,7 +2927,7 @@ fn send_while_behind_defers_then_flushes_on_catch_up() {
         .send_op(&ch, Content::Post(Post::text("while behind")), None, 10_100)
         .expect("send while behind");
     assert!(
-        queued.outbound.is_empty(),
+        queued.outbound().is_empty(),
         "a send while behind must not go out at the soon-superseded epoch"
     );
     assert_eq!(received(&queued), Some((&b.id, "while behind")));
@@ -2949,7 +2945,7 @@ fn send_while_behind_defers_then_flushes_on_catch_up() {
         "B caught up across the missed commit"
     );
     assert!(
-        applied.outbound.iter().any(|o| o.origin.is_some()),
+        applied.outbound().iter().any(|o| o.origin.is_some()),
         "the queued send must flush as a tagged outbound at the converged epoch"
     );
 
@@ -3031,7 +3027,7 @@ fn steady_state_send_is_immediate_and_not_syncing() {
         .send_op(&ch, Content::Post(Post::text("hello")), None, 5_000)
         .expect("send");
     assert!(
-        sent.outbound.iter().any(|o| o.origin.is_some()),
+        sent.outbound().iter().any(|o| o.origin.is_some()),
         "a steady-state send must go out immediately, not be deferred"
     );
     assert!(
@@ -3092,7 +3088,7 @@ fn send_file_delivers_metadata_only() {
         .expect("send file");
     // Local echo is a File message; it goes out as a normal tagged outbound.
     assert!(received_file(&sent, &hash));
-    assert!(sent.outbound.iter().any(|o| o.origin.is_some()));
+    assert!(sent.outbound().iter().any(|o| o.origin.is_some()));
 
     // B receives the file METADATA and logs it.
     let got = deliver_all(&sent, &mut b, &a.id, 5_000);
@@ -3204,7 +3200,7 @@ fn file_fetch_lifecycle() {
         .fetch_file_if_missing(&ch, &msg, hint.clone())
         .expect("fetch-if-missing");
     assert!(s1
-        .file_io
+        .file_io()
         .iter()
         .any(|e| matches!(e, FileEffect::FetchFile { file, .. } if file.hash == hash)));
 
@@ -3219,7 +3215,7 @@ fn file_fetch_lifecycle() {
         hint.clone(),
     );
     assert!(by_ref
-        .file_io
+        .file_io()
         .iter()
         .any(|e| matches!(e, FileEffect::FetchFile { file, .. } if file.hash == hash)));
     // An unknown id is a no-op.
@@ -3227,7 +3223,7 @@ fn file_fetch_lifecycle() {
         .engine
         .fetch_file_if_missing(&ch, &MessageId([0xee; 32]), hint.clone())
         .expect("unknown id");
-    assert!(none.file_io.is_empty());
+    assert!(none.file_io().is_empty());
 
     // The bytes arrive and verify -> FileAvailable.
     let s2 = b.engine.on_file_fetched(hash);
@@ -3241,7 +3237,7 @@ fn file_fetch_lifecycle() {
         .engine
         .fetch_file_if_missing(&ch, &msg, hint)
         .expect("fetch-if-missing again");
-    assert!(s3.file_io.is_empty());
+    assert!(s3.file_io().is_empty());
     assert!(b
         .engine
         .fetch_file_ref_if_missing(
@@ -3253,7 +3249,7 @@ fn file_fetch_lifecycle() {
             },
             PeerHint(vec![1]),
         )
-        .file_io
+        .file_io()
         .is_empty());
 
     // The sender already holds its own file: it never emits a fetch for it.
@@ -3262,7 +3258,7 @@ fn file_fetch_lifecycle() {
         .engine
         .fetch_file_if_missing(&ch, &a_msg, PeerHint(vec![9]))
         .expect("sender fetch-if-missing");
-    assert!(sa.file_io.is_empty());
+    assert!(sa.file_io().is_empty());
 }
 
 /// A failed fetch surfaces a soft `FileUnavailable` (carrying the hash) so the UI
@@ -3661,7 +3657,7 @@ fn wrong_group_frame_does_not_poison_behind_or_trigger_catch_up() {
         "a wrong-group frame must NOT flag behind"
     );
     assert!(
-        out.outbound.is_empty(),
+        out.outbound().is_empty(),
         "a wrong-group frame triggers NO outbound (no catch-up request)"
     );
     assert!(
@@ -3675,7 +3671,7 @@ fn wrong_group_frame_does_not_poison_behind_or_trigger_catch_up() {
         .send_op(&ch, Content::Post(Post::text("still sends")), None, 7_000)
         .expect("send");
     assert!(
-        !sent.outbound.is_empty(),
+        !sent.outbound().is_empty(),
         "the send goes out live, proving it was not stalled by the injected frame"
     );
 }
@@ -3715,7 +3711,7 @@ fn crafted_high_epoch_never_stalls_sends_even_with_interleaved_commits() {
         .send_op(&ch, Content::Post(Post::text("still sends")), None, 7_000)
         .expect("send");
     assert!(
-        !sent.outbound.is_empty(),
+        !sent.outbound().is_empty(),
         "the send goes out live — NOT deferred by the forged epoch"
     );
 
@@ -3741,7 +3737,7 @@ fn crafted_high_epoch_never_stalls_sends_even_with_interleaved_commits() {
         .send_op(&ch, Content::Post(Post::text("after commit")), None, 15_000)
         .expect("send");
     assert!(
-        !sent2.outbound.is_empty(),
+        !sent2.outbound().is_empty(),
         "the send STILL goes out live — the forged epoch never stalled B"
     );
 }
@@ -3778,7 +3774,7 @@ fn deferred_send_is_never_flushed_at_a_stale_epoch_by_a_tick() {
         )
         .expect("send while behind");
     assert!(
-        queued.outbound.is_empty(),
+        queued.outbound().is_empty(),
         "a send while behind is deferred (no wire frame)"
     );
     assert!(
@@ -3797,7 +3793,7 @@ fn deferred_send_is_never_flushed_at_a_stale_epoch_by_a_tick() {
         .tick(10_100 + 10 * 60_000)
         .expect("a far-future tick");
     assert!(
-        ticked.outbound.is_empty(),
+        ticked.outbound().is_empty(),
         "a tick must NOT flush a deferred send at a stale epoch (no silent data loss)"
     );
     assert!(
@@ -3814,7 +3810,7 @@ fn deferred_send_is_never_flushed_at_a_stale_epoch_by_a_tick() {
     assert_eq!(b.engine.epoch(&ch), Some(2), "B caught up");
     assert!(!b.engine.is_syncing(&ch), "no longer behind");
     assert!(
-        !applied.outbound.is_empty(),
+        !applied.outbound().is_empty(),
         "the deferred send flushed at the converged epoch on commit apply"
     );
     let at_a = deliver_all(&applied, &mut a, &b.id, 11_600);
@@ -3840,7 +3836,7 @@ fn genuine_behind_defers_then_flushes_on_catch_up_commit() {
         .engine
         .send_op(&ch, Content::Post(Post::text("deferred")), None, 10_100)
         .expect("send while behind");
-    assert!(queued.outbound.is_empty(), "deferred while behind");
+    assert!(queued.outbound().is_empty(), "deferred while behind");
 
     // B pulls catch-up; applying the missed commit advances B to epoch 2 AND flushes.
     a.engine.tick(11_000).expect("a prune");
@@ -3850,7 +3846,7 @@ fn genuine_behind_defers_then_flushes_on_catch_up_commit() {
     assert_eq!(b.engine.epoch(&ch), Some(2), "B caught up");
     assert!(!b.engine.is_syncing(&ch), "no longer behind");
     assert!(
-        !applied.outbound.is_empty(),
+        !applied.outbound().is_empty(),
         "the deferred send flushed on commit apply"
     );
 
@@ -3892,7 +3888,7 @@ fn spoofed_commit_in_catch_up_batch_is_dropped_and_batch_continues() {
             5_000,
         )
         .expect("honest send");
-    let honest_mls = match decode_frame(&honest.outbound[0].frame).expect("decode honest") {
+    let honest_mls = match decode_frame(&honest.outbound()[0].frame).expect("decode honest") {
         InboundFrame::Live(mls) => mls,
         other => panic!("expected a live frame, got {other:?}"),
     };
@@ -4070,7 +4066,7 @@ fn inbound_status_with_invalid_custom_is_dropped() {
 /// or app frame), for tests that re-frame or hash a commit directly.
 fn first_live_mls(step: &EngineStep) -> Vec<u8> {
     use harmony_relay::{decode_frame, InboundFrame};
-    let frame = &step.outbound.first().expect("an outbound frame").frame;
+    let frame = &step.outbound().first().expect("an outbound frame").frame;
     match decode_frame(frame).expect("decode frame") {
         InboundFrame::Live(mls) => mls,
         other => panic!("expected a live frame, got {other:?}"),
@@ -4597,7 +4593,7 @@ fn passive_peer_defers_send_while_settle_buffer_open() {
         )
         .expect("send mid-settle");
     assert!(
-        queued.outbound.is_empty(),
+        queued.outbound().is_empty(),
         "a send while the settle buffer is open is deferred (no wire frame at E)"
     );
     assert!(
@@ -4614,7 +4610,7 @@ fn passive_peer_defers_send_while_settle_buffer_open() {
     assert_eq!(b.engine.epoch(&ch), Some(2), "B advanced to E+1 at settle");
     assert!(!b.engine.is_syncing(&ch), "no longer syncing after resolve");
     assert!(
-        !resolved.outbound.is_empty(),
+        !resolved.outbound().is_empty(),
         "the deferred send flushed at the converged epoch on resolve"
     );
 
@@ -4687,7 +4683,7 @@ fn direct_catch_up(
     now_ms: u64,
 ) -> (EngineStep, usize) {
     let request = requester.engine.request_catch_up(ch).expect("request");
-    let mut frame = request.outbound[0].frame.clone();
+    let mut frame = request.outbound()[0].frame.clone();
     let mut acc = EngineStep::default();
     let mut batches = 0;
     while let Some(batch) = responder
@@ -4761,7 +4757,7 @@ fn catch_up_from_a_restarted_member_misses_nothing() {
     let request = c.engine.request_catch_up(&ch).expect("request");
     assert!(b
         .engine
-        .answer_catch_up(&ch, &request.outbound[0].frame)
+        .answer_catch_up(&ch, &request.outbound()[0].frame)
         .expect("answer")
         .is_none());
 }
@@ -4793,7 +4789,7 @@ fn direct_catch_up_is_byte_bounded_and_completes_through_follow_ups() {
     }
 
     let request = c.engine.request_catch_up(&ch).expect("request");
-    let mut frame = request.outbound[0].frame.clone();
+    let mut frame = request.outbound()[0].frame.clone();
     let mut got = EngineStep::default();
     let mut batches = 0;
     while let Some(batch) = b.engine.answer_catch_up(&ch, &frame).expect("answer") {
@@ -4870,7 +4866,7 @@ fn gossip_catch_up_fits_max_size_frames_and_completes_through_follow_ups() {
             })
         };
         expected.extend(texts(&sent));
-        total_bytes += sent.outbound.iter().map(|o| o.frame.len()).sum::<usize>();
+        total_bytes += sent.outbound().iter().map(|o| o.frame.len()).sum::<usize>();
         deliver_all(&sent, &mut b, &a.id, now);
     }
     assert_eq!(expected.len() as u64, count);
@@ -4880,10 +4876,10 @@ fn gossip_catch_up_fits_max_size_frames_and_completes_through_follow_ups() {
     let mut batches = 0;
     loop {
         let served = deliver_all(&to_b, &mut b, &c.id, 9_000);
-        let Some(out) = served.outbound.first() else {
+        let Some(out) = served.outbound().into_iter().next() else {
             break;
         };
-        assert_eq!(served.outbound.len(), 1);
+        assert_eq!(served.outbound().len(), 1);
         assert!(
             out.frame.len() <= harmony_engine::CATCH_UP_GOSSIP_BUDGET,
             "a {}-byte batch would not cross gossip",
@@ -4898,7 +4894,8 @@ fn gossip_catch_up_fits_max_size_frames_and_completes_through_follow_ups() {
         }
         batches += 1;
         assert!(batches < 100, "catch-up must terminate");
-        let replayed = deliver_all(&served, &mut c, &b.id, 9_000);
+        let mut replayed = deliver_all(&served, &mut c, &b.id, 9_000);
+        let follow_up = replayed.take_outbound();
         absorb(
             &mut got,
             EngineStep {
@@ -4908,10 +4905,10 @@ fn gossip_catch_up_fits_max_size_frames_and_completes_through_follow_ups() {
         );
         // The only frame C emits is its follow-up request.
         to_b = EngineStep {
-            outbound: replayed.outbound,
+            effects: follow_up.into_iter().map(Effect::Broadcast).collect(),
             ..EngineStep::default()
         };
-        if to_b.outbound.is_empty() {
+        if to_b.outbound().is_empty() {
             break;
         }
     }
@@ -4940,7 +4937,7 @@ fn catch_up_messages_are_bound_to_their_carrier_channel() {
     deliver_all(&sent, &mut b, &a.id, 5_000);
 
     let request = c.engine.request_catch_up(&ch).expect("request");
-    let frame = &request.outbound[0].frame;
+    let frame = &request.outbound()[0].frame;
     assert!(matches!(
         b.engine.handle_inbound(&other, &c.id, frame, 6_000),
         Err(EngineError::CatchUpChannelMismatch { .. })
@@ -4995,7 +4992,7 @@ fn restart_mid_commit_resumes_the_staged_commit() {
     // First tick: re-broadcast, settle window restarted (a tick far past the ORIGINAL
     // issue time must not finalize it — we could not hear competitors while down).
     let rearmed = b.engine.tick(60_000).expect("first tick");
-    assert_eq!(rearmed.outbound.len(), 1, "the commit is re-broadcast");
+    assert_eq!(rearmed.outbound().len(), 1, "the commit is re-broadcast");
     assert!(
         b.engine.has_pending_commit(&ch),
         "not finalized on the re-arm tick"
@@ -5079,7 +5076,7 @@ fn restart_mid_add_keeps_the_welcome_route() {
     a.engine.tick(50_000).expect("re-arm");
     let finalized = a.engine.tick(51_000).expect("finalize");
     let (welcome, got_route) = finalized
-        .key_exchange
+        .key_exchange()
         .iter()
         .find_map(|k| match k {
             KeyExchange::Welcome { bytes, route, .. } => Some((bytes.clone(), route.clone())),
@@ -5500,8 +5497,8 @@ fn signals_are_delivered_and_a_removed_member_cannot_send_them() {
     found_and_add(&mut a, &mut b, &ch, 1_000);
 
     let beat = b.engine.send_presence(&ch, true, 5_000).expect("presence");
-    assert_eq!(beat.outbound.len(), 1);
-    assert_eq!(beat.outbound[0].frame[0], harmony_relay::TAG_SIGNAL);
+    assert_eq!(beat.outbound().len(), 1);
+    assert_eq!(beat.outbound()[0].frame[0], harmony_relay::TAG_SIGNAL);
     let got = deliver_all(&beat, &mut a, &b.id, 5_000);
     assert!(got.events.iter().any(|e| matches!(
         e,

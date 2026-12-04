@@ -52,7 +52,7 @@ impl<S: EngineStore> Engine<S> {
         self.channels
             .insert(channel.clone(), ChannelEntry::Joining(Box::new(pending)));
         let mut step = EngineStep::default();
-        step.key_exchange.push(KeyExchange::KeyPackage {
+        step.push(KeyExchange::KeyPackage {
             channel: channel.clone(),
             bytes: kp,
         });

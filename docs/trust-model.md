@@ -168,7 +168,7 @@ regardless of who sent the batch (`crates/relay/src/store_forward.rs`).
    from C (C restarted, counter at 300), B requests `since = 5000` and C returns nothing. B
    silently misses C's frames.
 2. *Attack.* A `CatchUpBatch` is plaintext and unauthenticated, and the runner applies one
-   even if it never asked (`crates/runner/src/loop_state.rs`, `on_direct`). Anyone who knows
+   even if it never asked (`crates/runner/src/loop_state/mod.rs`, `on_direct`). Anyone who knows
    the channel name and a member's address (for example from any invite link) can send
    `CatchUpBatch { seq: u64::MAX }`. The member's mark becomes `u64::MAX`, is persisted, and
    every later catch-up request returns nothing. Live delivery still works; offline recovery
@@ -187,7 +187,7 @@ inject content; the damage is all to the cursor.
 ### F2. Automatic admission (Medium, new as stated)
 
 `on_key_package` adds any valid KeyPackage for a channel the receiving peer is in
-(`crates/runner/src/loop_state.rs`). An invite link holds only the channel name and the
+(`crates/runner/src/loop_state/membership.rs`). An invite link holds only the channel name and the
 inviter's address (`crates/app/src/invite.rs`), and the channel name is the MLS `GroupId`
 and determines the gossip topic. So:
 

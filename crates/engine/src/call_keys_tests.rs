@@ -65,7 +65,7 @@ fn config() -> EngineConfig {
 }
 
 fn first_key_package(step: &EngineStep) -> Vec<u8> {
-    step.key_exchange
+    step.key_exchange()
         .iter()
         .find_map(|k| match k {
             KeyExchange::KeyPackage { bytes, .. } => Some(bytes.clone()),
@@ -75,7 +75,7 @@ fn first_key_package(step: &EngineStep) -> Vec<u8> {
 }
 
 fn first_welcome(step: &EngineStep) -> Vec<u8> {
-    step.key_exchange
+    step.key_exchange()
         .iter()
         .find_map(|k| match k {
             KeyExchange::Welcome { bytes, .. } => Some(bytes.clone()),
@@ -86,7 +86,7 @@ fn first_welcome(step: &EngineStep) -> Vec<u8> {
 
 /// Route every [`crate::Outbound`] in `step` into `to`'s `handle_inbound`.
 fn deliver_all(step: &EngineStep, to: &mut Node, from: &IdentityId, now_ms: u64) {
-    for out in &step.outbound {
+    for out in step.outbound() {
         to.engine
             .handle_inbound(&out.channel, from, &out.frame, now_ms)
             .expect("handle_inbound");

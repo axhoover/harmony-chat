@@ -62,7 +62,7 @@ fn node(name: &str) -> Node {
 }
 
 fn kp(step: &EngineStep) -> Vec<u8> {
-    step.key_exchange
+    step.key_exchange()
         .iter()
         .find_map(|k| match k {
             KeyExchange::KeyPackage { bytes, .. } => Some(bytes.clone()),
@@ -72,7 +72,7 @@ fn kp(step: &EngineStep) -> Vec<u8> {
 }
 
 fn welcome(step: &EngineStep) -> Vec<u8> {
-    step.key_exchange
+    step.key_exchange()
         .iter()
         .find_map(|k| match k {
             KeyExchange::Welcome { bytes, .. } => Some(bytes.clone()),
@@ -136,7 +136,7 @@ fn main() {
             .send_op(&ch, Content::Post(Post::text(text)), None, now)
             .unwrap();
         send.push(t.elapsed());
-        for out in &step.outbound {
+        for out in step.outbound() {
             let t = Instant::now();
             b.engine
                 .handle_inbound(&out.channel, &a.id, &out.frame, now)

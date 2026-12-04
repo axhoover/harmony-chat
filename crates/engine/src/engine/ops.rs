@@ -268,7 +268,7 @@ impl<S: EngineStore> Engine<S> {
         if let Some(message) = self.store.get(channel, message)? {
             for file in message.content.file_refs() {
                 let fetch = self.fetch_file_ref_if_missing(file.clone(), peer.clone());
-                step.file_io.extend(fetch.file_io);
+                step.append(fetch);
             }
         }
         Ok(step)
@@ -281,7 +281,7 @@ impl<S: EngineStore> Engine<S> {
     pub fn fetch_file_ref_if_missing(&self, file: FileRef, peer: PeerHint) -> EngineStep {
         let mut step = EngineStep::default();
         if !self.available_files.contains(&file.hash) {
-            step.file_io.push(FileEffect::FetchFile {
+            step.push(FileEffect::FetchFile {
                 provider: peer,
                 file,
             });

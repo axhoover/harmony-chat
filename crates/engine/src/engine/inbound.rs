@@ -45,8 +45,7 @@ impl<S: EngineStore> Engine<S> {
                     // to send (opted out, or the requester is current) sends nothing.
                     let budget = self.config.catch_up_gossip_budget;
                     if let Some(batch) = self.serve_catch_up(channel, &msg, budget)? {
-                        step.outbound
-                            .push(Outbound::broadcast(channel.clone(), batch));
+                        step.push(Outbound::broadcast(channel.clone(), batch));
                     }
                 }
                 RelayMsg::CatchUpBatch { .. } => {
@@ -84,7 +83,7 @@ impl<S: EngineStore> Engine<S> {
                 if let Some(p) = a.pending.as_mut().filter(|p| p.revived) {
                     p.revived = false;
                     p.issued_at_ms = now_ms;
-                    step.outbound.push(Outbound::broadcast(
+                    step.push(Outbound::broadcast(
                         channel.clone(),
                         frame_live(&p.commit_bytes),
                     ));
@@ -582,7 +581,7 @@ impl<S: EngineStore> Engine<S> {
                     channel: channel.clone(),
                 });
                 if let Some(bytes) = welcome {
-                    step.key_exchange.push(KeyExchange::Welcome {
+                    step.push(KeyExchange::Welcome {
                         channel: channel.clone(),
                         bytes,
                         route: welcome_route,

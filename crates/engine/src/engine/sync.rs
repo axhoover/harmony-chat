@@ -140,7 +140,7 @@ impl<S: EngineStore> Engine<S> {
         // next send would reuse an already-consumed generation (SecretReuseError on
         // every receiver). See `persist_group`.
         self.persist_group(channel)?;
-        step.outbound.push(Outbound {
+        step.push(Outbound {
             channel: channel.clone(),
             frame: frame_live(&mls),
             origin: Some(origin),
@@ -334,8 +334,7 @@ impl<S: EngineStore> Engine<S> {
         step: &mut EngineStep,
     ) -> Result<(), EngineError> {
         let req = self.relay.make_catch_up_request(channel);
-        step.outbound
-            .push(Outbound::broadcast(channel.clone(), frame_relay(&req)?));
+        step.push(Outbound::broadcast(channel.clone(), frame_relay(&req)?));
         Ok(())
     }
 }
