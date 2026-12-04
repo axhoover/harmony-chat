@@ -20,8 +20,7 @@ impl<S: EngineStore> Engine<S> {
     }
 
     /// Test-only: the content-addressed [`MessageId`] the engine derives for a
-    /// message, so a test can craft a frame whose id passes the receive-side
-    /// recompute and exercise the checks behind it. `#[doc(hidden)]`; production
+    /// message, so a test can predict the id a receiver will compute. `#[doc(hidden)]`; production
     /// code never calls it.
     #[doc(hidden)]
     pub fn message_id_for_test(
@@ -33,11 +32,9 @@ impl<S: EngineStore> Engine<S> {
         message_id(author, channel, logical, content)
     }
 
-    /// Test-only: mint a live frame carrying a V2 [`AppEnvelope`] with an
-    /// ARBITRARY wire `kind`, MLS-authenticated as us. The ONLY way a test can
-    /// forge an UNKNOWN-kind frame to exercise the receiver's graceful skip — the
-    /// envelope type and the `APP_PAYLOAD_V2` framing are private to this module.
-    /// `#[doc(hidden)]`; production code never calls it.
+    /// Test-only: mint a live frame carrying an [`AppEnvelope`] with an ARBITRARY
+    /// wire `kind`, MLS-authenticated as us, to exercise the receiver's skip of an
+    /// unknown kind. `#[doc(hidden)]`; production code never calls it.
     #[doc(hidden)]
     pub fn encrypt_unknown_kind_for_test(
         &mut self,
@@ -45,22 +42,15 @@ impl<S: EngineStore> Engine<S> {
         kind: u32,
         body: Vec<u8>,
     ) -> Result<Outbound, EngineError> {
-        let frame = postcard::to_allocvec(&AppEnvelope { kind, body })
-            .map_err(|e| EngineError::Serialization(e.to_string()))?;
-        let mut plaintext = Vec::with_capacity(1 + frame.len());
-        plaintext.push(APP_PAYLOAD_V2);
-        plaintext.extend_from_slice(&frame);
+        let plaintext = encode_envelope(kind, body)?;
         self.encrypt_plaintext_for_test(channel, &plaintext)
     }
 
-    /// Test-only: mint a live frame on the FRAMED chat-extension path
-    /// (`KIND_CHAT_EXT`; Compat-M2) with a synthetic `content_kind` + `content_body`,
-    /// MLS-authenticated as us. The ONLY way a test can forge a framed unknown-content
-    /// frame to exercise the receiver's [`Content::Unknown`] placeholder (the framed
-    /// wire form is private to this module). `header`'s id/channel/author/time/lifetime
-    /// ride the wire verbatim (its `content` is IGNORED — the framed body replaces it),
-    /// so a test can assert the header round-trips intact. The frame is encrypted on
-    /// `header.channel`. `#[doc(hidden)]`; production never calls it.
+    /// Test-only: mint a live chat frame with a synthetic `content_kind` and
+    /// `content_body`, MLS-authenticated as us, to exercise the receiver's
+    /// [`Content::Unknown`] placeholder. Only `header`'s channel, time and lifetime
+    /// are used (the wire carries no id, author or channel). `#[doc(hidden)]`;
+    /// production never calls it.
     #[doc(hidden)]
     pub fn encrypt_framed_content_for_test(
         &mut self,
@@ -69,24 +59,12 @@ impl<S: EngineStore> Engine<S> {
         content_body: Vec<u8>,
     ) -> Result<Outbound, EngineError> {
         let wire = WireMessage {
-            id: header.id.clone(),
-            channel: header.channel.clone(),
-            author: header.author.clone(),
             time: header.time,
             lifetime_ms: header.lifetime_ms,
             content_kind,
             content_body,
         };
-        let body =
-            postcard::to_allocvec(&wire).map_err(|e| EngineError::Serialization(e.to_string()))?;
-        let frame = postcard::to_allocvec(&AppEnvelope {
-            kind: KIND_CHAT_EXT,
-            body,
-        })
-        .map_err(|e| EngineError::Serialization(e.to_string()))?;
-        let mut plaintext = Vec::with_capacity(1 + frame.len());
-        plaintext.push(APP_PAYLOAD_V2);
-        plaintext.extend_from_slice(&frame);
+        let plaintext = encode_envelope(KIND_CHAT, postcard_body(&wire)?)?;
         self.encrypt_plaintext_for_test(&header.channel, &plaintext)
     }
 

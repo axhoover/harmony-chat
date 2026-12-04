@@ -277,7 +277,7 @@ fn call_event_propagates_like_chat() {
 /// and a frame whose self-declared author != MLS sender is dropped (the §sender
 /// binding is content-agnostic — a mention is just another chat payload).
 #[test]
-fn mention_propagates_and_forged_author_dropped() {
+fn mention_propagates_and_claimed_author_is_ignored() {
     let ch = channel();
     let mut a = node("alice");
     let mut b = node("bob");
@@ -307,8 +307,8 @@ fn mention_propagates_and_forged_author_dropped() {
             if text == "hey @bob" && ms == &mentions
     ));
 
-    // Forged author: A crafts a Mention payload claiming to be authored by B. The
-    // author != MLS-authenticated-sender check drops it (not stored, not surfaced).
+    // Claimed author: A crafts a Mention claiming to be authored by B. The wire
+    // carries no author, so the receiver attributes it to the MLS sender (A).
     let forged = Message {
         id: MessageId([0u8; 32]),
         channel: ch.clone(),
@@ -327,16 +327,13 @@ fn mention_propagates_and_forged_author_dropped() {
         .engine
         .encrypt_payload_for_test(&ch, &AppPayload::Chat(forged))
         .expect("encrypt forged mention");
-    let out = deliver_all(&one(frame), &mut b, &a.id, 6_000);
-    assert!(
-        out.events.iter().any(is_dropped),
-        "forged author is dropped"
-    );
-    // The forgery never reached the durable log: B still holds only the one real
-    // mention from A.
+    deliver_all(&one(frame), &mut b, &a.id, 6_000);
     let history = b.engine.history(&ch).expect("history");
-    assert_eq!(history.len(), 1);
-    assert!(matches!(&history[0].content, Content::Mention { text, .. } if text == "hey @bob"));
+    assert_eq!(history.len(), 2);
+    assert!(
+        history.iter().all(|m| m.author == a.id),
+        "nothing is attributed to bob"
+    );
 }
 
 /// Cross-version graceful skip (Compat-M1; DEFERRED.md #93): a V2 app frame whose
@@ -404,11 +401,10 @@ fn unknown_app_kind_is_skipped_then_recovers() {
     );
 }
 
-/// Cross-version graceful PLACEHOLDER (Compat-M2; DEFERRED.md #93): a framed
-/// `KIND_CHAT_EXT` frame carrying an inner content kind THIS build does not
-/// understand does NOT vanish — it reconstructs as a `Content::Unknown` placeholder
-/// with its REAL header, is STORED in order, SURFACED as a `MessageReceived`, and
-/// FORWARDED (the original ciphertext) so a peer catching up later still receives it.
+/// A chat frame carrying a content kind THIS build does not understand does NOT
+/// vanish: it becomes a `Content::Unknown` placeholder with the id its sender
+/// computed, is STORED in order, SURFACED as a `MessageReceived`, and FORWARDED (the
+/// original ciphertext) so a peer catching up later still receives it.
 #[test]
 fn framed_unknown_content_becomes_placeholder_and_forwards() {
     let ch = channel();
@@ -434,9 +430,8 @@ fn framed_unknown_content_becomes_placeholder_and_forwards() {
     assert_eq!(b.engine.epoch(&ch), Some(2));
     assert_eq!(carol.engine.epoch(&ch), Some(2));
 
-    // A (acting as a FUTURE build) mints a framed message with an unknown inner
-    // content kind (77). The header is authored by A so the author==MLS-sender
-    // binding holds; its `content` is ignored (the framed body replaces it).
+    // A (acting as a FUTURE build) mints a message with an unknown content kind (77).
+    // Only the header's channel, time and lifetime travel.
     let header = Message {
         id: MessageId([0x5a; 32]),
         channel: ch.clone(),
@@ -463,8 +458,19 @@ fn framed_unknown_content_becomes_placeholder_and_forwards() {
             _ => None,
         })
         .expect("a MessageReceived for the placeholder");
-    // The real header survived; the unsupported content folded to the placeholder.
-    assert_eq!(surfaced.id, header.id);
+    // The id is the one A computed (it hashes the wire bytes, whatever the kind);
+    // the unsupported content folded to the placeholder.
+    let expected_id = Engine::<MemoryStore>::message_id_for_test(
+        &a.id,
+        &ch,
+        7,
+        &Content::Unknown {
+            kind: 77,
+            raw: vec![1, 2, 3, 4],
+        },
+    )
+    .expect("id");
+    assert_eq!(surfaced.id, expected_id);
     assert_eq!(surfaced.author, a.id);
     assert!(
         matches!(&surfaced.content, Content::Unknown { kind, raw } if *kind == 77 && raw == &[1, 2, 3, 4]),
@@ -479,7 +485,7 @@ fn framed_unknown_content_becomes_placeholder_and_forwards() {
             .history(&ch)
             .expect("history")
             .iter()
-            .any(|m| m.id == header.id && matches!(m.content, Content::Unknown { .. })),
+            .any(|m| m.id == expected_id && matches!(m.content, Content::Unknown { .. })),
         "the placeholder is stored in B's log"
     );
 
@@ -497,23 +503,22 @@ fn framed_unknown_content_becomes_placeholder_and_forwards() {
             .history(&ch)
             .expect("history")
             .iter()
-            .any(|m| m.id == header.id
+            .any(|m| m.id == expected_id
                 && matches!(&m.content, Content::Unknown { kind, raw } if *kind == 77 && raw == &[1, 2, 3, 4])),
         "the placeholder forwarded to a catching-up peer"
     );
 }
 
-/// The author==MLS-sender binding rides the framed `KIND_CHAT_EXT` HEADER exactly as
-/// it does the legacy path: a framed frame whose header author != the authenticated
-/// sender is DROPPED (not stored, not surfaced) — a framed message cannot impersonate.
+/// An unknown-content frame is attributed to its MLS sender too: a header that names
+/// someone else has no effect, because the wire carries no author.
 #[test]
-fn framed_frame_with_forged_author_is_dropped() {
+fn unknown_content_is_attributed_to_the_mls_sender() {
     let ch = channel();
     let mut a = node("alice");
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000);
 
-    // A mints a framed frame whose header falsely claims B as the author.
+    // A mints a frame whose (local) header claims B as the author.
     let header = Message {
         id: MessageId([0x11; 32]),
         channel: ch.clone(),
@@ -529,25 +534,17 @@ fn framed_frame_with_forged_author_is_dropped() {
         .engine
         .encrypt_framed_content_for_test(&header, 55, vec![9, 9])
         .expect("mint framed");
-    let out = deliver_all(&one(framed), &mut b, &a.id, 5_000);
-    assert!(
-        out.events.iter().any(is_dropped),
-        "a forged framed author is dropped"
-    );
-    assert!(
-        b.engine.history(&ch).expect("history").is_empty(),
-        "the forgery never reached the durable log"
-    );
+    deliver_all(&one(framed), &mut b, &a.id, 5_000);
+    let history = b.engine.history(&ch).expect("history");
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].author, a.id, "attributed to the MLS sender");
 }
 
-/// A [`Content::Reply`] — the FIRST production use of the Compat-M2 framed path — rides
-/// the SAME ordered, encrypted rail to a peer with its REAL author: its `reply_to`,
-/// `text`, and captured @-mention ids reconstruct identically through the framed
-/// `KIND_CHAT_EXT` / `CONTENT_KIND_REPLY` encode→decode. And, like any chat, a frame
-/// whose self-declared author != the MLS sender is DROPPED — the binding rides the
-/// framed header, so a reply cannot impersonate either.
+/// A [`Content::Reply`] reaches a peer with its real author: its `reply_to`, `text`
+/// and captured @-mention ids reconstruct identically. A claimed author is ignored,
+/// so a reply cannot impersonate either.
 #[test]
-fn reply_propagates_through_framed_path_and_forged_author_dropped() {
+fn reply_propagates_and_claimed_author_is_ignored() {
     let ch = channel();
     let mut a = node("alice");
     let mut b = node("bob");
@@ -599,9 +596,7 @@ fn reply_propagates_through_framed_path_and_forged_author_dropped() {
         "the reply reconstructs identically through the framed path"
     );
 
-    // Forged author: A crafts a Reply payload claiming to be authored by B. It encodes
-    // through the SAME framed path (the encode branch routes any `Content::Reply`), and
-    // the author != MLS-authenticated-sender check drops it (not stored, not surfaced).
+    // Claimed author: A crafts a Reply claiming to be authored by B; it lands as A's.
     let forged = Message {
         id: MessageId([0u8; 32]),
         channel: ch.clone(),
@@ -621,15 +616,13 @@ fn reply_propagates_through_framed_path_and_forged_author_dropped() {
         .engine
         .encrypt_payload_for_test(&ch, &AppPayload::Chat(forged))
         .expect("encrypt forged reply");
-    let out = deliver_all(&one(frame), &mut b, &a.id, 7_000);
-    assert!(
-        out.events.iter().any(is_dropped),
-        "a forged reply author is dropped"
-    );
-    // The forgery never reached the durable log: B holds only the one real reply.
+    deliver_all(&one(frame), &mut b, &a.id, 7_000);
     let history = b.engine.history(&ch).expect("history");
-    assert_eq!(history.len(), 1);
-    assert!(matches!(&history[0].content, Content::Reply { text, .. } if text == "agreed @bob"));
+    assert_eq!(history.len(), 2);
+    assert!(
+        history.iter().all(|m| m.author == a.id),
+        "nothing is attributed to bob"
+    );
 }
 
 /// Counts the `PeerVersionAhead` events in `step`.
@@ -1109,7 +1102,7 @@ fn version_beat_is_not_logged_or_relayed() {
 /// content-agnostic — a reaction is just another chat payload, never interpreted by
 /// the engine).
 #[test]
-fn reaction_propagates_and_forged_author_dropped() {
+fn reaction_propagates_and_claimed_author_is_ignored() {
     let ch = channel();
     let mut a = node("alice");
     let mut b = node("bob");
@@ -1148,9 +1141,8 @@ fn reaction_propagates_and_forged_author_dropped() {
                 && r.op == ReactionOp::Add
     ));
 
-    // Forged author: A crafts a Reaction payload claiming to be authored by B. The
-    // author != MLS-authenticated-sender check drops it (not stored, not surfaced) —
-    // a peer cannot forge someone else's reaction.
+    // Claimed author: A crafts a Reaction claiming to be authored by B. It lands as
+    // A's, so a peer cannot forge someone else's reaction.
     let forged = Message {
         id: MessageId([0u8; 32]),
         channel: ch.clone(),
@@ -1170,19 +1162,13 @@ fn reaction_propagates_and_forged_author_dropped() {
         .engine
         .encrypt_payload_for_test(&ch, &AppPayload::Chat(forged))
         .expect("encrypt forged reaction");
-    let out = deliver_all(&one(frame), &mut b, &a.id, 6_000);
-    assert!(
-        out.events.iter().any(is_dropped),
-        "forged author is dropped"
-    );
-    // The forgery never reached the durable log: B still holds only the one real
-    // reaction from A.
+    deliver_all(&one(frame), &mut b, &a.id, 6_000);
     let history = b.engine.history(&ch).expect("history");
-    assert_eq!(history.len(), 1);
-    assert!(matches!(
-        &history[0].content,
-        Content::Reaction(r) if r.emoji == EmojiRef::Unicode("👍".to_string())
-    ));
+    assert_eq!(history.len(), 2);
+    assert!(
+        history.iter().all(|m| m.author == a.id),
+        "nothing is attributed to bob"
+    );
 }
 
 // === 2. Conflict convergence ===
@@ -3378,18 +3364,16 @@ fn referenced_blob_hashes_drops_expired_files() {
 
 // === Receive-path hardening (security fixes A/B/C/D) ===
 
-/// ITEM A (engine-2): the receive path RECOMPUTES the content-addressed `MessageId`
-/// and DROPS a frame whose wire id != hash(author, channel, logical, content). A
-/// frame authored by the real sender (so the author binding passes) but carrying a
-/// FORGED id must not be stored.
+/// The wire carries no message id: the receiver computes it from the author, channel,
+/// logical time and content bytes, so a sender cannot choose an id.
 #[test]
-fn inbound_chat_with_forged_id_is_dropped() {
+fn claimed_message_id_is_ignored() {
     let ch = channel();
     let mut a = node("alice");
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000);
 
-    // Authored by A (binding passes) but the id is NOT the hash of its content.
+    // The claimed id is NOT the hash of its content.
     let forged = Message {
         id: MessageId([0xab; 32]),
         channel: ch.clone(),
@@ -3405,28 +3389,23 @@ fn inbound_chat_with_forged_id_is_dropped() {
         .engine
         .encrypt_payload_for_test(&ch, &AppPayload::Chat(forged))
         .expect("encrypt forged-id chat");
-    let out = deliver_all(&one(frame), &mut b, &a.id, 5_000);
-    assert!(
-        out.events.iter().any(is_dropped),
-        "a forged-id chat is dropped"
-    );
-    assert!(
-        b.engine.history(&ch).expect("history").is_empty(),
-        "the forgery never reached the durable log"
-    );
-
-    // An HONEST chat (correct id from send_text) still stores — no regression.
-    let honest = a.engine.send_text(&ch, "real", 6_000).expect("send");
-    deliver_all(&honest, &mut b, &a.id, 6_000);
+    deliver_all(&one(frame), &mut b, &a.id, 5_000);
     let hist = b.engine.history(&ch).expect("history");
     assert_eq!(hist.len(), 1);
-    assert!(matches!(&hist[0].content, Content::Text(t) if t == "real"));
+    let expected = Engine::<MemoryStore>::message_id_for_test(
+        &a.id,
+        &ch,
+        5,
+        &Content::Text("forged id".to_string()),
+    )
+    .expect("id");
+    assert_eq!(hist[0].id, expected, "the receiver computed the id");
+    assert_ne!(hist[0].id, MessageId([0xab; 32]));
 }
 
-/// ITEM A (engine-2): a forged frame reusing a REAL message's `(channel, logical,
-/// id)` with DIFFERENT content cannot CENSOR-AND-REPLACE it. The store key is
-/// `(channel, logical, id)` with first-writer-wins append, so without the recompute
-/// a member could occupy a victim's slot; the id-vs-content check drops it.
+/// A frame claiming a REAL message's `(channel, logical, id)` with DIFFERENT content
+/// cannot CENSOR-AND-REPLACE it: the receiver computes a different id for different
+/// content, so it lands as a separate row and the real one is untouched.
 #[test]
 fn forged_id_cannot_censor_a_real_message() {
     let ch = channel();
@@ -3442,8 +3421,7 @@ fn forged_id_cannot_censor_a_real_message() {
     let real_id = stored[0].id.clone();
     let real_logical = stored[0].time.logical;
 
-    // A crafts a frame reusing the SAME (channel, logical, id) but with different
-    // content — the recomputed hash over the new content != the reused id -> dropped.
+    // A crafts a frame claiming the SAME (channel, logical, id) with new content.
     let censor = Message {
         id: real_id.clone(),
         channel: ch.clone(),
@@ -3459,29 +3437,27 @@ fn forged_id_cannot_censor_a_real_message() {
         .engine
         .encrypt_payload_for_test(&ch, &AppPayload::Chat(censor))
         .expect("encrypt censor frame");
-    let out = deliver_all(&one(frame), &mut b, &a.id, 6_000);
-    assert!(
-        out.events.iter().any(is_dropped),
-        "the censor frame is dropped"
-    );
+    deliver_all(&one(frame), &mut b, &a.id, 6_000);
 
-    // The real message is intact: same id, original content, still one row.
+    // The real message is intact; the new content is a separate row with its own id.
     let after = b.engine.history(&ch).expect("history");
-    assert_eq!(after.len(), 1);
-    assert_eq!(after[0].id, real_id);
+    assert_eq!(after.len(), 2);
     assert!(
-        matches!(&after[0].content, Content::Text(t) if t == "real msg"),
-        "the real message was NOT replaced by the forgery"
+        after
+            .iter()
+            .any(|m| m.id == real_id && matches!(&m.content, Content::Text(t) if t == "real msg")),
+        "the real message was NOT replaced"
     );
+    assert!(after
+        .iter()
+        .any(|m| m.id != real_id && matches!(&m.content, Content::Text(t) if t == "CENSORED")));
 }
 
-/// LOW-5 (cross-channel binding): a chat frame whose embedded `message.channel` differs
-/// from the channel it ARRIVED on is DROPPED — a member of one channel must not plant a
-/// row into another channel's log (the store keys by `message.channel`). The author and
-/// content-address checks PASS here (a real A-authored message with a valid id over the
-/// OTHER channel), so only the cross-channel guard catches it.
+/// Cross-channel binding: a message is logged in the channel whose MLS group carried
+/// it, never in one the sender names, so a member of one channel cannot plant a row
+/// into another channel's log.
 #[test]
-fn chat_frame_for_a_different_channel_is_dropped() {
+fn chat_lands_in_the_arrival_channel() {
     let ch = channel();
     let other = ChannelId("other-channel".to_string());
     let mut a = node("alice");
@@ -3505,24 +3481,17 @@ fn chat_frame_for_a_different_channel_is_dropped() {
         .expect("local echo on other");
     assert_eq!(planted.channel, other, "the message is bound to `other`");
 
-    // Encrypt that other-channel message UNDER ch's MLS group (A is a ch member) and
-    // deliver it to B ON ch. The author + id checks pass; the cross-channel guard drops.
+    // Encrypt that other-channel message UNDER ch's MLS group and deliver it to B ON
+    // ch: it is logged in ch, with an id over ch.
     let frame = a
         .engine
-        .encrypt_payload_for_test(&ch, &AppPayload::Chat(planted))
+        .encrypt_payload_for_test(&ch, &AppPayload::Chat(planted.clone()))
         .expect("encrypt cross-channel chat under ch");
-    let out = deliver_all(&one(frame), &mut b, &a.id, 5_000);
-    assert!(
-        out.events.iter().any(|e| matches!(
-            e,
-            EngineEvent::Dropped { reason, .. } if reason.contains("cross-channel")
-        )),
-        "the frame is dropped specifically by the cross-channel guard"
-    );
-    assert!(
-        b.engine.history(&ch).expect("history").is_empty(),
-        "nothing was planted into ch's log"
-    );
+    deliver_all(&one(frame), &mut b, &a.id, 5_000);
+    let hist = b.engine.history(&ch).expect("history");
+    assert_eq!(hist.len(), 1);
+    assert_eq!(hist[0].channel, ch);
+    assert_ne!(hist[0].id, planted.id);
 }
 
 /// ITEM B (engine-1): a frame whose MLS group id differs from the channel's is

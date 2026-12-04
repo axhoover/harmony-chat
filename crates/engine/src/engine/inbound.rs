@@ -474,7 +474,7 @@ impl<S: EngineStore> Engine<S> {
                 // and may carry statements we still lack.
                 if !self.device_is_valid(&sender, &sender_device) {
                     let is_account =
-                        matches!(decode_payload(&plaintext), Ok(Some(AppPayload::Account(_))));
+                        is_account_frame(&plaintext);
                     if !is_account {
                         step.events.push(EngineEvent::Dropped {
                             channel: channel.clone(),
@@ -483,15 +483,19 @@ impl<S: EngineStore> Engine<S> {
                         return Ok(());
                     }
                 }
-                // One app frame now carries an `AppPayload`; route by variant. A
-                // V2 envelope whose KIND we don't understand (a newer peer's
-                // feature) decodes to `None` — SKIP it gracefully with a single
-                // Warning rather than dropping/erroring. The receive ratchet
-                // already advanced + persisted above, so we stay in MLS sync; we
-                // just don't store/relay this one frame. A typed decode error
-                // (malformed body for a KNOWN kind, or an unparseable version
-                // byte) still bubbles via `?`.
-                let payload = match decode_payload(&plaintext)? {
+                // Route by payload. An envelope kind this build does not know (a
+                // newer peer's feature) decodes to `None`: skip it with one Warning.
+                // The receive ratchet already advanced and was persisted above. A
+                // malformed body for a known kind, or a bad version byte, bubbles.
+                // A chat message is rebuilt with its author = the MLS sender, its
+                // channel = this group and its id computed from the received bytes,
+                // so author binding, channel binding and content addressing hold by
+                // construction.
+                let origin = FrameOrigin {
+                    channel,
+                    sender: &sender,
+                };
+                let payload = match decode_payload(&plaintext, origin)? {
                     Some(payload) => payload,
                     None => {
                         step.events.push(EngineEvent::Warning(format!(
@@ -502,89 +506,6 @@ impl<S: EngineStore> Engine<S> {
                 };
                 match payload {
                     AppPayload::Chat(message) => {
-                        // Author binding: the self-declared author MUST equal the
-                        // MLS-authenticated sender, else drop (don't store/buffer).
-                        if message.author != sender {
-                            step.events.push(EngineEvent::Dropped {
-                                channel: channel.clone(),
-                                reason: format!(
-                                    "author {:?} != MLS-authenticated sender {:?}",
-                                    message.author, sender
-                                ),
-                            });
-                            return Ok(());
-                        }
-                        // Content-addressing integrity (Item A / engine-2): the wire id
-                        // MUST equal blake3 over (author, channel, logical, content) —
-                        // the same derivation `message_id` runs on SEND. The store key is
-                        // (channel, logical, id) with first-writer-wins append, so a
-                        // FORGED id lets a member CENSOR-AND-REPLACE a peer's message
-                        // (occupy its slot) or HIJACK a reply/reaction target. Recompute
-                        // and DROP on mismatch: with `author` already bound to the
-                        // (leaf-bound, CRITICAL-1) MLS sender above, this restores id
-                        // uniqueness + content-addressing unconditionally for every
-                        // honest peer (which always conforms — no wire change).
-                        //
-                        // EXEMPTION (decode-only): a `Content::Unknown` placeholder was
-                        // rebuilt from a framed `content_kind` THIS build cannot decode
-                        // (Compat-M2), so we cannot reconstruct the originator's real
-                        // content to recompute its id — accept the wire id verbatim. The
-                        // author binding still holds and it renders only as an inert
-                        // "unsupported message" placeholder. Residual: a forged-id
-                        // placeholder could in principle occupy a slot, but only by
-                        // PREDICTING a victim message's exact (logical, content) hash,
-                        // which is content-addressed and infeasible to guess (see #93).
-                        if !matches!(message.content, Content::Unknown { .. }) {
-                            // Nit-7: recompute re-serializes an ALREADY-decoded Content,
-                            // so an error here is not expected — but if postcard ever
-                            // fails, DROP this one frame gracefully rather than `?`-abort
-                            // a whole catch-up batch (mirroring the other receive drops).
-                            let expected = match message_id(
-                                &message.author,
-                                &message.channel,
-                                message.time.logical,
-                                &message.content,
-                            ) {
-                                Ok(id) => id,
-                                Err(e) => {
-                                    step.events.push(EngineEvent::Warning(format!(
-                                        "could not recompute message id from {sender:?} on \
-                                         channel {channel:?}: {e}; dropping the frame"
-                                    )));
-                                    return Ok(());
-                                }
-                            };
-                            if expected != message.id {
-                                step.events.push(EngineEvent::Dropped {
-                                    channel: channel.clone(),
-                                    reason: format!(
-                                        "message id from {sender:?} does not match its \
-                                         content hash (forged content-address)"
-                                    ),
-                                });
-                                return Ok(());
-                            }
-                        }
-                        // Cross-channel binding (LOW-5): the store keys a message by ITS
-                        // OWN `message.channel`, so a frame whose embedded channel differs
-                        // from the channel it ARRIVED on would be logged into a DIFFERENT
-                        // channel than the MLS group that authenticated it — letting a
-                        // member of channel A plant a row into channel B's log. The
-                        // author/id checks above bind the message to its sender + content
-                        // but NOT to the arrival channel (the id hashes `message.channel`,
-                        // the sender-controlled embedded value). Require the embedded
-                        // channel to equal the arrival channel and DROP otherwise.
-                        if message.channel != *channel {
-                            step.events.push(EngineEvent::Dropped {
-                                channel: channel.clone(),
-                                reason: format!(
-                                    "message channel {:?} != arrival channel {channel:?} \
-                                     (cross-channel binding violation)",
-                                    message.channel
-                                ),
-                            });
-                            return Ok(());
-                        }
                         // Already past its auto-deletion window on arrival (a live
                         // frame whose lifetime elapsed before it reached us, or a
                         // catch-up replay of an expired message): never log, surface,

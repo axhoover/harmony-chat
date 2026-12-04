@@ -144,11 +144,8 @@ impl<S: EngineStore> Engine<S> {
     /// content-addressed id, author==MLS-sender binding, and disappearing-message
     /// window for free.
     ///
-    /// Unlike the current content set, a reply is a NEW top-level variant, so it rides
-    /// the FRAMED `KIND_CHAT_EXT` wire path (see [`encode_chat_body`]) — a pre-Reply
-    /// peer renders it as a [`Content::Unknown`] placeholder instead of dropping it
-    /// (Compat-M2, DEFERRED.md #93). The receive path is otherwise unchanged: a decoded
-    /// `Content::Reply` flows through [`Self::process_live`]'s Chat arm like any chat.
+    /// An older peer that does not know the reply kind shows a [`Content::Unknown`]
+    /// placeholder instead of dropping it.
     pub fn send_reply(
         &mut self,
         channel: &ChannelId,
@@ -540,29 +537,6 @@ impl<S: EngineStore> Engine<S> {
         });
         Ok(step)
     }
-}
-
-/// Content-addressed [`MessageId`]: BLAKE3 over the canonical, unambiguous
-/// encoding of `(author, channel, logical, content)`. Identical inputs hash
-/// identically on every peer, so a redelivered message maps to the same id and
-/// `MessageLog::append` is idempotent.
-pub(super) fn message_id(
-    author: &IdentityId,
-    channel: &ChannelId,
-    logical: u64,
-    content: &Content,
-) -> Result<MessageId, EngineError> {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"harmony-message-id:v1");
-    hasher.update(&author.0);
-    let chan = channel.0.as_bytes();
-    hasher.update(&(chan.len() as u64).to_le_bytes());
-    hasher.update(chan);
-    hasher.update(&logical.to_le_bytes());
-    let content_bytes =
-        postcard::to_allocvec(content).map_err(|e| EngineError::Serialization(e.to_string()))?;
-    hasher.update(&content_bytes);
-    Ok(MessageId(*hasher.finalize().as_bytes()))
 }
 
 /// The lifetime an edit or delete of `target` carries so it expires exactly when

@@ -122,27 +122,14 @@ const RECENT_MESSAGE_MS: u64 = 5 * 60_000;
 /// is on a newer wire we may not fully understand, so we surface a flip-only
 /// [`EngineEvent::PeerVersionAhead`] and the UI prompts the user to update.
 ///
-/// BUMP THIS ON EVERY WIRE-FORMAT CHANGE (a new `AppEnvelope` kind, a new framed
-/// `content_kind`, any change to an existing wire struct). It started at 2 (the V2
-/// envelope + framed content-ext era, Compat-M1/M2) and is now 3 — bumped when the
-/// SKIPPABLE manual-status kind `KIND_STATUS`=5 was added (presence-status milestone),
-/// then 4 when channel gossip topics became keyed by a per-channel random topic key
-/// carried with the Welcome (DEFERRED.md #105) — a deliberate compat break: a v3 peer
-/// derives a different topic and cannot decode the keyed Welcome — then 5 for custom
-/// emoji (DEFERRED.md #90): the framed `CONTENT_KIND_EMOJI` content kind and the nested
-/// `EmojiRef::Custom` reaction variant (which an older peer drops, by the refresh rule) —
-/// then 6 when the SKIPPABLE screen-share start/stop kind `KIND_SCREEN_SHARE`=6 was added
-/// (#85a), then 7 for the post-quantum move (docs/post-quantum.md): the hybrid X-Wing
-/// MLS ciphersuite, the hybrid X25519MLKEM768 TLS group, AES-256-GCM SFrame and a 256 KiB
-/// gossip cap. A hard break: a v6 peer cannot join or read a v7 channel at all (so it
-/// never even sees this beat; the bump records the generation) — then 8 for
-/// message edit/delete (`CONTENT_KIND_EDIT`/`CONTENT_KIND_DELETE`) and the skippable typing beat
-/// (`KIND_TYPING`=7). Then 9 for identity v2 (accounts with per-device MLS leaves,
-/// device credentials in leaves and attestations, and the `KIND_ACCOUNT`=8 record): a v8
-/// peer cannot parse a v2 credential.
-/// It is the monotonic skew signal, NOT the `MessageId` scheme (which stays
-/// content-addressed and unchanged across versions).
-pub const PROTOCOL_VERSION: u32 = 9;
+/// BUMP THIS ON EVERY WIRE-FORMAT CHANGE (a new `AppEnvelope` kind, a new
+/// `content_kinds` entry, any change to an existing wire struct). History: 2 was the
+/// kind-tagged envelope; 3 manual status; 4 keyed channel topics (#105); 5 custom emoji
+/// (#90); 6 the screen-share beat (#85a); 7 the post-quantum suites; 8 edit/delete and
+/// typing; 9 identity v2. 10 is the single chat path (frame version 3): every logged
+/// message is a `(content_kind, content_body)` pair, and the message id, author and
+/// channel are derived by the receiver instead of carried on the wire.
+pub const PROTOCOL_VERSION: u32 = 10;
 
 /// Bounded trust on a peer's ADVERTISED protocol version (mirrors
 /// [`EPOCH_BEHIND_LOOKAHEAD`]). A `VersionBeat` is self-asserted by the (authenticated)
@@ -1083,7 +1070,6 @@ use call::*;
 use codec::*;
 use commit::*;
 use inbound::*;
-use ops::*;
 
 /// One-line helper: an [`EngineStep`] that broadcasts a live MLS frame.
 fn broadcast_live(channel: &ChannelId, mls: &[u8]) -> EngineStep {
