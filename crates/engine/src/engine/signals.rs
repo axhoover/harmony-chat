@@ -22,8 +22,7 @@ impl<S: EngineStore> Engine<S> {
             _ => return Ok(EngineStep::default()),
         };
         let mut step = EngineStep::default();
-        step.outbound
-            .push(Outbound::broadcast(channel.clone(), frame_signal(&frame)));
+        step.push(Outbound::broadcast(channel.clone(), frame_signal(&frame)));
         Ok(step)
     }
 
@@ -111,7 +110,7 @@ impl<S: EngineStore> Engine<S> {
             sent_ms: now_ms,
         };
         let mut step = self.send_signal(channel, &Signal::ScreenShare(beat))?;
-        if !step.outbound.is_empty() {
+        if !step.outbound().is_empty() {
             let me = self.me.clone();
             self.apply_screen_share(channel, &me, beat, &mut step);
         }

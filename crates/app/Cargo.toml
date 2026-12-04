@@ -55,7 +55,7 @@ jiff = "=1.0.3"
 # which would otherwise block the Dioxus task that polls on the main thread. We
 # run on the renderer's own multi-threaded tokio runtime (see main.rs); this
 # never starts a second runtime.
-tokio = { workspace = true, features = ["rt", "time", "sync"] }
+tokio = { workspace = true, features = ["rt", "time", "sync", "macros"] }
 
 thiserror.workspace = true
 tracing.workspace = true

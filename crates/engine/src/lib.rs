@@ -5,13 +5,13 @@
 //! The core never performs I/O of its own. Every method MUTATES engine state and
 //! RETURNS an [`EngineStep`] of effects:
 //! - [`EngineStep::events`] — things to surface to the UI ([`EngineEvent`]).
-//! - [`EngineStep::outbound`] — opaque, already-relay-framed [`Outbound`] frames
-//!   to broadcast on a channel overlay.
-//! - [`EngineStep::key_exchange`] — addressed key material ([`KeyExchange`]):
-//!   published KeyPackages and Welcomes that do NOT ride a channel broadcast.
+//! - [`EngineStep::effects`] — side effects in the order they were produced, each
+//!   naming its carrier ([`Effect`]): a relay-framed [`Outbound`] broadcast, an
+//!   addressed [`KeyExchange`] artifact (KeyPackages and Welcomes do NOT ride a
+//!   channel broadcast), a profile or file blob operation, or a media datagram.
 //!
-//! A (future) async driver will send `outbound` via `harmony-transport`, deliver
-//! `key_exchange` out of band, and hand `events` to the UI. Because the core is
+//! The async driver (`harmony-runner`) carries out each effect via
+//! `harmony-transport` and hands `events` to the UI. Because the core is
 //! pure of async/network/clock — **time enters only as a caller-supplied
 //! `now_ms`**, exactly like `harmony-relay` — two engines can be tested by a
 //! harness that shuttles each [`Outbound`] into the other's [`Engine::handle_inbound`].

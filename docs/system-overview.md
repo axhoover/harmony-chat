@@ -195,8 +195,8 @@ flowchart TB
 ```
 
 - **One owner, no locks.** A single tokio task owns the `Engine` and runs the `select!` loop
-  (`crates/runner/src/lib.rs`, `crates/runner/src/loop_state.rs`). Every `EngineStep` passes
-  through one `drain` helper that dispatches its lanes.
+  (`crates/runner/src/lib.rs`, `crates/runner/src/loop_state/`). Every `EngineStep` passes
+  through one `drain` helper that dispatches its effects in order.
 - **The engine is sans-io.** It never reads a clock, socket, or RNG; time enters as `now_ms`.
   Its MLS provider is the exception for randomness: `openmls_rust_crypto` generates HPKE and
   path secrets internally.

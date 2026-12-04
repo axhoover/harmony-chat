@@ -138,11 +138,10 @@ impl<S: EngineStore> Engine<S> {
     fn announce_own_account(&mut self, now_ms: u64) -> Result<EngineStep, EngineError> {
         let mut step = EngineStep::default();
         if let Some(answer) = self.own_profile_answer() {
-            step.profile_io
-                .push(ProfileEffect::PublishOwnProfileRecord {
-                    identity: self.me.clone(),
-                    answer,
-                });
+            step.push(ProfileEffect::PublishOwnProfileRecord {
+                identity: self.me.clone(),
+                answer,
+            });
         }
         for channel in self.active_channels() {
             self.maybe_announce_account(&channel, now_ms, &mut step)?;
@@ -364,8 +363,7 @@ impl<S: EngineStore> Engine<S> {
             .observe(channel, &self.me, now_ms, FrameKind::App, mls.clone());
         // `encrypt_app` advanced our sender ratchet: persist it (as for chat).
         self.persist_group(channel)?;
-        step.outbound
-            .push(Outbound::broadcast(channel.clone(), frame_live(&mls)));
+        step.push(Outbound::broadcast(channel.clone(), frame_live(&mls)));
         self.account_announced
             .insert(channel.clone(), (hash, roster));
         Ok(())
@@ -437,8 +435,7 @@ impl<S: EngineStore> Engine<S> {
             commit
         };
         self.persist_staged(channel)?;
-        step.outbound
-            .push(Outbound::broadcast(channel.clone(), frame_live(&commit)));
+        step.push(Outbound::broadcast(channel.clone(), frame_live(&commit)));
         self.emit_sync_if_changed(channel, step);
         Ok(())
     }

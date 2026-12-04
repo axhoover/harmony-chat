@@ -82,7 +82,7 @@ const VOICE: TrackId = TrackId(1);
 const SCREEN: TrackId = TrackId(2);
 
 fn first_key_package(step: &EngineStep) -> Vec<u8> {
-    step.key_exchange
+    step.key_exchange()
         .iter()
         .find_map(|k| match k {
             KeyExchange::KeyPackage { bytes, .. } => Some(bytes.clone()),
@@ -92,7 +92,7 @@ fn first_key_package(step: &EngineStep) -> Vec<u8> {
 }
 
 fn first_welcome(step: &EngineStep) -> Vec<u8> {
-    step.key_exchange
+    step.key_exchange()
         .iter()
         .find_map(|k| match k {
             KeyExchange::Welcome { bytes, .. } => Some(bytes.clone()),
@@ -103,7 +103,7 @@ fn first_welcome(step: &EngineStep) -> Vec<u8> {
 
 /// Route every message-plane [`crate::Outbound`] in `step` into `to`'s `handle_inbound`.
 fn deliver_all(step: &EngineStep, to: &mut Node, from: &IdentityId, now_ms: u64) {
-    for out in &step.outbound {
+    for out in step.outbound() {
         to.engine
             .handle_inbound(&out.channel, from, &out.frame, now_ms)
             .expect("handle_inbound");
@@ -154,7 +154,7 @@ fn register_voice(nodes: &mut [&mut Node], ch: &ChannelId) {
 
 /// All datagram byte-vectors a `send_media` step produced (one per fragment).
 fn datagrams(step: &EngineStep) -> Vec<Vec<u8>> {
-    step.media.iter().map(|m| m.datagram.clone()).collect()
+    step.media().iter().map(|m| m.datagram.clone()).collect()
 }
 
 /// The decoded payload of the single [`EngineEvent::MediaFrame`] in `step` (panics if
@@ -199,9 +199,9 @@ fn lane_round_trip_two_members() {
         .send_media(&ch, VOICE, b"hello-voice", false, 10_000)
         .expect("send_media");
     // At least one datagram, and B is among the recipients.
-    assert!(!sent.media.is_empty(), "send produced datagrams");
+    assert!(!sent.media().is_empty(), "send produced datagrams");
     assert!(
-        sent.media
+        sent.media()
             .iter()
             .all(|m| m.recipients.contains(&b.dev) && !m.recipients.contains(&a.dev)),
         "every fragment fans out to B (and never to self)"
@@ -403,7 +403,7 @@ fn membership_change_updates_recipients() {
         .engine
         .send_media(&ch, VOICE, b"hi-all", false, 10_000)
         .expect("send");
-    let recipients = &sent.media.first().expect("a fragment").recipients;
+    let recipients = &sent.media().first().expect("a fragment").recipients;
     assert!(recipients.contains(&b.dev) && recipients.contains(&c.dev));
     assert!(!recipients.contains(&a.dev));
     assert_eq!(recipients.len(), 2);
@@ -421,7 +421,7 @@ fn membership_change_updates_recipients() {
         .engine
         .send_media(&ch, VOICE, b"hi-bob", false, 18_000)
         .expect("send after remove");
-    let recipients = &sent.media.first().expect("a fragment").recipients;
+    let recipients = &sent.media().first().expect("a fragment").recipients;
     assert_eq!(recipients, &vec![b.dev], "only B remains a recipient");
 }
 
@@ -568,7 +568,7 @@ fn send_media_refuses_a_stale_epoch() {
         .engine
         .send_media(&ch, VOICE, b"x", false, 9_500)
         .expect("send after heal");
-    assert!(!sent.media.is_empty());
+    assert!(!sent.media().is_empty());
 }
 
 // === 9. Leave drops media state ===
@@ -619,8 +619,8 @@ fn media_lane_outcome_is_deterministic() {
             .engine
             .send_media(&ch, VOICE, b"determinism-probe", false, 10_000)
             .expect("send");
-        let frag_count = sent.media.len();
-        let recipients = sent.media.first().unwrap().recipients.clone();
+        let frag_count = sent.media().len();
+        let recipients = sent.media().first().unwrap().recipients.clone();
         for dg in datagrams(&sent) {
             b.engine
                 .handle_media_inbound(&ch, a.dev, &dg, 10_000)
@@ -662,7 +662,7 @@ fn media_lane_surface_is_opaque_bytes_and_ids() {
         .send_media(&ch, VOICE, b"opaque", false, 10_000)
         .expect("send");
     // Destructure OutboundMedia: recipients are DeviceId, datagram is opaque bytes.
-    for out in &sent.media {
+    for out in sent.media() {
         let crate::OutboundMedia {
             recipients,
             datagram,

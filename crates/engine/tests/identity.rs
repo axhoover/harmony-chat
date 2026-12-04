@@ -9,7 +9,7 @@
 
 use harmony_core_types::{ChannelId, Content, IdentityId, Post};
 use harmony_engine::{
-    Engine, EngineConfig, EngineError, EngineEvent, EngineStep, KeyExchange, RelayInstance,
+    Effect, Engine, EngineConfig, EngineError, EngineEvent, EngineStep, KeyExchange, RelayInstance,
 };
 use harmony_identity::{Keystore, PendingDevice};
 use harmony_store::MemoryStore;
@@ -88,20 +88,18 @@ fn link(primary: &mut Dev, now: u64) -> (Dev, EngineStep) {
 /// Feed every outbound frame of `step` to `to`, collecting what it produced.
 fn deliver(step: &EngineStep, to: &mut Dev, from: &IdentityId, now: u64) -> EngineStep {
     let mut acc = EngineStep::default();
-    for out in &step.outbound {
+    for out in step.outbound() {
         let produced = to
             .engine
             .handle_inbound(&out.channel, from, &out.frame, now)
             .unwrap();
-        acc.events.extend(produced.events);
-        acc.outbound.extend(produced.outbound);
-        acc.key_exchange.extend(produced.key_exchange);
+        acc.append(produced);
     }
     acc
 }
 
 fn key_package(step: &EngineStep) -> Vec<u8> {
-    step.key_exchange
+    step.key_exchange()
         .iter()
         .find_map(|k| match k {
             KeyExchange::KeyPackage { bytes, .. } => Some(bytes.clone()),
@@ -111,7 +109,7 @@ fn key_package(step: &EngineStep) -> Vec<u8> {
 }
 
 fn welcome(step: &EngineStep) -> Vec<u8> {
-    step.key_exchange
+    step.key_exchange()
         .iter()
         .find_map(|k| match k {
             KeyExchange::Welcome { bytes, .. } => Some(bytes.clone()),
@@ -159,7 +157,7 @@ fn alice_two_devices_and_bob() -> (Dev, Dev, Dev) {
 
     let (mut phone, announce) = link(&mut laptop, 10_000);
     // The laptop announced the updated record (now with two devices) to Bob.
-    assert!(!announce.outbound.is_empty(), "the new cert is announced");
+    assert!(!announce.outbound().is_empty(), "the new cert is announced");
     let at_bob = deliver(&announce, &mut bob, &laptop.id, 10_000);
     assert!(at_bob.events.iter().any(|e| matches!(
         e,
@@ -223,7 +221,7 @@ fn a_revoked_device_is_dropped_then_removed_and_signed_out() {
     // the removal commit in the same step.
     let revoke = laptop.engine.revoke_device(phone_key, 40_000).unwrap();
     assert_eq!(
-        revoke.outbound.len(),
+        revoke.outbound().len(),
         2,
         "the record, then the removal commit"
     );
@@ -231,7 +229,7 @@ fn a_revoked_device_is_dropped_then_removed_and_signed_out() {
 
     // Bob learns the revocation from the record alone (the first frame) ...
     let record_only = EngineStep {
-        outbound: vec![revoke.outbound[0].clone()],
+        effects: vec![Effect::Broadcast(revoke.outbound()[0].clone())],
         ..EngineStep::default()
     };
     let at_bob = deliver(&record_only, &mut bob, &laptop.id, 40_000);
@@ -263,7 +261,7 @@ fn a_revoked_device_is_dropped_then_removed_and_signed_out() {
 
     // The removal commit lands: the phone's leaf is gone everywhere.
     let commit_only = EngineStep {
-        outbound: vec![revoke.outbound[1].clone()],
+        effects: vec![Effect::Broadcast(revoke.outbound()[1].clone())],
         ..EngineStep::default()
     };
     deliver(&commit_only, &mut bob, &laptop.id, 40_300);
@@ -297,13 +295,13 @@ fn only_the_designated_member_removes_a_revoked_leaf() {
     // device of the affected account) is the designated remover.
     let revoke = laptop.engine.revoke_device(phone_key, 40_000).unwrap();
     let record_only = EngineStep {
-        outbound: vec![revoke.outbound[0].clone()],
+        effects: vec![Effect::Broadcast(revoke.outbound()[0].clone())],
         ..EngineStep::default()
     };
     deliver(&record_only, &mut bob, &laptop.id, 40_000);
     let tick = bob.engine.tick(41_000).unwrap();
     assert!(!bob.engine.has_pending_commit(&ch));
-    assert!(tick.outbound.is_empty(), "Bob stages no competing commit");
+    assert!(tick.outbound().is_empty(), "Bob stages no competing commit");
 }
 
 #[test]

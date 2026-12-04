@@ -59,7 +59,7 @@ fn node(name: &str) -> Node {
 }
 
 fn key_exchange(step: &EngineStep, welcome: bool) -> Vec<u8> {
-    step.key_exchange
+    step.key_exchange()
         .iter()
         .find_map(|k| match k {
             KeyExchange::KeyPackage { bytes, .. } if !welcome => Some(bytes.clone()),
@@ -96,10 +96,10 @@ fn chat_send_and_receive_each_cost_one_durable_commit() {
         // Log append + sender-ratchet snapshot: ONE sync, and it happened BEFORE
         // the outbound frame was handed back.
         assert_eq!(delta(&a.commits, before), 1, "send {i}");
-        assert_eq!(sent.outbound.len(), 1);
+        assert_eq!(sent.outbound().len(), 1);
 
         let before = b.commits.load(Ordering::Relaxed);
-        for out in &sent.outbound {
+        for out in sent.outbound() {
             b.engine
                 .handle_inbound(&out.channel, &IdentityId([0; 32]), &out.frame, now)
                 .expect("receive");
@@ -135,7 +135,7 @@ fn applying_a_direct_catch_up_batch_costs_one_durable_commit() {
     }
 
     let request = b.engine.request_catch_up(&ch).expect("request");
-    let req_frame = &request.outbound.first().expect("request frame").frame;
+    let req_frame = &request.outbound().first().expect("request frame").frame;
     let batch = a
         .engine
         .answer_catch_up(&ch, req_frame)
@@ -178,11 +178,11 @@ fn group_state_written_at_batch_end_is_the_final_state() {
                 .engine
                 .send_op(&ch, Content::Post(Post::text("missed")), None, 10_000 + i)
                 .expect("send");
-            step.outbound.first().expect("frame").frame.clone()
+            step.outbound().first().expect("frame").frame.clone()
         })
         .collect();
     let request = b.engine.request_catch_up(&ch).expect("request");
-    let req_frame = &request.outbound.first().expect("request frame").frame;
+    let req_frame = &request.outbound().first().expect("request frame").frame;
     let batch = a
         .engine
         .answer_catch_up(&ch, req_frame)
@@ -225,7 +225,7 @@ fn group_state_written_at_batch_end_is_the_final_state() {
         )
         .expect("send");
     revived
-        .handle_inbound(&ch, &alice, &next.outbound[0].frame, 22_000)
+        .handle_inbound(&ch, &alice, &next.outbound()[0].frame, 22_000)
         .expect("receive after restart");
     assert_eq!(revived.history(&ch).expect("history").len(), 4);
 }
@@ -265,7 +265,7 @@ fn signals_cost_no_disk_writes() {
                 .expect("status"),
         ];
         for step in steps.drain(..) {
-            for out in &step.outbound {
+            for out in step.outbound() {
                 let got = b
                     .engine
                     .handle_inbound(&out.channel, &IdentityId([0; 32]), &out.frame, now)

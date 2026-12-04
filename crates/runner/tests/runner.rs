@@ -20,13 +20,13 @@ use harmony_engine::{Engine, EngineConfig, EngineEvent};
 use harmony_identity::Keystore;
 use harmony_media_io::{frames_rms, AudioSink, AudioSource, ToneSource};
 use harmony_runner::{
-    fresh_relay_instance, CallStats, DynMediaBackend, MediaBackend, MediaTrackId, RawFile,
-    RawImage, Runner, RunnerConfig, RunnerError, RunnerHandle, CALL_SCREEN_TRACK, CALL_VOICE_TRACK,
+    fresh_relay_instance, CallStats, DynMediaBackend, MediaBackend, MediaEvents, MediaTrackId,
+    RawFile, RawImage, Runner, RunnerConfig, RunnerError, RunnerHandle, StateEvents,
+    CALL_SCREEN_TRACK, CALL_VOICE_TRACK,
 };
 use harmony_store::{ChannelTopicStore, RedbStore};
 use harmony_transport::{IrohTransport, NetMode};
 use tempfile::TempDir;
-use tokio::sync::mpsc::Receiver;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
@@ -69,7 +69,6 @@ fn runner_config() -> RunnerConfig {
         // beat on (re)connect still does).
         version_interval: Duration::from_secs(3600),
         command_buffer: 256,
-        event_buffer: 1024,
         avatar_dir: None,
     }
 }
@@ -219,7 +218,7 @@ fn init_tracing() {
 /// closed stream — both are real failures for these tests. `label` identifies
 /// the await in a timeout panic.
 async fn wait_for(
-    rx: &mut Receiver<EngineEvent>,
+    rx: &mut StateEvents,
     label: &str,
     pred: impl Fn(&EngineEvent) -> bool,
 ) -> EngineEvent {
@@ -229,6 +228,25 @@ async fn wait_for(
                 Some(ev) if pred(&ev) => return ev,
                 Some(_) => continue,
                 None => panic!("event stream closed before awaiting {label}"),
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {label}"))
+}
+
+/// [`wait_for`] on the lossy media stream.
+async fn wait_for_media(
+    rx: &mut MediaEvents,
+    label: &str,
+    pred: impl Fn(&EngineEvent) -> bool,
+) -> EngineEvent {
+    timeout(T, async {
+        loop {
+            match rx.recv().await {
+                Some(ev) if pred(&ev) => return ev,
+                Some(_) => continue,
+                None => panic!("media stream closed before awaiting {label}"),
             }
         }
     })
@@ -2270,7 +2288,7 @@ async fn avatar_auto_fetches_from_a_channel_announce() {
 
 /// A founds `ch`; B joins (inviter = A) and becomes active. Returns once B has emitted
 /// `ChannelJoined`.
-async fn found_and_join(a: &Peer, b: &Peer, b_events: &mut Receiver<EngineEvent>, ch: &ChannelId) {
+async fn found_and_join(a: &Peer, b: &Peer, b_events: &mut StateEvents, ch: &ChannelId) {
     let a_addr = a.handle.local_peer_addr();
     timeout(T, a.handle.create_channel(ch.clone()))
         .await
@@ -2309,7 +2327,7 @@ fn is_media_from(ev: &EngineEvent, sender: &IdentityId, payload: &[u8]) -> bool 
 async fn send_until_received(
     sender: &RunnerHandle,
     sender_id: &IdentityId,
-    receiver_events: &mut Receiver<EngineEvent>,
+    receiver_events: &mut MediaEvents,
     channel: &ChannelId,
     track: MediaTrackId,
     payload: &[u8],
@@ -2357,6 +2375,7 @@ async fn media_frame_end_to_end() {
     let a = spawn_peer("alice").await;
     let b = spawn_peer("bob").await;
     let mut b_events = b.handle.events().expect("b events");
+    let mut b_media = b.handle.media_events().expect("b media");
     let ch = channel();
 
     found_and_join(&a, &b, &mut b_events, &ch).await;
@@ -2374,7 +2393,7 @@ async fn media_frame_end_to_end() {
     let ev = send_until_received(
         &a.handle,
         &a.id,
-        &mut b_events,
+        &mut b_media,
         &ch,
         CALL_SCREEN_TRACK,
         b"hello-media",
@@ -2399,6 +2418,7 @@ async fn media_large_frame_survives_intact() {
     let a = spawn_peer("alice").await;
     let b = spawn_peer("bob").await;
     let mut b_events = b.handle.events().expect("b events");
+    let mut b_media = b.handle.media_events().expect("b media");
     let ch = channel();
 
     found_and_join(&a, &b, &mut b_events, &ch).await;
@@ -2416,7 +2436,7 @@ async fn media_large_frame_survives_intact() {
     let ev = send_until_received(
         &a.handle,
         &a.id,
-        &mut b_events,
+        &mut b_media,
         &ch,
         CALL_SCREEN_TRACK,
         &payload,
@@ -2442,6 +2462,7 @@ async fn media_frame_from_non_member_is_dropped() {
     let a = spawn_peer("alice").await;
     let b = spawn_peer("bob").await;
     let mut b_events = b.handle.events().expect("b events");
+    let mut b_media = b.handle.media_events().expect("b media");
     let ch = channel();
 
     found_and_join(&a, &b, &mut b_events, &ch).await;
@@ -2484,7 +2505,7 @@ async fn media_frame_from_non_member_is_dropped() {
     let ev = send_until_received(
         &a.handle,
         &a.id,
-        &mut b_events,
+        &mut b_media,
         &ch,
         CALL_SCREEN_TRACK,
         b"legit-from-member",
@@ -2513,6 +2534,7 @@ async fn media_reaches_a_member_added_mid_call() {
     let c = spawn_peer("carol").await;
     let mut b_events = b.handle.events().expect("b events");
     let mut c_events = c.handle.events().expect("c events");
+    let mut c_media = c.handle.media_events().expect("c media");
     let ch = channel();
     let a_addr = a.handle.local_peer_addr();
 
@@ -2542,7 +2564,7 @@ async fn media_reaches_a_member_added_mid_call() {
     let ev = send_until_received(
         &a.handle,
         &a.id,
-        &mut c_events,
+        &mut c_media,
         &ch,
         CALL_SCREEN_TRACK,
         b"hello-carol",
@@ -2918,7 +2940,8 @@ async fn voice_tone_survives_the_full_stack() {
         .expect("b start ok");
 
     // B receives A's captured tone as a VOICE MediaFrame; binding => sender is A.
-    let ev = wait_for(&mut b_events, "B receives a voice MediaFrame from A", |e| {
+    let mut b_media = b.handle.media_events().expect("b media");
+    let ev = wait_for_media(&mut b_media, "B receives a voice MediaFrame from A", |e| {
         matches!(e, EngineEvent::MediaFrame { sender, track, .. }
             if sender == &a.id && *track == CALL_VOICE_TRACK)
     })
@@ -3051,6 +3074,7 @@ async fn no_media_backend_explicit_send_still_round_trips() {
     let a = spawn_peer("alice").await;
     let b = spawn_peer("bob").await;
     let mut b_events = b.handle.events().expect("b events");
+    let mut b_media = b.handle.media_events().expect("b media");
     let ch = channel();
 
     found_and_join(&a, &b, &mut b_events, &ch).await;
@@ -3068,7 +3092,7 @@ async fn no_media_backend_explicit_send_still_round_trips() {
     let ev = send_until_received(
         &a.handle,
         &a.id,
-        &mut b_events,
+        &mut b_media,
         &ch,
         CALL_SCREEN_TRACK,
         b"explicit-no-backend",
@@ -3422,7 +3446,8 @@ async fn three_party_call_ui_speaking_and_local_volume() {
 
     // (a) C's runner detects A talking and emits SpeakingChanged{A, true}. Computed on C
     //     from A's decoded PRE-gain energy — A never sends this; the engine never sees PCM.
-    let ev = wait_for(&mut c_events, "C flags A as speaking", |e| {
+    let mut c_media = c.handle.media_events().expect("c media");
+    let ev = wait_for_media(&mut c_media, "C flags A as speaking", |e| {
         matches!(e, EngineEvent::SpeakingChanged { identity, speaking, channel }
             if identity == &a.id && *speaking && channel == &ch)
     })
