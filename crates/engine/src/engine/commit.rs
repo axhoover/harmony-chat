@@ -295,7 +295,7 @@ impl<S: EngineStore> Engine<S> {
             channel: channel.clone(),
         });
         if let Some(bytes) = welcome {
-            step.key_exchange.push(KeyExchange::Welcome {
+            step.push(KeyExchange::Welcome {
                 channel: channel.clone(),
                 bytes,
                 route: welcome_route,

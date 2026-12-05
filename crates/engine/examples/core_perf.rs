@@ -56,7 +56,7 @@ fn node(name: &str) -> Node {
 }
 
 fn kp(step: &EngineStep) -> Vec<u8> {
-    step.key_exchange
+    step.key_exchange()
         .iter()
         .find_map(|k| match k {
             KeyExchange::KeyPackage { bytes, .. } => Some(bytes.clone()),
@@ -66,7 +66,7 @@ fn kp(step: &EngineStep) -> Vec<u8> {
 }
 
 fn welcome(step: &EngineStep) -> Option<Vec<u8>> {
-    step.key_exchange.iter().find_map(|k| match k {
+    step.key_exchange().iter().find_map(|k| match k {
         KeyExchange::Welcome { bytes, .. } => Some(bytes.clone()),
         _ => None,
     })
@@ -97,7 +97,7 @@ fn mean(v: &[Duration]) -> f64 {
 
 /// Deliver every outbound frame of `step` (from `from`) to `to`.
 fn deliver(step: &EngineStep, from: &IdentityId, to: &mut Node, now: u64) {
-    for out in &step.outbound {
+    for out in step.outbound() {
         to.engine
             .handle_inbound(&out.channel, from, &out.frame, now)
             .unwrap();
@@ -256,7 +256,7 @@ fn section_catchup(g: usize, n: usize) {
         ms(t.elapsed())
     );
 
-    let mut req = b.engine.request_catch_up(&ch).unwrap().outbound[0]
+    let mut req = b.engine.request_catch_up(&ch).unwrap().outbound()[0]
         .frame
         .clone();
     let mut serve = Duration::ZERO;

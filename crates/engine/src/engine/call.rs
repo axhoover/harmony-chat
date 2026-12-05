@@ -50,7 +50,7 @@ impl<S: EngineStore> Engine<S> {
     //
     // These wire `media-core`'s per-channel `MediaEngine` (fed by the call-key
     // protector) into the engine. Everything is OPAQUE bytes + injected `now_ms`: NO
-    // transport, NO codec, NO capture here. The runner's `EngineStep.media` lane is
+    // transport, NO codec, NO capture here. The runner's `Effect::Media` dispatch is
     // intentionally UNCONSUMED until the datagram carrier lands (DEFERRED.md).
 
     /// Register a local media `track` (and, per `media-core`'s call-global namespace,
@@ -254,7 +254,7 @@ impl<S: EngineStore> Engine<S> {
 /// `channel`). Called after every `send_frame` / `handle_inbound` / `handle_timeout`.
 pub(super) fn drain_media(channel: &ChannelId, call_keys: &mut CallKeys, step: &mut EngineStep) {
     while let Some(out) = call_keys.media.poll_outbound() {
-        step.media.push(out);
+        step.push(out);
     }
     while let Some(ev) = call_keys.media.poll_event() {
         if let Some(event) = media_event_to_engine(channel, &call_keys.device_owner, ev) {

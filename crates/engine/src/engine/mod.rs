@@ -19,7 +19,7 @@ use harmony_identity::{verify_profile, Keystore};
 // SFrame AEAD (`harmony-media-sframe`) + the sans-io media plane
 // (`harmony-media-core`). The engine derives each epoch's `base_key` into an
 // engine-owned `SframeProtector`, injects it into a per-channel `MediaEngine`, and
-// frames/routes opaque media datagrams through the `EngineStep.media` lane.
+// frames/routes opaque media datagrams as `Effect::Media` effects.
 // `CipherSuite` is re-exported below for `EngineConfig`.
 use harmony_media_core::{MediaConfig, MediaEngine, MediaEvent, TrackId, TrackKind};
 use harmony_media_keys::{derive_base_key, mls_kid, MlsBaseKeyProvider, MlsEpochExporter};
@@ -1064,7 +1064,6 @@ use inbound::*;
 /// One-line helper: an [`EngineStep`] that broadcasts a live MLS frame.
 fn broadcast_live(channel: &ChannelId, mls: &[u8]) -> EngineStep {
     let mut step = EngineStep::default();
-    step.outbound
-        .push(Outbound::broadcast(channel.clone(), frame_live(mls)));
+    step.push(Outbound::broadcast(channel.clone(), frame_live(mls)));
     step
 }

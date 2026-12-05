@@ -85,7 +85,7 @@ testable offline.
    (`Content::validate`), wraps it
    in an `AppPayload::Chat`, encrypts the bytes to the channel's MLS group (`crypto`),
    appends it to the durable log (`store`), local-echoes it, and returns an
-   `EngineStep` whose `outbound` lane holds the ciphertext + recipients.
+   `EngineStep` whose ordered `effects` hold an `Effect::Broadcast` with the ciphertext.
 3. **Runner → transport.** The runner `drain`s the step and broadcasts each outbound
    frame over the channel's iroh-gossip topic.
 4. **Transport → peers.** Online peers receive the gossip frame; offline peers are
@@ -94,7 +94,7 @@ testable offline.
 5. **Peer engine.** The receiving runner feeds the opaque frame to
    `Engine::handle_inbound`, which decrypts via MLS, orders it by Lamport clock
    (`ordering`), persists it, and emits an `EngineEvent::Message`.
-6. **Event → app.** The runner relays the event up the single `mpsc` event stream;
+6. **Event → app.** The runner relays the event up the lossless state stream;
    the GUI renders it (markdown + emoji at view time only — the wire stays plain text).
 
 Membership changes (add/remove/self-update) ride the same rail but produce MLS
@@ -192,17 +192,22 @@ post-quantum hybrid group X25519MLKEM768 (`pq_tls.rs`), and the gossip message c
 ### `engine` — the headless message core (sans-io)
 Wires it all together with no I/O. Owns channel lifecycle, message send/receive,
 membership commits + conflict finalization, the durable log, profiles, presence, files,
-and the media call-keys/lane (below). Produces an `EngineStep` (outbound frames,
-key-exchange, profile/file/media effect lanes, events) that the runner dispatches, and
+and the media call-keys/lane (below). Produces an `EngineStep` (events plus one ordered list of
+`Effect`s: broadcasts, key exchange, profile/file blob operations, media datagrams) that the runner dispatches, and
 consumes opaque inbound bytes + `now_ms`. Testable against in-memory fakes.
 
 ### `runner` — the async shell
 The single owner of the engine (no locks). Drives the transport, schedules timers
 (catch-up, presence, expiry sweeps, media playout), manages the connectivity lifecycle
-and learned-peer reconnect, and dispatches every `EngineStep` effect lane. Holds **zero
+and learned-peer reconnect, and dispatches every `EngineStep` effect in order. Holds **zero
 protocol logic** — it is the dumb pump between async I/O and the pure core. Exposes a
-`RunnerHandle` (commands in) + one `mpsc` event stream (events out) to the app, plus
-display-only view-models so the GUI never sees a protocol type.
+`RunnerHandle` (commands in) and two event streams out to the app: a lossless, unbounded
+STATE stream (`events()`: chat, membership, sync, profiles, files) and a lossy MEDIA stream
+(`media_events()`: speaking, ping, screen and raw media frames; newest-wins per participant,
+and a screen sender that overflows is cut back to a keyframe), plus display-only view-models
+so the GUI never sees a protocol type. The loop is split into services under
+`crates/runner/src/loop_state/` (`membership`, `sync`, `signals`, `call`, `screen`,
+`profiles`, `files`), each owning its state.
 
 ### `app` — the Dioxus desktop GUI
 Thin. Drives the `RunnerHandle`, renders the event stream. Channel rail with

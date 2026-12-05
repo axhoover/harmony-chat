@@ -43,11 +43,10 @@ impl<S: EngineStore> Engine<S> {
         // Make the record answerable to direct profile pulls (record ONLY — never
         // avatar bytes; see the CORE INVARIANT).
         if let Some(answer) = self.own_profile_answer() {
-            step.profile_io
-                .push(ProfileEffect::PublishOwnProfileRecord {
-                    identity: self.me.clone(),
-                    answer,
-                });
+            step.push(ProfileEffect::PublishOwnProfileRecord {
+                identity: self.me.clone(),
+                answer,
+            });
         }
         // Announce to every active channel. The dedup mark re-broadcasts on later
         // membership growth, so new joiners still learn us (see `maybe_announce`).
@@ -172,7 +171,7 @@ impl<S: EngineStore> Engine<S> {
     /// [`Self::on_profile_record_received`]. Pure: no state change here.
     pub fn refresh_profile(&mut self, identity: &IdentityId, peer: PeerHint) -> EngineStep {
         let mut step = EngineStep::default();
-        step.profile_io.push(ProfileEffect::RequestProfileRecord {
+        step.push(ProfileEffect::RequestProfileRecord {
             identity: identity.clone(),
             peer,
         });
@@ -193,7 +192,7 @@ impl<S: EngineStore> Engine<S> {
         let mut step = EngineStep::default();
         if let Some(avatar) = self.profile(identity).and_then(|p| p.avatar) {
             if !self.available_avatars.contains(&avatar.hash) {
-                step.profile_io.push(ProfileEffect::FetchAvatar {
+                step.push(ProfileEffect::FetchAvatar {
                     provider: peer,
                     avatar,
                 });
@@ -238,8 +237,7 @@ impl<S: EngineStore> Engine<S> {
                 self.commit_record(record, &mut step)?;
                 if let Some(avatar) = avatar {
                     if !self.available_avatars.contains(&avatar.hash) {
-                        step.profile_io
-                            .push(ProfileEffect::FetchAvatar { provider, avatar });
+                        step.push(ProfileEffect::FetchAvatar { provider, avatar });
                     }
                 }
             }
@@ -349,8 +347,7 @@ impl<S: EngineStore> Engine<S> {
         // A profile announce is an app frame too: `encrypt_app` advanced the sender
         // ratchet, so persist it or a restart rewinds it (same rule as `send_op`).
         self.persist_group(channel)?;
-        step.outbound
-            .push(Outbound::broadcast(channel.clone(), frame_live(&mls)));
+        step.push(Outbound::broadcast(channel.clone(), frame_live(&mls)));
         self.announced.insert(
             channel.clone(),
             AnnounceMark {

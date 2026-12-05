@@ -72,7 +72,7 @@ sequenceDiagram
 
 What is and is not checked along the way:
 
-- **The inviter admits automatically.** `on_key_package` (`crates/runner/src/loop_state.rs`)
+- **The inviter admits automatically.** `on_key_package` (`crates/runner/src/loop_state/membership.rs`)
   adds any well-formed KeyPackage for a channel the inviter is in. There is no user prompt,
   token, or allow-list. "Public channels everyone can join" is implemented literally: anyone
   who can reach a member's `harmony/direct/0` endpoint with a channel name can join it.

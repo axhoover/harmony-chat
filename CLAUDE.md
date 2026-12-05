@@ -51,6 +51,15 @@ Message plane:
                   person sees (edits/deletes, reactions, the custom-emoji set, call lines, unread +
                   mentions). Depends on `core-types` only; the app renders its output.
 - `runner`      — async shell: owns the engine, drives transport, schedules timers. NO protocol logic.
+                  The loop is split into SERVICES under `src/loop_state/` (`membership`, `sync`,
+                  `signals`, `call`, `screen`, `profiles`, `files`), each owning its state struct; a
+                  new feature's runner work goes in its service, not in `mod.rs`. Every `EngineStep`
+                  is `{ events, effects }`, dispatched IN ORDER by the one `drain` (an `Effect` names
+                  its carrier; add a variant only for a new carrier). The app gets TWO streams: the
+                  lossless, unbounded STATE stream (`RunnerHandle::events`) and the lossy MEDIA
+                  stream (`RunnerHandle::media_events`: speaking, ping, screen, raw media). A new
+                  high-rate, call-scoped event goes on the media stream (`media_stream::is_media_event`)
+                  with an explicit drop policy; anything a person must not miss stays on state.
 
 Media plane (SEPARATE from and PARALLEL to the message plane):
 - `media-core`  — headless real-time media core. Sans-io like `engine`: no I/O, no

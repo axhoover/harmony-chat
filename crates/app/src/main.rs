@@ -884,13 +884,25 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
         tracing::warn!("event stream already taken; pump exiting");
         return;
     };
+    // Speaking, ping and screen frames arrive on a separate LOSSY stream, so a burst
+    // of video can never delay a chat message; state events win when both are ready.
+    let Some(mut media) = session.handle.media_events() else {
+        tracing::warn!("media stream already taken; pump exiting");
+        return;
+    };
 
     // When each sender last explicitly STOPPED sharing (#85a), so a frame that lands just
     // after its stop signal does not re-show the tile (see `SCREEN_STOP_GRACE_MS`). Local
     // to the pump: nothing renders from it.
     let mut screen_stopped: HashMap<(ChannelId, IdentityId), u64> = HashMap::new();
 
-    while let Some(event) = rx.recv().await {
+    loop {
+        let event = tokio::select! {
+            biased;
+            Some(event) = rx.recv() => event,
+            Some(event) = media.recv() => event,
+            else => break,
+        };
         match event {
             EngineEvent::MessageReceived(message) => {
                 let channel = message.channel.clone();

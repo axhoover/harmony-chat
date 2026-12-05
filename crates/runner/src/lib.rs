@@ -437,8 +437,6 @@ pub struct RunnerConfig {
     pub version_interval: Duration,
     /// Depth of the command mpsc.
     pub command_buffer: usize,
-    /// Depth of the event stream mpsc.
-    pub event_buffer: usize,
     /// Where to persist our OWN normalized avatar bytes, keyed by hex hash, so they
     /// can be re-served after a restart wipes the in-memory blob store. `None`
     /// disables the shim (no persistence, no re-serve). STOPGAP pending the durable
@@ -457,7 +455,6 @@ impl Default for RunnerConfig {
             presence_interval: DEFAULT_PRESENCE_INTERVAL,
             version_interval: DEFAULT_VERSION_INTERVAL,
             command_buffer: DEFAULT_BUFFER,
-            event_buffer: DEFAULT_BUFFER,
             avatar_dir: None,
         }
     }
@@ -1067,8 +1064,10 @@ pub struct RunnerHandle {
     pub(crate) commands: mpsc::Sender<Command>,
     /// This peer's transport address, captured once at spawn (static after bind).
     pub(crate) local_addr: PeerAddr,
-    /// The single event-stream receiver, handed out once by [`Self::events`].
-    pub(crate) events: Arc<Mutex<Option<mpsc::Receiver<EngineEvent>>>>,
+    /// The state-stream receiver, handed out once by [`Self::events`].
+    pub(crate) events: Arc<Mutex<Option<StateEvents>>>,
+    /// The media-stream receiver, handed out once by [`Self::media_events`].
+    pub(crate) media_events: Arc<Mutex<Option<MediaEvents>>>,
 }
 
 impl RunnerHandle {
@@ -1078,10 +1077,23 @@ impl RunnerHandle {
         self.local_addr.clone()
     }
 
-    /// Take the stream of [`EngineEvent`]s. Single-consumer: returns `Some` the
-    /// first time and `None` after (hold on to the first receiver).
-    pub fn events(&self) -> Option<mpsc::Receiver<EngineEvent>> {
+    /// Take the lossless STATE stream: every [`EngineEvent`] except the media
+    /// events (see [`Self::media_events`]). Nothing on it is ever dropped.
+    /// Single-consumer: returns `Some` the first time and `None` after.
+    pub fn events(&self) -> Option<StateEvents> {
         self.events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+
+    /// Take the lossy MEDIA stream: [`EngineEvent::SpeakingChanged`],
+    /// [`EngineEvent::PeerRtt`], [`EngineEvent::ScreenFrame`] and the raw
+    /// [`EngineEvent::MediaFrame`] / [`EngineEvent::MediaLoss`]. A consumer that
+    /// falls behind loses stale media (never a decodable screen frame's reference)
+    /// instead of delaying the state stream. Single-consumer, like [`Self::events`].
+    pub fn media_events(&self) -> Option<MediaEvents> {
+        self.media_events
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
@@ -1717,7 +1729,8 @@ impl Runner {
 
         let (command_tx, command_rx) = mpsc::channel(config.command_buffer);
         let (internal_tx, internal_rx) = mpsc::channel(config.command_buffer);
-        let (event_tx, event_rx) = mpsc::channel(config.event_buffer);
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let (media_tx, media_rx) = crate::media_stream::media_stream();
         // Per-share encode-worker → loop segment channel (milestone screen-hwencode). Workers
         // clone `screen_tx`; the single `screen_rx` is drained in `run_loop`.
         let (screen_tx, screen_rx) = mpsc::channel(crate::loop_state::SCREEN_SEGMENT_BUFFER);
@@ -1725,49 +1738,60 @@ impl Runner {
         let state = LoopState {
             transport: Arc::clone(&transport),
             events: event_tx,
+            media_events: media_tx,
             internal_tx,
-            welcome_dest: HashMap::new(),
-            topic_keys: HashMap::new(),
-            held_joins: HashMap::new(),
-            pending_invites: HashMap::new(),
-            keypackage_dest: HashMap::new(),
-            catch_up_peers: HashMap::new(),
-            catch_up_asks: crate::catch_up::CatchUpAsks::default(),
             tasks: JoinSet::new(),
-            connectivity_timeout: config.connectivity_timeout,
-            catch_up_attempts: config.catch_up_attempts.max(1),
-            catch_up_interval: config.catch_up_interval,
             send_ack_timeout: config.send_ack_timeout,
             local_addr: local_addr.clone(),
             avatar_dir: config.avatar_dir,
-            presence_interval: config.presence_interval,
-            version_interval: config.version_interval,
-            last_beat_ms: HashMap::new(),
-            last_version_ms: HashMap::new(),
-            last_status_ms: HashMap::new(),
-            status_state: PresenceState::Active,
-            status_custom: String::new(),
-            last_self_msg_ms: HashMap::new(),
-            last_typing_ms: HashMap::new(),
             last_protect_refresh_ms: 0,
-            media_channels: HashSet::new(),
-            media_peers: HashMap::new(),
-            media_rekey_pending: HashMap::new(),
-            media_reserved: BTreeMap::new(),
-            media_backend,
-            media_io: BTreeMap::new(),
-            volumes: BTreeMap::new(),
-            speaking: BTreeMap::new(),
-            self_vad: BTreeMap::new(),
-            self_test: None,
-            screen_backend,
-            screen_io: BTreeMap::new(),
-            screen_tx,
-            screen_generation: 0,
-            screen_quality: ScreenQuality::default(),
-            call_stats: BTreeMap::new(),
-            last_stats_log_ms: 0,
-            last_rtt_poll_ms: 0,
+            membership: crate::loop_state::membership::MembershipState {
+                welcome_dest: HashMap::new(),
+                topic_keys: HashMap::new(),
+                held_joins: HashMap::new(),
+                pending_invites: HashMap::new(),
+                keypackage_dest: HashMap::new(),
+            },
+            sync: crate::loop_state::sync::SyncState {
+                catch_up_peers: HashMap::new(),
+                catch_up_asks: crate::catch_up::CatchUpAsks::default(),
+                connectivity_timeout: config.connectivity_timeout,
+                catch_up_attempts: config.catch_up_attempts.max(1),
+                catch_up_interval: config.catch_up_interval,
+            },
+            signals: crate::loop_state::signals::SignalState {
+                presence_interval: config.presence_interval,
+                version_interval: config.version_interval,
+                last_beat_ms: HashMap::new(),
+                last_version_ms: HashMap::new(),
+                last_status_ms: HashMap::new(),
+                status_state: PresenceState::Active,
+                status_custom: String::new(),
+                last_self_msg_ms: HashMap::new(),
+                last_typing_ms: HashMap::new(),
+            },
+            call: crate::loop_state::call::CallState {
+                media_channels: HashSet::new(),
+                media_peers: HashMap::new(),
+                media_rekey_pending: HashMap::new(),
+                media_reserved: BTreeMap::new(),
+                media_backend,
+                media_io: BTreeMap::new(),
+                volumes: BTreeMap::new(),
+                speaking: BTreeMap::new(),
+                self_vad: BTreeMap::new(),
+                self_test: None,
+                call_stats: BTreeMap::new(),
+                last_stats_log_ms: 0,
+                last_rtt_poll_ms: 0,
+            },
+            screen: crate::loop_state::screen::ScreenState {
+                screen_backend,
+                screen_io: BTreeMap::new(),
+                screen_tx,
+                screen_generation: 0,
+                screen_quality: ScreenQuality::default(),
+            },
         };
 
         let peer: String = local_addr
@@ -1796,6 +1820,7 @@ impl Runner {
             commands: command_tx,
             local_addr,
             events: Arc::new(Mutex::new(Some(event_rx))),
+            media_events: Arc::new(Mutex::new(Some(media_rx))),
         };
         (handle, join)
     }
@@ -1804,6 +1829,14 @@ impl Runner {
 mod catch_up;
 pub mod link;
 mod loop_state;
+mod media_stream;
+pub use crate::media_stream::{
+    is_media_event, MediaEvents, MAX_QUEUED_SCREEN_BYTES, MAX_QUEUED_SCREEN_FRAMES,
+    MAX_RAW_MEDIA_EVENTS,
+};
+
+/// The receiving end of the runner's lossless state stream ([`RunnerHandle::events`]).
+pub type StateEvents = mpsc::UnboundedReceiver<EngineEvent>;
 pub use crate::catch_up::fresh_relay_instance;
 use crate::loop_state::{run_loop, LoopState};
 

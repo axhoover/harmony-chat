@@ -14,37 +14,150 @@ use harmony_relay::{RelayError, StoreForwardError, WireError};
 use harmony_store::StoreError;
 use thiserror::Error;
 
-/// Effects produced by one engine call: UI events, channel broadcasts, and
-/// addressed key material. The async driver dispatches each lane; tests route
-/// them by hand.
+/// What one engine call produced: UI [`events`](Self::events) and the side effects
+/// the async driver must carry out, in the order the engine produced them.
 ///
-/// `key_exchange` is the one extension beyond the `{events, outbound}` sketch:
-/// KeyPackages and Welcomes are addressed, out-of-band artifacts (the recipient
-/// is not yet a channel member, so they cannot ride a channel broadcast), and a
-/// Welcome is released only once the add-commit behind it is finalized — so it
-/// must surface as a distinct lane rather than as a UI event or a channel frame.
+/// Every effect names its carrier ([`Effect`]): a channel broadcast, an addressed
+/// key-exchange artifact, a profile or file blob operation, or a media datagram.
+/// The runner dispatches `effects` in order with one `match`; tests route them by
+/// hand through the typed views ([`Self::outbound`], [`Self::key_exchange`], ...).
+/// A feature that needs a NEW carrier adds an [`Effect`] variant; one that rides an
+/// existing carrier adds nothing here.
 #[derive(Debug, Default)]
 pub struct EngineStep {
     pub events: Vec<EngineEvent>,
-    pub outbound: Vec<Outbound>,
-    pub key_exchange: Vec<KeyExchange>,
-    /// Profile / avatar side effects that ride NEITHER a channel broadcast NOR the
-    /// key-exchange lane: an out-of-channel profile-record pull, a blob fetch, and
-    /// "make our record servable". The runner dispatches each to `harmony-transport`
-    /// (see [`ProfileEffect`]). Empty for every non-profile call.
-    pub profile_io: Vec<ProfileEffect>,
-    /// File-attachment side effects: on-demand blob fetches for a received
-    /// post's attachments (or a custom emoji's image). The runner dispatches each to `harmony-transport` (see
-    /// [`FileEffect`]). Empty for every non-file call.
-    pub file_io: Vec<FileEffect>,
-    /// Media-plane datagrams to fan out: one [`OutboundMedia`] per fragment, each
-    /// carrying its recipient [`IdentityId`]s + opaque, already-SFrame-encrypted
-    /// datagram bytes. Produced by [`Engine::send_media`] (and drained by
-    /// [`Engine::tick`] / [`Engine::handle_media_inbound`], though those normally
-    /// emit none). INTENTIONALLY UNCONSUMED by the runner this milestone — the
-    /// datagram-transport carrier that dispatches it is DEFERRED.md. Empty
-    /// for every non-media call.
-    pub media: Vec<OutboundMedia>,
+    pub effects: Vec<Effect>,
+}
+
+/// One side effect for the runner to carry out. See [`EngineStep`].
+#[derive(Clone, Debug)]
+pub enum Effect {
+    /// A relay-framed frame to broadcast on a channel overlay.
+    Broadcast(Outbound),
+    /// Addressed key material (a KeyPackage or a Welcome). The recipient is not
+    /// yet a channel member, so it cannot ride a channel broadcast, and a Welcome
+    /// is released only once the add-commit behind it is finalized.
+    KeyExchange(KeyExchange),
+    /// A profile/avatar operation that rides neither a broadcast nor key exchange:
+    /// an out-of-channel record pull, an avatar fetch, or serving our own record.
+    Profile(ProfileEffect),
+    /// An on-demand fetch of a post's attachment or a custom emoji's image.
+    File(FileEffect),
+    /// One already-SFrame-encrypted media datagram to fan out over the attested
+    /// media carrier.
+    Media(OutboundMedia),
+}
+
+impl From<Outbound> for Effect {
+    fn from(out: Outbound) -> Self {
+        Effect::Broadcast(out)
+    }
+}
+impl From<KeyExchange> for Effect {
+    fn from(kx: KeyExchange) -> Self {
+        Effect::KeyExchange(kx)
+    }
+}
+impl From<ProfileEffect> for Effect {
+    fn from(e: ProfileEffect) -> Self {
+        Effect::Profile(e)
+    }
+}
+impl From<FileEffect> for Effect {
+    fn from(e: FileEffect) -> Self {
+        Effect::File(e)
+    }
+}
+impl From<OutboundMedia> for Effect {
+    fn from(m: OutboundMedia) -> Self {
+        Effect::Media(m)
+    }
+}
+
+impl EngineStep {
+    /// Append one effect, after every effect already in the step.
+    pub fn push(&mut self, effect: impl Into<Effect>) {
+        self.effects.push(effect.into());
+    }
+
+    /// Append another step's events and effects after this one's.
+    pub fn append(&mut self, other: EngineStep) {
+        self.events.extend(other.events);
+        self.effects.extend(other.effects);
+    }
+
+    /// True when the step has neither events nor effects.
+    pub fn is_empty(&self) -> bool {
+        self.events.is_empty() && self.effects.is_empty()
+    }
+
+    /// The channel broadcasts, in order.
+    pub fn outbound(&self) -> Vec<&Outbound> {
+        self.effects
+            .iter()
+            .filter_map(|e| match e {
+                Effect::Broadcast(o) => Some(o),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The key-exchange artifacts, in order.
+    pub fn key_exchange(&self) -> Vec<&KeyExchange> {
+        self.effects
+            .iter()
+            .filter_map(|e| match e {
+                Effect::KeyExchange(k) => Some(k),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The profile effects, in order.
+    pub fn profile_io(&self) -> Vec<&ProfileEffect> {
+        self.effects
+            .iter()
+            .filter_map(|e| match e {
+                Effect::Profile(p) => Some(p),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The file effects, in order.
+    pub fn file_io(&self) -> Vec<&FileEffect> {
+        self.effects
+            .iter()
+            .filter_map(|e| match e {
+                Effect::File(f) => Some(f),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The media datagrams, in order.
+    pub fn media(&self) -> Vec<&OutboundMedia> {
+        self.effects
+            .iter()
+            .filter_map(|e| match e {
+                Effect::Media(m) => Some(m),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Take the channel broadcasts out of the step, leaving every other effect.
+    pub fn take_outbound(&mut self) -> Vec<Outbound> {
+        let mut taken = Vec::new();
+        self.effects.retain(|e| match e {
+            Effect::Broadcast(o) => {
+                taken.push(o.clone());
+                false
+            }
+            _ => true,
+        });
+        taken
+    }
 }
 
 /// An opaque, already-relay-framed frame to broadcast on a channel overlay.
