@@ -196,6 +196,47 @@ pub(crate) fn seed_mentions(mut ui: Ui, channel: &ChannelId, history: &[Message]
     }
 }
 
+// === A channel's message list and its folded model change together ===
+
+/// Replace `channel`'s loaded history (already in display order) and rebuild its
+/// model from it once.
+pub(crate) fn set_channel_history(mut ui: Ui, channel: &ChannelId, history: Vec<Message>) {
+    let model = harmony_model::ChannelModel::build(&history);
+    ui.models.write().insert(channel.clone(), model);
+    ui.messages.write().insert(channel.clone(), history);
+}
+
+/// Add one message to `channel` (a duplicate id is ignored) and fold it into the
+/// channel's model, touching only what it changes.
+pub(crate) fn add_channel_message(mut ui: Ui, channel: &ChannelId, message: Message) {
+    ui.models
+        .write()
+        .entry(channel.clone())
+        .or_default()
+        .apply(&message);
+    insert_message(
+        ui.messages.write().entry(channel.clone()).or_default(),
+        message,
+    );
+}
+
+/// Remove one message from `channel` (expired, discarded, or erased after a
+/// delete) and take it back out of the channel's model.
+pub(crate) fn remove_channel_message(mut ui: Ui, channel: &ChannelId, message: &MessageId) {
+    if let Some(model) = ui.models.write().get_mut(channel) {
+        model.erase(message);
+    }
+    if let Some(list) = ui.messages.write().get_mut(channel) {
+        list.retain(|m| &m.id != message);
+    }
+}
+
+/// Forget `channel`'s messages and model (we left it).
+pub(crate) fn drop_channel_messages(mut ui: Ui, channel: &ChannelId) {
+    ui.models.write().remove(channel);
+    ui.messages.write().remove(channel);
+}
+
 /// Fold a propagated [`CallEvent`] into the per-channel call-participant set: `Join`
 /// adds the author, `Leave` removes them; an empty set drops the key (no active call).
 /// This is how every peer learns who is in a channel's call from the message rail.

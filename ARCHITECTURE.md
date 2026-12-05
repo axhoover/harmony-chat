@@ -215,7 +215,12 @@ unread/call indicators, message feed (markdown + emoji rendered at view time, wi
 a post's plain text), member list with presence, profile cards, a settings popup, and
 the call controls. Holds no protocol logic and never sees a `ProfileRecord`. What it shows (edits, deletes,
 reactions, the custom-emoji set, call lines, unread counts) comes from the pure,
-order-independent folds in `harmony-model`.
+order-independent folds in `harmony-model`. The app keeps one incremental
+`ChannelModel` per channel and feeds it each op as it lands (`apply`) or is erased
+(`erase`); each call recomputes only the post (or the emoji set, or the call state) that
+op touches and returns `Delta`s naming what changed, so a render never re-folds the
+channel. A permutation test checks it against the batch folds over any order of applies
+and erases.
 
 ### Signed profiles + avatars
 A self-verifying `ProfileRecord` (name/colour/status/avatar-ref, last-writer-wins,
@@ -228,13 +233,15 @@ read of the local blob store, never the network), so the bytes are never re-prop
 each avatar is decoded once however many feed lines show it.
 
 ### Presence
-Per-member online/offline, driven by an ephemeral `Signal::Presence` heartbeat on the
+Per-member online/offline, driven by an ephemeral `Signal::State(MemberState)` heartbeat on the
 **signal lane** (`crypto/src/signal.rs`: a per-epoch MLS-exporter key, XChaCha20-Poly1305,
 signed by the sending device; confidential to the channel, authentic to the sender).
 Event-driven (beat on reconnect, on first message, on learning a peer came online) with
 a periodic sweep; a staleness timeout flips a quiet member offline. Beats are never
 logged and never buffered for catch-up, and since protocol 11 they cost no MLS ratchet
-step and no disk write (status, version, screen-share and typing ride the same lane).
+step and no disk write. Since protocol 13 one beat carries the member's whole state:
+online, manual status, screen share and protocol version (typing has its own beat), so
+a receiver that missed a change converges at the next heartbeat.
 
 ### Message auto-deletion
 Per-message `lifetime_ms` (author-stamped, `None` = forever). Every peer deletes once

@@ -65,9 +65,6 @@ fn runner_config() -> RunnerConfig {
         // fires once on shutdown). The first tick is immediate but a no-op until a
         // channel exists.
         presence_interval: Duration::from_secs(3600),
-        // Long so periodic version re-advertisement doesn't fire mid-test (a forced
-        // beat on (re)connect still does).
-        version_interval: Duration::from_secs(3600),
         command_buffer: 256,
         avatar_dir: None,
     }

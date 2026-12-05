@@ -9,7 +9,7 @@
 
 use std::collections::BTreeMap;
 
-use harmony_core_types::{Content, FileRef, IdentityId, Message, ReactionOp};
+use harmony_core_types::{Content, EmojiChange, FileRef, IdentityId, Message, ReactionOp};
 
 use crate::ordered_valid;
 
@@ -29,24 +29,36 @@ pub type EmojiSet = BTreeMap<String, ChannelEmoji>;
 /// that fail validation are ignored, so a malformed or oversize emoji from a
 /// misbehaving peer never enters the set.
 pub fn fold_custom_emoji(ops: &[Message]) -> EmojiSet {
+    fold_emoji_changes(
+        ordered_valid(ops)
+            .into_iter()
+            .filter_map(|op| match &op.content {
+                Content::Emoji(change) => Some((change, &op.author)),
+                _ => None,
+            }),
+    )
+}
+
+/// Walk valid emoji changes, already in [`OrderKey`](crate::OrderKey) order, into the
+/// set. Shared by the batch fold and the incremental model.
+pub(crate) fn fold_emoji_changes<'a>(
+    changes: impl Iterator<Item = (&'a EmojiChange, &'a IdentityId)>,
+) -> EmojiSet {
     let mut set = EmojiSet::new();
-    for op in ordered_valid(ops) {
-        let Content::Emoji(change) = &op.content else {
-            continue;
-        };
+    for (change, author) in changes {
         match change.op {
             ReactionOp::Add => {
                 set.entry(change.name.clone())
                     .or_insert_with(|| ChannelEmoji {
                         name: change.name.clone(),
                         image: change.image.clone(),
-                        owner: op.author.clone(),
+                        owner: author.clone(),
                     });
             }
             ReactionOp::Remove => {
                 let held_by_sender = set
                     .get(&change.name)
-                    .is_some_and(|held| held.owner == op.author && held.image == change.image);
+                    .is_some_and(|held| held.owner == *author && held.image == change.image);
                 if held_by_sender {
                     set.remove(&change.name);
                 }

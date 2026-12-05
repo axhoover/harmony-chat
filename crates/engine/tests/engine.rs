@@ -13,9 +13,9 @@
 
 use harmony_core_types::{
     AppPayload, AvatarMime, AvatarRef, CallEvent, ChannelId, Content, EmojiChange, EmojiRef,
-    FileRef, IdentityId, Message, MessageId, Post, PresenceState, ProfileRecord, Reaction,
-    ReactionOp, ScreenShareBeat, Signal, StatusBeat, VersionBeat, MAX_AVATAR_BYTES,
-    MAX_MESSAGE_CONTENT_BYTES, STATUS_CUSTOM_MAX_SCALARS,
+    FileRef, IdentityId, MemberState, Message, MessageId, Post, PresenceState, ProfileRecord,
+    Reaction, ReactionOp, Signal, MAX_AVATAR_BYTES, MAX_MESSAGE_CONTENT_BYTES,
+    STATUS_CUSTOM_MAX_SCALARS,
 };
 use harmony_engine::{
     CommitIntent, Effect, Engine, EngineConfig, EngineError, EngineEvent, EngineStep, FileEffect,
@@ -634,12 +634,25 @@ fn reply_propagates_and_claimed_author_is_ignored() {
     );
 }
 
+/// A [`MemberState`] at our own version, online, `Active`, not sharing, stamped
+/// `sent_ms`: the base the signal tests override one field of.
+fn state_at(sent_ms: u64) -> MemberState {
+    MemberState {
+        online: true,
+        availability: PresenceState::Active,
+        custom: String::new(),
+        sharing_screen: false,
+        protocol: PROTOCOL_VERSION,
+        sent_ms,
+    }
+}
+
 /// Counts the `PeerVersionAhead` events in `step`.
 fn version_warnings(step: &EngineStep) -> usize {
     count(step, |e| matches!(e, EngineEvent::PeerVersionAhead { .. }))
 }
 
-/// Compat-M3 (#93): an inbound [`VersionBeat`] advertising a protocol NEWER than ours
+/// Compat-M3 (#93): an inbound [`MemberState`] advertising a protocol NEWER than ours
 /// surfaces a FLIP-ONLY [`EngineEvent::PeerVersionAhead`] — exactly once. A repeat beat
 /// at the same version emits nothing (flip guard); a beat at or below our version emits
 /// nothing. Each beat is a FRESH MLS app frame (a distinct ratchet generation), since a
@@ -656,8 +669,9 @@ fn newer_peer_version_warns_flip_only() {
         .engine
         .seal_signal_for_test(
             &ch,
-            &Signal::Version(VersionBeat {
+            &Signal::State(MemberState {
                 protocol: PROTOCOL_VERSION,
+                ..state_at(0)
             }),
         )
         .expect("mint same-version beat");
@@ -673,8 +687,9 @@ fn newer_peer_version_warns_flip_only() {
         .engine
         .seal_signal_for_test(
             &ch,
-            &Signal::Version(VersionBeat {
+            &Signal::State(MemberState {
                 protocol: PROTOCOL_VERSION + 1,
+                ..state_at(0)
             }),
         )
         .expect("mint ahead beat");
@@ -694,8 +709,9 @@ fn newer_peer_version_warns_flip_only() {
         .engine
         .seal_signal_for_test(
             &ch,
-            &Signal::Version(VersionBeat {
+            &Signal::State(MemberState {
                 protocol: PROTOCOL_VERSION + 1,
+                ..state_at(0)
             }),
         )
         .expect("mint second ahead beat");
@@ -721,7 +737,13 @@ fn absurd_peer_version_does_not_warn() {
     // 1. A forged, implausibly-high version: out of the lookahead band -> no banner.
     let absurd = a
         .engine
-        .seal_signal_for_test(&ch, &Signal::Version(VersionBeat { protocol: u32::MAX }))
+        .seal_signal_for_test(
+            &ch,
+            &Signal::State(MemberState {
+                protocol: u32::MAX,
+                ..state_at(0)
+            }),
+        )
         .expect("mint absurd-version beat");
     let got = deliver_all(&one(absurd), &mut b, &a.id, 5_000);
     assert_eq!(
@@ -735,8 +757,9 @@ fn absurd_peer_version_does_not_warn() {
         .engine
         .seal_signal_for_test(
             &ch,
-            &Signal::Version(VersionBeat {
+            &Signal::State(MemberState {
                 protocol: PROTOCOL_VERSION + 100,
+                ..state_at(0)
             }),
         )
         .expect("mint far-version beat");
@@ -752,8 +775,9 @@ fn absurd_peer_version_does_not_warn() {
         .engine
         .seal_signal_for_test(
             &ch,
-            &Signal::Version(VersionBeat {
+            &Signal::State(MemberState {
                 protocol: PROTOCOL_VERSION + 1,
+                ..state_at(0)
             }),
         )
         .expect("mint plausible-ahead beat");
@@ -824,8 +848,9 @@ fn screen_share_start_and_stop_reach_the_viewer() {
 }
 
 /// #85a: a late-arriving OLDER "started" beat never undoes a newer "stopped" one
-/// (reorder guard on `sent_ms`), while a repeat stop with a newer stamp still emits
-/// (so a lost "started" cannot swallow the next "stopped").
+/// (reorder guard on `sent_ms`); the event is flip-only, so a repeated state (every
+/// heartbeat carries it) emits nothing, and a lost "started" is corrected by the next
+/// heartbeat that still says "sharing".
 #[test]
 fn screen_share_beats_are_reorder_guarded() {
     let ch = channel();
@@ -837,7 +862,10 @@ fn screen_share_beats_are_reorder_guarded() {
         a.engine
             .seal_signal_for_test(
                 &ch,
-                &Signal::ScreenShare(ScreenShareBeat { sharing, sent_ms }),
+                &Signal::State(MemberState {
+                    sharing_screen: sharing,
+                    ..state_at(sent_ms)
+                }),
             )
             .expect("mint screen-share beat")
     };
@@ -845,22 +873,29 @@ fn screen_share_beats_are_reorder_guarded() {
     let start = mint(&mut a, true, 5_000);
     let stop = mint(&mut a, false, 6_000);
 
+    // An unknown member counts as not sharing, so the stop changes nothing...
     let got = deliver_all(&one(stop), &mut b, &a.id, 6_100);
-    assert_eq!(screen_share_changes(&got), vec![(a.id.clone(), false)]);
+    assert!(screen_share_changes(&got).is_empty());
+    // ...and the older start that arrives after it must not flip the viewer on.
     let got = deliver_all(&one(start), &mut b, &a.id, 6_200);
     assert!(
         screen_share_changes(&got).is_empty(),
         "an older start arriving after a newer stop is dropped"
     );
 
-    // A newer stop (its start was lost) still reaches the UI.
+    // A heartbeat repeating "not sharing" emits nothing (flip-only).
     let stop_again = mint(&mut a, false, 9_000);
     let got = deliver_all(&one(stop_again), &mut b, &a.id, 9_000);
-    assert_eq!(screen_share_changes(&got), vec![(a.id.clone(), false)]);
+    assert!(screen_share_changes(&got).is_empty(), "no change, no event");
+
+    // A heartbeat saying "sharing" (its transition beat was lost) flips the viewer.
+    let heartbeat = mint(&mut a, true, 10_000);
+    let got = deliver_all(&one(heartbeat), &mut b, &a.id, 10_000);
+    assert_eq!(screen_share_changes(&got), vec![(a.id.clone(), true)]);
 }
 
 /// #85a: off-channel `send_screen_share` is a quiet no-op (empty step), like
-/// `send_status`, so the runner can call it without a membership pre-check.
+/// `send_member_state`, so the runner can call it without a membership pre-check.
 #[test]
 fn screen_share_on_an_unknown_channel_is_a_no_op() {
     let mut a = node("alice");
@@ -876,7 +911,7 @@ fn status_changes(step: &EngineStep) -> usize {
     count(step, |e| matches!(e, EngineEvent::StatusChanged { .. }))
 }
 
-/// Presence-status milestone: an inbound [`StatusBeat`] surfaces a FLIP-ONLY
+/// Presence-status milestone: an inbound [`MemberState`] surfaces a FLIP-ONLY
 /// [`EngineEvent::StatusChanged`]. A first beat is a change (newly seen); a repeat
 /// IDENTICAL beat emits nothing; a beat with a different `(state, custom)` emits once
 /// more. Each beat is a FRESH MLS app frame (a distinct ratchet generation).
@@ -892,10 +927,10 @@ fn inbound_status_change_is_flip_only() {
         .engine
         .seal_signal_for_test(
             &ch,
-            &Signal::Status(StatusBeat {
-                state: PresenceState::Away,
+            &Signal::State(MemberState {
+                availability: PresenceState::Away,
                 custom: "brb".to_string(),
-                sent_ms: 5_000,
+                ..state_at(5_000)
             }),
         )
         .expect("mint away beat");
@@ -916,10 +951,10 @@ fn inbound_status_change_is_flip_only() {
         .engine
         .seal_signal_for_test(
             &ch,
-            &Signal::Status(StatusBeat {
-                state: PresenceState::Away,
+            &Signal::State(MemberState {
+                availability: PresenceState::Away,
                 custom: "brb".to_string(),
-                sent_ms: 6_000,
+                ..state_at(6_000)
             }),
         )
         .expect("mint identical beat");
@@ -935,10 +970,10 @@ fn inbound_status_change_is_flip_only() {
         .engine
         .seal_signal_for_test(
             &ch,
-            &Signal::Status(StatusBeat {
-                state: PresenceState::Dnd,
+            &Signal::State(MemberState {
+                availability: PresenceState::Dnd,
                 custom: String::new(),
-                sent_ms: 7_000,
+                ..state_at(7_000)
             }),
         )
         .expect("mint dnd beat");
@@ -958,31 +993,27 @@ fn inbound_status_change_is_flip_only() {
     );
 }
 
-/// `send_status` validates the custom message length: an over-cap custom is rejected
-/// with [`EngineError::Status`] BEFORE any frame is produced.
+/// `set_status` validates the custom message length: an over-cap custom is rejected
+/// with [`EngineError::Status`] and changes nothing.
 #[test]
-fn send_status_rejects_over_cap_custom() {
+fn set_status_rejects_over_cap_custom() {
     let ch = channel();
     let mut a = node("alice");
     a.engine.create_channel(&ch).expect("create");
     let too_long = "x".repeat(STATUS_CUSTOM_MAX_SCALARS + 1);
     assert!(
         matches!(
-            a.engine
-                .send_status(&ch, PresenceState::Away, &too_long, 5_000),
+            a.engine.set_status(PresenceState::Away, &too_long),
             Err(EngineError::Status(_))
         ),
         "an over-cap custom status is rejected"
     );
-    // An in-cap custom is accepted (produces a live outbound on the active channel).
-    let step = a
-        .engine
-        .send_status(&ch, PresenceState::Away, "brb", 5_000)
+    // An in-cap custom is accepted and rides the next beat.
+    a.engine
+        .set_status(PresenceState::Away, "brb")
         .expect("in-cap status accepted");
-    assert!(
-        !step.outbound().is_empty(),
-        "an accepted status emits a live beat"
-    );
+    let step = a.engine.send_member_state(&ch, true, 5_000).expect("beat");
+    assert!(!step.outbound().is_empty(), "the beat goes out");
 }
 
 /// The manual status is ephemeral like presence — NEVER appended to the message log
@@ -1009,10 +1040,10 @@ fn status_beat_is_not_logged_or_relayed() {
         .expect("carol joins");
 
     // A broadcasts a status; B applies it live.
-    let status = a
-        .engine
-        .send_status(&ch, PresenceState::Dnd, "busy", 5_000)
+    a.engine
+        .set_status(PresenceState::Dnd, "busy")
         .expect("status");
+    let status = a.engine.send_member_state(&ch, true, 5_000).expect("beat");
     deliver_all(&status, &mut b, &a.id, 5_000);
 
     // C catches up: it must NOT receive any StatusChanged (status is never buffered).
@@ -1035,7 +1066,7 @@ fn status_beat_is_not_logged_or_relayed() {
     );
 }
 
-/// Compat-M3 (#93): a [`VersionBeat`] is ephemeral exactly like presence — NEVER
+/// Compat-M3 (#93): a [`MemberState`] is ephemeral exactly like presence — NEVER
 /// appended to the message log and NEVER observed by the store-and-forward relay, so a
 /// peer catching up later never receives a stale version advertisement.
 #[test]
@@ -1065,8 +1096,9 @@ fn version_beat_is_not_logged_or_relayed() {
         .engine
         .seal_signal_for_test(
             &ch,
-            &Signal::Version(VersionBeat {
+            &Signal::State(MemberState {
                 protocol: PROTOCOL_VERSION + 1,
+                ..state_at(0)
             }),
         )
         .expect("mint version beat");
@@ -2487,7 +2519,7 @@ fn presence_beat_marks_online_then_goodbye_offline() {
     found_and_add(&mut a, &mut b, &ch, 1_000);
 
     // B beats online; A learns B is online.
-    let beat = b.engine.send_presence(&ch, true, 5_000).expect("beat");
+    let beat = b.engine.send_member_state(&ch, true, 5_000).expect("beat");
     // A heartbeat is a live broadcast with no user-visible origin to track.
     assert!(beat.outbound().iter().all(|o| o.origin.is_none()));
     let at_a = deliver_all(&beat, &mut a, &b.id, 5_000);
@@ -2499,7 +2531,7 @@ fn presence_beat_marks_online_then_goodbye_offline() {
     assert!(received(&at_a).is_none());
 
     // B says goodbye; A flips B offline.
-    let bye = b.engine.send_presence(&ch, false, 6_000).expect("bye");
+    let bye = b.engine.send_member_state(&ch, false, 6_000).expect("bye");
     let at_a = deliver_all(&bye, &mut a, &b.id, 6_000);
     assert_eq!(presence_changes(&at_a), vec![(b.id.clone(), false)]);
     assert_eq!(presence_of(&a, &ch, &b.id), Some(false));
@@ -2513,12 +2545,15 @@ fn presence_repeat_in_same_state_emits_no_event() {
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000);
 
-    let beat = b.engine.send_presence(&ch, true, 5_000).expect("beat");
+    let beat = b.engine.send_member_state(&ch, true, 5_000).expect("beat");
     let at_a = deliver_all(&beat, &mut a, &b.id, 5_000);
     assert_eq!(presence_changes(&at_a), vec![(b.id.clone(), true)]);
 
     // A second online beat does not re-announce (state unchanged).
-    let beat2 = b.engine.send_presence(&ch, true, 60_000).expect("beat2");
+    let beat2 = b
+        .engine
+        .send_member_state(&ch, true, 60_000)
+        .expect("beat2");
     let at_a = deliver_all(&beat2, &mut a, &b.id, 60_000);
     assert!(presence_changes(&at_a).is_empty());
     assert_eq!(presence_of(&a, &ch, &b.id), Some(true));
@@ -2533,7 +2568,7 @@ fn presence_staleness_sweep_flips_offline() {
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000);
 
-    let beat = b.engine.send_presence(&ch, true, 5_000).expect("beat");
+    let beat = b.engine.send_member_state(&ch, true, 5_000).expect("beat");
     deliver_all(&beat, &mut a, &b.id, 5_000);
     assert_eq!(presence_of(&a, &ch, &b.id), Some(true));
 
@@ -2612,9 +2647,12 @@ fn presence_reorder_guard_ignores_older_beat() {
     found_and_add(&mut a, &mut b, &ch, 1_000);
 
     // A newer online beat (stamped 2000) is delivered first.
-    let newer = b.engine.send_presence(&ch, true, 2_000).expect("newer");
+    let newer = b.engine.send_member_state(&ch, true, 2_000).expect("newer");
     // An older goodbye (stamped 1000) is produced after but is reordered behind it.
-    let older = b.engine.send_presence(&ch, false, 1_000).expect("older");
+    let older = b
+        .engine
+        .send_member_state(&ch, false, 1_000)
+        .expect("older");
 
     deliver_all(&newer, &mut a, &b.id, 5_000);
     assert_eq!(presence_of(&a, &ch, &b.id), Some(true));
@@ -2633,7 +2671,7 @@ fn leave_channel_clears_presence() {
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000);
 
-    let beat = b.engine.send_presence(&ch, true, 5_000).expect("beat");
+    let beat = b.engine.send_member_state(&ch, true, 5_000).expect("beat");
     deliver_all(&beat, &mut a, &b.id, 5_000);
     assert_eq!(presence_of(&a, &ch, &b.id), Some(true));
 
@@ -3998,7 +4036,7 @@ fn spoofed_commit_delivered_live_is_dropped_without_error() {
     assert!(b.engine.history(&ch).expect("history").is_empty());
 }
 
-/// ITEM D: an inbound StatusBeat whose `custom` violates the caps / control-char
+/// ITEM D: an inbound member state whose `custom` violates the caps / control-char
 /// rules is RE-VALIDATED on receipt and DROPPED (not stored raw); a subsequent valid
 /// status from the same sender still applies (the ratchet was not wedged).
 #[test]
@@ -4010,20 +4048,20 @@ fn inbound_status_with_invalid_custom_is_dropped() {
 
     // A crafts a status with a control character (a bell) in `custom` — rejected on
     // send, but a modified client could ship it.
-    let bad = StatusBeat {
-        state: PresenceState::Dnd,
+    let bad = MemberState {
+        availability: PresenceState::Dnd,
         custom: "evil\u{7}line".to_string(),
-        sent_ms: 5_000,
+        ..state_at(5_000)
     };
     let frame = a
         .engine
-        .seal_signal_for_test(&ch, &Signal::Status(bad))
+        .seal_signal_for_test(&ch, &Signal::State(bad))
         .expect("encrypt bad status");
     let out = deliver_all(&one(frame), &mut b, &a.id, 5_000);
     assert!(
         out.events
             .iter()
-            .any(|e| matches!(e, EngineEvent::Warning(w) if w.contains("invalid status"))),
+            .any(|e| matches!(e, EngineEvent::Warning(w) if w.contains("invalid member state"))),
         "an invalid status beat surfaces a Warning"
     );
     assert!(
@@ -4034,14 +4072,14 @@ fn inbound_status_with_invalid_custom_is_dropped() {
     );
 
     // A subsequent VALID status from A still applies (ratchet advanced; not wedged).
-    let good = StatusBeat {
-        state: PresenceState::Away,
+    let good = MemberState {
+        availability: PresenceState::Away,
         custom: "brb".to_string(),
-        sent_ms: 6_000,
+        ..state_at(6_000)
     };
     let frame2 = a
         .engine
-        .seal_signal_for_test(&ch, &Signal::Status(good))
+        .seal_signal_for_test(&ch, &Signal::State(good))
         .expect("encrypt valid status");
     let out2 = deliver_all(&one(frame2), &mut b, &a.id, 6_000);
     assert!(
@@ -5496,7 +5534,10 @@ fn signals_are_delivered_and_a_removed_member_cannot_send_them() {
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000);
 
-    let beat = b.engine.send_presence(&ch, true, 5_000).expect("presence");
+    let beat = b
+        .engine
+        .send_member_state(&ch, true, 5_000)
+        .expect("presence");
     assert_eq!(beat.outbound().len(), 1);
     assert_eq!(beat.outbound()[0].frame[0], harmony_relay::TAG_SIGNAL);
     let got = deliver_all(&beat, &mut a, &b.id, 5_000);
@@ -5513,16 +5554,14 @@ fn signals_are_delivered_and_a_removed_member_cannot_send_them() {
     assert!(a.engine.history(&ch).expect("history").is_empty());
 
     // B seals a goodbye while still a member; A then removes B.
-    let held = b.engine.send_presence(&ch, false, 6_000).expect("held");
+    let held = b.engine.send_member_state(&ch, false, 6_000).expect("held");
     a.engine.remove_member(&ch, &b.id, 7_000).expect("remove b");
     a.engine.tick(9_000).expect("finalize");
 
     for (step, now) in [
         (held, 10_000),
         (
-            b.engine
-                .send_status(&ch, PresenceState::Dnd, "", 10_100)
-                .expect("s"),
+            b.engine.send_member_state(&ch, true, 10_100).expect("s"),
             10_100,
         ),
     ] {

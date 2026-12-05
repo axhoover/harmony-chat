@@ -31,24 +31,36 @@ pub struct CallFold {
 
 /// Fold `ops` (one channel's ops, in ANY order) into its [`CallFold`].
 pub fn fold_calls(ops: &[Message]) -> CallFold {
+    fold_call_events(
+        ordered_valid(ops)
+            .into_iter()
+            .filter_map(|op| match &op.content {
+                Content::Call(event) => Some((&op.id, &op.author, *event)),
+                _ => None,
+            }),
+    )
+}
+
+/// Walk valid call events, already in [`OrderKey`](crate::OrderKey) order, into the
+/// call state. Shared by the batch fold and the incremental model.
+pub(crate) fn fold_call_events<'a>(
+    events: impl Iterator<Item = (&'a MessageId, &'a IdentityId, CallEvent)>,
+) -> CallFold {
     let mut out = CallFold::default();
-    for op in ordered_valid(ops) {
-        let Content::Call(event) = &op.content else {
-            continue;
-        };
+    for (id, author, event) in events {
         match event {
             CallEvent::Join => {
                 if out.participants.is_empty() {
                     out.lines
-                        .insert(op.id.clone(), CallLine::Started(op.author.clone()));
+                        .insert(id.clone(), CallLine::Started(author.clone()));
                 }
-                out.participants.insert(op.author.clone());
+                out.participants.insert(author.clone());
             }
             CallEvent::Leave => {
                 let was_active = !out.participants.is_empty();
-                out.participants.remove(&op.author);
+                out.participants.remove(author);
                 if was_active && out.participants.is_empty() {
-                    out.lines.insert(op.id.clone(), CallLine::Ended);
+                    out.lines.insert(id.clone(), CallLine::Ended);
                 }
             }
         }

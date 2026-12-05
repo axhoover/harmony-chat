@@ -293,22 +293,20 @@ pub(super) const SIGNAL_VERSION: u8 = 1;
 /// Append-only registry of signal kinds: `SIGNAL_VERSION ‖ postcard(AppEnvelope {
 /// kind, body })`, so a signal kind a peer does not know is skipped, like an
 /// envelope kind. Never reorder or renumber.
+///
+/// Kinds 0 to 3 were the separate presence, version, status and screen-share beats,
+/// RETIRED at protocol v13 when they merged into one [`STATE`](signal_kinds::STATE)
+/// beat; their numbers are never reused.
 pub(super) mod signal_kinds {
-    pub(in crate::engine) const PRESENCE: u32 = 0; // postcard(PresenceBeat)
-    pub(in crate::engine) const VERSION: u32 = 1; // postcard(VersionBeat)
-    pub(in crate::engine) const STATUS: u32 = 2; // postcard(StatusBeat)
-    pub(in crate::engine) const SCREEN_SHARE: u32 = 3; // postcard(ScreenShareBeat)
     pub(in crate::engine) const TYPING: u32 = 4; // postcard(TypingBeat)
+    pub(in crate::engine) const STATE: u32 = 5; // postcard(MemberState)
 }
 
 /// Encode a [`Signal`] into the body the signal lane seals.
 pub(super) fn encode_signal(signal: &Signal) -> Result<Vec<u8>, EngineError> {
     use signal_kinds as k;
     let (kind, body) = match signal {
-        Signal::Presence(beat) => (k::PRESENCE, postcard_body(beat)?),
-        Signal::Version(beat) => (k::VERSION, postcard_body(beat)?),
-        Signal::Status(beat) => (k::STATUS, postcard_body(beat)?),
-        Signal::ScreenShare(beat) => (k::SCREEN_SHARE, postcard_body(beat)?),
+        Signal::State(state) => (k::STATE, postcard_body(state)?),
         Signal::Typing(beat) => (k::TYPING, postcard_body(beat)?),
     };
     let frame = postcard_body(&AppEnvelope { kind, body })?;
@@ -328,10 +326,7 @@ pub(super) fn decode_signal(bytes: &[u8]) -> Result<Option<Signal>, EngineError>
     };
     let body = &envelope.body;
     Ok(Some(match envelope.kind {
-        k::PRESENCE => Signal::Presence(decode_body(body)?),
-        k::VERSION => Signal::Version(decode_body(body)?),
-        k::STATUS => Signal::Status(decode_body(body)?),
-        k::SCREEN_SHARE => Signal::ScreenShare(decode_body(body)?),
+        k::STATE => Signal::State(decode_body(body)?),
         k::TYPING => Signal::Typing(decode_body(body)?),
         _ => return Ok(None),
     }))
@@ -537,29 +532,14 @@ mod payload_codec_tests {
     fn signals_round_trip() {
         let cases = vec![
             (
-                signal_kinds::PRESENCE,
-                Signal::Presence(PresenceBeat {
+                signal_kinds::STATE,
+                Signal::State(MemberState {
                     online: true,
-                    sent_ms: 12_345,
-                }),
-            ),
-            (
-                signal_kinds::VERSION,
-                Signal::Version(VersionBeat { protocol: 7 }),
-            ),
-            (
-                signal_kinds::STATUS,
-                Signal::Status(StatusBeat {
-                    state: PresenceState::Away,
+                    availability: PresenceState::Away,
                     custom: "brb ☕".to_string(),
-                    sent_ms: 54_321,
-                }),
-            ),
-            (
-                signal_kinds::SCREEN_SHARE,
-                Signal::ScreenShare(ScreenShareBeat {
-                    sharing: true,
-                    sent_ms: 77,
+                    sharing_screen: true,
+                    protocol: 7,
+                    sent_ms: 12_345,
                 }),
             ),
             (
@@ -584,6 +564,18 @@ mod payload_codec_tests {
             .expect("env"),
         );
         assert!(matches!(decode_signal(&unknown), Ok(None)));
+        // The retired per-field beat kinds (0 to 3) are skipped like any unknown kind.
+        for retired in 0..4 {
+            let mut old = vec![SIGNAL_VERSION];
+            old.extend(
+                postcard_body(&AppEnvelope {
+                    kind: retired,
+                    body: vec![1, 0],
+                })
+                .expect("env"),
+            );
+            assert!(matches!(decode_signal(&old), Ok(None)), "kind {retired}");
+        }
         assert!(decode_signal(&[9, 0, 0]).is_err());
         assert!(decode_signal(&[]).is_err());
     }

@@ -422,22 +422,6 @@ fn reaction_content_round_trips() {
     );
 }
 
-/// A `VersionBeat` (and the `Signal::Version` it rides) round-trips through
-/// postcard, preserving the advertised wire-protocol version.
-#[test]
-fn version_beat_round_trips() {
-    let beat = VersionBeat { protocol: 7 };
-    let bytes = postcard::to_allocvec(&beat).expect("serialize beat");
-    let back: VersionBeat = postcard::from_bytes(&bytes).expect("deserialize beat");
-    assert_eq!(back, beat);
-    assert_eq!(back.protocol, 7);
-
-    let payload = Signal::Version(beat);
-    let bytes = postcard::to_allocvec(&payload).expect("serialize payload");
-    let back: Signal = postcard::from_bytes(&bytes).expect("deserialize payload");
-    assert!(matches!(back, Signal::Version(b) if b == beat));
-}
-
 /// A post with mentions, a reply target and an attachment round-trips through
 /// postcard (the store encoding), preserving every field.
 #[test]

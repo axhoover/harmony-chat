@@ -256,13 +256,15 @@ fn signals_cost_no_disk_writes() {
     let mut events = 0;
     for i in 0..5u64 {
         let now = 10_000 + i;
+        a.engine
+            .set_status(PresenceState::Away, "out")
+            .expect("status");
         let mut steps = vec![
-            a.engine.send_presence(&ch, true, now).expect("presence"),
+            a.engine.send_member_state(&ch, true, now).expect("state"),
             a.engine.send_typing(&ch, now).expect("typing"),
-            a.engine.send_version(&ch, now).expect("version"),
             a.engine
-                .send_status(&ch, PresenceState::Away, "out", now)
-                .expect("status"),
+                .send_screen_share(&ch, i % 2 == 0, now)
+                .expect("screen share"),
         ];
         for step in steps.drain(..) {
             for out in step.outbound() {
@@ -278,6 +280,7 @@ fn signals_cost_no_disk_writes() {
     assert_eq!(delta(&a.state_writes, a_writes), 0, "sender state writes");
     assert_eq!(delta(&b.commits, b_commits), 0, "receiver commits");
     assert_eq!(delta(&b.state_writes, b_writes), 0, "receiver state writes");
-    // First presence + first status flip, and one typing event per beat.
-    assert!(events >= 7, "signals were delivered ({events} events)");
+    // First presence + first status flip, one typing event per beat, and one
+    // screen-share flip per round.
+    assert!(events >= 12, "signals were delivered ({events} events)");
 }

@@ -157,10 +157,10 @@ fn main() {
     for _ in 0..50 {
         now += 10;
         let t = Instant::now();
-        let _ = a.engine.send_presence(&ch, true, now).unwrap();
+        let _ = a.engine.send_member_state(&ch, true, now).unwrap();
         pres.push(t.elapsed());
     }
-    report("send_presence (A)", &mut pres);
+    report("send_member_state (A)", &mut pres);
 
     // Revive B from disk (startup path): unlock keystore + open store + Engine::new.
     let dir = b._dir;
