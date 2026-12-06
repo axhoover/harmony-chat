@@ -6,13 +6,15 @@
 //!    order is a *total* order over `(logical timestamp, MessageId bytes)`:
 //!    Lamport timestamps can tie across peers, so the content-addressed
 //!    [`MessageId`] is the deterministic tiebreak. `append` is idempotent
-//!    (store-and-forward redelivers), and the order survives restart. Three
+//!    (store-and-forward redelivers), and the order survives restart. Four
 //!    secondary indexes ride along in the same transactions: by id, by target
-//!    (the edits, deletes and reactions of a message) and by expiry.
+//!    (the edits, deletes and reactions of a message), by expiry, and the
+//!    referenced blobs (for blob GC).
 //!
-//! 2. **MLS group state** — opaque snapshot blobs keyed by [`ChannelId`]. This
-//!    crate treats them as bytes and **does not depend on `openmls`**;
-//!    `harmony-crypto` owns what is inside.
+//! 2. **MLS group state** — each channel's OpenMLS storage entries, one row per
+//!    opaque `(key, value)` pair, so a ratchet step rewrites only the entry it
+//!    changed. This crate treats them as bytes and **does not depend on
+//!    `openmls`**; `harmony-crypto` owns what is inside.
 //!
 //! The backend is [`redb`] (pure Rust, embedded, transactional); values are
 //! serialized with [`postcard`]. The traits live in [`mod@traits`]; the two
@@ -77,6 +79,34 @@ pub(crate) fn target_index_key(channel: &str, target: &[u8; 32], id: &[u8; 32]) 
     key.extend_from_slice(target);
     key.extend_from_slice(id);
     key
+}
+
+/// Key of the redb blob-reference index: `channel_prefix ‖ blob_hash`, valued by
+/// how many stored messages of the channel reference that blob.
+pub(crate) fn blob_ref_key(channel: &str, hash: &[u8; 32]) -> Vec<u8> {
+    let mut key = channel_prefix(channel, 32);
+    key.extend_from_slice(hash);
+    key
+}
+
+/// Key of one OpenMLS storage entry of a channel's group state:
+/// `channel_prefix ‖ openmls_key`. A prefix range scan over [`channel_prefix`]
+/// lists the channel's whole state.
+pub(crate) fn group_entry_key(channel: &str, entry: &[u8]) -> Vec<u8> {
+    let mut key = channel_prefix(channel, entry.len());
+    key.extend_from_slice(entry);
+    key
+}
+
+/// The distinct blob hashes `message` references, in byte order: each blob counts
+/// once per message in the blob-reference index, however often it appears.
+pub(crate) fn message_blob_hashes(message: &Message) -> std::collections::BTreeSet<[u8; 32]> {
+    message
+        .content
+        .file_refs()
+        .into_iter()
+        .map(|file| file.hash)
+        .collect()
 }
 
 /// Inclusive `[lo, hi]` byte-key bounds covering exactly `channel`'s messages.

@@ -479,20 +479,20 @@ fn reprocessing_a_stale_commit_is_a_typed_error_and_changes_nothing() {
     }
 }
 
-/// MEDIUM-1 (crypto half): `save_state` SERIALIZES a staged-but-unmerged pending
+/// MEDIUM-1 (crypto half): the persisted state INCLUDES a staged-but-unmerged pending
 /// commit, and `load_state` revives it STILL pending. This pins the OpenMLS behavior
 /// the engine's restart-time orphan reconciliation depends on: a peer that persists
 /// its group inside the settle window (app closed / crashed after staging a commit
 /// but before merge/discard) carries `has_pending_commit() == true` into the next
 /// launch, where the engine must discard it to avoid wedging the channel.
 #[test]
-fn save_state_round_trips_a_staged_pending_commit() {
+fn persisted_state_round_trips_a_staged_pending_commit() {
     let a = Peer::new(1);
     let ch = channel();
     let mut group = ChannelGroup::create(&ch, &a.signer, &a.cred).expect("create");
 
     // Stage a self-update WITHOUT merging it -> a pending commit now lives in the
-    // provider storage that `save_state` snapshots.
+    // provider storage that is persisted.
     let _commit = group.self_update(&a.signer).expect("stage self-update");
     assert!(
         group.has_pending_commit(),
@@ -503,8 +503,8 @@ fn save_state_round_trips_a_staged_pending_commit() {
     // Persist + revive: the pending commit survives the snapshot round-trip (it is
     // NOT dropped), so a revived group reports it as pending — the orphan the engine
     // must reconcile on restart.
-    let blob = group.save_state().expect("save_state");
-    let revived = ChannelGroup::load_state(&ch, &blob).expect("load_state");
+    let entries = group.state_entries().expect("state entries");
+    let revived = ChannelGroup::load_state(&ch, entries).expect("load_state");
     assert!(
         revived.has_pending_commit(),
         "a persisted-while-pending blob revives WITH the pending commit"
@@ -773,12 +773,19 @@ fn signal_does_not_touch_the_mls_ratchet_or_state() {
     let a = Peer::new(1);
     let b = Peer::new(2);
     let (mut group_a, mut group_b) = two_member_group(&a, &b);
-    let before = group_a.save_state().expect("save");
+    for group in [&mut group_a, &mut group_b] {
+        let full = group.state_delta().expect("delta");
+        group.mark_persisted(full);
+    }
+    let before = group_a.state_entries().expect("entries");
     for _ in 0..5 {
         let frame = group_a.seal_signal(&a.signer, b"beat").expect("seal");
         group_b.open_signal(&frame).expect("open");
     }
-    assert_eq!(group_a.save_state().expect("save"), before);
+    assert_eq!(group_a.state_entries().expect("entries"), before);
+    // Nothing to persist on either side: a signal costs no state write.
+    assert!(group_a.state_delta().expect("delta").is_empty());
+    assert!(group_b.state_delta().expect("delta").is_empty());
 }
 
 #[test]
@@ -882,4 +889,156 @@ fn previous_epoch_signal_is_accepted_only_from_a_remaining_device() {
         group_a.open_signal(&from_b),
         Err(CryptoError::SignalEpochUnknown(_))
     ));
+}
+
+// === Per-entry persistence (state.rs) ===
+
+/// A model of the store: applies each delta the way `harmony-store` does.
+fn apply_delta(stored: &mut std::collections::BTreeMap<Vec<u8>, Vec<u8>>, delta: &StateDelta) {
+    if delta.replace {
+        stored.clear();
+    }
+    for key in &delta.delete {
+        stored.remove(key);
+    }
+    for (key, value) in &delta.put {
+        stored.insert(key.clone(), value.clone());
+    }
+}
+
+/// Save `group` into `stored` the way the engine does: delta, write, mark.
+fn persist(group: &mut ChannelGroup, stored: &mut std::collections::BTreeMap<Vec<u8>, Vec<u8>>) {
+    let delta = group.state_delta().expect("delta");
+    apply_delta(stored, &delta);
+    group.mark_persisted(delta);
+}
+
+/// The core invariant of per-entry persistence: applying every delta in order
+/// reproduces the group's whole state exactly, across creation, adds, messages
+/// both ways, a self-update and a removal, and the reproduced entries revive a
+/// group that keeps decrypting.
+#[test]
+fn applying_every_delta_reproduces_the_state() {
+    let a = Peer::new(1);
+    let b = Peer::new(2);
+    let c = Peer::new(3);
+    let ch = channel();
+    let mut stored_a = std::collections::BTreeMap::new();
+    let mut stored_b = std::collections::BTreeMap::new();
+    let (mut group_a, mut group_b) = two_member_group(&a, &b);
+
+    let first = group_a.state_delta().expect("delta");
+    assert!(first.replace, "a group never saved is written in full");
+    persist(&mut group_a, &mut stored_a);
+    persist(&mut group_b, &mut stored_b);
+    let check = |group: &ChannelGroup, stored: &std::collections::BTreeMap<Vec<u8>, Vec<u8>>| {
+        let entries: Vec<_> = stored.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        assert_eq!(group.state_entries().expect("entries"), entries);
+    };
+    check(&group_a, &stored_a);
+
+    // Application messages both ways.
+    for i in 0..3u8 {
+        let frame = group_a.encrypt_app(&a.signer, &[i]).expect("encrypt");
+        persist(&mut group_a, &mut stored_a);
+        group_b.process_incoming(&frame).expect("decrypt");
+        persist(&mut group_b, &mut stored_b);
+        let frame = group_b.encrypt_app(&b.signer, &[i]).expect("encrypt");
+        persist(&mut group_b, &mut stored_b);
+        group_a.process_incoming(&frame).expect("decrypt");
+        persist(&mut group_a, &mut stored_a);
+    }
+    check(&group_a, &stored_a);
+    check(&group_b, &stored_b);
+
+    // Commits: add c, a self-update by b, then remove c.
+    let pending_c = PendingMember::new(&ch);
+    let kp_c = pending_c
+        .publish_key_package(&c.signer, &c.cred)
+        .expect("kp");
+    let (commit, _welcome) = group_a.add_member(&a.signer, &kp_c).expect("add c");
+    persist(&mut group_a, &mut stored_a);
+    group_a.merge_pending().expect("merge");
+    persist(&mut group_a, &mut stored_a);
+    group_b.process_incoming(&commit).expect("apply add");
+    persist(&mut group_b, &mut stored_b);
+    let update = group_b.self_update(&b.signer).expect("self update");
+    group_b.merge_pending().expect("merge");
+    persist(&mut group_b, &mut stored_b);
+    group_a.process_incoming(&update).expect("apply update");
+    persist(&mut group_a, &mut stored_a);
+    let remove = group_a
+        .remove_devices(&a.signer, &[c.device_key()])
+        .expect("remove c");
+    group_a.merge_pending().expect("merge");
+    persist(&mut group_a, &mut stored_a);
+    group_b.process_incoming(&remove).expect("apply remove");
+    persist(&mut group_b, &mut stored_b);
+    check(&group_a, &stored_a);
+    check(&group_b, &stored_b);
+
+    // Revive b from its stored entries alone: it decrypts a's next message.
+    let entries: Vec<_> = stored_b.into_iter().collect();
+    let mut revived_b = ChannelGroup::load_state(&ch, entries).expect("revive b");
+    assert!(
+        revived_b.state_delta().expect("delta").is_empty(),
+        "revived entries count as persisted"
+    );
+    let frame = group_a.encrypt_app(&a.signer, b"after").expect("encrypt");
+    match revived_b.process_incoming(&frame).expect("decrypt") {
+        Incoming::Application { plaintext, .. } => assert_eq!(plaintext, b"after"),
+        other => panic!("expected application message, got {other:?}"),
+    }
+}
+
+/// A message writes only the entries it changed: far less than the state, no
+/// full rewrite. (At 2 members it is the message-secrets entry alone.)
+#[test]
+fn a_message_writes_a_small_delta() {
+    let a = Peer::new(1);
+    let b = Peer::new(2);
+    let (mut group_a, _group_b) = two_member_group(&a, &b);
+    let full = group_a.state_delta().expect("delta");
+    let state_bytes: usize = full.put.iter().map(|(k, v)| k.len() + v.len()).sum();
+    group_a.mark_persisted(full);
+
+    group_a.encrypt_app(&a.signer, b"hi").expect("encrypt");
+    let delta = group_a.state_delta().expect("delta");
+    assert!(!delta.replace);
+    assert!(delta.delete.is_empty());
+    assert!(!delta.put.is_empty(), "the ratchet step is persisted");
+    let delta_bytes: usize = delta.put.iter().map(|(k, v)| k.len() + v.len()).sum();
+    assert!(
+        delta_bytes * 4 < state_bytes,
+        "a message rewrote {delta_bytes} of {state_bytes} bytes"
+    );
+}
+
+/// `mark_persisted` is what moves the baseline: an unmarked delta (its write
+/// failed) is repeated by the next save, and `forget_persisted` makes the next
+/// save a full one.
+#[test]
+fn unmarked_and_forgotten_saves_are_repeated() {
+    let a = Peer::new(1);
+    let b = Peer::new(2);
+    let (mut group_a, _group_b) = two_member_group(&a, &b);
+    let full = group_a.state_delta().expect("delta");
+    group_a.mark_persisted(full);
+
+    group_a.encrypt_app(&a.signer, b"one").expect("encrypt");
+    let lost = group_a.state_delta().expect("delta");
+    // Not marked: the write "failed". The next delta still carries it.
+    group_a.encrypt_app(&a.signer, b"two").expect("encrypt");
+    let next = group_a.state_delta().expect("delta");
+    let keys = |d: &StateDelta| d.put.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>();
+    for key in keys(&lost) {
+        assert!(keys(&next).contains(&key), "an unmarked change is re-sent");
+    }
+    group_a.mark_persisted(next);
+    assert!(group_a.state_delta().expect("delta").is_empty());
+
+    group_a.forget_persisted();
+    let again = group_a.state_delta().expect("delta");
+    assert!(again.replace, "after forget_persisted the save is full");
+    assert_eq!(again.put, group_a.state_entries().expect("entries"));
 }

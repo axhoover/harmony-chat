@@ -341,6 +341,29 @@ document.
   (32 ms at 50k messages). A `blob_refs: hash → refcount` table maintained on op insert and
   erase answers it without a scan and keeps blob GC cheap.
 
+*As built (B2):* the MLS state is stored per OpenMLS storage entry (`group_entries`, keyed
+`channel ‖ openmls key`, plus a `groups` list), but `crypto` keeps the in-memory OpenMLS
+provider rather than a provider that writes to redb: `ChannelGroup::state_delta` compares the
+provider's map with a copy of what was last persisted and returns only the changed and removed
+entries, which the engine writes and then `mark_persisted`. This keeps `crypto` free of the
+database and `store` free of OpenMLS, catches every change whichever OpenMLS path made it, and
+costs a second in-memory copy of the state plus a byte comparison per save (31 µs at
+`G = 128`). An application message changes only the message-secrets entry (about 2 KB at
+`G = 2`, 3.5 KB at 32). A store batch is one redb write transaction that every read in the
+batch also goes through; a backend error in any write rolls the whole batch back, and the
+engine then makes each group written in it do a full rewrite on its next save. `blob_refs` is
+keyed `channel ‖ hash` so the keep-set stays per active channel. Store schema 3. Measured with
+`core_perf` and `msg_perf` (bytes from `/proc/self/io` `wchar`, which includes redb's own
+page writes, about 38 KB per commit here):
+
+| | before | after |
+|---|---|---|
+| bytes written per sent message, `G = 2` | 103 KB | 39 KB |
+| bytes written per sent message, `G = 128` | 1,095 KB | 43 KB |
+| store writes for a 2,000-message catch-up, `G = 2` / 50 | 68.3 / 69.5 MiB | 0.9 / 1.0 MiB |
+| `referenced_blob_hashes`, 50k messages | 35.3 ms | 0.1 ms |
+| durable commits per send / receive | 1 / 1 | 1 / 1 |
+
 ---
 
 ## 7. Engine, effects and runner structure

@@ -31,28 +31,36 @@ fn store_with_orphaned_pending(keystore: &Keystore, channel: &ChannelId) -> Memo
     let credential = keystore.credential().expect("credential");
 
     let mut group = ChannelGroup::create(channel, &signer, &credential).expect("create group");
-    // Stage a self-update without merging it -> the provider storage (which
-    // `save_state` snapshots) now carries a pending commit.
+    // Stage a self-update without merging it -> the provider storage (which is
+    // what gets persisted) now carries a pending commit.
     let _commit = group.self_update(&signer).expect("stage pending commit");
     assert!(
         group.has_pending_commit(),
-        "precondition: the persisted blob carries a pending commit"
+        "precondition: the persisted state carries a pending commit"
     );
-    let blob = group.save_state().expect("save_state");
-    // Round-trip the blob: prove OpenMLS actually PERSISTS the staged commit (so the
+    let entries = group.state_entries().expect("state entries");
+    // Round-trip the state: prove OpenMLS actually PERSISTS the staged commit (so the
     // engine's discard-on-revive is meaningful, not a vacuous no-op). If this ever
     // regresses — a future OpenMLS dropping the pending commit on save/load — this
     // assertion fails loudly instead of the un-wedge test passing for the wrong reason.
     assert!(
-        ChannelGroup::load_state(channel, &blob)
-            .expect("reload blob")
+        ChannelGroup::load_state(channel, entries.clone())
+            .expect("reload state")
             .has_pending_commit(),
-        "save_state/load_state must round-trip the staged pending commit"
+        "state_entries/load_state must round-trip the staged pending commit"
     );
 
     let mut store = MemoryStore::new();
     store
-        .save_state(channel, &blob, None)
+        .save_state(
+            channel,
+            harmony_store::GroupStateWrite {
+                replace: true,
+                put: &entries,
+                delete: &[],
+            },
+            None,
+        )
         .expect("seed group state");
     store
 }

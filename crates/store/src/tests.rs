@@ -3,8 +3,9 @@
 //! The message-log tests run against both the in-memory fake and the redb
 //! backend (with a reopen-from-disk check). The group-state test is a real
 //! restart round-trip driven through `harmony-crypto`: it persists actual MLS
-//! provider snapshots, drops every in-memory object, reopens the store, and
-//! proves a member can still decrypt a message sent before the "restart".
+//! provider state as per-entry deltas, drops every in-memory object, reopens the
+//! store, and proves a member can still decrypt a message sent before the
+//! "restart".
 
 use super::*;
 use harmony_core_types::{
@@ -34,6 +35,21 @@ fn msg(channel: &ChannelId, author: u8, logical: u64, id: [u8; 32]) -> Message {
 
 fn ids(history: &[Message]) -> Vec<[u8; 32]> {
     history.iter().map(|m| m.id.0).collect()
+}
+
+/// A group state of one entry, `b"state" -> value`: a stand-in for real MLS
+/// state in tests that only care which value was stored.
+fn one_entry(value: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
+    vec![(b"state".to_vec(), value.to_vec())]
+}
+
+/// A full (replacing) group-state write of `put`.
+fn full(put: &[(Vec<u8>, Vec<u8>)]) -> GroupStateWrite<'_> {
+    GroupStateWrite {
+        replace: true,
+        put,
+        delete: &[],
+    }
 }
 
 /// Open a fresh redb store in a temp dir.
@@ -156,7 +172,7 @@ fn history_is_scoped_per_channel() {
 //    restart) a message A encrypted before the restart.
 #[test]
 fn group_state_restart_roundtrip_b_still_decrypts() {
-    use harmony_crypto::{ChannelGroup, Incoming, PendingMember};
+    use harmony_crypto::{ChannelGroup, Incoming, PendingMember, StateDelta};
     use openmls_basic_credential::SignatureKeyPair;
     use openmls_traits::types::SignatureScheme;
 
@@ -186,35 +202,59 @@ fn group_state_restart_roundtrip_b_still_decrypts() {
     // add_member now stages a pending commit; the committer applies it
     // explicitly before encrypting at the new epoch.
     group_a.merge_pending().expect("a merges the add");
-    let group_b = pending_b.join_from_welcome(&welcome).expect("b joins");
+    let mut group_b = pending_b.join_from_welcome(&welcome).expect("b joins");
 
-    // A encrypts a message *before* the restart.
-    let frame = group_a
-        .encrypt_app(&a_signer, b"before the restart")
-        .expect("encrypt");
-
-    // Persist both members' provider snapshots, keyed by channel.
+    // Persist B the way the engine does: the changed entries, then mark them.
+    let persist = |store: &mut RedbStore, group: &mut ChannelGroup| -> StateDelta {
+        let delta = group.state_delta().expect("delta");
+        store
+            .save_state(
+                &ch,
+                GroupStateWrite {
+                    replace: delta.replace,
+                    put: &delta.put,
+                    delete: &delta.delete,
+                },
+                None,
+            )
+            .expect("persist");
+        group.mark_persisted(delta.clone());
+        delta
+    };
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("store.redb");
-    {
+    let frame = {
         let mut store = RedbStore::open(&path).expect("open");
-        store
-            .save_state(&ch, &group_a.save_state().expect("a save"), None)
-            .expect("persist a");
-        store
-            .save_state(&ch, &group_b.save_state().expect("b save"), None)
-            .expect("persist b");
-    }
+        assert!(
+            persist(&mut store, &mut group_b).replace,
+            "first save is full"
+        );
+
+        // A message B receives changes a few entries; only those are written.
+        let first = group_a.encrypt_app(&a_signer, b"first").expect("encrypt");
+        group_b.process_incoming(&first).expect("b decrypts first");
+        let delta = persist(&mut store, &mut group_b);
+        assert!(!delta.replace && !delta.put.is_empty());
+        assert!(delta.put.len() < group_b.state_entries().expect("entries").len());
+
+        // A encrypts a message *before* the restart.
+        group_a
+            .encrypt_app(&a_signer, b"before the restart")
+            .expect("encrypt")
+    };
+    let b_entries = group_b.state_entries().expect("entries");
 
     // SIMULATE RESTART: drop every in-memory crypto/provider object and the store
     // handle. Only the bytes on disk and `frame` survive.
     drop(group_a);
     drop(group_b);
 
-    // Reopen the store and revive B's group from persisted bytes alone.
+    // Reopen the store and revive B's group from persisted bytes alone: the full
+    // write plus the delta reproduce B's state exactly.
     let reopened = RedbStore::open(&path).expect("reopen");
-    let b_blob = reopened.load_state(&ch).expect("load b state");
-    let mut revived_b = ChannelGroup::load_state(&ch, &b_blob).expect("revive b");
+    let stored = reopened.load_state(&ch).expect("load b state");
+    assert_eq!(stored, b_entries);
+    let mut revived_b = ChannelGroup::load_state(&ch, stored).expect("revive b");
 
     // B, reconstructed purely from disk, still decrypts A's pre-restart message.
     match revived_b.process_incoming(&frame).expect("b processes") {
@@ -554,7 +594,7 @@ fn per_channel_deletes_purge_one_channel_and_spare_others() {
             store.append(msg(c, 1, 1, [1; 32])).expect("append a");
             store.append(msg(c, 1, 2, [2; 32])).expect("append b");
             store
-                .save_state(c, b"group-state", Some(b"pending"))
+                .save_state(c, full(&one_entry(b"group-state")), Some(b"pending"))
                 .expect("state");
             store.save_marks(c, &[mark(42)]).expect("mark");
             store.save_peers(c, b"peers").expect("peers");
@@ -588,7 +628,10 @@ fn per_channel_deletes_purge_one_channel_and_spare_others() {
     // The sibling channel is fully intact across a reopen.
     let reopened = RedbStore::open(&path).expect("reopen");
     assert_eq!(reopened.history(&other).expect("history").len(), 2);
-    assert_eq!(reopened.load_state(&other).expect("state"), b"group-state");
+    assert_eq!(
+        reopened.load_state(&other).expect("state"),
+        one_entry(b"group-state")
+    );
     assert_eq!(reopened.load_marks(&other).expect("mark"), vec![mark(42)]);
     assert_eq!(
         reopened
@@ -983,12 +1026,16 @@ fn write_batch_coalesces_into_one_durable_commit() {
         let commits = store.durable_commit_counter();
 
         store.append(msg(&ch, 1, 1, [1; 32])).expect("append");
-        store.save_state(&ch, b"state-1", None).expect("save");
+        store
+            .save_state(&ch, full(&one_entry(b"state-1")), None)
+            .expect("save");
         assert_eq!(commits.load(Ordering::Relaxed), 2, "unbatched: one each");
 
         store.begin_batch();
         store.append(msg(&ch, 1, 2, [2; 32])).expect("append");
-        store.save_state(&ch, b"state-2", None).expect("save");
+        store
+            .save_state(&ch, full(&one_entry(b"state-2")), None)
+            .expect("save");
         store
             .save_marks(
                 &ch,
@@ -1000,7 +1047,7 @@ fn write_batch_coalesces_into_one_durable_commit() {
             .expect("mark");
         // Visible to reads inside the batch, with no durable commit yet.
         assert_eq!(ids(&store.history(&ch).expect("history")).len(), 2);
-        assert_eq!(store.load_state(&ch).expect("load"), b"state-2");
+        assert_eq!(store.load_state(&ch).expect("load"), one_entry(b"state-2"));
         assert_eq!(commits.load(Ordering::Relaxed), 2);
         store.end_batch().expect("end");
         assert_eq!(commits.load(Ordering::Relaxed), 3, "the batch synced once");
@@ -1017,7 +1064,10 @@ fn write_batch_coalesces_into_one_durable_commit() {
         ids(&reopened.history(&ch).expect("history")),
         vec![[1; 32], [2; 32]]
     );
-    assert_eq!(reopened.load_state(&ch).expect("load"), b"state-2");
+    assert_eq!(
+        reopened.load_state(&ch).expect("load"),
+        one_entry(b"state-2")
+    );
     assert_eq!(
         reopened.load_marks(&ch).expect("mark"),
         vec![RelayMark {
@@ -1038,25 +1088,31 @@ fn write_batch_nests_and_tolerates_unbalanced_end() {
 
     store.begin_batch();
     store.begin_batch();
-    store.save_state(&ch, b"a", None).expect("save");
+    store
+        .save_state(&ch, full(&one_entry(b"a")), None)
+        .expect("save");
     store.end_batch().expect("inner end");
     assert_eq!(
         commits.load(Ordering::Relaxed),
         0,
         "inner end does not sync"
     );
-    store.save_state(&ch, b"b", None).expect("save");
+    store
+        .save_state(&ch, full(&one_entry(b"b")), None)
+        .expect("save");
     store.end_batch().expect("outer end");
     assert_eq!(commits.load(Ordering::Relaxed), 1);
 
     store.end_batch().expect("unbalanced end is a no-op");
-    store.save_state(&ch, b"c", None).expect("save");
+    store
+        .save_state(&ch, full(&one_entry(b"c")), None)
+        .expect("save");
     assert_eq!(
         commits.load(Ordering::Relaxed),
         2,
         "back to per-write durability"
     );
-    assert_eq!(store.load_state(&ch).expect("load"), b"c");
+    assert_eq!(store.load_state(&ch).expect("load"), one_entry(b"c"));
 }
 
 /// The pending-commit record travels WITH the group-state blob: it survives a
@@ -1071,11 +1127,14 @@ fn pending_commit_record_is_saved_and_cleared_with_the_group_state() {
         let mut store = RedbStore::open(&path).expect("open");
         assert_eq!(store.load_pending_commit(&ch).expect("none yet"), None);
         store
-            .save_state(&ch, b"staged", Some(b"record"))
+            .save_state(&ch, full(&one_entry(b"staged")), Some(b"record"))
             .expect("save with record");
     }
     let mut reopened = RedbStore::open(&path).expect("reopen");
-    assert_eq!(reopened.load_state(&ch).expect("state"), b"staged");
+    assert_eq!(
+        reopened.load_state(&ch).expect("state"),
+        one_entry(b"staged")
+    );
     assert_eq!(
         reopened
             .load_pending_commit(&ch)
@@ -1084,18 +1143,19 @@ fn pending_commit_record_is_saved_and_cleared_with_the_group_state() {
         Some(&b"record"[..])
     );
     reopened
-        .save_state(&ch, b"merged", None)
+        .save_state(&ch, full(&one_entry(b"merged")), None)
         .expect("save without record");
     assert_eq!(reopened.load_pending_commit(&ch).expect("cleared"), None);
 
     let mut mem = MemoryStore::new();
-    mem.save_state(&ch, b"staged", Some(b"record"))
+    mem.save_state(&ch, full(&one_entry(b"staged")), Some(b"record"))
         .expect("mem save");
     assert_eq!(
         mem.load_pending_commit(&ch).expect("mem record").as_deref(),
         Some(&b"record"[..])
     );
-    mem.save_state(&ch, b"merged", None).expect("mem clear");
+    mem.save_state(&ch, full(&one_entry(b"merged")), None)
+        .expect("mem clear");
     assert_eq!(mem.load_pending_commit(&ch).expect("mem cleared"), None);
 }
 
@@ -1161,4 +1221,252 @@ fn max_logical_is_the_highest_logical_time_per_channel() {
             None
         );
     }
+}
+
+// === Per-entry group state ===
+
+/// A partial write touches only the entries it names; `replace` drops the rest;
+/// each channel's entries are separate (a channel name that is a prefix of
+/// another included); `delete_state` removes them all. Both stores agree.
+#[test]
+fn group_state_entries_apply_per_key_on_both_stores() {
+    let (_dir, mut redb) = temp_store();
+    let mut mem = MemoryStore::new();
+    let ch = ChannelId("ab".to_string());
+    let short = ChannelId("a".to_string());
+    fn e(k: &str, v: &str) -> (Vec<u8>, Vec<u8>) {
+        (k.as_bytes().to_vec(), v.as_bytes().to_vec())
+    }
+
+    fn exercise(store: &mut (impl GroupStateStore + ?Sized), ch: &ChannelId, short: &ChannelId) {
+        store
+            .save_state(
+                ch,
+                full(&[e("k1", "v1"), e("k2", "v2"), e("k3", "v3")]),
+                None,
+            )
+            .expect("full");
+        store
+            .save_state(short, full(&[e("k1", "short")]), None)
+            .expect("short");
+        // Partial: change k2, delete k3, add k4; k1 untouched.
+        store
+            .save_state(
+                ch,
+                GroupStateWrite {
+                    replace: false,
+                    put: &[e("k2", "v2b"), e("k4", "v4")],
+                    delete: &[b"k3".to_vec(), b"absent".to_vec()],
+                },
+                None,
+            )
+            .expect("partial");
+        assert_eq!(
+            store.load_state(ch).expect("load"),
+            vec![e("k1", "v1"), e("k2", "v2b"), e("k4", "v4")]
+        );
+        assert_eq!(
+            store.load_state(short).expect("load"),
+            vec![e("k1", "short")]
+        );
+        // Replace drops every old entry.
+        store
+            .save_state(ch, full(&[e("k9", "v9")]), None)
+            .expect("replace");
+        assert_eq!(store.load_state(ch).expect("load"), vec![e("k9", "v9")]);
+        // An empty state is still a saved state.
+        store.save_state(ch, full(&[]), None).expect("empty");
+        assert_eq!(store.load_state(ch).expect("load"), vec![]);
+        assert_eq!(store.list_channels().expect("list").len(), 2);
+        store.delete_state(ch).expect("delete");
+        assert!(matches!(store.load_state(ch), Err(StoreError::NotFound(_))));
+        assert_eq!(
+            store.load_state(short).expect("load"),
+            vec![e("k1", "short")]
+        );
+        assert_eq!(store.list_channels().expect("list"), vec![short.clone()]);
+    }
+    exercise(&mut redb, &ch, &short);
+    exercise(&mut mem, &ch, &short);
+}
+
+// === One transaction per batch ===
+
+/// A batch is ONE transaction: dropping the store before `end_batch` (a crash)
+/// leaves nothing of the batch on disk, while writes before it stay.
+#[test]
+fn a_batch_not_ended_leaves_nothing_on_disk() {
+    let ch = channel();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("store.redb");
+    {
+        let mut store = RedbStore::open(&path).expect("open");
+        store.append(msg(&ch, 1, 1, [1; 32])).expect("append");
+        store.begin_batch();
+        store.append(msg(&ch, 1, 2, [2; 32])).expect("append");
+        store
+            .save_state(&ch, full(&one_entry(b"batched")), None)
+            .expect("save");
+        assert_eq!(store.history(&ch).expect("history").len(), 2);
+        // No end_batch: the process "crashes" here.
+    }
+    let reopened = RedbStore::open(&path).expect("reopen");
+    assert_eq!(ids(&reopened.history(&ch).expect("history")), vec![[1; 32]]);
+    assert!(matches!(
+        reopened.load_state(&ch),
+        Err(StoreError::NotFound(_))
+    ));
+}
+
+/// A write that failed in the backend inside a batch rolls the WHOLE batch back:
+/// `end_batch` reports it and nothing of the batch is stored. The store then
+/// works normally again.
+#[test]
+fn a_failed_write_rolls_the_batch_back() {
+    let ch = channel();
+    let (_dir, mut store) = temp_store();
+    store.append(msg(&ch, 1, 1, [1; 32])).expect("append");
+    store.begin_batch();
+    store.append(msg(&ch, 1, 2, [2; 32])).expect("append");
+    store.test_fail_batch();
+    assert!(store.end_batch().is_err(), "the batch reports the failure");
+    assert_eq!(ids(&store.history(&ch).expect("history")), vec![[1; 32]]);
+
+    store.begin_batch();
+    store.append(msg(&ch, 1, 3, [3; 32])).expect("append");
+    store.end_batch().expect("a later batch commits");
+    assert_eq!(
+        ids(&store.history(&ch).expect("history")),
+        vec![[1; 32], [3; 32]]
+    );
+}
+
+/// Reads inside a batch see the batch's own writes, for every read path the
+/// engine uses mid-call (get, targeting, max_logical, blob hashes, profiles,
+/// pending-commit record), and a removal inside the batch is seen too.
+#[test]
+fn reads_inside_a_batch_see_its_writes() {
+    let ch = channel();
+    let (_dir, mut store) = temp_store();
+    store.begin_batch();
+    let file = file_ref(7);
+    let mut post = msg(&ch, 1, 5, [5; 32]);
+    post.content = Content::Post(Post::file(file.clone()));
+    store.append(post.clone()).expect("append");
+    store
+        .append(dependant(
+            &ch,
+            6,
+            6,
+            Content::Delete {
+                target: MessageId([5; 32]),
+            },
+            None,
+        ))
+        .expect("append dependant");
+    store
+        .save_state(&ch, full(&one_entry(b"s")), Some(b"record"))
+        .expect("save");
+    store.upsert_profile(profile(1, 1, "one")).expect("profile");
+
+    assert_eq!(
+        store.get(&ch, &MessageId([5; 32])).expect("get"),
+        Some(post)
+    );
+    assert_eq!(
+        store
+            .targeting(&ch, &MessageId([5; 32]))
+            .expect("targeting")
+            .len(),
+        1
+    );
+    assert_eq!(store.max_logical(&ch).expect("max"), Some(6));
+    assert_eq!(store.blob_hashes(&ch).expect("blobs"), vec![file.hash]);
+    assert!(store
+        .get_profile(&IdentityId([1; 32]))
+        .expect("p")
+        .is_some());
+    assert_eq!(
+        store.load_pending_commit(&ch).expect("record").as_deref(),
+        Some(&b"record"[..])
+    );
+    assert_eq!(store.list_channels().expect("list"), vec![ch.clone()]);
+    store.remove(&ch, &MessageId([5; 32])).expect("remove");
+    assert_eq!(store.get(&ch, &MessageId([5; 32])).expect("get"), None);
+    assert!(store.blob_hashes(&ch).expect("blobs").is_empty());
+    store.end_batch().expect("end");
+    assert_eq!(store.max_logical(&ch).expect("max"), Some(6));
+}
+
+// === Blob-reference index ===
+
+fn file_ref(n: u8) -> harmony_core_types::FileRef {
+    harmony_core_types::FileRef {
+        hash: [n; 32],
+        size: 10,
+        name: format!("f{n}.bin"),
+        mime: "application/octet-stream".into(),
+    }
+}
+
+/// A post carrying `files` (duplicates allowed), with an optional lifetime.
+fn post_with(channel: &ChannelId, id: u8, files: &[u8], lifetime_ms: Option<u64>) -> Message {
+    Message {
+        id: MessageId([id; 32]),
+        channel: channel.clone(),
+        author: IdentityId([1; 32]),
+        time: SendTime {
+            logical: u64::from(id),
+            wall_clock_ms: 1_000,
+        },
+        content: Content::Post(Post {
+            attachments: files.iter().map(|n| file_ref(*n)).collect(),
+            ..Post::default()
+        }),
+        lifetime_ms,
+    }
+}
+
+/// `blob_hashes` lists each blob a stored message references, once, and keeps
+/// it exactly while at least one referencing message remains, through every
+/// removal path (remove, expiry sweep, clear). Per channel; both stores agree.
+#[test]
+fn blob_hashes_track_every_insert_and_removal() {
+    fn exercise(store: &mut (impl MessageLog + ?Sized)) {
+        let ch = channel();
+        let other = ChannelId("other".to_string());
+        // Blob 1 in two messages (twice in the first), blob 2 in an expiring one.
+        store.append(post_with(&ch, 1, &[1, 1], None)).expect("a");
+        store.append(post_with(&ch, 2, &[1, 3], None)).expect("b");
+        store.append(post_with(&ch, 3, &[2], Some(500))).expect("c");
+        store.append(post_with(&other, 4, &[9], None)).expect("d");
+        // A redelivery changes nothing.
+        store.append(post_with(&ch, 1, &[1, 1], None)).expect("dup");
+        assert_eq!(
+            store.blob_hashes(&ch).expect("blobs"),
+            vec![[1; 32], [2; 32], [3; 32]]
+        );
+
+        store.remove(&ch, &MessageId([1; 32])).expect("remove a");
+        assert_eq!(
+            store.blob_hashes(&ch).expect("blobs"),
+            vec![[1; 32], [2; 32], [3; 32]],
+            "blob 1 is still referenced by b"
+        );
+        store
+            .remove(&ch, &MessageId([1; 32]))
+            .expect("remove a again");
+        store.delete_expired(2_000).expect("sweep");
+        assert_eq!(
+            store.blob_hashes(&ch).expect("blobs"),
+            vec![[1; 32], [3; 32]],
+            "the expired message's blob is dropped"
+        );
+        store.clear_channel(&ch).expect("clear");
+        assert!(store.blob_hashes(&ch).expect("blobs").is_empty());
+        assert_eq!(store.blob_hashes(&other).expect("blobs"), vec![[9; 32]]);
+    }
+    let (_dir, mut redb) = temp_store();
+    exercise(&mut redb);
+    exercise(&mut MemoryStore::new());
 }
