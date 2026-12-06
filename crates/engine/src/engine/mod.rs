@@ -30,8 +30,8 @@ use harmony_relay::{
     FrameKind, InboundFrame, Outcome, Relay, RelayInstance, RelayMsg,
 };
 use harmony_store::{
-    AccountStore, ChannelPeerStore, ChannelTopicStore, GroupStateStore, MediaCounterStore,
-    MessageLog, ProfileStore, RelayMarkStore, WriteBatch,
+    AccountStore, ChannelPeerStore, ChannelTopicStore, GroupStateStore, GroupStateWrite,
+    MediaCounterStore, MessageLog, ProfileStore, RelayMarkStore, WriteBatch,
 };
 use serde::{Deserialize, Serialize};
 
@@ -573,9 +573,14 @@ pub struct Engine<S> {
     /// Channels whose group state changed inside the open batch and has not been
     /// written yet (see [`Self::persist_group`]). Written once each by
     /// [`Self::flush_dirty_groups`] just before the outermost batch ends, so a
-    /// catch-up batch of N frames writes the (whole-group-sized) state blob once,
-    /// not N times. Always empty outside a batch.
+    /// catch-up batch of N frames writes each changed state entry once, not N
+    /// times. Always empty outside a batch.
     dirty_groups: BTreeSet<ChannelId>,
+    /// Channels whose group state was written inside the open batch. If the
+    /// batch then fails to commit, those writes never reached the disk, so each
+    /// group forgets what it believes is persisted and its next save is a full
+    /// one ([`ChannelGroup::forget_persisted`]). Always empty outside a batch.
+    batch_saved: BTreeSet<ChannelId>,
     config: EngineConfig,
 }
 
@@ -629,8 +634,8 @@ impl<S: EngineStore> Engine<S> {
         let mut clock = LamportClock::new();
         let mut channels = HashMap::new();
         for channel in store.list_channels()? {
-            let blob = store.load_state(&channel)?;
-            let mut group = ChannelGroup::load_state(&channel, &blob)?;
+            let entries = store.load_state(&channel)?;
+            let mut group = ChannelGroup::load_state(&channel, entries)?;
             // Staged-commit revival (DEFERRED.md #6c). A commit we staged (via
             // add/remove/self_update) is saved with the group state, together with
             // its PendingCommitRecord, the moment it is staged; so a blob that comes
@@ -725,6 +730,7 @@ impl<S: EngineStore> Engine<S> {
             available_files: HashSet::new(),
             batch_depth: 0,
             dirty_groups: BTreeSet::new(),
+            batch_saved: BTreeSet::new(),
             config,
         };
         // Learn every revived roster's accounts (rotations and devices certified
@@ -893,12 +899,11 @@ impl<S: EngineStore> Engine<S> {
     pub fn referenced_blob_hashes(&self) -> HashSet<[u8; 32]> {
         let mut keep = HashSet::new();
         for channel in self.active_channels() {
-            if let Ok(history) = self.store.history(&channel) {
-                // Attachments, and custom-emoji images (#90) from the channel's
-                // emoji set and from reactions that carry one.
-                for message in history {
-                    keep.extend(message.content.file_refs().into_iter().map(|f| f.hash));
-                }
+            // Attachments, and custom-emoji images (#90) from the channel's emoji
+            // set and from reactions that carry one: the store's reference index,
+            // not a decode of the history.
+            if let Ok(hashes) = self.store.blob_hashes(&channel) {
+                keep.extend(hashes);
             }
         }
         for profile in self.store.list_profiles().unwrap_or_default() {
@@ -938,13 +943,18 @@ impl<S: EngineStore> Engine<S> {
     /// persist did before. `f`'s own error takes precedence over a flush or sync
     /// error.
     ///
-    /// Group-state snapshots changed inside the batch are written ONCE per channel,
-    /// at the end ([`Self::flush_dirty_groups`]), before the sync. That is the same
-    /// durability as writing each one as it happens (none is durable before the
+    /// Group state changed inside the batch is written ONCE per channel, at the
+    /// end ([`Self::flush_dirty_groups`]), before the sync. That is the same
+    /// durability as writing it as it happens (nothing is durable before the
     /// sync, and no effect leaves before it), but a batch that advances a channel's
-    /// ratchet many times (a catch-up replay) rewrites the blob once, not per frame.
-    /// The flush runs even when `f` fails: the in-memory ratchet may have advanced
-    /// before the failure, and persisting it is what prevents secret reuse.
+    /// ratchet many times (a catch-up replay) writes the changed entries once, not
+    /// per frame. The flush runs even when `f` fails: the in-memory ratchet may
+    /// have advanced before the failure, and persisting it is what prevents
+    /// secret reuse.
+    ///
+    /// The store commits the whole batch as one transaction. If that fails,
+    /// nothing written in the batch is on disk, so every group written in it
+    /// forgets its persisted baseline and is written in full next time.
     fn batched<T>(
         &mut self,
         f: impl FnOnce(&mut Self) -> Result<T, EngineError>,
@@ -952,13 +962,26 @@ impl<S: EngineStore> Engine<S> {
         self.store.begin_batch();
         self.batch_depth = self.batch_depth.saturating_add(1);
         let result = f(self);
-        self.batch_depth = self.batch_depth.saturating_sub(1);
-        let flushed = if self.batch_depth == 0 {
+        let outermost = self.batch_depth == 1;
+        // Flushed while `batch_depth` still counts this batch, so the writes are
+        // recorded in `batch_saved` (they are part of the store batch too).
+        let flushed = if outermost {
             self.flush_dirty_groups()
         } else {
             Ok(())
         };
+        self.batch_depth = self.batch_depth.saturating_sub(1);
         let synced = self.store.end_batch();
+        if outermost {
+            let saved = std::mem::take(&mut self.batch_saved);
+            if synced.is_err() {
+                for channel in saved {
+                    if let Some(ChannelEntry::Active(a)) = self.channels.get_mut(&channel) {
+                        a.group.forget_persisted();
+                    }
+                }
+            }
+        }
         let value = result?;
         flushed?;
         synced?;
@@ -983,7 +1006,8 @@ impl<S: EngineStore> Engine<S> {
         first_err.map_or(Ok(()), Err)
     }
 
-    /// Snapshot a channel's MLS group state and persist it durably, together with
+    /// Persist a channel's MLS group state (the entries changed since its last
+    /// save) durably, together with
     /// the record of any commit staged in it ([`PendingCommitRecord`]; one store
     /// transaction, so the two never disagree on disk — DEFERRED.md #6c).
     fn persist_group(&mut self, channel: &ChannelId) -> Result<(), EngineError> {
@@ -1003,29 +1027,41 @@ impl<S: EngineStore> Engine<S> {
     /// Write `channel`'s group state (and its pending-commit record) to the store
     /// now, regardless of any open batch.
     fn write_group(&mut self, channel: &ChannelId) -> Result<(), EngineError> {
-        let (blob, record) = match self.channels.get(channel) {
-            Some(ChannelEntry::Active(a)) => {
-                let record = match &a.pending {
-                    Some(p) => Some(postcard_body(&PendingCommitRecord {
-                        commit_bytes: p.commit_bytes.clone(),
-                        intent: p.intent.clone(),
-                        welcome: p.welcome.clone(),
-                        welcome_route: p.welcome_route.clone(),
-                    })?),
-                    None => None,
-                };
-                (a.group.save_state()?, record)
-            }
-            _ => {
-                return Err(EngineError::Inconsistent(
-                    "persist_group called for a non-active channel",
-                ))
-            }
+        let Some(ChannelEntry::Active(a)) = self.channels.get_mut(channel) else {
+            return Err(EngineError::Inconsistent(
+                "persist_group called for a non-active channel",
+            ));
         };
-        self.store.save_state(channel, &blob, record.as_deref())?;
+        let record = match &a.pending {
+            Some(p) => Some(postcard_body(&PendingCommitRecord {
+                commit_bytes: p.commit_bytes.clone(),
+                intent: p.intent.clone(),
+                welcome: p.welcome.clone(),
+                welcome_route: p.welcome_route.clone(),
+            })?),
+            None => None,
+        };
+        save_group_state(&mut self.store, channel, &mut a.group, record.as_deref())?;
+        if self.batch_depth > 0 {
+            self.batch_saved.insert(channel.clone());
+        }
         // This write covers any deferred one for the channel. Only on success: a
         // failed write leaves the channel dirty, so the batch-end flush retries it.
         self.dirty_groups.remove(channel);
+        Ok(())
+    }
+
+    /// Write the whole state of a group we just created or joined, before it is
+    /// inserted as an active channel (so a failure leaves no channel behind).
+    fn save_new_group(
+        &mut self,
+        channel: &ChannelId,
+        group: &mut ChannelGroup,
+    ) -> Result<(), EngineError> {
+        save_group_state(&mut self.store, channel, group, None)?;
+        if self.batch_depth > 0 {
+            self.batch_saved.insert(channel.clone());
+        }
         Ok(())
     }
 
@@ -1050,6 +1086,29 @@ impl<S: EngineStore> Engine<S> {
         }
         Err(e)
     }
+}
+
+/// Write the entries of `group` changed since its last save (and `record`, the
+/// pending-commit record, in the same store write), then mark them persisted.
+/// On a store error nothing is marked, so the next save repeats the change.
+fn save_group_state<S: EngineStore>(
+    store: &mut S,
+    channel: &ChannelId,
+    group: &mut ChannelGroup,
+    record: Option<&[u8]>,
+) -> Result<(), EngineError> {
+    let delta = group.state_delta()?;
+    store.save_state(
+        channel,
+        GroupStateWrite {
+            replace: delta.replace,
+            put: &delta.put,
+            delete: &delta.delete,
+        },
+        record,
+    )?;
+    group.mark_persisted(delta);
+    Ok(())
 }
 
 mod accounts;

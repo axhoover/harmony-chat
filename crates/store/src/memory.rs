@@ -1,14 +1,14 @@
 //! In-memory store for headless engine tests; no I/O. Same total order and
 //! idempotency semantics as [`RedbStore`](crate::RedbStore), without disk.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use harmony_core_types::{ChannelId, IdentityId, Message, MessageId, ProfileRecord};
 
 use crate::{
-    channel_bounds, media_counter_key, message_key, AccountStore, ChannelPeerStore,
-    ChannelTopicStore, GroupStateStore, MediaCounterStore, MessageLog, ProfileStore, RelayMark,
-    RelayMarkStore, StoreError, WriteBatch,
+    channel_bounds, media_counter_key, message_blob_hashes, message_key, AccountStore,
+    ChannelPeerStore, ChannelTopicStore, GroupStateEntries, GroupStateStore, GroupStateWrite,
+    MediaCounterStore, MessageLog, ProfileStore, RelayMark, RelayMarkStore, StoreError, WriteBatch,
 };
 
 /// In-memory implementation of every persistence trait, for tests.
@@ -17,7 +17,8 @@ pub struct MemoryStore {
     /// Keyed by the same order-preserving byte key as `RedbStore`, so a
     /// `BTreeMap` yields the `(logical, MessageId)` total order directly.
     messages: BTreeMap<Vec<u8>, Message>,
-    group_state: BTreeMap<String, Vec<u8>>,
+    /// Each channel's group-state entries, by OpenMLS storage key.
+    group_state: BTreeMap<String, BTreeMap<Vec<u8>, Vec<u8>>>,
     pending_commits: BTreeMap<String, Vec<u8>>,
     relay_marks: BTreeMap<String, Vec<RelayMark>>,
     /// Keyed by the same composite byte key as `RedbStore` (`media_counter_key`).
@@ -90,6 +91,17 @@ impl MessageLog for MemoryStore {
             .collect())
     }
 
+    fn blob_hashes(&self, channel: &ChannelId) -> Result<Vec<[u8; 32]>, StoreError> {
+        // The fake scans; the redb store answers from its reference-count index.
+        let (lo, hi) = channel_bounds(&channel.0);
+        let hashes: BTreeSet<[u8; 32]> = self
+            .messages
+            .range(lo..=hi)
+            .flat_map(|(_, m)| message_blob_hashes(m))
+            .collect();
+        Ok(hashes.into_iter().collect())
+    }
+
     fn remove(&mut self, channel: &ChannelId, message: &MessageId) -> Result<(), StoreError> {
         let (lo, hi) = channel_bounds(&channel.0);
         let key = self
@@ -134,10 +146,19 @@ impl GroupStateStore for MemoryStore {
     fn save_state(
         &mut self,
         channel: &ChannelId,
-        blob: &[u8],
+        write: GroupStateWrite<'_>,
         pending_commit: Option<&[u8]>,
     ) -> Result<(), StoreError> {
-        self.group_state.insert(channel.0.clone(), blob.to_vec());
+        let entries = self.group_state.entry(channel.0.clone()).or_default();
+        if write.replace {
+            entries.clear();
+        }
+        for key in write.delete {
+            entries.remove(key);
+        }
+        for (key, value) in write.put {
+            entries.insert(key.clone(), value.clone());
+        }
         match pending_commit {
             Some(record) => {
                 self.pending_commits
@@ -154,10 +175,15 @@ impl GroupStateStore for MemoryStore {
         Ok(self.pending_commits.get(&channel.0).cloned())
     }
 
-    fn load_state(&self, channel: &ChannelId) -> Result<Vec<u8>, StoreError> {
+    fn load_state(&self, channel: &ChannelId) -> Result<GroupStateEntries, StoreError> {
         self.group_state
             .get(&channel.0)
-            .cloned()
+            .map(|entries| {
+                entries
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect()
+            })
             .ok_or_else(|| StoreError::NotFound(channel.clone()))
     }
 

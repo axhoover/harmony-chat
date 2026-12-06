@@ -137,9 +137,9 @@ fn section_group(sizes: &[usize]) {
     println!(
         "{:>5} {:>11} {:>10} {:>12} {:>12} {:>12} {:>12} {:>12} {:>15} {:>15}",
         "G",
-        "state blob",
-        "kv save",
-        "kv load",
+        "MLS state",
+        "diff",
+        "load",
         "send_op (text)",
         "recv",
         "presence",
@@ -154,21 +154,24 @@ fn section_group(sizes: &[usize]) {
         let (mut a, mut b) = grown_group(g, &ch, &mut now);
         let build = t.elapsed();
 
-        // Crypto-only: serialize / revive A's whole OpenMLS key-value store, which
-        // the engine does on EVERY send and receive (`persist_group`).
+        // Crypto-only: diff A's whole OpenMLS key-value store against its persisted
+        // copy (what the engine does on EVERY send and receive, `persist_group`,
+        // before writing only the changed entries), and revive it from the store's
+        // entries (startup).
         let (ks, store) = a.engine.into_parts();
-        let blob = store.load_state(&ch).unwrap();
+        let entries = store.load_state(&ch).unwrap();
+        let state_bytes: usize = entries.iter().map(|(k, v)| k.len() + v.len()).sum();
         a.engine = Engine::new(ks, store, config(), relay_instance()).unwrap();
-        let group = ChannelGroup::load_state(&ch, &blob).unwrap();
+        let group = ChannelGroup::load_state(&ch, entries.clone()).unwrap();
         let reps = 50;
         let t = Instant::now();
         for _ in 0..reps {
-            std::hint::black_box(group.save_state().unwrap());
+            std::hint::black_box(group.state_delta().unwrap());
         }
         let kv_save = t.elapsed() / reps;
         let t = Instant::now();
         for _ in 0..reps {
-            std::hint::black_box(ChannelGroup::load_state(&ch, &blob).unwrap());
+            std::hint::black_box(ChannelGroup::load_state(&ch, entries.clone()).unwrap());
         }
         let kv_load = t.elapsed() / reps;
 
@@ -217,7 +220,7 @@ fn section_group(sizes: &[usize]) {
         println!(
             "{:>5} {:>9}KB {:>8.3}ms {:>10.3}ms {:>10.3}ms {:>10.3}ms {:>10.3}ms {:>10.3}ms {:>14.1} {:>14.1}   (setup {:.1}s)",
             g,
-            blob.len() / 1024,
+            state_bytes / 1024,
             ms(kv_save),
             ms(kv_load),
             mean(&send),

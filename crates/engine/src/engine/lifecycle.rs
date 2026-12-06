@@ -9,9 +9,8 @@ impl<S: EngineStore> Engine<S> {
         if self.channels.contains_key(channel) {
             return Err(EngineError::AlreadyJoined(channel.clone()));
         }
-        let group = ChannelGroup::create(channel, &self.signer, &self.credential)?;
-        let blob = group.save_state()?;
-        self.store.save_state(channel, &blob, None)?;
+        let mut group = ChannelGroup::create(channel, &self.signer, &self.credential)?;
+        self.save_new_group(channel, &mut group)?;
         self.channels.insert(
             channel.clone(),
             ChannelEntry::Active(Box::new(ActiveChannel {
@@ -79,9 +78,8 @@ impl<S: EngineStore> Engine<S> {
             }
             None => return Err(EngineError::NotJoining(channel.clone())),
         };
-        let group = pending.join_from_welcome(welcome)?;
-        let blob = group.save_state()?;
-        self.store.save_state(channel, &blob, None)?;
+        let mut group = pending.join_from_welcome(welcome)?;
+        self.save_new_group(channel, &mut group)?;
         self.channels.insert(
             channel.clone(),
             ChannelEntry::Active(Box::new(ActiveChannel {
