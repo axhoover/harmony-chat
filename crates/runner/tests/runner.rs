@@ -1549,6 +1549,7 @@ async fn received_file_streams_into_the_store_with_progress() {
         T,
         a.handle.send_file(
             ch.clone(),
+            harmony_core_types::ChannelId::GENERAL,
             RawFile {
                 bytes: bytes.clone(),
                 name: "notes.bin".to_string(),

@@ -115,7 +115,7 @@ Membership changes (add/remove/self-update) ride the same rail but produce MLS
    setup (`attestation`), binding the iroh endpoint key to the messaging identity.
 4. **Peer transport.** The receiver's media accept-loop reads the whole frame and
    tags it with the **authenticated** sender identity (from the attestation binding).
-5. **Peer engine.** `Engine::handle_media_inbound(channel, sender, frame, now_ms)`
+5. **Peer engine.** `Engine::handle_media_inbound(space, sender, frame, now_ms)`
    checks the SFrame KID against the sender's expected KID (§7.2 binding), decrypts,
    runs the receive policy (voice jitter buffer), and emits
    `EngineEvent::MediaFrame`.
@@ -145,9 +145,10 @@ key**: WebAuthn only signs challenges, so it would merely gate the keystore. Als
 real `AttestationSigner` and `sign_profile`/`verify_profile`. A new device gets the account
 by LINKING from an existing one (`transport::link`, `runner::link`).
 
-### `crypto` — the OpenMLS wrapper (a channel == an MLS group)
-The only crate that changes if the channel model is ever swapped. Each public channel
-is one MLS group (RFC 9420). **`crypto` detects commit conflicts; it never hides them
+### `crypto` — the OpenMLS wrapper (a space == an MLS group)
+The only crate that changes if the group model is ever swapped. Each space is one MLS
+group (RFC 9420); the channels inside a space are op streams in that group and cost no
+commit (see *Spaces and channels* below). **`crypto` detects commit conflicts; it never hides them
 by guessing.** `add_member`/`remove_member`/`self_update` each leave a *pending* commit
 (staged, requiring an explicit `merge_pending`); a foreign commit arriving for the same
 epoch while one is pending surfaces as `Incoming::Conflict`, not an error. It also
@@ -171,7 +172,7 @@ tie-break. No wall-clock time.
 ### `store` — durable log + persisted MLS state
 A `redb`-backed durable, ordered message log plus persisted MLS group snapshots,
 relay marks, learned-peer address books, and the profile cache. Defines the
-`MessageLog`/`GroupStateStore`/`RelayMarkStore`/`ChannelPeerStore`/`ChannelTopicStore`/`ProfileStore`
+`MessageLog`/`GroupStateStore`/`RelayMarkStore`/`SpacePeerStore`/`SpaceTopicStore`/`ProfileStore`
 traits; ships a `RedbStore` and an in-memory `MemoryStore` for tests. A `WriteBatch`
 coalesces several writes into ONE durable commit (redb `Durability::None` commits made
 durable by a closing `Immediate` one); the engine batches each send/receive/tick call, so
@@ -210,17 +211,32 @@ so the GUI never sees a protocol type. The loop is split into services under
 `profiles`, `files`), each owning its state.
 
 ### `app` — the Dioxus desktop GUI
-Thin. Drives the `RunnerHandle`, renders the event stream. Channel rail with
-unread/call indicators, message feed (markdown + emoji rendered at view time, wire stays
+Thin. Drives the `RunnerHandle`, renders the event stream. A rail of spaces with
+unread/call indicators and the selected space's channels under it, message feed (markdown + emoji rendered at view time, wire stays
 a post's plain text), member list with presence, profile cards, a settings popup, and
 the call controls. Holds no protocol logic and never sees a `ProfileRecord`. What it shows (edits, deletes,
 reactions, the custom-emoji set, call lines, unread counts) comes from the pure,
 order-independent folds in `harmony-model`. The app keeps one incremental
-`ChannelModel` per channel and feeds it each op as it lands (`apply`) or is erased
+`SpaceModel` per space and feeds it each op as it lands (`apply`) or is erased
 (`erase`); each call recomputes only the post (or the emoji set, or the call state) that
 op touches and returns `Delta`s naming what changed, so a render never re-folds the
-channel. A permutation test checks it against the batch folds over any order of applies
+space. A permutation test checks it against the batch folds over any order of applies
 and erases.
+
+### Spaces and channels
+A space is one MLS group: one gossip topic, one catch-up stream, one key schedule. Its
+channels are folded from logged `Content::Channel` ops (content kind 7), so creating,
+renaming or deleting a channel is an ordinary post-sized op, not a commit. `#general`
+(`ChannelId::GENERAL`) always exists; any other channel's id is the id of the op that
+created it. Only a `Post` names a channel; edits, deletes and reactions follow their
+target, while custom emoji and the call stay space-wide. Only a channel's creator may
+rename or delete it until roles exist; the fold (`harmony_model::fold_channels`) applies
+the creator's newest rename and any delete regardless of arrival order. Typing beats
+carry the channel, and the app keeps unread and mention watermarks per channel. The
+trade-off: every member of a space receives all its channels' traffic, which is fine at
+the group sizes MLS commits allow here (DEFERRED.md #108). Private channels (a separate
+group scoped to the space), roles and per-channel voice are deferred
+(DEFERRED.md #113).
 
 ### Signed profiles + avatars
 A self-verifying `ProfileRecord` (name/colour/status/avatar-ref, last-writer-wins,

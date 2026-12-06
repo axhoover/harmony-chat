@@ -9,8 +9,8 @@ deliberately unbuilt see **[DEFERRED.md](DEFERRED.md)**.
 ## What this is
 - No hosted server. Peers connect directly (iroh). As long as one other peer is
   online, activity propagates.
-- Public channels everyone can join. **A channel == an MLS group (RFC 9420)**,
-  via OpenMLS.
+- Spaces everyone with an invite can join. **A space == an MLS group (RFC 9420)**,
+  via OpenMLS; its CHANNELS are op streams inside that one group (no MLS cost).
 - Offline delivery is store-and-forward: online peers buffer and later replay
   the ordered, encrypted stream to peers that were offline.
 - Real-time voice rides a SECOND, parallel **media plane** (SFrame over attested
@@ -41,7 +41,7 @@ Message plane:
                   frames rewrites it once, not N times. A just-staged commit is the exception
                   (`persist_staged` writes at once so a failure can still roll it back).
                   A channel's group state is saved TOGETHER with the engine's record of any commit
-                  staged in it (`save_state(channel, blob, pending_commit)`, one txn), so a restart
+                  staged in it (`save_state(space, blob, pending_commit)`, one txn), so a restart
                   RESUMES an in-flight commit instead of discarding it (DEFERRED.md #6c).
 - `relay`       — commit-conflict RESOLVER + store-and-forward (every online peer =
                   partial Delivery Service).
@@ -300,14 +300,15 @@ that still binds new work:
   advances). The version byte is the hard boundary: any other value is a typed error, and no older
   frame form is read (refresh rule: no deployed peers).
 - **Every logged message rides `KIND_CHAT` as `WireMessage { time, lifetime_ms, content_kind,
-  content_body }`, and the RECEIVER derives its id, author and channel.** `content_kind` is from
+  content_body }`, and the RECEIVER derives its id, author and space.** `content_kind` is from
   the append-only `codec::content_kinds` registry (`POST`=0 / `EDIT`=1 / `DELETE`=2 /
-  `REACTION`=3 / `EMOJI`=4 / `CALL`=5; renumbered at protocol v12 when Text/File/Mention/Reply
-  merged into ONE `Post { text, mentions, reply_to, attachments }`); a new `Content` variant takes
+  `REACTION`=3 / `EMOJI`=4 / `CALL`=5 / `CHANNEL`=7, with 6 reserved for the membership work's
+  `Leave`; renumbered at protocol v12 when Text/File/Mention/Reply merged into ONE
+  `Post { text, mentions, reply_to, attachments, channel }`); a new `Content` variant takes
   the next number and adds an arm to `encode_content` + `decode_content`, plus a row in
   `Content::validate` (the per-kind rules: non-empty post, ≤ `MAX_POST_ATTACHMENTS` files, ≤
   `MAX_MENTIONS`, valid file refs, valid custom emoji, a sane unicode glyph). Every send goes through
-  ONE engine entry point, `Engine::send_op(channel, Content, lifetime_ms, now_ms)`, which refuses
+  ONE engine entry point, `Engine::send_op(space, Content, lifetime_ms, now_ms)`, which refuses
   `Unknown` and anything `validate` rejects BEFORE any clock tick / ratchet step / local echo, and
   applies the edit/delete ownership check; the receiving folds (`harmony-model`) skip an op that
   fails `validate`, so both ends agree on what counts. The `Content` enum's own
@@ -331,12 +332,12 @@ that still binds new work:
   presence/version/status/screen-share beats, RETIRED, never reused; an unknown kind is skipped
   quietly). `MemberState` is FROZEN so every later build can still read `protocol`: new member-state
   information rides a NEW signal kind, never a new field. The beat is sent on every heartbeat
-  (`Engine::send_member_state`, from the runner's `beat_channel`: periodic sweep, (re)connect,
+  (`Engine::send_member_state`, from the runner's `beat_space`: periodic sweep, (re)connect,
   reply handshake), at once on a change (`Engine::set_status` + a beat; `Engine::send_screen_share`),
   and with `online = false` as the goodbye; a receiver that missed a change converges within one
   heartbeat. Each field keeps its own reorder guard and FLIP-ONLY event (`apply_member_state` →
   `PresenceChanged` / `PeerVersionAhead` / `StatusChanged` / `ScreenShareChanged`); a beat with an
-  invalid `custom` is dropped whole with a `Warning`. Signals are sealed by `crypto::ChannelGroup::seal_signal`
+  invalid `custom` is dropped whole with a `Warning`. Signals are sealed by `crypto::SpaceGroup::seal_signal`
   (`crates/crypto/src/signal.rs`): key = MLS exporter `"harmony signal v1"` per epoch,
   XChaCha20-Poly1305 with a random 192-bit nonce (no counter, no persistence), and an Ed25519
   signature by the sending leaf's key inside the ciphertext, bound to group id, epoch and leaf. The
@@ -351,7 +352,7 @@ that still binds new work:
   not per message (accepted for ephemeral state; chat keeps MLS's). This is the one new
   cryptographic construction in the core plan: treat changes to it like the attestation protocol.
 - **Peers advertise a protocol VERSION and the UI warns on skew.**
-  `harmony_engine::PROTOCOL_VERSION: u32` (= 13) is this build's wire generation; **BUMP IT ON
+  `harmony_engine::PROTOCOL_VERSION: u32` (= 14) is this build's wire generation; **BUMP IT ON
   EVERY WIRE-FORMAT CHANGE** (a new envelope or signal kind, a new `content_kinds` entry, any change
   to an existing wire struct). It is advertised as `MemberState::protocol` on every member-state
   beat (never logged, never relay-observed). On receipt the engine
@@ -362,7 +363,7 @@ that still binds new work:
   stamps a new database with `SCHEMA_VERSION` in the `meta` table and refuses any other version,
   or an unversioned database that holds data, with `StoreError::SchemaMismatch`. There are NO
   migrations or backfills: **BUMP `SCHEMA_VERSION` on any change to a stored layout**, including
-  any change to `Message`/`Content` (stored as postcard). (= 2: the `Post` kind plus two index tables,
+  any change to `Message`/`Content` (stored as postcard). (= 3: `Post.channel` and `Content::Channel`; 2 added the `Post` kind and two index tables,
   `MESSAGE_IDS` (id → logical, so `get`/`remove` never scan) and `TARGETS` (target → the edits,
   deletes and reactions that name it, `MessageLog::targeting`). Like `expiry_index`, EVERY
   MESSAGES-removal path must clean both; `redb_store::LogTables` keeps the row and all three indexes
@@ -375,8 +376,8 @@ that still binds new work:
   ONLINE (offline/unknown wins; manual state is ignored when they are gone). DISTINCT from the signed
   `ProfileRecord.status` bio (durable self-description); status is EPHEMERAL — like presence/version it is
   NEVER logged and NEVER relay-observed, reorder-guarded by `sent_ms`, and drives a FLIP-ONLY
-  `EngineEvent::StatusChanged { channel, identity, state, custom }` (`apply_status`, dropped on
-  `leave_channel`). The ENGINE holds our local choice (`Engine::set_status`, validated); the runner
+  `EngineEvent::StatusChanged { space, identity, state, custom }` (`apply_status`, dropped on
+  `leave_space`). The ENGINE holds our local choice (`Engine::set_status`, validated); the runner
   sets it on `Command::SetStatus`/`RunnerHandle::set_status` and beats every active channel at once
   (`broadcast_status`); every later heartbeat repeats it. The app persists the choice in `Settings.{status_state,status_custom}`
   (serde-default), seeds it via `set_status` on start, colours the members-sidebar dot
@@ -394,9 +395,28 @@ that still binds new work:
   once on `false` and ignores that sender's frames for `SCREEN_STOP_GRACE_MS` (a straggler frame can land
   after the stop, since the video rides the media plane); a `true` lifts the grace. The tile still APPEARS
   on the first frame, and the idle-timeout stays as the fallback.
+- **A space holds CHANNELS, folded from `Content::Channel` ops (protocol v14).** A space is one
+  MLS group (one topic, one catch-up stream, one key schedule); a channel inside it costs NO
+  commit. `ChannelId([u8; 32])`: `ChannelId::GENERAL` (all zeros) is built in, listed first, and
+  can be neither renamed nor deleted (`ContentError::GeneralChannel`); any other channel's id IS
+  the id of its `ChannelChange::Create` op (`ChannelId::created_by`), so it is content-addressed
+  and unforgeable. `ChannelChange::{Create { name }, Rename { target, name }, Delete { target }}`
+  (content kind `CHANNEL`=7); names pass `validate_channel_name` (trimmed, 1 to
+  `MAX_CHANNEL_NAME_CHARS` = 30 chars, no control chars) on send AND on fold. ONLY `Post` carries a
+  channel (`Post.channel`, default GENERAL); edits, deletes and reactions follow their target,
+  custom emoji and calls are space-wide (ONE call per space for now), and `TypingBeat.channel`
+  names where someone types. The fold (`harmony_model::fold_channels`, kept incrementally as
+  `SpaceModel::channels`) collects creates FIRST, then honours a rename/delete ONLY from the
+  target's creator (until roles land); the newest rename by `OrderKey` wins, a delete is
+  permanent, and either still applies when it arrives before its create. A post in a deleted or
+  unknown channel is stored and replicated but never shown. Unread and mentions are PER CHANNEL
+  (`unread_in_channel` / `mentions_in_channel`; the app keeps one `Settings.last_read` watermark
+  per (space, channel) and sums listed channels for the rail badge). Call lines, offline notices
+  and unsupported placeholders render in `#general`. The app's long-paste fallback uses
+  `MAX_POST_TEXT_BYTES` (the content cap less room for the channel id and other post fields).
 - **What a person sees is a PURE FOLD of the op log, in `harmony-model`.** Edits, deletes,
   reactions, the custom-emoji set, call lines and unread/mention counts are folded by
-  `harmony_model::ChannelModel::build(ops)` and its helpers (`fold_revisions`, `fold_custom_emoji`,
+  `harmony_model::SpaceModel::build(ops)` and its helpers (`fold_revisions`, `fold_custom_emoji`,
   `unread_after`, ...), which the app calls and never re-implements. Every fold is ORDER-INDEPENDENT:
   it sorts by `OrderKey = (logical, MessageId)` or keeps a per-key max, so two peers that hold the
   same set of ops show the same thing whatever order the ops arrived in. `tests.rs::
@@ -409,7 +429,7 @@ that still binds new work:
   the author==MLS-sender binding for free — the engine NEVER folds or interprets it
   (it is sent with `send_op`; the receive path is unchanged).
   Each `(target, emoji, reactor)` key is SINGLE-WRITER (only the reactor mutates its own
-  entry), so the fold (`harmony_model::ChannelModel`'s `reactions`) is "the op with the largest
+  entry), so the fold (`harmony_model::SpaceModel`'s `reactions`) is "the op with the largest
   `OrderKey` per key wins: Add means reacted, Remove means not" and converges with NO conflict
   resolution / version field. Chips, toggle and picker stay APP-SIDE. `EmojiRef` is the ABSTRACTION reactions key off (not a raw
   `String`): an append-only enum, `Unicode(String)`=0 / `Custom { name, image: FileRef }`=1.
@@ -438,7 +458,7 @@ that still binds new work:
   target erases whatever the `TARGETS` index already holds, and a target or edit that lands after a
   matching `Delete` is never stored (`Engine::already_deleted`, checked in the inbound path). Erasure is best-effort: it cannot reach copies a peer saved
   elsewhere, and relay buffers still replay the old ciphertext (which then folds away).
-- **Typing indicators ride the signal lane.** `Signal::Typing(TypingBeat { sent_ms })` is never
+- **Typing indicators ride the signal lane.** `Signal::Typing(TypingBeat { sent_ms, channel })` is never
   logged nor relay-observed, like presence. The runner throttles
   beats per channel (`should_send_typing`: at most one per `TYPING_BEAT_INTERVAL_MS`, re-armed by our
   own send); the engine surfaces each received beat as `EngineEvent::Typing` (per beat, not
@@ -458,7 +478,7 @@ that still binds new work:
   `process_live`). It SELF-CLEARS the instant an applied commit closes the gap, so the EXISTING
   flush at the Applied/Won/Lost/finalize sites re-encrypts the queue at the converged epoch (a
   multi-epoch gap re-queues and the next applied commit retries — self-correcting). `is_syncing =
-  has_pending_commit || is_behind` drives `EngineEvent::SyncStateChanged { channel, syncing }`,
+  has_pending_commit || is_behind` drives `EngineEvent::SyncStateChanged { space, syncing }`,
   which is FLIP-ONLY (emitted via `emit_sync_if_changed` only when the state changes, never per
   frame — like `SpeakingChanged`). The app shows a NON-BLOCKING composer pill; the textarea + Send
   stay usable (a queued send rides the existing "sending…" path). Do NOT repurpose the `behind`
@@ -484,11 +504,11 @@ that still binds new work:
   **tables** (`Block::Table { aligns, head, rows }` + per-column `Align`) and read-only **task
   lists** (`Inline::TaskMarker(bool)` → a disabled checkbox); footnotes stay deferred (#18). Any
   new markdown feature MUST keep the transform TOTAL and the view element-only.
-- **Channel gossip topics are KEYED by a per-channel random secret (#105).** `transport::channel_topic`
+- **Channel gossip topics are KEYED by a per-channel random secret (#105).** `transport::space_topic`
   = `BLAKE3-keyed(TopicKey, "harmony-channel-topic:v2\0" ‖ name)` — never derive a topic from the
   name alone. The founder's runner mints the 32-byte `TopicKey` (OS RNG) on create; it is persisted via
-  `store::ChannelTopicStore` BEFORE the group state (so a revived member always has it) and deleted by
-  `Engine::leave_channel`; it reaches a joiner ONLY inside the direct-channel `KxArtifact::Welcome`
+  `store::SpaceTopicStore` BEFORE the group state (so a revived member always has it) and deleted by
+  `Engine::leave_space`; it reaches a joiner ONLY inside the direct-channel `KxArtifact::Welcome`
   (never in an invite link). A joiner subscribes the overlay on Welcome and holds the join step until
   the first neighbour. A member with no stored key is refused (`RunnerError::MissingTopicKey`), never
   put on a fallback topic. See DEFERRED.md #105.
@@ -621,7 +641,7 @@ MUST preserve:
   - **Active-speaker detection** is computed RUNNER-SIDE on the PRE-gain decoded energy (so "is
     talking" reflects reality even if you turned that person down to 0): a pure debounced VAD
     (`speaking_next`, ~500 RMS threshold + ~250 ms silent-hold) flips a per-sender state and the
-    RUNNER emits `EngineEvent::SpeakingChanged { channel, identity, speaking }` ONLY on a flip
+    RUNNER emits `EngineEvent::SpeakingChanged { space, identity, speaking }` ONLY on a flip
     (never per tick — a per-tick event would flood the UI channel). The engine never sees PCM.
   The GUI's `CallView` lists the call's participants as a REUSABLE `Participant` component
   (avatar + name, a speaking ring, per-user volume slider / self mic-mute, and a small per-tile
@@ -634,7 +654,7 @@ MUST preserve:
   (`IrohTransport::media_rtt` → the SELECTED path's `Path::rtt()`, falling back to any open path) —
   no extra traffic, no ping packet, no wire kind. The runner POLLS it ~every 2 s while a call is
   active (`LoopState::poll_media_rtt`, piggybacked on `on_tick`) and emits a RUNNER-emitted,
-  PERIODIC `EngineEvent::PeerRtt { channel, identity, rtt_ms }` (the engine never sees transport
+  PERIODIC `EngineEvent::PeerRtt { space, identity, rtt_ms }` (the engine never sees transport
   RTT — like `SpeakingChanged`, a shell-side event; unlike it, periodic not flip-only). The media
   connection exists ONLY during a call, so the ping is inherently CALL-SCOPED: it clears on
   end-call / leave. Latency to a NON-CALL (message-plane-only) member is DELIBERATELY NOT shown —

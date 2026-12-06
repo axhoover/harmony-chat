@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use dioxus::prelude::*;
 
-use harmony_core_types::{IdentityId, Message, MessageId, PresenceState, SpaceId};
+use harmony_core_types::{ChannelId, IdentityId, Message, MessageId, PresenceState, SpaceId};
 use harmony_media_cpal::DeviceSelection;
 use harmony_runner::{ProfileView, RunnerHandle};
 use harmony_transport::PeerAddr;
@@ -56,6 +56,26 @@ pub(crate) struct SpaceMenu {
     pub(crate) space: SpaceId,
     pub(crate) x: f64,
     pub(crate) y: f64,
+}
+
+/// Who is typing in a space: each typist's channel and when their window ends.
+pub(crate) type Typists = HashMap<IdentityId, (ChannelId, u64)>;
+
+/// What the open channel dialog does (create, rename or delete a channel of a space).
+#[derive(Clone, PartialEq)]
+pub(crate) enum ChannelAction {
+    Create,
+    /// Rename the channel; the dialog starts from its current name.
+    Rename(ChannelId, String),
+    /// Delete the channel (named, for the confirmation).
+    Delete(ChannelId, String),
+}
+
+/// The open channel dialog: which space it acts in and what it does.
+#[derive(Clone, PartialEq)]
+pub(crate) struct ChannelPrompt {
+    pub(crate) space: SpaceId,
+    pub(crate) action: ChannelAction,
 }
 
 /// An open context menu on a person (a call participant tile or a members-sidebar
@@ -178,6 +198,9 @@ pub(crate) struct Ui {
     pub(crate) custom_css: Signal<String>,
     pub(crate) session: Signal<Option<Session>>,
     pub(crate) selected: Signal<Option<SpaceId>>,
+    /// The channel last opened in each space. Absent, or a channel no longer listed
+    /// (deleted), reads as `#general`; see [`crate::helpers::channel_in_view`].
+    pub(crate) selected_channel: Signal<HashMap<SpaceId, ChannelId>>,
     pub(crate) spaces: Signal<Vec<SpaceId>>,
     pub(crate) messages: Signal<HashMap<SpaceId, Vec<Message>>>,
     /// Per-space folded view of `messages` (edits, deletes, reactions, the custom-emoji
@@ -273,8 +296,11 @@ pub(crate) struct Ui {
     /// The own message awaiting a delete-for-everyone confirmation, if any (an
     /// inline confirm on its line).
     pub(crate) delete_confirm: Signal<Option<MessageId>>,
-    /// Per space, who is typing and until when (wall-clock ms; see `typing.rs`).
-    pub(crate) typing: Signal<HashMap<SpaceId, HashMap<IdentityId, u64>>>,
+    /// Per space, who is typing, in which channel, and until when (wall-clock ms;
+    /// see `typing.rs`).
+    pub(crate) typing: Signal<HashMap<SpaceId, Typists>>,
+    /// The open create / rename / delete channel dialog, if any.
+    pub(crate) channel_prompt: Signal<Option<ChannelPrompt>>,
     /// A space awaiting a leave confirmation, if any (the confirm modal is open).
     pub(crate) leave_confirm: Signal<Option<SpaceId>>,
     /// The space currently being dragged in the rail to reorder, if any.
@@ -282,16 +308,18 @@ pub(crate) struct Ui {
     /// Spaces with an ACTIVE local voice call (we pressed Call). Drives the
     /// Call/End toggle + "in call" indicator in the space header.
     pub(crate) calls: Signal<HashSet<SpaceId>>,
-    /// Per-space in-session UNREAD count: messages that arrived live while this
-    /// space was not selected. Incremented in the event pump, cleared to 0 when the
-    /// space is opened (see [`select_space`]). In-session only (not persisted).
-    pub(crate) unread: Signal<HashMap<SpaceId, u32>>,
-    /// Per-space UNREAD-MENTION count (#89): messages that @-mention us above the
-    /// space's last-read watermark. A distinct, accent rail badge from `unread`.
+    /// Per-channel UNREAD count, by space: posts above the channel's last-read
+    /// watermark. Seeded from the persisted watermark on startup/join, incremented
+    /// live in the event pump, cleared when the channel is viewed (see
+    /// [`crate::helpers::view_channel`]). A space's rail badge is the sum over its
+    /// listed channels.
+    pub(crate) unread: Signal<HashMap<SpaceId, HashMap<ChannelId, u32>>>,
+    /// Per-channel UNREAD-MENTION count (#89), by space: posts that @-mention us above
+    /// the channel's last-read watermark. A distinct, accent rail badge from `unread`.
     /// Recomputed from the persisted #74 marker on startup/join (so it survives a
     /// restart — see [`seed_mentions`]) and incremented live in the event pump;
     /// cleared when the space is viewed ([`select_space`] advances the marker).
-    pub(crate) mentions: Signal<HashMap<SpaceId, u32>>,
+    pub(crate) mentions: Signal<HashMap<SpaceId, HashMap<ChannelId, u32>>>,
     /// Whether the aggregated "your mentions" inbox panel is open (#89). A single
     /// global popover listing recent @-mentions across all spaces; a row click
     /// jumps to the message. Toggled by the header bell control.

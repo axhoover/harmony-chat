@@ -42,9 +42,9 @@ use dioxus::desktop::{use_asset_handler, Config, LogicalSize, WindowBuilder};
 use dioxus::prelude::*;
 
 use harmony_core_types::{
-    Content, EmojiChange, EmojiRef, FileRef, IdentityId, Message, MessageId, Post, PresenceState,
-    Reaction, ReactionOp, SpaceId, MAX_FILE_BYTES, MAX_MESSAGE_CONTENT_BYTES,
-    STATUS_CUSTOM_MAX_SCALARS,
+    ChannelChange, ChannelId, Content, EmojiChange, EmojiRef, FileRef, IdentityId, Message,
+    MessageId, Post, PresenceState, Reaction, ReactionOp, SpaceId, MAX_FILE_BYTES,
+    MAX_POST_TEXT_BYTES, STATUS_CUSTOM_MAX_SCALARS,
 };
 use harmony_engine::{Engine, EngineConfig, EngineEvent};
 use harmony_identity::Keystore;
@@ -168,6 +168,7 @@ fn App() -> Element {
         }),
         session: use_signal(|| None),
         selected: use_signal(|| None),
+        selected_channel: use_signal(HashMap::new),
         spaces: use_signal(Vec::new),
         messages: use_signal(HashMap::new),
         models: use_signal(HashMap::new),
@@ -196,6 +197,7 @@ fn App() -> Element {
         editing: use_signal(|| None),
         delete_confirm: use_signal(|| None),
         typing: use_signal(HashMap::new),
+        channel_prompt: use_signal(|| None),
         leave_confirm: use_signal(|| None),
         drag_space: use_signal(|| None),
         calls: use_signal(HashSet::new),
@@ -314,7 +316,7 @@ fn App() -> Element {
                 .typing
                 .peek()
                 .values()
-                .any(|typists| typists.values().any(|until| *until <= now));
+                .any(|typists| typists.values().any(|(_, until)| *until <= now));
             if expired {
                 let mut typists_by_space = ui.typing;
                 let mut map = typists_by_space.write();
@@ -813,13 +815,10 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
             }
             if let Ok(history) = session.handle.history(ch.clone()).await {
                 let history = sort_for_display(history);
-                // Compute the persisted unread badge from the durable last-read marker
-                // (backfill does NOT increment; it recomputes), so a space that gained
-                // messages since we last viewed it shows its badge after a restart.
-                seed_unread(ui, ch, &history, &session.me);
-                // The mention badge (#89) is recomputed the same way, so an unread
-                // mention survives a restart too.
-                seed_mentions(ui, ch, &history, &session.me);
+                // Compute the persisted unread and mention badges (#89) of each channel
+                // from its durable last-read marker (backfill does NOT increment; it
+                // recomputes), so they survive a restart.
+                seed_badges(ui, ch, &history, &session.me);
                 // Attachments and custom emoji already on disk render without a click.
                 seed_files_held(ui, &session.handle, &history).await;
                 set_space_history(ui, ch, history);
@@ -953,6 +952,9 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 // inbox use — captured before the message moves into the log, so the
                 // per-space mention badge (#89) can bump live alongside unread.
                 let mentions_me = harmony_model::mentions(&message, &session.me);
+                // The channel whose unread badge this counts toward: a post's own
+                // channel; an unsupported placeholder shows in #general.
+                let channel = post_channel(&message).unwrap_or(ChannelId::GENERAL);
                 // Distinguish a FRESH local send from a re-receive (catch-up of our
                 // own old message already in the log) so only fresh sends go grey.
                 let already_present = ui
@@ -973,6 +975,7 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                         .peek()
                         .get(&space)
                         .is_some_and(|typists| typists.contains_key(&author));
+                    // (Whatever channel they were typing in: they just posted.)
                     if ended {
                         let mut map = ui.typing.write();
                         if let Some(typists) = map.get_mut(&space) {
@@ -992,14 +995,26 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 // marker instead (backfill recomputes, never increments). Call signals,
                 // reactions, and our own messages never count.
                 if is_chat && !is_own {
-                    if ui.selected.peek().as_ref() == Some(&space) {
-                        mark_read(ui, &space, logical);
+                    let viewing = ui.selected.peek().as_ref() == Some(&space)
+                        && channel_in_view_now(ui, &space) == channel;
+                    if viewing {
+                        mark_read(ui, &space, &channel, logical);
                     } else {
-                        *ui.unread.write().entry(space.clone()).or_insert(0) += 1;
-                        // A mention of us in a space we are not viewing bumps the
+                        *ui.unread
+                            .write()
+                            .entry(space.clone())
+                            .or_default()
+                            .entry(channel)
+                            .or_insert(0) += 1;
+                        // A mention of us in a channel we are not viewing bumps the
                         // distinct mention badge too (#89). Cleared on view, like unread.
                         if mentions_me {
-                            *ui.mentions.write().entry(space.clone()).or_insert(0) += 1;
+                            *ui.mentions
+                                .write()
+                                .entry(space.clone())
+                                .or_default()
+                                .entry(channel)
+                                .or_insert(0) += 1;
                         }
                     }
                 }
@@ -1034,13 +1049,17 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 }
                 ui.send_status.write().insert(message, SendStatus::Failed);
             }
-            EngineEvent::Typing { space, identity } => {
+            EngineEvent::Typing {
+                space,
+                channel,
+                identity,
+            } => {
                 if identity != session.me {
                     ui.typing
                         .write()
                         .entry(space)
                         .or_default()
-                        .insert(identity, typing::typing_until(screen::now_ms()));
+                        .insert(identity, (channel, typing::typing_until(screen::now_ms())));
                 }
             }
             EngineEvent::MessageDeleted { space, message } => {
@@ -1060,8 +1079,7 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                     let history = sort_for_display(history);
                     // Seed the unread badge from the persisted marker (same backfill rule
                     // as the startup repopulation above): recompute, never increment.
-                    seed_unread(ui, &space, &history, &session.me);
-                    seed_mentions(ui, &space, &history, &session.me);
+                    seed_badges(ui, &space, &history, &session.me);
                     seed_files_held(ui, &session.handle, &history).await;
                     set_space_history(ui, &space, history);
                 }
@@ -1088,6 +1106,9 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 ui.calls.write().remove(&space);
                 ui.unread.write().remove(&space);
                 ui.mentions.write().remove(&space);
+                ui.selected_channel.write().remove(&space);
+                ui.typing.write().remove(&space);
+                forget_read_markers(ui, &space);
                 ui.call_participants.write().remove(&space);
                 ui.speaking.write().remove(&space);
                 // Call-scoped per-participant pings; clear them (keyed by identity).
@@ -1778,7 +1799,7 @@ fn Gate() -> Element {
                         }
                     },
                     NewLinkPhase::Receiving => rsx! {
-                        p { class: "settings-hint", "Receiving your account, channels and history…" }
+                        p { class: "settings-hint", "Receiving your account, spaces and history…" }
                     },
                     NewLinkPhase::Idle | NewLinkPhase::Starting => rsx! {
                         if matches!(current, GateMode::Create | GateMode::Recover) {
@@ -1870,7 +1891,7 @@ fn Gate() -> Element {
                 div { class: "modal", onclick: move |e| e.stop_propagation(),
                     h3 { "Reset account?" }
                     p { class: "settings-hint",
-                        "This permanently deletes EVERYTHING stored on this device: your identity keystore, every channel and all message history, your settings, and downloaded files. It cannot be undone and your messages cannot be recovered without a backup. Other members of your channels are not affected."
+                        "This permanently deletes EVERYTHING stored on this device: your identity keystore, every space and all message history, your settings, and downloaded files. It cannot be undone and your messages cannot be recovered without a backup. Other members of your spaces are not affected."
                     }
                     input {
                         r#type: "text",
@@ -2022,6 +2043,9 @@ fn Shell() -> Element {
         if *ui.modal.read() == Modal::AddSpace {
             AddSpaceModal {}
         }
+        if let Some(prompt) = ui.channel_prompt.read().clone() {
+            ChannelModal { prompt }
+        }
         if ui.profile_card.read().is_some() {
             ProfileCardPanel {}
         }
@@ -2140,21 +2164,23 @@ fn Rail() -> Element {
     let mentions = ui.mentions.read().clone();
     let call_participants = ui.call_participants.read().clone();
     let call_indicator = ui.settings.read().call_indicator;
+    let models = ui.models.read();
+    let chosen = ui.selected_channel.read();
 
     rsx! {
         div { class: "rail",
             div { class: "rail-header",
-                span { "Channels" }
+                span { "Spaces" }
                 button {
                     class: "rail-add",
-                    title: "Create or join a channel",
+                    title: "Create or join a space",
                     onclick: move |_| ui.modal.clone().set(Modal::AddSpace),
                     "+"
                 }
             }
             div { class: "rail-list",
                 if spaces.is_empty() {
-                    div { class: "rail-empty", "No channels yet.\nUse ＋ to start one." }
+                    div { class: "rail-empty", "No spaces yet.\nUse ＋ to start one." }
                 }
                 for space in spaces.iter() {
                     {
@@ -2164,20 +2190,15 @@ fn Rail() -> Element {
                         let drag_src = space.clone();
                         let drop_target = space.clone();
                         let dragging = ui.drag_space.read().as_ref() == Some(space);
-                        // Unread is cleared the moment a space is selected, so the
-                        // open space never shows a badge even before the signal settles.
-                        let unread_count = if is_selected {
-                            0
-                        } else {
-                            unread.get(space).copied().unwrap_or(0)
-                        };
-                        // Unread MENTIONS (#89): a distinct accent `@` badge. Cleared on
-                        // select like unread, so the open space never shows it.
-                        let mention_count = if is_selected {
-                            0
-                        } else {
-                            mentions.get(space).copied().unwrap_or(0)
-                        };
+                        // The space's badge sums its listed channels' counts. The channel
+                        // in view reads as zero even before the signal settles.
+                        let model = models.get(space);
+                        let in_view = is_selected
+                            .then(|| channel_in_view(&chosen, &models, space));
+                        let unread_count = space_badge(unread.get(space), model, in_view);
+                        // Unread MENTIONS (#89): a distinct accent `@` badge, summed the
+                        // same way.
+                        let mention_count = space_badge(mentions.get(space), model, in_view);
                         // A non-empty participant set => a live call; its size is the count.
                         let call_count = call_participants.get(space).map_or(0, |s| s.len());
                         let mut item_class = String::from("rail-item");
@@ -2199,7 +2220,7 @@ fn Rail() -> Element {
                         };
                         rsx! {
                             button {
-                                key: "{space.0}",
+                                key: "space-{space.0}",
                                 class: "{item_class}",
                                 // Drag to reorder; the order persists (see `reorder_spaces`).
                                 draggable: true,
@@ -2227,7 +2248,6 @@ fn Rail() -> Element {
                                 },
                                 ondragend: move |_| ui.drag_space.clone().set(None),
                                 span { class: "{dot_class}", title: "{dot_title}" }
-                                span { class: "rail-hash", "#" }
                                 span { class: "rail-name", title: "{space.0}", "{space.0}" }
                                 if let Some(chip) = call_chip {
                                     span { class: "rail-call", title: "Voice call in progress", "{chip}" }
@@ -2249,6 +2269,9 @@ fn Rail() -> Element {
                                     }
                                 }
                             }
+                            if is_selected {
+                                ChannelRows { key: "channels-{space.0}", space: space.clone() }
+                            }
                         }
                     }
                 }
@@ -2257,6 +2280,242 @@ fn Rail() -> Element {
                 class: "rail-gear",
                 onclick: move |_| ui.show_settings.clone().set(true),
                 "⚙  Settings"
+            }
+        }
+    }
+}
+
+/// The channels of the selected space, listed under it in the rail: `#general`
+/// first, then the rest by creation. A row opens its channel; its creator also gets
+/// rename and delete controls (only the creator's rename or delete counts, so no one
+/// else is offered them). `+` creates a channel any member can post in.
+#[component]
+fn ChannelRows(space: SpaceId) -> Element {
+    let ui = use_context::<Ui>();
+    let me = ui.session.read().as_ref().map(|s| s.me.clone());
+    let models = ui.models.read();
+    let empty = harmony_model::SpaceModel::default();
+    let model = models.get(&space).unwrap_or(&empty);
+    let in_view = channel_in_view(&ui.selected_channel.read(), &models, &space);
+    let unread = ui.unread.read();
+    let mentions = ui.mentions.read();
+    let unread = unread.get(&space);
+    let mentions = mentions.get(&space);
+    let create_space = space.clone();
+
+    rsx! {
+        div { class: "rail-channels",
+            div { class: "rail-channels-head",
+                span { "Channels" }
+                button {
+                    class: "rail-channel-add",
+                    title: "Create a channel",
+                    onclick: move |_| {
+                        ui.channel_prompt.clone().set(Some(ChannelPrompt {
+                            space: create_space.clone(),
+                            action: ChannelAction::Create,
+                        }));
+                    },
+                    "+"
+                }
+            }
+            for channel in model.channels.iter() {
+                {
+                    let id = channel.id;
+                    let is_open = id == in_view;
+                    let unread_count = if is_open {
+                        0
+                    } else {
+                        unread.and_then(|m| m.get(&id)).copied().unwrap_or(0)
+                    };
+                    let mention_count = if is_open {
+                        0
+                    } else {
+                        mentions.and_then(|m| m.get(&id)).copied().unwrap_or(0)
+                    };
+                    let mine = channel.creator.is_some() && channel.creator == me;
+                    let mut class = String::from("rail-channel");
+                    if is_open {
+                        class.push_str(" selected");
+                    }
+                    if unread_count > 0 {
+                        class.push_str(" unread");
+                    }
+                    let open_space = space.clone();
+                    let rename_space = space.clone();
+                    let delete_space = space.clone();
+                    let name = channel.name.clone();
+                    let rename_name = channel.name.clone();
+                    let delete_name = channel.name.clone();
+                    let unread_label = if unread_count > 99 {
+                        "99+".to_string()
+                    } else {
+                        unread_count.to_string()
+                    };
+                    rsx! {
+                        div {
+                            key: "{short_hex(&id.0)}",
+                            class: "{class}",
+                            onclick: move |_| select_channel(ui, open_space.clone(), id),
+                            span { class: "rail-hash", "#" }
+                            span { class: "rail-name", title: "{name}", "{name}" }
+                            if mention_count > 0 {
+                                span {
+                                    class: "rail-mention",
+                                    title: "{mention_count} unread mention(s)",
+                                    "@{mention_count}"
+                                }
+                            }
+                            if unread_count > 0 {
+                                span { class: "rail-unread", title: "{unread_count} unread", "{unread_label}" }
+                            }
+                            if mine {
+                                button {
+                                    class: "rail-channel-tool",
+                                    title: "Rename channel",
+                                    onclick: move |e| {
+                                        e.stop_propagation();
+                                        ui.channel_prompt.clone().set(Some(ChannelPrompt {
+                                            space: rename_space.clone(),
+                                            action: ChannelAction::Rename(id, rename_name.clone()),
+                                        }));
+                                    },
+                                    "✎"
+                                }
+                                button {
+                                    class: "rail-channel-tool",
+                                    title: "Delete channel",
+                                    onclick: move |e| {
+                                        e.stop_propagation();
+                                        ui.channel_prompt.clone().set(Some(ChannelPrompt {
+                                            space: delete_space.clone(),
+                                            action: ChannelAction::Delete(id, delete_name.clone()),
+                                        }));
+                                    },
+                                    "✕"
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The create / rename / delete channel dialog. Create and rename validate the name
+/// (the same rule every peer's fold applies); delete asks for a confirmation, since a
+/// deleted channel cannot be brought back. Each sends one `Content::Channel` op.
+#[component]
+fn ChannelModal(prompt: ChannelPrompt) -> Element {
+    let ui = use_context::<Ui>();
+    let initial = match &prompt.action {
+        ChannelAction::Rename(_, name) => name.clone(),
+        _ => String::new(),
+    };
+    let mut name = use_signal(move || initial);
+    let mut error = use_signal(String::new);
+    let mut busy = use_signal(|| false);
+    let close = move |_| ui.channel_prompt.clone().set(None);
+    let deleting = matches!(prompt.action, ChannelAction::Delete(..));
+    let (title, button_label) = match &prompt.action {
+        ChannelAction::Create => ("Create a channel".to_string(), "Create"),
+        ChannelAction::Rename(_, old) => (format!("Rename #{old}"), "Rename"),
+        ChannelAction::Delete(_, old) => (format!("Delete #{old}?"), "Delete"),
+    };
+    let action = prompt.action.clone();
+    let space = prompt.space.clone();
+
+    let submit = use_callback(move |_: ()| {
+        if busy() {
+            return;
+        }
+        let change = match &action {
+            ChannelAction::Delete(target, _) => ChannelChange::Delete { target: *target },
+            ChannelAction::Create | ChannelAction::Rename(..) => {
+                let valid = match harmony_core_types::validate_channel_name(&name.peek()) {
+                    Ok(valid) => valid,
+                    Err(e) => {
+                        error.set(format!("{e}"));
+                        return;
+                    }
+                };
+                match &action {
+                    ChannelAction::Rename(target, _) => ChannelChange::Rename {
+                        target: *target,
+                        name: valid,
+                    },
+                    _ => ChannelChange::Create { name: valid },
+                }
+            }
+        };
+        let Some(session) = ui.session.peek().clone() else {
+            return;
+        };
+        busy.set(true);
+        let space = space.clone();
+        let creating = matches!(action, ChannelAction::Create);
+        let mut ui = ui;
+        spawn(async move {
+            match session
+                .handle
+                .send_op(space.clone(), Content::Channel(change), None)
+                .await
+            {
+                Ok(id) => {
+                    ui.channel_prompt.set(None);
+                    // A new channel opens at once (its id is the op's id).
+                    if let Some(id) = id.filter(|_| creating) {
+                        select_channel(ui, space, ChannelId::created_by(&id));
+                    }
+                }
+                Err(e) => {
+                    error.set(format!("{e}"));
+                    busy.set(false);
+                }
+            }
+        });
+    });
+
+    rsx! {
+        div { class: "modal-scrim", onclick: close,
+            div { class: "modal", onclick: move |e| e.stop_propagation(),
+                h3 { "{title}" }
+                if deleting {
+                    div { class: "settings-hint",
+                        "The channel and its messages disappear for everyone. This cannot be undone."
+                    }
+                } else {
+                    input {
+                        r#type: "text",
+                        placeholder: "channel name (e.g. design)",
+                        value: "{name}",
+                        maxlength: "{harmony_core_types::MAX_CHANNEL_NAME_CHARS}",
+                        autofocus: true,
+                        autocomplete: "off",
+                        "autocorrect": "off",
+                        "autocapitalize": "off",
+                        spellcheck: false,
+                        oninput: move |e| name.set(e.value()),
+                        onkeydown: move |e| {
+                            if e.key() == Key::Enter {
+                                submit.call(());
+                            }
+                        },
+                    }
+                }
+                if !error.read().is_empty() {
+                    div { class: "modal-error", "{error}" }
+                }
+                div { class: "modal-actions",
+                    button { class: "btn-ghost", onclick: close, "Cancel" }
+                    button {
+                        class: if deleting { "btn-danger" } else { "btn-accent" },
+                        disabled: busy(),
+                        onclick: move |_| submit.call(()),
+                        "{button_label}"
+                    }
+                }
             }
         }
     }
@@ -2274,7 +2533,12 @@ fn TopBar() -> Element {
         .and_then(|ch| ui.connections.read().get(ch).copied());
     // Total unread mentions across all spaces (#89) — the bell badge. Mirrors the
     // per-space rail badge: it counts mentions above each space's last-read marker.
-    let total_mentions: u32 = ui.mentions.read().values().sum();
+    let total_mentions: u32 = ui
+        .mentions
+        .read()
+        .values()
+        .flat_map(|per_channel| per_channel.values())
+        .fold(0u32, |sum, n| sum.saturating_add(*n));
     let mention_label = if total_mentions > 99 {
         "99+".to_string()
     } else {
@@ -2288,9 +2552,10 @@ fn TopBar() -> Element {
             if let Some(space) = selected {
                 {
                     let (dot_class, label) = conn_indicator(connected);
+                    let channel = channel_name_in_view(ui, &space);
                     rsx! {
                         span { class: "{dot_class}" }
-                        span { class: "topbar-channel", "# {space.0}" }
+                        span { class: "topbar-channel", "{space.0}  ·  # {channel}" }
                         span { class: "topbar-conn", "{label}" }
                     }
                 }
@@ -2302,7 +2567,7 @@ fn TopBar() -> Element {
                 div { class: "topbar-spacer" }
                 CallControls { space }
             } else {
-                span { class: "topbar-epoch", "no channel selected" }
+                span { class: "topbar-epoch", "no space selected" }
                 div { class: "topbar-spacer" }
             }
             // The mentions-inbox bell (#89): toggles the aggregated "your mentions"
@@ -2347,6 +2612,7 @@ fn MentionInbox() -> Element {
         }
     };
     let messages = ui.messages.read();
+    let models = ui.models.read();
     let entries = collect_mentions(
         &messages,
         &settings.last_read,
@@ -2372,7 +2638,12 @@ fn MentionInbox() -> Element {
                     for entry in entries.iter() {
                         {
                             let jump_ch = entry.space.clone();
+                            let jump_channel = entry.channel;
                             let jump_id = entry.message_id.clone();
+                            let channel_name = models
+                                .get(&entry.space)
+                                .and_then(|m| m.channels.get(&entry.channel))
+                                .map_or_else(|| "deleted channel".to_string(), |c| c.name.clone());
                             let row_class = if entry.unread {
                                 "mention-row unread"
                             } else {
@@ -2388,7 +2659,7 @@ fn MentionInbox() -> Element {
                                         // message once its feed has mounted (a small delay —
                                         // the cross-space feed needs a moment to render).
                                         ui.mention_inbox.clone().set(false);
-                                        select_space(ui, jump_ch.clone());
+                                        select_channel(ui, jump_ch.clone(), jump_channel);
                                         let anchor = msg_anchor(&jump_id);
                                         spawn(async move {
                                             tokio::time::sleep(
@@ -2399,7 +2670,7 @@ fn MentionInbox() -> Element {
                                         });
                                     },
                                     div { class: "mention-row-meta",
-                                        span { class: "mention-row-channel", "# {entry.space.0}" }
+                                        span { class: "mention-row-channel", "{entry.space.0} · # {channel_name}" }
                                         span { class: "mention-row-author", "{name_of(&entry.author)}" }
                                         if entry.unread {
                                             span { class: "mention-row-dot", title: "Unread" }
@@ -2939,7 +3210,7 @@ fn ReactPickerOverlay() -> Element {
                     },
                 }
                 if !customs.is_empty() {
-                    div { class: "react-picker-section", "Channel emoji" }
+                    div { class: "react-picker-section", "Space emoji" }
                     div { class: "react-picker-grid",
                         for e in customs.iter() {
                             {
@@ -2980,7 +3251,7 @@ fn ReactPickerOverlay() -> Element {
                                         if mine {
                                             button {
                                                 class: "react-picker-remove",
-                                                title: "Remove :{e.name}: from this channel",
+                                                title: "Remove :{e.name}: from this space",
                                                 onclick: move |ev| {
                                                     ev.stop_propagation();
                                                     let Some(session) = ui.session.peek().clone() else {
@@ -3103,7 +3374,7 @@ async fn add_custom_emoji_from_dialog(
     if taken {
         show_notice(
             ui,
-            format!("This channel already has an emoji called :{name}:."),
+            format!("This space already has an emoji called :{name}:."),
         );
         return;
     }
@@ -3124,7 +3395,7 @@ async fn add_custom_emoji_from_dialog(
         name: file_name,
     };
     match handle.add_custom_emoji(space, name.clone(), raw).await {
-        Ok(()) => show_notice(ui, format!("Added :{name}: to this channel.")),
+        Ok(()) => show_notice(ui, format!("Added :{name}: to this space.")),
         Err(e) => {
             tracing::warn!("add custom emoji failed: {e}");
             show_notice(ui, format!("Couldn't add that emoji: {e}"));
@@ -3347,6 +3618,11 @@ fn content_snippet(content: &Content) -> String {
         Content::Emoji(change) => format!(":{}:", change.name),
         Content::Edit { text, .. } => text.clone(),
         Content::Delete { .. } => "deleted a message".to_string(),
+        Content::Channel(ChannelChange::Create { name }) => format!("created #{name}"),
+        Content::Channel(ChannelChange::Rename { name, .. }) => {
+            format!("renamed a channel to #{name}")
+        }
+        Content::Channel(ChannelChange::Delete { .. }) => "deleted a channel".to_string(),
     };
     raw.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -3560,13 +3836,21 @@ fn Feed() -> Element {
     let last_seen = use_hook(|| std::rc::Rc::new(std::cell::RefCell::new(None)));
     use_effect(move || {
         let space = selected.read().clone();
-        let map = messages.read();
-        let last = space
+        let channel = space
             .as_ref()
-            .and_then(|c| map.get(c))
-            .and_then(|list| list.last());
+            .map(|space| channel_in_view(&ui.selected_channel.read(), &ui.models.read(), space));
+        let map = messages.read();
+        let last = space.as_ref().zip(channel).and_then(|(space, channel)| {
+            map.get(space)?
+                .iter()
+                .rev()
+                .find(|m| shows_in_channel(m, &channel))
+        });
         let me = ui.session.peek().as_ref().map(|s| s.me.clone());
-        let now = space.clone().map(|c| (c, last.map(|m| m.id.clone())));
+        let now = space
+            .clone()
+            .zip(channel)
+            .map(|view| (view, last.map(|m| m.id.clone())));
         let force = feed_scroll(
             last_seen.borrow().as_ref(),
             now.as_ref(),
@@ -3589,7 +3873,7 @@ fn Feed() -> Element {
     let Some(space) = ui.selected.read().clone() else {
         return rsx! {
             div { class: "feed-wrap",
-                div { class: "feed-empty", "Select a channel, or create one with ＋." }
+                div { class: "feed-empty", "Select a space, or create one with ＋." }
             }
         };
     };
@@ -3602,11 +3886,18 @@ fn Feed() -> Element {
     let list: &[Message] = messages.get(&space).map_or(&[], Vec::as_slice);
     let notices = ui.offline_notices.read();
     let offline_notices: &[OfflineNotice] = notices.get(&space).map_or(&[], Vec::as_slice);
-    // Render only the newest `feed_window` messages (see `FEED_WINDOW_MESSAGES`).
-    let first_shown = list.len().saturating_sub(*ui.feed_window.read());
     let models = ui.models.read();
     let empty_model = harmony_model::SpaceModel::default();
     let model = models.get(&space).unwrap_or(&empty_model);
+    let channel = channel_in_view(&ui.selected_channel.read(), &models, &space);
+    // "X went offline" notices are space-wide; they show in #general.
+    let offline_notices = if channel.is_general() {
+        offline_notices
+    } else {
+        &[]
+    };
+    // Render only the channel's newest `feed_window` lines (see `FEED_WINDOW_MESSAGES`).
+    let (first_shown, older) = feed_window_start(list, &channel, *ui.feed_window.read());
     let items = build_feed(
         list,
         model,
@@ -3617,6 +3908,7 @@ fn Feed() -> Element {
         &ui.profiles.read(),
         &ui.send_status.read(),
         offline_notices,
+        channel,
         first_shown,
     );
     drop((messages, models, notices, settings));
@@ -3630,11 +3922,11 @@ fn Feed() -> Element {
                 CallView { space: space.clone() }
             }
             div { class: "feed",
-                if first_shown > 0 {
+                if older > 0 {
                     button {
                         class: "feed-older",
                         onclick: move |_| show_older_messages(ui),
-                        "Show older messages ({first_shown} more)"
+                        "Show older messages ({older} more)"
                     }
                 }
                 if items.is_empty() {
@@ -4183,7 +4475,7 @@ fn save_edit(
         ui.delete_confirm.clone().set(Some(id));
         return;
     }
-    if text.len() > MAX_MESSAGE_CONTENT_BYTES {
+    if text.len() > MAX_POST_TEXT_BYTES {
         show_notice(
             ui,
             "That edit is too long to send. Shorten it, or send it as a new message.".to_string(),
@@ -4685,6 +4977,7 @@ fn Composer(space: SpaceId) -> Element {
         let Some(space) = ui.selected.peek().clone() else {
             return;
         };
+        let channel = channel_in_view_now(ui, &space);
         // Apply the user's auto-deletion preference to every message they send.
         let lifetime = ui.settings.peek().message_lifetime_ms;
         // The active reply target, only if it belongs to THIS space (a stale draft
@@ -4700,7 +4993,7 @@ fn Composer(space: SpaceId) -> Element {
         // engine. A mention-heavy message that is somehow still over-cap degrades to
         // a plain .txt (its structured mentions are NOT carried) — a rare, acceptable
         // edge. The receiver renders it via the existing file download card.
-        if text.len() > MAX_MESSAGE_CONTENT_BYTES {
+        if text.len() > MAX_POST_TEXT_BYTES {
             let raw = RawFile {
                 bytes: text.into_bytes(),
                 name: "message.txt".to_string(),
@@ -4712,7 +5005,11 @@ fn Composer(space: SpaceId) -> Element {
             // clear the draft reply too — a rare, acceptable edge like the lost mentions.
             ui.replying_to.clone().set(None);
             spawn(async move {
-                if let Err(e) = session.handle.send_file(space, raw, lifetime).await {
+                if let Err(e) = session
+                    .handle
+                    .send_file(space, channel, raw, lifetime)
+                    .await
+                {
                     tracing::warn!("send_file (large message) failed: {e}");
                     show_notice(ui, "Couldn't send that long message.".to_string());
                 } else {
@@ -4732,7 +5029,7 @@ fn Composer(space: SpaceId) -> Element {
         spawn(async move {
             // One post: the text, the @-mentions captured from the autocomplete,
             // and the quoted reply target if the user is replying.
-            let mut post = Post::text(text).with_mentions(mentions);
+            let mut post = Post::text(text).with_mentions(mentions).in_channel(channel);
             if let Some(reply) = reply {
                 post = post.replying_to(reply.id);
             }
@@ -4756,6 +5053,7 @@ fn Composer(space: SpaceId) -> Element {
         let Some(space) = ui.selected.peek().clone() else {
             return;
         };
+        let channel = channel_in_view_now(ui, &space);
         let lifetime = ui.settings.peek().message_lifetime_ms;
         spawn(async move {
             let Some(file) = rfd::AsyncFileDialog::new()
@@ -4783,7 +5081,11 @@ fn Composer(space: SpaceId) -> Element {
                 return;
             }
             let raw = RawFile { bytes, name };
-            if let Err(e) = session.handle.send_file(space, raw, lifetime).await {
+            if let Err(e) = session
+                .handle
+                .send_file(space, channel, raw, lifetime)
+                .await
+            {
                 tracing::warn!("send_file failed: {e}");
                 show_notice(ui, "Couldn't send that file.".to_string());
             }
@@ -4812,7 +5114,16 @@ fn Composer(space: SpaceId) -> Element {
     // a draft from another space is ignored (so a space switch drops it visually).
     let replying = ui.replying_to.read().clone().filter(|r| r.space == space);
 
-    // Who is typing in this space, by display name.
+    // The channel in view; reading the signals re-renders the composer on a switch.
+    let channel = channel_in_view(&ui.selected_channel.read(), &ui.models.read(), &space);
+    let channel_name = ui
+        .models
+        .read()
+        .get(&space)
+        .and_then(|model| model.channels.get(&channel).map(|c| c.name.clone()))
+        .unwrap_or_else(|| ChannelId::GENERAL_NAME.to_string());
+
+    // Who is typing in this channel, by display name.
     let typing_line = {
         let typing = ui.typing.read();
         let profiles = ui.profiles.read();
@@ -4820,8 +5131,9 @@ fn Composer(space: SpaceId) -> Element {
             .get(&space)
             .map(|typists| {
                 typists
-                    .keys()
-                    .map(|id| match profiles.get(id) {
+                    .iter()
+                    .filter(|(_, (in_channel, _))| *in_channel == channel)
+                    .map(|(id, _)| match profiles.get(id) {
                         Some(p) => p.display_name.clone(),
                         None => profile::short_label(id),
                     })
@@ -4889,7 +5201,7 @@ fn Composer(space: SpaceId) -> Element {
             if syncing {
                 div { class: "composer-sync",
                     span { class: "composer-sync-dot" }
-                    "Syncing channel… messages will send when ready."
+                    "Syncing space… messages will send when ready."
                 }
             }
             // Composer autocomplete (`@` members / `:` emoji): an absolutely-positioned
@@ -4933,7 +5245,7 @@ fn Composer(space: SpaceId) -> Element {
             textarea {
                 id: "{COMPOSER_INPUT_ID}",
                 class: "composer-input",
-                placeholder: "Message #{space.0}  (Shift+Enter for a new line)",
+                placeholder: "Message #{channel_name}  (Shift+Enter for a new line)",
                 value: "{draft}",
                 rows: "{rows}",
                 autocomplete: "off",
@@ -4946,7 +5258,8 @@ fn Composer(space: SpaceId) -> Element {
                     // Tell the runner we are typing (it throttles the beats).
                     if !value.trim().is_empty() && ui.settings.peek().show_typing {
                         if let Some(session) = ui.session.peek().as_ref() {
-                            session.handle.typing(roster_space.clone());
+                            let channel = channel_in_view_now(ui, &roster_space);
+                            session.handle.typing(roster_space.clone(), channel);
                         }
                     }
                     // Caret-aware token detection (#87): read the post-input caret from
@@ -5391,9 +5704,9 @@ fn SettingsPopup() -> Element {
                 }
                 div { class: "settings-row",
                     label {
-                        "Channel call indicator"
+                        "Space call indicator"
                         div { class: "settings-hint",
-                            "How an active voice call shows on a channel in the sidebar."
+                            "How an active voice call shows on a space in the sidebar."
                         }
                     }
                     select {
@@ -5416,7 +5729,7 @@ fn SettingsPopup() -> Element {
             div { class: "settings-section",
                 h3 { "Profile" }
                 p { class: "settings-hint",
-                    "Your name, colour, and status are shown on your messages and broadcast to peers in your channels."
+                    "Your name, colour, and status are shown on your messages and broadcast to peers in your spaces."
                 }
                 div { class: "settings-row",
                     label { "Display name" }
@@ -5921,7 +6234,7 @@ fn SettingsPopup() -> Element {
             div { class: "settings-section",
                 h3 { "Your connection string" }
                 p { class: "settings-hint",
-                    "Share this so another person can add you to a channel. Paste theirs when you join. On the internet, peers on the same LAN (or reachable by EndpointId) can also find each other automatically; this string is the manual fallback."
+                    "Share this so another person can add you to a space. Paste theirs when you join. On the internet, peers on the same LAN (or reachable by EndpointId) can also find each other automatically; this string is the manual fallback."
                 }
                 div { class: "connstr",
                     input { r#type: "text", readonly: true, value: "{conn}" }
@@ -5988,7 +6301,7 @@ fn AddSpaceModal() -> Element {
             } else {
                 let space_name = name.peek().trim().to_string();
                 if space_name.is_empty() {
-                    error.set("Enter a channel name, or paste an invite link".to_string());
+                    error.set("Enter a space name, or paste an invite link".to_string());
                     return;
                 }
                 match connstr::decode(&pasted) {
@@ -6044,7 +6357,7 @@ fn AddSpaceModal() -> Element {
     rsx! {
         div { class: "modal-scrim", onclick: close,
             div { class: "modal", onclick: move |e| e.stop_propagation(),
-                h3 { "Add a channel" }
+                h3 { "Add a space" }
                 div { class: "tabs",
                     button {
                         class: if tab() == 0 { "tab active" } else { "tab" },
@@ -6065,7 +6378,7 @@ fn AddSpaceModal() -> Element {
                 }
                 input {
                     r#type: "text",
-                    placeholder: "channel name (e.g. general)",
+                    placeholder: "space name (e.g. friends)",
                     value: "{name}",
                     maxlength: "30",
                     autofocus: true,
@@ -6086,7 +6399,7 @@ fn AddSpaceModal() -> Element {
                         oninput: move |e| conn.set(e.value()),
                     }
                     div { class: "settings-hint",
-                        "An invite link fills in the channel for you. With a plain connection string, also enter the channel name above."
+                        "An invite link fills in the space for you. With a plain connection string, also enter the space name above."
                     }
                 }
                 div { class: "modal-error", "{error}" }
@@ -6238,7 +6551,7 @@ fn SpaceMenuOverlay() -> Element {
                         ui.leave_confirm.clone().set(Some(leave_space.clone()));
                         ui.space_menu.clone().set(None);
                     },
-                    "Leave channel"
+                    "Leave space"
                 }
             }
         }
@@ -6261,7 +6574,7 @@ fn LeaveModal() -> Element {
             div { class: "modal", onclick: move |e| e.stop_propagation(),
                 h3 { "Leave #{space.0}?" }
                 p { class: "settings-hint",
-                    "You'll stop receiving messages and your local history for this channel will be deleted. Others in the channel are not affected. You can re-join later with an invite link."
+                    "You'll stop receiving messages and your local history for this space will be deleted. Others in the space are not affected. You can re-join later with an invite link."
                 }
                 div { class: "modal-actions",
                     button { class: "btn-ghost", onclick: close, "Cancel" }
@@ -6309,7 +6622,7 @@ fn InviteModal() -> Element {
             div { class: "modal", onclick: move |e| e.stop_propagation(),
                 h3 { "Invite to #{prompt.space.0}" }
                 p { class: "settings-hint",
-                    "Share this link. Anyone with it can join the channel; you must be online when they redeem it."
+                    "Share this link. Anyone with it can join the space; you must be online when they redeem it."
                 }
                 div { class: "connstr",
                     input { r#type: "text", readonly: true, value: "{prompt.link}" }
@@ -6811,14 +7124,14 @@ const FEED_STICK_PX: u32 = 80;
 
 /// Decide whether the feed should scroll after a change to the message state.
 ///
-/// `prev` / `now` are the selected space and its newest message id before and after
-/// the change. Returns `None` when nothing the reader sees moved (a message in another
-/// space, or no space selected), `Some(true)` to jump to the bottom unconditionally
-/// (we switched space, or the new newest message is OUR OWN), and `Some(false)` to
+/// `prev` / `now` are the view (the selected space and channel) and its newest line's
+/// id before and after the change. Returns `None` when nothing the reader sees moved
+/// (a message in another channel, or no space selected), `Some(true)` to jump to the
+/// bottom unconditionally (we switched view, or the new newest message is OUR OWN), and `Some(false)` to
 /// jump only if the reader was already at the bottom. Pure, so it is unit-tested.
-fn feed_scroll(
-    prev: Option<&(SpaceId, Option<MessageId>)>,
-    now: Option<&(SpaceId, Option<MessageId>)>,
+fn feed_scroll<V: PartialEq>(
+    prev: Option<&(V, Option<MessageId>)>,
+    now: Option<&(V, Option<MessageId>)>,
     newest_author: Option<&IdentityId>,
     me: Option<&IdentityId>,
 ) -> Option<bool> {
@@ -6871,6 +7184,42 @@ fn feed_scroll_js(force: bool) -> String {
 // A pure render fold over many independent display inputs (the local profile fields,
 // the profile/send-status maps, and the local offline notices); bundling them into a
 // struct would not make the call sites clearer.
+/// Whether `message` is a line of `channel`'s feed: a post in that channel, or (in
+/// `#general` only) a call line or an unsupported-message placeholder. Edits,
+/// deletes, reactions, emoji and channel changes are never lines; they fold onto
+/// their targets wherever those are shown. PURE.
+fn shows_in_channel(message: &Message, channel: &ChannelId) -> bool {
+    match &message.content {
+        Content::Post(post) => post.channel == *channel,
+        Content::Call(_) | Content::Unknown { .. } => channel.is_general(),
+        Content::Reaction(_)
+        | Content::Emoji(_)
+        | Content::Edit { .. }
+        | Content::Delete { .. }
+        | Content::Channel(_) => false,
+    }
+}
+
+/// The feed window over one channel: the index in `list` from which [`build_feed`]
+/// emits lines so that at most `window` of the channel's lines show, and how many
+/// older lines of the channel stay hidden. PURE.
+fn feed_window_start(list: &[Message], channel: &ChannelId, window: usize) -> (usize, usize) {
+    let lines: Vec<usize> = list
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| shows_in_channel(m, channel))
+        .map(|(i, _)| i)
+        .collect();
+    let hidden = lines.len().saturating_sub(window);
+    let start = if hidden == 0 {
+        0
+    } else {
+        // With `window` = 0 every line is hidden: start past the end.
+        lines.get(hidden).copied().unwrap_or(list.len())
+    };
+    (start, hidden)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_feed(
     list: &[Message],
@@ -6882,6 +7231,7 @@ fn build_feed(
     profiles: &HashMap<IdentityId, ProfileView>,
     send_status: &HashMap<MessageId, SendStatus>,
     offline_notices: &[OfflineNotice],
+    channel: ChannelId,
     first_shown: usize,
 ) -> Vec<FeedItem> {
     let mut items: Vec<FeedItem> = Vec::new();
@@ -6928,6 +7278,10 @@ fn build_feed(
                 current_author = None;
             }
             notice_idx += 1;
+        }
+        // Only this channel's lines (call lines and placeholders live in #general).
+        if !shows_in_channel(message, &channel) {
+            continue;
         }
 
         // A call op renders as a standalone grey status line (and breaks author
@@ -7017,7 +7371,8 @@ fn build_feed(
             | Content::Reaction(_)
             | Content::Emoji(_)
             | Content::Edit { .. }
-            | Content::Delete { .. } => continue,
+            | Content::Delete { .. }
+            | Content::Channel(_) => continue,
         };
         // Send status applies only to our own messages; a peer's is always normal. An
         // edited line shows its newest edit's status (that is what may still be
@@ -7236,6 +7591,7 @@ mod tests {
             &profiles,
             &send_status,
             &[],
+            ChannelId::GENERAL,
             0,
         );
 
@@ -7282,6 +7638,7 @@ mod tests {
             mentions: Vec::new(),
             reply_to: Some(MessageId([1; 32])),
             attachments: vec![file.clone()],
+            channel: ChannelId::GENERAL,
         });
         let mut empty = msg(1_200, 3, 3, "");
         empty.content = Content::Post(Post::default());
@@ -7296,6 +7653,7 @@ mod tests {
             &HashMap::new(),
             &HashMap::new(),
             &[],
+            ChannelId::GENERAL,
             0,
         );
         let FeedItem::Group(group) = &items[0] else {
@@ -7357,6 +7715,7 @@ mod tests {
             &profiles,
             &send_status,
             &[],
+            ChannelId::GENERAL,
             0,
         );
         assert_eq!(items.len(), 1, "one author group, unbroken");
@@ -7411,6 +7770,7 @@ mod tests {
             &profiles,
             &send_status,
             &notices,
+            ChannelId::GENERAL,
             0,
         );
         let systems: Vec<&str> = items
@@ -7544,6 +7904,7 @@ mod tests {
                 &profiles,
                 &send_status,
                 &notices,
+                ChannelId::GENERAL,
                 first,
             )
         };
@@ -7598,8 +7959,61 @@ mod tests {
                 Content::Emoji(_) => "<emoji>",
                 Content::Edit { .. } => "<edit>",
                 Content::Delete { .. } => "<delete>",
+                Content::Channel(_) => "<channel>",
             })
             .collect()
+    }
+
+    #[test]
+    fn a_channel_feed_shows_its_own_posts_and_general_keeps_call_lines() {
+        let me = IdentityId([1; 32]);
+        let design = ChannelId([7; 32]);
+        let mut in_design = msg(1_100, 2, 2, "in design");
+        if let Content::Post(post) = &mut in_design.content {
+            post.channel = design;
+        }
+        let mut call = msg(1_050, 3, 3, "");
+        call.content = Content::Call(CallEvent::Join);
+        let list = vec![msg(1_000, 1, 1, "in general"), call, in_design];
+        let model = harmony_model::SpaceModel::build(&list);
+        let lines = |channel: ChannelId| -> Vec<String> {
+            build_feed(
+                &list,
+                &model,
+                &me,
+                "me",
+                "#fff",
+                "",
+                &HashMap::new(),
+                &HashMap::new(),
+                &[],
+                channel,
+                0,
+            )
+            .iter()
+            .map(|item| match item {
+                FeedItem::System(line) => line.text.clone(),
+                FeedItem::Group(group) => group
+                    .lines
+                    .iter()
+                    .map(|line| match &line.body {
+                        LineBody::Post { text, .. } => text.clone(),
+                        _ => "<other>".to_string(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join("|"),
+            })
+            .collect()
+        };
+        let general = lines(ChannelId::GENERAL);
+        assert_eq!(general.len(), 2);
+        assert_eq!(general[0], "in general");
+        assert!(general[1].ends_with("started a call"));
+        assert_eq!(lines(design), vec!["in design".to_string()]);
+        // The window counts only the channel's own lines.
+        assert_eq!(feed_window_start(&list, &design, 1), (0, 0));
+        assert_eq!(feed_window_start(&list, &ChannelId::GENERAL, 1), (1, 1));
+        assert_eq!(feed_window_start(&list, &ChannelId::GENERAL, 0), (3, 2));
     }
 
     #[test]
@@ -8239,6 +8653,7 @@ mod tests {
                     &profiles,
                     &send_status,
                     &[],
+                    ChannelId::GENERAL,
                     first,
                 ));
                 feed += t.elapsed().as_secs_f64();

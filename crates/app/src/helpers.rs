@@ -9,7 +9,7 @@ use std::sync::Mutex;
 use dioxus::prelude::*;
 
 use harmony_core_types::{
-    CallEvent, Content, IdentityId, Message, MessageId, PresenceState, SpaceId,
+    CallEvent, ChannelId, Content, IdentityId, Message, MessageId, PresenceState, SpaceId,
 };
 use harmony_media_cpal::DeviceSelection;
 use harmony_runner::RunnerHandle;
@@ -24,30 +24,130 @@ pub(crate) fn ensure_space_listed(mut ui: Ui, space: &SpaceId) {
     }
 }
 
-/// Select `space` for viewing: switch to it, clear its unread count, advance the
-/// durable last-read watermark, and leave Settings. The single place a space becomes
-/// the active view, so opening a space always marks it read — both in-session (the
-/// `ui.unread` badge) and durably (`Settings.last_read`, so it stays read across a
-/// restart).
+/// Select `space` for viewing: switch to it, open the channel last viewed there
+/// (else `#general`), mark that channel read, and leave Settings. The single place a
+/// space becomes the active view.
 pub(crate) fn select_space(mut ui: Ui, space: SpaceId) {
-    ui.unread.write().remove(&space);
-    // The mention badge clears on view too (it is recomputed from the same watermark,
-    // which `mark_read` below advances).
-    ui.mentions.write().remove(&space);
-    // Advance the persisted watermark to the highest logical clock we have loaded for
-    // this space (0 if empty). Opening a space IS the mark-as-read event, so unread
-    // is recomputed from here — at 0 — after a restart.
+    let channel = channel_in_view_now(ui, &space);
+    // A freshly opened space renders only its newest page again.
+    ui.feed_window.set(crate::FEED_WINDOW_MESSAGES);
+    ui.selected.set(Some(space.clone()));
+    ui.show_settings.set(false);
+    view_channel(ui, &space, channel);
+}
+
+/// Open `channel` of `space` (selecting the space too) and mark it read.
+pub(crate) fn select_channel(mut ui: Ui, space: SpaceId, channel: ChannelId) {
+    let switching =
+        ui.selected.peek().as_ref() != Some(&space) || channel_in_view_now(ui, &space) != channel;
+    if switching {
+        // A reply or edit draft belongs to the channel it was started in.
+        ui.replying_to.set(None);
+        ui.editing.set(None);
+    }
+    ui.selected_channel.write().insert(space.clone(), channel);
+    ui.feed_window.set(crate::FEED_WINDOW_MESSAGES);
+    if ui.selected.peek().as_ref() != Some(&space) {
+        ui.selected.set(Some(space.clone()));
+    }
+    ui.show_settings.set(false);
+    view_channel(ui, &space, channel);
+}
+
+/// The channel shown for `space`: the one last opened there while it is still
+/// listed, else `#general` (it was deleted, or never chosen). PURE.
+pub(crate) fn channel_in_view(
+    chosen: &HashMap<SpaceId, ChannelId>,
+    models: &HashMap<SpaceId, harmony_model::SpaceModel>,
+    space: &SpaceId,
+) -> ChannelId {
+    chosen
+        .get(space)
+        .copied()
+        .filter(|channel| {
+            models
+                .get(space)
+                .is_some_and(|model| model.channels.contains(channel))
+        })
+        .unwrap_or(ChannelId::GENERAL)
+}
+
+/// [`channel_in_view`] over the live state, without subscribing the caller.
+pub(crate) fn channel_in_view_now(ui: Ui, space: &SpaceId) -> ChannelId {
+    channel_in_view(&ui.selected_channel.peek(), &ui.models.peek(), space)
+}
+
+/// The name of the channel in view in `space` (subscribes the caller, for a render).
+pub(crate) fn channel_name_in_view(ui: Ui, space: &SpaceId) -> String {
+    let models = ui.models.read();
+    let channel = channel_in_view(&ui.selected_channel.read(), &models, space);
+    models
+        .get(space)
+        .and_then(|model| model.channels.get(&channel))
+        .map_or_else(|| ChannelId::GENERAL_NAME.to_string(), |c| c.name.clone())
+}
+
+/// The channel a message belongs to: a post's own channel. Other ops (edits,
+/// deletes, reactions, emoji, calls, channel changes) are not lines of a channel.
+pub(crate) fn post_channel(message: &Message) -> Option<ChannelId> {
+    message.content.post().map(|post| post.channel)
+}
+
+/// The `Settings.last_read` key for one channel of a space.
+pub(crate) fn read_key(space: &SpaceId, channel: &ChannelId) -> String {
+    let hex: String = channel.0.iter().map(|b| format!("{b:02x}")).collect();
+    format!("{}#{hex}", space.0)
+}
+
+/// The persisted last-read watermark of `channel` in `space` (0 = nothing read).
+pub(crate) fn read_marker(
+    last_read: &BTreeMap<String, u64>,
+    space: &SpaceId,
+    channel: &ChannelId,
+) -> u64 {
+    last_read
+        .get(&read_key(space, channel))
+        .copied()
+        .unwrap_or(0)
+}
+
+/// Mark `channel` of `space` read: clear its unread and mention badges and advance
+/// its durable watermark to the newest logical clock loaded for the space.
+pub(crate) fn view_channel(ui: Ui, space: &SpaceId, channel: ChannelId) {
+    for mut map in [ui.unread, ui.mentions] {
+        let mut map = map.write();
+        if let Some(per_channel) = map.get_mut(space) {
+            per_channel.remove(&channel);
+            if per_channel.is_empty() {
+                map.remove(space);
+            }
+        }
+    }
     let high = ui
         .messages
         .peek()
-        .get(&space)
+        .get(space)
         .map(|msgs| msgs.iter().map(|m| m.time.logical).max().unwrap_or(0))
         .unwrap_or(0);
-    mark_read(ui, &space, high);
-    // A freshly opened space renders only its newest page again.
-    ui.feed_window.set(crate::FEED_WINDOW_MESSAGES);
-    ui.selected.set(Some(space));
-    ui.show_settings.set(false);
+    mark_read(ui, space, &channel, high);
+}
+
+/// The sum of a space's per-channel counts over the channels it still lists,
+/// leaving out `skip` (the channel in view, which reads as zero). PURE.
+pub(crate) fn space_badge(
+    counts: Option<&HashMap<ChannelId, u32>>,
+    model: Option<&harmony_model::SpaceModel>,
+    skip: Option<ChannelId>,
+) -> u32 {
+    let Some(counts) = counts else {
+        return 0;
+    };
+    counts
+        .iter()
+        .filter(|(channel, _)| Some(**channel) != skip)
+        .filter(|(channel, _)| model.is_none_or(|m| m.channels.contains(channel)))
+        .map(|(_, n)| *n)
+        .fold(0u32, u32::saturating_add)
 }
 
 /// One row in the aggregated mentions inbox: a single @-mention-of-me, with enough to
@@ -55,6 +155,8 @@ pub(crate) fn select_space(mut ui: Ui, space: SpaceId) {
 #[derive(Clone, PartialEq)]
 pub(crate) struct MentionEntry {
     pub(crate) space: SpaceId,
+    /// The channel the mention was posted in (to jump to it).
+    pub(crate) channel: ChannelId,
     pub(crate) message_id: MessageId,
     pub(crate) author: IdentityId,
     /// A one-line preview of the message (built by the caller's `snippet_of`).
@@ -73,8 +175,8 @@ pub(crate) const MENTION_INBOX_CAP: usize = 50;
 /// list for the mentions inbox. A message qualifies when it mentions `me`
 /// ([`harmony_model::mentions`])
 /// and is NOT authored by `me`. Each row's `unread` flag is true when its logical clock
-/// is ABOVE that space's last-read watermark in `last_read` (the #74 marker), so
-/// viewing a space clears its inbox highlights too. Sorted newest-first by
+/// is ABOVE its channel's last-read watermark in `last_read` (the #74 marker), so
+/// viewing a channel clears its inbox highlights too. Sorted newest-first by
 /// `(logical, MessageId)` — a deterministic tie-break so the order is stable — and
 /// capped at `cap`. PURE; `snippet_of` renders a one-line content preview.
 pub(crate) fn collect_mentions(
@@ -86,11 +188,15 @@ pub(crate) fn collect_mentions(
 ) -> Vec<MentionEntry> {
     let mut out: Vec<MentionEntry> = Vec::new();
     for (space, list) in messages {
-        let marker = last_read.get(&space.0).copied().unwrap_or(0);
         for m in list {
+            let Some(channel) = post_channel(m) else {
+                continue;
+            };
             if &m.author != me && harmony_model::mentions(m, me) {
+                let marker = read_marker(last_read, space, &channel);
                 out.push(MentionEntry {
                     space: space.clone(),
+                    channel,
                     message_id: m.id.clone(),
                     author: m.author.clone(),
                     snippet: snippet_of(&m.content),
@@ -135,15 +241,15 @@ pub(crate) fn member_dot(
     }
 }
 
-/// Advance the durable last-read watermark for `space` to `logical` (FORWARD-only)
-/// and persist Settings. The mark-as-read primitive shared by [`select_space`] and
-/// the "message arrived in the space I am viewing" path. A no-op (no write) when the
-/// watermark would not move, so re-opening a space with no new messages does not
-/// churn the file. Persisting on each advance is fine at chat scale; a save error is
-/// logged by [`persist_settings`], never fatal.
-pub(crate) fn mark_read(mut ui: Ui, space: &SpaceId, logical: u64) {
+/// Advance the durable last-read watermark for `channel` of `space` to `logical`
+/// (FORWARD-only) and persist Settings. The mark-as-read primitive shared by
+/// [`view_channel`] and the "message arrived in the channel I am viewing" path. A
+/// no-op (no write) when the watermark would not move, so re-opening a channel with
+/// no new messages does not churn the file. A save error is logged by
+/// [`persist_settings`], never fatal.
+pub(crate) fn mark_read(mut ui: Ui, space: &SpaceId, channel: &ChannelId, logical: u64) {
     let mut next = ui.settings.peek().clone();
-    let entry = next.last_read.entry(space.0.clone()).or_insert(0);
+    let entry = next.last_read.entry(read_key(space, channel)).or_insert(0);
     if logical <= *entry {
         return;
     }
@@ -152,47 +258,48 @@ pub(crate) fn mark_read(mut ui: Ui, space: &SpaceId, logical: u64) {
     persist_settings(ui);
 }
 
-/// Seed the rail unread badge for `space` from a freshly-loaded `history` and the
-/// persisted last-read marker. The BACKFILL path (startup repopulation + `SpaceJoined`):
-/// unlike a live frame it does NOT increment — it recomputes the count from the durable
-/// watermark via [`harmony_model::unread_after`]. Writes the count when non-zero, else clears any stale
-/// entry (e.g. a re-join after the space was read elsewhere).
-pub(crate) fn seed_unread(mut ui: Ui, space: &SpaceId, history: &[Message], me: &IdentityId) {
-    let marker = ui
-        .settings
-        .peek()
-        .last_read
-        .get(&space.0)
-        .copied()
-        .unwrap_or(0);
-    let count = harmony_model::unread_after(history, marker, me);
-    let mut map = ui.unread.write();
-    if count > 0 {
-        map.insert(space.clone(), count);
-    } else {
-        map.remove(space);
+/// Seed the unread and mention badges of every channel `space` lists from a
+/// freshly-loaded `history` and the persisted per-channel watermarks. The BACKFILL
+/// path (startup repopulation + `SpaceJoined`): unlike a live post it does NOT
+/// increment, it recomputes ([`harmony_model::unread_in_channel`] /
+/// [`harmony_model::mentions_in_channel`]), so badges survive a restart.
+pub(crate) fn seed_badges(ui: Ui, space: &SpaceId, history: &[Message], me: &IdentityId) {
+    let channels = harmony_model::fold_channels(history);
+    let last_read = ui.settings.peek().last_read.clone();
+    let mut unread = HashMap::new();
+    let mut mentions = HashMap::new();
+    for channel in channels.iter() {
+        let marker = read_marker(&last_read, space, &channel.id);
+        let n = harmony_model::unread_in_channel(history, &channel.id, marker, me);
+        if n > 0 {
+            unread.insert(channel.id, n);
+        }
+        let n = harmony_model::mentions_in_channel(history, &channel.id, marker, me);
+        if n > 0 {
+            mentions.insert(channel.id, n);
+        }
+    }
+    for (mut signal, counts) in [(ui.unread, unread), (ui.mentions, mentions)] {
+        let mut map = signal.write();
+        if counts.is_empty() {
+            map.remove(space);
+        } else {
+            map.insert(space.clone(), counts);
+        }
     }
 }
 
-/// Seed the rail MENTION badge for `space` from a freshly-loaded `history` and the
-/// persisted last-read marker — the mention analogue of [`seed_unread`] (the BACKFILL
-/// path: startup repopulation + `SpaceJoined`). Recomputes the count from the durable
-/// watermark via [`harmony_model::mentions_after`] (never increments), so a mention badge survives a
-/// restart. Writes when non-zero, else clears any stale entry.
-pub(crate) fn seed_mentions(mut ui: Ui, space: &SpaceId, history: &[Message], me: &IdentityId) {
-    let marker = ui
-        .settings
-        .peek()
-        .last_read
-        .get(&space.0)
-        .copied()
-        .unwrap_or(0);
-    let count = harmony_model::mentions_after(history, marker, me);
-    let mut map = ui.mentions.write();
-    if count > 0 {
-        map.insert(space.clone(), count);
-    } else {
-        map.remove(space);
+/// Forget the persisted read watermarks of every channel of `space` (we left it).
+pub(crate) fn forget_read_markers(mut ui: Ui, space: &SpaceId) {
+    let prefix = format!("{}#", space.0);
+    let mut next = ui.settings.peek().clone();
+    let before = next.last_read.len();
+    // Exactly `<space>#<64 hex>`, so a space whose name holds a `#` keeps its own.
+    next.last_read
+        .retain(|key, _| !(key.starts_with(&prefix) && key.len() == prefix.len() + 64));
+    if next.last_read.len() != before {
+        ui.settings.set(next);
+        persist_settings(ui);
     }
 }
 
@@ -906,7 +1013,10 @@ mod tests {
             vec![mention_of(9, 5, OTHER, &[ME])], // unread (no marker -> 0)
         );
         let mut last_read: BTreeMap<String, u64> = BTreeMap::new();
-        last_read.insert("general".to_string(), 2);
+        last_read.insert(
+            read_key(&SpaceId("general".to_string()), &ChannelId::GENERAL),
+            2,
+        );
 
         let got = collect_mentions(&messages, &last_read, &me, MENTION_INBOX_CAP, |_| {
             "snip".to_string()
@@ -937,6 +1047,56 @@ mod tests {
             vec![text(1, 1, OTHER), mention_of(2, 2, OTHER, &[OTHER])],
         );
         assert!(collect_mentions(&others, &last_read, &me, 50, |_| "_".to_string()).is_empty());
+    }
+
+    #[test]
+    fn mentions_in_another_channel_use_that_channels_marker() {
+        let me = IdentityId(ME);
+        let space = SpaceId("s".to_string());
+        let design = ChannelId([7; 32]);
+        let mut in_design = mention_of(3, 1, OTHER, &[ME]);
+        if let Content::Post(post) = &mut in_design.content {
+            post.channel = design;
+        }
+        let messages = HashMap::from([(space.clone(), vec![in_design])]);
+        // Reading #general past it does not mark the #design mention read...
+        let mut last_read = BTreeMap::from([(read_key(&space, &ChannelId::GENERAL), 10)]);
+        let got = collect_mentions(&messages, &last_read, &me, 50, |_| String::new());
+        assert_eq!(got[0].channel, design);
+        assert!(got[0].unread);
+        // ...reading #design does.
+        last_read.insert(read_key(&space, &design), 3);
+        let got = collect_mentions(&messages, &last_read, &me, 50, |_| String::new());
+        assert!(!got[0].unread);
+    }
+
+    #[test]
+    fn channel_in_view_falls_back_to_general_once_unlisted() {
+        let space = SpaceId("s".to_string());
+        let gone = ChannelId([9; 32]);
+        let chosen = HashMap::from([(space.clone(), gone)]);
+        let models = HashMap::from([(space.clone(), harmony_model::SpaceModel::default())]);
+        assert_eq!(
+            channel_in_view(&chosen, &models, &space),
+            ChannelId::GENERAL
+        );
+        assert_eq!(
+            channel_in_view(&HashMap::new(), &models, &space),
+            ChannelId::GENERAL
+        );
+    }
+
+    #[test]
+    fn space_badge_sums_listed_channels_but_the_one_in_view() {
+        let model = harmony_model::SpaceModel::default(); // lists only #general
+        let gone = ChannelId([9; 32]);
+        let counts = HashMap::from([(ChannelId::GENERAL, 2), (gone, 5)]);
+        assert_eq!(space_badge(Some(&counts), Some(&model), None), 2);
+        assert_eq!(
+            space_badge(Some(&counts), Some(&model), Some(ChannelId::GENERAL)),
+            0
+        );
+        assert_eq!(space_badge(None, Some(&model), None), 0);
     }
 
     #[test]

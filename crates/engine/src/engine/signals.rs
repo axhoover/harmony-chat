@@ -63,10 +63,21 @@ impl<S: EngineStore> Engine<S> {
         )
     }
 
-    /// Broadcast an "I am typing" beat on `space` (see [`TypingBeat`]). A
-    /// [`Signal`]; the caller throttles how often it beats.
-    pub fn send_typing(&mut self, space: &SpaceId, now_ms: u64) -> Result<EngineStep, EngineError> {
-        self.send_signal(space, &Signal::Typing(TypingBeat { sent_ms: now_ms }))
+    /// Broadcast an "I am typing" beat in `channel` of `space` (see [`TypingBeat`]).
+    /// A [`Signal`]; the caller throttles how often it beats.
+    pub fn send_typing(
+        &mut self,
+        space: &SpaceId,
+        channel: ChannelId,
+        now_ms: u64,
+    ) -> Result<EngineStep, EngineError> {
+        self.send_signal(
+            space,
+            &Signal::Typing(TypingBeat {
+                sent_ms: now_ms,
+                channel,
+            }),
+        )
     }
 
     /// Record that we STARTED (`sharing = true`) or STOPPED (`sharing = false`)
@@ -133,8 +144,9 @@ impl<S: EngineStore> Engine<S> {
             return Ok(());
         };
         match signal {
-            Signal::Typing(_) => step.events.push(EngineEvent::Typing {
+            Signal::Typing(beat) => step.events.push(EngineEvent::Typing {
                 space: space.clone(),
+                channel: beat.channel,
                 identity: sender,
             }),
             Signal::State(state) => self.apply_member_state(space, &sender, state, now_ms, step),

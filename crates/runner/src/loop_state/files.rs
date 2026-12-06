@@ -149,6 +149,7 @@ impl LoopState {
         &mut self,
         engine: &mut Engine<S>,
         space: SpaceId,
+        channel: ChannelId,
         file: RawFile,
         lifetime_ms: Option<u64>,
     ) -> Result<(), RunnerError> {
@@ -172,7 +173,7 @@ impl LoopState {
             mime,
         };
         let now = now_ms();
-        let post = Content::Post(Post::file(file_ref));
+        let post = Content::Post(Post::file(file_ref).in_channel(channel));
         match engine.send_op(&space, post, lifetime_ms, now) {
             Ok(step) => {
                 // A sent file announces our liveness too (defers the next beat).

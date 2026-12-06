@@ -15,6 +15,13 @@ use crate::{hex_short, ProfileRecord};
 /// reach the capped overlay.
 pub const MAX_MESSAGE_CONTENT_BYTES: usize = 3072;
 
+/// The longest post TEXT (UTF-8 bytes) the app sends inline: the content cap less
+/// room for the rest of the post (its 32-byte channel id, the variant tags and length
+/// varints, and a couple of mentions). Longer text goes out as a `message.txt`
+/// attachment instead. The engine still checks the whole encoded content against
+/// [`MAX_MESSAGE_CONTENT_BYTES`].
+pub const MAX_POST_TEXT_BYTES: usize = MAX_MESSAGE_CONTENT_BYTES - 128;
+
 /// A logical send time. We do NOT trust wall-clock ordering across peers:
 /// `logical` (a Lamport timestamp from `harmony-ordering`) is the authority,
 /// `wall_clock_ms` is for display only.
@@ -68,6 +75,8 @@ pub enum Content {
     Emoji(EmojiChange),
     /// A voice-call presence transition (the author joined or left the call).
     Call(CallEvent),
+    /// A change to the space's channel list: see [`ChannelChange`].
+    Channel(ChannelChange),
     /// A placeholder for a wire content kind this build does NOT understand (or a
     /// body that does not decode canonically), produced ONLY on decode, so a future
     /// op kind renders as a visible "unsupported message" line instead of vanishing.
@@ -94,6 +103,8 @@ pub struct Post {
     pub mentions: Vec<crate::IdentityId>,
     pub reply_to: Option<MessageId>,
     pub attachments: Vec<crate::FileRef>,
+    /// The channel of the space this post is in ([`ChannelId::GENERAL`] by default).
+    pub channel: crate::ChannelId,
 }
 
 impl Post {
@@ -124,6 +135,30 @@ impl Post {
         self.reply_to = Some(target);
         self
     }
+
+    /// This post in `channel`.
+    pub fn in_channel(mut self, channel: crate::ChannelId) -> Self {
+        self.channel = channel;
+        self
+    }
+}
+
+/// A change to a space's channel list, logged as [`Content::Channel`]. Any member
+/// may create a channel; only a channel's creator may rename or delete it, and the
+/// built-in [`ChannelId::GENERAL`](crate::ChannelId::GENERAL) can be neither. The
+/// fold (`harmony-model`) applies these rules, so an op that breaks them is ignored
+/// by every peer alike. A created channel's id is the creating op's id.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ChannelChange {
+    /// Create a text channel named `name`.
+    Create { name: String },
+    /// Rename `target` to `name` (the newest rename by its creator wins).
+    Rename {
+        target: crate::ChannelId,
+        name: String,
+    },
+    /// Delete `target`: it leaves the channel list and its posts stop showing.
+    Delete { target: crate::ChannelId },
 }
 
 /// Why a [`Content`] failed validation ([`Content::validate`]).
@@ -141,6 +176,10 @@ pub enum ContentError {
     CustomEmoji(#[from] CustomEmojiError),
     #[error("a reaction needs one emoji of at most {MAX_EMOJI_GLYPH_BYTES} bytes")]
     BadEmoji,
+    #[error("invalid channel name: {0}")]
+    ChannelName(#[from] crate::ChannelNameError),
+    #[error("the general channel cannot be renamed or deleted")]
+    GeneralChannel,
 }
 
 impl Content {
@@ -182,6 +221,25 @@ impl Content {
                 EmojiRef::Custom { name, image } => Ok(validate_custom_emoji(name, image)?),
             },
             Content::Emoji(change) => Ok(validate_custom_emoji(&change.name, &change.image)?),
+            Content::Channel(change) => match change {
+                ChannelChange::Create { name } => {
+                    crate::validate_channel_name(name)?;
+                    Ok(())
+                }
+                ChannelChange::Rename { target, name } => {
+                    if target.is_general() {
+                        return Err(ContentError::GeneralChannel);
+                    }
+                    crate::validate_channel_name(name)?;
+                    Ok(())
+                }
+                ChannelChange::Delete { target } => {
+                    if target.is_general() {
+                        return Err(ContentError::GeneralChannel);
+                    }
+                    Ok(())
+                }
+            },
             Content::Delete { .. } | Content::Call(_) | Content::Unknown { .. } => Ok(()),
         }
     }
@@ -498,7 +556,7 @@ pub struct MemberState {
     pub sent_ms: u64,
 }
 
-/// An ephemeral "I am typing in this space" beat. The sender repeats it at most
+/// An ephemeral "I am typing in this channel" beat. The sender repeats it at most
 /// every few seconds while its composer holds a draft; a receiver shows the sender
 /// as typing for a short window after the newest beat, and stops as soon as a
 /// message from them arrives. A [`Signal`]: authenticated to its sender, NEVER logged
@@ -508,6 +566,8 @@ pub struct TypingBeat {
     /// The sender's wall-clock millis when it emitted the beat (diagnostic only; the
     /// receiver times the indicator with its own clock).
     pub sent_ms: u64,
+    /// The channel of the space the sender is typing in.
+    pub channel: crate::ChannelId,
 }
 
 /// Upper bound on a custom presence status, in Unicode scalar values. Short by

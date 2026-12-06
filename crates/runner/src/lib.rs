@@ -93,8 +93,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use harmony_core_types::{
-    AvatarMime, Content, IdentityId, Message, MessageId, PresenceState, ProfileRecord, SpaceId,
-    AVATAR_TARGET_DIM, MAX_AVATAR_BYTES,
+    AvatarMime, ChannelId, Content, IdentityId, Message, MessageId, PresenceState, ProfileRecord,
+    SpaceId, AVATAR_TARGET_DIM, MAX_AVATAR_BYTES,
 };
 use harmony_engine::{Engine, EngineEvent, PeerHint, TrackId};
 use harmony_transport::{IrohTransport, PeerAddr, TopicKey, Transport, TransportError};
@@ -739,7 +739,7 @@ pub(crate) enum Command {
         space: SpaceId,
         content: Content,
         lifetime_ms: Option<u64>,
-        reply: oneshot::Sender<Result<(), RunnerError>>,
+        reply: oneshot::Sender<Result<Option<MessageId>, RunnerError>>,
     },
     /// Upload `file` as a custom emoji called `name` and add it to `space`'s shared
     /// emoji set (DEFERRED.md #90): validate, serve the image from our blob store,
@@ -755,11 +755,13 @@ pub(crate) enum Command {
     /// since). Fire-and-forget.
     Typing {
         space: SpaceId,
+        channel: ChannelId,
     },
     /// Send a file attachment: serve the bytes as a blob, then broadcast a post
     /// attaching only its [`FileRef`](harmony_core_types::FileRef) metadata.
     SendFile {
         space: SpaceId,
+        channel: ChannelId,
         file: RawFile,
         lifetime_ms: Option<u64>,
         reply: oneshot::Sender<Result<(), RunnerError>>,
@@ -1144,12 +1146,13 @@ impl RunnerHandle {
     /// auto-deletion window (`None` = keep forever; an edit or delete inherits its
     /// target's). The engine's typed error comes back unchanged (an invalid op, an
     /// edit of someone else's message, an oversize post, …), and nothing was sent.
+    /// On success it returns the op's id (a new channel's id derives from it).
     pub async fn send_op(
         &self,
         space: SpaceId,
         content: Content,
         lifetime_ms: Option<u64>,
-    ) -> Result<(), RunnerError> {
+    ) -> Result<Option<MessageId>, RunnerError> {
         self.request(|reply| Command::SendOp {
             space,
             content,
@@ -1180,12 +1183,12 @@ impl RunnerHandle {
         .await?
     }
 
-    /// Tell the runner our composer on `space` holds a draft. Call it on every
+    /// Tell the runner our composer in `channel` of `space` holds a draft. Call it on every
     /// keystroke: the runner throttles the actual beats (at most one per
     /// [`TYPING_BEAT_INTERVAL_MS`] per space). Fire-and-forget: a stopped runner is
     /// ignored.
-    pub fn typing(&self, space: SpaceId) {
-        let _ = self.commands.try_send(Command::Typing { space });
+    pub fn typing(&self, space: SpaceId, channel: ChannelId) {
+        let _ = self.commands.try_send(Command::Typing { space, channel });
     }
 
     /// Send a file attachment with an auto-deletion window: the runner serves the
@@ -1194,11 +1197,13 @@ impl RunnerHandle {
     pub async fn send_file(
         &self,
         space: SpaceId,
+        channel: ChannelId,
         file: RawFile,
         lifetime_ms: Option<u64>,
     ) -> Result<(), RunnerError> {
         self.request(|reply| Command::SendFile {
             space,
+            channel,
             file,
             lifetime_ms,
             reply,

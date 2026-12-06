@@ -338,6 +338,7 @@ pub enum EngineEvent {
     /// never logged or relayed.
     Typing {
         space: SpaceId,
+        channel: harmony_core_types::ChannelId,
         identity: IdentityId,
     },
     /// A member STARTED (`sharing = true`) or STOPPED (`sharing = false`) sharing

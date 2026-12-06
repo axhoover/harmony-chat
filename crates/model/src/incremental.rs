@@ -13,10 +13,12 @@
 use std::collections::{BTreeMap, HashMap};
 
 use harmony_core_types::{
-    CallEvent, Content, EmojiChange, EmojiRef, IdentityId, Message, MessageId, ReactionOp,
+    CallEvent, ChannelChange, Content, EmojiChange, EmojiRef, IdentityId, Message, MessageId,
+    ReactionOp,
 };
 
 use crate::calls::{fold_call_events, CallFold};
+use crate::channels::{fold_channel_changes, ChannelList};
 use crate::emoji::{fold_emoji_changes, EmojiSet};
 use crate::reactions::{ReactionGroup, Reactions};
 use crate::revisions::{EditView, Revisions};
@@ -36,6 +38,8 @@ pub enum Delta {
     EmojiSetChanged,
     /// The call state (participants or call lines) changed.
     CallsChanged,
+    /// The space's channel list (a channel created, renamed or deleted) changed.
+    ChannelsChanged,
 }
 
 /// Where an indexed op folds, so it can be found again on erase.
@@ -47,6 +51,7 @@ enum Slot {
     Reaction(MessageId),
     Emoji,
     Call,
+    Channel,
 }
 
 #[derive(Clone, Debug)]
@@ -89,11 +94,14 @@ pub struct SpaceModel {
     pub emoji: EmojiSet,
     /// Call presence: who is in the call, and which ops open or close it.
     pub calls: CallFold,
+    /// The space's channels, `#general` first.
+    pub channels: ChannelList,
     index: HashMap<MessageId, (OrderKey, Slot)>,
     posts: HashMap<MessageId, PostInfo>,
     targets: HashMap<MessageId, TargetOps>,
     emoji_ops: BTreeMap<OrderKey, (EmojiChange, IdentityId)>,
     call_ops: BTreeMap<OrderKey, (MessageId, IdentityId, CallEvent)>,
+    channel_ops: BTreeMap<OrderKey, (MessageId, IdentityId, ChannelChange)>,
 }
 
 /// Two models are equal when they SHOW the same thing: the index is bookkeeping.
@@ -103,6 +111,7 @@ impl PartialEq for SpaceModel {
             && self.reactions == other.reactions
             && self.emoji == other.emoji
             && self.calls == other.calls
+            && self.channels == other.channels
     }
 }
 
@@ -184,6 +193,11 @@ impl SpaceModel {
                     .insert(key, (op.id.clone(), op.author.clone(), *event));
                 Slot::Call
             }
+            Content::Channel(change) => {
+                self.channel_ops
+                    .insert(key, (op.id.clone(), op.author.clone(), change.clone()));
+                Slot::Channel
+            }
             Content::Unknown { .. } => return Vec::new(),
         };
         self.index.insert(op.id.clone(), (key, slot.clone()));
@@ -215,6 +229,9 @@ impl SpaceModel {
             }
             Slot::Call => {
                 self.call_ops.remove(&key);
+            }
+            Slot::Channel => {
+                self.channel_ops.remove(&key);
             }
         }
         self.refresh(&slot, id, false)
@@ -254,6 +271,19 @@ impl SpaceModel {
                 } else {
                     self.calls = next;
                     vec![Delta::CallsChanged]
+                }
+            }
+            Slot::Channel => {
+                let next = fold_channel_changes(
+                    self.channel_ops
+                        .iter()
+                        .map(|(order, (id, author, change))| (*order, id, author, change)),
+                );
+                if next == self.channels {
+                    Vec::new()
+                } else {
+                    self.channels = next;
+                    vec![Delta::ChannelsChanged]
                 }
             }
         }

@@ -261,7 +261,9 @@ fn signals_cost_no_disk_writes() {
             .expect("status");
         let mut steps = vec![
             a.engine.send_member_state(&ch, true, now).expect("state"),
-            a.engine.send_typing(&ch, now).expect("typing"),
+            a.engine
+                .send_typing(&ch, harmony_core_types::ChannelId::GENERAL, now)
+                .expect("typing"),
             a.engine
                 .send_screen_share(&ch, i % 2 == 0, now)
                 .expect("screen share"),
