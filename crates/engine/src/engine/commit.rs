@@ -274,7 +274,7 @@ impl<S: EngineStore> Engine<S> {
         now_ms: u64,
         step: &mut EngineStep,
     ) -> Result<(), EngineError> {
-        let (commit_bytes, welcome, welcome_route) = {
+        let (commit_bytes, welcome, welcome_route, invitee) = {
             let active = match self.channels.get_mut(channel) {
                 Some(ChannelEntry::Active(a)) => a,
                 _ => return Err(EngineError::NotJoined(channel.clone())),
@@ -284,7 +284,13 @@ impl<S: EngineStore> Engine<S> {
                 None => return Ok(()),
             };
             active.group.merge_pending()?;
-            (pending.commit_bytes, pending.welcome, pending.welcome_route)
+            let invitee = welcome_invitee(&pending.intent);
+            (
+                pending.commit_bytes,
+                pending.welcome,
+                pending.welcome_route,
+                invitee,
+            )
         };
         self.relay
             .observe(channel, &self.me, now_ms, FrameKind::Commit, commit_bytes);
@@ -299,6 +305,7 @@ impl<S: EngineStore> Engine<S> {
                 channel: channel.clone(),
                 bytes,
                 route: welcome_route,
+                invitee,
             });
         }
         // An uncontested add just finalized: re-announce so the new member learns
@@ -327,6 +334,17 @@ impl<S: EngineStore> Engine<S> {
         // Departed leaves this commit removed are no longer owed a removal.
         self.prune_departures(channel)?;
         Ok(())
+    }
+}
+
+/// The device an `AddMember` commit seats (from its KeyPackage), for the Welcome
+/// mailbox (DEFERRED.md #8); `None` for any other intent.
+pub(super) fn welcome_invitee(intent: &CommitIntent) -> Option<[u8; 32]> {
+    match intent {
+        CommitIntent::AddMember { key_package } => device_in_key_package(key_package)
+            .ok()
+            .map(|device| device.device_key),
+        _ => None,
     }
 }
 

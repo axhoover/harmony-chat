@@ -219,9 +219,9 @@ pub enum MembershipSlot {
     /// The engine's set of DEPARTING devices of a channel (DEFERRED.md #35): leaves
     /// whose account sent a `Leave` and that a commit has not removed yet.
     Departures = 0,
-    /// The runner's PENDING JOIN of a channel (DEFERRED.md #8): the invite contacts
-    /// and the KeyPackage (with its private keys) a joiner keeps retrying with until
-    /// a Welcome arrives, so the join survives a restart.
+    /// The engine's PENDING JOIN of a channel (DEFERRED.md #8): the KeyPackage and
+    /// its private keys, kept until a Welcome arrives so the join survives a
+    /// restart (the runner keeps the invite's contacts in [`ChannelPeerStore`]).
     PendingJoin = 1,
     /// The runner's WELCOME MAILBOX of a channel (DEFERRED.md #8): Welcomes this
     /// member issued and has not yet seen delivered, retried until the joiner is

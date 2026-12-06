@@ -206,6 +206,10 @@ pub enum KeyExchange {
         channel: ChannelId,
         bytes: Vec<u8>,
         route: Option<PeerHint>,
+        /// The device key of the member this Welcome seats (read from the add's
+        /// KeyPackage), so the host can keep the Welcome in a mailbox and resend
+        /// it when that device asks again (DEFERRED.md #8).
+        invitee: Option<[u8; 32]>,
     },
 }
 

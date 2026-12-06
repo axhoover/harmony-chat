@@ -475,8 +475,17 @@ fn derive_call_keys(
 /// or we hold an active membership. Both arms are boxed — each wraps a heavy
 /// provider-backed OpenMLS value — to keep the enum (and the channel map) compact.
 enum ChannelEntry {
-    Joining(Box<PendingMember>),
+    Joining(Box<Joining>),
     Active(Box<ActiveChannel>),
+}
+
+/// A join in progress: our KeyPackage's private keys and the KeyPackage itself,
+/// kept so a retried request re-sends the SAME KeyPackage (DEFERRED.md #8) and
+/// persisted ([`harmony_store::MembershipSlot::PendingJoin`]) so the join
+/// survives a restart.
+struct Joining {
+    member: PendingMember,
+    key_package: Vec<u8>,
 }
 
 /// The headless client core. Generic over the durable stores so tests inject
@@ -639,6 +648,11 @@ impl<S: EngineStore> Engine<S> {
         let mut clock = LamportClock::new();
         let mut channels = HashMap::new();
         let departing = departures::load_all(&store)?;
+        // Joins still waiting for a Welcome (DEFERRED.md #8). A channel that also
+        // has group state is a join that completed; group state wins.
+        for (channel, joining) in lifecycle::load_pending_joins(&store)? {
+            channels.insert(channel, ChannelEntry::Joining(Box::new(joining)));
+        }
         for channel in store.list_channels()? {
             let blob = store.load_state(&channel)?;
             let mut group = ChannelGroup::load_state(&channel, &blob)?;
@@ -873,6 +887,18 @@ impl<S: EngineStore> Engine<S> {
             .filter_map(|(id, entry)| match entry {
                 ChannelEntry::Active(_) => Some(id.clone()),
                 ChannelEntry::Joining(_) => None,
+            })
+            .collect()
+    }
+
+    /// The channels whose join is still waiting for a Welcome (DEFERRED.md #8):
+    /// the host keeps retrying the join request for each, also after a restart.
+    pub fn joining_channels(&self) -> Vec<ChannelId> {
+        self.channels
+            .iter()
+            .filter_map(|(id, entry)| match entry {
+                ChannelEntry::Joining(_) => Some(id.clone()),
+                ChannelEntry::Active(_) => None,
             })
             .collect()
     }

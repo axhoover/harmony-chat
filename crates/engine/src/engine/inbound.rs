@@ -338,6 +338,7 @@ impl<S: EngineStore> Engine<S> {
                         )?;
                         match (outcome, pending) {
                             (Outcome::LocalWon, Some(p)) => LiveAction::Won {
+                                invitee: welcome_invitee(&p.intent),
                                 commit_bytes: p.commit_bytes,
                                 welcome: p.welcome,
                                 welcome_route: p.welcome_route,
@@ -573,6 +574,7 @@ impl<S: EngineStore> Engine<S> {
                 commit_bytes,
                 welcome,
                 welcome_route,
+                invitee,
             } => {
                 // Our own commit won; buffer OUR commit bytes (not the loser's
                 // incoming frame) as the epoch-advancing frame.
@@ -589,6 +591,7 @@ impl<S: EngineStore> Engine<S> {
                         channel: channel.clone(),
                         bytes,
                         route: welcome_route,
+                        invitee,
                     });
                 }
                 // Our add finalized: re-announce so the new member learns us
@@ -661,6 +664,7 @@ pub(super) enum LiveAction {
         commit_bytes: Vec<u8>,
         welcome: Option<Vec<u8>>,
         welcome_route: Option<PeerHint>,
+        invitee: Option<[u8; 32]>,
     },
     /// Catch-up replayed back OUR OWN commit — byte-identical to the one we hold
     /// staged. A peer buffered it, i.e. applied it: finalize it now (DEFERRED.md #6c).

@@ -697,6 +697,10 @@ pub(crate) struct PendingInvite {
     pub(crate) key_package: Vec<u8>,
     /// Where to send the Welcome once this add's commit finalizes.
     pub(crate) reply: PeerAddr,
+    /// The QUIC-authenticated endpoint the request came from. Only a request
+    /// from the endpoint a mailbox Welcome is addressed to may redirect it
+    /// (DEFERRED.md #8).
+    pub(crate) sender: [u8; 32],
 }
 
 /// How a [`Command::SetProfile`] treats the avatar — a tri-state so editing a text
@@ -856,6 +860,17 @@ pub(crate) enum Command {
     /// restart). A pure engine read; produces no effects.
     Channels {
         reply: oneshot::Sender<Vec<ChannelId>>,
+    },
+    /// Read the channels whose join is still waiting for a Welcome (DEFERRED.md
+    /// #8). A pure engine read.
+    JoiningChannels {
+        reply: oneshot::Sender<Vec<ChannelId>>,
+    },
+    /// Read the contacts an invite to `channel` should carry: our address, then
+    /// a few recently learned members (DEFERRED.md #8).
+    InviteContacts {
+        channel: ChannelId,
+        reply: oneshot::Sender<Vec<PeerAddr>>,
     },
     /// Read the current MLS roster of `channel` (every active member's identity,
     /// or empty if we are not a member). Drives the members sidebar. A pure engine
@@ -1051,6 +1066,15 @@ pub(crate) enum Internal {
     /// Another device of our account left `channel`: leave it here too, without
     /// sending a second `Leave`.
     LeaveQuietly(ChannelId),
+    /// Whether a pending join's KeyPackage reached the contact it was sent to
+    /// (DEFERRED.md #8).
+    JoinRequestSent { channel: ChannelId, delivered: bool },
+    /// Whether a mailbox Welcome reached the device it seats (DEFERRED.md #8).
+    MailboxDelivered {
+        channel: ChannelId,
+        device: [u8; 32],
+        delivered: bool,
+    },
 }
 
 /// A cheap, cloneable async handle to a running [`Runner`]. The GUI drives the
@@ -1105,9 +1129,10 @@ impl RunnerHandle {
 
     /// Join `channel`, bootstrapping the overlay to `bootstrap`. If we are
     /// already a member (e.g. a restart revived us from the persisted store) this
-    /// just reconnects and schedules catch-up; otherwise it publishes a
-    /// KeyPackage to the first bootstrap peer and the Welcome it sends back
-    /// completes the join.
+    /// just reconnects and schedules catch-up; otherwise `bootstrap` is the
+    /// invite's contacts (inviter first): our KeyPackage goes to one of them at a
+    /// time, retried until a Welcome completes the join, also across restarts
+    /// (DEFERRED.md #8). Returns once the first request is under way.
     pub async fn join_channel(
         &self,
         channel: ChannelId,
@@ -1380,6 +1405,22 @@ impl RunnerHandle {
     /// already a member without re-joining).
     pub async fn channels(&self) -> Result<Vec<ChannelId>, RunnerError> {
         self.request(|reply| Command::Channels { reply }).await
+    }
+
+    /// The channels we asked to join whose Welcome has not arrived yet
+    /// (DEFERRED.md #8). The runner keeps asking the invite's contacts, also
+    /// after a restart; [`Self::leave_channel`] cancels a join.
+    pub async fn joining_channels(&self) -> Result<Vec<ChannelId>, RunnerError> {
+        self.request(|reply| Command::JoiningChannels { reply })
+            .await
+    }
+
+    /// The contacts for an invite link to `channel`: our own address first, then
+    /// up to three recently learned members, so the joiner can be admitted by
+    /// whichever of them is online (DEFERRED.md #8).
+    pub async fn invite_contacts(&self, channel: ChannelId) -> Result<Vec<PeerAddr>, RunnerError> {
+        self.request(|reply| Command::InviteContacts { channel, reply })
+            .await
     }
 
     /// The current MLS roster of `channel`: every active member's [`IdentityId`]
@@ -1748,6 +1789,10 @@ impl Runner {
                 held_joins: HashMap::new(),
                 pending_invites: HashMap::new(),
                 keypackage_dest: HashMap::new(),
+                joins: HashMap::new(),
+                mailbox: HashMap::new(),
+                mailbox_schedule: HashMap::new(),
+                mailbox_dirty: HashSet::new(),
             },
             sync: crate::loop_state::sync::SyncState {
                 catch_up_peers: HashMap::new(),

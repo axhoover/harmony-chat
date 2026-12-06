@@ -24,8 +24,17 @@ pub(crate) struct MembershipState {
     /// over the single per-channel Welcome route. See [`LoopState::pump_invites`].
     pub(crate) pending_invites: HashMap<ChannelId, VecDeque<PendingInvite>>,
     /// Per-channel: where to send the KeyPackage we are about to publish (the
-    /// inviter, i.e. the first bootstrap peer of a join).
+    /// contact a pending join asks next, see [`super::invites::JoinRetry`]).
     pub(crate) keypackage_dest: HashMap<ChannelId, PeerAddr>,
+    /// Per-channel pending joins still waiting for a Welcome (DEFERRED.md #8).
+    pub(crate) joins: HashMap<ChannelId, super::invites::JoinRetry>,
+    /// Per-channel Welcomes we issued and have not delivered yet (DEFERRED.md
+    /// #8). Durable through the engine's mailbox pass-through.
+    pub(crate) mailbox: HashMap<ChannelId, Vec<super::invites::MailboxEntry>>,
+    /// When each mailbox entry is next delivered, by `(channel, device)`.
+    pub(crate) mailbox_schedule: HashMap<(ChannelId, [u8; 32]), super::invites::MailboxSchedule>,
+    /// Channels whose mailbox changed in `drain` and is not written yet.
+    pub(crate) mailbox_dirty: HashSet<ChannelId>,
 }
 
 /// Backoff delays BEFORE each retry of a key-exchange direct dial ([`LoopState::direct_send`]).
@@ -80,7 +89,14 @@ pub(crate) fn encode_kx_envelope(
 /// `Vec<u8>`) and returns the dial result. Generic over the send future so the runner's unit
 /// tests can drive the exact retry behaviour against a fake (no network, no real transport); the
 /// production caller passes [`IrohTransport::send_direct`].
-pub(crate) async fn retry_send_direct<F, Fut>(backoff: &[Duration], payload: Vec<u8>, mut send: F)
+///
+/// Returns whether the payload was delivered (a caller that retries at a higher level,
+/// such as a pending join or the Welcome mailbox, uses it to schedule its next try).
+pub(crate) async fn retry_send_direct<F, Fut>(
+    backoff: &[Duration],
+    payload: Vec<u8>,
+    mut send: F,
+) -> bool
 where
     F: FnMut(Vec<u8>) -> Fut,
     Fut: std::future::Future<Output = Result<(), harmony_transport::TransportError>>,
@@ -88,7 +104,7 @@ where
     let mut attempt: usize = 0;
     loop {
         match send(payload.clone()).await {
-            Ok(()) => return,
+            Ok(()) => return true,
             Err(e) => {
                 if attempt >= backoff.len() {
                     tracing::warn!(
@@ -96,7 +112,7 @@ where
                         attempts = attempt + 1,
                         "failed to deliver direct artifact after retries; giving up"
                     );
-                    return;
+                    return false;
                 }
                 tracing::debug!(
                     error = %e,
@@ -206,19 +222,11 @@ impl LoopState {
         // our Welcome (#105) — so the overlay is subscribed in `on_welcome`, not
         // here. Key exchange rides the direct channel and needs no overlay.
         //
-        // The FIRST caller-provided bootstrap peer is our inviter.
-        // Sending the KeyPackage to exactly one peer avoids several members racing
-        // to add us.
-        let inviter = bootstrap
-            .into_iter()
-            .next()
-            .ok_or_else(|| RunnerError::NoInviter(channel.clone()))?;
-        self.membership
-            .keypackage_dest
-            .insert(channel.clone(), inviter);
-        let step = engine.publish_key_package(&channel)?;
-        self.drain(step).await;
-        Ok(())
+        // The caller's bootstrap peers are the invite's contacts, inviter first.
+        // The pending join asks ONE at a time (several members racing to add us
+        // would collide), moving on when one is unreachable and retrying until a
+        // Welcome arrives, also across restarts (DEFERRED.md #8).
+        self.start_join(engine, channel, bootstrap).await
     }
 
     /// Complete a fresh join from an inviter's Welcome + the channel's gossip
@@ -270,6 +278,9 @@ impl LoopState {
         self.membership
             .topic_keys
             .insert(channel.clone(), topic_key);
+        // The pending join is done (DEFERRED.md #8).
+        self.membership.joins.remove(&channel);
+        self.membership.keypackage_dest.remove(&channel);
         self.watch_connection(channel.clone());
         // The overlay was only subscribed just now (the key arrived with this
         // Welcome), so we have no gossip neighbour yet: anything broadcast —
@@ -360,6 +371,12 @@ impl LoopState {
         self.membership.welcome_dest.remove(&channel);
         self.membership.keypackage_dest.remove(&channel);
         self.membership.pending_invites.remove(&channel);
+        self.membership.joins.remove(&channel);
+        self.membership.mailbox.remove(&channel);
+        self.membership.mailbox_dirty.remove(&channel);
+        self.membership
+            .mailbox_schedule
+            .retain(|(c, _), _| c != &channel);
         // Purge the engine's local state for the channel; emits ChannelLeft (the
         // engine also drops any messages still queued behind a pending commit).
         let step = engine.leave_channel(&channel)?;
@@ -514,6 +531,7 @@ impl LoopState {
         channel: ChannelId,
         key_package: Vec<u8>,
         reply: PeerAddr,
+        sender: [u8; 32],
     ) {
         // Read the would-be member's DEVICE (its credential verifies; the package's
         // own signature is re-checked by the real add in `Engine::add_member`).
@@ -532,6 +550,11 @@ impl LoopState {
         // device: its old leaf is still owed a removal, so queue it (the pump
         // holds it until that removal lands) instead of treating it as a reconnect.
         if engine.has_device(&channel, &invitee) && !engine.is_departing(&channel, &invitee) {
+            // A device we seated but whose Welcome has not reached it yet asks
+            // again (DEFERRED.md #8): resend it from the mailbox.
+            if self.resend_welcome(engine, &channel, invitee, reply, sender) {
+                return;
+            }
             tracing::info!(
                 channel = ?channel,
                 "key package from a seated device; skipping add (reconnect, not a new join)"
@@ -552,6 +575,7 @@ impl LoopState {
             invitee,
             key_package,
             reply,
+            sender,
         };
         match queue.iter_mut().find(|q| q.invitee == request.invitee) {
             Some(queued) => *queued = request,
@@ -618,7 +642,15 @@ impl LoopState {
             if engine.has_device(channel, &invite.invitee) {
                 if engine.is_departing(channel, &invite.invitee) {
                     waiting.push(invite);
-                } else {
+                } else if !self.resend_welcome(
+                    engine,
+                    channel,
+                    invite.invitee,
+                    invite.reply,
+                    invite.sender,
+                ) {
+                    // Seated, and no Welcome of ours is waiting for it (DEFERRED.md
+                    // #8): a reconnect, or another member admitted it.
                     tracing::info!(channel = ?channel, "queued invitee already seated; skipping add");
                 }
                 continue;
@@ -678,7 +710,20 @@ impl LoopState {
         match artifact {
             KeyExchange::KeyPackage { channel, bytes } => {
                 match self.membership.keypackage_dest.remove(&channel) {
-                    Some(dest) => self.direct_send(dest, KxArtifact::KeyPackage { channel, bytes }),
+                    // Report delivery to the pending join, which picks the next
+                    // contact and when to ask (DEFERRED.md #8).
+                    Some(dest) => {
+                        let report_channel = channel.clone();
+                        self.direct_send_reporting(
+                            dest,
+                            KxArtifact::KeyPackage { channel, bytes },
+                            super::invites::OUTREACH_BACKOFF,
+                            Some(Box::new(move |delivered| Internal::JoinRequestSent {
+                                channel: report_channel,
+                                delivered,
+                            })),
+                        );
+                    }
                     None => {
                         tracing::warn!(channel = ?channel, "no inviter recorded for key package; cannot route");
                     }
@@ -688,6 +733,7 @@ impl LoopState {
                 channel,
                 bytes,
                 route,
+                invitee,
             } => match self
                 .membership
                 .welcome_dest
@@ -696,8 +742,12 @@ impl LoopState {
             {
                 // The newcomer needs the channel's topic key to reach the overlay
                 // (#105); hand out exactly the key we are subscribed under.
-                Some(dest) => match self.membership.topic_keys.get(&channel).cloned() {
-                    Some(topic_key) => self.direct_send(
+                Some(dest) => match (self.membership.topic_keys.get(&channel).cloned(), invitee) {
+                    // Keep it in the mailbox until delivered (DEFERRED.md #8).
+                    (Some(topic_key), Some(device)) => {
+                        self.post_welcome(channel, device, dest, bytes, topic_key);
+                    }
+                    (Some(topic_key), None) => self.direct_send(
                         dest,
                         KxArtifact::Welcome {
                             channel,
@@ -705,7 +755,7 @@ impl LoopState {
                             topic_key,
                         },
                     ),
-                    None => {
+                    (None, _) => {
                         tracing::error!(channel = ?channel, "no topic key for a channel we admitted into; welcome not sent");
                     }
                 },
@@ -717,6 +767,20 @@ impl LoopState {
     }
 
     pub(crate) fn direct_send(&mut self, dest: PeerAddr, artifact: KxArtifact) {
+        self.direct_send_reporting(dest, artifact, DIRECT_SEND_BACKOFF, None);
+    }
+
+    /// [`Self::direct_send`], then (when `report` is given) tell the loop whether
+    /// the artifact was delivered: `report(delivered)` is sent on the internal
+    /// channel once the bounded dial retries finish. A pending join and the
+    /// Welcome mailbox (DEFERRED.md #8) schedule their next try from it.
+    pub(crate) fn direct_send_reporting(
+        &mut self,
+        dest: PeerAddr,
+        artifact: KxArtifact,
+        backoff: &'static [Duration],
+        report: Option<Box<dyn FnOnce(bool) -> Internal + Send>>,
+    ) {
         // Fix A: read a live address now rather than reuse the address-poor spawn-time snapshot.
         let from = self.transport.local_peer_addr();
         self.local_addr = from.clone();
@@ -724,17 +788,34 @@ impl LoopState {
             Ok(p) => p,
             Err(e) => {
                 tracing::warn!(error = %e, "failed to encode direct envelope");
+                if let Some(report) = report {
+                    let _ = self.internal_tx.try_send(report(false));
+                }
                 return;
             }
         };
         let transport = Arc::clone(&self.transport);
+        let internal = self.internal_tx.clone();
         self.tasks.spawn(async move {
-            retry_send_direct(DIRECT_SEND_BACKOFF, payload, move |payload| {
+            let attempts = retry_send_direct(backoff, payload, move |payload| {
                 let transport = Arc::clone(&transport);
                 let dest = dest.clone();
                 async move { transport.send_direct(&dest, payload).await }
-            })
-            .await;
+            });
+            // A reported send is bounded as a whole: a dial to an endpoint that is
+            // gone can hang until QUIC gives up, and the caller would rather move
+            // on (a join to its next contact). An unreported send keeps the old,
+            // unbounded behaviour.
+            let delivered = if report.is_some() {
+                tokio::time::timeout(super::invites::OUTREACH_TIMEOUT, attempts)
+                    .await
+                    .unwrap_or(false)
+            } else {
+                attempts.await
+            };
+            if let Some(report) = report {
+                let _ = internal.send(report(delivered)).await;
+            }
         });
     }
 }

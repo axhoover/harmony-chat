@@ -75,8 +75,16 @@ rather than renumbered. Shipped-feature design rationale lives in
    would add new protocol to the unaudited, security-sensitive transport for marginal benefit,
    whereas A3 reuses the proven send_file / FileRef / on-demand-fetch path with ~zero new wire
    surface. *files* were already handled out-of-band via iroh-blobs (feature 4).
-8. **No key-package directory.** Joining requires the inviter to be online at invite time;
-   there's no offline "leave a key package for later" store.
+8. **DONE (offline invites).** An invite lists the inviter plus up to 3 other members; the joiner
+   asks one at a time and keeps trying (durably, across restarts) until one admits it, and the
+   admitter keeps the Welcome in a durable mailbox until it is delivered (7 days). See CLAUDE.md
+   "Offline invites". Residual limits: (a) the join needs the joiner and SOME listed member online at
+   the same time; there is no always-on peer to hold a KeyPackage for later. (b) The link reveals up
+   to 4 members' transport endpoint ids (not identities) to whoever holds it. (c) Contacts are the
+   inviter's recently learned peers, not a liveness-ranked list. (d) If the member that admitted the
+   joiner goes offline for good before delivering the Welcome, the joiner's leaf is seated but unused
+   until someone removes it; nothing detects this yet. (e) The Welcome is still released only after the
+   30 s settle window.
 9. **Runner is network-tested only.** Its correctness rests on loopback integration tests, not a
    deterministic suite (correct for an I/O shell, but thinner coverage than the core).
 10. **Passkey unlock is still a stub (password and OS-keychain "stay signed in" are real).** The
@@ -383,11 +391,15 @@ ephemeral skippable `KIND_TYPING` beat. See CLAUDE.md for the invariants. Limits
       forward progress, or cap the defer duration with a timeout-to-failed.
     Still not covered (no per-message acks — item 4): a foreign concurrent commit can still race a
     third party's best-effort gossip send; manual resend is the recovery path.
-35. **Leaving a channel is LOCAL — it doesn't notify other members (the "ghost leaf").**
-    `leave_channel` purges all local state, but there's no MLS removal, so other members keep
-    encrypting to the departed leaf. A propagated self-removal needs an MLS self-Remove committed by
-    another online member through the resolver — out of scope. A left channel can be re-joined only
-    via a fresh invite.
+35. **DONE (leave notices).** Leaving broadcasts a logged `Content::Leave`; the members show a
+    "left the channel" line, the author's other devices leave too, and the designated member (the
+    same one that removes revoked devices) commits the removal of every leaf of the account. See
+    CLAUDE.md "Leaving notifies". Residual limits: (a) best-effort delivery: if no member receives
+    the `Leave` (nobody online, and the leaver's own relay buffer is purged), the ghost leaf stays
+    until someone removes it by hand; (b) the removal waits for the designated member to be online
+    (the same liveness gap as revocation); (c) a `Leave` sent while our own commit was pending or we
+    were behind is encrypted at our current epoch and may not decrypt for members already past it;
+    (d) there is no "joined the channel" line yet.
 
 ## File / image / video attachments (feature 4)
 

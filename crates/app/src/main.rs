@@ -181,6 +181,7 @@ fn App() -> Element {
         notice: use_signal(|| None),
         send_status: use_signal(HashMap::new),
         connections: use_signal(HashMap::new),
+        joining: use_signal(Vec::new),
         syncing: use_signal(HashSet::new),
         version_ahead: use_signal(HashSet::new),
         update_available: use_signal(|| None),
@@ -802,6 +803,11 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
     // severed (no live frames, no catch-up). We pass NO bootstrap: the runner owns a
     // durable per-channel address book of every member it has learned, so it
     // re-dials them itself — this is what lets even a FOUNDER (no inviter) reconnect.
+    // Joins still waiting for a Welcome (DEFERRED.md #8): the runner resumed them;
+    // list them so the user sees they are still pending.
+    if let Ok(joining) = session.handle.joining_channels().await {
+        ui.joining.set(joining);
+    }
     if let Ok(channels) = session.handle.channels().await {
         // Restore the user's preferred rail order (drag-to-reorder, persisted).
         let channels = apply_channel_order(channels, &ui.settings.peek().channel_order);
@@ -1039,6 +1045,7 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 remove_channel_message(ui, &channel, &message);
             }
             EngineEvent::ChannelJoined(channel) => {
+                ui.joining.write().retain(|c| c != &channel);
                 ensure_channel_listed(ui, &channel);
                 if let Ok(history) = session.handle.history(channel.clone()).await {
                     let history = sort_for_display(history);
@@ -1059,6 +1066,7 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 // Drop every trace of the left channel from the UI; if it was the
                 // selected one, fall back to the first remaining channel (or none).
                 ui.channels.write().retain(|c| c != &channel);
+                ui.joining.write().retain(|c| c != &channel);
                 drop_channel_messages(ui, &channel);
                 ui.epochs.write().remove(&channel);
                 ui.members.write().remove(&channel);
@@ -2107,6 +2115,7 @@ fn UpdateBanner() -> Element {
 fn Rail() -> Element {
     let ui = use_context::<Ui>();
     let channels = ui.channels.read().clone();
+    let joining = ui.joining.read().clone();
     let selected = ui.selected.read().clone();
     let connections = ui.connections.read().clone();
     let unread = ui.unread.read().clone();
@@ -2126,8 +2135,41 @@ fn Rail() -> Element {
                 }
             }
             div { class: "rail-list",
-                if channels.is_empty() {
+                if channels.is_empty() && joining.is_empty() {
                     div { class: "rail-empty", "No channels yet.\nUse ＋ to start one." }
+                }
+                // Joins waiting for a member to admit us (DEFERRED.md #8).
+                for channel in joining.iter() {
+                    {
+                        let cancel = channel.clone();
+                        rsx! {
+                            div {
+                                key: "joining-{channel.0}",
+                                class: "rail-item rail-joining",
+                                title: "Waiting for a member of #{channel.0} to come online. The join continues in the background, also after a restart.",
+                                span { class: "rail-hash", "#" }
+                                span { class: "rail-name", "{channel.0}" }
+                                span { class: "rail-joining-label", "waiting…" }
+                                button {
+                                    class: "rail-joining-cancel",
+                                    title: "Cancel this join",
+                                    onclick: move |e| {
+                                        e.stop_propagation();
+                                        let Some(session) = ui.session.peek().clone() else {
+                                            return;
+                                        };
+                                        let channel = cancel.clone();
+                                        spawn(async move {
+                                            if let Err(e) = session.handle.leave_channel(channel.clone()).await {
+                                                tracing::warn!(?channel, "could not cancel join: {e}");
+                                            }
+                                        });
+                                    },
+                                    "×"
+                                }
+                            }
+                        }
+                    }
                 }
                 for channel in channels.iter() {
                     {
@@ -5904,7 +5946,7 @@ fn AddChannelModal() -> Element {
         let joining = *tab.peek() == 1;
 
         // Resolve (channel, bootstrap). On the Join tab, an invite link carries
-        // BOTH the channel and the inviter, so it is preferred and the name field is
+        // BOTH the channel and its contacts (inviter first), so it is preferred and the name field is
         // ignored; otherwise we fall back to the channel-name field + a raw
         // connection string. (Both are base64, so we key off the `harmony://join/`
         // scheme to disambiguate — see `invite::is_invite_link`.)
@@ -5912,7 +5954,7 @@ fn AddChannelModal() -> Element {
             let pasted = conn.peek().trim().to_string();
             if invite::is_invite_link(&pasted) {
                 match invite::decode(&pasted) {
-                    Ok(inv) => (inv.channel, vec![inv.inviter]),
+                    Ok(inv) => (inv.channel, inv.contacts),
                     Err(e) => {
                         error.set(format!("Invalid invite link: {e}"));
                         return;
@@ -5963,6 +6005,14 @@ fn AddChannelModal() -> Element {
                     // No peer persistence here: the runner durably remembers every
                     // member address it learns and re-dials them on reconnect.
                     let _ = bootstrap;
+                    // A fresh join waits for a member to admit us (DEFERRED.md #8):
+                    // list it as pending until `ChannelJoined` arrives.
+                    if joining && !ui.channels.peek().contains(&channel) {
+                        let mut pending = ui.joining.write();
+                        if !pending.contains(&channel) {
+                            pending.push(channel.clone());
+                        }
+                    }
                     select_channel(ui, channel);
                     ui.modal.set(Modal::None);
                 }
@@ -6151,19 +6201,31 @@ fn ChannelMenuOverlay() -> Element {
                             return;
                         };
                         let channel = invite_channel.clone();
-                        match invite::encode(&invite::Invite {
-                            channel: channel.clone(),
-                            inviter: session.local_addr,
-                        }) {
-                            Ok(link) => {
-                                // Auto-copy to the clipboard on creation (the modal still shows
-                                // the link + a Copy button as a fallback).
-                                copy_to_clipboard(link.clone());
-                                ui.invite.clone().set(Some(InvitePrompt { channel, link }));
-                            }
-                            Err(e) => tracing::warn!("could not encode invite: {e}"),
-                        }
                         ui.channel_menu.clone().set(None);
+                        spawn(async move {
+                            // Our address plus a few recently seen members, so the
+                            // joiner is admitted by whoever is online (DEFERRED.md #8).
+                            let contacts = match session
+                                .handle
+                                .invite_contacts(channel.clone())
+                                .await
+                            {
+                                Ok(contacts) if !contacts.is_empty() => contacts,
+                                _ => vec![session.local_addr.clone()],
+                            };
+                            match invite::encode(&invite::Invite {
+                                channel: channel.clone(),
+                                contacts,
+                            }) {
+                                Ok(link) => {
+                                    // Auto-copy to the clipboard on creation (the modal still
+                                    // shows the link + a Copy button as a fallback).
+                                    copy_to_clipboard(link.clone());
+                                    ui.invite.clone().set(Some(InvitePrompt { channel, link }));
+                                }
+                                Err(e) => tracing::warn!("could not encode invite: {e}"),
+                            }
+                        });
                     },
                     "Create invite link"
                 }
@@ -6245,7 +6307,7 @@ fn InviteModal() -> Element {
             div { class: "modal", onclick: move |e| e.stop_propagation(),
                 h3 { "Invite to #{prompt.channel.0}" }
                 p { class: "settings-hint",
-                    "Share this link. Anyone with it can join the channel; you must be online when they redeem it."
+                    "Share this link. Anyone with it can join the channel. It lists you and a few other members, and the join completes as soon as one of you is online."
                 }
                 div { class: "connstr",
                     input { r#type: "text", readonly: true, value: "{prompt.link}" }
