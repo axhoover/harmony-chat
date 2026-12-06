@@ -26,7 +26,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use harmony_core_types::{
     AvatarRef, CallEvent, ChannelId, Content, DeviceId, EmojiChange, FileRef, IdentityId,
-    MessageId, Post, ProfileRecord, ReactionOp,
+    MessageId, Post, ProfileRecord, ReactionOp, SignatureKey,
 };
 use harmony_engine::{
     Effect, Engine, EngineEvent, EngineStep, FileEffect, KeyExchange, Outbound, OutboundMedia,
@@ -996,7 +996,7 @@ impl LoopState {
     async fn do_certify_device<S: RunnerStore>(
         &mut self,
         engine: &mut Engine<S>,
-        device_key: [u8; 32],
+        device_key: SignatureKey,
         label: &str,
     ) -> Result<crate::DeviceGrant, RunnerError> {
         let step = engine.certify_device(device_key, label, now_ms())?;

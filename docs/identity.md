@@ -2,7 +2,7 @@
 
 Status: **implemented** (December 2026; known limits in §12). Replaces the single-key identity described in
 [keys-and-identity.md](keys-and-identity.md) §1–3. Tracks DEFERRED #10, #11, #22, #60, #98
-and #99; leaves #107 (ML-DSA) deferred but makes it a local change. Notation follows the
+and #99. Since protocol 14 every key here is a hybrid Ed25519 + ML-DSA-44 key (#107, §7). Notation follows the
 [docs index](README.md#notation).
 
 ## 1. Why change it now
@@ -47,9 +47,9 @@ Three kinds of key, each with one job:
 
 | Key | Alg (now) | Lives | Signs | How often |
 |---|---|---|---|---|
-| Root key `R_k` | Ed25519, tagged | each linked device (§6, decision D1), sealed under the keystore DEK | device certificates, device revocations | on link / revoke only |
-| Next root key `R_{k+1}` | Ed25519, tagged | **nowhere on disk**; derived from the recovery phrase `E` | the rotation event that recovers the account | once, at recovery |
-| Device key `d` | Ed25519 | one device only, sealed under the keystore DEK | MLS (KeyPackages, commits, every message), profile records, media attestation, signal lane | every message |
+| Root key `R_k` | Ed25519 + ML-DSA-44 hybrid, tagged | each linked device (§6, decision D1), sealed under the keystore DEK | device certificates, device revocations | on link / revoke only |
+| Next root key `R_{k+1}` | Ed25519 + ML-DSA-44 hybrid, tagged | **nowhere on disk**; derived from the recovery phrase `E` | the rotation event that recovers the account | once, at recovery |
+| Device key `d` | Ed25519 + ML-DSA-44 hybrid | one device only, sealed under the keystore DEK | MLS (KeyPackages, commits, every message), profile records, media attestation, signal lane | every message |
 
 The person is the **account**. A **device** is one install with its own keystore and its
 own MLS leaf in every channel. Messages from any of a person's devices are attributed to the
@@ -63,9 +63,9 @@ An account is a short, append-only, self-certifying log in the style of KERI pre
 ([Smith, *Key Event Receipt Infrastructure*, arXiv:1907.02143](https://arxiv.org/abs/1907.02143)):
 
 ```rust
-/// Algorithm-tagged public key. Only `Ed25519` exists now; `MlDsa65` and a hybrid
-/// `Ed25519MlDsa65` are reserved for DEFERRED #107.
-pub enum RootKey { Ed25519([u8; 32]) /* , MlDsa65(..), Hybrid(..) */ }
+/// Algorithm-tagged public key. Only the `harmony-sig` hybrid exists (protocol 14);
+/// the tag leaves room for another scheme later.
+pub enum RootKey { Hybrid(SignatureKey) /* Ed25519 pk (32 B) ‖ ML-DSA-44 pk (1 312 B) */ }
 
 pub struct Inception {
     pub root: RootKey,              // R_0
@@ -107,10 +107,11 @@ case where a leaked phrase is not fixable by the owner, and it is stated in the 
 At account creation the app draws a 256-bit secret `E` from the OS RNG and shows it once
 as a 24-word BIP-39 mnemonic ([BIP-39](https://github.com/bitcoin/bips/blob/master/bip-0039.mediawiki)).
 Every root key is derived from it:
-`R_k = Ed25519(BLAKE3-derive_key("… recovery root key v1", E ‖ u32le(k)))`. Devices store
+`R_k = harmony_sig::SigningKey::from_seed(BLAKE3-derive_key("… recovery root key seed v2", E ‖ u32le(k)))`. Devices store
 only the current root `R_k`, never `E`, so a device cannot derive `R_{k+1}`.
 
-Account events carry no timestamps and Ed25519 signing is deterministic, so the log up to
+Account events carry no timestamps and hybrid signing is deterministic (Ed25519, and
+ML-DSA-44's deterministic variant), so the log up to
 any `k` is a pure function of `E`. One phrase lasts the account's lifetime, and recovery
 works offline:
 
@@ -133,7 +134,7 @@ every root, a leaked phrase is full account compromise; this is stated in §9.
 pub struct DeviceCert {
     pub identity: IdentityId,
     pub root_seq: u32,              // which root (k) signed it
-    pub device_key: [u8; 32],       // Ed25519, the MLS leaf signature key
+    pub device_key: SignatureKey,   // hybrid Ed25519 + ML-DSA-44, the MLS leaf signature key
     pub created_ms: u64,
     pub label: String,              // "MacBook", capped, cosmetic
     pub sig: Vec<u8>,               // by R_k over "harmony device cert v1" ‖ fields
@@ -189,9 +190,11 @@ key) is:
 Steps 1–3 run at the same three seat-time gates as today (KeyPackage add, staged commit,
 Welcome tree). Step 4 also runs on every received message (§5.4).
 
-Size: an Ed25519 credential is about 300 bytes and appears only in KeyPackages, the
-ratchet tree and commits that add or update a leaf. Application messages carry a leaf
-index, not a credential, so the per-message cost does not change.
+Size: a one-device credential is about 7.8 KB with hybrid keys (an inception with the root
+key and its signature, a cert with the device key and the root's signature) and appears
+only in KeyPackages, the ratchet tree and commits that add or update a leaf. Application
+messages carry a leaf index, not a credential; their per-message cost is the 2 484-byte
+hybrid MLS signature ([post-quantum.md](post-quantum.md) §4).
 
 ### 4.2 Author binding
 
@@ -316,20 +319,22 @@ Password (Argon2id) stays the base factor. Two additions:
   only unlocks the local keystore; device linking, not passkey sync, is what carries an
   account to a new device.
 
-## 7. Post-quantum signatures (DEFERRED #107, still deferred)
+## 7. Post-quantum signatures (DEFERRED #107, done at protocol 14)
 
-This design is the reason #107 can stay deferred safely:
+Every key in this design is a `harmony-sig` hybrid: Ed25519 ‖ ML-DSA-44
+([FIPS 204](https://doi.org/10.6028/NIST.FIPS.204)), both halves derived from one 32-byte
+seed and both required to verify ([post-quantum.md](post-quantum.md) §3). Because
+`IdentityId` is a hash of the inception event, it kept its size and meaning; the change
+was local to the key types, as this design intended.
 
-- **Root keys** are the long-lived identity and sign rarely, so they are where ML-DSA
-  matters most and costs least. Switching a root to ML-DSA-65 or a hybrid
-  Ed25519 + ML-DSA-65 ([FIPS 204](https://doi.org/10.6028/NIST.FIPS.204)) only grows
-  device certificates (about 5.3 KB: 1,952-byte key + 3,309-byte signature), which appear
-  in credentials and records, not in messages. `IdentityId` does not change size or meaning.
-- **Device keys** sign every MLS message. They stay Ed25519 until OpenMLS ships an ML-DSA
-  ciphersuite; at that point the per-message cost is the ~2.4 KB ML-DSA-44 signature the
-  earlier analysis flagged, and it can be weighed then, independently of identity.
-- A forged Ed25519 signature needs a quantum computer *at the time of the attack*, so the
-  harvest-now-decrypt-later argument that drove PR #18 does not apply to signatures.
+- **Root keys** sign the account log, certificates and revocations. A hybrid root grows a
+  credential to ~7.8 KB and the largest legal record to ~213 KB, so the record limits are
+  now 16 rotations and 32 revocations (`MAX_ROTATIONS`, `MAX_REVOCATIONS`; DEFERRED #110).
+- **Device keys** sign every MLS message, signal, profile and attestation. OpenMLS has no
+  hybrid scheme, so harmony's provider gives the draft suite's ML-DSA-44 code point the
+  hybrid meaning. Cost: ~2.4 KB per message.
+- Revocations name a device by its `DeviceId` (a hash of its key), not the 1 344-byte key.
+- iroh endpoint keys stay Ed25519 (upstream); attestation binds them to a hybrid device key.
 
 ## 8. What this deletes
 
@@ -347,7 +352,7 @@ This design is the reason #107 can stay deferred safely:
 | Keystore file + password lost | Identity lost | Recover from phrase, or link from another device |
 | Recovery phrase leaked | n/a | Full account compromise: the attacker can derive every future root. Forks resolve by lowest hash and are surfaced; the owner's only remedy is a new account. Stated as an accepted risk. |
 | Root key compromised (D1: on every device) | n/a | Attacker can add or revoke devices until the owner recovers with the phrase |
-| Classical signature broken (CRQC) | All identities forgeable | Same, until roots move to ML-DSA (#107), which is now a local change |
+| Classical signature broken (CRQC) | All identities forgeable | Not forgeable: every signature is hybrid with ML-DSA-44 (#107); only iroh endpoint keys, which name no person, stay Ed25519 |
 
 ## 10. Decisions (Alex, 2026-12-03)
 

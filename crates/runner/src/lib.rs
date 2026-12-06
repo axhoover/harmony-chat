@@ -94,7 +94,7 @@ use std::time::Duration;
 
 use harmony_core_types::{
     AvatarMime, ChannelId, Content, IdentityId, Message, MessageId, PresenceState, ProfileRecord,
-    AVATAR_TARGET_DIM, MAX_AVATAR_BYTES,
+    SignatureKey, AVATAR_TARGET_DIM, MAX_AVATAR_BYTES,
 };
 use harmony_engine::{Engine, EngineEvent, PeerHint, TrackId};
 use harmony_transport::{IrohTransport, PeerAddr, TopicKey, Transport, TransportError};
@@ -600,7 +600,7 @@ pub struct DeviceGrant {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OwnDevices {
     /// This device's public key.
-    pub this_device: [u8; 32],
+    pub this_device: SignatureKey,
     /// Whether this device holds the root (can link and revoke).
     pub holds_root: bool,
     /// Every live (certified, unrevoked) device of the account.
@@ -686,7 +686,7 @@ pub(crate) enum KxArtifact {
 pub(crate) struct PendingInvite {
     /// The would-be member's identity, read from their key package. Lets us skip a
     /// redundant add if the identity is admitted before its turn comes up.
-    pub(crate) invitee: [u8; 32],
+    pub(crate) invitee: SignatureKey,
     /// Their published KeyPackage bytes, fed to [`Engine::add_member`].
     pub(crate) key_package: Vec<u8>,
     /// Where to send the Welcome once this add's commit finalizes.
@@ -971,13 +971,13 @@ pub(crate) enum Command {
     },
     /// Certify another device of our account (linking) and announce the record.
     CertifyDevice {
-        device_key: [u8; 32],
+        device_key: SignatureKey,
         label: String,
         reply: oneshot::Sender<Result<DeviceGrant, RunnerError>>,
     },
     /// Revoke another device of our account and announce the record.
     RevokeDevice {
-        device_key: [u8; 32],
+        device_key: SignatureKey,
         reply: oneshot::Sender<Result<(), RunnerError>>,
     },
     /// List this account's devices.
@@ -1596,7 +1596,7 @@ impl RunnerHandle {
     /// Requires this device to hold the root.
     pub async fn certify_device(
         &self,
-        device_key: [u8; 32],
+        device_key: SignatureKey,
         label: String,
     ) -> Result<DeviceGrant, RunnerError> {
         self.request(|reply| Command::CertifyDevice {
@@ -1609,7 +1609,7 @@ impl RunnerHandle {
 
     /// Revoke another device of our account and announce it. Peers drop that
     /// device's frames once they see the record; its MLS leaves are then removed.
-    pub async fn revoke_device(&self, device_key: [u8; 32]) -> Result<(), RunnerError> {
+    pub async fn revoke_device(&self, device_key: SignatureKey) -> Result<(), RunnerError> {
         self.request(|reply| Command::RevokeDevice { device_key, reply })
             .await?
     }

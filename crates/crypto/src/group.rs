@@ -2,19 +2,19 @@
 //! [`ChannelGroup`] (one live MLS group == one channel), plus the inbound-frame
 //! classification ([`Incoming`] / [`FrameMeta`]).
 
-use harmony_core_types::{ChannelId, IdentityId};
+use harmony_core_types::{ChannelId, IdentityId, SignatureKey};
 use openmls::prelude::tls_codec::{Deserialize as _, Serialize as _};
+use openmls::prelude::OpenMlsRand as _;
 use openmls::prelude::{
     ContentType, GroupId, KeyPackage, LeafNodeIndex, LeafNodeParameters, MlsGroup,
     MlsGroupCreateConfig, MlsGroupJoinConfig, MlsMessageBodyIn, MlsMessageIn, MlsMessageOut,
     OpenMlsProvider, ProcessedMessage, ProcessedMessageContent, ProtocolMessage, ProtocolVersion,
     Sender, StagedCommit, StagedWelcome, Welcome, PURE_PLAINTEXT_WIRE_FORMAT_POLICY,
 };
-use openmls_basic_credential::SignatureKeyPair;
-use openmls_rust_crypto::OpenMlsRustCrypto;
 use zeroize::Zeroizing;
 
 use crate::error::{classify_process_error, CryptoError};
+use crate::provider::{DeviceSigner, HarmonyProvider};
 use crate::signal::SignalCache;
 use crate::wire::{credential_with_key, decode_kv, encode_kv, verify_leaf_binding};
 use crate::CIPHERSUITE;
@@ -42,7 +42,7 @@ pub enum Incoming {
         sender: IdentityId,
         /// The authenticated originator's DEVICE key (its leaf signature key). The
         /// engine checks it against its account cache (revocation).
-        sender_device: [u8; 32],
+        sender_device: SignatureKey,
     },
     /// A handshake (Commit) was applied and group membership/state changed, plus
     /// the MLS-authenticated `committer` whose Commit was applied.
@@ -124,7 +124,7 @@ pub fn frame_meta(frame: &[u8]) -> Result<FrameMeta, CryptoError> {
 /// [`ChannelGroup`] backed by the same provider.
 pub struct PendingMember {
     channel: ChannelId,
-    provider: OpenMlsRustCrypto,
+    provider: HarmonyProvider,
 }
 
 impl PendingMember {
@@ -132,7 +132,7 @@ impl PendingMember {
     pub fn new(channel: &ChannelId) -> Self {
         Self {
             channel: channel.clone(),
-            provider: OpenMlsRustCrypto::default(),
+            provider: HarmonyProvider::default(),
         }
     }
 
@@ -143,7 +143,7 @@ impl PendingMember {
     /// for a later [`Self::join_from_welcome`].
     pub fn publish_key_package(
         &self,
-        signer: &SignatureKeyPair,
+        signer: &DeviceSigner,
         credential: &DeviceCredential,
     ) -> Result<Vec<u8>, CryptoError> {
         let bundle = KeyPackage::builder()
@@ -166,7 +166,7 @@ impl PendingMember {
     #[doc(hidden)]
     pub fn spoofed_key_package(
         &self,
-        attacker: &SignatureKeyPair,
+        attacker: &DeviceSigner,
         victim: &DeviceCredential,
     ) -> Result<Vec<u8>, CryptoError> {
         let bytes = victim
@@ -174,7 +174,7 @@ impl PendingMember {
             .map_err(|e| CryptoError::InvalidCredential(e.to_string()))?;
         let cwk = openmls::prelude::CredentialWithKey {
             credential: openmls::prelude::BasicCredential::new(bytes).into(),
-            signature_key: attacker.public().into(),
+            signature_key: attacker.public().as_bytes().into(),
         };
         let bundle = KeyPackage::builder()
             .build(CIPHERSUITE, &self.provider, attacker, cwk)
@@ -224,7 +224,7 @@ impl PendingMember {
 pub struct ChannelGroup {
     channel: ChannelId,
     group: MlsGroup,
-    pub(crate) provider: OpenMlsRustCrypto,
+    pub(crate) provider: HarmonyProvider,
     /// The signal lane's per-epoch keys and rosters (`signal.rs`), in memory only.
     pub(crate) signals: SignalCache,
     /// Credential bytes -> verified device, so the per-message sender check does
@@ -247,10 +247,10 @@ impl ChannelGroup {
     /// about the same channel agrees on the same MLS group id.
     pub fn create(
         channel: &ChannelId,
-        signer: &SignatureKeyPair,
+        signer: &DeviceSigner,
         credential: &DeviceCredential,
     ) -> Result<Self, CryptoError> {
-        let provider = OpenMlsRustCrypto::default();
+        let provider = HarmonyProvider::default();
         let group = MlsGroup::new_with_group_id(
             &provider,
             signer,
@@ -262,7 +262,7 @@ impl ChannelGroup {
         Ok(Self::from_parts(channel.clone(), group, provider))
     }
 
-    fn from_parts(channel: ChannelId, group: MlsGroup, provider: OpenMlsRustCrypto) -> Self {
+    fn from_parts(channel: ChannelId, group: MlsGroup, provider: HarmonyProvider) -> Self {
         Self {
             channel,
             group,
@@ -329,13 +329,17 @@ impl ChannelGroup {
     #[doc(hidden)]
     pub fn spoofed_add_commit_for_test(
         &mut self,
-        signer: &SignatureKeyPair,
+        signer: &DeviceSigner,
         victim: &DeviceCredential,
     ) -> Result<Vec<u8>, CryptoError> {
         // A fresh attacker key signs a leaf whose credential is the VICTIM's
         // (valid) device credential: a well-formed but impersonating leaf.
-        let attacker =
-            SignatureKeyPair::new(CIPHERSUITE.signature_algorithm()).map_err(CryptoError::mls)?;
+        let seed: [u8; 32] = self
+            .provider
+            .rand()
+            .random_array()
+            .map_err(|e| CryptoError::Mls(format!("attacker seed: {e:?}")))?;
+        let attacker = DeviceSigner::from_seed(&seed);
         let kp_spoof = PendingMember::new(&self.channel).spoofed_key_package(&attacker, victim)?;
         let key_package = match MlsMessageIn::tls_deserialize_exact(&kp_spoof)
             .map_err(CryptoError::mls)?
@@ -406,7 +410,7 @@ impl ChannelGroup {
 
     /// The leaf index of a DEVICE (by its device key), as a plain `u32`, or
     /// `None` if that device has no leaf in this group.
-    pub fn leaf_index_of_device(&self, device_key: &[u8; 32]) -> Option<u32> {
+    pub fn leaf_index_of_device(&self, device_key: &SignatureKey) -> Option<u32> {
         self.devices()
             .into_iter()
             .find(|(_, d)| &d.device_key == device_key)
@@ -437,7 +441,7 @@ impl ChannelGroup {
 
     /// Whether this exact device has a leaf in this group (re-adding it would
     /// fail MLS's duplicate-signature-key check).
-    pub fn has_device(&self, device_key: &[u8; 32]) -> bool {
+    pub fn has_device(&self, device_key: &SignatureKey) -> bool {
         self.leaf_index_of_device(device_key).is_some()
     }
 
@@ -470,7 +474,7 @@ impl ChannelGroup {
     /// binding verifies, as `(device_key, credential)`. The engine merges these
     /// into its account cache, which is how a peer learns another account's
     /// rotations and newly certified devices from the roster itself.
-    pub fn device_credentials(&self) -> Vec<([u8; 32], DeviceCredential)> {
+    pub fn device_credentials(&self) -> Vec<(SignatureKey, DeviceCredential)> {
         self.group
             .members()
             .filter_map(|m| {
@@ -505,7 +509,7 @@ impl ChannelGroup {
     /// after this Commit has won and been merged.
     pub fn add_member(
         &mut self,
-        signer: &SignatureKeyPair,
+        signer: &DeviceSigner,
         key_package_bytes: &[u8],
     ) -> Result<(Vec<u8>, Vec<u8>), CryptoError> {
         let key_package = match MlsMessageIn::tls_deserialize_exact(key_package_bytes)
@@ -544,7 +548,7 @@ impl ChannelGroup {
     /// [`Self::discard_pending_commit`] if it lost. Returns the Commit bytes.
     pub fn remove_member(
         &mut self,
-        signer: &SignatureKeyPair,
+        signer: &DeviceSigner,
         identity: &IdentityId,
     ) -> Result<Vec<u8>, CryptoError> {
         let leaves: Vec<LeafNodeIndex> = self
@@ -560,8 +564,8 @@ impl ChannelGroup {
     /// Unknown keys are skipped; nothing to remove is [`CryptoError::NotAMember`].
     pub fn remove_devices(
         &mut self,
-        signer: &SignatureKeyPair,
-        device_keys: &[[u8; 32]],
+        signer: &DeviceSigner,
+        device_keys: &[SignatureKey],
     ) -> Result<Vec<u8>, CryptoError> {
         let leaves: Vec<LeafNodeIndex> = self
             .devices()
@@ -574,7 +578,7 @@ impl ChannelGroup {
 
     fn remove_leaves(
         &mut self,
-        signer: &SignatureKeyPair,
+        signer: &DeviceSigner,
         leaves: &[LeafNodeIndex],
     ) -> Result<Vec<u8>, CryptoError> {
         if leaves.is_empty() {
@@ -593,7 +597,7 @@ impl ChannelGroup {
     /// self-update is the canonical way concurrent commits collide, and the
     /// committer should only apply it once the ordering layer confirms it won the
     /// epoch (via [`Self::merge_pending`]). Returns the Commit to broadcast.
-    pub fn self_update(&mut self, signer: &SignatureKeyPair) -> Result<Vec<u8>, CryptoError> {
+    pub fn self_update(&mut self, signer: &DeviceSigner) -> Result<Vec<u8>, CryptoError> {
         let bundle = self
             .group
             .self_update(&self.provider, signer, LeafNodeParameters::default())
@@ -641,7 +645,7 @@ impl ChannelGroup {
     /// Encrypt application bytes for the whole channel. Returns an opaque frame.
     pub fn encrypt_app(
         &mut self,
-        signer: &SignatureKeyPair,
+        signer: &DeviceSigner,
         plaintext: &[u8],
     ) -> Result<Vec<u8>, CryptoError> {
         self.group
@@ -714,7 +718,7 @@ impl ChannelGroup {
             ProcessedMessageContent::ApplicationMessage(app) => Ok(Incoming::Application {
                 plaintext: app.into_bytes(),
                 sender: originator,
-                sender_device: device.device_key,
+                sender_device: device.device_key.clone(),
             }),
             ProcessedMessageContent::StagedCommitMessage(staged) => {
                 if had_pending {
@@ -783,7 +787,7 @@ impl ChannelGroup {
     /// Returns [`CryptoError::NotAMember`] if the snapshot does not contain a
     /// loadable group for `channel`; framing errors surface as [`CryptoError::Mls`].
     pub fn load_state(channel: &ChannelId, bytes: &[u8]) -> Result<Self, CryptoError> {
-        let provider = OpenMlsRustCrypto::default();
+        let provider = HarmonyProvider::default();
         let decoded = decode_kv(bytes)?;
         {
             let mut values = provider
@@ -863,7 +867,7 @@ impl ChannelGroup {
     /// honest peer REJECTING it via [`verify_staged_commit_bindings`].
     pub(crate) fn add_member_unchecked_for_test(
         &mut self,
-        signer: &SignatureKeyPair,
+        signer: &DeviceSigner,
         key_package_bytes: &[u8],
     ) -> Result<Vec<u8>, CryptoError> {
         let key_package = match MlsMessageIn::tls_deserialize_exact(key_package_bytes)

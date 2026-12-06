@@ -4,7 +4,7 @@
 use harmony_account::AccountError;
 use harmony_core_types::{
     AvatarRef, ChannelId, ContentError, DeviceId, FileRef, IdentityId, Message, MessageId,
-    PresenceState, StatusError,
+    PresenceState, SignatureKey, StatusError,
 };
 use harmony_crypto::CryptoError;
 use harmony_identity::IdentityError;
@@ -413,7 +413,7 @@ pub enum EngineEvent {
     AccountChanged {
         identity: IdentityId,
         rotated: bool,
-        revoked: Vec<[u8; 32]>,
+        revoked: Vec<SignatureKey>,
     },
     /// Two incompatible histories of `identity`'s account were seen: someone holds
     /// its recovery phrase. The lowest-hash branch was kept; surface a loud warning.
@@ -553,7 +553,7 @@ pub enum CommitIntent {
     /// Rotate our own leaf key.
     SelfUpdate,
     /// Remove these revoked device leaves (identity v2).
-    RemoveDevices { device_keys: Vec<[u8; 32]> },
+    RemoveDevices { device_keys: Vec<SignatureKey> },
 }
 
 /// Typed engine errors, wrapping the source errors of every layer it drives.

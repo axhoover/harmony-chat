@@ -4,7 +4,7 @@
 //! # Trust model (see CLAUDE.md hard-problem #2)
 //! A person is an **account** (`harmony-account`): `IdentityId` is the hash of
 //! the account's inception event, not a key. Each install is a **device** with
-//! its own Ed25519 key — its MLS leaf signature key, and the key that signs its
+//! its own hybrid Ed25519 + ML-DSA-44 key (`harmony-sig`) — its MLS leaf signature key, and the key that signs its
 //! profile records and media attestations. The account's current **root** key
 //! certifies devices and revokes them; per decision D1 every linked device holds
 //! it. Every root is derived from the **recovery seed**, shown once as a 24-word
@@ -45,18 +45,18 @@ pub use crate::keychain::{MemorySecretStore, SecretStore};
 pub use crate::phrase::RecoveryPhrase;
 pub use crate::prf::{PlatformPrfEvaluator, PrfEvaluator, PrfOutput};
 pub use crate::profile::verify_profile;
-pub use ed25519_dalek;
 pub use harmony_account;
+pub use harmony_sig;
 
 use crate::format::{FactorParams, KeystoreFile};
 use crate::secret::{Dek, Kek};
 
-use ed25519_dalek::SigningKey;
 use harmony_account::{
     AccountLog, AccountRecord, AccountState, DeviceCert, DeviceCredential, DeviceRevocation,
     DeviceStatus, MergeOutcome, RecoverySeed,
 };
-use harmony_core_types::{DeviceId, IdentityId};
+use harmony_core_types::{DeviceId, IdentityId, SignatureKey};
+use harmony_sig::SigningKey;
 use rand_core::{OsRng, RngCore};
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -65,9 +65,10 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
-// On-disk format version. Version 1 (single-key identity) is not read: the
-// project carries no backward compatibility (2026-12 refresh).
-pub(crate) const FORMAT_VERSION: u32 = 2;
+// On-disk format version. Earlier versions (1: single-key identity, 2: Ed25519
+// device keys) are not read: the project carries no backward compatibility
+// (2026-12 refresh). 3: hybrid Ed25519 + ML-DSA-44 keys (DEFERRED.md #107).
+pub(crate) const FORMAT_VERSION: u32 = 3;
 
 // Byte lengths (all keys/DEK are 256-bit; nonce is XChaCha20's 192-bit).
 pub(crate) const KEY_LEN: usize = 32;
@@ -109,7 +110,7 @@ pub struct PendingDevice {
 impl core::fmt::Debug for PendingDevice {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("PendingDevice")
-            .field("device_key", &hex(&self.public_key()))
+            .field("device", &harmony_account::device_id(&self.public_key()))
             .finish()
     }
 }
@@ -118,13 +119,13 @@ impl PendingDevice {
     /// Generate a fresh device key.
     pub fn generate() -> Self {
         PendingDevice {
-            device_key: SigningKey::generate(&mut OsRng),
+            device_key: fresh_signing_key(),
         }
     }
 
     /// The device's public key, to be certified.
-    pub fn public_key(&self) -> [u8; 32] {
-        self.device_key.verifying_key().to_bytes()
+    pub fn public_key(&self) -> SignatureKey {
+        self.device_key.public().clone()
     }
 
     /// Become a keystore for the account in `record`, which must hold a live
@@ -141,7 +142,7 @@ impl PendingDevice {
         let account = AccountState::from_record(record)?;
         let root = match root {
             Some(g) => {
-                let key = SigningKey::from_bytes(&g.seed);
+                let key = SigningKey::from_seed(&g.seed);
                 if g.seq != account.log().seq() || !root_matches(account.log(), &key) {
                     return Err(IdentityError::Account(
                         harmony_account::AccountError::NotCurrentRoot,
@@ -164,7 +165,14 @@ impl PendingDevice {
 }
 
 fn root_matches(log: &AccountLog, key: &SigningKey) -> bool {
-    log.current_root() == &harmony_account::RootKey::from_ed25519(key)
+    log.current_root() == &harmony_account::RootKey::of(key)
+}
+
+/// A new signing key from 256 bits of OS randomness.
+fn fresh_signing_key() -> SigningKey {
+    let mut seed = Zeroizing::new([0u8; KEY_LEN]);
+    OsRng.fill_bytes(seed.as_mut());
+    SigningKey::from_seed(&seed)
 }
 
 /// An unlocked keystore: holds the DEK, the device key and (normally) the
@@ -236,7 +244,7 @@ impl Keystore {
             path.as_ref(),
             username.into(),
             password,
-            SigningKey::generate(&mut OsRng),
+            fresh_signing_key(),
             Some((0, root)),
             account,
             Some(phrase),
@@ -266,7 +274,7 @@ impl Keystore {
             path.as_ref(),
             username.into(),
             password,
-            SigningKey::generate(&mut OsRng),
+            fresh_signing_key(),
             Some((seq, root)),
             account,
             Some(phrase),
@@ -282,7 +290,7 @@ impl Keystore {
         mut account: AccountState,
         new_phrase: Option<RecoveryPhrase>,
     ) -> Result<Keystore, IdentityError> {
-        let device_pubkey = device_key.verifying_key().to_bytes();
+        let device_pubkey = device_key.public().clone();
         let identity = account.identity().0;
         // A brand-new or recovered account certifies its own device; a linked
         // device arrives with its certificate already in the record.
@@ -291,7 +299,7 @@ impl Keystore {
             let cert = DeviceCert::issue(
                 account.log(),
                 root_key,
-                device_pubkey,
+                device_pubkey.clone(),
                 now_ms(),
                 default_device_label(),
             )?;
@@ -362,8 +370,8 @@ impl Keystore {
     }
 
     /// This device's public key (its MLS leaf signature key).
-    pub fn device_key(&self) -> [u8; 32] {
-        self.file.device_pubkey
+    pub fn device_key(&self) -> SignatureKey {
+        self.file.device_pubkey.clone()
     }
 
     /// This device's short id.
@@ -411,33 +419,32 @@ impl Keystore {
 
     /// Sign with the DEVICE key. Crate-private: every signing context adds its
     /// own domain prefix (profile, attestation); MLS signs via the exported seed.
-    pub(crate) fn sign_device(&self, msg: &[u8]) -> ed25519_dalek::Signature {
-        use ed25519_dalek::Signer;
-        self.device_key.sign(msg)
+    pub(crate) fn sign_device(&self, msg: &[u8]) -> Result<Vec<u8>, IdentityError> {
+        self.device_key.sign(msg).map_err(|_| IdentityError::Crypto)
     }
 
-    /// Export the DEVICE's Ed25519 signing seed so the caller can build the MLS
-    /// signer for this device's leaves (`SignatureKeyPair::from_raw`) without
+    /// Export the DEVICE's signing seed so the caller can build the MLS signer
+    /// for this device's leaves (`harmony_crypto::signer_from_device`) without
     /// this crate depending on `openmls`.
     ///
     /// SENSITIVE: returned in [`Zeroizing`]; keep it borrowed only as long as
     /// needed and never persist it. The root key is never exported this way.
     pub fn export_device_seed(&self) -> Zeroizing<[u8; KEY_LEN]> {
-        Zeroizing::new(self.device_key.to_bytes())
+        Zeroizing::new(*self.device_key.seed())
     }
 
     /// Hand the current root to a device being linked (decision D1).
     pub fn grant_root(&self) -> Option<RootGrant> {
         self.root.as_ref().map(|(seq, key)| RootGrant {
             seq: *seq,
-            seed: Zeroizing::new(key.to_bytes()),
+            seed: Zeroizing::new(*key.seed()),
         })
     }
 
     /// Certify another device of this account. Requires the root.
     pub fn certify_device(
         &mut self,
-        device_key: [u8; 32],
+        device_key: SignatureKey,
         label: &str,
     ) -> Result<DeviceCert, IdentityError> {
         let (_, root) = self.root.as_ref().ok_or(IdentityError::NoRootKey)?;
@@ -451,13 +458,14 @@ impl Keystore {
     /// revoke THIS device (sign out by deleting the keystore instead).
     pub fn revoke_device(
         &mut self,
-        device_key: [u8; 32],
+        device_key: &SignatureKey,
     ) -> Result<DeviceRevocation, IdentityError> {
-        if device_key == self.file.device_pubkey {
+        if device_key == &self.file.device_pubkey {
             return Err(IdentityError::CannotRevokeSelf);
         }
         let (_, root) = self.root.as_ref().ok_or(IdentityError::NoRootKey)?;
-        let rev = DeviceRevocation::issue(self.account.log(), root, device_key, now_ms())?;
+        let device = harmony_account::device_id(device_key);
+        let rev = DeviceRevocation::issue(self.account.log(), root, device, now_ms())?;
         self.account.apply_revocation(&rev)?;
         self.persist_account()?;
         Ok(rev)
@@ -508,7 +516,7 @@ impl Keystore {
         let cert = DeviceCert::issue(
             account.log(),
             &root,
-            self.file.device_pubkey,
+            self.file.device_pubkey.clone(),
             now_ms(),
             default_device_label(),
         )?;
@@ -691,7 +699,7 @@ fn keychain_entry(file: &KeystoreFile, id: FactorId) -> String {
     format!(
         "{}:{}:{}",
         hex(&file.identity),
-        hex(&file.device_pubkey[..8]),
+        hex(&harmony_account::device_id(&file.device_pubkey).0[..8]),
         id
     )
 }
@@ -1122,18 +1130,16 @@ mod tests {
         let ks = Keystore::create(ks_path(&dir), "alice", "pw").unwrap();
         // The exported seed rebuilds the DEVICE key, which the credential
         // certifies; the account id is NOT a key.
-        let rebuilt = SigningKey::from_bytes(&ks.export_device_seed());
-        assert_eq!(rebuilt.verifying_key().to_bytes(), ks.device_key());
-        assert_ne!(ks.device_key(), ks.identity().0);
+        let rebuilt = SigningKey::from_seed(&ks.export_device_seed());
+        assert_eq!(rebuilt.public(), &ks.device_key());
+        assert_ne!(&ks.device_key().as_bytes()[..32], &ks.identity().0[..]);
         let cred = ks.credential().unwrap();
-        let device = cred.verify(&ks.device_key()).unwrap();
+        let device = cred.verify(ks.device_key().as_bytes()).unwrap();
         assert_eq!(device.identity, ks.identity());
         assert_eq!(device.device_id, ks.device_id());
         // A signature by the rebuilt key verifies under the device key.
-        use ed25519_dalek::{Signer, Verifier};
-        let sig = rebuilt.sign(b"x");
-        let vk = ed25519_dalek::VerifyingKey::from_bytes(&ks.device_key()).unwrap();
-        assert!(vk.verify(b"x", &sig).is_ok());
+        let sig = rebuilt.sign(b"x").unwrap();
+        assert!(harmony_sig::verify(&ks.device_key(), b"x", &sig).is_ok());
     }
 
     #[test]
@@ -1268,11 +1274,11 @@ mod tests {
 
         // Either device can revoke the other (D1); neither can revoke itself.
         assert!(matches!(
-            phone.revoke_device(phone.device_key()),
+            phone.revoke_device(&phone.device_key()),
             Err(IdentityError::CannotRevokeSelf)
         ));
         let rev_record = {
-            phone.revoke_device(laptop.device_key()).unwrap();
+            phone.revoke_device(&laptop.device_key()).unwrap();
             phone.account().to_record()
         };
         laptop.merge_account(&rev_record).unwrap();

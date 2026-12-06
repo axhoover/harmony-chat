@@ -4,9 +4,10 @@
 //!
 //! ```text
 //! k_sig[E]  = MLS-Exporter("harmony signal v1", channel id, 32)          (per epoch E)
-//! frame     = u64be(E) ‖ u32be(leaf) ‖ nonce[24] ‖ XChaCha20-Poly1305_{k_sig[E]}(sig[64] ‖ body ; aad)
+//! frame     = u64be(E) ‖ u32be(leaf) ‖ nonce[24] ‖ XChaCha20-Poly1305_{k_sig[E]}(sig[2484] ‖ body ; aad)
 //! aad       = "harmony-signal-aad:v1" ‖ u64be(len(gid)) ‖ gid ‖ u64be(E) ‖ u32be(leaf)
-//! sig       = Ed25519_{leaf key}("harmony-signal-sig:v1" ‖ u64be(len(gid)) ‖ gid ‖ u64be(E) ‖ u32be(leaf) ‖ body)
+//! sig       = HybridSig_{leaf key}("harmony-signal-sig:v1" ‖ u64be(len(gid)) ‖ gid ‖ u64be(E) ‖ u32be(leaf) ‖ body)
+//!             (Ed25519 + ML-DSA-44, `harmony-sig`; the same key and scheme as the leaf's MLS signatures)
 //! ```
 //!
 //! - **Confidentiality** to the members of epoch `E` (the exporter secret). The key is
@@ -32,13 +33,13 @@ use std::collections::BTreeMap;
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
-use openmls::prelude::{OpenMlsCrypto, OpenMlsProvider, OpenMlsRand, SignatureScheme};
-use openmls_basic_credential::SignatureKeyPair;
-use openmls_traits::signatures::Signer;
+use harmony_core_types::SignatureKey;
+use openmls::prelude::{OpenMlsProvider, OpenMlsRand};
 use zeroize::Zeroizing;
 
 use crate::error::CryptoError;
 use crate::group::ChannelGroup;
+use crate::provider::DeviceSigner;
 use harmony_account::VerifiedDevice;
 
 /// The MLS exporter label for the per-epoch signal key. Distinct from the SFrame
@@ -48,7 +49,7 @@ const AAD_DOMAIN: &[u8] = b"harmony-signal-aad:v1";
 const SIG_DOMAIN: &[u8] = b"harmony-signal-sig:v1";
 const NONCE_LEN: usize = 24;
 const HEADER_LEN: usize = 8 + 4 + NONCE_LEN;
-const SIG_LEN: usize = 64;
+const SIG_LEN: usize = harmony_core_types::SIGNATURE_LEN;
 const TAG_LEN: usize = 16;
 /// The largest signal body this lane seals or opens. Signals are small state
 /// beats; the cap bounds the work an oversized frame can cost a receiver.
@@ -127,7 +128,7 @@ impl ChannelGroup {
     /// Seal `body` on the signal lane as our own leaf, under the current epoch.
     pub fn seal_signal(
         &mut self,
-        signer: &SignatureKeyPair,
+        signer: &DeviceSigner,
         body: &[u8],
     ) -> Result<Vec<u8>, CryptoError> {
         if body.len() > MAX_SIGNAL_BODY {
@@ -149,8 +150,8 @@ impl ChannelGroup {
         to_sign.extend_from_slice(&bind);
         to_sign.extend_from_slice(body);
         let sig = signer
-            .sign(&to_sign)
-            .map_err(|e| CryptoError::Mls(format!("signal signing failed: {e:?}")))?;
+            .sign_raw(&to_sign)
+            .map_err(|e| CryptoError::Mls(format!("signal signing failed: {e}")))?;
         if sig.len() != SIG_LEN {
             return Err(reject("unexpected signature length"));
         }
@@ -243,9 +244,7 @@ impl ChannelGroup {
         signed.extend_from_slice(SIG_DOMAIN);
         signed.extend_from_slice(&bind);
         signed.extend_from_slice(body);
-        self.provider
-            .crypto()
-            .verify_signature(SignatureScheme::ED25519, &signed, &device.device_key, sig)
+        harmony_sig::verify(&device.device_key, &signed, sig)
             .map_err(|_| reject("bad signal signature"))?;
 
         // Previous-epoch grace only for a device that is still a member now: our
@@ -256,7 +255,7 @@ impl ChannelGroup {
                 .current
                 .as_ref()
                 .is_some_and(|c| c.roster.values().any(|d| d.device_key == device.device_key));
-            if !still_here || device.device_key == self.own_device_key() {
+            if !still_here || Some(&device.device_key) == self.own_device_key().as_ref() {
                 return Err(reject(
                     "signal under the previous epoch from a departed device",
                 ));
@@ -272,13 +271,12 @@ impl ChannelGroup {
     }
 
     /// Our own device key (the signature key of our leaf), from the cached roster.
-    fn own_device_key(&self) -> [u8; 32] {
+    fn own_device_key(&self) -> Option<SignatureKey> {
         let own = self.own_leaf_index();
         self.signals
             .current
             .as_ref()
             .and_then(|c| c.roster.get(&own))
-            .map(|d| d.device_key)
-            .unwrap_or([0u8; 32])
+            .map(|d| d.device_key.clone())
     }
 }

@@ -507,14 +507,16 @@ mod payload_codec_tests {
     fn non_chat_kinds_round_trip() {
         let profile = ProfileRecord {
             identity: IdentityId([5u8; 32]),
-            device_key: [6u8; 32],
+            device_key: harmony_core_types::SignatureKey::from_array(
+                &[6u8; harmony_core_types::SIGNATURE_KEY_LEN],
+            ),
             version: 3,
             display_name: "alice".to_string(),
             color: "#abcdef".to_string(),
             status: "around".to_string(),
             updated_ms: 9_000,
             avatar: None,
-            signature: [0u8; 64],
+            signature: vec![0u8; harmony_core_types::SIGNATURE_LEN],
         };
         let payload = AppPayload::Profile(profile);
         let bytes = encode_payload(&payload).expect("encode");

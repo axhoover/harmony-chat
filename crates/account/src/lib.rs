@@ -5,7 +5,8 @@
 //!   rotations. `IdentityId` is the hash of the inception. Each event commits to
 //!   the NEXT root key (pre-rotation), which exists only as the recovery phrase,
 //!   so the current root alone cannot rotate the account.
-//! * A **device** has its own Ed25519 key, certified by the current root in a
+//! * A **device** has its own hybrid Ed25519 + ML-DSA-44 key (`harmony-sig`),
+//!   certified by the current root in a
 //!   [`DeviceCert`]. Its [`DeviceCredential`] (log + cert) is self-contained and
 //!   is what an MLS leaf and a media attestation carry.
 //! * A [`DeviceRevocation`] removes a device for good; a rotation retires every
@@ -32,21 +33,28 @@ pub use crate::keys::{device_id, RootKey};
 pub use crate::log::{AccountLog, ForkChoice, Inception, Rotation, RotationBody};
 pub use crate::record::{AccountRecord, AccountState, DeviceStatus, MergeOutcome};
 pub use crate::recovery::RecoverySeed;
-pub use ed25519_dalek;
+pub use harmony_sig;
 
 /// Most live devices one account may have.
 pub const MAX_LIVE_DEVICES: usize = 16;
 /// Most revocations one account record may carry (recovery clears them all).
-pub const MAX_REVOCATIONS: usize = 256;
-/// Most rotations (recoveries) one account log may carry.
-pub const MAX_ROTATIONS: usize = 64;
+/// A hybrid-signed revocation is ~2.6 KB, so this bounds the record (see
+/// [`MAX_RECORD_BYTES`]).
+pub const MAX_REVOCATIONS: usize = 32;
+/// Most rotations (recoveries) one account log may carry. Each is ~3.9 KB and
+/// rides in every device credential, so the cap is kept low; a recovery is a
+/// rare, deliberate act.
+pub const MAX_ROTATIONS: usize = 16;
 /// Device label cap, in bytes.
 pub const MAX_LABEL_BYTES: usize = 64;
-/// Encoded credential cap. Ed25519 credentials are ~300 B; the cap leaves room
-/// for ML-DSA roots (#107) and a long rotation chain.
-pub const MAX_CREDENTIAL_BYTES: usize = 64 * 1024;
-/// Encoded account record cap.
-pub const MAX_RECORD_BYTES: usize = 128 * 1024;
+/// Encoded credential cap. A credential is ~7.8 KB with no rotation (hybrid
+/// keys and signatures, DEFERRED.md #107) and ~70 KB at [`MAX_ROTATIONS`].
+pub const MAX_CREDENTIAL_BYTES: usize = 80 * 1024;
+/// Encoded account record cap: a full record ([`MAX_ROTATIONS`] rotations,
+/// [`MAX_LIVE_DEVICES`] certificates, [`MAX_REVOCATIONS`] revocations, all with
+/// maximal labels) is ~213 KB, and a record must still fit one gossip frame
+/// (256 KiB) inside its MLS envelope.
+pub const MAX_RECORD_BYTES: usize = 224 * 1024;
 
 #[cfg(test)]
 mod tests;

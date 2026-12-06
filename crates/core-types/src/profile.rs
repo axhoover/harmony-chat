@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::IdentityId;
+use crate::{IdentityId, SignatureKey};
 
 /// Allowed output encodings for a normalized avatar image. The runner re-encodes
 /// every uploaded image to one of these before serving it as a blob; upper layers
@@ -91,7 +91,7 @@ pub enum ProfileError {
     AvatarTooLarge,
     #[error("profile signature did not verify")]
     BadSignature,
-    #[error("profile device key is not a valid Ed25519 verifying key")]
+    #[error("profile device key is not a valid signature key")]
     BadVerifyingKey,
     #[error("profile was signed by a device that is not a live device of its account")]
     DeviceNotLive,
@@ -137,10 +137,10 @@ pub fn is_valid_hex_color(color: &str) -> bool {
 ///
 /// A member announces their OWN profile (the [`identity`](Self::identity) MUST equal
 /// the MLS-authenticated sender of the frame that carried it), the record is signed
-/// with that identity's long-term Ed25519 key over a canonical encoding of every
-/// field except the signature, and verification needs only the public [`IdentityId`]
-/// — so a record is verifiable out of band, not just inside the channel it arrived
-/// on. Newer records supersede older ones by [`version`](Self::version)
+/// with one of that account's DEVICE keys (hybrid Ed25519 + ML-DSA-44) over a
+/// canonical encoding of every field except the signature, and verification needs
+/// the account's verified state (which says whether that device is live), so a
+/// record is verifiable out of band, not just inside the channel it arrived on. Newer records supersede older ones by [`version`](Self::version)
 /// (author-incremented, last-writer-wins).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProfileRecord {
@@ -149,7 +149,7 @@ pub struct ProfileRecord {
     pub identity: IdentityId,
     /// The DEVICE key that signed this record. Must be a live device of
     /// `identity` in the verifier's cached account state (identity v2).
-    pub device_key: [u8; 32],
+    pub device_key: SignatureKey,
     /// Author-incremented sequence number. Last-writer-wins: a record is accepted
     /// only if its version is strictly greater than the cached one.
     pub version: u64,
@@ -165,9 +165,9 @@ pub struct ProfileRecord {
     /// Reference to the author's avatar image, if any. Carries the content hash /
     /// size / mime — NEVER the bytes (see [`AvatarRef`]). `None` means no avatar.
     pub avatar: Option<AvatarRef>,
-    /// Detached Ed25519 signature by `device_key` over [`Self::signing_bytes`].
-    #[serde(with = "sig64")]
-    pub signature: [u8; 64],
+    /// Detached hybrid Ed25519 + ML-DSA-44 signature ([`crate::SIGNATURE_LEN`] bytes)
+    /// by `device_key` over [`Self::signing_bytes`].
+    pub signature: Vec<u8>,
 }
 
 impl ProfileRecord {
@@ -177,8 +177,8 @@ impl ProfileRecord {
     /// so a record signed on one machine verifies on every other and out of band.
     ///
     /// # Cross-protocol domain separation (DEFERRED.md #25)
-    /// The SAME device Ed25519 key signs THREE things — a profile record (these
-    /// bytes), an attestation challenge, and MLS `SignContent` — so a profile
+    /// The SAME device key signs FOUR things — a profile record (these bytes), an
+    /// attestation challenge, a signal-lane beat and MLS `SignContent` — so a profile
     /// signature must never be confusable with an MLS or attestation signature made
     /// by the same key. Separation is anchored at OFFSET 0 by the fixed ASCII prefix
     /// `b"harmony-profile-record:v2"`, which makes the three signing spaces disjoint:
@@ -196,6 +196,12 @@ impl ProfileRecord {
     ///   and neither domain is a prefix of the other.
     /// - **vs account statements:** device certs / revocations are signed by ROOT
     ///   keys, never by a device key, under their own `harmony-device-*` domains.
+    /// - **vs signals:** the signal lane signs under `b"harmony-signal-sig:v1"`, also
+    ///   a distinct raw prefix at offset 0.
+    ///
+    /// All of these are the INNER message: `harmony-sig` signs every one of them
+    /// as `HYBRID_LABEL ‖ 0x00 ‖ message` with both components, so the separation
+    /// above carries over unchanged to the hybrid signature.
     ///
     /// The `profile_signing_domain_separation` test pins the load-bearing prefixes.
     pub fn signing_bytes(&self) -> Vec<u8> {
@@ -204,7 +210,7 @@ impl ProfileRecord {
         let mut out = Vec::with_capacity(64 + self.display_name.len() + self.color.len());
         out.extend_from_slice(b"harmony-profile-record:v2");
         out.extend_from_slice(&self.identity.0);
-        out.extend_from_slice(&self.device_key);
+        out.extend_from_slice(self.device_key.as_bytes());
         out.extend_from_slice(&self.version.to_le_bytes());
         push_str(&mut out, &self.display_name);
         push_str(&mut out, &self.color);
@@ -246,51 +252,4 @@ fn push_str(out: &mut Vec<u8>, s: &str) {
     let bytes = s.as_bytes();
     out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
     out.extend_from_slice(bytes);
-}
-
-/// Serde glue for the 64-byte detached signature. `serde` only derives array impls
-/// up to length 32, so a `[u8; 64]` field needs a hand-written codec. We
-/// (de)serialize it as a byte string, which postcard (our wire/disk format) encodes
-/// compactly as a length-prefixed blob and round-trips exactly; a sequence form
-/// (e.g. JSON arrays) is also accepted on the way in.
-mod sig64 {
-    use core::fmt;
-    use serde::de::{self, SeqAccess, Visitor};
-    use serde::{Deserializer, Serializer};
-
-    pub fn serialize<S: Serializer>(sig: &[u8; 64], s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_bytes(sig)
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<[u8; 64], D::Error> {
-        struct Sig64Visitor;
-
-        impl<'de> Visitor<'de> for Sig64Visitor {
-            type Value = [u8; 64];
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a 64-byte Ed25519 signature")
-            }
-
-            fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<[u8; 64], E> {
-                v.try_into().map_err(|_| E::invalid_length(v.len(), &self))
-            }
-
-            fn visit_borrowed_bytes<E: de::Error>(self, v: &'de [u8]) -> Result<[u8; 64], E> {
-                self.visit_bytes(v)
-            }
-
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<[u8; 64], A::Error> {
-                let mut bytes = [0u8; 64];
-                for (i, slot) in bytes.iter_mut().enumerate() {
-                    *slot = seq
-                        .next_element()?
-                        .ok_or_else(|| de::Error::invalid_length(i, &self))?;
-                }
-                Ok(bytes)
-            }
-        }
-
-        d.deserialize_bytes(Sig64Visitor)
-    }
 }

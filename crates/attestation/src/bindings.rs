@@ -10,7 +10,7 @@
 
 use std::collections::BTreeMap;
 
-use harmony_core_types::IdentityId;
+use harmony_core_types::{IdentityId, SignatureKey};
 
 use crate::error::AttestError;
 use crate::message::ENDPOINT_ID_LEN;
@@ -19,14 +19,14 @@ use crate::message::ENDPOINT_ID_LEN;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AttestedPeer {
     pub identity: IdentityId,
-    pub device_key: [u8; 32],
+    pub device_key: SignatureKey,
 }
 
 /// A deterministic (BTree-backed) bijection between endpoints and devices.
 #[derive(Clone, Debug, Default)]
 pub struct VerifiedBindings {
     by_endpoint: BTreeMap<[u8; ENDPOINT_ID_LEN], AttestedPeer>,
-    by_device: BTreeMap<[u8; 32], [u8; ENDPOINT_ID_LEN]>,
+    by_device: BTreeMap<SignatureKey, [u8; ENDPOINT_ID_LEN]>,
 }
 
 impl VerifiedBindings {
@@ -52,7 +52,7 @@ impl VerifiedBindings {
                 self.by_endpoint.remove(&old_endpoint);
             }
         }
-        self.by_device.insert(peer.device_key, endpoint_id);
+        self.by_device.insert(peer.device_key.clone(), endpoint_id);
         self.by_endpoint.insert(endpoint_id, peer);
         Ok(())
     }
@@ -70,7 +70,7 @@ impl VerifiedBindings {
     }
 
     /// The endpoint a device is currently bound to.
-    pub fn endpoint_for_device(&self, device_key: &[u8; 32]) -> Option<[u8; ENDPOINT_ID_LEN]> {
+    pub fn endpoint_for_device(&self, device_key: &SignatureKey) -> Option<[u8; ENDPOINT_ID_LEN]> {
         self.by_device.get(device_key).copied()
     }
 

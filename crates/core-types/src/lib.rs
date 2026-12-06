@@ -12,12 +12,14 @@ mod file;
 mod identity;
 mod message;
 mod profile;
+mod sigkey;
 
 pub use channel::*;
 pub use file::*;
 pub use identity::*;
 pub use message::*;
 pub use profile::*;
+pub use sigkey::*;
 
 /// Format the first 4 bytes of a hash/id as hex + an ellipsis, for `Debug`.
 pub(crate) fn hex_short(bytes: &[u8]) -> String {

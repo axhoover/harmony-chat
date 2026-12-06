@@ -6,22 +6,18 @@ use std::collections::HashMap;
 use harmony_account::{AccountError, DeviceCredential, VerifiedDevice};
 use openmls::prelude::tls_codec::Deserialize as _;
 use openmls::prelude::{
-    BasicCredential, Credential, CredentialWithKey, MlsMessageBodyIn, MlsMessageIn, SignatureScheme,
+    BasicCredential, Credential, CredentialWithKey, MlsMessageBodyIn, MlsMessageIn,
 };
-use openmls_basic_credential::SignatureKeyPair;
 
 use crate::error::CryptoError;
+use crate::provider::DeviceSigner;
 
-/// Build the MLS signer for this crate's ciphersuite from a DEVICE's Ed25519
-/// key exported by `harmony-identity` (`Keystore::export_device_seed`).
-///
-/// `device_key` is the matching public key: the leaf signature key that the
-/// device's credential certifies. The signature scheme is pinned to the crate's
-/// `CIPHERSUITE` Ed25519 so the signer can never disagree with the group.
-pub fn signer_from_device(seed: &[u8; 32], device_key: &[u8; 32]) -> SignatureKeyPair {
-    // ED25519 is the signature scheme of CIPHERSUITE
-    // (MLS_128_MLKEM768X25519_AES256GCM_SHA384_Ed25519); they must stay in lock-step.
-    SignatureKeyPair::from_raw(SignatureScheme::ED25519, seed.to_vec(), device_key.to_vec())
+/// Build the MLS signer for a DEVICE from its 32-byte signing seed, exported by
+/// `harmony-identity` (`Keystore::export_device_seed`). The signer's public key
+/// is the leaf signature key the device's credential certifies; the signature
+/// scheme is pinned to the crate's `CIPHERSUITE` (hybrid, see [`DeviceSigner`]).
+pub fn signer_from_device(seed: &[u8; 32]) -> DeviceSigner {
+    DeviceSigner::from_seed(seed)
 }
 
 /// Read the DEVICE a published KeyPackage was built for, checking its
@@ -80,10 +76,10 @@ pub(crate) fn verify_leaf_binding(
 /// Build the `CredentialWithKey` for this device's leaves: the credential bytes
 /// are its encoded `DeviceCredential`, the signature key its device key.
 pub(crate) fn credential_with_key(
-    signer: &SignatureKeyPair,
+    signer: &DeviceSigner,
     credential: &DeviceCredential,
 ) -> Result<CredentialWithKey, CryptoError> {
-    if credential.cert.body.device_key.as_slice() != signer.public() {
+    if &credential.cert.body.device_key != signer.public() {
         return Err(CryptoError::LeafIdentityMismatch);
     }
     let bytes = credential
@@ -91,7 +87,7 @@ pub(crate) fn credential_with_key(
         .map_err(|e| CryptoError::InvalidCredential(e.to_string()))?;
     Ok(CredentialWithKey {
         credential: BasicCredential::new(bytes).into(),
-        signature_key: signer.public().into(),
+        signature_key: signer.public().as_bytes().into(),
     })
 }
 
