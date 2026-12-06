@@ -648,7 +648,7 @@ pub(super) enum LiveAction {
     App {
         plaintext: Vec<u8>,
         sender: IdentityId,
-        sender_device: [u8; 32],
+        sender_device: SignatureKey,
     },
     Applied {
         committer: IdentityId,

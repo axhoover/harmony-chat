@@ -23,11 +23,12 @@ struct ProfileAnswer {
     account: Vec<u8>,
 }
 
-/// Largest account record we broadcast inline. A record rides one gossip frame,
-/// so it shares the inline-content budget; an account with enough devices and
-/// revocations to exceed it is not announced (DEFERRED.md #99 notes the blob-rail
-/// follow-up). Sixteen devices with short labels fit comfortably.
-const MAX_ACCOUNT_ANNOUNCE_BYTES: usize = MAX_MESSAGE_CONTENT_BYTES;
+/// Largest account record we broadcast inline: any record the account crate
+/// accepts. A record rides one gossip frame; with hybrid keys a one-device record
+/// is already ~7.8 KB (far over the 3 KiB chat-content cap), and the largest
+/// legal one (~213 KB) still fits the 256 KiB gossip cap with its MLS envelope
+/// (DEFERRED.md #107 / #110).
+const MAX_ACCOUNT_ANNOUNCE_BYTES: usize = harmony_account::MAX_RECORD_BYTES;
 
 impl<S: EngineStore> Engine<S> {
     /// The cached state of another account, or `None` if we have not met it.
@@ -44,7 +45,7 @@ impl<S: EngineStore> Engine<S> {
     /// under the account's current root and not revoked. An account we hold no
     /// state for counts as valid, because MLS only seats a leaf whose credential
     /// verified on its own and we have learned of no revocation.
-    pub fn device_is_valid(&self, identity: &IdentityId, device_key: &[u8; 32]) -> bool {
+    pub fn device_is_valid(&self, identity: &IdentityId, device_key: &SignatureKey) -> bool {
         match self.account_of(identity) {
             Some(state) => state.status(device_key) == DeviceStatus::Valid,
             None => true,
@@ -55,7 +56,7 @@ impl<S: EngineStore> Engine<S> {
     /// updated record on every channel. Requires this device to hold the root.
     pub fn certify_device(
         &mut self,
-        device_key: [u8; 32],
+        device_key: SignatureKey,
         label: &str,
         now_ms: u64,
     ) -> Result<EngineStep, EngineError> {
@@ -68,10 +69,10 @@ impl<S: EngineStore> Engine<S> {
     /// designated member removes its leaves (see [`Self::remove_revoked_leaves`]).
     pub fn revoke_device(
         &mut self,
-        device_key: [u8; 32],
+        device_key: SignatureKey,
         now_ms: u64,
     ) -> Result<EngineStep, EngineError> {
-        self.keystore.revoke_device(device_key)?;
+        self.keystore.revoke_device(&device_key)?;
         let mut step = self.announce_own_account(now_ms)?;
         step.events.push(EngineEvent::AccountChanged {
             identity: self.me.clone(),
@@ -177,11 +178,11 @@ impl<S: EngineStore> Engine<S> {
                 continue;
             }
             let outcome = match self.accounts.get_mut(&identity) {
-                Some(state) => match state.admit(&credential, &device_key) {
+                Some(state) => match state.admit(&credential, device_key.as_bytes()) {
                     Ok((_, out)) => Some((out, false)),
                     Err(_) => None,
                 },
-                None => match AccountState::admit_new(&credential, &device_key) {
+                None => match AccountState::admit_new(&credential, device_key.as_bytes()) {
                     Ok((state, _)) => {
                         self.accounts.insert(identity.clone(), state);
                         Some((MergeOutcome::default(), true))
@@ -411,11 +412,11 @@ impl<S: EngineStore> Engine<S> {
             .filter(|(_, d)| Some(&d.identity) == first)
             .min_by_key(|(leaf, _)| *leaf)
             .or_else(|| valid.iter().min_by_key(|(leaf, _)| *leaf))
-            .map(|(_, d)| d.device_key);
-        if designee != Some(self.device_key) {
+            .map(|(_, d)| &d.device_key);
+        if designee != Some(&self.device_key) {
             return Ok(());
         }
-        let keys: Vec<[u8; 32]> = invalid.iter().map(|(_, d)| d.device_key).collect();
+        let keys: Vec<SignatureKey> = invalid.iter().map(|(_, d)| d.device_key.clone()).collect();
         let commit = {
             let active = match self.channels.get_mut(channel) {
                 Some(ChannelEntry::Active(a)) => a,

@@ -50,7 +50,9 @@ const SCHEMA_VERSION_KEY: &str = "schema_version";
 /// stored layout (a table's key or value encoding, `postcard(Message)` included,
 /// so any change to `Message` or `Content`). There are no migrations: a database
 /// with another version is refused with [`StoreError::SchemaMismatch`].
-pub const SCHEMA_VERSION: u64 = 2;
+/// History: 2 the `Post` kind + the `MESSAGE_IDS`/`TARGETS` indexes; 3 hybrid
+/// Ed25519 + ML-DSA-44 keys in the stored MLS state, account records and profiles.
+pub const SCHEMA_VERSION: u64 = 3;
 /// Per-channel relay catch-up cursor sets (trust-model F1). Key is the channel
 /// name; value is the cursors in saved order, each a fixed
 /// [`RELAY_MARK_RECORD_LEN`]-byte record (see [`encode_relay_marks`]). The table

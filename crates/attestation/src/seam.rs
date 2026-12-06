@@ -4,9 +4,10 @@
 //! challenge source in the transport/runner shell), and `#[cfg(test)]` fakes here
 //! keep the protocol tests deterministic and offline.
 
-use harmony_core_types::IdentityId;
+use harmony_core_types::{IdentityId, SignatureKey};
 
 use crate::artifact::Attestation;
+use crate::error::AttestError;
 use crate::message::{CHALLENGE_LEN, ENDPOINT_ID_LEN};
 
 /// Something that can produce an attestation binding `endpoint_id` to its
@@ -27,13 +28,13 @@ pub trait AttestationSigner {
         &self,
         endpoint_id: [u8; ENDPOINT_ID_LEN],
         challenge: [u8; CHALLENGE_LEN],
-    ) -> Attestation;
+    ) -> Result<Attestation, AttestError>;
 
     /// The account this signer attests for.
     fn identity(&self) -> IdentityId;
 
     /// The device public key this signer signs with.
-    fn device_key(&self) -> [u8; 32];
+    fn device_key(&self) -> SignatureKey;
 }
 
 /// A source of fresh, unpredictable per-attestation challenges. The verifier picks

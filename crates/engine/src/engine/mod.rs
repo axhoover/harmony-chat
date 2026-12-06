@@ -7,12 +7,12 @@ use harmony_account::{AccountRecord, AccountState, DeviceStatus, MergeOutcome};
 use harmony_core_types::{
     validate_status_custom, AccountAnnounce, AppPayload, AvatarRef, CallEvent, ChannelId, Content,
     DeviceId, EmojiChange, FileRef, IdentityId, MemberState, Message, MessageId, Post,
-    PresenceState, ProfileRecord, Reaction, SendTime, Signal, TypingBeat,
+    PresenceState, ProfileRecord, Reaction, SendTime, Signal, SignatureKey, TypingBeat,
     MAX_MESSAGE_CONTENT_BYTES,
 };
 use harmony_crypto::{
     device_in_key_package, frame_meta, signer_from_device, ChannelGroup, CryptoError,
-    DeviceCredential, Incoming, PendingMember, SignatureKeyPair, VerifiedDevice,
+    DeviceCredential, DeviceSigner, Incoming, PendingMember, VerifiedDevice,
 };
 use harmony_identity::{verify_profile, Keystore};
 // The MLS-exporter -> SFrame `base_key` bridge (`harmony-media-keys`) + the real
@@ -133,8 +133,10 @@ const RECENT_MESSAGE_MS: u64 = 5 * 60_000;
 /// application ratchet onto the signal lane (`TAG_SIGNAL`). 12 replaced the text, file,
 /// mention and reply content kinds with one `Post` and renumbered the registry. 13
 /// merged the presence, version, status and screen-share beats into one `MemberState`
-/// signal (kind 5; kinds 0 to 3 retired).
-pub const PROTOCOL_VERSION: u32 = 13;
+/// signal (kind 5; kinds 0 to 3 retired). 14 made every signature hybrid Ed25519 +
+/// ML-DSA-44 (`harmony-sig`): MLS leaves, signals, account logs, device certs,
+/// revocations, profiles and attestation (DEFERRED.md #107).
+pub const PROTOCOL_VERSION: u32 = 14;
 
 /// Bounded trust on a peer's ADVERTISED protocol version (mirrors
 /// [`EPOCH_BEHIND_LOOKAHEAD`]). A beat's `protocol` is self-asserted by the (authenticated)
@@ -484,9 +486,9 @@ pub struct Engine<S> {
     /// This device (identity v2): its id, public key, and the self-contained
     /// credential (account log + root-signed cert) carried in our MLS leaves.
     device: DeviceId,
-    device_key: [u8; 32],
+    device_key: SignatureKey,
     credential: DeviceCredential,
-    signer: SignatureKeyPair,
+    signer: DeviceSigner,
     /// Other accounts' verified state (log, live devices, revocations), learned
     /// from roster credentials and [`AppPayload::Account`] records and persisted
     /// via [`AccountStore`]. The receive path drops frames from any device this
@@ -608,7 +610,7 @@ impl<S: EngineStore> Engine<S> {
         // export, consumed immediately to build the MLS signer, then dropped.
         let signer = {
             let seed = keystore.export_device_seed();
-            signer_from_device(&seed, &device_key)
+            signer_from_device(&seed)
         };
         // Warm the account cache from disk. An undecodable or unverifiable row
         // is skipped (the roster and fresh announces will re-teach it).
@@ -797,7 +799,7 @@ impl<S: EngineStore> Engine<S> {
 
     /// Whether this exact device has a leaf in `channel` (re-adding it would fail
     /// MLS's duplicate-signature-key check).
-    pub fn has_device(&self, channel: &ChannelId, device_key: &[u8; 32]) -> bool {
+    pub fn has_device(&self, channel: &ChannelId, device_key: &SignatureKey) -> bool {
         matches!(self.channels.get(channel), Some(ChannelEntry::Active(a)) if a.group.has_device(device_key))
     }
 
@@ -807,8 +809,8 @@ impl<S: EngineStore> Engine<S> {
     }
 
     /// This device's public signing key.
-    pub fn device_key(&self) -> [u8; 32] {
-        self.device_key
+    pub fn device_key(&self) -> SignatureKey {
+        self.device_key.clone()
     }
 
     /// The OTHER devices seated in `channel` (every leaf but ours), as

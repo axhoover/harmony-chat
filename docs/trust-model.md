@@ -21,7 +21,7 @@ to here are traced in [protocol-flows.md](protocol-flows.md) and the keys in
 | G6 | Members who were offline receive what they missed, in an order they can decrypt. | Store-and-forward catch-up. |
 | G7 | The device key and account root are useless to someone who copies the device's files without the password (or the OS-keychain secret, if "stay signed in" is on). | Envelope-encrypted keystore. |
 | G9 | Losing a device does not lose the account, and a stolen device can be cut off. | Device revocation by any other device; recovery phrase rotation ([identity.md](identity.md) §3). |
-| G8 | Profiles (name, colour, avatar reference) are written only by their owner. | Ed25519 signature over the record; record identity must equal MLS sender. |
+| G8 | Profiles (name, colour, avatar reference) are written only by their owner. | Hybrid Ed25519 + ML-DSA-44 signature over the record; record identity must equal MLS sender. |
 
 Explicit non-goals today: hiding *who* talks to whom (metadata privacy), resisting a peer
 that withholds or reorders traffic (DEFERRED #4), protecting data on an unlocked or
@@ -30,10 +30,11 @@ compromised device, and protecting message history at rest.
 ## 2. Assumptions
 
 - A1. The user's operating system and the app binary are not compromised.
-- A2. OpenMLS, iroh, rustls/ring, RustCrypto (including `ml-kem` and `x-wing`), and `ed25519-dalek` are correct.
+- A2. OpenMLS, iroh, rustls/ring, RustCrypto (including `ml-kem`, `x-wing` and `ml-dsa`), and `ed25519-dalek` are correct.
 - A2a. For confidentiality against a future quantum adversary: ML-KEM-768 *or* X25519 holds
-  (both MLS and transport key agreement are hybrids). Authentication assumes Ed25519 holds,
-  i.e. no quantum computer at attack time ([post-quantum.md](post-quantum.md), DEFERRED #107).
+  (both MLS and transport key agreement are hybrids). Authentication assumes Ed25519 *or*
+  ML-DSA-44 holds (every signature is a hybrid), except iroh endpoint authentication, which
+  is Ed25519 only and names an endpoint, not a person ([post-quantum.md](post-quantum.md), DEFERRED #107).
 - A3. Users obtain invite links over a channel they trust, and the inviter they reach is the
   person they meant to reach. Nothing in the app checks this (section 6, F2).
 - A4. Channel names are not secret, and should be assumed to be guessable.

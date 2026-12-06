@@ -247,22 +247,29 @@ fn drives_real_sframe_protector_for_two_senders_with_binding() {
 
 #[test]
 fn real_openmls_exporter_drives_the_protector() {
+    use harmony_account::harmony_sig::SigningKey;
     use harmony_core_types::ChannelId;
-    use harmony_crypto::{ChannelGroup, PendingMember, SignatureKeyPair};
-    use openmls::prelude::SignatureScheme;
+    use harmony_crypto::{signer_from_device, ChannelGroup, DeviceSigner, PendingMember};
+    use rand_core::RngCore;
 
     use crate::MlsEpochExporter;
 
-    fn signer() -> SignatureKeyPair {
-        SignatureKeyPair::new(SignatureScheme::ED25519).expect("generate ed25519 signer")
+    fn random_seed() -> [u8; 32] {
+        let mut seed = [0u8; 32];
+        rand_core::OsRng.fill_bytes(&mut seed);
+        seed
+    }
+
+    fn signer() -> DeviceSigner {
+        signer_from_device(&random_seed())
     }
 
     // Each member is the one device of its own account: the leaf carries a
     // device credential certifying the signer's key.
-    fn device_of(signer: &SignatureKeyPair) -> harmony_account::DeviceCredential {
-        let root = ed25519_dalek::SigningKey::generate(&mut rand_core::OsRng);
+    fn device_of(signer: &DeviceSigner) -> harmony_account::DeviceCredential {
+        let root = SigningKey::from_seed(&random_seed());
         let log = harmony_account::AccountLog::create(&root, [0u8; 32]).expect("account");
-        let key: [u8; 32] = signer.public().try_into().expect("32-byte key");
+        let key = signer.public().clone();
         let cert = harmony_account::DeviceCert::issue(&log, &root, key, 0, "test").expect("cert");
         harmony_account::DeviceCredential { log, cert }
     }

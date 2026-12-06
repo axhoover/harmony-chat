@@ -414,20 +414,28 @@ fn cursors_survive_a_store_restart() {
 // assert the catching-up peer decrypts the E1 app message -- proving order
 // correctness end-to-end, not just by sequence number.
 
-use harmony_crypto::{ChannelGroup, Incoming, PendingMember};
-use openmls::prelude::SignatureScheme;
-use openmls_basic_credential::SignatureKeyPair;
+use harmony_account::harmony_sig::SigningKey;
+use harmony_crypto::{signer_from_device, ChannelGroup, DeviceSigner, Incoming, PendingMember};
 
-fn ed25519() -> SignatureKeyPair {
-    SignatureKeyPair::new(SignatureScheme::ED25519).expect("generate ed25519 signer")
+/// 32 fresh random bytes (a signing-key seed).
+fn random_seed() -> [u8; 32] {
+    use rand_core::RngCore;
+    let mut seed = [0u8; 32];
+    rand_core::OsRng.fill_bytes(&mut seed);
+    seed
+}
+
+/// A fresh device signer.
+fn new_signer() -> DeviceSigner {
+    signer_from_device(&random_seed())
 }
 
 /// Certify `signer` as the one device of a fresh account and return the
 /// account id with the device credential its MLS leaf carries.
-fn device_of(signer: &SignatureKeyPair) -> (IdentityId, harmony_account::DeviceCredential) {
-    let root = ed25519_dalek::SigningKey::generate(&mut rand_core::OsRng);
+fn device_of(signer: &DeviceSigner) -> (IdentityId, harmony_account::DeviceCredential) {
+    let root = SigningKey::from_seed(&random_seed());
     let log = harmony_account::AccountLog::create(&root, [0u8; 32]).expect("account");
-    let key: [u8; 32] = signer.public().try_into().expect("32-byte key");
+    let key = signer.public().clone();
     let cert = harmony_account::DeviceCert::issue(&log, &root, key, 0, "test").expect("cert");
     (
         log.identity(),
@@ -438,10 +446,10 @@ fn device_of(signer: &SignatureKeyPair) -> (IdentityId, harmony_account::DeviceC
 /// A two-member group: A creates the channel and adds B, merging the add; B joins
 /// from the Welcome. Both end in lock-step at the same base epoch. Returns
 /// `(group_a, group_b, a_signer, a_identity)`.
-fn two_member_group() -> (ChannelGroup, ChannelGroup, SignatureKeyPair, IdentityId) {
+fn two_member_group() -> (ChannelGroup, ChannelGroup, DeviceSigner, IdentityId) {
     let ch = channel();
-    let a_signer = ed25519();
-    let b_signer = ed25519();
+    let a_signer = new_signer();
+    let b_signer = new_signer();
     let (a_id, a_cred) = device_of(&a_signer);
     let (_b_id, b_cred) = device_of(&b_signer);
 

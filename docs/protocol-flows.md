@@ -344,9 +344,9 @@ MLS application ratchet. Its frame, sealed by `crates/crypto/src/signal.rs`:
 
 ```
 k_sig[E] = MLS-Exporter("harmony signal v1", group_id, 32)
-frame    = u64be(E) ‖ u32be(leaf) ‖ nonce[24] ‖ XChaCha20-Poly1305_{k_sig[E]}(sig[64] ‖ body ; aad)
+frame    = u64be(E) ‖ u32be(leaf) ‖ nonce[24] ‖ XChaCha20-Poly1305_{k_sig[E]}(sig[2484] ‖ body ; aad)
 aad      = "harmony-signal-aad:v1" ‖ u64be(len gid) ‖ gid ‖ u64be(E) ‖ u32be(leaf)
-sig      = Ed25519_leaf("harmony-signal-sig:v1" ‖ u64be(len gid) ‖ gid ‖ u64be(E) ‖ u32be(leaf) ‖ body)
+sig      = Sig_leaf("harmony-signal-sig:v1" ‖ u64be(len gid) ‖ gid ‖ u64be(E) ‖ u32be(leaf) ‖ body)
 body     = 0x01 ‖ postcard(AppEnvelope { kind, body })   kinds: 0 Presence, 1 Version, 2 Status,
                                                           3 ScreenShare, 4 Typing
 ```

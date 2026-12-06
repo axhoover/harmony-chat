@@ -938,7 +938,7 @@ ephemeral skippable `KIND_TYPING` beat. See CLAUDE.md for the invariants. Limits
      grows only on epochs where we actually sent media, and can be pruned the same way later.
 
 103. **DONE (byte-bounded catch-up).** `Relay::handle_request` was frame-capped (8192) but not
-     byte-bounded, so a window past the carrier's size (≈4 KiB gossip, 1 MiB direct) could never
+     byte-bounded, so a window past the carrier's size (≈4 KiB gossip, 1 MiB direct at the time) could never
      be delivered and a far-behind peer stalled. Now every served batch is sized to its carrier with
      exact postcard accounting (`EngineConfig::catch_up_gossip_budget` = 3 968 B, under the measured
      4 057 B iroh-gossip payload limit; `catch_up_direct_budget` = 512 KiB), the oldest window first,
@@ -991,23 +991,29 @@ ephemeral skippable `KIND_TYPING` beat. See CLAUDE.md for the invariants. Limits
 
 ## Post-quantum cryptography (see docs/post-quantum.md)
 
-107. **Post-quantum SIGNATURES (ML-DSA) are deferred; only key exchange is PQ.** Channels use the hybrid
-     X-Wing MLS suite `MLS_128_MLKEM768X25519_AES256GCM_SHA384_Ed25519` and every iroh connection the
-     hybrid X25519MLKEM768 TLS group, so today's traffic resists harvest-now-decrypt-later. Signatures
-     (MLS leaf/message signatures, `IdentityId`, signed profiles, media attestation, iroh `EndpointId`)
-     are still Ed25519: a forgery needs a quantum computer at attack time, so this is a
-     migrate-before-a-CRQC item, not a today-exposure. Moving needs: `IdentityId` becomes a hash of an
-     ML-DSA public key (1 312-2 592 B), `verify_leaf_binding` compares `H(signature_key)`, an ML-DSA
-     MLS suite (OpenMLS has `..._MLDSA44` with the X-Wing KEM), ~2.4 KB more per chat message
-     (ML-DSA-44 signature vs 64 B), and iroh endpoint auth stays Ed25519 until upstream offers more.
-     OpenMLS has no hybrid Ed25519+ML-DSA signature. Also open: the MLS suite code point (`0x004E`) is
-     OpenMLS's provisional value for draft-ietf-mls-pq-ciphersuites TBD2 and will change on IANA
-     assignment (a coordinated wire break).
-108. **Large channels: PQ commits outgrow the gossip cap at ~200 members.** X-Wing keys (1 216 B) and
-     ciphertexts (1 120 B) make an add commit ~5.5 KB at 2 members, ~26 KB at 16 and ~85 KB at 64
-     (Welcomes slightly larger; they ride the 1 MiB direct channel). `GOSSIP_MAX_MESSAGE_BYTES` is 256 KiB,
-     so add commits stay deliverable up to roughly 200 members; beyond that a commit's broadcast fails.
-     Options when needed: commit by reference on the blob rail (broadcast a hash, fetch the bytes),
+107. **RESOLVED (protocol 14): signatures are hybrid Ed25519 + ML-DSA-44; iroh endpoint keys are not.**
+     Every harmony signature (MLS leaves and messages, the signal lane, account logs, device certs,
+     revocations, profiles, media attestation) is `harmony-sig`'s hybrid: Ed25519 ‖ ML-DSA-44 over a
+     labelled message, both must verify (docs/post-quantum.md §3). MLS runs the draft suite
+     `MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44` with harmony's provider giving the
+     ML-DSA-44 code point the hybrid meaning. What remains:
+     - **iroh endpoint authentication is still Ed25519** (TLS raw public keys; iroh offers nothing else).
+       The media attestation binds an endpoint to a device with a hybrid signature, so a forged
+       endpoint key impersonates a network address, not a person. Needs upstream.
+     - **Code points are local / provisional.** `0x0052` is OpenMLS's provisional value for the draft
+       suite, and the hybrid reading of its signature code point is harmony's own; an IANA assignment
+       (or a standard hybrid MLS signature) means a coordinated wire break.
+     - **ML-DSA-44 (category 2), not -65/-87,** to keep the per-message cost at ~2.4 KB. Moving is a
+       local change in `harmony-sig` and the `core-types` size constants.
+     - **Implementation assurance:** RustCrypto's `ml-dsa` 0.1 is pure Rust and not formally verified
+       or audited.
+108. **Large channels: PQ commits and Welcomes outgrow their carriers.** With X-Wing keys and hybrid
+     signature leaves (~13 KB per leaf in the ratchet tree), an add commit is ~33 KB at 2 members,
+     ~54 KB at 16 and ~113 KB at 64; a Welcome ~31 KB / ~215 KB / ~834 KB. `GOSSIP_MAX_MESSAGE_BYTES`
+     is 256 KiB, so add commits stay deliverable up to roughly 170 members, and `MAX_DIRECT_BYTES` is
+     4 MiB, so Welcomes reach about 300. The persisted group state is ~3 MB at 64 members and is
+     rewritten once per dirty batch, which per-key MLS storage (B2) addresses. Options for larger
+     channels: commit and Welcome by reference on the blob rail (broadcast a hash, fetch the bytes),
      path-less add commits (`add_members_without_update`, smaller but less PCS), or a larger cap.
 
 ## Identity v2 residuals (see docs/identity.md §12)
@@ -1018,10 +1024,12 @@ ephemeral skippable `KIND_TYPING` beat. See CLAUDE.md for the invariants. Limits
      engine checks validity against the cached account record, not the leaf; but the leaf itself
      stays stale until an MLS Update swaps the credential, which is not built. (Every OTHER device is
      retired by a rotation by design and must be linked again.)
-110. **Account records ride inline, capped at `MAX_MESSAGE_CONTENT_BYTES` (3 KiB).** A record with
-     many devices or revocations is not announced (`MAX_ACCOUNT_ANNOUNCE_BYTES`). The gossip cap is
-     now 256 KiB (#108), so the cap could simply be raised, or the record could ride the blob rail
-     like a long message.
+110. **Account records ride inline, bounded by tight log limits.** Hybrid keys made a one-device
+     record ~7.8 KB, so the announce cap is now `harmony_account::MAX_RECORD_BYTES` (224 KiB, under
+     the 256 KiB gossip cap) and the record limits were cut to fit it: `MAX_ROTATIONS` 16 (was 64),
+     `MAX_REVOCATIONS` 32 (was 256), `MAX_CREDENTIAL_BYTES` 80 KiB. An account that rotates more
+     than 16 times or revokes more than 32 devices is refused. Moving records to the blob rail (like
+     a long message) would lift these limits.
 111. **Revoked leaves wait for the designated member.** Frames from a revoked device are dropped at
      once by every peer that holds the record, but its leaves are removed only when the designated
      member (the lowest-leaf valid device of the affected account, else the lowest overall) next

@@ -25,14 +25,14 @@ to the account only through the media attestation handshake.
 
 ```mermaid
 flowchart TD
-    E["recovery seed E (24 words)<br/>never stored"] -->|"BLAKE3-derive_key(…recovery root key v1, E ‖ k)"| RK["root key R_k<br/>Ed25519"]
+    E["recovery seed E (24 words)<br/>never stored"] -->|"BLAKE3-derive_key(…recovery root key seed v2, E ‖ k)"| RK["root key R_k<br/>Ed25519 + ML-DSA-44"]
     RK -->|"signs inception / rotation k<br/>(commits to H(R_k+1))"| LOG["account log<br/>IdentityId = H(inception)"]
     RK -->|"signs DeviceCert / DeviceRevocation"| CERT["device certificates"]
     PW["password"] -->|"Argon2id"| KEKpw["KEK_pw"]
     KC["OS keychain secret<br/>(stay signed in)"] --> KEKkc["KEK_kc"]
     KEKpw -->|"XChaCha20-Poly1305 wrap"| DEK["DEK"]
     KEKkc -->|"XChaCha20-Poly1305 wrap"| DEK
-    DEK -->|"seal"| DK["device key d<br/>Ed25519"]
+    DEK -->|"seal"| DK["device key d<br/>Ed25519 + ML-DSA-44"]
     DEK -->|"seal (decision D1)"| RK
     CERT -->|"certifies"| DK
     DK -->|"MLS leaf signature key"| MLS["KeyPackages, commits, messages"]
@@ -46,13 +46,13 @@ The passkey factor (`KEK_pk`) is still a stub (DEFERRED #10).
 | Key | Type | Created | Stored | Protected by | Used for | Rotated |
 |---|---|---|---|---|---|---|
 | Recovery seed `E` | 256-bit random | `Keystore::create` | shown once as 24 BIP-39 words; never on disk | the user | deriving every root `R_k` | never |
-| Root `R_k` | Ed25519 | derived from `E` | `keystore.json` of every linked device, sealed under DEK | DEK, then KEK | account log events, device certs, revocations | on recovery (`k+1`) |
-| Device key `d` | Ed25519 | `Keystore::create` / `PendingDevice::generate`, `OsRng` | `keystore.json`, sealed under DEK | DEK, then KEK | MLS signing, profile signing, media attestation | by linking a new device and revoking this one |
+| Root `R_k` | hybrid Ed25519 + ML-DSA-44 (`harmony-sig`) | derived from `E` | `keystore.json` of every linked device, sealed under DEK | DEK, then KEK | account log events, device certs, revocations | on recovery (`k+1`) |
+| Device key `d` | hybrid Ed25519 + ML-DSA-44 (`harmony-sig`), stored as its 32-byte seed | `Keystore::create` / `PendingDevice::generate`, `OsRng` | `keystore.json`, sealed under DEK | DEK, then KEK | MLS signing, profile signing, media attestation | by linking a new device and revoking this one |
 | DEK | 256-bit random | keystore creation | `keystore.json`, one wrapped copy per factor | each factor's KEK | sealing `d` and `R_k` | never; stable across password changes |
 | `KEK_pw` | 256-bit, Argon2id | derived at unlock | not stored (salt and parameters stored) | the password | wrapping the DEK | on password change |
 | `KEK_kc` | 256-bit random | "stay signed in" | OS secret store (`keyring`) | the OS login | wrapping the DEK | each time it is turned on |
 | Link secret | 256-bit random | per link code | memory; shown in the code | the people who see the code | link MACs + confirmation number | single use, 5 minutes |
-| `sk_ep` | Ed25519 | `endpoint_key::load_or_create` | `endpoint_key`, raw 32 bytes | file mode `0600` on Unix only | QUIC/TLS endpoint authentication | never; deleting the file makes a new one |
+| `sk_ep` | Ed25519 (iroh offers nothing else; DEFERRED #107) | `endpoint_key::load_or_create` | `endpoint_key`, raw 32 bytes | file mode `0600` on Unix only | QUIC/TLS endpoint authentication | never; deleting the file makes a new one |
 | KeyPackage init key | X-Wing (HPKE) | `publish_key_package` | OpenMLS storage, in `store.redb` | nothing | decrypting the Welcome | single use |
 | Leaf HPKE key | X-Wing | at join, and on own commits with an update path | OpenMLS storage, in `store.redb` | nothing | decrypting path secrets in others' commits | only when *this* device commits |
 | Epoch secrets | 48 B (SHA-384) | each commit | OpenMLS storage, in `store.redb` | nothing | message keys, exporter | every epoch |

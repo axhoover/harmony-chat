@@ -1,5 +1,5 @@
 //! Envelope encryption: the only place that touches AEAD, KDFs, and the
-//! Ed25519 key bytes.
+//! signing-key seed bytes.
 //!
 //! Layout (see CLAUDE.md hard-problem #2 and the crate docs):
 //! ```text
@@ -24,7 +24,7 @@ use crate::{
 use argon2::{Algorithm, Argon2, Params, Version};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
-use ed25519_dalek::SigningKey;
+use harmony_sig::SigningKey;
 use hkdf::Hkdf;
 use rand_core::{OsRng, RngCore};
 use sha2::Sha256;
@@ -183,7 +183,6 @@ pub(crate) fn build_passkey_factor(
 
 // --- private key seal / recover --------------------------------------------
 
-/// Seal the Ed25519 private key (32-byte seed) under the DEK.
 /// Seal the device signing seed under the DEK, bound to this keystore.
 pub(crate) fn seal_device_key(
     version: u32,
@@ -192,7 +191,7 @@ pub(crate) fn seal_device_key(
     dek: &Dek,
 ) -> Result<SealedBox, IdentityError> {
     let aad = secret_aad(AAD_DOMAIN_DEVICE_KEY, version, binding, &[]);
-    let seed = Zeroizing::new(device_key.to_bytes());
+    let seed = Zeroizing::new(*device_key.seed());
     seal(dek.bytes(), seed.as_slice(), &aad)
 }
 
@@ -205,7 +204,7 @@ pub(crate) fn open_device_key(file: &KeystoreFile, dek: &Dek) -> Result<SigningK
         &[],
     );
     let key = open_seed(dek, &file.wrapped_device_key, &aad)?;
-    if key.verifying_key().to_bytes() != file.device_pubkey {
+    if key.public() != &file.device_pubkey {
         return Err(IdentityError::Corrupt);
     }
     Ok(key)
@@ -221,7 +220,7 @@ pub(crate) fn seal_root_key(
     dek: &Dek,
 ) -> Result<SealedBox, IdentityError> {
     let aad = secret_aad(AAD_DOMAIN_ROOT_KEY, version, binding, &seq.to_le_bytes());
-    let seed = Zeroizing::new(root.to_bytes());
+    let seed = Zeroizing::new(*root.seed());
     seal(dek.bytes(), seed.as_slice(), &aad)
 }
 
@@ -248,7 +247,7 @@ fn open_seed(dek: &Dek, sealed: &SealedBox, aad: &[u8]) -> Result<SigningKey, Id
     }
     let mut seed = Zeroizing::new([0u8; KEY_LEN]);
     seed.copy_from_slice(&plaintext);
-    Ok(SigningKey::from_bytes(&seed))
+    Ok(SigningKey::from_seed(&seed))
 }
 
 /// Wrap the DEK under a caller-supplied raw 256-bit KEK (the OS-keychain
