@@ -68,6 +68,12 @@ pub enum Content {
     Emoji(EmojiChange),
     /// A voice-call presence transition (the author joined or left the call).
     Call(CallEvent),
+    /// The author's ACCOUNT left the channel (DEFERRED.md #35). Sent by the device
+    /// that leaves, just before it purges its local state. Every member shows it as a
+    /// "left the channel" line; the engine marks every leaf of the author's account
+    /// as departing so ONE designated member commits their removal, and the author's
+    /// other devices leave too. Carries no body: the author is the MLS sender.
+    Leave,
     /// A placeholder for a wire content kind this build does NOT understand (or a
     /// body that does not decode canonically), produced ONLY on decode, so a future
     /// op kind renders as a visible "unsupported message" line instead of vanishing.
@@ -182,7 +188,10 @@ impl Content {
                 EmojiRef::Custom { name, image } => Ok(validate_custom_emoji(name, image)?),
             },
             Content::Emoji(change) => Ok(validate_custom_emoji(&change.name, &change.image)?),
-            Content::Delete { .. } | Content::Call(_) | Content::Unknown { .. } => Ok(()),
+            Content::Delete { .. }
+            | Content::Call(_)
+            | Content::Leave
+            | Content::Unknown { .. } => Ok(()),
         }
     }
 

@@ -363,9 +363,14 @@ pub enum EngineEvent {
     /// We founded or joined `channel` (it is now active).
     ChannelJoined(ChannelId),
     /// We LEFT `channel`: all local state for it (membership, history, relay
-    /// buffers/marks, learned peers) has been purged. A LOCAL action — other
-    /// members are not notified (see `Engine::leave_channel`). The UI drops it.
+    /// buffers/marks, learned peers) has been purged. The UI drops it. Other
+    /// members learn of it only from the `Leave` the host sent first with
+    /// `Engine::announce_leave` (DEFERRED.md #35).
     ChannelLeft(ChannelId),
+    /// Another device of OUR account left `channel` (its `Leave` arrived here).
+    /// Leaving is per account, so the host should leave `channel` on this device
+    /// too, WITHOUT sending another `Leave`.
+    AccountLeftChannel(ChannelId),
     /// A foreign membership/self-update commit was applied; membership changed.
     MembershipChanged { channel: ChannelId },
     /// A locally-issued commit was finalized (won its epoch / settled uncontested)

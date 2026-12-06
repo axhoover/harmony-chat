@@ -149,6 +149,7 @@ impl<S: EngineStore> Engine<S> {
         self.store.delete_marks(channel)?;
         self.store.delete_peers(channel)?;
         self.store.delete_topic_key(channel)?;
+        self.forget_departures(channel)?;
         let mut step = EngineStep::default();
         step.events.push(EngineEvent::ChannelLeft(channel.clone()));
         Ok(step)

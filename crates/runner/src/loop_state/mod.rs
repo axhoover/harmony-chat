@@ -259,7 +259,7 @@ impl LoopState {
                 let _ = reply.send(self.do_join(engine, channel, bootstrap).await);
             }
             Command::LeaveChannel { channel, reply } => {
-                let _ = reply.send(self.do_leave(engine, channel).await);
+                let _ = reply.send(self.do_leave(engine, channel, true).await);
             }
             Command::SendOp {
                 channel,
@@ -810,6 +810,20 @@ impl LoopState {
                 // Soft: the cached view stays; the GUI just shows "couldn't refresh".
                 self.drain_events(vec![EngineEvent::ProfileRefreshFailed { identity, reason }]);
             }
+            Internal::OverlayLeave(channel) => {
+                // Rejoined (or joining again) during the grace: keep the overlay.
+                let rejoined = engine.epoch(&channel).is_some()
+                    || self.membership.keypackage_dest.contains_key(&channel)
+                    || self.membership.held_joins.contains_key(&channel);
+                if !rejoined {
+                    self.transport.leave_channel(&channel).await;
+                }
+            }
+            Internal::LeaveQuietly(channel) => {
+                if let Err(e) = self.do_leave(engine, channel.clone(), false).await {
+                    tracing::warn!(error = %e, channel = ?channel, "could not follow our account's leave");
+                }
+            }
             Internal::ConnectivityUp(channel) => {
                 // We just (re)connected to this channel's overlay: announce our state
                 // right away rather than waiting for the periodic sweep.
@@ -909,8 +923,21 @@ impl LoopState {
         // idempotent (replays apply in seq order, the missed commit before the app
         // frames encrypted to it).
         for event in &step.events {
-            if let EngineEvent::BehindDetected { channel, .. } = event {
-                self.schedule_catch_up(channel.clone());
+            match event {
+                EngineEvent::BehindDetected { channel, .. } => {
+                    self.schedule_catch_up(channel.clone());
+                }
+                // Leaving is per account: follow another device's leave (after this
+                // step's effects, from the loop, which owns the engine).
+                EngineEvent::AccountLeftChannel(channel)
+                    if self
+                        .internal_tx
+                        .try_send(Internal::LeaveQuietly(channel.clone()))
+                        .is_err() =>
+                {
+                    tracing::warn!(channel = ?channel, "could not queue our account's leave");
+                }
+                _ => {}
             }
         }
         // Media-plane playback: decode inbound voice

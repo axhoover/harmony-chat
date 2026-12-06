@@ -129,6 +129,24 @@ pub(crate) fn media_counter_key(channel: &str, epoch: u64, kid: u64) -> Vec<u8> 
 }
 
 /// Decode a stored message value. A row that does not decode is a typed error.
+/// The [`MembershipStore`] row key: `[slot tag][channel utf8]`, so one slot's rows
+/// are a contiguous range in channel-name order.
+pub(crate) fn membership_key(slot: MembershipSlot, channel: &str) -> Vec<u8> {
+    let mut key = Vec::with_capacity(1 + channel.len());
+    key.push(slot.tag());
+    key.extend_from_slice(channel.as_bytes());
+    key
+}
+
+/// Split a [`membership_key`] back into its channel name (the slot tag is the
+/// caller's range). A non-UTF-8 name is corruption.
+pub(crate) fn membership_channel(key: &[u8]) -> Result<harmony_core_types::ChannelId, StoreError> {
+    let name = key.get(1..).unwrap_or_default();
+    String::from_utf8(name.to_vec())
+        .map(harmony_core_types::ChannelId)
+        .map_err(|_| StoreError::Corrupt("membership row key is not UTF-8".into()))
+}
+
 pub(crate) fn decode_message(bytes: &[u8]) -> Result<Message, StoreError> {
     postcard::from_bytes::<Message>(bytes).map_err(error::serialization)
 }

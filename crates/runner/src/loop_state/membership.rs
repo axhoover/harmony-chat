@@ -309,17 +309,41 @@ impl LoopState {
         self.schedule_catch_up(channel);
     }
 
-    /// Leave `channel`: tear down the transport overlay, drop ALL per-channel
-    /// routing state we hold for it, then have the engine purge its local state
-    /// (which emits [`EngineEvent::ChannelLeft`]). Transport teardown happens FIRST
-    /// so no further frames for the channel arrive while the engine drops it.
+    /// Leave `channel`: when `notify`, first broadcast our `Leave` (DEFERRED.md
+    /// #35) so the other members remove this account; then drop ALL per-channel
+    /// routing state we hold for it, and have the engine purge its local state
+    /// (which emits [`EngineEvent::ChannelLeft`]). The overlay goes down at once
+    /// without a notice, or after [`crate::LEAVE_FLUSH_GRACE`] with one, so the
+    /// `Leave` can reach a neighbour first. Frames that arrive meanwhile are for a
+    /// channel the engine no longer has and are dropped.
     pub(crate) async fn do_leave<S: RunnerStore>(
         &mut self,
         engine: &mut Engine<S>,
         channel: ChannelId,
+        notify: bool,
     ) -> Result<(), RunnerError> {
-        // Stop receiving/broadcasting on the overlay.
-        self.transport.leave_channel(&channel).await;
+        let mut announced = false;
+        if notify && engine.epoch(&channel).is_some() {
+            match engine.announce_leave(&channel, now_ms()) {
+                Ok(step) => {
+                    self.drain(step).await;
+                    announced = true;
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, channel = ?channel, "could not announce leave; leaving locally");
+                }
+            }
+        }
+        if announced {
+            let internal = self.internal_tx.clone();
+            let later = channel.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(crate::LEAVE_FLUSH_GRACE).await;
+                let _ = internal.send(Internal::OverlayLeave(later)).await;
+            });
+        } else {
+            self.transport.leave_channel(&channel).await;
+        }
         // Tear down any active call on this channel (drop tracks, disconnect peers).
         self.do_end_call(engine, channel.clone()).await;
         self.call.media_rekey_pending.remove(&channel);
@@ -504,7 +528,10 @@ impl LoopState {
         // BUG 1 (inviter side): a device already seated is RECONNECTING, not joining
         // new. Re-adding it errors, so skip the add entirely. (A NEW device of an
         // existing member is added: each device is its own leaf.)
-        if engine.has_device(&channel, &invitee) {
+        // A seated device whose account LEFT (DEFERRED.md #35) is a returning
+        // device: its old leaf is still owed a removal, so queue it (the pump
+        // holds it until that removal lands) instead of treating it as a reconnect.
+        if engine.has_device(&channel, &invitee) && !engine.is_departing(&channel, &invitee) {
             tracing::info!(
                 channel = ?channel,
                 "key package from a seated device; skipping add (reconnect, not a new join)"
@@ -513,15 +540,23 @@ impl LoopState {
         }
         // BUG 2: serialize. Enqueue, then pump (issues the add now only if no
         // commit is already in flight for this channel).
-        self.membership
+        // A joiner retries its request until it is seated (DEFERRED.md #8), so a
+        // queued request from the same device is REPLACED by the newest one (its
+        // current KeyPackage and reply address), never queued twice.
+        let queue = self
+            .membership
             .pending_invites
             .entry(channel.clone())
-            .or_default()
-            .push_back(PendingInvite {
-                invitee,
-                key_package,
-                reply,
-            });
+            .or_default();
+        let request = PendingInvite {
+            invitee,
+            key_package,
+            reply,
+        };
+        match queue.iter_mut().find(|q| q.invitee == request.invitee) {
+            Some(queued) => *queued = request,
+            None => queue.push_back(request),
+        }
         self.pump_invites(engine, &channel).await;
     }
 
@@ -541,6 +576,28 @@ impl LoopState {
         if engine.has_pending_commit(channel) {
             return;
         }
+        // Returning devices whose old leaf is not removed yet (DEFERRED.md #35):
+        // set aside while the rest of the queue is served, then put back.
+        let mut waiting: Vec<PendingInvite> = Vec::new();
+        self.pump_invites_inner(engine, channel, &mut waiting).await;
+        if !waiting.is_empty() {
+            let queue = self
+                .membership
+                .pending_invites
+                .entry(channel.clone())
+                .or_default();
+            queue.extend(waiting);
+        }
+    }
+
+    /// The body of [`Self::pump_invites`]: issue at most one add, moving each
+    /// returning device whose old leaf is still seated into `waiting`.
+    async fn pump_invites_inner<S: RunnerStore>(
+        &mut self,
+        engine: &mut Engine<S>,
+        channel: &ChannelId,
+        waiting: &mut Vec<PendingInvite>,
+    ) {
         loop {
             let invite = match self
                 .membership
@@ -559,7 +616,11 @@ impl LoopState {
             // path, may have admitted this identity while it waited. Re-adding a
             // member fails the duplicate-key check, so skip it (BUG 1 backstop).
             if engine.has_device(channel, &invite.invitee) {
-                tracing::info!(channel = ?channel, "queued invitee already seated; skipping add");
+                if engine.is_departing(channel, &invite.invitee) {
+                    waiting.push(invite);
+                } else {
+                    tracing::info!(channel = ?channel, "queued invitee already seated; skipping add");
+                }
                 continue;
             }
             // Record where THIS add's Welcome goes, ATOMICALLY with issuing it. The

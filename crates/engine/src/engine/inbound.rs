@@ -544,7 +544,11 @@ impl<S: EngineStore> Engine<S> {
                                 .filter(|t| t.author == sender && t.content.is_chat_line()),
                             _ => None,
                         };
+                        let left = matches!(message.content, Content::Leave);
                         step.events.push(EngineEvent::MessageReceived(message));
+                        if left {
+                            self.on_leave_op(channel, &sender, now_ms, step)?;
+                        }
                         if let Some(target) = erase {
                             self.erase_deleted(channel, &target, step)?;
                         }

@@ -324,6 +324,8 @@ impl<S: EngineStore> Engine<S> {
     ) -> Result<(), EngineError> {
         self.sync_roster_accounts(channel, step)?;
         self.refresh_call_keys(channel, step);
+        // Departed leaves this commit removed are no longer owed a removal.
+        self.prune_departures(channel)?;
         Ok(())
     }
 }

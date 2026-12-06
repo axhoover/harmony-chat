@@ -17,9 +17,10 @@ use redb::{
 
 use crate::error::{backend, serialization};
 use crate::{
-    channel_bounds, decode_message, expiry_index_key, id_index_key, media_counter_key, message_key,
-    target_index_key, AccountStore, ChannelPeerStore, ChannelTopicStore, GroupStateStore,
-    MediaCounterStore, MessageLog, ProfileStore, RelayMark, RelayMarkStore, StoreError, WriteBatch,
+    channel_bounds, decode_message, expiry_index_key, id_index_key, media_counter_key,
+    membership_channel, membership_key, message_key, target_index_key, AccountStore,
+    ChannelPeerStore, ChannelTopicStore, GroupStateStore, MediaCounterStore, MembershipSlot,
+    MembershipStore, MessageLog, ProfileStore, RelayMark, RelayMarkStore, StoreError, WriteBatch,
     EXPIRY_PREFIX_LEN,
 };
 
@@ -50,7 +51,7 @@ const SCHEMA_VERSION_KEY: &str = "schema_version";
 /// stored layout (a table's key or value encoding, `postcard(Message)` included,
 /// so any change to `Message` or `Content`). There are no migrations: a database
 /// with another version is refused with [`StoreError::SchemaMismatch`].
-pub const SCHEMA_VERSION: u64 = 2;
+pub const SCHEMA_VERSION: u64 = 3;
 /// Per-channel relay catch-up cursor sets (trust-model F1). Key is the channel
 /// name; value is the cursors in saved order, each a fixed
 /// [`RELAY_MARK_RECORD_LEN`]-byte record (see [`encode_relay_marks`]). The table
@@ -117,6 +118,10 @@ const CHANNEL_PEERS: TableDefinition<&str, &[u8]> = TableDefinition::new("channe
 /// name; the value is the raw key, length-checked on load.
 const CHANNEL_TOPIC_KEYS: TableDefinition<&str, &[u8]> = TableDefinition::new("channel_topic_keys");
 
+/// Per-channel membership records ([`MembershipStore`]), keyed by
+/// [`membership_key`] = `[slot tag][channel utf8]`; values are opaque blobs.
+const MEMBERSHIP: TableDefinition<&[u8], &[u8]> = TableDefinition::new("membership");
+
 /// A durable store backed by a single redb database file. Implements every
 /// persistence trait over distinct tables in that file.
 pub struct RedbStore {
@@ -151,6 +156,7 @@ impl RedbStore {
             txn.open_table(ACCOUNTS).map_err(backend)?;
             txn.open_table(CHANNEL_PEERS).map_err(backend)?;
             txn.open_table(CHANNEL_TOPIC_KEYS).map_err(backend)?;
+            txn.open_table(MEMBERSHIP).map_err(backend)?;
             txn.open_table(EXPIRY_INDEX).map_err(backend)?;
             txn.open_table(MESSAGE_IDS).map_err(backend)?;
             txn.open_table(TARGETS).map_err(backend)?;
@@ -670,6 +676,72 @@ impl ChannelTopicStore for RedbStore {
         }
         self.commit_txn(txn)?;
         Ok(())
+    }
+}
+
+impl MembershipStore for RedbStore {
+    fn save_membership(
+        &mut self,
+        slot: MembershipSlot,
+        channel: &ChannelId,
+        blob: &[u8],
+    ) -> Result<(), StoreError> {
+        let key = membership_key(slot, &channel.0);
+        let txn = self.write_txn()?;
+        {
+            let mut table = txn.open_table(MEMBERSHIP).map_err(backend)?;
+            table.insert(key.as_slice(), blob).map_err(backend)?;
+        }
+        self.commit_txn(txn)?;
+        Ok(())
+    }
+
+    fn load_membership(
+        &self,
+        slot: MembershipSlot,
+        channel: &ChannelId,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        let key = membership_key(slot, &channel.0);
+        let txn = self.db.begin_read().map_err(backend)?;
+        let table = txn.open_table(MEMBERSHIP).map_err(backend)?;
+        Ok(table
+            .get(key.as_slice())
+            .map_err(backend)?
+            .map(|blob| blob.value().to_vec()))
+    }
+
+    fn delete_membership(
+        &mut self,
+        slot: MembershipSlot,
+        channel: &ChannelId,
+    ) -> Result<(), StoreError> {
+        let key = membership_key(slot, &channel.0);
+        let txn = self.write_txn()?;
+        {
+            let mut table = txn.open_table(MEMBERSHIP).map_err(backend)?;
+            table.remove(key.as_slice()).map_err(backend)?;
+        }
+        self.commit_txn(txn)?;
+        Ok(())
+    }
+
+    fn list_membership(
+        &self,
+        slot: MembershipSlot,
+    ) -> Result<Vec<(ChannelId, Vec<u8>)>, StoreError> {
+        let txn = self.db.begin_read().map_err(backend)?;
+        let table = txn.open_table(MEMBERSHIP).map_err(backend)?;
+        let start = [slot.tag()];
+        let mut out = Vec::new();
+        for row in table.range(start.as_slice()..).map_err(backend)? {
+            let (key, value) = row.map_err(backend)?;
+            let key = key.value();
+            if key.first() != Some(&slot.tag()) {
+                break;
+            }
+            out.push((membership_channel(key)?, value.value().to_vec()));
+        }
+        Ok(out)
     }
 }
 

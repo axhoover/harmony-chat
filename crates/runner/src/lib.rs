@@ -238,6 +238,12 @@ pub(crate) const DEFAULT_CATCH_UP_INTERVAL: Duration = Duration::from_millis(400
 /// short enough that a truly severed peer learns it quickly.
 pub(crate) const DEFAULT_SEND_ACK_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How long a channel's overlay stays up after we broadcast our `Leave`
+/// (DEFERRED.md #35), so gossip can hand the frame to our neighbours before the
+/// topic is torn down. Nothing for the channel is processed in the meantime: the
+/// engine already dropped it.
+pub(crate) const LEAVE_FLUSH_GRACE: Duration = Duration::from_secs(2);
+
 /// Default mpsc depth for commands and the event stream.
 pub(crate) const DEFAULT_BUFFER: usize = 1024;
 
@@ -1039,6 +1045,12 @@ pub(crate) enum Internal {
     /// Reported by the connection watcher so the loop can announce our presence
     /// immediately on (re)connect, instead of waiting for the periodic sweep.
     ConnectivityUp(ChannelId),
+    /// Tear down `channel`'s overlay once the `Leave` we broadcast has had
+    /// [`LEAVE_FLUSH_GRACE`] to go out (DEFERRED.md #35). Skipped if we rejoined.
+    OverlayLeave(ChannelId),
+    /// Another device of our account left `channel`: leave it here too, without
+    /// sending a second `Leave`.
+    LeaveQuietly(ChannelId),
 }
 
 /// A cheap, cloneable async handle to a running [`Runner`]. The GUI drives the
@@ -1109,12 +1121,12 @@ impl RunnerHandle {
         .await?
     }
 
-    /// Leave `channel`: unsubscribe its overlay, drop the runner's per-channel
-    /// routing state, and have the engine purge all local state (membership,
-    /// history, relay buffers/marks, learned peers) — emitting
-    /// [`EngineEvent::ChannelLeft`]. A LOCAL leave: other members are not notified
-    /// (no MLS removal), so they still see this peer as a member until they too
-    /// leave. Idempotent.
+    /// Leave `channel`: tell the other members (a logged `Leave`, after which one
+    /// member removes this account's leaves, DEFERRED.md #35), unsubscribe its
+    /// overlay, drop the runner's per-channel routing state, and have the engine
+    /// purge all local state (membership, history, relay buffers/marks, learned
+    /// peers), emitting [`EngineEvent::ChannelLeft`]. This account's other devices
+    /// leave too when the `Leave` reaches them. Idempotent.
     pub async fn leave_channel(&self, channel: ChannelId) -> Result<(), RunnerError> {
         self.request(|reply| Command::LeaveChannel { channel, reply })
             .await?

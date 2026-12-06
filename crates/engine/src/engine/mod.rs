@@ -31,7 +31,7 @@ use harmony_relay::{
 };
 use harmony_store::{
     AccountStore, ChannelPeerStore, ChannelTopicStore, GroupStateStore, MediaCounterStore,
-    MessageLog, ProfileStore, RelayMarkStore, WriteBatch,
+    MembershipStore, MessageLog, ProfileStore, RelayMarkStore, WriteBatch,
 };
 use serde::{Deserialize, Serialize};
 
@@ -52,6 +52,7 @@ pub trait EngineStore:
     + AccountStore
     + ChannelPeerStore
     + ChannelTopicStore
+    + MembershipStore
     + WriteBatch
 {
 }
@@ -64,6 +65,7 @@ impl<S> EngineStore for S where
         + AccountStore
         + ChannelPeerStore
         + ChannelTopicStore
+        + MembershipStore
         + WriteBatch
 {
 }
@@ -133,8 +135,9 @@ const RECENT_MESSAGE_MS: u64 = 5 * 60_000;
 /// application ratchet onto the signal lane (`TAG_SIGNAL`). 12 replaced the text, file,
 /// mention and reply content kinds with one `Post` and renumbered the registry. 13
 /// merged the presence, version, status and screen-share beats into one `MemberState`
-/// signal (kind 5; kinds 0 to 3 retired).
-pub const PROTOCOL_VERSION: u32 = 13;
+/// signal (kind 5; kinds 0 to 3 retired). 14 added the `Leave` content kind (6,
+/// DEFERRED.md #35).
+pub const PROTOCOL_VERSION: u32 = 14;
 
 /// Bounded trust on a peer's ADVERTISED protocol version (mirrors
 /// [`EPOCH_BEHIND_LOOKAHEAD`]). A beat's `protocol` is self-asserted by the (authenticated)
@@ -576,6 +579,13 @@ pub struct Engine<S> {
     /// catch-up batch of N frames writes the (whole-group-sized) state blob once,
     /// not N times. Always empty outside a batch.
     dirty_groups: BTreeSet<ChannelId>,
+    /// Per channel, the device keys of leaves whose account LEFT (a received
+    /// [`Content::Leave`], DEFERRED.md #35) and that no commit has removed yet. The
+    /// designated member removes them (see [`Self::remove_revoked_leaves`]); every
+    /// applied commit prunes the devices it removed. Durable
+    /// ([`harmony_store::MembershipSlot::Departures`]) so a restart of the designated member still
+    /// removes them: the `Leave` op that marked them is never re-processed.
+    departing: HashMap<ChannelId, BTreeSet<[u8; 32]>>,
     config: EngineConfig,
 }
 
@@ -628,6 +638,7 @@ impl<S: EngineStore> Engine<S> {
 
         let mut clock = LamportClock::new();
         let mut channels = HashMap::new();
+        let departing = departures::load_all(&store)?;
         for channel in store.list_channels()? {
             let blob = store.load_state(&channel)?;
             let mut group = ChannelGroup::load_state(&channel, &blob)?;
@@ -725,6 +736,7 @@ impl<S: EngineStore> Engine<S> {
             available_files: HashSet::new(),
             batch_depth: 0,
             dirty_groups: BTreeSet::new(),
+            departing,
             config,
         };
         // Learn every revived roster's accounts (rotations and devices certified
@@ -1056,6 +1068,7 @@ mod accounts;
 mod call;
 mod codec;
 mod commit;
+mod departures;
 mod inbound;
 mod lifecycle;
 mod ops;

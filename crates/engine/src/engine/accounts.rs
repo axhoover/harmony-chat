@@ -370,7 +370,8 @@ impl<S: EngineStore> Engine<S> {
     }
 
     /// Remove the leaves of devices that are no longer valid for their account
-    /// (revoked, or retired by a recovery rotation) from `channel`, if WE are the
+    /// (revoked, or retired by a recovery rotation) or whose account LEFT the
+    /// channel (DEFERRED.md #35) from `channel`, if WE are the
     /// designated member and no commit is in flight. Until a leaf is removed its
     /// device still receives the group's keys, so this is what actually cuts a
     /// stolen device off; dropping its frames only stops it from speaking.
@@ -387,14 +388,23 @@ impl<S: EngineStore> Engine<S> {
         now_ms: u64,
         step: &mut EngineStep,
     ) -> Result<(), EngineError> {
+        // Never stage a removal at an epoch we know is stale: it could not win.
+        if self.is_behind(channel) {
+            return Ok(());
+        }
         let devices = match self.channels.get(channel) {
             Some(ChannelEntry::Active(a)) if !commit_blocked(a) => a.group.devices(),
             _ => return Ok(()),
         };
+        // A device whose account LEFT (DEFERRED.md #35) is removed exactly like a
+        // revoked one, by the same single designated member.
+        let departing = self.departing_devices(channel);
         let mut invalid: Vec<(u32, VerifiedDevice)> = Vec::new();
         let mut valid: Vec<(u32, VerifiedDevice)> = Vec::new();
         for (leaf, device) in devices {
-            if self.device_is_valid(&device.identity, &device.device_key) {
+            if !departing.contains(&device.device_key)
+                && self.device_is_valid(&device.identity, &device.device_key)
+            {
                 valid.push((leaf, device));
             } else {
                 invalid.push((leaf, device));

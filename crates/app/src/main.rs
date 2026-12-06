@@ -1432,6 +1432,9 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 }
             }
             EngineEvent::DeviceSignedOut => ui.account_alert.set(Some(AccountAlert::SignedOut)),
+            // Another of our devices left a channel: the runner leaves it here too and
+            // the resulting `ChannelLeft` clears the UI.
+            EngineEvent::AccountLeftChannel(_) => {}
         }
     }
 }
@@ -3323,6 +3326,7 @@ fn content_snippet(content: &Content) -> String {
         Content::Emoji(change) => format!(":{}:", change.name),
         Content::Edit { text, .. } => text.clone(),
         Content::Delete { .. } => "deleted a message".to_string(),
+        Content::Leave => "left the channel".to_string(),
     };
     raw.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -6880,6 +6884,20 @@ fn build_feed(
             }
             continue;
         }
+        // A leave (DEFERRED.md #35) renders as a standalone grey status line, like
+        // a call line, and breaks author grouping.
+        if let Content::Leave = &message.content {
+            let who = model.departures.lines.get(&message.id);
+            if let Some(who) = who.filter(|_| shown) {
+                items.push(FeedItem::System(SystemLine {
+                    key: format!("l{}", short_hex(&message.id.0)),
+                    time: fmt_time(message.time.wall_clock_ms),
+                    text: format!("{} left the channel", name_of(who)),
+                }));
+                current_author = None;
+            }
+            continue;
+        }
         if !shown {
             continue;
         }
@@ -6949,7 +6967,8 @@ fn build_feed(
             | Content::Reaction(_)
             | Content::Emoji(_)
             | Content::Edit { .. }
-            | Content::Delete { .. } => continue,
+            | Content::Delete { .. }
+            | Content::Leave => continue,
         };
         // Send status applies only to our own messages; a peer's is always normal. An
         // edited line shows its newest edit's status (that is what may still be
@@ -7530,6 +7549,7 @@ mod tests {
                 Content::Emoji(_) => "<emoji>",
                 Content::Edit { .. } => "<edit>",
                 Content::Delete { .. } => "<delete>",
+                Content::Leave => "<leave>",
             })
             .collect()
     }
