@@ -146,6 +146,7 @@ fn main() {
 mod file_asset;
 mod helpers;
 mod screen;
+mod share_picker;
 mod state;
 use crate::file_asset::FileAssets;
 use crate::helpers::*;
@@ -207,6 +208,7 @@ fn App() -> Element {
         muted: use_signal(|| false),
         self_test: use_signal(|| false),
         sharing: use_signal(HashSet::new),
+        share_picker: use_signal(|| None),
         screen_sharers: use_signal(HashMap::new),
         screen_last_seen: use_signal(HashMap::new),
         focused_share: use_signal(|| None),
@@ -1285,6 +1287,18 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
             // runner's own send). On STOP, drop their <video> tile now instead of waiting
             // for the idle prune, and hold back any straggler frame for a short grace. A
             // START only lifts that grace: the tile itself still appears on the first frame.
+            // The runner ended OUR share itself (the shared window was closed): flip the
+            // Share button back and say why. The viewers were already told.
+            EngineEvent::ScreenShareEnded { channel } => {
+                ui.sharing.write().remove(&channel);
+                if ui.focused_share.peek().as_ref().map(|(c, _)| c) == Some(&channel) {
+                    ui.focused_share.set(None);
+                }
+                show_notice(
+                    ui,
+                    "Screen share ended: the shared window was closed.".to_string(),
+                );
+            }
             EngineEvent::ScreenShareChanged {
                 channel,
                 identity,
@@ -2012,6 +2026,9 @@ fn Shell() -> Element {
         if ui.profile_card.read().is_some() {
             ProfileCardPanel {}
         }
+        if ui.share_picker.read().is_some() {
+            share_picker::SharePicker {}
+        }
         if ui.channel_menu.read().is_some() {
             ChannelMenuOverlay {}
         }
@@ -2460,9 +2477,8 @@ fn CallControls(channel: ChannelId) -> Element {
                     if sharing {
                         spawn(async move { stop_screen_share(ui, &ch).await });
                     } else {
-                        // Share the entire screen directly (first time triggers the macOS
-                        // screen-recording prompt). Per-window selection is deferred.
-                        spawn(async move { start_screen_share(ui, &ch).await });
+                        // Open the picker (a screen or one window); it starts the share.
+                        ui.share_picker.clone().set(Some(ch));
                     }
                 },
                 "{share_label}"

@@ -320,8 +320,12 @@ pub(crate) struct Ui {
     pub(crate) self_test: Signal<bool>,
     /// Channels WE are currently SCREEN-sharing on (milestone screen-share). Drives the
     /// Share/Stop toggle in the call controls. A local marker mirroring
-    /// `RunnerHandle::start_screen_share`/`stop_screen_share`.
+    /// `RunnerHandle::start_screen_share`/`stop_screen_share` (and cleared when the runner
+    /// ends a share itself, `EngineEvent::ScreenShareEnded`).
     pub(crate) sharing: Signal<HashSet<ChannelId>>,
+    /// The channel whose screen-share PICKER is open (DEFERRED.md #86a), or `None`. Set by
+    /// the Share button; the picker clears it on Cancel or once a source is chosen.
+    pub(crate) share_picker: Signal<Option<ChannelId>>,
     /// Per-channel SET of identities currently screen-sharing (rendering a `<video>` tile).
     /// READ by [`CallView`]; written ONLY when the set changes (a sharer added on its first
     /// frame, removed by the idle prune / roster removal). Kept separate from the per-frame

@@ -540,7 +540,10 @@ mod tests {
     #[test]
     fn voice_processing_defaults_on_and_maps_to_the_runner() {
         let s = Settings::default();
-        assert_eq!(s.voice_processing(), harmony_runner::VoiceProcessing::default());
+        assert_eq!(
+            s.voice_processing(),
+            harmony_runner::VoiceProcessing::default()
+        );
         let off = Settings {
             echo_cancellation: false,
             noise_suppression: NoiseLevel::Off,

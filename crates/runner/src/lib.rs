@@ -145,7 +145,7 @@ pub type DynMediaBackend = Arc<dyn MediaBackend>;
 
 /// Re-exported screen-capture seam so a host can implement [`ScreenBackend`] (its real
 /// macOS ScreenCaptureKit backend) without depending on `harmony-screen` directly.
-pub use harmony_screen::ScreenCapture;
+pub use harmony_screen::{ScreenCapture, ShareSourceId};
 
 /// The screen-capture backend the runner's screen-SHARE loop sits behind (milestone
 /// screen-share). Mirrors [`MediaBackend`]: supplied at [`Runner::spawn_with_screen`],
@@ -154,9 +154,17 @@ pub use harmony_screen::ScreenCapture;
 /// starts; the runner reads its `dimensions()` to size the H.264 encoder/muxer and pulls
 /// one frame per [`SCREEN_SHARE_FPS`] tick to encode + ship on [`CALL_SCREEN_TRACK`].
 pub trait ScreenBackend: Send + Sync {
-    /// A fresh screen-capture source for a starting share, downscaled to `max_height` and
-    /// captured at `fps` (the runner's current [`ScreenQuality`], chosen in settings).
-    fn capture(&self, max_height: u32, fps: u32) -> Box<dyn ScreenCapture + Send>;
+    /// A fresh screen-capture source for a starting share of `source` (a display or one
+    /// window, picked in the app's share picker), downscaled to `max_height` and captured
+    /// at `fps` (the runner's current [`ScreenQuality`], chosen in settings). An `Err` (the
+    /// window has closed since it was picked, permission denied, an unsupported OS) fails
+    /// the start with that message instead of sharing nothing.
+    fn capture(
+        &self,
+        source: ShareSourceId,
+        max_height: u32,
+        fps: u32,
+    ) -> Result<Box<dyn ScreenCapture + Send>, String>;
 }
 
 /// A shareable [`ScreenBackend`] — injected (optionally) at [`Runner::spawn_with_screen`].
@@ -818,6 +826,7 @@ pub(crate) enum Command {
     /// otherwise a no-op warn. Idempotent (re-starting replaces the prior capture).
     StartScreenShare {
         channel: ChannelId,
+        source: ShareSourceId,
         reply: oneshot::Sender<Result<(), RunnerError>>,
     },
     /// Stop sharing this peer's screen on `channel`: drop the capture + encoder (the macOS
@@ -1327,9 +1336,22 @@ impl RunnerHandle {
     /// at [`Runner::spawn_with_screen`]; otherwise this returns an error / is a no-op warn.
     /// Frames are captured at [`SCREEN_SHARE_FPS`], all-intra H.264 + fMP4 encoded, and
     /// shipped on [`CALL_SCREEN_TRACK`]. Idempotent — re-starting replaces the capture.
-    pub async fn start_screen_share(&self, channel: ChannelId) -> Result<(), RunnerError> {
-        self.request(|reply| Command::StartScreenShare { channel, reply })
-            .await?
+    ///
+    /// `source` is what to capture: a display or one window, as listed by
+    /// `harmony_screen::list_sources` (the app's share picker). If that window is closed
+    /// mid-share the runner ends the share itself and emits
+    /// [`EngineEvent::ScreenShareEnded`].
+    pub async fn start_screen_share(
+        &self,
+        channel: ChannelId,
+        source: ShareSourceId,
+    ) -> Result<(), RunnerError> {
+        self.request(|reply| Command::StartScreenShare {
+            channel,
+            source,
+            reply,
+        })
+        .await?
     }
 
     /// Stop sharing this peer's screen on `channel`. Idempotent (a no-op if not sharing).

@@ -36,7 +36,7 @@ use harmony_media_io::{
     mix_gained, OpusVoiceCodec, VoiceCodec, VoiceProcessing, VoiceProcessor, FRAME_MS,
     FRAME_SAMPLES,
 };
-use harmony_screen::{EncodeConfig, EncodedSegment, ScreenCapture, ScreenEncoder};
+use harmony_screen::{EncodeConfig, EncodedSegment, ScreenCapture, ScreenEncoder, ShareSourceId};
 use harmony_transport::{
     DirectFrame, IncomingFrame, IrohTransport, MediaInbound, PeerAddr, Transport,
 };
@@ -386,8 +386,12 @@ impl LoopState {
                     .await;
                 let _ = reply.send(result);
             }
-            Command::StartScreenShare { channel, reply } => {
-                let result = self.do_start_screen_share(engine, channel.clone());
+            Command::StartScreenShare {
+                channel,
+                source,
+                reply,
+            } => {
+                let result = self.do_start_screen_share(engine, channel.clone(), source);
                 if result.is_ok() {
                     self.announce_screen_share(engine, &channel, true).await;
                 }
@@ -1245,8 +1249,9 @@ mod tests {
                 msg.generation, generation,
                 "segment carries the worker generation"
             );
-            assert!(!msg.segment.bytes.is_empty(), "a segment has bytes");
-            flags.push(msg.segment.keyframe);
+            let segment = msg.segment.expect("a frame, not an end marker");
+            assert!(!segment.bytes.is_empty(), "a segment has bytes");
+            flags.push(segment.keyframe);
         }
 
         // Stop + join: drain so a worker parked on a full send could proceed (not needed with
@@ -1276,6 +1281,68 @@ mod tests {
             (period - 2..=period + 2).contains(&kf_idx[1]),
             "IDR period ≈ 2*fps: {kf_idx:?}"
         );
+    }
+
+    /// A capture that yields `frames` synthetic frames and then reports it ENDED (the shared
+    /// window closed).
+    struct EndingCapture {
+        inner: harmony_screen::SyntheticScreenCapture,
+        left: usize,
+    }
+
+    impl ScreenCapture for EndingCapture {
+        fn next_frame(&mut self) -> Option<harmony_screen::RawFrame> {
+            self.left = self.left.checked_sub(1)?;
+            self.inner.next_frame()
+        }
+        fn dimensions(&self) -> (u32, u32) {
+            self.inner.dimensions()
+        }
+        fn ended(&self) -> bool {
+            self.left == 0
+        }
+    }
+
+    /// When the capture source ends by itself, the worker sends the frames it had, then ONE
+    /// end marker (`segment: None`) with its generation, and exits on its own (no stop flag).
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn screen_worker_reports_an_ended_source_and_exits() {
+        let (w, h) = (64u32, 48u32);
+        let cfg = EncodeConfig {
+            fps: 12,
+            bitrate_bps: 500_000,
+        };
+        let capture: Box<dyn ScreenCapture + Send> = Box::new(EndingCapture {
+            inner: harmony_screen::SyntheticScreenCapture::new(w, h).expect("capture"),
+            left: 3,
+        });
+        let encoder = ScreenEncoder::new(w, h, cfg).expect("encoder");
+        let (tx, mut rx) = mpsc::channel::<ScreenSegmentMsg>(16);
+        let stop = Arc::new(AtomicBool::new(false));
+        let channel = ChannelId("screen-ends".to_string());
+        let worker_channel = channel.clone();
+        let handle = std::thread::spawn(move || {
+            run_screen_worker(worker_channel, 9, capture, encoder, 1000, tx, stop)
+        });
+        handle
+            .join()
+            .expect("worker exits by itself once the source ends");
+        let mut frames = 0;
+        let mut ends = 0;
+        while let Ok(msg) = rx.try_recv() {
+            assert_eq!(msg.channel, channel);
+            assert_eq!(msg.generation, 9);
+            match msg.segment {
+                Some(_) => {
+                    assert_eq!(ends, 0, "no frame after the end marker");
+                    frames += 1;
+                }
+                None => ends += 1,
+            }
+        }
+        assert_eq!(ends, 1, "exactly one end marker");
+        assert!(frames >= 1, "the frames before the end were still sent");
     }
 
     use std::cell::Cell;

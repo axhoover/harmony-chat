@@ -537,6 +537,11 @@ pub enum EngineEvent {
         keyframe: bool,
         data: Vec<u8>,
     },
+    /// OUR screen share on `channel` ended by itself: the shared window was closed or its
+    /// display disconnected, so the runner stopped the share (and told the viewers, which
+    /// also yields our own [`Self::ScreenShareChanged`]). RUNNER-emitted and LOCAL, like
+    /// [`Self::SpeakingChanged`]; lets the app flip its Share button back and say why.
+    ScreenShareEnded { channel: ChannelId },
     /// A non-fatal anomaly (a frame for an un-joined channel, a stale commit, an
     /// undecryptable replayed frame). Surfaced rather than silently swallowed.
     Warning(String),
