@@ -523,6 +523,20 @@ pub(crate) async fn stop_screen_share(mut ui: Ui, channel: &ChannelId) {
     }
 }
 
+/// Push new voice-processing settings (echo cancellation, noise suppression, auto gain)
+/// to the runner, which applies them to live calls and the self-test at once. Detached
+/// (`spawn_forever`) so closing Settings mid-flight cannot cancel it.
+pub(crate) fn push_voice_processing(ui: Ui, settings: harmony_runner::VoiceProcessing) {
+    let Some(session) = ui.session.peek().clone() else {
+        return;
+    };
+    dioxus::core::spawn_forever(async move {
+        if let Err(e) = session.handle.set_voice_processing(settings).await {
+            tracing::warn!("set_voice_processing failed: {e}");
+        }
+    });
+}
+
 /// Apply a participant's LOCAL playback volume from a slider `percent` (0..=200) to the
 /// live mixer + the in-memory settings signal, WITHOUT writing the file. Used on a slider
 /// drag (`oninput`) for instant audio + label feedback; pair with [`persist_settings`] on

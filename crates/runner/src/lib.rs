@@ -107,6 +107,9 @@ pub use harmony_engine::{TrackId as MediaTrackId, TrackKind as MediaTrackKind};
 /// implement [`MediaBackend`] — its real cpal capture/playback backends (M3) — without
 /// depending on `harmony-media-io` directly.
 pub use harmony_media_io::{AudioSink, AudioSource};
+/// Voice-processing settings (echo cancellation, noise suppression, auto gain), set with
+/// [`RunnerHandle::set_voice_processing`] (DEFERRED.md #69).
+pub use harmony_media_io::{NoiseSuppression, VoiceProcessing};
 
 /// The default shared call track layout — the negotiation stand-in (DEFERRED.md).
 /// `media-core`'s track-kind namespace is call-GLOBAL (a peer can only RECEIVE a kind
@@ -880,6 +883,13 @@ pub(crate) enum Command {
         gain: f32,
         reply: oneshot::Sender<()>,
     },
+    /// Set the voice-processing stages (echo cancellation, noise suppression, auto gain)
+    /// applied to our CAPTURED audio. Takes effect at once on every live call and the
+    /// self-test, and on every later call. Local only; produces no effects.
+    SetVoiceProcessing {
+        settings: VoiceProcessing,
+        reply: oneshot::Sender<()>,
+    },
     /// Set the screen-share quality (capture resolution + frame rate) applied to the NEXT
     /// share. A purely local control knob (mirrors [`Command::SetTtl`]); produces no effects.
     SetScreenQuality {
@@ -1404,6 +1414,16 @@ impl RunnerHandle {
             .await
     }
 
+    /// Set the voice-processing stages for our microphone (DEFERRED.md #69): echo
+    /// cancellation, noise suppression and automatic gain, all on by default. Applies at
+    /// once to every live call and the self-test (the echo canceller then re-converges in
+    /// about a second) and to every later call. A LOCAL capture-side preference: it changes
+    /// only the audio we send, never the wire format.
+    pub async fn set_voice_processing(&self, settings: VoiceProcessing) -> Result<(), RunnerError> {
+        self.request(|reply| Command::SetVoiceProcessing { settings, reply })
+            .await
+    }
+
     /// Set the local PLAYBACK volume (mixer gain) for `identity`'s voice: `0.0` locally
     /// mutes that person, `1.0` leaves them unchanged, `~2.0` boosts. A LOCAL listening
     /// preference applied when this peer mixes the call audio — it scales only how loud
@@ -1758,6 +1778,7 @@ impl Runner {
                 media_backend,
                 media_io: BTreeMap::new(),
                 volumes: BTreeMap::new(),
+                voice_processing: VoiceProcessing::default(),
                 speaking: BTreeMap::new(),
                 self_vad: BTreeMap::new(),
                 self_test: None,

@@ -852,7 +852,12 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
         let name = local_display_name(&settings, &session.username);
         if let Err(e) = session
             .handle
-            .set_own_profile(name, settings.status, settings.message_color, None)
+            .set_own_profile(
+                name,
+                settings.status.clone(),
+                settings.message_color.clone(),
+                None,
+            )
             .await
         {
             tracing::warn!("initial set_own_profile failed: {e}");
@@ -866,6 +871,15 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
             .await
         {
             tracing::warn!("initial set_status failed: {e}");
+        }
+        // Seed the mic's voice processing (echo cancellation, noise suppression, auto gain)
+        // before any call starts. Local-only; all on by default.
+        if let Err(e) = session
+            .handle
+            .set_voice_processing(settings.voice_processing())
+            .await
+        {
+            tracing::warn!("initial set_voice_processing failed: {e}");
         }
         // Seed the screen-share quality (capture resolution + frame rate) so the saved choice
         // applies to the next share. Local-only; defaults to 1080p/30.
@@ -2401,7 +2415,7 @@ fn CallControls(channel: ChannelId) -> Element {
         return rsx! {
             button {
                 class: "call-btn call-start",
-                title: "Start a voice call (use headphones)",
+                title: "Start a voice call",
                 onclick: move |_| {
                     let ch = ch.clone();
                     spawn(async move { start_call(ui, &ch).await });
@@ -5581,7 +5595,7 @@ fn SettingsPopup() -> Element {
                     div { class: "settings-section",
                         h3 { "Audio & video" }
                         p { class: "settings-hint",
-                            "Self-test plays your microphone straight back through your speaker (no network) so you can confirm your devices and the voice codec work. Use headphones, and turn it off before joining a call (both share the one device)."
+                            "Self-test plays your microphone straight back through your speaker (no network), with the voice processing below applied, so you can hear what others will hear. Turn it off before joining a call (both share the one device)."
                         }
                         div { class: "settings-row",
                             label { "Audio self-test" }
@@ -5617,7 +5631,7 @@ fn SettingsPopup() -> Element {
                         div { class: "settings-row",
                             label {
                                 "Speaker"
-                                div { class: "settings-hint", "Use a separate mic + headphones to avoid echo." }
+                                div { class: "settings-hint", "Applies to your next call." }
                             }
                             select {
                                 value: "{output_value}",
@@ -5635,6 +5649,66 @@ fn SettingsPopup() -> Element {
                                 for name in outputs {
                                     option { value: "{name}", selected: name == output_value, "{name}" }
                                 }
+                            }
+                        }
+                        div { class: "settings-row",
+                            label {
+                                "Echo cancellation"
+                                div { class: "settings-hint",
+                                    "Keeps others from hearing themselves when you use speakers instead of headphones."
+                                }
+                            }
+                            input {
+                                r#type: "checkbox",
+                                checked: settings.echo_cancellation,
+                                onchange: move |e| {
+                                    let mut next = ui.settings.peek().clone();
+                                    next.echo_cancellation = e.checked();
+                                    push_voice_processing(ui, next.voice_processing());
+                                    apply.call(next);
+                                },
+                            }
+                        }
+                        div { class: "settings-row",
+                            label {
+                                "Noise suppression"
+                                div { class: "settings-hint",
+                                    "Filters steady background noise such as fans, hum and hiss from your mic."
+                                }
+                            }
+                            select {
+                                value: "{settings.noise_suppression.select_value()}",
+                                onchange: move |e| {
+                                    let mut next = ui.settings.peek().clone();
+                                    next.noise_suppression = crate::settings::NoiseLevel::from_select(&e.value());
+                                    push_voice_processing(ui, next.voice_processing());
+                                    apply.call(next);
+                                },
+                                for (level , value , label) in crate::settings::NoiseLevel::OPTIONS {
+                                    option {
+                                        value: "{value}",
+                                        selected: level == settings.noise_suppression,
+                                        "{label}"
+                                    }
+                                }
+                            }
+                        }
+                        div { class: "settings-row",
+                            label {
+                                "Automatic gain"
+                                div { class: "settings-hint",
+                                    "Evens out your mic level so you are not too quiet or too loud."
+                                }
+                            }
+                            input {
+                                r#type: "checkbox",
+                                checked: settings.auto_gain,
+                                onchange: move |e| {
+                                    let mut next = ui.settings.peek().clone();
+                                    next.auto_gain = e.checked();
+                                    push_voice_processing(ui, next.voice_processing());
+                                    apply.call(next);
+                                },
                             }
                         }
                         div { class: "settings-row",

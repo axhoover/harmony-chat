@@ -23,6 +23,8 @@
 //!   (real libopus, 48 kHz / mono / VoIP) as the production impl.
 //! - [`AudioSource`] / [`AudioSink`] — the capture/playback seam (real cpal impls are
 //!   a LATER milestone; only the traits + synthetic backends ship now).
+//! - [`VoiceProcessor`] — echo cancellation, noise suppression and auto gain between the
+//!   mic and the encoder (pure-Rust WebRTC audio processing; DEFERRED.md #69).
 //! - Behind the `test-util` feature: [`ToneSource`] / [`RecordingSink`], deterministic
 //!   synthetic backends (the same injection pattern `media-core` used for its
 //!   `FakeProtector`). The M2 runner loop tests drive the codec with them.
@@ -40,6 +42,7 @@
 
 mod codec;
 mod device;
+mod dsp;
 mod error;
 mod mix;
 
@@ -48,6 +51,7 @@ mod tests;
 
 pub use codec::{OpusVoiceCodec, VoiceCodec};
 pub use device::{AudioSink, AudioSource};
+pub use dsp::{NoiseSuppression, VoiceProcessing, VoiceProcessor};
 pub use error::MediaIoError;
 pub use mix::{mix, mix_gained, mix_into};
 

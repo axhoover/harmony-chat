@@ -32,7 +32,10 @@ use harmony_engine::{
     Effect, Engine, EngineEvent, EngineStep, FileEffect, KeyExchange, Outbound, OutboundMedia,
     ProfileEffect, TrackId, TrackKind,
 };
-use harmony_media_io::{mix_gained, OpusVoiceCodec, VoiceCodec, FRAME_MS, FRAME_SAMPLES};
+use harmony_media_io::{
+    mix_gained, OpusVoiceCodec, VoiceCodec, VoiceProcessing, VoiceProcessor, FRAME_MS,
+    FRAME_SAMPLES,
+};
 use harmony_screen::{EncodeConfig, EncodedSegment, ScreenCapture, ScreenEncoder};
 use harmony_transport::{
     DirectFrame, IncomingFrame, IrohTransport, MediaInbound, PeerAddr, Transport,
@@ -439,6 +442,10 @@ impl LoopState {
                 // Applies to the NEXT share (the encoder/capture are built at start). A
                 // local knob — no wire/engine effect.
                 self.screen.screen_quality = quality;
+                let _ = reply.send(());
+            }
+            Command::SetVoiceProcessing { settings, reply } => {
+                self.set_voice_processing(settings);
                 let _ = reply.send(());
             }
             Command::SetVolume {
