@@ -3,7 +3,7 @@
 //! A channel's log is a set of logged ops ([`Message`]s carrying a [`Content`]).
 //! Only [`Content::Post`] is a line a person reads; every other kind folds onto a
 //! post (edits, deletes, reactions) or onto channel state (the custom-emoji set,
-//! call presence). This crate holds those folds, so the GUI only renders their
+//! call presence, who left). This crate holds those folds, so the GUI only renders their
 //! result and every client folds the same log the same way.
 //!
 //! **Every fold is a function of the op SET, not of arrival order.** Each rule picks
@@ -23,6 +23,7 @@
 use harmony_core_types::{Content, Message, MessageId};
 
 mod calls;
+mod departures;
 mod emoji;
 mod incremental;
 mod reactions;
@@ -30,6 +31,7 @@ mod revisions;
 mod unread;
 
 pub use calls::{fold_calls, CallFold, CallLine};
+pub use departures::{fold_departures, Departures};
 pub use emoji::{emoji_named_in, filter_custom_emoji, fold_custom_emoji, ChannelEmoji, EmojiSet};
 pub use incremental::{ChannelModel, Delta};
 pub use reactions::{fold_reactions, ReactionGroup, Reactions};

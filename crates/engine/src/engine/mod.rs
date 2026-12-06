@@ -31,7 +31,7 @@ use harmony_relay::{
 };
 use harmony_store::{
     AccountStore, ChannelPeerStore, ChannelTopicStore, GroupStateStore, MediaCounterStore,
-    MessageLog, ProfileStore, RelayMarkStore, WriteBatch,
+    MembershipStore, MessageLog, ProfileStore, RelayMarkStore, WriteBatch,
 };
 use serde::{Deserialize, Serialize};
 
@@ -52,6 +52,7 @@ pub trait EngineStore:
     + AccountStore
     + ChannelPeerStore
     + ChannelTopicStore
+    + MembershipStore
     + WriteBatch
 {
 }
@@ -64,6 +65,7 @@ impl<S> EngineStore for S where
         + AccountStore
         + ChannelPeerStore
         + ChannelTopicStore
+        + MembershipStore
         + WriteBatch
 {
 }
@@ -133,8 +135,9 @@ const RECENT_MESSAGE_MS: u64 = 5 * 60_000;
 /// application ratchet onto the signal lane (`TAG_SIGNAL`). 12 replaced the text, file,
 /// mention and reply content kinds with one `Post` and renumbered the registry. 13
 /// merged the presence, version, status and screen-share beats into one `MemberState`
-/// signal (kind 5; kinds 0 to 3 retired).
-pub const PROTOCOL_VERSION: u32 = 13;
+/// signal (kind 5; kinds 0 to 3 retired). 14 added the `Leave` content kind (6,
+/// DEFERRED.md #35).
+pub const PROTOCOL_VERSION: u32 = 14;
 
 /// Bounded trust on a peer's ADVERTISED protocol version (mirrors
 /// [`EPOCH_BEHIND_LOOKAHEAD`]). A beat's `protocol` is self-asserted by the (authenticated)
@@ -472,8 +475,17 @@ fn derive_call_keys(
 /// or we hold an active membership. Both arms are boxed — each wraps a heavy
 /// provider-backed OpenMLS value — to keep the enum (and the channel map) compact.
 enum ChannelEntry {
-    Joining(Box<PendingMember>),
+    Joining(Box<Joining>),
     Active(Box<ActiveChannel>),
+}
+
+/// A join in progress: our KeyPackage's private keys and the KeyPackage itself,
+/// kept so a retried request re-sends the SAME KeyPackage (DEFERRED.md #8) and
+/// persisted ([`harmony_store::MembershipSlot::PendingJoin`]) so the join
+/// survives a restart.
+struct Joining {
+    member: PendingMember,
+    key_package: Vec<u8>,
 }
 
 /// The headless client core. Generic over the durable stores so tests inject
@@ -576,6 +588,13 @@ pub struct Engine<S> {
     /// catch-up batch of N frames writes the (whole-group-sized) state blob once,
     /// not N times. Always empty outside a batch.
     dirty_groups: BTreeSet<ChannelId>,
+    /// Per channel, the device keys of leaves whose account LEFT (a received
+    /// [`Content::Leave`], DEFERRED.md #35) and that no commit has removed yet. The
+    /// designated member removes them (see [`Self::remove_revoked_leaves`]); every
+    /// applied commit prunes the devices it removed. Durable
+    /// ([`harmony_store::MembershipSlot::Departures`]) so a restart of the designated member still
+    /// removes them: the `Leave` op that marked them is never re-processed.
+    departing: HashMap<ChannelId, BTreeSet<[u8; 32]>>,
     config: EngineConfig,
 }
 
@@ -628,6 +647,12 @@ impl<S: EngineStore> Engine<S> {
 
         let mut clock = LamportClock::new();
         let mut channels = HashMap::new();
+        let departing = departures::load_all(&store)?;
+        // Joins still waiting for a Welcome (DEFERRED.md #8). A channel that also
+        // has group state is a join that completed; group state wins.
+        for (channel, joining) in lifecycle::load_pending_joins(&store)? {
+            channels.insert(channel, ChannelEntry::Joining(Box::new(joining)));
+        }
         for channel in store.list_channels()? {
             let blob = store.load_state(&channel)?;
             let mut group = ChannelGroup::load_state(&channel, &blob)?;
@@ -725,6 +750,7 @@ impl<S: EngineStore> Engine<S> {
             available_files: HashSet::new(),
             batch_depth: 0,
             dirty_groups: BTreeSet::new(),
+            departing,
             config,
         };
         // Learn every revived roster's accounts (rotations and devices certified
@@ -861,6 +887,18 @@ impl<S: EngineStore> Engine<S> {
             .filter_map(|(id, entry)| match entry {
                 ChannelEntry::Active(_) => Some(id.clone()),
                 ChannelEntry::Joining(_) => None,
+            })
+            .collect()
+    }
+
+    /// The channels whose join is still waiting for a Welcome (DEFERRED.md #8):
+    /// the host keeps retrying the join request for each, also after a restart.
+    pub fn joining_channels(&self) -> Vec<ChannelId> {
+        self.channels
+            .iter()
+            .filter_map(|(id, entry)| match entry {
+                ChannelEntry::Joining(_) => Some(id.clone()),
+                ChannelEntry::Active(_) => None,
             })
             .collect()
     }
@@ -1056,6 +1094,7 @@ mod accounts;
 mod call;
 mod codec;
 mod commit;
+mod departures;
 mod inbound;
 mod lifecycle;
 mod ops;

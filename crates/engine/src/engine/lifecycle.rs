@@ -2,6 +2,35 @@
 //! the per-channel durable side tables (peers, topic key, media counters).
 
 use super::*;
+use harmony_store::MembershipSlot;
+
+/// The durable form of a [`Joining`] entry (DEFERRED.md #8): the pending member's
+/// key material (PRIVATE keys, stored like group state) and its KeyPackage.
+#[derive(Serialize, Deserialize)]
+struct PendingJoinRecord {
+    state: Vec<u8>,
+    key_package: Vec<u8>,
+}
+
+/// Load every persisted join still waiting for a Welcome.
+pub(super) fn load_pending_joins<S: EngineStore>(
+    store: &S,
+) -> Result<Vec<(ChannelId, Joining)>, EngineError> {
+    let mut out = Vec::new();
+    for (channel, blob) in store.list_membership(MembershipSlot::PendingJoin)? {
+        out.push((channel.clone(), decode_pending_join(&channel, &blob)?));
+    }
+    Ok(out)
+}
+
+fn decode_pending_join(channel: &ChannelId, blob: &[u8]) -> Result<Joining, EngineError> {
+    let record: PendingJoinRecord =
+        postcard::from_bytes(blob).map_err(|e| EngineError::Serialization(e.to_string()))?;
+    Ok(Joining {
+        member: PendingMember::load_state(channel, &record.state)?,
+        key_package: record.key_package,
+    })
+}
 
 impl<S: EngineStore> Engine<S> {
     /// Found a brand-new channel (MLS group) with us as the sole member.
@@ -43,14 +72,38 @@ impl<S: EngineStore> Engine<S> {
 
     /// Publish a KeyPackage so others can add us to `channel`, retaining the
     /// private keys locally for a later [`Engine::join_from_welcome`].
+    ///
+    /// The join is durable (DEFERRED.md #8): the key material is saved before the
+    /// KeyPackage leaves, and a join still in progress (also one revived after a
+    /// restart) re-emits the SAME KeyPackage, so a member that already admitted
+    /// us can resend its Welcome and any Welcome we are sent still decrypts.
     pub fn publish_key_package(&mut self, channel: &ChannelId) -> Result<EngineStep, EngineError> {
-        if self.channels.contains_key(channel) {
-            return Err(EngineError::AlreadyJoined(channel.clone()));
-        }
-        let pending = PendingMember::new(channel);
-        let kp = pending.publish_key_package(&self.signer, &self.credential)?;
-        self.channels
-            .insert(channel.clone(), ChannelEntry::Joining(Box::new(pending)));
+        let kp = match self.channels.get(channel) {
+            Some(ChannelEntry::Active(_)) => {
+                return Err(EngineError::AlreadyJoined(channel.clone()));
+            }
+            Some(ChannelEntry::Joining(joining)) => joining.key_package.clone(),
+            None => {
+                let member = PendingMember::new(channel);
+                let kp = member.publish_key_package(&self.signer, &self.credential)?;
+                let record = PendingJoinRecord {
+                    state: member.save_state()?,
+                    key_package: kp.clone(),
+                };
+                let blob = postcard::to_allocvec(&record)
+                    .map_err(|e| EngineError::Serialization(e.to_string()))?;
+                self.store
+                    .save_membership(MembershipSlot::PendingJoin, channel, &blob)?;
+                self.channels.insert(
+                    channel.clone(),
+                    ChannelEntry::Joining(Box::new(Joining {
+                        member,
+                        key_package: kp.clone(),
+                    })),
+                );
+                kp
+            }
+        };
         let mut step = EngineStep::default();
         step.push(KeyExchange::KeyPackage {
             channel: channel.clone(),
@@ -61,16 +114,18 @@ impl<S: EngineStore> Engine<S> {
 
     /// Join `channel` from a Welcome produced by another member's add-commit.
     ///
-    /// Consumes the staged [`PendingMember`]; a failed join therefore discards it
-    /// (the host must re-publish a key package to retry). On success also emits a
-    /// catch-up request so a freshly-joined peer pulls history it predates.
+    /// A Welcome that fails (stale, for another KeyPackage, or forged) leaves the
+    /// join in progress: the key material is reloaded from its durable record, so
+    /// a later, genuine Welcome still works (DEFERRED.md #8). On success the record
+    /// is deleted and a catch-up request is emitted so a freshly-joined peer pulls
+    /// history it predates.
     pub fn join_from_welcome(
         &mut self,
         channel: &ChannelId,
         welcome: &[u8],
         now_ms: u64,
     ) -> Result<EngineStep, EngineError> {
-        let pending = match self.channels.remove(channel) {
+        let joining = match self.channels.remove(channel) {
             Some(ChannelEntry::Joining(p)) => p,
             Some(other) => {
                 // Not a join in progress: leave state untouched.
@@ -79,9 +134,26 @@ impl<S: EngineStore> Engine<S> {
             }
             None => return Err(EngineError::NotJoining(channel.clone())),
         };
-        let group = pending.join_from_welcome(welcome)?;
+        let group = match joining.member.join_from_welcome(welcome) {
+            Ok(group) => group,
+            Err(e) => {
+                // The failed attempt consumed the in-memory key material (and may
+                // have touched it): restore the join from its durable record.
+                if let Some(blob) = self
+                    .store
+                    .load_membership(MembershipSlot::PendingJoin, channel)?
+                {
+                    let revived = decode_pending_join(channel, &blob)?;
+                    self.channels
+                        .insert(channel.clone(), ChannelEntry::Joining(Box::new(revived)));
+                }
+                return Err(e.into());
+            }
+        };
         let blob = group.save_state()?;
         self.store.save_state(channel, &blob, None)?;
+        self.store
+            .delete_membership(MembershipSlot::PendingJoin, channel)?;
         self.channels.insert(
             channel.clone(),
             ChannelEntry::Active(Box::new(ActiveChannel {
@@ -117,12 +189,11 @@ impl<S: EngineStore> Engine<S> {
     /// per-channel record — group-state snapshot, message history, relay mark, and
     /// learned peers. Emits [`EngineEvent::ChannelLeft`].
     ///
-    /// This is a LOCAL leave (CLAUDE.md scope): it does NOT issue an MLS removal, so
-    /// the OTHER members' group state still lists this peer as a member (a "ghost"
-    /// leaf) — they may keep encrypting to a member who is gone. A propagated
-    /// self-removal would need an MLS self-Remove proposal committed by another
-    /// member (online coordination through the conflict resolver) and is out of
-    /// scope; see DEFERRED.md. Because we delete the group-state snapshot,
+    /// The purge itself is LOCAL: the other members learn of the leave only from
+    /// the `Leave` the host broadcasts FIRST with [`Self::announce_leave`], after
+    /// which one designated member commits the removal of our leaves (DEFERRED.md
+    /// #35). It also cancels a join in progress (its persisted KeyPackage) and
+    /// drops any undelivered Welcomes we hold for the channel. Because we delete the group-state snapshot,
     /// [`Self::active_channels`] no longer lists the channel, so a restart neither
     /// revives nor re-subscribes it — the durable record that we left.
     ///
@@ -149,6 +220,11 @@ impl<S: EngineStore> Engine<S> {
         self.store.delete_marks(channel)?;
         self.store.delete_peers(channel)?;
         self.store.delete_topic_key(channel)?;
+        self.forget_departures(channel)?;
+        self.store
+            .delete_membership(MembershipSlot::PendingJoin, channel)?;
+        self.store
+            .delete_membership(MembershipSlot::WelcomeMailbox, channel)?;
         let mut step = EngineStep::default();
         step.events.push(EngineEvent::ChannelLeft(channel.clone()));
         Ok(step)
@@ -170,6 +246,31 @@ impl<S: EngineStore> Engine<S> {
     /// Load the persisted learned-peers blob for `channel`, or `None` if none.
     pub fn channel_peers(&self, channel: &ChannelId) -> Result<Option<Vec<u8>>, EngineError> {
         Ok(self.store.load_peers(channel)?)
+    }
+
+    /// Persist the runner's WELCOME MAILBOX blob for `channel` (DEFERRED.md #8):
+    /// Welcomes it issued and has not delivered yet. A durable pass-through like
+    /// [`Self::save_channel_peers`]; an EMPTY blob deletes the row.
+    /// [`Self::leave_channel`] deletes it too.
+    pub fn save_welcome_mailbox(
+        &mut self,
+        channel: &ChannelId,
+        blob: &[u8],
+    ) -> Result<(), EngineError> {
+        if blob.is_empty() {
+            self.store
+                .delete_membership(MembershipSlot::WelcomeMailbox, channel)?;
+        } else {
+            self.store
+                .save_membership(MembershipSlot::WelcomeMailbox, channel, blob)?;
+        }
+        Ok(())
+    }
+
+    /// Every persisted Welcome-mailbox blob, by channel (see
+    /// [`Self::save_welcome_mailbox`]).
+    pub fn welcome_mailboxes(&self) -> Result<Vec<(ChannelId, Vec<u8>)>, EngineError> {
+        Ok(self.store.list_membership(MembershipSlot::WelcomeMailbox)?)
     }
 
     /// Persist `channel`'s 32-byte gossip topic key (DEFERRED.md #105). A durable

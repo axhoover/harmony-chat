@@ -179,6 +179,11 @@ pub(crate) struct Ui {
     pub(crate) session: Signal<Option<Session>>,
     pub(crate) selected: Signal<Option<ChannelId>>,
     pub(crate) channels: Signal<Vec<ChannelId>>,
+    /// Channels we asked to join whose Welcome has not arrived yet (DEFERRED.md
+    /// #8). The runner keeps asking the invite's contacts; the rail lists these
+    /// as "waiting" with a cancel button. Cleared on `ChannelJoined` /
+    /// `ChannelLeft`.
+    pub(crate) joining: Signal<Vec<ChannelId>>,
     pub(crate) messages: Signal<HashMap<ChannelId, Vec<Message>>>,
     /// Per-channel folded view of `messages` (edits, deletes, reactions, the custom-emoji
     /// set, call lines), kept current ONE op at a time so a render never re-folds the

@@ -1,16 +1,16 @@
 //! Shareable channel **invite links** for one-step joins.
 //!
-//! An invite bundles exactly the two inputs the existing join flow already
-//! consumes — the channel name and ONE bootstrap [`PeerAddr`] (the inviter, i.e.
-//! whoever created the link). The recipient pastes it into the Join box and the
-//! app calls `RunnerHandle::join_channel(channel, [inviter])`. This is a pure
-//! UI-level convenience: NO protocol change, and it respects the load-bearing
-//! "exactly one inviter" routing (DEFERRED.md) — the joiner uses the single
-//! embedded address as its bootstrap, exactly like a manual connection-string join.
-//! The inviter must be online when the invite is redeemed (DEFERRED.md).
+//! An invite bundles the channel name and a few CONTACTS (DEFERRED.md #8): the
+//! inviter first, then up to three other members it recently heard from
+//! (`RunnerHandle::invite_contacts`). The recipient pastes it into the Join box and
+//! the app calls `RunnerHandle::join_channel(channel, contacts)`. The runner asks
+//! one contact at a time and keeps trying until one is online, also across
+//! restarts, so the inviter does NOT have to be online when the invite is redeemed:
+//! any member admits a joiner on its own. A contact is a transport address (an
+//! endpoint key plus addresses), not a messaging identity.
 //!
 //! An invite deliberately carries NO gossip topic key: the channel's `TopicKey`
-//! reaches the joiner only with its MLS Welcome, after the inviter admits it
+//! reaches the joiner only with its MLS Welcome, after a member admits it
 //! (DEFERRED.md #105), so the link alone never reveals the channel's overlay.
 //!
 //! Wire form: `harmony://join/<base64>` where the base64 (URL-safe, no padding) is
@@ -29,12 +29,13 @@ use thiserror::Error;
 /// The URI scheme + path prefix every invite link carries.
 const INVITE_PREFIX: &str = "harmony://join/";
 
-/// A decoded invite: which channel, and the one peer to bootstrap from.
+/// A decoded invite: which channel, and the members to ask for admission.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Invite {
     pub channel: ChannelId,
-    /// The inviter's transport address — the joiner's single bootstrap peer.
-    pub inviter: PeerAddr,
+    /// Transport addresses of members who can admit the joiner, inviter first.
+    /// Never empty in a link this app creates; [`decode`] refuses an empty list.
+    pub contacts: Vec<PeerAddr>,
 }
 
 /// Why an invite link could not be decoded.
@@ -44,6 +45,8 @@ pub enum InviteError {
     Base64(#[from] base64::DecodeError),
     #[error("not a valid invite: {0}")]
     Postcard(#[from] postcard::Error),
+    #[error("the invite names no one to ask")]
+    NoContacts,
 }
 
 /// Whether `s` looks like an invite link (carries the `harmony://join/` scheme).
@@ -66,7 +69,11 @@ pub fn decode(s: &str) -> Result<Invite, InviteError> {
     let trimmed = s.trim();
     let payload = trimmed.strip_prefix(INVITE_PREFIX).unwrap_or(trimmed);
     let bytes = URL_SAFE_NO_PAD.decode(payload)?;
-    Ok(postcard::from_bytes(&bytes)?)
+    let invite: Invite = postcard::from_bytes(&bytes)?;
+    if invite.contacts.is_empty() {
+        return Err(InviteError::NoContacts);
+    }
+    Ok(invite)
 }
 
 #[cfg(test)]
@@ -74,15 +81,40 @@ mod tests {
     use super::*;
     use std::net::{Ipv4Addr, SocketAddr};
 
+    fn contact(tag: u8) -> PeerAddr {
+        PeerAddr {
+            endpoint_pubkey: [tag; 32],
+            direct_addrs: vec![SocketAddr::new(Ipv4Addr::new(127, 0, 0, tag).into(), 4242)],
+            relay_url: Some("https://relay.example".to_string()),
+        }
+    }
+
     fn sample() -> Invite {
         Invite {
             channel: ChannelId("general".to_string()),
-            inviter: PeerAddr {
-                endpoint_pubkey: [7u8; 32],
-                direct_addrs: vec![SocketAddr::new(Ipv4Addr::new(127, 0, 0, 1).into(), 4242)],
-                relay_url: Some("https://relay.example".to_string()),
-            },
+            contacts: vec![contact(7), contact(8), contact(9)],
         }
+    }
+
+    #[test]
+    fn an_invite_with_no_contacts_is_refused() {
+        let empty = Invite {
+            channel: ChannelId("general".to_string()),
+            contacts: Vec::new(),
+        };
+        let link = encode(&empty).expect("encode");
+        assert!(matches!(decode(&link), Err(InviteError::NoContacts)));
+    }
+
+    #[test]
+    fn four_contacts_still_make_a_pasteable_link() {
+        let invite = Invite {
+            channel: ChannelId("general".to_string()),
+            contacts: (1..=4).map(contact).collect(),
+        };
+        let link = encode(&invite).expect("encode");
+        assert!(link.len() < 1_000, "{} chars", link.len());
+        assert_eq!(decode(&link).expect("decode"), invite);
     }
 
     #[test]

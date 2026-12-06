@@ -301,6 +301,7 @@ fn content_validation_table() {
     ok(Content::Post(Post::text("hi")));
     ok(Content::Post(Post::file(file_ref())));
     ok(Content::Call(CallEvent::Join));
+    ok(Content::Leave);
     ok(Content::Unknown {
         kind: 99,
         raw: vec![1],

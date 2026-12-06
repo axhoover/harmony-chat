@@ -3,7 +3,7 @@
 //!
 //! The model keeps a small index of the channel's valid ops by what they fold onto:
 //! the posts, and per target post the edits, deletes and reactions that name it,
-//! plus the (rare) custom-emoji and call ops. Applying an op updates its index entry
+//! plus the (rare) custom-emoji, call and leave ops. Applying an op updates its index entry
 //! and recomputes only its target post (or the emoji set, or the call state), from
 //! that target's own ops. The result is exactly the batch folds' result over the same
 //! op SET, whatever order the ops were applied or erased in; `tests.rs` checks this
@@ -17,6 +17,7 @@ use harmony_core_types::{
 };
 
 use crate::calls::{fold_call_events, CallFold};
+use crate::departures::Departures;
 use crate::emoji::{fold_emoji_changes, EmojiSet};
 use crate::reactions::{ReactionGroup, Reactions};
 use crate::revisions::{EditView, Revisions};
@@ -36,6 +37,8 @@ pub enum Delta {
     EmojiSetChanged,
     /// The call state (participants or call lines) changed.
     CallsChanged,
+    /// A "left the channel" line was added or erased (DEFERRED.md #35).
+    DeparturesChanged,
 }
 
 /// Where an indexed op folds, so it can be found again on erase.
@@ -47,6 +50,7 @@ enum Slot {
     Reaction(MessageId),
     Emoji,
     Call,
+    Leave,
 }
 
 #[derive(Clone, Debug)]
@@ -89,6 +93,8 @@ pub struct ChannelModel {
     pub emoji: EmojiSet,
     /// Call presence: who is in the call, and which ops open or close it.
     pub calls: CallFold,
+    /// Who left the channel, by their `Leave` op.
+    pub departures: Departures,
     index: HashMap<MessageId, (OrderKey, Slot)>,
     posts: HashMap<MessageId, PostInfo>,
     targets: HashMap<MessageId, TargetOps>,
@@ -103,6 +109,7 @@ impl PartialEq for ChannelModel {
             && self.reactions == other.reactions
             && self.emoji == other.emoji
             && self.calls == other.calls
+            && self.departures == other.departures
     }
 }
 
@@ -184,6 +191,12 @@ impl ChannelModel {
                     .insert(key, (op.id.clone(), op.author.clone(), *event));
                 Slot::Call
             }
+            Content::Leave => {
+                self.departures
+                    .lines
+                    .insert(op.id.clone(), op.author.clone());
+                Slot::Leave
+            }
             Content::Unknown { .. } => return Vec::new(),
         };
         self.index.insert(op.id.clone(), (key, slot.clone()));
@@ -215,6 +228,9 @@ impl ChannelModel {
             }
             Slot::Call => {
                 self.call_ops.remove(&key);
+            }
+            Slot::Leave => {
+                self.departures.lines.remove(id);
             }
         }
         self.refresh(&slot, id, false)
@@ -256,6 +272,7 @@ impl ChannelModel {
                     vec![Delta::CallsChanged]
                 }
             }
+            Slot::Leave => vec![Delta::DeparturesChanged],
         }
     }
 

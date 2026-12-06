@@ -69,6 +69,7 @@ pub(super) mod content_kinds {
     pub(in crate::engine) const REACTION: u32 = 3; // postcard(Reaction)
     pub(in crate::engine) const EMOJI: u32 = 4; // postcard(EmojiChange)
     pub(in crate::engine) const CALL: u32 = 5; // postcard(CallEvent)
+    pub(in crate::engine) const LEAVE: u32 = 6; // empty body (DEFERRED.md #35)
 }
 
 /// Body of a [`Content::Edit`].
@@ -103,6 +104,7 @@ pub(super) fn encode_content(content: &Content) -> Result<(u32, Vec<u8>), Engine
         Content::Reaction(reaction) => (k::REACTION, postcard_body(reaction)?),
         Content::Emoji(change) => (k::EMOJI, postcard_body(change)?),
         Content::Call(event) => (k::CALL, postcard_body(event)?),
+        Content::Leave => (k::LEAVE, Vec::new()),
         Content::Unknown { kind, raw } => (*kind, raw.clone()),
     })
 }
@@ -125,6 +127,7 @@ pub(super) fn decode_content(content_kind: u32, content_body: Vec<u8>) -> Conten
         k::REACTION => decode_body::<Reaction>(&content_body).map(Content::Reaction),
         k::EMOJI => decode_body::<EmojiChange>(&content_body).map(Content::Emoji),
         k::CALL => decode_body::<CallEvent>(&content_body).map(Content::Call),
+        k::LEAVE => Ok(Content::Leave),
         _ => Err(EngineError::UnsendableContent(content_kind)),
     };
     // Canonical form only: postcard ignores trailing bytes, so two different bodies
@@ -414,6 +417,7 @@ mod payload_codec_tests {
                 op: ReactionOp::Add,
             }),
             Content::Call(CallEvent::Join),
+            Content::Leave,
         ]
     }
 
@@ -437,7 +441,24 @@ mod payload_codec_tests {
             .iter()
             .map(|c| encode_content(c).expect("encode").0)
             .collect();
-        assert_eq!(kinds, vec![0, 1, 2, 3, 4, 5]);
+        assert_eq!(kinds, vec![0, 1, 2, 3, 4, 5, 6]);
+    }
+
+    /// A `Leave` has an EMPTY body; any trailing bytes make it non-canonical, so it
+    /// degrades to the inert placeholder instead of hashing two ways.
+    #[test]
+    fn a_leave_with_a_body_is_not_a_leave() {
+        assert_eq!(
+            decode_content(content_kinds::LEAVE, Vec::new()),
+            Content::Leave
+        );
+        assert_eq!(
+            decode_content(content_kinds::LEAVE, vec![0]),
+            Content::Unknown {
+                kind: content_kinds::LEAVE,
+                raw: vec![0],
+            }
+        );
     }
 
     /// The author and channel come from where the frame arrived, never from the

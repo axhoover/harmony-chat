@@ -6,9 +6,10 @@ use std::collections::BTreeMap;
 use harmony_core_types::{ChannelId, IdentityId, Message, MessageId, ProfileRecord};
 
 use crate::{
-    channel_bounds, media_counter_key, message_key, AccountStore, ChannelPeerStore,
-    ChannelTopicStore, GroupStateStore, MediaCounterStore, MessageLog, ProfileStore, RelayMark,
-    RelayMarkStore, StoreError, WriteBatch,
+    channel_bounds, media_counter_key, membership_channel, membership_key, message_key,
+    AccountStore, ChannelPeerStore, ChannelTopicStore, GroupStateStore, MediaCounterStore,
+    MembershipSlot, MembershipStore, MessageLog, ProfileStore, RelayMark, RelayMarkStore,
+    StoreError, WriteBatch,
 };
 
 /// In-memory implementation of every persistence trait, for tests.
@@ -26,6 +27,8 @@ pub struct MemoryStore {
     channel_peers: BTreeMap<String, Vec<u8>>,
     channel_topic_keys: BTreeMap<String, [u8; 32]>,
     accounts: BTreeMap<[u8; 32], Vec<u8>>,
+    /// Keyed by the same `membership_key` as `RedbStore`.
+    membership: BTreeMap<Vec<u8>, Vec<u8>>,
 }
 
 impl MemoryStore {
@@ -205,6 +208,50 @@ impl ChannelTopicStore for MemoryStore {
     fn delete_topic_key(&mut self, channel: &ChannelId) -> Result<(), StoreError> {
         self.channel_topic_keys.remove(&channel.0);
         Ok(())
+    }
+}
+
+impl MembershipStore for MemoryStore {
+    fn save_membership(
+        &mut self,
+        slot: MembershipSlot,
+        channel: &ChannelId,
+        blob: &[u8],
+    ) -> Result<(), StoreError> {
+        self.membership
+            .insert(membership_key(slot, &channel.0), blob.to_vec());
+        Ok(())
+    }
+
+    fn load_membership(
+        &self,
+        slot: MembershipSlot,
+        channel: &ChannelId,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        Ok(self
+            .membership
+            .get(&membership_key(slot, &channel.0))
+            .cloned())
+    }
+
+    fn delete_membership(
+        &mut self,
+        slot: MembershipSlot,
+        channel: &ChannelId,
+    ) -> Result<(), StoreError> {
+        self.membership.remove(&membership_key(slot, &channel.0));
+        Ok(())
+    }
+
+    fn list_membership(
+        &self,
+        slot: MembershipSlot,
+    ) -> Result<Vec<(ChannelId, Vec<u8>)>, StoreError> {
+        self.membership
+            .range(vec![slot.tag()]..)
+            .take_while(|(key, _)| key.first() == Some(&slot.tag()))
+            .map(|(key, blob)| Ok((membership_channel(key)?, blob.clone())))
+            .collect()
     }
 }
 

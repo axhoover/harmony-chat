@@ -42,6 +42,7 @@ use crate::*;
 
 pub(crate) mod call;
 mod files;
+pub(crate) mod invites;
 pub(crate) mod membership;
 mod profiles;
 pub(crate) mod screen;
@@ -183,6 +184,10 @@ pub(crate) async fn run_loop<S: RunnerStore>(
     // ever sent at this epoch). See [`LoopState::restore_media_counters`].
     state.restore_media_counters(&mut engine);
 
+    // Offline invites (DEFERRED.md #8): resume joins still waiting for a Welcome
+    // and Welcomes not delivered yet.
+    state.resume_membership(&mut engine);
+
     loop {
         // The earliest instant any media-active channel next needs servicing (a due
         // voice frame, a due loss, or a GC). Recomputed each iteration; `None` (no
@@ -211,6 +216,9 @@ pub(crate) async fn run_loop<S: RunnerStore>(
             Some(msg) = screen_rx.recv() => state.on_screen_segment(&mut engine, msg).await,
             _ = sleep_until_opt(media_deadline) => state.on_media_tick(&mut engine).await,
         }
+        // A Welcome issued by the handler above is made durable before the next
+        // event (see `LoopState::flush_mailbox`).
+        state.flush_mailbox(&mut engine);
     }
 
     // Best-effort goodbye: tell every channel we are going offline BEFORE we tear
@@ -259,7 +267,7 @@ impl LoopState {
                 let _ = reply.send(self.do_join(engine, channel, bootstrap).await);
             }
             Command::LeaveChannel { channel, reply } => {
-                let _ = reply.send(self.do_leave(engine, channel).await);
+                let _ = reply.send(self.do_leave(engine, channel, true).await);
             }
             Command::SendOp {
                 channel,
@@ -424,6 +432,12 @@ impl LoopState {
             }
             Command::Channels { reply } => {
                 let _ = reply.send(engine.active_channels());
+            }
+            Command::JoiningChannels { reply } => {
+                let _ = reply.send(engine.joining_channels());
+            }
+            Command::InviteContacts { channel, reply } => {
+                let _ = reply.send(self.invite_contacts(&channel));
             }
             Command::Members { channel, reply } => {
                 let _ = reply.send(engine.members(&channel));
@@ -622,7 +636,8 @@ impl LoopState {
                 self.learn_peer(engine, &channel, from.clone());
                 // A newcomer wants in. Dedup reconnects and serialize concurrent
                 // invites before issuing any add (see `on_key_package`).
-                self.on_key_package(engine, channel, bytes, from).await;
+                self.on_key_package(engine, channel, bytes, from, blob.sender)
+                    .await;
             }
             KxArtifact::Welcome {
                 channel,
@@ -810,6 +825,28 @@ impl LoopState {
                 // Soft: the cached view stays; the GUI just shows "couldn't refresh".
                 self.drain_events(vec![EngineEvent::ProfileRefreshFailed { identity, reason }]);
             }
+            Internal::OverlayLeave(channel) => {
+                // Rejoined (or joining again) during the grace: keep the overlay.
+                let rejoined = engine.epoch(&channel).is_some()
+                    || self.membership.joins.contains_key(&channel)
+                    || self.membership.held_joins.contains_key(&channel);
+                if !rejoined {
+                    self.transport.leave_channel(&channel).await;
+                }
+            }
+            Internal::JoinRequestSent { channel, delivered } => {
+                self.on_join_request_sent(&channel, delivered);
+            }
+            Internal::MailboxDelivered {
+                channel,
+                device,
+                delivered,
+            } => self.on_mailbox_delivered(engine, &channel, device, delivered),
+            Internal::LeaveQuietly(channel) => {
+                if let Err(e) = self.do_leave(engine, channel.clone(), false).await {
+                    tracing::warn!(error = %e, channel = ?channel, "could not follow our account's leave");
+                }
+            }
             Internal::ConnectivityUp(channel) => {
                 // We just (re)connected to this channel's overlay: announce our state
                 // right away rather than waiting for the periodic sweep.
@@ -841,6 +878,10 @@ impl LoopState {
         // A finalized membership commit (above) frees the next queued add per
         // channel — issue it now so serialized joiners drain one tick at a time.
         self.pump_all_invites(engine).await;
+        // Offline invites (DEFERRED.md #8): ask the next contact of each pending
+        // join that is due, and redeliver each due undelivered Welcome.
+        self.pump_joins(engine).await;
+        self.pump_mailbox(engine);
         // Keep each active call's media connections in step with its live roster: dial
         // a newly-added member, `disconnect_media` a departed one (a membership change
         // surfaces as an event but carries no identity, so we diff the roster here).
@@ -909,8 +950,21 @@ impl LoopState {
         // idempotent (replays apply in seq order, the missed commit before the app
         // frames encrypted to it).
         for event in &step.events {
-            if let EngineEvent::BehindDetected { channel, .. } = event {
-                self.schedule_catch_up(channel.clone());
+            match event {
+                EngineEvent::BehindDetected { channel, .. } => {
+                    self.schedule_catch_up(channel.clone());
+                }
+                // Leaving is per account: follow another device's leave (after this
+                // step's effects, from the loop, which owns the engine).
+                EngineEvent::AccountLeftChannel(channel)
+                    if self
+                        .internal_tx
+                        .try_send(Internal::LeaveQuietly(channel.clone()))
+                        .is_err() =>
+                {
+                    tracing::warn!(channel = ?channel, "could not queue our account's leave");
+                }
+                _ => {}
             }
         }
         // Media-plane playback: decode inbound voice

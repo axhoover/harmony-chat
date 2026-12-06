@@ -292,7 +292,7 @@ that still binds new work:
 - **Every logged message rides `KIND_CHAT` as `WireMessage { time, lifetime_ms, content_kind,
   content_body }`, and the RECEIVER derives its id, author and channel.** `content_kind` is from
   the append-only `codec::content_kinds` registry (`POST`=0 / `EDIT`=1 / `DELETE`=2 /
-  `REACTION`=3 / `EMOJI`=4 / `CALL`=5; renumbered at protocol v12 when Text/File/Mention/Reply
+  `REACTION`=3 / `EMOJI`=4 / `CALL`=5 / `LEAVE`=6; renumbered at protocol v12 when Text/File/Mention/Reply
   merged into ONE `Post { text, mentions, reply_to, attachments }`); a new `Content` variant takes
   the next number and adds an arm to `encode_content` + `decode_content`, plus a row in
   `Content::validate` (the per-kind rules: non-empty post, ≤ `MAX_POST_ATTACHMENTS` files, ≤
@@ -341,7 +341,7 @@ that still binds new work:
   not per message (accepted for ephemeral state; chat keeps MLS's). This is the one new
   cryptographic construction in the core plan: treat changes to it like the attestation protocol.
 - **Peers advertise a protocol VERSION and the UI warns on skew.**
-  `harmony_engine::PROTOCOL_VERSION: u32` (= 13) is this build's wire generation; **BUMP IT ON
+  `harmony_engine::PROTOCOL_VERSION: u32` (= 14) is this build's wire generation; **BUMP IT ON
   EVERY WIRE-FORMAT CHANGE** (a new envelope or signal kind, a new `content_kinds` entry, any change
   to an existing wire struct). It is advertised as `MemberState::protocol` on every member-state
   beat (never logged, never relay-observed). On receipt the engine
@@ -352,11 +352,39 @@ that still binds new work:
   stamps a new database with `SCHEMA_VERSION` in the `meta` table and refuses any other version,
   or an unversioned database that holds data, with `StoreError::SchemaMismatch`. There are NO
   migrations or backfills: **BUMP `SCHEMA_VERSION` on any change to a stored layout**, including
-  any change to `Message`/`Content` (stored as postcard). (= 2: the `Post` kind plus two index tables,
-  `MESSAGE_IDS` (id → logical, so `get`/`remove` never scan) and `TARGETS` (target → the edits,
+  any change to `Message`/`Content` (stored as postcard). (= 3. 2 added the `Post` kind plus two index
+  tables, `MESSAGE_IDS` (id → logical, so `get`/`remove` never scan) and `TARGETS` (target → the edits,
   deletes and reactions that name it, `MessageLog::targeting`). Like `expiry_index`, EVERY
   MESSAGES-removal path must clean both; `redb_store::LogTables` keeps the row and all three indexes
-  in one write and is the only way the store touches them.)
+  in one write and is the only way the store touches them. 3 added `Content::Leave` and the
+  `MEMBERSHIP` table, see below.)
+- **Leaving notifies the other members, and ONE member removes the leaver (#35).** `do_leave` first
+  broadcasts a logged `Content::Leave` (content kind `LEAVE`=6, empty body) via
+  `Engine::announce_leave`, which is NEVER deferred and NOT echoed (the log is about to be purged),
+  then keeps the overlay up for `LEAVE_FLUSH_GRACE` so gossip can hand it on. Leaving is per ACCOUNT:
+  a receiver marks every leaf of the author's account as DEPARTING (`Engine::on_leave_op`), and the
+  author's other devices get `EngineEvent::AccountLeftChannel` and leave quietly (no second `Leave`).
+  Departing leaves are removed by the SAME single designated member as revoked ones
+  (`remove_revoked_leaves`), so leaving adds no concurrent commit (#5). The departing set is durable
+  (`MembershipSlot::Departures`) because the `Leave` is processed once (MLS refuses a replayed frame),
+  and every epoch advance prunes it (`prune_departures`). An inviter QUEUES a KeyPackage from a seated
+  device that is departing (a returning device) until the old leaf is gone, instead of skipping it as a
+  reconnect. `harmony-model` folds each `Leave` into a "left the channel" line (`Departures`).
+- **Offline invites: several contacts, durable joins, a Welcome mailbox (#8).** An invite link is
+  `Invite { channel, contacts }`: our address plus up to 3 recently learned members
+  (`RunnerHandle::invite_contacts`, `MAX_INVITE_CONTACTS`). Any member admits a joiner on its own, so
+  the joiner's `JoinRetry` (`runner/src/loop_state/invites.rs`) asks ONE contact at a time (never
+  several at once: racing adds collide), moves on when one is unreachable (`OUTREACH_TIMEOUT`), waits
+  `JOIN_WELCOME_WAIT` after a delivered request, and backs off per full round. The engine persists the
+  KeyPackage and its private keys (`MembershipSlot::PendingJoin`; `publish_key_package` re-emits the
+  SAME KeyPackage while joining; a failed Welcome restores the join from disk), the contacts are the
+  learned peers, and `resume_membership` restarts both at launch. The admitter keeps each Welcome it
+  issues in a durable MAILBOX (`KeyExchange::Welcome::invitee` names the device;
+  `MembershipSlot::WelcomeMailbox`, flushed after every loop handler) and redelivers it every
+  `MAILBOX_RETRY_INTERVAL` for `MAILBOX_TTL_MS`, and at once when the joiner asks again. Only an ask
+  from the SAME QUIC-authenticated endpoint the Welcome is addressed to may redirect it, so a replayed
+  KeyPackage cannot pull the Welcome or topic key elsewhere. A join completes once the joiner and any
+  listed member are online at the same time; with no overlap it cannot (no always-on peer).
 - **Presence carries a MANUAL STATE + custom message (presence-status).**
   A member's manual availability (`PresenceState::{Active,Away,Dnd}` in `core-types`) + an optional
   capped, control-char-free `custom` message rides every `MemberState` beat (`availability`,

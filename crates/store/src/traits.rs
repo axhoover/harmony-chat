@@ -211,6 +211,64 @@ pub trait ChannelTopicStore {
     fn delete_topic_key(&mut self, channel: &ChannelId) -> Result<(), StoreError>;
 }
 
+/// Which per-channel MEMBERSHIP record a [`MembershipStore`] row holds. Each slot is
+/// one opaque blob per channel that its owner (engine or runner) encodes; this crate
+/// never interprets it. The discriminant is the on-disk key prefix: append-only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MembershipSlot {
+    /// The engine's set of DEPARTING devices of a channel (DEFERRED.md #35): leaves
+    /// whose account sent a `Leave` and that a commit has not removed yet.
+    Departures = 0,
+    /// The engine's PENDING JOIN of a channel (DEFERRED.md #8): the KeyPackage and
+    /// its private keys, kept until a Welcome arrives so the join survives a
+    /// restart (the runner keeps the invite's contacts in [`ChannelPeerStore`]).
+    PendingJoin = 1,
+    /// The runner's WELCOME MAILBOX of a channel (DEFERRED.md #8): Welcomes this
+    /// member issued and has not yet seen delivered, retried until the joiner is
+    /// reached or the entry expires.
+    WelcomeMailbox = 2,
+}
+
+impl MembershipSlot {
+    /// The on-disk key prefix byte of this slot.
+    pub fn tag(self) -> u8 {
+        self as u8
+    }
+}
+
+/// Durable per-channel membership records (see [`MembershipSlot`]): one opaque blob
+/// per `(slot, channel)`. A PendingJoin row exists BEFORE the channel has any group
+/// state, so this is keyed independently of [`GroupStateStore`].
+pub trait MembershipStore {
+    /// Persist (overwriting) the `slot` blob of `channel`. One atomic write.
+    fn save_membership(
+        &mut self,
+        slot: MembershipSlot,
+        channel: &ChannelId,
+        blob: &[u8],
+    ) -> Result<(), StoreError>;
+
+    /// Load the `slot` blob of `channel`, or `None` if none was saved.
+    fn load_membership(
+        &self,
+        slot: MembershipSlot,
+        channel: &ChannelId,
+    ) -> Result<Option<Vec<u8>>, StoreError>;
+
+    /// Delete the `slot` blob of `channel`. Idempotent: absent is a no-op.
+    fn delete_membership(
+        &mut self,
+        slot: MembershipSlot,
+        channel: &ChannelId,
+    ) -> Result<(), StoreError>;
+
+    /// Every `(channel, blob)` saved under `slot`, in channel-name order.
+    fn list_membership(
+        &self,
+        slot: MembershipSlot,
+    ) -> Result<Vec<(ChannelId, Vec<u8>)>, StoreError>;
+}
+
 /// Durable, last-writer-wins cache of peers' display [`ProfileRecord`]s, keyed by
 /// [`IdentityId`].
 ///
