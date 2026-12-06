@@ -13,7 +13,7 @@
 //!
 //! # What it provides
 //! - [`EpochExporter`] + [`MlsEpochExporter`]: the injectable exporter seam over a
-//!   live [`harmony_crypto::ChannelGroup`].
+//!   live [`harmony_crypto::SpaceGroup`].
 //! - [`derive_base_key`]: RFC 9605 §5.2 `base_key = MLS-Exporter("SFrame 1.0 Base
 //!   Key", "", AEAD.Nk)`.
 //! - The §5.2 KID codec: [`s_bits_for`], [`encode_kid`], [`decode_kid`], [`mls_kid`].

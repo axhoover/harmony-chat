@@ -1033,3 +1033,21 @@ ephemeral skippable `KIND_TYPING` beat. See CLAUDE.md for the invariants. Limits
      does not yet re-run recovery against the newer log it then sees. Also not built: a QR code for
      link codes, an OS deep link for `harmony://link/`, and transferring profile / custom-emoji caches
      over the link (they refill from peers).
+
+## Spaces and channels (see docs/core-architecture.md §8)
+
+113. **Channels are a first cut: no roles, no private channels, one call per space.** A space is
+     one MLS group and its channels are `Content::Channel` ops (protocol v14). Not built yet:
+     - **Roles.** Only a channel's creator may rename or delete it; nobody can moderate a channel
+       or another member's posts. The plan is roles in an MLS group-context extension, so the
+       membership-gating ones are fixed per epoch (core-architecture.md §8).
+     - **Private channels.** Every member of a space receives every channel's traffic. A private
+       channel would be a separate MLS group scoped to the space.
+     - **Per-channel voice.** The call is space-wide (call lines show in `#general`); a voice
+       channel would key the call by `(space, channel)` on the media plane.
+     - **Ordering and categories.** Channels list `#general` first, then by creation; there is no
+       reordering, no categories, and no un-delete.
+     - **Lazy windows.** The app still loads a space's whole history at once; with many channels
+       that history grows faster, so per-channel lazy windows (core-architecture.md §4) matter more.
+     - A post may name a channel that does not exist (yet); it is kept and replicated but hidden,
+       and it shows once a matching create arrives. A delete is final, so its posts stay hidden.

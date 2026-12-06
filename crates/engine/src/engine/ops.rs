@@ -4,7 +4,7 @@
 use super::*;
 
 impl<S: EngineStore> Engine<S> {
-    /// Send one logged op ([`Content`]) to `channel`: validate it, tick Lamport,
+    /// Send one logged op ([`Content`]) to `space`: validate it, tick Lamport,
     /// build its content-addressed [`Message`] stamped with `lifetime_ms` (`None` =
     /// keep forever), LOCAL-ECHO it into our own log, and broadcast it (or defer it
     /// behind a pending commit, see [`Self::dispatch_send`]). Every logged feature
@@ -26,7 +26,7 @@ impl<S: EngineStore> Engine<S> {
     /// bytes before calling this, so we never try to fetch our own file.
     pub fn send_op(
         &mut self,
-        channel: &ChannelId,
+        space: &SpaceId,
         content: Content,
         lifetime_ms: Option<u64>,
         now_ms: u64,
@@ -37,7 +37,7 @@ impl<S: EngineStore> Engine<S> {
         content.validate()?;
         match &content {
             Content::Edit { target, .. } => {
-                let original = self.own_revisable(channel, target, "edit", now_ms)?;
+                let original = self.own_revisable(space, target, "edit", now_ms)?;
                 if !original.content.is_editable() {
                     return Err(EngineError::NotRevisable {
                         action: "edit",
@@ -45,10 +45,10 @@ impl<S: EngineStore> Engine<S> {
                     });
                 }
                 let lifetime = remaining_lifetime(&original, now_ms);
-                self.send_content(channel, content, lifetime, now_ms)
+                self.send_content(space, content, lifetime, now_ms)
             }
             Content::Delete { target } => {
-                let original = self.own_revisable(channel, target, "delete", now_ms)?;
+                let original = self.own_revisable(space, target, "delete", now_ms)?;
                 if !original.content.is_chat_line() {
                     return Err(EngineError::NotRevisable {
                         action: "delete",
@@ -58,12 +58,12 @@ impl<S: EngineStore> Engine<S> {
                 let lifetime = remaining_lifetime(&original, now_ms);
                 self.batched(|engine| {
                     let mut step =
-                        engine.send_content_unbatched(channel, content, lifetime, now_ms)?;
-                    engine.erase_deleted(channel, &original, &mut step)?;
+                        engine.send_content_unbatched(space, content, lifetime, now_ms)?;
+                    engine.erase_deleted(space, &original, &mut step)?;
                     Ok(step)
                 })
             }
-            _ => self.send_content(channel, content, lifetime_ms, now_ms),
+            _ => self.send_content(space, content, lifetime_ms, now_ms),
         }
     }
 
@@ -71,14 +71,14 @@ impl<S: EngineStore> Engine<S> {
     /// expired; otherwise [`EngineError::NotRevisable`]. Shared by edit and delete.
     pub(super) fn own_revisable(
         &self,
-        channel: &ChannelId,
+        space: &SpaceId,
         target: &MessageId,
         action: &'static str,
         now_ms: u64,
     ) -> Result<Message, EngineError> {
         let original = self
             .store
-            .get(channel, target)?
+            .get(space, target)?
             .filter(|m| !m.is_expired(now_ms))
             .ok_or(EngineError::NotRevisable {
                 action,
@@ -93,7 +93,7 @@ impl<S: EngineStore> Engine<S> {
         Ok(original)
     }
 
-    /// Erase a deleted message `target` from `channel`'s log, together with every
+    /// Erase a deleted message `target` from `space`'s log, together with every
     /// [`Content::Edit`] of it by its author, and surface one
     /// [`EngineEvent::MessageDeleted`] per erased row. The [`Content::Delete`] itself
     /// stays logged, so a later redelivery of the target is still hidden (the app
@@ -101,26 +101,26 @@ impl<S: EngineStore> Engine<S> {
     /// target's author.
     pub(super) fn erase_deleted(
         &mut self,
-        channel: &ChannelId,
+        space: &SpaceId,
         target: &Message,
         step: &mut EngineStep,
     ) -> Result<(), EngineError> {
         // The store's targets index lists the target's dependants without a scan.
         let edits: Vec<MessageId> = self
             .store
-            .targeting(channel, &target.id)?
+            .targeting(space, &target.id)?
             .into_iter()
             .filter(|m| m.author == target.author && matches!(m.content, Content::Edit { .. }))
             .map(|m| m.id)
             .collect();
         for id in std::iter::once(target.id.clone()).chain(edits) {
-            self.store.remove(channel, &id)?;
+            self.store.remove(space, &id)?;
             // Never resurrect it from the deferred-send queue either.
-            if let Some(queued) = self.pending_sends.get_mut(channel) {
+            if let Some(queued) = self.pending_sends.get_mut(space) {
                 queued.retain(|m| m.id != id);
             }
             step.events.push(EngineEvent::MessageDeleted {
-                channel: channel.clone(),
+                space: space.clone(),
                 message: id,
             });
         }
@@ -134,7 +134,7 @@ impl<S: EngineStore> Engine<S> {
     /// order the two arrive in.
     pub(super) fn already_deleted(
         &self,
-        channel: &ChannelId,
+        space: &SpaceId,
         message: &Message,
     ) -> Result<bool, EngineError> {
         let target = match &message.content {
@@ -144,7 +144,7 @@ impl<S: EngineStore> Engine<S> {
         };
         Ok(self
             .store
-            .targeting(channel, target)?
+            .targeting(space, target)?
             .iter()
             .any(|m| m.author == message.author && matches!(m.content, Content::Delete { .. })))
     }
@@ -155,25 +155,25 @@ impl<S: EngineStore> Engine<S> {
     /// a pending commit — see [`Engine::dispatch_send`]).
     pub(super) fn send_content(
         &mut self,
-        channel: &ChannelId,
+        space: &SpaceId,
         content: Content,
         lifetime_ms: Option<u64>,
         now_ms: u64,
     ) -> Result<EngineStep, EngineError> {
-        self.batched(|engine| engine.send_content_unbatched(channel, content, lifetime_ms, now_ms))
+        self.batched(|engine| engine.send_content_unbatched(space, content, lifetime_ms, now_ms))
     }
 
     /// The body of [`Self::send_content`], run inside its store write batch.
     pub(super) fn send_content_unbatched(
         &mut self,
-        channel: &ChannelId,
+        space: &SpaceId,
         content: Content,
         lifetime_ms: Option<u64>,
         now_ms: u64,
     ) -> Result<EngineStep, EngineError> {
-        // Don't tick the clock for a channel we cannot send to.
-        if !matches!(self.channels.get(channel), Some(ChannelEntry::Active(_))) {
-            return Err(EngineError::NotJoined(channel.clone()));
+        // Don't tick the clock for a space we cannot send to.
+        if !matches!(self.spaces.get(space), Some(SpaceEntry::Active(_))) {
+            return Err(EngineError::NotJoined(space.clone()));
         }
         // #7 hard guard (defense in depth): refuse a content whose postcard size
         // exceeds the inline gossip cap BEFORE consuming a Lamport tick, an MLS
@@ -191,7 +191,7 @@ impl<S: EngineStore> Engine<S> {
             });
         }
         let logical = self.clock.tick();
-        let id = message_id(&self.me, channel, logical, &content)?;
+        let id = message_id(&self.me, space, logical, &content)?;
         // We hold our own attachments' bytes already (the runner served them); never
         // fetch them.
         if let Content::Post(post) = &content {
@@ -201,7 +201,7 @@ impl<S: EngineStore> Engine<S> {
         }
         let message = Message {
             id,
-            channel: channel.clone(),
+            space: space.clone(),
             author: self.me.clone(),
             time: SendTime {
                 logical,
@@ -218,40 +218,40 @@ impl<S: EngineStore> Engine<S> {
             .push(EngineEvent::MessageReceived(message.clone()));
         // Encrypt + broadcast now, OR defer if a commit is in flight (see
         // `dispatch_send` — never encrypt at an epoch we are about to supersede).
-        self.dispatch_send(channel, message, now_ms, &mut step)?;
+        self.dispatch_send(space, message, now_ms, &mut step)?;
         Ok(step)
     }
 
     /// Re-send a previously-sent message (typically one the UI flagged as failed):
-    /// look it up in the log by id and dispatch it at the channel's CURRENT epoch
+    /// look it up in the log by id and dispatch it at the space's CURRENT epoch
     /// (re-encrypting — NOT replaying stale bytes, which a later epoch change would
     /// have made undecryptable). If a commit is in flight it is re-queued like a
     /// fresh send. A no-op (empty step) if the message is not in the log. Does not
     /// re-echo (the UI already shows it).
     pub fn resend(
         &mut self,
-        channel: &ChannelId,
+        space: &SpaceId,
         message: &MessageId,
         now_ms: u64,
     ) -> Result<EngineStep, EngineError> {
-        self.batched(|engine| engine.resend_unbatched(channel, message, now_ms))
+        self.batched(|engine| engine.resend_unbatched(space, message, now_ms))
     }
 
     /// The body of [`Self::resend`], run inside its store write batch.
     pub(super) fn resend_unbatched(
         &mut self,
-        channel: &ChannelId,
+        space: &SpaceId,
         message: &MessageId,
         now_ms: u64,
     ) -> Result<EngineStep, EngineError> {
         let mut step = EngineStep::default();
-        if let Some(message) = self.store.get(channel, message)? {
-            self.dispatch_send(channel, message, now_ms, &mut step)?;
+        if let Some(message) = self.store.get(space, message)? {
+            self.dispatch_send(space, message, now_ms, &mut step)?;
         }
         Ok(step)
     }
 
-    /// Intent: for each blob `message` on `channel` references ([`Content::file_refs`]:
+    /// Intent: for each blob `message` on `space` references ([`Content::file_refs`]:
     /// a post's attachments, a custom emoji's image) whose BYTES we do not hold
     /// locally, emit a [`FileEffect::FetchFile`] to pull it from `peer`. Pure: no
     /// state change. The host calls this on a click-to-fetch (it has only the id). A
@@ -260,12 +260,12 @@ impl<S: EngineStore> Engine<S> {
     /// [`Self::fetch_file_ref_if_missing`] and skip the log lookup.
     pub fn fetch_file_if_missing(
         &mut self,
-        channel: &ChannelId,
+        space: &SpaceId,
         message: &MessageId,
         peer: PeerHint,
     ) -> Result<EngineStep, EngineError> {
         let mut step = EngineStep::default();
-        if let Some(message) = self.store.get(channel, message)? {
+        if let Some(message) = self.store.get(space, message)? {
             for file in message.content.file_refs() {
                 let fetch = self.fetch_file_ref_if_missing(file.clone(), peer.clone());
                 step.append(fetch);
@@ -322,18 +322,18 @@ impl<S: EngineStore> Engine<S> {
     /// [`EngineEvent::MessageDeleted`] so the UI can drop it from the feed.
     pub fn delete_message(
         &mut self,
-        channel: &ChannelId,
+        space: &SpaceId,
         message: &MessageId,
     ) -> Result<EngineStep, EngineError> {
-        self.store.remove(channel, message)?;
+        self.store.remove(space, message)?;
         // If it was still queued behind a pending commit (deleted before it ever
         // went out), drop it from the queue so the flush does not resurrect it.
-        if let Some(queued) = self.pending_sends.get_mut(channel) {
+        if let Some(queued) = self.pending_sends.get_mut(space) {
             queued.retain(|m| &m.id != message);
         }
         let mut step = EngineStep::default();
         step.events.push(EngineEvent::MessageDeleted {
-            channel: channel.clone(),
+            space: space.clone(),
             message: message.clone(),
         });
         Ok(step)

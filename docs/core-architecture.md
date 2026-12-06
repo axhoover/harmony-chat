@@ -146,7 +146,9 @@ reply target and attachments.
 | 3 `React` | `{ target: OpId, emoji: EmojiRef, add: bool }` | Key `(target, emoji, author)`; max `(lamport, id)` per key wins. |
 | 4 `EmojiDef` | `{ name, image: FileRef, add: bool }` | Name owned by the `Add` with min `(lamport, id)`; only the owner's `Remove` frees it. |
 | 5 `Call` | `{ join: bool }` | Feed line only. |
-| 6.. | reserved: `Pin`, `ThreadOpen`, `ChannelMeta`, `Role`, ... | |
+| 6 | reserved for the membership work's `Leave` | |
+| 7 `Channel` | `Create { name }` / `Rename { target, name }` / `Delete { target }` (as built in E; this table planned it as `ChannelMeta`) | See §8 "As built". |
+| 8.. | reserved: `Pin`, `ThreadOpen`, `Role`, ... | |
 
 **Fold rules are functions of the op set, not of arrival order.** Every rule above picks a
 winner by min or max over `(lamport, id)`, which is a total order. A model built from any
@@ -435,6 +437,34 @@ The rejected alternatives were one group per channel with a client-side folder, 
 deferring. With identity v2 (PR #21), linking or revoking a device is one commit per group,
 so per-server groups also keep device management cheap.
 
+**As built (PR E).** The MLS-group concept is now called a *space* throughout the code
+(`SpaceId`, `SpaceModel`, `create_space`, `join_space`, `EngineEvent::SpaceJoined`, ...); the
+rename was scripted so it can be re-run on top of other
+branches. Inside a space:
+
+- `ChannelId([u8; 32])` names a channel. `ChannelId::GENERAL` (all zeros) is built in, is
+  always listed first, and can be neither renamed nor deleted. Any other channel's id is the
+  id of the `ChannelChange::Create` op that made it (`ChannelId::created_by`), so ids are
+  unforgeable and need no allocation.
+- `Content::Channel(ChannelChange { Create { name } | Rename { target, name } | Delete
+  { target } })` is content kind 7 (6 is reserved for the membership work's `Leave`). Names are
+  validated by `validate_channel_name` (trimmed, 1 to 30 characters, no control characters)
+  on send and on fold.
+- Only `Post` carries a channel (`Post.channel`). Edits, deletes and reactions follow their
+  target; custom emoji and calls stay space-wide (one call per space for now).
+  `TypingBeat` carries the channel being typed in.
+- The fold (`harmony_model::fold_channels`, kept incrementally in `SpaceModel::channels`) is
+  order-independent: creates are collected first, then a `Rename` or `Delete` counts only
+  when its author created the target; the newest rename by `OrderKey` wins and a delete is
+  permanent. A rename or delete that arrives before its create still applies.
+- A post in a deleted or unknown channel is kept and replicated but not shown. Unread and
+  mention counts are per channel (`unread_in_channel`, `mentions_in_channel`); the app keeps
+  one last-read watermark per (space, channel) and sums them for the space's badge.
+
+Not yet built: roles in a group-context extension (all channel management is
+creator-only until roles land), private channels as separate groups, per-channel voice,
+channel categories and ordering, and lazy windows. `PROTOCOL_VERSION` 14, store schema 3.
+
 ---
 
 ## 9. Adding a feature after this lands
@@ -465,7 +495,7 @@ app-polish and identity v2 (#21) PRs so that no two threads rewrite the same fil
 | D1 | **Ops + model.** One `Post` kind for text/file/mention/reply; `content_kinds` renumbered to the §3.1 registry; a generic `send_op` replacing every `send_*`; the per-kind `Content::validate` table (engine on send, model on receive); store `id` and `targets` indexes with order-independent delete erasure; the new `harmony-model` crate with the reaction, revision, custom-emoji, call and unread folds moved out of `app`, checked by a permutation test. `PROTOCOL_VERSION` 12, store schema 2. | wire + storage break |
 | D2 | **Effects + runner services.** `EngineStep { events, effects }` with one ordered `Effect` list (§7.2); the runner loop split into service modules, each owning its state; the app event stream split into a lossless state stream and a lossy media stream (§7.3). | runner/app API change |
 | D3 | **Incremental model.** The incremental per-channel `ChannelModel` with `Delta`s (§4), kept by the app as ops land; the beats merged into one `MemberState` (§5). Lazy windows deferred. `PROTOCOL_VERSION` 13. | app API change + wire break |
-| E | **Spaces** (§8). | wire + storage break |
+| E | **Spaces** (§8): the MLS group renamed to a space; channels as `ChannelChange` ops (kind 7) inside it; `Post.channel`; per-channel feed, typing, unread and mentions. Roles deferred. `PROTOCOL_VERSION` 14, store schema 3. | wire + storage break |
 
 After E, the planned features land as op kinds: pins, threads, channel categories,
 roles and moderation, and the offline key-package directory (DEFERRED #8).

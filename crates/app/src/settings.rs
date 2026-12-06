@@ -183,7 +183,7 @@ impl Theme {
     }
 }
 
-/// How a channel's active-call status appears in the rail. A user preference: some
+/// How a space's active-call status appears in the rail. A user preference: some
 /// people want the participant count, some only want to know a call is live, some
 /// want no indicator at all. New users — and legacy settings files that predate the
 /// field — default to [`CallIndicatorStyle::IconOnly`] via [`Settings::default`].
@@ -258,18 +258,18 @@ pub struct Settings {
     /// [`crate::paths::custom_css_path`]) is layered over the bundled theme. The CSS
     /// text itself is NOT kept here — only this on/off switch.
     pub custom_css_enabled: bool,
-    /// The user's preferred channel order, by channel name. Drives the rail order on
-    /// launch (channels not listed here keep their discovery order, after the listed
+    /// The user's preferred space order, by space name. Drives the rail order on
+    /// launch (spaces not listed here keep their discovery order, after the listed
     /// ones). Updated when the user drags to reorder. Stale names are harmless and
     /// pruned on the next save.
-    pub channel_order: Vec<String>,
+    pub space_order: Vec<String>,
     /// Chosen capture (microphone) device by name; `None` = the system default. Applied
     /// to the shared `DeviceSelection` and takes effect on the NEXT call start.
     pub input_device: Option<String>,
     /// Chosen playback (speaker) device by name; `None` = the system default. See
     /// [`Settings::input_device`].
     pub output_device: Option<String>,
-    /// How a channel's active voice call is shown in the rail (icon / icon+count /
+    /// How a space's active voice call is shown in the rail (icon / icon+count /
     /// none). Default [`CallIndicatorStyle::IconOnly`].
     pub call_indicator: CallIndicatorStyle,
     /// Per-user PLAYBACK volume (the call-ui mixer gain), keyed by identity hex. `1.0` /
@@ -278,12 +278,12 @@ pub struct Settings {
     /// user drags a participant's slider, so per-person balance sticks per-machine across
     /// calls. Never sent on the wire. A `BTreeMap` for stable serialization.
     pub volumes: BTreeMap<String, f32>,
-    /// Per-channel last-READ Lamport LOGICAL clock, keyed by channel name (`ChannelId.0`).
-    /// The durable watermark behind the rail's unread badge: a channel's unread count is
+    /// Per-space last-READ Lamport LOGICAL clock, keyed by space name (`SpaceId.0`).
+    /// The durable watermark behind the rail's unread badge: a space's unread count is
     /// the chat messages (not our own) whose logical clock is ABOVE this marker. Advanced
-    /// when the channel is viewed — opened, or a message arrives while it is selected — so
+    /// when the space is viewed — opened, or a message arrives while it is selected — so
     /// unread survives a restart (it is recomputed from this marker on startup). An absent
-    /// channel reads as `0` (everything unread). A pure UI concern, never on the wire; a
+    /// space reads as `0` (everything unread). A pure UI concern, never on the wire; a
     /// `BTreeMap` for stable serialization, like `volumes`.
     pub last_read: BTreeMap<String, u64>,
     /// Screen-share capture height in pixels (`720` or `1080`; width follows the display
@@ -294,7 +294,7 @@ pub struct Settings {
     /// Screen-share capture/encode frame rate (`30` or `60`). Pairs with
     /// [`Self::screen_max_height`] in the runner's [`harmony_runner::ScreenQuality`].
     pub screen_fps: u32,
-    /// Let channel members see when we are typing (sends the ephemeral typing beat).
+    /// Let space members see when we are typing (sends the ephemeral typing beat).
     /// A LOCAL preference; when off we send no beats but still see others typing.
     pub show_typing: bool,
 }
@@ -311,7 +311,7 @@ impl Default for Settings {
             status_custom: String::new(),
             message_lifetime_ms: DEFAULT_MESSAGE_LIFETIME_MS,
             custom_css_enabled: false,
-            channel_order: Vec::new(),
+            space_order: Vec::new(),
             input_device: None,
             output_device: None,
             call_indicator: CallIndicatorStyle::IconOnly,
@@ -426,7 +426,7 @@ mod tests {
             status_custom: "heads-down".to_string(),
             message_lifetime_ms: Some(86_400_000),
             custom_css_enabled: true,
-            channel_order: vec!["general".to_string(), "random".to_string()],
+            space_order: vec!["general".to_string(), "random".to_string()],
             input_device: Some("Built-in Microphone".to_string()),
             output_device: None,
             call_indicator: CallIndicatorStyle::IconCount,
@@ -456,7 +456,7 @@ mod tests {
         // A file predating per-user volumes loads with an empty map (all unity).
         assert!(s.volumes.is_empty());
         // A file predating persisted unread loads with an empty last-read map (every
-        // channel reads as logical 0 -> everything unread until first viewed).
+        // space reads as logical 0 -> everything unread until first viewed).
         assert!(s.last_read.is_empty());
     }
 

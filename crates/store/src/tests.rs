@@ -8,20 +8,20 @@
 
 use super::*;
 use harmony_core_types::{
-    AvatarMime, AvatarRef, ChannelId, Content, EmojiRef, IdentityId, Message, MessageId, Post,
-    ProfileRecord, Reaction, ReactionOp, SendTime,
+    AvatarMime, AvatarRef, Content, EmojiRef, IdentityId, Message, MessageId, Post, ProfileRecord,
+    Reaction, ReactionOp, SendTime, SpaceId,
 };
 
-fn channel() -> ChannelId {
-    ChannelId("general".to_string())
+fn space() -> SpaceId {
+    SpaceId("general".to_string())
 }
 
 /// Build a message with explicit logical timestamp and id; the id is what makes
 /// the total order deterministic when logical timestamps tie.
-fn msg(channel: &ChannelId, author: u8, logical: u64, id: [u8; 32]) -> Message {
+fn msg(space: &SpaceId, author: u8, logical: u64, id: [u8; 32]) -> Message {
     Message {
         id: MessageId(id),
-        channel: channel.clone(),
+        space: space.clone(),
         author: IdentityId([author; 32]),
         time: SendTime {
             logical,
@@ -46,7 +46,7 @@ fn temp_store() -> (tempfile::TempDir, RedbStore) {
 // 1. Out-of-order append -> history() returns the total order; reopen -> same.
 #[test]
 fn history_is_totally_ordered_and_survives_reopen() {
-    let ch = channel();
+    let ch = space();
     // Append in a deliberately scrambled order.
     let appended = vec![
         msg(&ch, 1, 5, [5; 32]),
@@ -85,7 +85,7 @@ fn history_is_totally_ordered_and_survives_reopen() {
 // 2. Idempotency: appending the same MessageId twice -> one entry, no error.
 #[test]
 fn append_is_idempotent_by_message_id() {
-    let ch = channel();
+    let ch = space();
     let m = msg(&ch, 1, 7, [42; 32]);
 
     let mut mem = MemoryStore::new();
@@ -102,7 +102,7 @@ fn append_is_idempotent_by_message_id() {
 // 3. Equal logical timestamps from two authors -> deterministic order by id.
 #[test]
 fn equal_logical_timestamps_break_ties_by_message_id() {
-    let ch = channel();
+    let ch = space();
     let lower = msg(&ch, 1, 9, [0x10; 32]);
     let higher = msg(&ch, 2, 9, [0x20; 32]);
 
@@ -127,11 +127,11 @@ fn equal_logical_timestamps_break_ties_by_message_id() {
     }
 }
 
-// History is scoped to one channel.
+// History is scoped to one space.
 #[test]
-fn history_is_scoped_per_channel() {
-    let general = ChannelId("general".to_string());
-    let random = ChannelId("random".to_string());
+fn history_is_scoped_per_space() {
+    let general = SpaceId("general".to_string());
+    let random = SpaceId("random".to_string());
 
     let (_dir, mut store) = temp_store();
     store
@@ -147,7 +147,7 @@ fn history_is_scoped_per_channel() {
     );
     assert_eq!(ids(&store.history(&random).expect("random")), vec![[2; 32]]);
     assert!(store
-        .history(&ChannelId("empty".to_string()))
+        .history(&SpaceId("empty".to_string()))
         .expect("empty")
         .is_empty());
 }
@@ -156,11 +156,11 @@ fn history_is_scoped_per_channel() {
 //    restart) a message A encrypted before the restart.
 #[test]
 fn group_state_restart_roundtrip_b_still_decrypts() {
-    use harmony_crypto::{ChannelGroup, Incoming, PendingMember};
+    use harmony_crypto::{Incoming, PendingMember, SpaceGroup};
     use openmls_basic_credential::SignatureKeyPair;
     use openmls_traits::types::SignatureScheme;
 
-    let ch = channel();
+    let ch = space();
     let a_signer = SignatureKeyPair::new(SignatureScheme::ED25519).expect("a signer");
     let b_signer = SignatureKeyPair::new(SignatureScheme::ED25519).expect("b signer");
     // Identity v2: each member is one device of an account; the credential is
@@ -176,8 +176,8 @@ fn group_state_restart_roundtrip_b_still_decrypts() {
     let a_id = device(1, &a_signer);
     let b_id = device(2, &b_signer);
 
-    // A creates the channel and adds B.
-    let mut group_a = ChannelGroup::create(&ch, &a_signer, &a_id).expect("create");
+    // A creates the space and adds B.
+    let mut group_a = SpaceGroup::create(&ch, &a_signer, &a_id).expect("create");
     let pending_b = PendingMember::new(&ch);
     let kp_b = pending_b
         .publish_key_package(&b_signer, &b_id)
@@ -193,7 +193,7 @@ fn group_state_restart_roundtrip_b_still_decrypts() {
         .encrypt_app(&a_signer, b"before the restart")
         .expect("encrypt");
 
-    // Persist both members' provider snapshots, keyed by channel.
+    // Persist both members' provider snapshots, keyed by space.
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("store.redb");
     {
@@ -214,7 +214,7 @@ fn group_state_restart_roundtrip_b_still_decrypts() {
     // Reopen the store and revive B's group from persisted bytes alone.
     let reopened = RedbStore::open(&path).expect("reopen");
     let b_blob = reopened.load_state(&ch).expect("load b state");
-    let mut revived_b = ChannelGroup::load_state(&ch, &b_blob).expect("revive b");
+    let mut revived_b = SpaceGroup::load_state(&ch, &b_blob).expect("revive b");
 
     // B, reconstructed purely from disk, still decrypts A's pre-restart message.
     match revived_b.process_incoming(&frame).expect("b processes") {
@@ -222,8 +222,8 @@ fn group_state_restart_roundtrip_b_still_decrypts() {
         other => panic!("expected application message, got {other:?}"),
     }
 
-    // And the channel is discoverable via the store index.
-    assert_eq!(reopened.list_channels().expect("list"), vec![ch]);
+    // And the space is discoverable via the store index.
+    assert_eq!(reopened.list_spaces().expect("list"), vec![ch]);
 }
 
 /// Build a profile record at a given version. The signature bytes are arbitrary
@@ -312,10 +312,10 @@ fn profiles_are_lww_by_version_and_survive_reopen() {
         .is_none());
 }
 
-// 5. load_state for an unknown channel -> typed NotFound, no panic.
+// 5. load_state for an unknown space -> typed NotFound, no panic.
 #[test]
-fn load_state_unknown_channel_is_not_found() {
-    let unknown = ChannelId("does-not-exist".to_string());
+fn load_state_unknown_space_is_not_found() {
+    let unknown = SpaceId("does-not-exist".to_string());
 
     let mem = MemoryStore::new();
     match mem.load_state(&unknown) {
@@ -330,12 +330,12 @@ fn load_state_unknown_channel_is_not_found() {
     }
 }
 
-// 6. ChannelPeerStore: opaque per-channel blob round-trips, overwrites, and an
-//    absent channel reads back `None` (no panic), on both backends + reopen.
+// 6. ChannelPeerStore: opaque per-space blob round-trips, overwrites, and an
+//    absent space reads back `None` (no panic), on both backends + reopen.
 #[test]
-fn channel_peers_roundtrip_overwrite_and_absent() {
-    let ch = channel();
-    let other = ChannelId("random".to_string());
+fn space_peers_roundtrip_overwrite_and_absent() {
+    let ch = space();
+    let other = SpaceId("random".to_string());
 
     // In-memory backend.
     let mut mem = MemoryStore::new();
@@ -370,13 +370,13 @@ fn channel_peers_roundtrip_overwrite_and_absent() {
     assert_eq!(reopened.load_peers(&other).expect("load other"), None);
 }
 
-// 6b. ChannelTopicStore (#105): the per-channel topic key round-trips,
-//     overwrites, is scoped per channel, deletes idempotently, and survives a
+// 6b. ChannelTopicStore (#105): the per-space topic key round-trips,
+//     overwrites, is scoped per space, deletes idempotently, and survives a
 //     redb reopen; absent reads back `None`.
 #[test]
-fn channel_topic_key_roundtrip_overwrite_delete_and_absent() {
-    let ch = channel();
-    let other = ChannelId("random".to_string());
+fn space_topic_key_roundtrip_overwrite_delete_and_absent() {
+    let ch = space();
+    let other = SpaceId("random".to_string());
 
     let mut mem = MemoryStore::new();
     assert_eq!(mem.load_topic_key(&ch).expect("load absent"), None);
@@ -418,14 +418,14 @@ fn channel_topic_key_roundtrip_overwrite_delete_and_absent() {
 }
 
 // 6a. MediaCounterStore: the SFrame send-counter reservation round-trips per
-//     `(channel, epoch, kid)`, overwrites in place, is keyed independently across
-//     epochs/kids/channels, and an absent key reads back `None` (never an error) —
+//     `(space, epoch, kid)`, overwrites in place, is keyed independently across
+//     epochs/kids/spaces, and an absent key reads back `None` (never an error) —
 //     on both backends + a redb reopen. A legacy DB lacking the table is simulated by
 //     a fresh store with no writes: load returns `None`, proving no-table => None.
 #[test]
 fn media_counter_roundtrip_overwrite_and_absent() {
-    let ch = channel();
-    let other = ChannelId("random".to_string());
+    let ch = space();
+    let other = SpaceId("random".to_string());
 
     // In-memory backend.
     let mut mem = MemoryStore::new();
@@ -440,7 +440,7 @@ fn media_counter_roundtrip_overwrite_and_absent() {
         Some(2048),
         "save_media_counter overwrites the prior reservation"
     );
-    // Each (channel, epoch, kid) is an independent slot.
+    // Each (space, epoch, kid) is an independent slot.
     assert_eq!(
         mem.load_media_counter(&ch, 2, 7).expect("other epoch"),
         None
@@ -492,13 +492,13 @@ fn mark(seq: u64) -> RelayMark {
     }
 }
 
-// A channel's catch-up cursor SET round-trips through redb in saved order,
+// A space's catch-up cursor SET round-trips through redb in saved order,
 // survives a reopen, is replaced wholesale by a later save, and is listed per
-// channel (trust-model F1: cursors are keyed by responder instance).
+// space (trust-model F1: cursors are keyed by responder instance).
 #[test]
 fn relay_cursor_sets_round_trip_in_order_and_survive_reopen() {
-    let ch = channel();
-    let other = ChannelId("other".to_string());
+    let ch = space();
+    let other = SpaceId("other".to_string());
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("store.redb");
     let first = vec![
@@ -538,18 +538,18 @@ fn relay_cursor_sets_round_trip_in_order_and_survive_reopen() {
     assert!(store.load_marks(&ch).expect("empty set").is_empty());
 }
 
-// Leaving a channel: the per-channel deletes purge that channel's messages, group
-// state, relay mark, and peers — and leave a sibling channel untouched. Verified to
+// Leaving a space: the per-space deletes purge that space's messages, group
+// state, relay mark, and peers — and leave a sibling space untouched. Verified to
 // survive a reopen (it is a real on-disk delete, not just an in-memory drop).
 #[test]
-fn per_channel_deletes_purge_one_channel_and_spare_others() {
-    let ch = channel();
-    let other = ChannelId("other".to_string());
+fn per_space_deletes_purge_one_space_and_spare_others() {
+    let ch = space();
+    let other = SpaceId("other".to_string());
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("store.redb");
     {
         let mut store = RedbStore::open(&path).expect("open");
-        // Populate BOTH channels across all four per-channel tables.
+        // Populate BOTH spaces across all four per-space tables.
         for c in [&ch, &other] {
             store.append(msg(c, 1, 1, [1; 32])).expect("append a");
             store.append(msg(c, 1, 2, [2; 32])).expect("append b");
@@ -561,7 +561,7 @@ fn per_channel_deletes_purge_one_channel_and_spare_others() {
         }
 
         // Leave `ch`: purge everything for it.
-        store.clear_channel(&ch).expect("clear messages");
+        store.clear_space(&ch).expect("clear messages");
         store.delete_state(&ch).expect("delete state");
         store.delete_marks(&ch).expect("delete mark");
         store.delete_peers(&ch).expect("delete peers");
@@ -574,18 +574,15 @@ fn per_channel_deletes_purge_one_channel_and_spare_others() {
         assert!(store.load_marks(&ch).expect("mark").is_empty());
         assert_eq!(store.load_peers(&ch).expect("peers"), None);
         assert_eq!(store.load_pending_commit(&ch).expect("pending"), None);
-        // `list_channels` no longer reports it (the durable "we left" signal).
-        assert_eq!(
-            store.list_channels().expect("channels"),
-            vec![other.clone()]
-        );
+        // `list_spaces` no longer reports it (the durable "we left" signal).
+        assert_eq!(store.list_spaces().expect("channels"), vec![other.clone()]);
 
-        // Deletes are idempotent: a second leave of the same (now-absent) channel
+        // Deletes are idempotent: a second leave of the same (now-absent) space
         // is a clean no-op, never an error.
-        store.clear_channel(&ch).expect("clear again");
+        store.clear_space(&ch).expect("clear again");
         store.delete_state(&ch).expect("delete state again");
     }
-    // The sibling channel is fully intact across a reopen.
+    // The sibling space is fully intact across a reopen.
     let reopened = RedbStore::open(&path).expect("reopen");
     assert_eq!(reopened.history(&other).expect("history").len(), 2);
     assert_eq!(reopened.load_state(&other).expect("state"), b"group-state");
@@ -607,10 +604,10 @@ fn per_channel_deletes_purge_one_channel_and_spare_others() {
 // === Auto-deletion (lifetime) ===
 
 /// A message with an explicit wall-clock stamp and auto-deletion window.
-fn expiring(channel: &ChannelId, id: u8, wall_ms: u64, lifetime_ms: Option<u64>) -> Message {
+fn expiring(space: &SpaceId, id: u8, wall_ms: u64, lifetime_ms: Option<u64>) -> Message {
     Message {
         id: MessageId([id; 32]),
-        channel: channel.clone(),
+        space: space.clone(),
         author: IdentityId([1; 32]),
         time: SendTime {
             logical: u64::from(id),
@@ -622,10 +619,10 @@ fn expiring(channel: &ChannelId, id: u8, wall_ms: u64, lifetime_ms: Option<u64>)
 }
 
 /// `delete_expired` removes only messages past their window, returns each removed
-/// `(channel, id)`, and leaves live + forever messages intact. Runs on both stores.
+/// `(space, id)`, and leaves live + forever messages intact. Runs on both stores.
 #[test]
 fn delete_expired_removes_only_past_deadline() {
-    let ch = channel();
+    let ch = space();
     let forever = expiring(&ch, 1, 1_000, None);
     let live = expiring(&ch, 2, 1_000, Some(10_000)); // expires at 11_000
     let expired = expiring(&ch, 3, 1_000, Some(2_000)); // expires at 3_000
@@ -666,7 +663,7 @@ fn delete_expired_removes_only_past_deadline() {
 /// right pairs), and never leaves a stale entry — keep-forever rows are untouched.
 #[test]
 fn delete_expired_uses_index_and_keeps_it_consistent() {
-    let ch = channel();
+    let ch = space();
     let forever = expiring(&ch, 1, 1_000, None); // never expires, never indexed
     let live = expiring(&ch, 2, 1_000, Some(10_000)); // expires at 11_000
     let early = expiring(&ch, 3, 1_000, Some(2_000)); // expires at 3_000
@@ -711,12 +708,12 @@ fn delete_expired_uses_index_and_keeps_it_consistent() {
 }
 
 /// Every NON-sweep path that removes a MESSAGES row also cleans its index entry, so the
-/// index never points at a gone row: single-message `remove` and `clear_channel`, with a
-/// sibling channel's entry left intact.
+/// index never points at a gone row: single-message `remove` and `clear_space`, with a
+/// sibling space's entry left intact.
 #[test]
-fn remove_and_clear_channel_keep_the_expiry_index_consistent() {
-    let ch = channel();
-    let other = ChannelId("other".to_string());
+fn remove_and_clear_space_keep_the_expiry_index_consistent() {
+    let ch = space();
+    let other = SpaceId("other".to_string());
     let (_dir, mut store) = temp_store();
     store
         .append(expiring(&ch, 3, 1_000, Some(2_000)))
@@ -736,13 +733,13 @@ fn remove_and_clear_channel_keep_the_expiry_index_consistent() {
         .expect("remove forever");
     assert_eq!(store.test_expiry_index_len().expect("len"), 1);
 
-    // clear_channel (leave) drops every row in the channel and their index entries; the
-    // sibling channel's entry is untouched.
+    // clear_channel (leave) drops every row in the space and their index entries; the
+    // sibling space's entry is untouched.
     store
         .append(expiring(&ch, 6, 1_000, Some(7_000)))
         .expect("d"); // re-add indexed in ch
     assert_eq!(store.test_expiry_index_len().expect("len"), 2);
-    store.clear_channel(&ch).expect("clear");
+    store.clear_space(&ch).expect("clear");
     assert_eq!(
         store.test_expiry_index_len().expect("len"),
         1,
@@ -760,7 +757,7 @@ fn remove_and_clear_channel_keep_the_expiry_index_consistent() {
 /// A new database is stamped with the current schema and reopens cleanly.
 #[test]
 fn new_store_is_stamped_and_reopens() {
-    let ch = channel();
+    let ch = space();
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("store.redb");
     {
@@ -794,7 +791,7 @@ fn other_schema_version_is_refused() {
 /// one without a version is simply stamped.
 #[test]
 fn unversioned_database_is_refused_only_when_it_holds_data() {
-    let ch = channel();
+    let ch = space();
     let dir = tempfile::tempdir().expect("tempdir");
     let empty = dir.path().join("empty.redb");
     {
@@ -818,29 +815,29 @@ fn unversioned_database_is_refused_only_when_it_holds_data() {
 // === get: one message by id ===
 
 /// `get` returns exactly the row with that id (decoding only it), `None` for an
-/// absent id or the same id asked of another channel, on both backends — and the
+/// absent id or the same id asked of another space, on both backends — and the
 /// redb answer survives a reopen.
 #[test]
 fn get_finds_one_message_by_id_on_both_backends() {
-    let ch = channel();
-    let other = ChannelId("other".to_string());
+    let ch = space();
+    let other = SpaceId("other".to_string());
     let rows = vec![
         msg(&ch, 1, 1, [1; 32]),
         msg(&ch, 2, 2, [2; 32]),
         msg(&ch, 1, 3, [3; 32]),
-        // Same logical time as a `ch` row but in another channel.
+        // Same logical time as a `ch` row but in another space.
         msg(&other, 1, 2, [9; 32]),
     ];
     // `Message` has no `PartialEq`; compare the identifying fields.
-    let key = |m: Option<Message>| m.map(|m| (m.channel.0, m.id.0, m.time.logical));
-    let want = |m: &Message| Some((m.channel.0.clone(), m.id.0, m.time.logical));
+    let key = |m: Option<Message>| m.map(|m| (m.space.0, m.id.0, m.time.logical));
+    let want = |m: &Message| Some((m.space.0.clone(), m.id.0, m.time.logical));
     let check = |store: &dyn MessageLog| {
-        let get = |c: &ChannelId, id: u8| key(store.get(c, &MessageId([id; 32])).expect("get"));
+        let get = |c: &SpaceId, id: u8| key(store.get(c, &MessageId([id; 32])).expect("get"));
         assert_eq!(get(&ch, 2), want(&rows[1]));
         assert_eq!(get(&ch, 3), want(&rows[2]));
         assert_eq!(get(&ch, 1), want(&rows[0]));
         assert_eq!(get(&ch, 7), None);
-        // An id that exists only in ANOTHER channel is not found here.
+        // An id that exists only in ANOTHER space is not found here.
         assert_eq!(get(&ch, 9), None);
         assert_eq!(get(&other, 9), want(&rows[3]));
     };
@@ -863,9 +860,9 @@ fn get_finds_one_message_by_id_on_both_backends() {
     check(&RedbStore::open(&path).expect("reopen"));
 }
 
-/// A message in `channel` that targets `target` with `content(target)`.
+/// A message in `space` that targets `target` with `content(target)`.
 fn dependant(
-    channel: &ChannelId,
+    space: &SpaceId,
     logical: u64,
     id: u8,
     content: Content,
@@ -873,7 +870,7 @@ fn dependant(
 ) -> Message {
     Message {
         id: MessageId([id; 32]),
-        channel: channel.clone(),
+        space: space.clone(),
         author: IdentityId([1; 32]),
         time: SendTime {
             logical,
@@ -885,13 +882,13 @@ fn dependant(
 }
 
 /// `targeting` lists exactly the edits, deletes and reactions of one message, in
-/// `(logical, id)` order and scoped to its channel, on both backends; a reply is not
+/// `(logical, id)` order and scoped to its space, on both backends; a reply is not
 /// a dependant. On redb, every removal path (remove, expiry sweep, clear) drops the
 /// id and targets index entries with the row.
 #[test]
 fn targeting_lists_dependants_and_every_removal_cleans_the_indexes() {
-    let ch = channel();
-    let other = ChannelId("other".to_string());
+    let ch = space();
+    let other = SpaceId("other".to_string());
     let target = MessageId([1; 32]);
     let edit = |text: &str| Content::Edit {
         target: target.clone(),
@@ -920,7 +917,7 @@ fn targeting_lists_dependants_and_every_removal_cleans_the_indexes() {
             Content::Post(Post::text("re").replying_to(target.clone())),
             None,
         ),
-        // Same target id, another channel: not a dependant here.
+        // Same target id, another space: not a dependant here.
         dependant(&other, 2, 2, edit("x"), None),
     ];
     let dependants = |store: &dyn MessageLog| -> Vec<u8> {
@@ -960,7 +957,7 @@ fn targeting_lists_dependants_and_every_removal_cleans_the_indexes() {
     assert_eq!(dependants(&store), vec![4]);
     assert_eq!(store.test_index_lens().expect("lens"), (4, 2));
 
-    store.clear_channel(&ch).expect("clear");
+    store.clear_space(&ch).expect("clear");
     assert!(dependants(&store).is_empty());
     assert_eq!(store.test_index_lens().expect("lens"), (1, 1));
     assert_eq!(store.test_expiry_index_len().expect("len"), 0);
@@ -975,7 +972,7 @@ fn targeting_lists_dependants_and_every_removal_cleans_the_indexes() {
 #[test]
 fn write_batch_coalesces_into_one_durable_commit() {
     use std::sync::atomic::Ordering;
-    let ch = channel();
+    let ch = space();
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("store.redb");
     {
@@ -1032,7 +1029,7 @@ fn write_batch_coalesces_into_one_durable_commit() {
 #[test]
 fn write_batch_nests_and_tolerates_unbalanced_end() {
     use std::sync::atomic::Ordering;
-    let ch = channel();
+    let ch = space();
     let (_dir, mut store) = temp_store();
     let commits = store.durable_commit_counter();
 
@@ -1064,7 +1061,7 @@ fn write_batch_nests_and_tolerates_unbalanced_end() {
 /// describes the blob saved with it (DEFERRED.md #6c). Both stores agree.
 #[test]
 fn pending_commit_record_is_saved_and_cleared_with_the_group_state() {
-    let ch = channel();
+    let ch = space();
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("store.redb");
     {
@@ -1129,14 +1126,14 @@ fn account_records_overwrite_and_survive_reopen() {
     );
 }
 
-// `max_logical` reads only the channel's last row: highest logical time, scoped
-// per channel, `None` for an empty channel; same answer on both backends.
+// `max_logical` reads only the space's last row: highest logical time, scoped
+// per space, `None` for an empty space; same answer on both backends.
 #[test]
-fn max_logical_is_the_highest_logical_time_per_channel() {
-    let ch = channel();
-    let other = ChannelId("other".to_string());
-    // A channel name that sorts right after "general" must not leak into it.
-    let neighbour = ChannelId("generalx".to_string());
+fn max_logical_is_the_highest_logical_time_per_space() {
+    let ch = space();
+    let other = SpaceId("other".to_string());
+    // A space name that sorts right after "general" must not leak into it.
+    let neighbour = SpaceId("generalx".to_string());
     let appended = vec![
         msg(&ch, 1, 7, [7; 32]),
         msg(&ch, 1, 42, [1; 32]),
@@ -1157,7 +1154,7 @@ fn max_logical_is_the_highest_logical_time_per_channel() {
         assert_eq!(store.max_logical(&other).expect("max"), Some(100));
         assert_eq!(store.max_logical(&neighbour).expect("max"), Some(500));
         assert_eq!(
-            store.max_logical(&ChannelId("empty".into())).expect("max"),
+            store.max_logical(&SpaceId("empty".into())).expect("max"),
             None
         );
     }

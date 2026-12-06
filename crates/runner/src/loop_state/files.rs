@@ -36,7 +36,7 @@ impl ProgressThrottle {
 /// progress as [`Internal::FileProgress`] and giving up when the transfer makes NO
 /// progress for [`FILE_FETCH_TIMEOUT`] (a stall bound, not a total bound, so a large
 /// file on a slow link still finishes). Returns the outcome to feed back to the loop.
-/// Progress is sent with `try_send`: a report dropped on a full channel only costs a
+/// Progress is sent with `try_send`: a report dropped on a full space only costs a
 /// UI tick, never the fetch.
 pub(crate) async fn fetch_file_with_progress(
     transport: &IrohTransport,
@@ -102,7 +102,7 @@ impl LoopState {
     pub(crate) async fn do_add_custom_emoji<S: RunnerStore>(
         &mut self,
         engine: &mut Engine<S>,
-        channel: ChannelId,
+        space: SpaceId,
         name: String,
         file: RawFile,
     ) -> Result<(), RunnerError> {
@@ -135,7 +135,7 @@ impl LoopState {
             op: ReactionOp::Add,
         });
         let step = engine
-            .send_op(&channel, add, None, now_ms())
+            .send_op(&space, add, None, now_ms())
             .map_err(RunnerError::Engine)?;
         self.drain(step).await;
         Ok(())
@@ -148,6 +148,7 @@ impl LoopState {
     pub(crate) async fn do_send_file<S: RunnerStore>(
         &mut self,
         engine: &mut Engine<S>,
+        space: SpaceId,
         channel: ChannelId,
         file: RawFile,
         lifetime_ms: Option<u64>,
@@ -172,11 +173,11 @@ impl LoopState {
             mime,
         };
         let now = now_ms();
-        let post = Content::Post(Post::file(file_ref));
-        match engine.send_op(&channel, post, lifetime_ms, now) {
+        let post = Content::Post(Post::file(file_ref).in_channel(channel));
+        match engine.send_op(&space, post, lifetime_ms, now) {
             Ok(step) => {
                 // A sent file announces our liveness too (defers the next beat).
-                self.signals.last_self_msg_ms.insert(channel.clone(), now);
+                self.signals.last_self_msg_ms.insert(space.clone(), now);
                 self.drain(step).await;
                 Ok(())
             }
@@ -185,19 +186,19 @@ impl LoopState {
     }
 
     /// Click-to-fetch the bytes of the file attached to `message`: resolve a provider
-    /// from the message AUTHOR's shared-channel membership (the author serves the
+    /// from the message AUTHOR's shared-space membership (the author serves the
     /// blob), then ask the engine to emit the fetch. A no-op if the message is
     /// unknown, already held, or no provider is reachable.
     pub(crate) async fn do_fetch_file<S: RunnerStore>(
         &mut self,
         engine: &mut Engine<S>,
-        channel: ChannelId,
+        space: SpaceId,
         message: MessageId,
     ) -> Result<(), RunnerError> {
-        let author = engine.message(&channel, &message)?.map(|m| m.author);
+        let author = engine.message(&space, &message)?.map(|m| m.author);
         if let Some(author) = author {
             if let Some(peer) = self.resolve_provider(engine, &author) {
-                let step = engine.fetch_file_if_missing(&channel, &message, encode_peer(&peer))?;
+                let step = engine.fetch_file_if_missing(&space, &message, encode_peer(&peer))?;
                 self.drain(step).await;
             }
         }
@@ -205,11 +206,11 @@ impl LoopState {
     }
 
     /// For every file message just RECEIVED LIVE in `step`, fetch its bytes from a
-    /// provider resolved from the author's shared-channel membership, IF we do not
+    /// provider resolved from the author's shared-space membership, IF we do not
     /// already hold them. Mirrors [`Self::auto_fetch_avatars`]. Catch-up (history)
     /// files are deliberately NOT auto-fetched — the user clicks the placeholder to
     /// pull an old (possibly large) file on demand. Dispatches only the blob-fetch
-    /// effects; the bytes rejoin via the internal channel and emit `FileAvailable`.
+    /// effects; the bytes rejoin via the internal space and emit `FileAvailable`.
     pub(crate) fn auto_fetch_files<S: RunnerStore>(
         &mut self,
         engine: &mut Engine<S>,
@@ -225,7 +226,7 @@ impl LoopState {
                 EngineEvent::MessageReceived(message) if message.author != me => Some(message),
                 _ => None,
             })
-            // Attachments, or a custom-emoji image (#90) from the channel's emoji set
+            // Attachments, or a custom-emoji image (#90) from the space's emoji set
             // or a reaction. Only an op that passes the validation table is fetched
             // (an oversize or non-image emoji is never pulled).
             .filter(|message| message.content.validate().is_ok())
@@ -251,7 +252,7 @@ impl LoopState {
 
     /// Dispatch one [`FileEffect`] to the transport: fetch the file bytes from the
     /// provider as a detached task, feeding the verified result (or failure) back via
-    /// the internal channel. Mirrors the avatar [`FileEffect::FetchFile`] path.
+    /// the internal space. Mirrors the avatar [`FileEffect::FetchFile`] path.
     pub(crate) fn dispatch_file_effect(&mut self, effect: FileEffect) {
         match effect {
             FileEffect::FetchFile { provider, file } => {

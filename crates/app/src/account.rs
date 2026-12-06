@@ -198,7 +198,7 @@ pub(crate) fn DevicesSection() -> Element {
         div { class: "settings-section",
             h3 { "Devices" }
             p { class: "settings-hint",
-                "Every device listed here signs in as you. Linking a device gives it your account, your channels and their history."
+                "Every device listed here signs in as you. Linking a device gives it your account, your spaces and their history."
             }
             match list {
                 None => rsx! { p { class: "settings-hint", "Loading…" } },
@@ -282,7 +282,7 @@ pub(crate) fn DevicesSection() -> Element {
                 div { class: "modal", onclick: move |e| e.stop_propagation(),
                     h3 { "Remove “{label}”?" }
                     p { class: "settings-hint",
-                        "That device is signed out everywhere: your contacts stop accepting its messages and it is removed from your channels. It keeps whatever it already downloaded."
+                        "That device is signed out everywhere: your contacts stop accepting its messages and it is removed from your spaces. It keeps whatever it already downloaded."
                     }
                     div { class: "gate-error", "{revoke_error}" }
                     div { class: "modal-actions",

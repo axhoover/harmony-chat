@@ -3,12 +3,12 @@
 
 use std::collections::BTreeMap;
 
-use harmony_core_types::{ChannelId, IdentityId, Message, MessageId, ProfileRecord};
+use harmony_core_types::{IdentityId, Message, MessageId, ProfileRecord, SpaceId};
 
 use crate::{
-    channel_bounds, media_counter_key, message_key, AccountStore, ChannelPeerStore,
-    ChannelTopicStore, GroupStateStore, MediaCounterStore, MessageLog, ProfileStore, RelayMark,
-    RelayMarkStore, StoreError, WriteBatch,
+    media_counter_key, message_key, space_bounds, AccountStore, GroupStateStore, MediaCounterStore,
+    MessageLog, ProfileStore, RelayMark, RelayMarkStore, SpacePeerStore, SpaceTopicStore,
+    StoreError, WriteBatch,
 };
 
 /// In-memory implementation of every persistence trait, for tests.
@@ -23,8 +23,8 @@ pub struct MemoryStore {
     /// Keyed by the same composite byte key as `RedbStore` (`media_counter_key`).
     media_counters: BTreeMap<Vec<u8>, u64>,
     profiles: BTreeMap<[u8; 32], ProfileRecord>,
-    channel_peers: BTreeMap<String, Vec<u8>>,
-    channel_topic_keys: BTreeMap<String, [u8; 32]>,
+    space_peers: BTreeMap<String, Vec<u8>>,
+    space_topic_keys: BTreeMap<String, [u8; 32]>,
     accounts: BTreeMap<[u8; 32], Vec<u8>>,
 }
 
@@ -40,14 +40,14 @@ impl WriteBatch for MemoryStore {}
 
 impl MessageLog for MemoryStore {
     fn append(&mut self, message: Message) -> Result<(), StoreError> {
-        let key = message_key(&message.channel.0, message.time.logical, &message.id.0);
+        let key = message_key(&message.space.0, message.time.logical, &message.id.0);
         // Idempotent: keep the first insertion, ignore redeliveries.
         self.messages.entry(key).or_insert(message);
         Ok(())
     }
 
-    fn history(&self, channel: &ChannelId) -> Result<Vec<Message>, StoreError> {
-        let (lo, hi) = channel_bounds(&channel.0);
+    fn history(&self, space: &SpaceId) -> Result<Vec<Message>, StoreError> {
+        let (lo, hi) = space_bounds(&space.0);
         Ok(self
             .messages
             .range(lo..=hi)
@@ -55,8 +55,8 @@ impl MessageLog for MemoryStore {
             .collect())
     }
 
-    fn max_logical(&self, channel: &ChannelId) -> Result<Option<u64>, StoreError> {
-        let (lo, hi) = channel_bounds(&channel.0);
+    fn max_logical(&self, space: &SpaceId) -> Result<Option<u64>, StoreError> {
+        let (lo, hi) = space_bounds(&space.0);
         Ok(self
             .messages
             .range(lo..=hi)
@@ -64,8 +64,8 @@ impl MessageLog for MemoryStore {
             .map(|(_, message)| message.time.logical))
     }
 
-    fn get(&self, channel: &ChannelId, message: &MessageId) -> Result<Option<Message>, StoreError> {
-        let (lo, hi) = channel_bounds(&channel.0);
+    fn get(&self, space: &SpaceId, message: &MessageId) -> Result<Option<Message>, StoreError> {
+        let (lo, hi) = space_bounds(&space.0);
         Ok(self
             .messages
             .range(lo..=hi)
@@ -74,14 +74,10 @@ impl MessageLog for MemoryStore {
             .map(|(_, m)| m.clone()))
     }
 
-    fn targeting(
-        &self,
-        channel: &ChannelId,
-        target: &MessageId,
-    ) -> Result<Vec<Message>, StoreError> {
+    fn targeting(&self, space: &SpaceId, target: &MessageId) -> Result<Vec<Message>, StoreError> {
         // The fake scans; the redb store answers from its targets index. The range is
         // already in `(logical, id)` order.
-        let (lo, hi) = channel_bounds(&channel.0);
+        let (lo, hi) = space_bounds(&space.0);
         Ok(self
             .messages
             .range(lo..=hi)
@@ -90,8 +86,8 @@ impl MessageLog for MemoryStore {
             .collect())
     }
 
-    fn remove(&mut self, channel: &ChannelId, message: &MessageId) -> Result<(), StoreError> {
-        let (lo, hi) = channel_bounds(&channel.0);
+    fn remove(&mut self, space: &SpaceId, message: &MessageId) -> Result<(), StoreError> {
+        let (lo, hi) = space_bounds(&space.0);
         let key = self
             .messages
             .range(lo..=hi)
@@ -103,8 +99,8 @@ impl MessageLog for MemoryStore {
         Ok(())
     }
 
-    fn clear_channel(&mut self, channel: &ChannelId) -> Result<(), StoreError> {
-        let (lo, hi) = channel_bounds(&channel.0);
+    fn clear_space(&mut self, space: &SpaceId) -> Result<(), StoreError> {
+        let (lo, hi) = space_bounds(&space.0);
         let keys: Vec<Vec<u8>> = self
             .messages
             .range(lo..=hi)
@@ -116,11 +112,11 @@ impl MessageLog for MemoryStore {
         Ok(())
     }
 
-    fn delete_expired(&mut self, now_ms: u64) -> Result<Vec<(ChannelId, MessageId)>, StoreError> {
+    fn delete_expired(&mut self, now_ms: u64) -> Result<Vec<(SpaceId, MessageId)>, StoreError> {
         let mut removed = Vec::new();
         self.messages.retain(|_key, message| {
             if message.is_expired(now_ms) {
-                removed.push((message.channel.clone(), message.id.clone()));
+                removed.push((message.space.clone(), message.id.clone()));
                 false
             } else {
                 true
@@ -133,105 +129,101 @@ impl MessageLog for MemoryStore {
 impl GroupStateStore for MemoryStore {
     fn save_state(
         &mut self,
-        channel: &ChannelId,
+        space: &SpaceId,
         blob: &[u8],
         pending_commit: Option<&[u8]>,
     ) -> Result<(), StoreError> {
-        self.group_state.insert(channel.0.clone(), blob.to_vec());
+        self.group_state.insert(space.0.clone(), blob.to_vec());
         match pending_commit {
             Some(record) => {
                 self.pending_commits
-                    .insert(channel.0.clone(), record.to_vec());
+                    .insert(space.0.clone(), record.to_vec());
             }
             None => {
-                self.pending_commits.remove(&channel.0);
+                self.pending_commits.remove(&space.0);
             }
         }
         Ok(())
     }
 
-    fn load_pending_commit(&self, channel: &ChannelId) -> Result<Option<Vec<u8>>, StoreError> {
-        Ok(self.pending_commits.get(&channel.0).cloned())
+    fn load_pending_commit(&self, space: &SpaceId) -> Result<Option<Vec<u8>>, StoreError> {
+        Ok(self.pending_commits.get(&space.0).cloned())
     }
 
-    fn load_state(&self, channel: &ChannelId) -> Result<Vec<u8>, StoreError> {
+    fn load_state(&self, space: &SpaceId) -> Result<Vec<u8>, StoreError> {
         self.group_state
-            .get(&channel.0)
+            .get(&space.0)
             .cloned()
-            .ok_or_else(|| StoreError::NotFound(channel.clone()))
+            .ok_or_else(|| StoreError::NotFound(space.clone()))
     }
 
-    fn list_channels(&self) -> Result<Vec<ChannelId>, StoreError> {
+    fn list_spaces(&self) -> Result<Vec<SpaceId>, StoreError> {
         Ok(self
             .group_state
             .keys()
-            .map(|k| ChannelId(k.clone()))
+            .map(|k| SpaceId(k.clone()))
             .collect())
     }
 
-    fn delete_state(&mut self, channel: &ChannelId) -> Result<(), StoreError> {
-        self.group_state.remove(&channel.0);
-        self.pending_commits.remove(&channel.0);
+    fn delete_state(&mut self, space: &SpaceId) -> Result<(), StoreError> {
+        self.group_state.remove(&space.0);
+        self.pending_commits.remove(&space.0);
         Ok(())
     }
 }
 
-impl ChannelPeerStore for MemoryStore {
-    fn save_peers(&mut self, channel: &ChannelId, blob: &[u8]) -> Result<(), StoreError> {
-        self.channel_peers.insert(channel.0.clone(), blob.to_vec());
+impl SpacePeerStore for MemoryStore {
+    fn save_peers(&mut self, space: &SpaceId, blob: &[u8]) -> Result<(), StoreError> {
+        self.space_peers.insert(space.0.clone(), blob.to_vec());
         Ok(())
     }
 
-    fn load_peers(&self, channel: &ChannelId) -> Result<Option<Vec<u8>>, StoreError> {
-        Ok(self.channel_peers.get(&channel.0).cloned())
+    fn load_peers(&self, space: &SpaceId) -> Result<Option<Vec<u8>>, StoreError> {
+        Ok(self.space_peers.get(&space.0).cloned())
     }
 
-    fn delete_peers(&mut self, channel: &ChannelId) -> Result<(), StoreError> {
-        self.channel_peers.remove(&channel.0);
+    fn delete_peers(&mut self, space: &SpaceId) -> Result<(), StoreError> {
+        self.space_peers.remove(&space.0);
         Ok(())
     }
 }
 
-impl ChannelTopicStore for MemoryStore {
-    fn save_topic_key(&mut self, channel: &ChannelId, key: &[u8; 32]) -> Result<(), StoreError> {
-        self.channel_topic_keys.insert(channel.0.clone(), *key);
+impl SpaceTopicStore for MemoryStore {
+    fn save_topic_key(&mut self, space: &SpaceId, key: &[u8; 32]) -> Result<(), StoreError> {
+        self.space_topic_keys.insert(space.0.clone(), *key);
         Ok(())
     }
 
-    fn load_topic_key(&self, channel: &ChannelId) -> Result<Option<[u8; 32]>, StoreError> {
-        Ok(self.channel_topic_keys.get(&channel.0).copied())
+    fn load_topic_key(&self, space: &SpaceId) -> Result<Option<[u8; 32]>, StoreError> {
+        Ok(self.space_topic_keys.get(&space.0).copied())
     }
 
-    fn delete_topic_key(&mut self, channel: &ChannelId) -> Result<(), StoreError> {
-        self.channel_topic_keys.remove(&channel.0);
+    fn delete_topic_key(&mut self, space: &SpaceId) -> Result<(), StoreError> {
+        self.space_topic_keys.remove(&space.0);
         Ok(())
     }
 }
 
 impl RelayMarkStore for MemoryStore {
-    fn save_marks(&mut self, channel: &ChannelId, marks: &[RelayMark]) -> Result<(), StoreError> {
-        self.relay_marks.insert(channel.0.clone(), marks.to_vec());
+    fn save_marks(&mut self, space: &SpaceId, marks: &[RelayMark]) -> Result<(), StoreError> {
+        self.relay_marks.insert(space.0.clone(), marks.to_vec());
         Ok(())
     }
 
-    fn load_marks(&self, channel: &ChannelId) -> Result<Vec<RelayMark>, StoreError> {
-        Ok(self
-            .relay_marks
-            .get(&channel.0)
-            .cloned()
-            .unwrap_or_default())
+    fn load_marks(&self, space: &SpaceId) -> Result<Vec<RelayMark>, StoreError> {
+        Ok(self.relay_marks.get(&space.0).cloned().unwrap_or_default())
     }
 
-    fn list_marks(&self) -> Result<Vec<(ChannelId, Vec<RelayMark>)>, StoreError> {
+    fn list_marks(&self) -> Result<Vec<(SpaceId, Vec<RelayMark>)>, StoreError> {
         Ok(self
             .relay_marks
             .iter()
-            .map(|(k, v)| (ChannelId(k.clone()), v.clone()))
+            .map(|(k, v)| (SpaceId(k.clone()), v.clone()))
             .collect())
     }
 
-    fn delete_marks(&mut self, channel: &ChannelId) -> Result<(), StoreError> {
-        self.relay_marks.remove(&channel.0);
+    fn delete_marks(&mut self, space: &SpaceId) -> Result<(), StoreError> {
+        self.relay_marks.remove(&space.0);
         Ok(())
     }
 }
@@ -239,25 +231,25 @@ impl RelayMarkStore for MemoryStore {
 impl MediaCounterStore for MemoryStore {
     fn save_media_counter(
         &mut self,
-        channel: &ChannelId,
+        space: &SpaceId,
         epoch: u64,
         kid: u64,
         reserved: u64,
     ) -> Result<(), StoreError> {
         self.media_counters
-            .insert(media_counter_key(&channel.0, epoch, kid), reserved);
+            .insert(media_counter_key(&space.0, epoch, kid), reserved);
         Ok(())
     }
 
     fn load_media_counter(
         &self,
-        channel: &ChannelId,
+        space: &SpaceId,
         epoch: u64,
         kid: u64,
     ) -> Result<Option<u64>, StoreError> {
         Ok(self
             .media_counters
-            .get(&media_counter_key(&channel.0, epoch, kid))
+            .get(&media_counter_key(&space.0, epoch, kid))
             .copied())
     }
 }

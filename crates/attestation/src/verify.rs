@@ -1,4 +1,4 @@
-//! Verify an [`Attestation`] against the verifier's own channel facts.
+//! Verify an [`Attestation`] against the verifier's own space facts.
 
 use ed25519_dalek::{Signature, VerifyingKey};
 use harmony_account::{DeviceCredential, VerifiedDevice};

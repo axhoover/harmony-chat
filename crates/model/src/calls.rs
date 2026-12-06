@@ -1,4 +1,4 @@
-//! Call presence, folded from a channel's [`Content::Call`] ops.
+//! Call presence, folded from a space's [`Content::Call`] ops.
 //!
 //! Walking the valid ops in [`OrderKey`](crate::OrderKey) order, a `Join` adds its
 //! author to the call and a `Leave` removes them. Only two transitions earn a line in
@@ -20,7 +20,7 @@ pub enum CallLine {
     Ended,
 }
 
-/// The call state of one channel.
+/// The call state of one space.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CallFold {
     /// The call ops that open or close the call, by op id.
@@ -29,7 +29,7 @@ pub struct CallFold {
     pub participants: BTreeSet<IdentityId>,
 }
 
-/// Fold `ops` (one channel's ops, in ANY order) into its [`CallFold`].
+/// Fold `ops` (one space's ops, in ANY order) into its [`CallFold`].
 pub fn fold_calls(ops: &[Message]) -> CallFold {
     fold_call_events(
         ordered_valid(ops)

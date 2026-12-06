@@ -4,7 +4,7 @@ use super::*;
 
 impl<S: EngineStore> Engine<S> {
     /// Test-only: encrypt an arbitrary [`AppPayload`] into a live [`Outbound`] on
-    /// `channel`, bypassing [`Self::send_op`] / [`Self::set_profile`]. This is
+    /// `space`, bypassing [`Self::send_op`] / [`Self::set_profile`]. This is
     /// the ONLY way a test can mint a frame that is MLS-authenticated as us yet
     /// carries a crafted (e.g. forged) payload — exactly what the receive-side
     /// verification is meant to reject. It is `#[doc(hidden)]` and exists purely
@@ -12,29 +12,29 @@ impl<S: EngineStore> Engine<S> {
     #[doc(hidden)]
     pub fn encrypt_payload_for_test(
         &mut self,
-        channel: &ChannelId,
+        space: &SpaceId,
         payload: &AppPayload,
     ) -> Result<Outbound, EngineError> {
         let plaintext = encode_payload(payload)?;
-        self.encrypt_plaintext_for_test(channel, &plaintext)
+        self.encrypt_plaintext_for_test(space, &plaintext)
     }
 
-    /// Test-only: seal an arbitrary [`Signal`] on `channel`'s signal lane as us,
+    /// Test-only: seal an arbitrary [`Signal`] on `space`'s signal lane as us,
     /// bypassing the send-side validation (e.g. an over-cap status), so a test can
     /// exercise the receive-side checks. `#[doc(hidden)]`; production never calls it.
     #[doc(hidden)]
     pub fn seal_signal_for_test(
         &mut self,
-        channel: &ChannelId,
+        space: &SpaceId,
         signal: &Signal,
     ) -> Result<Outbound, EngineError> {
         let body = encode_signal(signal)?;
-        let active = match self.channels.get_mut(channel) {
-            Some(ChannelEntry::Active(a)) => a,
-            _ => return Err(EngineError::NotJoined(channel.clone())),
+        let active = match self.spaces.get_mut(space) {
+            Some(SpaceEntry::Active(a)) => a,
+            _ => return Err(EngineError::NotJoined(space.clone())),
         };
         let frame = active.group.seal_signal(&self.signer, &body)?;
-        Ok(Outbound::broadcast(channel.clone(), frame_signal(&frame)))
+        Ok(Outbound::broadcast(space.clone(), frame_signal(&frame)))
     }
 
     /// Test-only: the content-addressed [`MessageId`] the engine derives for a
@@ -43,11 +43,11 @@ impl<S: EngineStore> Engine<S> {
     #[doc(hidden)]
     pub fn message_id_for_test(
         author: &IdentityId,
-        channel: &ChannelId,
+        space: &SpaceId,
         logical: u64,
         content: &Content,
     ) -> Result<MessageId, EngineError> {
-        message_id(author, channel, logical, content)
+        message_id(author, space, logical, content)
     }
 
     /// Test-only: mint a live frame carrying an [`AppEnvelope`] with an ARBITRARY
@@ -56,18 +56,18 @@ impl<S: EngineStore> Engine<S> {
     #[doc(hidden)]
     pub fn encrypt_unknown_kind_for_test(
         &mut self,
-        channel: &ChannelId,
+        space: &SpaceId,
         kind: u32,
         body: Vec<u8>,
     ) -> Result<Outbound, EngineError> {
         let plaintext = encode_envelope(kind, body)?;
-        self.encrypt_plaintext_for_test(channel, &plaintext)
+        self.encrypt_plaintext_for_test(space, &plaintext)
     }
 
     /// Test-only: mint a live chat frame with a synthetic `content_kind` and
     /// `content_body`, MLS-authenticated as us, to exercise the receiver's
-    /// [`Content::Unknown`] placeholder. Only `header`'s channel, time and lifetime
-    /// are used (the wire carries no id, author or channel). `#[doc(hidden)]`;
+    /// [`Content::Unknown`] placeholder. Only `header`'s space, time and lifetime
+    /// are used (the wire carries no id, author or space). `#[doc(hidden)]`;
     /// production never calls it.
     #[doc(hidden)]
     pub fn encrypt_framed_content_for_test(
@@ -83,7 +83,7 @@ impl<S: EngineStore> Engine<S> {
             content_body,
         };
         let plaintext = encode_envelope(KIND_CHAT, postcard_body(&wire)?)?;
-        self.encrypt_plaintext_for_test(&header.channel, &plaintext)
+        self.encrypt_plaintext_for_test(&header.space, &plaintext)
     }
 
     /// Test-only (`#[doc(hidden)]`): produce the RAW MLS bytes of a Commit that seats
@@ -94,10 +94,10 @@ impl<S: EngineStore> Engine<S> {
     /// frame bytes (no relay framing) so a test can wrap it as a live frame
     /// ([`frame_live`]) or place it in a catch-up batch. Production never calls it.
     #[doc(hidden)]
-    pub fn spoofed_commit_for_test(&mut self, channel: &ChannelId) -> Result<Vec<u8>, EngineError> {
-        let active = match self.channels.get_mut(channel) {
-            Some(ChannelEntry::Active(a)) => a,
-            _ => return Err(EngineError::NotJoined(channel.clone())),
+    pub fn spoofed_commit_for_test(&mut self, space: &SpaceId) -> Result<Vec<u8>, EngineError> {
+        let active = match self.spaces.get_mut(space) {
+            Some(SpaceEntry::Active(a)) => a,
+            _ => return Err(EngineError::NotJoined(space.clone())),
         };
         let victim = self.credential.clone();
         Ok(active
@@ -106,7 +106,7 @@ impl<S: EngineStore> Engine<S> {
     }
 
     /// Test-only (`#[doc(hidden)]`): mint a live app frame MLS-authenticated as us on
-    /// `channel`, then OVERWRITE its cleartext framing epoch with `forged_epoch` — the
+    /// `space`, then OVERWRITE its cleartext framing epoch with `forged_epoch` — the
     /// shape of the engine-1 attack (an injected, never-real cleartext epoch carried on
     /// the REAL, public group id, so it passes the group-id sanity filter). The rewrite
     /// breaks the frame's MLS authentication, so `process_incoming` would reject the
@@ -117,12 +117,12 @@ impl<S: EngineStore> Engine<S> {
     #[doc(hidden)]
     pub fn forge_frame_epoch_for_test(
         &mut self,
-        channel: &ChannelId,
+        space: &SpaceId,
         forged_epoch: u64,
     ) -> Result<Vec<u8>, EngineError> {
-        let active = match self.channels.get_mut(channel) {
-            Some(ChannelEntry::Active(a)) => a,
-            _ => return Err(EngineError::NotJoined(channel.clone())),
+        let active = match self.spaces.get_mut(space) {
+            Some(SpaceEntry::Active(a)) => a,
+            _ => return Err(EngineError::NotJoined(space.clone())),
         };
         let mut mls = active.group.encrypt_app(&self.signer, b"forge")?;
         let meta = frame_meta(&mls).map_err(EngineError::Crypto)?;
@@ -144,18 +144,18 @@ impl<S: EngineStore> Engine<S> {
     }
 
     /// Shared test-only helper: MLS-encrypt raw app-frame `plaintext` as us into a
-    /// live broadcast [`Outbound`] on `channel`.
+    /// live broadcast [`Outbound`] on `space`.
     pub(super) fn encrypt_plaintext_for_test(
         &mut self,
-        channel: &ChannelId,
+        space: &SpaceId,
         plaintext: &[u8],
     ) -> Result<Outbound, EngineError> {
-        let active = match self.channels.get_mut(channel) {
-            Some(ChannelEntry::Active(a)) => a,
-            _ => return Err(EngineError::NotJoined(channel.clone())),
+        let active = match self.spaces.get_mut(space) {
+            Some(SpaceEntry::Active(a)) => a,
+            _ => return Err(EngineError::NotJoined(space.clone())),
         };
         let mls = active.group.encrypt_app(&self.signer, plaintext)?;
-        Ok(Outbound::broadcast(channel.clone(), frame_live(&mls)))
+        Ok(Outbound::broadcast(space.clone(), frame_live(&mls)))
     }
 
     // === Receive path ===

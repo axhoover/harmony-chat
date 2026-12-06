@@ -3,9 +3,9 @@
 //! [`EpochExporter`] is a thin, INJECTABLE indirection over an MLS group's RFC 9420
 //! §8.5 exporter, so [`derive_base_key`] can be tested deterministically against a
 //! fake without standing up a real group. The production adapter [`MlsEpochExporter`]
-//! wraps a `&harmony_crypto::ChannelGroup` and forwards to its `export_secret`.
+//! wraps a `&harmony_crypto::SpaceGroup` and forwards to its `export_secret`.
 
-use harmony_crypto::ChannelGroup;
+use harmony_crypto::SpaceGroup;
 use harmony_media_sframe::CipherSuite;
 use zeroize::Zeroizing;
 
@@ -36,15 +36,15 @@ pub trait EpochExporter {
 }
 
 /// The production [`EpochExporter`]: a thin adapter over a live
-/// [`harmony_crypto::ChannelGroup`]. Borrowing (not owning) the group keeps this
+/// [`harmony_crypto::SpaceGroup`]. Borrowing (not owning) the group keeps this
 /// allocation-free and lets the caller keep using the group.
 pub struct MlsEpochExporter<'a> {
-    group: &'a ChannelGroup,
+    group: &'a SpaceGroup,
 }
 
 impl<'a> MlsEpochExporter<'a> {
     /// Wrap `group` so its MLS exporter drives base-key derivation.
-    pub fn new(group: &'a ChannelGroup) -> Self {
+    pub fn new(group: &'a SpaceGroup) -> Self {
         Self { group }
     }
 }

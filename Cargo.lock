@@ -3395,6 +3395,7 @@ dependencies = [
  "harmony-media-core",
  "harmony-media-keys",
  "harmony-media-sframe",
+ "harmony-model",
  "harmony-ordering",
  "harmony-relay",
  "harmony-store",

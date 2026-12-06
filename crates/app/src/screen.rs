@@ -4,7 +4,7 @@
 //! fragmented-MP4 segment — a self-contained `ftyp+moov+moof+mdat` on a KEYFRAME (the
 //! periodic IDR carries the init) or a `moof+mdat` media FRAGMENT on a P-frame (milestone
 //! screen-deltas, M2). Getting those (potentially ~MB) bytes to the webview cheaply — NOT
-//! base64-per-frame through the eval channel — uses a custom protocol: the event pump drops
+//! base64-per-frame through the eval space — uses a custom protocol: the event pump drops
 //! each segment into a small id-keyed [`ScreenStore`] and fires a TINY eval
 //! (`window.harmonyScreen.push(senderHex, id)`); the JS manager then `fetch`es the bytes
 //! over the `harmony-screen` asset protocol and `appendBuffer`s them to that sender's

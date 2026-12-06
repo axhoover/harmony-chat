@@ -6,18 +6,18 @@ use harmony_relay::DEFAULT_TTL_MS;
 use crate::engine::MEDIA_MAX_DATAGRAM_PAYLOAD;
 
 /// Default [`EngineConfig::catch_up_gossip_budget`]: 32 KiB. A gossip catch-up
-/// batch is broadcast to the whole channel overlay, so it stays far below
+/// batch is broadcast to the whole space overlay, so it stays far below
 /// `harmony_transport::MAX_GOSSIP_PAYLOAD_BYTES` (the 256 KiB gossip cap minus
 /// framing) to keep that fan-out cheap; a far-behind peer uses the direct carrier
 /// ([`CATCH_UP_DIRECT_BUDGET`]). 32 KiB still holds several post-quantum commits
-/// (~5-26 KB each in channels of up to 16 members), and a single larger commit is
+/// (~5-26 KB each in spaces of up to 16 members), and a single larger commit is
 /// always served alone (a batch includes its first frame whatever its size), which
 /// the gossip cap covers. The engine does not depend on the transport, so the
 /// runner's tests pin the two together.
 pub const CATCH_UP_GOSSIP_BUDGET: usize = 32 * 1024;
 
 /// Default [`EngineConfig::catch_up_direct_budget`]: 512 KiB, half of the direct
-/// channel's 1 MiB payload cap (`harmony_transport::MAX_DIRECT_BYTES`). The other
+/// space's 1 MiB payload cap (`harmony_transport::MAX_DIRECT_BYTES`). The other
 /// half is room for the runner's envelope around the batch (the reply-to address
 /// and the artifact framing), with a wide margin. Large windows keep a
 /// far-behind peer's catch-up to a few round trips.
@@ -92,7 +92,7 @@ pub struct EngineConfig {
     /// message. A far-behind requester pulls the rest window by window
     /// (DEFERRED.md #103). Default: [`CATCH_UP_GOSSIP_BUDGET`].
     pub catch_up_gossip_budget: usize,
-    /// Byte budget for a catch-up batch this peer serves over the DIRECT channel
+    /// Byte budget for a catch-up batch this peer serves over the DIRECT space
     /// ([`Engine::answer_catch_up`]). Must leave room under the direct payload cap
     /// for the runner's envelope. Default: [`CATCH_UP_DIRECT_BUDGET`].
     pub catch_up_direct_budget: usize,
