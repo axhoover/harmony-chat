@@ -75,7 +75,8 @@ Media plane (SEPARATE from and PARALLEL to the message plane):
                   media plane's sender-auth gap (RFC 9605 §7.2). Names NO transport/iroh/
                   MLS/media type; the real signer lives in `identity`.
 - `media-io`    — Opus voice codec + the `AudioSource`/`AudioSink` device seam + the pure
-                  N-party PCM `mix` (saturating sum). Sans-io.
+                  N-party PCM `mix` (saturating sum) + the `VoiceProcessor` (echo cancellation,
+                  noise suppression, auto gain; pure-Rust WebRTC APM via `sonora`, #69). Sans-io.
 - `media-cpal`  — REAL `cpal` microphone/speaker backend (impure). Implements `runner`'s `MediaBackend`.
 - `screen`      — `harmony-screen`: the impure SENDER-side SCREEN-SHARE shell (milestone
                   screen-hwencode, M2 hardware/perf). macOS ScreenCaptureKit capture → INTER-FRAME
@@ -93,8 +94,8 @@ Media plane (SEPARATE from and PARALLEL to the message plane):
                   `capture_mac.rs`) AND Windows (Windows.Graphics.Capture / WGC, `capture_win.rs` —
                   the crate's SECOND `unsafe`/FFI island for the D3D11 staging-texture copy/Map +
                   WinRT↔D3D11 interop, scoped `#[allow(unsafe_code)]`, audited blocks). Windows
-                  capture has NO permission prompt (unlike macOS TCC), captures the ENTIRE primary
-                  display (per-window deferred — DEFERRED.md #81), uses the SOFTWARE openh264
+                  capture has NO permission prompt (unlike macOS TCC), captures any monitor or one
+                  window (the share picker, #86a), uses the SOFTWARE openh264
                   encoder, runs on a dedicated WinRT-apartment thread, and shares the
                   `target_dimensions`/`even` helpers (now in `scale.rs`). Linux capture (PipeWire)
                   stays deferred. The receiver renders via a native `<video>` + Media Source
@@ -200,7 +201,10 @@ Real-device audio cannot be CI-verified. After CI is green, a human runs this on
    across a restart.
 5. Device-change recovery: unplug / switch the output device mid-call → capture/playback recover
    within ~1 s (error-callback → rebuild flag → re-resolve, in `media-cpal` device/source/sink).
-6. **Use headphones** — there is no AEC yet (DEFERRED.md item 69); speakers loop back through the mic.
+6. **Echo cancellation (#69):** both instances on SPEAKERS (no headphones), Settings → Audio → Echo
+   cancellation ON (the default): the far end must NOT hear itself back after ~1 s of talking (AEC3
+   converging). Turn it OFF mid-call → the echo returns at once; back ON → gone again within ~1 s.
+   Noise suppression: a fan / keyboard near the mic is audibly quieter on the far end at High than Off.
 
 **Linux:** real-device audio is DEFERRED (no test machine). Leave it CI-built + unit-tested only;
 do NOT claim it works. When a machine is available, mirror the Windows checklist (ALSA/PulseAudio
@@ -226,7 +230,12 @@ P-frames, so a human MUST run this):**
    screen-recording prompt (System Settings → Privacy & Security → Screen Recording — the
    analogue of the mic TCC gate). Grant it (you may need to relaunch). Until granted, no frames flow.
 2. Two instances in one channel + call (separate `HARMONY_DATA_DIR` each). On instance A press
-   **🖥 Share** → it shares the ENTIRE screen (per-window selection is deferred — DEFERRED.md #86).
+   **🖥 Share** → the PICKER opens (#86a): "Screens" then "Windows", each with a thumbnail (filled in
+   within a second or two; macOS 13 shows placeholders). Pick the screen, or one window, and press
+   Share (or double-click a card). Closing the picker with Cancel starts nothing. With a window
+   shared, the watcher sees ONLY that window (move another window over it: the watcher still sees
+   the shared one); resize it and the picture follows (scaled to fit); close it and the share ENDS
+   by itself (A's button flips back with a notice; B's tile reverts).
    A's OWN tile shows a self-PREVIEW of what it's sharing; on B's call view A's tile switches from
    avatar to a live `<video>` within ~1 s, ~12 fps. **Inter-frame (M2): the video must render
    SMOOTHLY with deltas — no per-frame flash/backtrack** (the JS appends the init once and the
@@ -259,7 +268,8 @@ MUST run this). Mirrors the macOS checklist; the Windows-specific deltas:**
    that is Windows' WGC indicator; we disable it best-effort (`SetIsBorderRequired(false)`), but an
    older Windows build may still show it (acceptable).
 2. **Originate from Windows:** two instances in one channel + call → on the Windows instance press
-   Share → it shares the ENTIRE primary display (per-window deferred, DEFERRED.md #81). The watcher's
+   Share → the picker lists every monitor + app window (with thumbnails); share a monitor, then one
+   window (same expectations as macOS item 2, including the auto-stop on close). The watcher's
    tile switches avatar→`<video>` within ~1 s and renders SMOOTHLY with deltas (no per-frame flash).
 3. **Cross-OS headline:** a Windows SHARER + a macOS WATCHER (and vice-versa) over
    `HARMONY_NET=internet` — the wire/keying/carrier/MSE path is identical, so a macOS peer decodes a
@@ -270,7 +280,7 @@ MUST run this). Mirrors the macOS checklist; the Windows-specific deltas:**
 5. **Downscale sanity:** on a high-DPI / >720p monitor the shared video must look correct (the v1 CPU
    nearest-neighbour downscale to the capped height) — no skew/tearing/wrong-aspect (a stride-handling
    bug in the staging-texture row copy would show as a sheared image).
-6. **Use headphones** — no AEC (DEFERRED.md #69).
+6. **Echo cancellation:** same as the Windows audio item 6 above (speakers, no echo with AEC on).
 
 ## Scope discipline
 The original build-order spec (identity+unlock → one MLS channel → persistence →
@@ -593,6 +603,13 @@ MUST preserve:
   `media-core` (sans-io) holds an RFC 3550 smoothed estimate and widens the playout hold from the
   `voice_target_delay_ms` FLOOR up to `+voice_max_adaptive_delay_ms` (deterministically tested), so
   bursty jitter late-drops less. Clock-drift / ring-fill resampling stays deferred (DEFERRED.md #72b).
+- **Voice processing (AEC / noise suppression / AGC, #69) is CAPTURE-side and LOCAL, in the SHELL.**
+  Each `MediaCallIo` (and the self-test) owns a `media-io::VoiceProcessor` (sonora, pure-Rust WebRTC
+  APM). Its echo REFERENCE is exactly what the mix pump hands the sink: `on_mix_tick` calls
+  `analyze_render` on the mixed frame (or on silence when nobody talks, so the render timeline never
+  stalls) BEFORE `play_frame`; `on_capture_tick` calls `process_capture` on the mic frame BEFORE the
+  self-VAD and the Opus encode. A new playback path MUST feed `analyze_render` too, or AEC loses the
+  far end. Settings change live (`set_voice_processing`); nothing reaches the wire or `media-core`.
 - **Call-UI features are PLAYBACK-side and LOCAL** (milestone call-ui): they never touch
   capture, the wire, the engine's decrypt, or any peer. Two ride the mix pump:
   - **Per-user volume** is RUNNER-OWNED (a `volumes: BTreeMap<IdentityId, f32>`, set via
@@ -652,8 +669,8 @@ MUST preserve:
   `<video>` in `Participant`'s media slot via a `harmony-screen` custom protocol + a JS Media Source
   manager in `mode="sequence"` that appends the init once (detected structurally from a keyframe
   segment) and the media thereafter — the WEBVIEW decodes H.264; nothing in Rust does. Capture runs
-  on macOS (ScreenCaptureKit) AND Windows (WGC, `capture_win.rs`, entire primary display, software
-  openh264); the Share control shows where capture is supported (`SCREEN_SHARE_SUPPORTED` =
+  on macOS (ScreenCaptureKit) AND Windows (WGC, `capture_win.rs`, software openh264); the Share
+  control shows where capture is supported (`SCREEN_SHARE_SUPPORTED` =
   macOS||Windows) and hides on Linux. The cross-platform `<video>` path means a non-capturing peer
   (Linux) can still VIEW a share. Linux PipeWire capture, 1080p/60, Windows/Linux hardware encode,
   then adaptive bitrate are the NEXT steps (DEFERRED.md #81/#80/#84/#85). Enhancements, all LOCAL: a
@@ -661,10 +678,18 @@ MUST preserve:
   for our own segments) + a self mic speaking ring (a per-channel `self_vad` over our captured PCM,
   kept separate from the remote VAD); and watcher EXPAND (an app-state theater mode — CSS enlarges
   the focused tile + hides the rest) plus double-click OS fullscreen (JS `requestFullscreen`).
-  Sharing is ENTIRE-SCREEN: a hand-rolled per-window picker was tried and reverted (closing its
-  modal cancelled the spawned share task — a Dioxus scope footgun), so per-window selection is
-  deferred to the SYSTEM `SCContentSharingPicker`. Separate-OS-window pop-out, multi-display, and
-  desktop-audio capture are also deferred (DEFERRED.md items 81/85/86).
+  **What to share is picked in the app's SHARE PICKER (#86a, `crates/app/src/share_picker.rs`):**
+  `harmony_screen::list_sources` (every display, then normal titled windows of OTHER apps) +
+  `source_thumbnail` (SCScreenshotManager on macOS 14+, GDI PrintWindow/BitBlt on Windows) run on a
+  plain thread and stream into the modal; the pick is a `ShareSourceId::{EntireScreen, Display,
+  Window}` passed to `RunnerHandle::start_screen_share(channel, source)` → `ScreenBackend::capture
+  (source, ..)` (which now returns `Result`, so a vanished window fails the start). The share is
+  started with `spawn_forever`, NEVER a task of the picker's scope (closing the modal would cancel
+  it — the footgun that sank the first picker). A source that ENDS by itself
+  (`ScreenCapture::ended`: the window closed, the display unplugged) makes the worker send an end
+  marker; the runner stops the share and emits the LOCAL `EngineEvent::ScreenShareEnded`. A window
+  resized mid-share is scaled to the fixed output size (Windows recreates the frame pool at the new
+  size). Separate-OS-window pop-out and desktop-audio capture stay deferred (DEFERRED.md #85/#86).
 
 ## Commit-conflict resolver (`harmony-relay`)
 Only COMMITS conflict (add_member / remove_member / self_update each advance the

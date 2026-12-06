@@ -15,8 +15,9 @@
 //! # Boundary (deliberately narrow)
 //! - Real capture on macOS (ScreenCaptureKit) AND Windows (Windows.Graphics.Capture / WGC),
 //!   each behind the same [`ScreenCapture`] trait; the codec + muxer are cross-platform, so a
-//!   non-capturing peer (e.g. Linux) can still VIEW a share. Windows v1 captures the ENTIRE
-//!   primary display (per-window/monitor selection deferred — DEFERRED.md #81).
+//!   non-capturing peer (e.g. Linux) can still VIEW a share. Both capture any display or
+//!   one window ([`ShareSourceId`]); [`list_sources`] + [`source_thumbnail`] feed the app's
+//!   share picker (DEFERRED.md #86a).
 //! - INTER-FRAME H.264 (milestone screen-deltas, M2): a PERIODIC IDR every `2 * fps` frames
 //!   with P-frame deltas between. A keyframe segment carries the init (`ftyp+moov+moof+mdat`)
 //!   so any IDR (re)initializes a viewer; a P-frame is a `moof+mdat` fragment. Loss/join
@@ -80,13 +81,16 @@ pub use error::ScreenError;
 pub use frame::{PixelFormat, RawFrame};
 pub use mux::Fmp4Muxer;
 pub use pipeline::{EncodedSegment, ScreenEncoder};
-pub use sources::{ShareSource, ShareSourceId};
+pub use sources::{
+    fit_within, list_sources, sort_sources, source_thumbnail, ShareSource, ShareSourceId,
+    THUMBNAIL_MAX_HEIGHT, THUMBNAIL_MAX_WIDTH,
+};
 
 #[cfg(target_os = "macos")]
-pub use capture_mac::{list_sources, MacScreenCapture};
+pub use capture_mac::MacScreenCapture;
 
 #[cfg(target_os = "macos")]
 pub use encode_vt::VideoToolboxEncoder;
 
 #[cfg(target_os = "windows")]
-pub use capture_win::{list_sources, WinScreenCapture};
+pub use capture_win::WinScreenCapture;

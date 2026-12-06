@@ -69,7 +69,9 @@ impl Drop for ScreenShareIo {
 pub(crate) struct ScreenSegmentMsg {
     pub(crate) channel: ChannelId,
     pub(crate) generation: u64,
-    pub(crate) segment: EncodedSegment,
+    /// The encoded frame, or `None` as the worker's LAST message when the capture source
+    /// ended by itself (the shared window closed): the loop then stops the share.
+    pub(crate) segment: Option<EncodedSegment>,
 }
 
 /// Bounded depth of the per-share worker → runner segment channel. ~4 frames of slack: deep
@@ -95,6 +97,17 @@ pub(crate) fn run_screen_worker(
     let frame_dur = Duration::from_millis(1000 / fps.max(1) as u64);
     while !stop.load(Ordering::Relaxed) {
         let started = Instant::now();
+        if capture.ended() {
+            // The shared window closed (or its display went away): no frame will come again.
+            // Tell the loop so it stops the share, then exit.
+            tracing::info!(?channel, "screen capture source ended");
+            let _ = tx.blocking_send(ScreenSegmentMsg {
+                channel: channel.clone(),
+                generation,
+                segment: None,
+            });
+            break;
+        }
         // Latest-or-None: the capture is latest-wins, so we always encode the freshest frame
         // and simply skip a tick when nothing new arrived (screen unchanged / not ready).
         if let Some(frame) = capture.next_frame() {
@@ -103,7 +116,7 @@ pub(crate) fn run_screen_worker(
                     let msg = ScreenSegmentMsg {
                         channel: channel.clone(),
                         generation,
-                        segment,
+                        segment: Some(segment),
                     };
                     // Bounded send: blocks briefly if the runner is behind (natural
                     // backpressure). Err = receiver dropped (loop gone) → exit.
@@ -190,6 +203,7 @@ impl LoopState {
         &mut self,
         engine: &Engine<S>,
         channel: ChannelId,
+        source: ShareSourceId,
     ) -> Result<(), RunnerError> {
         let Some(backend) = self.screen.screen_backend.clone() else {
             tracing::warn!(
@@ -206,7 +220,12 @@ impl LoopState {
             ));
         }
         let quality = self.screen.screen_quality;
-        let capture = backend.capture(quality.max_height, quality.fps);
+        let capture = backend
+            .capture(source, quality.max_height, quality.fps)
+            .map_err(|e| {
+                tracing::warn!(error = %e, ?channel, ?source, "screen capture unavailable");
+                RunnerError::Screen(e)
+            })?;
         let (w, h) = capture.dimensions();
         let cfg = EncodeConfig {
             fps: quality.fps,
@@ -316,6 +335,13 @@ impl LoopState {
         if self.screen.screen_io.get(&channel).map(|io| io.generation) != Some(generation) {
             return;
         }
+        // The source ended by itself (the shared window closed): stop the share as if the
+        // user had pressed Stop, and tell the app why its Share button flipped back.
+        let Some(segment) = segment else {
+            self.do_stop_screen_share(engine, channel.clone()).await;
+            self.drain_events(vec![EngineEvent::ScreenShareEnded { channel }]);
+            return;
+        };
         let me = engine.identity().clone();
         // Same post-restart nonce-safety gate as voice: a closed gate drops this frame.
         if !self.ensure_media_ready(engine, &channel).await {

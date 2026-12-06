@@ -4,17 +4,23 @@
 //! WGC delivers each captured frame as a GPU `IDirect3DSurface` (a D3D11 BGRA texture). This
 //! backend, on a DEDICATED capture thread that owns the WinRT apartment + message pump:
 //! creates a D3D11 device, wraps it as an `IDirect3DDevice`, builds a
-//! `GraphicsCaptureItem` for the PRIMARY monitor, opens a `Direct3D11CaptureFramePool` +
-//! `GraphicsCaptureSession`, and on each `FrameArrived` copies the GPU surface into a
-//! CPU-readable STAGING texture, `Map`s it, copies each row (dropping the row pitch padding)
-//! into a tight BGRA buffer, downscales to the target dimensions if the monitor is taller
-//! than `max_height`, and lands the result latest-wins in a shared slot. The runner-facing
-//! [`WinScreenCapture`] holds only `Send` things (the `Arc<Mutex<…>>` slot, an `AtomicBool`
-//! stop flag, the join handle, the fixed target dims) and signals stop + joins on `Drop`.
+//! `GraphicsCaptureItem` for the chosen MONITOR or WINDOW, opens a
+//! `Direct3D11CaptureFramePool` + `GraphicsCaptureSession`, and on each `FrameArrived` copies
+//! the GPU surface into a CPU-readable STAGING texture, `Map`s it, copies each row (dropping
+//! the row pitch padding) into a tight BGRA buffer, scales it to the fixed output size, and
+//! lands the result latest-wins in a shared slot. A resized window recreates the pool at its
+//! new size; a closed window (the item's `Closed` event) marks the capture ended. The
+//! runner-facing [`WinScreenCapture`] holds only `Send` things (the `Arc<Mutex<…>>` slot,
+//! `AtomicBool` flags, the join handle, the fixed target dims) and signals stop + joins on
+//! `Drop`.
 //! [`ScreenCapture::next_frame`] drains the slot non-blocking; it NEVER touches WGC.
 //!
 //! There is no Windows screen-capture PERMISSION prompt (unlike macOS TCC), so there is no
 //! gate to wait on — frames begin flowing as soon as the session starts.
+//!
+//! The share picker's list ([`list_sources`]: `EnumDisplayMonitors` + `EnumWindows`, filtered
+//! to visible, uncloaked, unowned, titled app windows) and thumbnails ([`thumbnail`]: GDI
+//! `PrintWindow` / `BitBlt`) live here too.
 //!
 //! `unsafe` is needed for the D3D11 copy/Map FFI and the WinRT↔D3D11 interop; it is confined
 //! to this module (scoped `#[allow(unsafe_code)]`) and every block is audited inline. No
@@ -36,6 +42,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use windows::core::Interface;
+use windows::core::BOOL;
 use windows::Foundation::TypedEventHandler;
 use windows::Graphics::Capture::{
     Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
@@ -43,38 +50,372 @@ use windows::Graphics::Capture::{
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::SizeInt32;
-use windows::Win32::Foundation::{HMODULE, POINT};
+use windows::Win32::Foundation::{CloseHandle, HMODULE, HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, D3D11_CPU_ACCESS_READ,
     D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_SDK_VERSION,
     D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
 };
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
-use windows::Win32::Graphics::Gdi::{MonitorFromPoint, HMONITOR, MONITOR_DEFAULTTOPRIMARY};
+use windows::Win32::Graphics::Gdi::{
+    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
+    EnumDisplayMonitors, GetDC, GetDIBits, GetMonitorInfoW, MonitorFromPoint, ReleaseDC,
+    SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HDC, HGDIOBJ, HMONITOR,
+    MONITORINFO, MONITOR_DEFAULTTOPRIMARY, SRCCOPY,
+};
+use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
+use windows::Win32::System::Threading::{
+    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows::Win32::System::WinRT::Direct3D11::{
     CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
 };
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetWindow, GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, GWL_EXSTYLE, GW_OWNER,
+    MONITORINFOF_PRIMARY, PW_RENDERFULLCONTENT, WS_EX_TOOLWINDOW,
+};
 
 use crate::capture::ScreenCapture;
 use crate::error::ScreenError;
 use crate::frame::{PixelFormat, RawFrame};
 use crate::scale::{even, target_dimensions};
-use crate::sources::{ShareSource, ShareSourceId};
+use crate::sources::{
+    fit_within, ShareSource, ShareSourceId, THUMBNAIL_MAX_HEIGHT, THUMBNAIL_MAX_WIDTH,
+};
 
-/// Enumerate the pickable capture sources. On Windows, v1 only supports the ENTIRE primary
-/// display (per-window/monitor selection is deferred — DEFERRED.md #81), so this is always
-/// a single `Entire Screen` entry. Never fails.
+/// Windows smaller than this (in pixels, either side) are not offered: tool palettes,
+/// tray flyouts and other slivers nobody means to share.
+const MIN_WINDOW_SIDE: i32 = 64;
+
+/// Enumerate the pickable capture sources: every monitor (primary first; "Entire screen"
+/// when there is one, "Screen 1".."Screen N" otherwise), then every normal, visible,
+/// titled top-level window of another process (labelled with its title and the app's
+/// executable name). Never fails: an enumeration error just yields fewer entries.
 pub fn list_sources() -> Result<Vec<ShareSource>, ScreenError> {
-    Ok(vec![ShareSource {
-        id: ShareSourceId::EntireScreen,
-        label: "Entire Screen".to_string(),
-    }])
+    let monitors = enumerate_monitors();
+    let single = monitors.len() == 1;
+    let mut sources: Vec<ShareSource> = monitors
+        .iter()
+        .enumerate()
+        .map(|(i, m)| ShareSource {
+            id: ShareSourceId::Display(m.0 as usize as u64),
+            title: if single {
+                "Entire screen".to_string()
+            } else {
+                format!("Screen {}", i + 1)
+            },
+            app: String::new(),
+        })
+        .collect();
+    let own_pid = std::process::id();
+    for hwnd in enumerate_windows() {
+        if let Some(source) = describe_window(hwnd, own_pid) {
+            sources.push(source);
+        }
+    }
+    Ok(sources)
 }
 
-/// Real Windows screen capture of the primary display via WGC. The capture pipeline lives on
+/// Every monitor, the primary one first.
+fn enumerate_monitors() -> Vec<HMONITOR> {
+    unsafe extern "system" fn collect(
+        monitor: HMONITOR,
+        _hdc: HDC,
+        _rect: *mut RECT,
+        data: LPARAM,
+    ) -> BOOL {
+        // SAFETY: `data` is the `&mut Vec<HMONITOR>` passed below, alive for the whole
+        // synchronous `EnumDisplayMonitors` call and touched by nothing else meanwhile.
+        let out = unsafe { &mut *(data.0 as *mut Vec<HMONITOR>) };
+        out.push(monitor);
+        BOOL(1)
+    }
+    let mut monitors: Vec<HMONITOR> = Vec::new();
+    // SAFETY: the callback only pushes into `monitors` (see above); no HDC / clip rect.
+    let _ = unsafe {
+        EnumDisplayMonitors(
+            None,
+            None,
+            Some(collect),
+            LPARAM(&mut monitors as *mut Vec<HMONITOR> as isize),
+        )
+    };
+    // Stable sort: primary first, the rest in enumeration order.
+    monitors.sort_by_key(|m| !monitor_is_primary(*m));
+    monitors
+}
+
+/// Every top-level window, in z-order.
+fn enumerate_windows() -> Vec<HWND> {
+    unsafe extern "system" fn collect(hwnd: HWND, data: LPARAM) -> BOOL {
+        // SAFETY: `data` is the `&mut Vec<HWND>` passed below, alive for the whole
+        // synchronous `EnumWindows` call and touched by nothing else meanwhile.
+        let out = unsafe { &mut *(data.0 as *mut Vec<HWND>) };
+        out.push(hwnd);
+        BOOL(1)
+    }
+    let mut windows: Vec<HWND> = Vec::new();
+    // SAFETY: the callback only pushes into `windows` (see above).
+    let _ = unsafe {
+        EnumWindows(
+            Some(collect),
+            LPARAM(&mut windows as *mut Vec<HWND> as isize),
+        )
+    };
+    windows
+}
+
+/// A picker entry for `hwnd`, or `None` if it is not something a person would share:
+/// invisible, minimized, cloaked (another virtual desktop / a suspended UWP app), owned
+/// (a dialog), a tool window, untitled, tiny, or one of our own windows.
+fn describe_window(hwnd: HWND, own_pid: u32) -> Option<ShareSource> {
+    // SAFETY (whole block): every call below is a read-only query on a window handle that
+    // `EnumWindows` just returned. A window can close at any moment; each query then fails
+    // or returns zero, which we treat as "skip", and none of them writes outside the
+    // stack buffers we pass with their exact sizes.
+    unsafe {
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return None;
+        }
+        if GetWindow(hwnd, GW_OWNER).is_ok_and(|owner| !owner.is_invalid()) {
+            return None;
+        }
+        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        if ex_style & WS_EX_TOOLWINDOW.0 != 0 {
+            return None;
+        }
+        let mut cloaked: u32 = 0;
+        if DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            (&mut cloaked as *mut u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+        )
+        .is_ok()
+            && cloaked != 0
+        {
+            return None;
+        }
+        let mut rect = RECT::default();
+        if GetWindowRect(hwnd, &mut rect).is_err()
+            || rect.right - rect.left < MIN_WINDOW_SIDE
+            || rect.bottom - rect.top < MIN_WINDOW_SIDE
+        {
+            return None;
+        }
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == own_pid {
+            return None;
+        }
+        let len = GetWindowTextLengthW(hwnd);
+        if len <= 0 {
+            return None;
+        }
+        let mut buf = vec![0u16; len as usize + 1];
+        let n = GetWindowTextW(hwnd, &mut buf);
+        let title = String::from_utf16_lossy(buf.get(..n.max(0) as usize).unwrap_or_default());
+        if title.trim().is_empty() {
+            return None;
+        }
+        Some(ShareSource {
+            id: ShareSourceId::Window(hwnd.0 as usize as u64),
+            title,
+            app: process_name(pid).unwrap_or_default(),
+        })
+    }
+}
+
+/// The executable name (without `.exe`) of process `pid`, if we may query it.
+fn process_name(pid: u32) -> Option<String> {
+    // SAFETY: `OpenProcess` with the limited query right returns an owned handle (closed
+    // below on every path); `QueryFullProcessImageNameW` writes at most `size` UTF-16 units
+    // into `buf` and updates `size` to the length written.
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0u16; 1024];
+        let mut size = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            process,
+            PROCESS_NAME_WIN32,
+            windows::core::PWSTR(buf.as_mut_ptr()),
+            &mut size,
+        )
+        .is_ok();
+        let _ = CloseHandle(process);
+        if !ok {
+            return None;
+        }
+        let path = String::from_utf16_lossy(buf.get(..size as usize)?);
+        let file = path.rsplit(['\\', '/']).next()?;
+        let stem = file
+            .strip_suffix(".exe")
+            .or_else(|| file.strip_suffix(".EXE"))
+            .unwrap_or(file);
+        Some(stem.to_string())
+    }
+}
+
+/// True when `monitor` is the primary display.
+fn monitor_is_primary(monitor: HMONITOR) -> bool {
+    monitor_info(monitor).is_some_and(|info| info.dwFlags & MONITORINFOF_PRIMARY != 0)
+}
+
+fn monitor_info(monitor: HMONITOR) -> Option<MONITORINFO> {
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `info.cbSize` is set to the struct size as the API requires; `GetMonitorInfoW`
+    // writes only within the provided `MONITORINFO` and returns FALSE on failure (handled).
+    let ok = unsafe { GetMonitorInfoW(monitor, &mut info).as_bool() };
+    ok.then_some(info)
+}
+
+/// Resolve a picker id to the handle WGC captures. `EntireScreen` is the primary monitor.
+/// Fails if the window / monitor has gone away since it was listed.
+fn resolve(source: ShareSourceId) -> Result<Target, ScreenError> {
+    match source {
+        ShareSourceId::EntireScreen => {
+            // SAFETY: a pure GDI query over a by-value POINT; with MONITOR_DEFAULTTOPRIMARY
+            // it always returns the primary monitor handle and never touches caller memory.
+            let monitor =
+                unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
+            if monitor.is_invalid() {
+                return Err(ScreenError::Capture("no primary monitor".into()));
+            }
+            Ok(Target::Monitor(monitor.0 as isize))
+        }
+        ShareSourceId::Display(id) => enumerate_monitors()
+            .into_iter()
+            .find(|m| m.0 as usize as u64 == id)
+            .map(|m| Target::Monitor(m.0 as isize))
+            .ok_or_else(|| ScreenError::Capture("the chosen screen is gone".into())),
+        ShareSourceId::Window(id) => {
+            let hwnd = HWND(id as usize as *mut core::ffi::c_void);
+            // SAFETY: `IsWindow` only validates the handle value; any value is allowed.
+            if unsafe { IsWindow(Some(hwnd)).as_bool() } {
+                Ok(Target::Window(hwnd.0 as isize))
+            } else {
+                Err(ScreenError::Capture("the chosen window is gone".into()))
+            }
+        }
+    }
+}
+
+/// What a capture thread captures. Window / monitor handles are raw pointers (not `Send`),
+/// so they cross the thread boundary as their integer value; both are process-wide values
+/// that stay valid while the window / monitor exists.
+#[derive(Clone, Copy, Debug)]
+enum Target {
+    Monitor(isize),
+    Window(isize),
+}
+
+/// A small BGRA still of `source` for the picker (GDI: `PrintWindow` for a window, a
+/// screen `BitBlt` for a monitor), downscaled to the thumbnail box. Blocking but quick.
+pub fn thumbnail(source: ShareSourceId) -> Result<RawFrame, ScreenError> {
+    let (hwnd, rect) = match resolve(source)? {
+        Target::Monitor(m) => {
+            let info = monitor_info(HMONITOR(m as *mut core::ffi::c_void))
+                .ok_or_else(|| ScreenError::Capture("monitor info".into()))?;
+            (None, info.rcMonitor)
+        }
+        Target::Window(w) => {
+            let hwnd = HWND(w as *mut core::ffi::c_void);
+            let mut rect = RECT::default();
+            // SAFETY: writes only the provided RECT; fails (handled) for a dead window.
+            unsafe { GetWindowRect(hwnd, &mut rect) }
+                .map_err(|e| ScreenError::Capture(format!("window rect: {e}")))?;
+            (Some(hwnd), rect)
+        }
+    };
+    let w = rect.right - rect.left;
+    let h = rect.bottom - rect.top;
+    if w <= 0 || h <= 0 {
+        return Err(ScreenError::Capture("empty source".into()));
+    }
+    let full = gdi_grab(hwnd, rect.left, rect.top, w, h)?;
+    let (tw, th) = fit_within(
+        w as u32,
+        h as u32,
+        THUMBNAIL_MAX_WIDTH,
+        THUMBNAIL_MAX_HEIGHT,
+    );
+    let small = downscale_bgra(&full, w as u32, h as u32, tw, th);
+    RawFrame::new(tw, th, PixelFormat::Bgra, small)
+}
+
+/// Grab `w`x`h` BGRA pixels: the whole window `hwnd` (via `PrintWindow`, which also works
+/// for a covered window), or the screen at `(x, y)` when `hwnd` is `None`. Alpha is forced
+/// opaque (GDI leaves it undefined).
+fn gdi_grab(hwnd: Option<HWND>, x: i32, y: i32, w: i32, h: i32) -> Result<Vec<u8>, ScreenError> {
+    let mut pixels = vec![0u8; w as usize * h as usize * 4];
+    // SAFETY (whole block): standard GDI capture. Every handle created here (memory DC,
+    // bitmap) is released below on every path, and the screen DC is released with the
+    // window it came from (none). `GetDIBits` writes at most `h` rows of `w` 32-bit pixels
+    // (a top-down DIB, negative height) into `pixels`, which is exactly that size.
+    unsafe {
+        let screen = GetDC(None);
+        if screen.is_invalid() {
+            return Err(ScreenError::Capture("no screen DC".into()));
+        }
+        let mem = CreateCompatibleDC(Some(screen));
+        let bitmap = CreateCompatibleBitmap(screen, w, h);
+        let previous = SelectObject(mem, HGDIOBJ(bitmap.0));
+        let drawn = match hwnd {
+            Some(hwnd) => {
+                PrintWindow(hwnd, mem, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT)).as_bool()
+            }
+            None => BitBlt(mem, 0, 0, w, h, Some(screen), x, y, SRCCOPY).is_ok(),
+        };
+        let mut info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let rows = if drawn {
+            GetDIBits(
+                mem,
+                bitmap,
+                0,
+                h as u32,
+                Some(pixels.as_mut_ptr().cast()),
+                &mut info,
+                DIB_RGB_COLORS,
+            )
+        } else {
+            0
+        };
+        SelectObject(mem, previous);
+        let _ = DeleteObject(HGDIOBJ(bitmap.0));
+        let _ = DeleteDC(mem);
+        ReleaseDC(None, screen);
+        if rows != h {
+            return Err(ScreenError::Capture(
+                "could not read the source's pixels".into(),
+            ));
+        }
+    }
+    for px in pixels.as_chunks_mut::<4>().0 {
+        px[3] = 255;
+    }
+    Ok(pixels)
+}
+
+/// Real Windows capture of a monitor or one window via WGC. The capture pipeline lives on
 /// a dedicated thread (owns the WinRT apartment + message pump); this struct is the
 /// `Send` handle the runner holds.
 pub struct WinScreenCapture {
@@ -82,75 +423,58 @@ pub struct WinScreenCapture {
     height: u32,
     latest: Arc<Mutex<Option<RawFrame>>>,
     stop: Arc<AtomicBool>,
+    /// Raised when WGC reports the capture item closed (the window was closed or the
+    /// monitor disconnected).
+    ended: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
 }
 
 impl WinScreenCapture {
-    /// Start capturing the primary display as BGRA at `fps`, downscaled (CPU-side, after the
-    /// GPU copy) so its HEIGHT is at most `max_height` while preserving aspect; both output
-    /// dimensions are forced even (H.264 4:2:0). Capping the resolution keeps an inter-frame
-    /// fragment under the carrier cap and the encode cheap.
+    /// Start capturing `source` (the primary monitor, a chosen monitor, or one window) as
+    /// BGRA, downscaled on the CPU (after the GPU copy) so its HEIGHT is at most
+    /// `max_height` while preserving aspect; both output dimensions are forced even (H.264
+    /// 4:2:0). The output size is fixed at start: a window resized later is scaled to fit.
     ///
-    /// `source` is accepted for API parity with the macOS backend; v1 always captures the
-    /// ENTIRE primary screen — a `ShareSourceId::Window(_)` falls back to it (per-window
-    /// capture is deferred, DEFERRED.md #81).
-    ///
-    /// Returns [`ScreenError::Capture`] if WGC is unsupported (e.g. a too-old Windows) or the
-    /// device/session could not be built.
+    /// Returns [`ScreenError::Capture`] if the source is gone, WGC is unsupported (e.g. a
+    /// too-old Windows) or the device/session could not be built.
     pub fn new(source: ShareSourceId, max_height: u32, fps: u32) -> Result<Self, ScreenError> {
-        if !matches!(source, ShareSourceId::EntireScreen) {
-            tracing::info!(
-                ?source,
-                "windows screen capture: per-window capture is unsupported; capturing entire screen"
-            );
-        }
-        // Resolve the primary monitor up front so we can size the encoder before the capture
-        // thread starts. SAFETY: `MonitorFromPoint` is a pure GDI query over a by-value POINT;
-        // with MONITOR_DEFAULTTOPRIMARY it always returns the primary monitor handle and never
-        // touches caller memory.
-        let monitor = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
-        if monitor.is_invalid() {
-            return Err(ScreenError::Capture("no primary monitor".into()));
-        }
-
-        // The monitor's pixel size, used only to choose the (aspect-preserved, capped, even)
-        // target dimensions. The capture thread reads the frame's ACTUAL size defensively, so
-        // a small mismatch here never breaks the row copy.
-        let (mon_w, mon_h) = monitor_size(monitor);
-        let (width, height) = target_dimensions(mon_w, mon_h, max_height);
-
+        let target = resolve(source)?;
         let latest: Arc<Mutex<Option<RawFrame>>> = Arc::new(Mutex::new(None));
         let stop = Arc::new(AtomicBool::new(false));
+        let ended = Arc::new(AtomicBool::new(false));
 
-        // A oneshot for the worker to report whether WGC came up, so `new` can fail
-        // synchronously (the caller falls back to a null capture on `Err`).
-        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+        // The worker reports whether WGC came up, and the output size it chose from the
+        // capture item's real size, so `new` can fail synchronously and size the encoder.
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(u32, u32), String>>();
 
         let latest_w = Arc::clone(&latest);
         let stop_w = Arc::clone(&stop);
+        let ended_w = Arc::clone(&ended);
         let fps = fps.max(1);
-        // `HMONITOR` wraps a raw `*mut c_void`, which is not `Send`, so we carry its address
-        // across the thread boundary as an `isize` and rebuild the handle inside the worker (a
-        // monitor handle is a stable process-wide value, safe to pass by value).
-        let monitor_raw = monitor.0 as isize;
         let worker = std::thread::Builder::new()
             .name("harmony-screen-wgc".to_string())
             .spawn(move || {
-                let monitor = HMONITOR(monitor_raw as *mut core::ffi::c_void);
-                run_capture_thread(monitor, width, height, fps, latest_w, stop_w, ready_tx);
+                run_capture_thread(target, max_height, latest_w, stop_w, ended_w, ready_tx);
             })
             .map_err(|e| ScreenError::Capture(format!("spawn capture thread: {e}")))?;
 
         // Wait for the worker's startup result. If the worker panicked before reporting, the
         // sender drops and `recv` errors — treat that as a capture failure.
         match ready_rx.recv() {
-            Ok(Ok(())) => {
-                tracing::info!(width, height, fps, "windows screen capture started");
+            Ok(Ok((width, height))) => {
+                tracing::info!(
+                    ?source,
+                    width,
+                    height,
+                    fps,
+                    "windows screen capture started"
+                );
                 Ok(Self {
                     width,
                     height,
                     latest,
                     stop,
+                    ended,
                     worker: Some(worker),
                 })
             }
@@ -179,6 +503,10 @@ impl ScreenCapture for WinScreenCapture {
     fn dimensions(&self) -> (u32, u32) {
         (self.width, self.height)
     }
+
+    fn ended(&self) -> bool {
+        self.ended.load(Ordering::Relaxed)
+    }
 }
 
 impl Drop for WinScreenCapture {
@@ -191,46 +519,25 @@ impl Drop for WinScreenCapture {
     }
 }
 
-/// The primary monitor's pixel size, read off its `MONITORINFO`. Falls back to 0x0 (which
-/// makes [`target_dimensions`] use its 1280x720 default) if the query fails.
-fn monitor_size(monitor: HMONITOR) -> (u32, u32) {
-    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFO};
-    let mut info = MONITORINFO {
-        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: `info.cbSize` is set to the struct size as the API requires; `GetMonitorInfoW`
-    // writes only within the provided `MONITORINFO` and returns FALSE on failure (handled).
-    let ok = unsafe { GetMonitorInfoW(monitor, &mut info).as_bool() };
-    if !ok {
-        return (0, 0);
-    }
-    let rc = info.rcMonitor;
-    let w = (rc.right - rc.left).max(0) as u32;
-    let h = (rc.bottom - rc.top).max(0) as u32;
-    (w, h)
-}
-
 /// The capture thread body: builds the D3D11 device + WGC session, runs a message pump, and
-/// writes the latest frame into `latest` until `stop` is set. Reports its startup result via
-/// `ready_tx` exactly once.
+/// writes the latest frame into `latest` until `stop` is set. Reports its startup result
+/// (with the chosen output size) via `ready_tx` exactly once.
 fn run_capture_thread(
-    monitor: HMONITOR,
-    width: u32,
-    height: u32,
-    fps: u32,
+    target: Target,
+    max_height: u32,
     latest: Arc<Mutex<Option<RawFrame>>>,
     stop: Arc<AtomicBool>,
-    ready_tx: std::sync::mpsc::Sender<Result<(), String>>,
+    ended: Arc<AtomicBool>,
+    ready_tx: std::sync::mpsc::Sender<Result<(u32, u32), String>>,
 ) {
-    let session = match CaptureSession::start(monitor, width, height, fps, latest) {
+    let session = match CaptureSession::start(target, max_height, latest, ended) {
         Ok(s) => s,
         Err(e) => {
             let _ = ready_tx.send(Err(e.to_string()));
             return;
         }
     };
-    let _ = ready_tx.send(Ok(()));
+    let _ = ready_tx.send(Ok((session.width, session.height)));
 
     // Pump the apartment's message queue so WinRT can deliver `FrameArrived` callbacks. WGC
     // raises its events on this thread's queue, so without a pump no frames arrive. Poll the
@@ -269,42 +576,68 @@ fn pump_until_stopped(stop: &AtomicBool) {
 struct CaptureSession {
     session: GraphicsCaptureSession,
     frame_pool: Direct3D11CaptureFramePool,
-    // Held to keep the device alive for the session's lifetime; the handler holds its own
-    // clones of the device/context it needs.
+    /// The output size every delivered frame is scaled to.
+    width: u32,
+    height: u32,
+    // Held to keep the device + item alive for the session's lifetime; the handler holds
+    // its own clones of what it needs.
     _device: ID3D11Device,
-    _d3d_device: IDirect3DDevice,
+    _item: GraphicsCaptureItem,
 }
 
 impl CaptureSession {
-    /// Build and start a WGC capture of `monitor`, delivering BGRA frames to `latest`
-    /// downscaled to `width`x`height`. Returns a flattened [`ScreenError::Capture`] on any
-    /// WGC/D3D11 failure.
+    /// Build and start a WGC capture of `target`, delivering BGRA frames to `latest`
+    /// scaled to a fixed size chosen from the item's size and `max_height`. Raises `ended`
+    /// when the item closes. Returns a flattened [`ScreenError::Capture`] on any WGC/D3D11
+    /// failure.
     fn start(
-        monitor: HMONITOR,
-        width: u32,
-        height: u32,
-        fps: u32,
+        target: Target,
+        max_height: u32,
         latest: Arc<Mutex<Option<RawFrame>>>,
+        ended: Arc<AtomicBool>,
     ) -> Result<Self, ScreenError> {
         let (device, context) = create_d3d11_device()?;
         let d3d_device = wrap_as_winrt_device(&device)?;
 
-        // The capture item for the primary monitor, via the WinRT activation-factory interop.
+        // The capture item, via the WinRT activation-factory interop.
         let interop: IGraphicsCaptureItemInterop =
             windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
                 .map_err(|e| ScreenError::Capture(format!("capture interop: {e}")))?;
-        // SAFETY: `CreateForMonitor` is a WinRT interop call that takes our valid `HMONITOR`
-        // and an out-param IID; the generic `T` (`GraphicsCaptureItem`) supplies the IID and
-        // the returned interface is reference-counted by `windows-core`. The HMONITOR was
-        // validated by the caller.
-        let item: GraphicsCaptureItem = unsafe { interop.CreateForMonitor(monitor) }
-            .map_err(|e| ScreenError::Capture(format!("capture item for monitor: {e}")))?;
+        // SAFETY: `CreateForMonitor` / `CreateForWindow` are WinRT interop calls that take a
+        // monitor / window handle by value (an invalid one yields an error, handled) and an
+        // out-param IID supplied by the generic `T`; the returned interface is ref-counted
+        // by `windows-core`.
+        let item: GraphicsCaptureItem = match target {
+            Target::Monitor(m) => unsafe {
+                interop.CreateForMonitor(HMONITOR(m as *mut core::ffi::c_void))
+            },
+            Target::Window(w) => unsafe {
+                interop.CreateForWindow(HWND(w as *mut core::ffi::c_void))
+            },
+        }
+        .map_err(|e| ScreenError::Capture(format!("capture item: {e}")))?;
 
-        // Capture at the monitor's full size; we downscale on the CPU after the copy. WGC
-        // needs the pool sized to the SOURCE, not the target.
+        // Capture at the source's full size; we scale on the CPU after the copy. WGC needs
+        // the pool sized to the SOURCE, not the target.
         let item_size: SizeInt32 = item
             .Size()
             .map_err(|e| ScreenError::Capture(format!("item size: {e}")))?;
+        let (width, height) = target_dimensions(
+            item_size.Width.max(0) as u32,
+            item_size.Height.max(0) as u32,
+            max_height,
+        );
+
+        // The item closes when its window closes or its monitor goes away; the runner
+        // then ends the share instead of sending a frozen picture forever.
+        let closed = TypedEventHandler::<GraphicsCaptureItem, windows::core::IInspectable>::new(
+            move |_, _| {
+                ended.store(true, Ordering::Relaxed);
+                Ok(())
+            },
+        );
+        item.Closed(&closed)
+            .map_err(|e| ScreenError::Capture(format!("closed hook: {e}")))?;
 
         // A free-threaded frame pool: callbacks may land on a pool worker thread, which is fine
         // because the handler only touches the `Arc<Mutex<…>>` slot and its own D3D clones.
@@ -326,15 +659,18 @@ impl CaptureSession {
             tracing::debug!(error = %e, "could not disable WGC capture border (older Windows)");
         }
 
-        // The frame handler: copies each surface into a staging texture, downscales, and lands
-        // the BGRA frame in `latest`. It owns clones of the device/context + the pool (to
-        // recreate buffers / pull frames) so it is self-contained.
+        // The frame handler: copies each surface into a staging texture, scales, and lands
+        // the BGRA frame in `latest`. When a window is resized it recreates the pool at the
+        // new size so the next frames carry the whole window.
         let handler_state = Arc::new(FrameHandler {
             context,
             target_w: width,
             target_h: height,
             latest,
             frames: std::sync::atomic::AtomicU64::new(0),
+            pool_size: Mutex::new(item_size),
+            device: windows::core::AgileReference::new(&d3d_device)
+                .map_err(|e| ScreenError::Capture(format!("agile device: {e}")))?,
         });
         let pool_for_cb = frame_pool.clone();
         let handler = TypedEventHandler::<Direct3D11CaptureFramePool, _>::new(
@@ -343,6 +679,7 @@ impl CaptureSession {
                 // returns an error once it is empty, which ends the loop.
                 while let Ok(frame) = pool_for_cb.TryGetNextFrame() {
                     handler_state.on_frame(&frame);
+                    handler_state.follow_resize(&pool_for_cb, &frame);
                 }
                 Ok(())
             },
@@ -355,13 +692,13 @@ impl CaptureSession {
             .StartCapture()
             .map_err(|e| ScreenError::Capture(format!("start capture: {e}")))?;
 
-        let _ = fps; // WGC delivers at the display's native cadence; the runner paces to fps.
-
         Ok(Self {
             session,
             frame_pool,
+            width,
+            height,
             _device: device,
-            _d3d_device: d3d_device,
+            _item: item,
         })
     }
 }
@@ -375,16 +712,55 @@ impl Drop for CaptureSession {
 }
 
 /// State the `FrameArrived` handler owns: the D3D11 context (for the GPU→staging copy + Map),
-/// the target dimensions, and the shared latest-frame slot.
+/// the target dimensions, the shared latest-frame slot, and what it needs to follow a
+/// window resize (the pool's current size + the WinRT device to recreate it on).
 struct FrameHandler {
     context: ID3D11DeviceContext,
     target_w: u32,
     target_h: u32,
     latest: Arc<Mutex<Option<RawFrame>>>,
     frames: std::sync::atomic::AtomicU64,
+    pool_size: Mutex<SizeInt32>,
+    /// The WinRT device, wrapped agile so the free-threaded handler may use it.
+    device: windows::core::AgileReference<IDirect3DDevice>,
 }
 
 impl FrameHandler {
+    /// A window that changes size keeps delivering frames at the pool's OLD size (clipped
+    /// or padded). When a frame's content size differs from the pool, recreate the pool at
+    /// the new size so the following frames carry the whole window (scaled to the fixed
+    /// output size). Best-effort: a failure keeps the old pool.
+    fn follow_resize(
+        &self,
+        pool: &Direct3D11CaptureFramePool,
+        frame: &windows::Graphics::Capture::Direct3D11CaptureFrame,
+    ) {
+        let Ok(content) = frame.ContentSize() else {
+            return;
+        };
+        if content.Width <= 0 || content.Height <= 0 {
+            return;
+        }
+        let Ok(mut current) = self.pool_size.lock() else {
+            return;
+        };
+        if current.Width == content.Width && current.Height == content.Height {
+            return;
+        }
+        let Ok(device) = self.device.resolve() else {
+            return;
+        };
+        match pool.Recreate(
+            &device,
+            DirectXPixelFormat::B8G8R8A8UIntNormalized,
+            2,
+            content,
+        ) {
+            Ok(()) => *current = content,
+            Err(e) => tracing::debug!(error = %e, "could not resize the capture pool"),
+        }
+    }
+
     /// Process one captured WGC frame: copy the GPU surface into a CPU-readable staging
     /// texture, Map it, build a tight BGRA buffer (dropping row pitch), downscale to the
     /// target dims if needed, and store it latest-wins. Errors are logged + skipped — a single
@@ -509,25 +885,21 @@ impl FrameHandler {
         // `stride >= src_w*4` and reads exactly `src_w*4` bytes per row, dropping the padding.
         let tight = tight_bgra_from_mapped(mapped.pData as *const u8, stride, src_w, src_h)?;
 
-        // Downscale to the (even) target dims if the source is larger; otherwise even-crop the
-        // tight copy as-is (matching the macOS path).
-        let (out_w, out_h, out) = if src_w > self.target_w || src_h > self.target_h {
-            let dw = self.target_w;
-            let dh = self.target_h;
-            let scaled = downscale_bgra(&tight, src_w, src_h, dw, dh);
-            (dw, dh, scaled)
-        } else {
-            let ew = even(src_w);
-            let eh = even(src_h);
-            if ew == src_w && eh == src_h {
-                (src_w, src_h, tight)
+        // Every frame leaves at the fixed target size the encoder was built for. A source
+        // that is exactly the target (after trimming an odd edge) is copied as-is; any other
+        // size (a larger monitor, or a window resized mid-share) is box-scaled to fit.
+        let (dw, dh) = (self.target_w, self.target_h);
+        let out = if (even(src_w), even(src_h)) == (dw, dh) {
+            if (src_w, src_h) == (dw, dh) {
+                tight
             } else {
                 // Trim the odd last column/row so the buffer is even (rare; monitors are even).
-                let cropped = crop_bgra(&tight, src_w, ew, eh);
-                (ew, eh, cropped)
+                crop_bgra(&tight, src_w, dw, dh)
             }
+        } else {
+            downscale_bgra(&tight, src_w, src_h, dw, dh)
         };
-        RawFrame::new(out_w, out_h, PixelFormat::Bgra, out)
+        RawFrame::new(dw, dh, PixelFormat::Bgra, out)
     }
 }
 
@@ -637,7 +1009,9 @@ fn crop_bgra(src: &[u8], src_w: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
 /// Correct for NON-INTEGER ratios: the source coverage of destination column `dx` is the
 /// half-open span `[dx*src_w/dst_w, (dx+1)*src_w/dst_w)` (and likewise for rows), clamped so
 /// every destination pixel averages at least one source pixel (and never past the source
-/// edge). We are only ever called to SHRINK; the clamp keeps it total regardless. Both dst
+/// edge). Mostly called to SHRINK; when a window is resized smaller than the output size it
+/// also enlarges (each destination pixel then copies its nearest source pixel), and the
+/// clamp keeps it total either way. Both dst
 /// dims must be non-zero (the caller's target dims always are). Returns a tight
 /// `dst_w*dst_h*4` BGRA buffer.
 fn downscale_bgra(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
