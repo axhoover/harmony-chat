@@ -19,14 +19,89 @@ impl SpaceId {
     pub fn validate_name(name: &str) -> Result<String, String> {
         let trimmed = name.trim();
         if trimmed.is_empty() {
-            return Err("Enter a channel name".to_string());
+            return Err("Enter a space name".to_string());
         }
         let len = trimmed.chars().count();
         if len > MAX_SPACE_NAME_CHARS {
             return Err(format!(
-                "Channel name is too long ({len}/{MAX_SPACE_NAME_CHARS} characters)"
+                "Space name is too long ({len}/{MAX_SPACE_NAME_CHARS} characters)"
             ));
         }
         Ok(trimmed.to_string())
     }
+}
+
+/// A text channel INSIDE a space. A channel is not an MLS group: it is the id of the
+/// [`ChannelChange::Create`](crate::ChannelChange::Create) op that made it, so
+/// creating one costs one logged op and no commit. Every space also has a built-in
+/// default channel, [`ChannelId::GENERAL`], that no op creates and none can rename or
+/// delete. A post names its channel ([`Post::channel`](crate::Post::channel)); an
+/// edit, delete or reaction belongs to its target's channel.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct ChannelId(pub [u8; 32]);
+
+impl ChannelId {
+    /// The space's built-in default channel (shown as `#general`).
+    pub const GENERAL: ChannelId = ChannelId([0; 32]);
+    /// The name [`Self::GENERAL`] is shown under.
+    pub const GENERAL_NAME: &'static str = "general";
+
+    /// The channel a [`ChannelChange::Create`](crate::ChannelChange::Create) op with
+    /// id `op` makes.
+    pub fn created_by(op: &crate::MessageId) -> ChannelId {
+        ChannelId(op.0)
+    }
+
+    /// Whether this is the built-in default channel.
+    pub fn is_general(&self) -> bool {
+        *self == Self::GENERAL
+    }
+}
+
+impl Default for ChannelId {
+    fn default() -> Self {
+        Self::GENERAL
+    }
+}
+
+impl core::fmt::Debug for ChannelId {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        if self.is_general() {
+            write!(f, "ChannelId(general)")
+        } else {
+            write!(f, "ChannelId({:?})", crate::MessageId(self.0))
+        }
+    }
+}
+
+/// Maximum channel-name length in Unicode scalar values.
+pub const MAX_CHANNEL_NAME_CHARS: usize = 30;
+
+/// Validate a channel name: non-empty after trimming, at most
+/// [`MAX_CHANNEL_NAME_CHARS`] scalars, and no control characters. Returns the
+/// trimmed name. The receiving fold runs the same check, so a name a modified client
+/// sends that this refuses is ignored everywhere.
+pub fn validate_channel_name(name: &str) -> Result<String, ChannelNameError> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err(ChannelNameError::Empty);
+    }
+    if trimmed.chars().count() > MAX_CHANNEL_NAME_CHARS {
+        return Err(ChannelNameError::TooLong);
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(ChannelNameError::ControlChar);
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Why a channel name was refused ([`validate_channel_name`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum ChannelNameError {
+    #[error("enter a channel name")]
+    Empty,
+    #[error("a channel name can be at most {MAX_CHANNEL_NAME_CHARS} characters")]
+    TooLong,
+    #[error("a channel name cannot contain control characters")]
+    ControlChar,
 }

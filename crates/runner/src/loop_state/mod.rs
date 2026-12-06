@@ -25,8 +25,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use harmony_core_types::{
-    AvatarRef, CallEvent, Content, DeviceId, EmojiChange, FileRef, IdentityId, MessageId, Post,
-    ProfileRecord, ReactionOp, SpaceId,
+    AvatarRef, CallEvent, ChannelId, Content, DeviceId, EmojiChange, FileRef, IdentityId,
+    MessageId, Post, ProfileRecord, ReactionOp, SpaceId,
 };
 use harmony_engine::{
     Effect, Engine, EngineEvent, EngineStep, FileEffect, KeyExchange, Outbound, OutboundMedia,
@@ -273,14 +273,19 @@ impl LoopState {
                         // Any op announces our liveness, so it defers the next
                         // periodic heartbeat on this space (and re-arms typing).
                         self.signals.last_self_msg_ms.insert(space.clone(), now);
+                        // The op's id, from its local echo (the step's first event).
+                        let id = step.events.iter().find_map(|event| match event {
+                            EngineEvent::MessageReceived(message) => Some(message.id.clone()),
+                            _ => None,
+                        });
                         self.drain(step).await;
-                        Ok(())
+                        Ok(id)
                     }
                     Err(e) => Err(RunnerError::Engine(e)),
                 };
                 let _ = reply.send(result);
             }
-            Command::Typing { space } => {
+            Command::Typing { space, channel } => {
                 let now = now_ms();
                 if should_send_typing(
                     self.signals.last_typing_ms.get(&space).copied(),
@@ -288,7 +293,7 @@ impl LoopState {
                     now,
                     crate::TYPING_BEAT_INTERVAL_MS,
                 ) {
-                    match engine.send_typing(&space, now) {
+                    match engine.send_typing(&space, channel, now) {
                         Ok(step) => {
                             self.signals.last_typing_ms.insert(space, now);
                             self.drain(step).await;
@@ -307,11 +312,15 @@ impl LoopState {
             }
             Command::SendFile {
                 space,
+                channel,
                 file,
                 lifetime_ms,
                 reply,
             } => {
-                let _ = reply.send(self.do_send_file(engine, space, file, lifetime_ms).await);
+                let _ = reply.send(
+                    self.do_send_file(engine, space, channel, file, lifetime_ms)
+                        .await,
+                );
             }
             Command::FetchFile {
                 space,

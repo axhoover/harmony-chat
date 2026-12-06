@@ -12,10 +12,10 @@
 //! is provable without spinning up iroh or a window.
 
 use harmony_core_types::{
-    AppPayload, AvatarMime, AvatarRef, CallEvent, Content, EmojiChange, EmojiRef, FileRef,
-    IdentityId, MemberState, Message, MessageId, Post, PresenceState, ProfileRecord, Reaction,
-    ReactionOp, Signal, SpaceId, MAX_AVATAR_BYTES, MAX_MESSAGE_CONTENT_BYTES,
-    STATUS_CUSTOM_MAX_SCALARS,
+    AppPayload, AvatarMime, AvatarRef, CallEvent, ChannelChange, ChannelId, Content, EmojiChange,
+    EmojiRef, FileRef, IdentityId, MemberState, Message, MessageId, Post, PresenceState,
+    ProfileRecord, Reaction, ReactionOp, Signal, SpaceId, MAX_AVATAR_BYTES,
+    MAX_MESSAGE_CONTENT_BYTES, STATUS_CUSTOM_MAX_SCALARS,
 };
 use harmony_engine::{
     CommitIntent, Effect, Engine, EngineConfig, EngineError, EngineEvent, EngineStep, FileEffect,
@@ -272,6 +272,72 @@ fn call_event_propagates_like_chat() {
     let history = b.engine.history(&ch).expect("history");
     assert_eq!(history.len(), 1);
     assert!(matches!(history[0].content, Content::Call(CallEvent::Join)));
+}
+
+/// Spaces: a channel is made by a logged `Channel` op (no commit), and a post into
+/// it carries its channel to the peer. The peer's model lists the channel and the
+/// post sits in it; an invalid channel op is refused before anything is sent.
+#[test]
+fn channel_ops_and_channel_posts_travel_without_a_commit() {
+    let ch = space();
+    let mut a = node("alice");
+    let mut b = node("bob");
+    found_and_add(&mut a, &mut b, &ch, 1_000);
+    let epoch_before = a.engine.history(&ch).expect("history").len();
+
+    let create = a
+        .engine
+        .send_op(
+            &ch,
+            Content::Channel(ChannelChange::Create {
+                name: "design".to_string(),
+            }),
+            None,
+            5_000,
+        )
+        .expect("create channel");
+    assert!(
+        create.key_exchange().is_empty(),
+        "creating a channel is not a membership change"
+    );
+    deliver_all(&create, &mut b, &a.id, 5_000);
+    let made = a.engine.history(&ch).expect("history")[epoch_before]
+        .id
+        .clone();
+    let design = ChannelId::created_by(&made);
+
+    let post = a
+        .engine
+        .send_op(
+            &ch,
+            Content::Post(Post::text("in design").in_channel(design)),
+            None,
+            6_000,
+        )
+        .expect("post in channel");
+    deliver_all(&post, &mut b, &a.id, 6_000);
+
+    let history = b.engine.history(&ch).expect("history");
+    let model = harmony_model::SpaceModel::build(&history);
+    let listed: Vec<_> = model.channels.iter().map(|c| c.name.clone()).collect();
+    assert_eq!(listed, vec!["general", "design"]);
+    let got = history
+        .iter()
+        .find_map(|m| m.content.post().filter(|p| p.text == "in design"))
+        .expect("post delivered");
+    assert_eq!(got.channel, design);
+
+    assert!(matches!(
+        a.engine.send_op(
+            &ch,
+            Content::Channel(ChannelChange::Delete {
+                target: ChannelId::GENERAL,
+            }),
+            None,
+            7_000,
+        ),
+        Err(EngineError::InvalidContent(_))
+    ));
 }
 
 /// An @-mention message ([`Content::Mention`]) rides the SAME rail as chat: it
@@ -3194,10 +3260,10 @@ fn near_cap_message_is_accepted() {
     let mut a = node("alice");
     a.engine.create_space(&ch).expect("create");
 
-    // postcard(Content::Post(Post::text(String))) overhead is the variant tag (1 byte) + a
-    // length varint (2 bytes for lengths in 128..16384); 8 bytes of slack keeps the
-    // full encoding safely <= the cap.
-    let body = "y".repeat(MAX_MESSAGE_CONTENT_BYTES - 8);
+    // postcard(Content::Post(Post::text(String))) overhead is the variant tag (1 byte),
+    // a length varint (2 bytes for lengths in 128..16384), the empty lists and the
+    // 32-byte channel id; 8 more bytes of slack keep the full encoding <= the cap.
+    let body = "y".repeat(MAX_MESSAGE_CONTENT_BYTES - 32 - 8);
     let ok = a
         .engine
         .send_op(&ch, Content::Post(Post::text(&body)), None, 1_000)
@@ -5512,11 +5578,14 @@ fn typing_beat_is_surfaced_and_not_logged() {
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000);
 
-    let beat = a.engine.send_typing(&ch, 5_000).expect("typing");
+    let beat = a
+        .engine
+        .send_typing(&ch, ChannelId::GENERAL, 5_000)
+        .expect("typing");
     let got = deliver_all(&beat, &mut b, &a.id, 5_000);
     assert!(got.events.iter().any(|e| matches!(
         e,
-        EngineEvent::Typing { space: c, identity } if *c == ch && *identity == a.id
+        EngineEvent::Typing { space: c, identity, .. } if *c == ch && *identity == a.id
     )));
     assert!(a.engine.history(&ch).expect("history").is_empty());
     assert!(b.engine.history(&ch).expect("history").is_empty());
@@ -5545,7 +5614,10 @@ fn signals_are_delivered_and_a_removed_member_cannot_send_them() {
         e,
         EngineEvent::PresenceChanged { identity, online: true, .. } if identity == &b.id
     )));
-    let typing = b.engine.send_typing(&ch, 5_100).expect("typing");
+    let typing = b
+        .engine
+        .send_typing(&ch, ChannelId::GENERAL, 5_100)
+        .expect("typing");
     let got = deliver_all(&typing, &mut a, &b.id, 5_100);
     assert!(got
         .events

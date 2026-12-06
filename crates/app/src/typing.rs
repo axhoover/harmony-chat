@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 
-use harmony_core_types::IdentityId;
+use harmony_core_types::{ChannelId, IdentityId};
 
 /// How long (ms) a member shows as typing after their newest beat.
 pub(crate) const TYPING_SHOW_MS: u64 = 7_000;
@@ -20,13 +20,16 @@ pub(crate) fn typing_until(now_ms: u64) -> u64 {
 
 /// Drop every typist whose window ended by `now_ms`. Returns whether anything was
 /// dropped, so the caller writes the signal only on a change.
-pub(crate) fn prune_typists(typists: &mut HashMap<IdentityId, u64>, now_ms: u64) -> bool {
+pub(crate) fn prune_typists(
+    typists: &mut HashMap<IdentityId, (ChannelId, u64)>,
+    now_ms: u64,
+) -> bool {
     let before = typists.len();
-    typists.retain(|_, until| *until > now_ms);
+    typists.retain(|_, (_, until)| *until > now_ms);
     typists.len() != before
 }
 
-/// The line shown above the composer for the members typing in a space, by
+/// The line shown above the composer for the members typing in a channel, by
 /// display name (already sorted by the caller), or `None` when nobody is.
 pub(crate) fn typing_label(names: &[String]) -> Option<String> {
     match names {
@@ -71,7 +74,11 @@ mod tests {
     fn prune_drops_only_ended_windows() {
         let ann = IdentityId([1; 32]);
         let bo = IdentityId([2; 32]);
-        let mut typists = HashMap::from([(ann.clone(), typing_until(1_000)), (bo, 9_000)]);
+        let general = ChannelId::GENERAL;
+        let mut typists = HashMap::from([
+            (ann.clone(), (general, typing_until(1_000))),
+            (bo, (general, 9_000)),
+        ]);
         assert!(!prune_typists(&mut typists, 7_999));
         assert!(prune_typists(&mut typists, 8_000));
         assert_eq!(typists.len(), 1);

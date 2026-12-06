@@ -5,9 +5,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use harmony_account::{AccountRecord, AccountState, DeviceStatus, MergeOutcome};
 use harmony_core_types::{
-    validate_status_custom, AccountAnnounce, AppPayload, AvatarRef, CallEvent, Content, DeviceId,
-    EmojiChange, FileRef, IdentityId, MemberState, Message, MessageId, Post, PresenceState,
-    ProfileRecord, Reaction, SendTime, Signal, SpaceId, TypingBeat, MAX_MESSAGE_CONTENT_BYTES,
+    validate_status_custom, AccountAnnounce, AppPayload, AvatarRef, CallEvent, ChannelChange,
+    ChannelId, Content, DeviceId, EmojiChange, FileRef, IdentityId, MemberState, Message,
+    MessageId, Post, PresenceState, ProfileRecord, Reaction, SendTime, Signal, SpaceId, TypingBeat,
+    MAX_MESSAGE_CONTENT_BYTES,
 };
 use harmony_crypto::{
     device_in_key_package, frame_meta, signer_from_device, CryptoError, DeviceCredential, Incoming,
@@ -132,8 +133,10 @@ const RECENT_MESSAGE_MS: u64 = 5 * 60_000;
 /// application ratchet onto the signal lane (`TAG_SIGNAL`). 12 replaced the text, file,
 /// mention and reply content kinds with one `Post` and renumbered the registry. 13
 /// merged the presence, version, status and screen-share beats into one `MemberState`
-/// signal (kind 5; kinds 0 to 3 retired).
-pub const PROTOCOL_VERSION: u32 = 13;
+/// signal (kind 5; kinds 0 to 3 retired). 14 made a group a SPACE with channels inside
+/// it: `Post` carries its channel, `TypingBeat` names one, and the `CHANNEL` content
+/// kind (7) creates, renames and deletes channels.
+pub const PROTOCOL_VERSION: u32 = 14;
 
 /// Bounded trust on a peer's ADVERTISED protocol version (mirrors
 /// [`EPOCH_BEHIND_LOOKAHEAD`]). A beat's `protocol` is self-asserted by the (authenticated)

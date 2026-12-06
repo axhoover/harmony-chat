@@ -617,7 +617,7 @@ fn topic_derivation_is_deterministic_and_distinct() {
     guess.update(b"general");
     assert_ne!(a1.as_bytes(), guess.finalize().as_bytes());
 
-    // Known answer: BLAKE3-keyed([1; 32], "harmony-space-topic:v2\0" || "general").
+    // Known answer: BLAKE3-keyed([1; 32], "harmony-channel-topic:v2\0" || "general").
     assert_eq!(
         hex(a1.as_bytes()),
         "e6ab9c08a11b7414277a7db6cf0029b87b608b15b04c5213e3c2fdba3a26307b",

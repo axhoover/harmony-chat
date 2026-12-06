@@ -69,6 +69,8 @@ pub(super) mod content_kinds {
     pub(in crate::engine) const REACTION: u32 = 3; // postcard(Reaction)
     pub(in crate::engine) const EMOJI: u32 = 4; // postcard(EmojiChange)
     pub(in crate::engine) const CALL: u32 = 5; // postcard(CallEvent)
+                                               // 6 is reserved for the membership work's `Leave` op.
+    pub(in crate::engine) const CHANNEL: u32 = 7; // postcard(ChannelChange)
 }
 
 /// Body of a [`Content::Edit`].
@@ -103,6 +105,7 @@ pub(super) fn encode_content(content: &Content) -> Result<(u32, Vec<u8>), Engine
         Content::Reaction(reaction) => (k::REACTION, postcard_body(reaction)?),
         Content::Emoji(change) => (k::EMOJI, postcard_body(change)?),
         Content::Call(event) => (k::CALL, postcard_body(event)?),
+        Content::Channel(change) => (k::CHANNEL, postcard_body(change)?),
         Content::Unknown { kind, raw } => (*kind, raw.clone()),
     })
 }
@@ -125,6 +128,7 @@ pub(super) fn decode_content(content_kind: u32, content_body: Vec<u8>) -> Conten
         k::REACTION => decode_body::<Reaction>(&content_body).map(Content::Reaction),
         k::EMOJI => decode_body::<EmojiChange>(&content_body).map(Content::Emoji),
         k::CALL => decode_body::<CallEvent>(&content_body).map(Content::Call),
+        k::CHANNEL => decode_body::<ChannelChange>(&content_body).map(Content::Channel),
         _ => Err(EngineError::UnsendableContent(content_kind)),
     };
     // Canonical form only: postcard ignores trailing bytes, so two different bodies
@@ -394,6 +398,17 @@ mod payload_codec_tests {
                 mentions: vec![IdentityId([4u8; 32])],
                 reply_to: Some(target.clone()),
                 attachments: vec![file.clone()],
+                channel: ChannelId([6; 32]),
+            }),
+            Content::Channel(ChannelChange::Create {
+                name: "design".to_string(),
+            }),
+            Content::Channel(ChannelChange::Rename {
+                target: ChannelId([6; 32]),
+                name: "design-2".to_string(),
+            }),
+            Content::Channel(ChannelChange::Delete {
+                target: ChannelId([6; 32]),
             }),
             Content::Edit {
                 target: target.clone(),
@@ -437,7 +452,8 @@ mod payload_codec_tests {
             .iter()
             .map(|c| encode_content(c).expect("encode").0)
             .collect();
-        assert_eq!(kinds, vec![0, 1, 2, 3, 4, 5]);
+        // 6 is reserved for the membership work's `Leave`; the three channel changes share 7.
+        assert_eq!(kinds, vec![0, 7, 7, 7, 1, 2, 3, 4, 5]);
     }
 
     /// The author and space come from where the frame arrived, never from the
@@ -544,7 +560,10 @@ mod payload_codec_tests {
             ),
             (
                 signal_kinds::TYPING,
-                Signal::Typing(TypingBeat { sent_ms: 42 }),
+                Signal::Typing(TypingBeat {
+                    sent_ms: 42,
+                    channel: ChannelId([5; 32]),
+                }),
             ),
         ];
         for (kind, signal) in cases {
