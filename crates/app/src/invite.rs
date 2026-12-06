@@ -1,17 +1,17 @@
-//! Shareable channel **invite links** for one-step joins.
+//! Shareable space **invite links** for one-step joins.
 //!
 //! An invite bundles exactly the two inputs the existing join flow already
-//! consumes — the channel name and ONE bootstrap [`PeerAddr`] (the inviter, i.e.
+//! consumes — the space name and ONE bootstrap [`PeerAddr`] (the inviter, i.e.
 //! whoever created the link). The recipient pastes it into the Join box and the
-//! app calls `RunnerHandle::join_channel(channel, [inviter])`. This is a pure
+//! app calls `RunnerHandle::join_space(space, [inviter])`. This is a pure
 //! UI-level convenience: NO protocol change, and it respects the load-bearing
 //! "exactly one inviter" routing (DEFERRED.md) — the joiner uses the single
 //! embedded address as its bootstrap, exactly like a manual connection-string join.
 //! The inviter must be online when the invite is redeemed (DEFERRED.md).
 //!
-//! An invite deliberately carries NO gossip topic key: the channel's `TopicKey`
+//! An invite deliberately carries NO gossip topic key: the space's `TopicKey`
 //! reaches the joiner only with its MLS Welcome, after the inviter admits it
-//! (DEFERRED.md #105), so the link alone never reveals the channel's overlay.
+//! (DEFERRED.md #105), so the link alone never reveals the space's overlay.
 //!
 //! Wire form: `harmony://join/<base64>` where the base64 (URL-safe, no padding) is
 //! `postcard(Invite)`. The `harmony://join/` scheme is chosen so the SAME string
@@ -21,7 +21,7 @@
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use harmony_core_types::ChannelId;
+use harmony_core_types::SpaceId;
 use harmony_transport::PeerAddr;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -29,10 +29,10 @@ use thiserror::Error;
 /// The URI scheme + path prefix every invite link carries.
 const INVITE_PREFIX: &str = "harmony://join/";
 
-/// A decoded invite: which channel, and the one peer to bootstrap from.
+/// A decoded invite: which space, and the one peer to bootstrap from.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Invite {
-    pub channel: ChannelId,
+    pub space: SpaceId,
     /// The inviter's transport address — the joiner's single bootstrap peer.
     pub inviter: PeerAddr,
 }
@@ -76,7 +76,7 @@ mod tests {
 
     fn sample() -> Invite {
         Invite {
-            channel: ChannelId("general".to_string()),
+            space: SpaceId("general".to_string()),
             inviter: PeerAddr {
                 endpoint_pubkey: [7u8; 32],
                 direct_addrs: vec![SocketAddr::new(Ipv4Addr::new(127, 0, 0, 1).into(), 4242)],

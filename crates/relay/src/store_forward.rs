@@ -1,5 +1,5 @@
 //! Store-and-forward — MILESTONE TWO. Every online peer is a *partial Delivery
-//! Service*: it BUFFERS the channel's frames so a peer that was offline can catch
+//! Service*: it BUFFERS the space's frames so a peer that was offline can catch
 //! up on rejoin.
 //!
 //! Live frames still PUSH to online peers (that is `harmony-transport`); this
@@ -12,18 +12,18 @@
 //! An application frame is encrypted to a SPECIFIC epoch. Replaying it before the
 //! commit that advanced the group into that epoch leaves the catching-up peer
 //! unable to decrypt it. So ALL frame types — commits AND application frames —
-//! share ONE per-channel sequence, captured in the buffering peer's local receive
+//! share ONE per-space sequence, captured in the buffering peer's local receive
 //! order at [`Relay::observe`] time, and are replayed in that exact sequence.
 //! Never separate or reorder them.
 //!
-//! # Cursors are per (channel, responder instance), never global
-//! A buffering peer numbers a channel's frames with ITS OWN counter, in ITS OWN
+//! # Cursors are per (space, responder instance), never global
+//! A buffering peer numbers a space's frames with ITS OWN counter, in ITS OWN
 //! receive order, and the counter restarts whenever that peer restarts (buffers
 //! are memory-only). So a sequence number means nothing outside the run that
 //! assigned it. Each run is a [`RelayInstance`] (16 random bytes the host mints
-//! at construction), and a requester keeps one cursor per `(channel, instance)`
-//! — at most [`MAX_CATCH_UP_CURSORS`] per channel, least recently used evicted.
-//! A single per-channel high-water mark compared one peer's numbers against
+//! at construction), and a requester keeps one cursor per `(space, instance)`
+//! — at most [`MAX_CATCH_UP_CURSORS`] per space, least recently used evicted.
+//! A single per-space high-water mark compared one peer's numbers against
 //! another's: after catching up from A (at 5 000) a peer asked a restarted C
 //! (at 300) for "after 5 000" and silently skipped C's frames (trust-model F1).
 //!
@@ -44,14 +44,14 @@
 //!
 //! # Batches are byte-bounded; a far-behind peer pulls window by window
 //! A served batch must fit the carrier it rides (gossip caps a message at
-//! ~4 KiB; the direct channel at 1 MiB), so [`Relay::handle_request`] takes a
+//! ~4 KiB; the direct space at 1 MiB), so [`Relay::handle_request`] takes a
 //! byte budget and serves the OLDEST window that fits, setting `more` when frames
 //! remain. [`Relay::apply_batch`] reports that the requester should ask again
 //! (only when the batch advanced its cursor, so a stale duplicate cannot loop).
 //! DEFERRED.md #103.
 //!
 //! # Buffers are memory-only; only cursors persist (a deliberate choice)
-//! The per-channel frame buffers live in memory; only the tiny cursor sets are
+//! The per-space frame buffers live in memory; only the tiny cursor sets are
 //! persisted. Store-and-forward is best-effort and redundant across every
 //! online peer, so a restarted peer simply re-buffers live traffic going forward
 //! and serves less history — any other still-online peer covers the gap.
@@ -67,7 +67,7 @@
 //! OR the TTL fires — but the acked-by-all rule differs by [`FrameKind`]:
 //! - **Application frames** are best-effort: dropped once every KNOWN ORIGINATOR
 //!   has acked past them. A "known originator" is any identity the relay has seen
-//!   originate on the channel; one that never originates does not constrain them.
+//!   originate on the space; one that never originates does not constrain them.
 //! - **Commit frames** (epoch-advancing handshakes) are dropped only once every
 //!   CURRENT ROSTER member has acked past them — including a member who joined but
 //!   has never originated, who is invisible to the application rule. A peer that
@@ -92,12 +92,12 @@
 //! here. Batches themselves are unauthenticated too, so the CURSOR is the asset
 //! to protect: a forged batch can only move the cursor of the instance it names,
 //! an impossible cursor self-heals (`head`), and the host decides which batches
-//! reach [`Relay::apply_batch`] (the runner applies a direct-channel batch only
+//! reach [`Relay::apply_batch`] (the runner applies a direct-space batch only
 //! from a peer it asked; the gossip overlay is members-only, DEFERRED.md #105).
 
 use std::collections::{HashMap, VecDeque};
 
-use harmony_core_types::{ChannelId, IdentityId};
+use harmony_core_types::{IdentityId, SpaceId};
 use harmony_store::{RelayMark, RelayMarkStore, StoreError};
 use thiserror::Error;
 
@@ -109,25 +109,25 @@ const MS_PER_DAY: u64 = 24 * 60 * 60 * 1000;
 /// [`Relay::set_ttl_ms`]).
 pub const DEFAULT_TTL_MS: u64 = 3 * MS_PER_DAY;
 
-/// Default per-channel store-and-forward buffer cap: 64 MiB (per-client-settable
+/// Default per-space store-and-forward buffer cap: 64 MiB (per-client-settable
 /// via [`Relay::set_max_buffered_bytes`]). A generous memory backstop ABOVE the
-/// TTL — normal traffic never reaches it. When a channel's buffered bytes exceed
+/// TTL — normal traffic never reaches it. When a space's buffered bytes exceed
 /// it, [`Relay::observe`] evicts OLDEST-first, preferring best-effort application
 /// frames over commits (see [`Relay::observe`]). A peer offline beyond the cap's
 /// reach re-syncs the same way it would past TTL expiry: a fresh join once it has
 /// fallen too far behind.
-pub const DEFAULT_MAX_BUFFERED_BYTES_PER_CHANNEL: usize = 64 * 1024 * 1024;
+pub const DEFAULT_MAX_BUFFERED_BYTES_PER_SPACE: usize = 64 * 1024 * 1024;
 
 /// Hard cap on the number of frames in a single catch-up batch, applied on BOTH
 /// the serve side ([`Relay::handle_request`] never emits more than this) and the
 /// apply side ([`Relay::apply_batch`] rejects a larger batch). Catch-up batches
-/// are a channel's missed history; a few thousand frames is generous. A far-behind
+/// are a space's missed history; a few thousand frames is generous. A far-behind
 /// peer catches up incrementally over repeated requests rather than in one
 /// oversized message — bounding both the served allocation and the attacker-
 /// controlled work an inbound batch can force.
 pub const MAX_CATCH_UP_BATCH_FRAMES: usize = 8192;
 
-/// Most catch-up cursors kept (and sent) per channel: one per responder run this
+/// Most catch-up cursors kept (and sent) per space: one per responder run this
 /// node caught up from recently. Each peer restart mints a new
 /// [`RelayInstance`], so the set would otherwise grow without bound; the least
 /// recently used cursor is evicted, which only costs a re-fetch of frames already
@@ -198,7 +198,7 @@ pub enum FrameKind {
     App,
 }
 
-/// One buffered frame: opaque bytes, its per-channel seq, its kind (for the
+/// One buffered frame: opaque bytes, its per-space seq, its kind (for the
 /// retention rule), and when we buffered it (for the TTL backstop).
 struct Entry {
     seq: u64,
@@ -207,13 +207,13 @@ struct Entry {
     bytes: Vec<u8>,
 }
 
-/// A channel's ordered buffer plus its seq counter. `entries` is append-only in
+/// A space's ordered buffer plus its seq counter. `entries` is append-only in
 /// observe order, so it is naturally sorted ascending by `seq`. `buffered_bytes`
 /// is the running sum of `entries`' frame byte lengths — maintained on push and
-/// eviction so the per-channel memory cap (see [`Relay::observe`]) can be enforced
+/// eviction so the per-space memory cap (see [`Relay::observe`]) can be enforced
 /// without re-summing every frame.
 #[derive(Default)]
-struct ChannelBuffer {
+struct SpaceBuffer {
     next_seq: u64,
     buffered_bytes: usize,
     /// A deque so evicting at the front (the common case at the byte cap) is
@@ -228,7 +228,7 @@ struct ChannelBuffer {
 /// over cap (a pathological case). `entries` stays seq-ordered (oldest at the
 /// front) and `buffered_bytes` stays exact; `next_seq` / ack marks are untouched —
 /// only the buffer and its byte counter shrink.
-fn evict_over_cap(buf: &mut ChannelBuffer, cap: usize) {
+fn evict_over_cap(buf: &mut SpaceBuffer, cap: usize) {
     while buf.buffered_bytes > cap && !buf.entries.is_empty() {
         // The oldest App frame (lowest index, since entries are seq-ascending);
         // failing that, index 0 — the oldest entry overall, necessarily a commit.
@@ -262,13 +262,13 @@ pub struct AppliedBatch {
     /// The responder holds more, and this batch advanced our cursor: ask that
     /// responder again ([`Relay::make_catch_up_request`]) to pull the next window.
     pub ask_more: bool,
-    /// The channel's cursor set changed; persist it
+    /// The space's cursor set changed; persist it
     /// ([`Relay::persist_cursors`]).
     pub cursors_changed: bool,
 }
 
-/// A node's store-and-forward state: per-channel buffers, per-(member, channel)
-/// implicit-ack marks, this node's per-(channel, responder instance) catch-up
+/// A node's store-and-forward state: per-space buffers, per-(member, space)
+/// implicit-ack marks, this node's per-(space, responder instance) catch-up
 /// cursors, and the relay opt-out / TTL settings.
 ///
 /// All methods are synchronous and network-free; the only outside contact is the
@@ -285,18 +285,18 @@ pub struct Relay {
     enabled: bool,
     /// TTL backstop in milliseconds (see [`Relay::prune`]).
     ttl_ms: u64,
-    /// Per-channel buffered-bytes cap (memory backstop above the TTL); defaults to
-    /// [`DEFAULT_MAX_BUFFERED_BYTES_PER_CHANNEL`]. See [`Relay::observe`].
+    /// Per-space buffered-bytes cap (memory backstop above the TTL); defaults to
+    /// [`DEFAULT_MAX_BUFFERED_BYTES_PER_SPACE`]. See [`Relay::observe`].
     max_buffered_bytes: usize,
-    /// Per-channel ordered frame buffers (memory-only).
-    channels: HashMap<ChannelId, ChannelBuffer>,
-    /// Per channel, the highest seq each known member has originated (their
-    /// implicit-ack mark). Inner-map keys are the channel's known members.
-    acked: HashMap<ChannelId, HashMap<IdentityId, u64>>,
-    /// This node's catch-up cursors: per channel, at most
+    /// Per-space ordered frame buffers (memory-only).
+    spaces: HashMap<SpaceId, SpaceBuffer>,
+    /// Per space, the highest seq each known member has originated (their
+    /// implicit-ack mark). Inner-map keys are the space's known members.
+    acked: HashMap<SpaceId, HashMap<IdentityId, u64>>,
+    /// This node's catch-up cursors: per space, at most
     /// [`MAX_CATCH_UP_CURSORS`] responder instances. Cached in memory; flushed to
     /// / warmed from a [`RelayMarkStore`].
-    cursors: HashMap<ChannelId, Vec<CursorSlot>>,
+    cursors: HashMap<SpaceId, Vec<CursorSlot>>,
     /// Monotonic stamp for [`CursorSlot::touched`].
     touch_clock: u64,
 }
@@ -316,8 +316,8 @@ impl Relay {
             instance,
             enabled,
             ttl_ms,
-            max_buffered_bytes: DEFAULT_MAX_BUFFERED_BYTES_PER_CHANNEL,
-            channels: HashMap::new(),
+            max_buffered_bytes: DEFAULT_MAX_BUFFERED_BYTES_PER_SPACE,
+            spaces: HashMap::new(),
             acked: HashMap::new(),
             cursors: HashMap::new(),
             touch_clock: 0,
@@ -349,29 +349,29 @@ impl Relay {
         self.ttl_ms = ttl_ms;
     }
 
-    /// The per-channel buffered-bytes cap (memory backstop above the TTL).
+    /// The per-space buffered-bytes cap (memory backstop above the TTL).
     pub fn max_buffered_bytes(&self) -> usize {
         self.max_buffered_bytes
     }
 
-    /// Set the per-channel buffered-bytes cap. Defaults to
-    /// [`DEFAULT_MAX_BUFFERED_BYTES_PER_CHANNEL`]; a low-memory client may shrink
+    /// Set the per-space buffered-bytes cap. Defaults to
+    /// [`DEFAULT_MAX_BUFFERED_BYTES_PER_SPACE`]; a low-memory client may shrink
     /// it. The cap is a backstop ABOVE the TTL — shrinking it only changes when the
     /// oldest-first eviction in [`Relay::observe`] begins.
     pub fn set_max_buffered_bytes(&mut self, max: usize) {
         self.max_buffered_bytes = max;
     }
 
-    /// This node's currently-buffered byte total for `channel` (0 if unbuffered or
+    /// This node's currently-buffered byte total for `space` (0 if unbuffered or
     /// unknown). Introspection for the memory cap; the buffer itself is opaque.
-    pub fn buffered_bytes(&self, channel: &ChannelId) -> usize {
-        self.channels
-            .get(channel)
+    pub fn buffered_bytes(&self, space: &SpaceId) -> usize {
+        self.spaces
+            .get(space)
             .map(|buf| buf.buffered_bytes)
             .unwrap_or(0)
     }
 
-    /// Buffer a live frame, assign it the channel's next seq, and advance the
+    /// Buffer a live frame, assign it the space's next seq, and advance the
     /// originating member's implicit-ack mark. Returns the assigned seq.
     ///
     /// `now_ms` is the buffer timestamp (wall-clock ms), used only by the TTL
@@ -388,9 +388,9 @@ impl Relay {
     /// can apply the right retention rule. The caller (engine) already knows which
     /// it is from processing it; the relay never parses MLS to find out.
     ///
-    /// After buffering, the per-channel memory cap
+    /// After buffering, the per-space memory cap
     /// ([`Relay::set_max_buffered_bytes`], default
-    /// [`DEFAULT_MAX_BUFFERED_BYTES_PER_CHANNEL`]) is enforced by evicting
+    /// [`DEFAULT_MAX_BUFFERED_BYTES_PER_SPACE`]) is enforced by evicting
     /// OLDEST-first — preferring best-effort application frames over commits (see
     /// [`evict_over_cap`]). This is a backstop ABOVE the TTL: normal traffic never
     /// reaches it, and hitting it can drop the very-oldest frames (a peer offline
@@ -398,14 +398,14 @@ impl Relay {
     /// seq counter and ack bookkeeping are untouched — only `entries` shrinks.
     pub fn observe(
         &mut self,
-        channel: &ChannelId,
+        space: &SpaceId,
         origin: &IdentityId,
         now_ms: u64,
         kind: FrameKind,
         bytes: Vec<u8>,
     ) -> u64 {
         let cap = self.max_buffered_bytes;
-        let buf = self.channels.entry(channel.clone()).or_default();
+        let buf = self.spaces.entry(space.clone()).or_default();
         buf.next_seq += 1;
         let seq = buf.next_seq;
         if self.enabled {
@@ -418,11 +418,11 @@ impl Relay {
             });
             evict_over_cap(buf, cap);
         }
-        // Implicit ack: this member proved it had the channel up to its own known
+        // Implicit ack: this member proved it had the space up to its own known
         // point, so advance its acked mark. seq is monotonic, so this only grows.
         let mark = self
             .acked
-            .entry(channel.clone())
+            .entry(space.clone())
             .or_default()
             .entry(origin.clone())
             .or_insert(0);
@@ -430,29 +430,29 @@ impl Relay {
         seq
     }
 
-    /// Build a catch-up request for `channel`: "send me everything I have not
-    /// applied". Carries every cursor this node holds for the channel, most
+    /// Build a catch-up request for `space`: "send me everything I have not
+    /// applied". Carries every cursor this node holds for the space, most
     /// recently used first (at most [`MAX_CATCH_UP_CURSORS`]); a responder with no
     /// entry serves from its oldest buffered frame.
-    pub fn make_catch_up_request(&self, channel: &ChannelId) -> RelayMsg {
+    pub fn make_catch_up_request(&self, space: &SpaceId) -> RelayMsg {
         RelayMsg::CatchUpRequest {
-            channel: channel.clone(),
-            cursors: self.cursors_mru(channel),
+            space: space.clone(),
+            cursors: self.cursors_mru(space),
         }
     }
 
-    /// The cursor this node holds for `(channel, instance)`, if any.
-    pub fn cursor(&self, channel: &ChannelId, instance: &RelayInstance) -> Option<u64> {
+    /// The cursor this node holds for `(space, instance)`, if any.
+    pub fn cursor(&self, space: &SpaceId, instance: &RelayInstance) -> Option<u64> {
         self.cursors
-            .get(channel)?
+            .get(space)?
             .iter()
             .find(|slot| slot.instance == *instance)
             .map(|slot| slot.seq)
     }
 
-    /// `channel`'s cursors, most recently used first.
-    fn cursors_mru(&self, channel: &ChannelId) -> Vec<CatchUpCursor> {
-        let mut slots = self.cursors.get(channel).cloned().unwrap_or_default();
+    /// `space`'s cursors, most recently used first.
+    fn cursors_mru(&self, space: &SpaceId) -> Vec<CatchUpCursor> {
+        let mut slots = self.cursors.get(space).cloned().unwrap_or_default();
         slots.sort_by_key(|slot| std::cmp::Reverse(slot.touched));
         slots
             .into_iter()
@@ -464,13 +464,13 @@ impl Relay {
             .collect()
     }
 
-    /// Set the cursor for `(channel, instance)` to `seq` and mark it most
-    /// recently used, evicting the least recently used cursor if the channel is
+    /// Set the cursor for `(space, instance)` to `seq` and mark it most
+    /// recently used, evicting the least recently used cursor if the space is
     /// at [`MAX_CATCH_UP_CURSORS`].
-    fn set_cursor(&mut self, channel: &ChannelId, instance: RelayInstance, seq: u64) {
+    fn set_cursor(&mut self, space: &SpaceId, instance: RelayInstance, seq: u64) {
         self.touch_clock = self.touch_clock.saturating_add(1);
         let touched = self.touch_clock;
-        let slots = self.cursors.entry(channel.clone()).or_default();
+        let slots = self.cursors.entry(space.clone()).or_default();
         if let Some(slot) = slots.iter_mut().find(|slot| slot.instance == instance) {
             slot.seq = seq;
             slot.touched = touched;
@@ -511,7 +511,7 @@ impl Relay {
     ///   it.
     ///
     /// Returns `Ok(None)` when there is nothing to send: relaying is disabled
-    /// (`relay_enabled == false`), the channel has no buffer, or the requester is
+    /// (`relay_enabled == false`), the space has no buffer, or the requester is
     /// already up to date. An empty answer carries no information the requester
     /// needs, so none is sent. Errors if handed something other than a request,
     /// or a request with more than [`MAX_CATCH_UP_CURSORS`] cursors.
@@ -520,8 +520,8 @@ impl Relay {
         req: &RelayMsg,
         max_bytes: usize,
     ) -> Result<Option<RelayMsg>, StoreForwardError> {
-        let (channel, cursors) = match req {
-            RelayMsg::CatchUpRequest { channel, cursors } => (channel, cursors),
+        let (space, cursors) = match req {
+            RelayMsg::CatchUpRequest { space, cursors } => (space, cursors),
             RelayMsg::CatchUpBatch { .. } => return Err(StoreForwardError::NotARequest),
         };
         if cursors.len() > MAX_CATCH_UP_CURSORS {
@@ -533,7 +533,7 @@ impl Relay {
         if !self.enabled {
             return Ok(None);
         }
-        let Some(buf) = self.channels.get(channel) else {
+        let Some(buf) = self.spaces.get(space) else {
             return Ok(None);
         };
         let head = buf.next_seq;
@@ -555,7 +555,7 @@ impl Relay {
         // With `n` frames that varint costs `varint_len(n)` and each frame adds
         // its own encoding; every other field is independent of the window.
         let empty = RelayMsg::CatchUpBatch {
-            channel: channel.clone(),
+            space: space.clone(),
             instance: self.instance,
             head,
             after,
@@ -585,7 +585,7 @@ impl Relay {
             })
             .collect();
         Ok(Some(RelayMsg::CatchUpBatch {
-            channel: channel.clone(),
+            space: space.clone(),
             instance: self.instance,
             head,
             after,
@@ -618,15 +618,15 @@ impl Relay {
     /// [`Relay::persist_cursors`]; losing that flush only re-fetches frames
     /// already applied, which is harmless.
     pub fn apply_batch(&mut self, batch: RelayMsg) -> Result<AppliedBatch, StoreForwardError> {
-        let (channel, instance, head, after, frames, more) = match batch {
+        let (space, instance, head, after, frames, more) = match batch {
             RelayMsg::CatchUpBatch {
-                channel,
+                space,
                 instance,
                 head,
                 after,
                 frames,
                 more,
-            } => (channel, instance, head, after, frames, more),
+            } => (space, instance, head, after, frames, more),
             RelayMsg::CatchUpRequest { .. } => return Err(StoreForwardError::NotABatch),
         };
         // Reject an oversized batch before the per-frame loop: that loop (and the
@@ -648,12 +648,12 @@ impl Relay {
             prev = frame.seq;
         }
 
-        let held = self.cursor(&channel, &instance);
+        let held = self.cursor(&space, &instance);
         let reset = held.is_some_and(|seq| seq > head);
         let cur = if reset { 0 } else { held.unwrap_or(0) };
         if after > cur {
             if reset {
-                self.set_cursor(&channel, instance, 0);
+                self.set_cursor(&space, instance, 0);
             }
             return Ok(AppliedBatch {
                 frames: Vec::new(),
@@ -669,7 +669,7 @@ impl Relay {
             .collect();
         let advanced = last > cur;
         if advanced || reset {
-            self.set_cursor(&channel, instance, last.max(cur));
+            self.set_cursor(&space, instance, last.max(cur));
         }
         Ok(AppliedBatch {
             frames: out,
@@ -680,27 +680,27 @@ impl Relay {
 
     /// Garbage-collect buffered frames: drop any frame that is acked-by-all (per
     /// its [`FrameKind`]'s rule) OR is older than the TTL. Returns the number of
-    /// frames dropped across all channels.
+    /// frames dropped across all spaces.
     ///
-    /// `rosters` maps each channel to its CURRENT MLS roster as plain
+    /// `rosters` maps each space to its CURRENT MLS roster as plain
     /// [`IdentityId`]s (the relay never derives this — the engine supplies it from
     /// its own group state). It governs COMMIT retention only: a commit survives
     /// until every roster member has acked past it, so a member that joined but has
     /// not yet originated (and is therefore invisible to the application-frame rule)
     /// still keeps the commit it needs. Application frames ignore the roster and use
-    /// the best-effort known-originator rule. A channel missing from `rosters`
+    /// the best-effort known-originator rule. A space missing from `rosters`
     /// falls back to that same best-effort rule for its commits too (never
     /// over-retaining unboundedly when roster info is absent).
     ///
     /// `now_ms` is the current wall-clock time (ms); a frame's age is
     /// `now_ms - buffered_at_ms`, saturating so backwards clock skew never reaps
     /// a fresh frame. This is the ONLY GC entry point — no background timers.
-    pub fn prune(&mut self, now_ms: u64, rosters: &HashMap<ChannelId, Vec<IdentityId>>) -> usize {
+    pub fn prune(&mut self, now_ms: u64, rosters: &HashMap<SpaceId, Vec<IdentityId>>) -> usize {
         let ttl_ms = self.ttl_ms;
         let acked = &self.acked;
         let mut dropped = 0;
-        for (channel, buf) in self.channels.iter_mut() {
-            let members = acked.get(channel);
+        for (space, buf) in self.spaces.iter_mut() {
+            let members = acked.get(space);
             // Application frames (best-effort): the LOWEST acked mark across known
             // ORIGINATORS — drop only once every originator has passed it. No known
             // originators -> 0 (the TTL is the only reaper).
@@ -710,7 +710,7 @@ impl Relay {
             // member pins commits to the TTL backstop — exactly so a peer that
             // missed a commit can still pull it. No roster supplied -> fall back to
             // the application rule rather than retaining unboundedly.
-            let commit_threshold = match rosters.get(channel) {
+            let commit_threshold = match rosters.get(space) {
                 Some(roster) if !roster.is_empty() => roster
                     .iter()
                     .map(|id| members.and_then(|m| m.get(id)).copied().unwrap_or(0))
@@ -737,51 +737,51 @@ impl Relay {
     }
 
     /// Warm this node's in-memory catch-up cursors from a [`RelayMarkStore`] at
-    /// startup, REPLACING any in-memory cursors for the listed channels. Each
+    /// startup, REPLACING any in-memory cursors for the listed spaces. Each
     /// stored set is in most-recently-used-first order (as
     /// [`Self::persist_cursors`] writes it) and keeps that order; a stored set
     /// longer than [`MAX_CATCH_UP_CURSORS`] keeps its most recent entries.
     pub fn load_cursors(&mut self, store: &impl RelayMarkStore) -> Result<(), StoreForwardError> {
-        for (channel, marks) in store.list_marks()? {
-            self.cursors.remove(&channel);
+        for (space, marks) in store.list_marks()? {
+            self.cursors.remove(&space);
             // Oldest first, so the most recently used ends up with the highest stamp.
             for mark in marks.iter().take(MAX_CATCH_UP_CURSORS).rev() {
-                self.set_cursor(&channel, RelayInstance(mark.instance), mark.seq);
+                self.set_cursor(&space, RelayInstance(mark.instance), mark.seq);
             }
         }
         Ok(())
     }
 
-    /// Flush `channel`'s catch-up cursors to a [`RelayMarkStore`] (most recently
+    /// Flush `space`'s catch-up cursors to a [`RelayMarkStore`] (most recently
     /// used first) so they survive restart. The caller chooses cadence (e.g.
     /// after applying a batch that reported [`AppliedBatch::cursors_changed`]).
     pub fn persist_cursors(
         &self,
-        channel: &ChannelId,
+        space: &SpaceId,
         store: &mut impl RelayMarkStore,
     ) -> Result<(), StoreForwardError> {
         let marks: Vec<RelayMark> = self
-            .cursors_mru(channel)
+            .cursors_mru(space)
             .into_iter()
             .map(|cursor| RelayMark {
                 instance: cursor.instance.0,
                 seq: cursor.seq,
             })
             .collect();
-        store.save_marks(channel, &marks)?;
+        store.save_marks(space, &marks)?;
         Ok(())
     }
 
-    /// Drop ALL in-memory state for `channel`: its frame buffer, the per-member
+    /// Drop ALL in-memory state for `space`: its frame buffer, the per-member
     /// implicit-ack marks, and this node's catch-up cursors. Used when LEAVING a
-    /// channel — the relay stops buffering/serving and tracking it. Idempotent: a
-    /// channel with no state is a no-op. Note this clears only the memory-only
+    /// space — the relay stops buffering/serving and tracking it. Idempotent: a
+    /// space with no state is a no-op. Note this clears only the memory-only
     /// state; the durable cursors are deleted via [`RelayMarkStore::delete_marks`]
     /// by the caller (the engine), since the relay never deletes from a store.
-    pub fn forget_channel(&mut self, channel: &ChannelId) {
-        self.channels.remove(channel);
-        self.acked.remove(channel);
-        self.cursors.remove(channel);
+    pub fn forget_space(&mut self, space: &SpaceId) {
+        self.spaces.remove(space);
+        self.acked.remove(space);
+        self.cursors.remove(space);
     }
 }
 

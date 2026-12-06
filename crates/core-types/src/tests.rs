@@ -1,22 +1,19 @@
 use super::*;
 
 #[test]
-fn channel_name_validation() {
+fn space_name_validation() {
     // Trims and accepts a normal name.
-    assert_eq!(
-        ChannelId::validate_name("  general  "),
-        Ok("general".into())
-    );
+    assert_eq!(SpaceId::validate_name("  general  "), Ok("general".into()));
     // Empty (or whitespace-only) is rejected.
-    assert!(ChannelId::validate_name("   ").is_err());
+    assert!(SpaceId::validate_name("   ").is_err());
     // Exactly at the cap is allowed; one over is not.
-    let at_cap: String = "a".repeat(MAX_CHANNEL_NAME_CHARS);
-    assert_eq!(ChannelId::validate_name(&at_cap), Ok(at_cap.clone()));
-    let over: String = "a".repeat(MAX_CHANNEL_NAME_CHARS + 1);
-    assert!(ChannelId::validate_name(&over).is_err());
+    let at_cap: String = "a".repeat(MAX_SPACE_NAME_CHARS);
+    assert_eq!(SpaceId::validate_name(&at_cap), Ok(at_cap.clone()));
+    let over: String = "a".repeat(MAX_SPACE_NAME_CHARS + 1);
+    assert!(SpaceId::validate_name(&over).is_err());
     // The cap counts scalar values, not bytes: 30 multi-byte chars is fine.
-    let multibyte: String = "é".repeat(MAX_CHANNEL_NAME_CHARS);
-    assert!(ChannelId::validate_name(&multibyte).is_ok());
+    let multibyte: String = "é".repeat(MAX_SPACE_NAME_CHARS);
+    assert!(SpaceId::validate_name(&multibyte).is_ok());
 }
 
 fn record() -> ProfileRecord {

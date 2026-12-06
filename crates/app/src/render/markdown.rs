@@ -48,7 +48,7 @@ pub enum Inline {
     SoftBreak,
     /// A hard line break (two trailing spaces or a trailing backslash).
     HardBreak,
-    /// An @-mention of a channel member, produced by the [`split_mentions`]
+    /// An @-mention of a space member, produced by the [`split_mentions`]
     /// post-pass (NOT by pulldown-cmark). `name` is the member's CURRENT display
     /// name (resolved at view time, so a rename desyncs the highlight but never the
     /// underlying notification); `me` is set when the mention targets the local
@@ -65,7 +65,7 @@ pub enum Inline {
     /// resolve pass degrades it to plain `[^name]` text — so a rendered `FootnoteRef`
     /// always points at a real definition.
     FootnoteRef { number: usize, name: String },
-    /// A channel CUSTOM emoji (DEFERRED.md #90), produced by the
+    /// A space CUSTOM emoji (DEFERRED.md #90), produced by the
     /// [`apply_custom_emoji`] post-pass from a literal `:name:` in a text run. `src`
     /// is the image URL the caller resolved (the local `harmony-file` path); the view
     /// renders an `<img>` with `:name:` as its alt/title.
@@ -94,7 +94,7 @@ pub struct MentionTarget {
     pub is_me: bool,
 }
 
-/// A channel custom emoji the [`apply_custom_emoji`] pass may substitute for a
+/// A space custom emoji the [`apply_custom_emoji`] pass may substitute for a
 /// literal `:name:` (DEFERRED.md #90). The caller lists only emoji it can render now
 /// (image held locally), with `src` already resolved.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1022,7 +1022,7 @@ fn longest_mention_at<'a>(
 }
 
 // ----------------------------------------------------------------------------
-// Custom-emoji post-pass (`:name:` → a channel's uploaded emoji, #90)
+// Custom-emoji post-pass (`:name:` → a space's uploaded emoji, #90)
 // ----------------------------------------------------------------------------
 
 /// Apply the custom-emoji pass across a whole block tree IN PLACE: every
@@ -1883,7 +1883,7 @@ mod tests {
         }
     }
 
-    // (#90) custom emoji: a held channel emoji replaces its `:name:` in text, but
+    // (#90) custom emoji: a held space emoji replaces its `:name:` in text, but
     // never inside code, never an unknown name, and never a built-in shortcode.
     fn party() -> Vec<CustomEmojiTarget> {
         vec![CustomEmojiTarget {

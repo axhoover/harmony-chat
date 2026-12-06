@@ -26,7 +26,7 @@ pub enum AttestError {
 
     /// `verify_strict` rejected the signature over the reconstructed message.
     /// Subsumes: wrong signing key (identity possession), wrong/forged endpoint id
-    /// (channel binding), stale/foreign challenge (freshness/replay), and a
+    /// (space binding), stale/foreign challenge (freshness/replay), and a
     /// tampered or non-canonical signature (RFC 8032 strict checks).
     #[error("attestation signature did not verify")]
     BadSignature,

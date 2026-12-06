@@ -1,4 +1,4 @@
-//! Edits and deletes of posts, folded from a channel's ops.
+//! Edits and deletes of posts, folded from a space's ops.
 //!
 //! An author edits or deletes one of their own posts by sending a logged
 //! [`Content::Edit`] / [`Content::Delete`]. The rules:
@@ -48,7 +48,7 @@ impl EditView {
     }
 }
 
-/// Every edit and delete that applies to a channel's posts.
+/// Every edit and delete that applies to a space's posts.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Revisions {
     /// The winning edit of each edited post.
@@ -73,7 +73,7 @@ impl Revisions {
     }
 }
 
-/// Fold `ops` (one channel's ops, in ANY order) into its [`Revisions`]. Pure and
+/// Fold `ops` (one space's ops, in ANY order) into its [`Revisions`]. Pure and
 /// total: an edit or delete whose target is missing, belongs to someone else, or
 /// (for an edit) has no text simply folds onto nothing, as does an invalid op.
 pub fn fold_revisions(ops: &[Message]) -> Revisions {

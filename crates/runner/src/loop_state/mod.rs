@@ -25,8 +25,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use harmony_core_types::{
-    AvatarRef, CallEvent, ChannelId, Content, DeviceId, EmojiChange, FileRef, IdentityId,
-    MessageId, Post, ProfileRecord, ReactionOp,
+    AvatarRef, CallEvent, Content, DeviceId, EmojiChange, FileRef, IdentityId, MessageId, Post,
+    ProfileRecord, ReactionOp, SpaceId,
 };
 use harmony_engine::{
     Effect, Engine, EngineEvent, EngineStep, FileEffect, KeyExchange, Outbound, OutboundMedia,
@@ -78,13 +78,13 @@ pub(crate) struct LoopState {
     pub(crate) avatar_dir: Option<std::path::PathBuf>,
     /// `now_ms` of the last blob GC keep-set push to the transport (throttle anchor).
     pub(crate) last_protect_refresh_ms: u64,
-    /// Channel membership: invites, Welcome routing, topic keys and held joins.
+    /// Space membership: invites, Welcome routing, topic keys and held joins.
     pub(crate) membership: membership::MembershipState,
     /// Catch-up scheduling: who to ask, what we asked, and the retry budget.
     pub(crate) sync: sync::SyncState,
     /// Signal-lane beat throttles and our own manual status.
     pub(crate) signals: signals::SignalState,
-    /// Voice calls: active channels, media peers, the nonce-safety counter reserve, audio I/O, the mixer and VAD, and call stats.
+    /// Voice calls: active spaces, media peers, the nonce-safety counter reserve, audio I/O, the mixer and VAD, and call stats.
     pub(crate) call: call::CallState,
     /// Screen share: the capture backend, per-share workers and the next share's quality.
     pub(crate) screen: screen::ScreenState,
@@ -108,7 +108,7 @@ pub(crate) fn now_ms() -> u64 {
 // audio — so it does not flicker in the gaps between words.
 
 /// Sleep until `deadline`, or park forever if `None`. The media-poll branch of the
-/// `select!` uses this so it fires exactly when a media-active channel next needs
+/// `select!` uses this so it fires exactly when a media-active space next needs
 /// `tick` servicing (a due voice frame / loss / GC; see
 /// [`LoopState::next_media_deadline`]) and otherwise never wakes the loop.
 pub(crate) async fn sleep_until_opt(deadline: Option<tokio::time::Instant>) {
@@ -137,7 +137,7 @@ pub(crate) async fn run_loop<S: RunnerStore>(
 
     // Periodic presence sweep, on its own interval. The first tick fires
     // immediately (tokio's default), announcing us online on any already-active
-    // channel as soon as the loop runs (e.g. channels revived after a restart).
+    // space as soon as the loop runs (e.g. spaces revived after a restart).
     let mut presence_ticker = tokio::time::interval(PRESENCE_CHECK_INTERVAL);
     presence_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -174,17 +174,17 @@ pub(crate) async fn run_loop<S: RunnerStore>(
     // interval out), so revived files/avatars are protected from the first sweep.
     state.refresh_protected_blobs(&engine);
 
-    // ACTIVE nonce-safety (CLAUDE.md): every channel revived from the persisted store
+    // ACTIVE nonce-safety (CLAUDE.md): every space revived from the persisted store
     // resumed at a possibly-already-used MLS epoch, whose `base_key` is unchanged. The
     // DEFAULT fix is now DURABLE COUNTER RESERVE-AHEAD: resume the SFrame send counter
     // from the persisted reservation (>= every counter ever used) so media may be sent
     // INSTANTLY with no epoch advance. The forced epoch advance is kept ONLY as the
-    // FALLBACK for a channel whose reservation is unrestorable (a legacy DB, or no media
+    // FALLBACK for a space whose reservation is unrestorable (a legacy DB, or no media
     // ever sent at this epoch). See [`LoopState::restore_media_counters`].
     state.restore_media_counters(&mut engine);
 
     loop {
-        // The earliest instant any media-active channel next needs servicing (a due
+        // The earliest instant any media-active space next needs servicing (a due
         // voice frame, a due loss, or a GC). Recomputed each iteration; `None` (no
         // call) parks the branch on `pending()`. This drives `tick` precisely from
         // `media_poll_timeout` between the coarse periodic ticks.
@@ -196,7 +196,7 @@ pub(crate) async fn run_loop<S: RunnerStore>(
                 Some(command) => state.on_command(&mut engine, command).await,
             },
             // `Some(..)` guard: a `None` (closed) stream simply disables this
-            // branch rather than looping hot; the command channel drives exit.
+            // branch rather than looping hot; the command space drives exit.
             Some(frame) = inbound.recv() => state.on_inbound(&mut engine, frame).await,
             Some(blob) = direct.recv() => state.on_direct(&mut engine, blob).await,
             Some(inbound_media) = media.recv() => state.on_media_inbound(&mut engine, inbound_media).await,
@@ -213,7 +213,7 @@ pub(crate) async fn run_loop<S: RunnerStore>(
         }
     }
 
-    // Best-effort goodbye: tell every channel we are going offline BEFORE we tear
+    // Best-effort goodbye: tell every space we are going offline BEFORE we tear
     // the transport down, so peers flip our dot immediately instead of waiting for
     // the staleness sweep.
     // BOUNDED: a gossip send queue backed up behind a stalled peer must not keep us
@@ -225,7 +225,7 @@ pub(crate) async fn run_loop<S: RunnerStore>(
         tracing::warn!(timeout = ?GOODBYE_TIMEOUT, "goodbye broadcast timed out on shutdown");
     }
     // CLEAN SHUTDOWN nonce-safety: persist the EXACT current send counter per active
-    // channel so a graceful restart resumes with ZERO wasted counters (only a CRASH
+    // space so a graceful restart resumes with ZERO wasted counters (only a CRASH
     // burns the reserved tail). The exact counter is still `>=` every used value (it is
     // the next-to-emit), so it is a safe reservation.
     state.persist_media_counters_on_shutdown(&mut engine);
@@ -248,31 +248,31 @@ impl LoopState {
 
     async fn on_command<S: RunnerStore>(&mut self, engine: &mut Engine<S>, command: Command) {
         match command {
-            Command::CreateChannel { channel, reply } => {
-                let _ = reply.send(self.do_create(engine, channel).await);
+            Command::CreateSpace { space, reply } => {
+                let _ = reply.send(self.do_create(engine, space).await);
             }
-            Command::JoinChannel {
-                channel,
+            Command::JoinSpace {
+                space,
                 bootstrap,
                 reply,
             } => {
-                let _ = reply.send(self.do_join(engine, channel, bootstrap).await);
+                let _ = reply.send(self.do_join(engine, space, bootstrap).await);
             }
-            Command::LeaveChannel { channel, reply } => {
-                let _ = reply.send(self.do_leave(engine, channel).await);
+            Command::LeaveSpace { space, reply } => {
+                let _ = reply.send(self.do_leave(engine, space).await);
             }
             Command::SendOp {
-                channel,
+                space,
                 content,
                 lifetime_ms,
                 reply,
             } => {
                 let now = now_ms();
-                let result = match engine.send_op(&channel, content, lifetime_ms, now) {
+                let result = match engine.send_op(&space, content, lifetime_ms, now) {
                     Ok(step) => {
                         // Any op announces our liveness, so it defers the next
-                        // periodic heartbeat on this channel (and re-arms typing).
-                        self.signals.last_self_msg_ms.insert(channel.clone(), now);
+                        // periodic heartbeat on this space (and re-arms typing).
+                        self.signals.last_self_msg_ms.insert(space.clone(), now);
                         self.drain(step).await;
                         Ok(())
                     }
@@ -280,17 +280,17 @@ impl LoopState {
                 };
                 let _ = reply.send(result);
             }
-            Command::Typing { channel } => {
+            Command::Typing { space } => {
                 let now = now_ms();
                 if should_send_typing(
-                    self.signals.last_typing_ms.get(&channel).copied(),
-                    self.signals.last_self_msg_ms.get(&channel).copied(),
+                    self.signals.last_typing_ms.get(&space).copied(),
+                    self.signals.last_self_msg_ms.get(&space).copied(),
                     now,
                     crate::TYPING_BEAT_INTERVAL_MS,
                 ) {
-                    match engine.send_typing(&channel, now) {
+                    match engine.send_typing(&space, now) {
                         Ok(step) => {
-                            self.signals.last_typing_ms.insert(channel, now);
+                            self.signals.last_typing_ms.insert(space, now);
                             self.drain(step).await;
                         }
                         Err(e) => tracing::debug!("typing beat failed: {e}"),
@@ -298,27 +298,27 @@ impl LoopState {
                 }
             }
             Command::AddCustomEmoji {
-                channel,
+                space,
                 name,
                 file,
                 reply,
             } => {
-                let _ = reply.send(self.do_add_custom_emoji(engine, channel, name, file).await);
+                let _ = reply.send(self.do_add_custom_emoji(engine, space, name, file).await);
             }
             Command::SendFile {
-                channel,
+                space,
                 file,
                 lifetime_ms,
                 reply,
             } => {
-                let _ = reply.send(self.do_send_file(engine, channel, file, lifetime_ms).await);
+                let _ = reply.send(self.do_send_file(engine, space, file, lifetime_ms).await);
             }
             Command::FetchFile {
-                channel,
+                space,
                 message,
                 reply,
             } => {
-                let _ = reply.send(self.do_fetch_file(engine, channel, message).await);
+                let _ = reply.send(self.do_fetch_file(engine, space, message).await);
             }
             Command::FileBytes { hash, reply } => {
                 let _ = reply.send(self.transport.read_blob(hash).await);
@@ -327,11 +327,11 @@ impl LoopState {
                 let _ = reply.send(self.transport.has_blob(hash).await);
             }
             Command::AddMember {
-                channel,
+                space,
                 key_package,
                 reply,
             } => {
-                let result = match engine.add_member(&channel, &key_package, now_ms()) {
+                let result = match engine.add_member(&space, &key_package, now_ms()) {
                     Ok(step) => {
                         self.drain(step).await;
                         Ok(())
@@ -341,11 +341,11 @@ impl LoopState {
                 let _ = reply.send(result);
             }
             Command::RemoveMember {
-                channel,
+                space,
                 identity,
                 reply,
             } => {
-                let result = match engine.remove_member(&channel, &identity, now_ms()) {
+                let result = match engine.remove_member(&space, &identity, now_ms()) {
                     Ok(step) => {
                         self.drain(step).await;
                         Ok(())
@@ -354,8 +354,8 @@ impl LoopState {
                 };
                 let _ = reply.send(result);
             }
-            Command::SelfUpdate { channel, reply } => {
-                let result = match engine.self_update(&channel, now_ms()) {
+            Command::SelfUpdate { space, reply } => {
+                let result = match engine.self_update(&space, now_ms()) {
                     Ok(step) => {
                         self.drain(step).await;
                         Ok(())
@@ -364,34 +364,34 @@ impl LoopState {
                 };
                 let _ = reply.send(result);
             }
-            Command::StartCall { channel, reply } => {
-                let _ = reply.send(self.do_start_call(engine, channel).await);
+            Command::StartCall { space, reply } => {
+                let _ = reply.send(self.do_start_call(engine, space).await);
             }
-            Command::EndCall { channel, reply } => {
-                self.do_end_call(engine, channel).await;
+            Command::EndCall { space, reply } => {
+                self.do_end_call(engine, space).await;
                 let _ = reply.send(Ok(()));
             }
             Command::SendMedia {
-                channel,
+                space,
                 track,
                 payload,
                 keyframe,
                 reply,
             } => {
                 let result = self
-                    .do_send_media(engine, channel, track, payload, keyframe)
+                    .do_send_media(engine, space, track, payload, keyframe)
                     .await;
                 let _ = reply.send(result);
             }
-            Command::StartScreenShare { channel, reply } => {
-                let result = self.do_start_screen_share(engine, channel.clone());
+            Command::StartScreenShare { space, reply } => {
+                let result = self.do_start_screen_share(engine, space.clone());
                 if result.is_ok() {
-                    self.announce_screen_share(engine, &channel, true).await;
+                    self.announce_screen_share(engine, &space, true).await;
                 }
                 let _ = reply.send(result);
             }
-            Command::StopScreenShare { channel, reply } => {
-                self.do_stop_screen_share(engine, channel).await;
+            Command::StopScreenShare { space, reply } => {
+                self.do_stop_screen_share(engine, space).await;
                 let _ = reply.send(());
             }
             Command::StartSelfTest { reply } => {
@@ -404,32 +404,32 @@ impl LoopState {
                 }
                 let _ = reply.send(());
             }
-            Command::CallStats { channel, reply } => {
-                let _ = reply.send(self.call.call_stats.get(&channel).copied());
+            Command::CallStats { space, reply } => {
+                let _ = reply.send(self.call.call_stats.get(&space).copied());
             }
-            Command::History { channel, reply } => {
+            Command::History { space, reply } => {
                 // Filter out already-expired messages for display: the engine's
                 // durable sweep is throttled, so a message past its lifetime may
                 // still be in the log between sweeps — never show it.
                 let now = now_ms();
-                let history = engine.history(&channel).map(|msgs| {
+                let history = engine.history(&space).map(|msgs| {
                     msgs.into_iter()
                         .filter(|m| !m.is_expired(now))
                         .collect::<Vec<_>>()
                 });
                 let _ = reply.send(history.map_err(RunnerError::Engine));
             }
-            Command::Epoch { channel, reply } => {
-                let _ = reply.send(engine.epoch(&channel));
+            Command::Epoch { space, reply } => {
+                let _ = reply.send(engine.epoch(&space));
             }
-            Command::Channels { reply } => {
-                let _ = reply.send(engine.active_channels());
+            Command::Spaces { reply } => {
+                let _ = reply.send(engine.active_spaces());
             }
-            Command::Members { channel, reply } => {
-                let _ = reply.send(engine.members(&channel));
+            Command::Members { space, reply } => {
+                let _ = reply.send(engine.members(&space));
             }
-            Command::Presence { channel, reply } => {
-                let _ = reply.send(engine.presence(&channel));
+            Command::Presence { space, reply } => {
+                let _ = reply.send(engine.presence(&space));
             }
             Command::SetTtl { ttl_ms, reply } => {
                 engine.set_ttl_ms(ttl_ms);
@@ -536,18 +536,18 @@ impl LoopState {
                 let _ = reply.send(opened);
             }
             Command::Resend {
-                channel,
+                space,
                 message,
                 reply,
             } => {
-                let _ = reply.send(self.do_resend(engine, channel, message).await);
+                let _ = reply.send(self.do_resend(engine, space, message).await);
             }
             Command::Delete {
-                channel,
+                space,
                 message,
                 reply,
             } => {
-                let _ = reply.send(self.do_delete(engine, channel, message).await);
+                let _ = reply.send(self.do_delete(engine, space, message).await);
             }
             Command::CertifyDevice {
                 device_key,
@@ -584,9 +584,9 @@ impl LoopState {
         // engine ignores this hint (authorship comes from MLS). We pass it
         // through unchanged so the contract is explicit.
         let hint = IdentityId(frame.sender);
-        match engine.handle_inbound(&frame.channel, &hint, &frame.bytes, now_ms()) {
+        match engine.handle_inbound(&frame.space, &hint, &frame.bytes, now_ms()) {
             Ok(step) => {
-                // An in-channel profile announce caches the avatar ref but does not
+                // An in-space profile announce caches the avatar ref but does not
                 // fetch bytes; pull them now so the avatar appears without a click.
                 self.auto_fetch_avatars(engine, &step);
                 // A file message just arrived live: fetch its bytes from the author
@@ -598,7 +598,7 @@ impl LoopState {
                 self.drain(step).await;
             }
             Err(e) => {
-                tracing::warn!(error = %e, channel = ?frame.channel, "skipped a bad inbound frame");
+                tracing::warn!(error = %e, space = ?frame.space, "skipped a bad inbound frame");
             }
         }
     }
@@ -616,77 +616,77 @@ impl LoopState {
         };
         let KxEnvelope { from, artifact } = envelope;
         match artifact {
-            KxArtifact::KeyPackage { channel, bytes } => {
+            KxArtifact::KeyPackage { space, bytes } => {
                 // Remember the newcomer's address so we can re-dial it on a later
                 // reconnect (this is how a founder learns its members).
-                self.learn_peer(engine, &channel, from.clone());
+                self.learn_peer(engine, &space, from.clone());
                 // A newcomer wants in. Dedup reconnects and serialize concurrent
                 // invites before issuing any add (see `on_key_package`).
-                self.on_key_package(engine, channel, bytes, from).await;
+                self.on_key_package(engine, space, bytes, from).await;
             }
             KxArtifact::Welcome {
-                channel,
+                space,
                 bytes,
                 topic_key,
             } => {
-                self.learn_peer(engine, &channel, from);
-                self.on_welcome(engine, channel, bytes, topic_key).await;
+                self.learn_peer(engine, &space, from);
+                self.on_welcome(engine, space, bytes, topic_key).await;
             }
-            KxArtifact::CatchUpRequest { channel, frame } => {
+            KxArtifact::CatchUpRequest { space, frame } => {
                 // Answer ONLY to the endpoint that authenticated this connection:
                 // the reply-to address is self-reported, and replying to a
                 // different one would let anyone aim our history batches at a
                 // third party.
                 if from.endpoint_pubkey != blob.sender {
-                    tracing::warn!(channel = ?channel, "catch-up request whose reply-to is not its sender; dropped");
+                    tracing::warn!(space = ?space, "catch-up request whose reply-to is not its sender; dropped");
                     return;
                 }
                 // A (re)joining peer is pulling history from us — remember its
                 // (possibly new) address so we can re-dial it later.
-                self.learn_peer(engine, &channel, from.clone());
+                self.learn_peer(engine, &space, from.clone());
                 // Send the batch STRAIGHT BACK to it (not via broadcast), so the
                 // answer does not depend on the mesh. Nothing to send sends nothing.
-                match engine.answer_catch_up(&channel, &frame) {
+                match engine.answer_catch_up(&space, &frame) {
                     Ok(Some(batch)) => {
                         self.direct_send(
                             from,
                             KxArtifact::CatchUpBatch {
-                                channel,
+                                space,
                                 frame: batch,
                             },
                         );
                     }
                     Ok(None) => {}
                     Err(e) => {
-                        tracing::warn!(error = %e, channel = ?channel, "could not answer catch-up request");
+                        tracing::warn!(error = %e, space = ?space, "could not answer catch-up request");
                     }
                 }
             }
-            KxArtifact::CatchUpBatch { channel, frame } => {
+            KxArtifact::CatchUpBatch { space, frame } => {
                 // Apply only an answer to a request we sent THIS authenticated
-                // endpoint for THIS channel (trust-model F1): anyone with our
+                // endpoint for THIS space (trust-model F1): anyone with our
                 // address can open a direct connection, and a batch's cursor
                 // fields are unauthenticated.
                 if !self
                     .sync
                     .catch_up_asks
-                    .answers_ours(&channel, blob.sender, Instant::now())
+                    .answers_ours(&space, blob.sender, Instant::now())
                 {
-                    tracing::warn!(channel = ?channel, "unsolicited catch-up batch; dropped");
+                    tracing::warn!(space = ?space, "unsolicited catch-up batch; dropped");
                     return;
                 }
                 if from.endpoint_pubkey != blob.sender {
-                    tracing::warn!(channel = ?channel, "catch-up batch whose reply-to is not its sender; dropped");
+                    tracing::warn!(space = ?space, "catch-up batch whose reply-to is not its sender; dropped");
                     return;
                 }
                 // The answer to our catch-up came from a member — remember it.
-                self.learn_peer(engine, &channel, from.clone());
+                self.learn_peer(engine, &space, from.clone());
                 tracing::debug!(
-                    channel = ?channel,
+                    space = ?space,
                     bytes = frame.len(),
                     "catch-up: received batch"
                 );
-                match engine.apply_catch_up(&channel, &frame, now_ms()) {
+                match engine.apply_catch_up(&space, &frame, now_ms()) {
                     Ok(applied) => {
                         // A replayed batch may carry profile announces; fetch their
                         // avatars too (the ref-only announce never pulls bytes).
@@ -694,11 +694,11 @@ impl LoopState {
                         self.drain(applied.step).await;
                         // The responder has more: pull the next window from it.
                         if let Some(request) = applied.follow_up {
-                            self.send_catch_up_request(&channel, from, request);
+                            self.send_catch_up_request(&space, from, request);
                         }
                     }
                     Err(e) => {
-                        tracing::warn!(error = %e, channel = ?channel, "could not apply catch-up batch");
+                        tracing::warn!(error = %e, space = ?space, "could not apply catch-up batch");
                     }
                 }
             }
@@ -707,12 +707,12 @@ impl LoopState {
 
     async fn on_internal<S: RunnerStore>(&mut self, engine: &mut Engine<S>, work: Internal) {
         match work {
-            Internal::CatchUp(channel) => match engine.request_catch_up(&channel) {
+            Internal::CatchUp(space) => match engine.request_catch_up(&space) {
                 Ok(step) => {
                     let peers = self
                         .sync
                         .catch_up_peers
-                        .get(&channel)
+                        .get(&space)
                         .cloned()
                         .unwrap_or_default();
                     if peers.is_empty() {
@@ -724,14 +724,14 @@ impl LoopState {
                         // peer; each answers directly. The request's only effect is
                         // the outbound frame(s); there are no events to surface.
                         tracing::debug!(
-                            channel = ?channel,
+                            space = ?space,
                             peers = peers.len(),
                             "catch-up: sending request point-to-point"
                         );
                         for out in step.outbound() {
                             for peer in &peers {
                                 self.send_catch_up_request(
-                                    &out.channel,
+                                    &out.space,
                                     peer.clone(),
                                     out.frame.clone(),
                                 );
@@ -740,25 +740,25 @@ impl LoopState {
                     }
                 }
                 Err(e) => {
-                    tracing::warn!(error = %e, channel = ?channel, "catch-up request failed");
+                    tracing::warn!(error = %e, space = ?space, "catch-up request failed");
                 }
             },
-            Internal::OverlayReady(channel) => self.on_overlay_ready(channel).await,
+            Internal::OverlayReady(space) => self.on_overlay_ready(space).await,
             Internal::SendOutcome {
-                channel,
+                space,
                 message,
                 ok,
                 reason,
             } => {
                 let event = if ok {
                     // Reached a live overlay.
-                    EngineEvent::MessageSent { channel, message }
+                    EngineEvent::MessageSent { space, message }
                 } else {
                     // Surfaced as failed; a resend re-encrypts from the log (the
                     // message is still there) at the current epoch.
-                    tracing::debug!(channel = ?channel, "send failed to reach a live overlay");
+                    tracing::debug!(space = ?space, "send failed to reach a live overlay");
                     EngineEvent::MessageSendFailed {
-                        channel,
+                        space,
                         message,
                         reason: reason.unwrap_or_default(),
                     }
@@ -810,22 +810,22 @@ impl LoopState {
                 // Soft: the cached view stays; the GUI just shows "couldn't refresh".
                 self.drain_events(vec![EngineEvent::ProfileRefreshFailed { identity, reason }]);
             }
-            Internal::ConnectivityUp(channel) => {
-                // We just (re)connected to this channel's overlay: announce our state
+            Internal::ConnectivityUp(space) => {
+                // We just (re)connected to this space's overlay: announce our state
                 // right away rather than waiting for the periodic sweep.
-                self.beat_channel(engine, &channel, true).await;
+                self.beat_space(engine, &space, true).await;
                 // If a call is active here, the media connection(s) may have dropped
                 // with the overlay — re-dial + re-attest every current other member.
                 // `connect_media` replaces a live connection, so this is safe to repeat.
                 // It is TRANSPORT-only (no MLS commit), so it NEVER advances the epoch:
                 // reconnect must not trigger the post-restart nonce-safety re-key (that
                 // is a process-RESTART concern, DEFERRED.md).
-                if self.call.media_channels.contains(&channel) {
-                    let members: Vec<(DeviceId, IdentityId)> = engine.peer_devices(&channel);
-                    self.media_connect_members(&channel, members.iter().map(|(d, _)| *d));
+                if self.call.media_spaces.contains(&space) {
+                    let members: Vec<(DeviceId, IdentityId)> = engine.peer_devices(&space);
+                    self.media_connect_members(&space, members.iter().map(|(d, _)| *d));
                     self.call
                         .media_peers
-                        .insert(channel.clone(), members.into_iter().collect());
+                        .insert(space.clone(), members.into_iter().collect());
                 }
             }
         }
@@ -839,7 +839,7 @@ impl LoopState {
             Err(e) => tracing::warn!(error = %e, "tick failed"),
         }
         // A finalized membership commit (above) frees the next queued add per
-        // channel — issue it now so serialized joiners drain one tick at a time.
+        // space — issue it now so serialized joiners drain one tick at a time.
         self.pump_all_invites(engine).await;
         // Keep each active call's media connections in step with its live roster: dial
         // a newly-added member, `disconnect_media` a departed one (a membership change
@@ -858,9 +858,9 @@ impl LoopState {
             && now.saturating_sub(self.call.last_stats_log_ms) >= CALL_STATS_LOG_INTERVAL_MS
         {
             self.call.last_stats_log_ms = now;
-            for (channel, stats) in &self.call.call_stats {
+            for (space, stats) in &self.call.call_stats {
                 tracing::info!(
-                    ?channel,
+                    ?space,
                     frames_sent = stats.frames_sent,
                     frames_recv = stats.frames_recv,
                     bytes_sent = stats.bytes_sent,
@@ -875,7 +875,7 @@ impl LoopState {
         // active call. FREE — it reads an estimate iroh already maintains (no traffic,
         // no new protocol); message-plane-only members have no media connection, so
         // they are never pinged.
-        if !self.call.media_channels.is_empty()
+        if !self.call.media_spaces.is_empty()
             && now.saturating_sub(self.call.last_rtt_poll_ms) >= RTT_POLL_INTERVAL_MS
         {
             self.call.last_rtt_poll_ms = now;
@@ -902,15 +902,15 @@ impl LoopState {
     /// peer. This is the SINGLE place effects leave the engine.
     async fn drain(&mut self, step: EngineStep) {
         // A behind-detection signal means we missed a commit and are stranded on a
-        // stale epoch. Pull the gap over the reliable DIRECT channel (the same
+        // stale epoch. Pull the gap over the reliable DIRECT space (the same
         // carrier as reconnect catch-up) rather than gossip — a stranded peer's
         // broadcasts may not reach established members. The engine already
         // rate-limits BehindDetected, so this does not spam; `schedule_catch_up` is
         // idempotent (replays apply in seq order, the missed commit before the app
         // frames encrypted to it).
         for event in &step.events {
-            if let EngineEvent::BehindDetected { channel, .. } = event {
-                self.schedule_catch_up(channel.clone());
+            if let EngineEvent::BehindDetected { space, .. } = event {
+                self.schedule_catch_up(space.clone());
             }
         }
         // Media-plane playback: decode inbound voice
@@ -938,29 +938,29 @@ impl LoopState {
         }
     }
 
-    /// Broadcast one relay-framed frame on its channel overlay, verbatim, and (for
+    /// Broadcast one relay-framed frame on its space overlay, verbatim, and (for
     /// one of our own messages) start confirming that it reached a live overlay.
     async fn broadcast(&mut self, out: Outbound) {
-        let channel = out.channel;
+        let space = out.space;
         let origin = out.origin;
-        let result = self.transport.broadcast(&channel, out.frame).await;
+        let result = self.transport.broadcast(&space, out.frame).await;
         if let Err(e) = &result {
-            tracing::warn!(error = %e, channel = ?channel, "broadcast failed");
+            tracing::warn!(error = %e, space = ?space, "broadcast failed");
         }
         // Confirm the send asynchronously (did it reach a live overlay?) so the
         // UI can show sent vs. failed without blocking the loop.
         if let Some(message) = origin {
-            self.confirm_send(channel, message, result.is_ok());
+            self.confirm_send(space, message, result.is_ok());
         }
     }
 
     /// Spawn a detached waiter that decides a send's outcome and reports it back
-    /// over the internal channel. Success = the broadcast went out AND the channel
+    /// over the internal space. Success = the broadcast went out AND the space
     /// has a gossip neighbor within `send_ack_timeout` (someone could receive it);
     /// failure = the broadcast errored, or no neighbor surfaced in time (the
     /// severed-after-reconnect case). This is NOT a per-message delivery ack —
     /// gossip is best-effort — only "did it reach a live overlay".
-    fn confirm_send(&mut self, channel: ChannelId, message: MessageId, broadcast_ok: bool) {
+    fn confirm_send(&mut self, space: SpaceId, message: MessageId, broadcast_ok: bool) {
         let transport = Arc::clone(&self.transport);
         let internal = self.internal_tx.clone();
         let timeout = self.send_ack_timeout;
@@ -968,7 +968,7 @@ impl LoopState {
             let (ok, reason) = if !broadcast_ok {
                 (false, Some("broadcast failed".to_string()))
             } else {
-                match tokio::time::timeout(timeout, transport.wait_joined(&channel)).await {
+                match tokio::time::timeout(timeout, transport.wait_joined(&space)).await {
                     Ok(Ok(())) => (true, None),
                     Ok(Err(_)) => (false, Some("channel not joined".to_string())),
                     Err(_) => (
@@ -979,7 +979,7 @@ impl LoopState {
             };
             let _ = internal
                 .send(Internal::SendOutcome {
-                    channel,
+                    space,
                     message,
                     ok,
                     reason,
@@ -989,7 +989,7 @@ impl LoopState {
     }
 
     /// Re-send a failed message by asking the engine to RE-ENCRYPT it at the
-    /// channel's current epoch (not replay stale bytes — an epoch change since the
+    /// space's current epoch (not replay stale bytes — an epoch change since the
     /// original send would have made those undecryptable). The resulting outbound
     /// is broadcast + re-confirmed via [`Self::drain`]. A no-op if the message is no
     /// longer in the log.
@@ -1017,10 +1017,10 @@ impl LoopState {
     async fn do_resend<S: RunnerStore>(
         &mut self,
         engine: &mut Engine<S>,
-        channel: ChannelId,
+        space: SpaceId,
         message: MessageId,
     ) -> Result<(), RunnerError> {
-        match engine.resend(&channel, &message, now_ms()) {
+        match engine.resend(&space, &message, now_ms()) {
             Ok(step) => {
                 self.drain(step).await;
                 Ok(())
@@ -1035,10 +1035,10 @@ impl LoopState {
     async fn do_delete<S: RunnerStore>(
         &mut self,
         engine: &mut Engine<S>,
-        channel: ChannelId,
+        space: SpaceId,
         message: MessageId,
     ) -> Result<(), RunnerError> {
-        match engine.delete_message(&channel, &message) {
+        match engine.delete_message(&space, &message) {
             Ok(step) => {
                 self.drain(step).await;
                 Ok(())
@@ -1170,7 +1170,7 @@ mod tests {
     /// interval, and a sent message re-arms it.
     #[test]
     fn should_send_typing_throttles_but_rearms_after_a_message() {
-        // First keystroke on a channel always beats.
+        // First keystroke on a space always beats.
         assert!(should_send_typing(None, None, 1_000, 4_000));
         // Within the interval: no beat.
         assert!(!should_send_typing(Some(1_000), None, 4_999, 4_000));
@@ -1185,7 +1185,7 @@ mod tests {
 
     /// The OFF-THREAD screen encode pipeline (milestone screen-hwencode): driving
     /// [`run_screen_worker`] with a synthetic capture + a real [`ScreenEncoder`] (no display
-    /// or device), the worker emits [`ScreenSegmentMsg`]s tagged with the sharing channel +
+    /// or device), the worker emits [`ScreenSegmentMsg`]s tagged with the sharing space +
     /// its generation, the stream opens on a keyframe with the periodic-IDR / P-frame cadence,
     /// and the stop signal makes the thread exit so it joins cleanly. Proves the worker plumbing
     /// without a display; the keyframe cadence holds regardless of which encoder backend the
@@ -1201,7 +1201,7 @@ mod tests {
         };
         let period = cfg.idr_interval() as usize; // 24
         let generation = 7u64;
-        let channel = ChannelId("screen-worker-test".to_string());
+        let space = SpaceId("screen-worker-test".to_string());
 
         let capture: Box<dyn ScreenCapture + Send> =
             Box::new(harmony_screen::SyntheticScreenCapture::new(w, h).expect("capture"));
@@ -1212,10 +1212,10 @@ mod tests {
         let (tx, mut rx) = mpsc::channel::<ScreenSegmentMsg>(512);
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = Arc::clone(&stop);
-        let worker_channel = channel.clone();
+        let worker_space = space.clone();
         let handle = std::thread::spawn(move || {
             run_screen_worker(
-                worker_channel,
+                worker_space,
                 generation,
                 capture,
                 encoder,
@@ -1231,7 +1231,7 @@ mod tests {
         for _ in 0..want {
             let msg = rx.blocking_recv().expect("a segment");
             assert_eq!(
-                msg.channel, channel,
+                msg.space, space,
                 "segment is tagged with the sharing channel"
             );
             assert_eq!(
@@ -1326,7 +1326,7 @@ mod tests {
         );
     }
 
-    /// #105: minted topic keys are fresh per channel (two founders of "general"
+    /// #105: minted topic keys are fresh per space (two founders of "general"
     /// never share a topic), and the Welcome envelope carries the key to the joiner
     /// byte-for-byte.
     #[test]
@@ -1345,7 +1345,7 @@ mod tests {
         let payload = encode_kx_envelope(
             from,
             KxArtifact::Welcome {
-                channel: ChannelId("general".to_string()),
+                space: SpaceId("general".to_string()),
                 bytes: vec![9, 9],
                 topic_key: a.clone(),
             },
@@ -1385,9 +1385,9 @@ mod tests {
     #[test]
     #[allow(clippy::expect_used)]
     fn encode_kx_envelope_carries_the_given_reply_to_address() {
-        let channel = ChannelId("kx-from-test".to_string());
+        let space = SpaceId("kx-from-test".to_string());
         let artifact = || KxArtifact::Welcome {
-            channel: channel.clone(),
+            space: space.clone(),
             bytes: vec![1, 2, 3, 4],
             topic_key: TopicKey([5u8; 32]),
         };

@@ -97,7 +97,7 @@ impl<K: BaseKeyProvider> SframeProtector<K> {
     }
 
     /// Mutable access to the injected base-key provider, so a shell that OWNS the
-    /// provider (e.g. the engine's per-channel call-key state) can push new-epoch
+    /// provider (e.g. the engine's per-space call-key state) can push new-epoch
     /// base keys into it as the MLS epoch advances.
     ///
     /// This is the engine-owned-provider seam (DEFERRED.md): the handoff sketched

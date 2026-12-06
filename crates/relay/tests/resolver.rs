@@ -5,7 +5,7 @@
 //! Integration tests for the commit-conflict resolver.
 //!
 //! Deterministic and fully in-memory: we wire up real `harmony-crypto`
-//! `ChannelGroup`s in one process (exactly like crypto's own conflict test) and
+//! `SpaceGroup`s in one process (exactly like crypto's own conflict test) and
 //! hand-deliver the opaque commit bytes between them — no network, no store, no
 //! timers. The point is to prove that two peers who committed CONCURRENTLY
 //! CONVERGE to the same MLS group state once each runs the resolver.
@@ -14,8 +14,8 @@
 //! (this is the sanctioned path — the resolver crate itself never touches
 //! OpenMLS). They are caller-provided and random per peer.
 
-use harmony_core_types::{ChannelId, IdentityId};
-use harmony_crypto::{ChannelGroup, CryptoError, Incoming, PendingMember};
+use harmony_core_types::{IdentityId, SpaceId};
+use harmony_crypto::{CryptoError, Incoming, PendingMember, SpaceGroup};
 use harmony_relay::{resolve_epoch, winner, Outcome, RelayError};
 use openmls::prelude::SignatureScheme;
 use openmls_basic_credential::SignatureKeyPair;
@@ -46,19 +46,18 @@ impl Peer {
     }
 }
 
-fn channel() -> ChannelId {
-    ChannelId("general".to_string())
+fn space() -> SpaceId {
+    SpaceId("general".to_string())
 }
 
-/// Build an n-member group: `peers[0]` creates the channel and adds the rest in
-/// order. Every returned [`ChannelGroup`] is in lock-step at the same epoch, and
+/// Build an n-member group: `peers[0]` creates the space and adds the rest in
+/// order. Every returned [`SpaceGroup`] is in lock-step at the same epoch, and
 /// `groups[i]` belongs to `peers[i]`.
-fn build_group(peers: &[&Peer]) -> Vec<ChannelGroup> {
+fn build_group(peers: &[&Peer]) -> Vec<SpaceGroup> {
     assert!(!peers.is_empty(), "need at least a creator");
-    let ch = channel();
-    let mut groups: Vec<ChannelGroup> = Vec::with_capacity(peers.len());
-    groups
-        .push(ChannelGroup::create(&ch, &peers[0].signer, &peers[0].cred).expect("create channel"));
+    let ch = space();
+    let mut groups: Vec<SpaceGroup> = Vec::with_capacity(peers.len());
+    groups.push(SpaceGroup::create(&ch, &peers[0].signer, &peers[0].cred).expect("create channel"));
 
     for newcomer in &peers[1..] {
         let pending = PendingMember::new(&ch);
@@ -95,9 +94,9 @@ fn build_group(peers: &[&Peer]) -> Vec<ChannelGroup> {
 
 /// Encrypt `msg` from `sender` and assert `receiver` decrypts it verbatim.
 fn assert_roundtrip(
-    sender: &mut ChannelGroup,
+    sender: &mut SpaceGroup,
     sender_peer: &Peer,
-    receiver: &mut ChannelGroup,
+    receiver: &mut SpaceGroup,
     msg: &[u8],
 ) {
     let frame = sender
@@ -282,7 +281,7 @@ fn membership_conflict_two_admins_remove_same_member() {
         .encrypt_app(&a.signer, b"members only")
         .expect("encrypt");
     match group_s.process_incoming(&frame) {
-        Err(CryptoError::NotAMember(ch)) => assert_eq!(ch, channel()),
+        Err(CryptoError::NotAMember(ch)) => assert_eq!(ch, space()),
         other => panic!("expected NotAMember for evicted S, got {other:?}"),
     }
 }

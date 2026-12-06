@@ -26,7 +26,7 @@ pub(crate) fn prune_typists(typists: &mut HashMap<IdentityId, u64>, now_ms: u64)
     typists.len() != before
 }
 
-/// The line shown above the composer for the members typing in a channel, by
+/// The line shown above the composer for the members typing in a space, by
 /// display name (already sorted by the caller), or `None` when nobody is.
 pub(crate) fn typing_label(names: &[String]) -> Option<String> {
     match names {
