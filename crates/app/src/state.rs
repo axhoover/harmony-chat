@@ -47,6 +47,8 @@ pub(crate) enum AccountAlert {
 pub(crate) enum Modal {
     None,
     AddSpace,
+    /// The Discover dialog: spaces shared in your spaces (`discover.rs`).
+    Discover,
 }
 
 /// An open right-click context menu on a space in the rail: which space and
@@ -302,6 +304,9 @@ pub(crate) struct Ui {
     pub(crate) space_settings: Signal<Option<SpaceId>>,
     /// The space whose Roles dialog is open.
     pub(crate) roles_modal: Signal<Option<SpaceId>>,
+    /// An invite link the next join dialog opens with (set by an invite embed
+    /// or the Discover dialog, taken by `AddSpaceModal`).
+    pub(crate) join_prefill: Signal<String>,
     /// The open emoji REACT picker popover (M3 reactions), if any.
     pub(crate) react_picker: Signal<Option<ReactPicker>>,
     /// The message the composer is currently replying to (a quoted-reply draft), if

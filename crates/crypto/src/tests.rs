@@ -1194,3 +1194,36 @@ fn a_context_change_the_guard_refuses_is_never_merged() {
     assert_eq!(group_b.epoch(), epoch, "not merged");
     assert_eq!(group_b.space_context(), Some(&b"ctx"[..]));
 }
+
+#[test]
+fn a_refused_competitor_never_enters_the_tie_break() {
+    // B has a valid commit in flight; A races a commit B's guard refuses. B must
+    // reject A's commit outright (not hand it to the resolver as a Conflict, where
+    // a lower hash would make B discard its own valid commit and then fail to apply
+    // the refused one), and keep its own pending commit.
+    let a = Peer::new(1);
+    let b = Peer::new(2);
+    let (mut group_a, mut group_b) = two_member_group(&a, &b);
+    group_b.set_context_guard(|_old, new, _committer| {
+        if new == Some(&b"forbidden"[..]) {
+            Err("no".into())
+        } else {
+            Ok(())
+        }
+    });
+    let epoch = group_b.epoch();
+    let _own = group_b
+        .update_space_context(&b.signer, b"ctx-b")
+        .expect("b stages");
+    let refused = group_a
+        .update_space_context(&a.signer, b"forbidden")
+        .expect("a stages");
+    assert!(matches!(
+        group_b.process_incoming(&refused),
+        Err(CryptoError::ContextRefused(_))
+    ));
+    assert!(group_b.has_pending_commit(), "b's own commit survives");
+    assert_eq!(group_b.epoch(), epoch);
+    group_b.merge_pending().expect("b merges its own commit");
+    assert_eq!(group_b.space_context(), Some(&b"ctx-b"[..]));
+}

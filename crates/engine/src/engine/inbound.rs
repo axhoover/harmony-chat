@@ -386,6 +386,16 @@ impl<S: EngineStore> Engine<S> {
                         )));
                         LiveAction::Nothing
                     }
+                    // A commit whose space-context change `authorize_context_change`
+                    // refuses: drop it like any other invalid commit, so one such frame
+                    // cannot abort a catch-up batch. A pending commit of ours stays.
+                    Err(CryptoError::ContextRefused(reason)) => {
+                        step.events.push(EngineEvent::Warning(format!(
+                            "dropped a commit on channel {space:?}: refused space \
+                             context change ({reason})"
+                        )));
+                        LiveAction::Nothing
+                    }
                     // Our own commit, replayed back (DEFERRED.md #6c). If CATCH-UP served
                     // the very commit we hold staged, a peer buffered it, and peers buffer
                     // a commit only once they APPLIED it (the winner, never a loser or a

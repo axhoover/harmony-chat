@@ -25,6 +25,7 @@
 mod account;
 mod connstr;
 mod custom_emoji;
+mod discover;
 mod endpoint_key;
 mod invite;
 mod paths;
@@ -200,6 +201,7 @@ fn App() -> Element {
         invite: use_signal(|| None),
         space_settings: use_signal(|| None),
         roles_modal: use_signal(|| None),
+        join_prefill: use_signal(String::new),
         react_picker: use_signal(|| None),
         replying_to: use_signal(|| None),
         editing: use_signal(|| None),
@@ -2090,6 +2092,9 @@ fn Shell() -> Element {
         if *ui.modal.read() == Modal::AddSpace {
             AddSpaceModal {}
         }
+        if *ui.modal.read() == Modal::Discover {
+            discover::DiscoverModal {}
+        }
         if let Some(prompt) = ui.channel_prompt.read().clone() {
             ChannelModal { prompt }
         }
@@ -2223,11 +2228,20 @@ fn Rail() -> Element {
         div { class: "rail",
             div { class: "rail-header",
                 span { "Spaces" }
-                button {
-                    class: "rail-add",
-                    title: "Create or join a space",
-                    onclick: move |_| ui.modal.clone().set(Modal::AddSpace),
-                    "+"
+                div { class: "rail-actions",
+                    button {
+                        class: "rail-add",
+                        title: "Discover spaces",
+                        "aria-label": "Discover spaces",
+                        onclick: move |_| ui.modal.clone().set(Modal::Discover),
+                        "🧭"
+                    }
+                    button {
+                        class: "rail-add",
+                        title: "Create or join a space",
+                        onclick: move |_| ui.modal.clone().set(Modal::AddSpace),
+                        "+"
+                    }
                 }
             }
             div { class: "rail-list",
@@ -4380,6 +4394,7 @@ fn MsgLine(
                 // the body (text with @-mention highlighting, then any attachments).
                 LineBody::Post { reply: Some((target, preview)), text, mentions, attachments } => {
                     let jump = msg_anchor(&target);
+                    let invites = invite::find_links(&text);
                     rsx! {
                         div { class: "reply-body",
                             match preview {
@@ -4402,18 +4417,28 @@ fn MsgLine(
                             for file in attachments {
                                 FileAttachment { space: space.clone(), id: id.clone(), file }
                             }
+                            for link in invites {
+                                discover::InviteEmbed { link }
+                            }
                         }
                     }
                 }
-                // A plain post: its text, then any attachments.
-                LineBody::Post { reply: None, text, mentions, attachments } => rsx! {
-                    if !text.is_empty() {
-                        render::Markdown { text, mentions, emoji: emoji_targets.clone() }
+                // A plain post: its text, then any attachments, then a card per
+                // invite link in the text.
+                LineBody::Post { reply: None, text, mentions, attachments } => {
+                    let invites = invite::find_links(&text);
+                    rsx! {
+                        if !text.is_empty() {
+                            render::Markdown { text, mentions, emoji: emoji_targets.clone() }
+                        }
+                        for file in attachments {
+                            FileAttachment { space: space.clone(), id: id.clone(), file }
+                        }
+                        for link in invites {
+                            discover::InviteEmbed { link }
+                        }
                     }
-                    for file in attachments {
-                        FileAttachment { space: space.clone(), id: id.clone(), file }
-                    }
-                },
+                }
                 LineBody::Unsupported => rsx! {
                     span { class: "msg-unsupported", "Unsupported message — update Harmony to view" }
                 },
@@ -6406,10 +6431,13 @@ fn SettingsPopup() -> Element {
 #[component]
 fn AddSpaceModal() -> Element {
     let ui = use_context::<Ui>();
+    // An invite embed or the Discover dialog opens this dialog on Join with
+    // the link filled in.
+    let prefill = use_hook(|| ui.join_prefill.peek().clone());
     // 0 = create, 1 = join.
-    let mut tab = use_signal(|| 0u8);
+    let mut tab = use_signal(|| u8::from(!prefill.is_empty()));
     let mut name = use_signal(String::new);
-    let mut link = use_signal(String::new);
+    let mut link = use_signal(|| prefill.clone());
     let mut note = use_signal(String::new);
     let mut intro = use_signal(String::new);
     let mut advanced = use_signal(|| false);
@@ -6448,6 +6476,13 @@ fn AddSpaceModal() -> Element {
             }
         });
     };
+
+    use_hook(move || {
+        if !prefill.is_empty() {
+            ui.join_prefill.clone().set(String::new());
+            fetch_card(prefill);
+        }
+    });
 
     let submit = use_callback(move |_: ()| {
         if busy() {

@@ -66,6 +66,27 @@ pub enum InviteError {
     Version,
 }
 
+/// Every invite link in `text` (a post's plain text), in order, deduplicated.
+/// A link ends at the first character outside the URL-safe base64 alphabet.
+pub fn find_links(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut rest = text;
+    while let Some(at) = rest.find(INVITE_PREFIX) {
+        let after = &rest[at + INVITE_PREFIX.len()..];
+        let len = after
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+            .unwrap_or(after.len());
+        if len > 0 {
+            let link = format!("{INVITE_PREFIX}{}", &after[..len]);
+            if !out.contains(&link) {
+                out.push(link);
+            }
+        }
+        rest = &after[len..];
+    }
+    out
+}
+
 /// Encode an [`Invite`] as a `harmony://join/<base64>` link.
 pub fn encode(invite: &Invite) -> Result<String, postcard::Error> {
     let bytes = postcard::to_allocvec(invite)?;
@@ -182,6 +203,21 @@ mod tests {
             got.name.chars().count(),
             harmony_core_types::MAX_SPACE_NAME_CHARS
         );
+    }
+
+    #[test]
+    fn links_are_found_in_text_and_deduplicated() {
+        let link = encode(&sample()).expect("encode");
+        let text = format!("join us: {link}. or ({link}) harmony://join/ end");
+        assert_eq!(find_links(&text), vec![link.clone()]);
+        assert!(decode(&find_links(&text)[0]).is_ok());
+        assert!(find_links("no links here").is_empty());
+        let other = encode(&Invite {
+            space: SpaceId([9; 32]),
+            ..sample()
+        })
+        .expect("encode");
+        assert_eq!(find_links(&format!("{other}\n{link}")), vec![other, link]);
     }
 
     #[test]
