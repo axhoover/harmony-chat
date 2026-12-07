@@ -238,6 +238,26 @@ device names will be noisy — see DEFERRED.md).
 6. **Recover with phrase** on a fresh data dir with the phrase from step 1, then rejoin a channel by
    invite → once the old devices see the rotated record (they share that channel) they are signed out.
 
+**Accessibility (CI checks contrast and markup, but no screen reader runs in CI, so a human
+runs this once per release):**
+1. Keyboard only (no mouse): create an account, join a space, send, edit (Up in an empty
+   composer), reply/react/delete via arrow keys + R / + / Delete on a message, switch
+   channels (Alt+Up/Down, Ctrl/Cmd+K), open and close Settings, start/leave a call, open a
+   member's volume menu (Shift+F10), share a screen. Focus is always visible and never lost
+   when a dialog closes. F6 cycles spaces → messages → composer → members.
+2. **VoiceOver (macOS):** the rotor lists the landmarks (navigation, main, complementary) and
+   the channel heading; an incoming message in the open channel is spoken once ("Alex:
+   lunch?"); a mention elsewhere interrupts; a catch-up burst is ONE line ("14 new messages
+   in #general"); every button has a spoken name; mute reads "Mute microphone, pressed".
+3. **NVDA (Windows):** the same script; the message list moves with Up/Down in focus mode.
+4. **Windows High Contrast on:** presence dots (shapes), selection, focus ring and the
+   speaking ring are all still visible.
+5. OS "reduce motion" on: the typing dots and syncing pulse are still; "increase contrast"
+   (macOS) switches to the high-contrast palette.
+6. Ctrl/Cmd + to 200% and the largest text size: nothing clipped or overlapping at a
+   1280px-wide window.
+7. **Orca (Linux):** best effort; note what works.
+
 **Screen share (macOS, inter-frame M2 — CI has no display + cannot verify webview MSE rendering of
 P-frames, so a human MUST run this):**
 1. **Screen-recording permission:** the FIRST time you press Share, macOS shows its
@@ -541,6 +561,29 @@ that still binds new work:
   `Post`, not-own, logical > marker), and the marker is advanced FORWARD-only when a
   channel is VIEWED (opened, or a message arrives while it is selected). Live in-session increment for
   a non-selected channel is unchanged. See DEFERRED.md #74.
+- **The app meets WCAG 2.2 AA, and tests hold it there (`crates/app/src/a11y.rs`, `keyboard.rs`).**
+  Everything is app-side and display-only (no wire, engine or store change). New UI MUST:
+  use `button` / `a` for anything clickable (never `onclick` on a `div`/`span`/`li` unless
+  it is a scrim, a mouse-only duplicate marked `aria-hidden`, or made operable by hand with
+  `tabindex` + `onkeydown`); give an icon-only button an `aria-label`; never write
+  `outline: none` (one global `:focus-visible` ring in `--focus`); reveal a hover-only
+  control on `:focus-within` too; size fonts in `rem` (the root is `14px * --text-scale`);
+  colour accent TEXT with `--accent-text`, field outlines with `--border-strong`, filled
+  danger buttons with `--danger-bg`; and render a member-chosen colour through
+  `a11y::name_style` (two readable variants the theme picks between). A dialog or popup
+  gets `role` + `aria-labelledby`/`aria-label`, an `a11y::FocusScope` inside it (focus in,
+  Tab trapped for dialogs, arrows for menus, focus returned to the opener on close) and an
+  Escape handler. Screen-reader news goes through `a11y::announce` (queued, flushed every
+  400 ms, a burst of grouped messages summarised as a count by the pure `summarize`); the
+  feed is `role="log"` with `aria-live="off"` so channel switches and "show older" stay
+  silent. Root hooks the Settings UI writes: `--text-scale`, `data-motion`,
+  `data-contrast`, `data-underline-links`, `data-name-colors`, `--letter-spacing`,
+  `--word-spacing`, `--line-height`; the OS media queries (`prefers-reduced-motion`,
+  `prefers-contrast`, `forced-colors`) apply when the person has not chosen. Global keys
+  live in ONE listener (`keyboard::GLOBAL_KEYS_JS`) and are listed in `keyboard::SHORTCUTS`
+  (keep both in step); single-letter keys act only on a focused message line (2.1.4).
+  The `a11y` tests fail CI on a contrast regression in any palette, an `outline: none`, a
+  hover reveal without a focus twin, a px font size, or a click-only element.
 - **Chat renders markdown DISPLAY-ONLY (app-side, `crates/app/src/render`).** The wire stays
   a post's plain `text`; `render::markdown` is a PURE, panic-free transform (text → `Block` tree),
   mapped to TYPED rsx elements (NEVER an HTML string / `dangerous_inner_html`). It now renders GFM
