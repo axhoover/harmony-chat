@@ -1215,4 +1215,24 @@ mod tests {
         );
         assert!(!url.contains('\n'), "no raw newlines: {url}");
     }
+
+    #[test]
+    fn step_space_swaps_with_a_neighbour_and_stops_at_the_ends() {
+        let list: Vec<SpaceId> = ["a", "b", "c"]
+            .iter()
+            .map(|n| SpaceId(n.to_string()))
+            .collect();
+        let names = |v: Vec<SpaceId>| v.into_iter().map(|s| s.0).collect::<Vec<_>>();
+        assert_eq!(
+            names(step_space(&list, &list[1], true).unwrap()),
+            ["b", "a", "c"]
+        );
+        assert_eq!(
+            names(step_space(&list, &list[1], false).unwrap()),
+            ["a", "c", "b"]
+        );
+        assert_eq!(step_space(&list, &list[0], true), None);
+        assert_eq!(step_space(&list, &list[2], false), None);
+        assert_eq!(step_space(&list, &SpaceId("x".into()), true), None);
+    }
 }
