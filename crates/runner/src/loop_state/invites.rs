@@ -172,7 +172,7 @@ pub(crate) fn pick_invite_contacts(me: PeerAddr, learned: &[PeerAddr]) -> Vec<Pe
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct MailboxEntry {
     /// The device the Welcome seats.
-    pub(crate) device: [u8; 32],
+    pub(crate) device: SignatureKey,
     /// The Welcome bytes.
     pub(crate) welcome: Vec<u8>,
     /// The space's gossip topic key, sent beside the Welcome (#105).
@@ -220,7 +220,7 @@ impl LoopState {
                         Ok(entries) => {
                             for entry in &entries {
                                 self.membership.mailbox_schedule.insert(
-                                    (space.clone(), entry.device),
+                                    (space.clone(), entry.device.clone()),
                                     MailboxSchedule {
                                         in_flight: false,
                                         due: now,
@@ -309,14 +309,14 @@ impl LoopState {
     pub(crate) fn post_welcome(
         &mut self,
         space: SpaceId,
-        device: [u8; 32],
+        device: SignatureKey,
         dest: PeerAddr,
         welcome: Vec<u8>,
         topic_key: TopicKey,
         state: Option<Vec<u8>>,
     ) {
         let entry = MailboxEntry {
-            device,
+            device: device.clone(),
             welcome,
             topic_key: topic_key.0,
             state,
@@ -351,7 +351,7 @@ impl LoopState {
         &mut self,
         engine: &mut Engine<S>,
         space: &SpaceId,
-        device: [u8; 32],
+        device: SignatureKey,
         reply: PeerAddr,
         sender: [u8; 32],
     ) -> bool {
@@ -394,18 +394,18 @@ impl LoopState {
             if changed {
                 self.persist_mailbox(engine, &space);
             }
-            let due: Vec<[u8; 32]> = self
+            let due: Vec<SignatureKey> = self
                 .membership
                 .mailbox
                 .get(&space)
                 .map(|entries| {
                     entries
                         .iter()
-                        .map(|e| e.device)
+                        .map(|e| e.device.clone())
                         .filter(|device| {
                             self.membership
                                 .mailbox_schedule
-                                .get(&(space.clone(), *device))
+                                .get(&(space.clone(), device.clone()))
                                 .is_none_or(|s| !s.in_flight && now >= s.due)
                         })
                         .collect()
@@ -432,7 +432,7 @@ impl LoopState {
         &mut self,
         engine: &mut Engine<S>,
         space: &SpaceId,
-        device: [u8; 32],
+        device: SignatureKey,
         delivered: bool,
     ) {
         if delivered {
@@ -467,8 +467,8 @@ impl LoopState {
 
     /// Send one mailbox entry now, unless a delivery is already in flight and
     /// `force` is not set.
-    fn deliver_mailbox_entry(&mut self, space: &SpaceId, device: [u8; 32], force: bool) {
-        let key = (space.clone(), device);
+    fn deliver_mailbox_entry(&mut self, space: &SpaceId, device: SignatureKey, force: bool) {
+        let key = (space.clone(), device.clone());
         let schedule = self
             .membership
             .mailbox_schedule

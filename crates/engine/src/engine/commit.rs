@@ -337,7 +337,7 @@ impl<S: EngineStore> Engine<S> {
 
 /// The device an `AddMember` commit seats (from its KeyPackage), for the Welcome
 /// mailbox (DEFERRED.md #8); `None` for any other intent.
-pub(super) fn welcome_invitee(intent: &CommitIntent) -> Option<[u8; 32]> {
+pub(super) fn welcome_invitee(intent: &CommitIntent) -> Option<SignatureKey> {
     match intent {
         CommitIntent::AddMember { key_package } => device_in_key_package(key_package)
             .ok()

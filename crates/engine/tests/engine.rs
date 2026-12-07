@@ -2176,7 +2176,7 @@ fn forged_profiles_are_dropped() {
         status: String::new(),
         updated_ms: 5_000,
         avatar: None,
-        signature: [0u8; 64],
+        signature: Vec::new(),
     };
     let frame = a
         .engine
@@ -2204,7 +2204,7 @@ fn forged_profiles_are_dropped() {
         status: String::new(),
         updated_ms: 5_000,
         avatar: None,
-        signature: [7u8; 64], // not a valid signature over the record
+        signature: vec![7u8; harmony_core_types::SIGNATURE_LEN], // not a valid signature over the record
     };
     let frame = a
         .engine
@@ -2378,14 +2378,14 @@ fn pulled_profile_with_oversize_avatar_is_rejected_before_fetch() {
             size: MAX_AVATAR_BYTES + 1,
             mime: AvatarMime::Png,
         }),
-        signature: [0u8; 64],
+        signature: Vec::new(),
     };
     record.signature = {
-        use harmony_identity::ed25519_dalek::{Signer, SigningKey};
+        use harmony_identity::harmony_sig::SigningKey;
         let seed = alice.engine.keystore().export_device_seed();
-        SigningKey::from_bytes(&seed)
+        SigningKey::from_seed(&seed)
             .sign(&record.signing_bytes())
-            .to_bytes()
+            .expect("sign")
     };
     let bytes = alice.engine.encode_profile_answer(record).expect("encode");
 
@@ -2462,7 +2462,7 @@ fn pulled_profile_with_bad_signature_is_rejected() {
         status: String::new(),
         updated_ms: 0,
         avatar: None,
-        signature: [7u8; 64], // not a valid signature over the record
+        signature: vec![7u8; harmony_core_types::SIGNATURE_LEN], // not a valid signature over the record
     };
     let bytes = alice.engine.encode_profile_answer(record).expect("encode");
     let step = bob
@@ -4873,7 +4873,9 @@ fn catch_up_from_a_restarted_member_misses_nothing() {
 fn direct_catch_up_is_byte_bounded_and_completes_through_follow_ups() {
     let ch = space();
     let (mut a, b, mut c) = trio(&ch);
-    let budget = 2_000;
+    // Each frame is ~3 KB (a 200-byte post plus its 2 484-byte hybrid MLS
+    // signature), so this holds two frames per window.
+    let budget = 8_000;
     let mut b = restart(
         b,
         EngineConfig {

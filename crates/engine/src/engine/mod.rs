@@ -7,12 +7,12 @@ use harmony_account::{AccountRecord, AccountState, DeviceStatus, MergeOutcome};
 use harmony_core_types::{
     validate_status_custom, AccountAnnounce, AppPayload, AvatarRef, CallEvent, ChannelChange,
     ChannelId, Content, DeviceId, EmojiChange, FileRef, IdentityId, MemberState, Message,
-    MessageId, PinChange, Post, PresenceState, ProfileRecord, Reaction, SendTime, Signal, SpaceId,
-    TypingBeat, Vote, MAX_MESSAGE_CONTENT_BYTES,
+    MessageId, PinChange, Post, PresenceState, ProfileRecord, Reaction, SendTime, Signal,
+    SignatureKey, SpaceId, TypingBeat, Vote, MAX_MESSAGE_CONTENT_BYTES,
 };
 use harmony_crypto::{
-    device_in_key_package, frame_meta, signer_from_device, CryptoError, DeviceCredential, Incoming,
-    PendingMember, SignatureKeyPair, SpaceGroup, VerifiedDevice,
+    device_in_key_package, frame_meta, signer_from_device, CryptoError, DeviceCredential,
+    DeviceSigner, Incoming, PendingMember, SpaceGroup, VerifiedDevice,
 };
 use harmony_identity::{verify_profile, Keystore};
 // The MLS-exporter -> SFrame `base_key` bridge (`harmony-media-keys`) + the real
@@ -138,11 +138,15 @@ const RECENT_MESSAGE_MS: u64 = 5 * 60_000;
 /// signal (kind 5; kinds 0 to 3 retired). 14 made a group a SPACE with channels inside
 /// it: `Post` carries its channel, `TypingBeat` names one, and the `CHANNEL` content
 /// kind (7) creates, renames and deletes channels.
-/// 15 added the `Leave` content kind (6, DEFERRED.md #35). 16 sends a newcomer the
-/// admitter's sealed STATE BUNDLE (space state + recent history) beside the Welcome,
-/// and adds pins (`PIN` = 9), poll votes (`VOTE` = 10) and the `thread` and `poll`
-/// fields of `Post`.
-pub const PROTOCOL_VERSION: u32 = 16;
+/// 15 added the `Leave` content kind (6, DEFERRED.md #35).
+/// 16 made every signature hybrid Ed25519 + ML-DSA-44 (`harmony-sig`): MLS leaves,
+/// signals, account logs, device certs, revocations, profiles and attestation
+/// (DEFERRED.md #107).
+/// 17 sends a newcomer the admitter's sealed STATE BUNDLE (space state + recent
+/// history) beside the Welcome; adds pins (`PIN` = 9), poll votes (`VOTE` = 10), the
+/// `thread` and `poll` fields of `Post`, and channel topics and arrangement
+/// (`ChannelChange::{Topic, Arrange}`).
+pub const PROTOCOL_VERSION: u32 = 17;
 
 /// Bounded trust on a peer's ADVERTISED protocol version (mirrors
 /// [`EPOCH_BEHIND_LOOKAHEAD`]). A beat's `protocol` is self-asserted by the (authenticated)
@@ -501,9 +505,9 @@ pub struct Engine<S> {
     /// This device (identity v2): its id, public key, and the self-contained
     /// credential (account log + root-signed cert) carried in our MLS leaves.
     device: DeviceId,
-    device_key: [u8; 32],
+    device_key: SignatureKey,
     credential: DeviceCredential,
-    signer: SignatureKeyPair,
+    signer: DeviceSigner,
     /// Other accounts' verified state (log, live devices, revocations), learned
     /// from roster credentials and [`AppPayload::Account`] records and persisted
     /// via [`AccountStore`]. The receive path drops frames from any device this
@@ -604,7 +608,7 @@ pub struct Engine<S> {
     /// applied commit prunes the devices it removed. Durable
     /// ([`harmony_store::MembershipSlot::Departures`]) so a restart of the designated member still
     /// removes them: the `Leave` op that marked them is never re-processed.
-    departing: HashMap<SpaceId, BTreeSet<[u8; 32]>>,
+    departing: HashMap<SpaceId, BTreeSet<SignatureKey>>,
     config: EngineConfig,
 }
 
@@ -637,7 +641,7 @@ impl<S: EngineStore> Engine<S> {
         // export, consumed immediately to build the MLS signer, then dropped.
         let signer = {
             let seed = keystore.export_device_seed();
-            signer_from_device(&seed, &device_key)
+            signer_from_device(&seed)
         };
         // Warm the account cache from disk. An undecodable or unverifiable row
         // is skipped (the roster and fresh announces will re-teach it).
@@ -834,7 +838,7 @@ impl<S: EngineStore> Engine<S> {
 
     /// Whether this exact device has a leaf in `space` (re-adding it would fail
     /// MLS's duplicate-signature-key check).
-    pub fn has_device(&self, space: &SpaceId, device_key: &[u8; 32]) -> bool {
+    pub fn has_device(&self, space: &SpaceId, device_key: &SignatureKey) -> bool {
         matches!(self.spaces.get(space), Some(SpaceEntry::Active(a)) if a.group.has_device(device_key))
     }
 
@@ -844,8 +848,8 @@ impl<S: EngineStore> Engine<S> {
     }
 
     /// This device's public signing key.
-    pub fn device_key(&self) -> [u8; 32] {
-        self.device_key
+    pub fn device_key(&self) -> SignatureKey {
+        self.device_key.clone()
     }
 
     /// The OTHER devices seated in `space` (every leaf but ours), as

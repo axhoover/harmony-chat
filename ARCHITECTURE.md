@@ -154,7 +154,8 @@ by guessing.** `add_member`/`remove_member`/`self_update` each leave a *pending*
 epoch while one is pending surfaces as `Incoming::Conflict`, not an error. It also
 exposes an opaque additive surface for the media bridge (`export_secret`,
 `current_epoch`, `own_leaf_index`, …) that leaks no OpenMLS type. The ciphersuite is the
-post-quantum hybrid `MLS_128_MLKEM768X25519_AES256GCM_SHA384_Ed25519` (X-Wing KEM); see
+post-quantum `MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44` (X-Wing KEM), run with a
+hybrid Ed25519 + ML-DSA-44 signature (`harmony-sig`) through harmony's own OpenMLS provider; see
 [docs/post-quantum.md](docs/post-quantum.md).
 
 ### `relay` — commit-conflict resolver + store-and-forward
@@ -242,7 +243,7 @@ group scoped to the space), roles and per-channel voice are deferred
 
 ### Signed profiles + avatars
 A self-verifying `ProfileRecord` (name/colour/status/avatar-ref, last-writer-wins,
-detached Ed25519 over a canonical encoding) rides the `AppPayload` rail and is cached
+detached hybrid Ed25519 + ML-DSA-44 signature over a canonical encoding) rides the `AppPayload` rail and is cached
 durably. **CORE INVARIANT: avatar/file *bytes* never propagate.** Only the record and
 its content-addressed `AvatarRef`/`FileRef` (BLAKE3 hash + size + mime) travel; the
 bytes move solely via an explicit, on-demand iroh-blobs fetch keyed by hash. The GUI

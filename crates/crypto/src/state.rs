@@ -20,7 +20,6 @@ use std::collections::HashMap;
 
 use harmony_core_types::SpaceId;
 use openmls::prelude::{GroupId, MlsGroup, OpenMlsProvider};
-use openmls_rust_crypto::OpenMlsRustCrypto;
 
 use crate::error::CryptoError;
 use crate::group::SpaceGroup;
@@ -139,7 +138,7 @@ impl SpaceGroup {
     /// Returns [`CryptoError::NotAMember`] if the entries hold no loadable group
     /// for `space`.
     pub fn load_state(space: &SpaceId, entries: StateEntries) -> Result<Self, CryptoError> {
-        let provider = OpenMlsRustCrypto::default();
+        let provider = crate::provider::HarmonyProvider::default();
         let values: HashMap<Vec<u8>, Vec<u8>> = entries.into_iter().collect();
         {
             let mut storage = provider

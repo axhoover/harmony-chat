@@ -5,9 +5,9 @@
 //!
 //! ```text
 //! k_bun[E]  = MLS-Exporter("harmony state bundle v1", space id, 32)
-//! frame     = u64be(E) ‖ u32be(leaf) ‖ nonce[24] ‖ XChaCha20-Poly1305_{k_bun[E]}(sig[64] ‖ body ; aad)
+//! frame     = u64be(E) ‖ u32be(leaf) ‖ nonce[24] ‖ XChaCha20-Poly1305_{k_bun[E]}(sig ‖ body ; aad), sig = SIGNATURE_LEN bytes
 //! aad       = "harmony-bundle-aad:v1" ‖ u64be(len(gid)) ‖ gid ‖ u64be(E) ‖ u32be(leaf)
-//! sig       = Ed25519_{leaf key}("harmony-bundle-sig:v1" ‖ u64be(len(gid)) ‖ gid ‖ u64be(E) ‖ u32be(leaf) ‖ body)
+//! sig       = hybrid Ed25519 + ML-DSA-44 (`harmony-sig`) by the leaf key over ("harmony-bundle-sig:v1" ‖ u64be(len(gid)) ‖ gid ‖ u64be(E) ‖ u32be(leaf) ‖ body)
 //! ```
 //!
 //! The admitter seals the bundle under the epoch its add-commit created, which is
@@ -20,13 +20,12 @@
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
-use openmls::prelude::{OpenMlsCrypto, OpenMlsProvider, OpenMlsRand, SignatureScheme};
-use openmls_basic_credential::SignatureKeyPair;
-use openmls_traits::signatures::Signer;
+use openmls::prelude::{OpenMlsProvider, OpenMlsRand};
 use zeroize::Zeroizing;
 
 use crate::error::CryptoError;
 use crate::group::SpaceGroup;
+use crate::provider::DeviceSigner;
 use harmony_account::VerifiedDevice;
 
 /// The MLS exporter label for the per-epoch state-bundle key.
@@ -35,7 +34,7 @@ const AAD_DOMAIN: &[u8] = b"harmony-bundle-aad:v1";
 const SIG_DOMAIN: &[u8] = b"harmony-bundle-sig:v1";
 const NONCE_LEN: usize = 24;
 const HEADER_LEN: usize = 8 + 4 + NONCE_LEN;
-const SIG_LEN: usize = 64;
+const SIG_LEN: usize = harmony_core_types::SIGNATURE_LEN;
 const TAG_LEN: usize = 16;
 /// The largest bundle body this seal accepts. It must fit, with its envelope,
 /// inside one direct transport message (1 MiB).
@@ -81,7 +80,7 @@ impl SpaceGroup {
     /// Seal `body` as a state bundle from our own leaf, under the current epoch.
     pub fn seal_bundle(
         &mut self,
-        signer: &SignatureKeyPair,
+        signer: &DeviceSigner,
         body: &[u8],
     ) -> Result<Vec<u8>, CryptoError> {
         if body.len() > MAX_BUNDLE_BODY {
@@ -97,7 +96,7 @@ impl SpaceGroup {
         to_sign.extend_from_slice(&bind);
         to_sign.extend_from_slice(body);
         let sig = signer
-            .sign(&to_sign)
+            .sign_raw(&to_sign)
             .map_err(|e| CryptoError::Mls(format!("bundle signing failed: {e:?}")))?;
         if sig.len() != SIG_LEN {
             return Err(reject("unexpected signature length"));
@@ -178,9 +177,7 @@ impl SpaceGroup {
         signed.extend_from_slice(SIG_DOMAIN);
         signed.extend_from_slice(&bind);
         signed.extend_from_slice(body);
-        self.provider
-            .crypto()
-            .verify_signature(SignatureScheme::ED25519, &signed, &device.device_key, sig)
+        harmony_sig::verify(&device.device_key, &signed, sig)
             .map_err(|_| reject("bad signature"))?;
         Ok(OpenedBundle {
             epoch,

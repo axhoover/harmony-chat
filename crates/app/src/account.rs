@@ -110,8 +110,9 @@ enum LinkPhase {
     Failed(String),
 }
 
-fn short_key(key: &[u8; 32]) -> String {
-    key[..4].iter().map(|b| format!("{b:02x}")).collect()
+/// The first 4 bytes of a device's id, as hex (the id is a hash of its key).
+fn short_id(id: &harmony_core_types::DeviceId) -> String {
+    id.0[..4].iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Settings → Devices: this account's devices, link a new one, revoke one.
@@ -136,7 +137,8 @@ pub(crate) fn DevicesSection() -> Element {
     let mut code_text = use_signal(String::new);
     let mut phase = use_signal(|| LinkPhase::Idle);
     let mut confirm_tx: Signal<Option<oneshot::Sender<bool>>> = use_signal(|| None);
-    let mut revoke_target: Signal<Option<([u8; 32], String)>> = use_signal(|| None);
+    let mut revoke_target: Signal<Option<(harmony_core_types::SignatureKey, String)>> =
+        use_signal(|| None);
     let mut revoke_error = use_signal(String::new);
 
     let start_link = {
@@ -204,10 +206,10 @@ pub(crate) fn DevicesSection() -> Element {
                 None => rsx! { p { class: "settings-hint", "Loading…" } },
                 Some(own) => rsx! {
                     for device in own.devices.clone() {
-                        div { class: "settings-row", key: "{short_key(&device.device_key)}",
+                        div { class: "settings-row", key: "{short_id(&device.device_id)}",
                             label {
                                 if device.label.is_empty() { "Unnamed device" } else { "{device.label}" }
-                                div { class: "settings-hint mono", "{short_key(&device.device_key)}" }
+                                div { class: "settings-hint mono", "{short_id(&device.device_id)}" }
                             }
                             if device.device_key == own.this_device {
                                 span { class: "settings-hint", "This device" }
@@ -215,11 +217,11 @@ pub(crate) fn DevicesSection() -> Element {
                                 button {
                                     class: "btn-ghost",
                                     onclick: {
-                                        let key = device.device_key;
+                                        let key = device.device_key.clone();
                                         let label = device.label.clone();
                                         move |_| {
                                             revoke_error.set(String::new());
-                                            revoke_target.set(Some((key, label.clone())));
+                                            revoke_target.set(Some((key.clone(), label.clone())));
                                         }
                                     },
                                     "Remove"
@@ -294,6 +296,7 @@ pub(crate) fn DevicesSection() -> Element {
                                 let mut devices_rev = ui.devices_rev;
                                 move |_| {
                                     let handle = handle.clone();
+                                    let key = key.clone();
                                     spawn(async move {
                                         match handle.revoke_device(key).await {
                                             Ok(()) => {

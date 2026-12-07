@@ -344,7 +344,7 @@ Any other leading byte is a typed decode error; no older form is read.
 `content_kind` (`codec::content_kinds`): 0 `Post`, 1 `Edit`, 2 `Delete`, 3 `Reaction`,
 4 `Emoji`, 5 `Call`, 6 `Leave` (empty body). An unknown envelope `kind` is skipped with a
 warning; an unknown `content_kind`, or a body that does not decode canonically, becomes a
-stored `Content::Unknown` placeholder. `PROTOCOL_VERSION` is 15.
+stored `Content::Unknown` placeholder. `PROTOCOL_VERSION` is 16.
 
 ### Signal lane (`TAG_SIGNAL` = 0x02)
 
@@ -353,9 +353,9 @@ MLS application ratchet. Its frame, sealed by `crates/crypto/src/signal.rs`:
 
 ```
 k_sig[E] = MLS-Exporter("harmony signal v1", group_id, 32)
-frame    = u64be(E) ‖ u32be(leaf) ‖ nonce[24] ‖ XChaCha20-Poly1305_{k_sig[E]}(sig[64] ‖ body ; aad)
+frame    = u64be(E) ‖ u32be(leaf) ‖ nonce[24] ‖ XChaCha20-Poly1305_{k_sig[E]}(sig[2484] ‖ body ; aad)
 aad      = "harmony-signal-aad:v1" ‖ u64be(len gid) ‖ gid ‖ u64be(E) ‖ u32be(leaf)
-sig      = Ed25519_leaf("harmony-signal-sig:v1" ‖ u64be(len gid) ‖ gid ‖ u64be(E) ‖ u32be(leaf) ‖ body)
+sig      = Sig_leaf("harmony-signal-sig:v1" ‖ u64be(len gid) ‖ gid ‖ u64be(E) ‖ u32be(leaf) ‖ body)
 body     = 0x01 ‖ postcard(AppEnvelope { kind, body })   kinds: 0 Presence, 1 Version, 2 Status,
                                                           3 ScreenShare, 4 Typing
 ```

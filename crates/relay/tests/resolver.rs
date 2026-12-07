@@ -14,29 +14,37 @@
 //! (this is the sanctioned path — the resolver crate itself never touches
 //! OpenMLS). They are caller-provided and random per peer.
 
+use harmony_account::harmony_sig::SigningKey;
 use harmony_core_types::{IdentityId, SpaceId};
-use harmony_crypto::{CryptoError, Incoming, PendingMember, SpaceGroup};
+use harmony_crypto::{
+    signer_from_device, CryptoError, DeviceSigner, Incoming, PendingMember, SpaceGroup,
+};
 use harmony_relay::{resolve_epoch, winner, Outcome, RelayError};
-use openmls::prelude::SignatureScheme;
-use openmls_basic_credential::SignatureKeyPair;
+
+/// 32 fresh random bytes (a signing-key seed).
+fn random_seed() -> [u8; 32] {
+    use rand_core::RngCore;
+    let mut seed = [0u8; 32];
+    rand_core::OsRng.fill_bytes(&mut seed);
+    seed
+}
 
 /// A test peer: one device of its own account (a fresh root + log), with an
 /// ephemeral MLS signer certified as that device. The leaf's credential binds
 /// the signer to the account, exactly as `harmony-identity` does in production.
 struct Peer {
     identity: IdentityId,
-    signer: SignatureKeyPair,
+    signer: DeviceSigner,
     cred: harmony_account::DeviceCredential,
 }
 
 impl Peer {
     /// `_seed` only keeps call sites readable/distinct.
     fn new(_seed: u8) -> Self {
-        let root = ed25519_dalek::SigningKey::generate(&mut rand_core::OsRng);
+        let root = SigningKey::from_seed(&random_seed());
         let log = harmony_account::AccountLog::create(&root, [0u8; 32]).expect("account");
-        let signer =
-            SignatureKeyPair::new(SignatureScheme::ED25519).expect("generate ed25519 signer");
-        let key: [u8; 32] = signer.public().try_into().expect("32-byte key");
+        let signer = signer_from_device(&random_seed());
+        let key = signer.public().clone();
         let cert = harmony_account::DeviceCert::issue(&log, &root, key, 0, "test").expect("cert");
         Self {
             identity: log.identity(),

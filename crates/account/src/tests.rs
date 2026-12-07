@@ -1,20 +1,25 @@
 //! Deterministic tests: fixed seeds, no network, no clock.
 
-use ed25519_dalek::SigningKey;
+use harmony_core_types::SignatureKey;
+use harmony_sig::SigningKey;
 
 use crate::*;
 
 fn key(n: u8) -> SigningKey {
-    SigningKey::from_bytes(&[n; 32])
+    SigningKey::from_seed(&[n; 32])
 }
 
-fn pk(n: u8) -> [u8; 32] {
-    key(n).verifying_key().to_bytes()
+fn pk(n: u8) -> SignatureKey {
+    key(n).public().clone()
+}
+
+fn id(n: u8) -> harmony_core_types::DeviceId {
+    device_id(&pk(n))
 }
 
 /// Account with root R0 = key(1), recovery R1 = key(2).
 fn account() -> AccountLog {
-    AccountLog::create(&key(1), RootKey::from_ed25519(&key(2)).commitment()).unwrap()
+    AccountLog::create(&key(1), RootKey::of(&key(2)).commitment()).unwrap()
 }
 
 fn cred(log: &AccountLog, root: &SigningKey, dev: u8) -> DeviceCredential {
@@ -29,9 +34,9 @@ fn identity_is_stable_and_not_the_root_key() {
     let a = account();
     assert_eq!(a.verify().unwrap(), a.identity());
     assert_eq!(a.identity(), account().identity());
-    assert_ne!(a.identity().0, pk(1));
+    assert_ne!(&a.identity().0[..], &pk(1).as_bytes()[..32]);
     // A different recovery commitment is a different account.
-    let b = AccountLog::create(&key(1), RootKey::from_ed25519(&key(3)).commitment()).unwrap();
+    let b = AccountLog::create(&key(1), RootKey::of(&key(3)).commitment()).unwrap();
     assert_ne!(a.identity(), b.identity());
 }
 
@@ -48,11 +53,11 @@ fn rotation_requires_the_committed_key_and_keeps_identity() {
         Err(AccountError::NextKeyMismatch)
     );
     let r = a
-        .rotate(&key(2), RootKey::from_ed25519(&key(3)).commitment())
+        .rotate(&key(2), RootKey::of(&key(3)).commitment())
         .unwrap();
     assert_eq!(r.verify().unwrap(), a.identity());
     assert_eq!(r.seq(), 1);
-    assert_eq!(r.current_root(), &RootKey::from_ed25519(&key(2)));
+    assert_eq!(r.current_root(), &RootKey::of(&key(2)));
     // And again, with the second recovery key.
     let r2 = r.rotate(&key(3), [0; 32]).unwrap();
     assert_eq!(r2.verify().unwrap(), a.identity());
@@ -63,7 +68,7 @@ fn rotation_requires_the_committed_key_and_keeps_identity() {
 fn tampered_log_fails_verification() {
     let a = account();
     let mut bytes = postcard::to_allocvec(&a).unwrap();
-    // Layout ends `.. sig_len, sig[64], rotations_len(=0)`: flip a signature byte.
+    // Layout ends `.. sig_len, sig[2484], rotations_len(=0)`: flip a signature byte.
     let at = bytes.len() - 2;
     bytes[at] ^= 1;
     let t: AccountLog = postcard::from_bytes(&bytes).unwrap();
@@ -74,10 +79,13 @@ fn tampered_log_fails_verification() {
 fn credential_verifies_only_for_its_own_device_key() {
     let a = account();
     let c = cred(&a, &key(1), 10);
-    let d = c.verify(&pk(10)).unwrap();
+    let d = c.verify(pk(10).as_bytes()).unwrap();
     assert_eq!(d.identity, a.identity());
     assert_eq!(d.device_id, device_id(&pk(10)));
-    assert_eq!(c.verify(&pk(11)), Err(AccountError::DeviceKeyMismatch));
+    assert_eq!(
+        c.verify(pk(11).as_bytes()),
+        Err(AccountError::DeviceKeyMismatch)
+    );
     let rt = DeviceCredential::from_bytes(&c.to_bytes().unwrap()).unwrap();
     assert_eq!(rt, c);
     // Trailing bytes are refused.
@@ -111,14 +119,17 @@ fn cert_from_another_account_is_rejected() {
         log: a,
         cert: foreign,
     };
-    assert_eq!(c.verify(&pk(10)), Err(AccountError::WrongIdentity));
+    assert_eq!(
+        c.verify(pk(10).as_bytes()),
+        Err(AccountError::WrongIdentity)
+    );
 }
 
 #[test]
 fn revocation_dominates_in_any_order() {
     let a = account();
     let cert = DeviceCert::issue(&a, &key(1), pk(10), 0, "x").unwrap();
-    let rev = DeviceRevocation::issue(&a, &key(1), pk(10), 5).unwrap();
+    let rev = DeviceRevocation::issue(&a, &key(1), id(10), 5).unwrap();
 
     let mut s1 = AccountState::new(a.clone()).unwrap();
     s1.apply_cert(&cert).unwrap();
@@ -131,7 +142,8 @@ fn revocation_dominates_in_any_order() {
     assert_eq!(s1, s2);
     assert_eq!(s1.status(&pk(10)), DeviceStatus::Revoked);
     assert_eq!(
-        s1.admit(&cred(&a, &key(1), 10), &pk(10)).unwrap_err(),
+        s1.admit(&cred(&a, &key(1), 10), pk(10).as_bytes())
+            .unwrap_err(),
         AccountError::Revoked
     );
 }
@@ -141,7 +153,7 @@ fn merge_is_order_independent() {
     let a = account();
     let c1 = DeviceCert::issue(&a, &key(1), pk(10), 0, "a").unwrap();
     let c2 = DeviceCert::issue(&a, &key(1), pk(11), 0, "b").unwrap();
-    let r1 = DeviceRevocation::issue(&a, &key(1), pk(10), 0).unwrap();
+    let r1 = DeviceRevocation::issue(&a, &key(1), id(10), 0).unwrap();
     let rec_x = AccountRecord {
         log: a.clone(),
         devices: vec![c1.clone()],
@@ -174,28 +186,28 @@ fn merge_is_order_independent() {
 fn recovery_retires_old_devices_and_old_root_cannot_revoke_new_ones() {
     let a = account();
     let old = cred(&a, &key(1), 10);
-    let (mut state, _) = AccountState::admit_new(&old, &pk(10)).unwrap();
+    let (mut state, _) = AccountState::admit_new(&old, pk(10).as_bytes()).unwrap();
 
     // Owner recovers with the phrase key R1 = key(2) and certifies a new device.
     let r = a
-        .rotate(&key(2), RootKey::from_ed25519(&key(3)).commitment())
+        .rotate(&key(2), RootKey::of(&key(3)).commitment())
         .unwrap();
     let new = cred(&r, &key(2), 20);
-    let (_, out) = state.admit(&new, &pk(20)).unwrap();
+    let (_, out) = state.admit(&new, pk(20).as_bytes()).unwrap();
     assert!(out.rotated);
     assert_eq!(out.removed, vec![pk(10)]);
 
     // The stolen device's credential is now retired.
     assert_eq!(
-        state.admit(&old, &pk(10)).unwrap_err(),
+        state.admit(&old, pk(10).as_bytes()).unwrap_err(),
         AccountError::RetiredRoot
     );
     // The thief's old root can neither certify nor revoke under the new log.
     assert_eq!(
-        DeviceRevocation::issue(&r, &key(1), pk(20), 0).unwrap_err(),
+        DeviceRevocation::issue(&r, &key(1), id(20), 0).unwrap_err(),
         AccountError::NotCurrentRoot
     );
-    let stale_rev = DeviceRevocation::issue(&a, &key(1), pk(20), 0).unwrap();
+    let stale_rev = DeviceRevocation::issue(&a, &key(1), id(20), 0).unwrap();
     assert_eq!(state.apply_revocation(&stale_rev).unwrap(), None);
     assert_eq!(state.status(&pk(20)), DeviceStatus::Valid);
     // Seeing the old log again does not roll back.
@@ -243,7 +255,7 @@ fn signature_domains_are_disjoint() {
         body: RevocationBody {
             identity: a.identity(),
             root_seq: 0,
-            device_key: pk(10),
+            device: id(10),
             revoked_ms: 0,
         },
         sig: cert.sig,
@@ -276,4 +288,54 @@ fn recovery_seed_rebuilds_the_log_offline() {
         RecoverySeed::from_entropy([43; 32]).identity().unwrap(),
         l0.identity()
     );
+}
+
+#[test]
+fn worst_case_credential_and_record_fit_their_caps() {
+    // Every hybrid key and signature at its largest: the caps (and the gossip
+    // frame a record rides in) must hold the biggest record the rules allow.
+    let seed = RecoverySeed::from_entropy([7; 32]);
+    let k = u32::try_from(MAX_ROTATIONS).unwrap();
+    let log = seed.log_at(k).unwrap();
+    let root = seed.root(k);
+    let label = "x".repeat(MAX_LABEL_BYTES);
+    let devices: Vec<DeviceCert> = (0..MAX_LIVE_DEVICES)
+        .map(|i| DeviceCert::issue(&log, &root, pk(i as u8), u64::MAX, label.clone()).unwrap())
+        .collect();
+    let revocations: Vec<DeviceRevocation> = (0..MAX_REVOCATIONS)
+        .map(|i| DeviceRevocation::issue(&log, &root, id(100 + i as u8), u64::MAX).unwrap())
+        .collect();
+    let credential = DeviceCredential {
+        log: log.clone(),
+        cert: devices[0].clone(),
+    };
+    let cred_len = credential.to_bytes().unwrap().len();
+    assert!(cred_len <= MAX_CREDENTIAL_BYTES, "credential {cred_len} B");
+    let record = AccountRecord {
+        log,
+        devices,
+        revocations,
+    };
+    let bytes = record.to_bytes().unwrap();
+    assert!(bytes.len() <= MAX_RECORD_BYTES, "record {} B", bytes.len());
+    let state = AccountState::from_record(&AccountRecord::from_bytes(&bytes).unwrap()).unwrap();
+    assert_eq!(state.live_devices().len(), MAX_LIVE_DEVICES);
+    assert_eq!(state.revoked_ids().len(), MAX_REVOCATIONS);
+    // One more rotation than the cap is refused.
+    assert_eq!(
+        seed.log_at(k + 1).unwrap_err(),
+        AccountError::TooManyRotations
+    );
+}
+
+#[test]
+fn a_cert_for_another_key_with_the_same_status_query_is_not_valid() {
+    // `status` checks the whole key, not only its id: a key that is not the
+    // certified one is Unknown even when asked about directly.
+    let a = account();
+    let mut s = AccountState::new(a.clone()).unwrap();
+    s.apply_cert(&DeviceCert::issue(&a, &key(1), pk(10), 0, "x").unwrap())
+        .unwrap();
+    assert_eq!(s.status(&pk(10)), DeviceStatus::Valid);
+    assert_eq!(s.status(&pk(11)), DeviceStatus::Unknown);
 }
