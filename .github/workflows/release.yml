@@ -1,11 +1,48 @@
+# Builds Harmony for macOS (Apple silicon + Intel), Windows and Linux and publishes a
+# GitHub Release that the app's updater reads (docs/releasing.md, DEFERRED.md #94).
+#
+# HOW A RELEASE HAPPENS: bump `version` under `[workspace.package]` in Cargo.toml and merge
+# to main. This workflow runs on every push to main that touches Cargo.toml; `prepare`
+# reads the version and stops in seconds when a release `v<version>` already exists, so
+# only a NEW version starts the macOS/Windows builds. It can also be started by hand
+# (Actions > release > Run workflow) or by pushing a `v<version>` tag on that commit.
+#
+# WHAT IS PUBLISHED, under fixed names the app relies on (crates/updater/src/target.rs):
+#   Harmony-<version>-macos-aarch64.zip      Harmony-<version>-macos-x86_64.zip
+#   Harmony-<version>-windows-x86_64.msi     Harmony-<version>-linux-x86_64.AppImage
+#   Harmony-<version>-linux-amd64.deb        THIRD-PARTY-LICENSES.html
+#   harmony-update.json + harmony-update.json.sig   (the signed update manifest)
+#   SHA256SUMS
+#
+# SIGNING: no paid certificate. `publish` signs the manifest (version + each asset's size
+# and SHA-256) with the hybrid Ed25519 + ML-DSA-44 release key (`harmony-sig`) in the
+# HARMONY_RELEASE_KEY secret; the app installs nothing that does not verify under the
+# public half committed in crates/updater/src/release_key.rs. `prepare` checks the secret
+# against that file FIRST, so a missing or wrong key fails before any build minutes are
+# spent.
+#
+# WHO HOLDS WHAT: the build jobs run the most third-party code (build scripts, dx,
+# cargo-binstall), so they get a READ-ONLY token and never see the secret; they hand their
+# files to `publish` as workflow artifacts. The secret is only ever in the environment of
+# a step that RUNS an already-built xtask binary: no `cargo build` (and so no dependency's
+# build script or proc macro) ever runs with it.
+#
+# The release is a DRAFT until every platform is uploaded and the manifest is signed, so
+# the app never sees a half-published release.
 name: release
 
 on:
   push:
-    tags: ["v*"]
+    branches: [main]
+    paths: ["Cargo.toml"]
+    tags: ["v[0-9]*"]
+  workflow_dispatch:
 
-permissions:
-  contents: write
+permissions: {}
+
+concurrency:
+  group: release
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
@@ -13,49 +50,151 @@ env:
   CMAKE_POLICY_VERSION_MINIMUM: "3.5"
 
 jobs:
-  verify:
+  prepare:
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      skip: ${{ steps.existing.outputs.skip }}
+      version: ${{ steps.version.outputs.version }}
+      release_id: ${{ steps.draft.outputs.release_id }}
     steps:
       - uses: actions/checkout@v7
-      - run: rustc --version
-      - uses: Swatinem/rust-cache@v2
-      - uses: ./.github/actions/linux-deps
-      # Same serialization as ci.yml: the runner/transport integration tests spin up real
-      # iroh endpoints and flake when run num-CPUs-parallel.
-      - run: cargo test --workspace --locked -- --test-threads=1
 
-  bundle:
-    needs: verify
+      - name: Read the version
+        id: version
+        shell: bash
+        run: |
+          version="$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version *= *"\(.*\)"/\1/p' Cargo.toml)"
+          if [[ ! "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::The workspace version '${version}' is not major.minor.patch."
+            exit 1
+          fi
+          if [[ "$GITHUB_REF" == refs/tags/* && "$GITHUB_REF_NAME" != "v${version}" ]]; then
+            echo "::error::Tag ${GITHUB_REF_NAME} does not match the workspace version ${version}."
+            exit 1
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+      - name: Stop if this version is already released
+        id: existing
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: v${{ steps.version.outputs.version }}
+        run: |
+          releases="$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=100")"
+          if jq --exit-status --arg tag "$TAG" 'any(.[]; .tag_name == $tag and (.draft | not))' <<< "$releases" > /dev/null; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "Release ${TAG} already exists, nothing to do." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - run: rustc --version
+        if: steps.existing.outputs.skip == 'false'
+
+      # Built WITHOUT the secret in the environment; the next step only runs the binary.
+      - name: Build the release tooling
+        if: steps.existing.outputs.skip == 'false'
+        run: cargo build --locked -p xtask
+
+      - name: Check the release key
+        if: steps.existing.outputs.skip == 'false'
+        shell: bash
+        env:
+          HARMONY_RELEASE_KEY: ${{ secrets.HARMONY_RELEASE_KEY }}
+        run: |
+          if [[ -z "$HARMONY_RELEASE_KEY" ]]; then
+            echo "::error::The HARMONY_RELEASE_KEY secret is not set. Run 'cargo xtask release-keygen' once, commit crates/updater/src/release_key.rs, and add the key file's content under Settings > Secrets and variables > Actions. See docs/releasing.md."
+            exit 1
+          fi
+          ./target/debug/xtask release-check-key
+
+      # The release tooling and the updater are what make a release trustworthy; the full
+      # suite already ran in ci.yml on this commit.
+      - name: Test the updater and the release tooling
+        if: steps.existing.outputs.skip == 'false'
+        run: cargo test --locked -p harmony-updater -p xtask
+
+      - name: Create the draft release
+        id: draft
+        if: steps.existing.outputs.skip == 'false'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+          TAG: v${{ steps.version.outputs.version }}
+        run: |
+          # Remove drafts left behind by failed runs for the same version.
+          gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
+            | jq --raw-output --arg tag "$TAG" '.[] | select(.tag_name == $tag and .draft) | .id' \
+            | while IFS= read -r id; do
+                gh api --method DELETE "repos/${GITHUB_REPOSITORY}/releases/${id}"
+              done
+
+          # A release is only ever built from a commit on main: a `v*` tag pushed on any
+          # other commit (an unreviewed branch) is refused before anything is signed.
+          ancestry="$(gh api "repos/${GITHUB_REPOSITORY}/compare/main...${GITHUB_SHA}" --jq '.status')"
+          if [[ "$ancestry" != "identical" && "$ancestry" != "behind" ]]; then
+            echo "::error::${GITHUB_SHA} is not on main (compare status '${ancestry}'). Releases are built only from main."
+            exit 1
+          fi
+
+          # A tag that already exists must be this very commit (the tag-push trigger).
+          if tagged="$(git ls-remote --exit-code origin "refs/tags/${TAG}^{}" "refs/tags/${TAG}" | tail -n 1 | cut -f 1)"; then
+            if [[ "$tagged" != "$GITHUB_SHA" ]]; then
+              echo "::error::Tag ${TAG} already exists on another commit (${tagged}). Bump the version, or delete the tag."
+              exit 1
+            fi
+          fi
+
+          notes="${RUNNER_TEMP}/notes.md"
+          {
+            echo 'Downloads: `macos-aarch64` for Apple silicon Macs, `macos-x86_64` for Intel Macs, `windows-x86_64` for Windows, and the `.AppImage` or `.deb` for Linux.'
+            echo
+            echo 'An installed Harmony updates itself from this release: it checks `harmony-update.json` against the release key before it installs anything. Only the AppImage updates itself on Linux.'
+            echo
+            echo 'These builds are not signed with a paid certificate. On first install macOS asks you to right-click > Open (or allow the app under System Settings > Privacy & Security) and Windows SmartScreen asks you to choose "More info" > "Run anyway".'
+          } > "$notes"
+
+          release_id="$(gh api "repos/${GITHUB_REPOSITORY}/releases" \
+            -f tag_name="$TAG" \
+            -f target_commitish="$GITHUB_SHA" \
+            -f name="Harmony ${VERSION}" \
+            -F body="@${notes}" \
+            -F draft=true \
+            -F prerelease=false \
+            -F generate_release_notes=true \
+            --jq '.id')"
+          echo "release_id=${release_id}" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: prepare
+    if: needs.prepare.outputs.skip == 'false'
+    # Read-only: this job runs third-party code and cannot touch the repository or the
+    # draft release. Its files reach `publish` as artifacts.
+    permissions:
+      contents: read
     strategy:
-      fail-fast: false
+      fail-fast: true
       matrix:
         include:
           - os: ubuntu-latest
             platform: linux
             bundle_args: "--package-types deb --package-types appimage"
-            artifacts: |
-              target/dx/**/*.deb
-              target/dx/**/*.AppImage
-              THIRD-PARTY-LICENSES.html
           - os: macos-15            # Apple Silicon (arm64)
             platform: macos
             arch: aarch64
-            label: apple-silicon
             bundle_args: "--package-types macos"
-            artifacts: |
-              Harmony-macos-apple-silicon.zip
           - os: macos-15-intel      # Intel (x86_64)
             platform: macos
             arch: x86_64
-            label: intel
             bundle_args: "--package-types macos"
-            artifacts: |
-              Harmony-macos-intel.zip
           - os: windows-latest
             platform: windows
             bundle_args: "--package-types msi"
-            artifacts: |
-              target/dx/**/*.msi
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -87,26 +226,162 @@ jobs:
 
       - run: dx --version
 
+      # HARMONY_RELEASE_BUILD marks this binary as a release build: only such a build
+      # replaces itself with an update (crates/app/src/updates.rs).
       - name: Bundle (optimized)
+        env:
+          HARMONY_RELEASE_BUILD: "1"
         run: dx bundle --release --platform desktop ${{ matrix.bundle_args }} --package harmony-app
 
-      - name: Zip .app (macOS)
-        if: matrix.platform == 'macos'
-        run: |
-          APP=$(find target/dx -name "*.app" -type d | head -1)
-          echo "Zipping: $APP"
-          ditto -c -k --keepParent "$APP" "Harmony-macos-${{ matrix.label }}.zip"
-
-      - name: Generate third-party attribution (Linux only)
+      - name: Collect the Linux packages
         if: matrix.platform == 'linux'
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
         run: |
+          one() { # the single file under target/dx matching $1
+            mapfile -t found < <(find target/dx -type f -name "$1")
+            if [[ "${#found[@]}" -ne 1 ]]; then
+              echo "::error::Expected exactly one $1 under target/dx, found ${#found[@]}." >&2
+              exit 1
+            fi
+            echo "${found[0]}"
+          }
+          mkdir dist
+          appimage="$(one '*.AppImage')"
+          deb="$(one '*.deb')"
+          cp "$appimage" "dist/Harmony-${VERSION}-linux-x86_64.AppImage"
+          cp "$deb" "dist/Harmony-${VERSION}-linux-amd64.deb"
           cargo install --locked cargo-about --features cli
-          cargo about generate about.hbs > THIRD-PARTY-LICENSES.html
+          cargo about generate about.hbs > dist/THIRD-PARTY-LICENSES.html
 
-      - name: Upload to GitHub Release
-        uses: softprops/action-gh-release@v3
+      # The updater checks three things about a downloaded bundle before swapping it in:
+      # its identifier, its version and its code seal. Check the same three here, so a
+      # bundle the updater would refuse is never published.
+      - name: Seal, check and zip the app (macOS)
+        if: matrix.platform == 'macos'
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          mapfile_compat=()
+          while IFS= read -r line; do mapfile_compat+=("$line"); done < <(find target/dx -type d -name "*.app" -prune)
+          if [[ "${#mapfile_compat[@]}" -ne 1 ]]; then
+            echo "::error::Expected exactly one .app under target/dx, found ${#mapfile_compat[@]}."
+            exit 1
+          fi
+          app="${mapfile_compat[0]}"
+          echo "Bundle: ${app}"
+
+          # No Developer ID: an ad-hoc seal. Keep the one `dx bundle` made if it is valid.
+          if ! codesign --verify --deep --strict "$app"; then
+            codesign --force --deep --sign - "$app"
+            codesign --verify --deep --strict --verbose=2 "$app"
+          fi
+
+          plist="${app}/Contents/Info.plist"
+          identifier="$(plutil -extract CFBundleIdentifier raw -o - "$plist")"
+          bundle_version="$(plutil -extract CFBundleShortVersionString raw -o - "$plist")"
+          expected_identifier="$(sed -n 's/^pub const BUNDLE_IDENTIFIER: &str = "\(.*\)";$/\1/p' crates/updater/src/install.rs)"
+          if [[ -z "$expected_identifier" || "$identifier" != "$expected_identifier" ]]; then
+            echo "::error::The bundle identifier is '${identifier}', but the updater expects '${expected_identifier}' (BUNDLE_IDENTIFIER in crates/updater/src/install.rs)."
+            exit 1
+          fi
+          if [[ "$bundle_version" != "$VERSION" ]]; then
+            echo "::error::The bundle says version '${bundle_version}', not '${VERSION}'."
+            exit 1
+          fi
+
+          mkdir dist
+          ditto -c -k --keepParent "$app" "dist/Harmony-${VERSION}-macos-${ARCH}.zip"
+
+      - name: Collect the installer (Windows)
+        if: matrix.platform == 'windows'
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          mapfile -t found < <(find target/dx -type f -name "*.msi")
+          if [[ "${#found[@]}" -ne 1 ]]; then
+            echo "::error::Expected exactly one .msi under target/dx, found ${#found[@]}."
+            exit 1
+          fi
+          mkdir dist
+          cp "${found[0]}" "dist/Harmony-${VERSION}-windows-x86_64.msi"
+
+      - name: Hand the files to the publish job
+        uses: actions/upload-artifact@v7
         with:
-          draft: true
-          prerelease: true
-          files: ${{ matrix.artifacts }}
-          fail_on_unmatched_files: true
+          name: dist-${{ matrix.platform }}-${{ matrix.arch || 'x86_64' }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 3
+
+  publish:
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustc --version
+
+      - name: Collect what the build jobs made
+        uses: actions/download-artifact@v8
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+
+      - name: Check the collected file names
+        shell: bash
+        run: |
+          for path in dist/*; do
+            name="$(basename "$path")"
+            if [[ ! -f "$path" || ! "$name" =~ ^[A-Za-z0-9._-]+$ || "$name" == .* ]]; then
+              echo "::error::Unexpected file '${name}'."
+              exit 1
+            fi
+          done
+          ls -la dist
+
+      # Built WITHOUT the secret in the environment; the next step only runs the binary.
+      - name: Build the release tooling
+        run: cargo build --locked -p xtask
+
+      # Hashes every asset, writes harmony-update.json + .sig + SHA256SUMS, and verifies the
+      # result with the committed public key, exactly as the app will. Fails if any
+      # platform's asset is missing: a release is published whole or not at all.
+      - name: Sign the update manifest
+        env:
+          HARMONY_RELEASE_KEY: ${{ secrets.HARMONY_RELEASE_KEY }}
+        run: ./target/debug/xtask release-manifest dist
+
+      - name: Upload the manifest and publish
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ needs.prepare.outputs.release_id }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          cd dist
+          # Every file, the platform builds first and the manifest last (all into the
+          # still-DRAFT release, so nothing is visible until the PATCH below).
+          for name in $(ls | grep -v -x -e harmony-update.json -e harmony-update.json.sig -e SHA256SUMS) \
+                      SHA256SUMS harmony-update.json.sig harmony-update.json; do
+            curl --fail-with-body --silent --show-error \
+              --request POST \
+              --header "Authorization: Bearer ${GH_TOKEN}" \
+              --header 'Accept: application/vnd.github+json' \
+              --header 'Content-Type: application/octet-stream' \
+              --data-binary "@${name}" \
+              "https://uploads.github.com/repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}/assets?name=${name}" > /dev/null
+            echo "Uploaded ${name}"
+          done
+
+          gh api --method PATCH "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" \
+            -F draft=false \
+            -F prerelease=false \
+            -f make_latest=true > /dev/null
+          echo "Published Harmony ${VERSION}." >> "$GITHUB_STEP_SUMMARY"

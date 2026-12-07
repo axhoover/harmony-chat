@@ -122,7 +122,13 @@ Media plane (SEPARATE from and PARALLEL to the message plane):
 
 Shell / tooling:
 - `app`         — Dioxus (`dioxus-desktop`) GUI. Thin: it drives `runner`, holds no protocol logic.
-- `xtask`       — dev task runner.
+- `updater`     — `harmony-updater`: the signed UPDATE MANIFEST (hybrid `harmony-sig` release key, domain-separated),
+                  the verified staged download (size + SHA-256) and the per-OS in-place install. NO
+                  networking (the app fetches and feeds it bytes) and NO protocol crate: it depends on
+                  none of the planes. EVERY decision about what may be installed lives here.
+- `xtask`       — dev task runner (`ci`) + release tooling (`release-keygen`, `release-check-key`,
+                  `release-manifest`, `release-verify`), which reuses `updater`'s manifest code so what
+                  CI signs is by construction what the app accepts.
 
 ## The three things this design gets wrong if you're not careful
 1. **MLS needs a single agreed Commit order; we have no central orderer.**
@@ -298,6 +304,35 @@ MUST run this). Mirrors the macOS checklist; the Windows-specific deltas:**
    nearest-neighbour downscale to the capped height) — no skew/tearing/wrong-aspect (a stride-handling
    bug in the staging-texture row copy would show as a sheared image).
 6. **Echo cancellation:** same as the Windows audio item 6 above (speakers, no echo with AEC on).
+
+## Releases and in-app updates (docs/releasing.md, DEFERRED.md #94)
+- **A release is cut by bumping `[workspace.package] version` on `main`.** `.github/workflows/release.yml`
+  runs on pushes to `main` that touch `Cargo.toml` and stops in seconds if `v<version>` is already
+  published, so macOS/Windows build minutes are spent ONLY on a new version. Versions are exactly
+  `major.minor.patch` (`harmony_updater::Version` is strict; a suffix would be refused by the app).
+- **The GitHub release IS the update feed, and the trust anchor is the RELEASE KEY, not TLS or GitHub.**
+  `publish` signs `harmony-update.json` (version + per-target asset name, size, SHA-256) with the
+  `HARMONY_RELEASE_KEY` secret (a `harmony-sig` HYBRID key, like every other signature); the
+  secret is only in the env of a step that RUNS the prebuilt xtask (never a `cargo` build), and the
+  build jobs have a read-only token; the app accepts a manifest only under a public key in
+  `crates/updater/src/release_key.rs`. Load-bearing rules, each unit-tested in `harmony-updater`:
+  verify the signature over the raw bytes BEFORE parsing; install only a STRICTLY NEWER version;
+  never take a URL or a path from a manifest or a server response (URLs are built from the verified
+  version + a validated file name); cut a download off at the promised size and keep it only if size
+  and SHA-256 match; verify the staged file AGAIN right before installing. Treat a change to any of
+  these like a change to the attestation protocol.
+- **Never remove or replace a key in `TRUSTED_RELEASE_KEYS` casually:** every installed copy that trusts
+  only that key would refuse every later update (rotation order is in `release_key.rs`).
+- **Asset names are a contract** between the workflow and `harmony_updater::target::asset_name`
+  (`Harmony-<v>-<target>.<ext>`); so is the macOS bundle identifier (`install::BUNDLE_IDENTIFIER` ==
+  `crates/app/Dioxus.toml` `[bundle] identifier`, checked by the workflow before it publishes).
+- **Only a release build replaces itself** (`HARMONY_RELEASE_BUILD` set at compile time by the
+  workflow → `updates::RELEASE_BUILD`). `cargo run` and a `.deb` install only ever show a link.
+- The install order in the app is: put the new version in place, THEN shut the session down, THEN
+  start the new version and exit (two processes must not open the store at once).
+- The per-OS install (bundle swap / AppImage rename / MSI helper script) cannot be CI-verified: a human
+  runs the hand test in docs/releasing.md after the first release and after any change to
+  `crates/updater/src/install.rs`.
 
 ## Scope discipline
 The original build-order spec (identity+unlock → one MLS channel → persistence →

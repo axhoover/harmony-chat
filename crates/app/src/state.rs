@@ -271,14 +271,19 @@ pub(crate) struct Ui {
     /// version); it lights up once a future build bumps `PROTOCOL_VERSION` in a mixed
     /// deployment.
     pub(crate) version_ahead: Signal<HashSet<SpaceId>>,
-    /// A newer GitHub Release than the running build, from the best-effort startup
-    /// version check (#94 v0): `Some((tag, html_url))` drives a non-blocking, dismissible
-    /// "update available" banner that links to the release page. `None` = up to date, the
-    /// check failed / found no releases, or the user dismissed it for the session. NOT
-    /// persisted — the one-shot check re-runs each launch (a periodic / manual re-check is
-    /// deferred, #94). DISTINCT from [`Self::version_ahead`], which warns about a newer
-    /// PEER (a wire-protocol skew); this is about a newer BUILD existing upstream.
-    pub(crate) update_available: Signal<Option<(String, String)>>,
+    /// What the app knows about a newer release (#94): nothing, a release to install by
+    /// hand, a verified download waiting for a restart, or an install in progress. Drives
+    /// the top update banner and Settings → Updates. NOT persisted: the check runs again
+    /// on every launch (a download from an earlier launch is found and reused). DISTINCT
+    /// from [`Self::version_ahead`], which warns about a newer PEER (a wire-protocol
+    /// skew); this is about a newer BUILD existing upstream.
+    pub(crate) update: Signal<crate::updates::UpdateState>,
+    /// One line about the last update check, shown in Settings → Updates.
+    pub(crate) update_status: Signal<String>,
+    /// Whether an update check is running (disables "Check for updates").
+    pub(crate) update_checking: Signal<bool>,
+    /// The version whose banner the person dismissed this session, if any.
+    pub(crate) update_dismissed: Signal<Option<String>>,
     pub(crate) show_settings: Signal<bool>,
     pub(crate) modal: Signal<Modal>,
     /// The open click-to-view peer profile card, if any.
