@@ -1319,6 +1319,16 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                     "Screen share ended: the shared window was closed.".to_string(),
                 );
             }
+            EngineEvent::MembershipChangeTooLarge { what, len, .. } => {
+                show_notice(
+                    ui,
+                    format!(
+                        "Couldn't add someone to this space: it has too many members for \
+                         one membership change (the {what} would be {} KB). Nobody was added.",
+                        len / 1024
+                    ),
+                );
+            }
             EngineEvent::ScreenShareChanged {
                 space,
                 identity,

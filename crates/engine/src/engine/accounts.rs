@@ -450,6 +450,15 @@ impl<S: EngineStore> Engine<S> {
                 _ => return Ok(()),
             };
             let commit = active.group.remove_devices(&self.signer, &keys)?;
+            // Automatic, so an oversized removal is surfaced as a warning rather
+            // than failing whatever step triggered it; it is retried on the next
+            // epoch change.
+            if let Err(e) = check_commit_size(space, active, &self.config, &commit, None) {
+                step.events.push(EngineEvent::Warning(format!(
+                    "could not remove revoked devices: {e}"
+                )));
+                return Ok(());
+            }
             active.pending = Some(PendingCommit {
                 commit_bytes: commit.clone(),
                 intent: CommitIntent::RemoveDevices {

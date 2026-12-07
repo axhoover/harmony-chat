@@ -5648,3 +5648,98 @@ fn signals_are_delivered_and_a_removed_member_cannot_send_them() {
         )));
     }
 }
+
+// === Oversized commits are refused, not forked ===
+
+fn node_with(name: &str, config: EngineConfig) -> Node {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let keystore =
+        Keystore::create(dir.path().join("keystore.json"), name, "pw").expect("keystore");
+    let id = keystore.identity();
+    let engine = Engine::new(keystore, MemoryStore::new(), config, relay_instance()).expect("new");
+    Node { engine, id }
+}
+
+#[test]
+fn a_commit_over_the_carrier_limit_is_rolled_back_with_a_typed_error() {
+    let ch = space();
+    // A commit frame limit far below any real commit (the smallest is a few KB).
+    let mut alice = node_with(
+        "alice",
+        EngineConfig {
+            max_commit_frame_bytes: 64,
+            ..config()
+        },
+    );
+    let mut bob = node("bob");
+    alice.engine.create_space(&ch).expect("create");
+    let epoch = alice.engine.epoch(&ch);
+    let kp = first_key_package(&bob.engine.publish_key_package(&ch).expect("kp"));
+
+    for attempt in [
+        alice.engine.add_member(&ch, &kp, 1_000),
+        alice.engine.self_update(&ch, 1_000),
+        alice.engine.remove_member(&ch, &bob.id, 1_000),
+    ] {
+        match attempt {
+            Err(EngineError::CommitTooLarge { what, len, max, .. }) => {
+                assert_eq!(what, "commit");
+                assert!(len > max);
+                assert_eq!(max, 64);
+            }
+            // Removing a non-member fails before any commit is built.
+            Err(EngineError::Crypto(_)) => {}
+            other => panic!("expected CommitTooLarge, got {other:?}"),
+        }
+        // Nothing staged, nothing broadcast, epoch unchanged: no fork.
+        assert!(!alice.engine.has_pending_commit(&ch));
+        assert_eq!(alice.engine.epoch(&ch), epoch);
+    }
+    // A tick long after does not finalize anything either.
+    let step = alice.engine.tick(100_000).expect("tick");
+    assert!(step.outbound().is_empty());
+    assert_eq!(alice.engine.epoch(&ch), epoch);
+
+    // The space still works: chat goes out at the unchanged epoch.
+    let sent = alice
+        .engine
+        .send_op(&ch, Content::Post(Post::text("still here")), None, 100_100)
+        .expect("send");
+    assert_eq!(sent.outbound().len(), 1);
+}
+
+#[test]
+fn a_welcome_over_the_direct_limit_rolls_the_add_back() {
+    let ch = space();
+    let mut alice = node_with(
+        "alice",
+        EngineConfig {
+            max_welcome_bytes: 64,
+            ..config()
+        },
+    );
+    let mut bob = node("bob");
+    alice.engine.create_space(&ch).expect("create");
+    let kp = first_key_package(&bob.engine.publish_key_package(&ch).expect("kp"));
+    match alice.engine.add_member(&ch, &kp, 1_000) {
+        Err(EngineError::CommitTooLarge { what, .. }) => assert_eq!(what, "welcome"),
+        other => panic!("expected CommitTooLarge, got {other:?}"),
+    }
+    assert!(!alice.engine.has_pending_commit(&ch));
+    // A self-update (no Welcome) is unaffected by the Welcome limit.
+    alice.engine.self_update(&ch, 2_000).expect("self update");
+    assert!(alice.engine.has_pending_commit(&ch));
+}
+
+#[test]
+fn the_default_limits_admit_a_normal_add() {
+    let ch = space();
+    let mut alice = node("alice");
+    let mut bob = node("bob");
+    alice.engine.create_space(&ch).expect("create");
+    let kp = first_key_package(&bob.engine.publish_key_package(&ch).expect("kp"));
+    alice.engine.add_member(&ch, &kp, 1_000).expect("add");
+    let w = first_welcome(&alice.engine.tick(5_000).expect("tick"));
+    bob.engine.join_from_welcome(&ch, &w, 5_000).expect("join");
+    assert_eq!(alice.engine.epoch(&ch), bob.engine.epoch(&ch));
+}

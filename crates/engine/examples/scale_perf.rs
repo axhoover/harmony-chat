@@ -4,7 +4,9 @@
 //! Run: `cargo run --release -p harmony-engine --example scale_perf -- [MAX_SIZE]`
 //! (default 512). One space is grown by a single adder (the app's invite flow) and
 //! at each checkpoint size it prints the BYTES each kind of frame puts on the wire
-//! (the gossip cap is 256 KiB) and the CPU each step costs. Not part of the tests.
+//! (the gossip cap is 256 KiB) and the CPU each step costs; it stops where the
+//! engine refuses an add as too large (`HARMONY_NO_LIMITS=1` measures past that).
+//! Not part of the tests.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -24,9 +26,21 @@ fn relay_instance() -> RelayInstance {
 }
 
 fn config() -> EngineConfig {
+    // `HARMONY_NO_LIMITS=1` lifts the carrier limits, to measure past them.
+    let unlimited = std::env::var_os("HARMONY_NO_LIMITS").is_some();
     EngineConfig {
         settle_window_ms: 1_000,
         passive_settle_window_ms: 1,
+        max_commit_frame_bytes: if unlimited {
+            usize::MAX
+        } else {
+            harmony_engine::MAX_COMMIT_FRAME_BYTES
+        },
+        max_welcome_bytes: if unlimited {
+            usize::MAX
+        } else {
+            harmony_engine::MAX_WELCOME_BYTES
+        },
         ..EngineConfig::default()
     }
 }
@@ -119,7 +133,16 @@ fn main() {
         let mut filler = node(&format!("filler{size}"));
         let pk = kp(&filler.engine.publish_key_package(&ch).unwrap());
         let t = Instant::now();
-        let add = a.engine.add_member(&ch, &pk, now).unwrap();
+        let add = match a.engine.add_member(&ch, &pk, now) {
+            Ok(add) => add,
+            Err(harmony_engine::EngineError::CommitTooLarge { what, len, max, .. }) => {
+                println!(
+                    "stopped at {size} members: the next add's {what} is {len} bytes, over the {max}-byte limit"
+                );
+                return;
+            }
+            Err(e) => panic!("add failed: {e}"),
+        };
         let commit_bytes = frame_bytes(&add);
         now += 5_000;
         let tick = a.engine.tick(now).unwrap();

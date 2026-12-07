@@ -537,6 +537,18 @@ pub enum EngineEvent {
     /// also yields our own [`Self::ScreenShareChanged`]). RUNNER-emitted and LOCAL, like
     /// [`Self::SpeakingChanged`]; lets the app flip its Share button back and say why.
     ScreenShareEnded { space: SpaceId },
+    /// A membership change on `space` (an add, removal or key update) was refused
+    /// because its commit or Welcome would not fit its carrier
+    /// ([`EngineError::CommitTooLarge`]): the space has outgrown what one change can
+    /// carry. RUNNER-emitted and LOCAL, for a change the runner issued on its own
+    /// (a queued join request), so the person learns why nobody new can join.
+    MembershipChangeTooLarge {
+        space: SpaceId,
+        /// `"commit"` or `"welcome"`.
+        what: &'static str,
+        len: usize,
+        max: usize,
+    },
     /// A non-fatal anomaly (a frame for an un-joined space, a stale commit, an
     /// undecryptable replayed frame). Surfaced rather than silently swallowed.
     Warning(String),
@@ -624,6 +636,20 @@ pub enum EngineError {
     NotJoining(SpaceId),
     #[error("a commit is already in flight for channel {0:?}; finalize or resolve it first")]
     CommitInFlight(SpaceId),
+    /// A commit (or the Welcome of an add) came out bigger than its carrier can
+    /// send, so it was rolled back rather than finalized where nobody could follow.
+    /// The space is too large for this membership change as currently encoded.
+    #[error(
+        "the {what} for space {space:?} is {len} bytes, over the {max}-byte carrier \
+         limit; it was rolled back (the space is too large for this change)"
+    )]
+    CommitTooLarge {
+        space: SpaceId,
+        /// `"commit"` or `"welcome"`.
+        what: &'static str,
+        len: usize,
+        max: usize,
+    },
     #[error("engine state inconsistency: {0}")]
     Inconsistent(&'static str),
     /// A relay-control message named a different space than the one it

@@ -44,6 +44,7 @@ impl<S: EngineStore> Engine<S> {
                 return Err(EngineError::CommitInFlight(space.clone()));
             }
             let (commit, welcome) = active.group.add_member(&self.signer, key_package)?;
+            check_commit_size(space, active, &self.config, &commit, Some(&welcome))?;
             active.pending = Some(PendingCommit {
                 commit_bytes: commit.clone(),
                 intent: CommitIntent::AddMember {
@@ -80,6 +81,7 @@ impl<S: EngineStore> Engine<S> {
                 return Err(EngineError::CommitInFlight(space.clone()));
             }
             let commit = active.group.remove_member(&self.signer, identity)?;
+            check_commit_size(space, active, &self.config, &commit, None)?;
             active.pending = Some(PendingCommit {
                 commit_bytes: commit.clone(),
                 intent: CommitIntent::RemoveMember {
@@ -111,6 +113,7 @@ impl<S: EngineStore> Engine<S> {
                 return Err(EngineError::CommitInFlight(space.clone()));
             }
             let commit = active.group.self_update(&self.signer)?;
+            check_commit_size(space, active, &self.config, &commit, None)?;
             active.pending = Some(PendingCommit {
                 commit_bytes: commit.clone(),
                 intent: CommitIntent::SelfUpdate,
@@ -322,6 +325,43 @@ impl<S: EngineStore> Engine<S> {
         self.refresh_call_keys(space, step);
         Ok(())
     }
+}
+
+/// Refuse a commit we just staged on `active` (not yet recorded as pending, not yet
+/// persisted or broadcast) when it, or the Welcome of an add, is bigger than its
+/// carrier can send: roll the staging back and return
+/// [`EngineError::CommitTooLarge`]. Finalizing a commit nobody received would put
+/// us alone on a new epoch (a fork), so failing loudly is the only safe outcome.
+pub(super) fn check_commit_size(
+    space: &SpaceId,
+    active: &mut ActiveSpace,
+    config: &EngineConfig,
+    commit: &[u8],
+    welcome: Option<&[u8]>,
+) -> Result<(), EngineError> {
+    // The broadcast frame is `TAG_LIVE ‖ commit`.
+    let framed = commit.len().saturating_add(1);
+    let over = if framed > config.max_commit_frame_bytes {
+        Some(("commit", framed, config.max_commit_frame_bytes))
+    } else {
+        welcome
+            .filter(|w| w.len() > config.max_welcome_bytes)
+            .map(|w| ("welcome", w.len(), config.max_welcome_bytes))
+    };
+    let Some((what, len, max)) = over else {
+        return Ok(());
+    };
+    if active.group.discard_pending_commit().is_err() {
+        return Err(EngineError::Inconsistent(
+            "an oversized commit could not be rolled back",
+        ));
+    }
+    Err(EngineError::CommitTooLarge {
+        space: space.clone(),
+        what,
+        len,
+        max,
+    })
 }
 
 /// Whether a NEW local commit must be refused on this space because the epoch is

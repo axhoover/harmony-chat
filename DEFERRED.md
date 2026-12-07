@@ -1021,8 +1021,12 @@ ephemeral skippable `KIND_TYPING` beat. See CLAUDE.md for the invariants. Limits
 108. **Large channels: PQ commits outgrow the gossip cap at ~200 members.** X-Wing keys (1 216 B) and
      ciphertexts (1 120 B) make an add commit ~5.5 KB at 2 members, ~26 KB at 16 and ~85 KB at 64
      (Welcomes slightly larger; they ride the 1 MiB direct channel). `GOSSIP_MAX_MESSAGE_BYTES` is 256 KiB,
-     so add commits stay deliverable up to roughly 200 members; beyond that a commit's broadcast fails.
-     Options when needed: commit by reference on the blob rail (broadcast a hash, fetch the bytes),
+     so add commits stay deliverable up to roughly 200 members (measured: the add that would seat the
+     211th member is 262 892 B, `scale_perf`). Past that the engine REFUSES the change
+     (`EngineError::CommitTooLarge`, `EngineConfig::max_commit_frame_bytes` / `max_welcome_bytes`,
+     pinned to the carriers in the runner's tests) and rolls it back, instead of finalizing a commit
+     nobody received (a fork); the runner drops the space's queued join requests and the app shows a
+     notice (`EngineEvent::MembershipChangeTooLarge`). Options to lift the ceiling: commit by reference on the blob rail (broadcast a hash, fetch the bytes),
      path-less add commits (`add_members_without_update`, smaller but less PCS), or a larger cap.
 
 ## Identity v2 residuals (see docs/identity.md §12)
