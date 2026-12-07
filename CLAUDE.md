@@ -9,8 +9,8 @@ deliberately unbuilt see **[DEFERRED.md](DEFERRED.md)**.
 ## What this is
 - No hosted server. Peers connect directly (iroh). As long as one other peer is
   online, activity propagates.
-- Public channels everyone can join. **A channel == an MLS group (RFC 9420)**,
-  via OpenMLS.
+- Spaces everyone with an invite can join. **A space == an MLS group (RFC 9420)**,
+  via OpenMLS; its CHANNELS are op streams inside that one group (no MLS cost).
 - Offline delivery is store-and-forward: online peers buffer and later replay
   the ordered, encrypted stream to peers that were offline.
 - Real-time voice rides a SECOND, parallel **media plane** (SFrame over attested
@@ -42,20 +42,20 @@ Message plane:
                   goes through `RedbStore::write`, never its own `begin_write` (a second write
                   transaction would deadlock against the open batch).
                   MLS group state is stored PER OpenMLS STORAGE ENTRY (`group_entries`, keyed
-                  `channel ‖ openmls key`), not as one blob: `crypto` diffs the provider's map
-                  against a copy of what was last persisted (`ChannelGroup::state_delta` /
+                  `space ‖ openmls key`), not as one blob: `crypto` diffs the provider's map
+                  against a copy of what was last persisted (`SpaceGroup::state_delta` /
                   `mark_persisted`), so a message writes only the message-secrets entry (~2 KB),
                   not the whole state (which grows with member count). Mark a delta persisted only
                   after its write succeeded; a batch that fails to commit makes every group written
                   in it `forget_persisted` (next save is full).
-                  Inside a batch the engine's `persist_group` only MARKS the channel dirty; its
-                  changed entries are written ONCE per dirty channel just before `end_batch`
+                  Inside a batch the engine's `persist_group` only MARKS the space dirty; its
+                  changed entries are written ONCE per dirty space just before `end_batch`
                   (`flush_dirty_groups`). A just-staged commit is the exception
                   (`persist_staged` writes at once so a failure can still roll it back).
                   A channel's group state is saved TOGETHER with the engine's record of any commit
-                  staged in it (`save_state(channel, GroupStateWrite, pending_commit)`, one txn), so a
+                  staged in it (`save_state(space, GroupStateWrite, pending_commit)`, one txn), so a
                   restart RESUMES an in-flight commit instead of discarding it (DEFERRED.md #6c).
-                  `blob_refs` (`channel ‖ hash` → count) answers `MessageLog::blob_hashes` for the
+                  `blob_refs` (`space ‖ hash` → count) answers `MessageLog::blob_hashes` for the
                   blob GC keep-set without decoding the history.
 - `relay`       — commit-conflict RESOLVER + store-and-forward (every online peer =
                   partial Delivery Service).
@@ -89,7 +89,8 @@ Media plane (SEPARATE from and PARALLEL to the message plane):
                   media plane's sender-auth gap (RFC 9605 §7.2). Names NO transport/iroh/
                   MLS/media type; the real signer lives in `identity`.
 - `media-io`    — Opus voice codec + the `AudioSource`/`AudioSink` device seam + the pure
-                  N-party PCM `mix` (saturating sum). Sans-io.
+                  N-party PCM `mix` (saturating sum) + the `VoiceProcessor` (echo cancellation,
+                  noise suppression, auto gain; pure-Rust WebRTC APM via `sonora`, #69). Sans-io.
 - `media-cpal`  — REAL `cpal` microphone/speaker backend (impure). Implements `runner`'s `MediaBackend`.
 - `screen`      — `harmony-screen`: the impure SENDER-side SCREEN-SHARE shell (milestone
                   screen-hwencode, M2 hardware/perf). macOS ScreenCaptureKit capture → INTER-FRAME
@@ -107,8 +108,8 @@ Media plane (SEPARATE from and PARALLEL to the message plane):
                   `capture_mac.rs`) AND Windows (Windows.Graphics.Capture / WGC, `capture_win.rs` —
                   the crate's SECOND `unsafe`/FFI island for the D3D11 staging-texture copy/Map +
                   WinRT↔D3D11 interop, scoped `#[allow(unsafe_code)]`, audited blocks). Windows
-                  capture has NO permission prompt (unlike macOS TCC), captures the ENTIRE primary
-                  display (per-window deferred — DEFERRED.md #81), uses the SOFTWARE openh264
+                  capture has NO permission prompt (unlike macOS TCC), captures any monitor or one
+                  window (the share picker, #86a), uses the SOFTWARE openh264
                   encoder, runs on a dedicated WinRT-apartment thread, and shares the
                   `target_dimensions`/`even` helpers (now in `scale.rs`). Linux capture (PipeWire)
                   stays deferred. The receiver renders via a native `<video>` + Media Source
@@ -214,7 +215,10 @@ Real-device audio cannot be CI-verified. After CI is green, a human runs this on
    across a restart.
 5. Device-change recovery: unplug / switch the output device mid-call → capture/playback recover
    within ~1 s (error-callback → rebuild flag → re-resolve, in `media-cpal` device/source/sink).
-6. **Use headphones** — there is no AEC yet (DEFERRED.md item 69); speakers loop back through the mic.
+6. **Echo cancellation (#69):** both instances on SPEAKERS (no headphones), Settings → Audio → Echo
+   cancellation ON (the default): the far end must NOT hear itself back after ~1 s of talking (AEC3
+   converging). Turn it OFF mid-call → the echo returns at once; back ON → gone again within ~1 s.
+   Noise suppression: a fan / keyboard near the mic is audibly quieter on the far end at High than Off.
 
 **Linux:** real-device audio is DEFERRED (no test machine). Leave it CI-built + unit-tested only;
 do NOT claim it works. When a machine is available, mirror the Windows checklist (ALSA/PulseAudio
@@ -240,7 +244,12 @@ P-frames, so a human MUST run this):**
    screen-recording prompt (System Settings → Privacy & Security → Screen Recording — the
    analogue of the mic TCC gate). Grant it (you may need to relaunch). Until granted, no frames flow.
 2. Two instances in one channel + call (separate `HARMONY_DATA_DIR` each). On instance A press
-   **🖥 Share** → it shares the ENTIRE screen (per-window selection is deferred — DEFERRED.md #86).
+   **🖥 Share** → the PICKER opens (#86a): "Screens" then "Windows", each with a thumbnail (filled in
+   within a second or two; macOS 13 shows placeholders). Pick the screen, or one window, and press
+   Share (or double-click a card). Closing the picker with Cancel starts nothing. With a window
+   shared, the watcher sees ONLY that window (move another window over it: the watcher still sees
+   the shared one); resize it and the picture follows (scaled to fit); close it and the share ENDS
+   by itself (A's button flips back with a notice; B's tile reverts).
    A's OWN tile shows a self-PREVIEW of what it's sharing; on B's call view A's tile switches from
    avatar to a live `<video>` within ~1 s, ~12 fps. **Inter-frame (M2): the video must render
    SMOOTHLY with deltas — no per-frame flash/backtrack** (the JS appends the init once and the
@@ -273,7 +282,8 @@ MUST run this). Mirrors the macOS checklist; the Windows-specific deltas:**
    that is Windows' WGC indicator; we disable it best-effort (`SetIsBorderRequired(false)`), but an
    older Windows build may still show it (acceptable).
 2. **Originate from Windows:** two instances in one channel + call → on the Windows instance press
-   Share → it shares the ENTIRE primary display (per-window deferred, DEFERRED.md #81). The watcher's
+   Share → the picker lists every monitor + app window (with thumbnails); share a monitor, then one
+   window (same expectations as macOS item 2, including the auto-stop on close). The watcher's
    tile switches avatar→`<video>` within ~1 s and renders SMOOTHLY with deltas (no per-frame flash).
 3. **Cross-OS headline:** a Windows SHARER + a macOS WATCHER (and vice-versa) over
    `HARMONY_NET=internet` — the wire/keying/carrier/MSE path is identical, so a macOS peer decodes a
@@ -284,7 +294,7 @@ MUST run this). Mirrors the macOS checklist; the Windows-specific deltas:**
 5. **Downscale sanity:** on a high-DPI / >720p monitor the shared video must look correct (the v1 CPU
    nearest-neighbour downscale to the capped height) — no skew/tearing/wrong-aspect (a stride-handling
    bug in the staging-texture row copy would show as a sheared image).
-6. **Use headphones** — no AEC (DEFERRED.md #69).
+6. **Echo cancellation:** same as the Windows audio item 6 above (speakers, no echo with AEC on).
 
 ## Scope discipline
 The original build-order spec (identity+unlock → one MLS channel → persistence →
@@ -304,14 +314,15 @@ that still binds new work:
   advances). The version byte is the hard boundary: any other value is a typed error, and no older
   frame form is read (refresh rule: no deployed peers).
 - **Every logged message rides `KIND_CHAT` as `WireMessage { time, lifetime_ms, content_kind,
-  content_body }`, and the RECEIVER derives its id, author and channel.** `content_kind` is from
+  content_body }`, and the RECEIVER derives its id, author and space.** `content_kind` is from
   the append-only `codec::content_kinds` registry (`POST`=0 / `EDIT`=1 / `DELETE`=2 /
-  `REACTION`=3 / `EMOJI`=4 / `CALL`=5; renumbered at protocol v12 when Text/File/Mention/Reply
-  merged into ONE `Post { text, mentions, reply_to, attachments }`); a new `Content` variant takes
+  `REACTION`=3 / `EMOJI`=4 / `CALL`=5 / `CHANNEL`=7, with 6 reserved for the membership work's
+  `Leave`; renumbered at protocol v12 when Text/File/Mention/Reply merged into ONE
+  `Post { text, mentions, reply_to, attachments, channel }`); a new `Content` variant takes
   the next number and adds an arm to `encode_content` + `decode_content`, plus a row in
   `Content::validate` (the per-kind rules: non-empty post, ≤ `MAX_POST_ATTACHMENTS` files, ≤
   `MAX_MENTIONS`, valid file refs, valid custom emoji, a sane unicode glyph). Every send goes through
-  ONE engine entry point, `Engine::send_op(channel, Content, lifetime_ms, now_ms)`, which refuses
+  ONE engine entry point, `Engine::send_op(space, Content, lifetime_ms, now_ms)`, which refuses
   `Unknown` and anything `validate` rejects BEFORE any clock tick / ratchet step / local echo, and
   applies the edit/delete ownership check; the receiving folds (`harmony-model`) skip an op that
   fails `validate`, so both ends agree on what counts. The `Content` enum's own
@@ -335,12 +346,12 @@ that still binds new work:
   presence/version/status/screen-share beats, RETIRED, never reused; an unknown kind is skipped
   quietly). `MemberState` is FROZEN so every later build can still read `protocol`: new member-state
   information rides a NEW signal kind, never a new field. The beat is sent on every heartbeat
-  (`Engine::send_member_state`, from the runner's `beat_channel`: periodic sweep, (re)connect,
+  (`Engine::send_member_state`, from the runner's `beat_space`: periodic sweep, (re)connect,
   reply handshake), at once on a change (`Engine::set_status` + a beat; `Engine::send_screen_share`),
   and with `online = false` as the goodbye; a receiver that missed a change converges within one
   heartbeat. Each field keeps its own reorder guard and FLIP-ONLY event (`apply_member_state` →
   `PresenceChanged` / `PeerVersionAhead` / `StatusChanged` / `ScreenShareChanged`); a beat with an
-  invalid `custom` is dropped whole with a `Warning`. Signals are sealed by `crypto::ChannelGroup::seal_signal`
+  invalid `custom` is dropped whole with a `Warning`. Signals are sealed by `crypto::SpaceGroup::seal_signal`
   (`crates/crypto/src/signal.rs`): key = MLS exporter `"harmony signal v1"` per epoch,
   XChaCha20-Poly1305 with a random 192-bit nonce (no counter, no persistence), and an Ed25519
   signature by the sending leaf's key inside the ciphertext, bound to group id, epoch and leaf. The
@@ -355,7 +366,7 @@ that still binds new work:
   not per message (accepted for ephemeral state; chat keeps MLS's). This is the one new
   cryptographic construction in the core plan: treat changes to it like the attestation protocol.
 - **Peers advertise a protocol VERSION and the UI warns on skew.**
-  `harmony_engine::PROTOCOL_VERSION: u32` (= 13) is this build's wire generation; **BUMP IT ON
+  `harmony_engine::PROTOCOL_VERSION: u32` (= 14) is this build's wire generation; **BUMP IT ON
   EVERY WIRE-FORMAT CHANGE** (a new envelope or signal kind, a new `content_kinds` entry, any change
   to an existing wire struct). It is advertised as `MemberState::protocol` on every member-state
   beat (never logged, never relay-observed). On receipt the engine
@@ -366,7 +377,7 @@ that still binds new work:
   stamps a new database with `SCHEMA_VERSION` in the `meta` table and refuses any other version,
   or an unversioned database that holds data, with `StoreError::SchemaMismatch`. There are NO
   migrations or backfills: **BUMP `SCHEMA_VERSION` on any change to a stored layout**, including
-  any change to `Message`/`Content` (stored as postcard). (= 3: the `Post` kind plus three index
+  any change to `Message`/`Content` (stored as postcard). (= 4: B2's per-entry MLS state and `BLOB_REFS`; 3 added `Post.channel` and `Content::Channel`; 2 added the `Post` kind plus the index
   tables, `MESSAGE_IDS` (id → logical, so `get`/`remove` never scan), `TARGETS` (target → the edits,
   deletes and reactions that name it, `MessageLog::targeting`) and `BLOB_REFS` (blob hash → how many
   messages reference it, `MessageLog::blob_hashes`); and per-entry MLS group state (`GROUPS` +
@@ -381,8 +392,8 @@ that still binds new work:
   ONLINE (offline/unknown wins; manual state is ignored when they are gone). DISTINCT from the signed
   `ProfileRecord.status` bio (durable self-description); status is EPHEMERAL — like presence/version it is
   NEVER logged and NEVER relay-observed, reorder-guarded by `sent_ms`, and drives a FLIP-ONLY
-  `EngineEvent::StatusChanged { channel, identity, state, custom }` (`apply_status`, dropped on
-  `leave_channel`). The ENGINE holds our local choice (`Engine::set_status`, validated); the runner
+  `EngineEvent::StatusChanged { space, identity, state, custom }` (`apply_status`, dropped on
+  `leave_space`). The ENGINE holds our local choice (`Engine::set_status`, validated); the runner
   sets it on `Command::SetStatus`/`RunnerHandle::set_status` and beats every active channel at once
   (`broadcast_status`); every later heartbeat repeats it. The app persists the choice in `Settings.{status_state,status_custom}`
   (serde-default), seeds it via `set_status` on start, colours the members-sidebar dot
@@ -400,9 +411,28 @@ that still binds new work:
   once on `false` and ignores that sender's frames for `SCREEN_STOP_GRACE_MS` (a straggler frame can land
   after the stop, since the video rides the media plane); a `true` lifts the grace. The tile still APPEARS
   on the first frame, and the idle-timeout stays as the fallback.
+- **A space holds CHANNELS, folded from `Content::Channel` ops (protocol v14).** A space is one
+  MLS group (one topic, one catch-up stream, one key schedule); a channel inside it costs NO
+  commit. `ChannelId([u8; 32])`: `ChannelId::GENERAL` (all zeros) is built in, listed first, and
+  can be neither renamed nor deleted (`ContentError::GeneralChannel`); any other channel's id IS
+  the id of its `ChannelChange::Create` op (`ChannelId::created_by`), so it is content-addressed
+  and unforgeable. `ChannelChange::{Create { name }, Rename { target, name }, Delete { target }}`
+  (content kind `CHANNEL`=7); names pass `validate_channel_name` (trimmed, 1 to
+  `MAX_CHANNEL_NAME_CHARS` = 30 chars, no control chars) on send AND on fold. ONLY `Post` carries a
+  channel (`Post.channel`, default GENERAL); edits, deletes and reactions follow their target,
+  custom emoji and calls are space-wide (ONE call per space for now), and `TypingBeat.channel`
+  names where someone types. The fold (`harmony_model::fold_channels`, kept incrementally as
+  `SpaceModel::channels`) collects creates FIRST, then honours a rename/delete ONLY from the
+  target's creator (until roles land); the newest rename by `OrderKey` wins, a delete is
+  permanent, and either still applies when it arrives before its create. A post in a deleted or
+  unknown channel is stored and replicated but never shown. Unread and mentions are PER CHANNEL
+  (`unread_in_channel` / `mentions_in_channel`; the app keeps one `Settings.last_read` watermark
+  per (space, channel) and sums listed channels for the rail badge). Call lines, offline notices
+  and unsupported placeholders render in `#general`. The app's long-paste fallback uses
+  `MAX_POST_TEXT_BYTES` (the content cap less room for the channel id and other post fields).
 - **What a person sees is a PURE FOLD of the op log, in `harmony-model`.** Edits, deletes,
   reactions, the custom-emoji set, call lines and unread/mention counts are folded by
-  `harmony_model::ChannelModel::build(ops)` and its helpers (`fold_revisions`, `fold_custom_emoji`,
+  `harmony_model::SpaceModel::build(ops)` and its helpers (`fold_revisions`, `fold_custom_emoji`,
   `unread_after`, ...), which the app calls and never re-implements. Every fold is ORDER-INDEPENDENT:
   it sorts by `OrderKey = (logical, MessageId)` or keeps a per-key max, so two peers that hold the
   same set of ops show the same thing whatever order the ops arrived in. `tests.rs::
@@ -415,7 +445,7 @@ that still binds new work:
   the author==MLS-sender binding for free — the engine NEVER folds or interprets it
   (it is sent with `send_op`; the receive path is unchanged).
   Each `(target, emoji, reactor)` key is SINGLE-WRITER (only the reactor mutates its own
-  entry), so the fold (`harmony_model::ChannelModel`'s `reactions`) is "the op with the largest
+  entry), so the fold (`harmony_model::SpaceModel`'s `reactions`) is "the op with the largest
   `OrderKey` per key wins: Add means reacted, Remove means not" and converges with NO conflict
   resolution / version field. Chips, toggle and picker stay APP-SIDE. `EmojiRef` is the ABSTRACTION reactions key off (not a raw
   `String`): an append-only enum, `Unicode(String)`=0 / `Custom { name, image: FileRef }`=1.
@@ -444,7 +474,7 @@ that still binds new work:
   target erases whatever the `TARGETS` index already holds, and a target or edit that lands after a
   matching `Delete` is never stored (`Engine::already_deleted`, checked in the inbound path). Erasure is best-effort: it cannot reach copies a peer saved
   elsewhere, and relay buffers still replay the old ciphertext (which then folds away).
-- **Typing indicators ride the signal lane.** `Signal::Typing(TypingBeat { sent_ms })` is never
+- **Typing indicators ride the signal lane.** `Signal::Typing(TypingBeat { sent_ms, channel })` is never
   logged nor relay-observed, like presence. The runner throttles
   beats per channel (`should_send_typing`: at most one per `TYPING_BEAT_INTERVAL_MS`, re-armed by our
   own send); the engine surfaces each received beat as `EngineEvent::Typing` (per beat, not
@@ -464,7 +494,7 @@ that still binds new work:
   `process_live`). It SELF-CLEARS the instant an applied commit closes the gap, so the EXISTING
   flush at the Applied/Won/Lost/finalize sites re-encrypts the queue at the converged epoch (a
   multi-epoch gap re-queues and the next applied commit retries — self-correcting). `is_syncing =
-  has_pending_commit || is_behind` drives `EngineEvent::SyncStateChanged { channel, syncing }`,
+  has_pending_commit || is_behind` drives `EngineEvent::SyncStateChanged { space, syncing }`,
   which is FLIP-ONLY (emitted via `emit_sync_if_changed` only when the state changes, never per
   frame — like `SpeakingChanged`). The app shows a NON-BLOCKING composer pill; the textarea + Send
   stay usable (a queued send rides the existing "sending…" path). Do NOT repurpose the `behind`
@@ -490,11 +520,11 @@ that still binds new work:
   **tables** (`Block::Table { aligns, head, rows }` + per-column `Align`) and read-only **task
   lists** (`Inline::TaskMarker(bool)` → a disabled checkbox); footnotes stay deferred (#18). Any
   new markdown feature MUST keep the transform TOTAL and the view element-only.
-- **Channel gossip topics are KEYED by a per-channel random secret (#105).** `transport::channel_topic`
+- **Channel gossip topics are KEYED by a per-channel random secret (#105).** `transport::space_topic`
   = `BLAKE3-keyed(TopicKey, "harmony-channel-topic:v2\0" ‖ name)` — never derive a topic from the
   name alone. The founder's runner mints the 32-byte `TopicKey` (OS RNG) on create; it is persisted via
-  `store::ChannelTopicStore` BEFORE the group state (so a revived member always has it) and deleted by
-  `Engine::leave_channel`; it reaches a joiner ONLY inside the direct-channel `KxArtifact::Welcome`
+  `store::SpaceTopicStore` BEFORE the group state (so a revived member always has it) and deleted by
+  `Engine::leave_space`; it reaches a joiner ONLY inside the direct-channel `KxArtifact::Welcome`
   (never in an invite link). A joiner subscribes the overlay on Welcome and holds the join step until
   the first neighbour. A member with no stored key is refused (`RunnerError::MissingTopicKey`), never
   put on a fallback topic. See DEFERRED.md #105.
@@ -609,6 +639,13 @@ MUST preserve:
   `media-core` (sans-io) holds an RFC 3550 smoothed estimate and widens the playout hold from the
   `voice_target_delay_ms` FLOOR up to `+voice_max_adaptive_delay_ms` (deterministically tested), so
   bursty jitter late-drops less. Clock-drift / ring-fill resampling stays deferred (DEFERRED.md #72b).
+- **Voice processing (AEC / noise suppression / AGC, #69) is CAPTURE-side and LOCAL, in the SHELL.**
+  Each `MediaCallIo` (and the self-test) owns a `media-io::VoiceProcessor` (sonora, pure-Rust WebRTC
+  APM). Its echo REFERENCE is exactly what the mix pump hands the sink: `on_mix_tick` calls
+  `analyze_render` on the mixed frame (or on silence when nobody talks, so the render timeline never
+  stalls) BEFORE `play_frame`; `on_capture_tick` calls `process_capture` on the mic frame BEFORE the
+  self-VAD and the Opus encode. A new playback path MUST feed `analyze_render` too, or AEC loses the
+  far end. Settings change live (`set_voice_processing`); nothing reaches the wire or `media-core`.
 - **Call-UI features are PLAYBACK-side and LOCAL** (milestone call-ui): they never touch
   capture, the wire, the engine's decrypt, or any peer. Two ride the mix pump:
   - **Per-user volume** is RUNNER-OWNED (a `volumes: BTreeMap<IdentityId, f32>`, set via
@@ -620,7 +657,7 @@ MUST preserve:
   - **Active-speaker detection** is computed RUNNER-SIDE on the PRE-gain decoded energy (so "is
     talking" reflects reality even if you turned that person down to 0): a pure debounced VAD
     (`speaking_next`, ~500 RMS threshold + ~250 ms silent-hold) flips a per-sender state and the
-    RUNNER emits `EngineEvent::SpeakingChanged { channel, identity, speaking }` ONLY on a flip
+    RUNNER emits `EngineEvent::SpeakingChanged { space, identity, speaking }` ONLY on a flip
     (never per tick — a per-tick event would flood the UI channel). The engine never sees PCM.
   The GUI's `CallView` lists the call's participants as a REUSABLE `Participant` component
   (avatar + name, a speaking ring, per-user volume slider / self mic-mute, and a small per-tile
@@ -633,7 +670,7 @@ MUST preserve:
   (`IrohTransport::media_rtt` → the SELECTED path's `Path::rtt()`, falling back to any open path) —
   no extra traffic, no ping packet, no wire kind. The runner POLLS it ~every 2 s while a call is
   active (`LoopState::poll_media_rtt`, piggybacked on `on_tick`) and emits a RUNNER-emitted,
-  PERIODIC `EngineEvent::PeerRtt { channel, identity, rtt_ms }` (the engine never sees transport
+  PERIODIC `EngineEvent::PeerRtt { space, identity, rtt_ms }` (the engine never sees transport
   RTT — like `SpeakingChanged`, a shell-side event; unlike it, periodic not flip-only). The media
   connection exists ONLY during a call, so the ping is inherently CALL-SCOPED: it clears on
   end-call / leave. Latency to a NON-CALL (message-plane-only) member is DELIBERATELY NOT shown —
@@ -668,8 +705,8 @@ MUST preserve:
   `<video>` in `Participant`'s media slot via a `harmony-screen` custom protocol + a JS Media Source
   manager in `mode="sequence"` that appends the init once (detected structurally from a keyframe
   segment) and the media thereafter — the WEBVIEW decodes H.264; nothing in Rust does. Capture runs
-  on macOS (ScreenCaptureKit) AND Windows (WGC, `capture_win.rs`, entire primary display, software
-  openh264); the Share control shows where capture is supported (`SCREEN_SHARE_SUPPORTED` =
+  on macOS (ScreenCaptureKit) AND Windows (WGC, `capture_win.rs`, software openh264); the Share
+  control shows where capture is supported (`SCREEN_SHARE_SUPPORTED` =
   macOS||Windows) and hides on Linux. The cross-platform `<video>` path means a non-capturing peer
   (Linux) can still VIEW a share. Linux PipeWire capture, 1080p/60, Windows/Linux hardware encode,
   then adaptive bitrate are the NEXT steps (DEFERRED.md #81/#80/#84/#85). Enhancements, all LOCAL: a
@@ -677,10 +714,18 @@ MUST preserve:
   for our own segments) + a self mic speaking ring (a per-channel `self_vad` over our captured PCM,
   kept separate from the remote VAD); and watcher EXPAND (an app-state theater mode — CSS enlarges
   the focused tile + hides the rest) plus double-click OS fullscreen (JS `requestFullscreen`).
-  Sharing is ENTIRE-SCREEN: a hand-rolled per-window picker was tried and reverted (closing its
-  modal cancelled the spawned share task — a Dioxus scope footgun), so per-window selection is
-  deferred to the SYSTEM `SCContentSharingPicker`. Separate-OS-window pop-out, multi-display, and
-  desktop-audio capture are also deferred (DEFERRED.md items 81/85/86).
+  **What to share is picked in the app's SHARE PICKER (#86a, `crates/app/src/share_picker.rs`):**
+  `harmony_screen::list_sources` (every display, then normal titled windows of OTHER apps) +
+  `source_thumbnail` (SCScreenshotManager on macOS 14+, GDI PrintWindow/BitBlt on Windows) run on a
+  plain thread and stream into the modal; the pick is a `ShareSourceId::{EntireScreen, Display,
+  Window}` passed to `RunnerHandle::start_screen_share(channel, source)` → `ScreenBackend::capture
+  (source, ..)` (which now returns `Result`, so a vanished window fails the start). The share is
+  started with `spawn_forever`, NEVER a task of the picker's scope (closing the modal would cancel
+  it — the footgun that sank the first picker). A source that ENDS by itself
+  (`ScreenCapture::ended`: the window closed, the display unplugged) makes the worker send an end
+  marker; the runner stops the share and emits the LOCAL `EngineEvent::ScreenShareEnded`. A window
+  resized mid-share is scaled to the fixed output size (Windows recreates the frame pool at the new
+  size). Separate-OS-window pop-out and desktop-audio capture stay deferred (DEFERRED.md #85/#86).
 
 ## Commit-conflict resolver (`harmony-relay`)
 Only COMMITS conflict (add_member / remove_member / self_update each advance the

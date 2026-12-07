@@ -21,8 +21,8 @@ fn key(byte: u8) -> TopicKey {
     TopicKey([byte; 32])
 }
 
-fn channel(name: &str) -> ChannelId {
-    ChannelId(name.to_string())
+fn space(name: &str) -> SpaceId {
+    SpaceId(name.to_string())
 }
 
 // --- Attestation test fixtures (fixed-key signers; deterministic) ---
@@ -110,7 +110,7 @@ fn signer_device(seed: u8) -> DeviceId {
 }
 
 /// Two in-process endpoints, manually bootstrapped to each other, round-trip
-/// an opaque frame over channel "general".
+/// an opaque frame over space "general".
 #[tokio::test]
 async fn two_endpoint_round_trip() -> Result<(), Box<dyn std::error::Error>> {
     let alice = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
@@ -119,14 +119,14 @@ async fn two_endpoint_round_trip() -> Result<(), Box<dyn std::error::Error>> {
     let alice_addr = alice.local_peer_addr();
     let bob_addr = bob.local_peer_addr();
 
-    let general = channel("general");
+    let general = space("general");
 
     // Each joins, seeding the other as bootstrap. join_channel is
     // non-blocking, so both subscriptions register before either connects.
     alice
-        .join_channel(&general, &key(1), std::slice::from_ref(&bob_addr))
+        .join_space(&general, &key(1), std::slice::from_ref(&bob_addr))
         .await?;
-    bob.join_channel(&general, &key(1), std::slice::from_ref(&alice_addr))
+    bob.join_space(&general, &key(1), std::slice::from_ref(&alice_addr))
         .await?;
 
     let mut bob_inbox = bob.subscribe();
@@ -142,7 +142,7 @@ async fn two_endpoint_round_trip() -> Result<(), Box<dyn std::error::Error>> {
         .await?
         .ok_or("inbound channel closed before a frame arrived")?;
 
-    assert_eq!(frame.channel, general, "frame tagged with wrong channel");
+    assert_eq!(frame.space, general, "frame tagged with wrong channel");
     assert_eq!(
         frame.bytes, payload,
         "frame bytes were not preserved exactly"
@@ -163,11 +163,11 @@ async fn broadcast_of_the_max_payload_is_delivered() -> Result<(), Box<dyn std::
     let bob = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
     let alice_addr = alice.local_peer_addr();
     let bob_addr = bob.local_peer_addr();
-    let general = channel("general");
+    let general = space("general");
     alice
-        .join_channel(&general, &key(1), std::slice::from_ref(&bob_addr))
+        .join_space(&general, &key(1), std::slice::from_ref(&bob_addr))
         .await?;
-    bob.join_channel(&general, &key(1), std::slice::from_ref(&alice_addr))
+    bob.join_space(&general, &key(1), std::slice::from_ref(&alice_addr))
         .await?;
     let mut bob_inbox = bob.subscribe();
     timeout(TEST_TIMEOUT, alice.wait_joined(&general)).await??;
@@ -212,27 +212,27 @@ async fn direct_round_trip() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// A frame broadcast on a channel B never joined must not reach B's
+/// A frame broadcast on a space B never joined must not reach B's
 /// receiver, which is scoped to "general".
 #[tokio::test]
-async fn channel_isolation() -> Result<(), Box<dyn std::error::Error>> {
+async fn space_isolation() -> Result<(), Box<dyn std::error::Error>> {
     let alice = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
     let bob = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
 
     let alice_addr = alice.local_peer_addr();
     let bob_addr = bob.local_peer_addr();
 
-    let general = channel("general");
-    let random = channel("random");
+    let general = space("general");
+    let random = space("random");
 
     // Both share "general"; only Alice also joins "random".
     alice
-        .join_channel(&general, &key(1), std::slice::from_ref(&bob_addr))
+        .join_space(&general, &key(1), std::slice::from_ref(&bob_addr))
         .await?;
-    bob.join_channel(&general, &key(1), std::slice::from_ref(&alice_addr))
+    bob.join_space(&general, &key(1), std::slice::from_ref(&alice_addr))
         .await?;
     alice
-        .join_channel(&random, &key(1), std::slice::from_ref(&bob_addr))
+        .join_space(&random, &key(1), std::slice::from_ref(&bob_addr))
         .await?;
 
     let mut bob_inbox = bob.subscribe();
@@ -244,7 +244,7 @@ async fn channel_isolation() -> Result<(), Box<dyn std::error::Error>> {
     let expected = b"belongs-on-general".to_vec();
 
     // Broadcast the isolated frame first, then a control frame on the shared
-    // channel. Bob receives the control frame; the "random" frame must never
+    // space. Bob receives the control frame; the "random" frame must never
     // appear, because Bob is not subscribed to that topic at all.
     alice.broadcast(&random, leaked.clone()).await?;
     alice.broadcast(&general, expected.clone()).await?;
@@ -257,18 +257,18 @@ async fn channel_isolation() -> Result<(), Box<dyn std::error::Error>> {
             frame.bytes, leaked,
             "a frame from an unjoined channel leaked to the general receiver"
         );
-        if frame.channel == general && frame.bytes == expected {
+        if frame.space == general && frame.bytes == expected {
             break;
         }
     }
     Ok(())
 }
 
-/// Broadcasting on a never-joined channel surfaces NotJoined, never panics.
+/// Broadcasting on a never-joined space surfaces NotJoined, never panics.
 #[tokio::test]
 async fn broadcast_without_join_is_not_joined() -> Result<(), Box<dyn std::error::Error>> {
     let alice = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
-    let general = channel("general");
+    let general = space("general");
 
     let err = alice
         .broadcast(&general, b"no-topic-here".to_vec())
@@ -336,7 +336,7 @@ async fn endpoint_id_is_stable_when_secret_key_is_persisted(
     Ok(())
 }
 
-/// The per-channel connectivity watch reflects CURRENT neighbor presence: it
+/// The per-space connectivity watch reflects CURRENT neighbor presence: it
 /// goes `false -> true` when a neighbor appears and `true -> false` when the
 /// only neighbor leaves (it does NOT latch). This backs the live connection
 /// indicator.
@@ -346,12 +346,12 @@ async fn connection_status_tracks_neighbor_up_and_down() -> Result<(), Box<dyn s
     let bob = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
     let alice_addr = alice.local_peer_addr();
     let bob_addr = bob.local_peer_addr();
-    let general = channel("general");
+    let general = space("general");
 
     alice
-        .join_channel(&general, &key(1), std::slice::from_ref(&bob_addr))
+        .join_space(&general, &key(1), std::slice::from_ref(&bob_addr))
         .await?;
-    bob.join_channel(&general, &key(1), std::slice::from_ref(&alice_addr))
+    bob.join_space(&general, &key(1), std::slice::from_ref(&alice_addr))
         .await?;
 
     let mut status = alice
@@ -591,14 +591,14 @@ async fn profile_pull_round_trips_and_unknown_is_none() -> Result<(), Box<dyn st
 
 /// The topic derivation is deterministic per (name, key), distinct across
 /// names AND across keys, and pinned to a known-answer vector so an accidental
-/// change to the derivation (which would split every channel) fails loudly — no
+/// change to the derivation (which would split every space) fails loudly — no
 /// network needed.
 #[test]
 fn topic_derivation_is_deterministic_and_distinct() {
-    let a1 = channel_topic(&channel("general"), &key(1));
-    let a2 = channel_topic(&channel("general"), &key(1));
-    let other_name = channel_topic(&channel("random"), &key(1));
-    let other_key = channel_topic(&channel("general"), &key(2));
+    let a1 = space_topic(&space("general"), &key(1));
+    let a2 = space_topic(&space("general"), &key(1));
+    let other_name = space_topic(&space("random"), &key(1));
+    let other_key = space_topic(&space("general"), &key(2));
     assert_eq!(a1.as_bytes(), a2.as_bytes(), "same name+key -> same topic");
     assert_ne!(
         a1.as_bytes(),
@@ -629,9 +629,9 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Two endpoints that bootstrap each other on the SAME channel name but hold
+/// Two endpoints that bootstrap each other on the SAME space name but hold
 /// DIFFERENT topic keys never become gossip neighbours and never see each
-/// other's frames — the #105 property: knowing (or guessing) a channel's name
+/// other's frames — the #105 property: knowing (or guessing) a space's name
 /// and a peer's address is not enough to reach its overlay.
 #[tokio::test]
 async fn same_name_different_key_never_meets() -> Result<(), Box<dyn std::error::Error>> {
@@ -639,12 +639,12 @@ async fn same_name_different_key_never_meets() -> Result<(), Box<dyn std::error:
     let bob = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
     let alice_addr = alice.local_peer_addr();
     let bob_addr = bob.local_peer_addr();
-    let general = channel("general");
+    let general = space("general");
 
     alice
-        .join_channel(&general, &key(1), std::slice::from_ref(&bob_addr))
+        .join_space(&general, &key(1), std::slice::from_ref(&bob_addr))
         .await?;
-    bob.join_channel(&general, &key(2), std::slice::from_ref(&alice_addr))
+    bob.join_space(&general, &key(2), std::slice::from_ref(&alice_addr))
         .await?;
     let mut bob_inbox = bob.subscribe();
 

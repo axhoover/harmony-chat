@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use dioxus::prelude::*;
 
-use harmony_core_types::{ChannelId, IdentityId, Message, MessageId, PresenceState};
+use harmony_core_types::{ChannelId, IdentityId, Message, MessageId, PresenceState, SpaceId};
 use harmony_media_cpal::DeviceSelection;
 use harmony_runner::{ProfileView, RunnerHandle};
 use harmony_transport::PeerAddr;
@@ -17,7 +17,7 @@ use crate::settings::Settings;
 
 /// A live, unlocked session: the handle the UI drives, plus a little local
 /// display context. `RunnerHandle` keeps the runner task alive as long as it
-/// lives (every handle dropping closes the command channel and stops the loop).
+/// lives (every handle dropping closes the command space and stops the loop).
 #[derive(Clone)]
 pub(crate) struct Session {
     pub(crate) handle: RunnerHandle,
@@ -46,16 +46,36 @@ pub(crate) enum AccountAlert {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Modal {
     None,
-    AddChannel,
+    AddSpace,
 }
 
-/// An open right-click context menu on a channel in the rail: which channel and
+/// An open right-click context menu on a space in the rail: which space and
 /// where (viewport client coords) to anchor the menu.
 #[derive(Clone, PartialEq)]
-pub(crate) struct ChannelMenu {
-    pub(crate) channel: ChannelId,
+pub(crate) struct SpaceMenu {
+    pub(crate) space: SpaceId,
     pub(crate) x: f64,
     pub(crate) y: f64,
+}
+
+/// Who is typing in a space: each typist's channel and when their window ends.
+pub(crate) type Typists = HashMap<IdentityId, (ChannelId, u64)>;
+
+/// What the open channel dialog does (create, rename or delete a channel of a space).
+#[derive(Clone, PartialEq)]
+pub(crate) enum ChannelAction {
+    Create,
+    /// Rename the channel; the dialog starts from its current name.
+    Rename(ChannelId, String),
+    /// Delete the channel (named, for the confirmation).
+    Delete(ChannelId, String),
+}
+
+/// The open channel dialog: which space it acts in and what it does.
+#[derive(Clone, PartialEq)]
+pub(crate) struct ChannelPrompt {
+    pub(crate) space: SpaceId,
+    pub(crate) action: ChannelAction,
 }
 
 /// An open context menu on a person (a call participant tile or a members-sidebar
@@ -70,33 +90,33 @@ pub(crate) struct UserMenu {
 }
 
 /// The open emoji REACT picker popover (M3 reactions): which message is being
-/// reacted to (and on which channel) and where to anchor the popover (viewport
+/// reacted to (and on which space) and where to anchor the popover (viewport
 /// client coords). `None` = closed. One global picker — a scrim closes it —
-/// mirroring [`ChannelMenu`] / [`UserMenu`].
+/// mirroring [`SpaceMenu`] / [`UserMenu`].
 #[derive(Clone, PartialEq)]
 pub(crate) struct ReactPicker {
-    pub(crate) channel: ChannelId,
+    pub(crate) space: SpaceId,
     pub(crate) target: MessageId,
     pub(crate) x: f64,
     pub(crate) y: f64,
 }
 
-/// The generated invite link being shown for sharing (channel name + the
+/// The generated invite link being shown for sharing (space name + the
 /// `harmony://join/…` link to copy).
 #[derive(Clone, PartialEq)]
 pub(crate) struct InvitePrompt {
-    pub(crate) channel: ChannelId,
+    pub(crate) space: SpaceId,
     pub(crate) link: String,
 }
 
 /// The message the composer is currently REPLYING to (a quoted-reply draft). Holds the
 /// target id plus a CACHED author name + one-line snippet so the composer banner renders
-/// without re-resolving the feed, and the `channel` it belongs to so a channel switch
+/// without re-resolving the feed, and the `space` it belongs to so a space switch
 /// drops a stale draft. `None` = not replying. Cleared on send, on ✕, on Esc, or when
-/// the composer's channel no longer matches.
+/// the composer's space no longer matches.
 #[derive(Clone, PartialEq)]
 pub(crate) struct ReplyTarget {
-    pub(crate) channel: ChannelId,
+    pub(crate) space: SpaceId,
     pub(crate) id: MessageId,
     pub(crate) author: String,
     pub(crate) snippet: String,
@@ -106,7 +126,7 @@ pub(crate) struct ReplyTarget {
 /// composer): which message, and the edit box's current text.
 #[derive(Clone, PartialEq)]
 pub(crate) struct EditDraft {
-    pub(crate) channel: ChannelId,
+    pub(crate) space: SpaceId,
     pub(crate) id: MessageId,
     pub(crate) text: String,
 }
@@ -129,7 +149,7 @@ pub(crate) struct ProfileCard {
 /// learned from `EngineEvent::StatusChanged`. A PRESENTATION overlay shown only while
 /// the member is online (see [`crate::helpers::member_dot`]); distinct from the profile
 /// bio. Retained across an offline blip (the combine logic hides it while offline) and
-/// dropped only when the member leaves / the channel is left.
+/// dropped only when the member leaves / the space is left.
 #[derive(Clone, PartialEq)]
 pub(crate) struct StatusView {
     pub(crate) state: PresenceState,
@@ -177,39 +197,42 @@ pub(crate) struct Ui {
     /// at [`paths::custom_css_path`], loaded once on start.
     pub(crate) custom_css: Signal<String>,
     pub(crate) session: Signal<Option<Session>>,
-    pub(crate) selected: Signal<Option<ChannelId>>,
-    pub(crate) channels: Signal<Vec<ChannelId>>,
-    pub(crate) messages: Signal<HashMap<ChannelId, Vec<Message>>>,
-    /// Per-channel folded view of `messages` (edits, deletes, reactions, the custom-emoji
+    pub(crate) selected: Signal<Option<SpaceId>>,
+    /// The channel last opened in each space. Absent, or a channel no longer listed
+    /// (deleted), reads as `#general`; see [`crate::helpers::channel_in_view`].
+    pub(crate) selected_channel: Signal<HashMap<SpaceId, ChannelId>>,
+    pub(crate) spaces: Signal<Vec<SpaceId>>,
+    pub(crate) messages: Signal<HashMap<SpaceId, Vec<Message>>>,
+    /// Per-space folded view of `messages` (edits, deletes, reactions, the custom-emoji
     /// set, call lines), kept current ONE op at a time so a render never re-folds the
     /// whole history. Changed only together with `messages`, through
-    /// `set_channel_history` / `add_channel_message` / `remove_channel_message` /
-    /// `drop_channel_messages`.
-    pub(crate) models: Signal<HashMap<ChannelId, harmony_model::ChannelModel>>,
-    pub(crate) epochs: Signal<HashMap<ChannelId, u64>>,
+    /// `set_space_history` / `add_space_message` / `remove_space_message` /
+    /// `drop_space_messages`.
+    pub(crate) models: Signal<HashMap<SpaceId, harmony_model::SpaceModel>>,
+    pub(crate) epochs: Signal<HashMap<SpaceId, u64>>,
     /// Known peer profiles, keyed by identity. Drives author name/colour in the
     /// feed; a missing entry falls back to the deterministic identity-derived look.
     pub(crate) profiles: Signal<HashMap<IdentityId, ProfileView>>,
-    /// Per-channel MLS roster (every active member's identity, including our own).
+    /// Per-space MLS roster (every active member's identity, including our own).
     /// Drives the right-hand members sidebar; refreshed on select + membership
     /// changes. Each id is paired with `profiles` for its display look.
-    pub(crate) members: Signal<HashMap<ChannelId, Vec<IdentityId>>>,
-    /// Per-channel, per-member online presence (true = a fresh heartbeat seen).
+    pub(crate) members: Signal<HashMap<SpaceId, Vec<IdentityId>>>,
+    /// Per-space, per-member online presence (true = a fresh heartbeat seen).
     /// Drives the presence dots in the members sidebar; seeded on select and
     /// updated live from `EngineEvent::PresenceChanged`. Absent = unknown.
-    pub(crate) presence: Signal<HashMap<ChannelId, HashMap<IdentityId, bool>>>,
-    /// Per-channel, per-member MANUAL status overlay (Active/Away/Dnd + custom message),
+    pub(crate) presence: Signal<HashMap<SpaceId, HashMap<IdentityId, bool>>>,
+    /// Per-space, per-member MANUAL status overlay (Active/Away/Dnd + custom message),
     /// updated live from `EngineEvent::StatusChanged`. Combined with `presence` to colour
     /// the members-sidebar dot and show the custom line — but ONLY while the member is
     /// online (offline wins; see [`crate::helpers::member_dot`]). RETAINED across an
-    /// offline blip; dropped when the member leaves / the channel is left. Absent = no
+    /// offline blip; dropped when the member leaves / the space is left. Absent = no
     /// manual override (a peer too old to advertise one, or who never set one) -> Active.
-    pub(crate) member_status: Signal<HashMap<ChannelId, HashMap<IdentityId, StatusView>>>,
-    /// Per-channel LOCAL "X went offline" feed notices (presence-status milestone),
+    pub(crate) member_status: Signal<HashMap<SpaceId, HashMap<IdentityId, StatusView>>>,
+    /// Per-space LOCAL "X went offline" feed notices (presence-status milestone),
     /// appended on an online→offline transition and interleaved into the feed by
     /// `wall_clock_ms`. Ephemeral + session-only (never logged, never propagated);
-    /// cleared for a channel on `ChannelLeft`.
-    pub(crate) offline_notices: Signal<HashMap<ChannelId, Vec<OfflineNotice>>>,
+    /// cleared for a space on `SpaceLeft`.
+    pub(crate) offline_notices: Signal<HashMap<SpaceId, Vec<OfflineNotice>>>,
     /// Content hashes of the file attachments held COMPLETELY in the local blob store.
     /// Only the fact is kept here, never the bytes (DEFERRED.md #24): images and videos
     /// stream from the store over the `harmony-file` protocol and other files are saved
@@ -226,23 +249,23 @@ pub(crate) struct Ui {
     pub(crate) notice: Signal<Option<String>>,
     /// Send status for OUR OWN messages, keyed by id. Absent = settled/normal.
     pub(crate) send_status: Signal<HashMap<MessageId, SendStatus>>,
-    /// Live per-channel connectivity (true = ≥1 connected peer). Drives the
+    /// Live per-space connectivity (true = ≥1 connected peer). Drives the
     /// online/offline indicator. Absent = unknown/connecting.
-    pub(crate) connections: Signal<HashMap<ChannelId, bool>>,
-    /// Channels whose MLS epoch is IN FLUX (a membership commit / self-update
+    pub(crate) connections: Signal<HashMap<SpaceId, bool>>,
+    /// Spaces whose MLS epoch is IN FLUX (a membership commit / self-update
     /// propagating, or we are behind and catching up), from the engine's flip-only
     /// [`EngineEvent::SyncStateChanged`]. Drives the composer's non-blocking "Syncing…"
     /// indicator; sends during this window still work (deferred + flushed engine-side,
-    /// shown via the existing "sending…" path). Cleared for a channel on `ChannelLeft`.
-    pub(crate) syncing: Signal<HashSet<ChannelId>>,
-    /// Channels where a peer advertised a wire-protocol version NEWER than ours, from
+    /// shown via the existing "sending…" path). Cleared for a space on `SpaceLeft`.
+    pub(crate) syncing: Signal<HashSet<SpaceId>>,
+    /// Spaces where a peer advertised a wire-protocol version NEWER than ours, from
     /// the engine's flip-only [`harmony_engine::EngineEvent::PeerVersionAhead`]
     /// (Compat-M3, #93). Drives a non-blocking, dismissible "a peer is on a newer
-    /// version — update" banner. Cleared for a channel on `ChannelLeft`, or when the
+    /// version — update" banner. Cleared for a space on `SpaceLeft`, or when the
     /// user dismisses the banner. No warning fires today (every peer is the same
     /// version); it lights up once a future build bumps `PROTOCOL_VERSION` in a mixed
     /// deployment.
-    pub(crate) version_ahead: Signal<HashSet<ChannelId>>,
+    pub(crate) version_ahead: Signal<HashSet<SpaceId>>,
     /// A newer GitHub Release than the running build, from the best-effort startup
     /// version check (#94 v0): `Some((tag, html_url))` drives a non-blocking, dismissible
     /// "update available" banner that links to the release page. `None` = up to date, the
@@ -255,8 +278,8 @@ pub(crate) struct Ui {
     pub(crate) modal: Signal<Modal>,
     /// The open click-to-view peer profile card, if any.
     pub(crate) profile_card: Signal<Option<ProfileCard>>,
-    /// The open right-click channel context menu, if any.
-    pub(crate) channel_menu: Signal<Option<ChannelMenu>>,
+    /// The open right-click space context menu, if any.
+    pub(crate) space_menu: Signal<Option<SpaceMenu>>,
     /// The open per-user context menu (call participant / member row), if any.
     pub(crate) user_menu: Signal<Option<UserMenu>>,
     /// A generated invite link being shown for sharing, if any.
@@ -265,47 +288,52 @@ pub(crate) struct Ui {
     pub(crate) react_picker: Signal<Option<ReactPicker>>,
     /// The message the composer is currently replying to (a quoted-reply draft), if
     /// any. Set by the ↩ hover affordance on a message; rendered as a banner above the
-    /// composer textarea; cleared on send / ✕ / Esc / channel switch.
+    /// composer textarea; cleared on send / ✕ / Esc / space switch.
     pub(crate) replying_to: Signal<Option<ReplyTarget>>,
     /// The message being edited in place, if any. Cleared on save, Esc, or a
-    /// channel switch.
+    /// space switch.
     pub(crate) editing: Signal<Option<EditDraft>>,
     /// The own message awaiting a delete-for-everyone confirmation, if any (an
     /// inline confirm on its line).
     pub(crate) delete_confirm: Signal<Option<MessageId>>,
-    /// Per channel, who is typing and until when (wall-clock ms; see `typing.rs`).
-    pub(crate) typing: Signal<HashMap<ChannelId, HashMap<IdentityId, u64>>>,
-    /// A channel awaiting a leave confirmation, if any (the confirm modal is open).
-    pub(crate) leave_confirm: Signal<Option<ChannelId>>,
-    /// The channel currently being dragged in the rail to reorder, if any.
-    pub(crate) drag_channel: Signal<Option<ChannelId>>,
-    /// Channels with an ACTIVE local voice call (we pressed Call). Drives the
-    /// Call/End toggle + "in call" indicator in the channel header.
-    pub(crate) calls: Signal<HashSet<ChannelId>>,
-    /// Per-channel in-session UNREAD count: messages that arrived live while this
-    /// channel was not selected. Incremented in the event pump, cleared to 0 when the
-    /// channel is opened (see [`select_channel`]). In-session only (not persisted).
-    pub(crate) unread: Signal<HashMap<ChannelId, u32>>,
-    /// Per-channel UNREAD-MENTION count (#89): messages that @-mention us above the
-    /// channel's last-read watermark. A distinct, accent rail badge from `unread`.
+    /// Per space, who is typing, in which channel, and until when (wall-clock ms;
+    /// see `typing.rs`).
+    pub(crate) typing: Signal<HashMap<SpaceId, Typists>>,
+    /// The open create / rename / delete channel dialog, if any.
+    pub(crate) channel_prompt: Signal<Option<ChannelPrompt>>,
+    /// A space awaiting a leave confirmation, if any (the confirm modal is open).
+    pub(crate) leave_confirm: Signal<Option<SpaceId>>,
+    /// The space currently being dragged in the rail to reorder, if any.
+    pub(crate) drag_space: Signal<Option<SpaceId>>,
+    /// Spaces with an ACTIVE local voice call (we pressed Call). Drives the
+    /// Call/End toggle + "in call" indicator in the space header.
+    pub(crate) calls: Signal<HashSet<SpaceId>>,
+    /// Per-channel UNREAD count, by space: posts above the channel's last-read
+    /// watermark. Seeded from the persisted watermark on startup/join, incremented
+    /// live in the event pump, cleared when the channel is viewed (see
+    /// [`crate::helpers::view_channel`]). A space's rail badge is the sum over its
+    /// listed channels.
+    pub(crate) unread: Signal<HashMap<SpaceId, HashMap<ChannelId, u32>>>,
+    /// Per-channel UNREAD-MENTION count (#89), by space: posts that @-mention us above
+    /// the channel's last-read watermark. A distinct, accent rail badge from `unread`.
     /// Recomputed from the persisted #74 marker on startup/join (so it survives a
     /// restart — see [`seed_mentions`]) and incremented live in the event pump;
-    /// cleared when the channel is viewed ([`select_channel`] advances the marker).
-    pub(crate) mentions: Signal<HashMap<ChannelId, u32>>,
+    /// cleared when the space is viewed ([`select_space`] advances the marker).
+    pub(crate) mentions: Signal<HashMap<SpaceId, HashMap<ChannelId, u32>>>,
     /// Whether the aggregated "your mentions" inbox panel is open (#89). A single
-    /// global popover listing recent @-mentions across all channels; a row click
+    /// global popover listing recent @-mentions across all spaces; a row click
     /// jumps to the message. Toggled by the header bell control.
     pub(crate) mention_inbox: Signal<bool>,
-    /// Per-channel set of identities currently IN the channel's voice call, folded
+    /// Per-space set of identities currently IN the space's voice call, folded
     /// from the propagated [`CallEvent`] stream (`Join` inserts, `Leave` removes). A
     /// non-empty set means a call is live; its size is the participant count. Drives
     /// the rail's active-call indicator (style per [`CallIndicatorStyle`]).
-    pub(crate) call_participants: Signal<HashMap<ChannelId, BTreeSet<IdentityId>>>,
-    /// Per-channel set of identities currently SPEAKING in the call, updated live from
+    pub(crate) call_participants: Signal<HashMap<SpaceId, BTreeSet<IdentityId>>>,
+    /// Per-space set of identities currently SPEAKING in the call, updated live from
     /// `EngineEvent::SpeakingChanged` (debounced runner-side VAD). Drives the call
-    /// view's per-participant speaking ring. Cleared for a channel on end_call / leave.
+    /// view's per-participant speaking ring. Cleared for a space on end_call / leave.
     /// A purely local signal — speaking is computed by this client, never propagated.
-    pub(crate) speaking: Signal<HashMap<ChannelId, HashSet<IdentityId>>>,
+    pub(crate) speaking: Signal<HashMap<SpaceId, HashSet<IdentityId>>>,
     /// Per-call-participant estimated PING in milliseconds, updated live from the
     /// periodic `EngineEvent::PeerRtt` (read off iroh's media-connection RTT). Keyed by
     /// identity (a call is single-instance in practice); an entry exists only while we
@@ -318,33 +346,37 @@ pub(crate) struct Ui {
     pub(crate) muted: Signal<bool>,
     /// Whether the local audio self-test ("hear myself") is running.
     pub(crate) self_test: Signal<bool>,
-    /// Channels WE are currently SCREEN-sharing on (milestone screen-share). Drives the
+    /// Spaces WE are currently SCREEN-sharing on (milestone screen-share). Drives the
     /// Share/Stop toggle in the call controls. A local marker mirroring
-    /// `RunnerHandle::start_screen_share`/`stop_screen_share`.
-    pub(crate) sharing: Signal<HashSet<ChannelId>>,
-    /// Per-channel SET of identities currently screen-sharing (rendering a `<video>` tile).
+    /// `RunnerHandle::start_screen_share`/`stop_screen_share` (and cleared when the runner
+    /// ends a share itself, `EngineEvent::ScreenShareEnded`).
+    pub(crate) sharing: Signal<HashSet<SpaceId>>,
+    /// The space whose screen-share PICKER is open (DEFERRED.md #86a), or `None`. Set by
+    /// the Share button; the picker clears it on Cancel or once a source is chosen.
+    pub(crate) share_picker: Signal<Option<SpaceId>>,
+    /// Per-space SET of identities currently screen-sharing (rendering a `<video>` tile).
     /// READ by [`CallView`]; written ONLY when the set changes (a sharer added on its first
     /// frame, removed by the idle prune / roster removal). Kept separate from the per-frame
     /// timestamps below so an inbound frame (~12/s) does NOT re-render the call view.
-    pub(crate) screen_sharers: Signal<HashMap<ChannelId, HashSet<IdentityId>>>,
-    /// Per-channel, per-sender LAST-FRAME wall-clock ms — refreshed on every `ScreenFrame`
+    pub(crate) screen_sharers: Signal<HashMap<SpaceId, HashSet<IdentityId>>>,
+    /// Per-space, per-sender LAST-FRAME wall-clock ms — refreshed on every `ScreenFrame`
     /// and read only by the idle-prune task (via `peek`). NOTHING renders from this, so the
     /// per-frame write triggers no re-render (which would otherwise churn the `<video>`).
-    pub(crate) screen_last_seen: Signal<HashMap<ChannelId, HashMap<IdentityId, u64>>>,
-    /// The (channel, sharer) currently EXPANDED into the theater view (milestone
+    pub(crate) screen_last_seen: Signal<HashMap<SpaceId, HashMap<IdentityId, u64>>>,
+    /// The (space, sharer) currently EXPANDED into the theater view (milestone
     /// screen-share): one share blown up large with the other participant tiles hidden
     /// (Discord-style — when watching a screen you don't need the other faces). `None` =
     /// the normal grid. Double-clicking the video goes true OS fullscreen (handled in JS);
     /// this is the in-app expand. Cleared on end-call / leave / the sharer stopping.
-    pub(crate) focused_share: Signal<Option<(ChannelId, IdentityId)>>,
+    pub(crate) focused_share: Signal<Option<(SpaceId, IdentityId)>>,
     /// The sharer whose `<video>` is shown FULLSCREEN (milestone screen-share). `Some` ->
     /// that tile's video is lifted to a full-window CSS overlay AND the OS window goes
     /// fullscreen (we drive fullscreen ourselves — WKWebView blocks the JS Fullscreen API).
     /// Cleared by the close button / double-click / Esc / the sharer stopping.
     pub(crate) fullscreen_share: Signal<Option<IdentityId>>,
-    /// How many of the selected channel's newest messages the feed renders (the
+    /// How many of the selected space's newest messages the feed renders (the
     /// feed window). Starts at [`crate::FEED_WINDOW_MESSAGES`], grows a page per
-    /// "Show older messages", and resets when a channel is selected.
+    /// "Show older messages", and resets when a space is selected.
     pub(crate) feed_window: Signal<usize>,
     /// An account alert to show (signed out / forked), if any.
     pub(crate) account_alert: Signal<Option<AccountAlert>>,

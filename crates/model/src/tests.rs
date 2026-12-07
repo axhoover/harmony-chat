@@ -3,8 +3,8 @@
 
 use super::*;
 use harmony_core_types::{
-    CallEvent, ChannelId, EmojiChange, EmojiRef, FileRef, IdentityId, Post, Reaction, ReactionOp,
-    SendTime, MAX_CUSTOM_EMOJI_BYTES,
+    CallEvent, ChannelChange, ChannelId, EmojiChange, EmojiRef, FileRef, IdentityId, Post,
+    Reaction, ReactionOp, SendTime, SpaceId, MAX_CUSTOM_EMOJI_BYTES,
 };
 
 const ALICE: u8 = 1;
@@ -22,7 +22,7 @@ fn id(tag: u8) -> MessageId {
 fn op(tag: u8, author: u8, logical: u64, content: Content) -> Message {
     Message {
         id: id(tag),
-        channel: ChannelId("c".to_string()),
+        space: SpaceId("c".to_string()),
         author: who(author),
         time: SendTime {
             logical,
@@ -104,6 +104,131 @@ fn emoji(tag: u8, author: u8, logical: u64, name: &str, img: FileRef, add: bool)
 
 fn call(tag: u8, author: u8, logical: u64, event: CallEvent) -> Message {
     op(tag, author, logical, Content::Call(event))
+}
+
+fn channel_op(tag: u8, author: u8, logical: u64, change: ChannelChange) -> Message {
+    op(tag, author, logical, Content::Channel(change))
+}
+
+fn create(tag: u8, author: u8, logical: u64, name: &str) -> Message {
+    channel_op(
+        tag,
+        author,
+        logical,
+        ChannelChange::Create {
+            name: name.to_string(),
+        },
+    )
+}
+
+fn rename(tag: u8, author: u8, logical: u64, target: u8, name: &str) -> Message {
+    channel_op(
+        tag,
+        author,
+        logical,
+        ChannelChange::Rename {
+            target: ChannelId(id(target).0),
+            name: name.to_string(),
+        },
+    )
+}
+
+fn drop_channel(tag: u8, author: u8, logical: u64, target: u8) -> Message {
+    channel_op(
+        tag,
+        author,
+        logical,
+        ChannelChange::Delete {
+            target: ChannelId(id(target).0),
+        },
+    )
+}
+
+fn names(list: &ChannelList) -> Vec<String> {
+    list.iter().map(|c| c.name.clone()).collect()
+}
+
+// === Channels ===
+
+#[test]
+fn channels_list_general_first_then_by_creation() {
+    let list = fold_channels(&[create(2, BOB, 5, "later"), create(1, ALICE, 3, " design ")]);
+    assert_eq!(names(&list), vec!["general", "design", "later"]);
+    assert_eq!(
+        list.get(&ChannelId(id(1).0))
+            .and_then(|c| c.creator.clone()),
+        Some(who(ALICE))
+    );
+    assert!(list.contains(&ChannelId::GENERAL));
+}
+
+#[test]
+fn only_the_creator_renames_or_deletes_and_the_newest_rename_wins() {
+    let log = vec![
+        create(1, ALICE, 1, "design"),
+        rename(2, BOB, 9, 1, "bob-was-here"),
+        rename(3, ALICE, 4, 1, "older"),
+        rename(4, ALICE, 6, 1, "newest"),
+        create(5, BOB, 2, "random"),
+        drop_channel(6, ALICE, 7, 5),
+    ];
+    assert_eq!(
+        names(&fold_channels(&log)),
+        vec!["general", "newest", "random"]
+    );
+    // Bob deletes his own channel: gone for good, even if renamed afterwards.
+    let mut log = log;
+    log.push(drop_channel(7, BOB, 8, 5));
+    log.push(rename(8, BOB, 9, 5, "back"));
+    assert_eq!(names(&fold_channels(&log)), vec!["general", "newest"]);
+}
+
+#[test]
+fn invalid_channel_ops_change_nothing() {
+    let log = vec![
+        create(1, ALICE, 1, "   "),
+        channel_op(
+            2,
+            ALICE,
+            2,
+            ChannelChange::Delete {
+                target: ChannelId::GENERAL,
+            },
+        ),
+        create(3, ALICE, 3, "ok"),
+        rename(4, ALICE, 4, 3, ""),
+    ];
+    assert_eq!(names(&fold_channels(&log)), vec!["general", "ok"]);
+}
+
+#[test]
+fn unread_and_mentions_count_per_channel() {
+    let design = ChannelId(id(9).0);
+    let me = who(ALICE);
+    let log = vec![
+        text(1, BOB, 2, "in general"),
+        op(
+            2,
+            BOB,
+            3,
+            Content::Post(Post::text("in design").in_channel(design)),
+        ),
+        op(
+            3,
+            CAROL,
+            4,
+            Content::Post(
+                Post::text("@alice")
+                    .in_channel(design)
+                    .with_mentions(vec![me.clone()]),
+            ),
+        ),
+    ];
+    assert_eq!(unread_in_channel(&log, &ChannelId::GENERAL, 0, &me), 1);
+    assert_eq!(unread_in_channel(&log, &design, 0, &me), 2);
+    assert_eq!(unread_in_channel(&log, &design, 3, &me), 1);
+    assert_eq!(mentions_in_channel(&log, &design, 0, &me), 1);
+    assert_eq!(mentions_in_channel(&log, &ChannelId::GENERAL, 0, &me), 0);
 }
 
 // === Revisions ===
@@ -354,7 +479,7 @@ fn filter_ranks_prefix_before_substring_and_caps() {
         emoji(4, ALICE, 4, "dog", image(4), true),
     ];
     let set = fold_custom_emoji(&list);
-    let names = |v: Vec<&ChannelEmoji>| v.into_iter().map(|e| e.name.clone()).collect::<Vec<_>>();
+    let names = |v: Vec<&SpaceEmoji>| v.into_iter().map(|e| e.name.clone()).collect::<Vec<_>>();
     assert_eq!(
         names(filter_custom_emoji(&set, "CAT", 10)),
         ["cat_jam", "catto", "blob_cat"]
@@ -467,7 +592,7 @@ fn shuffled<T: Clone>(items: &[T], seed: u64) -> Vec<T> {
     out
 }
 
-/// A channel exercising every fold at once, including the tricky cases: ties on
+/// A space exercising every fold at once, including the tricky cases: ties on
 /// `logical`, toggles, contested emoji names, a delete before its target, foreign
 /// revisions and invalid ops.
 fn mixed_log() -> Vec<Message> {
@@ -499,6 +624,13 @@ fn mixed_log() -> Vec<Message> {
         call(24, BOB, 5, CallEvent::Leave),
         call(25, CAROL, 6, CallEvent::Join),
         file(26, BOB, 11),
+        create(30, ALICE, 3, "design"),
+        rename(31, BOB, 8, 30, "bob-renames"),
+        rename(32, ALICE, 6, 30, "design-2"),
+        create(33, BOB, 2, "random"),
+        drop_channel(34, BOB, 9, 33),
+        rename(35, ALICE, 1, 36, "before-its-create"),
+        create(36, ALICE, 1, "x"),
         op(27, BOB, 12, Content::Post(Post::default())),
         op(
             28,
@@ -515,7 +647,7 @@ fn mixed_log() -> Vec<Message> {
 #[test]
 fn every_fold_is_independent_of_arrival_order() {
     let log = mixed_log();
-    let reference = ChannelModel::build(&log);
+    let reference = SpaceModel::build(&log);
     // Sanity: the reference really exercises each fold.
     assert_eq!(
         reference.revisions.current_text(&log[0]).map(|(t, _)| t),
@@ -539,10 +671,14 @@ fn every_fold_is_independent_of_arrival_order() {
         Some(who(BOB))
     );
     assert_eq!(reference.calls.lines.len(), 3);
+    assert_eq!(
+        names(&reference.channels),
+        vec!["general", "before-its-create", "design-2"]
+    );
     let me = who(ALICE);
     for seed in 0..200 {
         let permuted = shuffled(&log, seed);
-        assert_eq!(ChannelModel::build(&permuted), reference, "seed {seed}");
+        assert_eq!(SpaceModel::build(&permuted), reference, "seed {seed}");
         assert_eq!(
             unread_after(&permuted, 1, &me),
             unread_after(&log, 1, &me),
@@ -552,7 +688,7 @@ fn every_fold_is_independent_of_arrival_order() {
     // Reversed is the adversarial order for "first claim wins" rules.
     let mut reversed = log.clone();
     reversed.reverse();
-    assert_eq!(ChannelModel::build(&reversed), reference);
+    assert_eq!(SpaceModel::build(&reversed), reference);
 }
 
 #[test]
@@ -561,27 +697,31 @@ fn applying_a_subset_twice_is_idempotent() {
     let log = mixed_log();
     let mut doubled = log.clone();
     doubled.extend(log.iter().take(12).cloned());
-    assert_eq!(ChannelModel::build(&doubled), ChannelModel::build(&log));
+    assert_eq!(SpaceModel::build(&doubled), SpaceModel::build(&log));
 }
 
 // === The incremental model ===
 
 /// The batch folds over `ops`: the reference the incremental model must match.
-fn batch_views(ops: &[Message]) -> (Revisions, Reactions, EmojiSet, CallFold) {
+type Views = (Revisions, Reactions, EmojiSet, CallFold, ChannelList);
+
+fn batch_views(ops: &[Message]) -> Views {
     (
         fold_revisions(ops),
         fold_reactions(ops),
         fold_custom_emoji(ops),
         fold_calls(ops),
+        fold_channels(ops),
     )
 }
 
-fn views(model: &ChannelModel) -> (Revisions, Reactions, EmojiSet, CallFold) {
+fn views(model: &SpaceModel) -> Views {
     (
         model.revisions.clone(),
         model.reactions.clone(),
         model.emoji.clone(),
         model.calls.clone(),
+        model.channels.clone(),
     )
 }
 
@@ -591,7 +731,7 @@ fn incremental_apply_and_erase_match_the_batch_folds_in_any_order() {
     for seed in 0..200 {
         // Apply in a random order: equal to the batch folds over the whole log.
         let order = shuffled(&log, seed);
-        let mut model = ChannelModel::default();
+        let mut model = SpaceModel::default();
         for op in &order {
             model.apply(op);
         }
@@ -625,7 +765,7 @@ fn incremental_apply_and_erase_match_the_batch_folds_in_any_order() {
 
 #[test]
 fn deltas_name_what_changed() {
-    let mut model = ChannelModel::default();
+    let mut model = SpaceModel::default();
     // An edit whose post has not arrived changes nothing visible yet.
     assert!(model.apply(&edit(2, ALICE, 3, 1, "edited")).is_empty());
     // The post arrives: inserted, and its waiting edit now applies.
@@ -658,6 +798,14 @@ fn deltas_name_what_changed() {
     assert_eq!(
         model.apply(&call(7, ALICE, 8, CallEvent::Join)),
         vec![Delta::CallsChanged]
+    );
+    assert_eq!(
+        model.apply(&create(8, ALICE, 9, "design")),
+        vec![Delta::ChannelsChanged]
+    );
+    assert!(
+        model.apply(&rename(9, BOB, 10, 8, "nope")).is_empty(),
+        "a foreign rename changes nothing"
     );
     // Erasing the post removes it and everything that hung off it.
     assert_eq!(model.erase(&id(1)), vec![Delta::PostRemoved(id(1))]);

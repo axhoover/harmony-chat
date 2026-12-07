@@ -2,69 +2,73 @@
 
 use super::*;
 
-/// Voice calls: active channels, media peers, the nonce-safety counter reserve, audio I/O, the mixer and VAD, and call stats.
+/// Voice calls: active spaces, media peers, the nonce-safety counter reserve, audio I/O, the mixer and VAD, and call stats.
 pub(crate) struct CallState {
-    /// Channels with an ACTIVE local media call (set by [`LoopState::do_start_call`], cleared
-    /// by [`LoopState::do_end_call`] / leave). Drives outbound dispatch, inbound channel
-    /// attribution, and which channels get media connections established.
-    pub(crate) media_channels: HashSet<ChannelId>,
-    /// Per-media-active-channel: the OTHER DEVICES we have dialed a media connection to
+    /// Spaces with an ACTIVE local media call (set by [`LoopState::do_start_call`], cleared
+    /// by [`LoopState::do_end_call`] / leave). Drives outbound dispatch, inbound space
+    /// attribution, and which spaces get media connections established.
+    pub(crate) media_spaces: HashSet<SpaceId>,
+    /// Per-media-active-space: the OTHER DEVICES we have dialed a media connection to
     /// (each MLS leaf is its own media peer), with the account each belongs to. Diffed
     /// against the live roster each tick (and on reconnect) so a new device is connected
     /// and a departed one is `disconnect_media`'d. Excludes this device (but includes our
     /// own other devices).
-    pub(crate) media_peers: HashMap<ChannelId, BTreeMap<DeviceId, IdentityId>>,
-    /// ACTIVE nonce-safety gate (DEFERRED.md): channels revived from the
+    pub(crate) media_peers: HashMap<SpaceId, BTreeMap<DeviceId, IdentityId>>,
+    /// ACTIVE nonce-safety gate (DEFERRED.md): spaces revived from the
     /// persisted store at STARTUP, mapped to their persisted MLS epoch. Media MUST NOT
-    /// be sent on such a channel until its epoch advances past this (a fresh epoch =>
+    /// be sent on such a space until its epoch advances past this (a fresh epoch =>
     /// fresh `base_key` => SFrame CTR=0 safe). Cleared once the epoch has advanced;
     /// populated ONLY at startup (a restart), never on reconnect.
-    pub(crate) media_rekey_pending: HashMap<ChannelId, u64>,
+    pub(crate) media_rekey_pending: HashMap<SpaceId, u64>,
     /// ACTIVE nonce-safety (milestone media-nonce-persist): the in-memory mirror of the
-    /// DURABLE SFrame send-counter reservation, keyed by `(channel, epoch)` (one local
-    /// KID per `(channel, epoch)`). Holds the last value persisted via
+    /// DURABLE SFrame send-counter reservation, keyed by `(space, epoch)` (one local
+    /// KID per `(space, epoch)`). Holds the last value persisted via
     /// [`Engine::save_media_counter`]; the send path refills + re-persists a fresh
     /// [`RESERVE_BLOCK`] BEFORE the live counter reaches it (reserve-before-use), so the
     /// persisted reservation is ALWAYS `>=` every counter ever used. Seeded at startup
     /// from the loaded reservation (instant call start); a fresh epoch starts a fresh
     /// reservation. An old-epoch entry is harmless and left to be overwritten.
-    pub(crate) media_reserved: BTreeMap<(ChannelId, u64), u64>,
+    pub(crate) media_reserved: BTreeMap<(SpaceId, u64), u64>,
     /// The injected audio device backend, or `None` (no capture/playback loop). When
     /// `Some`, [`LoopState::do_start_call`] builds a [`MediaCallIo`] per call and the 20 ms
     /// capture tick + inbound-playback interception run; when `None` (the
     /// [`Runner::spawn`] default) `media_io` stays empty and behavior is unchanged.
     pub(crate) media_backend: Option<DynMediaBackend>,
-    /// Per-media-active-channel audio I/O (BTree for deterministic iteration). Populated
+    /// Per-media-active-space audio I/O (BTree for deterministic iteration). Populated
     /// by [`LoopState::do_start_call`] ONLY when [`LoopState::media_backend`] is `Some`; an entry is
     /// dropped (stopping its capture/playback) on `end_call` / leave.
-    pub(crate) media_io: BTreeMap<ChannelId, MediaCallIo>,
+    pub(crate) media_io: BTreeMap<SpaceId, MediaCallIo>,
     /// Per-identity PLAYBACK gain (milestone call-ui), set via
-    /// [`RunnerHandle::set_volume`]. GLOBAL across channels; an absent entry means unity
+    /// [`RunnerHandle::set_volume`]. GLOBAL across spaces; an absent entry means unity
     /// ([`DEFAULT_VOLUME`]). Applied at the mix in [`LoopState::on_mix_tick`] — a purely
     /// local, listening-side preference that never touches capture, the wire, or any
     /// peer. `0.0` locally mutes that speaker; `~2.0` boosts.
     pub(crate) volumes: BTreeMap<IdentityId, f32>,
-    /// Per-channel, per-sender-DEVICE debounced ACTIVE-SPEAKER state (milestone call-ui;
+    /// The voice-processing stages (echo cancellation, noise suppression, auto gain) for
+    /// our captured audio, set via [`RunnerHandle::set_voice_processing`]. Every call's and
+    /// the self-test's [`VoiceProcessor`] is built from it and follows its changes.
+    pub(crate) voice_processing: VoiceProcessing,
+    /// Per-space, per-sender-DEVICE debounced ACTIVE-SPEAKER state (milestone call-ui;
     /// an account is speaking while any of its devices is, see [`LoopState::on_mix_tick`]),
     /// driven from the PRE-gain decoded energy each [`LoopState::on_mix_tick`]. A flip emits
     /// [`EngineEvent::SpeakingChanged`] (never per tick). An entry is created on the
     /// first frame from a sender and pruned when their staging is dropped (roster shrink
     /// / `end_call`). Empty without an audio backend (no PCM exists to measure).
-    pub(crate) speaking: BTreeMap<ChannelId, BTreeMap<DeviceId, VadState>>,
-    /// Per-channel debounced SELF active-speaker state, driven from our OWN captured mic
+    pub(crate) speaking: BTreeMap<SpaceId, BTreeMap<DeviceId, VadState>>,
+    /// Per-space debounced SELF active-speaker state, driven from our OWN captured mic
     /// energy each [`LoopState::on_capture_tick`] (so the user gets feedback their mic is live).
     /// Kept SEPARATE from [`LoopState::speaking`] (which on_mix_tick owns for remote senders) so
     /// the two VADs never fight over our identity. A flip emits a self
     /// [`EngineEvent::SpeakingChanged`]; pruned on `end_call` / leave.
-    pub(crate) self_vad: BTreeMap<ChannelId, VadState>,
+    pub(crate) self_vad: BTreeMap<SpaceId, VadState>,
     /// The local audio self-monitor ("hear myself"), or `None` when off. Built from
     /// [`LoopState::media_backend`]; serviced in [`LoopState::on_capture_tick`], bypassing the
     /// network entirely. See [`SelfTestIo`].
     pub(crate) self_test: Option<SelfTestIo>,
-    /// Per-media-active-channel observability counters. Inserted
+    /// Per-media-active-space observability counters. Inserted
     /// by [`LoopState::do_start_call`], dropped on `end_call` / leave, surfaced via
     /// [`RunnerHandle::call_stats`], and logged as an INFO heartbeat on [`LoopState::on_tick`].
-    pub(crate) call_stats: BTreeMap<ChannelId, CallStats>,
+    pub(crate) call_stats: BTreeMap<SpaceId, CallStats>,
     /// `now_ms` of the last call-stats heartbeat log (throttle anchor, ~2 s cadence).
     pub(crate) last_stats_log_ms: u64,
     /// `now_ms` of the last per-participant media-RTT poll (throttle anchor, ~2 s
@@ -73,7 +77,7 @@ pub(crate) struct CallState {
     pub(crate) last_rtt_poll_ms: u64,
 }
 
-/// Per-call audio I/O for ONE media-active channel.
+/// Per-call audio I/O for ONE media-active space.
 /// Present ONLY when a [`MediaBackend`] was injected; with no backend the runner's
 /// `media_io` map stays empty and no capture/playback loop runs.
 ///
@@ -105,6 +109,10 @@ pub(crate) struct MediaCallIo {
     pub(crate) source: Box<dyn AudioSource + Send>,
     /// The injected playback sink (the speaker). Fed ONE mixed frame per mix-pump tick.
     pub(crate) sink: Box<dyn AudioSink + Send>,
+    /// Echo cancellation / noise suppression / auto gain for this call's mic (DEFERRED.md
+    /// #69). Sees every frame the mix pump plays (render) and cleans every captured frame
+    /// before it is measured and encoded.
+    pub(crate) dsp: VoiceProcessor,
 }
 
 impl MediaCallIo {
@@ -158,6 +166,9 @@ pub(crate) struct SelfTestIo {
     pub(crate) source: Box<dyn AudioSource + Send>,
     pub(crate) sink: Box<dyn AudioSink + Send>,
     pub(crate) codec: OpusVoiceCodec,
+    /// The same voice processing a call applies, so the self-test plays back what peers
+    /// would hear (noise suppressed, level evened out).
+    pub(crate) dsp: VoiceProcessor,
 }
 
 /// RMS energy threshold (on the i16 sample scale, 0..32767) above which a decoded voice
@@ -215,7 +226,7 @@ pub(crate) fn speaking_next(state: VadState, energy: f32, now_ms: u64) -> (VadSt
     (next, changed)
 }
 
-/// The startup decision for one revived channel's SFrame send counter (milestone
+/// The startup decision for one revived space's SFrame send counter (milestone
 /// media-nonce-persist): resume instantly from a durable reservation, or fall back to
 /// the post-restart epoch advance when none is restorable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -259,21 +270,21 @@ impl LoopState {
     /// Feed one inbound media frame from the attested carrier into the engine. The
     /// carrier already authenticated `sender` (RFC 9605 §7.2 binding via attestation),
     /// so the runner trusts it verbatim and passes it straight through — the engine's
-    /// own §7.2 check then rejects a sender that is not in the channel's roster.
+    /// own §7.2 check then rejects a sender that is not in the space's roster.
     ///
-    /// CHANNEL ATTRIBUTION: a [`MediaInbound`] carries sender + frame but NO channel
-    /// (the carrier ships opaque frames). We attribute it to the media-active channel
+    /// SPACE ATTRIBUTION: a [`MediaInbound`] carries sender + frame but NO space
+    /// (the carrier ships opaque frames). We attribute it to the media-active space
     /// where `sender` is a member. With a single concurrent call this is unambiguous;
-    /// concurrent calls on multiple channels would need an on-wire channel tag (a
-    /// transport follow-up, DEFERRED). We never guess by trial-decrypting every channel.
+    /// concurrent calls on multiple spaces would need an on-wire space tag (a
+    /// transport follow-up, DEFERRED). We never guess by trial-decrypting every space.
     pub(crate) async fn on_media_inbound<S: RunnerStore>(
         &mut self,
         engine: &mut Engine<S>,
         inbound: MediaInbound,
     ) {
         let MediaInbound { sender, frame, .. } = inbound;
-        let channel = match self.attribute_media_channel(engine, &sender) {
-            Some(channel) => channel,
+        let space = match self.attribute_media_space(engine, &sender) {
+            Some(space) => space,
             None => {
                 tracing::trace!(
                     "inbound media frame from a sender with no media-active channel; dropped"
@@ -281,29 +292,29 @@ impl LoopState {
                 return;
             }
         };
-        match engine.handle_media_inbound(&channel, sender, &frame, now_ms()) {
+        match engine.handle_media_inbound(&space, sender, &frame, now_ms()) {
             Ok(step) => self.drain(step).await,
             Err(e) => {
-                tracing::warn!(error = %e, channel = ?channel, "media inbound rejected");
+                tracing::warn!(error = %e, space = ?space, "media inbound rejected");
             }
         }
     }
 
     /// Attribute an inbound media frame (whose `sender` the carrier authenticated) to a
-    /// media-active channel: the one where `sender` is a member. Returns `None` when no
-    /// media-active channel has `sender` as a member (e.g. a stray frame after we ended
+    /// media-active space: the one where `sender` is a member. Returns `None` when no
+    /// media-active space has `sender` as a member (e.g. a stray frame after we ended
     /// our call). If several match (concurrent calls — not the intended single-call
-    /// mode), picks the smallest channel id deterministically and warns.
-    pub(crate) fn attribute_media_channel<S: RunnerStore>(
+    /// mode), picks the smallest space id deterministically and warns.
+    pub(crate) fn attribute_media_space<S: RunnerStore>(
         &self,
         engine: &Engine<S>,
         sender: &DeviceId,
-    ) -> Option<ChannelId> {
-        let matches: Vec<ChannelId> = self
+    ) -> Option<SpaceId> {
+        let matches: Vec<SpaceId> = self
             .call
-            .media_channels
+            .media_spaces
             .iter()
-            .filter(|channel| engine.device_owner(channel, sender).is_some())
+            .filter(|space| engine.device_owner(space, sender).is_some())
             .cloned()
             .collect();
         if matches.len() > 1 {
@@ -322,20 +333,20 @@ impl LoopState {
     /// (milestone call-ping). CALL-SCOPED + FREE: it reads iroh's existing connection
     /// RTT estimate ([`IrohTransport::media_rtt`]) — no extra traffic, no new protocol —
     /// and a media connection exists ONLY during a call, so message-plane-only members
-    /// never get a ping. A no-op when no call is active (`media_channels` empty). We emit
+    /// never get a ping. A no-op when no call is active (`media_spaces` empty). We emit
     /// only for peers `media_rtt` returns `Some` for (a connection still being dialed
     /// has none yet). Per-tick emission is fine — the call view re-renders cheaply and
     /// the estimate drifts each sample anyway.
     pub(crate) fn poll_media_rtt(&mut self) {
         let mut events: Vec<EngineEvent> = Vec::new();
-        for channel in &self.call.media_channels {
-            let Some(peers) = self.call.media_peers.get(channel) else {
+        for space in &self.call.media_spaces {
+            let Some(peers) = self.call.media_peers.get(space) else {
                 continue;
             };
             for (device, identity) in peers {
                 if let Some(rtt) = self.transport.media_rtt(device) {
                     events.push(EngineEvent::PeerRtt {
-                        channel: channel.clone(),
+                        space: space.clone(),
                         identity: identity.clone(),
                         rtt_ms: rtt.as_millis() as u32,
                     });
@@ -345,41 +356,41 @@ impl LoopState {
         self.drain_events(events);
     }
 
-    /// Start a media call on `channel`: mark it media-active, register the default
+    /// Start a media call on `space`: mark it media-active, register the default
     /// shared track layout (the negotiation stand-in — every peer registers the SAME
     /// layout so a sender's track kind matches receivers' expectations), force the
-    /// post-restart nonce-safety epoch advance if this channel was resumed at restart,
+    /// post-restart nonce-safety epoch advance if this space was resumed at restart,
     /// then dial + attest a media connection to every current other member. Member
     /// addresses come from the learned-peer book and are SELF-ASSERTED / liveness-only;
     /// [`IrohTransport::connect_media`] attests each, so a wrong/stale address is a
     /// benign "member unreachable for media", never a security event.
-    /// [`EngineError::NotJoined`] if we are not an active member of `channel`.
+    /// [`EngineError::NotJoined`] if we are not an active member of `space`.
     pub(crate) async fn do_start_call<S: RunnerStore>(
         &mut self,
         engine: &mut Engine<S>,
-        channel: ChannelId,
+        space: SpaceId,
     ) -> Result<(), RunnerError> {
-        if engine.epoch(&channel).is_none() {
+        if engine.epoch(&space).is_none() {
             return Err(RunnerError::Engine(harmony_engine::EngineError::NotJoined(
-                channel,
+                space,
             )));
         }
-        self.call.media_channels.insert(channel.clone());
+        self.call.media_spaces.insert(space.clone());
         // Register the shared call layout so frames can be both sent and received
         // (media-core's track-kind namespace is call-global).
-        if let Err(e) = engine.add_local_track(&channel, CALL_VOICE_TRACK, TrackKind::Voice) {
-            tracing::warn!(error = %e, ?channel, "could not register voice track");
+        if let Err(e) = engine.add_local_track(&space, CALL_VOICE_TRACK, TrackKind::Voice) {
+            tracing::warn!(error = %e, ?space, "could not register voice track");
         }
-        if let Err(e) = engine.add_local_track(&channel, CALL_SCREEN_TRACK, TrackKind::Screen) {
-            tracing::warn!(error = %e, ?channel, "could not register screen track");
+        if let Err(e) = engine.add_local_track(&space, CALL_SCREEN_TRACK, TrackKind::Screen) {
+            tracing::warn!(error = %e, ?space, "could not register screen track");
         }
         // Force the post-restart epoch advance early (best-effort) so the send gate
         // opens before the first frame; `do_send_media` re-checks it regardless.
-        let _ = self.ensure_media_ready(engine, &channel).await;
+        let _ = self.ensure_media_ready(engine, &space).await;
         // Dial every current other member (receiving is automatic via the transport's
         // accept loop once that member dials us).
-        let members: Vec<(DeviceId, IdentityId)> = engine.peer_devices(&channel);
-        self.media_connect_members(&channel, members.iter().map(|(device, _)| *device));
+        let members: Vec<(DeviceId, IdentityId)> = engine.peer_devices(&space);
+        self.media_connect_members(&space, members.iter().map(|(device, _)| *device));
         // Wire the audio device loop for this call, if a backend is injected. The codec
         // is the real `OpusVoiceCodec` (deterministic, fine offline); only the DEVICE
         // (source/sink) is injected. A codec-construction failure WARNS and leaves the
@@ -389,7 +400,7 @@ impl LoopState {
             match OpusVoiceCodec::new() {
                 Ok(encoder) => {
                     self.call.media_io.insert(
-                        channel.clone(),
+                        space.clone(),
                         MediaCallIo {
                             encoder,
                             decoders: BTreeMap::new(),
@@ -397,49 +408,48 @@ impl LoopState {
                             owners: BTreeMap::new(),
                             source: backend.capture(),
                             sink: backend.playback(),
+                            dsp: VoiceProcessor::new(self.call.voice_processing),
                         },
                     );
                 }
                 Err(e) => {
-                    tracing::warn!(error = %e, ?channel, "voice codec init failed; call has no audio");
+                    tracing::warn!(error = %e, ?space, "voice codec init failed; call has no audio");
                 }
             }
         }
         self.call
             .call_stats
-            .insert(channel.clone(), CallStats::default());
+            .insert(space.clone(), CallStats::default());
         // Announce our presence in the call on the message plane (best-effort) so
         // every peer learns a call is active and who is in it (see
         // [`Self::emit_call_event`]). The local echo also updates our own indicator.
-        self.emit_call_event(engine, &channel, CallEvent::Join)
-            .await;
+        self.emit_call_event(engine, &space, CallEvent::Join).await;
         self.call
             .media_peers
-            .insert(channel, members.into_iter().collect());
+            .insert(space, members.into_iter().collect());
         Ok(())
     }
 
-    /// End the media call on `channel`: announce our departure on the message plane,
+    /// End the media call on `space`: announce our departure on the message plane,
     /// drop its local tracks, and `disconnect_media` every peer we connected to
     /// (detached). Idempotent — a no-op if no call is active.
     pub(crate) async fn do_end_call<S: RunnerStore>(
         &mut self,
         engine: &mut Engine<S>,
-        channel: ChannelId,
+        space: SpaceId,
     ) {
-        if self.call.media_channels.remove(&channel) {
-            // Broadcast the Leave BEFORE tearing down (the channel is still joined here,
+        if self.call.media_spaces.remove(&space) {
+            // Broadcast the Leave BEFORE tearing down (the space is still joined here,
             // and on `do_leave` the MLS leave happens after this returns).
-            self.emit_call_event(engine, &channel, CallEvent::Leave)
-                .await;
-            if let Err(e) = engine.remove_local_track(&channel, CALL_VOICE_TRACK) {
-                tracing::debug!(error = %e, ?channel, "could not remove voice track");
+            self.emit_call_event(engine, &space, CallEvent::Leave).await;
+            if let Err(e) = engine.remove_local_track(&space, CALL_VOICE_TRACK) {
+                tracing::debug!(error = %e, ?space, "could not remove voice track");
             }
-            if let Err(e) = engine.remove_local_track(&channel, CALL_SCREEN_TRACK) {
-                tracing::debug!(error = %e, ?channel, "could not remove screen track");
+            if let Err(e) = engine.remove_local_track(&space, CALL_SCREEN_TRACK) {
+                tracing::debug!(error = %e, ?space, "could not remove screen track");
             }
         }
-        if let Some(peers) = self.call.media_peers.remove(&channel) {
+        if let Some(peers) = self.call.media_peers.remove(&space) {
             for device in peers.into_keys() {
                 let transport = Arc::clone(&self.transport);
                 self.tasks
@@ -448,17 +458,17 @@ impl LoopState {
         }
         // Drop the audio device loop (stops capture + playback for this call). No-op when
         // no backend was wired. `do_leave` reaches this via [`Self::do_end_call`].
-        self.call.media_io.remove(&channel);
-        // Stop any screen share on this channel too (its Drop stops the capture stream),
+        self.call.media_io.remove(&space);
+        // Stop any screen share on this space too (its Drop stops the capture stream),
         // and tell the viewers. Still a member here (see the Leave note above).
-        if self.screen.screen_io.remove(&channel).is_some() {
-            self.announce_screen_share(engine, &channel, false).await;
+        if self.screen.screen_io.remove(&space).is_some() {
+            self.announce_screen_share(engine, &space, false).await;
         }
-        self.call.call_stats.remove(&channel);
-        // Drop active-speaker tracking for the channel (no flip events needed — the UI
-        // clears the channel's speaking set on end_call / leave).
-        self.call.speaking.remove(&channel);
-        self.call.self_vad.remove(&channel);
+        self.call.call_stats.remove(&space);
+        // Drop active-speaker tracking for the space (no flip events needed — the UI
+        // clears the space's speaking set on end_call / leave).
+        self.call.speaking.remove(&space);
+        self.call.self_vad.remove(&space);
     }
 
     /// Broadcast a voice-call presence transition ([`CallEvent`]) on the message plane
@@ -469,13 +479,13 @@ impl LoopState {
     pub(crate) async fn emit_call_event<S: RunnerStore>(
         &mut self,
         engine: &mut Engine<S>,
-        channel: &ChannelId,
+        space: &SpaceId,
         kind: CallEvent,
     ) {
-        match engine.send_op(channel, Content::Call(kind), None, now_ms()) {
+        match engine.send_op(space, Content::Call(kind), None, now_ms()) {
             Ok(step) => self.drain(step).await,
             Err(e) => {
-                tracing::warn!(error = %e, ?channel, ?kind, "could not broadcast call event")
+                tracing::warn!(error = %e, ?space, ?kind, "could not broadcast call event")
             }
         }
     }
@@ -484,25 +494,25 @@ impl LoopState {
     /// engine to SFrame-protect + fragment + fan it out, and dispatch the resulting
     /// `Effect::Media` datagram over the attested carrier. Returns
     /// [`RunnerError::MediaRekeying`] (a soft, transient refusal — nothing emitted)
-    /// while the channel still needs its post-restart epoch advance.
+    /// while the space still needs its post-restart epoch advance.
     pub(crate) async fn do_send_media<S: RunnerStore>(
         &mut self,
         engine: &mut Engine<S>,
-        channel: ChannelId,
+        space: SpaceId,
         track: TrackId,
         payload: Vec<u8>,
         keyframe: bool,
     ) -> Result<(), RunnerError> {
-        if !self.ensure_media_ready(engine, &channel).await {
-            return Err(RunnerError::MediaRekeying(channel));
+        if !self.ensure_media_ready(engine, &space).await {
+            return Err(RunnerError::MediaRekeying(space));
         }
         // Reserve-before-use: durably persist the send-counter reservation AHEAD of the
         // counter this frame will consume. A failed durable write drops the frame (a
         // soft, retryable refusal) rather than risk a nonce reuse.
-        if !self.reserve_media_ahead(engine, &channel) {
-            return Err(RunnerError::MediaRekeying(channel));
+        if !self.reserve_media_ahead(engine, &space) {
+            return Err(RunnerError::MediaRekeying(space));
         }
-        match engine.send_media(&channel, track, &payload, keyframe, now_ms()) {
+        match engine.send_media(&space, track, &payload, keyframe, now_ms()) {
             Ok(step) => {
                 self.drain(step).await;
                 Ok(())
@@ -511,14 +521,14 @@ impl LoopState {
         }
     }
 
-    /// ACTIVE nonce-safety gate (DEFERRED.md). A channel revived from a
+    /// ACTIVE nonce-safety gate (DEFERRED.md). A space revived from a
     /// persisted store at restart resumes at an MLS epoch under which media may already
     /// have been sent; reusing that epoch's `base_key` with the fresh protector's CTR
     /// reset to 0 would repeat a `(key, nonce)` pair — catastrophic for GCM authenticity
     /// (Böck et al., WOOT 2016). So media MUST NOT be sent until the epoch advances (a
     /// fresh epoch => fresh exporter secret => fresh `base_key` => CTR 0 safe again).
     ///
-    /// Returns `true` when `channel` is clear to send. For a channel still pending its
+    /// Returns `true` when `space` is clear to send. For a space still pending its
     /// post-restart advance it forces ONE `self_update` (if no commit is already in
     /// flight) and returns `false`; the caller refuses the frame and retries once the
     /// epoch moves. Only a genuine restart populates the pending set — reconnect does
@@ -527,27 +537,27 @@ impl LoopState {
     pub(crate) async fn ensure_media_ready<S: RunnerStore>(
         &mut self,
         engine: &mut Engine<S>,
-        channel: &ChannelId,
+        space: &SpaceId,
     ) -> bool {
-        let pending_epoch = match self.call.media_rekey_pending.get(channel) {
+        let pending_epoch = match self.call.media_rekey_pending.get(space) {
             Some(epoch) => *epoch,
             // Fresh this session: the protector started at CTR=0 on a fresh epoch.
             None => return true,
         };
-        match engine.epoch(channel) {
+        match engine.epoch(space) {
             // Epoch advanced since restart (our forced self_update, OR any foreign
             // commit) => base_key changed => CTR=0 is safe. Clear the gate.
             Some(now) if now > pending_epoch => {
-                self.call.media_rekey_pending.remove(channel);
+                self.call.media_rekey_pending.remove(space);
                 true
             }
             // Still at the persisted epoch: force exactly one advance and refuse for now.
             _ => {
-                if !engine.has_pending_commit(channel) {
-                    match engine.self_update(channel, now_ms()) {
+                if !engine.has_pending_commit(space) {
+                    match engine.self_update(space, now_ms()) {
                         Ok(step) => self.drain(step).await,
                         Err(e) => {
-                            tracing::warn!(error = %e, ?channel, "post-restart media re-key self_update failed");
+                            tracing::warn!(error = %e, ?space, "post-restart media re-key self_update failed");
                         }
                     }
                 }
@@ -557,27 +567,27 @@ impl LoopState {
     }
 
     /// STARTUP nonce-safety restore (milestone media-nonce-persist). For each revived
-    /// channel, try to resume its SFrame send counter from the DURABLE reservation: if a
+    /// space, try to resume its SFrame send counter from the DURABLE reservation: if a
     /// reservation exists, seed the protector to it (>= every counter used pre-restart)
-    /// and prime the in-memory high-water — the channel is then clear to send media
+    /// and prime the in-memory high-water — the space is then clear to send media
     /// INSTANTLY, with NO epoch advance. If NONE is restorable (a legacy DB, or no media
     /// ever sent at this epoch), fall back to today's behavior: mark
     /// [`Self::media_rekey_pending`] so [`Self::ensure_media_ready`] forces one epoch
     /// advance before any send. Populated ONLY here (a restart), never on reconnect.
     pub(crate) fn restore_media_counters<S: RunnerStore>(&mut self, engine: &mut Engine<S>) {
-        for channel in engine.active_channels() {
-            let Some(group_epoch) = engine.epoch(&channel) else {
+        for space in engine.active_spaces() {
+            let Some(group_epoch) = engine.epoch(&space) else {
                 continue;
             };
             // The (epoch, local_kid) the next send would protect under, and the loaded
             // durable reservation for it (if any). A missing call key OR a load error
             // both collapse to the conservative epoch-advance fallback.
-            let restored = match engine.media_send_ctr(&channel) {
+            let restored = match engine.media_send_ctr(&space) {
                 Some((epoch, kid, _live)) => {
-                    match engine.load_media_counter(&channel, epoch, kid.0) {
+                    match engine.load_media_counter(&space, epoch, kid.0) {
                         Ok(reserved) => reserved.map(|r| (epoch, kid, r)),
                         Err(e) => {
-                            tracing::warn!(error = %e, ?channel, "media counter load failed; using epoch-advance fallback");
+                            tracing::warn!(error = %e, ?space, "media counter load failed; using epoch-advance fallback");
                             None
                         }
                     }
@@ -589,12 +599,12 @@ impl LoopState {
                     // Safe: `restored` is `Some` exactly when `media_restore_action`
                     // returns `ResumeAt`, so epoch+kid are present.
                     if let Some((epoch, kid, _)) = restored {
-                        engine.seed_media_send_ctr(&channel, epoch, kid, reserved);
+                        engine.seed_media_send_ctr(&space, epoch, kid, reserved);
                         self.call
                             .media_reserved
-                            .insert((channel.clone(), epoch), reserved);
+                            .insert((space.clone(), epoch), reserved);
                         tracing::debug!(
-                            ?channel,
+                            ?space,
                             epoch,
                             reserved,
                             "media send counter restored; instant call start"
@@ -604,9 +614,9 @@ impl LoopState {
                 MediaRestore::GateRekey => {
                     self.call
                         .media_rekey_pending
-                        .insert(channel.clone(), group_epoch);
+                        .insert(space.clone(), group_epoch);
                     tracing::debug!(
-                        ?channel,
+                        ?space,
                         epoch = group_epoch,
                         "no media counter reservation; epoch-advance fallback armed"
                     );
@@ -615,36 +625,36 @@ impl LoopState {
         }
     }
 
-    /// Ensure the DURABLE SFrame send-counter reservation for `channel`'s CURRENT
+    /// Ensure the DURABLE SFrame send-counter reservation for `space`'s CURRENT
     /// `(epoch, local_kid)` stays strictly ahead of the live counter, refilling a full
     /// [`RESERVE_BLOCK`] and persisting it BEFORE the counter is consumed
     /// (reserve-before-use). Returns `true` when it is safe to emit the next frame.
     ///
     /// Returns `false` — the caller MUST drop the frame, never send — only when the
     /// durable write fails: emitting then could let the live counter reach the persisted
-    /// reservation with no higher one on disk, the exact nonce-reuse hazard. A channel
+    /// reservation with no higher one on disk, the exact nonce-reuse hazard. A space
     /// with no call keys returns `true` (nothing to reserve; the real send reports any
     /// error). Called once per frame on every media send path, BEFORE `engine.send_media`.
     pub(crate) fn reserve_media_ahead<S: RunnerStore>(
         &mut self,
         engine: &mut Engine<S>,
-        channel: &ChannelId,
+        space: &SpaceId,
     ) -> bool {
-        let Some((epoch, kid, live)) = engine.media_send_ctr(channel) else {
+        let Some((epoch, kid, live)) = engine.media_send_ctr(space) else {
             return true;
         };
-        let key = (channel.clone(), epoch);
+        let key = (space.clone(), epoch);
         let need_refill = match self.call.media_reserved.get(&key) {
             // Refill once the live counter is within the watermark of the reservation
             // (or has somehow reached/passed it — `saturating_sub` => 0 => refill).
             Some(reserved) => reserved.saturating_sub(live) <= REFILL_WATERMARK,
-            // No reservation yet this (channel, epoch): must reserve before the first use.
+            // No reservation yet this (space, epoch): must reserve before the first use.
             None => true,
         };
         if need_refill {
             let new_reserved = live.saturating_add(RESERVE_BLOCK);
-            if let Err(e) = engine.save_media_counter(channel, epoch, kid.0, new_reserved) {
-                tracing::warn!(error = %e, ?channel, "could not persist media counter reservation; dropping frame");
+            if let Err(e) = engine.save_media_counter(space, epoch, kid.0, new_reserved) {
+                tracing::warn!(error = %e, ?space, "could not persist media counter reservation; dropping frame");
                 return false;
             }
             self.call.media_reserved.insert(key, new_reserved);
@@ -652,13 +662,13 @@ impl LoopState {
         true
     }
 
-    /// CLEAN-SHUTDOWN nonce-safety: for each `(channel, epoch)` we RESERVED this session
+    /// CLEAN-SHUTDOWN nonce-safety: for each `(space, epoch)` we RESERVED this session
     /// (an entry in [`Self::media_reserved`]), persist the EXACT current send counter so a
     /// graceful restart resumes with ZERO wasted counters (only a crash burns the reserved
     /// tail). The next-to-emit counter is still `>=` every used value, so it is a safe
     /// reservation to restore from.
     ///
-    /// Channels we NEVER reserved (no media sent and no reservation restored) are
+    /// Spaces we NEVER reserved (no media sent and no reservation restored) are
     /// deliberately left with NO reservation: we cannot prove their revived epoch's CTR 0
     /// is unused, so the next restart must conservatively fall back to the epoch advance.
     /// Writing a `0` reservation for them would wrongly promise an instant resume.
@@ -666,23 +676,23 @@ impl LoopState {
         &self,
         engine: &mut Engine<S>,
     ) {
-        // Snapshot the reserved (channel, epoch) set first (the loop borrows `engine` mut).
-        let reserved: Vec<(ChannelId, u64)> = self.call.media_reserved.keys().cloned().collect();
-        for (channel, epoch) in reserved {
+        // Snapshot the reserved (space, epoch) set first (the loop borrows `engine` mut).
+        let reserved: Vec<(SpaceId, u64)> = self.call.media_reserved.keys().cloned().collect();
+        for (space, epoch) in reserved {
             // Persist the live counter only while this reservation's epoch is still the
             // CURRENT one (so the kid matches); a superseded epoch's durable row already
             // holds a value >= everything it ever used, so leave it untouched.
-            if let Some((cur_epoch, kid, live)) = engine.media_send_ctr(&channel) {
+            if let Some((cur_epoch, kid, live)) = engine.media_send_ctr(&space) {
                 if cur_epoch == epoch {
-                    if let Err(e) = engine.save_media_counter(&channel, epoch, kid.0, live) {
-                        tracing::warn!(error = %e, ?channel, "could not persist media counter on shutdown");
+                    if let Err(e) = engine.save_media_counter(&space, epoch, kid.0, live) {
+                        tracing::warn!(error = %e, ?space, "could not persist media counter on shutdown");
                     }
                 }
             }
         }
     }
 
-    /// Establish (dial + attest) a media connection to each of `members` for `channel`.
+    /// Establish (dial + attest) a media connection to each of `members` for `space`.
     /// The learned-peer book holds addresses WITHOUT an identity binding (the endpoint
     /// key is distinct from the messaging identity, items 14/17), so we try every
     /// learned candidate and let [`IrohTransport::connect_media`]'s attestation accept
@@ -690,17 +700,17 @@ impl LoopState {
     /// miss). Detached + fire-and-forget so a slow handshake never blocks the loop.
     pub(crate) fn media_connect_members(
         &mut self,
-        channel: &ChannelId,
+        space: &SpaceId,
         members: impl Iterator<Item = DeviceId>,
     ) {
         let candidates = self
             .sync
             .catch_up_peers
-            .get(channel)
+            .get(space)
             .cloned()
             .unwrap_or_default();
         if candidates.is_empty() {
-            // No learned address for this channel yet: unreachable for media until one
+            // No learned address for this space yet: unreachable for media until one
             // is learned (a later reconnect / direct envelope fills the book).
             return;
         }
@@ -721,26 +731,26 @@ impl LoopState {
         }
     }
 
-    /// Reconcile each media-active channel's transport connections with its live MLS
+    /// Reconcile each media-active space's transport connections with its live MLS
     /// roster: dial a newly-added member, `disconnect_media` a departed one, and tear a
-    /// call down entirely if the channel is no longer active (left). Called every tick —
+    /// call down entirely if the space is no longer active (left). Called every tick —
     /// a membership change surfaces as an event that carries no identity, so the runner
     /// diffs the roster here instead. Steady state (no change) does no work.
     pub(crate) fn sync_all_media_connections<S: RunnerStore>(&mut self, engine: &Engine<S>) {
-        let channels: Vec<ChannelId> = self.call.media_channels.iter().cloned().collect();
+        let spaces: Vec<SpaceId> = self.call.media_spaces.iter().cloned().collect();
         let mut speaking_events: Vec<EngineEvent> = Vec::new();
-        for channel in channels {
-            // Channel no longer active (we left it): drop the call.
-            if engine.epoch(&channel).is_none() {
-                self.call.media_channels.remove(&channel);
-                self.call.media_io.remove(&channel);
-                self.screen.screen_io.remove(&channel);
-                self.call.call_stats.remove(&channel);
-                // Drop the channel's active-speaker tracking wholesale (the UI clears
-                // its own per-channel set on ChannelLeft / end_call).
-                self.call.speaking.remove(&channel);
-                self.call.self_vad.remove(&channel);
-                if let Some(peers) = self.call.media_peers.remove(&channel) {
+        for space in spaces {
+            // Space no longer active (we left it): drop the call.
+            if engine.epoch(&space).is_none() {
+                self.call.media_spaces.remove(&space);
+                self.call.media_io.remove(&space);
+                self.screen.screen_io.remove(&space);
+                self.call.call_stats.remove(&space);
+                // Drop the space's active-speaker tracking wholesale (the UI clears
+                // its own per-space set on ChannelLeft / end_call).
+                self.call.speaking.remove(&space);
+                self.call.self_vad.remove(&space);
+                if let Some(peers) = self.call.media_peers.remove(&space) {
                     for device in peers.into_keys() {
                         let transport = Arc::clone(&self.transport);
                         self.tasks
@@ -750,11 +760,11 @@ impl LoopState {
                 continue;
             }
             let current: BTreeMap<DeviceId, IdentityId> =
-                engine.peer_devices(&channel).into_iter().collect();
+                engine.peer_devices(&space).into_iter().collect();
             let previous = self
                 .call
                 .media_peers
-                .get(&channel)
+                .get(&space)
                 .cloned()
                 .unwrap_or_default();
             let added: Vec<DeviceId> = current
@@ -763,7 +773,7 @@ impl LoopState {
                 .copied()
                 .collect();
             if !added.is_empty() {
-                self.media_connect_members(&channel, added.into_iter());
+                self.media_connect_members(&space, added.into_iter());
             }
             let departed: Vec<(DeviceId, IdentityId)> = previous
                 .into_iter()
@@ -774,7 +784,7 @@ impl LoopState {
                 // memory: drop its decoder + staging FIFO (milestone media-mixer). Its
                 // already-staged frames are discarded, not played out.
                 let mut owners = BTreeMap::new();
-                if let Some(io) = self.call.media_io.get_mut(&channel) {
+                if let Some(io) = self.call.media_io.get_mut(&space) {
                     io.decoders.remove(&device);
                     io.staged.remove(&device);
                     owners = io.owners.clone();
@@ -783,7 +793,7 @@ impl LoopState {
                 owners.entry(device).or_insert_with(|| owner.clone());
                 // Drop its VAD state too; if that silences its account, flip the
                 // indicator off so the UI does not leave a departed member glowing.
-                if let Some(vad) = self.call.speaking.get_mut(&channel) {
+                if let Some(vad) = self.call.speaking.get_mut(&space) {
                     let was = speaking_accounts(vad, &owners)
                         .get(&owner)
                         .copied()
@@ -795,7 +805,7 @@ impl LoopState {
                         .unwrap_or(false);
                     if was && !now {
                         speaking_events.push(EngineEvent::SpeakingChanged {
-                            channel: channel.clone(),
+                            space: space.clone(),
                             identity: owner.clone(),
                             speaking: false,
                         });
@@ -805,7 +815,7 @@ impl LoopState {
                 self.tasks
                     .spawn(async move { transport.disconnect_media(device).await });
             }
-            self.call.media_peers.insert(channel, current);
+            self.call.media_peers.insert(space, current);
         }
         self.drain_events(speaking_events);
     }
@@ -832,7 +842,7 @@ impl LoopState {
         }
     }
 
-    /// The earliest tokio instant any media-active channel next needs `tick` servicing
+    /// The earliest tokio instant any media-active space next needs `tick` servicing
     /// (a due voice frame, a due loss, or an incomplete-frame GC), or `None` if no call
     /// is active / nothing is pending. Drives the media-poll branch of the select loop
     /// so voice playout releases promptly between the coarse periodic ticks.
@@ -842,8 +852,8 @@ impl LoopState {
     ) -> Option<tokio::time::Instant> {
         let now = now_ms();
         let mut earliest: Option<u64> = None;
-        for channel in &self.call.media_channels {
-            if let Some(at) = engine.media_poll_timeout(channel) {
+        for space in &self.call.media_spaces {
+            if let Some(at) = engine.media_poll_timeout(space) {
                 earliest = Some(earliest.map_or(at, |e| e.min(at)));
             }
         }
@@ -852,7 +862,7 @@ impl LoopState {
     }
 
     /// A media-poll deadline came due: tick the engine (releases due voice frames,
-    /// declares due losses, GCs stale partials across channels) and drain the result.
+    /// declares due losses, GCs stale partials across spaces) and drain the result.
     /// Identical to the periodic tick for media purposes — the deadline just fires it
     /// sooner than the coarse interval when voice playout is due.
     pub(crate) async fn on_media_tick<S: RunnerStore>(&mut self, engine: &mut Engine<S>) {
@@ -863,7 +873,7 @@ impl LoopState {
     }
 
     /// The 20 ms voice CAPTURE tick: for each
-    /// media-active channel with an audio backend, pull one mic frame, Opus-encode it,
+    /// media-active space with an audio backend, pull one mic frame, Opus-encode it,
     /// and ship it on [`CALL_VOICE_TRACK`] via the same `send_media` -> `drain` path the
     /// explicit send uses. A no-op (immediate return) when no call has an audio backend,
     /// so a no-backend runner pays nothing here.
@@ -875,31 +885,37 @@ impl LoopState {
     /// gate is closed) — voice is loss-tolerant. Voice frames are NEVER keyframes.
     pub(crate) async fn on_capture_tick<S: RunnerStore>(&mut self, engine: &mut Engine<S>) {
         // The local self-monitor runs first and independently of any call (it bypasses
-        // the network), so it works even with no media-active channel.
+        // the network), so it works even with no media-active space.
         self.service_self_test();
         if self.call.media_io.is_empty() {
             return;
         }
-        // Phase 1: pull one frame per media-active channel and encode it, recording our OWN
-        // mic energy per channel (for the self speaking indicator below). Only borrows
+        // Phase 1: pull one frame per media-active space and encode it, recording our OWN
+        // mic energy per space (for the self speaking indicator below). Only borrows
         // `media_io` (no `await`), so no engine/`self` borrow is held across a suspend. A
-        // channel with no frame this tick records energy 0 so a held self-speaking state can
+        // space with no frame this tick records energy 0 so a held self-speaking state can
         // expire (muted mic yields silence => energy 0 => not speaking, no special-casing).
-        let mut encoded: Vec<(ChannelId, Vec<u8>)> = Vec::new();
-        let mut mic_energy: Vec<(ChannelId, f32)> = Vec::new();
-        for (channel, io) in self.call.media_io.iter_mut() {
-            let pcm = match io.source.next_frame() {
+        let mut encoded: Vec<(SpaceId, Vec<u8>)> = Vec::new();
+        let mut mic_energy: Vec<(SpaceId, f32)> = Vec::new();
+        for (space, io) in self.call.media_io.iter_mut() {
+            let mut pcm = match io.source.next_frame() {
                 Some(pcm) => pcm,
                 None => {
-                    mic_energy.push((channel.clone(), 0.0));
+                    mic_energy.push((space.clone(), 0.0));
                     continue; // mic produced nothing this tick (silence/exhausted)
                 }
             };
-            mic_energy.push((channel.clone(), frame_rms(&pcm)));
+            // Echo cancellation / noise suppression / auto gain BEFORE the energy is
+            // measured and the frame encoded, so the self speaking ring and the peers both
+            // get the cleaned signal. A processor error keeps the raw frame (never a drop).
+            if let Err(e) = io.dsp.process_capture(&mut pcm) {
+                tracing::debug!(error = %e, ?space, "voice processing skipped a frame");
+            }
+            mic_energy.push((space.clone(), frame_rms(&pcm)));
             match io.encoder.encode(&pcm) {
-                Ok(bytes) => encoded.push((channel.clone(), bytes)),
+                Ok(bytes) => encoded.push((space.clone(), bytes)),
                 Err(e) => {
-                    tracing::warn!(error = %e, ?channel, "voice encode failed; frame dropped")
+                    tracing::warn!(error = %e, ?space, "voice encode failed; frame dropped")
                 }
             }
         }
@@ -910,13 +926,13 @@ impl LoopState {
         let me = engine.identity().clone();
         let now = now_ms();
         let mut self_speaking_events: Vec<EngineEvent> = Vec::new();
-        for (channel, energy) in &mic_energy {
-            let prev = self.call.self_vad.get(channel).copied().unwrap_or_default();
+        for (space, energy) in &mic_energy {
+            let prev = self.call.self_vad.get(space).copied().unwrap_or_default();
             let (next, changed) = speaking_next(prev, *energy, now);
-            self.call.self_vad.insert(channel.clone(), next);
+            self.call.self_vad.insert(space.clone(), next);
             if changed {
                 self_speaking_events.push(EngineEvent::SpeakingChanged {
-                    channel: channel.clone(),
+                    space: space.clone(),
                     identity: me.clone(),
                     speaking: next.speaking,
                 });
@@ -924,28 +940,28 @@ impl LoopState {
         }
         self.drain_events(self_speaking_events);
         // Phase 2: gate + send + drain. No `media_io` borrow held across these `await`s.
-        for (channel, bytes) in encoded {
+        for (space, bytes) in encoded {
             // Same post-restart nonce-safety gate the explicit send uses: a closed gate
             // drops this frame (do not buffer) until the epoch advances.
-            if !self.ensure_media_ready(engine, &channel).await {
+            if !self.ensure_media_ready(engine, &space).await {
                 continue;
             }
             // Reserve-before-use: persist the counter reservation ahead of this frame; a
             // failed durable write drops the frame rather than risk a nonce reuse.
-            if !self.reserve_media_ahead(engine, &channel) {
+            if !self.reserve_media_ahead(engine, &space) {
                 continue;
             }
             let len = bytes.len() as u64;
-            match engine.send_media(&channel, CALL_VOICE_TRACK, &bytes, false, now_ms()) {
+            match engine.send_media(&space, CALL_VOICE_TRACK, &bytes, false, now_ms()) {
                 Ok(step) => {
-                    if let Some(stats) = self.call.call_stats.get_mut(&channel) {
+                    if let Some(stats) = self.call.call_stats.get_mut(&space) {
                         stats.frames_sent += 1;
                         stats.bytes_sent += len;
                     }
                     self.drain(step).await;
                 }
                 Err(e) => {
-                    tracing::warn!(error = %e, ?channel, "captured voice send_media failed")
+                    tracing::warn!(error = %e, ?space, "captured voice send_media failed")
                 }
             }
         }
@@ -958,9 +974,12 @@ impl LoopState {
         let Some(st) = self.call.self_test.as_mut() else {
             return;
         };
-        let Some(pcm) = st.source.next_frame() else {
+        let Some(mut pcm) = st.source.next_frame() else {
             return;
         };
+        if let Err(e) = st.dsp.process_capture(&mut pcm) {
+            tracing::debug!(error = %e, "self-test voice processing skipped a frame");
+        }
         let packet = match st.codec.encode(&pcm) {
             Ok(packet) => packet,
             Err(e) => {
@@ -972,6 +991,10 @@ impl LoopState {
         match st.codec.decode(&packet, &mut out) {
             Ok(n) => {
                 if let Some(frame) = out.get(..n) {
+                    // The echo canceller must see what the speaker plays.
+                    if let Err(e) = st.dsp.analyze_render(frame) {
+                        tracing::debug!(error = %e, "self-test render analysis skipped");
+                    }
                     st.sink.play_frame(frame);
                 }
             }
@@ -993,6 +1016,7 @@ impl LoopState {
                     source: backend.capture(),
                     sink: backend.playback(),
                     codec,
+                    dsp: VoiceProcessor::new(self.call.voice_processing),
                 });
                 tracing::info!("audio self-test started (hear yourself; no network)");
             }
@@ -1025,14 +1049,14 @@ impl LoopState {
         for event in events {
             match event {
                 EngineEvent::MediaFrame {
-                    channel,
+                    space,
                     sender: owner,
                     device: sender,
                     track,
                     payload,
                     ..
                 } if *track == CALL_VOICE_TRACK => {
-                    let io = match self.call.media_io.get_mut(channel) {
+                    let io = match self.call.media_io.get_mut(space) {
                         Some(io) => io,
                         None => continue,
                     };
@@ -1059,7 +1083,7 @@ impl LoopState {
                         }
                         None => false, // decoder init failed (logged in `ensure_decoder`)
                     };
-                    if let Some(stats) = self.call.call_stats.get_mut(channel) {
+                    if let Some(stats) = self.call.call_stats.get_mut(space) {
                         if decoded {
                             stats.frames_recv += 1;
                             stats.bytes_recv += payload.len() as u64;
@@ -1069,12 +1093,12 @@ impl LoopState {
                     }
                 }
                 EngineEvent::MediaLoss {
-                    channel,
+                    space,
                     device: sender,
                     track,
                     ..
                 } if *track == CALL_VOICE_TRACK => {
-                    let io = match self.call.media_io.get_mut(channel) {
+                    let io = match self.call.media_io.get_mut(space) {
                         Some(io) => io,
                         None => continue,
                     };
@@ -1101,6 +1125,18 @@ impl LoopState {
                 }
                 _ => {}
             }
+        }
+    }
+
+    /// Apply new voice-processing settings (DEFERRED.md #69): remembered for later calls
+    /// and pushed into every live call's and the self-test's processor at once.
+    pub(crate) fn set_voice_processing(&mut self, settings: VoiceProcessing) {
+        self.call.voice_processing = settings;
+        for io in self.call.media_io.values_mut() {
+            io.dsp.set_settings(settings);
+        }
+        if let Some(st) = self.call.self_test.as_mut() {
+            st.dsp.set_settings(settings);
         }
     }
 
@@ -1133,7 +1169,7 @@ impl LoopState {
         }
         let now = now_ms();
         let mut speaking_events: Vec<EngineEvent> = Vec::new();
-        for (channel, io) in self.call.media_io.iter_mut() {
+        for (space, io) in self.call.media_io.iter_mut() {
             // Pop one frame per sender that has audio staged this slot, keyed by sender
             // (so gain + VAD can be attributed; an empty FIFO yields nothing).
             let mut popped: Vec<(DeviceId, Vec<i16>)> = Vec::new();
@@ -1148,7 +1184,7 @@ impl LoopState {
             // frame-less device ticks at energy 0, which lets a held "speaking" state
             // expire to silent. The UI shows ACCOUNTS, so an account is speaking while
             // any of its devices is, and only a flip of that aggregate is emitted.
-            let vad = self.call.speaking.entry(channel.clone()).or_default();
+            let vad = self.call.speaking.entry(space.clone()).or_default();
             let before = speaking_accounts(vad, &io.owners);
             let mut senders: BTreeSet<DeviceId> = popped.iter().map(|(s, _)| *s).collect();
             senders.extend(vad.keys().copied());
@@ -1165,7 +1201,7 @@ impl LoopState {
             for (identity, speaking) in &after {
                 if before.get(identity).copied().unwrap_or(false) != *speaking {
                     speaking_events.push(EngineEvent::SpeakingChanged {
-                        channel: channel.clone(),
+                        space: space.clone(),
                         identity: identity.clone(),
                         speaking: *speaking,
                     });
@@ -1173,7 +1209,13 @@ impl LoopState {
             }
 
             if popped.is_empty() {
-                continue; // every sender silent this slot — play nothing (as before the mixer)
+                // Every sender silent this slot: play nothing (as before the mixer), but
+                // tell the echo canceller the speaker is silent so its render timeline
+                // stays aligned with the mic's.
+                if let Err(e) = io.dsp.analyze_render(&[0i16; FRAME_SAMPLES]) {
+                    tracing::debug!(error = %e, ?space, "render analysis skipped");
+                }
+                continue;
             }
             // Scale each sender's frame by its local playback gain, then saturating-sum.
             let gained: Vec<(&[i16], f32)> = popped
@@ -1190,6 +1232,10 @@ impl LoopState {
                 .collect();
             let mut out = [0i16; FRAME_SAMPLES];
             mix_gained(&mut out, &gained);
+            // The echo canceller learns the far end from exactly what the speaker plays.
+            if let Err(e) = io.dsp.analyze_render(&out) {
+                tracing::debug!(error = %e, ?space, "render analysis skipped");
+            }
             io.sink.play_frame(&out);
         }
         // Emit only the flips (never per tick), after the media_io/speaking borrows end.

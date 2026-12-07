@@ -13,7 +13,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
-use harmony_core_types::{ChannelId, Content, IdentityId, Post, PresenceState};
+use harmony_core_types::{Content, IdentityId, Post, PresenceState, SpaceId};
 use harmony_engine::{Engine, EngineConfig, EngineEvent, EngineStep, KeyExchange, RelayInstance};
 use harmony_identity::Keystore;
 use harmony_store::RedbStore;
@@ -81,10 +81,10 @@ fn delta(counter: &AtomicU64, before: u64) -> u64 {
 
 #[test]
 fn chat_send_and_receive_each_cost_one_durable_commit() {
-    let ch = ChannelId("general".to_string());
+    let ch = SpaceId("general".to_string());
     let mut a = node("alice");
     let mut b = node("bob");
-    a.engine.create_channel(&ch).expect("create");
+    a.engine.create_space(&ch).expect("create");
     let kp = key_exchange(&b.engine.publish_key_package(&ch).expect("kp"), false);
     a.engine.add_member(&ch, &kp, 1_000).expect("add");
     let welcome = key_exchange(&a.engine.tick(6_000).expect("tick"), true);
@@ -107,7 +107,7 @@ fn chat_send_and_receive_each_cost_one_durable_commit() {
         let before = b.commits.load(Ordering::Relaxed);
         for out in sent.outbound() {
             b.engine
-                .handle_inbound(&out.channel, &IdentityId([0; 32]), &out.frame, now)
+                .handle_inbound(&out.space, &IdentityId([0; 32]), &out.frame, now)
                 .expect("receive");
         }
         // Receive-ratchet snapshot + log append: ONE. (The sender hint is untrusted and
@@ -122,10 +122,10 @@ fn chat_send_and_receive_each_cost_one_durable_commit() {
 /// durable commit, the same budget as a single live receive.
 #[test]
 fn applying_a_direct_catch_up_batch_costs_one_durable_commit() {
-    let ch = ChannelId("general".to_string());
+    let ch = SpaceId("general".to_string());
     let mut a = node("alice");
     let mut b = node("bob");
-    a.engine.create_channel(&ch).expect("create");
+    a.engine.create_space(&ch).expect("create");
     let kp = key_exchange(&b.engine.publish_key_package(&ch).expect("kp"), false);
     a.engine.add_member(&ch, &kp, 1_000).expect("add");
     let welcome = key_exchange(&a.engine.tick(6_000).expect("tick"), true);
@@ -168,10 +168,10 @@ fn group_state_written_at_batch_end_is_the_final_state() {
     // The deferred write must capture the state AFTER the last frame of the batch:
     // a Bob revived from disk right after a catch-up must NOT re-deliver the
     // replayed frames (a stale ratchet would), and must decrypt Alice's next one.
-    let ch = ChannelId("general".to_string());
+    let ch = SpaceId("general".to_string());
     let mut a = node("alice");
     let mut b = node("bob");
-    a.engine.create_channel(&ch).expect("create");
+    a.engine.create_space(&ch).expect("create");
     let kp = key_exchange(&b.engine.publish_key_package(&ch).expect("kp"), false);
     a.engine.add_member(&ch, &kp, 1_000).expect("add");
     let welcome = key_exchange(&a.engine.tick(6_000).expect("tick"), true);
@@ -240,10 +240,10 @@ fn group_state_written_at_batch_end_is_the_final_state() {
 /// (no durable commit, no group-state snapshot) on either side, yet still delivers.
 #[test]
 fn signals_cost_no_disk_writes() {
-    let ch = ChannelId("general".to_string());
+    let ch = SpaceId("general".to_string());
     let mut a = node("alice");
     let mut b = node("bob");
-    a.engine.create_channel(&ch).expect("create");
+    a.engine.create_space(&ch).expect("create");
     let kp = key_exchange(&b.engine.publish_key_package(&ch).expect("kp"), false);
     a.engine.add_member(&ch, &kp, 1_000).expect("add");
     let welcome = key_exchange(&a.engine.tick(6_000).expect("tick"), true);
@@ -267,7 +267,9 @@ fn signals_cost_no_disk_writes() {
             .expect("status");
         let mut steps = vec![
             a.engine.send_member_state(&ch, true, now).expect("state"),
-            a.engine.send_typing(&ch, now).expect("typing"),
+            a.engine
+                .send_typing(&ch, harmony_core_types::ChannelId::GENERAL, now)
+                .expect("typing"),
             a.engine
                 .send_screen_share(&ch, i % 2 == 0, now)
                 .expect("screen share"),
@@ -276,7 +278,7 @@ fn signals_cost_no_disk_writes() {
             for out in step.outbound() {
                 let got = b
                     .engine
-                    .handle_inbound(&out.channel, &IdentityId([0; 32]), &out.frame, now)
+                    .handle_inbound(&out.space, &IdentityId([0; 32]), &out.frame, now)
                     .expect("receive");
                 events += got.events.len();
             }
@@ -294,8 +296,8 @@ fn signals_cost_no_disk_writes() {
 /// `a` founds `ch` and adds `others` one at a time (each add a commit A merges
 /// after its settle window). Only `a`'s state matters to the callers, so the
 /// added members never join. Returns the clock after the last add.
-fn found_and_add(a: &mut Node, ch: &ChannelId, others: &mut [Node]) -> u64 {
-    a.engine.create_channel(ch).expect("create");
+fn found_and_add(a: &mut Node, ch: &SpaceId, others: &mut [Node]) -> u64 {
+    a.engine.create_space(ch).expect("create");
     let mut now = 1_000;
     for other in others.iter_mut() {
         let kp = key_exchange(&other.engine.publish_key_package(ch).expect("kp"), false);
@@ -307,7 +309,7 @@ fn found_and_add(a: &mut Node, ch: &ChannelId, others: &mut [Node]) -> u64 {
 }
 
 /// The total size of `node`'s persisted MLS state for `ch` (reopening its store).
-fn stored_state_bytes(node: Node, ch: &ChannelId) -> (Node, usize) {
+fn stored_state_bytes(node: Node, ch: &SpaceId) -> (Node, usize) {
     use harmony_store::GroupStateStore;
     let (keystore, store) = node.engine.into_parts();
     let bytes = store
@@ -325,7 +327,7 @@ fn stored_state_bytes(node: Node, ch: &ChannelId) -> (Node, usize) {
 /// same at 2 and 6 members while the state grows.
 #[test]
 fn a_message_writes_only_the_changed_mls_entries() {
-    let ch = ChannelId("general".to_string());
+    let ch = SpaceId("general".to_string());
     let mut per_send = Vec::new();
     let mut states = Vec::new();
     for size in [2usize, 6] {
@@ -362,10 +364,10 @@ fn a_message_writes_only_the_changed_mls_entries() {
 /// talking to its peer).
 #[test]
 fn a_batch_that_fails_to_commit_forces_a_full_state_rewrite() {
-    let ch = ChannelId("general".to_string());
+    let ch = SpaceId("general".to_string());
     let mut a = node("alice");
     let mut b = node("bob");
-    a.engine.create_channel(&ch).expect("create");
+    a.engine.create_space(&ch).expect("create");
     let kp = key_exchange(&b.engine.publish_key_package(&ch).expect("kp"), false);
     a.engine.add_member(&ch, &kp, 1_000).expect("add");
     let welcome = key_exchange(&a.engine.tick(6_000).expect("tick"), true);
@@ -376,7 +378,7 @@ fn a_batch_that_fails_to_commit_forces_a_full_state_rewrite() {
     let deliver = |b: &mut Node, step: &EngineStep, now: u64| {
         for out in step.outbound() {
             b.engine
-                .handle_inbound(&out.channel, &alice, &out.frame, now)
+                .handle_inbound(&out.space, &alice, &out.frame, now)
                 .expect("receive");
         }
     };

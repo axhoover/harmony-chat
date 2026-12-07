@@ -1,8 +1,8 @@
 //! The active-membership types: a [`PendingMember`] (pre-join key material) and a
-//! [`ChannelGroup`] (one live MLS group == one channel), plus the inbound-frame
+//! [`SpaceGroup`] (one live MLS group == one space), plus the inbound-frame
 //! classification ([`Incoming`] / [`FrameMeta`]).
 
-use harmony_core_types::{ChannelId, IdentityId};
+use harmony_core_types::{IdentityId, SpaceId};
 use openmls::prelude::tls_codec::{Deserialize as _, Serialize as _};
 use openmls::prelude::{
     ContentType, GroupId, KeyPackage, LeafNodeIndex, LeafNodeParameters, MlsGroup,
@@ -22,7 +22,7 @@ use harmony_account::{DeviceCredential, VerifiedDevice};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Mutex;
 
-/// The result of feeding one inbound frame to [`ChannelGroup::process_incoming`].
+/// The result of feeding one inbound frame to [`SpaceGroup::process_incoming`].
 ///
 /// Every variant carries the MLS-**authenticated** originator's account
 /// [`IdentityId`] (the `sender` / `committer`): the account named by the signing
@@ -57,7 +57,7 @@ pub enum Incoming {
     /// the tie-break and decide which Commit wins.
     ///
     /// `foreign_commit` is the verbatim inbound frame, suitable to feed straight
-    /// back into [`ChannelGroup::process_incoming`] once our pending commit has
+    /// back into [`SpaceGroup::process_incoming`] once our pending commit has
     /// been discarded (if the resolver decides the foreign Commit won). It is
     /// byte-identical on every peer, so every peer converges on the same winner.
     ///
@@ -77,7 +77,7 @@ pub enum Incoming {
 /// framing header (RFC 9420 §6). [`frame_meta`] deserializes just that header. The
 /// engine uses it to tell a "we are BEHIND" frame (epoch ahead of ours -> trigger
 /// catch-up) from a genuinely STALE one (epoch behind ours -> drop) BEFORE it
-/// commits to a full [`ChannelGroup::process_incoming`], so a peer stranded on an
+/// commits to a full [`SpaceGroup::process_incoming`], so a peer stranded on an
 /// old epoch can recover instead of silently dropping every undecryptable frame.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FrameMeta {
@@ -89,7 +89,7 @@ pub struct FrameMeta {
     pub is_commit: bool,
     /// The frame's MLS group id, read from the cleartext framing header (RFC 9420
     /// §6) WITHOUT authenticating it. The engine gates epoch trust on this equalling
-    /// the channel's own group id ([`ChannelGroup::group_id`]): a frame for a
+    /// the space's own group id ([`SpaceGroup::group_id`]): a frame for a
     /// different — or entirely fabricated — group (e.g. an injected `epoch = u64::MAX`
     /// from a non-member) MUST NOT affect "am I behind?" / catch-up. SECURITY (engine-1).
     pub group_id: Vec<u8>,
@@ -98,10 +98,10 @@ pub struct FrameMeta {
 /// Read an inbound frame's [`FrameMeta`] (epoch + commit-ness) from its cleartext
 /// framing header, without decrypting the payload or mutating any group state.
 ///
-/// Returns an error for bytes that are not a deserializable channel
-/// [`ProtocolMessage`] (e.g. a Welcome / KeyPackage, which never ride a channel
+/// Returns an error for bytes that are not a deserializable space
+/// [`ProtocolMessage`] (e.g. a Welcome / KeyPackage, which never ride a space
 /// broadcast). The caller treats that as "cannot pre-classify" and falls back to
-/// the full [`ChannelGroup::process_incoming`].
+/// the full [`SpaceGroup::process_incoming`].
 pub fn frame_meta(frame: &[u8]) -> Result<FrameMeta, CryptoError> {
     let message = MlsMessageIn::tls_deserialize_exact(frame).map_err(CryptoError::mls)?;
     let protocol: ProtocolMessage = message
@@ -114,29 +114,29 @@ pub fn frame_meta(frame: &[u8]) -> Result<FrameMeta, CryptoError> {
     })
 }
 
-/// Local key material for a member who has not yet joined a channel.
+/// Local key material for a member who has not yet joined a space.
 ///
 /// In MLS a client publishes a KeyPackage *before* any group exists for it, and
 /// the KeyPackage's private keys are stored in the provider that must later
 /// process the Welcome. So "publish a key package" and "join from a welcome" live
-/// here rather than on [`ChannelGroup`] (which represents an *active* membership).
+/// here rather than on [`SpaceGroup`] (which represents an *active* membership).
 /// [`PendingMember::join_from_welcome`] consumes this and yields a live
-/// [`ChannelGroup`] backed by the same provider.
+/// [`SpaceGroup`] backed by the same provider.
 pub struct PendingMember {
-    channel: ChannelId,
+    space: SpaceId,
     provider: OpenMlsRustCrypto,
 }
 
 impl PendingMember {
-    /// Create local key material for joining `channel`.
-    pub fn new(channel: &ChannelId) -> Self {
+    /// Create local key material for joining `space`.
+    pub fn new(space: &SpaceId) -> Self {
         Self {
-            channel: channel.clone(),
+            space: space.clone(),
             provider: OpenMlsRustCrypto::default(),
         }
     }
 
-    /// Generate and publish a KeyPackage so others can add us to the channel.
+    /// Generate and publish a KeyPackage so others can add us to the space.
     ///
     /// Returns opaque serialized bytes (a TLS-serialized `MlsMessage`). The
     /// corresponding private keys are retained in this `PendingMember`'s provider
@@ -184,12 +184,12 @@ impl PendingMember {
             .map_err(CryptoError::mls)
     }
 
-    /// Join the channel from a Welcome produced by [`ChannelGroup::add_member`].
+    /// Join the space from a Welcome produced by [`SpaceGroup::add_member`].
     ///
-    /// Consumes `self`; the resulting [`ChannelGroup`] reuses this member's
+    /// Consumes `self`; the resulting [`SpaceGroup`] reuses this member's
     /// provider (which holds the KeyPackage private keys needed to decrypt the
     /// Welcome).
-    pub fn join_from_welcome(self, welcome_bytes: &[u8]) -> Result<ChannelGroup, CryptoError> {
+    pub fn join_from_welcome(self, welcome_bytes: &[u8]) -> Result<SpaceGroup, CryptoError> {
         let welcome: Welcome = match MlsMessageIn::tls_deserialize_exact(welcome_bytes)
             .map_err(CryptoError::mls)?
             .extract()
@@ -216,13 +216,13 @@ impl PendingMember {
         for member in group.members() {
             verify_leaf_binding(&member.credential, &member.signature_key)?;
         }
-        Ok(ChannelGroup::from_parts(self.channel, group, self.provider))
+        Ok(SpaceGroup::from_parts(self.space, group, self.provider))
     }
 }
 
-/// A single MLS group corresponding to one public channel: an active membership.
-pub struct ChannelGroup {
-    channel: ChannelId,
+/// A single MLS group corresponding to one public space: an active membership.
+pub struct SpaceGroup {
+    space: SpaceId,
     group: MlsGroup,
     pub(crate) provider: OpenMlsRustCrypto,
     /// The signal lane's per-epoch keys and rosters (`signal.rs`), in memory only.
@@ -245,13 +245,13 @@ type VerifiedCache = HashMap<(Vec<u8>, Vec<u8>), VerifiedDevice>;
 /// Cap on the verified-credential cache (cleared when full; it only saves work).
 const MAX_VERIFIED_CACHE: usize = 1024;
 
-impl ChannelGroup {
-    /// Create a brand-new channel (MLS group) with us as the sole member.
+impl SpaceGroup {
+    /// Create a brand-new space (MLS group) with us as the sole member.
     ///
-    /// The group id is derived from the [`ChannelId`] so every peer that talks
-    /// about the same channel agrees on the same MLS group id.
+    /// The group id is derived from the [`SpaceId`] so every peer that talks
+    /// about the same space agrees on the same MLS group id.
     pub fn create(
-        channel: &ChannelId,
+        space: &SpaceId,
         signer: &SignatureKeyPair,
         credential: &DeviceCredential,
     ) -> Result<Self, CryptoError> {
@@ -260,20 +260,16 @@ impl ChannelGroup {
             &provider,
             signer,
             &create_config(),
-            GroupId::from_slice(channel.0.as_bytes()),
+            GroupId::from_slice(space.0.as_bytes()),
             credential_with_key(signer, credential)?,
         )
         .map_err(CryptoError::mls)?;
-        Ok(Self::from_parts(channel.clone(), group, provider))
+        Ok(Self::from_parts(space.clone(), group, provider))
     }
 
-    pub(crate) fn from_parts(
-        channel: ChannelId,
-        group: MlsGroup,
-        provider: OpenMlsRustCrypto,
-    ) -> Self {
+    pub(crate) fn from_parts(space: SpaceId, group: MlsGroup, provider: OpenMlsRustCrypto) -> Self {
         Self {
-            channel,
+            space,
             group,
             provider,
             signals: SignalCache::default(),
@@ -307,9 +303,9 @@ impl ChannelGroup {
         Ok(device)
     }
 
-    /// The channel this group serves.
-    pub fn channel(&self) -> &ChannelId {
-        &self.channel
+    /// The space this group serves.
+    pub fn space(&self) -> &SpaceId {
+        &self.space
     }
 
     /// Current MLS epoch. Tests and the ordering layer use this to confirm two
@@ -318,7 +314,7 @@ impl ChannelGroup {
         self.group.epoch().as_u64()
     }
 
-    /// This channel's MLS group id as raw bytes (RFC 9420 §6). The engine compares an
+    /// This space's MLS group id as raw bytes (RFC 9420 §6). The engine compares an
     /// inbound frame's cleartext group id ([`FrameMeta::group_id`]) against this to
     /// reject a frame aimed at a different (or fabricated) group BEFORE trusting its
     /// cleartext epoch — closing the unauthenticated-epoch poisoning gap (engine-1).
@@ -346,7 +342,7 @@ impl ChannelGroup {
         // (valid) device credential: a well-formed but impersonating leaf.
         let attacker =
             SignatureKeyPair::new(CIPHERSUITE.signature_algorithm()).map_err(CryptoError::mls)?;
-        let kp_spoof = PendingMember::new(&self.channel).spoofed_key_package(&attacker, victim)?;
+        let kp_spoof = PendingMember::new(&self.space).spoofed_key_package(&attacker, victim)?;
         let key_package = match MlsMessageIn::tls_deserialize_exact(&kp_spoof)
             .map_err(CryptoError::mls)?
             .extract()
@@ -588,7 +584,7 @@ impl ChannelGroup {
         leaves: &[LeafNodeIndex],
     ) -> Result<Vec<u8>, CryptoError> {
         if leaves.is_empty() {
-            return Err(CryptoError::NotAMember(self.channel.clone()));
+            return Err(CryptoError::NotAMember(self.space.clone()));
         }
         let (commit, _welcome, _group_info) = self
             .group
@@ -648,7 +644,7 @@ impl ChannelGroup {
             .map_err(CryptoError::mls)
     }
 
-    /// Encrypt application bytes for the whole channel. Returns an opaque frame.
+    /// Encrypt application bytes for the whole space. Returns an opaque frame.
     pub fn encrypt_app(
         &mut self,
         signer: &SignatureKeyPair,
@@ -688,7 +684,7 @@ impl ChannelGroup {
 
         let processed = match self.group.process_message(&self.provider, protocol) {
             Ok(processed) => processed,
-            Err(e) => return Err(classify_process_error(e, &self.channel)),
+            Err(e) => return Err(classify_process_error(e, &self.space)),
         };
 
         // Our OWN frames, fanned back to us (live echo or catch-up replay). OpenMLS
@@ -820,7 +816,7 @@ fn verify_staged_commit_bindings(staged: &StagedCommit) -> Result<(), CryptoErro
 }
 
 #[cfg(test)]
-impl ChannelGroup {
+impl SpaceGroup {
     /// TEST-ONLY: add a member and merge the commit WITHOUT the #1 leaf-identity
     /// binding gate, simulating a MODIFIED/malicious client that seats a leaf whose
     /// credential != signature_key (an impersonating leaf). Mirrors

@@ -8,7 +8,7 @@
 //! group size, KID values, base_key LENGTH, round-trip success/failure), exactly as
 //! the handoff requires.
 
-use harmony_core_types::{ChannelId, DeviceId, IdentityId};
+use harmony_core_types::{DeviceId, IdentityId, SpaceId};
 use harmony_identity::Keystore;
 use harmony_media_keys::mls_kid;
 use harmony_media_sframe::{BaseKeyProvider, CipherSuite, FrameProtector, Kid};
@@ -47,8 +47,8 @@ fn node(name: &str) -> Node {
     node_with(name, config())
 }
 
-fn channel() -> ChannelId {
-    ChannelId("call".to_string())
+fn space() -> SpaceId {
+    SpaceId("call".to_string())
 }
 
 /// Small settle window so a single `tick` past the issue time finalizes; the passive
@@ -88,15 +88,15 @@ fn first_welcome(step: &EngineStep) -> Vec<u8> {
 fn deliver_all(step: &EngineStep, to: &mut Node, from: &IdentityId, now_ms: u64) {
     for out in step.outbound() {
         to.engine
-            .handle_inbound(&out.channel, from, &out.frame, now_ms)
+            .handle_inbound(&out.space, from, &out.frame, now_ms)
             .expect("handle_inbound");
     }
 }
 
 /// A founds `ch`, B publishes a key package, A adds B and ticks to finalize, B joins
 /// from the released welcome. Leaves A and B active at epoch 1, lock-step.
-fn found_and_add(a: &mut Node, b: &mut Node, ch: &ChannelId, now: u64) {
-    a.engine.create_channel(ch).expect("create");
+fn found_and_add(a: &mut Node, b: &mut Node, ch: &SpaceId, now: u64) {
+    a.engine.create_space(ch).expect("create");
     let published = b.engine.publish_key_package(ch).expect("publish kp");
     let kp = first_key_package(&published);
     a.engine.add_member(ch, &kp, now).expect("add b");
@@ -109,7 +109,7 @@ fn found_and_add(a: &mut Node, b: &mut Node, ch: &ChannelId, now: u64) {
 
 /// Self-update `node` on `ch` and tick past the settle window so it finalizes,
 /// advancing the epoch by one (a sole member converges uncontested).
-fn advance_epoch(node: &mut Node, ch: &ChannelId, now: u64) {
+fn advance_epoch(node: &mut Node, ch: &SpaceId, now: u64) {
     node.engine.self_update(ch, now).expect("self_update");
     node.engine.tick(now + 5_000).expect("tick finalize");
 }
@@ -118,9 +118,9 @@ fn advance_epoch(node: &mut Node, ch: &ChannelId, now: u64) {
 
 #[test]
 fn initial_epoch_holds_base_key_and_local_kid() {
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
-    a.engine.create_channel(&ch).expect("create");
+    a.engine.create_space(&ch).expect("create");
 
     let epoch = a.engine.epoch(&ch).expect("active");
     assert_eq!(
@@ -146,9 +146,9 @@ fn initial_epoch_holds_base_key_and_local_kid() {
 
 #[test]
 fn own_commit_advances_epoch_and_rekeys() {
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
-    a.engine.create_channel(&ch).expect("create");
+    a.engine.create_space(&ch).expect("create");
 
     let epoch0 = a.engine.epoch(&ch).unwrap();
     let local_kid_0 = a.engine.call_keys(&ch).unwrap().1;
@@ -178,7 +178,7 @@ fn own_commit_advances_epoch_and_rekeys() {
 
 #[test]
 fn membership_add_maps_peer_kids_with_binding_invariant() {
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000);
@@ -201,7 +201,7 @@ fn membership_add_maps_peer_kids_with_binding_invariant() {
 
 #[test]
 fn foreign_commit_converges_to_identical_base_key() {
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000);
@@ -234,7 +234,7 @@ fn foreign_commit_converges_to_identical_base_key() {
 
 #[test]
 fn cross_member_round_trip_both_directions() {
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000);
@@ -269,7 +269,7 @@ fn cross_member_round_trip_both_directions() {
 
 #[test]
 fn binding_rejects_wrong_sender_kid() {
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000);
@@ -296,7 +296,7 @@ fn binding_rejects_wrong_sender_kid() {
 
 #[test]
 fn window_eviction_drops_old_epoch_base_keys() {
-    let ch = channel();
+    let ch = space();
     // A small reorder window (E=2 => window of 4 epochs) so a few self-updates evict.
     let mut a = node_with(
         "alice",
@@ -305,7 +305,7 @@ fn window_eviction_drops_old_epoch_base_keys() {
             ..config()
         },
     );
-    a.engine.create_channel(&ch).expect("create");
+    a.engine.create_space(&ch).expect("create");
 
     let epoch0 = a.engine.epoch(&ch).unwrap(); // 0
                                                // Protect a frame at epoch 0 while its base_key is still cached.
@@ -340,13 +340,13 @@ fn window_eviction_drops_old_epoch_base_keys() {
 // === 8. ChannelLeft drops call-key state ===
 
 #[test]
-fn leaving_a_channel_drops_call_keys() {
-    let ch = channel();
+fn leaving_a_space_drops_call_keys() {
+    let ch = space();
     let mut a = node("alice");
-    a.engine.create_channel(&ch).expect("create");
+    a.engine.create_space(&ch).expect("create");
     assert!(a.engine.call_keys(&ch).is_some());
 
-    a.engine.leave_channel(&ch).expect("leave");
+    a.engine.leave_space(&ch).expect("leave");
     assert!(
         a.engine.call_keys(&ch).is_none(),
         "no call-key state survives leaving the channel"
@@ -357,7 +357,7 @@ fn leaving_a_channel_drops_call_keys() {
 
 #[test]
 fn export_length_matches_the_configured_suite() {
-    let ch = channel();
+    let ch = space();
 
     // The recording `FakeExporter` is private to `harmony-media-keys`, so we assert
     // on the OUTCOME: the cached base_key length equals the suite's Nk — which is
@@ -369,7 +369,7 @@ fn export_length_matches_the_configured_suite() {
             ..config()
         },
     );
-    gcm.engine.create_channel(&ch).expect("create");
+    gcm.engine.create_space(&ch).expect("create");
     {
         let (prot, kid, _) = gcm.engine.call_keys(&ch).unwrap();
         let base = prot.provider().base_key(0, kid).unwrap();
@@ -377,7 +377,7 @@ fn export_length_matches_the_configured_suite() {
     }
 
     let mut gcm256 = node_with("gcm256", config());
-    gcm256.engine.create_channel(&ch).expect("create");
+    gcm256.engine.create_space(&ch).expect("create");
     {
         let (prot, kid, _) = gcm256.engine.call_keys(&ch).unwrap();
         let base = prot.provider().base_key(0, kid).unwrap();
@@ -395,7 +395,7 @@ fn export_length_matches_the_configured_suite() {
             ..config()
         },
     );
-    ctr.engine.create_channel(&ch).expect("create");
+    ctr.engine.create_space(&ch).expect("create");
     {
         let (prot, kid, _) = ctr.engine.call_keys(&ch).unwrap();
         let base = prot.provider().base_key(0, kid).unwrap();
@@ -428,7 +428,7 @@ fn kid_layout_is_deterministic_across_runs() {
     fn run() -> (Kid, Kid, usize) {
         let mut a = node("alice");
         let mut b = node("bob");
-        let ch = channel();
+        let ch = space();
         found_and_add(&mut a, &mut b, &ch, 1_000);
         let (prot, a_local, a_peers) = a.engine.call_keys(&ch).unwrap();
         let b_kid = a_peers.get(&b.dev).copied().unwrap();

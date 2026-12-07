@@ -12,7 +12,7 @@
 //!
 //! # One engine owner, no locks
 //! A single [`tokio`] task owns the engine by value and runs a `select!` loop
-//! over: inbound channel frames, inbound direct (key-exchange / catch-up) blobs,
+//! over: inbound space frames, inbound direct (key-exchange / catch-up) blobs,
 //! commands from [`RunnerHandle`]s, the tick timer, and self-scheduled work.
 //! Commands arrive over an mpsc and reply over a oneshot, so the engine never
 //! needs a lock. A single bad inbound frame is logged and skipped — it never
@@ -29,9 +29,9 @@
 //! - `key_exchange` -> addressed out-of-band delivery (see below).
 //!
 //! # KeyExchange delivery (this milestone's one new wire mechanism)
-//! KeyPackages and Welcomes cannot ride a channel broadcast: a KeyPackage's
+//! KeyPackages and Welcomes cannot ride a space broadcast: a KeyPackage's
 //! recipient is choosing whether to admit a newcomer, and a Welcome's recipient
-//! is not a channel member yet, so neither is reachable on the overlay. The
+//! is not a space member yet, so neither is reachable on the overlay. The
 //! transport gained a direct, addressed delivery primitive
 //! ([`IrohTransport::send_direct`] / [`IrohTransport::subscribe_direct`]) — a
 //! one-shot QUIC stream over its own ALPN. The runner wraps each artifact in a
@@ -43,11 +43,11 @@
 //!   engine releases the held Welcome — sends the Welcome back to that address.
 //!
 //! The engine never names a recipient on a [`KeyExchange`] ("the deliverer knows
-//! its target out of band"), so the runner keeps that small per-channel routing
-//! context. The engine allows only ONE in-flight commit per channel, so a Welcome
+//! its target out of band"), so the runner keeps that small per-space routing
+//! context. The engine allows only ONE in-flight commit per space, so a Welcome
 //! release is unambiguous ONLY if the runner never has two adds outstanding for a
-//! channel at once. The runner therefore SERIALIZES invites: concurrent join
-//! requests for a channel are queued ([`LoopState::pending_invites`]) and issued
+//! space at once. The runner therefore SERIALIZES invites: concurrent join
+//! requests for a space are queued ([`LoopState::pending_invites`]) and issued
 //! one at a time, each recording its invitee's reply address atomically with its
 //! add, so the single outstanding Welcome always routes to the right newcomer. A
 //! KeyPackage from an identity that is ALREADY a member is a reconnect, not a new
@@ -55,13 +55,13 @@
 //! `tests/runner.rs`.
 //!
 //! # Catch-up delivery and connectivity
-//! Catch-up (PULL of missed frames on rejoin) also rides the direct channel. A
+//! Catch-up (PULL of missed frames on rejoin) also rides the direct space. A
 //! freshly (re)joined endpoint is not promptly integrated into an existing gossip
 //! mesh — empirically its broadcasts may not reach established members for a long
 //! time, and theirs may not reach it (only anti-entropy re-floods get through).
 //! Broadcasting the catch-up request and hoping for a broadcast reply is
 //! therefore unreliable exactly when it matters most. So the runner sends the
-//! relay-framed catch-up REQUEST point-to-point to the channel's bootstrap peers,
+//! relay-framed catch-up REQUEST point-to-point to the space's bootstrap peers,
 //! and each answers with the relay-framed BATCH straight back over its own direct
 //! connection (see [`KxArtifact`]). The frames are the same opaque bytes the
 //! engine already produces/consumes — only the carrier is chosen for reliability.
@@ -79,12 +79,12 @@
 //! engine now reads each inbound frame's cleartext epoch and, when it is ahead of
 //! ours, emits [`EngineEvent::BehindDetected`]. The runner reacts in
 //! [`LoopState::drain`] by scheduling the SAME reliable direct catch-up — so a live
-//! strand heals over the direct channel exactly like a rejoin, and the recovered
+//! strand heals over the direct space exactly like a rejoin, and the recovered
 //! epoch is persisted (the engine snapshots group state as it applies the missed
 //! commit), so a later restart does not re-strand the peer.
 //!
 //! A restarted member (revived by [`Engine::new`] over its persisted store) is
-//! already in the group, so [`RunnerHandle::join_channel`] just reconnects the
+//! already in the group, so [`RunnerHandle::join_space`] just reconnects the
 //! transport and schedules the same catch-up — no key-package / welcome dance.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -94,7 +94,7 @@ use std::time::Duration;
 
 use harmony_core_types::{
     AvatarMime, ChannelId, Content, IdentityId, Message, MessageId, PresenceState, ProfileRecord,
-    AVATAR_TARGET_DIM, MAX_AVATAR_BYTES,
+    SpaceId, AVATAR_TARGET_DIM, MAX_AVATAR_BYTES,
 };
 use harmony_engine::{Engine, EngineEvent, PeerHint, TrackId};
 use harmony_transport::{IrohTransport, PeerAddr, TopicKey, Transport, TransportError};
@@ -107,6 +107,9 @@ pub use harmony_engine::{TrackId as MediaTrackId, TrackKind as MediaTrackKind};
 /// implement [`MediaBackend`] — its real cpal capture/playback backends (M3) — without
 /// depending on `harmony-media-io` directly.
 pub use harmony_media_io::{AudioSink, AudioSource};
+/// Voice-processing settings (echo cancellation, noise suppression, auto gain), set with
+/// [`RunnerHandle::set_voice_processing`] (DEFERRED.md #69).
+pub use harmony_media_io::{NoiseSuppression, VoiceProcessing};
 
 /// The default shared call track layout — the negotiation stand-in (DEFERRED.md).
 /// `media-core`'s track-kind namespace is call-GLOBAL (a peer can only RECEIVE a kind
@@ -142,7 +145,7 @@ pub type DynMediaBackend = Arc<dyn MediaBackend>;
 
 /// Re-exported screen-capture seam so a host can implement [`ScreenBackend`] (its real
 /// macOS ScreenCaptureKit backend) without depending on `harmony-screen` directly.
-pub use harmony_screen::ScreenCapture;
+pub use harmony_screen::{ScreenCapture, ShareSourceId};
 
 /// The screen-capture backend the runner's screen-SHARE loop sits behind (milestone
 /// screen-share). Mirrors [`MediaBackend`]: supplied at [`Runner::spawn_with_screen`],
@@ -151,9 +154,17 @@ pub use harmony_screen::ScreenCapture;
 /// starts; the runner reads its `dimensions()` to size the H.264 encoder/muxer and pulls
 /// one frame per [`SCREEN_SHARE_FPS`] tick to encode + ship on [`CALL_SCREEN_TRACK`].
 pub trait ScreenBackend: Send + Sync {
-    /// A fresh screen-capture source for a starting share, downscaled to `max_height` and
-    /// captured at `fps` (the runner's current [`ScreenQuality`], chosen in settings).
-    fn capture(&self, max_height: u32, fps: u32) -> Box<dyn ScreenCapture + Send>;
+    /// A fresh screen-capture source for a starting share of `source` (a display or one
+    /// window, picked in the app's share picker), downscaled to `max_height` and captured
+    /// at `fps` (the runner's current [`ScreenQuality`], chosen in settings). An `Err` (the
+    /// window has closed since it was picked, permission denied, an unsupported OS) fails
+    /// the start with that message instead of sharing nothing.
+    fn capture(
+        &self,
+        source: ShareSourceId,
+        max_height: u32,
+        fps: u32,
+    ) -> Result<Box<dyn ScreenCapture + Send>, String>;
 }
 
 /// A shareable [`ScreenBackend`] — injected (optionally) at [`Runner::spawn_with_screen`].
@@ -170,7 +181,7 @@ pub type DynScreenBackend = Arc<dyn ScreenBackend>;
 /// (DEFERRED.md #84/#85).
 pub const SCREEN_SHARE_FPS: u32 = 30;
 
-/// The least time (ms) between two typing beats we send on one channel while the
+/// The least time (ms) between two typing beats we send on one space while the
 /// composer holds a draft. Receivers show a member as typing for a little longer
 /// than this after their newest beat, so a steady typist never flickers off.
 pub const TYPING_BEAT_INTERVAL_MS: u64 = 4_000;
@@ -242,17 +253,17 @@ pub(crate) const DEFAULT_SEND_ACK_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const DEFAULT_BUFFER: usize = 1024;
 
 /// Default minimum gap since our last activity (a sent message OR a sent beat) on
-/// a channel before the periodic sweep sends another heartbeat there: a message
-/// already proves we are online, so we only ping a channel we have been quiet on.
+/// a space before the periodic sweep sends another heartbeat there: a message
+/// already proves we are online, so we only ping a space we have been quiet on.
 /// Must stay comfortably under the engine's presence freshness window.
 pub(crate) const DEFAULT_PRESENCE_INTERVAL: Duration = Duration::from_secs(5 * 60);
 
-/// How often the periodic presence sweep RUNS (it only actually beats a channel
+/// How often the periodic presence sweep RUNS (it only actually beats a space
 /// whose last activity is older than [`RunnerConfig::presence_interval`]). A fine
-/// cadence so a quiet channel is pinged promptly once it crosses that gap.
+/// cadence so a quiet space is pinged promptly once it crosses that gap.
 pub(crate) const PRESENCE_CHECK_INTERVAL: Duration = Duration::from_secs(60);
 
-/// Minimum gap between presence beats we send on a channel in RESPONSE to learning
+/// Minimum gap between presence beats we send on a space in RESPONSE to learning
 /// a peer came online (the reply handshake). Coalesces the burst when several peers
 /// appear at once, while still replying within a few seconds.
 pub(crate) const PRESENCE_REPLY_DEBOUNCE_MS: u64 = 4_000;
@@ -266,7 +277,7 @@ pub(crate) const PRESENCE_REPLY_DEBOUNCE_MS: u64 = 4_000;
 pub(crate) const FILE_FETCH_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Minimum gap between two [`EngineEvent::FileProgress`] reports for one fetch, so a
-/// fast transfer does not flood the UI event channel. The final 100% report is not
+/// fast transfer does not flood the UI event space. The final 100% report is not
 /// throttled.
 pub(crate) const FILE_PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
 
@@ -304,7 +315,7 @@ pub(crate) const VOICE_STAGING_CAP: usize = 8;
 pub(crate) const DEFAULT_VOLUME: f32 = 1.0;
 
 /// How many SFrame send counters the runner reserves (and durably persists) in one
-/// block for a `(channel, epoch)` (milestone media-nonce-persist). The persisted
+/// block for a `(space, epoch)` (milestone media-nonce-persist). The persisted
 /// reservation is always written BEFORE the counters it covers are used, so on restart
 /// the send counter resumes past every used value and the AES-CTR counter never
 /// restarts at 0 under a reused `base_key` (CLAUDE.md NONCE-SAFETY, ACTIVE half). 1024
@@ -371,17 +382,17 @@ pub(crate) fn decode_peer(hint: &PeerHint) -> Option<PeerAddr> {
 }
 
 /// Resolve ONE provider peer for an out-of-band profile pull: the first learned
-/// peer of the first `member_channels` entry that has any. Pure (no I/O), so the
+/// peer of the first `member_spaces` entry that has any. Pure (no I/O), so the
 /// "exactly one provider when resolvable, none otherwise" rule (acceptance #2) is
-/// unit-testable offline. `member_channels` is the caller-filtered set of channels
+/// unit-testable offline. `member_spaces` is the caller-filtered set of spaces
 /// the target identity is a member of.
 pub(crate) fn first_learned_peer(
-    member_channels: &[ChannelId],
-    peers: &HashMap<ChannelId, Vec<PeerAddr>>,
+    member_spaces: &[SpaceId],
+    peers: &HashMap<SpaceId, Vec<PeerAddr>>,
 ) -> Option<PeerAddr> {
-    member_channels
+    member_spaces
         .iter()
-        .find_map(|channel| peers.get(channel).and_then(|list| list.first()).cloned())
+        .find_map(|space| peers.get(space).and_then(|list| list.first()).cloned())
 }
 
 /// Lowercase hex of a 32-byte hash — the filename our own avatar is persisted under.
@@ -404,7 +415,7 @@ impl<S> RunnerStore for S where S: harmony_engine::EngineStore + Send + 'static 
 pub struct RunnerConfig {
     /// How often to call [`Engine::tick`] (real wall-clock cadence).
     pub tick_interval: Duration,
-    /// How long to wait for a channel's first neighbor before giving up on a
+    /// How long to wait for a space's first neighbor before giving up on a
     /// connectivity-gated catch-up.
     pub connectivity_timeout: Duration,
     /// How many catch-up requests to fire (spaced by [`Self::catch_up_interval`])
@@ -415,8 +426,8 @@ pub struct RunnerConfig {
     /// How long a `send_text` may take to reach a live overlay (gain a gossip
     /// neighbor) before it is surfaced as [`EngineEvent::MessageSendFailed`].
     pub send_ack_timeout: Duration,
-    /// Minimum gap since our last activity on a channel (a sent message or a sent
-    /// beat) before the periodic sweep heartbeats it again — so a channel we are
+    /// Minimum gap since our last activity on a space (a sent message or a sent
+    /// beat) before the periodic sweep heartbeats it again — so a space we are
     /// actively chatting on is not pinged redundantly. Keep well under the engine's
     /// presence freshness window. Event-driven beats (reconnect, reply handshake)
     /// are NOT bound by this.
@@ -446,7 +457,7 @@ impl Default for RunnerConfig {
 }
 
 /// Typed runner errors. Wraps the source error of every layer it drives; the
-/// loop never panics, and closed channels surface as [`RunnerError::Send`] /
+/// loop never panics, and closed spaces surface as [`RunnerError::Send`] /
 /// [`RunnerError::Recv`] rather than an unwrap.
 #[derive(Debug, Error)]
 pub enum RunnerError {
@@ -461,27 +472,27 @@ pub enum RunnerError {
     #[error("runner task join error: {0}")]
     Join(String),
     #[error("cannot join channel {0:?}: no bootstrap peer to invite us")]
-    NoInviter(ChannelId),
-    /// A channel we are a member of has no persisted gossip topic key, so its
+    NoInviter(SpaceId),
+    /// A space we are a member of has no persisted gossip topic key, so its
     /// overlay cannot be derived (DEFERRED.md #105). Never papered over with a
     /// guessable name-only topic.
     #[error("channel {0:?} has no stored topic key; leave and re-join it")]
-    MissingTopicKey(ChannelId),
-    /// The OS random-number generator failed while minting a channel topic key.
+    MissingTopicKey(SpaceId),
+    /// The OS random-number generator failed while minting a space topic key.
     #[error("could not generate a channel topic key: {0}")]
     Rng(String),
     #[error("avatar image normalization error: {0}")]
     Image(String),
     #[error("file attachment error: {0}")]
     File(String),
-    /// A SOFT, transient refusal: a channel resumed from a persisted store at restart
+    /// A SOFT, transient refusal: a space resumed from a persisted store at restart
     /// must advance its MLS epoch once before media may be sent (the ACTIVE
     /// nonce-safety invariant — a fresh epoch => fresh `base_key` => SFrame CTR=0 is
     /// safe again; DEFERRED.md). The runner forces that one epoch advance; the
     /// caller simply retries the send once it completes (no frame was emitted).
     #[error("media call keys are re-keying after restart on channel {0:?}; retry shortly")]
-    MediaRekeying(ChannelId),
-    /// Screen share could not start: no [`ScreenBackend`] was injected, the channel has no
+    MediaRekeying(SpaceId),
+    /// Screen share could not start: no [`ScreenBackend`] was injected, the space has no
     /// active call, or the H.264/fMP4 encoder failed to initialize.
     #[error("screen share unavailable: {0}")]
     Screen(String),
@@ -633,7 +644,7 @@ pub(crate) struct KxEnvelope {
 /// (owning their bytes for the wire); the last two carry relay-control frames
 /// point-to-point.
 ///
-/// # Why catch-up rides the direct channel
+/// # Why catch-up rides the direct space
 /// A relay catch-up is normally a gossip broadcast. But a freshly (re)joined
 /// endpoint is not promptly integrated into an existing gossip mesh — its
 /// broadcasts may not reach established members for a while, and theirs may not
@@ -648,16 +659,16 @@ pub(crate) struct KxEnvelope {
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) enum KxArtifact {
     KeyPackage {
-        channel: ChannelId,
+        space: SpaceId,
         bytes: Vec<u8>,
     },
-    /// The MLS Welcome for an admitted joiner, plus the channel's gossip
+    /// The MLS Welcome for an admitted joiner, plus the space's gossip
     /// [`TopicKey`] (DEFERRED.md #105). The key rides HERE — addressed to the one
-    /// newcomer the inviter just added, over the QUIC-encrypted direct channel —
+    /// newcomer the inviter just added, over the QUIC-encrypted direct space —
     /// so overlay access is granted exactly on MLS admission: an invite link or
     /// connection string alone never reveals the topic.
     Welcome {
-        channel: ChannelId,
+        space: SpaceId,
         bytes: Vec<u8>,
         topic_key: TopicKey,
     },
@@ -665,23 +676,23 @@ pub(crate) enum KxArtifact {
     /// `frame` to the engine and sends the resulting batch back to the envelope's
     /// `from` address.
     CatchUpRequest {
-        channel: ChannelId,
+        space: SpaceId,
         frame: Vec<u8>,
     },
     /// A relay-framed catch-up BATCH, addressed back to the requester, replayed
     /// in order by the engine.
     CatchUpBatch {
-        channel: ChannelId,
+        space: SpaceId,
         frame: Vec<u8>,
     },
 }
 
-/// One queued join request awaiting its turn to be added to a channel.
+/// One queued join request awaiting its turn to be added to a space.
 ///
-/// Adds are serialized per channel — only one membership commit (hence one
+/// Adds are serialized per space — only one membership commit (hence one
 /// outstanding Welcome) may be in flight at a time, because the engine does not
-/// name a Welcome's recipient and the runner must keep the channel->reply mapping
-/// unambiguous. Concurrent requests for the same channel wait here until the
+/// name a Welcome's recipient and the runner must keep the space->reply mapping
+/// unambiguous. Concurrent requests for the same space wait here until the
 /// in-flight add finalizes (see [`LoopState::pump_invites`]).
 pub(crate) struct PendingInvite {
     /// The would-be member's identity, read from their key package. Lets us skip a
@@ -706,48 +717,50 @@ pub(crate) enum AvatarChange {
 
 /// Commands sent from a [`RunnerHandle`] to the engine-owning task.
 pub(crate) enum Command {
-    CreateChannel {
-        channel: ChannelId,
+    CreateSpace {
+        space: SpaceId,
         reply: oneshot::Sender<Result<(), RunnerError>>,
     },
-    JoinChannel {
-        channel: ChannelId,
+    JoinSpace {
+        space: SpaceId,
         bootstrap: Vec<PeerAddr>,
         reply: oneshot::Sender<Result<(), RunnerError>>,
     },
-    LeaveChannel {
-        channel: ChannelId,
+    LeaveSpace {
+        space: SpaceId,
         reply: oneshot::Sender<Result<(), RunnerError>>,
     },
     /// Send one logged op (a post, reaction, edit, delete, custom-emoji change, …)
     /// via [`Engine::send_op`]. Any op announces our liveness, so it defers the next
-    /// periodic heartbeat on the channel. `lifetime_ms` is the author-chosen
+    /// periodic heartbeat on the space. `lifetime_ms` is the author-chosen
     /// auto-deletion window (`None` = keep forever; edits and deletes inherit their
     /// target's instead).
     SendOp {
-        channel: ChannelId,
+        space: SpaceId,
         content: Content,
         lifetime_ms: Option<u64>,
-        reply: oneshot::Sender<Result<(), RunnerError>>,
+        reply: oneshot::Sender<Result<Option<MessageId>, RunnerError>>,
     },
-    /// Upload `file` as a custom emoji called `name` and add it to `channel`'s shared
+    /// Upload `file` as a custom emoji called `name` and add it to `space`'s shared
     /// emoji set (DEFERRED.md #90): validate, serve the image from our blob store,
     /// then send the [`Content::Emoji`] add.
     AddCustomEmoji {
-        channel: ChannelId,
+        space: SpaceId,
         name: String,
         file: RawFile,
         reply: oneshot::Sender<Result<(), RunnerError>>,
     },
-    /// Our composer on `channel` holds a draft: broadcast a typing beat unless one
+    /// Our composer on `space` holds a draft: broadcast a typing beat unless one
     /// went out within [`TYPING_BEAT_INTERVAL_MS`] (and we have not sent a message
     /// since). Fire-and-forget.
     Typing {
+        space: SpaceId,
         channel: ChannelId,
     },
     /// Send a file attachment: serve the bytes as a blob, then broadcast a post
     /// attaching only its [`FileRef`](harmony_core_types::FileRef) metadata.
     SendFile {
+        space: SpaceId,
         channel: ChannelId,
         file: RawFile,
         lifetime_ms: Option<u64>,
@@ -756,7 +769,7 @@ pub(crate) enum Command {
     /// Fetch (on click) the bytes of the file attached to `message` — used when the
     /// auto-fetch on receipt could not resolve a provider (sender was offline).
     FetchFile {
-        channel: ChannelId,
+        space: SpaceId,
         message: MessageId,
         reply: oneshot::Sender<Result<(), RunnerError>>,
     },
@@ -773,54 +786,55 @@ pub(crate) enum Command {
         reply: oneshot::Sender<bool>,
     },
     AddMember {
-        channel: ChannelId,
+        space: SpaceId,
         key_package: Vec<u8>,
         reply: oneshot::Sender<Result<(), RunnerError>>,
     },
     RemoveMember {
-        channel: ChannelId,
+        space: SpaceId,
         identity: IdentityId,
         reply: oneshot::Sender<Result<(), RunnerError>>,
     },
     SelfUpdate {
-        channel: ChannelId,
+        space: SpaceId,
         reply: oneshot::Sender<Result<(), RunnerError>>,
     },
-    /// Start a media call on `channel`: mark it media-active, register the default
+    /// Start a media call on `space`: mark it media-active, register the default
     /// shared track layout, force the post-restart epoch advance if needed, and dial
     /// + attest a media connection to every current other member.
     StartCall {
-        channel: ChannelId,
+        space: SpaceId,
         reply: oneshot::Sender<Result<(), RunnerError>>,
     },
-    /// End the media call on `channel`: drop its tracks and tear down every media
+    /// End the media call on `space`: drop its tracks and tear down every media
     /// connection. Idempotent.
     EndCall {
-        channel: ChannelId,
+        space: SpaceId,
         reply: oneshot::Sender<Result<(), RunnerError>>,
     },
-    /// Send one encoded media frame on `track` of `channel` (SFrame-protected by the
+    /// Send one encoded media frame on `track` of `space` (SFrame-protected by the
     /// engine, fanned out over the attested media connections). Gated by the active
     /// nonce-safety re-key after a restart ([`RunnerError::MediaRekeying`]).
     SendMedia {
-        channel: ChannelId,
+        space: SpaceId,
         track: TrackId,
         payload: Vec<u8>,
         keyframe: bool,
         reply: oneshot::Sender<Result<(), RunnerError>>,
     },
-    /// Begin sharing this peer's screen on `channel`'s call: pull frames from the injected
+    /// Begin sharing this peer's screen on `space`'s call: pull frames from the injected
     /// [`ScreenBackend`], all-intra H.264 + fMP4 each, and ship them on
-    /// [`CALL_SCREEN_TRACK`]. Requires an active call on `channel` and a screen backend;
+    /// [`CALL_SCREEN_TRACK`]. Requires an active call on `space` and a screen backend;
     /// otherwise a no-op warn. Idempotent (re-starting replaces the prior capture).
     StartScreenShare {
-        channel: ChannelId,
+        space: SpaceId,
+        source: ShareSourceId,
         reply: oneshot::Sender<Result<(), RunnerError>>,
     },
-    /// Stop sharing this peer's screen on `channel`: drop the capture + encoder (the macOS
+    /// Stop sharing this peer's screen on `space`: drop the capture + encoder (the macOS
     /// stream stops on drop). Idempotent.
     StopScreenShare {
-        channel: ChannelId,
+        space: SpaceId,
         reply: oneshot::Sender<()>,
     },
     /// Start the local audio self-monitor ("hear myself"): mic -> encode -> decode ->
@@ -832,37 +846,37 @@ pub(crate) enum Command {
     StopSelfTest {
         reply: oneshot::Sender<()>,
     },
-    /// Read a snapshot of `channel`'s per-call observability counters, or `None` if
+    /// Read a snapshot of `space`'s per-call observability counters, or `None` if
     /// no call is active there.
     CallStats {
-        channel: ChannelId,
+        space: SpaceId,
         reply: oneshot::Sender<Option<CallStats>>,
     },
     History {
-        channel: ChannelId,
+        space: SpaceId,
         reply: oneshot::Sender<Result<Vec<Message>, RunnerError>>,
     },
     Epoch {
-        channel: ChannelId,
+        space: SpaceId,
         reply: oneshot::Sender<Option<u64>>,
     },
-    /// Read the channels we are an active member of (to repopulate the UI rail on
+    /// Read the spaces we are an active member of (to repopulate the UI rail on
     /// restart). A pure engine read; produces no effects.
-    Channels {
-        reply: oneshot::Sender<Vec<ChannelId>>,
+    Spaces {
+        reply: oneshot::Sender<Vec<SpaceId>>,
     },
-    /// Read the current MLS roster of `channel` (every active member's identity,
+    /// Read the current MLS roster of `space` (every active member's identity,
     /// or empty if we are not a member). Drives the members sidebar. A pure engine
     /// read; produces no effects.
     Members {
-        channel: ChannelId,
+        space: SpaceId,
         reply: oneshot::Sender<Vec<IdentityId>>,
     },
-    /// Read a snapshot of `channel`'s per-member presence (`(identity, online)` for
+    /// Read a snapshot of `space`'s per-member presence (`(identity, online)` for
     /// every member we have heard a beat from). Seeds the members-sidebar dots on
-    /// channel select; live changes arrive via [`EngineEvent::PresenceChanged`].
+    /// space select; live changes arrive via [`EngineEvent::PresenceChanged`].
     Presence {
-        channel: ChannelId,
+        space: SpaceId,
         reply: oneshot::Sender<Vec<(IdentityId, bool)>>,
     },
     /// Update the store-and-forward TTL backstop (ms) at runtime, plumbing to the
@@ -874,10 +888,17 @@ pub(crate) enum Command {
     /// Set the local PLAYBACK gain for one sender's voice (`0.0` = locally mute,
     /// `1.0` = unchanged, `~2.0` = boost). A purely local listening preference applied
     /// at the mix; it never touches capture, the wire, or any peer. Global across
-    /// channels (keyed by identity). Produces no effects.
+    /// spaces (keyed by identity). Produces no effects.
     SetVolume {
         identity: IdentityId,
         gain: f32,
+        reply: oneshot::Sender<()>,
+    },
+    /// Set the voice-processing stages (echo cancellation, noise suppression, auto gain)
+    /// applied to our CAPTURED audio. Takes effect at once on every live call and the
+    /// self-test, and on every later call. Local only; produces no effects.
+    SetVoiceProcessing {
+        settings: VoiceProcessing,
         reply: oneshot::Sender<()>,
     },
     /// Set the screen-share quality (capture resolution + frame rate) applied to the NEXT
@@ -889,7 +910,7 @@ pub(crate) enum Command {
     /// Set (and broadcast) our own MANUAL presence status: the chosen
     /// [`PresenceState`] (Active/Away/Dnd) + an optional custom message. The runner
     /// stores it (so the periodic sweep re-advertises it) and broadcasts a
-    /// [`harmony_core_types::MemberState`] to every active channel. A custom over the
+    /// [`harmony_core_types::MemberState`] to every active space. A custom over the
     /// cap is rejected ([`RunnerError::Engine`]) and nothing is stored/sent.
     SetStatus {
         state: PresenceState,
@@ -897,7 +918,7 @@ pub(crate) enum Command {
         reply: oneshot::Sender<Result<(), RunnerError>>,
     },
     /// Set our own display profile (bumps version, persists, announces to all
-    /// joined channels, re-publishes the record to the profile responder). When
+    /// joined spaces, re-publishes the record to the profile responder). When
     /// `avatar_image` is `Some`, the runner normalizes + serves it as a blob and
     /// attaches the resulting [`AvatarRef`]. Produces effects.
     SetProfile {
@@ -908,7 +929,7 @@ pub(crate) enum Command {
         reply: oneshot::Sender<Result<(), RunnerError>>,
     },
     /// Pull `identity`'s latest profile record directly from `peer` (out of band
-    /// from any channel), then fetch its avatar bytes if needed.
+    /// from any space), then fetch its avatar bytes if needed.
     RefreshProfile {
         identity: IdentityId,
         peer: PeerAddr,
@@ -948,7 +969,7 @@ pub(crate) enum Command {
         reply: oneshot::Sender<Vec<ProfileView>>,
     },
     /// Open a peer's profile: return its CACHED [`ProfileView`] immediately AND, if
-    /// a provider peer is resolvable from shared-channel membership, fire exactly
+    /// a provider peer is resolvable from shared-space membership, fire exactly
     /// one out-of-band refresh (record pull + avatar fetch). No resolvable peer ⇒
     /// return the cached view and perform NO network fetch.
     OpenPeerProfile {
@@ -958,14 +979,14 @@ pub(crate) enum Command {
     /// Re-broadcast a previously-failed message's RETAINED frame (same bytes, so no
     /// new MLS generation and no duplicate id), and re-run send confirmation.
     Resend {
-        channel: ChannelId,
+        space: SpaceId,
         message: MessageId,
         reply: oneshot::Sender<Result<(), RunnerError>>,
     },
     /// Discard a locally-held (failed) message: drop its retained frame and remove
     /// it from the durable log (emits [`EngineEvent::MessageDeleted`]).
     Delete {
-        channel: ChannelId,
+        space: SpaceId,
         message: MessageId,
         reply: oneshot::Sender<Result<(), RunnerError>>,
     },
@@ -988,21 +1009,21 @@ pub(crate) enum Command {
 }
 
 /// Work the loop schedules for itself once an external precondition (e.g.
-/// connectivity) is met. Kept on a SEPARATE channel from [`Command`] so that the
-/// loop's own internal sender does not keep the external command channel alive:
-/// when every [`RunnerHandle`] drops, the command channel closes and the loop
+/// connectivity) is met. Kept on a SEPARATE space from [`Command`] so that the
+/// loop's own internal sender does not keep the external command space alive:
+/// when every [`RunnerHandle`] drops, the command space closes and the loop
 /// exits.
 pub(crate) enum Internal {
-    /// Connectivity for `channel` is up; issue a catch-up request now.
-    CatchUp(ChannelId),
+    /// Connectivity for `space` is up; issue a catch-up request now.
+    CatchUp(SpaceId),
     /// The overlay a Welcome just subscribed has connected (or the wait timed
     /// out): release the held join step (#105).
-    OverlayReady(ChannelId),
+    OverlayReady(SpaceId),
     /// The outcome of confirming a `send_text`: whether its frame reached a live
     /// overlay within the grace window. Reported from a detached waiter so the
     /// `select!` loop can emit the matching UI event and manage the retained frame.
     SendOutcome {
-        channel: ChannelId,
+        space: SpaceId,
         message: MessageId,
         ok: bool,
         reason: Option<String>,
@@ -1035,10 +1056,10 @@ pub(crate) enum Internal {
         identity: IdentityId,
         reason: String,
     },
-    /// `channel`'s overlay just gained connectivity (we have a gossip neighbour).
+    /// `space`'s overlay just gained connectivity (we have a gossip neighbour).
     /// Reported by the connection watcher so the loop can announce our presence
     /// immediately on (re)connect, instead of waiting for the periodic sweep.
-    ConnectivityUp(ChannelId),
+    ConnectivityUp(SpaceId),
 }
 
 /// A cheap, cloneable async handle to a running [`Runner`]. The GUI drives the
@@ -1084,55 +1105,56 @@ impl RunnerHandle {
             .take()
     }
 
-    /// Found a brand-new channel (we are its sole member) and subscribe its
+    /// Found a brand-new space (we are its sole member) and subscribe its
     /// overlay so others can reach us.
-    pub async fn create_channel(&self, channel: ChannelId) -> Result<(), RunnerError> {
-        self.request(|reply| Command::CreateChannel { channel, reply })
+    pub async fn create_space(&self, space: SpaceId) -> Result<(), RunnerError> {
+        self.request(|reply| Command::CreateSpace { space, reply })
             .await?
     }
 
-    /// Join `channel`, bootstrapping the overlay to `bootstrap`. If we are
+    /// Join `space`, bootstrapping the overlay to `bootstrap`. If we are
     /// already a member (e.g. a restart revived us from the persisted store) this
     /// just reconnects and schedules catch-up; otherwise it publishes a
     /// KeyPackage to the first bootstrap peer and the Welcome it sends back
     /// completes the join.
-    pub async fn join_channel(
+    pub async fn join_space(
         &self,
-        channel: ChannelId,
+        space: SpaceId,
         bootstrap: Vec<PeerAddr>,
     ) -> Result<(), RunnerError> {
-        self.request(|reply| Command::JoinChannel {
-            channel,
+        self.request(|reply| Command::JoinSpace {
+            space,
             bootstrap,
             reply,
         })
         .await?
     }
 
-    /// Leave `channel`: unsubscribe its overlay, drop the runner's per-channel
+    /// Leave `space`: unsubscribe its overlay, drop the runner's per-space
     /// routing state, and have the engine purge all local state (membership,
     /// history, relay buffers/marks, learned peers) — emitting
-    /// [`EngineEvent::ChannelLeft`]. A LOCAL leave: other members are not notified
+    /// [`EngineEvent::SpaceLeft`]. A LOCAL leave: other members are not notified
     /// (no MLS removal), so they still see this peer as a member until they too
     /// leave. Idempotent.
-    pub async fn leave_channel(&self, channel: ChannelId) -> Result<(), RunnerError> {
-        self.request(|reply| Command::LeaveChannel { channel, reply })
+    pub async fn leave_space(&self, space: SpaceId) -> Result<(), RunnerError> {
+        self.request(|reply| Command::LeaveSpace { space, reply })
             .await?
     }
 
-    /// Send one logged op to `channel` (see [`Engine::send_op`]): a post, reaction,
+    /// Send one logged op to `space` (see [`Engine::send_op`]): a post, reaction,
     /// edit, delete, custom-emoji change, … `lifetime_ms` is the author-chosen
     /// auto-deletion window (`None` = keep forever; an edit or delete inherits its
     /// target's). The engine's typed error comes back unchanged (an invalid op, an
     /// edit of someone else's message, an oversize post, …), and nothing was sent.
+    /// On success it returns the op's id (a new channel's id derives from it).
     pub async fn send_op(
         &self,
-        channel: ChannelId,
+        space: SpaceId,
         content: Content,
         lifetime_ms: Option<u64>,
-    ) -> Result<(), RunnerError> {
+    ) -> Result<Option<MessageId>, RunnerError> {
         self.request(|reply| Command::SendOp {
-            channel,
+            space,
             content,
             lifetime_ms,
             reply,
@@ -1142,18 +1164,18 @@ impl RunnerHandle {
 
     /// Upload `file` (PNG/GIF/WebP/JPEG, at most
     /// [`MAX_CUSTOM_EMOJI_BYTES`](harmony_core_types::MAX_CUSTOM_EMOJI_BYTES)) as the
-    /// custom emoji `:name:` in `channel`'s shared set (DEFERRED.md #90). The image is
+    /// custom emoji `:name:` in `space`'s shared set (DEFERRED.md #90). The image is
     /// served from our blob store and fetched on demand by the other members; only its
     /// [`FileRef`](harmony_core_types::FileRef) travels. An invalid name or image is a typed error and sends nothing.
     /// (Removing one is a plain [`Self::send_op`] of a [`Content::Emoji`] remove.)
     pub async fn add_custom_emoji(
         &self,
-        channel: ChannelId,
+        space: SpaceId,
         name: String,
         file: RawFile,
     ) -> Result<(), RunnerError> {
         self.request(|reply| Command::AddCustomEmoji {
-            channel,
+            space,
             name,
             file,
             reply,
@@ -1161,12 +1183,12 @@ impl RunnerHandle {
         .await?
     }
 
-    /// Tell the runner our composer on `channel` holds a draft. Call it on every
+    /// Tell the runner our composer in `channel` of `space` holds a draft. Call it on every
     /// keystroke: the runner throttles the actual beats (at most one per
-    /// [`TYPING_BEAT_INTERVAL_MS`] per channel). Fire-and-forget: a stopped runner is
+    /// [`TYPING_BEAT_INTERVAL_MS`] per space). Fire-and-forget: a stopped runner is
     /// ignored.
-    pub fn typing(&self, channel: ChannelId) {
-        let _ = self.commands.try_send(Command::Typing { channel });
+    pub fn typing(&self, space: SpaceId, channel: ChannelId) {
+        let _ = self.commands.try_send(Command::Typing { space, channel });
     }
 
     /// Send a file attachment with an auto-deletion window: the runner serves the
@@ -1174,11 +1196,13 @@ impl RunnerHandle {
     /// error if the file is invalid (e.g. over the size cap).
     pub async fn send_file(
         &self,
+        space: SpaceId,
         channel: ChannelId,
         file: RawFile,
         lifetime_ms: Option<u64>,
     ) -> Result<(), RunnerError> {
         self.request(|reply| Command::SendFile {
+            space,
             channel,
             file,
             lifetime_ms,
@@ -1188,16 +1212,12 @@ impl RunnerHandle {
     }
 
     /// Fetch (on click) the bytes of the file attached to `message` — for when the
-    /// sender was offline at receipt time. Resolves a provider from shared-channel
+    /// sender was offline at receipt time. Resolves a provider from shared-space
     /// membership; a no-op if none is reachable. Bytes arriving emit
     /// `EngineEvent::FileAvailable`.
-    pub async fn fetch_file(
-        &self,
-        channel: ChannelId,
-        message: MessageId,
-    ) -> Result<(), RunnerError> {
+    pub async fn fetch_file(&self, space: SpaceId, message: MessageId) -> Result<(), RunnerError> {
         self.request(|reply| Command::FetchFile {
-            channel,
+            space,
             message,
             reply,
         })
@@ -1241,11 +1261,11 @@ impl RunnerHandle {
     /// inviter normally does this automatically on receiving a KeyPackage).
     pub async fn add_member(
         &self,
-        channel: ChannelId,
+        space: SpaceId,
         key_package: Vec<u8>,
     ) -> Result<(), RunnerError> {
         self.request(|reply| Command::AddMember {
-            channel,
+            space,
             key_package,
             reply,
         })
@@ -1255,41 +1275,41 @@ impl RunnerHandle {
     /// Remove a member by identity.
     pub async fn remove_member(
         &self,
-        channel: ChannelId,
+        space: SpaceId,
         identity: IdentityId,
     ) -> Result<(), RunnerError> {
         self.request(|reply| Command::RemoveMember {
-            channel,
+            space,
             identity,
             reply,
         })
         .await?
     }
 
-    /// Rotate our own leaf key in `channel` (a commit, like membership changes).
-    pub async fn self_update(&self, channel: ChannelId) -> Result<(), RunnerError> {
-        self.request(|reply| Command::SelfUpdate { channel, reply })
+    /// Rotate our own leaf key in `space` (a commit, like membership changes).
+    pub async fn self_update(&self, space: SpaceId) -> Result<(), RunnerError> {
+        self.request(|reply| Command::SelfUpdate { space, reply })
             .await?
     }
 
-    /// Start a media call on `channel`: the runner marks it media-active, registers the
+    /// Start a media call on `space`: the runner marks it media-active, registers the
     /// default shared track layout (voice + screen), forces the post-restart epoch
     /// advance if needed, and dials + attests a media connection to every current other
     /// member. Frames sent via [`Self::send_media`] then fan out over those
     /// connections. [`RunnerError::Engine`] (`NotJoined`) if we are not an active member.
-    pub async fn start_call(&self, channel: ChannelId) -> Result<(), RunnerError> {
-        self.request(|reply| Command::StartCall { channel, reply })
+    pub async fn start_call(&self, space: SpaceId) -> Result<(), RunnerError> {
+        self.request(|reply| Command::StartCall { space, reply })
             .await?
     }
 
-    /// End the media call on `channel`: drop its local tracks and tear down every media
+    /// End the media call on `space`: drop its local tracks and tear down every media
     /// connection. Idempotent (a no-op if no call is active).
-    pub async fn end_call(&self, channel: ChannelId) -> Result<(), RunnerError> {
-        self.request(|reply| Command::EndCall { channel, reply })
+    pub async fn end_call(&self, space: SpaceId) -> Result<(), RunnerError> {
+        self.request(|reply| Command::EndCall { space, reply })
             .await?
     }
 
-    /// Send one encoded media frame on `track` of `channel`. `keyframe` marks an
+    /// Send one encoded media frame on `track` of `space`. `keyframe` marks an
     /// independently-decodable frame. Fire-and-forget at the transport (real-time): a
     /// recipient without an attested connection yet simply misses the frame.
     /// [`RunnerError::MediaRekeying`] is a SOFT refusal during the post-restart epoch
@@ -1297,13 +1317,13 @@ impl RunnerHandle {
     /// and `1` (screen).
     pub async fn send_media(
         &self,
-        channel: ChannelId,
+        space: SpaceId,
         track: TrackId,
         payload: Vec<u8>,
         keyframe: bool,
     ) -> Result<(), RunnerError> {
         self.request(|reply| Command::SendMedia {
-            channel,
+            space,
             track,
             payload,
             keyframe,
@@ -1312,19 +1332,32 @@ impl RunnerHandle {
         .await?
     }
 
-    /// Start sharing this peer's screen on `channel` (milestone screen-share). The call
-    /// must already be active on `channel` and a [`ScreenBackend`] must have been injected
+    /// Start sharing this peer's screen on `space` (milestone screen-share). The call
+    /// must already be active on `space` and a [`ScreenBackend`] must have been injected
     /// at [`Runner::spawn_with_screen`]; otherwise this returns an error / is a no-op warn.
     /// Frames are captured at [`SCREEN_SHARE_FPS`], all-intra H.264 + fMP4 encoded, and
     /// shipped on [`CALL_SCREEN_TRACK`]. Idempotent — re-starting replaces the capture.
-    pub async fn start_screen_share(&self, channel: ChannelId) -> Result<(), RunnerError> {
-        self.request(|reply| Command::StartScreenShare { channel, reply })
-            .await?
+    ///
+    /// `source` is what to capture: a display or one window, as listed by
+    /// `harmony_screen::list_sources` (the app's share picker). If that window is closed
+    /// mid-share the runner ends the share itself and emits
+    /// [`EngineEvent::ScreenShareEnded`].
+    pub async fn start_screen_share(
+        &self,
+        space: SpaceId,
+        source: ShareSourceId,
+    ) -> Result<(), RunnerError> {
+        self.request(|reply| Command::StartScreenShare {
+            space,
+            source,
+            reply,
+        })
+        .await?
     }
 
-    /// Stop sharing this peer's screen on `channel`. Idempotent (a no-op if not sharing).
-    pub async fn stop_screen_share(&self, channel: ChannelId) -> Result<(), RunnerError> {
-        self.request(|reply| Command::StopScreenShare { channel, reply })
+    /// Stop sharing this peer's screen on `space`. Idempotent (a no-op if not sharing).
+    pub async fn stop_screen_share(&self, space: SpaceId) -> Result<(), RunnerError> {
+        self.request(|reply| Command::StopScreenShare { space, reply })
             .await
     }
 
@@ -1344,48 +1377,44 @@ impl RunnerHandle {
         self.request(|reply| Command::StopSelfTest { reply }).await
     }
 
-    /// A snapshot of `channel`'s per-call observability counters (frames/bytes sent &
+    /// A snapshot of `space`'s per-call observability counters (frames/bytes sent &
     /// received, decode errors), or `None` if no call is active there.
-    pub async fn call_stats(&self, channel: ChannelId) -> Result<Option<CallStats>, RunnerError> {
-        self.request(|reply| Command::CallStats { channel, reply })
+    pub async fn call_stats(&self, space: SpaceId) -> Result<Option<CallStats>, RunnerError> {
+        self.request(|reply| Command::CallStats { space, reply })
             .await
     }
 
-    /// The decrypted, totally-ordered message history for `channel`.
-    pub async fn history(&self, channel: ChannelId) -> Result<Vec<Message>, RunnerError> {
-        self.request(|reply| Command::History { channel, reply })
+    /// The decrypted, totally-ordered message history for `space`.
+    pub async fn history(&self, space: SpaceId) -> Result<Vec<Message>, RunnerError> {
+        self.request(|reply| Command::History { space, reply })
             .await?
     }
 
-    /// The current MLS epoch for `channel`, or `None` if not an active member.
-    pub async fn epoch(&self, channel: ChannelId) -> Result<Option<u64>, RunnerError> {
-        self.request(|reply| Command::Epoch { channel, reply })
-            .await
+    /// The current MLS epoch for `space`, or `None` if not an active member.
+    pub async fn epoch(&self, space: SpaceId) -> Result<Option<u64>, RunnerError> {
+        self.request(|reply| Command::Epoch { space, reply }).await
     }
 
-    /// The channels we are an active member of — for repopulating the UI rail on
+    /// The spaces we are an active member of — for repopulating the UI rail on
     /// restart (a restarted peer is revived from its persisted store, so it is
     /// already a member without re-joining).
-    pub async fn channels(&self) -> Result<Vec<ChannelId>, RunnerError> {
-        self.request(|reply| Command::Channels { reply }).await
+    pub async fn spaces(&self) -> Result<Vec<SpaceId>, RunnerError> {
+        self.request(|reply| Command::Spaces { reply }).await
     }
 
-    /// The current MLS roster of `channel`: every active member's [`IdentityId`]
+    /// The current MLS roster of `space`: every active member's [`IdentityId`]
     /// (including our own), or an empty vec if we are not a member. Drives the
     /// members sidebar; pair each id with the cached profile for its display look.
-    pub async fn members(&self, channel: ChannelId) -> Result<Vec<IdentityId>, RunnerError> {
-        self.request(|reply| Command::Members { channel, reply })
+    pub async fn members(&self, space: SpaceId) -> Result<Vec<IdentityId>, RunnerError> {
+        self.request(|reply| Command::Members { space, reply })
             .await
     }
 
-    /// A snapshot of `channel`'s per-member presence (`(identity, online)`). Seeds
+    /// A snapshot of `space`'s per-member presence (`(identity, online)`). Seeds
     /// the members-sidebar dots on select; live changes arrive as
     /// [`EngineEvent::PresenceChanged`] on the event stream.
-    pub async fn presence(
-        &self,
-        channel: ChannelId,
-    ) -> Result<Vec<(IdentityId, bool)>, RunnerError> {
-        self.request(|reply| Command::Presence { channel, reply })
+    pub async fn presence(&self, space: SpaceId) -> Result<Vec<(IdentityId, bool)>, RunnerError> {
+        self.request(|reply| Command::Presence { space, reply })
             .await
     }
 
@@ -1404,11 +1433,21 @@ impl RunnerHandle {
             .await
     }
 
+    /// Set the voice-processing stages for our microphone (DEFERRED.md #69): echo
+    /// cancellation, noise suppression and automatic gain, all on by default. Applies at
+    /// once to every live call and the self-test (the echo canceller then re-converges in
+    /// about a second) and to every later call. A LOCAL capture-side preference: it changes
+    /// only the audio we send, never the wire format.
+    pub async fn set_voice_processing(&self, settings: VoiceProcessing) -> Result<(), RunnerError> {
+        self.request(|reply| Command::SetVoiceProcessing { settings, reply })
+            .await
+    }
+
     /// Set the local PLAYBACK volume (mixer gain) for `identity`'s voice: `0.0` locally
     /// mutes that person, `1.0` leaves them unchanged, `~2.0` boosts. A LOCAL listening
     /// preference applied when this peer mixes the call audio — it scales only how loud
     /// `identity` sounds to US, never their capture, the wire, or anyone else's mix.
-    /// Global across channels (keyed by identity); absent/default is unity. Negative
+    /// Global across spaces (keyed by identity); absent/default is unity. Negative
     /// values are clamped to `0.0`.
     pub async fn set_volume(&self, identity: IdentityId, gain: f32) -> Result<(), RunnerError> {
         self.request(|reply| Command::SetVolume {
@@ -1424,7 +1463,7 @@ impl RunnerHandle {
     /// automatic online/offline dot — peers colour our dot by `state` and show
     /// `custom` while we are online. The runner stores it (so a (re)connect and the
     /// periodic sweep re-advertise it for late joiners) and broadcasts it to every
-    /// active channel now. A `custom` over the cap returns
+    /// active space now. A `custom` over the cap returns
     /// [`RunnerError::Engine`] and changes nothing. DISTINCT from
     /// [`Self::set_profile`]'s bio.
     pub async fn set_status(
@@ -1441,7 +1480,7 @@ impl RunnerHandle {
     }
 
     /// Set (and broadcast) our own display profile: persists it locally, bumping
-    /// our profile version, and announces it to every joined channel so peers
+    /// our profile version, and announces it to every joined space so peers
     /// learn our name/colour/status.
     pub async fn set_profile(
         &self,
@@ -1481,7 +1520,7 @@ impl RunnerHandle {
     }
 
     /// Pull `peer`'s latest profile record (for `identity`) directly, out of band
-    /// from any channel, and fetch its avatar bytes if we do not already hold them.
+    /// from any space, and fetch its avatar bytes if we do not already hold them.
     /// Resolves once the pull is issued; the resulting profile/avatar updates arrive
     /// as [`EngineEvent`]s on the event stream.
     pub async fn refresh_profile(
@@ -1567,7 +1606,7 @@ impl RunnerHandle {
     }
 
     /// Open a peer's profile card: returns the CACHED [`ProfileView`] for instant
-    /// render AND, when a provider peer is resolvable from shared-channel
+    /// render AND, when a provider peer is resolvable from shared-space
     /// membership, fires exactly one out-of-band refresh (the fresh record/avatar
     /// then arrive as [`EngineEvent`]s). When no peer is resolvable (offline /
     /// unknown), returns the cached view and performs NO network fetch.
@@ -1581,9 +1620,9 @@ impl RunnerHandle {
 
     /// Re-attempt a failed send: re-broadcast its retained frame and re-confirm. A
     /// no-op if nothing is retained for `message` (already sent, or unknown).
-    pub async fn resend(&self, channel: ChannelId, message: MessageId) -> Result<(), RunnerError> {
+    pub async fn resend(&self, space: SpaceId, message: MessageId) -> Result<(), RunnerError> {
         self.request(|reply| Command::Resend {
-            channel,
+            space,
             message,
             reply,
         })
@@ -1592,7 +1631,7 @@ impl RunnerHandle {
 
     /// Certify `device_key` as another device of our account (the existing
     /// device's half of linking) and announce the updated record on every
-    /// channel. Returns what the new device needs to finish its keystore.
+    /// space. Returns what the new device needs to finish its keystore.
     /// Requires this device to hold the root.
     pub async fn certify_device(
         &self,
@@ -1623,11 +1662,11 @@ impl RunnerHandle {
     /// it from the durable log. Emits [`EngineEvent::MessageDeleted`].
     pub async fn delete_message(
         &self,
-        channel: ChannelId,
+        space: SpaceId,
         message: MessageId,
     ) -> Result<(), RunnerError> {
         self.request(|reply| Command::Delete {
-            channel,
+            space,
             message,
             reply,
         })
@@ -1641,7 +1680,7 @@ impl RunnerHandle {
     }
 
     /// Send a result-bearing command and await its oneshot reply, mapping closed
-    /// channels onto typed errors.
+    /// spaces onto typed errors.
     async fn request<T>(
         &self,
         make: impl FnOnce(oneshot::Sender<T>) -> Command,
@@ -1716,7 +1755,7 @@ impl Runner {
         let (internal_tx, internal_rx) = mpsc::channel(config.command_buffer);
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let (media_tx, media_rx) = crate::media_stream::media_stream();
-        // Per-share encode-worker → loop segment channel (milestone screen-hwencode). Workers
+        // Per-share encode-worker → loop segment space (milestone screen-hwencode). Workers
         // clone `screen_tx`; the single `screen_rx` is drained in `run_loop`.
         let (screen_tx, screen_rx) = mpsc::channel(crate::loop_state::SCREEN_SEGMENT_BUFFER);
 
@@ -1751,13 +1790,14 @@ impl Runner {
                 last_typing_ms: HashMap::new(),
             },
             call: crate::loop_state::call::CallState {
-                media_channels: HashSet::new(),
+                media_spaces: HashSet::new(),
                 media_peers: HashMap::new(),
                 media_rekey_pending: HashMap::new(),
                 media_reserved: BTreeMap::new(),
                 media_backend,
                 media_io: BTreeMap::new(),
                 volumes: BTreeMap::new(),
+                voice_processing: VoiceProcessing::default(),
                 speaking: BTreeMap::new(),
                 self_vad: BTreeMap::new(),
                 self_test: None,
@@ -1897,23 +1937,23 @@ mod tests {
     }
 
     /// Acceptance #2 (pure core): a provider resolves to exactly one peer when the
-    /// target shares a channel that has a learned peer, and to `None` otherwise — so
+    /// target shares a space that has a learned peer, and to `None` otherwise — so
     /// `OpenPeerProfile` fires at most one refresh and never spams a fetch when no
     /// provider is known.
     #[test]
     fn first_learned_peer_resolves_one_or_none() {
-        let ch = |s: &str| ChannelId(s.to_string());
-        let mut peers: HashMap<ChannelId, Vec<PeerAddr>> = HashMap::new();
+        let ch = |s: &str| SpaceId(s.to_string());
+        let mut peers: HashMap<SpaceId, Vec<PeerAddr>> = HashMap::new();
         peers.insert(ch("general"), vec![addr(1), addr(2)]);
         peers.insert(ch("random"), vec![addr(3)]);
 
-        // A member channel with peers -> the FIRST of its peers, exactly one.
+        // A member space with peers -> the FIRST of its peers, exactly one.
         assert_eq!(first_learned_peer(&[ch("general")], &peers), Some(addr(1)));
-        // No member channels -> no provider (no network fetch).
+        // No member spaces -> no provider (no network fetch).
         assert_eq!(first_learned_peer(&[], &peers), None);
-        // A member channel we have no learned peers for -> no provider.
+        // A member space we have no learned peers for -> no provider.
         assert_eq!(first_learned_peer(&[ch("empty")], &peers), None);
-        // Falls through to the first member channel that HAS a peer.
+        // Falls through to the first member space that HAS a peer.
         assert_eq!(
             first_learned_peer(&[ch("empty"), ch("random")], &peers),
             Some(addr(3))

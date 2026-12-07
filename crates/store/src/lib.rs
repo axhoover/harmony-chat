@@ -11,7 +11,7 @@
 //!    (the edits, deletes and reactions of a message), by expiry, and the
 //!    referenced blobs (for blob GC).
 //!
-//! 2. **MLS group state** — each channel's OpenMLS storage entries, one row per
+//! 2. **MLS group state** — each space's OpenMLS storage entries, one row per
 //!    opaque `(key, value)` pair, so a ratchet step rewrites only the entry it
 //!    changed. This crate treats them as bytes and **does not depend on
 //!    `openmls`**; `harmony-crypto` owns what is inside.
@@ -37,63 +37,63 @@ pub use traits::*;
 // redb 4.x has no tuple-key impls, so the message-log key is a hand-built,
 // order-preserving byte string:
 //
-//     [channel_len: u32 BE][channel utf8][logical: u64 BE][message_id: 32 bytes]
+//     [channel_len: u32 BE][space utf8][logical: u64 BE][message_id: 32 bytes]
 //
 // Big-endian numerics make lexicographic byte order match numeric order. The
-// 4-byte channel length prefix makes each channel's keys a contiguous range, so
-// `history` is a single prefix range scan — correct even if a channel name
+// 4-byte space length prefix makes each space's keys a contiguous range, so
+// `history` is a single prefix range scan — correct even if a space name
 // happens to contain arbitrary bytes. Both store impls share this key.
 
-pub(crate) fn message_key(channel: &str, logical: u64, id: &[u8; 32]) -> Vec<u8> {
-    let mut key = channel_prefix(channel, 8 + 32);
+pub(crate) fn message_key(space: &str, logical: u64, id: &[u8; 32]) -> Vec<u8> {
+    let mut key = space_prefix(space, 8 + 32);
     key.extend_from_slice(&logical.to_be_bytes());
     key.extend_from_slice(id);
     key
 }
 
-/// `[channel_len: u32 BE][channel utf8]`, with room for `extra` more bytes: the
-/// shared prefix of every per-channel key, so each channel's keys form one
-/// contiguous range whatever bytes the channel name holds.
-pub(crate) fn channel_prefix(channel: &str, extra: usize) -> Vec<u8> {
-    let chan = channel.as_bytes();
+/// `[space_len: u32 BE][space utf8]`, with room for `extra` more bytes: the
+/// shared prefix of every per-space key, so each space's keys form one
+/// contiguous range whatever bytes the space name holds.
+pub(crate) fn space_prefix(space: &str, extra: usize) -> Vec<u8> {
+    let chan = space.as_bytes();
     let mut key = Vec::with_capacity(4 + chan.len() + extra);
     key.extend_from_slice(&(chan.len() as u32).to_be_bytes());
     key.extend_from_slice(chan);
     key
 }
 
-/// Key of the redb id index: `channel_prefix ‖ message_id`, valued by the message's
+/// Key of the redb id index: `space_prefix ‖ message_id`, valued by the message's
 /// logical clock, so a lookup by id rebuilds the [`message_key`] without a scan.
-pub(crate) fn id_index_key(channel: &str, id: &[u8; 32]) -> Vec<u8> {
-    let mut key = channel_prefix(channel, 32);
+pub(crate) fn id_index_key(space: &str, id: &[u8; 32]) -> Vec<u8> {
+    let mut key = space_prefix(space, 32);
     key.extend_from_slice(id);
     key
 }
 
-/// Key of the redb targets index: `channel_prefix ‖ target_id ‖ message_id`, one
+/// Key of the redb targets index: `space_prefix ‖ target_id ‖ message_id`, one
 /// entry per op that revises or reacts to `target_id` (see
 /// [`Content::target`](harmony_core_types::Content::target)). A prefix range scan
-/// over `channel_prefix ‖ target_id` lists the target's dependants.
-pub(crate) fn target_index_key(channel: &str, target: &[u8; 32], id: &[u8; 32]) -> Vec<u8> {
-    let mut key = channel_prefix(channel, 64);
+/// over `space_prefix ‖ target_id` lists the target's dependants.
+pub(crate) fn target_index_key(space: &str, target: &[u8; 32], id: &[u8; 32]) -> Vec<u8> {
+    let mut key = space_prefix(space, 64);
     key.extend_from_slice(target);
     key.extend_from_slice(id);
     key
 }
 
-/// Key of the redb blob-reference index: `channel_prefix ‖ blob_hash`, valued by
-/// how many stored messages of the channel reference that blob.
-pub(crate) fn blob_ref_key(channel: &str, hash: &[u8; 32]) -> Vec<u8> {
-    let mut key = channel_prefix(channel, 32);
+/// Key of the redb blob-reference index: `space_prefix ‖ blob_hash`, valued by
+/// how many stored messages of the space reference that blob.
+pub(crate) fn blob_ref_key(space: &str, hash: &[u8; 32]) -> Vec<u8> {
+    let mut key = space_prefix(space, 32);
     key.extend_from_slice(hash);
     key
 }
 
-/// Key of one OpenMLS storage entry of a channel's group state:
-/// `channel_prefix ‖ openmls_key`. A prefix range scan over [`channel_prefix`]
-/// lists the channel's whole state.
-pub(crate) fn group_entry_key(channel: &str, entry: &[u8]) -> Vec<u8> {
-    let mut key = channel_prefix(channel, entry.len());
+/// Key of one OpenMLS storage entry of a space's group state:
+/// `space_prefix ‖ openmls_key`. A prefix range scan over [`space_prefix`]
+/// lists the space's whole state.
+pub(crate) fn group_entry_key(space: &str, entry: &[u8]) -> Vec<u8> {
+    let mut key = space_prefix(space, entry.len());
     key.extend_from_slice(entry);
     key
 }
@@ -109,11 +109,11 @@ pub(crate) fn message_blob_hashes(message: &Message) -> std::collections::BTreeS
         .collect()
 }
 
-/// Inclusive `[lo, hi]` byte-key bounds covering exactly `channel`'s messages.
-pub(crate) fn channel_bounds(channel: &str) -> (Vec<u8>, Vec<u8>) {
+/// Inclusive `[lo, hi]` byte-key bounds covering exactly `space`'s messages.
+pub(crate) fn space_bounds(space: &str) -> (Vec<u8>, Vec<u8>) {
     (
-        message_key(channel, u64::MIN, &[0x00; 32]),
-        message_key(channel, u64::MAX, &[0xFF; 32]),
+        message_key(space, u64::MIN, &[0x00; 32]),
+        message_key(space, u64::MAX, &[0xFF; 32]),
     )
 }
 
@@ -141,15 +141,15 @@ pub(crate) fn expiry_index_key(expires_at_ms: u64, message_key: &[u8]) -> Vec<u8
 /// Composite key for the media send-counter reservation table:
 ///
 /// ```text
-/// [channel_len: u32 BE][channel utf8][epoch: u64 BE][kid: u64 BE]
+/// [channel_len: u32 BE][space utf8][epoch: u64 BE][kid: u64 BE]
 /// ```
 ///
-/// Same hand-built, channel-length-prefixed scheme as [`message_key`] (redb 4.x has
-/// no tuple-key impls). The length prefix keeps each channel's keys unambiguous even
-/// if a channel name contains arbitrary bytes; epoch+kid are big-endian only for a
+/// Same hand-built, space-length-prefixed scheme as [`message_key`] (redb 4.x has
+/// no tuple-key impls). The length prefix keeps each space's keys unambiguous even
+/// if a space name contains arbitrary bytes; epoch+kid are big-endian only for a
 /// stable, total byte order (no range scan relies on it). Shared by both store impls.
-pub(crate) fn media_counter_key(channel: &str, epoch: u64, kid: u64) -> Vec<u8> {
-    let chan = channel.as_bytes();
+pub(crate) fn media_counter_key(space: &str, epoch: u64, kid: u64) -> Vec<u8> {
+    let chan = space.as_bytes();
     let mut key = Vec::with_capacity(4 + chan.len() + 8 + 8);
     key.extend_from_slice(&(chan.len() as u32).to_be_bytes());
     key.extend_from_slice(chan);

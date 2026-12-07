@@ -1,4 +1,4 @@
-//! Persisting a [`ChannelGroup`] as per-entry changes.
+//! Persisting a [`SpaceGroup`] as per-entry changes.
 //!
 //! The pinned `openmls_rust_crypto` provider keeps all of a group's MLS state in
 //! an in-memory `MemoryStorage`, a map from OpenMLS storage key to value whose
@@ -10,7 +10,7 @@
 //! a save writes the [`StateDelta`] since the previous save.
 //!
 //! The delta is computed by comparing the map with a copy of what was last
-//! persisted ([`ChannelGroup::persisted`]): no I/O happens inside OpenMLS, this
+//! persisted ([`SpaceGroup::persisted`]): no I/O happens inside OpenMLS, this
 //! crate stays free of the database, and every change is caught whichever
 //! OpenMLS code path made it. The cost is that copy (the group's state is held
 //! twice in memory) and one comparison of the map per save, which is a byte
@@ -18,25 +18,25 @@
 
 use std::collections::HashMap;
 
-use harmony_core_types::ChannelId;
+use harmony_core_types::SpaceId;
 use openmls::prelude::{GroupId, MlsGroup, OpenMlsProvider};
 use openmls_rust_crypto::OpenMlsRustCrypto;
 
 use crate::error::CryptoError;
-use crate::group::ChannelGroup;
+use crate::group::SpaceGroup;
 
 /// A group's OpenMLS storage entries, `(key, value)`, in key order: the whole
 /// persisted state.
 pub type StateEntries = Vec<(Vec<u8>, Vec<u8>)>;
 
 /// The change to a group's OpenMLS storage since it was last persisted: what
-/// [`ChannelGroup::state_delta`] returns and the store applies, as opaque
+/// [`SpaceGroup::state_delta`] returns and the store applies, as opaque
 /// `(key, value)` byte pairs.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StateDelta {
     /// The delta is the WHOLE state: the stored entries must be dropped before
     /// `put` is applied. Set for the first save of a group, and after
-    /// [`ChannelGroup::forget_persisted`].
+    /// [`SpaceGroup::forget_persisted`].
     pub replace: bool,
     /// Entries added or changed, in key order.
     pub put: StateEntries,
@@ -51,7 +51,7 @@ impl StateDelta {
     }
 }
 
-impl ChannelGroup {
+impl SpaceGroup {
     /// The change to this group's state since it was last persisted (see
     /// [`Self::mark_persisted`]), or the whole state, with
     /// [`StateDelta::replace`] set, if that is unknown.
@@ -131,14 +131,14 @@ impl ChannelGroup {
         Ok(entries)
     }
 
-    /// Revive a [`ChannelGroup`] from its persisted entries (the full state, as
-    /// the store returns it). `channel` must be the channel the entries were
+    /// Revive a [`SpaceGroup`] from its persisted entries (the full state, as
+    /// the store returns it). `space` must be the space the entries were
     /// saved for. The entries count as persisted, so the next save writes only
     /// what changes after this.
     ///
     /// Returns [`CryptoError::NotAMember`] if the entries hold no loadable group
-    /// for `channel`.
-    pub fn load_state(channel: &ChannelId, entries: StateEntries) -> Result<Self, CryptoError> {
+    /// for `space`.
+    pub fn load_state(space: &SpaceId, entries: StateEntries) -> Result<Self, CryptoError> {
         let provider = OpenMlsRustCrypto::default();
         let values: HashMap<Vec<u8>, Vec<u8>> = entries.into_iter().collect();
         {
@@ -149,11 +149,11 @@ impl ChannelGroup {
                 .map_err(|_| CryptoError::Mls("provider storage lock poisoned".into()))?;
             *storage = values.clone();
         }
-        let group_id = GroupId::from_slice(channel.0.as_bytes());
+        let group_id = GroupId::from_slice(space.0.as_bytes());
         let group = MlsGroup::load(provider.storage(), &group_id)
             .map_err(CryptoError::mls)?
-            .ok_or_else(|| CryptoError::NotAMember(channel.clone()))?;
-        let mut revived = Self::from_parts(channel.clone(), group, provider);
+            .ok_or_else(|| CryptoError::NotAMember(space.clone()))?;
+        let mut revived = Self::from_parts(space.clone(), group, provider);
         revived.persisted = Some(values);
         Ok(revived)
     }

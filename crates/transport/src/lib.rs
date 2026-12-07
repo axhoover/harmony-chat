@@ -7,21 +7,21 @@
 //! that crosses this crate's public surface is plain bytes plus addressing.
 //!
 //! # Model
-//! - A channel maps to exactly one [`iroh_gossip`] topic. The 32-byte
-//!   [`TopicId`] is derived (see [`channel_topic`]) from the [`ChannelId`] string
-//!   AND the channel's random [`TopicKey`], which members learn only on admission
-//!   (DEFERRED.md #105). So two unrelated channels that share a name land on
+//! - A space maps to exactly one [`iroh_gossip`] topic. The 32-byte
+//!   [`TopicId`] is derived (see [`space_topic`]) from the [`SpaceId`] string
+//!   AND the space's random [`TopicKey`], which members learn only on admission
+//!   (DEFERRED.md #105). So two unrelated spaces that share a name land on
 //!   DIFFERENT topics, and a topic is unguessable from the name alone.
 //! - An iroh [`Endpoint`] provides QUIC connectivity; [`iroh_gossip`] runs a
 //!   pub-sub broadcast tree on top of it. Subscribing to a topic yields a
 //!   sender + a stream of inbound messages, which we fan into a single
-//!   [`Transport::subscribe`] receiver tagged by channel.
-//! - Alongside the broadcast overlay, a **direct, addressed** channel
+//!   [`Transport::subscribe`] receiver tagged by space.
+//! - Alongside the broadcast overlay, a **direct, addressed** space
 //!   ([`IrohTransport::send_direct`] / [`IrohTransport::subscribe_direct`]) ships
 //!   one opaque blob to one endpoint over its own ALPN. Broadcast cannot address a
 //!   single peer (nor reach a non-member that is off the overlay), which
 //!   out-of-band key exchange and rejoin catch-up both need; the higher layer
-//!   carries those over this channel. Still opaque bytes plus addressing.
+//!   carries those over this space. Still opaque bytes plus addressing.
 //!
 //! # Two keys, kept separate (read this before touching identity)
 //! The iroh endpoint keypair is a **transport-layer** key. It is NOT the
@@ -60,25 +60,25 @@
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use harmony_core_types::ChannelId;
+use harmony_core_types::SpaceId;
 use iroh_gossip::proto::TopicId;
 
-/// Buffer for the aggregate inbound-frame channel handed out by
+/// Buffer for the aggregate inbound-frame space handed out by
 /// [`Transport::subscribe`]. Frames are dropped from gossip (not from us) if a
 /// slow consumer lets this fill, so keep it generously sized.
 pub(crate) const INBOUND_CAPACITY: usize = 1024;
 
-/// Domain-separation prefix for [`channel_topic`]. Keeps channel topic ids from
+/// Domain-separation prefix for [`space_topic`]. Keeps space topic ids from
 /// ever colliding with other BLAKE3 uses in the workspace (e.g. message ids in
 /// `core-types`). `v2` = the keyed derivation (DEFERRED.md #105); the keyless
 /// `v1` name-only topic was removed outright (no backward compatibility).
 pub(crate) const TOPIC_DOMAIN: &[u8] = b"harmony-channel-topic:v2\0";
 
-/// ALPN for the **direct, addressed** point-to-point delivery channel (see
+/// ALPN for the **direct, addressed** point-to-point delivery space (see
 /// [`IrohTransport::send_direct`]).
 ///
-/// Gossip ([`Transport::broadcast`]) reaches a channel's whole overlay; it
-/// cannot address a single peer, and a peer that is not yet a channel member is
+/// Gossip ([`Transport::broadcast`]) reaches a space's whole overlay; it
+/// cannot address a single peer, and a peer that is not yet a space member is
 /// not even on the overlay. Out-of-band key exchange — a joiner publishing a
 /// KeyPackage to an existing member, and that member returning a Welcome — needs
 /// exactly that: one opaque blob delivered to one addressed endpoint. This is the
@@ -101,7 +101,7 @@ pub const MAX_DIRECT_BYTES: usize = 1024 * 1024;
 /// Why so large: MLS handshake frames ride gossip, and with the post-quantum
 /// X-Wing ciphersuite every HPKE public key is 1 216 bytes and every HPKE
 /// ciphertext 1 120 bytes (vs 32 / 32 with DHKEM-X25519). Measured on the pinned
-/// OpenMLS: an add commit is ~5.5 KB in a 2-member channel, ~26 KB at 16 members
+/// OpenMLS: an add commit is ~5.5 KB in a 2-member space, ~26 KB at 16 members
 /// and ~85 KB at 64, so the old 4 KiB cap would refuse every commit. 256 KiB
 /// keeps add commits deliverable up to roughly 200 members (DEFERRED.md #108).
 /// The read side only buffers what a frame actually carries, so a bigger cap
@@ -122,7 +122,7 @@ pub(crate) const DIRECT_ACK: &[u8] = &[1];
 
 /// ALPN for the **profile pull**: a one-shot request/response that fetches one
 /// peer's latest signed `ProfileRecord` by [`IdentityId`], out of band from any
-/// channel. The request is 32 identity bytes; the response is opaque postcard
+/// space. The request is 32 identity bytes; the response is opaque postcard
 /// record bytes (transport never parses them) framed by a 1-byte present-marker.
 ///
 /// This carries the RECORD ONLY — NEVER avatar bytes. Avatar bytes move solely
@@ -192,12 +192,12 @@ pub use link::{
 pub use pq_tls::{crypto_provider as pq_crypto_provider, X25519MLKEM768};
 pub use protocols::{DirectFrame, DynSigner, MediaInbound};
 
-/// A channel's 32-byte random **topic key** (DEFERRED.md #105).
+/// A space's 32-byte random **topic key** (DEFERRED.md #105).
 ///
-/// Generated once by the channel's founder (from the OS RNG) and handed to each
+/// Generated once by the space's founder (from the OS RNG) and handed to each
 /// newcomer by its inviter alongside the MLS Welcome, over the QUIC-encrypted
-/// direct channel. It is mixed into [`channel_topic`] so the gossip topic cannot
-/// be derived from the channel name alone.
+/// direct space. It is mixed into [`space_topic`] so the gossip topic cannot
+/// be derived from the space name alone.
 ///
 /// It is an ACCESS capability for the gossip overlay, NOT a confidentiality key:
 /// every frame on the topic is already MLS ciphertext, so a holder of the key (or
@@ -213,19 +213,19 @@ impl std::fmt::Debug for TopicKey {
     }
 }
 
-/// Derive the gossip [`TopicId`] for a channel:
-/// `TopicId = BLAKE3-keyed(key, TOPIC_DOMAIN || channel_id_utf8)`.
+/// Derive the gossip [`TopicId`] for a space:
+/// `TopicId = BLAKE3-keyed(key, TOPIC_DOMAIN || space_id_utf8)`.
 ///
-/// Only peers that hold `key` compute this topic, so two unrelated channels that
+/// Only peers that hold `key` compute this topic, so two unrelated spaces that
 /// share a name never meet, and a stranger cannot reach the overlay by guessing
 /// the name (DEFERRED.md #105). The name is still mixed in, so one key reused
-/// under two channel names would still yield two topics. The name is the last
+/// under two space names would still yield two topics. The name is the last
 /// (and only variable-length) input, so no length prefix is needed for an
 /// unambiguous encoding.
-pub fn channel_topic(channel: &ChannelId, key: &TopicKey) -> TopicId {
+pub fn space_topic(space: &SpaceId, key: &TopicKey) -> TopicId {
     let mut hasher = blake3::Hasher::new_keyed(&key.0);
     hasher.update(TOPIC_DOMAIN);
-    hasher.update(channel.0.as_bytes());
+    hasher.update(space.0.as_bytes());
     TopicId::from_bytes(*hasher.finalize().as_bytes())
 }
 

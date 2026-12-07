@@ -10,28 +10,28 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
-use harmony_core_types::{ChannelId, IdentityId, Message, MessageId, ProfileRecord};
+use harmony_core_types::{IdentityId, Message, MessageId, ProfileRecord, SpaceId};
 use redb::{Database, ReadableDatabase, ReadableTable, Table, TableDefinition, WriteTransaction};
 
 use crate::error::{backend, serialization};
 use crate::{
-    blob_ref_key, channel_bounds, channel_prefix, decode_message, expiry_index_key,
-    group_entry_key, id_index_key, media_counter_key, message_blob_hashes, message_key,
-    target_index_key, AccountStore, ChannelPeerStore, ChannelTopicStore, GroupStateEntries,
-    GroupStateStore, GroupStateWrite, MediaCounterStore, MessageLog, ProfileStore, RelayMark,
-    RelayMarkStore, StoreError, WriteBatch, EXPIRY_PREFIX_LEN,
+    blob_ref_key, decode_message, expiry_index_key, group_entry_key, id_index_key,
+    media_counter_key, message_blob_hashes, message_key, space_bounds, space_prefix,
+    target_index_key, AccountStore, GroupStateEntries, GroupStateStore, GroupStateWrite,
+    MediaCounterStore, MessageLog, ProfileStore, RelayMark, RelayMarkStore, SpacePeerStore,
+    SpaceTopicStore, StoreError, WriteBatch, EXPIRY_PREFIX_LEN,
 };
 
 const MESSAGES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("messages");
-/// Every channel with a saved group state (key: channel name), so listing them
+/// Every space with a saved group state (key: space name), so listing them
 /// needs no scan of [`GROUP_ENTRIES`].
 const GROUPS: TableDefinition<&str, ()> = TableDefinition::new("groups");
-/// A channel's MLS group state, one row per OpenMLS storage entry: key
-/// [`group_entry_key`] (`channel ‖ openmls key`), value the entry's opaque bytes.
+/// A space's MLS group state, one row per OpenMLS storage entry: key
+/// [`group_entry_key`] (`space ‖ openmls key`), value the entry's opaque bytes.
 /// A ratchet step rewrites only the entries it changed.
 const GROUP_ENTRIES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("group_entries");
-/// channel -> the engine's opaque record of the local commit staged in that
-/// channel's [`GROUP_ENTRIES`]. Written in the SAME transaction as the entries
+/// space -> the engine's opaque record of the local commit staged in that
+/// space's [`GROUP_ENTRIES`]. Written in the SAME transaction as the entries
 /// (see `GroupStateStore::save_state`), so the two never disagree on disk.
 const PENDING_COMMITS: TableDefinition<&str, &[u8]> = TableDefinition::new("pending_commits");
 /// Secondary expiry index for the auto-delete sweep (#33). Key is the composite
@@ -40,18 +40,18 @@ const PENDING_COMMITS: TableDefinition<&str, &[u8]> = TableDefinition::new("pend
 /// bounded range scan over `expires_at <= now` instead of a full MESSAGES scan. Only
 /// messages with a finite lifetime are indexed; keep-forever messages never appear.
 const EXPIRY_INDEX: TableDefinition<&[u8], ()> = TableDefinition::new("expiry_index");
-/// Id index: [`id_index_key`] (`channel ‖ id`) -> the message's logical clock, so a
-/// lookup or removal by id finds the MESSAGES row without scanning the channel.
+/// Id index: [`id_index_key`] (`space ‖ id`) -> the message's logical clock, so a
+/// lookup or removal by id finds the MESSAGES row without scanning the space.
 const MESSAGE_IDS: TableDefinition<&[u8], u64> = TableDefinition::new("message_ids");
-/// Targets index: [`target_index_key`] (`channel ‖ target ‖ id`) -> `()`, one entry
+/// Targets index: [`target_index_key`] (`space ‖ target ‖ id`) -> `()`, one entry
 /// per edit, delete or reaction, so a message's dependants are a prefix range scan.
 const TARGETS: TableDefinition<&[u8], ()> = TableDefinition::new("targets");
-/// Blob-reference index: [`blob_ref_key`] (`channel ‖ blob hash`) -> how many of
-/// the channel's stored messages reference that blob, so the blob GC's keep-set
+/// Blob-reference index: [`blob_ref_key`] (`space ‖ blob hash`) -> how many of
+/// the space's stored messages reference that blob, so the blob GC's keep-set
 /// is a prefix scan, not a decode of the history.
 const BLOB_REFS: TableDefinition<&[u8], u64> = TableDefinition::new("blob_refs");
 /// Store-internal metadata, keyed by a sentinel string. Kept distinct from the
-/// per-channel tables so a key can never collide with a channel name.
+/// per-space tables so a key can never collide with a space name.
 const META: TableDefinition<&str, u64> = TableDefinition::new("meta");
 /// Key (in [`META`]) of the storage schema version the database was written with.
 const SCHEMA_VERSION_KEY: &str = "schema_version";
@@ -59,8 +59,8 @@ const SCHEMA_VERSION_KEY: &str = "schema_version";
 /// stored layout (a table's key or value encoding, `postcard(Message)` included,
 /// so any change to `Message` or `Content`). There are no migrations: a database
 /// with another version is refused with [`StoreError::SchemaMismatch`].
-pub const SCHEMA_VERSION: u64 = 3;
-/// Per-channel relay catch-up cursor sets (trust-model F1). Key is the channel
+pub const SCHEMA_VERSION: u64 = 4;
+/// Per-space relay catch-up cursor sets (trust-model F1). Key is the space
 /// name; value is the cursors in saved order, each a fixed
 /// [`RELAY_MARK_RECORD_LEN`]-byte record (see [`encode_relay_marks`]). The table
 /// name is new: the old single-`u64` `relay_marks` table is not read (no
@@ -107,7 +107,7 @@ fn decode_relay_marks(bytes: &[u8]) -> Result<Vec<RelayMark>, StoreError> {
         })
         .collect())
 }
-/// Per-`(channel, epoch, kid)` SFrame send-counter reservations (the ACTIVE
+/// Per-`(space, epoch, kid)` SFrame send-counter reservations (the ACTIVE
 /// nonce-safety half). Key is the composite [`media_counter_key`] byte string; value
 /// is the `u64` reserve-ahead high-water (redb's native `u64`, no postcard).
 const MEDIA_COUNTERS: TableDefinition<&[u8], u64> = TableDefinition::new("media_counters");
@@ -117,14 +117,14 @@ const PROFILES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("profiles")
 /// Account-record cache (identity v2). Key is the 32-byte [`IdentityId`]; value is
 /// the engine's opaque, already-merged record bytes.
 const ACCOUNTS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("accounts");
-/// Per-channel learned bootstrap peers, stored as ONE opaque blob per channel
-/// (the runner postcard-encodes a `Vec<PeerAddr>`). Keyed by channel name; this
+/// Per-space learned bootstrap peers, stored as ONE opaque blob per space
+/// (the runner postcard-encodes a `Vec<PeerAddr>`). Keyed by space name; this
 /// crate never interprets the bytes — same boundary discipline as [`GROUP_ENTRIES`].
-const CHANNEL_PEERS: TableDefinition<&str, &[u8]> = TableDefinition::new("channel_peers");
+const SPACE_PEERS: TableDefinition<&str, &[u8]> = TableDefinition::new("channel_peers");
 
-/// Per-channel 32-byte gossip topic keys (DEFERRED.md #105). Keyed by channel
+/// Per-space 32-byte gossip topic keys (DEFERRED.md #105). Keyed by space
 /// name; the value is the raw key, length-checked on load.
-const CHANNEL_TOPIC_KEYS: TableDefinition<&str, &[u8]> = TableDefinition::new("channel_topic_keys");
+const SPACE_TOPIC_KEYS: TableDefinition<&str, &[u8]> = TableDefinition::new("channel_topic_keys");
 
 /// A durable store backed by a single redb database file. Implements every
 /// persistence trait over distinct tables in that file.
@@ -186,8 +186,8 @@ impl RedbStore {
             txn.open_table(MEDIA_COUNTERS).map_err(backend)?;
             txn.open_table(PROFILES).map_err(backend)?;
             txn.open_table(ACCOUNTS).map_err(backend)?;
-            txn.open_table(CHANNEL_PEERS).map_err(backend)?;
-            txn.open_table(CHANNEL_TOPIC_KEYS).map_err(backend)?;
+            txn.open_table(SPACE_PEERS).map_err(backend)?;
+            txn.open_table(SPACE_TOPIC_KEYS).map_err(backend)?;
             txn.open_table(EXPIRY_INDEX).map_err(backend)?;
             txn.open_table(MESSAGE_IDS).map_err(backend)?;
             txn.open_table(TARGETS).map_err(backend)?;
@@ -373,12 +373,12 @@ impl<'txn> LogTables<'txn> {
     /// with its id is already present: ids are content-addressed, so a redelivery
     /// maps to the identical row.
     fn insert(&mut self, message: &Message) -> Result<bool, StoreError> {
-        let channel = &message.channel.0;
-        let id_key = id_index_key(channel, &message.id.0);
+        let space = &message.space.0;
+        let id_key = id_index_key(space, &message.id.0);
         if self.ids.get(id_key.as_slice()).map_err(backend)?.is_some() {
             return Ok(false);
         }
-        let key = message_key(channel, message.time.logical, &message.id.0);
+        let key = message_key(space, message.time.logical, &message.id.0);
         let value = postcard::to_allocvec(message).map_err(serialization)?;
         self.messages
             .insert(key.as_slice(), value.as_slice())
@@ -392,11 +392,11 @@ impl<'txn> LogTables<'txn> {
             self.expiry.insert(ekey.as_slice(), ()).map_err(backend)?;
         }
         if let Some(target) = message.content.target() {
-            let tkey = target_index_key(channel, &target.0, &message.id.0);
+            let tkey = target_index_key(space, &target.0, &message.id.0);
             self.targets.insert(tkey.as_slice(), ()).map_err(backend)?;
         }
         for hash in message_blob_hashes(message) {
-            let bkey = blob_ref_key(channel, &hash);
+            let bkey = blob_ref_key(space, &hash);
             let count = self
                 .blobs
                 .get(bkey.as_slice())
@@ -413,21 +413,21 @@ impl<'txn> LogTables<'txn> {
     /// a message just read back from the store (so it is present): removing an
     /// absent one would wrongly decrement its blobs' reference counts.
     fn remove(&mut self, message: &Message) -> Result<(), StoreError> {
-        let channel = &message.channel.0;
-        let key = message_key(channel, message.time.logical, &message.id.0);
+        let space = &message.space.0;
+        let key = message_key(space, message.time.logical, &message.id.0);
         self.messages.remove(key.as_slice()).map_err(backend)?;
-        let id_key = id_index_key(channel, &message.id.0);
+        let id_key = id_index_key(space, &message.id.0);
         self.ids.remove(id_key.as_slice()).map_err(backend)?;
         if let Some(at) = message.expires_at() {
             let ekey = expiry_index_key(at, &key);
             self.expiry.remove(ekey.as_slice()).map_err(backend)?;
         }
         if let Some(target) = message.content.target() {
-            let tkey = target_index_key(channel, &target.0, &message.id.0);
+            let tkey = target_index_key(space, &target.0, &message.id.0);
             self.targets.remove(tkey.as_slice()).map_err(backend)?;
         }
         for hash in message_blob_hashes(message) {
-            let bkey = blob_ref_key(channel, &hash);
+            let bkey = blob_ref_key(space, &hash);
             let count = self
                 .blobs
                 .get(bkey.as_slice())
@@ -444,9 +444,9 @@ impl<'txn> LogTables<'txn> {
         Ok(())
     }
 
-    /// The stored message with id `id` in `channel`, found through the id index.
-    fn get(&self, channel: &str, id: &[u8; 32]) -> Result<Option<Message>, StoreError> {
-        get_by_id(&self.ids, &self.messages, channel, id)
+    /// The stored message with id `id` in `space`, found through the id index.
+    fn get(&self, space: &str, id: &[u8; 32]) -> Result<Option<Message>, StoreError> {
+        get_by_id(&self.ids, &self.messages, space, id)
     }
 }
 
@@ -455,14 +455,14 @@ impl<'txn> LogTables<'txn> {
 fn get_by_id(
     ids: &impl ReadableTable<&'static [u8], u64>,
     messages: &impl ReadableTable<&'static [u8], &'static [u8]>,
-    channel: &str,
+    space: &str,
     id: &[u8; 32],
 ) -> Result<Option<Message>, StoreError> {
-    let id_key = id_index_key(channel, id);
+    let id_key = id_index_key(space, id);
     let Some(logical) = ids.get(id_key.as_slice()).map_err(backend)? else {
         return Ok(None);
     };
-    let key = message_key(channel, logical.value(), id);
+    let key = message_key(space, logical.value(), id);
     match messages.get(key.as_slice()).map_err(backend)? {
         Some(value) => decode_message(value.value()).map(Some),
         None => Ok(None),
@@ -478,10 +478,10 @@ impl MessageLog for RedbStore {
         })
     }
 
-    fn history(&self, channel: &ChannelId) -> Result<Vec<Message>, StoreError> {
+    fn history(&self, space: &SpaceId) -> Result<Vec<Message>, StoreError> {
         with_read_txn!(self, |txn| {
             let table = txn.open_table(MESSAGES).map_err(backend)?;
-            let (lo, hi) = channel_bounds(&channel.0);
+            let (lo, hi) = space_bounds(&space.0);
             let mut out = Vec::new();
             for entry in table
                 .range(lo.as_slice()..=hi.as_slice())
@@ -494,11 +494,11 @@ impl MessageLog for RedbStore {
         })
     }
 
-    fn max_logical(&self, channel: &ChannelId) -> Result<Option<u64>, StoreError> {
+    fn max_logical(&self, space: &SpaceId) -> Result<Option<u64>, StoreError> {
         with_read_txn!(self, |txn| {
             let table = txn.open_table(MESSAGES).map_err(backend)?;
-            let (lo, hi) = channel_bounds(&channel.0);
-            // Keys sort by (channel, logical, id), so the channel's last row carries
+            let (lo, hi) = space_bounds(&space.0);
+            // Keys sort by (space, logical, id), so the space's last row carries
             // its highest logical time. Decode just that one row.
             let last = table
                 .range(lo.as_slice()..=hi.as_slice())
@@ -514,25 +514,21 @@ impl MessageLog for RedbStore {
         })
     }
 
-    fn get(&self, channel: &ChannelId, message: &MessageId) -> Result<Option<Message>, StoreError> {
+    fn get(&self, space: &SpaceId, message: &MessageId) -> Result<Option<Message>, StoreError> {
         with_read_txn!(self, |txn| {
             let ids = txn.open_table(MESSAGE_IDS).map_err(backend)?;
             let messages = txn.open_table(MESSAGES).map_err(backend)?;
-            get_by_id(&ids, &messages, &channel.0, &message.0)
+            get_by_id(&ids, &messages, &space.0, &message.0)
         })
     }
 
-    fn targeting(
-        &self,
-        channel: &ChannelId,
-        target: &MessageId,
-    ) -> Result<Vec<Message>, StoreError> {
+    fn targeting(&self, space: &SpaceId, target: &MessageId) -> Result<Vec<Message>, StoreError> {
         with_read_txn!(self, |txn| {
             let targets = txn.open_table(TARGETS).map_err(backend)?;
             let ids = txn.open_table(MESSAGE_IDS).map_err(backend)?;
             let messages = txn.open_table(MESSAGES).map_err(backend)?;
-            let lo = target_index_key(&channel.0, &target.0, &[0x00; 32]);
-            let hi = target_index_key(&channel.0, &target.0, &[0xFF; 32]);
+            let lo = target_index_key(&space.0, &target.0, &[0x00; 32]);
+            let hi = target_index_key(&space.0, &target.0, &[0xFF; 32]);
             let mut out = Vec::new();
             for entry in targets
                 .range(lo.as_slice()..=hi.as_slice())
@@ -546,7 +542,7 @@ impl MessageLog for RedbStore {
                 let Ok(id) = <[u8; 32]>::try_from(&key.value()[tail..]) else {
                     continue;
                 };
-                if let Some(message) = get_by_id(&ids, &messages, &channel.0, &id)? {
+                if let Some(message) = get_by_id(&ids, &messages, &space.0, &id)? {
                     out.push(message);
                 }
             }
@@ -555,11 +551,11 @@ impl MessageLog for RedbStore {
         })
     }
 
-    fn blob_hashes(&self, channel: &ChannelId) -> Result<Vec<[u8; 32]>, StoreError> {
+    fn blob_hashes(&self, space: &SpaceId) -> Result<Vec<[u8; 32]>, StoreError> {
         with_read_txn!(self, |txn| {
             let blobs = txn.open_table(BLOB_REFS).map_err(backend)?;
-            let lo = blob_ref_key(&channel.0, &[0x00; 32]);
-            let hi = blob_ref_key(&channel.0, &[0xFF; 32]);
+            let lo = blob_ref_key(&space.0, &[0x00; 32]);
+            let hi = blob_ref_key(&space.0, &[0xFF; 32]);
             let mut out = Vec::new();
             for entry in blobs
                 .range(lo.as_slice()..=hi.as_slice())
@@ -579,10 +575,10 @@ impl MessageLog for RedbStore {
         })
     }
 
-    fn remove(&mut self, channel: &ChannelId, message: &MessageId) -> Result<(), StoreError> {
+    fn remove(&mut self, space: &SpaceId, message: &MessageId) -> Result<(), StoreError> {
         self.write(|txn| {
             let mut tables = LogTables::open(txn)?;
-            match tables.get(&channel.0, &message.0)? {
+            match tables.get(&space.0, &message.0)? {
                 Some(found) => {
                     tables.remove(&found)?;
                     Ok(((), true))
@@ -592,10 +588,10 @@ impl MessageLog for RedbStore {
         })
     }
 
-    fn clear_channel(&mut self, channel: &ChannelId) -> Result<(), StoreError> {
+    fn clear_space(&mut self, space: &SpaceId) -> Result<(), StoreError> {
         self.write(|txn| {
             let mut tables = LogTables::open(txn)?;
-            let (lo, hi) = channel_bounds(&channel.0);
+            let (lo, hi) = space_bounds(&space.0);
             // Decode first (the range borrows MESSAGES), then remove each row with
             // its index entries.
             let victims: Vec<Message> = tables
@@ -615,7 +611,7 @@ impl MessageLog for RedbStore {
         })
     }
 
-    fn delete_expired(&mut self, now_ms: u64) -> Result<Vec<(ChannelId, MessageId)>, StoreError> {
+    fn delete_expired(&mut self, now_ms: u64) -> Result<Vec<(SpaceId, MessageId)>, StoreError> {
         self.write(|txn| {
             let mut removed = Vec::new();
             let mut tables = LogTables::open(txn)?;
@@ -647,7 +643,7 @@ impl MessageLog for RedbStore {
                 };
                 if let Some(message) = row {
                     tables.remove(&message)?;
-                    removed.push((message.channel, message.id));
+                    removed.push((message.space, message.id));
                 }
                 // Always drop the index entry — including a defensively-skipped or
                 // already-gone row — so the index self-heals and never re-returns it.
@@ -666,36 +662,34 @@ impl MessageLog for RedbStore {
 impl GroupStateStore for RedbStore {
     fn save_state(
         &mut self,
-        channel: &ChannelId,
+        space: &SpaceId,
         write: GroupStateWrite<'_>,
         pending_commit: Option<&[u8]>,
     ) -> Result<(), StoreError> {
         self.write(|txn| {
             let mut entries = txn.open_table(GROUP_ENTRIES).map_err(backend)?;
             if write.replace {
-                remove_group_entries(&mut entries, &channel.0)?;
+                remove_group_entries(&mut entries, &space.0)?;
             }
             for key in write.delete {
-                let row = group_entry_key(&channel.0, key);
+                let row = group_entry_key(&space.0, key);
                 entries.remove(row.as_slice()).map_err(backend)?;
             }
             for (key, value) in write.put {
-                let row = group_entry_key(&channel.0, key);
+                let row = group_entry_key(&space.0, key);
                 entries
                     .insert(row.as_slice(), value.as_slice())
                     .map_err(backend)?;
             }
             let mut groups = txn.open_table(GROUPS).map_err(backend)?;
-            groups.insert(channel.0.as_str(), ()).map_err(backend)?;
+            groups.insert(space.0.as_str(), ()).map_err(backend)?;
             let mut pending = txn.open_table(PENDING_COMMITS).map_err(backend)?;
             match pending_commit {
                 Some(record) => {
-                    pending
-                        .insert(channel.0.as_str(), record)
-                        .map_err(backend)?;
+                    pending.insert(space.0.as_str(), record).map_err(backend)?;
                 }
                 None => {
-                    pending.remove(channel.0.as_str()).map_err(backend)?;
+                    pending.remove(space.0.as_str()).map_err(backend)?;
                 }
             }
             Ok(((), true))
@@ -707,29 +701,29 @@ impl GroupStateStore for RedbStore {
         Ok(())
     }
 
-    fn load_pending_commit(&self, channel: &ChannelId) -> Result<Option<Vec<u8>>, StoreError> {
+    fn load_pending_commit(&self, space: &SpaceId) -> Result<Option<Vec<u8>>, StoreError> {
         with_read_txn!(self, |txn| {
             let table = txn.open_table(PENDING_COMMITS).map_err(backend)?;
             let record = table
-                .get(channel.0.as_str())
+                .get(space.0.as_str())
                 .map_err(backend)?
                 .map(|record| record.value().to_vec());
             Ok(record)
         })
     }
 
-    fn load_state(&self, channel: &ChannelId) -> Result<GroupStateEntries, StoreError> {
+    fn load_state(&self, space: &SpaceId) -> Result<GroupStateEntries, StoreError> {
         with_read_txn!(self, |txn| {
             let groups = txn.open_table(GROUPS).map_err(backend)?;
-            if groups.get(channel.0.as_str()).map_err(backend)?.is_none() {
-                return Err(StoreError::NotFound(channel.clone()));
+            if groups.get(space.0.as_str()).map_err(backend)?.is_none() {
+                return Err(StoreError::NotFound(space.clone()));
             }
             let entries = txn.open_table(GROUP_ENTRIES).map_err(backend)?;
-            let prefix = channel_prefix(&channel.0, 0);
+            let prefix = space_prefix(&space.0, 0);
             let mut out = Vec::new();
             for entry in entries.range(prefix.as_slice()..).map_err(backend)? {
                 let (key, value) = entry.map_err(backend)?;
-                // Rows sort by key, so the channel's rows are one run from its prefix.
+                // Rows sort by key, so the space's rows are one run from its prefix.
                 let Some(entry_key) = key.value().strip_prefix(prefix.as_slice()) else {
                     break;
                 };
@@ -739,37 +733,37 @@ impl GroupStateStore for RedbStore {
         })
     }
 
-    fn list_channels(&self) -> Result<Vec<ChannelId>, StoreError> {
+    fn list_spaces(&self) -> Result<Vec<SpaceId>, StoreError> {
         with_read_txn!(self, |txn| {
             let table = txn.open_table(GROUPS).map_err(backend)?;
             let mut out = Vec::new();
             for entry in table.iter().map_err(backend)? {
                 let (key, _value) = entry.map_err(backend)?;
-                out.push(ChannelId(key.value().to_string()));
+                out.push(SpaceId(key.value().to_string()));
             }
             Ok(out)
         })
     }
 
-    fn delete_state(&mut self, channel: &ChannelId) -> Result<(), StoreError> {
+    fn delete_state(&mut self, space: &SpaceId) -> Result<(), StoreError> {
         self.write(|txn| {
             let mut entries = txn.open_table(GROUP_ENTRIES).map_err(backend)?;
-            remove_group_entries(&mut entries, &channel.0)?;
+            remove_group_entries(&mut entries, &space.0)?;
             let mut groups = txn.open_table(GROUPS).map_err(backend)?;
-            groups.remove(channel.0.as_str()).map_err(backend)?;
+            groups.remove(space.0.as_str()).map_err(backend)?;
             let mut pending = txn.open_table(PENDING_COMMITS).map_err(backend)?;
-            pending.remove(channel.0.as_str()).map_err(backend)?;
+            pending.remove(space.0.as_str()).map_err(backend)?;
             Ok(((), true))
         })
     }
 }
 
-/// Remove every [`GROUP_ENTRIES`] row of `channel`.
+/// Remove every [`GROUP_ENTRIES`] row of `space`.
 fn remove_group_entries(
     entries: &mut Table<'_, &'static [u8], &'static [u8]>,
-    channel: &str,
+    space: &str,
 ) -> Result<(), StoreError> {
-    let prefix = channel_prefix(channel, 0);
+    let prefix = space_prefix(space, 0);
     // Collect first: the range borrows the table.
     let mut rows = Vec::new();
     for entry in entries.range(prefix.as_slice()..).map_err(backend)? {
@@ -785,56 +779,56 @@ fn remove_group_entries(
     Ok(())
 }
 
-impl ChannelPeerStore for RedbStore {
-    fn save_peers(&mut self, channel: &ChannelId, blob: &[u8]) -> Result<(), StoreError> {
+impl SpacePeerStore for RedbStore {
+    fn save_peers(&mut self, space: &SpaceId, blob: &[u8]) -> Result<(), StoreError> {
         self.write(|txn| {
-            let mut table = txn.open_table(CHANNEL_PEERS).map_err(backend)?;
-            table.insert(channel.0.as_str(), blob).map_err(backend)?;
+            let mut table = txn.open_table(SPACE_PEERS).map_err(backend)?;
+            table.insert(space.0.as_str(), blob).map_err(backend)?;
             Ok(((), true))
         })
     }
 
-    fn load_peers(&self, channel: &ChannelId) -> Result<Option<Vec<u8>>, StoreError> {
+    fn load_peers(&self, space: &SpaceId) -> Result<Option<Vec<u8>>, StoreError> {
         with_read_txn!(self, |txn| {
-            let table = txn.open_table(CHANNEL_PEERS).map_err(backend)?;
+            let table = txn.open_table(SPACE_PEERS).map_err(backend)?;
             let blob = table
-                .get(channel.0.as_str())
+                .get(space.0.as_str())
                 .map_err(backend)?
                 .map(|blob| blob.value().to_vec());
             Ok(blob)
         })
     }
 
-    fn delete_peers(&mut self, channel: &ChannelId) -> Result<(), StoreError> {
+    fn delete_peers(&mut self, space: &SpaceId) -> Result<(), StoreError> {
         self.write(|txn| {
-            let mut table = txn.open_table(CHANNEL_PEERS).map_err(backend)?;
-            table.remove(channel.0.as_str()).map_err(backend)?;
+            let mut table = txn.open_table(SPACE_PEERS).map_err(backend)?;
+            table.remove(space.0.as_str()).map_err(backend)?;
             Ok(((), true))
         })
     }
 }
 
-impl ChannelTopicStore for RedbStore {
-    fn save_topic_key(&mut self, channel: &ChannelId, key: &[u8; 32]) -> Result<(), StoreError> {
+impl SpaceTopicStore for RedbStore {
+    fn save_topic_key(&mut self, space: &SpaceId, key: &[u8; 32]) -> Result<(), StoreError> {
         self.write(|txn| {
-            let mut table = txn.open_table(CHANNEL_TOPIC_KEYS).map_err(backend)?;
+            let mut table = txn.open_table(SPACE_TOPIC_KEYS).map_err(backend)?;
             table
-                .insert(channel.0.as_str(), key.as_slice())
+                .insert(space.0.as_str(), key.as_slice())
                 .map_err(backend)?;
             Ok(((), true))
         })
     }
 
-    fn load_topic_key(&self, channel: &ChannelId) -> Result<Option<[u8; 32]>, StoreError> {
+    fn load_topic_key(&self, space: &SpaceId) -> Result<Option<[u8; 32]>, StoreError> {
         with_read_txn!(self, |txn| {
-            let table = txn.open_table(CHANNEL_TOPIC_KEYS).map_err(backend)?;
-            let found = table.get(channel.0.as_str()).map_err(backend)?;
+            let table = txn.open_table(SPACE_TOPIC_KEYS).map_err(backend)?;
+            let found = table.get(space.0.as_str()).map_err(backend)?;
             match found {
                 None => Ok(None),
                 Some(value) => <[u8; 32]>::try_from(value.value()).map(Some).map_err(|_| {
                     StoreError::Corrupt(format!(
                         "topic key for {:?} is {} bytes, expected 32",
-                        channel,
+                        space,
                         value.value().len()
                     ))
                 }),
@@ -842,31 +836,31 @@ impl ChannelTopicStore for RedbStore {
         })
     }
 
-    fn delete_topic_key(&mut self, channel: &ChannelId) -> Result<(), StoreError> {
+    fn delete_topic_key(&mut self, space: &SpaceId) -> Result<(), StoreError> {
         self.write(|txn| {
-            let mut table = txn.open_table(CHANNEL_TOPIC_KEYS).map_err(backend)?;
-            table.remove(channel.0.as_str()).map_err(backend)?;
+            let mut table = txn.open_table(SPACE_TOPIC_KEYS).map_err(backend)?;
+            table.remove(space.0.as_str()).map_err(backend)?;
             Ok(((), true))
         })
     }
 }
 
 impl RelayMarkStore for RedbStore {
-    fn save_marks(&mut self, channel: &ChannelId, marks: &[RelayMark]) -> Result<(), StoreError> {
+    fn save_marks(&mut self, space: &SpaceId, marks: &[RelayMark]) -> Result<(), StoreError> {
         let bytes = encode_relay_marks(marks);
         self.write(|txn| {
             let mut table = txn.open_table(RELAY_CURSORS).map_err(backend)?;
             table
-                .insert(channel.0.as_str(), bytes.as_slice())
+                .insert(space.0.as_str(), bytes.as_slice())
                 .map_err(backend)?;
             Ok(((), true))
         })
     }
 
-    fn load_marks(&self, channel: &ChannelId) -> Result<Vec<RelayMark>, StoreError> {
+    fn load_marks(&self, space: &SpaceId) -> Result<Vec<RelayMark>, StoreError> {
         with_read_txn!(self, |txn| {
             let table = txn.open_table(RELAY_CURSORS).map_err(backend)?;
-            let found = table.get(channel.0.as_str()).map_err(backend)?;
+            let found = table.get(space.0.as_str()).map_err(backend)?;
             match found {
                 Some(value) => decode_relay_marks(value.value()),
                 None => Ok(Vec::new()),
@@ -874,14 +868,14 @@ impl RelayMarkStore for RedbStore {
         })
     }
 
-    fn list_marks(&self) -> Result<Vec<(ChannelId, Vec<RelayMark>)>, StoreError> {
+    fn list_marks(&self) -> Result<Vec<(SpaceId, Vec<RelayMark>)>, StoreError> {
         with_read_txn!(self, |txn| {
             let table = txn.open_table(RELAY_CURSORS).map_err(backend)?;
             let mut out = Vec::new();
             for entry in table.iter().map_err(backend)? {
                 let (key, value) = entry.map_err(backend)?;
                 out.push((
-                    ChannelId(key.value().to_string()),
+                    SpaceId(key.value().to_string()),
                     decode_relay_marks(value.value())?,
                 ));
             }
@@ -889,10 +883,10 @@ impl RelayMarkStore for RedbStore {
         })
     }
 
-    fn delete_marks(&mut self, channel: &ChannelId) -> Result<(), StoreError> {
+    fn delete_marks(&mut self, space: &SpaceId) -> Result<(), StoreError> {
         self.write(|txn| {
             let mut table = txn.open_table(RELAY_CURSORS).map_err(backend)?;
-            table.remove(channel.0.as_str()).map_err(backend)?;
+            table.remove(space.0.as_str()).map_err(backend)?;
             Ok(((), true))
         })
     }
@@ -901,12 +895,12 @@ impl RelayMarkStore for RedbStore {
 impl MediaCounterStore for RedbStore {
     fn save_media_counter(
         &mut self,
-        channel: &ChannelId,
+        space: &SpaceId,
         epoch: u64,
         kid: u64,
         reserved: u64,
     ) -> Result<(), StoreError> {
-        let key = media_counter_key(&channel.0, epoch, kid);
+        let key = media_counter_key(&space.0, epoch, kid);
         // Outside a batch this commits at redb's default Immediate durability: the
         // reservation is on disk before this returns, which is exactly what makes
         // reserve-before-use sound. (Inside a batch it is durable when the batch
@@ -920,13 +914,13 @@ impl MediaCounterStore for RedbStore {
 
     fn load_media_counter(
         &self,
-        channel: &ChannelId,
+        space: &SpaceId,
         epoch: u64,
         kid: u64,
     ) -> Result<Option<u64>, StoreError> {
-        let key = media_counter_key(&channel.0, epoch, kid);
+        let key = media_counter_key(&space.0, epoch, kid);
         with_read_txn!(self, |txn| {
-            // The table is created up front in `open`, so a channel with no saved
+            // The table is created up front in `open`, so a space with no saved
             // counter reads back as `None`, never an error.
             let table = txn.open_table(MEDIA_COUNTERS).map_err(backend)?;
             let reserved = table

@@ -42,9 +42,9 @@ use dioxus::desktop::{use_asset_handler, Config, LogicalSize, WindowBuilder};
 use dioxus::prelude::*;
 
 use harmony_core_types::{
-    ChannelId, Content, EmojiChange, EmojiRef, FileRef, IdentityId, Message, MessageId, Post,
-    PresenceState, Reaction, ReactionOp, MAX_FILE_BYTES, MAX_MESSAGE_CONTENT_BYTES,
-    STATUS_CUSTOM_MAX_SCALARS,
+    ChannelChange, ChannelId, Content, EmojiChange, EmojiRef, FileRef, IdentityId, Message,
+    MessageId, Post, PresenceState, Reaction, ReactionOp, SpaceId, MAX_FILE_BYTES,
+    MAX_POST_TEXT_BYTES, STATUS_CUSTOM_MAX_SCALARS,
 };
 use harmony_engine::{Engine, EngineConfig, EngineEvent};
 use harmony_identity::Keystore;
@@ -146,6 +146,7 @@ fn main() {
 mod file_asset;
 mod helpers;
 mod screen;
+mod share_picker;
 mod state;
 use crate::file_asset::FileAssets;
 use crate::helpers::*;
@@ -167,7 +168,8 @@ fn App() -> Element {
         }),
         session: use_signal(|| None),
         selected: use_signal(|| None),
-        channels: use_signal(Vec::new),
+        selected_channel: use_signal(HashMap::new),
+        spaces: use_signal(Vec::new),
         messages: use_signal(HashMap::new),
         models: use_signal(HashMap::new),
         epochs: use_signal(HashMap::new),
@@ -187,7 +189,7 @@ fn App() -> Element {
         show_settings: use_signal(|| false),
         modal: use_signal(|| Modal::None),
         profile_card: use_signal(|| None),
-        channel_menu: use_signal(|| None),
+        space_menu: use_signal(|| None),
         user_menu: use_signal(|| None),
         invite: use_signal(|| None),
         react_picker: use_signal(|| None),
@@ -195,8 +197,9 @@ fn App() -> Element {
         editing: use_signal(|| None),
         delete_confirm: use_signal(|| None),
         typing: use_signal(HashMap::new),
+        channel_prompt: use_signal(|| None),
         leave_confirm: use_signal(|| None),
-        drag_channel: use_signal(|| None),
+        drag_space: use_signal(|| None),
         calls: use_signal(HashSet::new),
         unread: use_signal(HashMap::new),
         mentions: use_signal(HashMap::new),
@@ -207,6 +210,7 @@ fn App() -> Element {
         muted: use_signal(|| false),
         self_test: use_signal(|| false),
         sharing: use_signal(HashSet::new),
+        share_picker: use_signal(|| None),
         screen_sharers: use_signal(HashMap::new),
         screen_last_seen: use_signal(HashMap::new),
         focused_share: use_signal(|| None),
@@ -312,10 +316,10 @@ fn App() -> Element {
                 .typing
                 .peek()
                 .values()
-                .any(|typists| typists.values().any(|until| *until <= now));
+                .any(|typists| typists.values().any(|(_, until)| *until <= now));
             if expired {
-                let mut typists_by_channel = ui.typing;
-                let mut map = typists_by_channel.write();
+                let mut typists_by_space = ui.typing;
+                let mut map = typists_by_space.write();
                 for typists in map.values_mut() {
                     typing::prune_typists(typists, now);
                 }
@@ -327,7 +331,7 @@ fn App() -> Element {
     // Global "open Settings" shortcut: ⌘, on macOS / Ctrl+, elsewhere, the
     // platform convention for Preferences. We install ONE document-level keydown
     // listener via `document::eval` (a root-element `onkeydown` would miss key
-    // presses while focus is on the body) that posts back over the eval channel;
+    // presses while focus is on the body) that posts back over the eval space;
     // this future stays alive holding the eval, so the listener keeps firing.
     use_future(move || async move {
         let mut eval = document::eval(
@@ -538,7 +542,7 @@ enum BuildKind {
     /// Already unlocked (by the OS keychain).
     Ready(Box<Keystore>),
     /// Just linked to an existing account: import the transferred history, then
-    /// join its channels once the runner is up.
+    /// join its spaces once the runner is up.
     Linked {
         keystore: Box<Keystore>,
         state: harmony_runner::link::LinkedState,
@@ -620,7 +624,7 @@ async fn build_session(
                 } => {
                     let mut ks = *keystore;
                     apply_stay_signed_in(&mut ks, stay);
-                    joins = Some((state.channels.clone(), state.bootstrap.clone()));
+                    joins = Some((state.spaces.clone(), state.bootstrap.clone()));
                     history = Some(state);
                     ks
                 }
@@ -717,15 +721,15 @@ async fn build_session(
         Some(backend),
         screen_backend,
     );
-    // A just-linked device joins its account's channels through the normal
+    // A just-linked device joins its account's spaces through the normal
     // KeyPackage -> Welcome flow, bootstrapping from the device that linked it.
-    if let Some((channels, bootstrap)) = joins {
-        for channel in channels {
+    if let Some((spaces, bootstrap)) = joins {
+        for space in spaces {
             if let Err(e) = handle
-                .join_channel(channel.clone(), vec![bootstrap.clone()])
+                .join_space(space.clone(), vec![bootstrap.clone()])
                 .await
             {
-                tracing::warn!(?channel, "joining a linked channel failed: {e}");
+                tracing::warn!(?space, "joining a linked channel failed: {e}");
             }
         }
     }
@@ -775,16 +779,16 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
         loop {
             tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
             let now = screen::now_ms();
-            // Prune the (non-rendered) last-seen map; collect who is still live per channel.
-            let mut live: HashMap<ChannelId, HashSet<IdentityId>> = HashMap::new();
+            // Prune the (non-rendered) last-seen map; collect who is still live per space.
+            let mut live: HashMap<SpaceId, HashSet<IdentityId>> = HashMap::new();
             {
                 let mut seen = ui.screen_last_seen.write();
-                for (channel, senders) in seen.iter_mut() {
+                for (space, senders) in seen.iter_mut() {
                     senders.retain(|_, &mut last| {
                         now.saturating_sub(last) < screen::SCREEN_IDLE_TIMEOUT_MS
                     });
                     if !senders.is_empty() {
-                        live.insert(channel.clone(), senders.keys().cloned().collect());
+                        live.insert(space.clone(), senders.keys().cloned().collect());
                     }
                 }
                 seen.retain(|_, senders| !senders.is_empty());
@@ -795,41 +799,38 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
             }
         }
     });
-    // Repopulate channels we are already a member of (restart path) and — crucial
+    // Repopulate spaces we are already a member of (restart path) and — crucial
     // for reconnect — RE-SUBSCRIBE each one's transport overlay. On restart the
     // engine is revived from the durable store (already a member), but the freshly
     // built transport is subscribed to NOTHING; without re-joining, the peer is
     // severed (no live frames, no catch-up). We pass NO bootstrap: the runner owns a
-    // durable per-channel address book of every member it has learned, so it
+    // durable per-space address book of every member it has learned, so it
     // re-dials them itself — this is what lets even a FOUNDER (no inviter) reconnect.
-    if let Ok(channels) = session.handle.channels().await {
+    if let Ok(spaces) = session.handle.spaces().await {
         // Restore the user's preferred rail order (drag-to-reorder, persisted).
-        let channels = apply_channel_order(channels, &ui.settings.peek().channel_order);
-        for ch in &channels {
-            if let Err(e) = session.handle.join_channel(ch.clone(), Vec::new()).await {
-                tracing::warn!(channel = ?ch, error = %e, "could not reconnect channel on restart");
+        let spaces = apply_space_order(spaces, &ui.settings.peek().space_order);
+        for ch in &spaces {
+            if let Err(e) = session.handle.join_space(ch.clone(), Vec::new()).await {
+                tracing::warn!(space = ?ch, error = %e, "could not reconnect channel on restart");
             }
             if let Ok(history) = session.handle.history(ch.clone()).await {
                 let history = sort_for_display(history);
-                // Compute the persisted unread badge from the durable last-read marker
-                // (backfill does NOT increment; it recomputes), so a channel that gained
-                // messages since we last viewed it shows its badge after a restart.
-                seed_unread(ui, ch, &history, &session.me);
-                // The mention badge (#89) is recomputed the same way, so an unread
-                // mention survives a restart too.
-                seed_mentions(ui, ch, &history, &session.me);
+                // Compute the persisted unread and mention badges (#89) of each channel
+                // from its durable last-read marker (backfill does NOT increment; it
+                // recomputes), so they survive a restart.
+                seed_badges(ui, ch, &history, &session.me);
                 // Attachments and custom emoji already on disk render without a click.
                 seed_files_held(ui, &session.handle, &history).await;
-                set_channel_history(ui, ch, history);
+                set_space_history(ui, ch, history);
             }
             refresh_epoch(ui, &session.handle, ch).await;
         }
         if ui.selected.peek().is_none() {
-            if let Some(first) = channels.first() {
-                select_channel(ui, first.clone());
+            if let Some(first) = spaces.first() {
+                select_space(ui, first.clone());
             }
         }
-        ui.channels.set(channels);
+        ui.spaces.set(spaces);
     }
 
     // Seed the profile map from the durable cache (names/colours — and any held
@@ -844,7 +845,7 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
     }
 
     // Push our own profile from the local UI settings: this persists + announces
-    // it to every joined channel so peers learn our chosen name/colour/status.
+    // it to every joined space so peers learn our chosen name/colour/status.
     // `None` KEEPS any existing avatar (a restart/auto-push must not drop the
     // picture). The resulting ProfileUpdated for ourselves folds back through the loop.
     {
@@ -852,7 +853,12 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
         let name = local_display_name(&settings, &session.username);
         if let Err(e) = session
             .handle
-            .set_own_profile(name, settings.status, settings.message_color, None)
+            .set_own_profile(
+                name,
+                settings.status.clone(),
+                settings.message_color.clone(),
+                None,
+            )
             .await
         {
             tracing::warn!("initial set_own_profile failed: {e}");
@@ -866,6 +872,15 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
             .await
         {
             tracing::warn!("initial set_status failed: {e}");
+        }
+        // Seed the mic's voice processing (echo cancellation, noise suppression, auto gain)
+        // before any call starts. Local-only; all on by default.
+        if let Err(e) = session
+            .handle
+            .set_voice_processing(settings.voice_processing())
+            .await
+        {
+            tracing::warn!("initial set_voice_processing failed: {e}");
         }
         // Seed the screen-share quality (capture resolution + frame rate) so the saved choice
         // applies to the next share. Local-only; defaults to 1080p/30.
@@ -895,7 +910,7 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
     // When each sender last explicitly STOPPED sharing (#85a), so a frame that lands just
     // after its stop signal does not re-show the tile (see `SCREEN_STOP_GRACE_MS`). Local
     // to the pump: nothing renders from it.
-    let mut screen_stopped: HashMap<(ChannelId, IdentityId), u64> = HashMap::new();
+    let mut screen_stopped: HashMap<(SpaceId, IdentityId), u64> = HashMap::new();
 
     loop {
         let event = tokio::select! {
@@ -906,12 +921,12 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
         };
         match event {
             EngineEvent::MessageReceived(message) => {
-                let channel = message.channel.clone();
+                let space = message.space.clone();
                 let id = message.id.clone();
                 let author = message.author.clone();
                 let is_own = author == session.me;
                 // The message's logical clock, kept before the message moves into the log —
-                // it advances the durable last-read watermark when this is the open channel.
+                // it advances the durable last-read watermark when this is the open space.
                 let logical = message.time.logical;
                 // Classify the content once (the message is moved into the log below).
                 // A call signal folds into the participant set; a file loads its bytes;
@@ -935,31 +950,35 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 let tracks_send = is_chat || matches!(message.content, Content::Edit { .. });
                 // Whether this message @-mentions US — the same check the feed and the
                 // inbox use — captured before the message moves into the log, so the
-                // per-channel mention badge (#89) can bump live alongside unread.
+                // per-space mention badge (#89) can bump live alongside unread.
                 let mentions_me = harmony_model::mentions(&message, &session.me);
+                // The channel whose unread badge this counts toward: a post's own
+                // channel; an unsupported placeholder shows in #general.
+                let channel = post_channel(&message).unwrap_or(ChannelId::GENERAL);
                 // Distinguish a FRESH local send from a re-receive (catch-up of our
                 // own old message already in the log) so only fresh sends go grey.
                 let already_present = ui
                     .messages
                     .peek()
-                    .get(&channel)
+                    .get(&space)
                     .is_some_and(|v| v.iter().any(|m| m.id == id));
-                add_channel_message(ui, &channel, message);
-                // Fold a call presence signal into the per-channel participant set
+                add_space_message(ui, &space, message);
+                // Fold a call presence signal into the per-space participant set
                 // (drives the rail's active-call indicator + count).
                 if let Some(kind) = call_kind {
-                    fold_call_event(ui, &channel, &author, kind);
+                    fold_call_event(ui, &space, &author, kind);
                 }
                 // A message from someone ends their "typing…" indicator at once.
                 if !is_own && !already_present {
                     let ended = ui
                         .typing
                         .peek()
-                        .get(&channel)
+                        .get(&space)
                         .is_some_and(|typists| typists.contains_key(&author));
+                    // (Whatever channel they were typing in: they just posted.)
                     if ended {
                         let mut map = ui.typing.write();
-                        if let Some(typists) = map.get_mut(&channel) {
+                        if let Some(typists) = map.get_mut(&space) {
                             typists.remove(&author);
                         }
                     }
@@ -969,21 +988,33 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                     // overlay (MessageSent) or could not (MessageSendFailed).
                     ui.send_status.write().insert(id, SendStatus::Sending);
                 }
-                // A live chat message from someone else either marks the open channel READ
+                // A live chat message from someone else either marks the open space READ
                 // (advance the durable watermark, so it stays read across a restart) or
-                // bumps the in-session unread badge for a channel we are not viewing. The
-                // startup repopulation and `ChannelJoined` seed the badge from the persisted
+                // bumps the in-session unread badge for a space we are not viewing. The
+                // startup repopulation and `SpaceJoined` seed the badge from the persisted
                 // marker instead (backfill recomputes, never increments). Call signals,
                 // reactions, and our own messages never count.
                 if is_chat && !is_own {
-                    if ui.selected.peek().as_ref() == Some(&channel) {
-                        mark_read(ui, &channel, logical);
+                    let viewing = ui.selected.peek().as_ref() == Some(&space)
+                        && channel_in_view_now(ui, &space) == channel;
+                    if viewing {
+                        mark_read(ui, &space, &channel, logical);
                     } else {
-                        *ui.unread.write().entry(channel.clone()).or_insert(0) += 1;
+                        *ui.unread
+                            .write()
+                            .entry(space.clone())
+                            .or_default()
+                            .entry(channel)
+                            .or_insert(0) += 1;
                         // A mention of us in a channel we are not viewing bumps the
                         // distinct mention badge too (#89). Cleared on view, like unread.
                         if mentions_me {
-                            *ui.mentions.write().entry(channel.clone()).or_insert(0) += 1;
+                            *ui.mentions
+                                .write()
+                                .entry(space.clone())
+                                .or_default()
+                                .entry(channel)
+                                .or_insert(0) += 1;
                         }
                     }
                 }
@@ -991,20 +1022,20 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                     let handle = session.handle.clone();
                     spawn(async move { refresh_file_held(ui, &handle, hash).await });
                 }
-                ensure_channel_listed(ui, &channel);
+                ensure_space_listed(ui, &space);
             }
             EngineEvent::MessageSent { message, .. } => {
                 // Reached a live overlay: clear the pending state -> normal text.
                 ui.send_status.write().remove(&message);
             }
             EngineEvent::MessageSendFailed {
-                channel,
+                space,
                 message,
                 reason,
             } => {
-                tracing::warn!(?channel, %reason, "message failed to send");
+                tracing::warn!(?space, %reason, "message failed to send");
                 // A delete has no line of its own to mark "not sent", so say it.
-                let was_delete = ui.messages.peek().get(&channel).is_some_and(|list| {
+                let was_delete = ui.messages.peek().get(&space).is_some_and(|list| {
                     list.iter()
                         .any(|m| m.id == message && matches!(m.content, Content::Delete { .. }))
                 });
@@ -1018,16 +1049,20 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 }
                 ui.send_status.write().insert(message, SendStatus::Failed);
             }
-            EngineEvent::Typing { channel, identity } => {
+            EngineEvent::Typing {
+                space,
+                channel,
+                identity,
+            } => {
                 if identity != session.me {
                     ui.typing
                         .write()
-                        .entry(channel)
+                        .entry(space)
                         .or_default()
-                        .insert(identity, typing::typing_until(screen::now_ms()));
+                        .insert(identity, (channel, typing::typing_until(screen::now_ms())));
                 }
             }
-            EngineEvent::MessageDeleted { channel, message } => {
+            EngineEvent::MessageDeleted { space, message } => {
                 ui.send_status.write().remove(&message);
                 // A message being edited or awaiting a delete confirm is gone.
                 if ui.editing.peek().as_ref().is_some_and(|d| d.id == message) {
@@ -1036,82 +1071,83 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 if ui.delete_confirm.peek().as_ref() == Some(&message) {
                     ui.delete_confirm.set(None);
                 }
-                remove_channel_message(ui, &channel, &message);
+                remove_space_message(ui, &space, &message);
             }
-            EngineEvent::ChannelJoined(channel) => {
-                ensure_channel_listed(ui, &channel);
-                if let Ok(history) = session.handle.history(channel.clone()).await {
+            EngineEvent::SpaceJoined(space) => {
+                ensure_space_listed(ui, &space);
+                if let Ok(history) = session.handle.history(space.clone()).await {
                     let history = sort_for_display(history);
                     // Seed the unread badge from the persisted marker (same backfill rule
                     // as the startup repopulation above): recompute, never increment.
-                    seed_unread(ui, &channel, &history, &session.me);
-                    seed_mentions(ui, &channel, &history, &session.me);
+                    seed_badges(ui, &space, &history, &session.me);
                     seed_files_held(ui, &session.handle, &history).await;
-                    set_channel_history(ui, &channel, history);
+                    set_space_history(ui, &space, history);
                 }
-                refresh_epoch(ui, &session.handle, &channel).await;
-                refresh_members(ui, &session.handle, &channel).await;
+                refresh_epoch(ui, &session.handle, &space).await;
+                refresh_members(ui, &session.handle, &space).await;
                 if ui.selected.peek().is_none() {
-                    select_channel(ui, channel);
+                    select_space(ui, space);
                 }
             }
-            EngineEvent::ChannelLeft(channel) => {
-                // Drop every trace of the left channel from the UI; if it was the
-                // selected one, fall back to the first remaining channel (or none).
-                ui.channels.write().retain(|c| c != &channel);
-                drop_channel_messages(ui, &channel);
-                ui.epochs.write().remove(&channel);
-                ui.members.write().remove(&channel);
-                ui.presence.write().remove(&channel);
-                ui.member_status.write().remove(&channel);
-                ui.offline_notices.write().remove(&channel);
-                ui.connections.write().remove(&channel);
-                ui.syncing.write().remove(&channel);
-                ui.version_ahead.write().remove(&channel);
+            EngineEvent::SpaceLeft(space) => {
+                // Drop every trace of the left space from the UI; if it was the
+                // selected one, fall back to the first remaining space (or none).
+                ui.spaces.write().retain(|c| c != &space);
+                drop_space_messages(ui, &space);
+                ui.epochs.write().remove(&space);
+                ui.members.write().remove(&space);
+                ui.presence.write().remove(&space);
+                ui.member_status.write().remove(&space);
+                ui.offline_notices.write().remove(&space);
+                ui.connections.write().remove(&space);
+                ui.syncing.write().remove(&space);
+                ui.version_ahead.write().remove(&space);
                 // The runner ends any active call on leave; clear the local marker too.
-                ui.calls.write().remove(&channel);
-                ui.unread.write().remove(&channel);
-                ui.mentions.write().remove(&channel);
-                ui.call_participants.write().remove(&channel);
-                ui.speaking.write().remove(&channel);
+                ui.calls.write().remove(&space);
+                ui.unread.write().remove(&space);
+                ui.mentions.write().remove(&space);
+                ui.selected_channel.write().remove(&space);
+                ui.typing.write().remove(&space);
+                forget_read_markers(ui, &space);
+                ui.call_participants.write().remove(&space);
+                ui.speaking.write().remove(&space);
                 // Call-scoped per-participant pings; clear them (keyed by identity).
                 ui.rtt.write().clear();
-                ui.sharing.write().remove(&channel);
-                ui.screen_sharers.write().remove(&channel);
-                ui.screen_last_seen.write().remove(&channel);
-                screen_stopped.retain(|(c, _), _| c != &channel);
-                if ui.focused_share.peek().as_ref().map(|(c, _)| c) == Some(&channel) {
+                ui.sharing.write().remove(&space);
+                ui.screen_sharers.write().remove(&space);
+                ui.screen_last_seen.write().remove(&space);
+                screen_stopped.retain(|(c, _), _| c != &space);
+                if ui.focused_share.peek().as_ref().map(|(c, _)| c) == Some(&space) {
                     ui.focused_share.set(None);
                 }
-                if ui.selected.peek().as_ref() == Some(&channel) {
-                    let next = ui.channels.peek().first().cloned();
+                if ui.selected.peek().as_ref() == Some(&space) {
+                    let next = ui.spaces.peek().first().cloned();
                     if let Some(next) = next {
-                        select_channel(ui, next);
+                        select_space(ui, next);
                     } else {
                         ui.selected.set(None);
                     }
                 }
             }
-            EngineEvent::MembershipChanged { channel }
-            | EngineEvent::CommitFinalized { channel } => {
-                refresh_epoch(ui, &session.handle, &channel).await;
-                refresh_members(ui, &session.handle, &channel).await;
+            EngineEvent::MembershipChanged { space } | EngineEvent::CommitFinalized { space } => {
+                refresh_epoch(ui, &session.handle, &space).await;
+                refresh_members(ui, &session.handle, &space).await;
             }
-            EngineEvent::CommitRejected { channel, .. } => {
+            EngineEvent::CommitRejected { space, .. } => {
                 // Rollback != intent: the engine never auto-retries. We just
                 // reflect the new epoch; re-originating is a deliberate user act.
-                tracing::info!(?channel, "a local commit lost its epoch");
-                refresh_epoch(ui, &session.handle, &channel).await;
+                tracing::info!(?space, "a local commit lost its epoch");
+                refresh_epoch(ui, &session.handle, &space).await;
             }
             EngineEvent::BehindDetected {
-                channel,
+                space,
                 target_epoch,
             } => {
                 // We missed a commit and are catching up; the runner is already
-                // pulling the gap over the direct channel. Reflect the epoch once we
+                // pulling the gap over the direct space. Reflect the epoch once we
                 // recover (the catch-up's MembershipChanged refreshes it too).
-                tracing::info!(?channel, target_epoch, "behind detected; catching up");
-                refresh_epoch(ui, &session.handle, &channel).await;
+                tracing::info!(?space, target_epoch, "behind detected; catching up");
+                refresh_epoch(ui, &session.handle, &space).await;
             }
             EngineEvent::ProfileUpdated { identity, .. } => {
                 // Rebuild the full display-only view (which folds in any held avatar
@@ -1162,38 +1198,38 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                     }
                 }
             }
-            EngineEvent::ConnectionChanged { channel, connected } => {
-                ui.connections.write().insert(channel, connected);
+            EngineEvent::ConnectionChanged { space, connected } => {
+                ui.connections.write().insert(space, connected);
             }
-            // The channel's epoch went in/out of flux (a membership commit propagating,
+            // The space's epoch went in/out of flux (a membership commit propagating,
             // or we are catching up). Toggle the composer's non-blocking "Syncing…"
             // indicator. Flip-only from the engine, so this writes at most once per flip.
-            EngineEvent::SyncStateChanged { channel, syncing } => {
+            EngineEvent::SyncStateChanged { space, syncing } => {
                 if syncing {
-                    ui.syncing.write().insert(channel);
+                    ui.syncing.write().insert(space);
                 } else {
-                    ui.syncing.write().remove(&channel);
+                    ui.syncing.write().remove(&space);
                 }
             }
-            // A peer on this channel is on a NEWER wire-protocol version (Compat-M3,
-            // #93). Mark the channel so the composer shows a non-blocking, dismissible
+            // A peer on this space is on a NEWER wire-protocol version (Compat-M3,
+            // #93). Mark the space so the composer shows a non-blocking, dismissible
             // "update" banner. Flip-only from the engine, so this writes at most once
             // per newly-detected ahead peer.
             EngineEvent::PeerVersionAhead {
-                channel,
+                space,
                 identity,
                 peer_protocol,
             } => {
                 tracing::info!(
-                    ?channel,
+                    ?space,
                     ?identity,
                     peer_protocol,
                     "a peer is on a newer wire-protocol version"
                 );
-                ui.version_ahead.write().insert(channel);
+                ui.version_ahead.write().insert(space);
             }
             EngineEvent::PresenceChanged {
-                channel,
+                space,
                 identity,
                 online,
             } => {
@@ -1203,7 +1239,7 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 let was_online = ui
                     .presence
                     .peek()
-                    .get(&channel)
+                    .get(&space)
                     .and_then(|m| m.get(&identity))
                     .copied();
                 // A peer that drops offline can no longer be in a call (it may have
@@ -1217,7 +1253,7 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                     if was_online == Some(true) {
                         ui.offline_notices
                             .write()
-                            .entry(channel.clone())
+                            .entry(space.clone())
                             .or_default()
                             .push(OfflineNotice {
                                 wall_clock_ms: screen::now_ms(),
@@ -1246,24 +1282,24 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 }
                 ui.presence
                     .write()
-                    .entry(channel)
+                    .entry(space)
                     .or_default()
                     .insert(identity, online);
             }
             // A member changed their MANUAL status overlay (Active/Away/Dnd + custom),
-            // from the engine's flip-only StatusChanged. Record it per (channel, member);
+            // from the engine's flip-only StatusChanged. Record it per (space, member);
             // the members sidebar combines it with presence (offline wins) to colour the
             // dot and show the custom line. RETAINED across an offline blip — the combine
             // logic hides it while offline — and dropped only on ChannelLeft.
             EngineEvent::StatusChanged {
-                channel,
+                space,
                 identity,
                 state,
                 custom,
             } => {
                 ui.member_status
                     .write()
-                    .entry(channel)
+                    .entry(space)
                     .or_default()
                     .insert(identity, StatusView { state, custom });
             }
@@ -1271,54 +1307,66 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
             // runner's own send). On STOP, drop their <video> tile now instead of waiting
             // for the idle prune, and hold back any straggler frame for a short grace. A
             // START only lifts that grace: the tile itself still appears on the first frame.
+            // The runner ended OUR share itself (the shared window was closed): flip the
+            // Share button back and say why. The viewers were already told.
+            EngineEvent::ScreenShareEnded { space } => {
+                ui.sharing.write().remove(&space);
+                if ui.focused_share.peek().as_ref().map(|(c, _)| c) == Some(&space) {
+                    ui.focused_share.set(None);
+                }
+                show_notice(
+                    ui,
+                    "Screen share ended: the shared window was closed.".to_string(),
+                );
+            }
             EngineEvent::ScreenShareChanged {
-                channel,
+                space,
                 identity,
                 sharing,
             } => {
                 if sharing {
-                    screen_stopped.remove(&(channel, identity));
+                    screen_stopped.remove(&(space, identity));
                 } else {
                     {
                         let mut seen = ui.screen_last_seen.write();
-                        if let Some(senders) = seen.get_mut(&channel) {
+                        if let Some(senders) = seen.get_mut(&space) {
                             senders.remove(&identity);
                             if senders.is_empty() {
-                                seen.remove(&channel);
+                                seen.remove(&space);
                             }
                         }
                     }
                     let shown = ui
                         .screen_sharers
                         .peek()
-                        .get(&channel)
+                        .get(&space)
                         .is_some_and(|s| s.contains(&identity));
                     if shown {
                         let mut sharers = ui.screen_sharers.write();
-                        if let Some(senders) = sharers.get_mut(&channel) {
+                        if let Some(senders) = sharers.get_mut(&space) {
                             senders.remove(&identity);
                             if senders.is_empty() {
-                                sharers.remove(&channel);
+                                sharers.remove(&space);
                             }
                         }
                     }
-                    screen_stopped.insert((channel, identity), screen::now_ms());
+                    screen_stopped.insert((space, identity), screen::now_ms());
                 }
             }
             // A call participant started/stopped talking (runner-side debounced VAD).
             // Drives the call view's speaking ring; purely local (never propagated).
             EngineEvent::SpeakingChanged {
-                channel,
+                space,
                 identity,
                 speaking,
             } => {
                 let mut map = ui.speaking.write();
                 if speaking {
-                    map.entry(channel).or_default().insert(identity);
-                } else if let Some(set) = map.get_mut(&channel) {
+                    map.entry(space).or_default().insert(identity);
+                } else if let Some(set) = map.get_mut(&space) {
                     set.remove(&identity);
                     if set.is_empty() {
-                        map.remove(&channel);
+                        map.remove(&space);
                     }
                 }
             }
@@ -1331,43 +1379,43 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
             } => {
                 ui.rtt.write().insert(identity, rtt_ms);
             }
-            EngineEvent::Dropped { channel, reason } => {
-                tracing::warn!(?channel, %reason, "engine dropped a frame");
+            EngineEvent::Dropped { space, reason } => {
+                tracing::warn!(?space, %reason, "engine dropped a frame");
             }
             // Media-plane frames/losses: the engine media lane decrypts and surfaces
             // these, but there is NO codec / playback / call UI yet (DEFERRED.md
             // #43/#57). Log at trace so the plumbing is observable; rendering arrives
             // with the capture/codec shell.
             EngineEvent::MediaFrame {
-                channel,
+                space,
                 track,
                 frame_seq,
                 ..
             } => {
-                tracing::trace!(?channel, ?track, frame_seq, "media frame (no playback yet)");
+                tracing::trace!(?space, ?track, frame_seq, "media frame (no playback yet)");
             }
             EngineEvent::MediaLoss {
-                channel,
+                space,
                 track,
                 missing_seq,
                 ..
             } => {
-                tracing::trace!(?channel, ?track, missing_seq, "media loss (no PLC yet)");
+                tracing::trace!(?space, ?track, missing_seq, "media loss (no PLC yet)");
             }
             // An inbound SCREEN-share segment (milestone screen-share): stash the fMP4
             // bytes in the store (the webview fetches them over the custom protocol) and
             // nudge the JS Media Source manager to fetch + append for this sender. Mark the
             // sender actively sharing so its <video> tile shows (idle-pruned when frames
-            // stop). The bytes never travel through the eval channel.
+            // stop). The bytes never travel through the eval space.
             EngineEvent::ScreenFrame {
-                channel,
+                space,
                 sender,
                 data,
                 ..
             } => {
                 // A straggler frame just after this sender's explicit stop: ignore it so
                 // the tile does not reappear (#85a). Past the grace, forget the stop.
-                let key = (channel.clone(), sender.clone());
+                let key = (space.clone(), sender.clone());
                 let now = screen::now_ms();
                 if let Some(&stopped_at) = screen_stopped.get(&key) {
                     if screen::frame_within_stop_grace(Some(stopped_at), now) {
@@ -1392,18 +1440,18 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 // don't re-render the call view and churn the <video>).
                 ui.screen_last_seen
                     .write()
-                    .entry(channel.clone())
+                    .entry(space.clone())
                     .or_default()
                     .insert(sender.clone(), screen::now_ms());
                 let already = ui
                     .screen_sharers
                     .peek()
-                    .get(&channel)
+                    .get(&space)
                     .is_some_and(|s| s.contains(&sender));
                 if !already {
                     ui.screen_sharers
                         .write()
-                        .entry(channel)
+                        .entry(space)
                         .or_default()
                         .insert(sender);
                 }
@@ -1414,7 +1462,7 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 // order, which is what made playback jump/backtrack. The eval is tiny + fast.
                 let _ = document::eval(&js).await;
             }
-            // `Warning` is the engine's NON-FATAL anomaly channel (un-joined frame,
+            // `Warning` is the engine's NON-FATAL anomaly space (un-joined frame,
             // stale commit, undecryptable replay) — expected churn during join /
             // warmup. Log at debug so it does not alarm; visible via RUST_LOG.
             EngineEvent::Warning(warning) => tracing::debug!(%warning, "engine warning"),
@@ -1751,7 +1799,7 @@ fn Gate() -> Element {
                         }
                     },
                     NewLinkPhase::Receiving => rsx! {
-                        p { class: "settings-hint", "Receiving your account, channels and history…" }
+                        p { class: "settings-hint", "Receiving your account, spaces and history…" }
                     },
                     NewLinkPhase::Idle | NewLinkPhase::Starting => rsx! {
                         if matches!(current, GateMode::Create | GateMode::Recover) {
@@ -1843,7 +1891,7 @@ fn Gate() -> Element {
                 div { class: "modal", onclick: move |e| e.stop_propagation(),
                     h3 { "Reset account?" }
                     p { class: "settings-hint",
-                        "This permanently deletes EVERYTHING stored on this device: your identity keystore, every channel and all message history, your settings, and downloaded files. It cannot be undone and your messages cannot be recovered without a backup. Other members of your channels are not affected."
+                        "This permanently deletes EVERYTHING stored on this device: your identity keystore, every space and all message history, your settings, and downloaded files. It cannot be undone and your messages cannot be recovered without a backup. Other members of your spaces are not affected."
                     }
                     input {
                         r#type: "text",
@@ -1968,7 +2016,7 @@ fn Shell() -> Element {
     let show_settings = *ui.show_settings.read();
     // Settings is now a floating popup OVER the chat (not a Feed swap), so the chat +
     // members sidebar stay mounted behind it. The members column shows whenever a
-    // channel is selected; the grid collapses it to zero otherwise (see `.shell`).
+    // space is selected; the grid collapses it to zero otherwise (see `.shell`).
     let with_members = ui.selected.read().is_some();
     let shell_class = if with_members {
         "shell with-members"
@@ -1992,14 +2040,20 @@ fn Shell() -> Element {
         if show_settings {
             SettingsPopup {}
         }
-        if *ui.modal.read() == Modal::AddChannel {
-            AddChannelModal {}
+        if *ui.modal.read() == Modal::AddSpace {
+            AddSpaceModal {}
+        }
+        if let Some(prompt) = ui.channel_prompt.read().clone() {
+            ChannelModal { prompt }
         }
         if ui.profile_card.read().is_some() {
             ProfileCardPanel {}
         }
-        if ui.channel_menu.read().is_some() {
-            ChannelMenuOverlay {}
+        if ui.share_picker.read().is_some() {
+            share_picker::SharePicker {}
+        }
+        if ui.space_menu.read().is_some() {
+            SpaceMenuOverlay {}
         }
         if ui.user_menu.read().is_some() {
             UserMenuOverlay {}
@@ -2058,7 +2112,7 @@ fn Toast() -> Element {
 
 /// The non-blocking "a newer build is available" banner (#94 v0). Mirrors the
 /// peer-version banner's muted/info look + dismiss behavior (see `.composer-version`),
-/// but is a top-anchored APP banner (the newer build is global, not channel-scoped) so
+/// but is a top-anchored APP banner (the newer build is global, not space-scoped) so
 /// the two never overlap. Reads `update_available` (`Some((tag, html_url))`); "update"
 /// opens the release page in the system browser via the same [`open::that`] path the
 /// markdown links use, and ✕ hides it for the session.
@@ -2103,53 +2157,50 @@ fn UpdateBanner() -> Element {
 #[component]
 fn Rail() -> Element {
     let ui = use_context::<Ui>();
-    let channels = ui.channels.read().clone();
+    let spaces = ui.spaces.read().clone();
     let selected = ui.selected.read().clone();
     let connections = ui.connections.read().clone();
     let unread = ui.unread.read().clone();
     let mentions = ui.mentions.read().clone();
     let call_participants = ui.call_participants.read().clone();
     let call_indicator = ui.settings.read().call_indicator;
+    let models = ui.models.read();
+    let chosen = ui.selected_channel.read();
 
     rsx! {
         div { class: "rail",
             div { class: "rail-header",
-                span { "Channels" }
+                span { "Spaces" }
                 button {
                     class: "rail-add",
-                    title: "Create or join a channel",
-                    onclick: move |_| ui.modal.clone().set(Modal::AddChannel),
+                    title: "Create or join a space",
+                    onclick: move |_| ui.modal.clone().set(Modal::AddSpace),
                     "+"
                 }
             }
             div { class: "rail-list",
-                if channels.is_empty() {
-                    div { class: "rail-empty", "No channels yet.\nUse ＋ to start one." }
+                if spaces.is_empty() {
+                    div { class: "rail-empty", "No spaces yet.\nUse ＋ to start one." }
                 }
-                for channel in channels.iter() {
+                for space in spaces.iter() {
                     {
-                        let is_selected = selected.as_ref() == Some(channel);
-                        let this = channel.clone();
-                        let menu_channel = channel.clone();
-                        let drag_src = channel.clone();
-                        let drop_target = channel.clone();
-                        let dragging = ui.drag_channel.read().as_ref() == Some(channel);
-                        // Unread is cleared the moment a channel is selected, so the
-                        // open channel never shows a badge even before the signal settles.
-                        let unread_count = if is_selected {
-                            0
-                        } else {
-                            unread.get(channel).copied().unwrap_or(0)
-                        };
-                        // Unread MENTIONS (#89): a distinct accent `@` badge. Cleared on
-                        // select like unread, so the open channel never shows it.
-                        let mention_count = if is_selected {
-                            0
-                        } else {
-                            mentions.get(channel).copied().unwrap_or(0)
-                        };
+                        let is_selected = selected.as_ref() == Some(space);
+                        let this = space.clone();
+                        let menu_space = space.clone();
+                        let drag_src = space.clone();
+                        let drop_target = space.clone();
+                        let dragging = ui.drag_space.read().as_ref() == Some(space);
+                        // The space's badge sums its listed channels' counts. The channel
+                        // in view reads as zero even before the signal settles.
+                        let model = models.get(space);
+                        let in_view = is_selected
+                            .then(|| channel_in_view(&chosen, &models, space));
+                        let unread_count = space_badge(unread.get(space), model, in_view);
+                        // Unread MENTIONS (#89): a distinct accent `@` badge, summed the
+                        // same way.
+                        let mention_count = space_badge(mentions.get(space), model, in_view);
                         // A non-empty participant set => a live call; its size is the count.
-                        let call_count = call_participants.get(channel).map_or(0, |s| s.len());
+                        let call_count = call_participants.get(space).map_or(0, |s| s.len());
                         let mut item_class = String::from("rail-item");
                         if is_selected {
                             item_class.push_str(" selected");
@@ -2160,7 +2211,7 @@ fn Rail() -> Element {
                         if unread_count > 0 {
                             item_class.push_str(" unread");
                         }
-                        let (dot_class, dot_title) = conn_indicator(connections.get(channel).copied());
+                        let (dot_class, dot_title) = conn_indicator(connections.get(space).copied());
                         let call_chip = call_chip_text(call_indicator, call_count);
                         let unread_label = if unread_count > 99 {
                             "99+".to_string()
@@ -2169,41 +2220,40 @@ fn Rail() -> Element {
                         };
                         rsx! {
                             button {
-                                key: "{channel.0}",
+                                key: "space-{space.0}",
                                 class: "{item_class}",
-                                // Drag to reorder; the order persists (see `reorder_channels`).
+                                // Drag to reorder; the order persists (see `reorder_spaces`).
                                 draggable: true,
-                                onclick: move |_| select_channel(ui, this.clone()),
-                                // Right-click: open the channel context menu (e.g. to
+                                onclick: move |_| select_space(ui, this.clone()),
+                                // Right-click: open the space context menu (e.g. to
                                 // create an invite link) anchored at the cursor.
                                 oncontextmenu: move |e| {
                                     e.prevent_default();
                                     let p = e.client_coordinates();
-                                    ui.channel_menu.clone().set(Some(ChannelMenu {
-                                        channel: menu_channel.clone(),
+                                    ui.space_menu.clone().set(Some(SpaceMenu {
+                                        space: menu_space.clone(),
                                         x: p.x,
                                         y: p.y,
                                     }));
                                 },
-                                ondragstart: move |_| ui.drag_channel.clone().set(Some(drag_src.clone())),
+                                ondragstart: move |_| ui.drag_space.clone().set(Some(drag_src.clone())),
                                 // Allow a drop here (default would reject it).
                                 ondragover: move |e| e.prevent_default(),
                                 ondrop: move |e| {
                                     e.prevent_default();
-                                    if let Some(src) = ui.drag_channel.peek().clone() {
-                                        reorder_channels(ui, &src, &drop_target);
+                                    if let Some(src) = ui.drag_space.peek().clone() {
+                                        reorder_spaces(ui, &src, &drop_target);
                                     }
-                                    ui.drag_channel.clone().set(None);
+                                    ui.drag_space.clone().set(None);
                                 },
-                                ondragend: move |_| ui.drag_channel.clone().set(None),
+                                ondragend: move |_| ui.drag_space.clone().set(None),
                                 span { class: "{dot_class}", title: "{dot_title}" }
-                                span { class: "rail-hash", "#" }
-                                span { class: "rail-name", title: "{channel.0}", "{channel.0}" }
+                                span { class: "rail-name", title: "{space.0}", "{space.0}" }
                                 if let Some(chip) = call_chip {
                                     span { class: "rail-call", title: "Voice call in progress", "{chip}" }
                                 }
                                 // The mention badge sits before the plain unread count so
-                                // a pinged channel reads "@N" at a glance.
+                                // a pinged space reads "@N" at a glance.
                                 if mention_count > 0 {
                                     span {
                                         class: "rail-mention",
@@ -2219,6 +2269,9 @@ fn Rail() -> Element {
                                     }
                                 }
                             }
+                            if is_selected {
+                                ChannelRows { key: "channels-{space.0}", space: space.clone() }
+                            }
                         }
                     }
                 }
@@ -2227,6 +2280,242 @@ fn Rail() -> Element {
                 class: "rail-gear",
                 onclick: move |_| ui.show_settings.clone().set(true),
                 "⚙  Settings"
+            }
+        }
+    }
+}
+
+/// The channels of the selected space, listed under it in the rail: `#general`
+/// first, then the rest by creation. A row opens its channel; its creator also gets
+/// rename and delete controls (only the creator's rename or delete counts, so no one
+/// else is offered them). `+` creates a channel any member can post in.
+#[component]
+fn ChannelRows(space: SpaceId) -> Element {
+    let ui = use_context::<Ui>();
+    let me = ui.session.read().as_ref().map(|s| s.me.clone());
+    let models = ui.models.read();
+    let empty = harmony_model::SpaceModel::default();
+    let model = models.get(&space).unwrap_or(&empty);
+    let in_view = channel_in_view(&ui.selected_channel.read(), &models, &space);
+    let unread = ui.unread.read();
+    let mentions = ui.mentions.read();
+    let unread = unread.get(&space);
+    let mentions = mentions.get(&space);
+    let create_space = space.clone();
+
+    rsx! {
+        div { class: "rail-channels",
+            div { class: "rail-channels-head",
+                span { "Channels" }
+                button {
+                    class: "rail-channel-add",
+                    title: "Create a channel",
+                    onclick: move |_| {
+                        ui.channel_prompt.clone().set(Some(ChannelPrompt {
+                            space: create_space.clone(),
+                            action: ChannelAction::Create,
+                        }));
+                    },
+                    "+"
+                }
+            }
+            for channel in model.channels.iter() {
+                {
+                    let id = channel.id;
+                    let is_open = id == in_view;
+                    let unread_count = if is_open {
+                        0
+                    } else {
+                        unread.and_then(|m| m.get(&id)).copied().unwrap_or(0)
+                    };
+                    let mention_count = if is_open {
+                        0
+                    } else {
+                        mentions.and_then(|m| m.get(&id)).copied().unwrap_or(0)
+                    };
+                    let mine = channel.creator.is_some() && channel.creator == me;
+                    let mut class = String::from("rail-channel");
+                    if is_open {
+                        class.push_str(" selected");
+                    }
+                    if unread_count > 0 {
+                        class.push_str(" unread");
+                    }
+                    let open_space = space.clone();
+                    let rename_space = space.clone();
+                    let delete_space = space.clone();
+                    let name = channel.name.clone();
+                    let rename_name = channel.name.clone();
+                    let delete_name = channel.name.clone();
+                    let unread_label = if unread_count > 99 {
+                        "99+".to_string()
+                    } else {
+                        unread_count.to_string()
+                    };
+                    rsx! {
+                        div {
+                            key: "{short_hex(&id.0)}",
+                            class: "{class}",
+                            onclick: move |_| select_channel(ui, open_space.clone(), id),
+                            span { class: "rail-hash", "#" }
+                            span { class: "rail-name", title: "{name}", "{name}" }
+                            if mention_count > 0 {
+                                span {
+                                    class: "rail-mention",
+                                    title: "{mention_count} unread mention(s)",
+                                    "@{mention_count}"
+                                }
+                            }
+                            if unread_count > 0 {
+                                span { class: "rail-unread", title: "{unread_count} unread", "{unread_label}" }
+                            }
+                            if mine {
+                                button {
+                                    class: "rail-channel-tool",
+                                    title: "Rename channel",
+                                    onclick: move |e| {
+                                        e.stop_propagation();
+                                        ui.channel_prompt.clone().set(Some(ChannelPrompt {
+                                            space: rename_space.clone(),
+                                            action: ChannelAction::Rename(id, rename_name.clone()),
+                                        }));
+                                    },
+                                    "✎"
+                                }
+                                button {
+                                    class: "rail-channel-tool",
+                                    title: "Delete channel",
+                                    onclick: move |e| {
+                                        e.stop_propagation();
+                                        ui.channel_prompt.clone().set(Some(ChannelPrompt {
+                                            space: delete_space.clone(),
+                                            action: ChannelAction::Delete(id, delete_name.clone()),
+                                        }));
+                                    },
+                                    "✕"
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The create / rename / delete channel dialog. Create and rename validate the name
+/// (the same rule every peer's fold applies); delete asks for a confirmation, since a
+/// deleted channel cannot be brought back. Each sends one `Content::Channel` op.
+#[component]
+fn ChannelModal(prompt: ChannelPrompt) -> Element {
+    let ui = use_context::<Ui>();
+    let initial = match &prompt.action {
+        ChannelAction::Rename(_, name) => name.clone(),
+        _ => String::new(),
+    };
+    let mut name = use_signal(move || initial);
+    let mut error = use_signal(String::new);
+    let mut busy = use_signal(|| false);
+    let close = move |_| ui.channel_prompt.clone().set(None);
+    let deleting = matches!(prompt.action, ChannelAction::Delete(..));
+    let (title, button_label) = match &prompt.action {
+        ChannelAction::Create => ("Create a channel".to_string(), "Create"),
+        ChannelAction::Rename(_, old) => (format!("Rename #{old}"), "Rename"),
+        ChannelAction::Delete(_, old) => (format!("Delete #{old}?"), "Delete"),
+    };
+    let action = prompt.action.clone();
+    let space = prompt.space.clone();
+
+    let submit = use_callback(move |_: ()| {
+        if busy() {
+            return;
+        }
+        let change = match &action {
+            ChannelAction::Delete(target, _) => ChannelChange::Delete { target: *target },
+            ChannelAction::Create | ChannelAction::Rename(..) => {
+                let valid = match harmony_core_types::validate_channel_name(&name.peek()) {
+                    Ok(valid) => valid,
+                    Err(e) => {
+                        error.set(format!("{e}"));
+                        return;
+                    }
+                };
+                match &action {
+                    ChannelAction::Rename(target, _) => ChannelChange::Rename {
+                        target: *target,
+                        name: valid,
+                    },
+                    _ => ChannelChange::Create { name: valid },
+                }
+            }
+        };
+        let Some(session) = ui.session.peek().clone() else {
+            return;
+        };
+        busy.set(true);
+        let space = space.clone();
+        let creating = matches!(action, ChannelAction::Create);
+        let mut ui = ui;
+        spawn(async move {
+            match session
+                .handle
+                .send_op(space.clone(), Content::Channel(change), None)
+                .await
+            {
+                Ok(id) => {
+                    ui.channel_prompt.set(None);
+                    // A new channel opens at once (its id is the op's id).
+                    if let Some(id) = id.filter(|_| creating) {
+                        select_channel(ui, space, ChannelId::created_by(&id));
+                    }
+                }
+                Err(e) => {
+                    error.set(format!("{e}"));
+                    busy.set(false);
+                }
+            }
+        });
+    });
+
+    rsx! {
+        div { class: "modal-scrim", onclick: close,
+            div { class: "modal", onclick: move |e| e.stop_propagation(),
+                h3 { "{title}" }
+                if deleting {
+                    div { class: "settings-hint",
+                        "The channel and its messages disappear for everyone. This cannot be undone."
+                    }
+                } else {
+                    input {
+                        r#type: "text",
+                        placeholder: "channel name (e.g. design)",
+                        value: "{name}",
+                        maxlength: "{harmony_core_types::MAX_CHANNEL_NAME_CHARS}",
+                        autofocus: true,
+                        autocomplete: "off",
+                        "autocorrect": "off",
+                        "autocapitalize": "off",
+                        spellcheck: false,
+                        oninput: move |e| name.set(e.value()),
+                        onkeydown: move |e| {
+                            if e.key() == Key::Enter {
+                                submit.call(());
+                            }
+                        },
+                    }
+                }
+                if !error.read().is_empty() {
+                    div { class: "modal-error", "{error}" }
+                }
+                div { class: "modal-actions",
+                    button { class: "btn-ghost", onclick: close, "Cancel" }
+                    button {
+                        class: if deleting { "btn-danger" } else { "btn-accent" },
+                        disabled: busy(),
+                        onclick: move |_| submit.call(()),
+                        "{button_label}"
+                    }
+                }
             }
         }
     }
@@ -2242,9 +2531,14 @@ fn TopBar() -> Element {
     let connected = selected
         .as_ref()
         .and_then(|ch| ui.connections.read().get(ch).copied());
-    // Total unread mentions across all channels (#89) — the bell badge. Mirrors the
-    // per-channel rail badge: it counts mentions above each channel's last-read marker.
-    let total_mentions: u32 = ui.mentions.read().values().sum();
+    // Total unread mentions across all spaces (#89) — the bell badge. Mirrors the
+    // per-space rail badge: it counts mentions above each space's last-read marker.
+    let total_mentions: u32 = ui
+        .mentions
+        .read()
+        .values()
+        .flat_map(|per_channel| per_channel.values())
+        .fold(0u32, |sum, n| sum.saturating_add(*n));
     let mention_label = if total_mentions > 99 {
         "99+".to_string()
     } else {
@@ -2255,12 +2549,13 @@ fn TopBar() -> Element {
         div { class: "topbar",
             span { class: "wordmark mono", "harmony" }
             div { class: "topbar-divider" }
-            if let Some(channel) = selected {
+            if let Some(space) = selected {
                 {
                     let (dot_class, label) = conn_indicator(connected);
+                    let channel = channel_name_in_view(ui, &space);
                     rsx! {
                         span { class: "{dot_class}" }
-                        span { class: "topbar-channel", "# {channel.0}" }
+                        span { class: "topbar-channel", "{space.0}  ·  # {channel}" }
                         span { class: "topbar-conn", "{label}" }
                     }
                 }
@@ -2270,9 +2565,9 @@ fn TopBar() -> Element {
                     span { class: "topbar-epoch", "connecting…" }
                 }
                 div { class: "topbar-spacer" }
-                CallControls { channel }
+                CallControls { space }
             } else {
-                span { class: "topbar-epoch", "no channel selected" }
+                span { class: "topbar-epoch", "no space selected" }
                 div { class: "topbar-spacer" }
             }
             // The mentions-inbox bell (#89): toggles the aggregated "your mentions"
@@ -2294,9 +2589,9 @@ fn TopBar() -> Element {
 }
 
 /// The aggregated "your mentions" inbox (#89): a dismissible top-right panel listing
-/// recent @-mentions of us across ALL channels, newest first, unread ones highlighted.
-/// Clicking a row selects that channel and scrolls to the message (the reply-jump
-/// path). Pure presentation over [`collect_mentions`] — no protocol; viewing a channel
+/// recent @-mentions of us across ALL spaces, newest first, unread ones highlighted.
+/// Clicking a row selects that space and scrolls to the message (the reply-jump
+/// path). Pure presentation over [`collect_mentions`] — no protocol; viewing a space
 /// clears its highlights via the shared last-read watermark.
 #[component]
 fn MentionInbox() -> Element {
@@ -2317,6 +2612,7 @@ fn MentionInbox() -> Element {
         }
     };
     let messages = ui.messages.read();
+    let models = ui.models.read();
     let entries = collect_mentions(
         &messages,
         &settings.last_read,
@@ -2341,8 +2637,13 @@ fn MentionInbox() -> Element {
                 div { class: "mention-inbox-list",
                     for entry in entries.iter() {
                         {
-                            let jump_ch = entry.channel.clone();
+                            let jump_ch = entry.space.clone();
+                            let jump_channel = entry.channel;
                             let jump_id = entry.message_id.clone();
+                            let channel_name = models
+                                .get(&entry.space)
+                                .and_then(|m| m.channels.get(&entry.channel))
+                                .map_or_else(|| "deleted channel".to_string(), |c| c.name.clone());
                             let row_class = if entry.unread {
                                 "mention-row unread"
                             } else {
@@ -2354,11 +2655,11 @@ fn MentionInbox() -> Element {
                                     class: "{row_class}",
                                     title: "Jump to message",
                                     onclick: move |_| {
-                                        // Close, switch to the channel, then scroll to the
+                                        // Close, switch to the space, then scroll to the
                                         // message once its feed has mounted (a small delay —
-                                        // the cross-channel feed needs a moment to render).
+                                        // the cross-space feed needs a moment to render).
                                         ui.mention_inbox.clone().set(false);
-                                        select_channel(ui, jump_ch.clone());
+                                        select_channel(ui, jump_ch.clone(), jump_channel);
                                         let anchor = msg_anchor(&jump_id);
                                         spawn(async move {
                                             tokio::time::sleep(
@@ -2369,7 +2670,7 @@ fn MentionInbox() -> Element {
                                         });
                                     },
                                     div { class: "mention-row-meta",
-                                        span { class: "mention-row-channel", "# {entry.channel.0}" }
+                                        span { class: "mention-row-channel", "{entry.space.0} · # {channel_name}" }
                                         span { class: "mention-row-author", "{name_of(&entry.author)}" }
                                         if entry.unread {
                                             span { class: "mention-row-dot", title: "Unread" }
@@ -2386,22 +2687,22 @@ fn MentionInbox() -> Element {
     }
 }
 
-/// Voice-call controls in the channel header: a Call button
+/// Voice-call controls in the space header: a Call button
 /// when idle, or an "in call" indicator + Mute + End when a call is active. Thin —
 /// it only drives the [`RunnerHandle`] via the [`start_call`]/[`end_call`]/
 /// [`toggle_mute`] helpers; no protocol logic.
 #[component]
-fn CallControls(channel: ChannelId) -> Element {
+fn CallControls(space: SpaceId) -> Element {
     let ui = use_context::<Ui>();
-    let in_call = ui.calls.read().contains(&channel);
+    let in_call = ui.calls.read().contains(&space);
     let muted = *ui.muted.read();
 
     if !in_call {
-        let ch = channel.clone();
+        let ch = space.clone();
         return rsx! {
             button {
                 class: "call-btn call-start",
-                title: "Start a voice call (use headphones)",
+                title: "Start a voice call",
                 onclick: move |_| {
                     let ch = ch.clone();
                     spawn(async move { start_call(ui, &ch).await });
@@ -2411,15 +2712,15 @@ fn CallControls(channel: ChannelId) -> Element {
         };
     }
 
-    let ch_end = channel.clone();
-    let ch_share = channel.clone();
+    let ch_end = space.clone();
+    let ch_share = space.clone();
     let (mute_class, mute_label, mute_title) = if muted {
         ("call-btn call-mute muted", "🔇 Unmute", "Unmute microphone")
     } else {
         ("call-btn call-mute", "🎙 Mute", "Mute microphone")
     };
     // Screen-share toggle (milestone screen-share) — shown only where capture is supported.
-    let sharing = ui.sharing.read().contains(&channel);
+    let sharing = ui.sharing.read().contains(&space);
     let (share_class, share_label, share_title) = if sharing {
         (
             "call-btn call-screen sharing",
@@ -2446,9 +2747,8 @@ fn CallControls(channel: ChannelId) -> Element {
                     if sharing {
                         spawn(async move { stop_screen_share(ui, &ch).await });
                     } else {
-                        // Share the entire screen directly (first time triggers the macOS
-                        // screen-recording prompt). Per-window selection is deferred.
-                        spawn(async move { start_screen_share(ui, &ch).await });
+                        // Open the picker (a screen or one window); it starts the share.
+                        ui.share_picker.clone().set(Some(ch));
                     }
                 },
                 "{share_label}"
@@ -2466,7 +2766,7 @@ fn CallControls(channel: ChannelId) -> Element {
     }
 }
 
-/// The rail's active-call chip text for a channel, honoring the user's
+/// The rail's active-call chip text for a space, honoring the user's
 /// [`CallIndicatorStyle`] preference. `None` => render nothing (no call, or the user
 /// disabled the indicator); `Some("📞")` for icon-only; `Some("📞 3")` for icon+count.
 fn call_chip_text(style: CallIndicatorStyle, count: usize) -> Option<String> {
@@ -2480,7 +2780,7 @@ fn call_chip_text(style: CallIndicatorStyle, count: usize) -> Option<String> {
     }
 }
 
-/// Map a channel's known connectivity to a CSS dot class + human label.
+/// Map a space's known connectivity to a CSS dot class + human label.
 /// `None` = not yet known (just opened / connecting).
 fn conn_indicator(connected: Option<bool>) -> (&'static str, &'static str) {
     match connected {
@@ -2518,7 +2818,7 @@ fn AvatarCircle(color: String, initial: char, avatar: Option<AvatarImage>) -> El
 /// drives the runner via the volume helpers / [`toggle_mute`]; no protocol logic.
 #[component]
 fn Participant(
-    channel: ChannelId,
+    space: SpaceId,
     identity: IdentityId,
     name: String,
     color: String,
@@ -2611,7 +2911,7 @@ fn Participant(
     let click_id = identity.clone();
     let ctx_id = identity.clone();
     let expand_id = identity.clone();
-    let expand_ch = channel.clone();
+    let expand_ch = space.clone();
     let mut classes = String::from(tile_class);
     classes.push_str(" participant-clickable");
     if sharing {
@@ -2730,7 +3030,7 @@ fn UserMenuOverlay() -> Element {
     let muted_local = percent == 0;
     let muted_mic = *ui.muted.read();
 
-    // Whether this person is currently screen-sharing on the open channel — gates the
+    // Whether this person is currently screen-sharing on the open space — gates the
     // Fullscreen menu item.
     let fs_id = identity.clone();
     let is_sharing = ui.selected.read().as_ref().is_some_and(|ch| {
@@ -2863,13 +3163,13 @@ fn ReactPickerOverlay() -> Element {
     } else {
         filter_emoji_candidates(&q, REACT_PICKER_CAP)
     };
-    // The channel's custom emoji (#90) matching the search, shown above the built-ins.
+    // The space's custom emoji (#90) matching the search, shown above the built-ins.
     // Only those whose image is held can be shown (and so picked).
-    let customs: Vec<custom_emoji::ChannelEmoji> = {
+    let customs: Vec<custom_emoji::SpaceEmoji> = {
         let set = ui
             .models
             .read()
-            .get(&picker.channel)
+            .get(&picker.space)
             .map(|model| model.emoji.clone())
             .unwrap_or_default();
         let held = ui.files_held.read();
@@ -2880,7 +3180,7 @@ fn ReactPickerOverlay() -> Element {
             .collect()
     };
     let me = ui.session.read().as_ref().map(|s| s.me.clone());
-    let add_channel = picker.channel.clone();
+    let add_space = picker.space.clone();
 
     rsx! {
         div {
@@ -2910,11 +3210,11 @@ fn ReactPickerOverlay() -> Element {
                     },
                 }
                 if !customs.is_empty() {
-                    div { class: "react-picker-section", "Channel emoji" }
+                    div { class: "react-picker-section", "Space emoji" }
                     div { class: "react-picker-grid",
                         for e in customs.iter() {
                             {
-                                let ch = picker.channel.clone();
+                                let ch = picker.space.clone();
                                 let tgt = picker.target.clone();
                                 let emoji = EmojiRef::Custom {
                                     name: e.name.clone(),
@@ -2922,7 +3222,7 @@ fn ReactPickerOverlay() -> Element {
                                 };
                                 let src = file_asset::file_src(&e.image.hash, &e.image.mime, e.image.size);
                                 let mine = me.as_ref() == Some(&e.owner);
-                                let (rm_ch, rm_name, rm_image) = (picker.channel.clone(), e.name.clone(), e.image.clone());
+                                let (rm_ch, rm_name, rm_image) = (picker.space.clone(), e.name.clone(), e.image.clone());
                                 rsx! {
                                     span { key: "{e.name}", class: "react-picker-custom",
                                         button {
@@ -2951,7 +3251,7 @@ fn ReactPickerOverlay() -> Element {
                                         if mine {
                                             button {
                                                 class: "react-picker-remove",
-                                                title: "Remove :{e.name}: from this channel",
+                                                title: "Remove :{e.name}: from this space",
                                                 onclick: move |ev| {
                                                     ev.stop_propagation();
                                                     let Some(session) = ui.session.peek().clone() else {
@@ -2984,7 +3284,7 @@ fn ReactPickerOverlay() -> Element {
                 div { class: "react-picker-grid",
                     for cand in candidates.iter() {
                         {
-                            let ch = picker.channel.clone();
+                            let ch = picker.space.clone();
                             let tgt = picker.target.clone();
                             let glyph = cand.glyph.clone();
                             rsx! {
@@ -3026,12 +3326,12 @@ fn ReactPickerOverlay() -> Element {
                         let Some(session) = ui.session.peek().clone() else {
                             return;
                         };
-                        let channel = add_channel.clone();
+                        let space = add_space.clone();
                         ui.react_picker.clone().set(None);
                         // `spawn_forever`: the picker is already closing, and a task
                         // spawned in its scope would be cancelled with it.
                         dioxus::core::spawn_forever(async move {
-                            add_custom_emoji_from_dialog(ui, session.handle.clone(), channel).await;
+                            add_custom_emoji_from_dialog(ui, session.handle.clone(), space).await;
                         });
                     },
                     "＋ Add emoji"
@@ -3041,14 +3341,14 @@ fn ReactPickerOverlay() -> Element {
     }
 }
 
-/// Pick an image file and add it to `channel`'s shared custom-emoji set (#90), named
+/// Pick an image file and add it to `space`'s shared custom-emoji set (#90), named
 /// after the file (see [`custom_emoji::emoji_name_from_file`]). Every failure is a
-/// notice toast: a bad name or file, a name already taken in the channel, or a send
+/// notice toast: a bad name or file, a name already taken in the space, or a send
 /// error. The runner re-validates before serving anything.
 async fn add_custom_emoji_from_dialog(
     ui: Ui,
     handle: harmony_runner::RunnerHandle,
-    channel: ChannelId,
+    space: SpaceId,
 ) {
     let Some(file) = rfd::AsyncFileDialog::new()
         .set_title("Add a custom emoji")
@@ -3069,12 +3369,12 @@ async fn add_custom_emoji_from_dialog(
     let taken = ui
         .models
         .peek()
-        .get(&channel)
+        .get(&space)
         .is_some_and(|model| model.emoji.contains_key(&name));
     if taken {
         show_notice(
             ui,
-            format!("This channel already has an emoji called :{name}:."),
+            format!("This space already has an emoji called :{name}:."),
         );
         return;
     }
@@ -3094,8 +3394,8 @@ async fn add_custom_emoji_from_dialog(
         bytes,
         name: file_name,
     };
-    match handle.add_custom_emoji(channel, name.clone(), raw).await {
-        Ok(()) => show_notice(ui, format!("Added :{name}: to this channel.")),
+    match handle.add_custom_emoji(space, name.clone(), raw).await {
+        Ok(()) => show_notice(ui, format!("Added :{name}: to this space.")),
         Err(e) => {
             tracing::warn!("add custom emoji failed: {e}");
             show_notice(ui, format!("Couldn't add that emoji: {e}"));
@@ -3104,14 +3404,14 @@ async fn add_custom_emoji_from_dialog(
 }
 
 /// The in-call participant view (milestone call-ui): a grid of reusable [`Participant`]
-/// tiles, one per identity currently IN `channel`'s call (folded from the propagated
+/// tiles, one per identity currently IN `space`'s call (folded from the propagated
 /// [`CallEvent`] stream), shown above the message feed while WE are in that call. Pairs
 /// each participant with the cached profile for its look, the live `speaking` set for its
 /// ring, and the persisted per-user volume for its slider. Discord-like: see who's in,
 /// who's talking, and balance each person. The later video milestone swaps the tile's
 /// media slot for a video surface and this list for a responsive grid.
 #[component]
-fn CallView(channel: ChannelId) -> Element {
+fn CallView(space: SpaceId) -> Element {
     let ui = use_context::<Ui>();
     let Some(session) = ui.session.read().clone() else {
         return rsx! {};
@@ -3119,39 +3419,34 @@ fn CallView(channel: ChannelId) -> Element {
     let participants = ui
         .call_participants
         .read()
-        .get(&channel)
+        .get(&space)
         .cloned()
         .unwrap_or_default();
     if participants.is_empty() {
         return rsx! {};
     }
     let profiles = ui.profiles.read().clone();
-    let speaking = ui
-        .speaking
-        .read()
-        .get(&channel)
-        .cloned()
-        .unwrap_or_default();
+    let speaking = ui.speaking.read().get(&space).cloned().unwrap_or_default();
     let settings = ui.settings.read().clone();
     let my_name = local_display_name(&settings, &session.username);
     let muted = *ui.muted.read();
     // Per-participant call pings (keyed by identity), read off the media connection's
     // RTT. Absent for self and until the first ~2 s poll arrives.
     let pings = ui.rtt.read().clone();
-    // Who is currently screen-sharing in this channel (idle-pruned in the event pump).
+    // Who is currently screen-sharing in this space (idle-pruned in the event pump).
     let sharers = ui
         .screen_sharers
         .read()
-        .get(&channel)
+        .get(&space)
         .cloned()
         .unwrap_or_default();
-    // The expanded (theater) sharer for THIS channel, if still actively sharing. A stale
+    // The expanded (theater) sharer for THIS space, if still actively sharing. A stale
     // focus (sharer stopped / left) self-corrects to the normal grid.
     let focused_id = ui
         .focused_share
         .read()
         .clone()
-        .filter(|(ch, id)| ch == &channel && sharers.contains(id))
+        .filter(|(ch, id)| ch == &space && sharers.contains(id))
         .map(|(_, id)| id);
     let count = participants.len();
     let grid_class = if focused_id.is_some() {
@@ -3208,7 +3503,7 @@ fn CallView(channel: ChannelId) -> Element {
                         rsx! {
                             Participant {
                                 key: "{identity.0:?}",
-                                channel: channel.clone(),
+                                space: space.clone(),
                                 identity: identity.clone(),
                                 name,
                                 color,
@@ -3273,7 +3568,7 @@ enum LineBody {
 
 /// A one-line quoted preview of a reply's target message: the author's display name and
 /// a truncated, single-line snippet of its content. Resolved at render time from the
-/// channel's loaded message list (see [`reply_preview`]); a `None` preview means the
+/// space's loaded message list (see [`reply_preview`]); a `None` preview means the
 /// target is gone / not in the loaded window, rendered as `‹message deleted›`.
 #[derive(Clone, PartialEq)]
 struct ReplyPreview {
@@ -3284,7 +3579,7 @@ struct ReplyPreview {
 /// Max chars of a quoted-reply snippet before it is truncated with an ellipsis.
 const REPLY_SNIPPET_MAX: usize = 80;
 
-/// Resolve a reply's `reply_to` target within the channel's loaded `list` into a quoted
+/// Resolve a reply's `reply_to` target within the space's loaded `list` into a quoted
 /// preview (author name + one-line snippet), or `None` if the target is not in the
 /// loaded window — gone, expired, or simply above the loaded history (rendered as
 /// `‹message deleted›`). PURE + unit-tested. `name_of` resolves the target author's id
@@ -3323,6 +3618,11 @@ fn content_snippet(content: &Content) -> String {
         Content::Emoji(change) => format!(":{}:", change.name),
         Content::Edit { text, .. } => text.clone(),
         Content::Delete { .. } => "deleted a message".to_string(),
+        Content::Channel(ChannelChange::Create { name }) => format!("created #{name}"),
+        Content::Channel(ChannelChange::Rename { name, .. }) => {
+            format!("renamed a channel to #{name}")
+        }
+        Content::Channel(ChannelChange::Delete { .. }) => "deleted a channel".to_string(),
     };
     raw.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -3400,12 +3700,12 @@ struct Line {
     /// Set when this is an @-mention that targets the LOCAL identity — styled
     /// "mentioned you". Display-derived (a rename can't change the captured ids).
     mentions_me: bool,
-    /// The reaction chips attached to THIS message, folded from the channel's
+    /// The reaction chips attached to THIS message, folded from the space's
     /// ordered [`Content::Reaction`] stream (see [`harmony_model::fold_reactions`]). Empty = none.
     reactions: Vec<ReactionChip>,
-    /// The channel custom emoji (#90) whose `:name:` appears in this line's text, so
+    /// The space custom emoji (#90) whose `:name:` appears in this line's text, so
     /// the render can substitute the ones whose image is held. Empty = none.
-    emoji: Vec<custom_emoji::ChannelEmoji>,
+    emoji: Vec<custom_emoji::SpaceEmoji>,
     /// What the local user may do to this line and how it reads now.
     revise: LineRevise,
 }
@@ -3482,12 +3782,12 @@ impl FeedItem {
     }
 }
 
-/// The first 8 bytes of a 32-byte id as hex: plenty to key a channel's feed items.
+/// The first 8 bytes of a 32-byte id as hex: plenty to key a space's feed items.
 fn short_hex(bytes: &[u8; 32]) -> String {
     bytes[..8].iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// How many of a channel's most recent messages the feed renders at first. Older
+/// How many of a space's most recent messages the feed renders at first. Older
 /// ones stay loaded (reactions, reply previews and call state still fold over the
 /// whole log) but are not turned into DOM until the user asks for them with "Show
 /// older messages", which widens the window by this much again. Keeps a long
@@ -3527,22 +3827,30 @@ fn Feed() -> Element {
     // Keep the feed pinned to the newest message — but only when that is where the
     // reader is. This hook must run every render, so it precedes the early returns
     // below. Reading the signals inside subscribes the effect to them; the decision
-    // (`feed_scroll`) is pure: a channel switch or our own new message always jumps to
+    // (`feed_scroll`) is pure: a space switch or our own new message always jumps to
     // the bottom, another new message only if the reader was already at the bottom
-    // (tracked in JS by a passive scroll listener), and a change in some OTHER channel
+    // (tracked in JS by a passive scroll listener), and a change in some OTHER space
     // does nothing. `requestAnimationFrame` scrolls after layout; no feed = no-op.
     let messages = ui.messages;
     let selected = ui.selected;
     let last_seen = use_hook(|| std::rc::Rc::new(std::cell::RefCell::new(None)));
     use_effect(move || {
-        let channel = selected.read().clone();
-        let map = messages.read();
-        let last = channel
+        let space = selected.read().clone();
+        let channel = space
             .as_ref()
-            .and_then(|c| map.get(c))
-            .and_then(|list| list.last());
+            .map(|space| channel_in_view(&ui.selected_channel.read(), &ui.models.read(), space));
+        let map = messages.read();
+        let last = space.as_ref().zip(channel).and_then(|(space, channel)| {
+            map.get(space)?
+                .iter()
+                .rev()
+                .find(|m| shows_in_channel(m, &channel))
+        });
         let me = ui.session.peek().as_ref().map(|s| s.me.clone());
-        let now = channel.clone().map(|c| (c, last.map(|m| m.id.clone())));
+        let now = space
+            .clone()
+            .zip(channel)
+            .map(|view| (view, last.map(|m| m.id.clone())));
         let force = feed_scroll(
             last_seen.borrow().as_ref(),
             now.as_ref(),
@@ -3562,27 +3870,34 @@ fn Feed() -> Element {
     let Some(session) = ui.session.read().clone() else {
         return rsx! {};
     };
-    let Some(channel) = ui.selected.read().clone() else {
+    let Some(space) = ui.selected.read().clone() else {
         return rsx! {
             div { class: "feed-wrap",
-                div { class: "feed-empty", "Select a channel, or create one with ＋." }
+                div { class: "feed-empty", "Select a space, or create one with ＋." }
             }
         };
     };
 
     let settings = ui.settings.read();
     let my_name = local_display_name(&settings, &session.username);
-    // Borrow the channel's history in place: a channel can hold thousands of
+    // Borrow the space's history in place: a space can hold thousands of
     // messages, and cloning them on every render cost more than folding them.
     let messages = ui.messages.read();
-    let list: &[Message] = messages.get(&channel).map_or(&[], Vec::as_slice);
+    let list: &[Message] = messages.get(&space).map_or(&[], Vec::as_slice);
     let notices = ui.offline_notices.read();
-    let offline_notices: &[OfflineNotice] = notices.get(&channel).map_or(&[], Vec::as_slice);
-    // Render only the newest `feed_window` messages (see `FEED_WINDOW_MESSAGES`).
-    let first_shown = list.len().saturating_sub(*ui.feed_window.read());
+    let offline_notices: &[OfflineNotice] = notices.get(&space).map_or(&[], Vec::as_slice);
     let models = ui.models.read();
-    let empty_model = harmony_model::ChannelModel::default();
-    let model = models.get(&channel).unwrap_or(&empty_model);
+    let empty_model = harmony_model::SpaceModel::default();
+    let model = models.get(&space).unwrap_or(&empty_model);
+    let channel = channel_in_view(&ui.selected_channel.read(), &models, &space);
+    // "X went offline" notices are space-wide; they show in #general.
+    let offline_notices = if channel.is_general() {
+        offline_notices
+    } else {
+        &[]
+    };
+    // Render only the channel's newest `feed_window` lines (see `FEED_WINDOW_MESSAGES`).
+    let (first_shown, older) = feed_window_start(list, &channel, *ui.feed_window.read());
     let items = build_feed(
         list,
         model,
@@ -3593,24 +3908,25 @@ fn Feed() -> Element {
         &ui.profiles.read(),
         &ui.send_status.read(),
         offline_notices,
+        channel,
         first_shown,
     );
     drop((messages, models, notices, settings));
-    // The call participant view sits above the feed while we are in this channel's call
+    // The call participant view sits above the feed while we are in this space's call
     // (per-user volume + active-speaker indicators); it renders nothing otherwise.
-    let in_call = ui.calls.read().contains(&channel);
+    let in_call = ui.calls.read().contains(&space);
 
     rsx! {
         div { class: "feed-wrap",
             if in_call {
-                CallView { channel: channel.clone() }
+                CallView { space: space.clone() }
             }
             div { class: "feed",
-                if first_shown > 0 {
+                if older > 0 {
                     button {
                         class: "feed-older",
                         onclick: move |_| show_older_messages(ui),
-                        "Show older messages ({first_shown} more)"
+                        "Show older messages ({older} more)"
                     }
                 }
                 if items.is_empty() {
@@ -3659,7 +3975,7 @@ fn Feed() -> Element {
                                         for line in group.lines.iter() {
                                             MsgLine {
                                                 key: "{line.id.0:?}",
-                                                channel: channel.clone(),
+                                                space: space.clone(),
                                                 id: line.id.clone(),
                                                 author: group.name.clone(),
                                                 body: line.body.clone(),
@@ -3677,51 +3993,46 @@ fn Feed() -> Element {
                     }
                 }
             }
-            Composer { channel }
+            Composer { space }
         }
     }
 }
 
-/// The right-hand members sidebar: every active member of the selected channel,
+/// The right-hand members sidebar: every active member of the selected space,
 /// each with their propagated name/colour/avatar (or the deterministic fallback
 /// look), and a presence dot. Clicking a member opens their profile card. The
-/// roster refreshes whenever the selected channel changes; membership-change
+/// roster refreshes whenever the selected space changes; membership-change
 /// events refresh it via the event pump.
 #[component]
 fn Members() -> Element {
     let ui = use_context::<Ui>();
 
-    // Pull the roster + presence snapshot whenever the selected channel changes
+    // Pull the roster + presence snapshot whenever the selected space changes
     // (covers click, programmatic select, and restart). This hook runs every
     // render, so it precedes the early returns below.
     use_effect(move || {
         let sel = ui.selected.read().clone();
-        if let (Some(channel), Some(session)) = (sel, ui.session.peek().clone()) {
+        if let (Some(space), Some(session)) = (sel, ui.session.peek().clone()) {
             spawn(async move {
-                refresh_members(ui, &session.handle, &channel).await;
-                refresh_presence(ui, &session.handle, &channel).await;
+                refresh_members(ui, &session.handle, &space).await;
+                refresh_presence(ui, &session.handle, &space).await;
             });
         }
     });
 
-    let Some(channel) = ui.selected.read().clone() else {
+    let Some(space) = ui.selected.read().clone() else {
         return rsx! {};
     };
     let Some(session) = ui.session.read().clone() else {
         return rsx! {};
     };
-    let roster = ui.members.read().get(&channel).cloned().unwrap_or_default();
+    let roster = ui.members.read().get(&space).cloned().unwrap_or_default();
     let profiles = ui.profiles.read().clone();
-    let presence = ui
-        .presence
-        .read()
-        .get(&channel)
-        .cloned()
-        .unwrap_or_default();
+    let presence = ui.presence.read().get(&space).cloned().unwrap_or_default();
     let member_status = ui
         .member_status
         .read()
-        .get(&channel)
+        .get(&space)
         .cloned()
         .unwrap_or_default();
     let settings = ui.settings.read().clone();
@@ -3820,26 +4131,26 @@ fn Members() -> Element {
 /// picker; any reactions fold into a chips row beneath the body (M3).
 #[component]
 fn MsgLine(
-    channel: ChannelId,
+    space: SpaceId,
     id: MessageId,
     author: String,
     body: LineBody,
     send: Option<SendStatus>,
     mentions_me: bool,
     reactions: Vec<ReactionChip>,
-    emoji: Vec<custom_emoji::ChannelEmoji>,
+    emoji: Vec<custom_emoji::SpaceEmoji>,
     revise: LineRevise,
 ) -> Element {
     let ui = use_context::<Ui>();
     // Editing this line in place / confirming its delete.
     let editing_here = ui.editing.read().as_ref().is_some_and(|d| d.id == id);
     let confirming_delete = ui.delete_confirm.read().as_ref() == Some(&id);
-    let edit_ch = channel.clone();
+    let edit_ch = space.clone();
     let edit_id = id.clone();
     let edit_text = revise.text.clone();
-    let delete_ch = channel.clone();
+    let delete_ch = space.clone();
     let delete_ask_id = id.clone();
-    // Channel custom emoji this line names whose image we hold (#90); one not held
+    // Space custom emoji this line names whose image we hold (#90); one not held
     // yet stays literal `:name:` text until its auto-fetch lands.
     let emoji_targets: Vec<render::markdown::CustomEmojiTarget> = {
         let held = ui.files_held.read();
@@ -3860,12 +4171,12 @@ fn MsgLine(
     };
     // This line's own jump anchor (a reply elsewhere scrolls here).
     let anchor = msg_anchor(&id);
-    let react_ch = channel.clone();
+    let react_ch = space.clone();
     let react_id = id.clone();
     // Reply-draft inputs, captured before `body` is consumed by the match below: a
     // click on ↩ makes THIS message the composer's reply target (author + snippet
     // cached for the banner — see `ReplyTarget`).
-    let reply_ch = channel.clone();
+    let reply_ch = space.clone();
     let reply_id = id.clone();
     let reply_snippet = truncate_snippet(&line_body_snippet(&body), REPLY_SNIPPET_MAX);
     rsx! {
@@ -3894,7 +4205,7 @@ fn MsgLine(
                         ui.editing
                             .clone()
                             .set(Some(EditDraft {
-                                channel: edit_ch.clone(),
+                                space: edit_ch.clone(),
                                 id: edit_id.clone(),
                                 text: edit_text.clone(),
                             }));
@@ -3909,7 +4220,7 @@ fn MsgLine(
                     ui.replying_to
                         .clone()
                         .set(Some(ReplyTarget {
-                            channel: reply_ch.clone(),
+                            space: reply_ch.clone(),
                             id: reply_id.clone(),
                             author: author.clone(),
                             snippet: reply_snippet.clone(),
@@ -3925,7 +4236,7 @@ fn MsgLine(
                     ui.react_picker
                         .clone()
                         .set(Some(ReactPicker {
-                            channel: react_ch.clone(),
+                            space: react_ch.clone(),
                             target: react_id.clone(),
                             x: p.x,
                             y: p.y,
@@ -3935,7 +4246,7 @@ fn MsgLine(
             }
             if editing_here {
                 EditBox {
-                    channel: channel.clone(),
+                    space: space.clone(),
                     id: id.clone(),
                     original: revise.text.clone(),
                     mentions: revise.mentions.clone(),
@@ -3966,7 +4277,7 @@ fn MsgLine(
                                 render::Markdown { text, mentions, emoji: emoji_targets.clone() }
                             }
                             for file in attachments {
-                                FileAttachment { channel: channel.clone(), id: id.clone(), file }
+                                FileAttachment { space: space.clone(), id: id.clone(), file }
                             }
                         }
                     }
@@ -3977,7 +4288,7 @@ fn MsgLine(
                         render::Markdown { text, mentions, emoji: emoji_targets.clone() }
                     }
                     for file in attachments {
-                        FileAttachment { channel: channel.clone(), id: id.clone(), file }
+                        FileAttachment { space: space.clone(), id: id.clone(), file }
                     }
                 },
                 LineBody::Unsupported => rsx! {
@@ -3989,7 +4300,7 @@ fn MsgLine(
                 }
             }
             if confirming_delete {
-                DeleteConfirm { channel: channel.clone(), id: id.clone() }
+                DeleteConfirm { space: space.clone(), id: id.clone() }
             }
             match send {
                 Some(SendStatus::Sending) => rsx! {
@@ -3998,9 +4309,9 @@ fn MsgLine(
                 Some(SendStatus::Failed) => {
                     // Resend / Discard act on what failed: the newest edit of an
                     // edited line (discarding it reverts the edit), else the line.
-                    let resend_ch = channel.clone();
+                    let resend_ch = space.clone();
                     let resend_id = revise.send_id.clone();
-                    let delete_ch = channel.clone();
+                    let delete_ch = space.clone();
                     let delete_id = revise.send_id.clone();
                     rsx! {
                         span { class: "msg-tag failed", "not sent" }
@@ -4045,7 +4356,7 @@ fn MsgLine(
                 div { class: "reactions",
                     for chip in reactions.iter() {
                         {
-                            let chip_ch = channel.clone();
+                            let chip_ch = space.clone();
                             let chip_id = id.clone();
                             let chip_emoji = chip.emoji.clone();
                             // A custom emoji (#90) shows its image once held, else
@@ -4123,7 +4434,7 @@ fn MsgLine(
 }
 
 /// Delete one of our own messages for everyone, reporting a failure as a toast.
-fn delete_for_everyone(ui: Ui, channel: ChannelId, id: MessageId) {
+fn delete_for_everyone(ui: Ui, space: SpaceId, id: MessageId) {
     ui.delete_confirm.clone().set(None);
     let Some(session) = ui.session.peek().clone() else {
         return;
@@ -4131,7 +4442,7 @@ fn delete_for_everyone(ui: Ui, channel: ChannelId, id: MessageId) {
     spawn(async move {
         if let Err(e) = session
             .handle
-            .send_op(channel, Content::Delete { target: id }, None)
+            .send_op(space, Content::Delete { target: id }, None)
             .await
         {
             tracing::warn!("delete for everyone failed: {e}");
@@ -4146,7 +4457,7 @@ fn delete_for_everyone(ui: Ui, channel: ChannelId, id: MessageId) {
 /// message does).
 fn save_edit(
     ui: Ui,
-    channel: ChannelId,
+    space: SpaceId,
     id: MessageId,
     original: &str,
     previous_mentions: &[(String, IdentityId)],
@@ -4164,7 +4475,7 @@ fn save_edit(
         ui.delete_confirm.clone().set(Some(id));
         return;
     }
-    if text.len() > MAX_MESSAGE_CONTENT_BYTES {
+    if text.len() > MAX_POST_TEXT_BYTES {
         show_notice(
             ui,
             "That edit is too long to send. Shorten it, or send it as a new message.".to_string(),
@@ -4180,7 +4491,7 @@ fn save_edit(
         if let Err(e) = session
             .handle
             .send_op(
-                channel,
+                space,
                 Content::Edit {
                     target: id,
                     text,
@@ -4204,7 +4515,7 @@ const EDIT_INPUT_ID: &str = "edit-input";
 /// an edit keeps the @-mentions whose `@Name` survives but cannot add new ones.
 #[component]
 fn EditBox(
-    channel: ChannelId,
+    space: SpaceId,
     id: MessageId,
     original: String,
     mentions: Vec<(String, IdentityId)>,
@@ -4228,13 +4539,13 @@ fn EditBox(
         .unwrap_or_default();
     let rows = value.split('\n').count().clamp(1, 10);
     let save = {
-        let (channel, id, original, mentions) = (
-            channel.clone(),
+        let (space, id, original, mentions) = (
+            space.clone(),
             id.clone(),
             original.clone(),
             mentions.clone(),
         );
-        move || save_edit(ui, channel.clone(), id.clone(), &original, &mentions)
+        move || save_edit(ui, space.clone(), id.clone(), &original, &mentions)
     };
     let save_click = save.clone();
     rsx! {
@@ -4276,14 +4587,14 @@ fn EditBox(
 
 /// The inline "delete for everyone?" confirm shown under one of our own lines.
 #[component]
-fn DeleteConfirm(channel: ChannelId, id: MessageId) -> Element {
+fn DeleteConfirm(space: SpaceId, id: MessageId) -> Element {
     let ui = use_context::<Ui>();
     rsx! {
         div { class: "delete-confirm",
             span { "Delete this message for everyone?" }
             button {
                 class: "msg-action danger",
-                onclick: move |_| delete_for_everyone(ui, channel.clone(), id.clone()),
+                onclick: move |_| delete_for_everyone(ui, space.clone(), id.clone()),
                 "Delete"
             }
             button {
@@ -4397,12 +4708,12 @@ fn save_file_to_disk(ui: Ui, hash: [u8; 32], name: String, size: u64) {
 /// else a Download button that asks the runner to pull the bytes from the sender
 /// (auto-fetch already tried on live receipt; this covers a sender who was offline then).
 #[component]
-fn FileAttachment(channel: ChannelId, id: MessageId, file: FileRef) -> Element {
+fn FileAttachment(space: SpaceId, id: MessageId, file: FileRef) -> Element {
     let ui = use_context::<Ui>();
     let hash = file.hash;
     let held = ui.files_held.read().contains(&hash);
     let state = ui.file_state.read().get(&hash).copied();
-    // History loaded at startup (or a channel join) carries file refs whose blobs may
+    // History loaded at startup (or a space join) carries file refs whose blobs may
     // already be on disk from an earlier run; ask the runner once per mounted card. A
     // metadata lookup (`has_file`), so it never reads the file.
     use_hook(move || {
@@ -4512,7 +4823,7 @@ fn FileAttachment(channel: ChannelId, id: MessageId, file: FileRef) -> Element {
                         let Some(session) = ui.session.peek().clone() else {
                             return;
                         };
-                        let (ch, mid) = (channel.clone(), id.clone());
+                        let (ch, mid) = (space.clone(), id.clone());
                         spawn(async move {
                             // Already on disk (e.g. a re-open after a failed attempt)?
                             // Mark it held locally — no network fetch, even if the
@@ -4542,26 +4853,26 @@ fn FileAttachment(channel: ChannelId, id: MessageId, file: FileRef) -> Element {
     }
 }
 
-/// The edit draft for our newest editable message in the selected channel (the
+/// The edit draft for our newest editable message in the selected space (the
 /// Up-arrow shortcut in an empty composer), or `None` when there is none.
 fn edit_last_message(ui: Ui) -> Option<EditDraft> {
-    let channel = ui.selected.peek().clone()?;
+    let space = ui.selected.peek().clone()?;
     let me = ui.session.peek().as_ref()?.me.clone();
     let messages = ui.messages.peek();
-    let list = messages.get(&channel)?;
+    let list = messages.get(&space)?;
     let models = ui.models.peek();
-    let revisions = &models.get(&channel)?.revisions;
+    let revisions = &models.get(&space)?.revisions;
     let target = revisions::last_editable(list, revisions, &me)?;
     let text = revisions.current_text(target)?.0.to_string();
     Some(EditDraft {
-        channel,
+        space,
         id: target.id.clone(),
         text,
     })
 }
 
 #[component]
-fn Composer(channel: ChannelId) -> Element {
+fn Composer(space: SpaceId) -> Element {
     let ui = use_context::<Ui>();
     let mut draft = use_signal(String::new);
     // Composer autocomplete state, local to this composer. ONE menu serves both the
@@ -4578,10 +4889,10 @@ fn Composer(channel: ChannelId) -> Element {
     // Feeds the caret-aware autocomplete so a trigger fires AROUND the caret, not only
     // at the end of the draft.
     let mut caret_pos = use_signal(|| 0usize);
-    // The roster source for autocomplete (the composer's own channel). One clone per
+    // The roster source for autocomplete (the composer's own space). One clone per
     // async consumer (the typing path moves one in; the caret listener the other).
-    let roster_channel = channel.clone();
-    let caret_roster = channel.clone();
+    let roster_space = space.clone();
+    let caret_roster = space.clone();
 
     // Insert the highlighted candidate: SPLICE the item's `insert` in place of the
     // active trigger token's byte RANGE (`@<partial>` / `:<partial>` around the caret),
@@ -4619,7 +4930,7 @@ fn Composer(channel: ChannelId) -> Element {
 
     // Track the textarea caret on caret-MOVING events (keyup/click/select) — typing is
     // handled in `oninput` below. One delegated listener posts `selectionStart` (UTF-16)
-    // back over the eval channel; we convert it to a byte index and re-evaluate the menu
+    // back over the eval space; we convert it to a byte index and re-evaluate the menu
     // so moving the caret into / out of a trigger token opens / closes it (#87). The
     // future stays alive holding the eval, so the listeners keep firing.
     use_future(move || {
@@ -4663,18 +4974,15 @@ fn Composer(channel: ChannelId) -> Element {
         let Some(session) = ui.session.peek().clone() else {
             return;
         };
-        let Some(channel) = ui.selected.peek().clone() else {
+        let Some(space) = ui.selected.peek().clone() else {
             return;
         };
+        let channel = channel_in_view_now(ui, &space);
         // Apply the user's auto-deletion preference to every message they send.
         let lifetime = ui.settings.peek().message_lifetime_ms;
-        // The active reply target, only if it belongs to THIS channel (a stale draft
-        // from another channel is ignored). `Some` routes the send through `send_reply`.
-        let reply = ui
-            .replying_to
-            .peek()
-            .clone()
-            .filter(|r| r.channel == channel);
+        // The active reply target, only if it belongs to THIS space (a stale draft
+        // from another space is ignored). `Some` routes the send through `send_reply`.
+        let reply = ui.replying_to.peek().clone().filter(|r| r.space == space);
 
         // #7: a message too large to broadcast inline (the engine hard-rejects it
         // with `MessageTooLarge`, since gossip caps frames at ~4 KiB) rides the
@@ -4685,7 +4993,7 @@ fn Composer(channel: ChannelId) -> Element {
         // engine. A mention-heavy message that is somehow still over-cap degrades to
         // a plain .txt (its structured mentions are NOT carried) — a rare, acceptable
         // edge. The receiver renders it via the existing file download card.
-        if text.len() > MAX_MESSAGE_CONTENT_BYTES {
+        if text.len() > MAX_POST_TEXT_BYTES {
             let raw = RawFile {
                 bytes: text.into_bytes(),
                 name: "message.txt".to_string(),
@@ -4697,7 +5005,11 @@ fn Composer(channel: ChannelId) -> Element {
             // clear the draft reply too — a rare, acceptable edge like the lost mentions.
             ui.replying_to.clone().set(None);
             spawn(async move {
-                if let Err(e) = session.handle.send_file(channel, raw, lifetime).await {
+                if let Err(e) = session
+                    .handle
+                    .send_file(space, channel, raw, lifetime)
+                    .await
+                {
                     tracing::warn!("send_file (large message) failed: {e}");
                     show_notice(ui, "Couldn't send that long message.".to_string());
                 } else {
@@ -4717,13 +5029,13 @@ fn Composer(channel: ChannelId) -> Element {
         spawn(async move {
             // One post: the text, the @-mentions captured from the autocomplete,
             // and the quoted reply target if the user is replying.
-            let mut post = Post::text(text).with_mentions(mentions);
+            let mut post = Post::text(text).with_mentions(mentions).in_channel(channel);
             if let Some(reply) = reply {
                 post = post.replying_to(reply.id);
             }
             let result = session
                 .handle
-                .send_op(channel, Content::Post(post), lifetime)
+                .send_op(space, Content::Post(post), lifetime)
                 .await;
             if let Err(e) = result {
                 tracing::warn!("send failed: {e}");
@@ -4738,9 +5050,10 @@ fn Composer(channel: ChannelId) -> Element {
         let Some(session) = ui.session.peek().clone() else {
             return;
         };
-        let Some(channel) = ui.selected.peek().clone() else {
+        let Some(space) = ui.selected.peek().clone() else {
             return;
         };
+        let channel = channel_in_view_now(ui, &space);
         let lifetime = ui.settings.peek().message_lifetime_ms;
         spawn(async move {
             let Some(file) = rfd::AsyncFileDialog::new()
@@ -4768,7 +5081,11 @@ fn Composer(channel: ChannelId) -> Element {
                 return;
             }
             let raw = RawFile { bytes, name };
-            if let Err(e) = session.handle.send_file(channel, raw, lifetime).await {
+            if let Err(e) = session
+                .handle
+                .send_file(space, channel, raw, lifetime)
+                .await
+            {
                 tracing::warn!("send_file failed: {e}");
                 show_notice(ui, "Couldn't send that file.".to_string());
             }
@@ -4779,38 +5096,44 @@ fn Composer(channel: ChannelId) -> Element {
     // the feed. A rough line count is enough; wrapped long lines aren't measured.
     let rows = draft.read().split('\n').count().clamp(1, 6);
 
-    // M4 epoch-awareness: this channel's MLS epoch is in flux (a membership commit
+    // M4 epoch-awareness: this space's MLS epoch is in flux (a membership commit
     // propagating, or we are catching up). Surface a NON-BLOCKING indicator — the
     // textarea stays usable; a send is queued + auto-flushed engine-side at the
     // converged epoch (the existing "sending…" state covers it). Reading the signal
     // here re-renders the composer on a flip.
-    let syncing = ui.syncing.read().contains(&channel);
+    let syncing = ui.syncing.read().contains(&space);
 
-    // Compat-M3 (#93): a peer on this channel advertised a NEWER wire-protocol version,
+    // Compat-M3 (#93): a peer on this space advertised a NEWER wire-protocol version,
     // so this build may not fully understand its messages. Surface a NON-BLOCKING,
     // dismissible info banner — input is never disabled. Reading the signal re-renders
     // the composer on a flip. No banner fires today (every peer is the same version).
-    let version_ahead = ui.version_ahead.read().contains(&channel);
+    let version_ahead = ui.version_ahead.read().contains(&space);
 
-    // The active reply draft for THIS channel (a quoted-reply banner above the input).
+    // The active reply draft for THIS space (a quoted-reply banner above the input).
     // Reading the signal re-renders the composer when the ↩ affordance sets/clears it;
-    // a draft from another channel is ignored (so a channel switch drops it visually).
-    let replying = ui
-        .replying_to
+    // a draft from another space is ignored (so a space switch drops it visually).
+    let replying = ui.replying_to.read().clone().filter(|r| r.space == space);
+
+    // The channel in view; reading the signals re-renders the composer on a switch.
+    let channel = channel_in_view(&ui.selected_channel.read(), &ui.models.read(), &space);
+    let channel_name = ui
+        .models
         .read()
-        .clone()
-        .filter(|r| r.channel == channel);
+        .get(&space)
+        .and_then(|model| model.channels.get(&channel).map(|c| c.name.clone()))
+        .unwrap_or_else(|| ChannelId::GENERAL_NAME.to_string());
 
     // Who is typing in this channel, by display name.
     let typing_line = {
         let typing = ui.typing.read();
         let profiles = ui.profiles.read();
         let mut names: Vec<String> = typing
-            .get(&channel)
+            .get(&space)
             .map(|typists| {
                 typists
-                    .keys()
-                    .map(|id| match profiles.get(id) {
+                    .iter()
+                    .filter(|(_, (in_channel, _))| *in_channel == channel)
+                    .map(|(id, _)| match profiles.get(id) {
                         Some(p) => p.display_name.clone(),
                         None => profile::short_label(id),
                     })
@@ -4852,10 +5175,10 @@ fn Composer(channel: ChannelId) -> Element {
                         class: "composer-version-dismiss",
                         title: "Dismiss",
                         onclick: {
-                            let channel = channel.clone();
+                            let space = space.clone();
                             let mut version_ahead = ui.version_ahead;
                             move |_| {
-                                version_ahead.write().remove(&channel);
+                                version_ahead.write().remove(&space);
                             }
                         },
                         "✕"
@@ -4878,7 +5201,7 @@ fn Composer(channel: ChannelId) -> Element {
             if syncing {
                 div { class: "composer-sync",
                     span { class: "composer-sync-dot" }
-                    "Syncing channel… messages will send when ready."
+                    "Syncing space… messages will send when ready."
                 }
             }
             // Composer autocomplete (`@` members / `:` emoji): an absolutely-positioned
@@ -4922,7 +5245,7 @@ fn Composer(channel: ChannelId) -> Element {
             textarea {
                 id: "{COMPOSER_INPUT_ID}",
                 class: "composer-input",
-                placeholder: "Message #{channel.0}  (Shift+Enter for a new line)",
+                placeholder: "Message #{channel_name}  (Shift+Enter for a new line)",
                 value: "{draft}",
                 rows: "{rows}",
                 autocomplete: "off",
@@ -4935,14 +5258,15 @@ fn Composer(channel: ChannelId) -> Element {
                     // Tell the runner we are typing (it throttles the beats).
                     if !value.trim().is_empty() && ui.settings.peek().show_typing {
                         if let Some(session) = ui.session.peek().as_ref() {
-                            session.handle.typing(roster_channel.clone());
+                            let channel = channel_in_view_now(ui, &roster_space);
+                            session.handle.typing(roster_space.clone(), channel);
                         }
                     }
                     // Caret-aware token detection (#87): read the post-input caret from
                     // the webview, convert UTF-16 -> byte index, then rebuild the menu
                     // around it. The trigger (`@` member XOR `:` emoji) is whichever token
                     // ends at the caret; an empty filter closes the menu.
-                    let rc = roster_channel.clone();
+                    let rc = roster_space.clone();
                     spawn(async move {
                         let caret16 = read_composer_caret()
                             .await
@@ -5290,7 +5614,7 @@ fn SettingsPopup() -> Element {
 
     // Scroll-spy: attach a scroll listener to the content pane that reports the id of
     // the section currently in view, so the nav highlight follows free scrolling (not
-    // just clicks). Defensive: if the DOM is not ready or the channel closes it simply
+    // just clicks). Defensive: if the DOM is not ready or the space closes it simply
     // no-ops. Set the category only on a CHANGE to avoid churn on every scroll pixel.
     use_future(move || async move {
         let mut eval = document::eval(
@@ -5380,9 +5704,9 @@ fn SettingsPopup() -> Element {
                 }
                 div { class: "settings-row",
                     label {
-                        "Channel call indicator"
+                        "Space call indicator"
                         div { class: "settings-hint",
-                            "How an active voice call shows on a channel in the sidebar."
+                            "How an active voice call shows on a space in the sidebar."
                         }
                     }
                     select {
@@ -5405,7 +5729,7 @@ fn SettingsPopup() -> Element {
             div { class: "settings-section",
                 h3 { "Profile" }
                 p { class: "settings-hint",
-                    "Your name, colour, and status are shown on your messages and broadcast to peers in your channels."
+                    "Your name, colour, and status are shown on your messages and broadcast to peers in your spaces."
                 }
                 div { class: "settings-row",
                     label { "Display name" }
@@ -5581,7 +5905,7 @@ fn SettingsPopup() -> Element {
                     div { class: "settings-section",
                         h3 { "Audio & video" }
                         p { class: "settings-hint",
-                            "Self-test plays your microphone straight back through your speaker (no network) so you can confirm your devices and the voice codec work. Use headphones, and turn it off before joining a call (both share the one device)."
+                            "Self-test plays your microphone straight back through your speaker (no network), with the voice processing below applied, so you can hear what others will hear. Turn it off before joining a call (both share the one device)."
                         }
                         div { class: "settings-row",
                             label { "Audio self-test" }
@@ -5617,7 +5941,7 @@ fn SettingsPopup() -> Element {
                         div { class: "settings-row",
                             label {
                                 "Speaker"
-                                div { class: "settings-hint", "Use a separate mic + headphones to avoid echo." }
+                                div { class: "settings-hint", "Applies to your next call." }
                             }
                             select {
                                 value: "{output_value}",
@@ -5635,6 +5959,66 @@ fn SettingsPopup() -> Element {
                                 for name in outputs {
                                     option { value: "{name}", selected: name == output_value, "{name}" }
                                 }
+                            }
+                        }
+                        div { class: "settings-row",
+                            label {
+                                "Echo cancellation"
+                                div { class: "settings-hint",
+                                    "Keeps others from hearing themselves when you use speakers instead of headphones."
+                                }
+                            }
+                            input {
+                                r#type: "checkbox",
+                                checked: settings.echo_cancellation,
+                                onchange: move |e| {
+                                    let mut next = ui.settings.peek().clone();
+                                    next.echo_cancellation = e.checked();
+                                    push_voice_processing(ui, next.voice_processing());
+                                    apply.call(next);
+                                },
+                            }
+                        }
+                        div { class: "settings-row",
+                            label {
+                                "Noise suppression"
+                                div { class: "settings-hint",
+                                    "Filters steady background noise such as fans, hum and hiss from your mic."
+                                }
+                            }
+                            select {
+                                value: "{settings.noise_suppression.select_value()}",
+                                onchange: move |e| {
+                                    let mut next = ui.settings.peek().clone();
+                                    next.noise_suppression = crate::settings::NoiseLevel::from_select(&e.value());
+                                    push_voice_processing(ui, next.voice_processing());
+                                    apply.call(next);
+                                },
+                                for (level , value , label) in crate::settings::NoiseLevel::OPTIONS {
+                                    option {
+                                        value: "{value}",
+                                        selected: level == settings.noise_suppression,
+                                        "{label}"
+                                    }
+                                }
+                            }
+                        }
+                        div { class: "settings-row",
+                            label {
+                                "Automatic gain"
+                                div { class: "settings-hint",
+                                    "Evens out your mic level so you are not too quiet or too loud."
+                                }
+                            }
+                            input {
+                                r#type: "checkbox",
+                                checked: settings.auto_gain,
+                                onchange: move |e| {
+                                    let mut next = ui.settings.peek().clone();
+                                    next.auto_gain = e.checked();
+                                    push_voice_processing(ui, next.voice_processing());
+                                    apply.call(next);
+                                },
                             }
                         }
                         div { class: "settings-row",
@@ -5850,7 +6234,7 @@ fn SettingsPopup() -> Element {
             div { class: "settings-section",
                 h3 { "Your connection string" }
                 p { class: "settings-hint",
-                    "Share this so another person can add you to a channel. Paste theirs when you join. On the internet, peers on the same LAN (or reachable by EndpointId) can also find each other automatically; this string is the manual fallback."
+                    "Share this so another person can add you to a space. Paste theirs when you join. On the internet, peers on the same LAN (or reachable by EndpointId) can also find each other automatically; this string is the manual fallback."
                 }
                 div { class: "connstr",
                     input { r#type: "text", readonly: true, value: "{conn}" }
@@ -5882,7 +6266,7 @@ fn SettingsPopup() -> Element {
 // ============================================================================
 
 #[component]
-fn AddChannelModal() -> Element {
+fn AddSpaceModal() -> Element {
     let ui = use_context::<Ui>();
     // 0 = create, 1 = join.
     let mut tab = use_signal(|| 0u8);
@@ -5899,29 +6283,29 @@ fn AddChannelModal() -> Element {
         }
         let joining = *tab.peek() == 1;
 
-        // Resolve (channel, bootstrap). On the Join tab, an invite link carries
-        // BOTH the channel and the inviter, so it is preferred and the name field is
-        // ignored; otherwise we fall back to the channel-name field + a raw
+        // Resolve (space, bootstrap). On the Join tab, an invite link carries
+        // BOTH the space and the inviter, so it is preferred and the name field is
+        // ignored; otherwise we fall back to the space-name field + a raw
         // connection string. (Both are base64, so we key off the `harmony://join/`
         // scheme to disambiguate — see `invite::is_invite_link`.)
-        let (channel, bootstrap) = if joining {
+        let (space, bootstrap) = if joining {
             let pasted = conn.peek().trim().to_string();
             if invite::is_invite_link(&pasted) {
                 match invite::decode(&pasted) {
-                    Ok(inv) => (inv.channel, vec![inv.inviter]),
+                    Ok(inv) => (inv.space, vec![inv.inviter]),
                     Err(e) => {
                         error.set(format!("Invalid invite link: {e}"));
                         return;
                     }
                 }
             } else {
-                let channel_name = name.peek().trim().to_string();
-                if channel_name.is_empty() {
-                    error.set("Enter a channel name, or paste an invite link".to_string());
+                let space_name = name.peek().trim().to_string();
+                if space_name.is_empty() {
+                    error.set("Enter a space name, or paste an invite link".to_string());
                     return;
                 }
                 match connstr::decode(&pasted) {
-                    Ok(addr) => (ChannelId(channel_name), vec![addr]),
+                    Ok(addr) => (SpaceId(space_name), vec![addr]),
                     Err(e) => {
                         error.set(format!("Invalid connection string: {e}"));
                         return;
@@ -5930,8 +6314,8 @@ fn AddChannelModal() -> Element {
             }
         } else {
             // Validate + trim the name (non-empty, ≤ the char cap) at creation.
-            match ChannelId::validate_name(&name.peek()) {
-                Ok(valid) => (ChannelId(valid), Vec::new()),
+            match SpaceId::validate_name(&name.peek()) {
+                Ok(valid) => (SpaceId(valid), Vec::new()),
                 Err(reason) => {
                     error.set(reason);
                     return;
@@ -5949,17 +6333,17 @@ fn AddChannelModal() -> Element {
             let result = if joining {
                 session
                     .handle
-                    .join_channel(channel.clone(), bootstrap.clone())
+                    .join_space(space.clone(), bootstrap.clone())
                     .await
             } else {
-                session.handle.create_channel(channel.clone()).await
+                session.handle.create_space(space.clone()).await
             };
             match result {
                 Ok(()) => {
                     // No peer persistence here: the runner durably remembers every
                     // member address it learns and re-dials them on reconnect.
                     let _ = bootstrap;
-                    select_channel(ui, channel);
+                    select_space(ui, space);
                     ui.modal.set(Modal::None);
                 }
                 Err(e) => {
@@ -5973,7 +6357,7 @@ fn AddChannelModal() -> Element {
     rsx! {
         div { class: "modal-scrim", onclick: close,
             div { class: "modal", onclick: move |e| e.stop_propagation(),
-                h3 { "Add a channel" }
+                h3 { "Add a space" }
                 div { class: "tabs",
                     button {
                         class: if tab() == 0 { "tab active" } else { "tab" },
@@ -5994,7 +6378,7 @@ fn AddChannelModal() -> Element {
                 }
                 input {
                     r#type: "text",
-                    placeholder: "channel name (e.g. general)",
+                    placeholder: "space name (e.g. friends)",
                     value: "{name}",
                     maxlength: "30",
                     autofocus: true,
@@ -6015,7 +6399,7 @@ fn AddChannelModal() -> Element {
                         oninput: move |e| conn.set(e.value()),
                     }
                     div { class: "settings-hint",
-                        "An invite link fills in the channel for you. With a plain connection string, also enter the channel name above."
+                        "An invite link fills in the space for you. With a plain connection string, also enter the space name above."
                     }
                 }
                 div { class: "modal-error", "{error}" }
@@ -6108,58 +6492,55 @@ fn ProfileCardPanel() -> Element {
 }
 
 // ============================================================================
-// Channel right-click menu + invite link
+// Space right-click menu + invite link
 // ============================================================================
 
-/// The right-click context menu on a rail channel. A transparent full-viewport
+/// The right-click context menu on a rail space. A transparent full-viewport
 /// scrim (click anywhere to dismiss) with a small menu anchored at the cursor. Its
-/// one action builds a `harmony://join/…` invite link (channel + our own address)
+/// one action builds a `harmony://join/…` invite link (space + our own address)
 /// and opens the share modal. Holds ZERO protocol logic — the link is a pure
-/// bundling of the inputs `join_channel` already takes.
+/// bundling of the inputs `join_space` already takes.
 #[component]
-fn ChannelMenuOverlay() -> Element {
+fn SpaceMenuOverlay() -> Element {
     let ui = use_context::<Ui>();
-    let Some(menu) = ui.channel_menu.read().clone() else {
+    let Some(menu) = ui.space_menu.read().clone() else {
         return rsx! {};
     };
-    let close = move |_| ui.channel_menu.clone().set(None);
-    // One clone per action closure (each is a `move` closure; `ChannelId` is not Copy).
-    let (label_channel, invite_channel, leave_channel) = (
-        menu.channel.clone(),
-        menu.channel.clone(),
-        menu.channel.clone(),
-    );
+    let close = move |_| ui.space_menu.clone().set(None);
+    // One clone per action closure (each is a `move` closure; `SpaceId` is not Copy).
+    let (label_space, invite_space, leave_space) =
+        (menu.space.clone(), menu.space.clone(), menu.space.clone());
     let (x, y) = (menu.x, menu.y);
 
     rsx! {
-        div { class: "context-menu-scrim", onclick: close, oncontextmenu: move |e| { e.prevent_default(); ui.channel_menu.clone().set(None); },
+        div { class: "context-menu-scrim", onclick: close, oncontextmenu: move |e| { e.prevent_default(); ui.space_menu.clone().set(None); },
             div {
                 class: "context-menu",
                 // Clamp into the viewport so the menu (and its bottom "Leave" item)
                 // is never pushed off-screen when right-clicking low/near an edge.
                 style: "left: max(8px, min({x}px, calc(100vw - 270px))); top: max(8px, min({y}px, calc(100vh - 140px)))",
                 onclick: move |e| e.stop_propagation(),
-                div { class: "context-menu-label", "# {label_channel.0}" }
+                div { class: "context-menu-label", "# {label_space.0}" }
                 button {
                     class: "context-menu-item",
                     onclick: move |_| {
                         let Some(session) = ui.session.peek().clone() else {
                             return;
                         };
-                        let channel = invite_channel.clone();
+                        let space = invite_space.clone();
                         match invite::encode(&invite::Invite {
-                            channel: channel.clone(),
+                            space: space.clone(),
                             inviter: session.local_addr,
                         }) {
                             Ok(link) => {
                                 // Auto-copy to the clipboard on creation (the modal still shows
                                 // the link + a Copy button as a fallback).
                                 copy_to_clipboard(link.clone());
-                                ui.invite.clone().set(Some(InvitePrompt { channel, link }));
+                                ui.invite.clone().set(Some(InvitePrompt { space, link }));
                             }
                             Err(e) => tracing::warn!("could not encode invite: {e}"),
                         }
-                        ui.channel_menu.clone().set(None);
+                        ui.space_menu.clone().set(None);
                     },
                     "Create invite link"
                 }
@@ -6167,33 +6548,33 @@ fn ChannelMenuOverlay() -> Element {
                     class: "context-menu-item danger",
                     onclick: move |_| {
                         // Confirm first (leaving deletes local history).
-                        ui.leave_confirm.clone().set(Some(leave_channel.clone()));
-                        ui.channel_menu.clone().set(None);
+                        ui.leave_confirm.clone().set(Some(leave_space.clone()));
+                        ui.space_menu.clone().set(None);
                     },
-                    "Leave channel"
+                    "Leave space"
                 }
             }
         }
     }
 }
 
-/// Confirmation modal for leaving a channel. Leaving is irreversible-ish (it
+/// Confirmation modal for leaving a space. Leaving is irreversible-ish (it
 /// deletes the local history), so we confirm before calling the runner.
 #[component]
 fn LeaveModal() -> Element {
     let ui = use_context::<Ui>();
-    let Some(channel) = ui.leave_confirm.read().clone() else {
+    let Some(space) = ui.leave_confirm.read().clone() else {
         return rsx! {};
     };
     let close = move |_| ui.leave_confirm.clone().set(None);
-    let confirm_channel = channel.clone();
+    let confirm_space = space.clone();
 
     rsx! {
         div { class: "modal-scrim", onclick: close,
             div { class: "modal", onclick: move |e| e.stop_propagation(),
-                h3 { "Leave #{channel.0}?" }
+                h3 { "Leave #{space.0}?" }
                 p { class: "settings-hint",
-                    "You'll stop receiving messages and your local history for this channel will be deleted. Others in the channel are not affected. You can re-join later with an invite link."
+                    "You'll stop receiving messages and your local history for this space will be deleted. Others in the space are not affected. You can re-join later with an invite link."
                 }
                 div { class: "modal-actions",
                     button { class: "btn-ghost", onclick: close, "Cancel" }
@@ -6203,14 +6584,14 @@ fn LeaveModal() -> Element {
                             let Some(session) = ui.session.peek().clone() else {
                                 return;
                             };
-                            let channel = confirm_channel.clone();
+                            let space = confirm_space.clone();
                             // Close the modal only AFTER the leave round-trip: setting
                             // `leave_confirm` to None here would unmount this component
                             // and Dioxus would cancel the task spawned in its scope,
                             // dropping the leave before it reaches the runner (the bug
-                            // that made "Leave" do nothing). Mirror `AddChannelModal`.
+                            // that made "Leave" do nothing). Mirror `AddSpaceModal`.
                             spawn(async move {
-                                if let Err(e) = session.handle.leave_channel(channel).await {
+                                if let Err(e) = session.handle.leave_space(space).await {
                                     tracing::warn!("leave failed: {e}");
                                 }
                                 ui.leave_confirm.clone().set(None);
@@ -6239,9 +6620,9 @@ fn InviteModal() -> Element {
     rsx! {
         div { class: "modal-scrim", onclick: close,
             div { class: "modal", onclick: move |e| e.stop_propagation(),
-                h3 { "Invite to #{prompt.channel.0}" }
+                h3 { "Invite to #{prompt.space.0}" }
                 p { class: "settings-hint",
-                    "Share this link. Anyone with it can join the channel; you must be online when they redeem it."
+                    "Share this link. Anyone with it can join the space; you must be online when they redeem it."
                 }
                 div { class: "connstr",
                     input { r#type: "text", readonly: true, value: "{prompt.link}" }
@@ -6294,7 +6675,7 @@ enum AcLead {
     Dot(String),
     /// An emoji glyph (the unicode the row inserts).
     Glyph(String),
-    /// A channel custom emoji's image URL (#90).
+    /// A space custom emoji's image URL (#90).
     Image(String),
 }
 
@@ -6326,9 +6707,9 @@ impl AcItem {
         }
     }
 
-    /// A channel custom-emoji row (#90): its image as lead, `:name:` as label, and
+    /// A space custom-emoji row (#90): its image as lead, `:name:` as label, and
     /// `:name:` inserted (the text stays plain; the feed substitutes the image).
-    fn custom_emoji(e: &custom_emoji::ChannelEmoji, src: String) -> Self {
+    fn custom_emoji(e: &custom_emoji::SpaceEmoji, src: String) -> Self {
         AcItem {
             lead: AcLead::Image(src),
             label: format!(":{}:", e.name),
@@ -6353,7 +6734,7 @@ impl AcItem {
 const MENTION_MENU_CAP: usize = 8;
 
 /// One candidate in the @-mention autocomplete: a member's id + current display
-/// name + colour (the colour tints the row's dot). Built from the channel roster.
+/// name + colour (the colour tints the row's dot). Built from the space roster.
 #[derive(Clone, PartialEq)]
 struct MentionCandidate {
     identity: IdentityId,
@@ -6451,15 +6832,15 @@ fn resolve_mentions(draft: &str, inserted: &[(String, IdentityId)]) -> Vec<Ident
     out
 }
 
-/// Resolve a channel's MLS roster into @-mention autocomplete candidates (id +
+/// Resolve a space's MLS roster into @-mention autocomplete candidates (id +
 /// CURRENT display name + colour), using the live profile cache and our own local
 /// name/colour for our own id. Roster order is preserved. Reads via `peek` (an
 /// event-handler call, not a reactive read).
-fn channel_roster_candidates(ui: Ui, channel: &ChannelId) -> Vec<MentionCandidate> {
+fn space_roster_candidates(ui: Ui, space: &SpaceId) -> Vec<MentionCandidate> {
     let Some(session) = ui.session.peek().clone() else {
         return Vec::new();
     };
-    let roster = ui.members.peek().get(channel).cloned().unwrap_or_default();
+    let roster = ui.members.peek().get(space).cloned().unwrap_or_default();
     let profiles = ui.profiles.peek();
     let settings = ui.settings.peek();
     let my_name = local_display_name(&settings, &session.username);
@@ -6487,20 +6868,20 @@ fn channel_roster_candidates(ui: Ui, channel: &ChannelId) -> Vec<MentionCandidat
 /// empty when no token is active (#87). Pulls the member roster from `ui` via `peek`s,
 /// so it is safe to call from a spawned task. Shared by the typing path (`oninput`) and
 /// the caret-move listener; the caller applies the result to the menu signals.
-fn build_ac_items(ui: Ui, roster_channel: &ChannelId, value: &str, caret: usize) -> Vec<AcItem> {
+fn build_ac_items(ui: Ui, roster_space: &SpaceId, value: &str, caret: usize) -> Vec<AcItem> {
     if let Some(active) = active_mention_query(value, caret) {
-        let roster = channel_roster_candidates(ui, roster_channel);
+        let roster = space_roster_candidates(ui, roster_space);
         filter_mention_candidates(&roster, &active.query, MENTION_MENU_CAP)
             .into_iter()
             .map(AcItem::member)
             .collect()
     } else if let Some(active) = active_emoji_query(value, caret) {
-        // The channel's custom emoji (#90) whose image is held come first, then the
+        // The space's custom emoji (#90) whose image is held come first, then the
         // built-in emoji fill the rest of the menu.
         let set = ui
             .models
             .peek()
-            .get(roster_channel)
+            .get(roster_space)
             .map(|model| model.emoji.clone())
             .unwrap_or_default();
         let held = ui.files_held.peek();
@@ -6615,7 +6996,7 @@ const COMPOSER_INPUT_ID: &str = "composer-input";
 
 /// Read the composer textarea's caret (`selectionStart`, a UTF-16 offset) from the
 /// webview, or `None` if it is not mounted. One-shot eval over the `dioxus.send`
-/// channel (the same mechanism as the global key listener).
+/// space (the same mechanism as the global key listener).
 async fn read_composer_caret() -> Option<usize> {
     let mut eval = document::eval(
         "const el = document.getElementById('composer-input'); \
@@ -6743,14 +7124,14 @@ const FEED_STICK_PX: u32 = 80;
 
 /// Decide whether the feed should scroll after a change to the message state.
 ///
-/// `prev` / `now` are the selected channel and its newest message id before and after
-/// the change. Returns `None` when nothing the reader sees moved (a message in another
-/// channel, or no channel selected), `Some(true)` to jump to the bottom unconditionally
-/// (we switched channel, or the new newest message is OUR OWN), and `Some(false)` to
+/// `prev` / `now` are the view (the selected space and channel) and its newest line's
+/// id before and after the change. Returns `None` when nothing the reader sees moved
+/// (a message in another channel, or no space selected), `Some(true)` to jump to the
+/// bottom unconditionally (we switched view, or the new newest message is OUR OWN), and `Some(false)` to
 /// jump only if the reader was already at the bottom. Pure, so it is unit-tested.
-fn feed_scroll(
-    prev: Option<&(ChannelId, Option<MessageId>)>,
-    now: Option<&(ChannelId, Option<MessageId>)>,
+fn feed_scroll<V: PartialEq>(
+    prev: Option<&(V, Option<MessageId>)>,
+    now: Option<&(V, Option<MessageId>)>,
     newest_author: Option<&IdentityId>,
     me: Option<&IdentityId>,
 ) -> Option<bool> {
@@ -6783,7 +7164,7 @@ fn feed_scroll_js(force: bool) -> String {
     )
 }
 
-/// Build the rendered feed from the channel's sorted messages: runs of an author's
+/// Build the rendered feed from the space's sorted messages: runs of an author's
 /// chat lines ([`FeedItem::Group`]) interleaved with standalone call-status lines
 /// ([`FeedItem::System`]). Consecutive same-author chat messages group Discord-style;
 /// the LOCAL user uses their own settings (name/colour show immediately, ahead of any
@@ -6803,10 +7184,46 @@ fn feed_scroll_js(force: bool) -> String {
 // A pure render fold over many independent display inputs (the local profile fields,
 // the profile/send-status maps, and the local offline notices); bundling them into a
 // struct would not make the call sites clearer.
+/// Whether `message` is a line of `channel`'s feed: a post in that channel, or (in
+/// `#general` only) a call line or an unsupported-message placeholder. Edits,
+/// deletes, reactions, emoji and channel changes are never lines; they fold onto
+/// their targets wherever those are shown. PURE.
+fn shows_in_channel(message: &Message, channel: &ChannelId) -> bool {
+    match &message.content {
+        Content::Post(post) => post.channel == *channel,
+        Content::Call(_) | Content::Unknown { .. } => channel.is_general(),
+        Content::Reaction(_)
+        | Content::Emoji(_)
+        | Content::Edit { .. }
+        | Content::Delete { .. }
+        | Content::Channel(_) => false,
+    }
+}
+
+/// The feed window over one channel: the index in `list` from which [`build_feed`]
+/// emits lines so that at most `window` of the channel's lines show, and how many
+/// older lines of the channel stay hidden. PURE.
+fn feed_window_start(list: &[Message], channel: &ChannelId, window: usize) -> (usize, usize) {
+    let lines: Vec<usize> = list
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| shows_in_channel(m, channel))
+        .map(|(i, _)| i)
+        .collect();
+    let hidden = lines.len().saturating_sub(window);
+    let start = if hidden == 0 {
+        0
+    } else {
+        // With `window` = 0 every line is hidden: start past the end.
+        lines.get(hidden).copied().unwrap_or(list.len())
+    };
+    (start, hidden)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_feed(
     list: &[Message],
-    model: &harmony_model::ChannelModel,
+    model: &harmony_model::SpaceModel,
     me: &IdentityId,
     my_name: &str,
     my_color: &str,
@@ -6814,6 +7231,7 @@ fn build_feed(
     profiles: &HashMap<IdentityId, ProfileView>,
     send_status: &HashMap<MessageId, SendStatus>,
     offline_notices: &[OfflineNotice],
+    channel: ChannelId,
     first_shown: usize,
 ) -> Vec<FeedItem> {
     let mut items: Vec<FeedItem> = Vec::new();
@@ -6835,9 +7253,9 @@ fn build_feed(
         }
     };
 
-    // Every fold of the channel's ops (edits, deletes, reactions, the custom-emoji
+    // Every fold of the space's ops (edits, deletes, reactions, the custom-emoji
     // set and call transitions) is the caller's kept `harmony-model` model, updated
-    // one op at a time as ops land, so a render never re-folds the whole channel. The
+    // one op at a time as ops land, so a render never re-folds the whole space. The
     // folds do not depend on the list's order, so the display order below is free.
     let reactions = reaction_chips(&model.reactions, me, name_of);
     let emoji_set = &model.emoji;
@@ -6860,6 +7278,10 @@ fn build_feed(
                 current_author = None;
             }
             notice_idx += 1;
+        }
+        // Only this channel's lines (call lines and placeholders live in #general).
+        if !shows_in_channel(message, &channel) {
+            continue;
         }
 
         // A call op renders as a standalone grey status line (and breaks author
@@ -6887,7 +7309,7 @@ fn build_feed(
         // A reaction is NOT a feed line: it is folded into chips attached to its
         // target message (see `reactions` below), never rendered standalone. Skip it
         // like a silent interior call event — and WITHOUT breaking author grouping.
-        // A custom-emoji set change (#90) is folded into the channel's emoji set the
+        // A custom-emoji set change (#90) is folded into the space's emoji set the
         // same way and never shown as a line either.
         // Edits and deletes fold onto their targets the same way.
         if matches!(
@@ -6915,7 +7337,7 @@ fn build_feed(
 
         // Whether this message @-mentions US (the local identity). Computed from the
         // CAPTURED ids via the SHARED `harmony_model::mentions` helper, so the feed highlight
-        // and the per-channel badge / inbox (#89) never diverge. Reliable even with
+        // and the per-space badge / inbox (#89) never diverge. Reliable even with
         // duplicate display names and unaffected by a later rename.
         let mentions_me = harmony_model::mentions(message, me);
         // The text and @-mentions as they read now: the newest edit, else the
@@ -6949,7 +7371,8 @@ fn build_feed(
             | Content::Reaction(_)
             | Content::Emoji(_)
             | Content::Edit { .. }
-            | Content::Delete { .. } => continue,
+            | Content::Delete { .. }
+            | Content::Channel(_) => continue,
         };
         // Send status applies only to our own messages; a peer's is always normal. An
         // edited line shows its newest edit's status (that is what may still be
@@ -7071,7 +7494,7 @@ mod tests {
     fn msg(wall_ms: u64, logical: u64, id: u8, text: &str) -> Message {
         Message {
             id: MessageId([id; 32]),
-            channel: ChannelId("general".to_string()),
+            space: SpaceId("general".to_string()),
             author: IdentityId([0; 32]),
             time: SendTime {
                 logical,
@@ -7131,7 +7554,7 @@ mod tests {
     fn call_msg(wall_ms: u64, logical: u64, id: u8, author: u8, kind: CallEvent) -> Message {
         Message {
             id: MessageId([id; 32]),
-            channel: ChannelId("general".to_string()),
+            space: SpaceId("general".to_string()),
             author: IdentityId([author; 32]),
             time: SendTime {
                 logical,
@@ -7160,7 +7583,7 @@ mod tests {
         ];
         let items = build_feed(
             &list,
-            &harmony_model::ChannelModel::build(&list),
+            &harmony_model::SpaceModel::build(&list),
             &me,
             "me",
             "#fff",
@@ -7168,6 +7591,7 @@ mod tests {
             &profiles,
             &send_status,
             &[],
+            ChannelId::GENERAL,
             0,
         );
 
@@ -7214,13 +7638,14 @@ mod tests {
             mentions: Vec::new(),
             reply_to: Some(MessageId([1; 32])),
             attachments: vec![file.clone()],
+            channel: ChannelId::GENERAL,
         });
         let mut empty = msg(1_200, 3, 3, "");
         empty.content = Content::Post(Post::default());
         let list = vec![msg(1_000, 1, 1, "original"), reply, empty];
         let items = build_feed(
             &list,
-            &harmony_model::ChannelModel::build(&list),
+            &harmony_model::SpaceModel::build(&list),
             &me,
             "me",
             "#fff",
@@ -7228,6 +7653,7 @@ mod tests {
             &HashMap::new(),
             &HashMap::new(),
             &[],
+            ChannelId::GENERAL,
             0,
         );
         let FeedItem::Group(group) = &items[0] else {
@@ -7281,7 +7707,7 @@ mod tests {
         let send_status = HashMap::from([(MessageId([3; 32]), SendStatus::Sending)]);
         let items = build_feed(
             &list,
-            &harmony_model::ChannelModel::build(&list),
+            &harmony_model::SpaceModel::build(&list),
             &me,
             "me",
             "#fff",
@@ -7289,6 +7715,7 @@ mod tests {
             &profiles,
             &send_status,
             &[],
+            ChannelId::GENERAL,
             0,
         );
         assert_eq!(items.len(), 1, "one author group, unbroken");
@@ -7335,7 +7762,7 @@ mod tests {
         ];
         let items = build_feed(
             &list,
-            &harmony_model::ChannelModel::build(&list),
+            &harmony_model::SpaceModel::build(&list),
             &me,
             "me",
             "#fff",
@@ -7343,6 +7770,7 @@ mod tests {
             &profiles,
             &send_status,
             &notices,
+            ChannelId::GENERAL,
             0,
         );
         let systems: Vec<&str> = items
@@ -7367,13 +7795,13 @@ mod tests {
     }
 
     #[test]
-    fn feed_scroll_jumps_on_switch_or_own_message_and_ignores_other_channels() {
-        let a = ChannelId("a".to_string());
-        let b = ChannelId("b".to_string());
+    fn feed_scroll_jumps_on_switch_or_own_message_and_ignores_other_spaces() {
+        let a = SpaceId("a".to_string());
+        let b = SpaceId("b".to_string());
         let me = IdentityId([1; 32]);
         let them = IdentityId([2; 32]);
-        let at = |c: &ChannelId, id: Option<u8>| (c.clone(), id.map(|i| MessageId([i; 32])));
-        // First render, or a channel switch: always jump.
+        let at = |c: &SpaceId, id: Option<u8>| (c.clone(), id.map(|i| MessageId([i; 32])));
+        // First render, or a space switch: always jump.
         assert_eq!(
             feed_scroll(None, Some(&at(&a, Some(1))), Some(&them), Some(&me)),
             Some(true)
@@ -7387,7 +7815,7 @@ mod tests {
             feed_scroll(Some(&at(&a, Some(1))), None, None, Some(&me)),
             None
         );
-        // Same channel, same newest message (a change elsewhere): leave the reader be.
+        // Same space, same newest message (a change elsewhere): leave the reader be.
         assert_eq!(
             feed_scroll(
                 Some(&at(&a, Some(1))),
@@ -7417,7 +7845,7 @@ mod tests {
             ),
             Some(false)
         );
-        // The channel emptied (e.g. its last message expired): nothing to pin to.
+        // The space emptied (e.g. its last message expired): nothing to pin to.
         assert_eq!(
             feed_scroll(Some(&at(&a, Some(1))), Some(&at(&a, None)), None, Some(&me)),
             None
@@ -7468,7 +7896,7 @@ mod tests {
         let build = |first| {
             build_feed(
                 &list,
-                &harmony_model::ChannelModel::build(&list),
+                &harmony_model::SpaceModel::build(&list),
                 &me,
                 "me",
                 "#fff",
@@ -7476,6 +7904,7 @@ mod tests {
                 &profiles,
                 &send_status,
                 &notices,
+                ChannelId::GENERAL,
                 first,
             )
         };
@@ -7530,8 +7959,61 @@ mod tests {
                 Content::Emoji(_) => "<emoji>",
                 Content::Edit { .. } => "<edit>",
                 Content::Delete { .. } => "<delete>",
+                Content::Channel(_) => "<channel>",
             })
             .collect()
+    }
+
+    #[test]
+    fn a_channel_feed_shows_its_own_posts_and_general_keeps_call_lines() {
+        let me = IdentityId([1; 32]);
+        let design = ChannelId([7; 32]);
+        let mut in_design = msg(1_100, 2, 2, "in design");
+        if let Content::Post(post) = &mut in_design.content {
+            post.channel = design;
+        }
+        let mut call = msg(1_050, 3, 3, "");
+        call.content = Content::Call(CallEvent::Join);
+        let list = vec![msg(1_000, 1, 1, "in general"), call, in_design];
+        let model = harmony_model::SpaceModel::build(&list);
+        let lines = |channel: ChannelId| -> Vec<String> {
+            build_feed(
+                &list,
+                &model,
+                &me,
+                "me",
+                "#fff",
+                "",
+                &HashMap::new(),
+                &HashMap::new(),
+                &[],
+                channel,
+                0,
+            )
+            .iter()
+            .map(|item| match item {
+                FeedItem::System(line) => line.text.clone(),
+                FeedItem::Group(group) => group
+                    .lines
+                    .iter()
+                    .map(|line| match &line.body {
+                        LineBody::Post { text, .. } => text.clone(),
+                        _ => "<other>".to_string(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join("|"),
+            })
+            .collect()
+        };
+        let general = lines(ChannelId::GENERAL);
+        assert_eq!(general.len(), 2);
+        assert_eq!(general[0], "in general");
+        assert!(general[1].ends_with("started a call"));
+        assert_eq!(lines(design), vec!["in design".to_string()]);
+        // The window counts only the channel's own lines.
+        assert_eq!(feed_window_start(&list, &design, 1), (0, 0));
+        assert_eq!(feed_window_start(&list, &ChannelId::GENERAL, 1), (1, 1));
+        assert_eq!(feed_window_start(&list, &ChannelId::GENERAL, 0), (3, 2));
     }
 
     #[test]
@@ -7571,32 +8053,32 @@ mod tests {
         assert_eq!(list.len(), 1, "a message present twice appears once");
     }
 
-    fn chans(names: &[&str]) -> Vec<ChannelId> {
-        names.iter().map(|n| ChannelId(n.to_string())).collect()
+    fn chans(names: &[&str]) -> Vec<SpaceId> {
+        names.iter().map(|n| SpaceId(n.to_string())).collect()
     }
 
     #[test]
-    fn apply_channel_order_sorts_known_first_then_keeps_rest_stable() {
+    fn apply_space_order_sorts_known_first_then_keeps_rest_stable() {
         // Saved order [c, a]; the live set {a, b, c, d} (discovery order) becomes
         // [c, a, b, d]: listed names in saved order, then unlisted in original order.
-        let channels = chans(&["a", "b", "c", "d"]);
+        let spaces = chans(&["a", "b", "c", "d"]);
         let order = vec!["c".to_string(), "a".to_string()];
         assert_eq!(
-            apply_channel_order(channels, &order),
+            apply_space_order(spaces, &order),
             chans(&["c", "a", "b", "d"])
         );
     }
 
     #[test]
-    fn apply_channel_order_ignores_stale_names_and_empty_order() {
+    fn apply_space_order_ignores_stale_names_and_empty_order() {
         // A saved name no longer present is simply ignored; an empty order is identity.
-        let channels = chans(&["a", "b"]);
+        let spaces = chans(&["a", "b"]);
         assert_eq!(
-            apply_channel_order(channels.clone(), &["gone".to_string(), "b".to_string()]),
+            apply_space_order(spaces.clone(), &["gone".to_string(), "b".to_string()]),
             chans(&["b", "a"])
         );
         assert_eq!(
-            apply_channel_order(chans(&["a", "b"]), &[]),
+            apply_space_order(chans(&["a", "b"]), &[]),
             chans(&["a", "b"])
         );
     }
@@ -7878,7 +8360,7 @@ mod tests {
     fn reaction_msg(id: u8, author: u8, target: u8, glyph: &str, op: ReactionOp) -> Message {
         Message {
             id: MessageId([id; 32]),
-            channel: ChannelId("general".to_string()),
+            space: SpaceId("general".to_string()),
             author: IdentityId([author; 32]),
             time: SendTime {
                 logical: id as u64,
@@ -8127,7 +8609,7 @@ mod tests {
                     };
                     Message {
                         id: id(i),
-                        channel: ChannelId("general".into()),
+                        space: SpaceId("general".into()),
                         author: IdentityId([(i % 7) as u8; 32]),
                         time: SendTime {
                             logical: i + 1,
@@ -8139,12 +8621,12 @@ mod tests {
                 })
                 .collect();
             let reps = 50u32;
-            let mut model = harmony_model::ChannelModel::build(&list);
+            let mut model = harmony_model::SpaceModel::build(&list);
             let (mut ingest, mut feed, mut full_fold) = (0.0f64, 0.0f64, 0.0f64);
             for r in 0..u64::from(reps) {
                 let m = Message {
                     id: id(n + r),
-                    channel: ChannelId("general".into()),
+                    space: SpaceId("general".into()),
                     author: IdentityId([1; 32]),
                     time: SendTime {
                         logical: n + r + 1,
@@ -8171,11 +8653,12 @@ mod tests {
                     &profiles,
                     &send_status,
                     &[],
+                    ChannelId::GENERAL,
                     first,
                 ));
                 feed += t.elapsed().as_secs_f64();
                 let t = Instant::now();
-                std::hint::black_box(harmony_model::ChannelModel::build(&list));
+                std::hint::black_box(harmony_model::SpaceModel::build(&list));
                 full_fold += t.elapsed().as_secs_f64();
             }
             let per = |x: f64| x * 1e3 / f64::from(reps);

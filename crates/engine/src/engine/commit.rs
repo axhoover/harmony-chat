@@ -9,11 +9,11 @@ impl<S: EngineStore> Engine<S> {
     /// conflict) and holds the Welcome until the commit is finalized.
     pub fn add_member(
         &mut self,
-        channel: &ChannelId,
+        space: &SpaceId,
         key_package: &[u8],
         now_ms: u64,
     ) -> Result<EngineStep, EngineError> {
-        self.add_member_routed(channel, key_package, None, now_ms)
+        self.add_member_routed(space, key_package, None, now_ms)
     }
 
     /// [`Self::add_member`], carrying the host's opaque `route` for the eventual
@@ -22,7 +22,7 @@ impl<S: EngineStore> Engine<S> {
     /// reaches the invitee if we restart before the add finalizes.
     pub fn add_member_routed(
         &mut self,
-        channel: &ChannelId,
+        space: &SpaceId,
         key_package: &[u8],
         route: Option<PeerHint>,
         now_ms: u64,
@@ -35,13 +35,13 @@ impl<S: EngineStore> Engine<S> {
         }
         let commit = {
             // Direct field access (not a `&mut self` helper) so `self.signer` can
-            // be borrowed disjointly from `self.channels`.
-            let active = match self.channels.get_mut(channel) {
-                Some(ChannelEntry::Active(a)) => a,
-                _ => return Err(EngineError::NotJoined(channel.clone())),
+            // be borrowed disjointly from `self.spaces`.
+            let active = match self.spaces.get_mut(space) {
+                Some(SpaceEntry::Active(a)) => a,
+                _ => return Err(EngineError::NotJoined(space.clone())),
             };
             if commit_blocked(active) {
-                return Err(EngineError::CommitInFlight(channel.clone()));
+                return Err(EngineError::CommitInFlight(space.clone()));
             }
             let (commit, welcome) = active.group.add_member(&self.signer, key_package)?;
             active.pending = Some(PendingCommit {
@@ -56,10 +56,10 @@ impl<S: EngineStore> Engine<S> {
             });
             commit
         };
-        self.persist_staged(channel)?;
-        let mut step = broadcast_live(channel, &commit);
+        self.persist_staged(space)?;
+        let mut step = broadcast_live(space, &commit);
         // Our own commit is now pending: the epoch is in flux until it finalizes.
-        self.emit_sync_if_changed(channel, &mut step);
+        self.emit_sync_if_changed(space, &mut step);
         Ok(step)
     }
 
@@ -67,17 +67,17 @@ impl<S: EngineStore> Engine<S> {
     /// [`Engine::add_member`].
     pub fn remove_member(
         &mut self,
-        channel: &ChannelId,
+        space: &SpaceId,
         identity: &IdentityId,
         now_ms: u64,
     ) -> Result<EngineStep, EngineError> {
         let commit = {
-            let active = match self.channels.get_mut(channel) {
-                Some(ChannelEntry::Active(a)) => a,
-                _ => return Err(EngineError::NotJoined(channel.clone())),
+            let active = match self.spaces.get_mut(space) {
+                Some(SpaceEntry::Active(a)) => a,
+                _ => return Err(EngineError::NotJoined(space.clone())),
             };
             if commit_blocked(active) {
-                return Err(EngineError::CommitInFlight(channel.clone()));
+                return Err(EngineError::CommitInFlight(space.clone()));
             }
             let commit = active.group.remove_member(&self.signer, identity)?;
             active.pending = Some(PendingCommit {
@@ -92,27 +92,23 @@ impl<S: EngineStore> Engine<S> {
             });
             commit
         };
-        self.persist_staged(channel)?;
-        let mut step = broadcast_live(channel, &commit);
+        self.persist_staged(space)?;
+        let mut step = broadcast_live(space, &commit);
         // Our own commit is now pending: the epoch is in flux until it finalizes.
-        self.emit_sync_if_changed(channel, &mut step);
+        self.emit_sync_if_changed(space, &mut step);
         Ok(step)
     }
 
     /// Rotate our own leaf key. Stages a PENDING commit, like
     /// [`Engine::add_member`].
-    pub fn self_update(
-        &mut self,
-        channel: &ChannelId,
-        now_ms: u64,
-    ) -> Result<EngineStep, EngineError> {
+    pub fn self_update(&mut self, space: &SpaceId, now_ms: u64) -> Result<EngineStep, EngineError> {
         let commit = {
-            let active = match self.channels.get_mut(channel) {
-                Some(ChannelEntry::Active(a)) => a,
-                _ => return Err(EngineError::NotJoined(channel.clone())),
+            let active = match self.spaces.get_mut(space) {
+                Some(SpaceEntry::Active(a)) => a,
+                _ => return Err(EngineError::NotJoined(space.clone())),
             };
             if commit_blocked(active) {
-                return Err(EngineError::CommitInFlight(channel.clone()));
+                return Err(EngineError::CommitInFlight(space.clone()));
             }
             let commit = active.group.self_update(&self.signer)?;
             active.pending = Some(PendingCommit {
@@ -125,10 +121,10 @@ impl<S: EngineStore> Engine<S> {
             });
             commit
         };
-        self.persist_staged(channel)?;
-        let mut step = broadcast_live(channel, &commit);
+        self.persist_staged(space)?;
+        let mut step = broadcast_live(space, &commit);
         // Our own commit is now pending: the epoch is in flux until it finalizes.
-        self.emit_sync_if_changed(channel, &mut step);
+        self.emit_sync_if_changed(space, &mut step);
         Ok(step)
     }
 
@@ -143,7 +139,7 @@ impl<S: EngineStore> Engine<S> {
     /// (`handle_inbound`'s trailing flip for the live arm; the resolve for the tick).
     pub(super) fn apply_foreign_commit_effects(
         &mut self,
-        channel: &ChannelId,
+        space: &SpaceId,
         committer: IdentityId,
         commit_bytes: Vec<u8>,
         now_ms: u64,
@@ -151,19 +147,19 @@ impl<S: EngineStore> Engine<S> {
     ) -> Result<(), EngineError> {
         // Observe the WINNER so catch-up serves the converged commit, not a loser.
         self.relay
-            .observe(channel, &committer, now_ms, FrameKind::Commit, commit_bytes);
-        self.persist_group(channel)?;
+            .observe(space, &committer, now_ms, FrameKind::Commit, commit_bytes);
+        self.persist_group(space)?;
         // Epoch advanced: re-key the call plane and recompute KIDs from the new roster.
-        self.epoch_advanced(channel, step)?;
+        self.epoch_advanced(space, step)?;
         step.events.push(EngineEvent::MembershipChanged {
-            channel: channel.clone(),
+            space: space.clone(),
         });
         // A new member may have just joined: re-announce so they learn us (deduped —
         // only fires when the roster actually grew).
-        self.maybe_announce(channel, now_ms, step)?;
+        self.maybe_announce(space, now_ms, step)?;
         // The epoch advanced: flush any sends held back while behind / a commit pending,
         // now at the converged epoch every peer can decrypt.
-        self.flush_pending_sends(channel, now_ms, step)?;
+        self.flush_pending_sends(space, now_ms, step)?;
         Ok(())
     }
 
@@ -175,7 +171,7 @@ impl<S: EngineStore> Engine<S> {
     ///   the buffer is STALE — discard it (no apply, no error). The honest winner is at
     ///   the old epoch we have already moved past (the common heal-via-catch-up race).
     /// - Otherwise apply the winner by TRIAL IN ASCENDING-HASH ORDER: repeatedly take
-    ///   the current lowest-hash candidate ([`winner`]), try [`ChannelGroup::process_incoming`];
+    ///   the current lowest-hash candidate ([`winner`]), try [`SpaceGroup::process_incoming`];
     ///   the FIRST that yields [`Incoming::MembershipChanged`] is the winner (stop and
     ///   run its effects). On ANY failure (a forged / unauthenticatable / wrong commit,
     ///   or a non-membership result) DROP that candidate and try the next-lowest. This
@@ -204,19 +200,19 @@ impl<S: EngineStore> Engine<S> {
     /// The buffer is cleared in every case (taken up front).
     pub(super) fn resolve_passive_settle(
         &mut self,
-        channel: &ChannelId,
+        space: &SpaceId,
         now_ms: u64,
         step: &mut EngineStep,
     ) -> Result<(), EngineError> {
         // Take the buffer (cleared no matter which branch we take below).
-        let buffer = match self.channels.get_mut(channel) {
-            Some(ChannelEntry::Active(a)) => match a.foreign_settle.take() {
+        let buffer = match self.spaces.get_mut(space) {
+            Some(SpaceEntry::Active(a)) => match a.foreign_settle.take() {
                 Some(buffer) => buffer,
                 None => return Ok(()),
             },
             _ => return Ok(()),
         };
-        let current = match self.epoch(channel) {
+        let current = match self.epoch(space) {
             Some(e) => e,
             None => return Ok(()),
         };
@@ -234,8 +230,8 @@ impl<S: EngineStore> Engine<S> {
                 None => break,
             };
             let candidate = remaining.swap_remove(idx);
-            let result = match self.channels.get_mut(channel) {
-                Some(ChannelEntry::Active(a)) => a.group.process_incoming(&candidate),
+            let result = match self.spaces.get_mut(space) {
+                Some(SpaceEntry::Active(a)) => a.group.process_incoming(&candidate),
                 _ => return Ok(()),
             };
             match result {
@@ -251,13 +247,13 @@ impl<S: EngineStore> Engine<S> {
 
         match applied {
             Some((committer, commit_bytes)) => {
-                self.apply_foreign_commit_effects(channel, committer, commit_bytes, now_ms, step)?;
+                self.apply_foreign_commit_effects(space, committer, commit_bytes, now_ms, step)?;
                 // The contested epoch resolved: re-evaluate the syncing flip.
-                self.emit_sync_if_changed(channel, step);
+                self.emit_sync_if_changed(space, step);
             }
             None => {
                 step.events.push(EngineEvent::Warning(format!(
-                    "passive settle on channel {channel:?} found no applicable commit \
+                    "passive settle on channel {space:?} found no applicable commit \
                      among the buffered same-epoch competitors (all failed \
                      authentication); staying at epoch {current} and relying on catch-up"
                 )));
@@ -270,14 +266,14 @@ impl<S: EngineStore> Engine<S> {
     /// the new group state, and release any held Welcome.
     pub(super) fn finalize_pending(
         &mut self,
-        channel: &ChannelId,
+        space: &SpaceId,
         now_ms: u64,
         step: &mut EngineStep,
     ) -> Result<(), EngineError> {
         let (commit_bytes, welcome, welcome_route) = {
-            let active = match self.channels.get_mut(channel) {
-                Some(ChannelEntry::Active(a)) => a,
-                _ => return Err(EngineError::NotJoined(channel.clone())),
+            let active = match self.spaces.get_mut(space) {
+                Some(SpaceEntry::Active(a)) => a,
+                _ => return Err(EngineError::NotJoined(space.clone())),
             };
             let pending = match active.pending.take() {
                 Some(p) => p,
@@ -287,54 +283,54 @@ impl<S: EngineStore> Engine<S> {
             (pending.commit_bytes, pending.welcome, pending.welcome_route)
         };
         self.relay
-            .observe(channel, &self.me, now_ms, FrameKind::Commit, commit_bytes);
-        self.persist_group(channel)?;
+            .observe(space, &self.me, now_ms, FrameKind::Commit, commit_bytes);
+        self.persist_group(space)?;
         // Epoch advanced (uncontested commit finalized): re-key the call plane.
-        self.epoch_advanced(channel, step)?;
+        self.epoch_advanced(space, step)?;
         step.events.push(EngineEvent::CommitFinalized {
-            channel: channel.clone(),
+            space: space.clone(),
         });
         if let Some(bytes) = welcome {
             step.push(KeyExchange::Welcome {
-                channel: channel.clone(),
+                space: space.clone(),
                 bytes,
                 route: welcome_route,
             });
         }
         // An uncontested add just finalized: re-announce so the new member learns
         // us (deduped — only fires when the roster actually grew).
-        self.maybe_announce(channel, now_ms, step)?;
+        self.maybe_announce(space, now_ms, step)?;
         // The epoch advanced: flush any sends held back while this commit was in
         // flight, now re-encrypted at the new epoch so every peer (and the new
         // member) can decrypt them.
-        self.flush_pending_sends(channel, now_ms, step)?;
-        // The pending commit resolved: the channel is no longer syncing (unless we are
+        self.flush_pending_sends(space, now_ms, step)?;
+        // The pending commit resolved: the space is no longer syncing (unless we are
         // also behind on a still-higher witnessed epoch). Flip-only.
-        self.emit_sync_if_changed(channel, step);
+        self.emit_sync_if_changed(space, step);
         Ok(())
     }
 
-    /// Everything that follows an MLS epoch change on `channel` (create, join,
+    /// Everything that follows an MLS epoch change on `space` (create, join,
     /// own-commit finalize, foreign-commit apply): learn the roster's accounts
     /// from its leaf credentials, then re-key the call plane.
     pub(super) fn epoch_advanced(
         &mut self,
-        channel: &ChannelId,
+        space: &SpaceId,
         step: &mut EngineStep,
     ) -> Result<(), EngineError> {
-        self.sync_roster_accounts(channel, step)?;
-        self.refresh_call_keys(channel, step);
+        self.sync_roster_accounts(space, step)?;
+        self.refresh_call_keys(space, step);
         Ok(())
     }
 }
 
-/// Whether a NEW local commit must be refused on this channel because the epoch is
+/// Whether a NEW local commit must be refused on this space because the epoch is
 /// already contested: our OWN commit is pending, OR a passive same-epoch foreign-commit
 /// settle buffer is open at the CURRENT epoch (HIGH-1, item 5). Refusing keeps the
 /// single-concurrent-commit invariant — the user re-issues after the brief settle. A
 /// buffer from an already-advanced epoch (a stale leftover the next tick discards) does
 /// NOT block, so a commit at the new epoch is allowed.
-pub(super) fn commit_blocked(active: &ActiveChannel) -> bool {
+pub(super) fn commit_blocked(active: &ActiveSpace) -> bool {
     if active.pending.is_some() {
         return true;
     }

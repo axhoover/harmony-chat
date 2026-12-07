@@ -183,7 +183,7 @@ impl Theme {
     }
 }
 
-/// How a channel's active-call status appears in the rail. A user preference: some
+/// How a space's active-call status appears in the rail. A user preference: some
 /// people want the participant count, some only want to know a call is live, some
 /// want no indicator at all. New users — and legacy settings files that predate the
 /// field — default to [`CallIndicatorStyle::IconOnly`] via [`Settings::default`].
@@ -215,6 +215,57 @@ impl CallIndicatorStyle {
             "none" => CallIndicatorStyle::None,
             "count" => CallIndicatorStyle::IconCount,
             _ => CallIndicatorStyle::IconOnly,
+        }
+    }
+}
+
+/// How hard the mic's noise suppressor works (Settings → Audio). Mirrors the runner's
+/// [`harmony_runner::NoiseSuppression`], with a stable serialized name.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NoiseLevel {
+    Off,
+    Low,
+    #[default]
+    Moderate,
+    High,
+    VeryHigh,
+}
+
+impl NoiseLevel {
+    /// Every level with its `<select>` value and label, in menu order.
+    pub const OPTIONS: [(NoiseLevel, &'static str, &'static str); 5] = [
+        (NoiseLevel::Off, "off", "Off"),
+        (NoiseLevel::Low, "low", "Low"),
+        (NoiseLevel::Moderate, "moderate", "Moderate"),
+        (NoiseLevel::High, "high", "High"),
+        (NoiseLevel::VeryHigh, "veryhigh", "Very high"),
+    ];
+
+    /// The `<select>` option value identifying this level.
+    pub fn select_value(self) -> &'static str {
+        Self::OPTIONS
+            .iter()
+            .find(|(level, _, _)| *level == self)
+            .map_or("moderate", |(_, value, _)| value)
+    }
+
+    /// Parse a `<select>` value back into a level, defaulting to `Moderate`.
+    pub fn from_select(value: &str) -> Self {
+        Self::OPTIONS
+            .iter()
+            .find(|(_, v, _)| *v == value)
+            .map_or(NoiseLevel::Moderate, |(level, _, _)| *level)
+    }
+
+    fn to_runner(self) -> harmony_runner::NoiseSuppression {
+        use harmony_runner::NoiseSuppression as N;
+        match self {
+            NoiseLevel::Off => N::Off,
+            NoiseLevel::Low => N::Low,
+            NoiseLevel::Moderate => N::Moderate,
+            NoiseLevel::High => N::High,
+            NoiseLevel::VeryHigh => N::VeryHigh,
         }
     }
 }
@@ -258,18 +309,18 @@ pub struct Settings {
     /// [`crate::paths::custom_css_path`]) is layered over the bundled theme. The CSS
     /// text itself is NOT kept here — only this on/off switch.
     pub custom_css_enabled: bool,
-    /// The user's preferred channel order, by channel name. Drives the rail order on
-    /// launch (channels not listed here keep their discovery order, after the listed
+    /// The user's preferred space order, by space name. Drives the rail order on
+    /// launch (spaces not listed here keep their discovery order, after the listed
     /// ones). Updated when the user drags to reorder. Stale names are harmless and
     /// pruned on the next save.
-    pub channel_order: Vec<String>,
+    pub space_order: Vec<String>,
     /// Chosen capture (microphone) device by name; `None` = the system default. Applied
     /// to the shared `DeviceSelection` and takes effect on the NEXT call start.
     pub input_device: Option<String>,
     /// Chosen playback (speaker) device by name; `None` = the system default. See
     /// [`Settings::input_device`].
     pub output_device: Option<String>,
-    /// How a channel's active voice call is shown in the rail (icon / icon+count /
+    /// How a space's active voice call is shown in the rail (icon / icon+count /
     /// none). Default [`CallIndicatorStyle::IconOnly`].
     pub call_indicator: CallIndicatorStyle,
     /// Per-user PLAYBACK volume (the call-ui mixer gain), keyed by identity hex. `1.0` /
@@ -278,12 +329,12 @@ pub struct Settings {
     /// user drags a participant's slider, so per-person balance sticks per-machine across
     /// calls. Never sent on the wire. A `BTreeMap` for stable serialization.
     pub volumes: BTreeMap<String, f32>,
-    /// Per-channel last-READ Lamport LOGICAL clock, keyed by channel name (`ChannelId.0`).
-    /// The durable watermark behind the rail's unread badge: a channel's unread count is
+    /// Per-space last-READ Lamport LOGICAL clock, keyed by space name (`SpaceId.0`).
+    /// The durable watermark behind the rail's unread badge: a space's unread count is
     /// the chat messages (not our own) whose logical clock is ABOVE this marker. Advanced
-    /// when the channel is viewed — opened, or a message arrives while it is selected — so
+    /// when the space is viewed — opened, or a message arrives while it is selected — so
     /// unread survives a restart (it is recomputed from this marker on startup). An absent
-    /// channel reads as `0` (everything unread). A pure UI concern, never on the wire; a
+    /// space reads as `0` (everything unread). A pure UI concern, never on the wire; a
     /// `BTreeMap` for stable serialization, like `volumes`.
     pub last_read: BTreeMap<String, u64>,
     /// Screen-share capture height in pixels (`720` or `1080`; width follows the display
@@ -294,9 +345,29 @@ pub struct Settings {
     /// Screen-share capture/encode frame rate (`30` or `60`). Pairs with
     /// [`Self::screen_max_height`] in the runner's [`harmony_runner::ScreenQuality`].
     pub screen_fps: u32,
-    /// Let channel members see when we are typing (sends the ephemeral typing beat).
+    /// Let space members see when we are typing (sends the ephemeral typing beat).
     /// A LOCAL preference; when off we send no beats but still see others typing.
     pub show_typing: bool,
+    /// Cancel the far end's voice when it leaks from our speaker into our mic, so calls
+    /// work without headphones (DEFERRED.md #69). Seeded to the runner via
+    /// `set_voice_processing` on start and when changed; applies to live calls at once.
+    pub echo_cancellation: bool,
+    /// How hard to suppress steady background noise on our mic. See
+    /// [`Self::echo_cancellation`] for how it reaches the runner.
+    pub noise_suppression: NoiseLevel,
+    /// Even out our mic level (digital gain + limiter). See [`Self::echo_cancellation`].
+    pub auto_gain: bool,
+}
+
+impl Settings {
+    /// The runner's voice-processing settings for these preferences.
+    pub fn voice_processing(&self) -> harmony_runner::VoiceProcessing {
+        harmony_runner::VoiceProcessing {
+            echo_cancellation: self.echo_cancellation,
+            noise_suppression: self.noise_suppression.to_runner(),
+            auto_gain: self.auto_gain,
+        }
+    }
 }
 
 impl Default for Settings {
@@ -311,7 +382,7 @@ impl Default for Settings {
             status_custom: String::new(),
             message_lifetime_ms: DEFAULT_MESSAGE_LIFETIME_MS,
             custom_css_enabled: false,
-            channel_order: Vec::new(),
+            space_order: Vec::new(),
             input_device: None,
             output_device: None,
             call_indicator: CallIndicatorStyle::IconOnly,
@@ -320,6 +391,9 @@ impl Default for Settings {
             screen_max_height: DEFAULT_SCREEN_HEIGHT,
             screen_fps: DEFAULT_SCREEN_FPS,
             show_typing: true,
+            echo_cancellation: true,
+            noise_suppression: NoiseLevel::Moderate,
+            auto_gain: true,
         }
     }
 }
@@ -426,7 +500,7 @@ mod tests {
             status_custom: "heads-down".to_string(),
             message_lifetime_ms: Some(86_400_000),
             custom_css_enabled: true,
-            channel_order: vec!["general".to_string(), "random".to_string()],
+            space_order: vec!["general".to_string(), "random".to_string()],
             input_device: Some("Built-in Microphone".to_string()),
             output_device: None,
             call_indicator: CallIndicatorStyle::IconCount,
@@ -435,6 +509,9 @@ mod tests {
             screen_max_height: 720,
             screen_fps: 60,
             show_typing: false,
+            echo_cancellation: false,
+            noise_suppression: NoiseLevel::VeryHigh,
+            auto_gain: false,
         };
         save(&path, &original).expect("save");
         assert_eq!(load(&path), original);
@@ -456,8 +533,30 @@ mod tests {
         // A file predating per-user volumes loads with an empty map (all unity).
         assert!(s.volumes.is_empty());
         // A file predating persisted unread loads with an empty last-read map (every
-        // channel reads as logical 0 -> everything unread until first viewed).
+        // space reads as logical 0 -> everything unread until first viewed).
         assert!(s.last_read.is_empty());
+    }
+
+    #[test]
+    fn voice_processing_defaults_on_and_maps_to_the_runner() {
+        let s = Settings::default();
+        assert_eq!(
+            s.voice_processing(),
+            harmony_runner::VoiceProcessing::default()
+        );
+        let off = Settings {
+            echo_cancellation: false,
+            noise_suppression: NoiseLevel::Off,
+            auto_gain: false,
+            ..Settings::default()
+        };
+        assert!(off.voice_processing().is_off());
+        // Every menu entry parses back to itself; junk falls back to the default level.
+        for (level, value, _) in NoiseLevel::OPTIONS {
+            assert_eq!(level.select_value(), value);
+            assert_eq!(NoiseLevel::from_select(value), level);
+        }
+        assert_eq!(NoiseLevel::from_select("loud"), NoiseLevel::Moderate);
     }
 
     #[test]

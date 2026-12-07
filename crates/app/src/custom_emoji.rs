@@ -1,8 +1,8 @@
-//! Custom emoji (DEFERRED.md #90) in the GUI. The channel's set is folded by
+//! Custom emoji (DEFERRED.md #90) in the GUI. The space's set is folded by
 //! `harmony-model` (re-exported here so call sites keep one path); this module adds
 //! only what is GUI-specific: naming an uploaded image.
 
-pub(crate) use harmony_model::{emoji_named_in, filter_custom_emoji, ChannelEmoji};
+pub(crate) use harmony_model::{emoji_named_in, filter_custom_emoji, SpaceEmoji};
 
 /// A valid custom-emoji name derived from an uploaded file's name: the stem,
 /// lowercased, with every character outside `[a-z0-9_]` turned into `_`, runs of `_`

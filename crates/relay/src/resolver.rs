@@ -56,7 +56,7 @@
 //!   forge convergence on a different state), and is covered later, if ever.
 
 use crate::winner::winner;
-use harmony_crypto::{ChannelGroup, CryptoError, Incoming};
+use harmony_crypto::{CryptoError, Incoming, SpaceGroup};
 use thiserror::Error;
 
 /// Opaque, TLS-serialized commit wire bytes (as produced by `harmony-crypto`).
@@ -115,7 +115,7 @@ impl From<CryptoError> for RelayError {
 /// [`Outcome`] from the local peer's perspective. See the module docs for the
 /// rollback-vs-intent distinction and the deferred late-arrival boundary.
 pub fn resolve_epoch(
-    group: &mut ChannelGroup,
+    group: &mut SpaceGroup,
     local_pending: Option<CommitBytes>,
     foreign: &[CommitBytes],
 ) -> Result<Outcome, RelayError> {
@@ -159,7 +159,7 @@ pub fn resolve_epoch(
 
 /// Apply a commit we have decided is the winner. The group must have no pending
 /// commit of its own at this point, so `process_incoming` cleanly merges it.
-fn apply_winning_commit(group: &mut ChannelGroup, commit: &[u8]) -> Result<(), RelayError> {
+fn apply_winning_commit(group: &mut SpaceGroup, commit: &[u8]) -> Result<(), RelayError> {
     match group.process_incoming(commit)? {
         Incoming::MembershipChanged { .. } => Ok(()),
         // The winner was supposed to be a commit. An application payload, or a

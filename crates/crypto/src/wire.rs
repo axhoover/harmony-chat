@@ -27,7 +27,7 @@ pub fn signer_from_device(seed: &[u8; 32], device_key: &[u8; 32]) -> SignatureKe
 /// NOT the KeyPackage signature.
 ///
 /// Used only for routing/membership decisions (is this device already in the
-/// group?). `ChannelGroup::add_member` re-deserializes and VALIDATES the key
+/// group?). `SpaceGroup::add_member` re-deserializes and VALIDATES the key
 /// package before touching any group state, so a forged package here can at
 /// worst make us SKIP an add, never admit an unverified member.
 pub fn device_in_key_package(key_package_bytes: &[u8]) -> Result<VerifiedDevice, CryptoError> {
