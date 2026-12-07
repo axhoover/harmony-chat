@@ -15,16 +15,18 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use harmony_core_types::{AvatarMime, ChannelId, Content, IdentityId, Post};
+use harmony_core_types::{AvatarMime, Content, IdentityId, Post, SpaceId};
 use harmony_engine::{Engine, EngineConfig, EngineEvent};
 use harmony_identity::Keystore;
-use harmony_media_io::{frames_rms, AudioSink, AudioSource, ToneSource};
+use harmony_media_io::{
+    frames_rms, AudioSink, AudioSource, NoiseSuppression, ToneSource, VoiceProcessing,
+};
 use harmony_runner::{
     fresh_relay_instance, CallStats, DynMediaBackend, MediaBackend, MediaEvents, MediaTrackId,
     RawFile, RawImage, Runner, RunnerConfig, RunnerError, RunnerHandle, StateEvents,
     CALL_SCREEN_TRACK, CALL_VOICE_TRACK,
 };
-use harmony_store::{ChannelTopicStore, RedbStore};
+use harmony_store::{RedbStore, SpaceTopicStore};
 use harmony_transport::{IrohTransport, NetMode};
 use tempfile::TempDir;
 use tokio::task::JoinHandle;
@@ -63,7 +65,7 @@ fn runner_config() -> RunnerConfig {
         send_ack_timeout: Duration::from_secs(2),
         // Long so periodic presence beats don't fire mid-test (a goodbye still
         // fires once on shutdown). The first tick is immediate but a no-op until a
-        // channel exists.
+        // space exists.
         presence_interval: Duration::from_secs(3600),
         command_buffer: 256,
         avatar_dir: None,
@@ -80,8 +82,8 @@ fn engine_config_settle(settle_window_ms: u64) -> EngineConfig {
     }
 }
 
-fn channel() -> ChannelId {
-    ChannelId("general".to_string())
+fn space() -> SpaceId {
+    SpaceId("general".to_string())
 }
 
 /// A spawned peer plus the on-disk paths needed to restart it from the SAME
@@ -251,8 +253,8 @@ async fn wait_for_media(
     .unwrap_or_else(|_| panic!("timed out waiting for {label}"))
 }
 
-fn is_joined(ev: &EngineEvent, ch: &ChannelId) -> bool {
-    matches!(ev, EngineEvent::ChannelJoined(c) if c == ch)
+fn is_joined(ev: &EngineEvent, ch: &SpaceId) -> bool {
+    matches!(ev, EngineEvent::SpaceJoined(c) if c == ch)
 }
 
 fn is_finalized(ev: &EngineEvent) -> bool {
@@ -297,7 +299,7 @@ fn line_text(m: &harmony_core_types::Message) -> String {
 // 1. TWO PEERS, LIVE
 // =============================================================================
 
-/// A founds a channel; B joins over the wire (KeyPackage -> add_member ->
+/// A founds a space; B joins over the wire (KeyPackage -> add_member ->
 /// Welcome -> join); A sends "hello" and B's event stream yields it, authored by
 /// A's real IdentityId.
 #[tokio::test]
@@ -307,14 +309,14 @@ async fn two_peers_live_message() {
     let b = spawn_peer("bob").await;
     let mut b_events = b.handle.events().expect("b events");
 
-    let ch = channel();
+    let ch = space();
     let a_addr = a.handle.local_peer_addr();
 
-    timeout(T, a.handle.create_channel(ch.clone()))
+    timeout(T, a.handle.create_space(ch.clone()))
         .await
         .expect("create timeout")
         .expect("create ok");
-    timeout(T, b.handle.join_channel(ch.clone(), vec![a_addr]))
+    timeout(T, b.handle.join_space(ch.clone(), vec![a_addr]))
         .await
         .expect("join timeout")
         .expect("join ok");
@@ -351,16 +353,16 @@ async fn shutdown_is_bounded_after_a_neighbour_vanishes() {
     let b = spawn_peer("bob").await;
     let mut a_events = a.handle.events().expect("a events");
     let mut b_events = b.handle.events().expect("b events");
-    let ch = channel();
+    let ch = space();
 
-    timeout(T, a.handle.create_channel(ch.clone()))
+    timeout(T, a.handle.create_space(ch.clone()))
         .await
         .expect("create timeout")
         .expect("create ok");
     timeout(
         T,
         b.handle
-            .join_channel(ch.clone(), vec![a.handle.local_peer_addr()]),
+            .join_space(ch.clone(), vec![a.handle.local_peer_addr()]),
     )
     .await
     .expect("join timeout")
@@ -387,7 +389,7 @@ async fn shutdown_is_bounded_after_a_neighbour_vanishes() {
 // 2. THE CAPSTONE — OFFLINE CATCH-UP
 // =============================================================================
 
-/// A, B, C in a channel. C shuts down. A commits (self_update) AND sends app
+/// A, B, C in a space. C shuts down. A commits (self_update) AND sends app
 /// messages while C is gone — buffered by the still-online peer(s). C restarts
 /// (SAME store, so marks persist) and rejoins; C receives the missed commit and
 /// then decrypts the missed app messages IN ORDER, ending CONSISTENT with A.
@@ -397,7 +399,7 @@ async fn shutdown_is_bounded_after_a_neighbour_vanishes() {
 #[tokio::test]
 async fn offline_catch_up_capstone() {
     init_tracing();
-    let ch = channel();
+    let ch = space();
     let a = spawn_peer("alice").await;
     let b = spawn_peer("bob").await;
     let c = spawn_peer("carol").await;
@@ -411,12 +413,12 @@ async fn offline_catch_up_capstone() {
 
     // A founds; B joins (inviter = A); C joins (inviter = A, also seeds B for
     // gossip). Only A receives each KeyPackage, so only A adds — no double-add.
-    timeout(T, a.handle.create_channel(ch.clone()))
+    timeout(T, a.handle.create_space(ch.clone()))
         .await
         .expect("create timeout")
         .expect("create ok");
 
-    timeout(T, b.handle.join_channel(ch.clone(), vec![a_addr.clone()]))
+    timeout(T, b.handle.join_space(ch.clone(), vec![a_addr.clone()]))
         .await
         .expect("b join timeout")
         .expect("b join ok");
@@ -425,7 +427,7 @@ async fn offline_catch_up_capstone() {
     timeout(
         T,
         c.handle
-            .join_channel(ch.clone(), vec![a_addr.clone(), b_addr.clone()]),
+            .join_space(ch.clone(), vec![a_addr.clone(), b_addr.clone()]),
     )
     .await
     .expect("c join timeout")
@@ -513,7 +515,7 @@ async fn offline_catch_up_capstone() {
 
     timeout(
         T,
-        c_handle.join_channel(ch.clone(), vec![a_addr.clone(), b_addr.clone()]),
+        c_handle.join_space(ch.clone(), vec![a_addr.clone(), b_addr.clone()]),
     )
     .await
     .expect("c rejoin timeout")
@@ -531,7 +533,7 @@ async fn offline_catch_up_capstone() {
     wait_for(
         &mut c_events,
         "C replayed commit",
-        |e| matches!(e, EngineEvent::MembershipChanged { channel } if channel == &ch),
+        |e| matches!(e, EngineEvent::MembershipChanged { space } if space == &ch),
     )
     .await;
     let (mut got_m1, mut got_m2) = (false, false);
@@ -596,18 +598,18 @@ async fn offline_catch_up_capstone() {
 #[tokio::test]
 async fn restart_continuity() {
     init_tracing();
-    let ch = channel();
+    let ch = space();
     let a = spawn_peer("alice").await;
     let b = spawn_peer("bob").await;
     let mut a_events = a.handle.events().expect("a events");
     let mut b_events = b.handle.events().expect("b events");
     let a_addr = a.handle.local_peer_addr();
 
-    timeout(T, a.handle.create_channel(ch.clone()))
+    timeout(T, a.handle.create_space(ch.clone()))
         .await
         .expect("create timeout")
         .expect("create ok");
-    timeout(T, b.handle.join_channel(ch.clone(), vec![a_addr.clone()]))
+    timeout(T, b.handle.join_space(ch.clone(), vec![a_addr.clone()]))
         .await
         .expect("b join timeout")
         .expect("b join ok");
@@ -646,7 +648,7 @@ async fn restart_continuity() {
 
     // Reconnect the transport (B is already a member) and receive a NEW message
     // sent after the restart.
-    timeout(T, b.handle.join_channel(ch.clone(), vec![a_addr]))
+    timeout(T, b.handle.join_space(ch.clone(), vec![a_addr]))
         .await
         .expect("rejoin timeout")
         .expect("rejoin ok");
@@ -680,25 +682,25 @@ async fn restart_continuity() {
 /// 3-peer capstone additionally exercises a missed commit; this is the focused
 /// guard for the exact symptom).
 ///
-/// `harmony-app` reconnects on restart by replaying `join_channel` with the
+/// `harmony-app` reconnects on restart by replaying `join_space` with the
 /// bootstrap peers it persisted on the original join (see `run_event_pump` and the
 /// `peers` sidecar). This test drives that same runner reconnect path directly: the
 /// fix it guards is that the restart path re-subscribes the overlay at all.
 #[tokio::test]
 async fn reconnect_after_restart_pulls_offline_messages() {
     init_tracing();
-    let ch = channel();
+    let ch = space();
     let a = spawn_peer("alice").await;
     let b = spawn_peer("bob").await;
     let mut a_events = a.handle.events().expect("a events");
     let mut b_events = b.handle.events().expect("b events");
     let a_addr = a.handle.local_peer_addr();
 
-    timeout(T, a.handle.create_channel(ch.clone()))
+    timeout(T, a.handle.create_space(ch.clone()))
         .await
         .expect("create timeout")
         .expect("create ok");
-    timeout(T, b.handle.join_channel(ch.clone(), vec![a_addr.clone()]))
+    timeout(T, b.handle.join_space(ch.clone(), vec![a_addr.clone()]))
         .await
         .expect("b join timeout")
         .expect("b join ok");
@@ -732,10 +734,10 @@ async fn reconnect_after_restart_pulls_offline_messages() {
         .expect("away send timeout")
         .expect("away send ok");
 
-    // B reconnects exactly as harmony-app does: `join_channel` with the remembered
+    // B reconnects exactly as harmony-app does: `join_space` with the remembered
     // bootstrap peer. Already a member, so this re-subscribes the overlay and pulls
-    // catch-up over the direct channel — no key-package/welcome dance.
-    timeout(T, b.handle.join_channel(ch.clone(), vec![a_addr]))
+    // catch-up over the direct space — no key-package/welcome dance.
+    timeout(T, b.handle.join_space(ch.clone(), vec![a_addr]))
         .await
         .expect("rejoin timeout")
         .expect("rejoin ok");
@@ -784,18 +786,18 @@ async fn reconnect_after_restart_pulls_offline_messages() {
 #[tokio::test]
 async fn reconnected_peer_can_still_send() {
     init_tracing();
-    let ch = channel();
+    let ch = space();
     let a = spawn_peer("alice").await;
     let b = spawn_peer("bob").await;
     let mut a_events = a.handle.events().expect("a events");
     let mut b_events = b.handle.events().expect("b events");
     let a_addr = a.handle.local_peer_addr();
 
-    timeout(T, a.handle.create_channel(ch.clone()))
+    timeout(T, a.handle.create_space(ch.clone()))
         .await
         .expect("create timeout")
         .expect("create ok");
-    timeout(T, b.handle.join_channel(ch.clone(), vec![a_addr.clone()]))
+    timeout(T, b.handle.join_space(ch.clone(), vec![a_addr.clone()]))
         .await
         .expect("b join timeout")
         .expect("b join ok");
@@ -815,7 +817,7 @@ async fn reconnected_peer_can_still_send() {
     // Restart B and reconnect (replays join_channel like harmony-app does).
     let b = restart_peer(b).await;
     let mut b_events = b.handle.events().expect("b2 events");
-    timeout(T, b.handle.join_channel(ch.clone(), vec![a_addr]))
+    timeout(T, b.handle.join_space(ch.clone(), vec![a_addr]))
         .await
         .expect("rejoin timeout")
         .expect("rejoin ok");
@@ -861,8 +863,8 @@ async fn send_without_a_peer_is_reported_failed() {
     init_tracing();
     let a = spawn_peer("alice").await;
     let mut a_events = a.handle.events().expect("a events");
-    let ch = channel();
-    timeout(T, a.handle.create_channel(ch.clone()))
+    let ch = space();
+    timeout(T, a.handle.create_space(ch.clone()))
         .await
         .expect("create timeout")
         .expect("create ok");
@@ -875,7 +877,7 @@ async fn send_without_a_peer_is_reported_failed() {
     wait_for(
         &mut a_events,
         "send failed (no peer)",
-        |e| matches!(e, EngineEvent::MessageSendFailed { channel, .. } if channel == &ch),
+        |e| matches!(e, EngineEvent::MessageSendFailed { space, .. } if space == &ch),
     )
     .await;
     assert_eq!(
@@ -892,23 +894,23 @@ async fn send_without_a_peer_is_reported_failed() {
     timeout(T, a.join).await.expect("a ended").expect("a clean");
 }
 
-/// A send on a channel with a connected peer is reported sent (UI clears the
+/// A send on a space with a connected peer is reported sent (UI clears the
 /// "sending…" state), and the peer receives it.
 #[tokio::test]
 async fn send_with_a_connected_peer_is_reported_sent() {
     init_tracing();
-    let ch = channel();
+    let ch = space();
     let a = spawn_peer("alice").await;
     let b = spawn_peer("bob").await;
     let mut a_events = a.handle.events().expect("a events");
     let mut b_events = b.handle.events().expect("b events");
     let a_addr = a.handle.local_peer_addr();
 
-    timeout(T, a.handle.create_channel(ch.clone()))
+    timeout(T, a.handle.create_space(ch.clone()))
         .await
         .expect("create timeout")
         .expect("create ok");
-    timeout(T, b.handle.join_channel(ch.clone(), vec![a_addr]))
+    timeout(T, b.handle.join_space(ch.clone(), vec![a_addr]))
         .await
         .expect("b join timeout")
         .expect("b join ok");
@@ -921,7 +923,7 @@ async fn send_with_a_connected_peer_is_reported_sent() {
     wait_for(
         &mut a_events,
         "A send confirmed sent",
-        |e| matches!(e, EngineEvent::MessageSent { channel, .. } if channel == &ch),
+        |e| matches!(e, EngineEvent::MessageSent { space, .. } if space == &ch),
     )
     .await;
     wait_for(&mut b_events, "B got hello", |e| is_text(e, "hello")).await;
@@ -938,8 +940,8 @@ async fn delete_removes_a_failed_message() {
     init_tracing();
     let a = spawn_peer("alice").await;
     let mut a_events = a.handle.events().expect("a events");
-    let ch = channel();
-    timeout(T, a.handle.create_channel(ch.clone()))
+    let ch = space();
+    timeout(T, a.handle.create_space(ch.clone()))
         .await
         .expect("create timeout")
         .expect("create ok");
@@ -987,8 +989,8 @@ async fn resend_reattempts_a_failed_message() {
     init_tracing();
     let a = spawn_peer("alice").await;
     let mut a_events = a.handle.events().expect("a events");
-    let ch = channel();
-    timeout(T, a.handle.create_channel(ch.clone()))
+    let ch = space();
+    timeout(T, a.handle.create_space(ch.clone()))
         .await
         .expect("create timeout")
         .expect("create ok");
@@ -1024,26 +1026,26 @@ async fn resend_reattempts_a_failed_message() {
 // 3e. FOUNDER RECONNECT + CONNECTION INDICATOR
 // =============================================================================
 
-/// The channel CREATOR reconnects after a restart using ONLY its persisted learned
+/// The space CREATOR reconnects after a restart using ONLY its persisted learned
 /// peers — no bootstrap re-supplied. A founder has no join-time inviter, so before
 /// this fix it dialed nobody on reconnect and was severed. The runner now remembers
 /// every member it learns (here, B, from B's KeyPackage envelope) and re-dials them.
 #[tokio::test]
 async fn founder_reconnects_without_re_passing_peers() {
     init_tracing();
-    let ch = channel();
+    let ch = space();
     let a = spawn_peer("alice").await; // the founder
     let b = spawn_peer("bob").await;
     let mut a_events = a.handle.events().expect("a events");
     let mut b_events = b.handle.events().expect("b events");
     let a_addr = a.handle.local_peer_addr();
 
-    timeout(T, a.handle.create_channel(ch.clone()))
+    timeout(T, a.handle.create_space(ch.clone()))
         .await
         .expect("create timeout")
         .expect("create ok");
     // B joins → A receives B's KeyPackage and persists B's address.
-    timeout(T, b.handle.join_channel(ch.clone(), vec![a_addr]))
+    timeout(T, b.handle.join_space(ch.clone(), vec![a_addr]))
         .await
         .expect("b join timeout")
         .expect("b join ok");
@@ -1066,11 +1068,11 @@ async fn founder_reconnects_without_re_passing_peers() {
     drop(a_events);
 
     // Restart the FOUNDER and reconnect with NO bootstrap — exactly what the app's
-    // run_event_pump does (`join_channel(ch, [])`). The founder must re-dial its
+    // run_event_pump does (`join_space(ch, [])`). The founder must re-dial its
     // PERSISTED member B; pre-fix this timed out, severed.
     let a = restart_peer(a).await;
     let mut a_events = a.handle.events().expect("a2 events");
-    timeout(T, a.handle.join_channel(ch.clone(), Vec::new()))
+    timeout(T, a.handle.join_space(ch.clone(), Vec::new()))
         .await
         .expect("rejoin timeout")
         .expect("rejoin ok");
@@ -1092,32 +1094,34 @@ async fn founder_reconnects_without_re_passing_peers() {
     timeout(T, b.join).await.expect("b ended").expect("b clean");
 }
 
-/// Joining a channel that gains a neighbour emits `ConnectionChanged{connected:true}`
-/// — the per-channel online indicator.
+/// Joining a space that gains a neighbour emits `ConnectionChanged{connected:true}`
+/// — the per-space online indicator.
 #[tokio::test]
 async fn connection_changed_is_emitted_on_join() {
     init_tracing();
-    let ch = channel();
+    let ch = space();
     let a = spawn_peer("alice").await;
     let b = spawn_peer("bob").await;
     let mut a_events = a.handle.events().expect("a events");
     let mut b_events = b.handle.events().expect("b events");
     let a_addr = a.handle.local_peer_addr();
 
-    timeout(T, a.handle.create_channel(ch.clone()))
+    timeout(T, a.handle.create_space(ch.clone()))
         .await
         .expect("create timeout")
         .expect("create ok");
-    timeout(T, b.handle.join_channel(ch.clone(), vec![a_addr]))
+    timeout(T, b.handle.join_space(ch.clone(), vec![a_addr]))
         .await
         .expect("b join timeout")
         .expect("b join ok");
     wait_for(&mut b_events, "B joined (conn)", |e| is_joined(e, &ch)).await;
 
-    // Once the mesh forms, A observes its channel go connected.
-    wait_for(&mut a_events, "A sees connected", |e| {
-        matches!(e, EngineEvent::ConnectionChanged { channel, connected: true } if channel == &ch)
-    })
+    // Once the mesh forms, A observes its space go connected.
+    wait_for(
+        &mut a_events,
+        "A sees connected",
+        |e| matches!(e, EngineEvent::ConnectionChanged { space, connected: true } if space == &ch),
+    )
     .await;
 
     a.handle.shutdown().await;
@@ -1162,7 +1166,7 @@ async fn stop_peer(peer: Peer) -> (PathBuf, Peer) {
     (path, shell)
 }
 
-fn stored_topic_key(path: &std::path::Path, ch: &ChannelId) -> Option<[u8; 32]> {
+fn stored_topic_key(path: &std::path::Path, ch: &SpaceId) -> Option<[u8; 32]> {
     RedbStore::open(path)
         .expect("open store")
         .load_topic_key(ch)
@@ -1170,27 +1174,27 @@ fn stored_topic_key(path: &std::path::Path, ch: &ChannelId) -> Option<[u8; 32]> 
 }
 
 /// The founder mints a random topic key and the joiner receives the SAME key
-/// with its Welcome (both persist it), while an unrelated founder of a channel
+/// with its Welcome (both persist it), while an unrelated founder of a space
 /// with the SAME NAME gets a different key, so the two never share a topic.
 #[tokio::test]
 async fn welcome_carries_the_founders_topic_key() {
     init_tracing();
-    let ch = channel();
+    let ch = space();
     let a = spawn_peer("alice").await;
     let b = spawn_peer("bob").await;
-    let c = spawn_peer("carol").await; // founds an unrelated same-named channel
+    let c = spawn_peer("carol").await; // founds an unrelated same-named space
     let mut b_events = b.handle.events().expect("b events");
     let a_addr = a.handle.local_peer_addr();
 
-    timeout(T, a.handle.create_channel(ch.clone()))
+    timeout(T, a.handle.create_space(ch.clone()))
         .await
         .expect("create timeout")
         .expect("create ok");
-    timeout(T, c.handle.create_channel(ch.clone()))
+    timeout(T, c.handle.create_space(ch.clone()))
         .await
         .expect("c create timeout")
         .expect("c create ok");
-    timeout(T, b.handle.join_channel(ch.clone(), vec![a_addr]))
+    timeout(T, b.handle.join_space(ch.clone(), vec![a_addr]))
         .await
         .expect("b join timeout")
         .expect("b join ok");
@@ -1219,9 +1223,9 @@ async fn welcome_carries_the_founders_topic_key() {
 #[tokio::test]
 async fn rejoin_without_a_stored_topic_key_is_refused() {
     init_tracing();
-    let ch = channel();
+    let ch = space();
     let a = spawn_peer("alice").await;
-    timeout(T, a.handle.create_channel(ch.clone()))
+    timeout(T, a.handle.create_space(ch.clone()))
         .await
         .expect("create timeout")
         .expect("create ok");
@@ -1233,7 +1237,7 @@ async fn rejoin_without_a_stored_topic_key_is_refused() {
         store.delete_topic_key(&ch).expect("tamper: delete key");
     }
     let a = restart_peer(shell).await;
-    let result = timeout(T, a.handle.join_channel(ch.clone(), Vec::new()))
+    let result = timeout(T, a.handle.join_space(ch.clone(), Vec::new()))
         .await
         .expect("rejoin timeout");
     assert!(
@@ -1266,9 +1270,9 @@ async fn clean_shutdown_is_idempotent() {
     // Second shutdown after the task is gone: a no-op, never a panic.
     handle.shutdown().await;
 
-    // A command after shutdown maps the closed channel onto a typed error.
+    // A command after shutdown maps the closed space onto a typed error.
     let err = handle
-        .send_op(channel(), post("into the void"), None)
+        .send_op(space(), post("into the void"), None)
         .await
         .expect_err("command after shutdown must error");
     assert!(
@@ -1282,7 +1286,7 @@ async fn clean_shutdown_is_idempotent() {
 // =============================================================================
 
 /// A member rebuilt via `Engine::new` over its persisted store "joins" the
-/// channel again. This is a RECONNECT, not a new join: the runner must NOT run
+/// space again. This is a RECONNECT, not a new join: the runner must NOT run
 /// the key-package/welcome dance (which would try to re-add an identity already
 /// in the group — MLS's "duplicate signature key" error). We prove it by checking
 /// the inviter's epoch is UNCHANGED across the reconnect (no re-add commit), and
@@ -1290,18 +1294,18 @@ async fn clean_shutdown_is_idempotent() {
 #[tokio::test]
 async fn reconnect_member_issues_no_add() {
     init_tracing();
-    let ch = channel();
+    let ch = space();
     let a = spawn_peer("alice").await;
     let b = spawn_peer("bob").await;
     let mut a_events = a.handle.events().expect("a events");
     let mut b_events = b.handle.events().expect("b events");
     let a_addr = a.handle.local_peer_addr();
 
-    timeout(T, a.handle.create_channel(ch.clone()))
+    timeout(T, a.handle.create_space(ch.clone()))
         .await
         .expect("create timeout")
         .expect("create ok");
-    timeout(T, b.handle.join_channel(ch.clone(), vec![a_addr.clone()]))
+    timeout(T, b.handle.join_space(ch.clone(), vec![a_addr.clone()]))
         .await
         .expect("b join timeout")
         .expect("b join ok");
@@ -1333,7 +1337,7 @@ async fn reconnect_member_issues_no_add() {
     // path: resubscribe + catch-up, with NO key package and NO add.
     let b = restart_peer(b).await;
     let mut b_events = b.handle.events().expect("b2 events");
-    timeout(T, b.handle.join_channel(ch.clone(), vec![a_addr]))
+    timeout(T, b.handle.join_space(ch.clone(), vec![a_addr]))
         .await
         .expect("rejoin timeout")
         .expect("rejoin ok");
@@ -1387,9 +1391,9 @@ async fn reconnect_member_issues_no_add() {
 // 6. TWO CONCURRENT JOINERS, SERIALIZED (BUG 2)
 // =============================================================================
 
-/// A founds a channel; B and C request to join AT THE SAME TIME, both with A as
+/// A founds a space; B and C request to join AT THE SAME TIME, both with A as
 /// their (sole) inviter. Two adds race for A's single in-flight commit slot. The
-/// runner serializes them: each gets its Welcome (so both fire `ChannelJoined`),
+/// runner serializes them: each gets its Welcome (so both fire `SpaceJoined`),
 /// A's epoch advances by exactly two (two distinct, ordered adds), and both
 /// newcomers go on to send and receive. Without serialization, the second add is
 /// rejected and its Welcome is orphaned ("no invitee recorded for welcome"),
@@ -1397,7 +1401,7 @@ async fn reconnect_member_issues_no_add() {
 #[tokio::test]
 async fn two_concurrent_joiners_are_both_admitted() {
     init_tracing();
-    let ch = channel();
+    let ch = space();
     let a = spawn_peer("alice").await;
     let b = spawn_peer("bob").await;
     let c = spawn_peer("carol").await;
@@ -1406,7 +1410,7 @@ async fn two_concurrent_joiners_are_both_admitted() {
     let mut c_events = c.handle.events().expect("c events");
     let a_addr = a.handle.local_peer_addr();
 
-    timeout(T, a.handle.create_channel(ch.clone()))
+    timeout(T, a.handle.create_space(ch.clone()))
         .await
         .expect("create timeout")
         .expect("create ok");
@@ -1414,15 +1418,15 @@ async fn two_concurrent_joiners_are_both_admitted() {
     // B and C fire their join requests CONCURRENTLY — both publish a KeyPackage to
     // A, so A sees the two adds racing for its one in-flight commit slot.
     let (rb, rc) = tokio::join!(
-        timeout(T, b.handle.join_channel(ch.clone(), vec![a_addr.clone()])),
-        timeout(T, c.handle.join_channel(ch.clone(), vec![a_addr.clone()])),
+        timeout(T, b.handle.join_space(ch.clone(), vec![a_addr.clone()])),
+        timeout(T, c.handle.join_space(ch.clone(), vec![a_addr.clone()])),
     );
     rb.expect("b join timeout").expect("b join ok");
     rc.expect("c join timeout").expect("c join ok");
 
     // Both newcomers receive their Welcome — the serialized adds BOTH landed. This
     // is the crux: without serialization, the second add is rejected and its
-    // Welcome is orphaned, so one of these `ChannelJoined`s would never arrive.
+    // Welcome is orphaned, so one of these `SpaceJoined`s would never arrive.
     wait_for(&mut b_events, "B joined (concurrent)", |e| {
         is_joined(e, &ch)
     })
@@ -1525,13 +1529,13 @@ async fn received_file_streams_into_the_store_with_progress() {
     let a = spawn_peer("alice").await;
     let b = spawn_peer("bob").await;
     let mut b_events = b.handle.events().expect("b events");
-    let ch = channel();
+    let ch = space();
     let a_addr = a.handle.local_peer_addr();
-    timeout(T, a.handle.create_channel(ch.clone()))
+    timeout(T, a.handle.create_space(ch.clone()))
         .await
         .expect("create timeout")
         .expect("create ok");
-    timeout(T, b.handle.join_channel(ch.clone(), vec![a_addr]))
+    timeout(T, b.handle.join_space(ch.clone(), vec![a_addr]))
         .await
         .expect("join timeout")
         .expect("join ok");
@@ -1545,6 +1549,7 @@ async fn received_file_streams_into_the_store_with_progress() {
         T,
         a.handle.send_file(
             ch.clone(),
+            harmony_core_types::ChannelId::GENERAL,
             RawFile {
                 bytes: bytes.clone(),
                 name: "notes.bin".to_string(),
@@ -1617,14 +1622,14 @@ async fn profile_propagates_over_the_wire() {
     let b = spawn_peer("bob").await;
     let mut a_events = a.handle.events().expect("a events");
     let mut b_events = b.handle.events().expect("b events");
-    let ch = channel();
+    let ch = space();
     let a_addr = a.handle.local_peer_addr();
 
-    timeout(T, a.handle.create_channel(ch.clone()))
+    timeout(T, a.handle.create_space(ch.clone()))
         .await
         .expect("create timeout")
         .expect("create ok");
-    timeout(T, b.handle.join_channel(ch.clone(), vec![a_addr]))
+    timeout(T, b.handle.join_space(ch.clone(), vec![a_addr]))
         .await
         .expect("join timeout")
         .expect("join ok");
@@ -1701,18 +1706,18 @@ async fn profile_propagates_over_the_wire() {
 }
 
 // =============================================================================
-// 7. ADDITIVE HANDLE READS/KNOBS (channels + set_ttl_ms)
+// 7. ADDITIVE HANDLE READS/KNOBS (spaces + set_ttl_ms)
 // =============================================================================
 
-/// `channels()` reflects engine membership (empty, then the founded channel),
+/// `spaces()` reflects engine membership (empty, then the founded space),
 /// and `set_ttl_ms()` is accepted at runtime. Single peer, no wire traffic.
 #[tokio::test]
-async fn channels_and_set_ttl() {
+async fn spaces_and_set_ttl() {
     init_tracing();
     let a = spawn_peer("alice").await;
 
     assert!(
-        timeout(T, a.handle.channels())
+        timeout(T, a.handle.spaces())
             .await
             .expect("channels timeout")
             .expect("channels ok")
@@ -1720,13 +1725,13 @@ async fn channels_and_set_ttl() {
         "no channels before creating one"
     );
 
-    let ch = channel();
-    timeout(T, a.handle.create_channel(ch.clone()))
+    let ch = space();
+    timeout(T, a.handle.create_space(ch.clone()))
         .await
         .expect("create timeout")
         .expect("create ok");
 
-    let listed = timeout(T, a.handle.channels())
+    let listed = timeout(T, a.handle.spaces())
         .await
         .expect("channels timeout")
         .expect("channels ok");
@@ -1776,7 +1781,7 @@ fn hash_of(ev: &EngineEvent) -> [u8; 32] {
 }
 
 /// Acceptance #9: B sets a profile WITH an avatar; A pulls it directly (out of
-/// channel) and ends up holding B's name/status AND the avatar bytes (BLAKE3 ==
+/// space) and ends up holding B's name/status AND the avatar bytes (BLAKE3 ==
 /// ref). B updates the avatar (seq+1); A's next refresh yields the new hash/bytes.
 /// The profile record (= the ALPN response) carries NO avatar bytes — only the
 /// reference. A re-pull of the same (non-newer) record does not downgrade A.
@@ -1788,7 +1793,7 @@ async fn profile_and_avatar_pull_round_trip() {
     let mut a_events = a.handle.events().expect("a events");
     let b_addr = b.handle.local_peer_addr();
 
-    // B sets a profile with a v1 avatar. No channel is involved — this is the
+    // B sets a profile with a v1 avatar. No space is involved — this is the
     // out-of-band, pull-on-demand path.
     let image_v1 = make_test_png(300, 200, 1);
     timeout(
@@ -1997,9 +2002,9 @@ async fn set_own_profile_validates_and_yields_a_view() {
 }
 
 /// Acceptance #2 (over the wire): `open_peer_profile` returns the cached view AND
-/// fires exactly one refresh when a provider is resolvable (B shares our channel
+/// fires exactly one refresh when a provider is resolvable (B shares our space
 /// and we learned its address), pulling B's profile; and for a stranger we share
-/// no channel with, it fires NO fetch and returns no cached view.
+/// no space with, it fires NO fetch and returns no cached view.
 #[tokio::test]
 async fn open_peer_profile_refreshes_only_when_resolvable() {
     init_tracing();
@@ -2007,14 +2012,14 @@ async fn open_peer_profile_refreshes_only_when_resolvable() {
     let b = spawn_peer("bob").await;
     let mut a_events = a.handle.events().expect("a events");
     let mut b_events = b.handle.events().expect("b events");
-    let ch = channel();
+    let ch = space();
     let a_addr = a.handle.local_peer_addr();
 
-    timeout(T, a.handle.create_channel(ch.clone()))
+    timeout(T, a.handle.create_space(ch.clone()))
         .await
         .expect("create timeout")
         .expect("create ok");
-    timeout(T, b.handle.join_channel(ch.clone(), vec![a_addr]))
+    timeout(T, b.handle.join_space(ch.clone(), vec![a_addr]))
         .await
         .expect("join timeout")
         .expect("join ok");
@@ -2032,7 +2037,7 @@ async fn open_peer_profile_refreshes_only_when_resolvable() {
     .expect("b set timeout")
     .expect("b set ok");
 
-    // Stranger: we share no channel, so no provider resolves -> no fetch, no view.
+    // Stranger: we share no space, so no provider resolves -> no fetch, no view.
     let stranger = IdentityId([42u8; 32]);
     let opened = timeout(T, a.handle.open_peer_profile(stranger))
         .await
@@ -2041,7 +2046,7 @@ async fn open_peer_profile_refreshes_only_when_resolvable() {
     assert!(!opened.refreshing, "no provider for a stranger -> no fetch");
     assert!(opened.view.is_none(), "no cached view for a stranger");
 
-    // Resolvable: B is a member of our shared channel and we hold its address.
+    // Resolvable: B is a member of our shared space and we hold its address.
     let opened = timeout(T, a.handle.open_peer_profile(b.id.clone()))
         .await
         .expect("open timeout")
@@ -2190,24 +2195,24 @@ async fn own_avatar_is_reserved_from_disk_after_restart() {
 }
 
 /// Regression: a peer's avatar appears WITHOUT a click. When A announces a profile
-/// with an avatar over the channel, the in-channel rail caches only the ref; the
+/// with an avatar over the space, the in-space rail caches only the ref; the
 /// runner auto-fetches the bytes from a resolvable provider so B ends up holding
 /// the image (the bug was that an already-cached ref was never turned into bytes).
 #[tokio::test]
-async fn avatar_auto_fetches_from_a_channel_announce() {
+async fn avatar_auto_fetches_from_a_space_announce() {
     init_tracing();
     let a = spawn_peer("alice").await;
     let b = spawn_peer("bob").await;
     let mut a_events = a.handle.events().expect("a events");
     let mut b_events = b.handle.events().expect("b events");
-    let ch = channel();
+    let ch = space();
     let a_addr = a.handle.local_peer_addr();
 
-    timeout(T, a.handle.create_channel(ch.clone()))
+    timeout(T, a.handle.create_space(ch.clone()))
         .await
         .expect("create timeout")
         .expect("create ok");
-    timeout(T, b.handle.join_channel(ch.clone(), vec![a_addr]))
+    timeout(T, b.handle.join_space(ch.clone(), vec![a_addr]))
         .await
         .expect("join timeout")
         .expect("join ok");
@@ -2225,7 +2230,7 @@ async fn avatar_auto_fetches_from_a_channel_announce() {
         .expect("b send ok");
     wait_for(&mut a_events, "A got yo", |e| is_text(e, "yo")).await;
 
-    // A sets an avatar; B learns the record over the channel AND auto-fetches the
+    // A sets an avatar; B learns the record over the space AND auto-fetches the
     // bytes (no click / explicit refresh).
     let image = make_test_png(180, 140, 31);
     timeout(
@@ -2284,14 +2289,14 @@ async fn avatar_auto_fetches_from_a_channel_announce() {
 // =============================================================================
 
 /// A founds `ch`; B joins (inviter = A) and becomes active. Returns once B has emitted
-/// `ChannelJoined`.
-async fn found_and_join(a: &Peer, b: &Peer, b_events: &mut StateEvents, ch: &ChannelId) {
+/// `SpaceJoined`.
+async fn found_and_join(a: &Peer, b: &Peer, b_events: &mut StateEvents, ch: &SpaceId) {
     let a_addr = a.handle.local_peer_addr();
-    timeout(T, a.handle.create_channel(ch.clone()))
+    timeout(T, a.handle.create_space(ch.clone()))
         .await
         .expect("create timeout")
         .expect("create ok");
-    timeout(T, b.handle.join_channel(ch.clone(), vec![a_addr]))
+    timeout(T, b.handle.join_space(ch.clone(), vec![a_addr]))
         .await
         .expect("join timeout")
         .expect("join ok");
@@ -2316,7 +2321,7 @@ fn is_media_from(ev: &EngineEvent, sender: &IdentityId, payload: &[u8]) -> bool 
     }
 }
 
-/// Drive `sender` to repeatedly send `payload` on `track` of `channel` until
+/// Drive `sender` to repeatedly send `payload` on `track` of `space` until
 /// `receiver_events` yields a matching `MediaFrame` (or the overall budget elapses).
 /// The media connection establishes async and media is loss-tolerant, so early frames
 /// are simply dropped (NoMediaConnection) — a real call sends continuously, which is
@@ -2325,7 +2330,7 @@ async fn send_until_received(
     sender: &RunnerHandle,
     sender_id: &IdentityId,
     receiver_events: &mut MediaEvents,
-    channel: &ChannelId,
+    space: &SpaceId,
     track: MediaTrackId,
     payload: &[u8],
 ) -> EngineEvent {
@@ -2333,7 +2338,7 @@ async fn send_until_received(
         loop {
             // Best-effort send (Ok even when dropped at the transport).
             let _ = sender
-                .send_media(channel.clone(), track, payload.to_vec(), true)
+                .send_media(space.clone(), track, payload.to_vec(), true)
                 .await;
             match tokio::time::timeout(Duration::from_millis(200), receiver_events.recv()).await {
                 Ok(Some(ev)) if is_media_from(&ev, sender_id, payload) => return ev,
@@ -2348,7 +2353,7 @@ async fn send_until_received(
 }
 
 /// Poll `handle.epoch(ch)` until it exceeds `floor`, returning the new epoch.
-async fn wait_epoch_above(handle: &RunnerHandle, ch: &ChannelId, floor: u64) -> u64 {
+async fn wait_epoch_above(handle: &RunnerHandle, ch: &SpaceId, floor: u64) -> u64 {
     timeout(T, async {
         loop {
             if let Ok(Some(epoch)) = handle.epoch(ch.clone()).await {
@@ -2363,7 +2368,7 @@ async fn wait_epoch_above(handle: &RunnerHandle, ch: &ChannelId, floor: u64) -> 
     .expect("timed out waiting for the epoch to advance")
 }
 
-/// 1. END-TO-END: two peers in one channel, both in a call; A sends a screen frame and
+/// 1. END-TO-END: two peers in one space, both in a call; A sends a screen frame and
 ///    B's event stream yields a `MediaFrame` with `sender == A` and a byte-identical
 ///    payload — the full path engine -> attested transport stream -> engine -> event.
 #[tokio::test]
@@ -2373,7 +2378,7 @@ async fn media_frame_end_to_end() {
     let b = spawn_peer("bob").await;
     let mut b_events = b.handle.events().expect("b events");
     let mut b_media = b.handle.media_events().expect("b media");
-    let ch = channel();
+    let ch = space();
 
     found_and_join(&a, &b, &mut b_events, &ch).await;
 
@@ -2416,7 +2421,7 @@ async fn media_large_frame_survives_intact() {
     let b = spawn_peer("bob").await;
     let mut b_events = b.handle.events().expect("b events");
     let mut b_media = b.handle.media_events().expect("b media");
-    let ch = channel();
+    let ch = space();
 
     found_and_join(&a, &b, &mut b_events, &ch).await;
     timeout(T, a.handle.start_call(ch.clone()))
@@ -2450,8 +2455,8 @@ async fn media_large_frame_survives_intact() {
     timeout(T, b.join).await.expect("b ended").expect("b clean");
 }
 
-/// 4. BINDING: a media frame from a peer that is NOT a channel member is dropped (the
-///    runner attributes it to no media-active channel for that sender), the loop
+/// 4. BINDING: a media frame from a peer that is NOT a space member is dropped (the
+///    runner attributes it to no media-active space for that sender), the loop
 ///    survives, and legitimate frames from a real member still flow.
 #[tokio::test]
 async fn media_frame_from_non_member_is_dropped() {
@@ -2460,7 +2465,7 @@ async fn media_frame_from_non_member_is_dropped() {
     let b = spawn_peer("bob").await;
     let mut b_events = b.handle.events().expect("b events");
     let mut b_media = b.handle.media_events().expect("b media");
-    let ch = channel();
+    let ch = space();
 
     found_and_join(&a, &b, &mut b_events, &ch).await;
     timeout(T, a.handle.start_call(ch.clone()))
@@ -2473,7 +2478,7 @@ async fn media_frame_from_non_member_is_dropped() {
         .expect("b start ok");
 
     // Carol: a bare attested transport, NOT a member of `ch`. She attests to B and
-    // injects media frames. B must drop them (sender is in no media-active channel of
+    // injects media frames. B must drop them (sender is in no media-active space of
     // B's) without crashing — and A's real frames must still arrive.
     let carol_dir = tempfile::tempdir().expect("carol dir");
     let carol_keystore = Keystore::create(carol_dir.path().join("ks.json"), "carol", PASSWORD)
@@ -2532,7 +2537,7 @@ async fn media_reaches_a_member_added_mid_call() {
     let mut b_events = b.handle.events().expect("b events");
     let mut c_events = c.handle.events().expect("c events");
     let mut c_media = c.handle.media_events().expect("c media");
-    let ch = channel();
+    let ch = space();
     let a_addr = a.handle.local_peer_addr();
 
     // A + B in a call first.
@@ -2547,7 +2552,7 @@ async fn media_reaches_a_member_added_mid_call() {
         .expect("b start ok");
 
     // C joins (inviter = A) DURING the call, then starts its call.
-    timeout(T, c.handle.join_channel(ch.clone(), vec![a_addr]))
+    timeout(T, c.handle.join_space(ch.clone(), vec![a_addr]))
         .await
         .expect("c join timeout")
         .expect("c join ok");
@@ -2577,7 +2582,7 @@ async fn media_reaches_a_member_added_mid_call() {
     timeout(T, c.join).await.expect("c ended").expect("c clean");
 }
 
-/// 7. ACTIVE NONCE-SAFETY — FALLBACK path: a peer that resumes a channel WITHOUT a
+/// 7. ACTIVE NONCE-SAFETY — FALLBACK path: a peer that resumes a space WITHOUT a
 ///    restorable send-counter reservation (here B never sent media before restarting, so
 ///    nothing was persisted) must advance the MLS epoch ONCE before media may be sent.
 ///    `send_media` is refused (`MediaRekeying`) until the forced `self_update` finalizes
@@ -2587,7 +2592,7 @@ async fn media_reaches_a_member_added_mid_call() {
 #[tokio::test]
 async fn media_send_forces_epoch_advance_after_restart() {
     init_tracing();
-    let ch = channel();
+    let ch = space();
     // A settle window comfortably longer than a tick so the re-key commit is observably
     // pending (send refused) before it finalizes.
     let cfg = engine_config_settle(500);
@@ -2607,7 +2612,7 @@ async fn media_send_forces_epoch_advance_after_restart() {
 
     // Restart B from the SAME store + keystore: it resumes `ch` at `epoch_before`.
     let b = restart_peer_cfg(b, cfg).await;
-    timeout(T, b.handle.join_channel(ch.clone(), vec![a_addr]))
+    timeout(T, b.handle.join_space(ch.clone(), vec![a_addr]))
         .await
         .expect("b rejoin timeout")
         .expect("b rejoin ok");
@@ -2661,7 +2666,7 @@ async fn media_send_forces_epoch_advance_after_restart() {
 #[tokio::test]
 async fn clean_restart_resumes_media_without_epoch_advance() {
     init_tracing();
-    let ch = channel();
+    let ch = space();
     let cfg = engine_config_settle(500);
     let a = spawn_peer_cfg("alice", cfg.clone()).await;
     let b = spawn_peer_cfg("bob", cfg.clone()).await;
@@ -2694,7 +2699,7 @@ async fn clean_restart_resumes_media_without_epoch_advance() {
 
     // Clean restart: the reservation is persisted, so B RESUMES its counter on revival.
     let b = restart_peer_cfg(b, cfg).await;
-    timeout(T, b.handle.join_channel(ch.clone(), vec![a_addr]))
+    timeout(T, b.handle.join_space(ch.clone(), vec![a_addr]))
         .await
         .expect("b rejoin timeout")
         .expect("b rejoin ok");
@@ -2740,7 +2745,7 @@ async fn media_burst_does_not_block_the_loop() {
     let a = spawn_peer("alice").await;
     let b = spawn_peer("bob").await;
     let mut b_events = b.handle.events().expect("b events");
-    let ch = channel();
+    let ch = space();
 
     found_and_join(&a, &b, &mut b_events, &ch).await;
     timeout(T, a.handle.start_call(ch.clone()))
@@ -2924,7 +2929,7 @@ async fn voice_tone_survives_the_full_stack() {
     let a = spawn_peer_with_media("alice", tone_backend(Arc::clone(&a_played))).await;
     let b = spawn_peer_with_media("bob", listen_backend(Arc::clone(&b_played))).await;
     let mut b_events = b.handle.events().expect("b events");
-    let ch = channel();
+    let ch = space();
 
     found_and_join(&a, &b, &mut b_events, &ch).await;
     timeout(T, a.handle.start_call(ch.clone()))
@@ -2978,7 +2983,7 @@ async fn ending_a_call_stops_captured_audio() {
     let a = spawn_peer_with_media("alice", tone_backend(Arc::clone(&a_played))).await;
     let b = spawn_peer_with_media("bob", listen_backend(Arc::clone(&b_played))).await;
     let mut b_events = b.handle.events().expect("b events");
-    let ch = channel();
+    let ch = space();
 
     found_and_join(&a, &b, &mut b_events, &ch).await;
     timeout(T, a.handle.start_call(ch.clone()))
@@ -3019,14 +3024,14 @@ async fn ending_a_call_stops_captured_audio() {
 /// 2b. TEARDOWN (leave_channel) likewise stops audio (it routes through the same
 ///     `do_end_call` path that drops the call's `MediaCallIo`).
 #[tokio::test]
-async fn leaving_a_channel_stops_captured_audio() {
+async fn leaving_a_space_stops_captured_audio() {
     init_tracing();
     let a_played: SharedFrames = Arc::new(Mutex::new(Vec::new()));
     let b_played: SharedFrames = Arc::new(Mutex::new(Vec::new()));
     let a = spawn_peer_with_media("alice", tone_backend(Arc::clone(&a_played))).await;
     let b = spawn_peer_with_media("bob", listen_backend(Arc::clone(&b_played))).await;
     let mut b_events = b.handle.events().expect("b events");
-    let ch = channel();
+    let ch = space();
 
     found_and_join(&a, &b, &mut b_events, &ch).await;
     timeout(T, a.handle.start_call(ch.clone()))
@@ -3040,8 +3045,8 @@ async fn leaving_a_channel_stops_captured_audio() {
 
     wait_for_frames(&b_played, 5).await;
 
-    // A leaves the channel entirely: do_leave -> do_end_call drops the MediaCallIo.
-    timeout(T, a.handle.leave_channel(ch.clone()))
+    // A leaves the space entirely: do_leave -> do_end_call drops the MediaCallIo.
+    timeout(T, a.handle.leave_space(ch.clone()))
         .await
         .expect("leave timeout")
         .expect("leave ok");
@@ -3072,7 +3077,7 @@ async fn no_media_backend_explicit_send_still_round_trips() {
     let b = spawn_peer("bob").await;
     let mut b_events = b.handle.events().expect("b events");
     let mut b_media = b.handle.media_events().expect("b media");
-    let ch = channel();
+    let ch = space();
 
     found_and_join(&a, &b, &mut b_events, &ch).await;
     timeout(T, a.handle.start_call(ch.clone()))
@@ -3103,7 +3108,7 @@ async fn no_media_backend_explicit_send_still_round_trips() {
     timeout(T, b.join).await.expect("b ended").expect("b clean");
 }
 
-/// 4. SELF-MONITOR ("hear myself"). With NO call/channel, the
+/// 4. SELF-MONITOR ("hear myself"). With NO call/space, the
 ///    runner's self-test pulls the mic (a tone), encodes+decodes it, and plays it
 ///    straight back into the SAME backend's sink — proving real mic+codec+speaker on
 ///    one machine with zero network.
@@ -3114,7 +3119,7 @@ async fn audio_self_test_plays_mic_back_locally() {
     // A tone backend: capture() is a 440 Hz tone, playback() records into `played`.
     let a = spawn_peer_with_media("alice", tone_backend(Arc::clone(&played))).await;
 
-    // No channel, no call — just the local monitor.
+    // No space, no call — just the local monitor.
     timeout(T, a.handle.start_self_test())
         .await
         .expect("self-test start timeout")
@@ -3160,7 +3165,7 @@ async fn call_stats_track_sent_and_received() {
     let a = spawn_peer_with_media("alice", tone_backend(Arc::clone(&a_played))).await;
     let b = spawn_peer_with_media("bob", listen_backend(Arc::clone(&b_played))).await;
     let mut b_events = b.handle.events().expect("b events");
-    let ch = channel();
+    let ch = space();
 
     found_and_join(&a, &b, &mut b_events, &ch).await;
     timeout(T, a.handle.start_call(ch.clone()))
@@ -3180,7 +3185,7 @@ async fn call_stats_track_sent_and_received() {
     assert!(b_recv.bytes_recv > 0, "B counts bytes received: {b_recv:?}");
     assert_eq!(b_recv.decode_errors, 0, "no decode errors: {b_recv:?}");
 
-    // After ending the call, stats for the channel are gone.
+    // After ending the call, stats for the space are gone.
     timeout(T, a.handle.end_call(ch.clone()))
         .await
         .expect("a end")
@@ -3197,16 +3202,16 @@ async fn call_stats_track_sent_and_received() {
     timeout(T, b.join).await.expect("b ended").expect("b clean");
 }
 
-/// Poll `call_stats(channel)` until `pred` holds (or the budget elapses), returning
+/// Poll `call_stats(space)` until `pred` holds (or the budget elapses), returning
 /// the satisfying snapshot. Mirrors `wait_for_frames`' poll-over-a-budget style.
 async fn wait_for_call_stats(
     handle: &RunnerHandle,
-    channel: &ChannelId,
+    space: &SpaceId,
     pred: impl Fn(&CallStats) -> bool,
 ) -> CallStats {
     timeout(T, async {
         loop {
-            if let Ok(Some(stats)) = handle.call_stats(channel.clone()).await {
+            if let Ok(Some(stats)) = handle.call_stats(space.clone()).await {
                 if pred(&stats) {
                     return stats;
                 }
@@ -3337,26 +3342,36 @@ async fn three_party_voice_mixes_both_speakers() {
     let c = spawn_peer_with_media("carol", listen_backend(Arc::clone(&c_played))).await;
     let mut b_events = b.handle.events().expect("b events");
     let mut c_events = c.handle.events().expect("c events");
-    let ch = channel();
+    let ch = space();
 
     // A founds; B joins (inviter = A); C joins (inviter = A, also seeds B as a bootstrap
     // so B learns C's address from C's catch-up request and can dial it for media).
     let a_addr = a.handle.local_peer_addr();
     let b_addr = b.handle.local_peer_addr();
-    timeout(T, a.handle.create_channel(ch.clone()))
+    timeout(T, a.handle.create_space(ch.clone()))
         .await
         .expect("create timeout")
         .expect("create ok");
-    timeout(T, b.handle.join_channel(ch.clone(), vec![a_addr.clone()]))
+    timeout(T, b.handle.join_space(ch.clone(), vec![a_addr.clone()]))
         .await
         .expect("b join timeout")
         .expect("b join ok");
     wait_for(&mut b_events, "B joined (mixer)", |e| is_joined(e, &ch)).await;
-    timeout(T, c.handle.join_channel(ch.clone(), vec![a_addr, b_addr]))
+    timeout(T, c.handle.join_space(ch.clone(), vec![a_addr, b_addr]))
         .await
         .expect("c join timeout")
         .expect("c join ok");
     wait_for(&mut c_events, "C joined (mixer)", |e| is_joined(e, &ch)).await;
+
+    // Voice processing off: noise suppression treats a steady test tone as noise and
+    // fades it over a long (slow-runner) call, which would starve the energy check.
+    // This test is about the mixer, not the DSP.
+    for peer in [&a, &b, &c] {
+        timeout(T, peer.handle.set_voice_processing(VoiceProcessing::OFF))
+            .await
+            .expect("set timeout")
+            .expect("set ok");
+    }
 
     // All three enter the call: A and B fan their tones out to the roster (incl. C).
     for peer in [&a, &b, &c] {
@@ -3413,22 +3428,22 @@ async fn three_party_call_ui_speaking_and_local_volume() {
     let c = spawn_peer_with_media("carol", listen_backend(Arc::clone(&c_played))).await;
     let mut b_events = b.handle.events().expect("b events");
     let mut c_events = c.handle.events().expect("c events");
-    let ch = channel();
+    let ch = space();
 
     // A founds; B joins (inviter = A); C joins (inviter = A, seeds B so B learns C's
     // address for media) — identical bring-up to the mixer test.
     let a_addr = a.handle.local_peer_addr();
     let b_addr = b.handle.local_peer_addr();
-    timeout(T, a.handle.create_channel(ch.clone()))
+    timeout(T, a.handle.create_space(ch.clone()))
         .await
         .expect("create timeout")
         .expect("create ok");
-    timeout(T, b.handle.join_channel(ch.clone(), vec![a_addr.clone()]))
+    timeout(T, b.handle.join_space(ch.clone(), vec![a_addr.clone()]))
         .await
         .expect("b join timeout")
         .expect("b join ok");
     wait_for(&mut b_events, "B joined (call-ui)", |e| is_joined(e, &ch)).await;
-    timeout(T, c.handle.join_channel(ch.clone(), vec![a_addr, b_addr]))
+    timeout(T, c.handle.join_space(ch.clone(), vec![a_addr, b_addr]))
         .await
         .expect("c join timeout")
         .expect("c join ok");
@@ -3445,8 +3460,8 @@ async fn three_party_call_ui_speaking_and_local_volume() {
     //     from A's decoded PRE-gain energy — A never sends this; the engine never sees PCM.
     let mut c_media = c.handle.media_events().expect("c media");
     let ev = wait_for_media(&mut c_media, "C flags A as speaking", |e| {
-        matches!(e, EngineEvent::SpeakingChanged { identity, speaking, channel }
-            if identity == &a.id && *speaking && channel == &ch)
+        matches!(e, EngineEvent::SpeakingChanged { identity, speaking, space }
+            if identity == &a.id && *speaking && space == &ch)
     })
     .await;
     assert!(
@@ -3484,8 +3499,8 @@ async fn three_party_call_ui_speaking_and_local_volume() {
 }
 
 /// Identity v2 linking end to end: Alice's laptop links a new device over the
-/// link channel (both sides see the same number), the phone finishes its
-/// keystore as the SAME account, imports the channel history, joins the channel
+/// link space (both sides see the same number), the phone finishes its
+/// keystore as the SAME account, imports the space history, joins the space
 /// bootstrapping from the laptop, and speaks as Alice.
 #[tokio::test]
 async fn a_linked_device_gets_history_joins_and_speaks_as_the_account() {
@@ -3494,9 +3509,9 @@ async fn a_linked_device_gets_history_joins_and_speaks_as_the_account() {
 
     init_tracing();
     let laptop = spawn_peer("alice").await;
-    let ch = channel();
+    let ch = space();
     let mut laptop_events = laptop.handle.events().expect("laptop events");
-    timeout(T, laptop.handle.create_channel(ch.clone()))
+    timeout(T, laptop.handle.create_space(ch.clone()))
         .await
         .expect("create timeout")
         .expect("create ok");
@@ -3542,7 +3557,7 @@ async fn a_linked_device_gets_history_joins_and_speaks_as_the_account() {
         .expect("finish keystore");
     assert_eq!(keystore.identity(), laptop.id);
     assert!(keystore.holds_root(), "decision D1: the root travels");
-    assert_eq!(state.channels, vec![ch.clone()]);
+    assert_eq!(state.spaces, vec![ch.clone()]);
     assert_eq!(state.settings, b"{\"theme\":\"dark\"}");
 
     let mut store = RedbStore::open(dir.path().join("store.redb")).expect("store");
@@ -3573,7 +3588,7 @@ async fn a_linked_device_gets_history_joins_and_speaks_as_the_account() {
     let mut phone_events = phone.events().expect("phone events");
     timeout(
         T,
-        phone.join_channel(ch.clone(), vec![state.bootstrap.clone()]),
+        phone.join_space(ch.clone(), vec![state.bootstrap.clone()]),
     )
     .await
     .expect("join timeout")
@@ -3593,6 +3608,173 @@ async fn a_linked_device_gets_history_joins_and_speaks_as_the_account() {
         Some(laptop.id.clone())
     );
     phone.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Voice processing (DEFERRED.md #69): echo cancellation end to end.
+// ---------------------------------------------------------------------------
+
+/// A deterministic, speech-like mic: noise under a syllable-rate envelope (a broadband
+/// signal, which is what an echo canceller must learn; a pure tone is a poor probe).
+struct BabbleSource {
+    state: u64,
+    sample: u64,
+}
+
+impl AudioSource for BabbleSource {
+    fn next_frame(&mut self) -> Option<Vec<i16>> {
+        let mut frame = Vec::with_capacity(960);
+        for _ in 0..960 {
+            self.state = self
+                .state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let noise = ((self.state >> 33) as f32 / (1u64 << 31) as f32) * 2.0 - 1.0;
+            let env = (self.sample as f32 / 48_000.0 * 3.0).sin().abs();
+            self.sample += 1;
+            frame.push((noise * 8_000.0 * env) as i16);
+        }
+        Some(frame)
+    }
+}
+
+/// A "room": what the speaker plays comes back into the mic a few frames later at half
+/// level, like laptop speakers next to a laptop mic. Every frame the sink plays is queued;
+/// each mic poll takes the next one (silence if the speaker was idle) through a fixed
+/// delay line.
+#[derive(Clone, Default)]
+struct Room {
+    speaker: Arc<Mutex<std::collections::VecDeque<Vec<i16>>>>,
+}
+
+struct RoomSink(Room);
+impl AudioSink for RoomSink {
+    fn play_frame(&mut self, pcm: &[i16]) {
+        if let Ok(mut q) = self.0.speaker.lock() {
+            q.push_back(pcm.to_vec());
+            // A real speaker cannot fall behind forever; keep the backlog bounded.
+            while q.len() > 10 {
+                q.pop_front();
+            }
+        }
+    }
+}
+
+struct RoomMic {
+    room: Room,
+    delay_line: std::collections::VecDeque<Vec<i16>>,
+}
+impl AudioSource for RoomMic {
+    fn next_frame(&mut self) -> Option<Vec<i16>> {
+        let heard = self
+            .room
+            .speaker
+            .lock()
+            .ok()
+            .and_then(|mut q| q.pop_front())
+            .unwrap_or_else(|| vec![0; 960]);
+        self.delay_line
+            .push_back(heard.iter().map(|&s| s / 2).collect());
+        if self.delay_line.len() > 3 {
+            self.delay_line.pop_front()
+        } else {
+            Some(vec![0; 960])
+        }
+    }
+}
+
+/// B's backend: its mic hears only its own speaker (B says nothing itself).
+struct RoomBackend(Room);
+impl MediaBackend for RoomBackend {
+    fn capture(&self) -> Box<dyn AudioSource + Send> {
+        Box::new(RoomMic {
+            room: self.0.clone(),
+            delay_line: std::collections::VecDeque::new(),
+        })
+    }
+    fn playback(&self) -> Box<dyn AudioSink + Send> {
+        Box::new(RoomSink(self.0.clone()))
+    }
+}
+
+/// A's backend: a talking mic and a recording speaker.
+struct TalkerBackend(SharedFrames);
+impl MediaBackend for TalkerBackend {
+    fn capture(&self) -> Box<dyn AudioSource + Send> {
+        Box::new(BabbleSource {
+            state: 99,
+            sample: 0,
+        })
+    }
+    fn playback(&self) -> Box<dyn AudioSink + Send> {
+        Box::new(SharedSink(Arc::clone(&self.0)))
+    }
+}
+
+/// RMS of the last `n` frames A has played (what A hears of B).
+fn tail_rms(buf: &SharedFrames, n: usize) -> f64 {
+    let frames = buf.lock().expect("lock").clone();
+    let start = frames.len().saturating_sub(n);
+    frames_rms(frames.get(start..).unwrap_or_default())
+}
+
+/// 6. ECHO CANCELLATION, end to end. A talks; B sits in a "room" where its speaker leaks
+///    straight back into its mic. With voice processing OFF, A hears itself echoed back
+///    through B. With B's echo canceller on (changed mid-call), that echo collapses.
+#[tokio::test]
+async fn echo_canceller_stops_the_far_end_hearing_itself() {
+    init_tracing();
+    let a_played: SharedFrames = Arc::new(Mutex::new(Vec::new()));
+    let a = spawn_peer_with_media("alice", Arc::new(TalkerBackend(Arc::clone(&a_played)))).await;
+    let b = spawn_peer_with_media("bob", Arc::new(RoomBackend(Room::default()))).await;
+    let mut b_events = b.handle.events().expect("b events");
+    let ch = space();
+
+    // B starts with processing OFF: the echo goes back to A untouched.
+    timeout(T, b.handle.set_voice_processing(VoiceProcessing::OFF))
+        .await
+        .expect("set timeout")
+        .expect("set ok");
+    found_and_join(&a, &b, &mut b_events, &ch).await;
+    for peer in [&a, &b] {
+        timeout(T, peer.handle.start_call(ch.clone()))
+            .await
+            .expect("start timeout")
+            .expect("start ok");
+    }
+
+    // Phase 1: let the echo path settle, then measure what A hears.
+    let _ = wait_for_frames(&a_played, 150).await;
+    let echo_off = tail_rms(&a_played, 100);
+    assert!(
+        echo_off > 300.0,
+        "with processing off A should hear its own echo back: rms={echo_off}"
+    );
+
+    // Phase 2: B turns echo cancellation on mid-call; give AEC3 a few seconds to find the
+    // delay and converge, then measure again over the same window length.
+    timeout(
+        T,
+        b.handle.set_voice_processing(VoiceProcessing {
+            echo_cancellation: true,
+            noise_suppression: NoiseSuppression::Off,
+            auto_gain: false,
+        }),
+    )
+    .await
+    .expect("set timeout")
+    .expect("set ok");
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    let echo_on = tail_rms(&a_played, 100);
+    assert!(
+        echo_on * 4.0 < echo_off,
+        "echo cancellation should cut A's echo by over 12 dB: off={echo_off:.0} on={echo_on:.0}"
+    );
+
+    a.handle.shutdown().await;
+    b.handle.shutdown().await;
+    timeout(T, a.join).await.expect("a ended").expect("a clean");
+    timeout(T, b.join).await.expect("b ended").expect("b clean");
 }
 
 // =============================================================================
@@ -3697,7 +3879,7 @@ fn is_leave_from(ev: &EngineEvent, who: &IdentityId) -> bool {
 #[tokio::test]
 async fn leaving_notifies_the_others_and_removes_the_leaf() {
     init_tracing();
-    let ch = channel();
+    let ch = space();
     let a = spawn_peer("alice").await;
     let b = spawn_peer("bob").await;
     let c = spawn_peer("carol").await;
@@ -3706,7 +3888,7 @@ async fn leaving_notifies_the_others_and_removes_the_leaf() {
     let mut c_events = c.handle.events().expect("c events");
     found_and_join(&a, &b, &mut b_events, &ch).await;
     let a_addr = a.handle.local_peer_addr();
-    timeout(T, c.handle.join_channel(ch.clone(), vec![a_addr]))
+    timeout(T, c.handle.join_space(ch.clone(), vec![a_addr]))
         .await
         .expect("join timeout")
         .expect("join ok");
@@ -3720,14 +3902,14 @@ async fn leaving_notifies_the_others_and_removes_the_leaf() {
     .await
     .expect("B sees three members");
 
-    timeout(T, c.handle.leave_channel(ch.clone()))
+    timeout(T, c.handle.leave_space(ch.clone()))
         .await
         .expect("leave timeout")
         .expect("leave ok");
     wait_for(
         &mut c_events,
         "C left",
-        |e| matches!(e, EngineEvent::ChannelLeft(x) if x == &ch),
+        |e| matches!(e, EngineEvent::SpaceLeft(x) if x == &ch),
     )
     .await;
     let carol = c.id.clone();
@@ -3765,7 +3947,7 @@ async fn leaving_notifies_the_others_and_removes_the_leaf() {
 #[tokio::test]
 async fn another_contact_admits_when_the_inviter_is_offline() {
     init_tracing();
-    let ch = channel();
+    let ch = space();
     let a = spawn_peer("alice").await;
     let b = spawn_peer("bob").await;
     let c = spawn_peer("carol").await;
@@ -3776,12 +3958,12 @@ async fn another_contact_admits_when_the_inviter_is_offline() {
     // The inviter goes offline before the invite is redeemed.
     let (_, a_down) = stop_peer(a).await;
 
-    timeout(T, c.handle.join_channel(ch.clone(), vec![a_addr, b_addr]))
+    timeout(T, c.handle.join_space(ch.clone(), vec![a_addr, b_addr]))
         .await
         .expect("join timeout")
         .expect("join ok");
     assert_eq!(
-        c.handle.joining_channels().await.expect("joining"),
+        c.handle.joining_spaces().await.expect("joining"),
         vec![ch.clone()],
         "the join is pending"
     );
@@ -3801,12 +3983,7 @@ async fn another_contact_admits_when_the_inviter_is_offline() {
     let mut expected = vec![a_down.id.clone(), b.id.clone(), c.id.clone()];
     expected.sort();
     assert_eq!(members, expected);
-    assert!(c
-        .handle
-        .joining_channels()
-        .await
-        .expect("joining")
-        .is_empty());
+    assert!(c.handle.joining_spaces().await.expect("joining").is_empty());
     shutdown_all(vec![b, c]).await;
 }
 
@@ -3816,22 +3993,22 @@ async fn another_contact_admits_when_the_inviter_is_offline() {
 #[tokio::test]
 async fn a_join_survives_a_restart_of_the_joiner() {
     init_tracing();
-    let ch = channel();
+    let ch = space();
     // A slow settle window keeps A's add pending while C restarts.
     let a = spawn_peer_cfg("alice", engine_config_settle(3_000)).await;
     let c_secret = [42u8; 32];
     let c = spawn_peer_keyed("carol", c_secret, engine_config()).await;
     let mut a_events = a.handle.events().expect("a events");
-    timeout(T, a.handle.create_channel(ch.clone()))
+    timeout(T, a.handle.create_space(ch.clone()))
         .await
         .expect("create timeout")
         .expect("create ok");
     let a_addr = a.handle.local_peer_addr();
-    timeout(T, c.handle.join_channel(ch.clone(), vec![a_addr]))
+    timeout(T, c.handle.join_space(ch.clone(), vec![a_addr]))
         .await
         .expect("join timeout")
         .expect("join ok");
-    // A staged C's add (its commit is pending, so the channel shows syncing).
+    // A staged C's add (its commit is pending, so the space shows syncing).
     wait_for(&mut a_events, "A staged the add", |e| {
         matches!(e, EngineEvent::SyncStateChanged { syncing: true, .. })
     })
@@ -3840,7 +4017,7 @@ async fn a_join_survives_a_restart_of_the_joiner() {
     let c = restart_peer_keyed(c, c_secret).await;
     let mut c_events = c.handle.events().expect("c events");
     assert_eq!(
-        c.handle.joining_channels().await.expect("joining"),
+        c.handle.joining_spaces().await.expect("joining"),
         vec![ch.clone()],
         "the join was resumed from disk"
     );

@@ -5,12 +5,12 @@
 //!   members ([`LoopState::invite_contacts`]). Any member admits a joiner on its
 //!   own, so whichever contact answers first can complete the join.
 //! - **Durable pending join (joiner).** The engine persists the KeyPackage and its
-//!   private keys; the contacts are the channel's learned peers, also persisted.
+//!   private keys; the contacts are the space's learned peers, also persisted.
 //!   [`JoinRetry`] sends the SAME KeyPackage to one contact at a time, moving on
 //!   when a contact cannot be reached, waiting for a Welcome when one could, and
 //!   backing off after a full round of unreachable contacts. It resumes after a
 //!   restart ([`LoopState::resume_membership`]) and ends when a Welcome lands or
-//!   the user leaves the channel.
+//!   the user leaves the space.
 //! - **Welcome mailbox (admitter).** A Welcome we issue is kept, durably, until
 //!   it is delivered or [`MAILBOX_TTL_MS`] passes, and redelivered every
 //!   [`MAILBOX_RETRY_INTERVAL`] and at once when the same joiner endpoint asks
@@ -58,7 +58,7 @@ pub(crate) const MAILBOX_RETRY_INTERVAL: Duration = Duration::from_secs(120);
 /// How long an undelivered Welcome is kept (7 days).
 pub(crate) const MAILBOX_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 
-/// One channel's pending join: who to ask next, and when. Pure scheduling state;
+/// One space's pending join: who to ask next, and when. Pure scheduling state;
 /// the loop does the sending.
 #[derive(Clone, Debug)]
 pub(crate) struct JoinRetry {
@@ -146,7 +146,7 @@ pub(crate) fn dedup_contacts(contacts: Vec<PeerAddr>) -> Vec<PeerAddr> {
 }
 
 /// The contacts for an invite: `me` first, then up to
-/// [`MAX_INVITE_CONTACTS`]` - 1` of `learned` (the channel's address book, most
+/// [`MAX_INVITE_CONTACTS`]` - 1` of `learned` (the space's address book, most
 /// recently learned last), newest first, never `me` again, each trimmed to
 /// [`CONTACT_ADDRS`] direct addresses.
 pub(crate) fn pick_invite_contacts(me: PeerAddr, learned: &[PeerAddr]) -> Vec<PeerAddr> {
@@ -168,14 +168,14 @@ pub(crate) fn pick_invite_contacts(me: PeerAddr, learned: &[PeerAddr]) -> Vec<Pe
     out
 }
 
-/// One undelivered Welcome (durable, per channel).
+/// One undelivered Welcome (durable, per space).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct MailboxEntry {
     /// The device the Welcome seats.
     pub(crate) device: [u8; 32],
     /// The Welcome bytes.
     pub(crate) welcome: Vec<u8>,
-    /// The channel's gossip topic key, sent beside the Welcome (#105).
+    /// The space's gossip topic key, sent beside the Welcome (#105).
     pub(crate) topic_key: [u8; 32],
     /// Where to deliver it: the joiner's latest reply address. Only an ask from
     /// this same endpoint can change it.
@@ -193,41 +193,41 @@ pub(crate) struct MailboxSchedule {
 
 impl LoopState {
     /// At startup: resume every join still waiting for a Welcome (asking the
-    /// channel's persisted contacts) and every undelivered Welcome.
+    /// space's persisted contacts) and every undelivered Welcome.
     pub(crate) fn resume_membership<S: RunnerStore>(&mut self, engine: &mut Engine<S>) {
         let now = Instant::now();
-        for channel in engine.joining_channels() {
-            let contacts = self.load_persisted_peers(engine, &channel);
+        for space in engine.joining_spaces() {
+            let contacts = self.load_persisted_peers(engine, &space);
             for peer in &contacts {
-                self.remember_peer(&channel, peer.clone());
+                self.remember_peer(&space, peer.clone());
             }
             match JoinRetry::new(contacts, now) {
                 Some(retry) => {
-                    self.membership.joins.insert(channel, retry);
+                    self.membership.joins.insert(space, retry);
                 }
                 None => {
-                    tracing::warn!(channel = ?channel, "pending join has no contacts; waiting for a new invite");
+                    tracing::warn!(space = ?space, "pending join has no contacts; waiting for a new invite");
                 }
             }
         }
         match engine.welcome_mailboxes() {
             Ok(rows) => {
-                for (channel, blob) in rows {
+                for (space, blob) in rows {
                     match postcard::from_bytes::<Vec<MailboxEntry>>(&blob) {
                         Ok(entries) => {
                             for entry in &entries {
                                 self.membership.mailbox_schedule.insert(
-                                    (channel.clone(), entry.device),
+                                    (space.clone(), entry.device),
                                     MailboxSchedule {
                                         in_flight: false,
                                         due: now,
                                     },
                                 );
                             }
-                            self.membership.mailbox.insert(channel, entries);
+                            self.membership.mailbox.insert(space, entries);
                         }
                         Err(e) => {
-                            tracing::warn!(error = %e, channel = ?channel, "undecodable welcome mailbox; dropped");
+                            tracing::warn!(error = %e, space = ?space, "undecodable welcome mailbox; dropped");
                         }
                     }
                 }
@@ -236,21 +236,21 @@ impl LoopState {
         }
     }
 
-    /// Start (or refresh, for a re-pasted invite) the pending join of `channel`
+    /// Start (or refresh, for a re-pasted invite) the pending join of `space`
     /// with `contacts`, and ask the first one now.
     pub(crate) async fn start_join<S: RunnerStore>(
         &mut self,
         engine: &mut Engine<S>,
-        channel: ChannelId,
+        space: SpaceId,
         contacts: Vec<PeerAddr>,
     ) -> Result<(), RunnerError> {
         let now = Instant::now();
-        match self.membership.joins.get_mut(&channel) {
+        match self.membership.joins.get_mut(&space) {
             Some(retry) => retry.prefer(contacts, now),
             None => {
                 let retry = JoinRetry::new(contacts, now)
-                    .ok_or_else(|| RunnerError::NoInviter(channel.clone()))?;
-                self.membership.joins.insert(channel.clone(), retry);
+                    .ok_or_else(|| RunnerError::NoInviter(space.clone()))?;
+                self.membership.joins.insert(space.clone(), retry);
             }
         }
         self.pump_joins(engine).await;
@@ -261,41 +261,41 @@ impl LoopState {
     /// contact. Called on every tick.
     pub(crate) async fn pump_joins<S: RunnerStore>(&mut self, engine: &mut Engine<S>) {
         let now = Instant::now();
-        let channels: Vec<ChannelId> = self.membership.joins.keys().cloned().collect();
-        for channel in channels {
+        let spaces: Vec<SpaceId> = self.membership.joins.keys().cloned().collect();
+        for space in spaces {
             // Joined meanwhile (a Welcome from a contact we asked earlier).
-            if engine.epoch(&channel).is_some() {
-                self.membership.joins.remove(&channel);
+            if engine.epoch(&space).is_some() {
+                self.membership.joins.remove(&space);
                 continue;
             }
             let Some(contact) = self
                 .membership
                 .joins
-                .get_mut(&channel)
+                .get_mut(&space)
                 .and_then(|retry| retry.take_due(now))
             else {
                 continue;
             };
             self.membership
                 .keypackage_dest
-                .insert(channel.clone(), contact);
-            match engine.publish_key_package(&channel) {
+                .insert(space.clone(), contact);
+            match engine.publish_key_package(&space) {
                 Ok(step) => self.drain(step).await,
                 Err(e) => {
-                    tracing::warn!(error = %e, channel = ?channel, "could not publish key package; join stopped");
-                    self.membership.keypackage_dest.remove(&channel);
-                    self.membership.joins.remove(&channel);
+                    tracing::warn!(error = %e, space = ?space, "could not publish key package; join stopped");
+                    self.membership.keypackage_dest.remove(&space);
+                    self.membership.joins.remove(&space);
                 }
             }
         }
     }
 
     /// The outcome of one join request (see [`JoinRetry::on_sent`]).
-    pub(crate) fn on_join_request_sent(&mut self, channel: &ChannelId, delivered: bool) {
-        if let Some(retry) = self.membership.joins.get_mut(channel) {
+    pub(crate) fn on_join_request_sent(&mut self, space: &SpaceId, delivered: bool) {
+        if let Some(retry) = self.membership.joins.get_mut(space) {
             retry.on_sent(delivered, Instant::now());
             if !delivered {
-                tracing::debug!(channel = ?channel, "join contact unreachable; trying the next");
+                tracing::debug!(space = ?space, "join contact unreachable; trying the next");
             }
         }
     }
@@ -305,7 +305,7 @@ impl LoopState {
     /// dirty here; [`Self::flush_mailbox`] writes it right after the handler.
     pub(crate) fn post_welcome(
         &mut self,
-        channel: ChannelId,
+        space: SpaceId,
         device: [u8; 32],
         dest: PeerAddr,
         welcome: Vec<u8>,
@@ -318,11 +318,11 @@ impl LoopState {
             dest,
             expires_ms: now_ms().saturating_add(MAILBOX_TTL_MS),
         };
-        let entries = self.membership.mailbox.entry(channel.clone()).or_default();
+        let entries = self.membership.mailbox.entry(space.clone()).or_default();
         entries.retain(|e| e.device != device);
         entries.push(entry);
-        self.membership.mailbox_dirty.insert(channel.clone());
-        self.deliver_mailbox_entry(&channel, device, true);
+        self.membership.mailbox_dirty.insert(space.clone());
+        self.deliver_mailbox_entry(&space, device, true);
     }
 
     /// Write every mailbox [`Self::post_welcome`] changed. The run loop calls it
@@ -332,8 +332,8 @@ impl LoopState {
             return;
         }
         let dirty = std::mem::take(&mut self.membership.mailbox_dirty);
-        for channel in dirty {
-            self.persist_mailbox(engine, &channel);
+        for space in dirty {
+            self.persist_mailbox(engine, &space);
         }
     }
 
@@ -345,7 +345,7 @@ impl LoopState {
     pub(crate) fn resend_welcome<S: RunnerStore>(
         &mut self,
         engine: &mut Engine<S>,
-        channel: &ChannelId,
+        space: &SpaceId,
         device: [u8; 32],
         reply: PeerAddr,
         sender: [u8; 32],
@@ -353,23 +353,23 @@ impl LoopState {
         let Some(entry) = self
             .membership
             .mailbox
-            .get_mut(channel)
+            .get_mut(space)
             .and_then(|entries| entries.iter_mut().find(|e| e.device == device))
         else {
             return false;
         };
         if reply.endpoint_pubkey != sender || entry.dest.endpoint_pubkey != sender {
-            tracing::warn!(channel = ?channel, "welcome re-request from another endpoint; ignored");
+            tracing::warn!(space = ?space, "welcome re-request from another endpoint; ignored");
             return true;
         }
         let changed = entry.dest != reply;
         entry.dest = reply;
         if changed {
-            self.persist_mailbox(engine, channel);
+            self.persist_mailbox(engine, space);
         }
         // A new address is worth a try even while a delivery to the old one is
         // still retrying (the joiner restarted on another port, for example).
-        self.deliver_mailbox_entry(channel, device, changed);
+        self.deliver_mailbox_entry(space, device, changed);
         true
     }
 
@@ -378,22 +378,21 @@ impl LoopState {
     pub(crate) fn pump_mailbox<S: RunnerStore>(&mut self, engine: &mut Engine<S>) {
         let now_wall = now_ms();
         let now = Instant::now();
-        let channels: Vec<ChannelId> = self.membership.mailbox.keys().cloned().collect();
-        for channel in channels {
+        let spaces: Vec<SpaceId> = self.membership.mailbox.keys().cloned().collect();
+        for space in spaces {
             let mut changed = false;
-            if let Some(entries) = self.membership.mailbox.get_mut(&channel) {
+            if let Some(entries) = self.membership.mailbox.get_mut(&space) {
                 let before = entries.len();
-                entries
-                    .retain(|e| e.expires_ms > now_wall && engine.has_device(&channel, &e.device));
+                entries.retain(|e| e.expires_ms > now_wall && engine.has_device(&space, &e.device));
                 changed = entries.len() != before;
             }
             if changed {
-                self.persist_mailbox(engine, &channel);
+                self.persist_mailbox(engine, &space);
             }
             let due: Vec<[u8; 32]> = self
                 .membership
                 .mailbox
-                .get(&channel)
+                .get(&space)
                 .map(|entries| {
                     entries
                         .iter()
@@ -401,23 +400,23 @@ impl LoopState {
                         .filter(|device| {
                             self.membership
                                 .mailbox_schedule
-                                .get(&(channel.clone(), *device))
+                                .get(&(space.clone(), *device))
                                 .is_none_or(|s| !s.in_flight && now >= s.due)
                         })
                         .collect()
                 })
                 .unwrap_or_default();
             for device in due {
-                self.deliver_mailbox_entry(&channel, device, false);
+                self.deliver_mailbox_entry(&space, device, false);
             }
         }
         // Forget schedules of entries that are gone.
         let mailbox = &self.membership.mailbox;
         self.membership
             .mailbox_schedule
-            .retain(|(channel, device), _| {
+            .retain(|(space, device), _| {
                 mailbox
-                    .get(channel)
+                    .get(space)
                     .is_some_and(|entries| entries.iter().any(|e| &e.device == device))
             });
     }
@@ -427,35 +426,35 @@ impl LoopState {
     pub(crate) fn on_mailbox_delivered<S: RunnerStore>(
         &mut self,
         engine: &mut Engine<S>,
-        channel: &ChannelId,
+        space: &SpaceId,
         device: [u8; 32],
         delivered: bool,
     ) {
         if delivered {
-            if let Some(entries) = self.membership.mailbox.get_mut(channel) {
+            if let Some(entries) = self.membership.mailbox.get_mut(space) {
                 entries.retain(|e| e.device != device);
             }
             self.membership
                 .mailbox_schedule
-                .remove(&(channel.clone(), device));
-            self.persist_mailbox(engine, channel);
+                .remove(&(space.clone(), device));
+            self.persist_mailbox(engine, space);
         } else if let Some(schedule) = self
             .membership
             .mailbox_schedule
-            .get_mut(&(channel.clone(), device))
+            .get_mut(&(space.clone(), device))
         {
             schedule.in_flight = false;
             schedule.due = Instant::now() + MAILBOX_RETRY_INTERVAL;
         }
     }
 
-    /// Our contacts for an invite to `channel` (see [`pick_invite_contacts`]).
-    pub(crate) fn invite_contacts(&mut self, channel: &ChannelId) -> Vec<PeerAddr> {
+    /// Our contacts for an invite to `space` (see [`pick_invite_contacts`]).
+    pub(crate) fn invite_contacts(&mut self, space: &SpaceId) -> Vec<PeerAddr> {
         let me = self.transport.local_peer_addr();
         let learned = self
             .sync
             .catch_up_peers
-            .get(channel)
+            .get(space)
             .cloned()
             .unwrap_or_default();
         pick_invite_contacts(me, &learned)
@@ -463,8 +462,8 @@ impl LoopState {
 
     /// Send one mailbox entry now, unless a delivery is already in flight and
     /// `force` is not set.
-    fn deliver_mailbox_entry(&mut self, channel: &ChannelId, device: [u8; 32], force: bool) {
-        let key = (channel.clone(), device);
+    fn deliver_mailbox_entry(&mut self, space: &SpaceId, device: [u8; 32], force: bool) {
+        let key = (space.clone(), device);
         let schedule = self
             .membership
             .mailbox_schedule
@@ -479,40 +478,40 @@ impl LoopState {
         let Some(entry) = self
             .membership
             .mailbox
-            .get(channel)
+            .get(space)
             .and_then(|entries| entries.iter().find(|e| e.device == device))
             .cloned()
         else {
             return;
         };
         schedule.in_flight = true;
-        let report_channel = channel.clone();
+        let report_space = space.clone();
         self.direct_send_reporting(
             entry.dest,
             KxArtifact::Welcome {
-                channel: channel.clone(),
+                space: space.clone(),
                 bytes: entry.welcome,
                 topic_key: TopicKey(entry.topic_key),
             },
             OUTREACH_BACKOFF,
             Some(Box::new(move |delivered| Internal::MailboxDelivered {
-                channel: report_channel,
+                space: report_space,
                 device,
                 delivered,
             })),
         );
     }
 
-    /// Write `channel`'s mailbox (an empty one deletes the row).
-    fn persist_mailbox<S: RunnerStore>(&mut self, engine: &mut Engine<S>, channel: &ChannelId) {
+    /// Write `space`'s mailbox (an empty one deletes the row).
+    fn persist_mailbox<S: RunnerStore>(&mut self, engine: &mut Engine<S>, space: &SpaceId) {
         let entries = self
             .membership
             .mailbox
-            .get(channel)
+            .get(space)
             .cloned()
             .unwrap_or_default();
         if entries.is_empty() {
-            self.membership.mailbox.remove(channel);
+            self.membership.mailbox.remove(space);
         }
         let blob = if entries.is_empty() {
             Ok(Vec::new())
@@ -521,12 +520,12 @@ impl LoopState {
         };
         match blob {
             Ok(blob) => {
-                if let Err(e) = engine.save_welcome_mailbox(channel, &blob) {
-                    tracing::warn!(error = %e, channel = ?channel, "could not persist welcome mailbox");
+                if let Err(e) = engine.save_welcome_mailbox(space, &blob) {
+                    tracing::warn!(error = %e, space = ?space, "could not persist welcome mailbox");
                 }
             }
             Err(e) => {
-                tracing::warn!(error = %e, channel = ?channel, "could not encode welcome mailbox")
+                tracing::warn!(error = %e, space = ?space, "could not encode welcome mailbox")
             }
         }
     }

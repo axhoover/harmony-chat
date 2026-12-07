@@ -67,3 +67,21 @@ strip         = true
 #   redb                            -> crates/store
 #   dioxus, dioxus-desktop          -> crates/app
 #   cpal, opus                      -> crates/media-cpal, crates/media-io
+
+# The voice processor (sonora, DEFERRED.md #69) does real-time DSP on every 10 ms of audio.
+# Unoptimized it runs at ~35% of real time, so a debug build (and `cargo test`) would hear
+# it fall behind; optimize just these crates in dev so a debug call still sounds right.
+[profile.dev.package.sonora]
+opt-level = 3
+[profile.dev.package.sonora-aec3]
+opt-level = 3
+[profile.dev.package.sonora-agc2]
+opt-level = 3
+[profile.dev.package.sonora-ns]
+opt-level = 3
+[profile.dev.package.sonora-common-audio]
+opt-level = 3
+[profile.dev.package.sonora-fft]
+opt-level = 3
+[profile.dev.package.sonora-simd]
+opt-level = 3

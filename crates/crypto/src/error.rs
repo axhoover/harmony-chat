@@ -1,6 +1,6 @@
 //! The crypto-boundary error type + the OpenMLS-error classifier.
 
-use harmony_core_types::ChannelId;
+use harmony_core_types::SpaceId;
 use openmls::group::MlsGroupStateError;
 use openmls::prelude::{ProcessMessageError, StageCommitError, ValidationError};
 use thiserror::Error;
@@ -16,10 +16,10 @@ use thiserror::Error;
 /// dropped.
 #[derive(Debug, Error)]
 pub enum CryptoError {
-    /// We are not (or no longer) a member of this channel, or the target of an
+    /// We are not (or no longer) a member of this space, or the target of an
     /// operation is not a member.
     #[error("not a member of channel {0:?}")]
-    NotAMember(ChannelId),
+    NotAMember(SpaceId),
     /// A stale / wrong-epoch Commit with no local pending Commit to contend it
     /// (a replay, or a Commit for an epoch we already passed). A *live*
     /// same-epoch collision against our own pending Commit is NOT this error —
@@ -69,7 +69,7 @@ pub enum CryptoError {
     #[error("no signal key for epoch {0}")]
     SignalEpochUnknown(u64),
     /// A signal-lane frame that failed authentication or the sender rules (see
-    /// `ChannelGroup::open_signal`).
+    /// `SpaceGroup::open_signal`).
     #[error("signal rejected: {0}")]
     SignalRejected(String),
 }
@@ -87,7 +87,7 @@ impl CryptoError {
 /// to [`CryptoError::CommitConflict`] rather than being dropped.
 pub(crate) fn classify_process_error<S: core::fmt::Display>(
     e: ProcessMessageError<S>,
-    channel: &ChannelId,
+    space: &SpaceId,
 ) -> CryptoError {
     match e {
         // A handshake message whose epoch != our epoch: under our plaintext
@@ -99,13 +99,13 @@ pub(crate) fn classify_process_error<S: core::fmt::Display>(
         }
         // We were removed from the group, or otherwise can't operate on it.
         ProcessMessageError::GroupStateError(MlsGroupStateError::UseAfterEviction) => {
-            CryptoError::NotAMember(channel.clone())
+            CryptoError::NotAMember(space.clone())
         }
         // Application ciphertext we cannot open (corrupt, or epoch secrets gone).
         // A benign skip, never fatal, so catch-up replay stays idempotent and a
         // behind peer that re-pulls from seq 0 can recover. (Our OWN application
         // frame replayed back is an `Ok(OwnPrivateMessage)` in OpenMLS 0.9 and is
-        // mapped to the same skip in `ChannelGroup::process_incoming`.)
+        // mapped to the same skip in `SpaceGroup::process_incoming`.)
         ProcessMessageError::ValidationError(ValidationError::UnableToDecrypt(_))
         | ProcessMessageError::ValidationError(ValidationError::NoPastEpochData) => {
             CryptoError::DecryptFailed

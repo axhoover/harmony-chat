@@ -53,10 +53,10 @@ rather than renumbered. Shipped-feature design rationale lives in
        applied could mint a different E+1′ — and could never process its own commit when catch-up replayed
        it (OpenMLS refuses a member's own commit; that error aborted the batch). Now the engine saves a
        `PendingCommitRecord` (commit bytes, intent, Welcome + its host route) in the SAME store transaction
-       as the group-state blob that holds the commit staged, and `Engine::new` RESUMES it: the first
+       as the group-state entries that hold the commit staged, and `Engine::new` RESUMES it: the first
        `tick` re-broadcasts it and restarts its settle window (as if we had been offline), and our own
        commit replayed back by catch-up finalizes it (`CryptoError::OwnCommit` → `OwnCommitConfirmed`).
-       Residual: a blob with a staged commit but no readable record (a corrupt store) is still discarded,
+       Residual: a state with a staged commit but no readable record (a corrupt store) is still discarded,
        with the old fork risk; and a resumed commit that meets a competitor resolves by the usual hash
        tie-break, so a competitor the network finalized while we were down is the (b)/late-arrival case.
    Until fork detection lands, (a) and (b) are accepted, documented boundaries (single concurrent commits
@@ -555,9 +555,19 @@ ephemeral skippable `KIND_TYPING` beat. See CLAUDE.md for the invariants. Limits
     roster). v1 is the saturating sum only; per-speaker GAIN + perceptual limiting / AGC (item 78)
     and active-speaker detection / per-speaker UI (item 79) are the deferred refinements.
     Screen/video mixing stays out (item 67).
-69. **AEC / AGC / noise-suppression (the real quality gap vs Discord).** Bring-up assumes HEADPHONES —
-    without them the far end loops back through the mic. A DSP stage between capture/encode and
-    decode/playback is the headline quality follow-up (ties into items 44/65).
+69. **DONE — AEC / AGC / noise suppression.** `media-io::VoiceProcessor` wraps `sonora` (a pure-Rust
+    port of the WebRTC audio-processing module: AEC3 echo canceller, noise suppressor, AGC2 adaptive
+    digital gain + limiter, high-pass filter; BSD-3, no C++ build). The runner gives each call (and the
+    self-test) one processor: the mix pump feeds it every frame the speaker plays (silence when nobody
+    talks) as the echo reference, and every captured frame is cleaned BEFORE the self-VAD and the Opus
+    encode. Processing runs in 10 ms blocks (two per 20 ms frame); AEC3 estimates the acoustic delay
+    itself. Settings → Audio: Echo cancellation (on), Noise suppression Off/Low/Moderate/High/Very high
+    (Moderate), Automatic gain (on), applied LIVE via `RunnerHandle::set_voice_processing`. Local
+    capture-side only: no wire change. Tests: echo removal / near-end survival / noise reduction unit
+    tests, plus a runner end-to-end test where B's speaker leaks into its mic and A's echo collapses
+    (~60 dB) when B turns AEC on. **Still deferred:** feeding the device's real output/input latency as
+    the AEC delay hint (AEC3 converges without it in tests; a hint would speed convergence on devices
+    with large buffers), and a "voice activity" mic threshold / push-to-talk.
 70. **DONE** — device-selection UI: `media-cpal` enumerates input/output devices, the backend opens a
     selected device (else default) read at each call start, and Settings → Audio persists the choice.
     (`media-live-robustness`; mid-call hot-swap is item 73.)
@@ -690,8 +700,8 @@ ephemeral skippable `KIND_TYPING` beat. See CLAUDE.md for the invariants. Limits
     (`SetIsBorderRequired(false)`, no-op on older Windows). The `windows` crate (already in-tree via the
     Dioxus/wry + cpal stack) is pinned `=0.62.2` so the WGC features only UNION onto the existing node — no
     cargo-deny/source change. Like audio, the live WGC path can't be CI-verified — see the Windows
-    screen-share Part D checklist in CLAUDE.md. **Still deferred / NEXT:** per-window/monitor picker (v1 is
-    entire-primary-display only; `ShareSourceId::Window(_)` falls back to it); Windows HARDWARE encode (Media
+    screen-share Part D checklist in CLAUDE.md. **SHIPPED since (#86a):** any monitor or one window
+    (`CreateForMonitor` / `CreateForWindow`), picked in the share picker. **Still deferred / NEXT:** Windows HARDWARE encode (Media
     Foundation — items 80/84); a higher-quality / faster downscale (the v1 CPU nearest-neighbour resize is a
     follow-up perf item); the WGC border toggle if a target build lacks it; and the Linux backend (PipeWire
     portal — its own permission + device story, also not CI-verifiable).
@@ -731,19 +741,24 @@ ephemeral skippable `KIND_TYPING` beat. See CLAUDE.md for the invariants. Limits
     they share) + a self mic SPEAKING ring (`self_vad` over our captured PCM, separate from the remote
     VAD — feedback the mic is live); and watcher EXPAND/THEATER (`focused_share` app-state; CSS enlarges
     the focused tile + hides the rest) plus double-click OS FULLSCREEN (JS `requestFullscreen`). STILL
-    DEFERRED: **(a)** PER-WINDOW / per-app selection — `harmony-screen` already has the capture half
-    (`ShareSourceId::Window` + `SCContentFilter::with_window` + `list_sources()`), but a hand-rolled
-    picker MODAL was tried and reverted (closing the modal cancelled the spawned share task — a Dioxus
-    scope footgun; and a bespoke list is clunky vs. the OS UI). Use the SYSTEM `SCContentSharingPicker`
-    (macOS 14+, hover-a-window-and-click) instead, or, if keeping a custom modal, start the share from a
-    PERSISTENT scope (not the modal's) so closing it can't cancel the task. **(b)** desktop / system
+    DEFERRED: **(a) DONE — the share picker.** A Discord-style modal (`crates/app/src/share_picker.rs`)
+    lists Screens then Windows with thumbnails (macOS: ScreenCaptureKit list + SCScreenshotManager, 14+;
+    Windows: EnumDisplayMonitors / EnumWindows filtered to visible, uncloaked, unowned, titled windows
+    of other processes + GDI PrintWindow/BitBlt), on both capturing OSes. It starts the share with
+    `spawn_forever` (the scope footgun that sank the first attempt). A shared window that closes ends
+    the share by itself (`ScreenCapture::ended` → `EngineEvent::ScreenShareEnded`). The system
+    `SCContentSharingPicker` was not used: it is macOS-only and Windows needs the same picker anyway.
+    **(b)** desktop / system
     audio — ScreenCaptureKit can capture it (`with_captures_audio`), but ROUTING it into the call needs
     a real cross-cutting change (mix system audio into the outgoing Opus, or a second audio track that is
     SFrame-keyed + decoded + mixed on the far side); **(c)** a separate-OS-window POP-OUT of the share (a
     second `dioxus-desktop`/wry webview window — non-trivial; in-app expand + true fullscreen cover the
-    core need); **(d)** MULTI-DISPLAY selection (today "Entire Screen" = the primary display only);
-    **(e)** WINDOW-RESIZE mid-share (the capture/encoder resolution is fixed at share start; resizing the
-    shared window does not re-fit — restart the share).
+    core need); **(d) DONE** — MULTI-DISPLAY selection (each display is its own picker entry,
+    `ShareSourceId::Display`); **(e)** WINDOW-RESIZE mid-share: the picture now FOLLOWS a resize, scaled
+    into the encoder size fixed at share start (Windows recreates the frame pool at the new size;
+    ScreenCaptureKit scales a window filter itself), so a much larger or differently shaped window is
+    stretched to that size rather than re-fit. A true re-fit (re-initialising the encoder + MSE at the
+    new aspect) is deferred.
 
 ## Cross-version compatibility & in-app updates
 
@@ -1045,3 +1060,21 @@ ephemeral skippable `KIND_TYPING` beat. See CLAUDE.md for the invariants. Limits
      does not yet re-run recovery against the newer log it then sees. Also not built: a QR code for
      link codes, an OS deep link for `harmony://link/`, and transferring profile / custom-emoji caches
      over the link (they refill from peers).
+
+## Spaces and channels (see docs/core-architecture.md §8)
+
+116. **Channels are a first cut: no roles, no private channels, one call per space.** A space is
+     one MLS group and its channels are `Content::Channel` ops (protocol v14). Not built yet:
+     - **Roles.** Only a channel's creator may rename or delete it; nobody can moderate a channel
+       or another member's posts. The plan is roles in an MLS group-context extension, so the
+       membership-gating ones are fixed per epoch (core-architecture.md §8).
+     - **Private channels.** Every member of a space receives every channel's traffic. A private
+       channel would be a separate MLS group scoped to the space.
+     - **Per-channel voice.** The call is space-wide (call lines show in `#general`); a voice
+       channel would key the call by `(space, channel)` on the media plane.
+     - **Ordering and categories.** Channels list `#general` first, then by creation; there is no
+       reordering, no categories, and no un-delete.
+     - **Lazy windows.** The app still loads a space's whole history at once; with many channels
+       that history grows faster, so per-channel lazy windows (core-architecture.md §4) matter more.
+     - A post may name a channel that does not exist (yet); it is kept and replicated but hidden,
+       and it shows once a matching create arrives. A delete is final, so its posts stay hidden.

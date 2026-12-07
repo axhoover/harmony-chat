@@ -10,18 +10,18 @@ impl<S: EngineStore> Engine<S> {
     /// frame or a relay-control message.
     pub fn handle_inbound(
         &mut self,
-        channel: &ChannelId,
+        space: &SpaceId,
         sender_hint: &IdentityId,
         bytes: &[u8],
         now_ms: u64,
     ) -> Result<EngineStep, EngineError> {
-        self.batched(|engine| engine.handle_inbound_unbatched(channel, sender_hint, bytes, now_ms))
+        self.batched(|engine| engine.handle_inbound_unbatched(space, sender_hint, bytes, now_ms))
     }
 
     /// The body of [`Self::handle_inbound`], run inside its store write batch.
     pub(super) fn handle_inbound_unbatched(
         &mut self,
-        channel: &ChannelId,
+        space: &SpaceId,
         sender_hint: &IdentityId,
         bytes: &[u8],
         now_ms: u64,
@@ -33,26 +33,26 @@ impl<S: EngineStore> Engine<S> {
         let mut step = EngineStep::default();
         match decode_frame(bytes)? {
             InboundFrame::Live(mls) => {
-                self.process_live(channel, mls, FrameSource::Live, now_ms, &mut step)?;
+                self.process_live(space, mls, FrameSource::Live, now_ms, &mut step)?;
             }
             InboundFrame::Signal(frame) => {
-                self.process_signal(channel, &frame, now_ms, &mut step)?;
+                self.process_signal(space, &frame, now_ms, &mut step)?;
             }
             InboundFrame::Relay(msg) => match msg {
                 RelayMsg::CatchUpRequest { .. } => {
                     // Answer with the oldest window the requester is missing, sized
-                    // to ONE gossip message, broadcast back on the channel. Nothing
+                    // to ONE gossip message, broadcast back on the space. Nothing
                     // to send (opted out, or the requester is current) sends nothing.
                     let budget = self.config.catch_up_gossip_budget;
-                    if let Some(batch) = self.serve_catch_up(channel, &msg, budget)? {
-                        step.push(Outbound::broadcast(channel.clone(), batch));
+                    if let Some(batch) = self.serve_catch_up(space, &msg, budget)? {
+                        step.push(Outbound::broadcast(space.clone(), batch));
                     }
                 }
                 RelayMsg::CatchUpBatch { .. } => {
                     // Replay, then ask again if the responder has more (a request
                     // broadcast reaches it the same way its batch reached us).
-                    if self.replay_catch_up(channel, msg, now_ms, &mut step)? {
-                        self.push_catch_up_request(channel, &mut step)?;
+                    if self.replay_catch_up(space, msg, now_ms, &mut step)? {
+                        self.push_catch_up_request(space, &mut step)?;
                     }
                 }
             },
@@ -60,7 +60,7 @@ impl<S: EngineStore> Engine<S> {
         // Inbound processing may have flipped the syncing state (we crossed into
         // behind on a future-epoch frame, or an applied/replayed commit caught us up).
         // Flip-only: emits at most once, nothing if the net state is unchanged.
-        self.emit_sync_if_changed(channel, &mut step);
+        self.emit_sync_if_changed(space, &mut step);
         Ok(step)
     }
 
@@ -78,62 +78,61 @@ impl<S: EngineStore> Engine<S> {
         // settle window from now (we could not hear a competitor while down) and
         // re-broadcast, so peers still at the base epoch see it; a peer that already
         // applied it ignores the stale copy. Done once, on the first tick.
-        for (channel, entry) in self.channels.iter_mut() {
-            if let ChannelEntry::Active(a) = entry {
+        for (space, entry) in self.spaces.iter_mut() {
+            if let SpaceEntry::Active(a) = entry {
                 if let Some(p) = a.pending.as_mut().filter(|p| p.revived) {
                     p.revived = false;
                     p.issued_at_ms = now_ms;
                     step.push(Outbound::broadcast(
-                        channel.clone(),
+                        space.clone(),
                         frame_live(&p.commit_bytes),
                     ));
                 }
             }
         }
         let settle = self.config.settle_window_ms;
-        let ready: Vec<ChannelId> = self
-            .channels
+        let ready: Vec<SpaceId> = self
+            .spaces
             .iter()
-            .filter_map(|(channel, entry)| match entry {
-                ChannelEntry::Active(a) => a.pending.as_ref().and_then(|p| {
-                    (now_ms.saturating_sub(p.issued_at_ms) >= settle).then(|| channel.clone())
+            .filter_map(|(space, entry)| match entry {
+                SpaceEntry::Active(a) => a.pending.as_ref().and_then(|p| {
+                    (now_ms.saturating_sub(p.issued_at_ms) >= settle).then(|| space.clone())
                 }),
-                ChannelEntry::Joining(_) => None,
+                SpaceEntry::Joining(_) => None,
             })
             .collect();
-        for channel in ready {
-            self.finalize_pending(&channel, now_ms, &mut step)?;
+        for space in ready {
+            self.finalize_pending(&space, now_ms, &mut step)?;
         }
         // Resolve every PASSIVE same-epoch foreign-commit settle buffer whose window
         // has elapsed (HIGH-1): apply only the BLAKE3 min-hash AUTHENTIC winner so we
         // converge with the committers even if the loser was delivered first. Disjoint
         // from the finalize sweep above (that handles OUR own pending commit).
         let passive_window = self.config.passive_settle_window_ms;
-        let settle_ready: Vec<ChannelId> = self
-            .channels
+        let settle_ready: Vec<SpaceId> = self
+            .spaces
             .iter()
-            .filter_map(|(channel, entry)| match entry {
-                ChannelEntry::Active(a) => a.foreign_settle.as_ref().and_then(|s| {
-                    (now_ms.saturating_sub(s.opened_at_ms) >= passive_window)
-                        .then(|| channel.clone())
+            .filter_map(|(space, entry)| match entry {
+                SpaceEntry::Active(a) => a.foreign_settle.as_ref().and_then(|s| {
+                    (now_ms.saturating_sub(s.opened_at_ms) >= passive_window).then(|| space.clone())
                 }),
-                ChannelEntry::Joining(_) => None,
+                SpaceEntry::Joining(_) => None,
             })
             .collect();
-        for channel in settle_ready {
-            self.resolve_passive_settle(&channel, now_ms, &mut step)?;
+        for space in settle_ready {
+            self.resolve_passive_settle(&space, now_ms, &mut step)?;
         }
-        // Hand the relay the CURRENT roster of every active channel so commit
+        // Hand the relay the CURRENT roster of every active space so commit
         // retention can hold a commit until EVERY member (even one that joined but
         // never originated) has acked past it — only the TTL reaps a vanished
         // member. The roster crosses as plain IdentityIds; the relay never parses
         // MLS. App-frame retention stays best-effort and ignores the roster.
-        let rosters: HashMap<ChannelId, Vec<IdentityId>> = self
-            .channels
+        let rosters: HashMap<SpaceId, Vec<IdentityId>> = self
+            .spaces
             .iter()
-            .filter_map(|(channel, entry)| match entry {
-                ChannelEntry::Active(a) => Some((channel.clone(), a.group.members())),
-                ChannelEntry::Joining(_) => None,
+            .filter_map(|(space, entry)| match entry {
+                SpaceEntry::Active(a) => Some((space.clone(), a.group.members())),
+                SpaceEntry::Joining(_) => None,
             })
             .collect();
         self.relay.prune(now_ms, &rosters);
@@ -141,24 +140,24 @@ impl<S: EngineStore> Engine<S> {
         // Sweep stale presence: a member whose last beat aged past the freshness
         // window flips offline (a silent death with no goodbye). Collect first so we
         // do not hold a borrow of `self.presence` while pushing events.
-        let mut stale: Vec<(ChannelId, IdentityId)> = Vec::new();
-        for (channel, members) in &self.presence {
+        let mut stale: Vec<(SpaceId, IdentityId)> = Vec::new();
+        for (space, members) in &self.presence {
             for (identity, state) in members {
                 if state.online && now_ms.saturating_sub(state.last_seen_ms) > PRESENCE_STALE_MS {
-                    stale.push((channel.clone(), identity.clone()));
+                    stale.push((space.clone(), identity.clone()));
                 }
             }
         }
-        for (channel, identity) in stale {
+        for (space, identity) in stale {
             if let Some(state) = self
                 .presence
-                .get_mut(&channel)
+                .get_mut(&space)
                 .and_then(|m| m.get_mut(&identity))
             {
                 state.online = false;
             }
             step.events.push(EngineEvent::PresenceChanged {
-                channel,
+                space,
                 identity,
                 online: false,
             });
@@ -172,33 +171,33 @@ impl<S: EngineStore> Engine<S> {
         // author-stamped lifetime.
         if now_ms.saturating_sub(self.last_expiry_sweep_ms) >= EXPIRY_SWEEP_INTERVAL_MS {
             self.last_expiry_sweep_ms = now_ms;
-            for (channel, message) in self.store.delete_expired(now_ms)? {
+            for (space, message) in self.store.delete_expired(now_ms)? {
                 step.events
-                    .push(EngineEvent::MessageDeleted { channel, message });
+                    .push(EngineEvent::MessageDeleted { space, message });
             }
         }
 
-        // Drive each active channel's media-plane timers: release voice frames whose
+        // Drive each active space's media-plane timers: release voice frames whose
         // jitter playout instant has arrived (and declare due losses), and GC stale
         // partial frames. The resulting MediaFrame/MediaLoss events drain onto the
         // step; timeouts never produce outbound datagrams. `handle_timeout` is
         // infallible in practice — a surprise error degrades to a Warning, never a
         // failed tick.
-        for (channel, entry) in self.channels.iter_mut() {
-            if let ChannelEntry::Active(a) = entry {
+        for (space, entry) in self.spaces.iter_mut() {
+            if let SpaceEntry::Active(a) = entry {
                 if let Err(e) = a.call_keys.media.handle_timeout(now_ms) {
                     step.events.push(EngineEvent::Warning(format!(
-                        "media timeout failed for channel {channel:?}: {e}"
+                        "media timeout failed for channel {space:?}: {e}"
                     )));
                     continue;
                 }
-                drain_media(channel, &mut a.call_keys, &mut step);
+                drain_media(space, &mut a.call_keys, &mut step);
             }
         }
         // Identity v2: remove leaves of devices their account revoked (the
-        // designated member does it, one commit per channel at a time).
-        for channel in self.active_channels() {
-            self.remove_revoked_leaves(&channel, now_ms, &mut step)?;
+        // designated member does it, one commit per space at a time).
+        for space in self.active_spaces() {
+            self.remove_revoked_leaves(&space, now_ms, &mut step)?;
         }
         Ok(step)
     }
@@ -207,32 +206,32 @@ impl<S: EngineStore> Engine<S> {
 
     /// Process one decoded LIVE (MLS) frame: an application message or a handshake
     /// commit (possibly a conflicting one). Split into two phases so the crypto
-    /// borrow of `self.channels` is released before touching `self.store` /
+    /// borrow of `self.spaces` is released before touching `self.store` /
     /// `self.relay`.
     pub(super) fn process_live(
         &mut self,
-        channel: &ChannelId,
+        space: &SpaceId,
         mls: Vec<u8>,
         source: FrameSource,
         now_ms: u64,
         step: &mut EngineStep,
     ) -> Result<(), EngineError> {
         // Phase 1 — drive crypto (and, on a conflict, the resolver) under the
-        // channel borrow; reduce the outcome to an owned `LiveAction`. Also surface the
+        // space borrow; reduce the outcome to an owned `LiveAction`. Also surface the
         // frame's cleartext epoch (if readable) so phase 2 can advance `witnessed_epoch`.
         let (action, witnessed) = {
-            let active = match self.channels.get_mut(channel) {
-                Some(ChannelEntry::Active(a)) => a,
+            let active = match self.spaces.get_mut(space) {
+                Some(SpaceEntry::Active(a)) => a,
                 // Mid-join: we are subscribed to the gossip topic but not yet an MLS
                 // member, so live frames we cannot process are EXPECTED here. Drop
                 // them silently — surfacing a Warning per frame is just noise during
                 // the join window (the Welcome + catch-up bring us current).
-                Some(ChannelEntry::Joining(_)) => return Ok(()),
+                Some(SpaceEntry::Joining(_)) => return Ok(()),
                 // Not joining at all: more surprising, but still non-fatal. Surface
                 // it (the app logs Warning at debug).
                 None => {
                     step.events.push(EngineEvent::Warning(format!(
-                        "dropped a live frame for channel {channel:?} we have not joined"
+                        "dropped a live frame for channel {space:?} we have not joined"
                     )));
                     return Ok(());
                 }
@@ -242,16 +241,16 @@ impl<S: EngineStore> Engine<S> {
             // and trigger catch-up rather than dropping it as a generic undecryptable /
             // wrong-epoch frame. epoch == ours -> process normally; epoch < ours -> fall
             // through (genuinely stale; process_incoming classifies and ignores it). An
-            // unreadable header (not a channel protocol message) also falls through to be
+            // unreadable header (not a space protocol message) also falls through to be
             // classified there.
             let local_epoch = active.group.epoch();
             let meta = frame_meta(&mls).ok();
             // SECURITY (engine-1): the cleartext epoch is UNAUTHENTICATED — no signature,
             // MAC, or membership check. The group-id check below is only a CHEAP SANITY
-            // FILTER: it rejects a frame whose MLS group id is not this channel's (a
+            // FILTER: it rejects a frame whose MLS group id is not this space's (a
             // genuinely-misrouted or wrong-group frame) before `process_incoming` would
             // raise a wrong-group MLS error and abort a catch-up batch. It is NOT the
-            // anti-poison defense — the channel id is PUBLIC, so anyone (member or not)
+            // anti-poison defense — the space id is PUBLIC, so anyone (member or not)
             // can stamp the correct group id alongside a forged `epoch = u64::MAX`. The
             // REAL defense against a crafted high cleartext epoch is the bounded
             // look-ahead ([`EPOCH_BEHIND_LOOKAHEAD`], applied in the fold below and in
@@ -260,7 +259,7 @@ impl<S: EngineStore> Engine<S> {
             if let Some(meta) = meta.as_ref() {
                 if meta.group_id.as_slice() != active.group.group_id() {
                     step.events.push(EngineEvent::Warning(format!(
-                        "dropped a live frame on channel {channel:?} whose MLS group id \
+                        "dropped a live frame on channel {space:?} whose MLS group id \
                          does not match the channel (cleartext epoch {})",
                         meta.epoch
                     )));
@@ -273,7 +272,7 @@ impl<S: EngineStore> Engine<S> {
             let witnessed = meta.as_ref().map(|m| m.epoch);
             let action = match meta {
                 // The catch-up TRIGGER is deliberately UNBOUNDED (no look-ahead cap): a
-                // genuinely very-behind peer (a long absence in an active channel) can be
+                // genuinely very-behind peer (a long absence in an active space) can be
                 // many epochs back and MUST still be able to pull catch-up and recover.
                 // Trusting this for the DEFER/UI signal is what the bound guards (in the
                 // fold + `is_behind`); a crafted high epoch here only costs one
@@ -356,7 +355,7 @@ impl<S: EngineStore> Engine<S> {
                     // late-arrival boundary. Log and ignore; state is unchanged.
                     Err(CryptoError::CommitConflict) => {
                         step.events.push(EngineEvent::Warning(format!(
-                            "ignored a stale / wrong-epoch commit on channel {channel:?}"
+                            "ignored a stale / wrong-epoch commit on channel {space:?}"
                         )));
                         LiveAction::Nothing
                     }
@@ -371,7 +370,7 @@ impl<S: EngineStore> Engine<S> {
                     // we predate during catch-up): skip it, never fatal.
                     Err(CryptoError::DecryptFailed) => {
                         step.events.push(EngineEvent::Warning(format!(
-                            "skipped an undecryptable frame on channel {channel:?}"
+                            "skipped an undecryptable frame on channel {space:?}"
                         )));
                         LiveAction::Nothing
                     }
@@ -382,7 +381,7 @@ impl<S: EngineStore> Engine<S> {
                     // spoofed frame cannot `?`-abort an honest catch-up batch.
                     Err(CryptoError::LeafIdentityMismatch) => {
                         step.events.push(EngineEvent::Warning(format!(
-                            "dropped a commit on channel {channel:?}: leaf identity \
+                            "dropped a commit on channel {space:?}: leaf identity \
                              binding violation (possible impersonation)"
                         )));
                         LiveAction::Nothing
@@ -404,7 +403,7 @@ impl<S: EngineStore> Engine<S> {
                             LiveAction::OwnCommitConfirmed
                         } else {
                             step.events.push(EngineEvent::Warning(format!(
-                                "skipped our own commit replayed on channel {channel:?}: \
+                                "skipped our own commit replayed on channel {space:?}: \
                                  it is not the commit we hold staged"
                             )));
                             LiveAction::Nothing
@@ -416,7 +415,7 @@ impl<S: EngineStore> Engine<S> {
             (action, witnessed)
         };
 
-        // Phase 2 — apply effects (store / relay / clock / events) with no channel
+        // Phase 2 — apply effects (store / relay / clock / events) with no space
         // borrow held. Advance the WITNESSED epoch high-water (max-fold) from any
         // readable frame — the input to `is_behind`, so a future-epoch frame marks us
         // behind and an applied commit that catches us up clears it derivationally.
@@ -429,11 +428,11 @@ impl<S: EngineStore> Engine<S> {
         // pin it forever). A genuinely larger gap still recovers via the unbounded
         // catch-up trigger above; it just does not DEFER (the send is logged regardless).
         if let Some(witnessed) = witnessed {
-            if let Some(current) = self.epoch(channel) {
+            if let Some(current) = self.epoch(space) {
                 if witnessed > current
                     && witnessed <= current.saturating_add(EPOCH_BEHIND_LOOKAHEAD)
                 {
-                    let mark = self.witnessed_epoch.entry(channel.clone()).or_insert(0);
+                    let mark = self.witnessed_epoch.entry(space.clone()).or_insert(0);
                     *mark = (*mark).max(witnessed);
                 }
             }
@@ -441,18 +440,18 @@ impl<S: EngineStore> Engine<S> {
         // Any successful processing means we are no longer behind for THIS frame, so
         // clear the behind RATE-LIMIT mark; a later, higher gap re-arms it.
         if !matches!(action, LiveAction::Behind { .. } | LiveAction::Nothing) {
-            self.behind.remove(channel);
+            self.behind.remove(space);
         }
         match action {
             LiveAction::Nothing => {}
             LiveAction::Behind { target_epoch } => {
                 // Surface the gap (the host/runner reacts by pulling catch-up over
-                // the reliable direct channel). Idempotent / rate-limited: re-flag
-                // only on a NEW (higher) gap or once the per-channel cooldown elapses,
+                // the reliable direct space). Idempotent / rate-limited: re-flag
+                // only on a NEW (higher) gap or once the per-space cooldown elapses,
                 // so a burst of future-epoch frames does not spam catch-up.
-                if self.should_flag_behind(channel, target_epoch, now_ms) {
+                if self.should_flag_behind(space, target_epoch, now_ms) {
                     step.events.push(EngineEvent::BehindDetected {
-                        channel: channel.clone(),
+                        space: space.clone(),
                         target_epoch,
                     });
                 }
@@ -467,7 +466,7 @@ impl<S: EngineStore> Engine<S> {
                 // re-ratchet across the whole gap (which can exceed MLS's
                 // out-of-order window after a long absence). Done before decode so a
                 // malformed/forged payload still records the advance we already made.
-                self.persist_group(channel)?;
+                self.persist_group(space)?;
                 // Identity v2: MLS proved the frame came from this leaf, and the
                 // leaf's credential was valid when it was seated. The account may
                 // since have revoked that device (or retired it by a recovery
@@ -479,7 +478,7 @@ impl<S: EngineStore> Engine<S> {
                     let is_account = is_account_frame(&plaintext);
                     if !is_account {
                         step.events.push(EngineEvent::Dropped {
-                            channel: channel.clone(),
+                            space: space.clone(),
                             reason: format!("frame from a revoked device of {sender:?}"),
                         });
                         return Ok(());
@@ -490,11 +489,11 @@ impl<S: EngineStore> Engine<S> {
                 // The receive ratchet already advanced and was persisted above. A
                 // malformed body for a known kind, or a bad version byte, bubbles.
                 // A chat message is rebuilt with its author = the MLS sender, its
-                // channel = this group and its id computed from the received bytes,
-                // so author binding, channel binding and content addressing hold by
+                // space = this group and its id computed from the received bytes,
+                // so author binding, space binding and content addressing hold by
                 // construction.
                 let origin = FrameOrigin {
-                    channel,
+                    space,
                     sender: &sender,
                 };
                 let payload = match decode_payload(&plaintext, origin)? {
@@ -518,13 +517,13 @@ impl<S: EngineStore> Engine<S> {
                         // A post (or an edit of one) whose author already deleted it
                         // arrived after the delete (catch-up reorders): never log or
                         // surface it, so erasure holds in either arrival order.
-                        if self.already_deleted(channel, &message)? {
+                        if self.already_deleted(space, &message)? {
                             self.clock.observe(message.time.logical);
                             return Ok(());
                         }
                         self.store.append(message.clone())?;
                         self.relay
-                            .observe(channel, &sender, now_ms, FrameKind::App, mls);
+                            .observe(space, &sender, now_ms, FrameKind::App, mls);
                         self.clock.observe(message.time.logical);
                         // A FRESH message is itself a liveness signal: mark its
                         // sender online (so a chatty member never needs an explicit
@@ -541,34 +540,34 @@ impl<S: EngineStore> Engine<S> {
                         let erase = match &message.content {
                             Content::Delete { target } => self
                                 .store
-                                .get(channel, target)?
+                                .get(space, target)?
                                 .filter(|t| t.author == sender && t.content.is_chat_line()),
                             _ => None,
                         };
                         let left = matches!(message.content, Content::Leave);
                         step.events.push(EngineEvent::MessageReceived(message));
                         if left {
-                            self.on_leave_op(channel, &sender, now_ms, step)?;
+                            self.on_leave_op(space, &sender, now_ms, step)?;
                         }
                         if let Some(target) = erase {
-                            self.erase_deleted(channel, &target, step)?;
+                            self.erase_deleted(space, &target, step)?;
                         }
                         if recent {
-                            self.apply_presence(channel, &sender, true, stamp, now_ms, step);
+                            self.apply_presence(space, &sender, true, stamp, now_ms, step);
                         }
                     }
                     AppPayload::Profile(record) => {
-                        self.handle_profile_record(channel, record, &sender, step)?;
+                        self.handle_profile_record(space, record, &sender, step)?;
                     }
                     AppPayload::Account(announce) => {
-                        self.handle_account_announce(channel, &announce.record, step)?;
+                        self.handle_account_announce(space, &announce.record, step)?;
                     }
                 }
             }
             LiveAction::Applied { committer } => {
                 // `mls` IS the applied commit's wire bytes. Shared with the passive
                 // settle resolve (see [`Self::apply_foreign_commit_effects`]).
-                self.apply_foreign_commit_effects(channel, committer, mls, now_ms, step)?;
+                self.apply_foreign_commit_effects(space, committer, mls, now_ms, step)?;
             }
             LiveAction::Won {
                 commit_bytes,
@@ -579,16 +578,16 @@ impl<S: EngineStore> Engine<S> {
                 // Our own commit won; buffer OUR commit bytes (not the loser's
                 // incoming frame) as the epoch-advancing frame.
                 self.relay
-                    .observe(channel, &self.me, now_ms, FrameKind::Commit, commit_bytes);
-                self.persist_group(channel)?;
+                    .observe(space, &self.me, now_ms, FrameKind::Commit, commit_bytes);
+                self.persist_group(space)?;
                 // Epoch advanced (our commit won): re-key the call plane.
-                self.epoch_advanced(channel, step)?;
+                self.epoch_advanced(space, step)?;
                 step.events.push(EngineEvent::CommitFinalized {
-                    channel: channel.clone(),
+                    space: space.clone(),
                 });
                 if let Some(bytes) = welcome {
                     step.push(KeyExchange::Welcome {
-                        channel: channel.clone(),
+                        space: space.clone(),
                         bytes,
                         route: welcome_route,
                         invitee,
@@ -596,34 +595,34 @@ impl<S: EngineStore> Engine<S> {
                 }
                 // Our add finalized: re-announce so the new member learns us
                 // (deduped — only fires when the roster actually grew).
-                self.maybe_announce(channel, now_ms, step)?;
+                self.maybe_announce(space, now_ms, step)?;
                 // The epoch advanced: flush any sends held back while pending.
-                self.flush_pending_sends(channel, now_ms, step)?;
+                self.flush_pending_sends(space, now_ms, step)?;
             }
             LiveAction::OwnCommitConfirmed => {
                 // The network applied the commit we staged before a restart (a peer
                 // buffered it and replayed it to us): it is canonical, so finalize it
                 // now rather than waiting out the settle window.
-                self.finalize_pending(channel, now_ms, step)?;
+                self.finalize_pending(space, now_ms, step)?;
             }
             LiveAction::Lost { committer, intent } => {
                 // `mls` IS the winning foreign commit (crypto returns the inbound
                 // frame verbatim as foreign_commit); buffer it to serve onward.
                 self.relay
-                    .observe(channel, &committer, now_ms, FrameKind::Commit, mls);
-                self.persist_group(channel)?;
+                    .observe(space, &committer, now_ms, FrameKind::Commit, mls);
+                self.persist_group(space)?;
                 // Epoch advanced (to the winner, though our commit lost): re-key the
                 // call plane so we hold the new epoch's base_key + KIDs too.
-                self.epoch_advanced(channel, step)?;
+                self.epoch_advanced(space, step)?;
                 step.events.push(EngineEvent::CommitRejected {
-                    channel: channel.clone(),
+                    space: space.clone(),
                     intent,
                 });
                 // Our commit lost, but the epoch still advanced (to the winner): flush
                 // any sends held back while it was pending, at the new epoch. The
                 // engine does not auto-re-originate the rolled-back INTENT, but our
                 // queued chat sends are not the intent and must not be stranded.
-                self.flush_pending_sends(channel, now_ms, step)?;
+                self.flush_pending_sends(space, now_ms, step)?;
             }
         }
         Ok(())
@@ -645,7 +644,7 @@ pub(super) enum FrameSource {
 }
 
 /// Phase-1 outcome of [`Engine::process_live`]: an owned summary computed under
-/// the channel borrow, applied (store/relay/events) in phase 2 with no borrow.
+/// the space borrow, applied (store/relay/events) in phase 2 with no borrow.
 pub(super) enum LiveAction {
     Nothing,
     /// The frame's cleartext epoch is ahead of ours: we missed a commit.

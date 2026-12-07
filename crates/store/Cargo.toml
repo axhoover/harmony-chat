@@ -20,7 +20,7 @@ thiserror.workspace = true
 
 # harmony-crypto (+ the openmls signer crates) are DEV-only, for the restart
 # round-trip integration test. The `store` crate itself never depends on openmls;
-# it persists opaque blobs.
+# it persists opaque bytes.
 [dev-dependencies]
 harmony-crypto.workspace = true
 harmony-account.workspace = true

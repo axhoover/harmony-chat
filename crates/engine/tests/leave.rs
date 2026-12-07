@@ -1,4 +1,4 @@
-//! Leaving a channel so the other members know (DEFERRED.md #35): the logged
+//! Leaving a space so the other members know (DEFERRED.md #35): the logged
 //! `Leave`, removal of the account's leaves by ONE designated member, the
 //! account-wide leave across devices, durability of the owed removal, and rejoin.
 //!
@@ -7,7 +7,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use harmony_core_types::{ChannelId, Content, IdentityId};
+use harmony_core_types::{Content, IdentityId, SpaceId};
 use harmony_engine::{Engine, EngineConfig, EngineEvent, EngineStep, KeyExchange, RelayInstance};
 use harmony_identity::{Keystore, PendingDevice};
 use harmony_store::MemoryStore;
@@ -31,8 +31,8 @@ fn config() -> EngineConfig {
     }
 }
 
-fn channel() -> ChannelId {
-    ChannelId("general".to_string())
+fn space() -> SpaceId {
+    SpaceId("general".to_string())
 }
 
 struct Dev {
@@ -54,7 +54,7 @@ fn new_account(name: &str) -> Dev {
 }
 
 /// Link a new device to `primary`'s account: certify its key (announced on
-/// every channel `primary` is in; returned) and hand it the record + root.
+/// every space `primary` is in; returned) and hand it the record + root.
 fn link(primary: &mut Dev, now: u64) -> (Dev, EngineStep) {
     let pending = PendingDevice::generate();
     let step = primary
@@ -89,7 +89,7 @@ fn deliver(step: &EngineStep, to: &mut Dev, from: &IdentityId, now: u64) -> Engi
     for out in step.outbound() {
         let produced = to
             .engine
-            .handle_inbound(&out.channel, from, &out.frame, now)
+            .handle_inbound(&out.space, from, &out.frame, now)
             .unwrap();
         acc.append(produced);
     }
@@ -119,7 +119,7 @@ fn welcome(step: &EngineStep) -> Vec<u8> {
 /// `committer` adds the device behind `kp`; the commit reaches `others`, the
 /// Welcome reaches `joiner`. Every party ends at the same epoch.
 fn add_device(committer: &mut Dev, others: &mut [&mut Dev], joiner: &mut Dev, now: u64) {
-    let ch = channel();
+    let ch = space();
     let kp = key_package(&joiner.engine.publish_key_package(&ch).unwrap());
     let commit = committer.engine.add_member(&ch, &kp, now).unwrap();
     let from = committer.id.clone();
@@ -134,13 +134,13 @@ fn add_device(committer: &mut Dev, others: &mut [&mut Dev], joiner: &mut Dev, no
         .unwrap();
 }
 
-/// Alice (laptop) founds the channel and adds Bob, then links her phone and
+/// Alice (laptop) founds the space and adds Bob, then links her phone and
 /// adds it. Returns (laptop, phone, bob), all at the same epoch.
 fn alice_two_devices_and_bob() -> (Dev, Dev, Dev) {
-    let ch = channel();
+    let ch = space();
     let mut laptop = new_account("alice");
     let mut bob = new_account("bob");
-    laptop.engine.create_channel(&ch).unwrap();
+    laptop.engine.create_space(&ch).unwrap();
     add_device(&mut laptop, &mut [], &mut bob, 1_000);
 
     let (mut phone, announce) = link(&mut laptop, 10_000);
@@ -156,14 +156,14 @@ fn alice_two_devices_and_bob() -> (Dev, Dev, Dev) {
     (laptop, phone, bob)
 }
 
-/// Alice founds the channel and adds Bob, then Carol. Returns all three at the
+/// Alice founds the space and adds Bob, then Carol. Returns all three at the
 /// same epoch.
 fn alice_bob_carol() -> (Dev, Dev, Dev) {
-    let ch = channel();
+    let ch = space();
     let mut alice = new_account("alice");
     let mut bob = new_account("bob");
     let mut carol = new_account("carol");
-    alice.engine.create_channel(&ch).unwrap();
+    alice.engine.create_space(&ch).unwrap();
     add_device(&mut alice, &mut [], &mut bob, 1_000);
     add_device(&mut alice, &mut [&mut bob], &mut carol, 10_000);
     (alice, bob, carol)
@@ -185,7 +185,7 @@ fn logged_leave_from(step: &EngineStep) -> Option<IdentityId> {
 
 #[test]
 fn a_leave_is_logged_and_the_designated_member_removes_the_leaver() {
-    let ch = channel();
+    let ch = space();
     let (mut alice, mut bob, mut carol) = alice_bob_carol();
     let carol_key = carol.engine.device_key();
 
@@ -196,7 +196,7 @@ fn a_leave_is_logged_and_the_designated_member_removes_the_leaver() {
         leave.events.is_empty(),
         "no local echo into a log about to go"
     );
-    carol.engine.leave_channel(&ch).unwrap();
+    carol.engine.leave_space(&ch).unwrap();
     assert!(carol.engine.epoch(&ch).is_none());
 
     // Bob logs it (a feed line) and marks Carol's leaf, but is NOT the remover.
@@ -230,19 +230,19 @@ fn a_leave_is_logged_and_the_designated_member_removes_the_leaver() {
 
 #[test]
 fn leaving_on_one_device_leaves_the_whole_account() {
-    let ch = channel();
+    let ch = space();
     let (mut laptop, mut phone, mut bob) = alice_two_devices_and_bob();
     let (laptop_key, phone_key) = (laptop.engine.device_key(), phone.engine.device_key());
 
     let leave = phone.engine.announce_leave(&ch, 40_000).unwrap();
-    phone.engine.leave_channel(&ch).unwrap();
+    phone.engine.leave_space(&ch).unwrap();
 
     // The laptop is told to leave too (the host then leaves without a new notice).
     let at_laptop = deliver(&leave, &mut laptop, &phone.id, 40_000);
     assert!(at_laptop
         .events
         .iter()
-        .any(|e| matches!(e, EngineEvent::AccountLeftChannel(c) if c == &ch)));
+        .any(|e| matches!(e, EngineEvent::AccountLeftSpace(c) if c == &ch)));
     assert!(
         !laptop.engine.has_pending_commit(&ch),
         "a leaver never commits"
@@ -254,7 +254,7 @@ fn leaving_on_one_device_leaves_the_whole_account() {
     assert!(bob.engine.is_departing(&ch, &phone_key));
     assert!(bob.engine.has_pending_commit(&ch));
     assert_eq!(at_bob.outbound().len(), 1);
-    laptop.engine.leave_channel(&ch).unwrap();
+    laptop.engine.leave_space(&ch).unwrap();
     bob.engine.tick(45_000).unwrap();
     assert_eq!(bob.engine.members(&ch), vec![bob.id.clone()]);
     assert!(!bob.engine.is_departing(&ch, &laptop_key));
@@ -263,7 +263,7 @@ fn leaving_on_one_device_leaves_the_whole_account() {
 
 #[test]
 fn an_owed_removal_survives_a_restart() {
-    let ch = channel();
+    let ch = space();
     let (_alice, mut bob, mut carol) = alice_bob_carol();
     let carol_key = carol.engine.device_key();
     let leave = carol.engine.announce_leave(&ch, 30_000).unwrap();
@@ -280,11 +280,11 @@ fn an_owed_removal_survives_a_restart() {
 
 #[test]
 fn a_departed_device_can_rejoin_once_its_old_leaf_is_removed() {
-    let ch = channel();
+    let ch = space();
     let (mut alice, mut bob, mut carol) = alice_bob_carol();
     let carol_key = carol.engine.device_key();
     let leave = carol.engine.announce_leave(&ch, 30_000).unwrap();
-    carol.engine.leave_channel(&ch).unwrap();
+    carol.engine.leave_space(&ch).unwrap();
     deliver(&leave, &mut bob, &carol.id, 30_000);
 
     // Before the removal lands, Carol's device is still seated but departing:

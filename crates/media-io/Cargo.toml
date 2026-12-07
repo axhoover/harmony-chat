@@ -22,6 +22,14 @@ publish.workspace = true
 # encoder exists, and the pure-RustCrypto rule is about CRYPTO only, not codecs.
 # libopus is BSD-3-Clause (already allow-listed in deny.toml).
 opus = "=0.3.1"
+# Voice processing (DEFERRED.md #69): echo cancellation (AEC3), noise suppression, AGC2 and
+# a high-pass filter. A PURE-RUST port of the WebRTC audio-processing module, so no C++
+# build (unlike the `webrtc-audio-processing` bindings) and it composes with the pure-Rust
+# toolchain on all three CI targets. BSD-3-Clause (already allow-listed). Pinned EXACT: the
+# 0.x API is young. Only the `AudioProcessing` builder, `Config`, and the 10 ms i16
+# `process_render_i16` / `process_capture_i16` calls are used, all inside `dsp.rs`; no
+# sonora type crosses this crate's public surface.
+sonora = "=0.3.0"
 thiserror.workspace = true
 
 [features]

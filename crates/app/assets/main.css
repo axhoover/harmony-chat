@@ -510,7 +510,7 @@ select:focus {
   transition: background 0.12s ease, color 0.12s ease;
 }
 
-/* The channel name truncates with an ellipsis so a long name can never widen the
+/* A space or channel name truncates with an ellipsis so a long name can never widen the
    rail or push other controls around (the full name shows on hover via `title`). */
 .rail-name {
   flex: 1;
@@ -2479,6 +2479,87 @@ select:focus {
   flex-shrink: 0;
 }
 
+/* ===================== Channels of the selected space ===================== */
+
+/* The selected space's channels, indented under its rail row. */
+.rail-channels {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding: 2px 0 8px 14px;
+}
+
+.rail-channels-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px 6px 2px 10px;
+  color: var(--text-muted);
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+
+.rail-channel-add {
+  font-size: 15px;
+  line-height: 1;
+  width: 20px;
+  height: 20px;
+  border-radius: 5px;
+  color: var(--text-muted);
+}
+
+.rail-channel-add:hover {
+  background: var(--accent-soft);
+  color: var(--text);
+}
+
+.rail-channel {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px 5px 10px;
+  border-radius: 6px;
+  color: var(--text-muted);
+  font-size: 14px;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.rail-channel:hover {
+  background: var(--surface-2);
+  color: var(--text);
+}
+
+.rail-channel.selected {
+  background: var(--accent-soft);
+  color: var(--text);
+}
+
+.rail-channel.unread .rail-name {
+  color: var(--text);
+  font-weight: 600;
+}
+
+/* Rename / delete, for the channel's creator only; shown on hover. */
+.rail-channel-tool {
+  display: none;
+  font-size: 12px;
+  line-height: 1;
+  padding: 2px 4px;
+  border-radius: 4px;
+  color: var(--text-muted);
+}
+
+.rail-channel:hover .rail-channel-tool {
+  display: inline-block;
+}
+
+.rail-channel-tool:hover {
+  background: var(--surface);
+  color: var(--text);
+}
+
 /* ===================== Feed system line ===================== */
 
 /* A centered, grey status line in the feed (e.g. "alice started a call"). */
@@ -2875,4 +2956,97 @@ select:focus {
 @keyframes typing-bounce {
   0%, 60%, 100% { transform: translateY(0); opacity: 0.4; }
   30% { transform: translateY(-3px); opacity: 1; }
+}
+
+/* ===================== Screen-share picker (#86a) =====================
+   A wide modal of thumbnail cards: screens first, then windows. Reuses `.modal-scrim` /
+   `.modal`. */
+.modal.share-picker {
+  width: min(760px, 92vw);
+  max-height: 86vh;
+}
+
+.share-picker-body {
+  overflow-y: auto;
+  min-height: 120px;
+  padding-right: 4px;
+}
+
+.share-picker-section {
+  margin: 8px 0 8px;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.share-picker-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.share-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  border: 2px solid transparent;
+  border-radius: 10px;
+  background: var(--surface-2);
+  text-align: left;
+  color: var(--text);
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.share-card:hover {
+  border-color: var(--border);
+}
+
+.share-card.selected {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.share-card-thumb {
+  aspect-ratio: 16 / 9;
+  border-radius: 6px;
+  background: var(--bg);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+}
+
+.share-card-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+
+.share-card-placeholder {
+  font-size: 32px;
+  opacity: 0.5;
+}
+
+.share-card-title {
+  font-size: 13px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.share-card-app {
+  font-size: 12px;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.share-picker-error {
+  min-height: 0;
 }

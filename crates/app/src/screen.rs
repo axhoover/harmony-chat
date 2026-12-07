@@ -4,7 +4,7 @@
 //! fragmented-MP4 segment — a self-contained `ftyp+moov+moof+mdat` on a KEYFRAME (the
 //! periodic IDR carries the init) or a `moof+mdat` media FRAGMENT on a P-frame (milestone
 //! screen-deltas, M2). Getting those (potentially ~MB) bytes to the webview cheaply — NOT
-//! base64-per-frame through the eval channel — uses a custom protocol: the event pump drops
+//! base64-per-frame through the eval space — uses a custom protocol: the event pump drops
 //! each segment into a small id-keyed [`ScreenStore`] and fires a TINY eval
 //! (`window.harmonyScreen.push(senderHex, id)`); the JS manager then `fetch`es the bytes
 //! over the `harmony-screen` asset protocol and `appendBuffer`s them to that sender's
@@ -21,12 +21,10 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use dioxus::desktop::{wry, AssetRequest, RequestAsyncResponder};
-use harmony_runner::{ScreenBackend, ScreenCapture};
-#[cfg(any(target_os = "macos", target_os = "windows"))]
-use harmony_screen::ShareSourceId;
+use harmony_runner::{ScreenBackend, ScreenCapture, ShareSourceId};
 
 // The capture's height cap + frame rate are now a user-chosen [`harmony_runner::ScreenQuality`]
-// (settings → runner → `capture(max_height, fps)`), not a fixed constant. The default lives in
+// (settings → runner → `capture(source, max_height, fps)`), not a fixed constant. The default lives in
 // `settings` (`DEFAULT_SCREEN_HEIGHT` / `DEFAULT_SCREEN_FPS`).
 
 /// Whether this build can SEND a screen share. Capture is implemented on macOS
@@ -267,63 +265,37 @@ pub(crate) const SCREEN_MANAGER_JS: &str = r#"
 })();
 "#;
 
-/// The app's [`ScreenBackend`]: hands the runner a real capture of the ENTIRE primary screen
-/// (macOS ScreenCaptureKit / Windows WGC), downscaled to the chosen
-/// [`harmony_runner::ScreenQuality`] height + frame rate (passed to `capture`). (Per-window
-/// selection is deferred — see DEFERRED.md #81.) On a platform without a capture backend
-/// (e.g. Linux) it yields a never-producing source — but the app only INJECTS this backend
-/// (and shows the Share control) where [`SCREEN_SHARE_SUPPORTED`], so that arm is unreachable
-/// in practice (Linux capture deferred).
+/// The app's [`ScreenBackend`]: hands the runner a real capture of the source the user
+/// picked (a display or one window; macOS ScreenCaptureKit / Windows WGC), downscaled to the
+/// chosen [`harmony_runner::ScreenQuality`] height + frame rate. The app only injects this
+/// backend (and shows the Share control) where [`SCREEN_SHARE_SUPPORTED`]; elsewhere it
+/// refuses.
 pub(crate) struct AppScreenBackend;
 
 impl ScreenBackend for AppScreenBackend {
-    fn capture(&self, max_height: u32, fps: u32) -> Box<dyn ScreenCapture + Send> {
+    fn capture(
+        &self,
+        source: ShareSourceId,
+        max_height: u32,
+        fps: u32,
+    ) -> Result<Box<dyn ScreenCapture + Send>, String> {
         #[cfg(target_os = "macos")]
         {
-            match harmony_screen::MacScreenCapture::new(
-                ShareSourceId::EntireScreen,
-                max_height,
-                fps,
-            ) {
-                Ok(capture) => Box::new(capture),
-                Err(e) => {
-                    tracing::error!(error = %e, "screen capture unavailable; sharing nothing");
-                    Box::new(NullScreenCapture)
-                }
-            }
+            harmony_screen::MacScreenCapture::new(source, max_height, fps)
+                .map(|c| Box::new(c) as Box<dyn ScreenCapture + Send>)
+                .map_err(|e| e.to_string())
         }
         #[cfg(target_os = "windows")]
         {
-            match harmony_screen::WinScreenCapture::new(
-                ShareSourceId::EntireScreen,
-                max_height,
-                fps,
-            ) {
-                Ok(capture) => Box::new(capture),
-                Err(e) => {
-                    tracing::error!(error = %e, "screen capture unavailable; sharing nothing");
-                    Box::new(NullScreenCapture)
-                }
-            }
+            harmony_screen::WinScreenCapture::new(source, max_height, fps)
+                .map(|c| Box::new(c) as Box<dyn ScreenCapture + Send>)
+                .map_err(|e| e.to_string())
         }
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         {
-            let _ = (max_height, fps); // no capture backend on this OS; params unused
-            Box::new(NullScreenCapture)
+            let _ = (source, max_height, fps);
+            Err("screen sharing is not supported on this system".to_string())
         }
-    }
-}
-
-/// A capture that never yields a frame — the macOS-capture-unavailable fallback, so a
-/// share attempt degrades to "no frames" rather than failing the call.
-struct NullScreenCapture;
-
-impl ScreenCapture for NullScreenCapture {
-    fn next_frame(&mut self) -> Option<harmony_screen::RawFrame> {
-        None
-    }
-    fn dimensions(&self) -> (u32, u32) {
-        (1280, 720)
     }
 }
 

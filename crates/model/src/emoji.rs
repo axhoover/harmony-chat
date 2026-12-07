@@ -1,4 +1,4 @@
-//! A channel's shared custom-emoji set (DEFERRED.md #90), folded from its
+//! A space's shared custom-emoji set (DEFERRED.md #90), folded from its
 //! [`Content::Emoji`] ops.
 //!
 //! Walking the valid ops in [`OrderKey`](crate::OrderKey) order:
@@ -13,19 +13,19 @@ use harmony_core_types::{Content, EmojiChange, FileRef, IdentityId, Message, Rea
 
 use crate::ordered_valid;
 
-/// One emoji in a channel's set: its `:name:`, its image, and the member whose `Add`
+/// One emoji in a space's set: its `:name:`, its image, and the member whose `Add`
 /// holds the name (the only member whose `Remove` frees it).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ChannelEmoji {
+pub struct SpaceEmoji {
     pub name: String,
     pub image: FileRef,
     pub owner: IdentityId,
 }
 
-/// A channel's custom-emoji set, keyed and sorted by name.
-pub type EmojiSet = BTreeMap<String, ChannelEmoji>;
+/// A space's custom-emoji set, keyed and sorted by name.
+pub type EmojiSet = BTreeMap<String, SpaceEmoji>;
 
-/// Fold `ops` (one channel's ops, in ANY order) into its custom-emoji set. Changes
+/// Fold `ops` (one space's ops, in ANY order) into its custom-emoji set. Changes
 /// that fail validation are ignored, so a malformed or oversize emoji from a
 /// misbehaving peer never enters the set.
 pub fn fold_custom_emoji(ops: &[Message]) -> EmojiSet {
@@ -49,7 +49,7 @@ pub(crate) fn fold_emoji_changes<'a>(
         match change.op {
             ReactionOp::Add => {
                 set.entry(change.name.clone())
-                    .or_insert_with(|| ChannelEmoji {
+                    .or_insert_with(|| SpaceEmoji {
                         name: change.name.clone(),
                         image: change.image.clone(),
                         owner: author.clone(),
@@ -71,11 +71,7 @@ pub(crate) fn fold_emoji_changes<'a>(
 /// The set's emoji matching a search `query` (case-insensitive), at most `cap`:
 /// name-prefix matches first, then other substring matches, each group in name order.
 /// An empty query lists the first `cap` by name.
-pub fn filter_custom_emoji<'a>(
-    set: &'a EmojiSet,
-    query: &str,
-    cap: usize,
-) -> Vec<&'a ChannelEmoji> {
+pub fn filter_custom_emoji<'a>(set: &'a EmojiSet, query: &str, cap: usize) -> Vec<&'a SpaceEmoji> {
     let q = query.to_lowercase();
     let prefix = set.values().filter(|e| e.name.starts_with(&q));
     let inner = set
@@ -87,7 +83,7 @@ pub fn filter_custom_emoji<'a>(
 /// The set's emoji whose `:name:` appears literally in `text`, in name order. A cheap
 /// pre-filter so a feed line carries only the emoji it might render; the markdown pass
 /// decides the exact tokens (and skips code).
-pub fn emoji_named_in(set: &EmojiSet, text: &str) -> Vec<ChannelEmoji> {
+pub fn emoji_named_in(set: &EmojiSet, text: &str) -> Vec<SpaceEmoji> {
     if !text.contains(':') {
         return Vec::new();
     }

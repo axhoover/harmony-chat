@@ -4,10 +4,10 @@
 use super::*;
 
 impl<S: EngineStore> Engine<S> {
-    /// Whether we are BEHIND on `channel`: the highest epoch we have witnessed on an
+    /// Whether we are BEHIND on `space`: the highest epoch we have witnessed on an
     /// inbound frame exceeds our current group epoch (a peer committed and we have not
     /// caught up). DERIVED from [`Self::witnessed_epoch`] vs the live group epoch, so it
-    /// self-clears the moment an applied commit closes the gap. `false` for a channel we
+    /// self-clears the moment an applied commit closes the gap. `false` for a space we
     /// are not an active member of, or one we have never seen a future-epoch frame on.
     ///
     /// SECURITY (engine-1): the witnessed value comes from UNAUTHENTICATED cleartext
@@ -18,8 +18,8 @@ impl<S: EngineStore> Engine<S> {
     /// `process_live` already refuses to store an out-of-window value, so this upper
     /// bound is belt-and-suspenders; kept so a forged value can never wedge us even if a
     /// future fold path changes.)
-    pub(super) fn is_behind(&self, channel: &ChannelId) -> bool {
-        match (self.witnessed_epoch.get(channel), self.epoch(channel)) {
+    pub(super) fn is_behind(&self, space: &SpaceId) -> bool {
+        match (self.witnessed_epoch.get(space), self.epoch(space)) {
             (Some(&witnessed), Some(current)) => {
                 witnessed > current && witnessed <= current.saturating_add(EPOCH_BEHIND_LOOKAHEAD)
             }
@@ -27,60 +27,58 @@ impl<S: EngineStore> Engine<S> {
         }
     }
 
-    /// Whether a PASSIVE same-epoch foreign-commit settle buffer is OPEN for `channel`
+    /// Whether a PASSIVE same-epoch foreign-commit settle buffer is OPEN for `space`
     /// (HIGH-1, L1/Nit-2): a foreign commit for our CURRENT epoch is buffered and not yet
     /// resolved. While open we are mid-resolution at epoch E and the committers may have
     /// already advanced to E+1, so a send issued now would be encrypted at E and DROPPED
-    /// by them — it must DEFER (like a pending commit / being behind), and the channel
+    /// by them — it must DEFER (like a pending commit / being behind), and the space
     /// counts as syncing. A STALE buffer (from an epoch we already advanced past, awaiting
     /// the next tick's discard) does NOT count: its epoch ≠ our current epoch. Always
     /// clears within ≤ one passive window (the resolve/discard `take`s it), so this can
     /// never defer a send permanently.
-    pub(super) fn settling_foreign(&self, channel: &ChannelId) -> bool {
+    pub(super) fn settling_foreign(&self, space: &SpaceId) -> bool {
         matches!(
-            self.channels.get(channel),
-            Some(ChannelEntry::Active(a))
+            self.spaces.get(space),
+            Some(SpaceEntry::Active(a))
                 if matches!(&a.foreign_settle, Some(s) if s.epoch == a.group.epoch())
         )
     }
 
-    /// Whether `channel`'s epoch is IN FLUX: our own commit is pending, we are behind, OR
+    /// Whether `space`'s epoch is IN FLUX: our own commit is pending, we are behind, OR
     /// a passive same-epoch foreign-commit settle buffer is open (HIGH-1). A send issued
     /// while syncing is DEFERRED ([`Self::dispatch_send`]) and the composer shows a
     /// non-blocking indicator (the flip-only [`EngineEvent::SyncStateChanged`]).
-    pub fn is_syncing(&self, channel: &ChannelId) -> bool {
-        self.has_pending_commit(channel)
-            || self.is_behind(channel)
-            || self.settling_foreign(channel)
+    pub fn is_syncing(&self, space: &SpaceId) -> bool {
+        self.has_pending_commit(space) || self.is_behind(space) || self.settling_foreign(space)
     }
 
-    /// Emit [`EngineEvent::SyncStateChanged`] for `channel` ONLY when [`Self::is_syncing`]
+    /// Emit [`EngineEvent::SyncStateChanged`] for `space` ONLY when [`Self::is_syncing`]
     /// has FLIPPED since the last value we emitted (tracked in [`Self::sync_emitted`]).
     /// Flip-only, like `SpeakingChanged`: never per frame, never twice for the same
     /// state, nothing in steady state. Called wherever the syncing inputs change (a
     /// commit enters/leaves pending, an epoch advances, or we cross into/out of behind).
-    pub(super) fn emit_sync_if_changed(&mut self, channel: &ChannelId, step: &mut EngineStep) {
-        let syncing = self.is_syncing(channel);
-        let prev = self.sync_emitted.get(channel).copied().unwrap_or(false);
+    pub(super) fn emit_sync_if_changed(&mut self, space: &SpaceId, step: &mut EngineStep) {
+        let syncing = self.is_syncing(space);
+        let prev = self.sync_emitted.get(space).copied().unwrap_or(false);
         if syncing != prev {
-            self.sync_emitted.insert(channel.clone(), syncing);
+            self.sync_emitted.insert(space.clone(), syncing);
             step.events.push(EngineEvent::SyncStateChanged {
-                channel: channel.clone(),
+                space: space.clone(),
                 syncing,
             });
         }
     }
 
-    /// Ask the channel for everything we have not applied (e.g. on reconnect).
+    /// Ask the space for everything we have not applied (e.g. on reconnect).
     /// Emits a single relay-control [`Outbound`] carrying our per-responder
     /// cursors; the runner broadcasts it or sends it point-to-point.
-    pub fn request_catch_up(&self, channel: &ChannelId) -> Result<EngineStep, EngineError> {
+    pub fn request_catch_up(&self, space: &SpaceId) -> Result<EngineStep, EngineError> {
         let mut step = EngineStep::default();
-        self.push_catch_up_request(channel, &mut step)?;
+        self.push_catch_up_request(space, &mut step)?;
         Ok(step)
     }
 
-    /// Encrypt `message` at the channel's CURRENT epoch and emit the live
+    /// Encrypt `message` at the space's CURRENT epoch and emit the live
     /// [`Outbound`] (tagged with its id so the runner reports the send outcome) —
     /// UNLESS a local commit is in flight, in which case the message is QUEUED to be
     /// flushed (re-encrypted) once that commit finalizes/resolves and the epoch
@@ -95,7 +93,7 @@ impl<S: EngineStore> Engine<S> {
     /// NOT touch the store or emit a local echo; the caller already did.
     pub(super) fn dispatch_send(
         &mut self,
-        channel: &ChannelId,
+        space: &SpaceId,
         message: Message,
         now_ms: u64,
         step: &mut EngineStep,
@@ -111,13 +109,13 @@ impl<S: EngineStore> Engine<S> {
         // frame encrypted at E would be dropped by them; the resolve's
         // `flush_pending_sends` re-encrypts the queue at the converged epoch.
         let defer = matches!(
-            self.channels.get(channel),
-            Some(ChannelEntry::Active(a)) if a.pending.is_some()
-        ) || self.is_behind(channel)
-            || self.settling_foreign(channel);
+            self.spaces.get(space),
+            Some(SpaceEntry::Active(a)) if a.pending.is_some()
+        ) || self.is_behind(space)
+            || self.settling_foreign(space);
         if defer {
             self.pending_sends
-                .entry(channel.clone())
+                .entry(space.clone())
                 .or_default()
                 .push(message);
             return Ok(());
@@ -126,63 +124,63 @@ impl<S: EngineStore> Engine<S> {
         let origin = message.id.clone();
         let plaintext = encode_payload(&AppPayload::Chat(message))?;
         let mls = {
-            let active = match self.channels.get_mut(channel) {
-                Some(ChannelEntry::Active(a)) => a,
-                _ => return Err(EngineError::NotJoined(channel.clone())),
+            let active = match self.spaces.get_mut(space) {
+                Some(SpaceEntry::Active(a)) => a,
+                _ => return Err(EngineError::NotJoined(space.clone())),
             };
             active.group.encrypt_app(&self.signer, &plaintext)?
         };
         // Buffer so we can serve this frame to catch-up peers.
         self.relay
-            .observe(channel, &self.me, now_ms, FrameKind::App, mls.clone());
+            .observe(space, &self.me, now_ms, FrameKind::App, mls.clone());
         // `encrypt_app` advanced our MLS sender ratchet. Persist it NOW: only
         // commits persisted before, so a restart would rewind the ratchet and the
         // next send would reuse an already-consumed generation (SecretReuseError on
         // every receiver). See `persist_group`.
-        self.persist_group(channel)?;
+        self.persist_group(space)?;
         step.push(Outbound {
-            channel: channel.clone(),
+            space: space.clone(),
             frame: frame_live(&mls),
             origin: Some(origin),
         });
         Ok(())
     }
 
-    /// Flush every message queued for `channel` while a commit was pending,
-    /// re-encrypting each at the channel's NOW-CURRENT (post-merge) epoch. Called
+    /// Flush every message queued for `space` while a commit was pending,
+    /// re-encrypting each at the space's NOW-CURRENT (post-merge) epoch. Called
     /// from every epoch-advancing path (commit finalize / conflict win/loss / a
     /// foreign commit applied). A no-op if nothing was queued. The messages are
     /// already in the log (local-echoed at send time); this only puts them on the
     /// wire, now at an epoch peers can decrypt.
     pub(super) fn flush_pending_sends(
         &mut self,
-        channel: &ChannelId,
+        space: &SpaceId,
         now_ms: u64,
         step: &mut EngineStep,
     ) -> Result<(), EngineError> {
-        if let Some(queued) = self.pending_sends.remove(channel) {
+        if let Some(queued) = self.pending_sends.remove(space) {
             for message in queued {
                 // `pending` is now None (the commit just merged), so this takes the
                 // live-send path and encrypts at the new epoch.
-                self.dispatch_send(channel, message, now_ms, step)?;
+                self.dispatch_send(space, message, now_ms, step)?;
             }
         }
         Ok(())
     }
 
-    /// Whether to (re)flag a behind-detected gap for `channel`, rate-limiting so a
+    /// Whether to (re)flag a behind-detected gap for `space`, rate-limiting so a
     /// burst of future-epoch frames does not spam catch-up. Returns `true` (and
     /// records the decision) when the gap is NEW/larger than one we already flagged,
     /// or when [`BEHIND_REQUEST_COOLDOWN_MS`] has elapsed since the last flag for
-    /// this channel; `false` otherwise. The mark is cleared on forward progress
+    /// this space; `false` otherwise. The mark is cleared on forward progress
     /// (see [`Self::process_live`]), so a fresh strand re-flags immediately.
     pub(super) fn should_flag_behind(
         &mut self,
-        channel: &ChannelId,
+        space: &SpaceId,
         target_epoch: u64,
         now_ms: u64,
     ) -> bool {
-        match self.behind.get_mut(channel) {
+        match self.behind.get_mut(space) {
             Some(mark) => {
                 let escalated = target_epoch > mark.target_epoch;
                 let cooled =
@@ -197,7 +195,7 @@ impl<S: EngineStore> Engine<S> {
             }
             None => {
                 self.behind.insert(
-                    channel.clone(),
+                    space.clone(),
                     BehindMark {
                         target_epoch,
                         last_request_ms: now_ms,
@@ -208,24 +206,24 @@ impl<S: EngineStore> Engine<S> {
         }
     }
 
-    /// Answer a catch-up request that arrived over the DIRECT channel (the runner's
+    /// Answer a catch-up request that arrived over the DIRECT space (the runner's
     /// point-to-point carrier). `frame` is the relay-framed request; returns the
     /// relay-framed batch to send BACK to the requester, sized to
     /// [`EngineConfig::catch_up_direct_budget`], or `None` when there is nothing to
     /// send (relaying disabled, or the requester is current).
     pub fn answer_catch_up(
         &self,
-        channel: &ChannelId,
+        space: &SpaceId,
         frame: &[u8],
     ) -> Result<Option<Vec<u8>>, EngineError> {
         let msg = match decode_frame(frame)? {
             InboundFrame::Relay(msg @ RelayMsg::CatchUpRequest { .. }) => msg,
             _ => return Err(EngineError::UnexpectedFrame("catch-up request")),
         };
-        self.serve_catch_up(channel, &msg, self.config.catch_up_direct_budget)
+        self.serve_catch_up(space, &msg, self.config.catch_up_direct_budget)
     }
 
-    /// Apply a catch-up batch that arrived over the DIRECT channel. Replays its
+    /// Apply a catch-up batch that arrived over the DIRECT space. Replays its
     /// frames in order exactly like [`Self::handle_inbound`] would, and returns a
     /// follow-up request for the same peer when it has more (see
     /// [`CatchUpApplied::follow_up`]).
@@ -237,19 +235,19 @@ impl<S: EngineStore> Engine<S> {
     /// anyone force replay work.
     pub fn apply_catch_up(
         &mut self,
-        channel: &ChannelId,
+        space: &SpaceId,
         frame: &[u8],
         now_ms: u64,
     ) -> Result<CatchUpApplied, EngineError> {
         // A batch replays many frames (each a log append + ratchet snapshot) and
         // persists the cursor: coalesce them all into ONE durable sync, exactly as
         // `handle_inbound` does for a gossip-carried batch.
-        self.batched(|engine| engine.apply_catch_up_unbatched(channel, frame, now_ms))
+        self.batched(|engine| engine.apply_catch_up_unbatched(space, frame, now_ms))
     }
 
     pub(super) fn apply_catch_up_unbatched(
         &mut self,
-        channel: &ChannelId,
+        space: &SpaceId,
         frame: &[u8],
         now_ms: u64,
     ) -> Result<CatchUpApplied, EngineError> {
@@ -258,34 +256,29 @@ impl<S: EngineStore> Engine<S> {
             _ => return Err(EngineError::UnexpectedFrame("catch-up batch")),
         };
         let mut step = EngineStep::default();
-        let more = self.replay_catch_up(channel, msg, now_ms, &mut step)?;
+        let more = self.replay_catch_up(space, msg, now_ms, &mut step)?;
         let follow_up = if more {
-            Some(frame_relay(&self.relay.make_catch_up_request(channel))?)
+            Some(frame_relay(&self.relay.make_catch_up_request(space))?)
         } else {
             None
         };
         // Replayed commits may have caught us up (flip-only, as in handle_inbound).
-        self.emit_sync_if_changed(channel, &mut step);
+        self.emit_sync_if_changed(space, &mut step);
         Ok(CatchUpApplied { step, follow_up })
     }
 
-    /// Refuse a relay message that names a different channel than the one it
-    /// arrived on: serving it would leak one channel's buffer onto another's
-    /// carrier, and applying it would move one channel's cursor while replaying
-    /// its frames against another channel's group.
-    pub(super) fn check_relay_channel(
-        carrier: &ChannelId,
-        msg: &RelayMsg,
-    ) -> Result<(), EngineError> {
+    /// Refuse a relay message that names a different space than the one it
+    /// arrived on: serving it would leak one space's buffer onto another's
+    /// carrier, and applying it would move one space's cursor while replaying
+    /// its frames against another space's group.
+    pub(super) fn check_relay_space(carrier: &SpaceId, msg: &RelayMsg) -> Result<(), EngineError> {
         let named = match msg {
-            RelayMsg::CatchUpRequest { channel, .. } | RelayMsg::CatchUpBatch { channel, .. } => {
-                channel
-            }
+            RelayMsg::CatchUpRequest { space, .. } | RelayMsg::CatchUpBatch { space, .. } => space,
         };
         if named == carrier {
             Ok(())
         } else {
-            Err(EngineError::CatchUpChannelMismatch {
+            Err(EngineError::CatchUpSpaceMismatch {
                 carrier: carrier.clone(),
                 named: named.clone(),
             })
@@ -295,11 +288,11 @@ impl<S: EngineStore> Engine<S> {
     /// Serve `req` from our buffer under `budget` bytes, returning the framed batch.
     pub(super) fn serve_catch_up(
         &self,
-        channel: &ChannelId,
+        space: &SpaceId,
         req: &RelayMsg,
         budget: usize,
     ) -> Result<Option<Vec<u8>>, EngineError> {
-        Self::check_relay_channel(channel, req)?;
+        Self::check_relay_space(space, req)?;
         match self.relay.handle_request(req, budget)? {
             Some(batch) => Ok(Some(frame_relay(&batch)?)),
             None => Ok(None),
@@ -312,29 +305,29 @@ impl<S: EngineStore> Engine<S> {
     /// ask the responder for more.
     pub(super) fn replay_catch_up(
         &mut self,
-        channel: &ChannelId,
+        space: &SpaceId,
         batch: RelayMsg,
         now_ms: u64,
         step: &mut EngineStep,
     ) -> Result<bool, EngineError> {
-        Self::check_relay_channel(channel, &batch)?;
+        Self::check_relay_space(space, &batch)?;
         let applied = self.relay.apply_batch(batch)?;
         for mls in applied.frames {
-            self.process_live(channel, mls, FrameSource::CatchUp, now_ms, step)?;
+            self.process_live(space, mls, FrameSource::CatchUp, now_ms, step)?;
         }
         if applied.cursors_changed {
-            self.relay.persist_cursors(channel, &mut self.store)?;
+            self.relay.persist_cursors(space, &mut self.store)?;
         }
         Ok(applied.ask_more)
     }
 
     pub(super) fn push_catch_up_request(
         &self,
-        channel: &ChannelId,
+        space: &SpaceId,
         step: &mut EngineStep,
     ) -> Result<(), EngineError> {
-        let req = self.relay.make_catch_up_request(channel);
-        step.push(Outbound::broadcast(channel.clone(), frame_relay(&req)?));
+        let req = self.relay.make_catch_up_request(space);
+        step.push(Outbound::broadcast(space.clone(), frame_relay(&req)?));
         Ok(())
     }
 }

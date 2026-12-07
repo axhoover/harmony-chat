@@ -23,7 +23,7 @@ use markdown::{Align, Block, CustomEmojiTarget, Inline, MentionTarget};
 /// message; an empty vec (the common case — a plain post) skips the
 /// mention pass entirely. Resolving at render time means a rename desyncs the
 /// highlight but never the notification (the captured ids live on the wire).
-/// `emoji` are the channel custom emoji (#90) this text names and that can render
+/// `emoji` are the space custom emoji (#90) this text names and that can render
 /// now; empty skips that pass.
 #[component]
 pub fn Markdown(
@@ -192,7 +192,7 @@ fn render_inline(inline: &Inline) -> Element {
     match inline {
         Inline::Text(s) => rsx! { "{s}" },
         Inline::Emoji(s) => rsx! { span { class: "md-emoji", "{s}" } },
-        // A channel custom emoji (#90): the image, with `:name:` as its alt + tooltip.
+        // A space custom emoji (#90): the image, with `:name:` as its alt + tooltip.
         Inline::CustomEmoji { name, src } => rsx! {
             img { class: "md-custom-emoji", src: "{src}", alt: ":{name}:", title: ":{name}:" }
         },

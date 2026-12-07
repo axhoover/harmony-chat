@@ -1,4 +1,4 @@
-//! "X left the channel" lines, folded from a channel's [`Content::Leave`] ops
+//! "X left the space" lines, folded from a space's [`Content::Leave`] ops
 //! (DEFERRED.md #35).
 //!
 //! Every valid `Leave` is one feed line naming its author. The fold is a plain map
@@ -10,14 +10,14 @@ use harmony_core_types::{Content, IdentityId, Message, MessageId};
 
 use crate::is_valid;
 
-/// The leave lines of one channel: each `Leave` op's id and who left.
+/// The leave lines of one space: each `Leave` op's id and who left.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Departures {
     /// Who left, by the id of their `Leave` op.
     pub lines: HashMap<MessageId, IdentityId>,
 }
 
-/// Fold `ops` (one channel's ops, in ANY order) into its [`Departures`].
+/// Fold `ops` (one space's ops, in ANY order) into its [`Departures`].
 pub fn fold_departures(ops: &[Message]) -> Departures {
     Departures {
         lines: ops

@@ -12,10 +12,10 @@
 //! is provable without spinning up iroh or a window.
 
 use harmony_core_types::{
-    AppPayload, AvatarMime, AvatarRef, CallEvent, ChannelId, Content, EmojiChange, EmojiRef,
-    FileRef, IdentityId, MemberState, Message, MessageId, Post, PresenceState, ProfileRecord,
-    Reaction, ReactionOp, Signal, MAX_AVATAR_BYTES, MAX_MESSAGE_CONTENT_BYTES,
-    STATUS_CUSTOM_MAX_SCALARS,
+    AppPayload, AvatarMime, AvatarRef, CallEvent, ChannelChange, ChannelId, Content, EmojiChange,
+    EmojiRef, FileRef, IdentityId, MemberState, Message, MessageId, Post, PresenceState,
+    ProfileRecord, Reaction, ReactionOp, Signal, SpaceId, MAX_AVATAR_BYTES,
+    MAX_MESSAGE_CONTENT_BYTES, STATUS_CUSTOM_MAX_SCALARS,
 };
 use harmony_engine::{
     CommitIntent, Effect, Engine, EngineConfig, EngineError, EngineEvent, EngineStep, FileEffect,
@@ -69,8 +69,8 @@ fn node(name: &str) -> Node {
     Node { engine, id }
 }
 
-fn channel() -> ChannelId {
-    ChannelId("general".to_string())
+fn space() -> SpaceId {
+    SpaceId("general".to_string())
 }
 
 // === Harness ===
@@ -82,7 +82,7 @@ fn deliver_all(step: &EngineStep, to: &mut Node, from: &IdentityId, now_ms: u64)
     for out in step.outbound() {
         let produced = to
             .engine
-            .handle_inbound(&out.channel, from, &out.frame, now_ms)
+            .handle_inbound(&out.space, from, &out.frame, now_ms)
             .expect("handle_inbound");
         absorb(&mut acc, produced);
     }
@@ -186,8 +186,8 @@ fn any_profile_update(step: &EngineStep) -> bool {
 
 /// A founds `ch`, B publishes a key package, A adds B and ticks to finalize, B
 /// joins from the released welcome. Leaves A and B active at epoch 1, lock-step.
-fn found_and_add(a: &mut Node, b: &mut Node, ch: &ChannelId, now: u64) {
-    a.engine.create_channel(ch).expect("create");
+fn found_and_add(a: &mut Node, b: &mut Node, ch: &SpaceId, now: u64) {
+    a.engine.create_space(ch).expect("create");
     let published = b.engine.publish_key_package(ch).expect("publish kp");
     let kp = first_key_package(&published);
     a.engine.add_member(ch, &kp, now).expect("add b");
@@ -203,7 +203,7 @@ fn found_and_add(a: &mut Node, b: &mut Node, ch: &ChannelId, now: u64) {
 
 #[test]
 fn two_party_happy_path() {
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000);
@@ -237,7 +237,7 @@ fn two_party_happy_path() {
 /// and lands in the durable log — so every peer can fold who is in a call.
 #[test]
 fn call_event_propagates_like_chat() {
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000);
@@ -274,13 +274,79 @@ fn call_event_propagates_like_chat() {
     assert!(matches!(history[0].content, Content::Call(CallEvent::Join)));
 }
 
+/// Spaces: a channel is made by a logged `Channel` op (no commit), and a post into
+/// it carries its channel to the peer. The peer's model lists the channel and the
+/// post sits in it; an invalid channel op is refused before anything is sent.
+#[test]
+fn channel_ops_and_channel_posts_travel_without_a_commit() {
+    let ch = space();
+    let mut a = node("alice");
+    let mut b = node("bob");
+    found_and_add(&mut a, &mut b, &ch, 1_000);
+    let epoch_before = a.engine.history(&ch).expect("history").len();
+
+    let create = a
+        .engine
+        .send_op(
+            &ch,
+            Content::Channel(ChannelChange::Create {
+                name: "design".to_string(),
+            }),
+            None,
+            5_000,
+        )
+        .expect("create channel");
+    assert!(
+        create.key_exchange().is_empty(),
+        "creating a channel is not a membership change"
+    );
+    deliver_all(&create, &mut b, &a.id, 5_000);
+    let made = a.engine.history(&ch).expect("history")[epoch_before]
+        .id
+        .clone();
+    let design = ChannelId::created_by(&made);
+
+    let post = a
+        .engine
+        .send_op(
+            &ch,
+            Content::Post(Post::text("in design").in_channel(design)),
+            None,
+            6_000,
+        )
+        .expect("post in channel");
+    deliver_all(&post, &mut b, &a.id, 6_000);
+
+    let history = b.engine.history(&ch).expect("history");
+    let model = harmony_model::SpaceModel::build(&history);
+    let listed: Vec<_> = model.channels.iter().map(|c| c.name.clone()).collect();
+    assert_eq!(listed, vec!["general", "design"]);
+    let got = history
+        .iter()
+        .find_map(|m| m.content.post().filter(|p| p.text == "in design"))
+        .expect("post delivered");
+    assert_eq!(got.channel, design);
+
+    assert!(matches!(
+        a.engine.send_op(
+            &ch,
+            Content::Channel(ChannelChange::Delete {
+                target: ChannelId::GENERAL,
+            }),
+            None,
+            7_000,
+        ),
+        Err(EngineError::InvalidContent(_))
+    ));
+}
+
 /// An @-mention message ([`Content::Mention`]) rides the SAME rail as chat: it
 /// carries its EXACT captured id list to the peer with the authenticated author,
 /// and a frame whose self-declared author != MLS sender is dropped (the §sender
 /// binding is content-agnostic — a mention is just another chat payload).
 #[test]
 fn mention_propagates_and_claimed_author_is_ignored() {
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000);
@@ -317,7 +383,7 @@ fn mention_propagates_and_claimed_author_is_ignored() {
     // carries no author, so the receiver attributes it to the MLS sender (A).
     let forged = Message {
         id: MessageId([0u8; 32]),
-        channel: ch.clone(),
+        space: ch.clone(),
         author: b.id.clone(),
         time: harmony_core_types::SendTime {
             logical: 99,
@@ -346,7 +412,7 @@ fn mention_propagates_and_claimed_author_is_ignored() {
 /// same sender still decodes and lands.
 #[test]
 fn unknown_app_kind_is_skipped_then_recovers() {
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000);
@@ -413,7 +479,7 @@ fn unknown_app_kind_is_skipped_then_recovers() {
 /// original ciphertext) so a peer catching up later still receives it.
 #[test]
 fn framed_unknown_content_becomes_placeholder_and_forwards() {
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
     let mut carol = node("carol");
@@ -437,10 +503,10 @@ fn framed_unknown_content_becomes_placeholder_and_forwards() {
     assert_eq!(carol.engine.epoch(&ch), Some(2));
 
     // A (acting as a FUTURE build) mints a message with an unknown content kind (77).
-    // Only the header's channel, time and lifetime travel.
+    // Only the header's space, time and lifetime travel.
     let header = Message {
         id: MessageId([0x5a; 32]),
-        channel: ch.clone(),
+        space: ch.clone(),
         author: a.id.clone(),
         time: harmony_core_types::SendTime {
             logical: 7,
@@ -519,7 +585,7 @@ fn framed_unknown_content_becomes_placeholder_and_forwards() {
 /// someone else has no effect, because the wire carries no author.
 #[test]
 fn unknown_content_is_attributed_to_the_mls_sender() {
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000);
@@ -527,7 +593,7 @@ fn unknown_content_is_attributed_to_the_mls_sender() {
     // A mints a frame whose (local) header claims B as the author.
     let header = Message {
         id: MessageId([0x11; 32]),
-        channel: ch.clone(),
+        space: ch.clone(),
         author: b.id.clone(), // forged
         time: harmony_core_types::SendTime {
             logical: 3,
@@ -551,7 +617,7 @@ fn unknown_content_is_attributed_to_the_mls_sender() {
 /// so a reply cannot impersonate either.
 #[test]
 fn reply_propagates_and_claimed_author_is_ignored() {
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000);
@@ -608,7 +674,7 @@ fn reply_propagates_and_claimed_author_is_ignored() {
     // Claimed author: A crafts a Reply claiming to be authored by B; it lands as A's.
     let forged = Message {
         id: MessageId([0u8; 32]),
-        channel: ch.clone(),
+        space: ch.clone(),
         author: b.id.clone(),
         time: harmony_core_types::SendTime {
             logical: 99,
@@ -659,7 +725,7 @@ fn version_warnings(step: &EngineStep) -> usize {
 /// frame can only be decrypted once.
 #[test]
 fn newer_peer_version_warns_flip_only() {
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000);
@@ -698,8 +764,8 @@ fn newer_peer_version_warns_flip_only() {
     assert!(
         got.events.iter().any(|e| matches!(
             e,
-            EngineEvent::PeerVersionAhead { channel, identity, peer_protocol }
-                if channel == &ch && identity == &a.id && *peer_protocol == PROTOCOL_VERSION + 1
+            EngineEvent::PeerVersionAhead { space, identity, peer_protocol }
+                if space == &ch && identity == &a.id && *peer_protocol == PROTOCOL_VERSION + 1
         )),
         "the warning names the ahead peer and its advertised version"
     );
@@ -729,7 +795,7 @@ fn newer_peer_version_warns_flip_only() {
 /// window (here `+1`) still warns. Each beat is a FRESH MLS app frame.
 #[test]
 fn absurd_peer_version_does_not_warn() {
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000);
@@ -807,7 +873,7 @@ fn screen_share_changes(step: &EngineStep) -> Vec<(IdentityId, bool)> {
 /// Neither side logs it (ephemeral, like presence/status).
 #[test]
 fn screen_share_start_and_stop_reach_the_viewer() {
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000);
@@ -853,7 +919,7 @@ fn screen_share_start_and_stop_reach_the_viewer() {
 /// heartbeat that still says "sharing".
 #[test]
 fn screen_share_beats_are_reorder_guarded() {
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000);
@@ -894,14 +960,14 @@ fn screen_share_beats_are_reorder_guarded() {
     assert_eq!(screen_share_changes(&got), vec![(a.id.clone(), true)]);
 }
 
-/// #85a: off-channel `send_screen_share` is a quiet no-op (empty step), like
+/// #85a: off-space `send_screen_share` is a quiet no-op (empty step), like
 /// `send_member_state`, so the runner can call it without a membership pre-check.
 #[test]
-fn screen_share_on_an_unknown_channel_is_a_no_op() {
+fn screen_share_on_an_unknown_space_is_a_no_op() {
     let mut a = node("alice");
     let step = a
         .engine
-        .send_screen_share(&ChannelId("nowhere".to_string()), false, 1_000)
+        .send_screen_share(&SpaceId("nowhere".to_string()), false, 1_000)
         .expect("no error");
     assert!(step.outbound().is_empty() && step.events.is_empty());
 }
@@ -917,7 +983,7 @@ fn status_changes(step: &EngineStep) -> usize {
 /// more. Each beat is a FRESH MLS app frame (a distinct ratchet generation).
 #[test]
 fn inbound_status_change_is_flip_only() {
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000);
@@ -939,8 +1005,8 @@ fn inbound_status_change_is_flip_only() {
     assert!(
         got.events.iter().any(|e| matches!(
             e,
-            EngineEvent::StatusChanged { channel, identity, state, custom }
-                if channel == &ch && identity == &a.id
+            EngineEvent::StatusChanged { space, identity, state, custom }
+                if space == &ch && identity == &a.id
                     && *state == PresenceState::Away && custom == "brb"
         )),
         "the event names the member, state, and custom message"
@@ -997,9 +1063,9 @@ fn inbound_status_change_is_flip_only() {
 /// with [`EngineError::Status`] and changes nothing.
 #[test]
 fn set_status_rejects_over_cap_custom() {
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
-    a.engine.create_channel(&ch).expect("create");
+    a.engine.create_space(&ch).expect("create");
     let too_long = "x".repeat(STATUS_CUSTOM_MAX_SCALARS + 1);
     assert!(
         matches!(
@@ -1021,7 +1087,7 @@ fn set_status_rejects_over_cap_custom() {
 /// never receives a stale status advertisement.
 #[test]
 fn status_beat_is_not_logged_or_relayed() {
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
     let mut carol = node("carol");
@@ -1071,7 +1137,7 @@ fn status_beat_is_not_logged_or_relayed() {
 /// peer catching up later never receives a stale version advertisement.
 #[test]
 fn version_beat_is_not_logged_or_relayed() {
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
     let mut carol = node("carol");
@@ -1141,7 +1207,7 @@ fn version_beat_is_not_logged_or_relayed() {
 /// the engine).
 #[test]
 fn reaction_propagates_and_claimed_author_is_ignored() {
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000);
@@ -1186,7 +1252,7 @@ fn reaction_propagates_and_claimed_author_is_ignored() {
     // A's, so a peer cannot forge someone else's reaction.
     let forged = Message {
         id: MessageId([0u8; 32]),
-        channel: ch.clone(),
+        space: ch.clone(),
         author: b.id.clone(),
         time: harmony_core_types::SendTime {
             logical: 99,
@@ -1216,7 +1282,7 @@ fn reaction_propagates_and_claimed_author_is_ignored() {
 
 #[test]
 fn concurrent_commits_converge_and_still_message() {
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000);
@@ -1267,7 +1333,7 @@ fn concurrent_commits_converge_and_still_message() {
 
 #[test]
 fn pending_commit_finalizes_only_after_the_settle_window() {
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000);
@@ -1293,7 +1359,7 @@ fn pending_commit_finalizes_only_after_the_settle_window() {
 
 #[test]
 fn loser_re_originates_its_membership_intent() {
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000);
@@ -1360,7 +1426,7 @@ fn loser_re_originates_its_membership_intent() {
 
 #[test]
 fn catch_up_replays_commit_then_app_frame_in_order() {
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
     let mut carol = node("carol");
@@ -1430,7 +1496,7 @@ fn catch_up_replays_commit_then_app_frame_in_order() {
 
 #[test]
 fn restart_revives_group_state_and_keeps_decrypting() {
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000);
@@ -1458,7 +1524,7 @@ fn restart_revives_group_state_and_keeps_decrypting() {
         id: b_id,
     };
 
-    // The log survived, and the channel revived at the right epoch.
+    // The log survived, and the space revived at the right epoch.
     assert_eq!(b.engine.history(&ch).expect("history").len(), 1);
     assert_eq!(b.engine.epoch(&ch), Some(1));
 
@@ -1484,7 +1550,7 @@ fn restart_revives_group_state_and_keeps_decrypting() {
 /// "can no longer send" symptom. This is the deterministic guard for that.
 #[test]
 fn restart_after_send_does_not_rewind_the_sender_ratchet() {
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000);
@@ -1526,9 +1592,9 @@ fn restart_after_send_does_not_rewind_the_sender_ratchet() {
 /// from the log and announces it — the durable half of discarding a failed send.
 #[test]
 fn send_tags_origin_and_delete_message_removes_it() {
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
-    a.engine.create_channel(&ch).expect("create");
+    a.engine.create_space(&ch).expect("create");
 
     let step = a
         .engine
@@ -1545,7 +1611,7 @@ fn send_tags_origin_and_delete_message_removes_it() {
     assert!(
         matches!(
             deleted.events.as_slice(),
-            [EngineEvent::MessageDeleted { channel, message }] if channel == &ch && message == &id
+            [EngineEvent::MessageDeleted { space, message }] if space == &ch && message == &id
         ),
         "delete announces exactly the removed message"
     );
@@ -1570,7 +1636,7 @@ fn send_tags_origin_and_delete_message_removes_it() {
 
 #[test]
 fn membership_and_authorship_are_bound_to_the_keystore_identity() {
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000);
@@ -1619,13 +1685,13 @@ fn membership_and_authorship_are_bound_to_the_keystore_identity() {
 /// already in the group).
 #[test]
 fn inviter_detects_existing_member_and_re_add_errors() {
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
 
     // Found + add B by hand so we can KEEP B's published key package and replay it
     // after B is a member (the duplicate a reconnecting peer would re-deliver).
-    a.engine.create_channel(&ch).expect("create");
+    a.engine.create_space(&ch).expect("create");
     let kp_b = first_key_package(&b.engine.publish_key_package(&ch).expect("publish kp"));
     a.engine.add_member(&ch, &kp_b, 1_000).expect("add b");
     let finalized = a.engine.tick(6_000).expect("tick");
@@ -1647,7 +1713,7 @@ fn inviter_detects_existing_member_and_re_add_errors() {
     );
 
     // B's key package names B's device; the runner's guard is
-    // `has_device(channel, key_package_device(kp).device_key)`, which fires here.
+    // `has_device(space, key_package_device(kp).device_key)`, which fires here.
     let invitee = a.engine.key_package_device(&kp_b).expect("read device");
     assert_eq!(invitee.identity, b.id, "the key package names B's account");
     assert_eq!(invitee.device_key, b.engine.device_key());
@@ -1672,28 +1738,28 @@ fn inviter_detects_existing_member_and_re_add_errors() {
 
 // === Additive accessors used by the runner/UI (milestone: app) ===
 
-/// `active_channels` lists exactly the channels we hold an active membership for
+/// `active_spaces` lists exactly the spaces we hold an active membership for
 /// (the set `Engine::new` revives on restart), and `set_ttl_ms` plumbs through to
 /// the relay without disturbing membership. Pure, no network.
 #[test]
-fn active_channels_lists_members_and_set_ttl_is_accepted() {
+fn active_spaces_lists_members_and_set_ttl_is_accepted() {
     let mut a = node("alice");
-    assert!(a.engine.active_channels().is_empty());
+    assert!(a.engine.active_spaces().is_empty());
 
-    let ch = channel();
-    a.engine.create_channel(&ch).expect("create");
-    assert_eq!(a.engine.active_channels(), vec![ch.clone()]);
+    let ch = space();
+    a.engine.create_space(&ch).expect("create");
+    assert_eq!(a.engine.active_spaces(), vec![ch.clone()]);
 
-    let other = ChannelId("random".to_string());
-    a.engine.create_channel(&other).expect("create other");
-    let mut got = a.engine.active_channels();
+    let other = SpaceId("random".to_string());
+    a.engine.create_space(&other).expect("create other");
+    let mut got = a.engine.active_spaces();
     got.sort_by(|x, y| x.0.cmp(&y.0));
     assert_eq!(got, vec![ch.clone(), other]);
 
     // Runtime TTL change is accepted and does not drop our memberships.
     a.engine.set_ttl_ms(1_000);
     a.engine.set_ttl_ms(7 * 24 * 60 * 60 * 1_000);
-    assert_eq!(a.engine.active_channels().len(), 2);
+    assert_eq!(a.engine.active_spaces().len(), 2);
     assert!(a.engine.epoch(&ch).is_some());
 }
 
@@ -1716,7 +1782,7 @@ fn strand_b_behind_at_epoch1(
     a: &mut Node,
     b: &mut Node,
     carol: &mut Node,
-    ch: &ChannelId,
+    ch: &SpaceId,
 ) -> EngineStep {
     found_and_add(a, b, ch, 1_000); // A, B at epoch 1.
 
@@ -1768,7 +1834,7 @@ fn strand_b_behind_at_epoch1(
 /// current epoch, decrypts the message it could not read, and can SEND again.
 #[test]
 fn behind_peer_detects_missed_commit_and_recovers() {
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
     let mut carol = node("carol");
@@ -1780,9 +1846,9 @@ fn behind_peer_detects_missed_commit_and_recovers() {
     let at_b = deliver_all(&sent, &mut b, &a.id, 10_000);
     let target = at_b.events.iter().find_map(|e| match e {
         EngineEvent::BehindDetected {
-            channel,
+            space,
             target_epoch,
-        } if channel == &ch => Some(*target_epoch),
+        } if space == &ch => Some(*target_epoch),
         _ => None,
     });
     assert_eq!(target, Some(2), "B detects it is behind, target epoch 2");
@@ -1803,7 +1869,7 @@ fn behind_peer_detects_missed_commit_and_recovers() {
     a.engine.tick(11_000).expect("a prune tick");
 
     // The host reacts to BehindDetected by pulling catch-up. In the runner this is
-    // routed over the reliable DIRECT channel; here the harness shuttles it. The
+    // routed over the reliable DIRECT space; here the harness shuttles it. The
     // batch replays the missed add-commit BEFORE the app frame encrypted to epoch 2.
     let request = b.engine.request_catch_up(&ch).expect("catch-up request");
     let batch = deliver_all(&request, &mut a, &b.id, 11_500);
@@ -1841,7 +1907,7 @@ fn behind_peer_detects_missed_commit_and_recovers() {
 /// regression of the existing stale-drop behavior).
 #[test]
 fn past_epoch_commit_is_ignored_without_catch_up() {
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000); // epoch 1
@@ -1889,7 +1955,7 @@ fn past_epoch_commit_is_ignored_without_catch_up() {
 /// comes back at the recovered epoch — it does NOT re-strand.
 #[test]
 fn recovered_epoch_survives_restart() {
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
     let mut carol = node("carol");
@@ -1932,11 +1998,11 @@ fn recovered_epoch_survives_restart() {
 // `Outbound` app frame, so `deliver_all` shuttles it into a peer's
 // `handle_inbound`, which decodes `AppPayload::Profile` and emits `ProfileUpdated`.
 
-/// 1. PROPAGATION: A sets a profile; B (same channel) receives `ProfileUpdated`
+/// 1. PROPAGATION: A sets a profile; B (same space) receives `ProfileUpdated`
 ///    with A's name/colour and B's cached view of A is updated.
 #[test]
-fn profile_propagates_to_a_peer_in_the_channel() {
-    let ch = channel();
+fn profile_propagates_to_a_peer_in_the_space() {
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000);
@@ -1972,7 +2038,7 @@ fn profile_propagates_to_a_peer_in_the_channel() {
 ///    B's profiles (announce-on-new-member), and A,B learn C's (announce-on-join).
 #[test]
 fn late_joiner_learns_everyone_and_is_learned() {
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000); // A,B at epoch 1
@@ -2054,7 +2120,7 @@ fn late_joiner_learns_everyone_and_is_learned() {
 ///    arrives -> the v1 is ignored; the newest wins.
 #[test]
 fn newer_profile_wins_and_reordered_stale_is_ignored() {
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000);
@@ -2094,7 +2160,7 @@ fn newer_profile_wins_and_reordered_stale_is_ignored() {
 ///    signature is invalid, is dropped — no cache update, a typed `Dropped` event.
 #[test]
 fn forged_profiles_are_dropped() {
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000);
@@ -2169,7 +2235,7 @@ fn forged_profiles_are_dropped() {
 ///    `Engine::new` restart — known names still render with no re-announce.
 #[test]
 fn profiles_survive_restart() {
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000);
@@ -2206,7 +2272,7 @@ fn profiles_survive_restart() {
     assert_eq!(own.status, "brb");
 }
 
-// === Milestone 1A: out-of-channel profile pull + avatar fetch ===
+// === Milestone 1A: out-of-space profile pull + avatar fetch ===
 
 /// Encode a record signed by `node`'s keystore into the opaque bytes the runner
 /// would pull over the profile ALPN.
@@ -2428,19 +2494,19 @@ fn refresh_profile_emits_request_effect() {
     );
 }
 
-// === Leave channel ===
+// === Leave space ===
 
-// Leaving purges ALL local state for the channel (membership + history) and emits
-// ChannelLeft, while a DIFFERENT joined channel is untouched. The leave is local:
+// Leaving purges ALL local state for the space (membership + history) and emits
+// ChannelLeft, while a DIFFERENT joined space is untouched. The leave is local:
 // it never errors and needs no other peer.
 #[test]
-fn leave_channel_purges_local_state_and_spares_others() {
-    let ch = channel();
-    let other = ChannelId("other".to_string());
+fn leave_space_purges_local_state_and_spares_others() {
+    let ch = space();
+    let other = SpaceId("other".to_string());
     let mut a = node("alice");
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000);
-    a.engine.create_channel(&other).expect("create other");
+    a.engine.create_space(&other).expect("create other");
     a.engine.save_topic_key(&ch, &[7u8; 32]).expect("save key");
     a.engine
         .save_topic_key(&other, &[8u8; 32])
@@ -2453,21 +2519,21 @@ fn leave_channel_purges_local_state_and_spares_others() {
     assert_eq!(a.engine.epoch(&ch), Some(1));
 
     // Alice leaves `ch`.
-    let step = a.engine.leave_channel(&ch).expect("leave");
+    let step = a.engine.leave_space(&ch).expect("leave");
     assert!(
         step.events
             .iter()
-            .any(|e| matches!(e, EngineEvent::ChannelLeft(c) if c == &ch)),
+            .any(|e| matches!(e, EngineEvent::SpaceLeft(c) if c == &ch)),
         "leave emits ChannelLeft"
     );
 
     // Local state for `ch` is gone: not a member, no history, not listed.
     assert_eq!(a.engine.epoch(&ch), None);
     assert!(a.engine.history(&ch).expect("history").is_empty());
-    let active = a.engine.active_channels();
+    let active = a.engine.active_spaces();
     assert!(!active.contains(&ch), "left channel is no longer active");
     assert!(active.contains(&other), "the other channel is untouched");
-    // The durable gossip topic key (#105) is purged too; the other channel's stays.
+    // The durable gossip topic key (#105) is purged too; the other space's stays.
     assert_eq!(a.engine.topic_key(&ch).expect("load key"), None);
     assert_eq!(
         a.engine.topic_key(&other).expect("load other key"),
@@ -2478,11 +2544,11 @@ fn leave_channel_purges_local_state_and_spares_others() {
     assert_eq!(b.engine.epoch(&ch), Some(1));
 
     // Idempotent: leaving again (now not a member) is a clean no-op + event.
-    let again = a.engine.leave_channel(&ch).expect("leave again");
+    let again = a.engine.leave_space(&ch).expect("leave again");
     assert!(again
         .events
         .iter()
-        .any(|e| matches!(e, EngineEvent::ChannelLeft(_))));
+        .any(|e| matches!(e, EngineEvent::SpaceLeft(_))));
 }
 
 // === Presence heartbeats (feature 3b) ===
@@ -2501,7 +2567,7 @@ fn presence_changes(step: &EngineStep) -> Vec<(IdentityId, bool)> {
 }
 
 /// The cached online flag for `who` in `node`'s presence snapshot of `ch`.
-fn presence_of(node: &Node, ch: &ChannelId, who: &IdentityId) -> Option<bool> {
+fn presence_of(node: &Node, ch: &SpaceId, who: &IdentityId) -> Option<bool> {
     node.engine
         .presence(ch)
         .into_iter()
@@ -2513,7 +2579,7 @@ fn presence_of(node: &Node, ch: &ChannelId, who: &IdentityId) -> Option<bool> {
 /// offline. The beat is authenticated to its MLS sender and is NEVER logged.
 #[test]
 fn presence_beat_marks_online_then_goodbye_offline() {
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000);
@@ -2540,7 +2606,7 @@ fn presence_beat_marks_online_then_goodbye_offline() {
 /// A duplicate beat in the same state is idempotent — no redundant event fires.
 #[test]
 fn presence_repeat_in_same_state_emits_no_event() {
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000);
@@ -2563,7 +2629,7 @@ fn presence_repeat_in_same_state_emits_no_event() {
 /// the freshness window, even without a goodbye.
 #[test]
 fn presence_staleness_sweep_flips_offline() {
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000);
@@ -2591,7 +2657,7 @@ fn presence_staleness_sweep_flips_offline() {
 /// chatty member never needs a heartbeat).
 #[test]
 fn recent_message_marks_sender_online() {
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000);
@@ -2616,7 +2682,7 @@ fn recent_message_marks_sender_online() {
 /// sender online (the sender may be long gone).
 #[test]
 fn stale_message_does_not_mark_sender_online() {
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000);
@@ -2641,7 +2707,7 @@ fn stale_message_does_not_mark_sender_online() {
 /// (the `sent_ms` reorder guard).
 #[test]
 fn presence_reorder_guard_ignores_older_beat() {
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000);
@@ -2663,10 +2729,10 @@ fn presence_reorder_guard_ignores_older_beat() {
     assert_eq!(presence_of(&a, &ch, &b.id), Some(true));
 }
 
-/// Leaving a channel purges its presence state.
+/// Leaving a space purges its presence state.
 #[test]
-fn leave_channel_clears_presence() {
-    let ch = channel();
+fn leave_space_clears_presence() {
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000);
@@ -2675,7 +2741,7 @@ fn leave_channel_clears_presence() {
     deliver_all(&beat, &mut a, &b.id, 5_000);
     assert_eq!(presence_of(&a, &ch, &b.id), Some(true));
 
-    a.engine.leave_channel(&ch).expect("leave");
+    a.engine.leave_space(&ch).expect("leave");
     assert!(a.engine.presence(&ch).is_empty());
 }
 
@@ -2707,7 +2773,7 @@ fn deleted_ids(step: &EngineStep) -> Vec<MessageId> {
 /// `MessageDeleted`. (Our OWN message: every peer runs the same sweep over its copy.)
 #[test]
 fn auto_delete_sweeps_expired_message() {
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000);
@@ -2734,7 +2800,7 @@ fn auto_delete_sweeps_expired_message() {
 /// A `None` (forever) lifetime is never swept, no matter how far the clock runs.
 #[test]
 fn forever_message_is_never_swept() {
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000);
@@ -2751,7 +2817,7 @@ fn forever_message_is_never_swept() {
 /// never logged, surfaced, or relayed onward.
 #[test]
 fn expired_inbound_message_is_dropped() {
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000);
@@ -2774,7 +2840,7 @@ fn expired_inbound_message_is_dropped() {
 /// A message still within its lifetime delivers and logs normally.
 #[test]
 fn message_within_lifetime_is_delivered() {
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000);
@@ -2801,12 +2867,12 @@ fn message_within_lifetime_is_delivered() {
 /// silently eaten.
 #[test]
 fn send_during_pending_add_flushes_at_new_epoch() {
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
 
     // A founds; B publishes a key package; A begins adding B (commit pending @ ep 0).
-    a.engine.create_channel(&ch).expect("create");
+    a.engine.create_space(&ch).expect("create");
     let published = b.engine.publish_key_package(&ch).expect("publish kp");
     let kp = first_key_package(&published);
     a.engine.add_member(&ch, &kp, 1_000).expect("add b");
@@ -2851,11 +2917,11 @@ fn send_during_pending_add_flushes_at_new_epoch() {
     assert_eq!(b.engine.history(&ch).expect("history").len(), 1);
 }
 
-/// Resend re-encrypts at the channel's CURRENT epoch, so a message resent after an
+/// Resend re-encrypts at the space's CURRENT epoch, so a message resent after an
 /// epoch change is decryptable — unlike replaying its stale original bytes.
 #[test]
 fn resend_re_encrypts_at_the_current_epoch() {
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000); // both at epoch 1
@@ -2888,11 +2954,11 @@ fn resend_re_encrypts_at_the_current_epoch() {
 /// drops it from the flush — it never goes on the wire.
 #[test]
 fn delete_while_queued_is_not_flushed() {
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
 
-    a.engine.create_channel(&ch).expect("create");
+    a.engine.create_space(&ch).expect("create");
     let kp = first_key_package(&b.engine.publish_key_package(&ch).expect("kp"));
     a.engine.add_member(&ch, &kp, 1_000).expect("add b");
 
@@ -2923,11 +2989,11 @@ fn delete_while_queued_is_not_flushed() {
 
 /// Every `SyncStateChanged.syncing` value for `ch` carried by `step`, in order. The
 /// engine emits this FLIP-ONLY, so a correct sequence is a short, alternating list.
-fn sync_states(step: &EngineStep, ch: &ChannelId) -> Vec<bool> {
+fn sync_states(step: &EngineStep, ch: &SpaceId) -> Vec<bool> {
     step.events
         .iter()
         .filter_map(|e| match e {
-            EngineEvent::SyncStateChanged { channel, syncing } if channel == ch => Some(*syncing),
+            EngineEvent::SyncStateChanged { space, syncing } if space == ch => Some(*syncing),
             _ => None,
         })
         .collect()
@@ -2940,7 +3006,7 @@ fn sync_states(step: &EngineStep, ch: &ChannelId) -> Vec<bool> {
 /// (`send_during_pending_add_flushes_at_new_epoch`) for the behind case.
 #[test]
 fn send_while_behind_defers_then_flushes_on_catch_up() {
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
     let mut carol = node("carol");
@@ -2996,7 +3062,7 @@ fn send_while_behind_defers_then_flushes_on_catch_up() {
 /// commit enters pending, exactly one `false` when it finalizes — never per frame.
 #[test]
 fn sync_state_flips_once_on_own_commit_and_finalize() {
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000); // epoch 1, lockstep, baseline not syncing
@@ -3023,7 +3089,7 @@ fn sync_state_flips_once_on_own_commit_and_finalize() {
 /// converges us back to the witnessed epoch.
 #[test]
 fn sync_state_flips_once_on_behind_and_recovery() {
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
     let mut carol = node("carol");
@@ -3055,7 +3121,7 @@ fn sync_state_flips_once_on_behind_and_recovery() {
 /// on the send nor on an in-epoch receive.
 #[test]
 fn steady_state_send_is_immediate_and_not_syncing() {
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000); // epoch 1, lockstep
@@ -3093,7 +3159,7 @@ fn received_file(step: &EngineStep, hash: &[u8; 32]) -> bool {
 }
 
 /// The id of the first file message in a node's history for `ch`.
-fn first_file_id(node: &Node, ch: &ChannelId) -> MessageId {
+fn first_file_id(node: &Node, ch: &SpaceId) -> MessageId {
     node.engine
         .history(ch)
         .expect("history")
@@ -3107,7 +3173,7 @@ fn first_file_id(node: &Node, ch: &ChannelId) -> MessageId {
 /// (bytes are NOT carried — they are fetched on demand).
 #[test]
 fn send_file_delivers_metadata_only() {
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000);
@@ -3144,9 +3210,9 @@ fn send_file_delivers_metadata_only() {
 /// valid send keeping a consecutive logical timestamp).
 #[test]
 fn oversize_message_is_rejected_without_mutating_state() {
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
-    a.engine.create_channel(&ch).expect("create");
+    a.engine.create_space(&ch).expect("create");
 
     // A small send first: it takes the next Lamport tick and lands in the log.
     let ok = a
@@ -3190,14 +3256,14 @@ fn oversize_message_is_rejected_without_mutating_state() {
 /// rejection of borderline-but-legal messages).
 #[test]
 fn near_cap_message_is_accepted() {
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
-    a.engine.create_channel(&ch).expect("create");
+    a.engine.create_space(&ch).expect("create");
 
-    // postcard(Content::Post(Post::text(String))) overhead is the variant tag (1 byte) + a
-    // length varint (2 bytes for lengths in 128..16384); 8 bytes of slack keeps the
-    // full encoding safely <= the cap.
-    let body = "y".repeat(MAX_MESSAGE_CONTENT_BYTES - 8);
+    // postcard(Content::Post(Post::text(String))) overhead is the variant tag (1 byte),
+    // a length varint (2 bytes for lengths in 128..16384), the empty lists and the
+    // 32-byte channel id; 8 more bytes of slack keep the full encoding <= the cap.
+    let body = "y".repeat(MAX_MESSAGE_CONTENT_BYTES - 32 - 8);
     let ok = a
         .engine
         .send_op(&ch, Content::Post(Post::text(&body)), None, 1_000)
@@ -3211,7 +3277,7 @@ fn near_cap_message_is_accepted() {
 /// (Hash and size verification happen in the transport while streaming.)
 #[test]
 fn file_fetch_lifecycle() {
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000);
@@ -3335,7 +3401,7 @@ fn emoji_image(tag: u8) -> FileRef {
 /// keep-set on the receiver.
 #[test]
 fn custom_emoji_add_and_reaction_reach_the_peer_and_protect_the_image() {
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000);
@@ -3404,7 +3470,7 @@ fn custom_emoji_add_and_reaction_reach_the_peer_and_protect_the_image() {
 /// non-image, or an oversize image, both as a set change and as a reaction.
 #[test]
 fn invalid_custom_emoji_is_refused_before_sending() {
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000);
@@ -3459,7 +3525,7 @@ fn invalid_custom_emoji_is_refused_before_sending() {
 /// bytes become reclaimable while avatars and live files stay protected.
 #[test]
 fn referenced_blob_hashes_drops_expired_files() {
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000);
@@ -3507,11 +3573,11 @@ fn referenced_blob_hashes_drops_expired_files() {
 
 // === Receive-path hardening (security fixes A/B/C/D) ===
 
-/// The wire carries no message id: the receiver computes it from the author, channel,
+/// The wire carries no message id: the receiver computes it from the author, space,
 /// logical time and content bytes, so a sender cannot choose an id.
 #[test]
 fn claimed_message_id_is_ignored() {
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000);
@@ -3519,7 +3585,7 @@ fn claimed_message_id_is_ignored() {
     // The claimed id is NOT the hash of its content.
     let forged = Message {
         id: MessageId([0xab; 32]),
-        channel: ch.clone(),
+        space: ch.clone(),
         author: a.id.clone(),
         time: harmony_core_types::SendTime {
             logical: 5,
@@ -3546,12 +3612,12 @@ fn claimed_message_id_is_ignored() {
     assert_ne!(hist[0].id, MessageId([0xab; 32]));
 }
 
-/// A frame claiming a REAL message's `(channel, logical, id)` with DIFFERENT content
+/// A frame claiming a REAL message's `(space, logical, id)` with DIFFERENT content
 /// cannot CENSOR-AND-REPLACE it: the receiver computes a different id for different
 /// content, so it lands as a separate row and the real one is untouched.
 #[test]
 fn forged_id_cannot_censor_a_real_message() {
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000);
@@ -3567,10 +3633,10 @@ fn forged_id_cannot_censor_a_real_message() {
     let real_id = stored[0].id.clone();
     let real_logical = stored[0].time.logical;
 
-    // A crafts a frame claiming the SAME (channel, logical, id) with new content.
+    // A crafts a frame claiming the SAME (space, logical, id) with new content.
     let censor = Message {
         id: real_id.clone(),
-        channel: ch.clone(),
+        space: ch.clone(),
         author: a.id.clone(),
         time: harmony_core_types::SendTime {
             logical: real_logical,
@@ -3601,20 +3667,20 @@ fn forged_id_cannot_censor_a_real_message() {
             .is_some_and(|(t, _)| t == "CENSORED")));
 }
 
-/// Cross-channel binding: a message is logged in the channel whose MLS group carried
-/// it, never in one the sender names, so a member of one channel cannot plant a row
-/// into another channel's log.
+/// Cross-space binding: a message is logged in the space whose MLS group carried
+/// it, never in one the sender names, so a member of one space cannot plant a row
+/// into another space's log.
 #[test]
-fn chat_lands_in_the_arrival_channel() {
-    let ch = channel();
-    let other = ChannelId("other-channel".to_string());
+fn chat_lands_in_the_arrival_space() {
+    let ch = space();
+    let other = SpaceId("other-channel".to_string());
     let mut a = node("alice");
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000);
 
     // A genuinely sends on `other` (A is its sole member), yielding a real Message with
-    // `channel == other` and a VALID content-addressed id over `other`.
-    a.engine.create_channel(&other).expect("create other");
+    // `space == other` and a VALID content-addressed id over `other`.
+    a.engine.create_space(&other).expect("create other");
     let echo = a
         .engine
         .send_op(&other, Content::Post(Post::text("planted")), None, 5_000)
@@ -3627,9 +3693,9 @@ fn chat_lands_in_the_arrival_channel() {
             _ => None,
         })
         .expect("local echo on other");
-    assert_eq!(planted.channel, other, "the message is bound to `other`");
+    assert_eq!(planted.space, other, "the message is bound to `other`");
 
-    // Encrypt that other-channel message UNDER ch's MLS group and deliver it to B ON
+    // Encrypt that other-space message UNDER ch's MLS group and deliver it to B ON
     // ch: it is logged in ch, with an id over ch.
     let frame = a
         .engine
@@ -3638,23 +3704,23 @@ fn chat_lands_in_the_arrival_channel() {
     deliver_all(&one(frame), &mut b, &a.id, 5_000);
     let hist = b.engine.history(&ch).expect("history");
     assert_eq!(hist.len(), 1);
-    assert_eq!(hist[0].channel, ch);
+    assert_eq!(hist[0].space, ch);
     assert_ne!(hist[0].id, planted.id);
 }
 
-/// ITEM B (engine-1): a frame whose MLS group id differs from the channel's is
+/// ITEM B (engine-1): a frame whose MLS group id differs from the space's is
 /// ignored for EPOCH purposes — it must NOT bump `witnessed_epoch`, set is_behind,
 /// or trigger catch-up. Closes the non-member cleartext-epoch poisoning gap.
 #[test]
 fn wrong_group_frame_does_not_poison_behind_or_trigger_catch_up() {
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000); // ch: both at epoch 1
 
-    // A separate channel (a DIFFERENT MLS group id) bumped ABOVE ch's epoch.
-    let other = ChannelId("other-channel".to_string());
-    a.engine.create_channel(&other).expect("create other");
+    // A separate space (a DIFFERENT MLS group id) bumped ABOVE ch's epoch.
+    let other = SpaceId("other-channel".to_string());
+    a.engine.create_space(&other).expect("create other");
     a.engine.self_update(&other, 2_000).expect("self-update 1");
     a.engine.tick(3_500).expect("finalize 1"); // other -> epoch 1
     a.engine.self_update(&other, 4_000).expect("self-update 2");
@@ -3672,7 +3738,7 @@ fn wrong_group_frame_does_not_poison_behind_or_trigger_catch_up() {
             &other,
             &AppPayload::Chat(Message {
                 id: MessageId([0u8; 32]),
-                channel: other.clone(),
+                space: other.clone(),
                 author: a.id.clone(),
                 time: harmony_core_types::SendTime {
                     logical: 1,
@@ -3723,7 +3789,7 @@ fn wrong_group_frame_does_not_poison_behind_or_trigger_catch_up() {
 fn crafted_high_epoch_never_stalls_sends_even_with_interleaved_commits() {
     use harmony_relay::frame_live;
 
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000); // A, B at epoch 1
@@ -3787,7 +3853,7 @@ fn crafted_high_epoch_never_stalls_sends_even_with_interleaved_commits() {
 /// (where every peer can decrypt it). Replaces the old timer self-heal test.
 #[test]
 fn deferred_send_is_never_flushed_at_a_stale_epoch_by_a_tick() {
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
     let mut carol = node("carol");
@@ -3860,7 +3926,7 @@ fn deferred_send_is_never_flushed_at_a_stale_epoch_by_a_tick() {
 /// via catch-up — the legit deferred-send path is preserved.
 #[test]
 fn genuine_behind_defers_then_flushes_on_catch_up_commit() {
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
     let mut carol = node("carol");
@@ -3901,7 +3967,7 @@ fn genuine_behind_defers_then_flushes_on_catch_up_commit() {
 fn spoofed_commit_in_catch_up_batch_is_dropped_and_batch_continues() {
     use harmony_relay::{decode_frame, frame_relay, BufferedFrame, InboundFrame, RelayMsg};
 
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000); // A, B at epoch 1
@@ -3933,7 +3999,7 @@ fn spoofed_commit_in_catch_up_batch_is_dropped_and_batch_continues() {
 
     // Build a catch-up batch with the spoofed commit FIRST, the honest chat SECOND.
     let batch = RelayMsg::CatchUpBatch {
-        channel: ch.clone(),
+        space: ch.clone(),
         instance: relay_instance(),
         head: 9_002,
         after: 0,
@@ -3987,7 +4053,7 @@ fn spoofed_commit_in_catch_up_batch_is_dropped_and_batch_continues() {
 fn spoofed_commit_delivered_live_is_dropped_without_error() {
     use harmony_relay::frame_live;
 
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000);
@@ -4041,7 +4107,7 @@ fn spoofed_commit_delivered_live_is_dropped_without_error() {
 /// status from the same sender still applies (the ratchet was not wedged).
 #[test]
 fn inbound_status_with_invalid_custom_is_dropped() {
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000);
@@ -4113,7 +4179,7 @@ fn first_live_mls(step: &EngineStep) -> Vec<u8> {
 
 /// Deliver raw MLS `mls` as a LIVE frame into `to`'s `handle_inbound` on `ch`.
 fn deliver_live(
-    ch: &ChannelId,
+    ch: &SpaceId,
     mls: &[u8],
     to: &mut Node,
     from: &IdentityId,
@@ -4125,10 +4191,10 @@ fn deliver_live(
         .expect("handle_inbound live")
 }
 
-/// Add `c` to a channel where `a` and `b` are already members at the same epoch,
+/// Add `c` to a space where `a` and `b` are already members at the same epoch,
 /// settling all three one epoch higher (A finalizes its add; B — passive — settles the
 /// buffered add; C joins from the welcome). Leaves A, B, C lock-step.
-fn add_third(a: &mut Node, b: &mut Node, c: &mut Node, ch: &ChannelId, now: u64) {
+fn add_third(a: &mut Node, b: &mut Node, c: &mut Node, ch: &SpaceId, now: u64) {
     let kp_c = first_key_package(&c.engine.publish_key_package(ch).expect("kp c"));
     let add_c = a.engine.add_member(ch, &kp_c, now).expect("a adds c");
     deliver_all(&add_c, b, &a.id, now); // B buffers (passive)
@@ -4153,7 +4219,7 @@ fn is_membership_changed(e: &EngineEvent) -> bool {
 fn passive_peer_converges_on_min_hash_winner_loser_first() {
     use harmony_relay::winner;
 
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
     let mut c = node("carol");
@@ -4227,7 +4293,7 @@ fn passive_peer_converges_on_min_hash_winner_loser_first() {
 fn passive_peer_converges_on_min_hash_winner_winner_first() {
     use harmony_relay::winner;
 
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
     let mut c = node("carol");
@@ -4278,7 +4344,7 @@ fn passive_peer_converges_on_min_hash_winner_winner_first() {
 fn passive_settle_skips_forged_low_hash_and_applies_authentic_winner() {
     use harmony_relay::CommitId;
 
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
     let mut c = node("carol");
@@ -4344,7 +4410,7 @@ fn passive_settle_skips_forged_low_hash_and_applies_authentic_winner() {
 /// added latency.)
 #[test]
 fn uncontested_foreign_commit_applies_after_settle() {
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000); // epoch 1
@@ -4393,7 +4459,7 @@ fn uncontested_foreign_commit_applies_after_settle() {
 fn catch_up_batch_commit_is_not_buffered() {
     use harmony_relay::{frame_relay, BufferedFrame, RelayMsg};
 
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000); // epoch 1
@@ -4411,7 +4477,7 @@ fn catch_up_batch_commit_is_not_buffered() {
     // B is still at epoch 1 (it never saw the commit live). A catch-up batch carries the
     // commit THEN the app frame encrypted to epoch 2, in seq order.
     let batch = RelayMsg::CatchUpBatch {
-        channel: ch.clone(),
+        space: ch.clone(),
         instance: relay_instance(),
         head: 1_002,
         after: 0,
@@ -4454,7 +4520,7 @@ fn catch_up_batch_commit_is_not_buffered() {
 fn passive_settle_discards_buffer_when_epoch_advanced() {
     use harmony_relay::winner;
 
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
     let mut c = node("carol");
@@ -4521,7 +4587,7 @@ fn passive_settle_discards_buffer_when_epoch_advanced() {
 /// apply a non-winning authentic commit; applying nothing is always safe.
 #[test]
 fn all_forged_settle_buffer_applies_nothing_and_warns() {
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000); // epoch 1
@@ -4571,7 +4637,7 @@ fn all_forged_settle_buffer_applies_nothing_and_warns() {
 /// After the buffer resolves, the local commit succeeds.
 #[test]
 fn local_commit_refused_while_passive_settle_open() {
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000); // epoch 1
@@ -4603,10 +4669,10 @@ fn local_commit_refused_while_passive_settle_open() {
 /// HIGH-1 L1 / Nit-2: a send issued by a PASSIVE peer WHILE its settle buffer is open is
 /// DEFERRED (we are mid-resolution at epoch E while the committers may already be at E+1,
 /// which would DROP a frame encrypted at E), and FLUSHES at the converged epoch when the
-/// buffer resolves. The open buffer also makes the channel report `is_syncing` (Nit-2).
+/// buffer resolves. The open buffer also makes the space report `is_syncing` (Nit-2).
 #[test]
 fn passive_peer_defers_send_while_settle_buffer_open() {
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000); // A, B at epoch 1
@@ -4682,7 +4748,7 @@ fn texts(step: &EngineStep) -> Vec<String> {
 }
 
 /// A founds `ch` and adds B then C; all three end at epoch 2 in lock-step.
-fn trio(ch: &ChannelId) -> (Node, Node, Node) {
+fn trio(ch: &SpaceId) -> (Node, Node, Node) {
     let mut a = node("alice");
     let mut b = node("bob");
     let mut c = node("carol");
@@ -4717,7 +4783,7 @@ fn restart(n: Node, config: EngineConfig) -> Node {
 fn direct_catch_up(
     requester: &mut Node,
     responder: &Node,
-    ch: &ChannelId,
+    ch: &SpaceId,
     now_ms: u64,
 ) -> (EngineStep, usize) {
     let request = requester.engine.request_catch_up(ch).expect("request");
@@ -4745,11 +4811,11 @@ fn direct_catch_up(
 }
 
 /// F1, honest case: C catches up from B, then B RESTARTS (its buffer counter starts
-/// over) and relays new traffic. With one per-channel mark C asked the restarted B
+/// over) and relays new traffic. With one per-space mark C asked the restarted B
 /// for "after <old seq>" and got nothing; per-run cursors pull all of it.
 #[test]
 fn catch_up_from_a_restarted_member_misses_nothing() {
-    let ch = channel();
+    let ch = space();
     let (mut a, mut b, mut c) = trio(&ch);
 
     // C is offline; B hears five messages live.
@@ -4800,12 +4866,12 @@ fn catch_up_from_a_restarted_member_misses_nothing() {
         .is_none());
 }
 
-/// #103 over the direct channel: a small budget splits the backlog into many
+/// #103 over the direct space: a small budget splits the backlog into many
 /// windows, every batch fits the budget, and following `follow_up` delivers every
 /// message once, in order.
 #[test]
 fn direct_catch_up_is_byte_bounded_and_completes_through_follow_ups() {
-    let ch = channel();
+    let ch = space();
     let (mut a, b, mut c) = trio(&ch);
     let budget = 2_000;
     let mut b = restart(
@@ -4864,13 +4930,13 @@ fn largest_accepted(mut send: impl FnMut(usize) -> Result<EngineStep, EngineErro
     panic!("no size accepted");
 }
 
-/// #103 over gossip with worst-case frames: the longest channel name (30 four-byte
+/// #103 over gossip with worst-case frames: the longest space name (30 four-byte
 /// scalars, which is also the MLS group id inside every frame) and messages at the
 /// content cap. Every served batch fits the default gossip budget, carries at least
 /// one frame, and the requester's follow-up broadcasts pull everything.
 #[test]
 fn gossip_catch_up_fits_max_size_frames_and_completes_through_follow_ups() {
-    let ch = ChannelId("\u{1D11E}".repeat(30));
+    let ch = SpaceId("\u{1D11E}".repeat(30));
     let (mut a, mut b, mut c) = trio(&ch);
     // Enough max-size (~3.3 KB) frames to overflow at least two default budgets, so
     // the follow-up path is exercised whatever the budget is.
@@ -4958,16 +5024,16 @@ fn gossip_catch_up_fits_max_size_frames_and_completes_through_follow_ups() {
     );
 }
 
-/// A relay message naming another channel than the one it arrived on is refused
-/// (it would serve one channel's buffer onto another's carrier, or move one
-/// channel's cursor while replaying against another's group), and the direct entry
+/// A relay message naming another space than the one it arrived on is refused
+/// (it would serve one space's buffer onto another's carrier, or move one
+/// space's cursor while replaying against another's group), and the direct entry
 /// points refuse the wrong message kind.
 #[test]
-fn catch_up_messages_are_bound_to_their_carrier_channel() {
-    let ch = channel();
-    let other = ChannelId("other".to_string());
+fn catch_up_messages_are_bound_to_their_carrier_space() {
+    let ch = space();
+    let other = SpaceId("other".to_string());
     let (mut a, mut b, mut c) = trio(&ch);
-    a.engine.create_channel(&other).expect("other");
+    a.engine.create_space(&other).expect("other");
     let sent = a
         .engine
         .send_op(&ch, Content::Post(Post::text("hi")), None, 5_000)
@@ -4978,11 +5044,11 @@ fn catch_up_messages_are_bound_to_their_carrier_channel() {
     let frame = &request.outbound()[0].frame;
     assert!(matches!(
         b.engine.handle_inbound(&other, &c.id, frame, 6_000),
-        Err(EngineError::CatchUpChannelMismatch { .. })
+        Err(EngineError::CatchUpSpaceMismatch { .. })
     ));
     assert!(matches!(
         b.engine.answer_catch_up(&other, frame),
-        Err(EngineError::CatchUpChannelMismatch { .. })
+        Err(EngineError::CatchUpSpaceMismatch { .. })
     ));
 
     let batch = b
@@ -4992,7 +5058,7 @@ fn catch_up_messages_are_bound_to_their_carrier_channel() {
         .expect("a batch");
     assert!(matches!(
         c.engine.apply_catch_up(&other, &batch, 6_000),
-        Err(EngineError::CatchUpChannelMismatch { .. })
+        Err(EngineError::CatchUpSpaceMismatch { .. })
     ));
     assert!(matches!(
         b.engine.answer_catch_up(&ch, &batch),
@@ -5014,7 +5080,7 @@ fn catch_up_messages_are_bound_to_their_carrier_channel() {
 /// window, it finalizes uncontested, and both peers converge on it.
 #[test]
 fn restart_mid_commit_resumes_the_staged_commit() {
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000);
@@ -5059,7 +5125,7 @@ fn restart_mid_commit_resumes_the_staged_commit() {
 /// divergent epoch 2 with a fresh commit).
 #[test]
 fn restart_mid_commit_finalizes_when_catch_up_replays_our_own_commit() {
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000);
@@ -5100,10 +5166,10 @@ fn restart_mid_commit_finalizes_when_catch_up_replays_our_own_commit() {
 /// still be delivered, and the invitee joins with it.
 #[test]
 fn restart_mid_add_keeps_the_welcome_route() {
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
-    a.engine.create_channel(&ch).expect("create");
+    a.engine.create_space(&ch).expect("create");
     let kp = first_key_package(&b.engine.publish_key_package(&ch).expect("kp"));
     let route = PeerHint(vec![7, 7, 7]);
     a.engine
@@ -5131,7 +5197,7 @@ fn restart_mid_add_keeps_the_welcome_route() {
 // === Message edit / delete-for-everyone / typing ===
 
 /// The newest logged message in `node`'s history for `ch`.
-fn last_logged(node: &Node, ch: &ChannelId) -> Message {
+fn last_logged(node: &Node, ch: &SpaceId) -> Message {
     node.engine
         .history(ch)
         .expect("history")
@@ -5145,7 +5211,7 @@ fn last_logged(node: &Node, ch: &ChannelId) -> Message {
 /// logged (so a later redelivery of the target can still be hidden).
 #[test]
 fn edit_then_delete_for_everyone_reaches_the_peer_and_erases_the_target() {
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000);
@@ -5218,7 +5284,7 @@ fn edit_then_delete_for_everyone_reaches_the_peer_and_erases_the_target() {
 /// surfaces either of them; only the delete is kept.
 #[test]
 fn a_delete_that_arrives_first_still_erases_its_target_and_edits() {
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000);
@@ -5279,9 +5345,9 @@ fn a_delete_that_arrives_first_still_erases_its_target_and_edits() {
 /// both before the clock ticks or anything is logged or sent.
 #[test]
 fn send_op_refuses_invalid_and_placeholder_content_without_side_effects() {
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
-    a.engine.create_channel(&ch).expect("create");
+    a.engine.create_space(&ch).expect("create");
     let first = a
         .engine
         .send_op(&ch, Content::Post(Post::text("one")), None, 5_000)
@@ -5338,7 +5404,7 @@ fn send_op_refuses_invalid_and_placeholder_content_without_side_effects() {
 /// message, and (for edit) for a file, all before anything is sent.
 #[test]
 fn edit_and_delete_are_refused_for_foreign_missing_or_file_messages() {
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000);
@@ -5421,7 +5487,7 @@ fn edit_and_delete_are_refused_for_foreign_missing_or_file_messages() {
 /// stays in the log.
 #[test]
 fn a_delete_for_someone_elses_message_erases_nothing() {
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000);
@@ -5440,7 +5506,7 @@ fn a_delete_for_someone_elses_message_erases_nothing() {
     let logical = 50;
     let forged = Message {
         id: Engine::<MemoryStore>::message_id_for_test(&a.id, &ch, logical, &content).expect("id"),
-        channel: ch.clone(),
+        space: ch.clone(),
         author: a.id.clone(),
         time: harmony_core_types::SendTime {
             logical,
@@ -5464,7 +5530,7 @@ fn a_delete_for_someone_elses_message_erases_nothing() {
 /// An edit of a disappearing message expires when the message does, never later.
 #[test]
 fn an_edit_inherits_the_targets_remaining_lifetime() {
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000);
@@ -5507,16 +5573,19 @@ fn an_edit_inherits_the_targets_remaining_lifetime() {
 /// beat, is never logged.
 #[test]
 fn typing_beat_is_surfaced_and_not_logged() {
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000);
 
-    let beat = a.engine.send_typing(&ch, 5_000).expect("typing");
+    let beat = a
+        .engine
+        .send_typing(&ch, ChannelId::GENERAL, 5_000)
+        .expect("typing");
     let got = deliver_all(&beat, &mut b, &a.id, 5_000);
     assert!(got.events.iter().any(|e| matches!(
         e,
-        EngineEvent::Typing { channel: c, identity } if *c == ch && *identity == a.id
+        EngineEvent::Typing { space: c, identity, .. } if *c == ch && *identity == a.id
     )));
     assert!(a.engine.history(&ch).expect("history").is_empty());
     assert!(b.engine.history(&ch).expect("history").is_empty());
@@ -5529,7 +5598,7 @@ fn typing_beat_is_surfaced_and_not_logged() {
 /// under the epoch it still held.
 #[test]
 fn signals_are_delivered_and_a_removed_member_cannot_send_them() {
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000);
@@ -5545,7 +5614,10 @@ fn signals_are_delivered_and_a_removed_member_cannot_send_them() {
         e,
         EngineEvent::PresenceChanged { identity, online: true, .. } if identity == &b.id
     )));
-    let typing = b.engine.send_typing(&ch, 5_100).expect("typing");
+    let typing = b
+        .engine
+        .send_typing(&ch, ChannelId::GENERAL, 5_100)
+        .expect("typing");
     let got = deliver_all(&typing, &mut a, &b.id, 5_100);
     assert!(got
         .events

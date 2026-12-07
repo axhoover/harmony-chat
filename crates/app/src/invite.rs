@@ -1,17 +1,17 @@
-//! Shareable channel **invite links** for one-step joins.
+//! Shareable space **invite links** for one-step joins.
 //!
-//! An invite bundles the channel name and a few CONTACTS (DEFERRED.md #8): the
+//! An invite bundles the space name and a few CONTACTS (DEFERRED.md #8): the
 //! inviter first, then up to three other members it recently heard from
 //! (`RunnerHandle::invite_contacts`). The recipient pastes it into the Join box and
-//! the app calls `RunnerHandle::join_channel(channel, contacts)`. The runner asks
+//! the app calls `RunnerHandle::join_space(space, contacts)`. The runner asks
 //! one contact at a time and keeps trying until one is online, also across
 //! restarts, so the inviter does NOT have to be online when the invite is redeemed:
 //! any member admits a joiner on its own. A contact is a transport address (an
 //! endpoint key plus addresses), not a messaging identity.
 //!
-//! An invite deliberately carries NO gossip topic key: the channel's `TopicKey`
+//! An invite deliberately carries NO gossip topic key: the space's `TopicKey`
 //! reaches the joiner only with its MLS Welcome, after a member admits it
-//! (DEFERRED.md #105), so the link alone never reveals the channel's overlay.
+//! (DEFERRED.md #105), so the link alone never reveals the space's overlay.
 //!
 //! Wire form: `harmony://join/<base64>` where the base64 (URL-safe, no padding) is
 //! `postcard(Invite)`. The `harmony://join/` scheme is chosen so the SAME string
@@ -21,7 +21,7 @@
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use harmony_core_types::ChannelId;
+use harmony_core_types::SpaceId;
 use harmony_transport::PeerAddr;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -29,10 +29,10 @@ use thiserror::Error;
 /// The URI scheme + path prefix every invite link carries.
 const INVITE_PREFIX: &str = "harmony://join/";
 
-/// A decoded invite: which channel, and the members to ask for admission.
+/// A decoded invite: which space, and the members to ask for admission.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Invite {
-    pub channel: ChannelId,
+    pub space: SpaceId,
     /// Transport addresses of members who can admit the joiner, inviter first.
     /// Never empty in a link this app creates; [`decode`] refuses an empty list.
     pub contacts: Vec<PeerAddr>,
@@ -91,7 +91,7 @@ mod tests {
 
     fn sample() -> Invite {
         Invite {
-            channel: ChannelId("general".to_string()),
+            space: SpaceId("general".to_string()),
             contacts: vec![contact(7), contact(8), contact(9)],
         }
     }
@@ -99,7 +99,7 @@ mod tests {
     #[test]
     fn an_invite_with_no_contacts_is_refused() {
         let empty = Invite {
-            channel: ChannelId("general".to_string()),
+            space: SpaceId("general".to_string()),
             contacts: Vec::new(),
         };
         let link = encode(&empty).expect("encode");
@@ -109,7 +109,7 @@ mod tests {
     #[test]
     fn four_contacts_still_make_a_pasteable_link() {
         let invite = Invite {
-            channel: ChannelId("general".to_string()),
+            space: SpaceId("general".to_string()),
             contacts: (1..=4).map(contact).collect(),
         };
         let link = encode(&invite).expect("encode");

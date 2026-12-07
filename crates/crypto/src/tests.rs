@@ -1,12 +1,12 @@
 //! Deterministic, in-memory tests. No network, no persistence.
 //!
-//! Each test wires up two or three [`ChannelGroup`]s in the same process and
+//! Each test wires up two or three [`SpaceGroup`]s in the same process and
 //! hand-delivers the opaque frames between them, exactly as the relay layer
 //! eventually will — so we can prove ordering/conflict behavior with no I/O.
 
 use super::*;
 use harmony_account::DeviceCredential;
-use harmony_core_types::{ChannelId, IdentityId};
+use harmony_core_types::{IdentityId, SpaceId};
 use openmls::prelude::SignatureScheme;
 
 /// A test peer: one DEVICE of an account. Each peer gets its own random
@@ -51,15 +51,15 @@ impl Peer {
     }
 }
 
-fn channel() -> ChannelId {
-    ChannelId("general".to_string())
+fn space() -> SpaceId {
+    SpaceId("general".to_string())
 }
 
-/// Build a 2-member group: `a` creates the channel and adds `b` via its
+/// Build a 2-member group: `a` creates the space and adds `b` via its
 /// published key package. Returns both live groups, in lock-step.
-fn two_member_group(a: &Peer, b: &Peer) -> (ChannelGroup, ChannelGroup) {
-    let ch = channel();
-    let mut group_a = ChannelGroup::create(&ch, &a.signer, &a.cred).expect("create");
+fn two_member_group(a: &Peer, b: &Peer) -> (SpaceGroup, SpaceGroup) {
+    let ch = space();
+    let mut group_a = SpaceGroup::create(&ch, &a.signer, &a.cred).expect("create");
 
     let pending_b = PendingMember::new(&ch);
     let kp_b = pending_b
@@ -143,7 +143,7 @@ fn removed_member_cannot_decrypt_subsequent_message() {
         .encrypt_app(&a.signer, b"members only")
         .expect("a encrypts post-removal");
     match group_b.process_incoming(&frame) {
-        Err(CryptoError::NotAMember(ch)) => assert_eq!(ch, channel()),
+        Err(CryptoError::NotAMember(ch)) => assert_eq!(ch, space()),
         other => panic!("expected NotAMember, got {other:?}"),
     }
 }
@@ -155,7 +155,7 @@ fn concurrent_commits_detected_not_corrupting() {
     let a = Peer::new(1);
     let b = Peer::new(2);
     let c = Peer::new(3);
-    let ch = channel();
+    let ch = space();
 
     // Build A + B.
     let (mut group_a, mut group_b) = two_member_group(&a, &b);
@@ -276,7 +276,7 @@ fn is_member_reflects_group_membership() {
 #[test]
 fn device_in_key_package_reads_the_credential_device() {
     let b = Peer::new(7);
-    let pending = PendingMember::new(&channel());
+    let pending = PendingMember::new(&space());
     let kp = pending
         .publish_key_package(&b.signer, &b.cred)
         .expect("publish key package");
@@ -299,7 +299,7 @@ fn device_in_key_package_reads_the_credential_device() {
 /// but is signed by the attacker's key — a well-formed, self-signed leaf that
 /// impersonates another account. Exactly the modified-client attack #1 closes.
 fn spoofed_key_package(attacker: &Peer, victim: &Peer) -> Vec<u8> {
-    PendingMember::new(&channel())
+    PendingMember::new(&space())
         .spoofed_key_package(&attacker.signer, &victim.cred)
         .expect("publish spoofed key package")
 }
@@ -344,8 +344,8 @@ fn add_member_rejects_credential_signature_key_mismatch() {
     let a = Peer::new(1);
     let attacker = Peer::new(9);
     let victim = Peer::new(2);
-    let ch = channel();
-    let mut group_a = ChannelGroup::create(&ch, &a.signer, &a.cred).expect("create");
+    let ch = space();
+    let mut group_a = SpaceGroup::create(&ch, &a.signer, &a.cred).expect("create");
 
     // A KeyPackage that claims to be `victim` but is signed by the attacker's key.
     let kp_spoof = spoofed_key_package(&attacker, &victim);
@@ -407,8 +407,8 @@ fn joining_a_welcome_that_carries_a_spoofed_leaf_is_rejected() {
     let attacker = Peer::new(9);
     let victim = Peer::new(7);
     let b = Peer::new(2);
-    let ch = channel();
-    let mut group_a = ChannelGroup::create(&ch, &a.signer, &a.cred).expect("create");
+    let ch = space();
+    let mut group_a = SpaceGroup::create(&ch, &a.signer, &a.cred).expect("create");
 
     // A (malicious) seats a spoofed leaf into its OWN tree.
     let kp_spoof = spoofed_key_package(&attacker, &victim);
@@ -441,7 +441,7 @@ fn reprocessing_a_stale_commit_is_a_typed_error_and_changes_nothing() {
 
     // Produce a broadcastable, already-applied commit by adding a fresh member.
     let c = Peer::new(3);
-    let pending_c = PendingMember::new(&channel());
+    let pending_c = PendingMember::new(&space());
     let kp_c = pending_c
         .publish_key_package(&c.signer, &c.cred)
         .expect("publish c");
@@ -479,20 +479,20 @@ fn reprocessing_a_stale_commit_is_a_typed_error_and_changes_nothing() {
     }
 }
 
-/// MEDIUM-1 (crypto half): `save_state` SERIALIZES a staged-but-unmerged pending
+/// MEDIUM-1 (crypto half): the persisted state INCLUDES a staged-but-unmerged pending
 /// commit, and `load_state` revives it STILL pending. This pins the OpenMLS behavior
 /// the engine's restart-time orphan reconciliation depends on: a peer that persists
 /// its group inside the settle window (app closed / crashed after staging a commit
 /// but before merge/discard) carries `has_pending_commit() == true` into the next
-/// launch, where the engine must discard it to avoid wedging the channel.
+/// launch, where the engine must discard it to avoid wedging the space.
 #[test]
-fn save_state_round_trips_a_staged_pending_commit() {
+fn persisted_state_round_trips_a_staged_pending_commit() {
     let a = Peer::new(1);
-    let ch = channel();
-    let mut group = ChannelGroup::create(&ch, &a.signer, &a.cred).expect("create");
+    let ch = space();
+    let mut group = SpaceGroup::create(&ch, &a.signer, &a.cred).expect("create");
 
     // Stage a self-update WITHOUT merging it -> a pending commit now lives in the
-    // provider storage that `save_state` snapshots.
+    // provider storage that is persisted.
     let _commit = group.self_update(&a.signer).expect("stage self-update");
     assert!(
         group.has_pending_commit(),
@@ -503,8 +503,8 @@ fn save_state_round_trips_a_staged_pending_commit() {
     // Persist + revive: the pending commit survives the snapshot round-trip (it is
     // NOT dropped), so a revived group reports it as pending — the orphan the engine
     // must reconcile on restart.
-    let blob = group.save_state().expect("save_state");
-    let revived = ChannelGroup::load_state(&ch, &blob).expect("load_state");
+    let entries = group.state_entries().expect("state entries");
+    let revived = SpaceGroup::load_state(&ch, entries).expect("load_state");
     assert!(
         revived.has_pending_commit(),
         "a persisted-while-pending blob revives WITH the pending commit"
@@ -569,7 +569,7 @@ fn two_devices_of_one_account_are_one_member_with_two_leaves() {
     let (mut group_a, mut group_b) = two_member_group(&a, &b);
 
     // A adds B's second device; both of B's devices end up in the group.
-    let pending = PendingMember::new(&channel());
+    let pending = PendingMember::new(&space());
     let kp = pending.publish_key_package(&b2.signer, &b2.cred).unwrap();
     assert_eq!(
         device_in_key_package(&kp).unwrap().device_key,
@@ -634,7 +634,7 @@ fn removing_an_account_removes_all_its_leaves_in_one_commit() {
     let b = Peer::new(2);
     let b2 = b.second_device();
     let (mut group_a, _group_b) = two_member_group(&a, &b);
-    let kp = PendingMember::new(&channel())
+    let kp = PendingMember::new(&space())
         .publish_key_package(&b2.signer, &b2.cred)
         .unwrap();
     group_a.add_member(&a.signer, &kp).unwrap();
@@ -657,12 +657,12 @@ fn a_signer_that_does_not_match_the_credential_cannot_build_a_leaf() {
     let a = Peer::new(1);
     let b = Peer::new(2);
     assert!(matches!(
-        ChannelGroup::create(&channel(), &a.signer, &b.cred),
+        SpaceGroup::create(&space(), &a.signer, &b.cred),
         Err(CryptoError::LeafIdentityMismatch)
     ));
 }
 
-/// The channel ciphersuite is the post-quantum hybrid (X-Wing KEM) suite, and its
+/// The space ciphersuite is the post-quantum hybrid (X-Wing KEM) suite, and its
 /// signature scheme matches the Ed25519 identity signer. Pins the PQ choice so a
 /// refactor cannot silently fall back to a classical-only KEM.
 #[test]
@@ -681,7 +681,7 @@ fn ciphersuite_is_the_post_quantum_hybrid() {
     // And the groups really run on it end to end (a KeyPackage carries an X-Wing
     // init key: 1 216-byte encapsulation key, far above a 32-byte X25519 key).
     let a = Peer::new(1);
-    let kp = PendingMember::new(&channel())
+    let kp = PendingMember::new(&space())
         .publish_key_package(&a.signer, &a.cred)
         .expect("key package");
     assert!(
@@ -694,9 +694,9 @@ fn ciphersuite_is_the_post_quantum_hybrid() {
 // === Signal lane ===
 
 /// `a`, `b` and `c` in one group at the same epoch.
-fn three_member_group(a: &Peer, b: &Peer, c: &Peer) -> (ChannelGroup, ChannelGroup, ChannelGroup) {
+fn three_member_group(a: &Peer, b: &Peer, c: &Peer) -> (SpaceGroup, SpaceGroup, SpaceGroup) {
     let (mut group_a, mut group_b) = two_member_group(a, b);
-    let pending_c = PendingMember::new(&channel());
+    let pending_c = PendingMember::new(&space());
     let kp_c = pending_c
         .publish_key_package(&c.signer, &c.cred)
         .expect("publish c");
@@ -709,7 +709,7 @@ fn three_member_group(a: &Peer, b: &Peer, c: &Peer) -> (ChannelGroup, ChannelGro
 
 /// Re-seal `frame`'s plaintext (signature included) under a different header, as a
 /// member holding the shared signal key could. Only the signature can catch it.
-fn reseal_with_leaf(group: &ChannelGroup, frame: &[u8], new_leaf: u32) -> Vec<u8> {
+fn reseal_with_leaf(group: &SpaceGroup, frame: &[u8], new_leaf: u32) -> Vec<u8> {
     use chacha20poly1305::aead::{Aead, KeyInit, Payload};
     use chacha20poly1305::{XChaCha20Poly1305, XNonce};
     let key = group
@@ -773,12 +773,19 @@ fn signal_does_not_touch_the_mls_ratchet_or_state() {
     let a = Peer::new(1);
     let b = Peer::new(2);
     let (mut group_a, mut group_b) = two_member_group(&a, &b);
-    let before = group_a.save_state().expect("save");
+    for group in [&mut group_a, &mut group_b] {
+        let full = group.state_delta().expect("delta");
+        group.mark_persisted(full);
+    }
+    let before = group_a.state_entries().expect("entries");
     for _ in 0..5 {
         let frame = group_a.seal_signal(&a.signer, b"beat").expect("seal");
         group_b.open_signal(&frame).expect("open");
     }
-    assert_eq!(group_a.save_state().expect("save"), before);
+    assert_eq!(group_a.state_entries().expect("entries"), before);
+    // Nothing to persist on either side: a signal costs no state write.
+    assert!(group_a.state_delta().expect("delta").is_empty());
+    assert!(group_b.state_delta().expect("delta").is_empty());
 }
 
 #[test]
@@ -882,4 +889,156 @@ fn previous_epoch_signal_is_accepted_only_from_a_remaining_device() {
         group_a.open_signal(&from_b),
         Err(CryptoError::SignalEpochUnknown(_))
     ));
+}
+
+// === Per-entry persistence (state.rs) ===
+
+/// A model of the store: applies each delta the way `harmony-store` does.
+fn apply_delta(stored: &mut std::collections::BTreeMap<Vec<u8>, Vec<u8>>, delta: &StateDelta) {
+    if delta.replace {
+        stored.clear();
+    }
+    for key in &delta.delete {
+        stored.remove(key);
+    }
+    for (key, value) in &delta.put {
+        stored.insert(key.clone(), value.clone());
+    }
+}
+
+/// Save `group` into `stored` the way the engine does: delta, write, mark.
+fn persist(group: &mut SpaceGroup, stored: &mut std::collections::BTreeMap<Vec<u8>, Vec<u8>>) {
+    let delta = group.state_delta().expect("delta");
+    apply_delta(stored, &delta);
+    group.mark_persisted(delta);
+}
+
+/// The core invariant of per-entry persistence: applying every delta in order
+/// reproduces the group's whole state exactly, across creation, adds, messages
+/// both ways, a self-update and a removal, and the reproduced entries revive a
+/// group that keeps decrypting.
+#[test]
+fn applying_every_delta_reproduces_the_state() {
+    let a = Peer::new(1);
+    let b = Peer::new(2);
+    let c = Peer::new(3);
+    let ch = space();
+    let mut stored_a = std::collections::BTreeMap::new();
+    let mut stored_b = std::collections::BTreeMap::new();
+    let (mut group_a, mut group_b) = two_member_group(&a, &b);
+
+    let first = group_a.state_delta().expect("delta");
+    assert!(first.replace, "a group never saved is written in full");
+    persist(&mut group_a, &mut stored_a);
+    persist(&mut group_b, &mut stored_b);
+    let check = |group: &SpaceGroup, stored: &std::collections::BTreeMap<Vec<u8>, Vec<u8>>| {
+        let entries: Vec<_> = stored.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        assert_eq!(group.state_entries().expect("entries"), entries);
+    };
+    check(&group_a, &stored_a);
+
+    // Application messages both ways.
+    for i in 0..3u8 {
+        let frame = group_a.encrypt_app(&a.signer, &[i]).expect("encrypt");
+        persist(&mut group_a, &mut stored_a);
+        group_b.process_incoming(&frame).expect("decrypt");
+        persist(&mut group_b, &mut stored_b);
+        let frame = group_b.encrypt_app(&b.signer, &[i]).expect("encrypt");
+        persist(&mut group_b, &mut stored_b);
+        group_a.process_incoming(&frame).expect("decrypt");
+        persist(&mut group_a, &mut stored_a);
+    }
+    check(&group_a, &stored_a);
+    check(&group_b, &stored_b);
+
+    // Commits: add c, a self-update by b, then remove c.
+    let pending_c = PendingMember::new(&ch);
+    let kp_c = pending_c
+        .publish_key_package(&c.signer, &c.cred)
+        .expect("kp");
+    let (commit, _welcome) = group_a.add_member(&a.signer, &kp_c).expect("add c");
+    persist(&mut group_a, &mut stored_a);
+    group_a.merge_pending().expect("merge");
+    persist(&mut group_a, &mut stored_a);
+    group_b.process_incoming(&commit).expect("apply add");
+    persist(&mut group_b, &mut stored_b);
+    let update = group_b.self_update(&b.signer).expect("self update");
+    group_b.merge_pending().expect("merge");
+    persist(&mut group_b, &mut stored_b);
+    group_a.process_incoming(&update).expect("apply update");
+    persist(&mut group_a, &mut stored_a);
+    let remove = group_a
+        .remove_devices(&a.signer, &[c.device_key()])
+        .expect("remove c");
+    group_a.merge_pending().expect("merge");
+    persist(&mut group_a, &mut stored_a);
+    group_b.process_incoming(&remove).expect("apply remove");
+    persist(&mut group_b, &mut stored_b);
+    check(&group_a, &stored_a);
+    check(&group_b, &stored_b);
+
+    // Revive b from its stored entries alone: it decrypts a's next message.
+    let entries: Vec<_> = stored_b.into_iter().collect();
+    let mut revived_b = SpaceGroup::load_state(&ch, entries).expect("revive b");
+    assert!(
+        revived_b.state_delta().expect("delta").is_empty(),
+        "revived entries count as persisted"
+    );
+    let frame = group_a.encrypt_app(&a.signer, b"after").expect("encrypt");
+    match revived_b.process_incoming(&frame).expect("decrypt") {
+        Incoming::Application { plaintext, .. } => assert_eq!(plaintext, b"after"),
+        other => panic!("expected application message, got {other:?}"),
+    }
+}
+
+/// A message writes only the entries it changed: far less than the state, no
+/// full rewrite. (At 2 members it is the message-secrets entry alone.)
+#[test]
+fn a_message_writes_a_small_delta() {
+    let a = Peer::new(1);
+    let b = Peer::new(2);
+    let (mut group_a, _group_b) = two_member_group(&a, &b);
+    let full = group_a.state_delta().expect("delta");
+    let state_bytes: usize = full.put.iter().map(|(k, v)| k.len() + v.len()).sum();
+    group_a.mark_persisted(full);
+
+    group_a.encrypt_app(&a.signer, b"hi").expect("encrypt");
+    let delta = group_a.state_delta().expect("delta");
+    assert!(!delta.replace);
+    assert!(delta.delete.is_empty());
+    assert!(!delta.put.is_empty(), "the ratchet step is persisted");
+    let delta_bytes: usize = delta.put.iter().map(|(k, v)| k.len() + v.len()).sum();
+    assert!(
+        delta_bytes * 4 < state_bytes,
+        "a message rewrote {delta_bytes} of {state_bytes} bytes"
+    );
+}
+
+/// `mark_persisted` is what moves the baseline: an unmarked delta (its write
+/// failed) is repeated by the next save, and `forget_persisted` makes the next
+/// save a full one.
+#[test]
+fn unmarked_and_forgotten_saves_are_repeated() {
+    let a = Peer::new(1);
+    let b = Peer::new(2);
+    let (mut group_a, _group_b) = two_member_group(&a, &b);
+    let full = group_a.state_delta().expect("delta");
+    group_a.mark_persisted(full);
+
+    group_a.encrypt_app(&a.signer, b"one").expect("encrypt");
+    let lost = group_a.state_delta().expect("delta");
+    // Not marked: the write "failed". The next delta still carries it.
+    group_a.encrypt_app(&a.signer, b"two").expect("encrypt");
+    let next = group_a.state_delta().expect("delta");
+    let keys = |d: &StateDelta| d.put.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>();
+    for key in keys(&lost) {
+        assert!(keys(&next).contains(&key), "an unmarked change is re-sent");
+    }
+    group_a.mark_persisted(next);
+    assert!(group_a.state_delta().expect("delta").is_empty());
+
+    group_a.forget_persisted();
+    let again = group_a.state_delta().expect("delta");
+    assert!(again.replace, "after forget_persisted the save is full");
+    assert_eq!(again.put, group_a.state_entries().expect("entries"));
 }

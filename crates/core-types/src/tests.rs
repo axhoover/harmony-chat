@@ -1,22 +1,19 @@
 use super::*;
 
 #[test]
-fn channel_name_validation() {
+fn space_name_validation() {
     // Trims and accepts a normal name.
-    assert_eq!(
-        ChannelId::validate_name("  general  "),
-        Ok("general".into())
-    );
+    assert_eq!(SpaceId::validate_name("  general  "), Ok("general".into()));
     // Empty (or whitespace-only) is rejected.
-    assert!(ChannelId::validate_name("   ").is_err());
+    assert!(SpaceId::validate_name("   ").is_err());
     // Exactly at the cap is allowed; one over is not.
-    let at_cap: String = "a".repeat(MAX_CHANNEL_NAME_CHARS);
-    assert_eq!(ChannelId::validate_name(&at_cap), Ok(at_cap.clone()));
-    let over: String = "a".repeat(MAX_CHANNEL_NAME_CHARS + 1);
-    assert!(ChannelId::validate_name(&over).is_err());
+    let at_cap: String = "a".repeat(MAX_SPACE_NAME_CHARS);
+    assert_eq!(SpaceId::validate_name(&at_cap), Ok(at_cap.clone()));
+    let over: String = "a".repeat(MAX_SPACE_NAME_CHARS + 1);
+    assert!(SpaceId::validate_name(&over).is_err());
     // The cap counts scalar values, not bytes: 30 multi-byte chars is fine.
-    let multibyte: String = "é".repeat(MAX_CHANNEL_NAME_CHARS);
-    assert!(ChannelId::validate_name(&multibyte).is_ok());
+    let multibyte: String = "é".repeat(MAX_SPACE_NAME_CHARS);
+    assert!(SpaceId::validate_name(&multibyte).is_ok());
 }
 
 fn record() -> ProfileRecord {
@@ -432,9 +429,59 @@ fn post_round_trips() {
         mentions: vec![IdentityId([1u8; 32]), IdentityId([2u8; 32])],
         reply_to: Some(MessageId([9u8; 32])),
         attachments: vec![file_ref()],
+        channel: ChannelId([7u8; 32]),
     });
     let bytes = postcard::to_allocvec(&content).expect("serialize");
     assert_eq!(postcard::from_bytes::<Content>(&bytes), Ok(content));
+}
+
+/// Channel changes validate: a fair name passes; an empty, over-long or
+/// control-bearing name fails; the general channel can be neither renamed nor
+/// deleted. Each round-trips through postcard.
+#[test]
+fn channel_changes_validate_and_round_trip() {
+    let other = ChannelId([3u8; 32]);
+    let ok = [
+        ChannelChange::Create {
+            name: " design ".to_string(),
+        },
+        ChannelChange::Rename {
+            target: other,
+            name: "design-2".to_string(),
+        },
+        ChannelChange::Delete { target: other },
+    ];
+    for change in ok {
+        let content = Content::Channel(change);
+        assert_eq!(content.validate(), Ok(()));
+        let bytes = postcard::to_allocvec(&content).expect("serialize");
+        assert_eq!(postcard::from_bytes::<Content>(&bytes), Ok(content));
+    }
+    let bad = [
+        ChannelChange::Create {
+            name: "   ".to_string(),
+        },
+        ChannelChange::Create {
+            name: "x".repeat(MAX_CHANNEL_NAME_CHARS + 1),
+        },
+        ChannelChange::Create {
+            name: "bell\u{7}".to_string(),
+        },
+        ChannelChange::Rename {
+            target: ChannelId::GENERAL,
+            name: "lobby".to_string(),
+        },
+        ChannelChange::Delete {
+            target: ChannelId::GENERAL,
+        },
+    ];
+    for change in bad {
+        assert!(
+            Content::Channel(change.clone()).validate().is_err(),
+            "{change:?}"
+        );
+    }
+    assert_eq!(Post::text("hi").channel, ChannelId::GENERAL);
 }
 
 /// A call event round-trips through postcard (its wire encoding inside a message),

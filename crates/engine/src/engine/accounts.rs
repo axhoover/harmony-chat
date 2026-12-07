@@ -14,7 +14,7 @@
 use super::*;
 
 /// What our profile responder answers a pull with: the signed profile plus our
-/// account record, so a puller who shares no channel with us (and so has not
+/// account record, so a puller who shares no space with us (and so has not
 /// learned our account from a roster) can still verify the device signature.
 #[derive(Serialize, Deserialize)]
 struct ProfileAnswer {
@@ -52,7 +52,7 @@ impl<S: EngineStore> Engine<S> {
     }
 
     /// Certify another device of our account (the linking flow) and announce the
-    /// updated record on every channel. Requires this device to hold the root.
+    /// updated record on every space. Requires this device to hold the root.
     pub fn certify_device(
         &mut self,
         device_key: [u8; 32],
@@ -63,7 +63,7 @@ impl<S: EngineStore> Engine<S> {
         self.announce_own_account(now_ms)
     }
 
-    /// Revoke another device of our account and announce it on every channel.
+    /// Revoke another device of our account and announce it on every space.
     /// Peers drop that device's frames once they see the record, and the
     /// designated member removes its leaves (see [`Self::remove_revoked_leaves`]).
     pub fn revoke_device(
@@ -79,8 +79,8 @@ impl<S: EngineStore> Engine<S> {
             revoked: vec![device_key],
         });
         // Start removing at once where we are the designated member.
-        for channel in self.active_channels() {
-            self.remove_revoked_leaves(&channel, now_ms, &mut step)?;
+        for space in self.active_spaces() {
+            self.remove_revoked_leaves(&space, now_ms, &mut step)?;
         }
         Ok(step)
     }
@@ -133,7 +133,7 @@ impl<S: EngineStore> Engine<S> {
         Ok(Some(answer.profile))
     }
 
-    /// Broadcast our account record on every active channel (deduped per channel),
+    /// Broadcast our account record on every active space (deduped per space),
     /// and re-publish our pull answer so it carries the new record.
     fn announce_own_account(&mut self, now_ms: u64) -> Result<EngineStep, EngineError> {
         let mut step = EngineStep::default();
@@ -143,24 +143,24 @@ impl<S: EngineStore> Engine<S> {
                 answer,
             });
         }
-        for channel in self.active_channels() {
-            self.maybe_announce_account(&channel, now_ms, &mut step)?;
+        for space in self.active_spaces() {
+            self.maybe_announce_account(&space, now_ms, &mut step)?;
         }
         Ok(step)
     }
 
-    /// Learn the accounts of every leaf seated in `channel` from their credentials:
+    /// Learn the accounts of every leaf seated in `space` from their credentials:
     /// each carries its account's log and the device's cert, so merging them picks
     /// up rotations and newly certified devices. Credentials that no longer admit
     /// (a cert retired by a rotation we know of, or a revoked device) teach nothing
     /// new and are skipped.
     pub(super) fn sync_roster_accounts(
         &mut self,
-        channel: &ChannelId,
+        space: &SpaceId,
         step: &mut EngineStep,
     ) -> Result<(), EngineError> {
-        let credentials = match self.channels.get(channel) {
-            Some(ChannelEntry::Active(a)) => a.group.device_credentials(),
+        let credentials = match self.spaces.get(space) {
+            Some(SpaceEntry::Active(a)) => a.group.device_credentials(),
             _ => return Ok(()),
         };
         for (device_key, credential) in credentials {
@@ -196,13 +196,13 @@ impl<S: EngineStore> Engine<S> {
         Ok(())
     }
 
-    /// Handle an [`AppPayload::Account`] record received on `channel`. The record
+    /// Handle an [`AppPayload::Account`] record received on `space`. The record
     /// is self-authenticating (every statement is root-signed), so any member may
-    /// relay it; we accept only accounts with a device seated in this channel,
-    /// which bounds the cache to people we actually share a channel with.
+    /// relay it; we accept only accounts with a device seated in this space,
+    /// which bounds the cache to people we actually share a space with.
     pub(super) fn handle_account_announce(
         &mut self,
-        channel: &ChannelId,
+        space: &SpaceId,
         bytes: &[u8],
         step: &mut EngineStep,
     ) -> Result<(), EngineError> {
@@ -210,23 +210,23 @@ impl<S: EngineStore> Engine<S> {
             Ok(record) => record,
             Err(e) => {
                 step.events.push(EngineEvent::Dropped {
-                    channel: channel.clone(),
+                    space: space.clone(),
                     reason: format!("undecodable account record: {e}"),
                 });
                 return Ok(());
             }
         };
         let identity = record.log.identity();
-        if !self.is_member(channel, &identity) {
+        if !self.is_member(space, &identity) {
             step.events.push(EngineEvent::Dropped {
-                channel: channel.clone(),
+                space: space.clone(),
                 reason: format!("account record for non-member {identity:?}"),
             });
             return Ok(());
         }
         if let Err(reason) = self.merge_account_record(&record, step)? {
             step.events.push(EngineEvent::Dropped {
-                channel: channel.clone(),
+                space: space.clone(),
                 reason,
             });
         }
@@ -322,21 +322,21 @@ impl<S: EngineStore> Engine<S> {
         }
     }
 
-    /// Broadcast our account record to `channel`, deduped: skip when this exact
+    /// Broadcast our account record to `space`, deduped: skip when this exact
     /// record already reached everyone currently in the roster. Buffered for
-    /// catch-up like a profile announce. A no-op for an inactive channel, a
+    /// catch-up like a profile announce. A no-op for an inactive space, a
     /// signed-out device, or a record too large for one frame (warned).
     pub(super) fn maybe_announce_account(
         &mut self,
-        channel: &ChannelId,
+        space: &SpaceId,
         now_ms: u64,
         step: &mut EngineStep,
     ) -> Result<(), EngineError> {
         if self.keystore.is_signed_out() {
             return Ok(());
         }
-        let roster: HashSet<IdentityId> = match self.channels.get(channel) {
-            Some(ChannelEntry::Active(a)) => a.group.members().into_iter().collect(),
+        let roster: HashSet<IdentityId> = match self.spaces.get(space) {
+            Some(SpaceEntry::Active(a)) => a.group.members().into_iter().collect(),
             _ => return Ok(()),
         };
         let bytes = self.keystore.account().to_record().to_bytes()?;
@@ -349,29 +349,28 @@ impl<S: EngineStore> Engine<S> {
             return Ok(());
         }
         let hash = *blake3::hash(&bytes).as_bytes();
-        if let Some((sent, reached)) = self.account_announced.get(channel) {
+        if let Some((sent, reached)) = self.account_announced.get(space) {
             if *sent == hash && roster.is_subset(reached) {
                 return Ok(());
             }
         }
         let plaintext = encode_payload(&AppPayload::Account(AccountAnnounce { record: bytes }))?;
-        let mls = match self.channels.get_mut(channel) {
-            Some(ChannelEntry::Active(a)) => a.group.encrypt_app(&self.signer, &plaintext)?,
+        let mls = match self.spaces.get_mut(space) {
+            Some(SpaceEntry::Active(a)) => a.group.encrypt_app(&self.signer, &plaintext)?,
             _ => return Ok(()),
         };
         self.relay
-            .observe(channel, &self.me, now_ms, FrameKind::App, mls.clone());
+            .observe(space, &self.me, now_ms, FrameKind::App, mls.clone());
         // `encrypt_app` advanced our sender ratchet: persist it (as for chat).
-        self.persist_group(channel)?;
-        step.push(Outbound::broadcast(channel.clone(), frame_live(&mls)));
-        self.account_announced
-            .insert(channel.clone(), (hash, roster));
+        self.persist_group(space)?;
+        step.push(Outbound::broadcast(space.clone(), frame_live(&mls)));
+        self.account_announced.insert(space.clone(), (hash, roster));
         Ok(())
     }
 
     /// Remove the leaves of devices that are no longer valid for their account
     /// (revoked, or retired by a recovery rotation) or whose account LEFT the
-    /// channel (DEFERRED.md #35) from `channel`, if WE are the
+    /// space (DEFERRED.md #35) from `space`, if WE are the
     /// designated member and no commit is in flight. Until a leaf is removed its
     /// device still receives the group's keys, so this is what actually cuts a
     /// stolen device off; dropping its frames only stops it from speaking.
@@ -379,26 +378,26 @@ impl<S: EngineStore> Engine<S> {
     /// Exactly one member acts, so removal does not create competing commits
     /// (the single-concurrent-commit invariant, DEFERRED.md #5): the lowest-leaf
     /// valid device of the first affected account, or, if that account has no
-    /// valid device here, the lowest-leaf valid device of the channel. Members
+    /// valid device here, the lowest-leaf valid device of the space. Members
     /// with the same view pick the same one; if it is offline, removal waits
     /// for it (documented liveness gap).
     pub(super) fn remove_revoked_leaves(
         &mut self,
-        channel: &ChannelId,
+        space: &SpaceId,
         now_ms: u64,
         step: &mut EngineStep,
     ) -> Result<(), EngineError> {
         // Never stage a removal at an epoch we know is stale: it could not win.
-        if self.is_behind(channel) {
+        if self.is_behind(space) {
             return Ok(());
         }
-        let devices = match self.channels.get(channel) {
-            Some(ChannelEntry::Active(a)) if !commit_blocked(a) => a.group.devices(),
+        let devices = match self.spaces.get(space) {
+            Some(SpaceEntry::Active(a)) if !commit_blocked(a) => a.group.devices(),
             _ => return Ok(()),
         };
         // A device whose account LEFT (DEFERRED.md #35) is removed exactly like a
         // revoked one, by the same single designated member.
-        let departing = self.departing_devices(channel);
+        let departing = self.departing_devices(space);
         let mut invalid: Vec<(u32, VerifiedDevice)> = Vec::new();
         let mut valid: Vec<(u32, VerifiedDevice)> = Vec::new();
         for (leaf, device) in devices {
@@ -427,8 +426,8 @@ impl<S: EngineStore> Engine<S> {
         }
         let keys: Vec<[u8; 32]> = invalid.iter().map(|(_, d)| d.device_key).collect();
         let commit = {
-            let active = match self.channels.get_mut(channel) {
-                Some(ChannelEntry::Active(a)) => a,
+            let active = match self.spaces.get_mut(space) {
+                Some(SpaceEntry::Active(a)) => a,
                 _ => return Ok(()),
             };
             let commit = active.group.remove_devices(&self.signer, &keys)?;
@@ -444,9 +443,9 @@ impl<S: EngineStore> Engine<S> {
             });
             commit
         };
-        self.persist_staged(channel)?;
-        step.push(Outbound::broadcast(channel.clone(), frame_live(&commit)));
-        self.emit_sync_if_changed(channel, step);
+        self.persist_staged(space)?;
+        step.push(Outbound::broadcast(space.clone(), frame_live(&commit)));
+        self.emit_sync_if_changed(space, step);
         Ok(())
     }
 }
