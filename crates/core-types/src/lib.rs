@@ -11,12 +11,14 @@ mod file;
 mod identity;
 mod message;
 mod profile;
+mod sigkey;
 mod space;
 
 pub use file::*;
 pub use identity::*;
 pub use message::*;
 pub use profile::*;
+pub use sigkey::*;
 pub use space::*;
 
 /// Format the first 4 bytes of a hash/id as hex + an ellipsis, for `Debug`.

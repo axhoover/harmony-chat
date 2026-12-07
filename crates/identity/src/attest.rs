@@ -7,9 +7,9 @@
 //! capability, so an attestation signature can never collide with MLS's
 //! signed-content space (RFC 9420 §5.1.2, `"MLS 1.0 "` labels).
 
-use ed25519_dalek::{Signer, SigningKey};
-use harmony_attestation::{encode_message, Attestation, AttestationSigner};
-use harmony_core_types::IdentityId;
+use harmony_attestation::{encode_message, AttestError, Attestation, AttestationSigner};
+use harmony_core_types::{IdentityId, SignatureKey};
+use harmony_sig::SigningKey;
 
 use crate::{IdentityError, Keystore};
 
@@ -40,27 +40,33 @@ impl Keystore {
 }
 
 impl AttestationSigner for KeystoreAttestationSigner {
-    fn attest(&self, endpoint_id: [u8; 32], challenge: [u8; 32]) -> Attestation {
+    fn attest(
+        &self,
+        endpoint_id: [u8; 32],
+        challenge: [u8; 32],
+    ) -> Result<Attestation, AttestError> {
         let message = encode_message(endpoint_id, challenge);
-        Attestation {
+        Ok(Attestation {
             credential: self.credential.clone(),
-            signature: self.signing_key.sign(&message).to_bytes(),
-        }
+            signature: self
+                .signing_key
+                .sign(&message)
+                .map_err(|_| AttestError::Signing)?,
+        })
     }
 
     fn identity(&self) -> IdentityId {
         self.identity.clone()
     }
 
-    fn device_key(&self) -> [u8; 32] {
-        self.signing_key.verifying_key().to_bytes()
+    fn device_key(&self) -> SignatureKey {
+        self.signing_key.public().clone()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ed25519_dalek::{Signature, Verifier, VerifyingKey};
     use harmony_attestation::{verify, ATTEST_DOMAIN};
     use tempfile::tempdir;
 
@@ -78,29 +84,27 @@ mod tests {
         let (ks, s) = signer("ada");
         let endpoint = [0x42u8; 32];
         let challenge = [0x43u8; 32];
-        let att = s.attest(endpoint, challenge);
+        let att = s.attest(endpoint, challenge).unwrap();
 
         let device = verify(&att, endpoint, challenge).unwrap();
         assert_eq!(device.identity, ks.identity());
         assert_eq!(device.device_key, ks.device_key());
 
-        let vk = VerifyingKey::from_bytes(&ks.device_key()).unwrap();
-        let sig = Signature::from_bytes(&att.signature);
         let mut undomained = Vec::new();
         undomained.extend_from_slice(&endpoint);
         undomained.extend_from_slice(&challenge);
-        assert!(vk.verify(&undomained, &sig).is_err());
+        assert!(harmony_sig::verify(&ks.device_key(), &undomained, &att.signature).is_err());
         let mut domained = Vec::new();
         domained.extend_from_slice(ATTEST_DOMAIN);
         domained.extend_from_slice(&endpoint);
         domained.extend_from_slice(&challenge);
-        assert!(vk.verify(&domained, &sig).is_ok());
+        assert!(harmony_sig::verify(&ks.device_key(), &domained, &att.signature).is_ok());
     }
 
     #[test]
     fn attestation_binds_to_endpoint_and_challenge() {
         let (_ks, s) = signer("ada");
-        let att = s.attest([0x01u8; 32], [0x02u8; 32]);
+        let att = s.attest([0x01u8; 32], [0x02u8; 32]).unwrap();
         assert!(verify(&att, [0x09u8; 32], [0x02u8; 32]).is_err());
         assert!(verify(&att, [0x01u8; 32], [0x09u8; 32]).is_err());
     }

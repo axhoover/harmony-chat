@@ -114,10 +114,10 @@ impl ProtocolHandler for ProfileProtocol {
 
 /// The injected attestation signer, held as a `'static` trait object so one
 /// signer is shared across the [`MEDIA_ALPN`] handler and every media dial. The
-/// real impl is `harmony-identity`'s keystore-derived signer; ONLY `[u8; 32]` /
-/// `[u8; 64]` bytes ever cross between this crate and that dalek-backed signer
-/// (NEVER an iroh/noq key or signature type), so transport stays off whatever
-/// `ed25519-dalek` major iroh/noq resolve.
+/// real impl is `harmony-identity`'s keystore-derived signer; only plain bytes
+/// (the hybrid `SignatureKey` and signature `Vec<u8>`) cross between this crate
+/// and that signer (NEVER an iroh/noq key or signature type), so transport stays
+/// off whatever `ed25519-dalek` major iroh/noq resolve.
 pub type DynSigner = Arc<dyn AttestationSigner + Send + Sync>;
 
 /// An inbound media frame, tagged with the AUTHENTICATED sending device.
@@ -283,15 +283,17 @@ pub(crate) async fn run_attestation(
         .map_err(|_| TransportError::MediaAttestation("malformed peer challenge".to_string()))?;
     // `signer.as_ref()` is the `&dyn AttestationSigner` trait object the handshake's
     // `?Sized` generic accepts (an `Arc<dyn _>` is not itself `AttestationSigner`).
-    let attestation =
-        match handshake.on_peer_challenge(peer_challenge, local_endpoint_id, signer.as_ref()) {
-            HandshakeOut::Attestation(attestation) => attestation,
-            HandshakeOut::Challenge(_) => {
-                return Err(TransportError::MediaAttestation(
-                    "on_peer_challenge did not yield an attestation".to_string(),
-                ))
-            }
-        };
+    let attestation = match handshake
+        .on_peer_challenge(peer_challenge, local_endpoint_id, signer.as_ref())
+        .map_err(|e| TransportError::MediaAttestation(e.to_string()))?
+    {
+        HandshakeOut::Attestation(attestation) => attestation,
+        HandshakeOut::Challenge(_) => {
+            return Err(TransportError::MediaAttestation(
+                "on_peer_challenge did not yield an attestation".to_string(),
+            ))
+        }
+    };
     let attestation_bytes = attestation
         .to_bytes()
         .map_err(|e| TransportError::MediaAttestation(e.to_string()))?;
@@ -317,7 +319,7 @@ pub(crate) async fn run_attestation(
             peer_endpoint_id,
             AttestedPeer {
                 identity: device.identity.clone(),
-                device_key: device.device_key,
+                device_key: device.device_key.clone(),
             },
         )
         .map_err(|e| TransportError::MediaAttestation(e.to_string()))?;

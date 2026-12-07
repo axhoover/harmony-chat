@@ -26,8 +26,9 @@ fn space(name: &str) -> SpaceId {
 }
 
 // --- Attestation test fixtures (fixed-key signers; deterministic) ---
-use ed25519_dalek::{Signer as _, SigningKey};
-use harmony_attestation::encode_message;
+use harmony_account::harmony_sig::SigningKey;
+use harmony_attestation::{encode_message, AttestError};
+use harmony_core_types::SignatureKey;
 
 /// A fixed-key, deterministic [`AttestationSigner`] for one device of a fixed
 /// account over the seed `seed`, mirroring `harmony-identity`'s real signer — it
@@ -40,10 +41,10 @@ struct FixedSigner {
 
 impl FixedSigner {
     fn new(seed: u8) -> Self {
-        let root = SigningKey::from_bytes(&[seed; 32]);
-        let key = SigningKey::from_bytes(&[seed.wrapping_add(100); 32]);
+        let root = SigningKey::from_seed(&[seed; 32]);
+        let key = SigningKey::from_seed(&[seed.wrapping_add(100); 32]);
         let built = AccountLog::create(&root, [0u8; 32]).and_then(|log| {
-            let cert = DeviceCert::issue(&log, &root, key.verifying_key().to_bytes(), 0, "test")?;
+            let cert = DeviceCert::issue(&log, &root, key.public().clone(), 0, "test")?;
             let id = log.identity();
             Ok((id, DeviceCredential { log, cert }.to_bytes()?))
         });
@@ -57,23 +58,27 @@ impl FixedSigner {
     }
 
     fn device(&self) -> DeviceId {
-        harmony_account::device_id(&self.key.verifying_key().to_bytes())
+        harmony_account::device_id(self.key.public())
     }
 }
 
 impl AttestationSigner for FixedSigner {
-    fn attest(&self, endpoint_id: [u8; 32], challenge: [u8; 32]) -> Attestation {
+    fn attest(
+        &self,
+        endpoint_id: [u8; 32],
+        challenge: [u8; 32],
+    ) -> Result<Attestation, AttestError> {
         let message = encode_message(endpoint_id, challenge);
-        Attestation {
+        Ok(Attestation {
             credential: self.credential.clone(),
-            signature: self.key.sign(&message).to_bytes(),
-        }
+            signature: self.key.sign(&message).map_err(|_| AttestError::Signing)?,
+        })
     }
     fn identity(&self) -> IdentityId {
         self.id.clone()
     }
-    fn device_key(&self) -> [u8; 32] {
-        self.key.verifying_key().to_bytes()
+    fn device_key(&self) -> SignatureKey {
+        self.key.public().clone()
     }
 }
 
@@ -85,16 +90,20 @@ struct BadSigner {
 }
 
 impl AttestationSigner for BadSigner {
-    fn attest(&self, _endpoint_id: [u8; 32], _challenge: [u8; 32]) -> Attestation {
-        Attestation {
+    fn attest(
+        &self,
+        _endpoint_id: [u8; 32],
+        _challenge: [u8; 32],
+    ) -> Result<Attestation, AttestError> {
+        Ok(Attestation {
             credential: self.inner.credential.clone(),
-            signature: [0u8; 64],
-        }
+            signature: vec![0u8; harmony_core_types::SIGNATURE_LEN],
+        })
     }
     fn identity(&self) -> IdentityId {
         self.inner.identity()
     }
-    fn device_key(&self) -> [u8; 32] {
+    fn device_key(&self) -> SignatureKey {
         self.inner.device_key()
     }
 }
@@ -979,19 +988,20 @@ fn media_handshake_framing_is_golden() -> Result<(), Box<dyn std::error::Error>>
     expected_challenge.extend_from_slice(&challenge);
     assert_eq!(frame_message(&challenge)?, expected_challenge);
 
-    // A fixed attestation frames to [00 00 00 4A] ++ its 74 postcard bytes
-    // (the 8-byte credential with its varint length 0x08, then 0x40 length-prefix
-    // + the 64 signature bytes).
+    // A fixed attestation frames to [00 00 09 BF] ++ its 2 495 postcard bytes
+    // (the 8-byte credential with its varint length 0x08, then the varint
+    // length [B4 13] = 2 484 + the hybrid signature bytes).
+    let sig_len = harmony_core_types::SIGNATURE_LEN;
     let att = Attestation {
         credential: vec![0x11u8; 8],
-        signature: [0x22u8; 64],
+        signature: vec![0x22u8; sig_len],
     };
     let body = att.to_bytes()?;
-    let mut expected_att = vec![0, 0, 0, 74];
+    let mut expected_att = vec![0, 0, 0x09, 0xBF];
     expected_att.push(0x08);
     expected_att.extend_from_slice(&[0x11u8; 8]);
-    expected_att.push(0x40);
-    expected_att.extend_from_slice(&[0x22u8; 64]);
+    expected_att.extend_from_slice(&[0xB4, 0x13]);
+    expected_att.extend_from_slice(&vec![0x22u8; sig_len]);
     assert_eq!(frame_message(&body)?, expected_att);
     Ok(())
 }

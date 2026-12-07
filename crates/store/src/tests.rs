@@ -172,20 +172,20 @@ fn history_is_scoped_per_space() {
 //    restart) a message A encrypted before the restart.
 #[test]
 fn group_state_restart_roundtrip_b_still_decrypts() {
-    use harmony_crypto::{Incoming, PendingMember, SpaceGroup, StateDelta};
-    use openmls_basic_credential::SignatureKeyPair;
-    use openmls_traits::types::SignatureScheme;
+    use harmony_crypto::{
+        signer_from_device, DeviceSigner, Incoming, PendingMember, SpaceGroup, StateDelta,
+    };
 
     let ch = space();
-    let a_signer = SignatureKeyPair::new(SignatureScheme::ED25519).expect("a signer");
-    let b_signer = SignatureKeyPair::new(SignatureScheme::ED25519).expect("b signer");
+    let a_signer = signer_from_device(&[101u8; 32]);
+    let b_signer = signer_from_device(&[102u8; 32]);
     // Identity v2: each member is one device of an account; the credential is
     // the account log plus a root-signed cert for the signer's key.
-    let device = |seed: u8, signer: &SignatureKeyPair| {
-        use harmony_account::ed25519_dalek::SigningKey;
-        let root = SigningKey::from_bytes(&[seed; 32]);
+    let device = |seed: u8, signer: &DeviceSigner| {
+        use harmony_account::harmony_sig::SigningKey;
+        let root = SigningKey::from_seed(&[seed; 32]);
         let log = harmony_account::AccountLog::create(&root, [0u8; 32]).expect("log");
-        let key: [u8; 32] = signer.public().try_into().expect("32-byte key");
+        let key = signer.public().clone();
         let cert = harmony_account::DeviceCert::issue(&log, &root, key, 0, "test").expect("cert");
         harmony_crypto::DeviceCredential { log, cert }
     };
@@ -272,7 +272,9 @@ fn group_state_restart_roundtrip_b_still_decrypts() {
 fn profile(identity: u8, version: u64, name: &str) -> ProfileRecord {
     ProfileRecord {
         identity: IdentityId([identity; 32]),
-        device_key: [identity; 32],
+        device_key: harmony_core_types::SignatureKey::from_array(
+            &[identity; harmony_core_types::SIGNATURE_KEY_LEN],
+        ),
         version,
         display_name: name.to_string(),
         color: "#abcdef".to_string(),
@@ -286,7 +288,7 @@ fn profile(identity: u8, version: u64, name: &str) -> ProfileRecord {
             size: version as u32,
             mime: AvatarMime::Webp,
         }),
-        signature: [identity; 64],
+        signature: vec![identity; harmony_core_types::SIGNATURE_LEN],
     }
 }
 

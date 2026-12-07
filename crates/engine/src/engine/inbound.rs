@@ -654,7 +654,7 @@ pub(super) enum LiveAction {
     App {
         plaintext: Vec<u8>,
         sender: IdentityId,
-        sender_device: [u8; 32],
+        sender_device: SignatureKey,
     },
     Applied {
         committer: IdentityId,
@@ -663,7 +663,7 @@ pub(super) enum LiveAction {
         commit_bytes: Vec<u8>,
         welcome: Option<Vec<u8>>,
         welcome_route: Option<PeerHint>,
-        invitee: Option<[u8; 32]>,
+        invitee: Option<SignatureKey>,
     },
     /// Catch-up replayed back OUR OWN commit — byte-identical to the one we hold
     /// staged. A peer buffered it, i.e. applied it: finalize it now (DEFERRED.md #6c).

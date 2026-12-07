@@ -62,15 +62,8 @@ rustls = { version = "=0.23.47", default-features = false, features = ["ring", "
 ml-kem = { version = "=0.3.4", features = ["getrandom", "hazmat", "zeroize"] }
 
 [dev-dependencies]
-# A fixed-key `AttestationSigner` for the loopback media tests, mirroring
-# `harmony-identity`'s real signer (keys are built from fixed seeds via
-# `SigningKey::from_bytes`, so no RNG is needed). Pinned to the SAME `=2.2.0` as
-# `harmony-attestation` / `harmony-identity` so the workspace resolves one 2.x
-# dalek for the attestation surface. Test-only — production injects the real
-# `harmony-identity` signer as a trait object, so non-test transport names no
-# dalek type.
-ed25519-dalek = "=2.2.0"
-# Builds the fixed test accounts + device credentials the fake signer presents.
+# Builds the fixed test accounts + device credentials (and, through its
+# `harmony_sig` re-export, the fixed-seed hybrid keys) the fake signer presents.
 harmony-account.workspace = true
 
 [lints]
