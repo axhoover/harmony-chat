@@ -7576,7 +7576,7 @@ mod tests {
     fn msg(wall_ms: u64, logical: u64, id: u8, text: &str) -> Message {
         Message {
             id: MessageId([id; 32]),
-            space: SpaceId("general".to_string()),
+            space: SpaceId::from_label("general"),
             author: IdentityId([0; 32]),
             time: SendTime {
                 logical,
@@ -7636,7 +7636,7 @@ mod tests {
     fn call_msg(wall_ms: u64, logical: u64, id: u8, author: u8, kind: CallEvent) -> Message {
         Message {
             id: MessageId([id; 32]),
-            space: SpaceId("general".to_string()),
+            space: SpaceId::from_label("general"),
             author: IdentityId([author; 32]),
             time: SendTime {
                 logical,
@@ -7878,8 +7878,8 @@ mod tests {
 
     #[test]
     fn feed_scroll_jumps_on_switch_or_own_message_and_ignores_other_spaces() {
-        let a = SpaceId("a".to_string());
-        let b = SpaceId("b".to_string());
+        let a = SpaceId::from_label("a");
+        let b = SpaceId::from_label("b");
         let me = IdentityId([1; 32]);
         let them = IdentityId([2; 32]);
         let at = |c: &SpaceId, id: Option<u8>| (c.clone(), id.map(|i| MessageId([i; 32])));
@@ -8137,7 +8137,7 @@ mod tests {
     }
 
     fn chans(names: &[&str]) -> Vec<SpaceId> {
-        names.iter().map(|n| SpaceId(n.to_string())).collect()
+        names.iter().map(|n| SpaceId::from_label(n)).collect()
     }
 
     #[test]
@@ -8443,7 +8443,7 @@ mod tests {
     fn reaction_msg(id: u8, author: u8, target: u8, glyph: &str, op: ReactionOp) -> Message {
         Message {
             id: MessageId([id; 32]),
-            space: SpaceId("general".to_string()),
+            space: SpaceId::from_label("general"),
             author: IdentityId([author; 32]),
             time: SendTime {
                 logical: id as u64,
@@ -8692,7 +8692,7 @@ mod tests {
                     };
                     Message {
                         id: id(i),
-                        space: SpaceId("general".into()),
+                        space: SpaceId::from_label("general"),
                         author: IdentityId([(i % 7) as u8; 32]),
                         time: SendTime {
                             logical: i + 1,
@@ -8709,7 +8709,7 @@ mod tests {
             for r in 0..u64::from(reps) {
                 let m = Message {
                     id: id(n + r),
-                    space: SpaceId("general".into()),
+                    space: SpaceId::from_label("general"),
                     author: IdentityId([1; 32]),
                     time: SendTime {
                         logical: n + r + 1,

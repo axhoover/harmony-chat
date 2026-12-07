@@ -81,10 +81,10 @@ fn delta(counter: &AtomicU64, before: u64) -> u64 {
 
 #[test]
 fn chat_send_and_receive_each_cost_one_durable_commit() {
-    let ch = SpaceId("general".to_string());
+    let ch = SpaceId::from_label("general");
     let mut a = node("alice");
     let mut b = node("bob");
-    a.engine.create_space(&ch).expect("create");
+    a.engine.create_space(&ch, "test").expect("create");
     let kp = key_exchange(&b.engine.publish_key_package(&ch).expect("kp"), false);
     a.engine.add_member(&ch, &kp, 1_000).expect("add");
     let welcome = key_exchange(&a.engine.tick(6_000).expect("tick"), true);
@@ -122,10 +122,10 @@ fn chat_send_and_receive_each_cost_one_durable_commit() {
 /// durable commit, the same budget as a single live receive.
 #[test]
 fn applying_a_direct_catch_up_batch_costs_one_durable_commit() {
-    let ch = SpaceId("general".to_string());
+    let ch = SpaceId::from_label("general");
     let mut a = node("alice");
     let mut b = node("bob");
-    a.engine.create_space(&ch).expect("create");
+    a.engine.create_space(&ch, "test").expect("create");
     let kp = key_exchange(&b.engine.publish_key_package(&ch).expect("kp"), false);
     a.engine.add_member(&ch, &kp, 1_000).expect("add");
     let welcome = key_exchange(&a.engine.tick(6_000).expect("tick"), true);
@@ -168,10 +168,10 @@ fn group_state_written_at_batch_end_is_the_final_state() {
     // The deferred write must capture the state AFTER the last frame of the batch:
     // a Bob revived from disk right after a catch-up must NOT re-deliver the
     // replayed frames (a stale ratchet would), and must decrypt Alice's next one.
-    let ch = SpaceId("general".to_string());
+    let ch = SpaceId::from_label("general");
     let mut a = node("alice");
     let mut b = node("bob");
-    a.engine.create_space(&ch).expect("create");
+    a.engine.create_space(&ch, "test").expect("create");
     let kp = key_exchange(&b.engine.publish_key_package(&ch).expect("kp"), false);
     a.engine.add_member(&ch, &kp, 1_000).expect("add");
     let welcome = key_exchange(&a.engine.tick(6_000).expect("tick"), true);
@@ -240,10 +240,10 @@ fn group_state_written_at_batch_end_is_the_final_state() {
 /// (no durable commit, no group-state snapshot) on either side, yet still delivers.
 #[test]
 fn signals_cost_no_disk_writes() {
-    let ch = SpaceId("general".to_string());
+    let ch = SpaceId::from_label("general");
     let mut a = node("alice");
     let mut b = node("bob");
-    a.engine.create_space(&ch).expect("create");
+    a.engine.create_space(&ch, "test").expect("create");
     let kp = key_exchange(&b.engine.publish_key_package(&ch).expect("kp"), false);
     a.engine.add_member(&ch, &kp, 1_000).expect("add");
     let welcome = key_exchange(&a.engine.tick(6_000).expect("tick"), true);
@@ -297,7 +297,7 @@ fn signals_cost_no_disk_writes() {
 /// after its settle window). Only `a`'s state matters to the callers, so the
 /// added members never join. Returns the clock after the last add.
 fn found_and_add(a: &mut Node, ch: &SpaceId, others: &mut [Node]) -> u64 {
-    a.engine.create_space(ch).expect("create");
+    a.engine.create_space(ch, "test").expect("create");
     let mut now = 1_000;
     for other in others.iter_mut() {
         let kp = key_exchange(&other.engine.publish_key_package(ch).expect("kp"), false);
@@ -327,7 +327,7 @@ fn stored_state_bytes(node: Node, ch: &SpaceId) -> (Node, usize) {
 /// same at 2 and 6 members while the state grows.
 #[test]
 fn a_message_writes_only_the_changed_mls_entries() {
-    let ch = SpaceId("general".to_string());
+    let ch = SpaceId::from_label("general");
     let mut per_send = Vec::new();
     let mut states = Vec::new();
     for size in [2usize, 6] {
@@ -364,10 +364,10 @@ fn a_message_writes_only_the_changed_mls_entries() {
 /// talking to its peer).
 #[test]
 fn a_batch_that_fails_to_commit_forces_a_full_state_rewrite() {
-    let ch = SpaceId("general".to_string());
+    let ch = SpaceId::from_label("general");
     let mut a = node("alice");
     let mut b = node("bob");
-    a.engine.create_space(&ch).expect("create");
+    a.engine.create_space(&ch, "test").expect("create");
     let kp = key_exchange(&b.engine.publish_key_package(&ch).expect("kp"), false);
     a.engine.add_member(&ch, &kp, 1_000).expect("add");
     let welcome = key_exchange(&a.engine.tick(6_000).expect("tick"), true);

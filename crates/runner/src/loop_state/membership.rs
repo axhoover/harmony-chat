@@ -141,7 +141,7 @@ impl LoopState {
         let topic_key = generate_topic_key()?;
         let prior = engine.topic_key(&space)?;
         engine.save_topic_key(&space, &topic_key.0)?;
-        let step = match engine.create_space(&space) {
+        let step = match engine.create_space(&space, "test") {
             Ok(step) => step,
             Err(e) => {
                 let restored = match prior {

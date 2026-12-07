@@ -17,7 +17,7 @@ use crate::error::{backend, serialization};
 use crate::{
     blob_ref_key, decode_message, expiry_index_key, group_entry_key, id_index_key,
     media_counter_key, membership_key, membership_space, message_blob_hashes, message_key,
-    space_bounds, space_prefix, target_index_key, AccountStore, GroupStateEntries, GroupStateStore,
+    space_bounds, space_from_str, space_prefix, space_str, target_index_key, AccountStore, GroupStateEntries, GroupStateStore,
     GroupStateWrite, MediaCounterStore, MembershipSlot, MembershipStore, MessageLog, ProfileStore,
     RelayMark, RelayMarkStore, SpacePeerStore, SpaceTopicStore, StoreError, WriteBatch,
     EXPIRY_PREFIX_LEN,
@@ -63,8 +63,9 @@ const SCHEMA_VERSION_KEY: &str = "schema_version";
 /// History: 2 the `Post` kind + the `MESSAGE_IDS`/`TARGETS` indexes; 3 `Post.channel` and
 /// `Content::Channel`; 4 per-entry MLS state and `BLOB_REFS`; 5 `Content::Leave` and the
 /// `MEMBERSHIP` table; 6 hybrid Ed25519 + ML-DSA-44 keys in the stored MLS state, account
-/// records and profiles.
-pub const SCHEMA_VERSION: u64 = 6;
+/// records and profiles; 7 32-byte `SpaceId`s in every key, `Content::Admission` and the
+/// `JoinTicket` membership slot (DEFERRED.md #117).
+pub const SCHEMA_VERSION: u64 = 7;
 /// Per-space relay catch-up cursor sets (trust-model F1). Key is the space
 /// name; value is the cursors in saved order, each a fixed
 /// [`RELAY_MARK_RECORD_LEN`]-byte record (see [`encode_relay_marks`]). The table
@@ -455,7 +456,7 @@ impl<'txn> LogTables<'txn> {
     }
 
     /// The stored message with id `id` in `space`, found through the id index.
-    fn get(&self, space: &str, id: &[u8; 32]) -> Result<Option<Message>, StoreError> {
+    fn get(&self, space: &[u8], id: &[u8; 32]) -> Result<Option<Message>, StoreError> {
         get_by_id(&self.ids, &self.messages, space, id)
     }
 }
@@ -465,7 +466,7 @@ impl<'txn> LogTables<'txn> {
 fn get_by_id(
     ids: &impl ReadableTable<&'static [u8], u64>,
     messages: &impl ReadableTable<&'static [u8], &'static [u8]>,
-    space: &str,
+    space: &[u8],
     id: &[u8; 32],
 ) -> Result<Option<Message>, StoreError> {
     let id_key = id_index_key(space, id);
@@ -692,14 +693,14 @@ impl GroupStateStore for RedbStore {
                     .map_err(backend)?;
             }
             let mut groups = txn.open_table(GROUPS).map_err(backend)?;
-            groups.insert(space.0.as_str(), ()).map_err(backend)?;
+            groups.insert(space_str(space).as_str(), ()).map_err(backend)?;
             let mut pending = txn.open_table(PENDING_COMMITS).map_err(backend)?;
             match pending_commit {
                 Some(record) => {
-                    pending.insert(space.0.as_str(), record).map_err(backend)?;
+                    pending.insert(space_str(space).as_str(), record).map_err(backend)?;
                 }
                 None => {
-                    pending.remove(space.0.as_str()).map_err(backend)?;
+                    pending.remove(space_str(space).as_str()).map_err(backend)?;
                 }
             }
             Ok(((), true))
@@ -715,7 +716,7 @@ impl GroupStateStore for RedbStore {
         with_read_txn!(self, |txn| {
             let table = txn.open_table(PENDING_COMMITS).map_err(backend)?;
             let record = table
-                .get(space.0.as_str())
+                .get(space_str(space).as_str())
                 .map_err(backend)?
                 .map(|record| record.value().to_vec());
             Ok(record)
@@ -725,7 +726,7 @@ impl GroupStateStore for RedbStore {
     fn load_state(&self, space: &SpaceId) -> Result<GroupStateEntries, StoreError> {
         with_read_txn!(self, |txn| {
             let groups = txn.open_table(GROUPS).map_err(backend)?;
-            if groups.get(space.0.as_str()).map_err(backend)?.is_none() {
+            if groups.get(space_str(space).as_str()).map_err(backend)?.is_none() {
                 return Err(StoreError::NotFound(space.clone()));
             }
             let entries = txn.open_table(GROUP_ENTRIES).map_err(backend)?;
@@ -749,7 +750,7 @@ impl GroupStateStore for RedbStore {
             let mut out = Vec::new();
             for entry in table.iter().map_err(backend)? {
                 let (key, _value) = entry.map_err(backend)?;
-                out.push(SpaceId(key.value().to_string()));
+                out.push(space_from_str(key.value())?);
             }
             Ok(out)
         })
@@ -760,9 +761,9 @@ impl GroupStateStore for RedbStore {
             let mut entries = txn.open_table(GROUP_ENTRIES).map_err(backend)?;
             remove_group_entries(&mut entries, &space.0)?;
             let mut groups = txn.open_table(GROUPS).map_err(backend)?;
-            groups.remove(space.0.as_str()).map_err(backend)?;
+            groups.remove(space_str(space).as_str()).map_err(backend)?;
             let mut pending = txn.open_table(PENDING_COMMITS).map_err(backend)?;
-            pending.remove(space.0.as_str()).map_err(backend)?;
+            pending.remove(space_str(space).as_str()).map_err(backend)?;
             Ok(((), true))
         })
     }
@@ -771,7 +772,7 @@ impl GroupStateStore for RedbStore {
 /// Remove every [`GROUP_ENTRIES`] row of `space`.
 fn remove_group_entries(
     entries: &mut Table<'_, &'static [u8], &'static [u8]>,
-    space: &str,
+    space: &[u8],
 ) -> Result<(), StoreError> {
     let prefix = space_prefix(space, 0);
     // Collect first: the range borrows the table.
@@ -793,7 +794,7 @@ impl SpacePeerStore for RedbStore {
     fn save_peers(&mut self, space: &SpaceId, blob: &[u8]) -> Result<(), StoreError> {
         self.write(|txn| {
             let mut table = txn.open_table(SPACE_PEERS).map_err(backend)?;
-            table.insert(space.0.as_str(), blob).map_err(backend)?;
+            table.insert(space_str(space).as_str(), blob).map_err(backend)?;
             Ok(((), true))
         })
     }
@@ -802,7 +803,7 @@ impl SpacePeerStore for RedbStore {
         with_read_txn!(self, |txn| {
             let table = txn.open_table(SPACE_PEERS).map_err(backend)?;
             let blob = table
-                .get(space.0.as_str())
+                .get(space_str(space).as_str())
                 .map_err(backend)?
                 .map(|blob| blob.value().to_vec());
             Ok(blob)
@@ -812,7 +813,7 @@ impl SpacePeerStore for RedbStore {
     fn delete_peers(&mut self, space: &SpaceId) -> Result<(), StoreError> {
         self.write(|txn| {
             let mut table = txn.open_table(SPACE_PEERS).map_err(backend)?;
-            table.remove(space.0.as_str()).map_err(backend)?;
+            table.remove(space_str(space).as_str()).map_err(backend)?;
             Ok(((), true))
         })
     }
@@ -823,7 +824,7 @@ impl SpaceTopicStore for RedbStore {
         self.write(|txn| {
             let mut table = txn.open_table(SPACE_TOPIC_KEYS).map_err(backend)?;
             table
-                .insert(space.0.as_str(), key.as_slice())
+                .insert(space_str(space).as_str(), key.as_slice())
                 .map_err(backend)?;
             Ok(((), true))
         })
@@ -832,7 +833,7 @@ impl SpaceTopicStore for RedbStore {
     fn load_topic_key(&self, space: &SpaceId) -> Result<Option<[u8; 32]>, StoreError> {
         with_read_txn!(self, |txn| {
             let table = txn.open_table(SPACE_TOPIC_KEYS).map_err(backend)?;
-            let found = table.get(space.0.as_str()).map_err(backend)?;
+            let found = table.get(space_str(space).as_str()).map_err(backend)?;
             match found {
                 None => Ok(None),
                 Some(value) => <[u8; 32]>::try_from(value.value()).map(Some).map_err(|_| {
@@ -849,7 +850,7 @@ impl SpaceTopicStore for RedbStore {
     fn delete_topic_key(&mut self, space: &SpaceId) -> Result<(), StoreError> {
         self.write(|txn| {
             let mut table = txn.open_table(SPACE_TOPIC_KEYS).map_err(backend)?;
-            table.remove(space.0.as_str()).map_err(backend)?;
+            table.remove(space_str(space).as_str()).map_err(backend)?;
             Ok(((), true))
         })
     }
@@ -923,7 +924,7 @@ impl RelayMarkStore for RedbStore {
         self.write(|txn| {
             let mut table = txn.open_table(RELAY_CURSORS).map_err(backend)?;
             table
-                .insert(space.0.as_str(), bytes.as_slice())
+                .insert(space_str(space).as_str(), bytes.as_slice())
                 .map_err(backend)?;
             Ok(((), true))
         })
@@ -932,7 +933,7 @@ impl RelayMarkStore for RedbStore {
     fn load_marks(&self, space: &SpaceId) -> Result<Vec<RelayMark>, StoreError> {
         with_read_txn!(self, |txn| {
             let table = txn.open_table(RELAY_CURSORS).map_err(backend)?;
-            let found = table.get(space.0.as_str()).map_err(backend)?;
+            let found = table.get(space_str(space).as_str()).map_err(backend)?;
             match found {
                 Some(value) => decode_relay_marks(value.value()),
                 None => Ok(Vec::new()),
@@ -947,7 +948,7 @@ impl RelayMarkStore for RedbStore {
             for entry in table.iter().map_err(backend)? {
                 let (key, value) = entry.map_err(backend)?;
                 out.push((
-                    SpaceId(key.value().to_string()),
+                    space_from_str(key.value())?,
                     decode_relay_marks(value.value())?,
                 ));
             }
@@ -958,7 +959,7 @@ impl RelayMarkStore for RedbStore {
     fn delete_marks(&mut self, space: &SpaceId) -> Result<(), StoreError> {
         self.write(|txn| {
             let mut table = txn.open_table(RELAY_CURSORS).map_err(backend)?;
-            table.remove(space.0.as_str()).map_err(backend)?;
+            table.remove(space_str(space).as_str()).map_err(backend)?;
             Ok(((), true))
         })
     }

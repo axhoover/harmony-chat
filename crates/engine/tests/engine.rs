@@ -70,7 +70,7 @@ fn node(name: &str) -> Node {
 }
 
 fn space() -> SpaceId {
-    SpaceId("general".to_string())
+    SpaceId::from_label("general")
 }
 
 // === Harness ===
@@ -187,7 +187,7 @@ fn any_profile_update(step: &EngineStep) -> bool {
 /// A founds `ch`, B publishes a key package, A adds B and ticks to finalize, B
 /// joins from the released welcome. Leaves A and B active at epoch 1, lock-step.
 fn found_and_add(a: &mut Node, b: &mut Node, ch: &SpaceId, now: u64) {
-    a.engine.create_space(ch).expect("create");
+    a.engine.create_space(ch, "test").expect("create");
     let published = b.engine.publish_key_package(ch).expect("publish kp");
     let kp = first_key_package(&published);
     a.engine.add_member(ch, &kp, now).expect("add b");
@@ -967,7 +967,7 @@ fn screen_share_on_an_unknown_space_is_a_no_op() {
     let mut a = node("alice");
     let step = a
         .engine
-        .send_screen_share(&SpaceId("nowhere".to_string()), false, 1_000)
+        .send_screen_share(&SpaceId::from_label("nowhere"), false, 1_000)
         .expect("no error");
     assert!(step.outbound().is_empty() && step.events.is_empty());
 }
@@ -1065,7 +1065,7 @@ fn inbound_status_change_is_flip_only() {
 fn set_status_rejects_over_cap_custom() {
     let ch = space();
     let mut a = node("alice");
-    a.engine.create_space(&ch).expect("create");
+    a.engine.create_space(&ch, "test").expect("create");
     let too_long = "x".repeat(STATUS_CUSTOM_MAX_SCALARS + 1);
     assert!(
         matches!(
@@ -1594,7 +1594,7 @@ fn restart_after_send_does_not_rewind_the_sender_ratchet() {
 fn send_tags_origin_and_delete_message_removes_it() {
     let ch = space();
     let mut a = node("alice");
-    a.engine.create_space(&ch).expect("create");
+    a.engine.create_space(&ch, "test").expect("create");
 
     let step = a
         .engine
@@ -1691,7 +1691,7 @@ fn inviter_detects_existing_member_and_re_add_errors() {
 
     // Found + add B by hand so we can KEEP B's published key package and replay it
     // after B is a member (the duplicate a reconnecting peer would re-deliver).
-    a.engine.create_space(&ch).expect("create");
+    a.engine.create_space(&ch, "test").expect("create");
     let kp_b = first_key_package(&b.engine.publish_key_package(&ch).expect("publish kp"));
     a.engine.add_member(&ch, &kp_b, 1_000).expect("add b");
     let finalized = a.engine.tick(6_000).expect("tick");
@@ -1747,11 +1747,11 @@ fn active_spaces_lists_members_and_set_ttl_is_accepted() {
     assert!(a.engine.active_spaces().is_empty());
 
     let ch = space();
-    a.engine.create_space(&ch).expect("create");
+    a.engine.create_space(&ch, "test").expect("create");
     assert_eq!(a.engine.active_spaces(), vec![ch.clone()]);
 
-    let other = SpaceId("random".to_string());
-    a.engine.create_space(&other).expect("create other");
+    let other = SpaceId::from_label("random");
+    a.engine.create_space(&other, "test").expect("create other");
     let mut got = a.engine.active_spaces();
     got.sort_by(|x, y| x.0.cmp(&y.0));
     assert_eq!(got, vec![ch.clone(), other]);
@@ -2502,11 +2502,11 @@ fn refresh_profile_emits_request_effect() {
 #[test]
 fn leave_space_purges_local_state_and_spares_others() {
     let ch = space();
-    let other = SpaceId("other".to_string());
+    let other = SpaceId::from_label("other");
     let mut a = node("alice");
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000);
-    a.engine.create_space(&other).expect("create other");
+    a.engine.create_space(&other, "test").expect("create other");
     a.engine.save_topic_key(&ch, &[7u8; 32]).expect("save key");
     a.engine
         .save_topic_key(&other, &[8u8; 32])
@@ -2872,7 +2872,7 @@ fn send_during_pending_add_flushes_at_new_epoch() {
     let mut b = node("bob");
 
     // A founds; B publishes a key package; A begins adding B (commit pending @ ep 0).
-    a.engine.create_space(&ch).expect("create");
+    a.engine.create_space(&ch, "test").expect("create");
     let published = b.engine.publish_key_package(&ch).expect("publish kp");
     let kp = first_key_package(&published);
     a.engine.add_member(&ch, &kp, 1_000).expect("add b");
@@ -2958,7 +2958,7 @@ fn delete_while_queued_is_not_flushed() {
     let mut a = node("alice");
     let mut b = node("bob");
 
-    a.engine.create_space(&ch).expect("create");
+    a.engine.create_space(&ch, "test").expect("create");
     let kp = first_key_package(&b.engine.publish_key_package(&ch).expect("kp"));
     a.engine.add_member(&ch, &kp, 1_000).expect("add b");
 
@@ -3212,7 +3212,7 @@ fn send_file_delivers_metadata_only() {
 fn oversize_message_is_rejected_without_mutating_state() {
     let ch = space();
     let mut a = node("alice");
-    a.engine.create_space(&ch).expect("create");
+    a.engine.create_space(&ch, "test").expect("create");
 
     // A small send first: it takes the next Lamport tick and lands in the log.
     let ok = a
@@ -3258,7 +3258,7 @@ fn oversize_message_is_rejected_without_mutating_state() {
 fn near_cap_message_is_accepted() {
     let ch = space();
     let mut a = node("alice");
-    a.engine.create_space(&ch).expect("create");
+    a.engine.create_space(&ch, "test").expect("create");
 
     // postcard(Content::Post(Post::text(String))) overhead is the variant tag (1 byte),
     // a length varint (2 bytes for lengths in 128..16384), the empty lists and the
@@ -3673,14 +3673,14 @@ fn forged_id_cannot_censor_a_real_message() {
 #[test]
 fn chat_lands_in_the_arrival_space() {
     let ch = space();
-    let other = SpaceId("other-channel".to_string());
+    let other = SpaceId::from_label("other-channel");
     let mut a = node("alice");
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000);
 
     // A genuinely sends on `other` (A is its sole member), yielding a real Message with
     // `space == other` and a VALID content-addressed id over `other`.
-    a.engine.create_space(&other).expect("create other");
+    a.engine.create_space(&other, "test").expect("create other");
     let echo = a
         .engine
         .send_op(&other, Content::Post(Post::text("planted")), None, 5_000)
@@ -3719,8 +3719,8 @@ fn wrong_group_frame_does_not_poison_behind_or_trigger_catch_up() {
     found_and_add(&mut a, &mut b, &ch, 1_000); // ch: both at epoch 1
 
     // A separate space (a DIFFERENT MLS group id) bumped ABOVE ch's epoch.
-    let other = SpaceId("other-channel".to_string());
-    a.engine.create_space(&other).expect("create other");
+    let other = SpaceId::from_label("other-channel");
+    a.engine.create_space(&other, "test").expect("create other");
     a.engine.self_update(&other, 2_000).expect("self-update 1");
     a.engine.tick(3_500).expect("finalize 1"); // other -> epoch 1
     a.engine.self_update(&other, 4_000).expect("self-update 2");
@@ -4938,7 +4938,7 @@ fn largest_accepted(mut send: impl FnMut(usize) -> Result<EngineStep, EngineErro
 /// one frame, and the requester's follow-up broadcasts pull everything.
 #[test]
 fn gossip_catch_up_fits_max_size_frames_and_completes_through_follow_ups() {
-    let ch = SpaceId("\u{1D11E}".repeat(30));
+    let ch = SpaceId([0xFF; 32]);
     let (mut a, mut b, mut c) = trio(&ch);
     // Enough max-size (~3.3 KB) frames to overflow at least two default budgets, so
     // the follow-up path is exercised whatever the budget is.
@@ -5033,9 +5033,9 @@ fn gossip_catch_up_fits_max_size_frames_and_completes_through_follow_ups() {
 #[test]
 fn catch_up_messages_are_bound_to_their_carrier_space() {
     let ch = space();
-    let other = SpaceId("other".to_string());
+    let other = SpaceId::from_label("other");
     let (mut a, mut b, mut c) = trio(&ch);
-    a.engine.create_space(&other).expect("other");
+    a.engine.create_space(&other, "test").expect("other");
     let sent = a
         .engine
         .send_op(&ch, Content::Post(Post::text("hi")), None, 5_000)
@@ -5171,7 +5171,7 @@ fn restart_mid_add_keeps_the_welcome_route() {
     let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
-    a.engine.create_space(&ch).expect("create");
+    a.engine.create_space(&ch, "test").expect("create");
     let kp = first_key_package(&b.engine.publish_key_package(&ch).expect("kp"));
     let route = PeerHint(vec![7, 7, 7]);
     a.engine
@@ -5349,7 +5349,7 @@ fn a_delete_that_arrives_first_still_erases_its_target_and_edits() {
 fn send_op_refuses_invalid_and_placeholder_content_without_side_effects() {
     let ch = space();
     let mut a = node("alice");
-    a.engine.create_space(&ch).expect("create");
+    a.engine.create_space(&ch, "test").expect("create");
     let first = a
         .engine
         .send_op(&ch, Content::Post(Post::text("one")), None, 5_000)

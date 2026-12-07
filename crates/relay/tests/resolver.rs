@@ -55,7 +55,7 @@ impl Peer {
 }
 
 fn space() -> SpaceId {
-    SpaceId("general".to_string())
+    SpaceId::from_label("general")
 }
 
 /// Build an n-member group: `peers[0]` creates the space and adds the rest in

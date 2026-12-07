@@ -71,6 +71,7 @@ pub(super) mod content_kinds {
     pub(in crate::engine) const CALL: u32 = 5; // postcard(CallEvent)
     pub(in crate::engine) const LEAVE: u32 = 6; // empty body (DEFERRED.md #35)
     pub(in crate::engine) const CHANNEL: u32 = 7; // postcard(ChannelChange)
+    pub(in crate::engine) const ADMISSION: u32 = 8; // postcard(AdmissionOp)
 }
 
 /// Body of a [`Content::Edit`].
@@ -107,6 +108,7 @@ pub(super) fn encode_content(content: &Content) -> Result<(u32, Vec<u8>), Engine
         Content::Call(event) => (k::CALL, postcard_body(event)?),
         Content::Channel(change) => (k::CHANNEL, postcard_body(change)?),
         Content::Leave => (k::LEAVE, Vec::new()),
+        Content::Admission(op) => (k::ADMISSION, postcard_body(op)?),
         Content::Unknown { kind, raw } => (*kind, raw.clone()),
     })
 }
@@ -131,6 +133,9 @@ pub(super) fn decode_content(content_kind: u32, content_body: Vec<u8>) -> Conten
         k::CALL => decode_body::<CallEvent>(&content_body).map(Content::Call),
         k::CHANNEL => decode_body::<ChannelChange>(&content_body).map(Content::Channel),
         k::LEAVE => Ok(Content::Leave),
+        k::ADMISSION => {
+            decode_body::<harmony_core_types::AdmissionOp>(&content_body).map(Content::Admission)
+        }
         _ => Err(EngineError::UnsendableContent(content_kind)),
     };
     // Canonical form only: postcard ignores trailing bytes, so two different bodies
@@ -175,7 +180,7 @@ pub(super) fn message_id_raw(
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"harmony-message-id:v2");
     hasher.update(&author.0);
-    let chan = space.0.as_bytes();
+    let chan = &space.0;
     hasher.update(&(chan.len() as u64).to_le_bytes());
     hasher.update(chan);
     hasher.update(&logical.to_le_bytes());
@@ -352,7 +357,7 @@ mod payload_codec_tests {
     use harmony_core_types::{EmojiRef, ReactionOp};
 
     fn space() -> SpaceId {
-        SpaceId("general".to_string())
+        SpaceId::from_label("general")
     }
 
     fn author() -> IdentityId {
@@ -484,7 +489,7 @@ mod payload_codec_tests {
         let sent = message(Content::Post(Post::text("hi")));
         let bytes = encode_payload(&AppPayload::Chat(sent.clone())).expect("encode");
         let mallory = IdentityId([8u8; 32]);
-        let other = SpaceId("random".to_string());
+        let other = SpaceId::from_label("random");
         let as_mallory = decode_chat(&bytes, &space(), &mallory);
         assert_eq!(as_mallory.author, mallory);
         assert_ne!(as_mallory.id, sent.id);

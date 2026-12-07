@@ -27,6 +27,19 @@ impl<S: EngineStore> Engine<S> {
         route: Option<PeerHint>,
         now_ms: u64,
     ) -> Result<EngineStep, EngineError> {
+        self.add_member_with_context(space, key_package, route, None, now_ms)
+    }
+
+    /// The add itself, optionally setting the space context (encoded) in the SAME
+    /// commit (see [`Self::add_member_admitted`]).
+    pub(super) fn add_member_with_context(
+        &mut self,
+        space: &SpaceId,
+        key_package: &[u8],
+        route: Option<PeerHint>,
+        context: Option<Vec<u8>>,
+        now_ms: u64,
+    ) -> Result<EngineStep, EngineError> {
         // Identity v2: never seat a device its account has revoked (or retired by
         // a rotation we know of). The credential itself verifies inside crypto.
         let device = device_in_key_package(key_package)?;
@@ -43,7 +56,11 @@ impl<S: EngineStore> Engine<S> {
             if commit_blocked(active) {
                 return Err(EngineError::CommitInFlight(space.clone()));
             }
-            let (commit, welcome) = active.group.add_member(&self.signer, key_package)?;
+            let (commit, welcome) = active.group.add_member_with_context(
+                &self.signer,
+                key_package,
+                context.as_deref(),
+            )?;
             active.pending = Some(PendingCommit {
                 commit_bytes: commit.clone(),
                 intent: CommitIntent::AddMember {
@@ -329,6 +346,7 @@ impl<S: EngineStore> Engine<S> {
         self.refresh_call_keys(space, step);
         // Departed leaves this commit removed are no longer owed a removal.
         self.prune_departures(space)?;
+        self.emit_context_if_changed(space, step);
         Ok(())
     }
 }

@@ -17,7 +17,7 @@ use harmony_store::{GroupStateStore, MemoryStore};
 use crate::{Engine, EngineConfig};
 
 fn space() -> SpaceId {
-    SpaceId("revive".to_string())
+    SpaceId::from_label("revive")
 }
 
 /// Build a `MemoryStore` already holding a group blob for `space` that carries a
@@ -30,7 +30,7 @@ fn store_with_orphaned_pending(keystore: &Keystore, space: &SpaceId) -> MemorySt
     let signer = signer_from_device(&seed);
     let credential = keystore.credential().expect("credential");
 
-    let mut group = SpaceGroup::create(space, &signer, &credential).expect("create group");
+    let mut group = SpaceGroup::create(space, &signer, &credential, b"ctx").expect("create group");
     // Stage a self-update without merging it -> the provider storage (which is
     // what gets persisted) now carries a pending commit.
     let _commit = group.self_update(&signer).expect("stage pending commit");

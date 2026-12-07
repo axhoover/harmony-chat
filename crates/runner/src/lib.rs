@@ -1998,7 +1998,7 @@ mod tests {
     /// provider is known.
     #[test]
     fn first_learned_peer_resolves_one_or_none() {
-        let ch = |s: &str| SpaceId(s.to_string());
+        let ch = |s: &str| SpaceId::from_label(s);
         let mut peers: HashMap<SpaceId, Vec<PeerAddr>> = HashMap::new();
         peers.insert(ch("general"), vec![addr(1), addr(2)]);
         peers.insert(ch("random"), vec![addr(3)]);

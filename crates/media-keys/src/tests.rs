@@ -275,7 +275,7 @@ fn real_openmls_exporter_drives_the_protector() {
     }
 
     // Build a 2-member group: A creates the space and adds B.
-    let space = SpaceId("call".to_string());
+    let space = SpaceId::from_label("call");
     let signer_a = signer();
     let signer_b = signer();
     let id_a = device_of(&signer_a);

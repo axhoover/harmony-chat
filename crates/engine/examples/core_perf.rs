@@ -110,7 +110,7 @@ fn deliver(step: &EngineStep, from: &IdentityId, to: &mut Node, now: u64) {
 fn grown_group(size: usize, ch: &SpaceId, now: &mut u64) -> (Node, Node) {
     let mut a = node("alice");
     let mut b = node("bob");
-    a.engine.create_space(ch).unwrap();
+    a.engine.create_space(ch, "test").unwrap();
     let pk = kp(&b.engine.publish_key_package(ch).unwrap());
     a.engine.add_member(ch, &pk, *now).unwrap();
     *now += 5_000;
@@ -148,7 +148,7 @@ fn section_group(sizes: &[usize]) {
         "KB written/beat"
     );
     for &g in sizes {
-        let ch = SpaceId("general".into());
+        let ch = SpaceId::from_label("general");
         let mut now = 1_000u64;
         let t = Instant::now();
         let (mut a, mut b) = grown_group(g, &ch, &mut now);
@@ -236,7 +236,7 @@ fn section_group(sizes: &[usize]) {
 
 fn section_catchup(g: usize, n: usize) {
     println!("\n== catchup: {g} members; B offline while A sends {n}, then B pulls over the direct channel ==");
-    let ch = SpaceId("general".into());
+    let ch = SpaceId::from_label("general");
     let mut now = 1_000u64;
     let (mut a, mut b) = grown_group(g, &ch, &mut now);
     let t = Instant::now();
@@ -312,7 +312,7 @@ fn synthetic(ch: &SpaceId, author: &IdentityId, i: u64, logical: u64) -> Message
         )))
     };
     let mut seed = i.to_le_bytes().to_vec();
-    seed.extend_from_slice(ch.0.as_bytes());
+    seed.extend_from_slice(&ch.0);
     Message {
         id: MessageId(*blake3::hash(&seed).as_bytes()),
         space: ch.clone(),
@@ -328,10 +328,10 @@ fn synthetic(ch: &SpaceId, author: &IdentityId, i: u64, logical: u64) -> Message
 
 fn section_history(n: u64) {
     println!("\n== history: startup + whole-log scans with {n} stored messages ==");
-    let ch = SpaceId("general".into());
+    let ch = SpaceId::from_label("general");
     let a = node("alice");
     let mut engine = a.engine;
-    engine.create_space(&ch).unwrap();
+    engine.create_space(&ch, "test").unwrap();
     let id = a.id.clone();
     let (ks, mut store) = engine.into_parts();
     store.begin_batch();
@@ -394,7 +394,7 @@ fn section_relay() {
     println!("\n== relay: buffer at its byte cap (every observe evicts) ==");
     for frames in [2_000usize, 8_000, 32_000] {
         let mut relay = Relay::new(relay_instance());
-        let ch = SpaceId("general".into());
+        let ch = SpaceId::from_label("general");
         let origin = IdentityId([7; 32]);
         // Cap = `frames` 1 KiB frames; we push 2x that, so the second half evicts.
         relay.set_max_buffered_bytes(frames * 1024);
@@ -442,7 +442,7 @@ fn send_loop(a: &mut Node, b: &mut Node, ch: &SpaceId, now: &mut u64, n: usize) 
 }
 
 fn section_profile(g: usize) {
-    let ch = SpaceId("general".into());
+    let ch = SpaceId::from_label("general");
     let mut now = 1_000u64;
     let (mut a, mut b) = grown_group(g, &ch, &mut now);
     send_loop(&mut a, &mut b, &ch, &mut now, 200);

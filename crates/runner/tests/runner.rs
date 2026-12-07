@@ -83,7 +83,7 @@ fn engine_config_settle(settle_window_ms: u64) -> EngineConfig {
 }
 
 fn space() -> SpaceId {
-    SpaceId("general".to_string())
+    SpaceId::from_label("general")
 }
 
 /// A spawned peer plus the on-disk paths needed to restart it from the SAME

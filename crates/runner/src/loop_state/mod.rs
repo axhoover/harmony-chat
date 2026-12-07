@@ -1275,7 +1275,7 @@ mod tests {
         };
         let period = cfg.idr_interval() as usize; // 24
         let generation = 7u64;
-        let space = SpaceId("screen-worker-test".to_string());
+        let space = SpaceId::from_label("screen-worker-test");
 
         let capture: Box<dyn ScreenCapture + Send> =
             Box::new(harmony_screen::SyntheticScreenCapture::new(w, h).expect("capture"));
@@ -1383,7 +1383,7 @@ mod tests {
         let encoder = ScreenEncoder::new(w, h, cfg).expect("encoder");
         let (tx, mut rx) = mpsc::channel::<ScreenSegmentMsg>(16);
         let stop = Arc::new(AtomicBool::new(false));
-        let space = SpaceId("screen-ends".to_string());
+        let space = SpaceId::from_label("screen-ends");
         let worker_space = space.clone();
         let handle = std::thread::spawn(move || {
             run_screen_worker(worker_space, 9, capture, encoder, 1000, tx, stop)
@@ -1482,7 +1482,7 @@ mod tests {
         let payload = encode_kx_envelope(
             from,
             KxArtifact::Welcome {
-                space: SpaceId("general".to_string()),
+                space: SpaceId::from_label("general"),
                 bytes: vec![9, 9],
                 topic_key: a.clone(),
             },
@@ -1522,7 +1522,7 @@ mod tests {
     #[test]
     #[allow(clippy::expect_used)]
     fn encode_kx_envelope_carries_the_given_reply_to_address() {
-        let space = SpaceId("kx-from-test".to_string());
+        let space = SpaceId::from_label("kx-from-test");
         let artifact = || KxArtifact::Welcome {
             space: space.clone(),
             bytes: vec![1, 2, 3, 4],

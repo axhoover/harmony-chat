@@ -32,7 +32,7 @@ fn config() -> EngineConfig {
 }
 
 fn space() -> SpaceId {
-    SpaceId("general".to_string())
+    SpaceId::from_label("general")
 }
 
 struct Dev {
@@ -140,7 +140,7 @@ fn alice_two_devices_and_bob() -> (Dev, Dev, Dev) {
     let ch = space();
     let mut laptop = new_account("alice");
     let mut bob = new_account("bob");
-    laptop.engine.create_space(&ch).unwrap();
+    laptop.engine.create_space(&ch, "test").unwrap();
     add_device(&mut laptop, &mut [], &mut bob, 1_000);
 
     let (mut phone, announce) = link(&mut laptop, 10_000);
@@ -163,7 +163,7 @@ fn alice_bob_carol() -> (Dev, Dev, Dev) {
     let mut alice = new_account("alice");
     let mut bob = new_account("bob");
     let mut carol = new_account("carol");
-    alice.engine.create_space(&ch).unwrap();
+    alice.engine.create_space(&ch, "test").unwrap();
     add_device(&mut alice, &mut [], &mut bob, 1_000);
     add_device(&mut alice, &mut [&mut bob], &mut carol, 10_000);
     (alice, bob, carol)

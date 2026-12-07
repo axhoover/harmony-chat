@@ -43,6 +43,8 @@ pub enum Delta {
     ChannelsChanged,
     /// A "left the space" line was added or erased (DEFERRED.md #35).
     DeparturesChanged,
+    /// The pending requests to join changed (DEFERRED.md #117).
+    JoinRequestsChanged,
 }
 
 /// Where an indexed op folds, so it can be found again on erase.
@@ -56,6 +58,7 @@ enum Slot {
     Call,
     Channel,
     Leave,
+    Admission,
 }
 
 #[derive(Clone, Debug)]
@@ -102,12 +105,15 @@ pub struct SpaceModel {
     pub channels: ChannelList,
     /// Who left the space, by their `Leave` op.
     pub departures: Departures,
+    /// Pending requests to join (DEFERRED.md #117).
+    pub join_requests: crate::JoinRequests,
     index: HashMap<MessageId, (OrderKey, Slot)>,
     posts: HashMap<MessageId, PostInfo>,
     targets: HashMap<MessageId, TargetOps>,
     emoji_ops: BTreeMap<OrderKey, (EmojiChange, IdentityId)>,
     call_ops: BTreeMap<OrderKey, (MessageId, IdentityId, CallEvent)>,
     channel_ops: BTreeMap<OrderKey, (MessageId, IdentityId, ChannelChange)>,
+    admission_ops: BTreeMap<OrderKey, (MessageId, IdentityId, harmony_core_types::AdmissionOp)>,
 }
 
 /// Two models are equal when they SHOW the same thing: the index is bookkeeping.
@@ -119,6 +125,7 @@ impl PartialEq for SpaceModel {
             && self.calls == other.calls
             && self.channels == other.channels
             && self.departures == other.departures
+            && self.join_requests == other.join_requests
     }
 }
 
@@ -211,6 +218,11 @@ impl SpaceModel {
                     .insert(op.id.clone(), op.author.clone());
                 Slot::Leave
             }
+            Content::Admission(admission) => {
+                self.admission_ops
+                    .insert(key, (op.id.clone(), op.author.clone(), admission.clone()));
+                Slot::Admission
+            }
             Content::Unknown { .. } => return Vec::new(),
         };
         self.index.insert(op.id.clone(), (key, slot.clone()));
@@ -248,6 +260,9 @@ impl SpaceModel {
             }
             Slot::Leave => {
                 self.departures.lines.remove(id);
+            }
+            Slot::Admission => {
+                self.admission_ops.remove(&key);
             }
         }
         self.refresh(&slot, id, false)
@@ -303,6 +318,19 @@ impl SpaceModel {
                 }
             }
             Slot::Leave => vec![Delta::DeparturesChanged],
+            Slot::Admission => {
+                let next = crate::joins::fold_admission_ops(
+                    self.admission_ops
+                        .iter()
+                        .map(|(order, (id, author, op))| (*order, id, author, op)),
+                );
+                if next == self.join_requests {
+                    Vec::new()
+                } else {
+                    self.join_requests = next;
+                    vec![Delta::JoinRequestsChanged]
+                }
+            }
         }
     }
 

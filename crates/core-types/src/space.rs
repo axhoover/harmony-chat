@@ -2,13 +2,56 @@
 
 use serde::{Deserialize, Serialize};
 
-/// A public space everyone can join. Maps 1:1 to an MLS group (see CLAUDE.md).
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
-pub struct SpaceId(pub String);
+/// A space: one MLS group. Its id is 32 bytes minted at random by the founder
+/// (`harmony_runner`, OS RNG), so two spaces can share a NAME; the name, description
+/// and icon are metadata carried in the space's context (see [`crate::SpaceContext`]).
+/// The id is the MLS `GroupId`, the input of the gossip-topic derivation, a store key
+/// and part of every message id.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct SpaceId(pub [u8; 32]);
 
-/// Maximum space-name length, counted in Unicode scalar values (`chars()`), as
-/// enforced by the UI when creating a space. Keeps names readable in the rail
-/// and the topbar; existing longer names (created before this cap) still load.
+impl SpaceId {
+    /// A deterministic id from a short label: the label's UTF-8 bytes, truncated or
+    /// zero-padded to 32. For tests, fixtures and examples only; a real space's id is
+    /// random.
+    pub fn from_label(label: &str) -> Self {
+        let mut id = [0u8; 32];
+        let bytes = label.as_bytes();
+        let n = bytes.len().min(32);
+        id[..n].copy_from_slice(&bytes[..n]);
+        Self(id)
+    }
+
+    /// The id as 64 lowercase hex digits (settings keys, logs).
+    pub fn to_hex(&self) -> String {
+        crate::hex::encode(&self.0)
+    }
+
+    /// Parse [`Self::to_hex`] output.
+    pub fn from_hex(s: &str) -> Option<Self> {
+        crate::hex::decode32(s).map(Self)
+    }
+
+    /// The first 8 hex digits, for a fallback label when no name is known yet.
+    pub fn short(&self) -> String {
+        crate::hex::encode(&self.0[..4])
+    }
+}
+
+impl std::fmt::Debug for SpaceId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SpaceId({})", self.short())
+    }
+}
+
+impl std::fmt::Display for SpaceId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.short())
+    }
+}
+
+/// Maximum space-name length, counted in Unicode scalar values (`chars()`). Keeps
+/// names readable in the rail and the topbar.
 pub const MAX_SPACE_NAME_CHARS: usize = 30;
 
 impl SpaceId {

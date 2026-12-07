@@ -43,7 +43,10 @@ mod state;
 mod wire;
 
 pub use error::CryptoError;
-pub use group::{frame_meta, FrameMeta, Incoming, PendingMember, SpaceGroup};
+pub use group::{
+    frame_meta, ContextGuard, FrameMeta, Incoming, PendingMember, SpaceGroup,
+    SPACE_CONTEXT_EXTENSION,
+};
 pub use harmony_account::{DeviceCredential, VerifiedDevice};
 pub use provider::{DeviceSigner, HarmonyProvider, HybridCrypto};
 pub use signal::{OpenedSignal, MAX_SIGNAL_BODY, SIGNAL_EXPORTER_LABEL};

@@ -91,7 +91,7 @@ mod tests {
 
     fn sample() -> Invite {
         Invite {
-            space: SpaceId("general".to_string()),
+            space: SpaceId::from_label("general"),
             contacts: vec![contact(7), contact(8), contact(9)],
         }
     }
@@ -99,7 +99,7 @@ mod tests {
     #[test]
     fn an_invite_with_no_contacts_is_refused() {
         let empty = Invite {
-            space: SpaceId("general".to_string()),
+            space: SpaceId::from_label("general"),
             contacts: Vec::new(),
         };
         let link = encode(&empty).expect("encode");
@@ -109,7 +109,7 @@ mod tests {
     #[test]
     fn four_contacts_still_make_a_pasteable_link() {
         let invite = Invite {
-            space: SpaceId("general".to_string()),
+            space: SpaceId::from_label("general"),
             contacts: (1..=4).map(contact).collect(),
         };
         let link = encode(&invite).expect("encode");

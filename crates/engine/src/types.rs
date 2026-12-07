@@ -372,6 +372,12 @@ pub enum EngineEvent {
     AccountLeftSpace(SpaceId),
     /// A foreign membership/self-update commit was applied; membership changed.
     MembershipChanged { space: SpaceId },
+    /// `space`'s context (name, description, icon, invites, approvals) is now
+    /// `context`: after we create or join a space, and after any commit changes it.
+    SpaceContextChanged {
+        space: SpaceId,
+        context: harmony_core_types::SpaceContext,
+    },
     /// A locally-issued commit was finalized (won its epoch / settled uncontested)
     /// and merged.
     CommitFinalized { space: SpaceId },
@@ -563,6 +569,11 @@ pub enum CommitIntent {
     SelfUpdate,
     /// Remove these revoked device leaves (identity v2).
     RemoveDevices { device_keys: Vec<SignatureKey> },
+    /// Change the space context (applied to the context as it is at staging, so
+    /// re-originating it after a lost epoch keeps the winner's change).
+    UpdateContext {
+        edit: harmony_core_types::ContextEdit,
+    },
 }
 
 /// Typed engine errors, wrapping the source errors of every layer it drives.
@@ -629,6 +640,13 @@ pub enum EngineError {
     NotJoined(SpaceId),
     #[error("already have channel {0:?}")]
     AlreadyJoined(SpaceId),
+    /// A space name, description, invite or other context change that breaks a
+    /// limit ([`harmony_core_types::SpaceContext::validate`]).
+    #[error("invalid space settings: {0}")]
+    InvalidSpaceContext(String),
+    /// The space carries no context this build can read.
+    #[error("space {0:?} has no readable context")]
+    NoSpaceContext(SpaceId),
     #[error("no pending key package for channel {0:?}")]
     NotJoining(SpaceId),
     #[error("a commit is already in flight for channel {0:?}; finalize or resolve it first")]

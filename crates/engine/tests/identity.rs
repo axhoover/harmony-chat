@@ -34,7 +34,7 @@ fn config() -> EngineConfig {
 }
 
 fn space() -> SpaceId {
-    SpaceId("general".to_string())
+    SpaceId::from_label("general")
 }
 
 struct Dev {
@@ -152,7 +152,7 @@ fn alice_two_devices_and_bob() -> (Dev, Dev, Dev) {
     let ch = space();
     let mut laptop = new_account("alice");
     let mut bob = new_account("bob");
-    laptop.engine.create_space(&ch).unwrap();
+    laptop.engine.create_space(&ch, "test").unwrap();
     add_device(&mut laptop, &mut [], &mut bob, 1_000);
 
     let (mut phone, announce) = link(&mut laptop, 10_000);
@@ -279,8 +279,8 @@ fn a_revoked_device_is_dropped_then_removed_and_signed_out() {
     );
 
     // Nobody seats the revoked device again.
-    let other = SpaceId("other".to_string());
-    bob.engine.create_space(&other).unwrap();
+    let other = SpaceId::from_label("other");
+    bob.engine.create_space(&other, "test").unwrap();
     let kp = key_package(&phone.engine.publish_key_package(&other).unwrap());
     assert!(matches!(
         bob.engine.add_member(&other, &kp, 50_000),

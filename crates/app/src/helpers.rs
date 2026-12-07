@@ -925,7 +925,7 @@ mod tests {
     fn message(logical: u64, id: u8, author: [u8; 32], content: Content) -> Message {
         Message {
             id: MessageId([id; 32]),
-            space: SpaceId("general".to_string()),
+            space: SpaceId::from_label("general"),
             author: IdentityId(author),
             time: SendTime {
                 logical,
@@ -1000,7 +1000,7 @@ mod tests {
         let me = IdentityId(ME);
         let mut messages: HashMap<SpaceId, Vec<Message>> = HashMap::new();
         messages.insert(
-            SpaceId("general".to_string()),
+            SpaceId::from_label("general"),
             vec![
                 mention_of(1, 1, OTHER, &[ME]), // read (marker 2)
                 mention_of(5, 2, OTHER, &[ME]), // unread (5 > 2)
@@ -1009,12 +1009,12 @@ mod tests {
             ],
         );
         messages.insert(
-            SpaceId("random".to_string()),
+            SpaceId::from_label("random"),
             vec![mention_of(9, 5, OTHER, &[ME])], // unread (no marker -> 0)
         );
         let mut last_read: BTreeMap<String, u64> = BTreeMap::new();
         last_read.insert(
-            read_key(&SpaceId("general".to_string()), &ChannelId::GENERAL),
+            read_key(&SpaceId::from_label("general"), &ChannelId::GENERAL),
             2,
         );
 
@@ -1043,7 +1043,7 @@ mod tests {
         // No mentions of me anywhere -> empty.
         let mut others: HashMap<SpaceId, Vec<Message>> = HashMap::new();
         others.insert(
-            SpaceId("x".to_string()),
+            SpaceId::from_label("x"),
             vec![text(1, 1, OTHER), mention_of(2, 2, OTHER, &[OTHER])],
         );
         assert!(collect_mentions(&others, &last_read, &me, 50, |_| "_".to_string()).is_empty());
@@ -1052,7 +1052,7 @@ mod tests {
     #[test]
     fn mentions_in_another_channel_use_that_channels_marker() {
         let me = IdentityId(ME);
-        let space = SpaceId("s".to_string());
+        let space = SpaceId::from_label("s");
         let design = ChannelId([7; 32]);
         let mut in_design = mention_of(3, 1, OTHER, &[ME]);
         if let Content::Post(post) = &mut in_design.content {
@@ -1072,7 +1072,7 @@ mod tests {
 
     #[test]
     fn channel_in_view_falls_back_to_general_once_unlisted() {
-        let space = SpaceId("s".to_string());
+        let space = SpaceId::from_label("s");
         let gone = ChannelId([9; 32]);
         let chosen = HashMap::from([(space.clone(), gone)]);
         let models = HashMap::from([(space.clone(), harmony_model::SpaceModel::default())]);
