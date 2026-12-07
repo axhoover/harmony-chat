@@ -77,6 +77,10 @@ pub enum Content {
     Call(CallEvent),
     /// A change to the space's channel list: see [`ChannelChange`].
     Channel(ChannelChange),
+    /// Pin or unpin a post: see [`PinChange`].
+    Pin(PinChange),
+    /// A vote in a poll: see [`Vote`].
+    Vote(Vote),
     /// A placeholder for a wire content kind this build does NOT understand (or a
     /// body that does not decode canonically), produced ONLY on decode, so a future
     /// op kind renders as a visible "unsupported message" line instead of vanishing.
@@ -105,6 +109,62 @@ pub struct Post {
     pub attachments: Vec<crate::FileRef>,
     /// The channel of the space this post is in ([`ChannelId::GENERAL`] by default).
     pub channel: crate::ChannelId,
+    /// The thread this post replies in: the id of the thread's ROOT post (a
+    /// top-level post of the same channel). `None` for a post in the channel itself.
+    /// A thread reply shows in its thread, not in the channel feed.
+    pub thread: Option<MessageId>,
+    /// A poll asked by this post (its `text` is the question). Votes are
+    /// [`Content::Vote`] ops naming this post.
+    pub poll: Option<Box<PollSpec>>,
+}
+
+/// The fewest options a poll may offer.
+pub const MIN_POLL_OPTIONS: usize = 2;
+/// The most options a poll may offer.
+pub const MAX_POLL_OPTIONS: usize = 10;
+/// The longest poll option, in characters.
+pub const MAX_POLL_OPTION_CHARS: usize = 55;
+
+/// The options of a poll carried on a [`Post`]. The post's text is the question.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PollSpec {
+    /// The answers, in display order ([`MIN_POLL_OPTIONS`] to [`MAX_POLL_OPTIONS`],
+    /// each trimmed, non-empty, at most [`MAX_POLL_OPTION_CHARS`] characters, no
+    /// control characters, no two equal).
+    pub options: Vec<String>,
+    /// Whether a voter may pick more than one option.
+    pub multi: bool,
+}
+
+/// One member's vote in a poll, carried in a [`Content::Vote`]. Each `(poll, voter)`
+/// is single-writer: the voter's vote with the greatest order wins, and an EMPTY
+/// `choices` withdraws the vote.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Vote {
+    /// The post that asked the poll.
+    pub poll: MessageId,
+    /// The chosen option indexes, strictly increasing. At most one for a
+    /// single-choice poll (a vote with more folds onto nothing).
+    pub choices: Vec<u8>,
+}
+
+/// Pin or unpin a post in its channel, carried in a [`Content::Pin`]. Per target
+/// the pin op with the greatest order wins. Any member may pin until roles land.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PinChange {
+    /// The pinned (or unpinned) post; its channel is the pin's channel.
+    pub target: MessageId,
+    /// Pin or unpin.
+    pub op: PinOp,
+}
+
+/// Whether a [`PinChange`] pins or unpins its target.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub enum PinOp {
+    /// Pin the post.
+    Add,
+    /// Unpin the post.
+    Remove,
 }
 
 impl Post {
@@ -133,6 +193,18 @@ impl Post {
     /// This post as a reply quoting `target`.
     pub fn replying_to(mut self, target: MessageId) -> Self {
         self.reply_to = Some(target);
+        self
+    }
+
+    /// This post as a reply in the thread rooted at `root`.
+    pub fn in_thread(mut self, root: MessageId) -> Self {
+        self.thread = Some(root);
+        self
+    }
+
+    /// This post asking a poll with `options` (its text is the question).
+    pub fn with_poll(mut self, options: Vec<String>, multi: bool) -> Self {
+        self.poll = Some(Box::new(PollSpec { options, multi }));
         self
     }
 
@@ -180,6 +252,38 @@ pub enum ContentError {
     ChannelName(#[from] crate::ChannelNameError),
     #[error("the general channel cannot be renamed or deleted")]
     GeneralChannel,
+    #[error("invalid poll: {0}")]
+    BadPoll(&'static str),
+    #[error("invalid vote: choices must be distinct option numbers in increasing order")]
+    BadVote,
+}
+
+/// The rules for a poll on a post: a non-empty question, [`MIN_POLL_OPTIONS`] to
+/// [`MAX_POLL_OPTIONS`] options, each trimmed, non-empty, at most
+/// [`MAX_POLL_OPTION_CHARS`] characters and free of control characters, and no two
+/// options equal.
+pub fn validate_poll(question: &str, poll: &PollSpec) -> Result<(), ContentError> {
+    if question.trim().is_empty() {
+        return Err(ContentError::BadPoll("a poll needs a question"));
+    }
+    if poll.options.len() < MIN_POLL_OPTIONS || poll.options.len() > MAX_POLL_OPTIONS {
+        return Err(ContentError::BadPoll("a poll needs 2 to 10 options"));
+    }
+    for (i, option) in poll.options.iter().enumerate() {
+        if option.trim() != option || option.is_empty() {
+            return Err(ContentError::BadPoll("an option is empty or padded"));
+        }
+        if option.chars().count() > MAX_POLL_OPTION_CHARS {
+            return Err(ContentError::BadPoll("an option is too long"));
+        }
+        if option.chars().any(char::is_control) {
+            return Err(ContentError::BadPoll("an option holds a control character"));
+        }
+        if poll.options[..i].contains(option) {
+            return Err(ContentError::BadPoll("two options are the same"));
+        }
+    }
+    Ok(())
 }
 
 impl Content {
@@ -202,6 +306,20 @@ impl Content {
                 }
                 for file in &post.attachments {
                     file.validate()?;
+                }
+                if let Some(poll) = &post.poll {
+                    validate_poll(&post.text, poll)?;
+                }
+                Ok(())
+            }
+            Content::Vote(vote) => {
+                let increasing = vote.choices.windows(2).all(|w| w[0] < w[1]);
+                let in_range = vote
+                    .choices
+                    .iter()
+                    .all(|c| usize::from(*c) < MAX_POLL_OPTIONS);
+                if !increasing || !in_range {
+                    return Err(ContentError::BadVote);
                 }
                 Ok(())
             }
@@ -240,7 +358,10 @@ impl Content {
                     Ok(())
                 }
             },
-            Content::Delete { .. } | Content::Call(_) | Content::Unknown { .. } => Ok(()),
+            Content::Delete { .. }
+            | Content::Call(_)
+            | Content::Pin(_)
+            | Content::Unknown { .. } => Ok(()),
         }
     }
 
@@ -258,13 +379,16 @@ impl Content {
     }
 
     /// Whether this content is durable SPACE STATE rather than conversation: the
-    /// channel list and the custom-emoji set (and every later op kind whose fold
+    /// channel list, the custom-emoji set and pins (and every later op kind whose fold
     /// describes the space, such as pins or the space profile). An admitting member
     /// sends a newcomer ALL of these, however old, beside the Welcome, plus only a
     /// window of recent conversation (`harmony-engine`'s state bundle). A new state
     /// kind MUST be added here, or newcomers will never see it.
     pub fn is_space_state(&self) -> bool {
-        matches!(self, Content::Channel(_) | Content::Emoji(_))
+        matches!(
+            self,
+            Content::Channel(_) | Content::Emoji(_) | Content::Pin(_)
+        )
     }
 
     /// Whether the author may EDIT this content with a [`Content::Edit`]: a post
@@ -287,6 +411,8 @@ impl Content {
         match self {
             Content::Edit { target, .. } | Content::Delete { target } => Some(target),
             Content::Reaction(reaction) => Some(&reaction.target),
+            Content::Pin(change) => Some(&change.target),
+            Content::Vote(vote) => Some(&vote.poll),
             _ => None,
         }
     }

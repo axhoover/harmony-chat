@@ -59,7 +59,7 @@ const SCHEMA_VERSION_KEY: &str = "schema_version";
 /// stored layout (a table's key or value encoding, `postcard(Message)` included,
 /// so any change to `Message` or `Content`). There are no migrations: a database
 /// with another version is refused with [`StoreError::SchemaMismatch`].
-pub const SCHEMA_VERSION: u64 = 4;
+pub const SCHEMA_VERSION: u64 = 5;
 /// Per-space relay catch-up cursor sets (trust-model F1). Key is the space
 /// name; value is the cursors in saved order, each a fixed
 /// [`RELAY_MARK_RECORD_LEN`]-byte record (see [`encode_relay_marks`]). The table

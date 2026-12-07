@@ -71,6 +71,9 @@ pub(super) mod content_kinds {
     pub(in crate::engine) const CALL: u32 = 5; // postcard(CallEvent)
                                                // 6 is reserved for the membership work's `Leave` op.
     pub(in crate::engine) const CHANNEL: u32 = 7; // postcard(ChannelChange)
+                                                  // 8 is reserved for the invites work's `Admission`.
+    pub(in crate::engine) const PIN: u32 = 9; // postcard(PinChange)
+    pub(in crate::engine) const VOTE: u32 = 10; // postcard(Vote)
 }
 
 /// Body of a [`Content::Edit`].
@@ -106,6 +109,8 @@ pub(super) fn encode_content(content: &Content) -> Result<(u32, Vec<u8>), Engine
         Content::Emoji(change) => (k::EMOJI, postcard_body(change)?),
         Content::Call(event) => (k::CALL, postcard_body(event)?),
         Content::Channel(change) => (k::CHANNEL, postcard_body(change)?),
+        Content::Pin(change) => (k::PIN, postcard_body(change)?),
+        Content::Vote(vote) => (k::VOTE, postcard_body(vote)?),
         Content::Unknown { kind, raw } => (*kind, raw.clone()),
     })
 }
@@ -129,6 +134,8 @@ pub(super) fn decode_content(content_kind: u32, content_body: Vec<u8>) -> Conten
         k::EMOJI => decode_body::<EmojiChange>(&content_body).map(Content::Emoji),
         k::CALL => decode_body::<CallEvent>(&content_body).map(Content::Call),
         k::CHANNEL => decode_body::<ChannelChange>(&content_body).map(Content::Channel),
+        k::PIN => decode_body::<PinChange>(&content_body).map(Content::Pin),
+        k::VOTE => decode_body::<Vote>(&content_body).map(Content::Vote),
         _ => Err(EngineError::UnsendableContent(content_kind)),
     };
     // Canonical form only: postcard ignores trailing bytes, so two different bodies
@@ -347,7 +354,7 @@ pub(super) fn decode_body<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result
 #[cfg(test)]
 mod payload_codec_tests {
     use super::*;
-    use harmony_core_types::{EmojiRef, ReactionOp};
+    use harmony_core_types::{EmojiRef, PinOp, PollSpec, ReactionOp};
 
     fn space() -> SpaceId {
         SpaceId("general".to_string())
@@ -399,6 +406,19 @@ mod payload_codec_tests {
                 reply_to: Some(target.clone()),
                 attachments: vec![file.clone()],
                 channel: ChannelId([6; 32]),
+                thread: Some(MessageId([7u8; 32])),
+                poll: Some(Box::new(PollSpec {
+                    options: vec!["yes".to_string(), "no".to_string()],
+                    multi: false,
+                })),
+            }),
+            Content::Pin(PinChange {
+                target: target.clone(),
+                op: PinOp::Add,
+            }),
+            Content::Vote(Vote {
+                poll: target.clone(),
+                choices: vec![0, 2],
             }),
             Content::Channel(ChannelChange::Create {
                 name: "design".to_string(),
@@ -452,8 +472,9 @@ mod payload_codec_tests {
             .iter()
             .map(|c| encode_content(c).expect("encode").0)
             .collect();
-        // 6 is reserved for the membership work's `Leave`; the three channel changes share 7.
-        assert_eq!(kinds, vec![0, 7, 7, 7, 1, 2, 3, 4, 5]);
+        // 6 is reserved for the membership work's `Leave` and 8 for `Admission`;
+        // the three channel changes share 7; pins are 9 and votes 10.
+        assert_eq!(kinds, vec![0, 9, 10, 7, 7, 7, 1, 2, 3, 4, 5]);
     }
 
     /// The author and space come from where the frame arrived, never from the

@@ -23,6 +23,7 @@
 //! actions call handle methods via `spawn`. The UI thread never blocks.
 
 mod account;
+mod community;
 mod connstr;
 mod custom_emoji;
 mod endpoint_key;
@@ -194,6 +195,7 @@ fn App() -> Element {
         invite: use_signal(|| None),
         react_picker: use_signal(|| None),
         replying_to: use_signal(|| None),
+        community: use_signal(community::Panels::default),
         editing: use_signal(|| None),
         delete_confirm: use_signal(|| None),
         typing: use_signal(HashMap::new),
@@ -2036,6 +2038,14 @@ fn Shell() -> Element {
     // members sidebar stay mounted behind it. The members column shows whenever a
     // space is selected; the grid collapses it to zero otherwise (see `.shell`).
     let with_members = ui.selected.read().is_some();
+    let thread_here = {
+        let selected = ui.selected.read();
+        ui.community
+            .read()
+            .thread
+            .as_ref()
+            .is_some_and(|(space, _)| selected.as_ref() == Some(space))
+    };
     let shell_class = if with_members {
         "shell with-members"
     } else {
@@ -2047,8 +2057,19 @@ fn Shell() -> Element {
             TopBar {}
             Feed {}
             if with_members {
-                Members {}
+                // An open thread of the selected space takes the members column.
+                if thread_here {
+                    community::ThreadPanel {}
+                } else {
+                    Members {}
+                }
             }
+        }
+        if ui.community.read().pins {
+            community::PinsPanel {}
+        }
+        if let Some(space) = ui.community.read().poll.clone() {
+            community::PollModal { space }
         }
         // Non-blocking "a newer build is available" banner (#94 v0). A top overlay so it
         // never overlaps the composer's bottom-anchored peer-version banner (#93).
@@ -2543,6 +2564,7 @@ fn ChannelModal(prompt: ChannelPrompt) -> Element {
 fn TopBar() -> Element {
     let ui = use_context::<Ui>();
     let selected = ui.selected.read().clone();
+    let selected_for_pins = selected.is_some();
     let epoch = selected
         .as_ref()
         .and_then(|ch| ui.epochs.read().get(ch).copied());
@@ -2587,6 +2609,20 @@ fn TopBar() -> Element {
             } else {
                 span { class: "topbar-epoch", "no space selected" }
                 div { class: "topbar-spacer" }
+            }
+            // The channel's pinned messages.
+            if selected_for_pins {
+                button {
+                    class: "topbar-bell",
+                    title: "Pinned messages",
+                    "aria-label": "Pinned messages",
+                    onclick: move |_| {
+                        let mut panels = ui.community;
+                        let open = panels.peek().pins;
+                        panels.write().pins = !open;
+                    },
+                    "📌"
+                }
             }
             // The mentions-inbox bell (#89): toggles the aggregated "your mentions"
             // panel. A small accent badge shows the total unread mention count.
@@ -3641,6 +3677,8 @@ fn content_snippet(content: &Content) -> String {
             format!("renamed a channel to #{name}")
         }
         Content::Channel(ChannelChange::Delete { .. }) => "deleted a channel".to_string(),
+        Content::Pin(_) => "pinned a message".to_string(),
+        Content::Vote(_) => "voted in a poll".to_string(),
     };
     raw.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -3726,6 +3764,8 @@ struct Line {
     emoji: Vec<custom_emoji::SpaceEmoji>,
     /// What the local user may do to this line and how it reads now.
     revise: LineRevise,
+    /// Pinned tag, poll card and thread chip (see [`community::LineExtras`]).
+    extras: community::LineExtras,
 }
 
 /// The edit/delete view-state of one line: whether it is ours (✎ / 🗑 shown),
@@ -4002,6 +4042,7 @@ fn Feed() -> Element {
                                                 reactions: line.reactions.clone(),
                                                 emoji: line.emoji.clone(),
                                                 revise: line.revise.clone(),
+                                                extras: line.extras.clone(),
                                             }
                                         }
                                     }
@@ -4158,6 +4199,7 @@ fn MsgLine(
     reactions: Vec<ReactionChip>,
     emoji: Vec<custom_emoji::SpaceEmoji>,
     revise: LineRevise,
+    extras: community::LineExtras,
 ) -> Element {
     let ui = use_context::<Ui>();
     // Editing this line in place / confirming its delete.
@@ -4262,6 +4304,15 @@ fn MsgLine(
                 },
                 "☺"
             }
+            if !editing_here && send.is_none() {
+                community::LineTools {
+                    space: space.clone(),
+                    id: id.clone(),
+                    own: revise.own,
+                    pinned: extras.pinned,
+                    threadable: extras.threadable,
+                }
+            }
             if editing_here {
                 EditBox {
                     space: space.clone(),
@@ -4316,6 +4367,7 @@ fn MsgLine(
                 if revise.edited {
                     span { class: "msg-edited", title: "This message was edited", "(edited)" }
                 }
+                community::LineExtrasView { space: space.clone(), id: id.clone(), extras }
             }
             if confirming_delete {
                 DeleteConfirm { space: space.clone(), id: id.clone() }
@@ -5259,6 +5311,19 @@ fn Composer(space: SpaceId) -> Element {
                 title: "Attach a file",
                 onclick: move |_| attach.call(()),
                 "📎"
+            }
+            button {
+                class: "composer-attach",
+                title: "Create a poll",
+                "aria-label": "Create a poll",
+                onclick: {
+                    let space = space.clone();
+                    move |_| {
+                        let mut panels = ui.community;
+                        panels.write().poll = Some(space.clone());
+                    }
+                },
+                "📊"
             }
             textarea {
                 id: "{COMPOSER_INPUT_ID}",
@@ -7204,17 +7269,21 @@ fn feed_scroll_js(force: bool) -> String {
 // struct would not make the call sites clearer.
 /// Whether `message` is a line of `channel`'s feed: a post in that channel, or (in
 /// `#general` only) a call line or an unsupported-message placeholder. Edits,
-/// deletes, reactions, emoji and channel changes are never lines; they fold onto
-/// their targets wherever those are shown. PURE.
+/// deletes, reactions, emoji, channel changes, pins and votes are never lines; they
+/// fold onto their targets wherever those are shown. Thread replies show only in the
+/// thread panel. PURE.
 fn shows_in_channel(message: &Message, channel: &ChannelId) -> bool {
     match &message.content {
-        Content::Post(post) => post.channel == *channel,
+        // A thread reply shows in its thread's panel, not in the channel feed.
+        Content::Post(post) => post.channel == *channel && post.thread.is_none(),
         Content::Call(_) | Content::Unknown { .. } => channel.is_general(),
         Content::Reaction(_)
         | Content::Emoji(_)
         | Content::Edit { .. }
         | Content::Delete { .. }
-        | Content::Channel(_) => false,
+        | Content::Channel(_)
+        | Content::Pin(_)
+        | Content::Vote(_) => false,
     }
 }
 
@@ -7390,7 +7459,9 @@ fn build_feed(
             | Content::Emoji(_)
             | Content::Edit { .. }
             | Content::Delete { .. }
-            | Content::Channel(_) => continue,
+            | Content::Channel(_)
+            | Content::Pin(_)
+            | Content::Vote(_) => continue,
         };
         // Send status applies only to our own messages; a peer's is always normal. An
         // edited line shows its newest edit's status (that is what may still be
@@ -7424,6 +7495,7 @@ fn build_feed(
                 None => Vec::new(),
             },
             revise,
+            extras: community::line_extras(model, message, me, name_of),
         };
 
         if current_author.as_ref() == Some(&message.author) {
@@ -7657,6 +7729,8 @@ mod tests {
             reply_to: Some(MessageId([1; 32])),
             attachments: vec![file.clone()],
             channel: ChannelId::GENERAL,
+            thread: None,
+            poll: None,
         });
         let mut empty = msg(1_200, 3, 3, "");
         empty.content = Content::Post(Post::default());
@@ -7978,8 +8052,48 @@ mod tests {
                 Content::Edit { .. } => "<edit>",
                 Content::Delete { .. } => "<delete>",
                 Content::Channel(_) => "<channel>",
+                Content::Pin(_) => "<pin>",
+                Content::Vote(_) => "<vote>",
             })
             .collect()
+    }
+
+    /// A thread reply stays out of the channel feed; its root shows a "1 reply" chip,
+    /// pins mark their post, and a poll's tally reaches its card.
+    #[test]
+    fn threads_pins_and_polls_fold_onto_their_feed_lines() {
+        let me = IdentityId([0; 32]);
+        let root = msg(1_000, 1, 1, "root");
+        let mut reply = msg(1_100, 2, 2, "in thread");
+        reply.content = Content::Post(Post::text("in thread").in_thread(root.id.clone()));
+        let mut poll = msg(1_200, 3, 3, "lunch?");
+        poll.content =
+            Content::Post(Post::text("lunch?").with_poll(vec!["yes".into(), "no".into()], false));
+        let mut pin = msg(1_300, 4, 4, "");
+        pin.content = Content::Pin(harmony_core_types::PinChange {
+            target: root.id.clone(),
+            op: harmony_core_types::PinOp::Add,
+        });
+        let mut vote = msg(1_400, 5, 5, "");
+        vote.content = Content::Vote(harmony_core_types::Vote {
+            poll: poll.id.clone(),
+            choices: vec![1],
+        });
+        let list = vec![root.clone(), reply.clone(), poll.clone(), pin, vote];
+        let general = ChannelId::GENERAL;
+        assert!(shows_in_channel(&root, &general));
+        assert!(!shows_in_channel(&reply, &general));
+        let model = harmony_model::SpaceModel::build(&list);
+        let name = |_: &IdentityId| "me".to_string();
+        let root_extras = community::line_extras(&model, &root, &me, name);
+        assert!(root_extras.pinned && root_extras.threadable);
+        assert_eq!(root_extras.thread.map(|t| t.replies), Some(1));
+        let poll_card = community::line_extras(&model, &poll, &me, name)
+            .poll
+            .expect("a poll card");
+        assert_eq!(poll_card.counts, vec![0, 1]);
+        assert_eq!(poll_card.mine, vec![1]);
+        assert!(!community::line_extras(&model, &reply, &me, name).threadable);
     }
 
     #[test]

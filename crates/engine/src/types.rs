@@ -621,6 +621,14 @@ pub enum EngineError {
     UnsendableContent(u32),
     /// An edit or delete named a message that cannot be revised: it is not in our
     /// log (or has expired), it is someone else's, or its kind cannot be edited.
+    /// A pin, vote or thread reply names a target that does not fit it: missing,
+    /// not a post, not a poll, an option it lacks, or a thread reply as a root.
+    #[error("cannot {action}: {reason}")]
+    BadTarget {
+        /// `"pin"`, `"vote"` or `"reply in a thread"`.
+        action: &'static str,
+        reason: &'static str,
+    },
     #[error("cannot {action} that message: {reason}")]
     NotRevisable {
         /// `"edit"` or `"delete"`.

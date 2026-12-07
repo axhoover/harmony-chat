@@ -2,13 +2,13 @@
 // `tests/` (rust-clippy#13981), so opt this file out of the panic-family denies.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-//! History for new members: the admitter's STATE BUNDLE rides beside the Welcome
-//! and gives a newcomer the space's channels, custom emoji and recent history it
-//! could never decrypt.
+//! Community features: the admitter's STATE BUNDLE (history for new members), and
+//! the send-side checks and propagation of pins, polls and threads.
 
 use harmony_core_types::{ChannelChange, Content, IdentityId, Post, SpaceId};
 use harmony_engine::{
-    Engine, EngineConfig, EngineEvent, EngineStep, KeyExchange, RelayInstance, NEWCOMER_HISTORY_OPS,
+    Engine, EngineConfig, EngineError, EngineEvent, EngineStep, KeyExchange, RelayInstance,
+    NEWCOMER_HISTORY_OPS,
 };
 use harmony_identity::Keystore;
 use harmony_store::MemoryStore;
@@ -309,4 +309,197 @@ fn a_bundle_from_another_space_or_a_tampered_one_is_dropped() {
         .apply_state_bundle(&s1, &bundle1, 20_000)
         .expect("apply");
     assert_eq!(b.engine.history(&s1).expect("h").len(), 1);
+}
+
+/// The id of the last op in `node`'s log.
+fn last_id(node: &Node, space: &SpaceId) -> harmony_core_types::MessageId {
+    node.engine
+        .history(space)
+        .expect("h")
+        .last()
+        .expect("an op")
+        .id
+        .clone()
+}
+
+#[test]
+fn pins_polls_and_threads_are_checked_on_send_and_fold_on_the_peer() {
+    use harmony_core_types::{ChannelId, PinChange, PinOp, Vote};
+    let space = SpaceId("s".into());
+    let mut a = node("alice");
+    let mut b = node("bob");
+    a.engine.create_space(&space).expect("create");
+    let _ = admit(&mut a, &mut b, &space, 1_000);
+
+    let sent = a
+        .engine
+        .send_op(&space, post("root"), None, 10_000)
+        .expect("post");
+    deliver(&sent, &mut b, 10_000);
+    let root = last_id(&a, &space);
+    let asked = a
+        .engine
+        .send_op(
+            &space,
+            Content::Post(Post::text("lunch?").with_poll(vec!["yes".into(), "no".into()], false)),
+            None,
+            11_000,
+        )
+        .expect("poll");
+    deliver(&asked, &mut b, 11_000);
+    let poll = last_id(&a, &space);
+
+    // Bob pins the root, votes, and replies in its thread.
+    let pinned = b
+        .engine
+        .send_op(
+            &space,
+            Content::Pin(PinChange {
+                target: root.clone(),
+                op: PinOp::Add,
+            }),
+            None,
+            12_000,
+        )
+        .expect("pin");
+    deliver(&pinned, &mut a, 12_000);
+    let voted = b
+        .engine
+        .send_op(
+            &space,
+            Content::Vote(Vote {
+                poll: poll.clone(),
+                choices: vec![1],
+            }),
+            None,
+            13_000,
+        )
+        .expect("vote");
+    deliver(&voted, &mut a, 13_000);
+    let replied = b
+        .engine
+        .send_op(
+            &space,
+            Content::Post(Post::text("re").in_thread(root.clone())),
+            None,
+            14_000,
+        )
+        .expect("thread reply");
+    deliver(&replied, &mut a, 14_000);
+    let reply = last_id(&b, &space);
+
+    let model = harmony_model::SpaceModel::build(&a.engine.history(&space).expect("h"));
+    assert_eq!(
+        model.pins.get(&root).map(|p| p.by.clone()),
+        Some(b.id.clone())
+    );
+    assert_eq!(
+        model.polls.get(&poll).map(|t| t.counts.clone()),
+        Some(vec![0, 1])
+    );
+    assert_eq!(model.threads.get(&root).map(|t| t.replies), Some(1));
+
+    // Refused before anything is sent.
+    let bad_vote = |choices: Vec<u8>, poll: &harmony_core_types::MessageId| {
+        Content::Vote(Vote {
+            poll: poll.clone(),
+            choices,
+        })
+    };
+    assert!(matches!(
+        b.engine
+            .send_op(&space, bad_vote(vec![0, 1], &poll), None, 15_000),
+        Err(EngineError::BadTarget { .. })
+    ));
+    assert!(matches!(
+        b.engine
+            .send_op(&space, bad_vote(vec![5], &poll), None, 15_000),
+        Err(EngineError::BadTarget { .. })
+    ));
+    assert!(matches!(
+        b.engine
+            .send_op(&space, bad_vote(vec![0], &root), None, 15_000),
+        Err(EngineError::BadTarget { .. })
+    ));
+    assert!(matches!(
+        b.engine.send_op(
+            &space,
+            Content::Post(Post::text("nested").in_thread(reply)),
+            None,
+            15_000
+        ),
+        Err(EngineError::BadTarget { .. })
+    ));
+    assert!(matches!(
+        b.engine.send_op(
+            &space,
+            Content::Post(
+                Post::text("x")
+                    .in_thread(root.clone())
+                    .in_channel(ChannelId([9; 32]))
+            ),
+            None,
+            15_000
+        ),
+        Err(EngineError::BadTarget { .. })
+    ));
+    assert!(matches!(
+        b.engine.send_op(
+            &space,
+            Content::Pin(PinChange {
+                target: harmony_core_types::MessageId([3; 32]),
+                op: PinOp::Add,
+            }),
+            None,
+            15_000
+        ),
+        Err(EngineError::BadTarget { .. })
+    ));
+    assert!(matches!(
+        b.engine.send_op(
+            &space,
+            Content::Post(Post::text("q").with_poll(vec!["only".into()], false)),
+            None,
+            15_000
+        ),
+        Err(EngineError::InvalidContent(_))
+    ));
+}
+
+#[test]
+fn a_pinned_post_older_than_the_window_reaches_a_newcomer() {
+    use harmony_core_types::{PinChange, PinOp};
+    let space = SpaceId("s".into());
+    let mut a = node("alice");
+    let mut b = node("bob");
+    a.engine.create_space(&space).expect("create");
+    a.engine
+        .send_op(&space, post("rules"), None, 1_000)
+        .expect("post");
+    let rules = last_id(&a, &space);
+    a.engine
+        .send_op(
+            &space,
+            Content::Pin(PinChange {
+                target: rules.clone(),
+                op: PinOp::Add,
+            }),
+            None,
+            1_500,
+        )
+        .expect("pin");
+    for i in 0..(NEWCOMER_HISTORY_OPS + 5) {
+        a.engine
+            .send_op(&space, post(&format!("m{i}")), None, 2_000 + i as u64)
+            .expect("post");
+    }
+    let state = admit(&mut a, &mut b, &space, 100_000).expect("bundle");
+    b.engine
+        .apply_state_bundle(&space, &state, 106_000)
+        .expect("apply");
+    let model = harmony_model::SpaceModel::build(&b.engine.history(&space).expect("h"));
+    assert!(
+        model.pins.contains_key(&rules),
+        "the pin and its post both arrived"
+    );
 }

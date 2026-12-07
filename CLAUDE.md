@@ -377,7 +377,7 @@ that still binds new work:
   stamps a new database with `SCHEMA_VERSION` in the `meta` table and refuses any other version,
   or an unversioned database that holds data, with `StoreError::SchemaMismatch`. There are NO
   migrations or backfills: **BUMP `SCHEMA_VERSION` on any change to a stored layout**, including
-  any change to `Message`/`Content` (stored as postcard). (= 4: B2's per-entry MLS state and `BLOB_REFS`; 3 added `Post.channel` and `Content::Channel`; 2 added the `Post` kind plus the index
+  any change to `Message`/`Content` (stored as postcard). (= 5: pins, poll votes and `Post.{thread,poll}`; 4: B2's per-entry MLS state and `BLOB_REFS`; 3 added `Post.channel` and `Content::Channel`; 2 added the `Post` kind plus the index
   tables, `MESSAGE_IDS` (id → logical, so `get`/`remove` never scan), `TARGETS` (target → the edits,
   deletes and reactions that name it, `MessageLog::targeting`) and `BLOB_REFS` (blob hash → how many
   messages reference it, `MessageLog::blob_hashes`); and per-entry MLS group state (`GROUPS` +
@@ -446,6 +446,17 @@ that still binds new work:
   the bundle, but the ops carry no signature of their original authors, so that member could
   invent history; the app names it ("shared with you by X"). Never treat bundle history as
   MLS-authenticated.
+- **Pins, polls and threads are logged ops folded in `harmony-model` (protocol v15).**
+  `Content::Pin(PinChange { target, op })` (content kind `PIN`=9) pins/unpins a live post; per
+  target the pin op with the greatest `OrderKey` wins and any member may pin until roles land.
+  A poll is a `Post` with `poll: Some(PollSpec { options (2..=10, ≤ 55 chars), multi })` whose
+  text is the question; `Content::Vote(Vote { poll, choices })` (`VOTE`=10, choices strictly
+  increasing) is single-writer per `(poll, voter)`: the newest vote that FITS the poll counts,
+  an empty one withdraws, and a vote lives as long as its poll. A thread reply is a `Post` with
+  `thread: Some(root)`, where root is a top-level post of the SAME channel; `send_op` checks
+  all of this and the folds re-check it. Thread replies stay out of the channel feed and its
+  unread count (mentions still count). Pins are space STATE (`is_space_state`), so newcomers
+  get them, plus the pinned posts themselves, in the state bundle.
 - **What a person sees is a PURE FOLD of the op log, in `harmony-model`.** Edits, deletes,
   reactions, the custom-emoji set, call lines and unread/mention counts are folded by
   `harmony_model::SpaceModel::build(ops)` and its helpers (`fold_revisions`, `fold_custom_emoji`,

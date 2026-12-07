@@ -24,6 +24,7 @@ use harmony_core_types::{Content, Message, MessageId};
 
 mod calls;
 mod channels;
+mod community;
 mod emoji;
 mod incremental;
 mod reactions;
@@ -32,6 +33,9 @@ mod unread;
 
 pub use calls::{fold_calls, CallFold, CallLine};
 pub use channels::{fold_channels, ChannelList, ChannelView};
+pub use community::{
+    fold_pins, fold_polls, fold_threads, PinView, Pins, PollTally, Polls, ThreadView, Threads,
+};
 pub use emoji::{emoji_named_in, filter_custom_emoji, fold_custom_emoji, EmojiSet, SpaceEmoji};
 pub use incremental::{Delta, SpaceModel};
 pub use reactions::{fold_reactions, ReactionGroup, Reactions};

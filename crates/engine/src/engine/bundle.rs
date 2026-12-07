@@ -5,7 +5,7 @@
 //! When an add finalizes, the admitter builds a bundle of
 //!
 //! - every live SPACE-STATE op ([`Content::is_space_state`]: channels, custom
-//!   emoji), however old, and
+//!   emoji, pins), however old, with every pinned post, and
 //! - the newest [`NEWCOMER_HISTORY_OPS`] other ops (posts, edits, deletes,
 //!   reactions, call lines), within a byte budget,
 //!
@@ -81,11 +81,31 @@ impl<S: EngineStore> Engine<S> {
             used += size;
             entries.push(entry);
         }
+        // A pinned post must reach the newcomer however old it is, or its pin
+        // folds onto nothing.
+        let pinned: HashSet<&MessageId> = live
+            .iter()
+            .filter_map(|m| match &m.content {
+                Content::Pin(change) => Some(&change.target),
+                _ => None,
+            })
+            .collect();
+        let mut sent: HashSet<&MessageId> = HashSet::new();
+        for message in live.iter().filter(|m| pinned.contains(&m.id)) {
+            let entry = entry_for(message)?;
+            let size = postcard_body(&entry)?.len();
+            if used + size > BUNDLE_BUDGET {
+                break;
+            }
+            used += size;
+            sent.insert(&message.id);
+            entries.push(entry);
+        }
         // Then the newest conversation, newest first, while it fits.
         for message in live
             .iter()
             .rev()
-            .filter(|m| !m.content.is_space_state())
+            .filter(|m| !m.content.is_space_state() && !sent.contains(&m.id))
             .take(NEWCOMER_HISTORY_OPS)
         {
             let entry = entry_for(message)?;

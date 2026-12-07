@@ -63,8 +63,82 @@ impl<S: EngineStore> Engine<S> {
                     Ok(step)
                 })
             }
+            Content::Pin(change) => {
+                self.live_post(space, &change.target, "pin", now_ms)?;
+                self.send_content(space, content, lifetime_ms, now_ms)
+            }
+            Content::Vote(vote) => {
+                let poll = self.live_post(space, &vote.poll, "vote", now_ms)?;
+                let spec = poll.content.post().and_then(|p| p.poll.as_ref()).ok_or(
+                    EngineError::BadTarget {
+                        action: "vote",
+                        reason: "that message is not a poll",
+                    },
+                )?;
+                if vote
+                    .choices
+                    .iter()
+                    .any(|c| usize::from(*c) >= spec.options.len())
+                {
+                    return Err(EngineError::BadTarget {
+                        action: "vote",
+                        reason: "the poll has no such option",
+                    });
+                }
+                if !spec.multi && vote.choices.len() > 1 {
+                    return Err(EngineError::BadTarget {
+                        action: "vote",
+                        reason: "the poll allows one choice",
+                    });
+                }
+                // A vote lives as long as its poll.
+                let lifetime = remaining_lifetime(&poll, now_ms);
+                self.send_content(space, content, lifetime, now_ms)
+            }
+            Content::Post(post) if post.thread.is_some() => {
+                let root_id = post.thread.clone().ok_or(EngineError::BadTarget {
+                    action: "reply in a thread",
+                    reason: "no thread",
+                })?;
+                let root = self.live_post(space, &root_id, "reply in a thread", now_ms)?;
+                let root_post = root.content.post().ok_or(EngineError::BadTarget {
+                    action: "reply in a thread",
+                    reason: "the thread root is not a message",
+                })?;
+                if root_post.thread.is_some() {
+                    return Err(EngineError::BadTarget {
+                        action: "reply in a thread",
+                        reason: "a thread reply cannot start a thread",
+                    });
+                }
+                if root_post.channel != post.channel {
+                    return Err(EngineError::BadTarget {
+                        action: "reply in a thread",
+                        reason: "the thread is in another channel",
+                    });
+                }
+                self.send_content(space, content, lifetime_ms, now_ms)
+            }
             _ => self.send_content(space, content, lifetime_ms, now_ms),
         }
+    }
+
+    /// The post `target` from our log if it is there, unexpired and a post;
+    /// otherwise [`EngineError::BadTarget`] for `action`.
+    fn live_post(
+        &self,
+        space: &SpaceId,
+        target: &MessageId,
+        action: &'static str,
+        now_ms: u64,
+    ) -> Result<Message, EngineError> {
+        self.store
+            .get(space, target)?
+            .filter(|m| !m.is_expired(now_ms) && m.content.is_chat_line())
+            .ok_or(EngineError::BadTarget {
+                action,
+                reason: "that message is not in this space's history",
+            })
     }
 
     /// The message `target` from our own log, if WE authored it and it has not

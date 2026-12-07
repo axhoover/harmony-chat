@@ -1,0 +1,689 @@
+//! Pins, polls and threads in the GUI (Discord-port bundle 2). Everything here is
+//! PRESENTATION over the folds `harmony-model` keeps (`SpaceModel::{pins, polls,
+//! threads}`); sends go through the one `send_op` entry point like every other op.
+//!
+//! - A line's extras ([`LineExtras`]): a "pinned" tag, a poll card with live
+//!   counts and voting, and a "N replies" chip that opens the thread.
+//! - [`LineTools`]: the 📌 pin/unpin and 🧵 thread hover buttons on a line.
+//! - [`ThreadPanel`]: the right-hand panel showing a thread's root, its replies
+//!   and a composer that posts into the thread (it replaces the members column
+//!   while open).
+//! - [`PinsPanel`]: the channel's pinned posts, newest pin first, from the 📌
+//!   top-bar button.
+//! - [`PollModal`]: the "create a poll" dialog behind the composer's 📊 button.
+
+use std::collections::HashMap;
+
+use dioxus::prelude::*;
+use harmony_core_types::{
+    validate_poll, ChannelId, Content, IdentityId, Message, MessageId, PinChange, PinOp, Post,
+    SpaceId, Vote, MAX_POLL_OPTIONS, MAX_POLL_OPTION_CHARS, MIN_POLL_OPTIONS,
+};
+use harmony_model::SpaceModel;
+use harmony_runner::ProfileView;
+
+use crate::helpers::{channel_in_view_now, show_notice};
+use crate::state::Ui;
+use crate::{fmt_time, jump_to_message, local_display_name, msg_anchor, profile};
+
+/// Which community panel is open, if any. One signal on [`Ui`] holds it.
+#[derive(Clone, Default, PartialEq)]
+pub(crate) struct Panels {
+    /// The open thread: its space and root post.
+    pub(crate) thread: Option<(SpaceId, MessageId)>,
+    /// The pinned-posts popover is open.
+    pub(crate) pins: bool,
+    /// The create-a-poll dialog is open for this space.
+    pub(crate) poll: Option<SpaceId>,
+}
+
+/// What a feed line shows beyond its body. Derived per render from the model.
+#[derive(Clone, Default, PartialEq)]
+pub(crate) struct LineExtras {
+    /// The post is pinned in its channel.
+    pub(crate) pinned: bool,
+    /// The post may start (or already roots) a thread: a top-level post.
+    pub(crate) threadable: bool,
+    /// The thread rooted here, when it has live replies.
+    pub(crate) thread: Option<ThreadChip>,
+    /// The poll this post asks, when it is one.
+    pub(crate) poll: Option<PollCard>,
+}
+
+/// The "N replies" chip under a thread root.
+#[derive(Clone, PartialEq)]
+pub(crate) struct ThreadChip {
+    pub(crate) replies: usize,
+    /// Who replied last.
+    pub(crate) last_by: String,
+}
+
+/// A poll as the local user sees it.
+#[derive(Clone, PartialEq)]
+pub(crate) struct PollCard {
+    pub(crate) options: Vec<String>,
+    pub(crate) counts: Vec<usize>,
+    pub(crate) multi: bool,
+    /// The local user's current choices.
+    pub(crate) mine: Vec<u8>,
+    pub(crate) voters: usize,
+}
+
+/// The extras of `message` from `model`, naming people with `name_of`. PURE.
+pub(crate) fn line_extras(
+    model: &SpaceModel,
+    message: &Message,
+    me: &IdentityId,
+    name_of: impl Fn(&IdentityId) -> String,
+) -> LineExtras {
+    let Some(post) = message.content.post() else {
+        return LineExtras::default();
+    };
+    let poll = post.poll.as_ref().map(|spec| {
+        let tally = model.polls.get(&message.id);
+        PollCard {
+            options: spec.options.clone(),
+            counts: tally.map_or_else(|| vec![0; spec.options.len()], |t| t.counts.clone()),
+            multi: spec.multi,
+            mine: tally.map_or_else(Vec::new, |t| t.choices_of(me).to_vec()),
+            voters: tally.map_or(0, |t| t.voters()),
+        }
+    });
+    LineExtras {
+        pinned: model.pins.contains_key(&message.id),
+        threadable: post.thread.is_none(),
+        thread: model.threads.get(&message.id).map(|t| ThreadChip {
+            replies: t.replies,
+            last_by: name_of(&t.last.1),
+        }),
+        poll,
+    }
+}
+
+/// The choices a click on option `index` leaves: a single-choice poll moves the vote
+/// there (or withdraws it when it was already there); a multi-choice poll toggles that
+/// option. Always sorted and unique, as `Vote` requires. PURE.
+pub(crate) fn toggle_choice(mine: &[u8], index: u8, multi: bool) -> Vec<u8> {
+    if !multi {
+        return if mine == [index] {
+            Vec::new()
+        } else {
+            vec![index]
+        };
+    }
+    let mut next: Vec<u8> = mine.iter().copied().filter(|c| *c != index).collect();
+    if next.len() == mine.len() {
+        next.push(index);
+        next.sort_unstable();
+    }
+    next
+}
+
+/// A percentage of `count` in `total`, rounded, 0 when nobody voted. PURE.
+pub(crate) fn percent(count: usize, total: usize) -> usize {
+    (count * 100 + total / 2).checked_div(total).unwrap_or(0)
+}
+
+/// Send one op from a click; a refusal becomes a notice, never a panic.
+fn send(ui: Ui, space: SpaceId, content: Content, failed: &'static str) {
+    let Some(session) = ui.session.peek().clone() else {
+        return;
+    };
+    spawn(async move {
+        if let Err(e) = session.handle.send_op(space, content, None).await {
+            tracing::warn!("{failed}: {e}");
+            show_notice(ui, format!("{failed}: {e}"));
+        }
+    });
+}
+
+/// The 📌 and 🧵 hover buttons of a line. `own` shifts them left of ✎ / 🗑.
+#[component]
+pub(crate) fn LineTools(
+    space: SpaceId,
+    id: MessageId,
+    own: bool,
+    pinned: bool,
+    threadable: bool,
+) -> Element {
+    let ui = use_context::<Ui>();
+    let class = if own { "line-tools own" } else { "line-tools" };
+    let pin_space = space.clone();
+    let pin_id = id.clone();
+    let thread_space = space;
+    let thread_id = id;
+    rsx! {
+        div { class: "{class}",
+            if threadable {
+                button {
+                    class: "line-tool",
+                    title: "Open thread",
+                    onclick: move |_| {
+                        let mut panels = ui.community;
+                        panels.write().thread = Some((thread_space.clone(), thread_id.clone()));
+                    },
+                    "🧵"
+                }
+            }
+            button {
+                class: if pinned { "line-tool on" } else { "line-tool" },
+                title: if pinned { "Unpin" } else { "Pin to this channel" },
+                onclick: move |_| {
+                    let op = if pinned { PinOp::Remove } else { PinOp::Add };
+                    let change = PinChange { target: pin_id.clone(), op };
+                    send(ui, pin_space.clone(), Content::Pin(change), "Couldn't change the pin");
+                },
+                "📌"
+            }
+        }
+    }
+}
+
+/// The extras under a line's body: pinned tag, poll card, thread chip.
+#[component]
+pub(crate) fn LineExtrasView(space: SpaceId, id: MessageId, extras: LineExtras) -> Element {
+    let ui = use_context::<Ui>();
+    let chip_space = space.clone();
+    let chip_id = id.clone();
+    rsx! {
+        if let Some(poll) = extras.poll {
+            PollView { space, id, poll }
+        }
+        if let Some(chip) = extras.thread {
+            button {
+                class: "thread-chip",
+                title: "Open thread",
+                onclick: move |_| {
+                    let mut panels = ui.community;
+                    panels.write().thread = Some((chip_space.clone(), chip_id.clone()));
+                },
+                span { class: "thread-chip-count",
+                    if chip.replies == 1 { "1 reply" } else { "{chip.replies} replies" }
+                }
+                span { class: "thread-chip-last", "last by {chip.last_by}" }
+            }
+        }
+        if extras.pinned {
+            span { class: "msg-pinned", title: "Pinned to this channel", "📌 pinned" }
+        }
+    }
+}
+
+/// A poll card: one bar per option, the local user's picks highlighted. Clicking an
+/// option votes (see [`toggle_choice`]).
+#[component]
+fn PollView(space: SpaceId, id: MessageId, poll: PollCard) -> Element {
+    let ui = use_context::<Ui>();
+    // Bars scale against the number of voters (a multi-choice poll can exceed 100%
+    // summed over options, but each bar stays within its own voter share).
+    let total = poll.voters;
+    let hint = if poll.multi {
+        "Choose any"
+    } else {
+        "Choose one"
+    };
+    let voters = match total {
+        1 => "1 vote".to_string(),
+        n => format!("{n} votes"),
+    };
+    rsx! {
+        div { class: "poll-card", role: "group", "aria-label": "Poll",
+            div { class: "poll-hint", "{hint}" }
+            for (index, option) in poll.options.iter().enumerate() {
+                {
+                    let count = poll.counts.get(index).copied().unwrap_or(0);
+                    let pct = percent(count, total);
+                    let index = u8::try_from(index).unwrap_or(u8::MAX);
+                    let chosen = poll.mine.contains(&index);
+                    let next = toggle_choice(&poll.mine, index, poll.multi);
+                    let vote_space = space.clone();
+                    let vote_id = id.clone();
+                    rsx! {
+                        button {
+                            key: "{index}",
+                            class: if chosen { "poll-option chosen" } else { "poll-option" },
+                            "aria-pressed": "{chosen}",
+                            onclick: move |_| {
+                                let vote = Vote { poll: vote_id.clone(), choices: next.clone() };
+                                send(ui, vote_space.clone(), Content::Vote(vote), "Couldn't vote");
+                            },
+                            span { class: "poll-bar", style: "width:{pct}%" }
+                            span { class: "poll-mark", if chosen { "✓" } else { "" } }
+                            span { class: "poll-label", "{option}" }
+                            span { class: "poll-count", "{count} · {pct}%" }
+                        }
+                    }
+                }
+            }
+            div { class: "poll-foot", "{voters}" }
+        }
+    }
+}
+
+/// A display name for `id`: ours, a known profile's, else the short fallback.
+fn name_for(
+    id: &IdentityId,
+    me: &IdentityId,
+    my_name: &str,
+    profiles: &HashMap<IdentityId, ProfileView>,
+) -> String {
+    if id == me {
+        my_name.to_string()
+    } else if let Some(p) = profiles.get(id) {
+        p.display_name.clone()
+    } else {
+        profile::short_label(id)
+    }
+}
+
+/// One rendered post in a side panel: author, time and current text.
+#[derive(Clone, PartialEq)]
+struct PanelPost {
+    id: MessageId,
+    author: String,
+    time: String,
+    text: String,
+}
+
+fn panel_post(
+    model: &SpaceModel,
+    message: &Message,
+    name_of: &impl Fn(&IdentityId) -> String,
+) -> Option<PanelPost> {
+    if model.revisions.is_deleted(&message.id) {
+        return None;
+    }
+    let post = message.content.post()?;
+    let text = match model.revisions.current_text(message) {
+        Some((text, _)) if !text.is_empty() => text.to_string(),
+        _ => post
+            .attachments
+            .first()
+            .map(|f| format!("📄 {}", f.name))
+            .unwrap_or_default(),
+    };
+    Some(PanelPost {
+        id: message.id.clone(),
+        author: name_of(&message.author),
+        time: fmt_time(message.time.wall_clock_ms),
+        text,
+    })
+}
+
+/// The open thread: its root, its live replies (oldest first) and a composer.
+#[component]
+pub(crate) fn ThreadPanel() -> Element {
+    let ui = use_context::<Ui>();
+    let mut draft = use_signal(String::new);
+    let Some((space, root)) = ui.community.read().thread.clone() else {
+        return rsx! {};
+    };
+    let Some(session) = ui.session.read().clone() else {
+        return rsx! {};
+    };
+    let settings = ui.settings.read();
+    let my_name = local_display_name(&settings, &session.username);
+    drop(settings);
+    let profiles = ui.profiles.read();
+    let name_of = |id: &IdentityId| name_for(id, &session.me, &my_name, &profiles);
+    let messages = ui.messages.read();
+    let models = ui.models.read();
+    let empty = SpaceModel::default();
+    let model = models.get(&space).unwrap_or(&empty);
+    let list: &[Message] = messages.get(&space).map_or(&[], Vec::as_slice);
+    let root_msg = list.iter().find(|m| m.id == root);
+    let root_view = root_msg.and_then(|m| panel_post(model, m, &name_of));
+    let channel = root_msg
+        .and_then(|m| m.content.post())
+        .map_or(ChannelId::GENERAL, |p| p.channel);
+    let replies: Vec<PanelPost> = list
+        .iter()
+        .filter(|m| {
+            m.content
+                .post()
+                .is_some_and(|p| p.thread.as_ref() == Some(&root) && p.channel == channel)
+                && harmony_model::is_valid(m)
+        })
+        .filter_map(|m| panel_post(model, m, &name_of))
+        .collect();
+    drop((messages, models, profiles));
+
+    let close = move |_| {
+        let mut panels = ui.community;
+        panels.write().thread = None;
+    };
+    let submit_space = space.clone();
+    let submit_root = root.clone();
+    let submit = move || {
+        let text = draft.peek().trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        draft.set(String::new());
+        let lifetime = ui.settings.peek().message_lifetime_ms;
+        let Some(session) = ui.session.peek().clone() else {
+            return;
+        };
+        let post = Post::text(text)
+            .in_channel(channel)
+            .in_thread(submit_root.clone());
+        let space = submit_space.clone();
+        spawn(async move {
+            if let Err(e) = session
+                .handle
+                .send_op(space, Content::Post(post), lifetime)
+                .await
+            {
+                tracing::warn!("thread reply failed: {e}");
+                show_notice(ui, format!("Couldn't reply in the thread: {e}"));
+            }
+        });
+    };
+    let mut submit_key = submit.clone();
+    let mut submit_click = submit;
+    let count = replies.len();
+    rsx! {
+        aside { class: "thread-panel", "aria-label": "Thread",
+            div { class: "thread-head",
+                span { class: "thread-title", "🧵 Thread" }
+                button { class: "thread-close", title: "Close thread", onclick: close, "✕" }
+            }
+            div { class: "thread-scroll",
+                match root_view {
+                    Some(p) => {
+                        let anchor = msg_anchor(&p.id);
+                        rsx! {
+                            div { class: "thread-root",
+                                div { class: "thread-meta",
+                                    span { class: "thread-author", "{p.author}" }
+                                    span { class: "thread-time", "{p.time}" }
+                                }
+                                div { class: "thread-text", "{p.text}" }
+                                button {
+                                    class: "thread-jump",
+                                    onclick: move |_| jump_to_message(anchor.clone()),
+                                    "Jump to message"
+                                }
+                            }
+                        }
+                    }
+                    None => rsx! {
+                        div { class: "thread-root deleted", "‹message deleted or not loaded›" }
+                    },
+                }
+                div { class: "thread-divider",
+                    if count == 1 { "1 reply" } else { "{count} replies" }
+                }
+                for reply in replies {
+                    div { key: "{reply.id.0:?}", class: "thread-reply",
+                        div { class: "thread-meta",
+                            span { class: "thread-author", "{reply.author}" }
+                            span { class: "thread-time", "{reply.time}" }
+                        }
+                        div { class: "thread-text", "{reply.text}" }
+                    }
+                }
+            }
+            div { class: "thread-composer",
+                textarea {
+                    class: "thread-input",
+                    placeholder: "Reply in thread",
+                    "aria-label": "Reply in thread",
+                    rows: "2",
+                    value: "{draft}",
+                    oninput: move |e| draft.set(e.value()),
+                    onkeydown: move |e| {
+                        if e.key() == Key::Enter && !e.modifiers().shift() {
+                            e.prevent_default();
+                            submit_key();
+                        }
+                    },
+                }
+                button { class: "btn-accent thread-send", onclick: move |_| submit_click(), "Send" }
+            }
+        }
+    }
+}
+
+/// The selected channel's pinned posts, newest pin first.
+#[component]
+pub(crate) fn PinsPanel() -> Element {
+    let ui = use_context::<Ui>();
+    let Some(session) = ui.session.read().clone() else {
+        return rsx! {};
+    };
+    let Some(space) = ui.selected.read().clone() else {
+        return rsx! {};
+    };
+    let channel = channel_in_view_now(ui, &space);
+    let settings = ui.settings.read();
+    let my_name = local_display_name(&settings, &session.username);
+    drop(settings);
+    let profiles = ui.profiles.read();
+    let name_of = |id: &IdentityId| name_for(id, &session.me, &my_name, &profiles);
+    let messages = ui.messages.read();
+    let models = ui.models.read();
+    let empty = SpaceModel::default();
+    let model = models.get(&space).unwrap_or(&empty);
+    let list: &[Message] = messages.get(&space).map_or(&[], Vec::as_slice);
+    let mut pinned: Vec<(harmony_model::OrderKey, PanelPost, String)> = model
+        .pins
+        .iter()
+        .filter_map(|(id, pin)| {
+            let message = list.iter().find(|m| &m.id == id)?;
+            if message.content.post()?.channel != channel {
+                return None;
+            }
+            let view = panel_post(model, message, &name_of)?;
+            Some((pin.order, view, name_of(&pin.by)))
+        })
+        .collect();
+    drop((messages, models, profiles));
+    pinned.sort_by_key(|p| std::cmp::Reverse(p.0));
+    rsx! {
+        div {
+            class: "context-menu-scrim",
+            onclick: move |_| {
+                let mut panels = ui.community;
+                panels.write().pins = false;
+            },
+        }
+        div { class: "pins-panel", role: "dialog", "aria-label": "Pinned messages",
+            div { class: "mention-inbox-head", "📌 Pinned messages" }
+            if pinned.is_empty() {
+                div { class: "mention-inbox-empty",
+                    "Nothing is pinned in this channel yet. Hover a message and press 📌."
+                }
+            }
+            div { class: "mention-inbox-list",
+                for (_, post, by) in pinned {
+                    {
+                        let anchor = msg_anchor(&post.id);
+                        let unpin_space = space.clone();
+                        let unpin_id = post.id.clone();
+                        rsx! {
+                            div { key: "{post.id.0:?}", class: "pin-row",
+                                button {
+                                    class: "pin-row-main",
+                                    title: "Jump to message",
+                                    onclick: move |_| {
+                                        let mut panels = ui.community;
+                                        panels.write().pins = false;
+                                        jump_to_message(anchor.clone());
+                                    },
+                                    div { class: "thread-meta",
+                                        span { class: "thread-author", "{post.author}" }
+                                        span { class: "thread-time", "{post.time} · pinned by {by}" }
+                                    }
+                                    div { class: "pin-row-text", "{post.text}" }
+                                }
+                                button {
+                                    class: "pin-row-unpin",
+                                    title: "Unpin",
+                                    onclick: move |_| {
+                                        let change = PinChange {
+                                            target: unpin_id.clone(),
+                                            op: PinOp::Remove,
+                                        };
+                                        send(ui, unpin_space.clone(), Content::Pin(change), "Couldn't unpin");
+                                    },
+                                    "✕"
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The create-a-poll dialog: a question, 2 to 10 options, one or many choices.
+#[component]
+pub(crate) fn PollModal(space: SpaceId) -> Element {
+    let ui = use_context::<Ui>();
+    let mut question = use_signal(String::new);
+    let mut options = use_signal(|| vec![String::new(), String::new()]);
+    let mut multi = use_signal(|| false);
+    let mut error = use_signal(String::new);
+    let close = move |_| {
+        let mut panels = ui.community;
+        panels.write().poll = None;
+    };
+    let submit_space = space.clone();
+    let submit = move |_| {
+        let text = question.peek().trim().to_string();
+        let opts: Vec<String> = options
+            .peek()
+            .iter()
+            .map(|o| o.trim().to_string())
+            .filter(|o| !o.is_empty())
+            .collect();
+        let post = Post::text(text)
+            .in_channel(channel_in_view_now(ui, &submit_space))
+            .with_poll(opts, *multi.peek());
+        if let Some(spec) = post.poll.as_ref() {
+            if let Err(e) = validate_poll(&post.text, spec) {
+                error.set(format!("{e}"));
+                return;
+            }
+        }
+        let Some(session) = ui.session.peek().clone() else {
+            return;
+        };
+        let lifetime = ui.settings.peek().message_lifetime_ms;
+        let space = submit_space.clone();
+        spawn(async move {
+            match session
+                .handle
+                .send_op(space, Content::Post(post), lifetime)
+                .await
+            {
+                Ok(_) => {
+                    let mut panels = ui.community;
+                    panels.write().poll = None;
+                }
+                Err(e) => error.set(format!("{e}")),
+            }
+        });
+    };
+    let count = options.read().len();
+    rsx! {
+        div { class: "modal-scrim", onclick: close,
+            div {
+                class: "modal poll-modal",
+                role: "dialog",
+                "aria-label": "Create a poll",
+                onclick: move |e| e.stop_propagation(),
+                h3 { "Create a poll" }
+                input {
+                    r#type: "text",
+                    placeholder: "Question",
+                    "aria-label": "Question",
+                    value: "{question}",
+                    autofocus: true,
+                    oninput: move |e| question.set(e.value()),
+                }
+                for index in 0..count {
+                    div { key: "{index}", class: "poll-modal-row",
+                        input {
+                            r#type: "text",
+                            placeholder: "Option {index + 1}",
+                            "aria-label": "Option {index + 1}",
+                            maxlength: "{MAX_POLL_OPTION_CHARS}",
+                            value: "{options.read().get(index).cloned().unwrap_or_default()}",
+                            oninput: move |e| {
+                                if let Some(slot) = options.write().get_mut(index) {
+                                    *slot = e.value();
+                                }
+                            },
+                        }
+                        if count > MIN_POLL_OPTIONS {
+                            button {
+                                class: "btn-ghost poll-modal-remove",
+                                title: "Remove option",
+                                onclick: move |_| {
+                                    let mut opts = options.write();
+                                    if index < opts.len() {
+                                        opts.remove(index);
+                                    }
+                                },
+                                "✕"
+                            }
+                        }
+                    }
+                }
+                if count < MAX_POLL_OPTIONS {
+                    button {
+                        class: "btn-ghost",
+                        onclick: move |_| options.write().push(String::new()),
+                        "＋ Add option"
+                    }
+                }
+                label { class: "poll-modal-multi",
+                    input {
+                        r#type: "checkbox",
+                        checked: "{multi}",
+                        onchange: move |e| multi.set(e.checked()),
+                    }
+                    "Allow more than one choice"
+                }
+                if !error.read().is_empty() {
+                    div { class: "modal-error", "{error}" }
+                }
+                div { class: "modal-actions",
+                    button { class: "btn-ghost", onclick: close, "Cancel" }
+                    button { class: "btn-accent", onclick: submit, "Post poll" }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn single_choice_moves_or_withdraws_the_vote() {
+        assert_eq!(toggle_choice(&[], 1, false), vec![1]);
+        assert_eq!(toggle_choice(&[1], 2, false), vec![2]);
+        assert_eq!(toggle_choice(&[1], 1, false), Vec::<u8>::new());
+    }
+
+    #[test]
+    fn multi_choice_toggles_and_stays_sorted() {
+        assert_eq!(toggle_choice(&[], 3, true), vec![3]);
+        assert_eq!(toggle_choice(&[3], 0, true), vec![0, 3]);
+        assert_eq!(toggle_choice(&[0, 3], 3, true), vec![0]);
+        assert_eq!(toggle_choice(&[0, 2, 5], 4, true), vec![0, 2, 4, 5]);
+    }
+
+    #[test]
+    fn percent_rounds_and_handles_no_votes() {
+        assert_eq!(percent(0, 0), 0);
+        assert_eq!(percent(1, 3), 33);
+        assert_eq!(percent(2, 3), 67);
+        assert_eq!(percent(3, 3), 100);
+    }
+}

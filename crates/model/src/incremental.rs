@@ -13,12 +13,13 @@
 use std::collections::{BTreeMap, HashMap};
 
 use harmony_core_types::{
-    CallEvent, ChannelChange, Content, EmojiChange, EmojiRef, IdentityId, Message, MessageId,
-    ReactionOp,
+    CallEvent, ChannelChange, ChannelId, Content, EmojiChange, EmojiRef, IdentityId, Message,
+    MessageId, PinOp, PollSpec, ReactionOp,
 };
 
 use crate::calls::{fold_call_events, CallFold};
 use crate::channels::{fold_channel_changes, ChannelList};
+use crate::community::{thread_view, PinView, Pins, PollTally, Polls, Threads};
 use crate::emoji::{fold_emoji_changes, EmojiSet};
 use crate::reactions::{ReactionGroup, Reactions};
 use crate::revisions::{EditView, Revisions};
@@ -45,10 +46,13 @@ pub enum Delta {
 /// Where an indexed op folds, so it can be found again on erase.
 #[derive(Clone, Debug)]
 enum Slot {
-    Post,
+    /// A post, with the thread root it replies in (if any).
+    Post(Option<MessageId>),
     Edit(MessageId),
     Delete(MessageId),
     Reaction(MessageId),
+    Pin(MessageId),
+    Vote(MessageId),
     Emoji,
     Call,
     Channel,
@@ -58,6 +62,9 @@ enum Slot {
 struct PostInfo {
     author: IdentityId,
     editable: bool,
+    channel: ChannelId,
+    thread: Option<MessageId>,
+    poll: Option<PollSpec>,
 }
 
 #[derive(Clone, Debug)]
@@ -74,11 +81,25 @@ struct TargetOps {
     edits: BTreeMap<OrderKey, EditOp>,
     deletes: BTreeMap<OrderKey, IdentityId>,
     reactions: BTreeMap<OrderKey, (EmojiRef, IdentityId, ReactionOp)>,
+    pins: BTreeMap<OrderKey, (IdentityId, PinOp)>,
+    votes: BTreeMap<OrderKey, (IdentityId, Vec<u8>)>,
 }
 
 impl TargetOps {
     fn is_empty(&self) -> bool {
-        self.edits.is_empty() && self.deletes.is_empty() && self.reactions.is_empty()
+        self.edits.is_empty()
+            && self.deletes.is_empty()
+            && self.reactions.is_empty()
+            && self.pins.is_empty()
+            && self.votes.is_empty()
+    }
+
+    fn remove(&mut self, key: &OrderKey) {
+        self.edits.remove(key);
+        self.deletes.remove(key);
+        self.reactions.remove(key);
+        self.pins.remove(key);
+        self.votes.remove(key);
     }
 }
 
@@ -96,7 +117,15 @@ pub struct SpaceModel {
     pub calls: CallFold,
     /// The space's channels, `#general` first.
     pub channels: ChannelList,
+    /// The pinned posts.
+    pub pins: Pins,
+    /// Every poll's tally.
+    pub polls: Polls,
+    /// Every thread with a live reply, keyed by its root post.
+    pub threads: Threads,
     index: HashMap<MessageId, (OrderKey, Slot)>,
+    /// Per thread root, the posts that reply in it.
+    thread_replies: HashMap<MessageId, BTreeMap<OrderKey, MessageId>>,
     posts: HashMap<MessageId, PostInfo>,
     targets: HashMap<MessageId, TargetOps>,
     emoji_ops: BTreeMap<OrderKey, (EmojiChange, IdentityId)>,
@@ -112,6 +141,9 @@ impl PartialEq for SpaceModel {
             && self.emoji == other.emoji
             && self.calls == other.calls
             && self.channels == other.channels
+            && self.pins == other.pins
+            && self.polls == other.polls
+            && self.threads == other.threads
     }
 }
 
@@ -134,15 +166,40 @@ impl SpaceModel {
         }
         let key = order_key(op);
         let slot = match &op.content {
-            Content::Post(_) => {
+            Content::Post(post) => {
                 self.posts.insert(
                     op.id.clone(),
                     PostInfo {
                         author: op.author.clone(),
                         editable: op.content.is_editable(),
+                        channel: post.channel,
+                        thread: post.thread.clone(),
+                        poll: post.poll.as_deref().cloned(),
                     },
                 );
-                Slot::Post
+                if let Some(root) = &post.thread {
+                    self.thread_replies
+                        .entry(root.clone())
+                        .or_default()
+                        .insert(key, op.id.clone());
+                }
+                Slot::Post(post.thread.clone())
+            }
+            Content::Pin(change) => {
+                self.targets
+                    .entry(change.target.clone())
+                    .or_default()
+                    .pins
+                    .insert(key, (op.author.clone(), change.op));
+                Slot::Pin(change.target.clone())
+            }
+            Content::Vote(vote) => {
+                self.targets
+                    .entry(vote.poll.clone())
+                    .or_default()
+                    .votes
+                    .insert(key, (op.author.clone(), vote.choices.clone()));
+                Slot::Vote(vote.poll.clone())
             }
             Content::Edit {
                 target,
@@ -211,14 +268,24 @@ impl SpaceModel {
             return Vec::new();
         };
         match &slot {
-            Slot::Post => {
+            Slot::Post(root) => {
                 self.posts.remove(id);
+                if let Some(root) = root {
+                    if let Some(replies) = self.thread_replies.get_mut(root) {
+                        replies.remove(&key);
+                        if replies.is_empty() {
+                            self.thread_replies.remove(root);
+                        }
+                    }
+                }
             }
-            Slot::Edit(target) | Slot::Delete(target) | Slot::Reaction(target) => {
+            Slot::Edit(target)
+            | Slot::Delete(target)
+            | Slot::Reaction(target)
+            | Slot::Pin(target)
+            | Slot::Vote(target) => {
                 if let Some(ops) = self.targets.get_mut(target) {
-                    ops.edits.remove(&key);
-                    ops.deletes.remove(&key);
-                    ops.reactions.remove(&key);
+                    ops.remove(&key);
                     if ops.is_empty() {
                         self.targets.remove(target);
                     }
@@ -240,20 +307,39 @@ impl SpaceModel {
     /// Recompute what `slot` folds onto and report what changed.
     fn refresh(&mut self, slot: &Slot, id: &MessageId, inserted: bool) -> Vec<Delta> {
         match slot {
-            Slot::Post => {
+            Slot::Post(root) => {
                 self.recompute_target(id);
-                vec![if inserted {
+                // As a root, its replies may have arrived first.
+                self.recompute_thread(id);
+                let mut deltas = vec![if inserted {
                     Delta::PostInserted(id.clone())
                 } else {
                     Delta::PostRemoved(id.clone())
-                }]
-            }
-            Slot::Edit(target) | Slot::Delete(target) | Slot::Reaction(target) => {
-                if self.recompute_target(target) {
-                    vec![Delta::PostChanged(target.clone())]
-                } else {
-                    Vec::new()
+                }];
+                if let Some(root) = root {
+                    if self.recompute_thread(root) {
+                        deltas.push(Delta::PostChanged(root.clone()));
+                    }
                 }
+                deltas
+            }
+            Slot::Edit(target)
+            | Slot::Delete(target)
+            | Slot::Reaction(target)
+            | Slot::Pin(target)
+            | Slot::Vote(target) => {
+                let mut deltas = Vec::new();
+                if self.recompute_target(target) {
+                    deltas.push(Delta::PostChanged(target.clone()));
+                }
+                // A deleted reply leaves its thread.
+                let root = self.posts.get(target).and_then(|p| p.thread.clone());
+                if let Some(root) = root {
+                    if self.recompute_thread(&root) {
+                        deltas.push(Delta::PostChanged(root));
+                    }
+                }
+                deltas
             }
             Slot::Emoji => {
                 let next = self.fold_emoji();
@@ -289,8 +375,90 @@ impl SpaceModel {
         }
     }
 
-    /// Recompute one post's edit, delete and reactions from the ops that target it,
-    /// under the same rules as the batch folds. Returns whether anything changed.
+    /// Recompute one thread from its replies, under the same rule as `fold_threads`.
+    /// Returns whether it changed.
+    fn recompute_thread(&mut self, root: &MessageId) -> bool {
+        let view = match (self.posts.get(root), self.thread_replies.get(root)) {
+            (Some(info), Some(replies)) if info.thread.is_none() => thread_view(
+                replies
+                    .iter()
+                    .filter(|(_, reply)| !self.revisions.deleted.contains(*reply))
+                    .filter_map(|(order, reply)| {
+                        let post = self.posts.get(reply)?;
+                        (post.channel == info.channel).then_some((*order, &post.author))
+                    }),
+            ),
+            _ => None,
+        };
+        if view.as_ref() == self.threads.get(root) {
+            return false;
+        }
+        match view {
+            Some(view) => {
+                self.threads.insert(root.clone(), view);
+            }
+            None => {
+                self.threads.remove(root);
+            }
+        }
+        true
+    }
+
+    /// Recompute one post's pin and poll tally, under the batch folds' rules.
+    /// Returns whether either changed. `deleted` is the post's current delete state.
+    fn recompute_pin_and_poll(&mut self, target: &MessageId, deleted: bool) -> bool {
+        let post = self.posts.get(target);
+        let ops = self.targets.get(target);
+        let pin = match (post, ops) {
+            (Some(_), Some(ops)) if !deleted => {
+                ops.pins.iter().next_back().and_then(|(order, (by, pin))| {
+                    (*pin == PinOp::Add).then(|| PinView {
+                        by: by.clone(),
+                        order: *order,
+                    })
+                })
+            }
+            _ => None,
+        };
+        let poll = post.and_then(|p| p.poll.as_ref()).map(|spec| {
+            let votes = ops.map(|ops| &ops.votes);
+            PollTally::from_votes(
+                spec,
+                votes
+                    .into_iter()
+                    .flatten()
+                    .map(|(order, (voter, choices))| (order, voter, choices)),
+            )
+        });
+        let mut changed = false;
+        if pin.as_ref() != self.pins.get(target) {
+            changed = true;
+            match pin {
+                Some(pin) => {
+                    self.pins.insert(target.clone(), pin);
+                }
+                None => {
+                    self.pins.remove(target);
+                }
+            }
+        }
+        if poll.as_ref() != self.polls.get(target) {
+            changed = true;
+            match poll {
+                Some(poll) => {
+                    self.polls.insert(target.clone(), poll);
+                }
+                None => {
+                    self.polls.remove(target);
+                }
+            }
+        }
+        changed
+    }
+
+    /// Recompute one post's edit, delete, reactions, pin and poll from the ops that
+    /// target it, under the same rules as the batch folds. Returns whether anything
+    /// changed.
     fn recompute_target(&mut self, target: &MessageId) -> bool {
         let (edit, deleted, groups) = match (self.posts.get(target), self.targets.get(target)) {
             (Some(post), Some(ops)) => {
@@ -336,6 +504,9 @@ impl SpaceModel {
             } else {
                 self.reactions.insert(target.clone(), groups);
             }
+        }
+        if self.recompute_pin_and_poll(target, deleted) {
+            changed = true;
         }
         changed
     }

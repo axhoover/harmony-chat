@@ -144,6 +144,54 @@ fn drop_channel(tag: u8, author: u8, logical: u64, target: u8) -> Message {
     )
 }
 
+fn pin(tag: u8, author: u8, logical: u64, target: u8, add: bool) -> Message {
+    op(
+        tag,
+        author,
+        logical,
+        Content::Pin(harmony_core_types::PinChange {
+            target: id(target),
+            op: if add {
+                harmony_core_types::PinOp::Add
+            } else {
+                harmony_core_types::PinOp::Remove
+            },
+        }),
+    )
+}
+
+fn poll(tag: u8, author: u8, logical: u64, options: &[&str], multi: bool) -> Message {
+    op(
+        tag,
+        author,
+        logical,
+        Content::Post(
+            Post::text("which?").with_poll(options.iter().map(|o| o.to_string()).collect(), multi),
+        ),
+    )
+}
+
+fn vote(tag: u8, author: u8, logical: u64, poll: u8, choices: &[u8]) -> Message {
+    op(
+        tag,
+        author,
+        logical,
+        Content::Vote(harmony_core_types::Vote {
+            poll: id(poll),
+            choices: choices.to_vec(),
+        }),
+    )
+}
+
+fn reply_in(tag: u8, author: u8, logical: u64, root: u8, body: &str) -> Message {
+    op(
+        tag,
+        author,
+        logical,
+        Content::Post(Post::text(body).in_thread(id(root))),
+    )
+}
+
 fn names(list: &ChannelList) -> Vec<String> {
     list.iter().map(|c| c.name.clone()).collect()
 }
@@ -631,6 +679,32 @@ fn mixed_log() -> Vec<Message> {
         drop_channel(34, BOB, 9, 33),
         rename(35, ALICE, 1, 36, "before-its-create"),
         create(36, ALICE, 1, "x"),
+        // Pins: Bob pins Alice's post, Carol unpins it later; Alice pins it again
+        // later still. A pin of a deleted post shows nothing.
+        pin(40, BOB, 3, 1, true),
+        pin(41, CAROL, 5, 1, false),
+        pin(42, ALICE, 6, 1, true),
+        pin(43, ALICE, 7, 2, true),
+        pin(44, CAROL, 2, 99, true),
+        // Polls: a single-choice poll; Bob changes his mind, Carol withdraws, an
+        // out-of-range and a two-choice vote fold onto nothing.
+        poll(45, ALICE, 4, &["red", "blue", "green"], false),
+        vote(46, BOB, 5, 45, &[0]),
+        vote(47, BOB, 6, 45, &[2]),
+        vote(48, CAROL, 5, 45, &[1]),
+        vote(49, CAROL, 7, 45, &[]),
+        vote(50, ALICE, 5, 45, &[0, 1]),
+        vote(51, ALICE, 6, 45, &[7]),
+        vote(52, ALICE, 4, 45, &[1]),
+        poll(53, BOB, 4, &["a"], false),
+        // Threads: two replies (one later deleted), a reply arriving before its
+        // root, a reply in a reply (ignored), and one naming a missing root.
+        reply_in(54, BOB, 5, 1, "in thread"),
+        reply_in(55, CAROL, 6, 1, "me too"),
+        delete(56, CAROL, 8, 55),
+        reply_in(57, CAROL, 9, 1, "again"),
+        reply_in(58, ALICE, 10, 54, "nested"),
+        reply_in(59, ALICE, 3, 98, "orphan"),
         op(27, BOB, 12, Content::Post(Post::default())),
         op(
             28,
@@ -675,6 +749,28 @@ fn every_fold_is_independent_of_arrival_order() {
         names(&reference.channels),
         vec!["general", "before-its-create", "design-2"]
     );
+    assert_eq!(
+        reference.pins.get(&id(1)).map(|p| p.by.clone()),
+        Some(who(ALICE))
+    );
+    assert!(!reference.pins.contains_key(&id(2)), "a deleted post");
+    assert!(!reference.pins.contains_key(&id(99)), "a missing post");
+    let tally = reference.polls.get(&id(45)).expect("poll");
+    assert_eq!(tally.counts, vec![0, 1, 1]);
+    assert_eq!(tally.choices_of(&who(BOB)), &[2]);
+    assert!(
+        !reference.polls.contains_key(&id(53)),
+        "a one-option poll is invalid"
+    );
+    let thread = reference.threads.get(&id(1)).expect("thread");
+    assert_eq!(thread.replies, 2);
+    assert_eq!(thread.participants, vec![who(BOB), who(CAROL)]);
+    assert_eq!(thread.last.1, who(CAROL));
+    assert!(
+        !reference.threads.contains_key(&id(54)),
+        "no thread in a thread"
+    );
+    assert!(!reference.threads.contains_key(&id(98)));
     let me = who(ALICE);
     for seed in 0..200 {
         let permuted = shuffled(&log, seed);
@@ -703,7 +799,16 @@ fn applying_a_subset_twice_is_idempotent() {
 // === The incremental model ===
 
 /// The batch folds over `ops`: the reference the incremental model must match.
-type Views = (Revisions, Reactions, EmojiSet, CallFold, ChannelList);
+type Views = (
+    Revisions,
+    Reactions,
+    EmojiSet,
+    CallFold,
+    ChannelList,
+    Pins,
+    Polls,
+    Threads,
+);
 
 fn batch_views(ops: &[Message]) -> Views {
     (
@@ -712,6 +817,9 @@ fn batch_views(ops: &[Message]) -> Views {
         fold_custom_emoji(ops),
         fold_calls(ops),
         fold_channels(ops),
+        fold_pins(ops),
+        fold_polls(ops),
+        fold_threads(ops),
     )
 }
 
@@ -722,6 +830,9 @@ fn views(model: &SpaceModel) -> Views {
         model.emoji.clone(),
         model.calls.clone(),
         model.channels.clone(),
+        model.pins.clone(),
+        model.polls.clone(),
+        model.threads.clone(),
     )
 }
 
@@ -812,4 +923,67 @@ fn deltas_name_what_changed() {
     assert!(model.reactions.is_empty() && model.revisions.deleted.is_empty());
     // Erasing something the model never held is a no-op.
     assert!(model.erase(&id(99)).is_empty());
+}
+
+#[test]
+fn a_thread_reply_in_another_channel_does_not_count() {
+    let design = ChannelId([7; 32]);
+    let root = text(1, ALICE, 1, "root");
+    let elsewhere = op(
+        2,
+        BOB,
+        2,
+        Content::Post(Post::text("x").in_thread(id(1)).in_channel(design)),
+    );
+    let model = SpaceModel::build(&[root, elsewhere]);
+    assert!(model.threads.is_empty());
+}
+
+#[test]
+fn pins_polls_and_threads_report_deltas_on_their_post() {
+    let mut model = SpaceModel::default();
+    model.apply(&text(1, ALICE, 1, "hi"));
+    assert_eq!(
+        model.apply(&pin(2, BOB, 2, 1, true)),
+        vec![Delta::PostChanged(id(1))]
+    );
+    assert_eq!(
+        model.apply(&reply_in(3, BOB, 3, 1, "re")),
+        vec![Delta::PostInserted(id(3)), Delta::PostChanged(id(1))]
+    );
+    model.apply(&poll(4, ALICE, 4, &["x", "y"], true));
+    assert_eq!(
+        model.polls.get(&id(4)).map(|t| t.counts.clone()),
+        Some(vec![0, 0])
+    );
+    assert_eq!(
+        model.apply(&vote(5, BOB, 5, 4, &[0, 1])),
+        vec![Delta::PostChanged(id(4))]
+    );
+    // Deleting the reply empties the thread and reports the root.
+    assert_eq!(
+        model.apply(&delete(6, BOB, 6, 3)),
+        vec![Delta::PostChanged(id(3)), Delta::PostChanged(id(1))]
+    );
+    assert!(model.threads.is_empty());
+}
+
+#[test]
+fn thread_replies_do_not_count_as_channel_unread_but_mentions_do() {
+    let me = who(ALICE);
+    let root = text(1, BOB, 1, "root");
+    let reply = reply_in(2, BOB, 2, 1, "quiet");
+    let ping = op(
+        3,
+        CAROL,
+        3,
+        Content::Post(
+            Post::text("@alice")
+                .in_thread(id(1))
+                .with_mentions(vec![me.clone()]),
+        ),
+    );
+    let ops = vec![root, reply, ping];
+    assert_eq!(unread_in_channel(&ops, &ChannelId::GENERAL, 0, &me), 1);
+    assert_eq!(mentions_in_channel(&ops, &ChannelId::GENERAL, 0, &me), 1);
 }

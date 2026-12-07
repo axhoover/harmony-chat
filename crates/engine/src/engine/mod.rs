@@ -7,8 +7,8 @@ use harmony_account::{AccountRecord, AccountState, DeviceStatus, MergeOutcome};
 use harmony_core_types::{
     validate_status_custom, AccountAnnounce, AppPayload, AvatarRef, CallEvent, ChannelChange,
     ChannelId, Content, DeviceId, EmojiChange, FileRef, IdentityId, MemberState, Message,
-    MessageId, Post, PresenceState, ProfileRecord, Reaction, SendTime, Signal, SpaceId, TypingBeat,
-    MAX_MESSAGE_CONTENT_BYTES,
+    MessageId, PinChange, Post, PresenceState, ProfileRecord, Reaction, SendTime, Signal, SpaceId,
+    TypingBeat, Vote, MAX_MESSAGE_CONTENT_BYTES,
 };
 use harmony_crypto::{
     device_in_key_package, frame_meta, signer_from_device, CryptoError, DeviceCredential, Incoming,
@@ -136,7 +136,9 @@ const RECENT_MESSAGE_MS: u64 = 5 * 60_000;
 /// signal (kind 5; kinds 0 to 3 retired). 14 made a group a SPACE with channels inside
 /// it: `Post` carries its channel, `TypingBeat` names one, and the `CHANNEL` content
 /// kind (7) creates, renames and deletes channels. 15 sends a newcomer the admitter's
-/// sealed STATE BUNDLE (space state + recent history) beside the Welcome.
+/// sealed STATE BUNDLE (space state + recent history) beside the Welcome, and adds
+/// pins (`PIN` = 9), poll votes (`VOTE` = 10) and the `thread` and `poll` fields of
+/// `Post`.
 pub const PROTOCOL_VERSION: u32 = 15;
 
 /// Bounded trust on a peer's ADVERTISED protocol version (mirrors
