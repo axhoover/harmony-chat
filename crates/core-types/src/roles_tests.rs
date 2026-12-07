@@ -117,8 +117,9 @@ fn only_the_owner_transfers_ownership() {
 #[test]
 fn a_manager_acts_only_below_their_rank() {
     let t = table();
-    // The mod (rank 2) may grant, revoke, edit and delete the helper role...
-    assert!(attempt(&t, 3, grant(9, 2)).is_ok());
+    // The mod (rank 2) may revoke, edit and delete the helper role...
+    // (granting it is an escalation while it carries ADMIT_MEMBERS, which the mod
+    // lacks: see `granting_a_role_never_hands_out_a_permission_you_lack`)
     assert!(attempt(
         &t,
         3,
@@ -335,4 +336,35 @@ fn the_table_round_trips_through_postcard() {
     let t = table();
     let bytes = postcard::to_allocvec(&t).unwrap();
     assert_eq!(postcard::from_bytes::<RoleTable>(&bytes).unwrap(), t);
+}
+
+#[test]
+fn granting_a_role_never_hands_out_a_permission_you_lack() {
+    let t = table();
+    // helper carries ADMIT_MEMBERS, which the mod (3) does not hold: granting it
+    // to anyone, themselves included, would hand that permission out.
+    assert_eq!(attempt(&t, 3, grant(9, 2)), Err(RolesRefusal::Escalation));
+    assert_eq!(attempt(&t, 3, grant(3, 2)), Err(RolesRefusal::Escalation));
+    // Once the helper role carries only what the mod holds, granting it is fine.
+    let t = t
+        .apply(&RolesEdit::UpdateRole {
+            id: RoleId(2),
+            name: "helper".into(),
+            color: None,
+            permissions: Permissions::MANAGE_MESSAGES,
+        })
+        .unwrap();
+    assert!(attempt(&t, 3, grant(9, 2)).is_ok());
+    // A role nobody gains (revoking it) is never an escalation.
+    assert!(attempt(
+        &t,
+        3,
+        RolesEdit::Revoke {
+            account: id(4),
+            role: RoleId(2)
+        }
+    )
+    .is_ok());
+    // The administrator holds everything, so may grant any role below them.
+    assert!(attempt(&t, 2, grant(9, 1)).is_ok());
 }

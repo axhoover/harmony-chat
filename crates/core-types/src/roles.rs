@@ -603,6 +603,15 @@ impl RoleTable {
                     return Err(RolesRefusal::Rank);
                 }
             }
+            // Granting a role hands out its permissions: a role below the actor
+            // may carry ones the actor lacks (the owner or an administrator set
+            // them), and granting it must not escalate past `mine`.
+            for id in after.iter().filter(|id| !before.contains(id)) {
+                let granted = new.role(*id).map_or(Permissions::NONE, |r| r.permissions);
+                if !mine.contains(granted) {
+                    return Err(RolesRefusal::Escalation);
+                }
+            }
         }
         Ok(())
     }
