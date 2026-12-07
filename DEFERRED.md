@@ -1100,7 +1100,9 @@ ephemeral skippable `KIND_TYPING` beat. See CLAUDE.md for the invariants. Limits
        page of each channel and pages older ones in on "Show older messages". Residuals: the
        mention inbox lists only mentions in loaded pages (the badge still counts every unread
        one, up to `BADGE_SCAN_LINES`); there is no search across unloaded history; and messages
-       that arrive during a session stay loaded until restart.
+       that arrive during a session stay loaded until restart. Community features: the pins
+       panel lists only pinned posts that are loaded, a thread shows only the replies in loaded
+       pages of its channel, and search covers loaded history only.
      - **History for new members: first cut shipped (protocol 17).** The admitter sends a sealed
        state bundle beside the Welcome (all space-state ops + the newest 500 other ops). A
        per-space switch (`PolicyChange::ShareHistory`, content kind 11) turns post history off:
