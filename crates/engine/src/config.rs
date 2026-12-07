@@ -5,14 +5,14 @@ use harmony_relay::DEFAULT_TTL_MS;
 
 use crate::engine::MEDIA_MAX_DATAGRAM_PAYLOAD;
 
-/// Default [`EngineConfig::catch_up_gossip_budget`]: 32 KiB. A gossip catch-up
+/// Default [`EngineConfig::catch_up_gossip_budget`]: 128 KiB. A gossip catch-up
 /// batch is broadcast to the whole space overlay, so it stays far below
 /// `harmony_transport::MAX_GOSSIP_PAYLOAD_BYTES` (the 256 KiB gossip cap minus
 /// framing) to keep that fan-out cheap; a far-behind peer uses the direct carrier
 /// ([`CATCH_UP_DIRECT_BUDGET`]). 128 KiB holds several post-quantum commits
 /// (~5-26 KB each in spaces of up to 16 members) and dozens of chat frames, each
 /// of which carries a ~2.5 KB hybrid Ed25519 + ML-DSA-44 MLS signature since
-/// protocol 14 (DEFERRED.md #107); a single larger commit is
+/// protocol 16 (DEFERRED.md #107); a single larger commit is
 /// always served alone (a batch includes its first frame whatever its size), which
 /// the gossip cap covers. The engine does not depend on the transport, so the
 /// runner's tests pin the two together.
