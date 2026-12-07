@@ -494,6 +494,17 @@ pub struct Engine<S> {
     /// via [`AccountStore`]. The receive path drops frames from any device this
     /// cache does not hold as valid. Our OWN account lives in the keystore.
     accounts: BTreeMap<IdentityId, AccountState>,
+    /// Digests of the OTHER accounts' leaf credentials this run has already
+    /// admitted into [`Self::accounts`] (`accounts::admitted_digest`), so the
+    /// roster walk after every epoch change verifies only credentials it has not
+    /// seen, not every member's signatures again. Sound because re-admitting an
+    /// admitted credential is a no-op whatever happened since: its log and cert
+    /// are already merged, account states are never dropped, and a later
+    /// rotation, fork or revocation only makes the repeat fail (which teaches
+    /// nothing). Only successful admissions are remembered, and never our own
+    /// account's (a merge into the keystore can report a fork again). In memory
+    /// only: a restart verifies each roster once.
+    admitted_credentials: HashSet<[u8; 32]>,
     /// Per-space dedup for our account-record announce: the hash of the record
     /// last announced and the roster it reached (mirrors [`AnnounceMark`]).
     account_announced: HashMap<SpaceId, ([u8; 32], HashSet<IdentityId>)>,
@@ -711,6 +722,7 @@ impl<S: EngineStore> Engine<S> {
             credential,
             signer,
             accounts,
+            admitted_credentials: HashSet::new(),
             account_announced: HashMap::new(),
             clock,
             relay,

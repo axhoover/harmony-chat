@@ -143,6 +143,13 @@ impl<S: EngineStore> Engine<S> {
         Ok(mls)
     }
 
+    /// Test-only (`#[doc(hidden)]`): how many roster credentials this run has
+    /// admitted and now skips on later roster walks. Production never calls it.
+    #[doc(hidden)]
+    pub fn admitted_credentials_for_test(&self) -> usize {
+        self.admitted_credentials.len()
+    }
+
     /// Shared test-only helper: MLS-encrypt raw app-frame `plaintext` as us into a
     /// live broadcast [`Outbound`] on `space`.
     pub(super) fn encrypt_plaintext_for_test(

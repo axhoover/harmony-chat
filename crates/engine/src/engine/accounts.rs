@@ -29,6 +29,21 @@ struct ProfileAnswer {
 /// follow-up). Sixteen devices with short labels fit comfortably.
 const MAX_ACCOUNT_ANNOUNCE_BYTES: usize = MAX_MESSAGE_CONTENT_BYTES;
 
+/// Cap on [`Engine::admitted_credentials`] (cleared when full: it only saves
+/// work). Far above any roster, so a large space never empties it mid-walk.
+const MAX_ADMITTED_CREDENTIALS: usize = 1 << 20;
+
+/// The key of one admitted leaf credential in [`Engine::admitted_credentials`]:
+/// a domain-separated BLAKE3 of the leaf's device key and its exact credential
+/// bytes (the key is fixed-length, so the concatenation is unambiguous).
+fn admitted_digest(device_key: &[u8; 32], credential: &[u8]) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"harmony-admitted-credential:v1");
+    hasher.update(device_key);
+    hasher.update(credential);
+    *hasher.finalize().as_bytes()
+}
+
 impl<S: EngineStore> Engine<S> {
     /// The cached state of another account, or `None` if we have not met it.
     /// Our own account is [`Keystore::account`] (via [`Engine::keystore`]).
@@ -160,10 +175,20 @@ impl<S: EngineStore> Engine<S> {
         step: &mut EngineStep,
     ) -> Result<(), EngineError> {
         let credentials = match self.spaces.get(space) {
-            Some(SpaceEntry::Active(a)) => a.group.device_credentials(),
+            Some(SpaceEntry::Active(a)) => a.group.device_credential_bytes(),
             _ => return Ok(()),
         };
-        for (device_key, credential) in credentials {
+        for (device_key, bytes) in credentials {
+            // A credential this run already admitted teaches nothing on a second
+            // look (see `admitted_credentials`), and a roster is almost entirely
+            // those: skip it before decoding or verifying anything.
+            let digest = admitted_digest(&device_key, &bytes);
+            if self.admitted_credentials.contains(&digest) {
+                continue;
+            }
+            let Ok(credential) = DeviceCredential::from_bytes(&bytes) else {
+                continue;
+            };
             let identity = credential.log.identity();
             if identity == self.me {
                 let record = AccountRecord {
@@ -191,6 +216,10 @@ impl<S: EngineStore> Engine<S> {
             };
             if let Some((out, new)) = outcome {
                 self.after_peer_merge(&identity, out, new, step)?;
+                if self.admitted_credentials.len() >= MAX_ADMITTED_CREDENTIALS {
+                    self.admitted_credentials.clear();
+                }
+                self.admitted_credentials.insert(digest);
             }
         }
         Ok(())
