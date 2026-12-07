@@ -580,10 +580,12 @@ impl<S: EngineStore> Engine<S> {
                     space: space.clone(),
                 });
                 if let Some(bytes) = welcome {
+                    let state = self.sealed_state_bundle(space, now_ms, step);
                     step.push(KeyExchange::Welcome {
                         space: space.clone(),
                         bytes,
                         route: welcome_route,
+                        state,
                     });
                 }
                 // Our add finalized: re-announce so the new member learns us

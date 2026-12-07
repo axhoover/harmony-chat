@@ -366,7 +366,7 @@ that still binds new work:
   not per message (accepted for ephemeral state; chat keeps MLS's). This is the one new
   cryptographic construction in the core plan: treat changes to it like the attestation protocol.
 - **Peers advertise a protocol VERSION and the UI warns on skew.**
-  `harmony_engine::PROTOCOL_VERSION: u32` (= 14) is this build's wire generation; **BUMP IT ON
+  `harmony_engine::PROTOCOL_VERSION: u32` (= 15) is this build's wire generation; **BUMP IT ON
   EVERY WIRE-FORMAT CHANGE** (a new envelope or signal kind, a new `content_kinds` entry, any change
   to an existing wire struct). It is advertised as `MemberState::protocol` on every member-state
   beat (never logged, never relay-observed). On receipt the engine
@@ -430,6 +430,22 @@ that still binds new work:
   per (space, channel) and sums listed channels for the rail badge). Call lines, offline notices
   and unsupported placeholders render in `#general`. The app's long-paste fallback uses
   `MAX_POST_TEXT_BYTES` (the content cap less room for the channel id and other post fields).
+- **A newcomer gets the space's STATE and recent HISTORY in a sealed bundle beside its Welcome
+  (protocol v15).** A joiner cannot decrypt anything from before its first epoch, so when an add
+  finalizes the admitter builds `engine::bundle`: EVERY live op whose `Content::is_space_state()`
+  is true (channels, custom emoji; ANY new state-bearing kind MUST be added there or newcomers never
+  see it) plus the newest `NEWCOMER_HISTORY_OPS` (500) other ops, within a byte budget, each as
+  `(author, WireMessage)`. It is sealed to the NEW epoch by `crypto::SpaceGroup::seal_bundle`
+  (`crates/crypto/src/bundle.rs`: the signal-lane construction with its own exporter label
+  `"harmony state bundle v1"` and domains, current epoch only, ≤ 768 KiB) and rides
+  `KeyExchange::Welcome.state` → `KxArtifact::Welcome.state`. The joiner calls
+  `Engine::apply_state_bundle` right after `join_from_welcome`: it opens the bundle (another leaf
+  of its current epoch, valid device), RECOMPUTES every id from the wire bytes, skips what it holds,
+  what expired and what is already deleted, appends the rest, and emits one
+  `EngineEvent::HistoryShared { from, count }`. TRUST: the joiner learns which member vouched for
+  the bundle, but the ops carry no signature of their original authors, so that member could
+  invent history; the app names it ("shared with you by X"). Never treat bundle history as
+  MLS-authenticated.
 - **What a person sees is a PURE FOLD of the op log, in `harmony-model`.** Edits, deletes,
   reactions, the custom-emoji set, call lines and unread/mention counts are folded by
   `harmony_model::SpaceModel::build(ops)` and its helpers (`fold_revisions`, `fold_custom_emoji`,

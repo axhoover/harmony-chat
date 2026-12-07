@@ -226,6 +226,7 @@ impl LoopState {
         space: SpaceId,
         welcome: Vec<u8>,
         topic_key: TopicKey,
+        state: Option<Vec<u8>>,
     ) {
         // A Welcome for a space we are already in is stale or bogus. Never let
         // it overwrite the topic key of a space we hold.
@@ -237,7 +238,7 @@ impl LoopState {
             tracing::warn!(error = %e, space = ?space, "could not persist topic key; welcome not applied");
             return;
         }
-        let step = match engine.join_from_welcome(&space, &welcome, now_ms()) {
+        let mut step = match engine.join_from_welcome(&space, &welcome, now_ms()) {
             Ok(step) => step,
             Err(e) => {
                 if let Err(del) = engine.delete_topic_key(&space) {
@@ -247,6 +248,24 @@ impl LoopState {
                 return;
             }
         };
+        // The admitter's state bundle: the space's channels, emoji and recent
+        // history, which we could never decrypt (they predate our epoch). Its
+        // messages are in the store before the held `SpaceJoined` drains, and the
+        // app reloads history on that event, so the per-message events are dropped
+        // here; the `HistoryShared` notice and any warning are kept.
+        if let Some(bundle) = state {
+            match engine.apply_state_bundle(&space, &bundle, now_ms()) {
+                Ok(mut shared) => {
+                    shared
+                        .events
+                        .retain(|e| !matches!(e, EngineEvent::MessageReceived(_)));
+                    step.append(shared);
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, space = ?space, "could not apply the history bundle");
+                }
+            }
+        }
         let dial = self
             .sync
             .catch_up_peers
@@ -613,6 +632,7 @@ impl LoopState {
                 space,
                 bytes,
                 route,
+                state,
             } => match self
                 .membership
                 .welcome_dest
@@ -628,6 +648,7 @@ impl LoopState {
                             space,
                             bytes,
                             topic_key,
+                            state,
                         },
                     ),
                     None => {

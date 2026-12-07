@@ -135,8 +135,9 @@ const RECENT_MESSAGE_MS: u64 = 5 * 60_000;
 /// merged the presence, version, status and screen-share beats into one `MemberState`
 /// signal (kind 5; kinds 0 to 3 retired). 14 made a group a SPACE with channels inside
 /// it: `Post` carries its channel, `TypingBeat` names one, and the `CHANNEL` content
-/// kind (7) creates, renames and deletes channels.
-pub const PROTOCOL_VERSION: u32 = 14;
+/// kind (7) creates, renames and deletes channels. 15 sends a newcomer the admitter's
+/// sealed STATE BUNDLE (space state + recent history) beside the Welcome.
+pub const PROTOCOL_VERSION: u32 = 15;
 
 /// Bounded trust on a peer's ADVERTISED protocol version (mirrors
 /// [`EPOCH_BEHIND_LOOKAHEAD`]). A beat's `protocol` is self-asserted by the (authenticated)
@@ -1114,6 +1115,7 @@ fn save_group_state<S: EngineStore>(
 }
 
 mod accounts;
+mod bundle;
 mod call;
 mod codec;
 mod commit;
@@ -1124,6 +1126,7 @@ mod profile;
 mod signals;
 mod sync;
 mod testing;
+pub use bundle::NEWCOMER_HISTORY_OPS;
 use call::*;
 use codec::*;
 use commit::*;

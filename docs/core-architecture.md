@@ -484,6 +484,19 @@ branches. Inside a space:
   mention counts are per channel (`unread_in_channel`, `mentions_in_channel`); the app keeps
   one last-read watermark per (space, channel) and sums them for the space's badge.
 
+**History for new members (protocol 15).** A joiner can decrypt nothing from before its
+first epoch, and nothing used to re-send space state, so a newcomer saw only `#general`
+and an empty feed. When an add finalizes, the admitter now seals a *state bundle* to the
+new epoch and sends it beside the Welcome: every live space-state op
+(`Content::is_space_state`: channels and custom emoji today, and every later state kind
+such as pins or the space profile), plus the newest 500 other ops within a byte budget,
+each as `(author, WireMessage)`. The seal (`crypto/src/bundle.rs`) is the signal-lane
+construction under its own exporter label: confidential to that epoch's members and signed
+by the admitting device. The joiner recomputes each id from the wire bytes and appends what
+it lacks. It trusts the admitter for that history, because the ops carry no signature of
+their original authors; per-op author signatures would remove that trust at about 2.5 KB
+per op once signatures are hybrid ML-DSA, so they were not taken.
+
 Not yet built: roles in a group-context extension (all channel management is
 creator-only until roles land), private channels as separate groups, per-channel voice,
 channel categories and ordering, and lazy windows. `PROTOCOL_VERSION` 14, store schema 3.

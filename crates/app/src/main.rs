@@ -1309,6 +1309,24 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
             // START only lifts that grace: the tile itself still appears on the first frame.
             // The runner ended OUR share itself (the shared window was closed): flip the
             // Share button back and say why. The viewers were already told.
+            EngineEvent::HistoryShared { space, from, count } => {
+                // The admitter's state bundle landed after we joined: its messages are
+                // already in the history the held `SpaceJoined` reloads. Say who vouched
+                // for that history (its authors did not sign it).
+                let who = ui
+                    .profiles
+                    .read()
+                    .get(&from)
+                    .map(|p| p.display_name.clone())
+                    .unwrap_or_else(|| profile::short_label(&from));
+                tracing::info!(?space, count, "applied a history bundle from {who}");
+                if count > 0 {
+                    show_notice(
+                        ui,
+                        format!("Earlier messages and channels were shared with you by {who}."),
+                    );
+                }
+            }
             EngineEvent::ScreenShareEnded { space } => {
                 ui.sharing.write().remove(&space);
                 if ui.focused_share.peek().as_ref().map(|(c, _)| c) == Some(&space) {

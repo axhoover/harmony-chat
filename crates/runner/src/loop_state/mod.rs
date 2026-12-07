@@ -648,9 +648,11 @@ impl LoopState {
                 space,
                 bytes,
                 topic_key,
+                state,
             } => {
                 self.learn_peer(engine, &space, from);
-                self.on_welcome(engine, space, bytes, topic_key).await;
+                self.on_welcome(engine, space, bytes, topic_key, state)
+                    .await;
             }
             KxArtifact::CatchUpRequest { space, frame } => {
                 // Answer ONLY to the endpoint that authenticated this connection:
@@ -1431,6 +1433,7 @@ mod tests {
                 space: SpaceId("general".to_string()),
                 bytes: vec![9, 9],
                 topic_key: a.clone(),
+                state: Some(vec![3; 8]),
             },
         )
         .expect("encode");
@@ -1473,6 +1476,7 @@ mod tests {
             space: space.clone(),
             bytes: vec![1, 2, 3, 4],
             topic_key: TopicKey([5u8; 32]),
+            state: None,
         };
 
         // The address-poor spawn-time snapshot: no direct addrs, no relay.

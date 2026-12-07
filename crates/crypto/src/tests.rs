@@ -1042,3 +1042,91 @@ fn unmarked_and_forgotten_saves_are_repeated() {
     assert!(again.replace, "after forget_persisted the save is full");
     assert_eq!(again.put, group_a.state_entries().expect("entries"));
 }
+
+#[test]
+fn state_bundle_round_trips_and_names_the_sending_device() {
+    let a = Peer::new(1);
+    let b = Peer::new(2);
+    let (mut group_a, mut group_b) = two_member_group(&a, &b);
+    let body = vec![7u8; 100_000];
+    let frame = group_a.seal_bundle(&a.signer, &body).expect("seal");
+    let opened = group_b.open_bundle(&frame).expect("open");
+    assert_eq!(opened.body, body);
+    assert_eq!(opened.device.identity, a.identity);
+    assert_eq!(opened.epoch, group_b.epoch());
+    // Our own bundle is refused, and a bundle is never a signal or the reverse.
+    assert!(group_a.open_bundle(&frame).is_err());
+    assert!(group_b.open_signal(&frame).is_err());
+    let signal = group_a.seal_signal(&a.signer, b"beat").expect("seal");
+    assert!(group_b.open_bundle(&signal).is_err());
+}
+
+#[test]
+fn tampered_or_oversized_state_bundle_is_rejected() {
+    let a = Peer::new(1);
+    let b = Peer::new(2);
+    let (mut group_a, mut group_b) = two_member_group(&a, &b);
+    let frame = group_a.seal_bundle(&a.signer, b"state").expect("seal");
+    for i in [9, 20, frame.len() - 1] {
+        let mut bad = frame.clone();
+        bad[i] ^= 1;
+        assert!(group_b.open_bundle(&bad).is_err(), "byte {i}");
+    }
+    assert!(group_a
+        .seal_bundle(&a.signer, &vec![0u8; crate::MAX_BUNDLE_BODY + 1])
+        .is_err());
+}
+
+#[test]
+fn a_member_cannot_forge_another_members_state_bundle() {
+    let a = Peer::new(1);
+    let b = Peer::new(2);
+    let c = Peer::new(3);
+    use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+    use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+    let (group_a, mut group_b, mut group_c) = three_member_group(&a, &b, &c);
+    let frame = group_c.seal_bundle(&c.signer, b"i am a").expect("seal");
+    // Re-encrypt C's plaintext under the bundle key claiming A's leaf.
+    let key = group_c
+        .export_secret(crate::BUNDLE_EXPORTER_LABEL, group_c.group_id(), 32)
+        .expect("key");
+    let bind = |leaf: u32| {
+        let gid = group_c.group_id();
+        let mut v = b"harmony-bundle-aad:v1".to_vec();
+        v.extend_from_slice(&(gid.len() as u64).to_be_bytes());
+        v.extend_from_slice(gid);
+        v.extend_from_slice(&frame[..8]);
+        v.extend_from_slice(&leaf.to_be_bytes());
+        v
+    };
+    let cipher = XChaCha20Poly1305::new(key.as_slice().into());
+    let nonce = XNonce::from_slice(&frame[12..36]);
+    let plain = cipher
+        .decrypt(
+            nonce,
+            Payload {
+                msg: &frame[36..],
+                aad: &bind(group_c.own_leaf_index()),
+            },
+        )
+        .expect("decrypt");
+    let a_leaf = group_a.own_leaf_index();
+    let ct = cipher
+        .encrypt(
+            nonce,
+            Payload {
+                msg: &plain,
+                aad: &bind(a_leaf),
+            },
+        )
+        .expect("encrypt");
+    let mut forged = frame[..8].to_vec();
+    forged.extend_from_slice(&a_leaf.to_be_bytes());
+    forged.extend_from_slice(&frame[12..36]);
+    forged.extend_from_slice(&ct);
+    assert!(group_b.open_bundle(&forged).is_err());
+    assert_eq!(
+        group_b.open_bundle(&frame).expect("open").device.identity,
+        c.identity
+    );
+}

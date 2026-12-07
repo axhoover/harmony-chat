@@ -257,6 +257,16 @@ impl Content {
         matches!(self, Content::Post(_))
     }
 
+    /// Whether this content is durable SPACE STATE rather than conversation: the
+    /// channel list and the custom-emoji set (and every later op kind whose fold
+    /// describes the space, such as pins or the space profile). An admitting member
+    /// sends a newcomer ALL of these, however old, beside the Welcome, plus only a
+    /// window of recent conversation (`harmony-engine`'s state bundle). A new state
+    /// kind MUST be added here, or newcomers will never see it.
+    pub fn is_space_state(&self) -> bool {
+        matches!(self, Content::Channel(_) | Content::Emoji(_))
+    }
+
     /// Whether the author may EDIT this content with a [`Content::Edit`]: a post
     /// with text (an attachment-only post has no text to edit).
     pub fn is_editable(&self) -> bool {

@@ -206,6 +206,11 @@ pub enum KeyExchange {
         space: SpaceId,
         bytes: Vec<u8>,
         route: Option<PeerHint>,
+        /// The sealed state bundle for the newcomer (space state + recent history
+        /// it cannot decrypt), to deliver beside the Welcome and feed to
+        /// [`Engine::apply_state_bundle`] after the join. `None` if it could not be
+        /// built (the join still works; the newcomer just starts empty).
+        state: Option<Vec<u8>>,
     },
 }
 
@@ -269,6 +274,14 @@ pub enum EngineEvent {
     /// A decrypted, author-verified message was appended to the log (a peer's
     /// message OR our own local echo).
     MessageReceived(Message),
+    /// An admitting member's state bundle was applied after we joined `space`:
+    /// `count` ops we did not hold, vouched for by `from` (their original authors
+    /// did not sign them; see [`Engine::apply_state_bundle`]).
+    HistoryShared {
+        space: SpaceId,
+        from: IdentityId,
+        count: usize,
+    },
     /// One of OUR messages was handed to a LIVE space overlay (broadcast with at
     /// least one connected neighbour). Emitted by the RUNNER, not the engine core —
     /// only the transport shell knows whether a frame reached the overlay. Lets the

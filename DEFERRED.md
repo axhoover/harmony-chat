@@ -1064,5 +1064,12 @@ ephemeral skippable `KIND_TYPING` beat. See CLAUDE.md for the invariants. Limits
        reordering, no categories, and no un-delete.
      - **Lazy windows.** The app still loads a space's whole history at once; with many channels
        that history grows faster, so per-channel lazy windows (core-architecture.md §4) matter more.
+     - **History for new members: first cut shipped (protocol 15).** The admitter sends a sealed
+       state bundle beside the Welcome (all space-state ops + the newest 500 other ops). Not
+       built: a per-space setting for whether newcomers get post history at all (they always do);
+       per-op author signatures (the joiner trusts the admitter for pre-join history); file BYTES
+       for attachments in that history are fetched on demand, not auto-fetched; and a member
+       admitted while the bundle exceeds its 752 KiB budget gets the state ops and as much recent
+       history as fits.
      - A post may name a channel that does not exist (yet); it is kept and replicated but hidden,
        and it shows once a matching create arrives. A delete is final, so its posts stay hidden.

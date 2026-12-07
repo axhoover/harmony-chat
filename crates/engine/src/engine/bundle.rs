@@ -1,0 +1,252 @@
+//! History for new members: the STATE BUNDLE.
+//!
+//! A newcomer joins at the epoch its add-commit created and can decrypt nothing
+//! sent before it, so without help it would see only `#general` and an empty feed.
+//! When an add finalizes, the admitter builds a bundle of
+//!
+//! - every live SPACE-STATE op ([`Content::is_space_state`]: channels, custom
+//!   emoji), however old, and
+//! - the newest [`NEWCOMER_HISTORY_OPS`] other ops (posts, edits, deletes,
+//!   reactions, call lines), within a byte budget,
+//!
+//! each as `(author, WireMessage)`, seals it to the new epoch
+//! (`SpaceGroup::seal_bundle`: the epoch's exporter key plus the admitting
+//! device's signature), and sends it beside the Welcome. The newcomer opens it,
+//! recomputes every id from the wire bytes (so an entry can only ever claim the id
+//! its bytes hash to), and appends whatever it does not hold yet.
+//!
+//! TRUST: the newcomer learns which member vouched for the bundle, but the ops in
+//! it carry no signature of their original authors, so that member could invent
+//! history. The newcomer already trusts it for the Welcome; the app labels the
+//! history as shared by it. Ops sent after the join arrive under MLS as usual.
+//!
+//! ```text
+//! body = BUNDLE_VERSION ‖ postcard(StateBundle { entries: [BundleEntry { author, wire }] })
+//! ```
+
+use super::*;
+
+/// The leading byte of every state-bundle body.
+const BUNDLE_VERSION: u8 = 1;
+/// How many of the newest NON-state ops travel to a newcomer (state ops always do).
+pub const NEWCOMER_HISTORY_OPS: usize = 500;
+/// The byte budget for the encoded entries, leaving room for the envelope.
+const BUNDLE_BUDGET: usize = harmony_crypto::MAX_BUNDLE_BODY - 16 * 1024;
+/// The most entries a received bundle may hold; bounds a hostile bundle's cost.
+const MAX_BUNDLE_ENTRIES: usize = 20_000;
+
+/// One op in a bundle: the author the admitter vouches for, and the op's wire form.
+#[derive(Serialize, Deserialize)]
+struct BundleEntry {
+    author: IdentityId,
+    wire: WireMessage,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StateBundle {
+    entries: Vec<BundleEntry>,
+}
+
+fn entry_for(message: &Message) -> Result<BundleEntry, EngineError> {
+    let (content_kind, content_body) = encode_content(&message.content)?;
+    Ok(BundleEntry {
+        author: message.author.clone(),
+        wire: WireMessage {
+            time: message.time,
+            lifetime_ms: message.lifetime_ms,
+            content_kind,
+            content_body,
+        },
+    })
+}
+
+impl<S: EngineStore> Engine<S> {
+    /// The plaintext bundle body for a newcomer to `space` (see the module docs).
+    pub(super) fn state_bundle_body(
+        &self,
+        space: &SpaceId,
+        now_ms: u64,
+    ) -> Result<Vec<u8>, EngineError> {
+        let history = self.store.history(space)?;
+        let live: Vec<&Message> = history.iter().filter(|m| !m.is_expired(now_ms)).collect();
+        let mut entries = Vec::new();
+        let mut used = 0usize;
+        // State first: a newcomer must see every channel and emoji however old.
+        for message in live.iter().filter(|m| m.content.is_space_state()) {
+            let entry = entry_for(message)?;
+            let size = postcard_body(&entry)?.len();
+            if used + size > BUNDLE_BUDGET {
+                break;
+            }
+            used += size;
+            entries.push(entry);
+        }
+        // Then the newest conversation, newest first, while it fits.
+        for message in live
+            .iter()
+            .rev()
+            .filter(|m| !m.content.is_space_state())
+            .take(NEWCOMER_HISTORY_OPS)
+        {
+            let entry = entry_for(message)?;
+            let size = postcard_body(&entry)?.len();
+            if used + size > BUNDLE_BUDGET {
+                break;
+            }
+            used += size;
+            entries.push(entry);
+        }
+        let mut out = vec![BUNDLE_VERSION];
+        out.extend_from_slice(&postcard_body(&StateBundle { entries })?);
+        Ok(out)
+    }
+
+    /// Build and seal the state bundle for a Welcome we are about to release.
+    /// Best-effort: a failure costs the newcomer its history, never the join, so it
+    /// surfaces as a `Warning` and returns `None`.
+    pub(super) fn sealed_state_bundle(
+        &mut self,
+        space: &SpaceId,
+        now_ms: u64,
+        step: &mut EngineStep,
+    ) -> Option<Vec<u8>> {
+        let sealed = self.state_bundle_body(space, now_ms).and_then(|body| {
+            match self.spaces.get_mut(space) {
+                Some(SpaceEntry::Active(a)) => Ok(a.group.seal_bundle(&self.signer, &body)?),
+                _ => Err(EngineError::NotJoined(space.clone())),
+            }
+        });
+        match sealed {
+            Ok(frame) => Some(frame),
+            Err(e) => {
+                step.events.push(EngineEvent::Warning(format!(
+                    "could not build the history bundle for a newcomer to {space:?}: {e}"
+                )));
+                None
+            }
+        }
+    }
+
+    /// Apply a state bundle an admitting member sent beside our Welcome to `space`.
+    ///
+    /// Every op it holds that we lack is appended (ids recomputed from the wire
+    /// bytes) and surfaces as a [`EngineEvent::MessageReceived`], followed by one
+    /// [`EngineEvent::HistoryShared`] naming the member that vouched for it. A
+    /// bundle that does not open (another epoch, a forged or tampered frame, a
+    /// revoked device) is dropped with an [`EngineEvent::Dropped`]; it is never an
+    /// error, because the join itself already succeeded.
+    pub fn apply_state_bundle(
+        &mut self,
+        space: &SpaceId,
+        frame: &[u8],
+        now_ms: u64,
+    ) -> Result<EngineStep, EngineError> {
+        self.batched(|engine| engine.apply_state_bundle_unbatched(space, frame, now_ms))
+    }
+
+    fn apply_state_bundle_unbatched(
+        &mut self,
+        space: &SpaceId,
+        frame: &[u8],
+        now_ms: u64,
+    ) -> Result<EngineStep, EngineError> {
+        let mut step = EngineStep::default();
+        let opened = match self.spaces.get_mut(space) {
+            Some(SpaceEntry::Active(a)) => a.group.open_bundle(frame),
+            _ => return Err(EngineError::NotJoined(space.clone())),
+        };
+        let drop = |step: &mut EngineStep, reason: String| {
+            step.events.push(EngineEvent::Dropped {
+                space: space.clone(),
+                reason,
+            });
+        };
+        let opened = match opened {
+            Ok(opened) => opened,
+            Err(e) => {
+                drop(&mut step, format!("history bundle: {e}"));
+                return Ok(step);
+            }
+        };
+        let from = opened.device.identity.clone();
+        if !self.device_is_valid(&from, &opened.device.device_key) {
+            drop(
+                &mut step,
+                format!("history bundle from a revoked device of {from:?}"),
+            );
+            return Ok(step);
+        }
+        let bundle: StateBundle = match opened.body.split_first() {
+            Some((&BUNDLE_VERSION, rest)) => match postcard::from_bytes(rest) {
+                Ok(bundle) => bundle,
+                Err(e) => {
+                    drop(&mut step, format!("history bundle does not decode: {e}"));
+                    return Ok(step);
+                }
+            },
+            _ => {
+                drop(&mut step, "history bundle of an unknown version".into());
+                return Ok(step);
+            }
+        };
+        if bundle.entries.len() > MAX_BUNDLE_ENTRIES {
+            drop(&mut step, "history bundle holds too many entries".into());
+            return Ok(step);
+        }
+        let mut messages: Vec<Message> = bundle
+            .entries
+            .into_iter()
+            .map(|entry| {
+                let wire = entry.wire;
+                let id = message_id_raw(
+                    &entry.author,
+                    space,
+                    wire.time.logical,
+                    wire.content_kind,
+                    &wire.content_body,
+                );
+                Message {
+                    id,
+                    space: space.clone(),
+                    author: entry.author,
+                    time: wire.time,
+                    content: decode_content(wire.content_kind, wire.content_body),
+                    lifetime_ms: wire.lifetime_ms,
+                }
+            })
+            .collect();
+        // Apply in display order so events (and erasures) read naturally; the
+        // outcome does not depend on it.
+        messages.sort_by(|a, b| (a.time.logical, &a.id.0).cmp(&(b.time.logical, &b.id.0)));
+        messages.dedup_by(|a, b| a.id == b.id);
+        let mut count = 0usize;
+        for message in messages {
+            self.clock.observe(message.time.logical);
+            if message.is_expired(now_ms)
+                || self.store.get(space, &message.id)?.is_some()
+                || self.already_deleted(space, &message)?
+            {
+                continue;
+            }
+            self.store.append(message.clone())?;
+            let erase = match &message.content {
+                Content::Delete { target } => self
+                    .store
+                    .get(space, target)?
+                    .filter(|t| t.author == message.author && t.content.is_chat_line()),
+                _ => None,
+            };
+            step.events.push(EngineEvent::MessageReceived(message));
+            if let Some(target) = erase {
+                self.erase_deleted(space, &target, &mut step)?;
+            }
+            count += 1;
+        }
+        step.events.push(EngineEvent::HistoryShared {
+            space: space.clone(),
+            from,
+            count,
+        });
+        Ok(step)
+    }
+}

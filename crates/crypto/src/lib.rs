@@ -32,12 +32,14 @@
 
 use openmls::prelude::Ciphersuite;
 
+mod bundle;
 mod error;
 mod group;
 mod signal;
 mod state;
 mod wire;
 
+pub use bundle::{OpenedBundle, BUNDLE_EXPORTER_LABEL, MAX_BUNDLE_BODY};
 pub use error::CryptoError;
 pub use group::{frame_meta, FrameMeta, Incoming, PendingMember, SpaceGroup};
 pub use harmony_account::{DeviceCredential, VerifiedDevice};
