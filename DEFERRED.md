@@ -1018,7 +1018,7 @@ ephemeral skippable `KIND_TYPING` beat. See CLAUDE.md for the invariants. Limits
 
 ## Post-quantum cryptography (see docs/post-quantum.md)
 
-107. **RESOLVED (protocol 14): signatures are hybrid Ed25519 + ML-DSA-44; iroh endpoint keys are not.**
+107. **RESOLVED (protocol 16): signatures are hybrid Ed25519 + ML-DSA-44; iroh endpoint keys are not.**
      Every harmony signature (MLS leaves and messages, the signal lane, account logs, device certs,
      revocations, profiles, media attestation) is `harmony-sig`'s hybrid: Ed25519 ‖ ML-DSA-44 over a
      labelled message, both must verify (docs/post-quantum.md §3). MLS runs the draft suite
