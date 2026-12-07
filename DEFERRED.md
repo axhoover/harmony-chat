@@ -850,7 +850,7 @@ ephemeral skippable `KIND_TYPING` beat. See CLAUDE.md for the invariants. Limits
     and store-grade signing are still deferred.** Full description: `docs/releasing.md`. A release is
     cut by bumping the workspace version on `main`; `.github/workflows/release.yml` builds macOS
     (both arches), Windows (MSI) and Linux (AppImage + deb), then signs `harmony-update.json` (version
-    + per-target asset name, size, SHA-256) with the Ed25519 RELEASE KEY (`HARMONY_RELEASE_KEY`
+    + per-target asset name, size, SHA-256) with the hybrid Ed25519 + ML-DSA-44 RELEASE KEY (`harmony-sig`; `HARMONY_RELEASE_KEY`
     secret; public half in `crates/updater/src/release_key.rs`). The app (`crates/app/src/updates.rs`
     + the new `harmony-updater` crate) checks on start and every 6 h, verifies the manifest under a
     compiled-in key, moves only to a strictly newer version, downloads this platform's asset in the

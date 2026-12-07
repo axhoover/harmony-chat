@@ -1,6 +1,7 @@
 //! The release keys this build trusts.
 //!
-//! An update manifest is accepted only when its Ed25519 signature verifies under one of
+//! An update manifest is accepted only when its hybrid Ed25519 + ML-DSA-44 signature
+//! (`harmony-sig`) verifies under one of
 //! these public keys. The matching PRIVATE key never enters the repository: it is the
 //! `HARMONY_RELEASE_KEY` secret of the release workflow (and a file on the maintainer's
 //! machine, made by `cargo xtask release-keygen`).
@@ -13,11 +14,12 @@
 //! drop the old key a few releases later. Removing a key orphans every installed copy
 //! that trusts only that key: it will refuse every later update.
 
-use ed25519_dalek::VerifyingKey;
+use harmony_sig::SignatureKey;
 
 use crate::UpdateError;
 
-/// Hex-encoded 32-byte Ed25519 public keys. `cargo xtask release-keygen` adds a line
+/// Hex-encoded hybrid public keys (`harmony_sig::SIGNATURE_KEY_LEN` = 1 344 bytes, so
+/// 2 688 hex characters each: Ed25519 ‖ ML-DSA-44). `cargo xtask release-keygen` adds a line
 /// between the two markers; keep them.
 pub const TRUSTED_RELEASE_KEYS: &[&str] = &[
     // release-keys:begin
@@ -25,18 +27,15 @@ pub const TRUSTED_RELEASE_KEYS: &[&str] = &[
 ];
 
 /// Decode one hex public key.
-pub fn parse_public_key(hex_key: &str) -> Result<VerifyingKey, UpdateError> {
-    let bad = || UpdateError::BadReleaseKey(hex_key.to_string());
-    let bytes: [u8; 32] = hex::decode(hex_key)
-        .map_err(|_| bad())?
-        .try_into()
-        .map_err(|_| bad())?;
-    VerifyingKey::from_bytes(&bytes).map_err(|_| bad())
+pub fn parse_public_key(hex_key: &str) -> Result<SignatureKey, UpdateError> {
+    let bad = || UpdateError::BadReleaseKey(hex_key.chars().take(16).collect());
+    let bytes = hex::decode(hex_key).map_err(|_| bad())?;
+    SignatureKey::from_bytes(&bytes).ok_or_else(bad)
 }
 
 /// The keys compiled into this build. An entry that does not decode is an error, never
 /// skipped: a typo must not silently leave the app trusting fewer keys than intended.
-pub fn trusted_keys() -> Result<Vec<VerifyingKey>, UpdateError> {
+pub fn trusted_keys() -> Result<Vec<SignatureKey>, UpdateError> {
     TRUSTED_RELEASE_KEYS
         .iter()
         .map(|key| parse_public_key(key))
@@ -60,5 +59,14 @@ mod tests {
         assert!(parse_public_key("abcd").is_err());
         assert!(parse_public_key(&"zz".repeat(32)).is_err());
         assert!(parse_public_key(&"00".repeat(33)).is_err());
+        assert!(parse_public_key(&"00".repeat(harmony_sig::SIGNATURE_KEY_LEN - 1)).is_err());
+    }
+
+    #[test]
+    fn accepts_a_real_hybrid_public_key() {
+        let key = harmony_sig::SigningKey::from_seed(&[3; 32]);
+        let hex_key = hex::encode(key.public().as_bytes());
+        assert_eq!(hex_key.len(), 2 * harmony_sig::SIGNATURE_KEY_LEN);
+        assert_eq!(parse_public_key(&hex_key).ok().as_ref(), Some(key.public()));
     }
 }

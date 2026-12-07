@@ -3627,7 +3627,7 @@ dependencies = [
 name = "harmony-updater"
 version = "0.1.1"
 dependencies = [
- "ed25519-dalek 2.2.0",
+ "harmony-sig",
  "hex",
  "serde",
  "serde_json",
@@ -11048,7 +11048,7 @@ name = "xtask"
 version = "0.1.1"
 dependencies = [
  "anyhow",
- "ed25519-dalek 2.2.0",
+ "harmony-sig",
  "harmony-updater",
  "hex",
  "rand_core 0.6.4",

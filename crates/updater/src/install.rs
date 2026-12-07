@@ -13,7 +13,7 @@
 //! - **Linux**: the asset is the AppImage. It is copied beside the running AppImage
 //!   (`$APPIMAGE`), re-verified there, and renamed over it (atomic on one file system).
 //! - **Windows**: the asset is the MSI. A running program cannot be replaced, so a small
-//!   helper script is started that waits for Harmony to exit, runs the installer
+//!   helper script is started that waits for Harmony's process to exit, runs the installer
 //!   (`msiexec /passive`, which shows Windows' own elevation prompt) and reopens Harmony.
 //!
 //! Everything here uses `std` and the OS's own tools only, and every function compiles on
@@ -187,7 +187,7 @@ pub fn install(
         }
         InstallKind::WindowsMsi { exe } => {
             let script = scratch.join(WINDOWS_SCRIPT_NAME);
-            let content = windows_script(staged, exe)?;
+            let content = windows_script(staged, exe, std::process::id())?;
             fs::write(&script, content)
                 .map_err(|e| UpdateError::io(format!("could not write {}", script.display()), e))?;
             Ok(Relaunch::WindowsScript(script))
@@ -438,12 +438,21 @@ fn make_executable(_path: &Path) -> Result<(), UpdateError> {
 // Windows (MSI)
 // ---------------------------------------------------------------------------------------
 
-/// The helper script: wait for Harmony to exit, run the installer, start Harmony. The two
-/// paths are written INTO the script (it takes no arguments), quoted, with `%` doubled so
-/// the batch interpreter reads them literally. If the installer fails or its elevation
-/// prompt is declined, the installed (old) Harmony is started all the same and offers the
-/// update again.
-fn windows_script(msi: &Path, exe: &Path) -> Result<String, UpdateError> {
+/// How many one-second waits the helper script allows Harmony (process `pid`) to exit
+/// before it runs the installer anyway.
+const WINDOWS_EXIT_WAIT_SECONDS: u32 = 60;
+
+/// The helper script: wait for Harmony (process `pid`) to exit, run the installer, start
+/// Harmony. The two paths are written INTO the script (it takes no arguments), quoted,
+/// with `%` doubled so the batch interpreter reads them literally. If the installer fails
+/// or its elevation prompt is declined, the installed (old) Harmony is started all the
+/// same and offers the update again.
+///
+/// It waits for the PROCESS to be gone, not for a fixed time: an MSI that finds
+/// `harmony.exe` still running asks to close it or, with `/norestart`, schedules the file
+/// for the next reboot, and the relaunch below would then start the OLD version. The wait
+/// is bounded, so a reused PID cannot keep the script waiting forever.
+fn windows_script(msi: &Path, exe: &Path, pid: u32) -> Result<String, UpdateError> {
     let msi = batch_quoted(msi)?;
     let exe = batch_quoted(exe)?;
     Ok([
@@ -451,8 +460,17 @@ fn windows_script(msi: &Path, exe: &Path) -> Result<String, UpdateError> {
         "rem Written by Harmony to install an update. Safe to delete.".to_string(),
         // The paths below are UTF-8.
         "chcp 65001 >nul".to_string(),
-        // About two seconds, for Harmony to exit (`timeout` needs a console; ping does not).
-        "ping -n 3 127.0.0.1 >nul".to_string(),
+        "set /a tries=0".to_string(),
+        ":wait".to_string(),
+        // `find` succeeds only while a process with this PID is listed. `ping` is the
+        // one-second sleep (`timeout` needs a console; ping does not).
+        format!("tasklist /FI \"PID eq {pid}\" /NH 2>nul | find \" {pid} \" >nul"),
+        "if errorlevel 1 goto install".to_string(),
+        "set /a tries+=1".to_string(),
+        format!("if %tries% geq {WINDOWS_EXIT_WAIT_SECONDS} goto install"),
+        "ping -n 2 127.0.0.1 >nul".to_string(),
+        "goto wait".to_string(),
+        ":install".to_string(),
         format!("start \"\" /wait msiexec.exe /i {msi} /passive /norestart"),
         format!("start \"\" {exe}"),
         String::new(),
@@ -763,6 +781,15 @@ mod tests {
         assert!(install_at.is_some(), "{content}");
         assert!(reopen_at.is_some(), "{content}");
         assert!(install_at < reopen_at, "install first, then reopen");
+        // It waits for THIS process to exit before installing.
+        let wait_line = format!(
+            "tasklist /FI \"PID eq {pid}\" /NH 2>nul | find \" {pid} \" >nul",
+            pid = std::process::id()
+        );
+        let wait_at = lines.iter().position(|l| *l == wait_line);
+        assert!(wait_at.is_some(), "{content}");
+        assert!(wait_at < install_at, "wait first, then install");
+        assert!(lines.contains(&"if errorlevel 1 goto install"), "{content}");
     }
 
     #[test]

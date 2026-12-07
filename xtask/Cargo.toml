@@ -12,9 +12,10 @@ anyhow.workspace = true
 # checks are the app's own, so what CI signs is by construction what the app accepts.
 harmony-updater.workspace = true
 serde_json.workspace = true
-# Same pins as the rest of the workspace (no new crate in the lockfile). `rand_core` is
-# only for generating a release key from the OS RNG.
-ed25519-dalek = { version = "=2.2.0", features = ["rand_core"] }
+# The release key is a `harmony-sig` hybrid key (Ed25519 + ML-DSA-44) derived from a
+# 32-byte seed. Same pins as the rest of the workspace (no new crate in the lockfile).
+# `rand_core` is only for drawing a new seed from the OS RNG.
+harmony-sig.workspace = true
 rand_core = { version = "0.6.4", features = ["getrandom"] }
 hex = "=0.4.3"
 

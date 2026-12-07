@@ -16,12 +16,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context};
-use ed25519_dalek::SigningKey;
+use harmony_sig::SigningKey;
 use harmony_updater::manifest::{MANIFEST_FORMAT, MANIFEST_NAME, SIGNATURE_NAME};
 use harmony_updater::release_key::{trusted_keys, TRUSTED_RELEASE_KEYS};
 use harmony_updater::stage::file_size_and_sha256;
 use harmony_updater::target::{asset_name, KNOWN_TARGETS};
 use harmony_updater::{sign_manifest, verify_manifest, Asset, Manifest, Version};
+use rand_core::RngCore;
 
 /// The environment variable holding the private key itself (the CI secret).
 const KEY_ENV: &str = "HARMONY_RELEASE_KEY";
@@ -62,8 +63,8 @@ pub fn parse_private_key(text: &str) -> anyhow::Result<SigningKey> {
     let bytes: [u8; 32] = hex::decode(text.trim())
         .ok()
         .and_then(|bytes| bytes.try_into().ok())
-        .context("the release key is not 64 hex characters (a 32-byte Ed25519 seed)")?;
-    Ok(SigningKey::from_bytes(&bytes))
+        .context("the release key is not 64 hex characters (a 32-byte harmony-sig seed)")?;
+    Ok(SigningKey::from_seed(&bytes))
 }
 
 /// The private key from `$HARMONY_RELEASE_KEY`, else from the file named by
@@ -88,7 +89,7 @@ fn load_private_key() -> anyhow::Result<SigningKey> {
 }
 
 fn public_hex(key: &SigningKey) -> String {
-    hex::encode(key.verifying_key().to_bytes())
+    hex::encode(key.public().as_bytes())
 }
 
 /// `release-keygen [key-file]`.
@@ -104,7 +105,12 @@ pub fn keygen(key_file: Option<&str>) -> anyhow::Result<()> {
             path.display()
         );
     }
-    let key = SigningKey::generate(&mut rand_core::OsRng);
+    let mut seed = [0u8; 32];
+    rand_core::OsRng
+        .try_fill_bytes(&mut seed)
+        .map_err(|e| anyhow::anyhow!("the OS random number generator failed: {e}"))?;
+    let key = SigningKey::from_seed(&seed);
+    seed.fill(0);
     write_private_key(&path, &key)?;
     let public = public_hex(&key);
     let source = workspace_root()
@@ -135,7 +141,7 @@ fn write_private_key(path: &Path, key: &SigningKey) -> anyhow::Result<()> {
         fs::create_dir_all(parent)
             .with_context(|| format!("could not create {}", parent.display()))?;
     }
-    let content = format!("{}\n", hex::encode(key.to_bytes()));
+    let content = format!("{}\n", hex::encode(key.seed()));
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -225,7 +231,7 @@ pub fn write_signed_manifest(
     let mut bytes =
         serde_json::to_vec_pretty(&manifest).context("could not encode the manifest")?;
     bytes.push(b'\n');
-    let signature = sign_manifest(&bytes, key);
+    let signature = sign_manifest(&bytes, key)?;
 
     // Every file a person might download, in `sha256sum --check` format.
     let mut names: Vec<String> = fs::read_dir(dir)
@@ -305,7 +311,7 @@ mod tests {
     };
 
     fn key() -> SigningKey {
-        SigningKey::from_bytes(&[7; 32])
+        SigningKey::from_seed(&[7; 32])
     }
 
     fn release_dir() -> tempfile::TempDir {
@@ -327,14 +333,14 @@ mod tests {
 
         let bytes = fs::read(dir.path().join(MANIFEST_NAME)).unwrap();
         let signature = fs::read_to_string(dir.path().join(SIGNATURE_NAME)).unwrap();
-        let verified = verify_manifest(&bytes, &signature, &[key().verifying_key()]).unwrap();
+        let verified = verify_manifest(&bytes, &signature, &[key().public().clone()]).unwrap();
         assert_eq!(verified, manifest);
         for asset in &verified.assets {
             harmony_updater::stage::verify_file(&dir.path().join(&asset.name), asset).unwrap();
         }
         // Another key's signature over the same manifest is refused.
-        let other = SigningKey::from_bytes(&[8; 32]);
-        assert!(verify_manifest(&bytes, &signature, &[other.verifying_key()]).is_err());
+        let other = SigningKey::from_seed(&[8; 32]);
+        assert!(verify_manifest(&bytes, &signature, &[other.public().clone()]).is_err());
     }
 
     #[test]
@@ -371,7 +377,7 @@ mod tests {
     #[test]
     fn private_keys_are_64_hex_characters() {
         let text = format!("{}\n", hex::encode([7u8; 32]));
-        assert_eq!(parse_private_key(&text).unwrap().to_bytes(), [7u8; 32]);
+        assert_eq!(parse_private_key(&text).unwrap().seed(), &[7u8; 32]);
         for bad in [
             "",
             "abcd",

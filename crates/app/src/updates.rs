@@ -16,7 +16,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use harmony_updater::install::{self, InstallKind, InstallSupport, Relaunch};
-use harmony_updater::manifest::MAX_MANIFEST_BYTES;
+use harmony_updater::manifest::{MAX_MANIFEST_BYTES, MAX_SIGNATURE_FILE_BYTES};
 use harmony_updater::stage::{self, StagedDownload};
 use harmony_updater::{Asset, Decision, UpdateError, Version};
 
@@ -34,8 +34,6 @@ const RELEASES_API_URL: &str = "https://api.github.com/repos/axhoover/harmony-ch
 /// GitHub answers 403 without a User-Agent. Generic on purpose: it names the app, never
 /// the person or the device.
 const USER_AGENT: &str = "harmony-chat";
-/// The signature file is 129 bytes; anything much larger is not ours.
-const MAX_SIGNATURE_BYTES: usize = 1024;
 /// Time allowed for each small request (manifest, signature, tag).
 const SMALL_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 /// A download fails only when NO bytes arrive for this long, not on total time.
@@ -130,7 +128,7 @@ async fn check_inner(auto_download: bool) -> CheckResult {
     let signature = match fetch_small(
         &client,
         &harmony_updater::signature_url(),
-        MAX_SIGNATURE_BYTES,
+        MAX_SIGNATURE_FILE_BYTES,
     )
     .await
     {

@@ -122,7 +122,7 @@ Media plane (SEPARATE from and PARALLEL to the message plane):
 
 Shell / tooling:
 - `app`         — Dioxus (`dioxus-desktop`) GUI. Thin: it drives `runner`, holds no protocol logic.
-- `updater`     — `harmony-updater`: the signed UPDATE MANIFEST (Ed25519 release key, domain-separated),
+- `updater`     — `harmony-updater`: the signed UPDATE MANIFEST (hybrid `harmony-sig` release key, domain-separated),
                   the verified staged download (size + SHA-256) and the per-OS in-place install. NO
                   networking (the app fetches and feeds it bytes) and NO protocol crate: it depends on
                   none of the planes. EVERY decision about what may be installed lives here.
@@ -312,7 +312,9 @@ MUST run this). Mirrors the macOS checklist; the Windows-specific deltas:**
   `major.minor.patch` (`harmony_updater::Version` is strict; a suffix would be refused by the app).
 - **The GitHub release IS the update feed, and the trust anchor is the RELEASE KEY, not TLS or GitHub.**
   `publish` signs `harmony-update.json` (version + per-target asset name, size, SHA-256) with the
-  `HARMONY_RELEASE_KEY` secret; the app accepts a manifest only under a public key in
+  `HARMONY_RELEASE_KEY` secret (a `harmony-sig` HYBRID key, like every other signature); the
+  secret is only in the env of a step that RUNS the prebuilt xtask (never a `cargo` build), and the
+  build jobs have a read-only token; the app accepts a manifest only under a public key in
   `crates/updater/src/release_key.rs`. Load-bearing rules, each unit-tested in `harmony-updater`:
   verify the signature over the raw bytes BEFORE parsing; install only a STRICTLY NEWER version;
   never take a URL or a path from a manifest or a server response (URLs are built from the verified

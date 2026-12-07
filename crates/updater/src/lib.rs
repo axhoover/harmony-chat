@@ -2,7 +2,8 @@
 //! release (DEFERRED.md #94).
 //!
 //! The GitHub release IS the update feed. Every published release carries one small
-//! [`Manifest`] (`harmony-update.json`) and its detached Ed25519 signature
+//! [`Manifest`] (`harmony-update.json`) and its detached hybrid Ed25519 + ML-DSA-44
+//! signature (`harmony-sig`)
 //! (`harmony-update.json.sig`), made in CI with the project's RELEASE KEY. The manifest
 //! names the release's version and, per platform, one asset with its size and SHA-256.
 //!
@@ -24,7 +25,8 @@
 //!
 //! This crate does NO networking. The app fetches bytes (it already has an HTTP client)
 //! and feeds them to [`manifest::verify_manifest`] and [`stage::StagedDownload`]. The
-//! per-OS install step ([`install`]) uses only `std` and the OS's own tools.
+//! per-OS install step ([`install`]) uses only `std` and the OS's own tools. The one crate
+//! dependency on the rest of Harmony is `harmony-sig`, its signature scheme.
 
 pub mod error;
 pub mod install;

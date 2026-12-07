@@ -15,11 +15,17 @@
 #   SHA256SUMS
 #
 # SIGNING: no paid certificate. `publish` signs the manifest (version + each asset's size
-# and SHA-256) with the Ed25519 release key in the HARMONY_RELEASE_KEY secret; the app
-# installs nothing that does not verify under the public half committed in
-# crates/updater/src/release_key.rs. `prepare` checks the secret against that file FIRST,
-# so a missing or wrong key fails before any build minutes are spent. The build jobs never
-# see the secret.
+# and SHA-256) with the hybrid Ed25519 + ML-DSA-44 release key (`harmony-sig`) in the
+# HARMONY_RELEASE_KEY secret; the app installs nothing that does not verify under the
+# public half committed in crates/updater/src/release_key.rs. `prepare` checks the secret
+# against that file FIRST, so a missing or wrong key fails before any build minutes are
+# spent.
+#
+# WHO HOLDS WHAT: the build jobs run the most third-party code (build scripts, dx,
+# cargo-binstall), so they get a READ-ONLY token and never see the secret; they hand their
+# files to `publish` as workflow artifacts. The secret is only ever in the environment of
+# a step that RUNS an already-built xtask binary: no `cargo build` (and so no dependency's
+# build script or proc macro) ever runs with it.
 #
 # The release is a DRAFT until every platform is uploaded and the manifest is signed, so
 # the app never sees a half-published release.
@@ -89,6 +95,11 @@ jobs:
       - run: rustc --version
         if: steps.existing.outputs.skip == 'false'
 
+      # Built WITHOUT the secret in the environment; the next step only runs the binary.
+      - name: Build the release tooling
+        if: steps.existing.outputs.skip == 'false'
+        run: cargo build --locked -p xtask
+
       - name: Check the release key
         if: steps.existing.outputs.skip == 'false'
         shell: bash
@@ -99,7 +110,7 @@ jobs:
             echo "::error::The HARMONY_RELEASE_KEY secret is not set. Run 'cargo xtask release-keygen' once, commit crates/updater/src/release_key.rs, and add the key file's content under Settings > Secrets and variables > Actions. See docs/releasing.md."
             exit 1
           fi
-          cargo run --locked -p xtask -- release-check-key
+          ./target/debug/xtask release-check-key
 
       # The release tooling and the updater are what make a release trustworthy; the full
       # suite already ran in ci.yml on this commit.
@@ -122,6 +133,14 @@ jobs:
             | while IFS= read -r id; do
                 gh api --method DELETE "repos/${GITHUB_REPOSITORY}/releases/${id}"
               done
+
+          # A release is only ever built from a commit on main: a `v*` tag pushed on any
+          # other commit (an unreviewed branch) is refused before anything is signed.
+          ancestry="$(gh api "repos/${GITHUB_REPOSITORY}/compare/main...${GITHUB_SHA}" --jq '.status')"
+          if [[ "$ancestry" != "identical" && "$ancestry" != "behind" ]]; then
+            echo "::error::${GITHUB_SHA} is not on main (compare status '${ancestry}'). Releases are built only from main."
+            exit 1
+          fi
 
           # A tag that already exists must be this very commit (the tag-push trigger).
           if tagged="$(git ls-remote --exit-code origin "refs/tags/${TAG}^{}" "refs/tags/${TAG}" | tail -n 1 | cut -f 1)"; then
@@ -154,8 +173,10 @@ jobs:
   build:
     needs: prepare
     if: needs.prepare.outputs.skip == 'false'
+    # Read-only: this job runs third-party code and cannot touch the repository or the
+    # draft release. Its files reach `publish` as artifacts.
     permissions:
-      contents: write
+      contents: read
     strategy:
       fail-fast: true
       matrix:
@@ -289,23 +310,13 @@ jobs:
           mkdir dist
           cp "${found[0]}" "dist/Harmony-${VERSION}-windows-x86_64.msi"
 
-      - name: Upload to the draft release
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_ID: ${{ needs.prepare.outputs.release_id }}
-        run: |
-          cd dist
-          for name in *; do
-            curl --fail-with-body --silent --show-error \
-              --request POST \
-              --header "Authorization: Bearer ${GH_TOKEN}" \
-              --header 'Accept: application/vnd.github+json' \
-              --header 'Content-Type: application/octet-stream' \
-              --data-binary "@${name}" \
-              "https://uploads.github.com/repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}/assets?name=${name}" > /dev/null
-            echo "Uploaded ${name}"
-          done
+      - name: Hand the files to the publish job
+        uses: actions/upload-artifact@v7
+        with:
+          name: dist-${{ matrix.platform }}-${{ matrix.arch || 'x86_64' }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 3
 
   publish:
     needs: [prepare, build]
@@ -316,25 +327,28 @@ jobs:
       - uses: actions/checkout@v7
       - run: rustc --version
 
-      - name: Download what the build jobs uploaded
+      - name: Collect what the build jobs made
+        uses: actions/download-artifact@v8
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+
+      - name: Check the collected file names
         shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_ID: ${{ needs.prepare.outputs.release_id }}
         run: |
-          mkdir dist
-          gh api "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}/assets?per_page=100" \
-            --jq '.[] | "\(.id)\t\(.name)"' \
-            | while IFS=$'\t' read -r id name; do
-                if [[ ! "$name" =~ ^[A-Za-z0-9._-]+$ || "$name" == .* ]]; then
-                  echo "::error::Unexpected asset name '${name}'."
-                  exit 1
-                fi
-                gh api -H 'Accept: application/octet-stream' \
-                  "repos/${GITHUB_REPOSITORY}/releases/assets/${id}" > "dist/${name}"
-                echo "Downloaded ${name}"
-              done
+          for path in dist/*; do
+            name="$(basename "$path")"
+            if [[ ! -f "$path" || ! "$name" =~ ^[A-Za-z0-9._-]+$ || "$name" == .* ]]; then
+              echo "::error::Unexpected file '${name}'."
+              exit 1
+            fi
+          done
           ls -la dist
+
+      # Built WITHOUT the secret in the environment; the next step only runs the binary.
+      - name: Build the release tooling
+        run: cargo build --locked -p xtask
 
       # Hashes every asset, writes harmony-update.json + .sig + SHA256SUMS, and verifies the
       # result with the committed public key, exactly as the app will. Fails if any
@@ -342,7 +356,7 @@ jobs:
       - name: Sign the update manifest
         env:
           HARMONY_RELEASE_KEY: ${{ secrets.HARMONY_RELEASE_KEY }}
-        run: cargo run --locked -p xtask -- release-manifest dist
+        run: ./target/debug/xtask release-manifest dist
 
       - name: Upload the manifest and publish
         shell: bash
@@ -352,7 +366,10 @@ jobs:
           VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           cd dist
-          for name in harmony-update.json harmony-update.json.sig SHA256SUMS; do
+          # Every file, the platform builds first and the manifest last (all into the
+          # still-DRAFT release, so nothing is visible until the PATCH below).
+          for name in $(ls | grep -v -x -e harmony-update.json -e harmony-update.json.sig -e SHA256SUMS) \
+                      SHA256SUMS harmony-update.json.sig harmony-update.json; do
             curl --fail-with-body --silent --show-error \
               --request POST \
               --header "Authorization: Bearer ${GH_TOKEN}" \

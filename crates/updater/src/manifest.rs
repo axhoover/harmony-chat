@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use harmony_sig::{SignatureKey, SigningKey, SIGNATURE_LEN};
 use serde::{Deserialize, Serialize};
 
 use crate::{target, UpdateError, Version};
@@ -11,11 +11,15 @@ use crate::{target, UpdateError, Version};
 pub const MANIFEST_FORMAT: u32 = 1;
 /// The manifest's file name among a release's assets.
 pub const MANIFEST_NAME: &str = "harmony-update.json";
-/// The detached signature's file name: 128 hex characters and a newline.
+/// The detached signature's file name: the hex of one `harmony-sig` hybrid signature
+/// ([`SIGNATURE_LEN`] bytes) and a newline.
 pub const SIGNATURE_NAME: &str = "harmony-update.json.sig";
 /// Prefixed to the manifest bytes before signing, so a release-key signature over a
 /// manifest can never be mistaken for a signature over anything else (domain separation).
 pub const SIGNING_DOMAIN: &[u8] = b"harmony-update-manifest:v1\0";
+/// The most bytes a signature file may hold: the hex of one hybrid signature, a line
+/// break (`\r\n` at worst) and nothing else.
+pub const MAX_SIGNATURE_FILE_BYTES: usize = 2 * SIGNATURE_LEN + 2;
 /// A manifest is a few hundred bytes; anything past this is not ours.
 pub const MAX_MANIFEST_BYTES: usize = 64 * 1024;
 /// The largest asset a manifest may promise (1 GiB). Bounds what the app will download.
@@ -161,13 +165,16 @@ fn signed_message(manifest_bytes: &[u8]) -> Vec<u8> {
     message
 }
 
-/// Sign a manifest file's bytes. Returns the content of the `.sig` file. Used only by the
-/// release tooling (`cargo xtask release-manifest`) and tests; the app never signs.
-pub fn sign_manifest(manifest_bytes: &[u8], key: &SigningKey) -> String {
-    let signature = key.sign(&signed_message(manifest_bytes));
-    let mut text = hex::encode(signature.to_bytes());
+/// Sign a manifest file's bytes with the hybrid release key. Returns the content of the
+/// `.sig` file. Used only by the release tooling (`cargo xtask release-manifest`) and
+/// tests; the app never signs.
+pub fn sign_manifest(manifest_bytes: &[u8], key: &SigningKey) -> Result<String, UpdateError> {
+    let signature = key
+        .sign(&signed_message(manifest_bytes))
+        .map_err(|_| UpdateError::Signing)?;
+    let mut text = hex::encode(signature);
     text.push('\n');
-    text
+    Ok(text)
 }
 
 /// Accept a manifest file ONLY IF its signature verifies under one of `trusted`, then
@@ -176,7 +183,7 @@ pub fn sign_manifest(manifest_bytes: &[u8], key: &SigningKey) -> String {
 pub fn verify_manifest(
     manifest_bytes: &[u8],
     signature_text: &str,
-    trusted: &[VerifyingKey],
+    trusted: &[SignatureKey],
 ) -> Result<Manifest, UpdateError> {
     if trusted.is_empty() {
         return Err(UpdateError::NoReleaseKey);
@@ -186,16 +193,15 @@ pub fn verify_manifest(
             max: MAX_MANIFEST_BYTES,
         });
     }
-    let signature_bytes: [u8; 64] = hex::decode(signature_text.trim())
-        .map_err(|_| UpdateError::MalformedSignature)?
-        .try_into()
-        .map_err(|_| UpdateError::MalformedSignature)?;
-    let signature = Signature::from_bytes(&signature_bytes);
+    let signature = hex::decode(signature_text.trim())
+        .ok()
+        .filter(|bytes| bytes.len() == SIGNATURE_LEN)
+        .ok_or(UpdateError::MalformedSignature)?;
     let message = signed_message(manifest_bytes);
-    // `verify_strict` also refuses the malleable and small-order edge cases.
+    // BOTH halves (Ed25519 `verify_strict` and ML-DSA-44) must verify (`harmony-sig`).
     if !trusted
         .iter()
-        .any(|key| key.verify_strict(&message, &signature).is_ok())
+        .any(|key| harmony_sig::verify(key, &message, &signature).is_ok())
     {
         return Err(UpdateError::BadSignature);
     }
@@ -251,7 +257,15 @@ mod tests {
     use crate::target::{LINUX_X86_64, MACOS_AARCH64};
 
     fn key(seed: u8) -> SigningKey {
-        SigningKey::from_bytes(&[seed; 32])
+        SigningKey::from_seed(&[seed; 32])
+    }
+
+    fn sign(raw: &[u8], key: &SigningKey) -> String {
+        sign_manifest(raw, key).unwrap()
+    }
+
+    fn public(key: &SigningKey) -> SignatureKey {
+        key.public().clone()
     }
 
     fn sample() -> Manifest {
@@ -283,8 +297,8 @@ mod tests {
     fn a_signed_manifest_verifies_and_round_trips() {
         let signer = key(1);
         let raw = bytes(&sample());
-        let sig = sign_manifest(&raw, &signer);
-        let got = verify_manifest(&raw, &sig, &[signer.verifying_key()]);
+        let sig = sign(&raw, &signer);
+        let got = verify_manifest(&raw, &sig, &[public(&signer)]);
         assert_eq!(got.ok(), Some(sample()));
     }
 
@@ -292,16 +306,16 @@ mod tests {
     fn any_trusted_key_is_enough_which_is_what_rotation_needs() {
         let (old, new) = (key(1), key(2));
         let raw = bytes(&sample());
-        let sig = sign_manifest(&raw, &new);
-        let trusted = [old.verifying_key(), new.verifying_key()];
+        let sig = sign(&raw, &new);
+        let trusted = [public(&old), public(&new)];
         assert!(verify_manifest(&raw, &sig, &trusted).is_ok());
     }
 
     #[test]
     fn a_manifest_signed_by_another_key_is_refused() {
         let raw = bytes(&sample());
-        let sig = sign_manifest(&raw, &key(9));
-        let got = verify_manifest(&raw, &sig, &[key(1).verifying_key()]);
+        let sig = sign(&raw, &key(9));
+        let got = verify_manifest(&raw, &sig, &[public(&key(1))]);
         assert!(matches!(got, Err(UpdateError::BadSignature)), "{got:?}");
     }
 
@@ -309,11 +323,11 @@ mod tests {
     fn changing_one_byte_of_the_manifest_breaks_the_signature() {
         let signer = key(1);
         let raw = bytes(&sample());
-        let sig = sign_manifest(&raw, &signer);
+        let sig = sign(&raw, &signer);
         for index in 0..raw.len() {
             let mut tampered = raw.clone();
             tampered[index] ^= 0x01;
-            let got = verify_manifest(&tampered, &sig, &[signer.verifying_key()]);
+            let got = verify_manifest(&tampered, &sig, &[public(&signer)]);
             assert!(
                 matches!(got, Err(UpdateError::BadSignature)),
                 "byte {index}: {got:?}"
@@ -327,15 +341,15 @@ mod tests {
         // of the key might produce) must not be accepted as a manifest signature.
         let signer = key(1);
         let raw = bytes(&sample());
-        let bare = hex::encode(signer.sign(&raw).to_bytes());
-        let got = verify_manifest(&raw, &bare, &[signer.verifying_key()]);
+        let bare = hex::encode(signer.sign(&raw).unwrap());
+        let got = verify_manifest(&raw, &bare, &[public(&signer)]);
         assert!(matches!(got, Err(UpdateError::BadSignature)), "{got:?}");
     }
 
     #[test]
     fn no_trusted_key_means_nothing_verifies() {
         let raw = bytes(&sample());
-        let sig = sign_manifest(&raw, &key(1));
+        let sig = sign(&raw, &key(1));
         let got = verify_manifest(&raw, &sig, &[]);
         assert!(matches!(got, Err(UpdateError::NoReleaseKey)), "{got:?}");
     }
@@ -343,8 +357,15 @@ mod tests {
     #[test]
     fn malformed_signature_files_are_refused() {
         let raw = bytes(&sample());
-        let trusted = [key(1).verifying_key()];
-        for bad in ["", "not hex", "abcd", &"ab".repeat(63), &"ab".repeat(65)] {
+        let trusted = [public(&key(1))];
+        for bad in [
+            "",
+            "not hex",
+            "abcd",
+            &"ab".repeat(64), // an Ed25519-only signature
+            &"ab".repeat(SIGNATURE_LEN - 1),
+            &"ab".repeat(SIGNATURE_LEN + 1),
+        ] {
             let got = verify_manifest(&raw, bad, &trusted);
             assert!(
                 matches!(got, Err(UpdateError::MalformedSignature)),
@@ -356,7 +377,7 @@ mod tests {
     #[test]
     fn an_oversized_manifest_is_refused_before_anything_else() {
         let raw = vec![b' '; MAX_MANIFEST_BYTES + 1];
-        let got = verify_manifest(&raw, "", &[key(1).verifying_key()]);
+        let got = verify_manifest(&raw, "", &[public(&key(1))]);
         assert!(
             matches!(got, Err(UpdateError::ManifestTooLarge { .. })),
             "{got:?}"
@@ -366,7 +387,7 @@ mod tests {
     /// Sign whatever bytes are given, to reach the checks that run AFTER the signature.
     fn verify_signed(raw: &[u8]) -> Result<Manifest, UpdateError> {
         let signer = key(1);
-        verify_manifest(raw, &sign_manifest(raw, &signer), &[signer.verifying_key()])
+        verify_manifest(raw, &sign(raw, &signer), &[public(&signer)])
     }
 
     #[test]

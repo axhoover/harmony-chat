@@ -9,8 +9,9 @@ tooling is `xtask/src/release.rs`; everything that decides what an app may insta
 
 ## One-time setup (maintainer)
 
-Releases are signed with an Ed25519 **release key**. The private key never enters the
-repository.
+Releases are signed with a **release key**: a `harmony-sig` hybrid Ed25519 + ML-DSA-44 key
+(the same signature scheme as everything else in Harmony, DEFERRED #107), derived from one
+32-byte seed. The private key (the seed) never enters the repository.
 
 1. Make the key (once):
 
@@ -19,10 +20,13 @@ repository.
    ```
 
    This writes the private key to `~/.config/harmony/release-key` (mode 0600; 64 hex
-   characters) and adds the public key to `crates/updater/src/release_key.rs`.
+   characters, the seed) and adds the public key (2 688 hex characters) to
+   `crates/updater/src/release_key.rs`.
 2. Commit `crates/updater/src/release_key.rs`.
 3. Add the content of `~/.config/harmony/release-key` as the repository secret
-   `HARMONY_RELEASE_KEY` (GitHub: Settings → Secrets and variables → Actions).
+   `HARMONY_RELEASE_KEY` (GitHub: Settings → Secrets and variables → Actions). Better: an
+   ENVIRONMENT secret of an environment named `release` whose deployment branches are
+   limited to `main` and `v*` tags, so a workflow edited on another branch cannot read it.
 4. Back the key file up somewhere offline. Whoever holds it can make every installed
    Harmony install a build; if it is lost, installed apps can never be updated in place
    again (people would reinstall by hand from the release page).
@@ -47,15 +51,19 @@ flowchart TD
   D --> B2[build: macOS Apple silicon]
   D --> B3[build: macOS Intel]
   D --> B4[build: Windows MSI]
-  B1 & B2 & B3 & B4 --> U[upload assets to the draft]
-  U --> M[publish, Linux: download assets, hash, write + sign harmony-update.json]
+  B1 & B2 & B3 & B4 --> U[hand files to publish as workflow artifacts]
+  U --> M[publish, Linux: hash, write + sign harmony-update.json, upload all to the draft]
   M --> R[un-draft, mark as latest]
 ```
 
 - `prepare` stops in seconds when a published release `v<version>` exists, so the macOS
   and Windows builds run only for a new version. It checks the key before any build starts.
-- The build jobs never see the release key. `publish` downloads what they uploaded, hashes
-  it, and signs.
+- The build jobs run the most third-party code (build scripts, `dx`, `cargo-binstall`), so
+  they get a READ-ONLY token and never see the release key; they hand their files to
+  `publish` as workflow artifacts, and `publish` hashes, signs and uploads everything.
+- The key is only ever in the environment of a step that RUNS an already-built `xtask`
+  binary, never one that compiles (a dependency's build script or proc macro never sees it).
+- A release is built only from a commit on `main`: a `v*` tag on any other commit is refused.
 - The release stays a draft until every platform is uploaded and the manifest is signed.
   An app never sees a half-published release, and a failed run leaves only a draft (the
   next run deletes it and starts over).
@@ -90,8 +98,9 @@ The manifest (`crates/updater/src/manifest.rs`):
 }
 ```
 
-The signature file is the hex of `Ed25519.Sign(sk, "harmony-update-manifest:v1\0" ‖ M)`,
-where `M` is the exact bytes of `harmony-update.json` and `sk` is the release key.
+The signature file is the hex of `harmony_sig::SigningKey::sign("harmony-update-manifest:v1\0" ‖ M)`
+(Ed25519 ‖ ML-DSA-44, 2 484 bytes; BOTH halves must verify), where `M` is the exact bytes
+of `harmony-update.json` and the key is the release key.
 
 ## What the app does
 
@@ -136,9 +145,10 @@ link.
   the repository's Actions (or of a maintainer account) is a compromise of updates. TUF
   splits this into offline root and online signing roles; here rotation is manual
   (`release_key.rs` explains the order).
-- **Ed25519 only.** A forged update needs a signature forgery at the time of the attack,
-  so this is not a harvest-now-decrypt-later exposure, but it should follow the hybrid
-  Ed25519 + ML-DSA work (DEFERRED #107) once that lands.
+- **Post-quantum from the first key.** The release key is a long-lived trust anchor baked
+  into every installed copy (CNSA 2.0 puts software signing first in its transition), so it
+  uses `harmony-sig`'s hybrid from the start: a forger must break both Ed25519 and
+  ML-DSA-44.
 - **No paid code-signing certificate.** macOS Gatekeeper and Windows SmartScreen warn on
   the FIRST install from a browser download (right-click → Open; "More info" → "Run
   anyway"). Updates the app installs itself do not go through that check: macOS only
