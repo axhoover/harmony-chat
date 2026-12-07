@@ -174,6 +174,49 @@ mod tests {
         );
     }
 
+    /// The engine refuses commits and Welcomes over its own limits (sans-io, no
+    /// transport dependency); pin those limits to the carriers they ride.
+    #[test]
+    fn engine_commit_limits_fit_the_transport_carriers() {
+        use harmony_engine::{MAX_COMMIT_FRAME_BYTES, MAX_WELCOME_BYTES};
+        use harmony_transport::{PeerAddr, MAX_DIRECT_BYTES, MAX_GOSSIP_PAYLOAD_BYTES};
+
+        // A commit is broadcast as one gossip frame.
+        const { assert!(MAX_COMMIT_FRAME_BYTES <= MAX_GOSSIP_PAYLOAD_BYTES) };
+
+        // A full-size Welcome inside the runner's envelope, with a generously
+        // addressed reply-to and the longest space name.
+        let from = PeerAddr {
+            endpoint_pubkey: [0xFF; 32],
+            direct_addrs: (0..64u16)
+                .map(|i| {
+                    std::net::SocketAddr::from((
+                        [0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, i],
+                        u16::MAX,
+                    ))
+                })
+                .collect(),
+            relay_url: Some(format!("https://{}.example/", "r".repeat(200))),
+        };
+        let envelope = crate::KxEnvelope {
+            from,
+            artifact: crate::KxArtifact::Welcome {
+                space: SpaceId("\u{1D11E}".repeat(30)),
+                bytes: vec![0xAB; MAX_WELCOME_BYTES],
+                topic_key: crate::TopicKey([0xCD; 32]),
+                // A Welcome this large travels without the history bundle
+                // (`welcome_state_that_fits` drops it).
+                state: None,
+            },
+        };
+        let encoded = postcard::to_allocvec(&envelope).expect("encode");
+        assert!(
+            encoded.len() <= MAX_DIRECT_BYTES,
+            "{} > {MAX_DIRECT_BYTES}",
+            encoded.len()
+        );
+    }
+
     #[test]
     fn fresh_relay_instances_differ() {
         let a = fresh_relay_instance().expect("rng");
