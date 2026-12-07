@@ -26,7 +26,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use harmony_core_types::{
     AvatarRef, CallEvent, ChannelId, Content, DeviceId, EmojiChange, FileRef, IdentityId,
-    MessageId, Post, ProfileRecord, ReactionOp, SpaceId,
+    MessageId, Post, ProfileRecord, ReactionOp, SignatureKey, SpaceId,
 };
 use harmony_engine::{
     Effect, Engine, EngineEvent, EngineStep, FileEffect, KeyExchange, Outbound, OutboundMedia,
@@ -45,6 +45,7 @@ use crate::*;
 
 pub(crate) mod call;
 mod files;
+pub(crate) mod invites;
 pub(crate) mod membership;
 mod profiles;
 pub(crate) mod screen;
@@ -186,6 +187,10 @@ pub(crate) async fn run_loop<S: RunnerStore>(
     // ever sent at this epoch). See [`LoopState::restore_media_counters`].
     state.restore_media_counters(&mut engine);
 
+    // Offline invites (DEFERRED.md #8): resume joins still waiting for a Welcome
+    // and Welcomes not delivered yet.
+    state.resume_membership(&mut engine);
+
     loop {
         // The earliest instant any media-active space next needs servicing (a due
         // voice frame, a due loss, or a GC). Recomputed each iteration; `None` (no
@@ -214,6 +219,9 @@ pub(crate) async fn run_loop<S: RunnerStore>(
             Some(msg) = screen_rx.recv() => state.on_screen_segment(&mut engine, msg).await,
             _ = sleep_until_opt(media_deadline) => state.on_media_tick(&mut engine).await,
         }
+        // A Welcome issued by the handler above is made durable before the next
+        // event (see `LoopState::flush_mailbox`).
+        state.flush_mailbox(&mut engine);
     }
 
     // Best-effort goodbye: tell every space we are going offline BEFORE we tear
@@ -262,7 +270,7 @@ impl LoopState {
                 let _ = reply.send(self.do_join(engine, space, bootstrap).await);
             }
             Command::LeaveSpace { space, reply } => {
-                let _ = reply.send(self.do_leave(engine, space).await);
+                let _ = reply.send(self.do_leave(engine, space, true).await);
             }
             Command::SendOp {
                 space,
@@ -440,6 +448,12 @@ impl LoopState {
             }
             Command::Spaces { reply } => {
                 let _ = reply.send(engine.active_spaces());
+            }
+            Command::JoiningSpaces { reply } => {
+                let _ = reply.send(engine.joining_spaces());
+            }
+            Command::InviteContacts { space, reply } => {
+                let _ = reply.send(self.invite_contacts(&space));
             }
             Command::Members { space, reply } => {
                 let _ = reply.send(engine.members(&space));
@@ -642,7 +656,8 @@ impl LoopState {
                 self.learn_peer(engine, &space, from.clone());
                 // A newcomer wants in. Dedup reconnects and serialize concurrent
                 // invites before issuing any add (see `on_key_package`).
-                self.on_key_package(engine, space, bytes, from).await;
+                self.on_key_package(engine, space, bytes, from, blob.sender)
+                    .await;
             }
             KxArtifact::Welcome {
                 space,
@@ -830,6 +845,28 @@ impl LoopState {
                 // Soft: the cached view stays; the GUI just shows "couldn't refresh".
                 self.drain_events(vec![EngineEvent::ProfileRefreshFailed { identity, reason }]);
             }
+            Internal::OverlayLeave(space) => {
+                // Rejoined (or joining again) during the grace: keep the overlay.
+                let rejoined = engine.epoch(&space).is_some()
+                    || self.membership.joins.contains_key(&space)
+                    || self.membership.held_joins.contains_key(&space);
+                if !rejoined {
+                    self.transport.leave_space(&space).await;
+                }
+            }
+            Internal::JoinRequestSent { space, delivered } => {
+                self.on_join_request_sent(&space, delivered);
+            }
+            Internal::MailboxDelivered {
+                space,
+                device,
+                delivered,
+            } => self.on_mailbox_delivered(engine, &space, device, delivered),
+            Internal::LeaveQuietly(space) => {
+                if let Err(e) = self.do_leave(engine, space.clone(), false).await {
+                    tracing::warn!(error = %e, space = ?space, "could not follow our account's leave");
+                }
+            }
             Internal::ConnectivityUp(space) => {
                 // We just (re)connected to this space's overlay: announce our state
                 // right away rather than waiting for the periodic sweep.
@@ -861,6 +898,10 @@ impl LoopState {
         // A finalized membership commit (above) frees the next queued add per
         // space — issue it now so serialized joiners drain one tick at a time.
         self.pump_all_invites(engine).await;
+        // Offline invites (DEFERRED.md #8): ask the next contact of each pending
+        // join that is due, and redeliver each due undelivered Welcome.
+        self.pump_joins(engine).await;
+        self.pump_mailbox(engine);
         // Keep each active call's media connections in step with its live roster: dial
         // a newly-added member, `disconnect_media` a departed one (a membership change
         // surfaces as an event but carries no identity, so we diff the roster here).
@@ -929,8 +970,21 @@ impl LoopState {
         // idempotent (replays apply in seq order, the missed commit before the app
         // frames encrypted to it).
         for event in &step.events {
-            if let EngineEvent::BehindDetected { space, .. } = event {
-                self.schedule_catch_up(space.clone());
+            match event {
+                EngineEvent::BehindDetected { space, .. } => {
+                    self.schedule_catch_up(space.clone());
+                }
+                // Leaving is per account: follow another device's leave (after this
+                // step's effects, from the loop, which owns the engine).
+                EngineEvent::AccountLeftSpace(space)
+                    if self
+                        .internal_tx
+                        .try_send(Internal::LeaveQuietly(space.clone()))
+                        .is_err() =>
+                {
+                    tracing::warn!(space = ?space, "could not queue our account's leave");
+                }
+                _ => {}
             }
         }
         // Media-plane playback: decode inbound voice
@@ -1016,7 +1070,7 @@ impl LoopState {
     async fn do_certify_device<S: RunnerStore>(
         &mut self,
         engine: &mut Engine<S>,
-        device_key: [u8; 32],
+        device_key: SignatureKey,
         label: &str,
     ) -> Result<crate::DeviceGrant, RunnerError> {
         let step = engine.certify_device(device_key, label, now_ms())?;

@@ -184,6 +184,7 @@ fn App() -> Element {
         notice: use_signal(|| None),
         send_status: use_signal(HashMap::new),
         connections: use_signal(HashMap::new),
+        joining: use_signal(Vec::new),
         syncing: use_signal(HashSet::new),
         version_ahead: use_signal(HashSet::new),
         update: use_signal(updates::UpdateState::default),
@@ -807,6 +808,11 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
     // severed (no live frames, no catch-up). We pass NO bootstrap: the runner owns a
     // durable per-space address book of every member it has learned, so it
     // re-dials them itself — this is what lets even a FOUNDER (no inviter) reconnect.
+    // Joins still waiting for a Welcome (DEFERRED.md #8): the runner resumed them;
+    // list them so the user sees they are still pending.
+    if let Ok(joining) = session.handle.joining_spaces().await {
+        ui.joining.set(joining);
+    }
     if let Ok(spaces) = session.handle.spaces().await {
         // Restore the user's preferred rail order (drag-to-reorder, persisted).
         let spaces = apply_space_order(spaces, &ui.settings.peek().space_order);
@@ -1075,6 +1081,7 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 remove_space_message(ui, &space, &message);
             }
             EngineEvent::SpaceJoined(space) => {
+                ui.joining.write().retain(|c| c != &space);
                 ensure_space_listed(ui, &space);
                 if let Ok(history) = session.handle.history(space.clone()).await {
                     let history = sort_for_display(history);
@@ -1094,6 +1101,7 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 // Drop every trace of the left space from the UI; if it was the
                 // selected one, fall back to the first remaining space (or none).
                 ui.spaces.write().retain(|c| c != &space);
+                ui.joining.write().retain(|c| c != &space);
                 drop_space_messages(ui, &space);
                 ui.epochs.write().remove(&space);
                 ui.members.write().remove(&space);
@@ -1481,6 +1489,9 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 }
             }
             EngineEvent::DeviceSignedOut => ui.account_alert.set(Some(AccountAlert::SignedOut)),
+            // Another of our devices left a space: the runner leaves it here too and
+            // the resulting `SpaceLeft` clears the UI.
+            EngineEvent::AccountLeftSpace(_) => {}
         }
     }
 }
@@ -2187,6 +2198,7 @@ fn UpdateBanner() -> Element {
 fn Rail() -> Element {
     let ui = use_context::<Ui>();
     let spaces = ui.spaces.read().clone();
+    let joining = ui.joining.read().clone();
     let selected = ui.selected.read().clone();
     let connections = ui.connections.read().clone();
     let unread = ui.unread.read().clone();
@@ -2208,8 +2220,41 @@ fn Rail() -> Element {
                 }
             }
             div { class: "rail-list",
-                if spaces.is_empty() {
+                if spaces.is_empty() && joining.is_empty() {
                     div { class: "rail-empty", "No spaces yet.\nUse ＋ to start one." }
+                }
+                // Joins waiting for a member to admit us (DEFERRED.md #8).
+                for space in joining.iter() {
+                    {
+                        let cancel = space.clone();
+                        rsx! {
+                            div {
+                                key: "joining-{space.0}",
+                                class: "rail-item rail-joining",
+                                title: "Waiting for a member of #{space.0} to come online. The join continues in the background, also after a restart.",
+                                span { class: "rail-hash", "#" }
+                                span { class: "rail-name", "{space.0}" }
+                                span { class: "rail-joining-label", "waiting…" }
+                                button {
+                                    class: "rail-joining-cancel",
+                                    title: "Cancel this join",
+                                    onclick: move |e| {
+                                        e.stop_propagation();
+                                        let Some(session) = ui.session.peek().clone() else {
+                                            return;
+                                        };
+                                        let space = cancel.clone();
+                                        spawn(async move {
+                                            if let Err(e) = session.handle.leave_space(space.clone()).await {
+                                                tracing::warn!(?space, "could not cancel join: {e}");
+                                            }
+                                        });
+                                    },
+                                    "×"
+                                }
+                            }
+                        }
+                    }
                 }
                 for space in spaces.iter() {
                     {
@@ -3652,6 +3697,7 @@ fn content_snippet(content: &Content) -> String {
             format!("renamed a channel to #{name}")
         }
         Content::Channel(ChannelChange::Delete { .. }) => "deleted a channel".to_string(),
+        Content::Leave => "left the space".to_string(),
     };
     raw.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -6313,7 +6359,7 @@ fn AddSpaceModal() -> Element {
         let joining = *tab.peek() == 1;
 
         // Resolve (space, bootstrap). On the Join tab, an invite link carries
-        // BOTH the space and the inviter, so it is preferred and the name field is
+        // BOTH the space and its contacts (inviter first), so it is preferred and the name field is
         // ignored; otherwise we fall back to the space-name field + a raw
         // connection string. (Both are base64, so we key off the `harmony://join/`
         // scheme to disambiguate — see `invite::is_invite_link`.)
@@ -6321,7 +6367,7 @@ fn AddSpaceModal() -> Element {
             let pasted = conn.peek().trim().to_string();
             if invite::is_invite_link(&pasted) {
                 match invite::decode(&pasted) {
-                    Ok(inv) => (inv.space, vec![inv.inviter]),
+                    Ok(inv) => (inv.space, inv.contacts),
                     Err(e) => {
                         error.set(format!("Invalid invite link: {e}"));
                         return;
@@ -6372,6 +6418,14 @@ fn AddSpaceModal() -> Element {
                     // No peer persistence here: the runner durably remembers every
                     // member address it learns and re-dials them on reconnect.
                     let _ = bootstrap;
+                    // A fresh join waits for a member to admit us (DEFERRED.md #8):
+                    // list it as pending until `SpaceJoined` arrives.
+                    if joining && !ui.spaces.peek().contains(&space) {
+                        let mut pending = ui.joining.write();
+                        if !pending.contains(&space) {
+                            pending.push(space.clone());
+                        }
+                    }
                     select_space(ui, space);
                     ui.modal.set(Modal::None);
                 }
@@ -6557,19 +6611,31 @@ fn SpaceMenuOverlay() -> Element {
                             return;
                         };
                         let space = invite_space.clone();
-                        match invite::encode(&invite::Invite {
-                            space: space.clone(),
-                            inviter: session.local_addr,
-                        }) {
-                            Ok(link) => {
-                                // Auto-copy to the clipboard on creation (the modal still shows
-                                // the link + a Copy button as a fallback).
-                                copy_to_clipboard(link.clone());
-                                ui.invite.clone().set(Some(InvitePrompt { space, link }));
-                            }
-                            Err(e) => tracing::warn!("could not encode invite: {e}"),
-                        }
                         ui.space_menu.clone().set(None);
+                        spawn(async move {
+                            // Our address plus a few recently seen members, so the
+                            // joiner is admitted by whoever is online (DEFERRED.md #8).
+                            let contacts = match session
+                                .handle
+                                .invite_contacts(space.clone())
+                                .await
+                            {
+                                Ok(contacts) if !contacts.is_empty() => contacts,
+                                _ => vec![session.local_addr.clone()],
+                            };
+                            match invite::encode(&invite::Invite {
+                                space: space.clone(),
+                                contacts,
+                            }) {
+                                Ok(link) => {
+                                    // Auto-copy to the clipboard on creation (the modal still
+                                    // shows the link + a Copy button as a fallback).
+                                    copy_to_clipboard(link.clone());
+                                    ui.invite.clone().set(Some(InvitePrompt { space, link }));
+                                }
+                                Err(e) => tracing::warn!("could not encode invite: {e}"),
+                            }
+                        });
                     },
                     "Create invite link"
                 }
@@ -6651,7 +6717,7 @@ fn InviteModal() -> Element {
             div { class: "modal", onclick: move |e| e.stop_propagation(),
                 h3 { "Invite to #{prompt.space.0}" }
                 p { class: "settings-hint",
-                    "Share this link. Anyone with it can join the space; you must be online when they redeem it."
+                    "Share this link. Anyone with it can join the space. It lists you and a few other members, and the join completes as soon as one of you is online."
                 }
                 div { class: "connstr",
                     input { r#type: "text", readonly: true, value: "{prompt.link}" }
@@ -7210,17 +7276,15 @@ fn feed_scroll_js(force: bool) -> String {
 /// see [`FEED_WINDOW_MESSAGES`]); earlier ones still feed the call-state, reaction and
 /// reply-preview folds, so a shown line renders exactly as it would in a full build.
 /// Offline notices timed before the first shown message are dropped with them.
-// A pure render fold over many independent display inputs (the local profile fields,
-// the profile/send-status maps, and the local offline notices); bundling them into a
-// struct would not make the call sites clearer.
 /// Whether `message` is a line of `channel`'s feed: a post in that channel, or (in
-/// `#general` only) a call line or an unsupported-message placeholder. Edits,
+/// `#general` only) a call line, a "left the space" line or an unsupported-message
+/// placeholder. Edits,
 /// deletes, reactions, emoji and channel changes are never lines; they fold onto
 /// their targets wherever those are shown. PURE.
 fn shows_in_channel(message: &Message, channel: &ChannelId) -> bool {
     match &message.content {
         Content::Post(post) => post.channel == *channel,
-        Content::Call(_) | Content::Unknown { .. } => channel.is_general(),
+        Content::Call(_) | Content::Leave | Content::Unknown { .. } => channel.is_general(),
         Content::Reaction(_)
         | Content::Emoji(_)
         | Content::Edit { .. }
@@ -7249,6 +7313,9 @@ fn feed_window_start(list: &[Message], channel: &ChannelId, window: usize) -> (u
     (start, hidden)
 }
 
+// A pure render fold over many independent display inputs (the local profile fields,
+// the profile/send-status maps, and the local offline notices); bundling them into a
+// struct would not make the call sites clearer.
 #[allow(clippy::too_many_arguments)]
 fn build_feed(
     list: &[Message],
@@ -7331,6 +7398,20 @@ fn build_feed(
             }
             continue;
         }
+        // A leave (DEFERRED.md #35) renders as a standalone grey status line, like
+        // a call line, and breaks author grouping.
+        if let Content::Leave = &message.content {
+            let who = model.departures.lines.get(&message.id);
+            if let Some(who) = who.filter(|_| shown) {
+                items.push(FeedItem::System(SystemLine {
+                    key: format!("l{}", short_hex(&message.id.0)),
+                    time: fmt_time(message.time.wall_clock_ms),
+                    text: format!("{} left the space", name_of(who)),
+                }));
+                current_author = None;
+            }
+            continue;
+        }
         if !shown {
             continue;
         }
@@ -7402,6 +7483,7 @@ fn build_feed(
             | Content::Edit { .. }
             | Content::Delete { .. }
             | Content::Channel(_) => continue,
+            Content::Leave => continue,
         };
         // Send status applies only to our own messages; a peer's is always normal. An
         // edited line shows its newest edit's status (that is what may still be
@@ -7989,6 +8071,7 @@ mod tests {
                 Content::Edit { .. } => "<edit>",
                 Content::Delete { .. } => "<delete>",
                 Content::Channel(_) => "<channel>",
+                Content::Leave => "<leave>",
             })
             .collect()
     }

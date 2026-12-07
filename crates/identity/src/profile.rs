@@ -10,7 +10,6 @@
 //! The signed bytes are [`ProfileRecord::signing_bytes`]: a domain-separated,
 //! length-delimited canonical encoding (`b"harmony-profile-record:v2" || …`).
 
-use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use harmony_account::{AccountState, DeviceStatus};
 use harmony_core_types::{AvatarRef, ProfileError, ProfileRecord};
 
@@ -39,10 +38,12 @@ impl Keystore {
             status: status.to_string(),
             updated_ms: now_ms,
             avatar,
-            signature: [0u8; 64],
+            signature: Vec::new(),
         };
         record.validate()?;
-        record.signature = self.sign_device(&record.signing_bytes()).to_bytes();
+        record.signature = self
+            .sign_device(&record.signing_bytes())
+            .map_err(|_| ProfileError::BadSignature)?;
         Ok(record)
     }
 }
@@ -62,12 +63,15 @@ pub fn verify_profile(record: &ProfileRecord, account: &AccountState) -> Result<
     {
         return Err(ProfileError::DeviceNotLive);
     }
-    let verifying_key =
-        VerifyingKey::from_bytes(&record.device_key).map_err(|_| ProfileError::BadVerifyingKey)?;
-    let signature = Signature::from_bytes(&record.signature);
-    verifying_key
-        .verify(&record.signing_bytes(), &signature)
-        .map_err(|_| ProfileError::BadSignature)
+    harmony_sig::verify(
+        &record.device_key,
+        &record.signing_bytes(),
+        &record.signature,
+    )
+    .map_err(|e| match e {
+        harmony_sig::SigError::BadKey => ProfileError::BadVerifyingKey,
+        _ => ProfileError::BadSignature,
+    })
 }
 
 #[cfg(test)]
@@ -176,7 +180,7 @@ mod tests {
             .sign_profile("Ada", "#000000", "", None, 1, 0)
             .unwrap();
         assert!(verify_profile(&record, ks.account()).is_ok());
-        ks.revoke_device(phone.device_key()).unwrap();
+        ks.revoke_device(&phone.device_key()).unwrap();
         assert_eq!(
             verify_profile(&record, ks.account()),
             Err(ProfileError::DeviceNotLive)
@@ -191,7 +195,7 @@ mod tests {
         alt.extend_from_slice(b"evil-domain:v1");
         alt.extend_from_slice(&record.identity.0);
         alt.extend_from_slice(&record.version.to_le_bytes());
-        record.signature = ks.sign_device(&alt).to_bytes();
+        record.signature = ks.sign_device(&alt).unwrap();
         assert_eq!(
             verify_profile(&record, ks.account()),
             Err(ProfileError::BadSignature)

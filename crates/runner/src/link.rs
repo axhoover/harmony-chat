@@ -23,7 +23,7 @@
 //! fetches them on demand like any member).
 
 use harmony_account::AccountRecord;
-use harmony_core_types::{Message, SpaceId};
+use harmony_core_types::{Message, SignatureKey, SpaceId};
 use harmony_identity::{Keystore, PendingDevice, RootGrant};
 use harmony_store::MessageLog;
 use harmony_transport::{
@@ -43,7 +43,7 @@ const HISTORY_CHUNK_BYTES: usize = 1024 * 1024;
 #[derive(Serialize, Deserialize)]
 enum LinkMessage {
     Offer {
-        device_key: [u8; 32],
+        device_key: SignatureKey,
         label: String,
     },
     Grant {
@@ -76,7 +76,7 @@ fn decode(bytes: &[u8]) -> Result<LinkMessage, RunnerError> {
 #[derive(Debug)]
 pub struct LinkRequest {
     session: LinkSession,
-    device_key: [u8; 32],
+    device_key: SignatureKey,
     label: String,
 }
 
@@ -109,8 +109,8 @@ impl LinkRequest {
     }
 
     /// The new device's public key.
-    pub fn device_key(&self) -> [u8; 32] {
-        self.device_key
+    pub fn device_key(&self) -> SignatureKey {
+        self.device_key.clone()
     }
 
     /// The user confirmed the numbers match: certify the device, then send it
@@ -121,7 +121,7 @@ impl LinkRequest {
         settings: Vec<u8>,
     ) -> Result<(), RunnerError> {
         let grant = runner
-            .certify_device(self.device_key, self.label.clone())
+            .certify_device(self.device_key.clone(), self.label.clone())
             .await?;
         let spaces = runner.spaces().await?;
         let message = LinkMessage::Grant {

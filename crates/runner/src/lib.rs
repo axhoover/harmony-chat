@@ -94,7 +94,7 @@ use std::time::Duration;
 
 use harmony_core_types::{
     AvatarMime, ChannelId, Content, IdentityId, Message, MessageId, PresenceState, ProfileRecord,
-    SpaceId, AVATAR_TARGET_DIM, MAX_AVATAR_BYTES,
+    SignatureKey, SpaceId, AVATAR_TARGET_DIM, MAX_AVATAR_BYTES,
 };
 use harmony_engine::{Engine, EngineEvent, PeerHint, TrackId};
 use harmony_transport::{IrohTransport, PeerAddr, TopicKey, Transport, TransportError};
@@ -248,6 +248,12 @@ pub(crate) const DEFAULT_CATCH_UP_INTERVAL: Duration = Duration::from_millis(400
 /// reported failed. Long enough for a just-reconnected mesh to surface a neighbor,
 /// short enough that a truly severed peer learns it quickly.
 pub(crate) const DEFAULT_SEND_ACK_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long a space's overlay stays up after we broadcast our `Leave`
+/// (DEFERRED.md #35), so gossip can hand the frame to our neighbours before the
+/// topic is torn down. Nothing for the space is processed in the meantime: the
+/// engine already dropped it.
+pub(crate) const LEAVE_FLUSH_GRACE: Duration = Duration::from_secs(2);
 
 /// Default mpsc depth for commands and the event stream.
 pub(crate) const DEFAULT_BUFFER: usize = 1024;
@@ -611,7 +617,7 @@ pub struct DeviceGrant {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OwnDevices {
     /// This device's public key.
-    pub this_device: [u8; 32],
+    pub this_device: SignatureKey,
     /// Whether this device holds the root (can link and revoke).
     pub holds_root: bool,
     /// Every live (certified, unrevoked) device of the account.
@@ -697,11 +703,15 @@ pub(crate) enum KxArtifact {
 pub(crate) struct PendingInvite {
     /// The would-be member's identity, read from their key package. Lets us skip a
     /// redundant add if the identity is admitted before its turn comes up.
-    pub(crate) invitee: [u8; 32],
+    pub(crate) invitee: SignatureKey,
     /// Their published KeyPackage bytes, fed to [`Engine::add_member`].
     pub(crate) key_package: Vec<u8>,
     /// Where to send the Welcome once this add's commit finalizes.
     pub(crate) reply: PeerAddr,
+    /// The QUIC-authenticated endpoint the request came from. Only a request
+    /// from the endpoint a mailbox Welcome is addressed to may redirect it
+    /// (DEFERRED.md #8).
+    pub(crate) sender: [u8; 32],
 }
 
 /// How a [`Command::SetProfile`] treats the avatar — a tri-state so editing a text
@@ -865,6 +875,17 @@ pub(crate) enum Command {
     Spaces {
         reply: oneshot::Sender<Vec<SpaceId>>,
     },
+    /// Read the spaces whose join is still waiting for a Welcome (DEFERRED.md
+    /// #8). A pure engine read.
+    JoiningSpaces {
+        reply: oneshot::Sender<Vec<SpaceId>>,
+    },
+    /// Read the contacts an invite to `space` should carry: our address, then
+    /// a few recently learned members (DEFERRED.md #8).
+    InviteContacts {
+        space: SpaceId,
+        reply: oneshot::Sender<Vec<PeerAddr>>,
+    },
     /// Read the current MLS roster of `space` (every active member's identity,
     /// or empty if we are not a member). Drives the members sidebar. A pure engine
     /// read; produces no effects.
@@ -992,13 +1013,13 @@ pub(crate) enum Command {
     },
     /// Certify another device of our account (linking) and announce the record.
     CertifyDevice {
-        device_key: [u8; 32],
+        device_key: SignatureKey,
         label: String,
         reply: oneshot::Sender<Result<DeviceGrant, RunnerError>>,
     },
     /// Revoke another device of our account and announce the record.
     RevokeDevice {
-        device_key: [u8; 32],
+        device_key: SignatureKey,
         reply: oneshot::Sender<Result<(), RunnerError>>,
     },
     /// List this account's devices.
@@ -1060,6 +1081,21 @@ pub(crate) enum Internal {
     /// Reported by the connection watcher so the loop can announce our presence
     /// immediately on (re)connect, instead of waiting for the periodic sweep.
     ConnectivityUp(SpaceId),
+    /// Tear down `space`'s overlay once the `Leave` we broadcast has had
+    /// [`LEAVE_FLUSH_GRACE`] to go out (DEFERRED.md #35). Skipped if we rejoined.
+    OverlayLeave(SpaceId),
+    /// Another device of our account left `space`: leave it here too, without
+    /// sending a second `Leave`.
+    LeaveQuietly(SpaceId),
+    /// Whether a pending join's KeyPackage reached the contact it was sent to
+    /// (DEFERRED.md #8).
+    JoinRequestSent { space: SpaceId, delivered: bool },
+    /// Whether a mailbox Welcome reached the device it seats (DEFERRED.md #8).
+    MailboxDelivered {
+        space: SpaceId,
+        device: SignatureKey,
+        delivered: bool,
+    },
 }
 
 /// A cheap, cloneable async handle to a running [`Runner`]. The GUI drives the
@@ -1114,9 +1150,10 @@ impl RunnerHandle {
 
     /// Join `space`, bootstrapping the overlay to `bootstrap`. If we are
     /// already a member (e.g. a restart revived us from the persisted store) this
-    /// just reconnects and schedules catch-up; otherwise it publishes a
-    /// KeyPackage to the first bootstrap peer and the Welcome it sends back
-    /// completes the join.
+    /// just reconnects and schedules catch-up; otherwise `bootstrap` is the
+    /// invite's contacts (inviter first): our KeyPackage goes to one of them at a
+    /// time, retried until a Welcome completes the join, also across restarts
+    /// (DEFERRED.md #8). Returns once the first request is under way.
     pub async fn join_space(
         &self,
         space: SpaceId,
@@ -1130,12 +1167,12 @@ impl RunnerHandle {
         .await?
     }
 
-    /// Leave `space`: unsubscribe its overlay, drop the runner's per-space
-    /// routing state, and have the engine purge all local state (membership,
-    /// history, relay buffers/marks, learned peers) — emitting
-    /// [`EngineEvent::SpaceLeft`]. A LOCAL leave: other members are not notified
-    /// (no MLS removal), so they still see this peer as a member until they too
-    /// leave. Idempotent.
+    /// Leave `space`: tell the other members (a logged `Leave`, after which one
+    /// member removes this account's leaves, DEFERRED.md #35), unsubscribe its
+    /// overlay, drop the runner's per-space routing state, and have the engine
+    /// purge all local state (membership, history, relay buffers/marks, learned
+    /// peers), emitting [`EngineEvent::SpaceLeft`]. This account's other devices
+    /// leave too when the `Leave` reaches them. Idempotent.
     pub async fn leave_space(&self, space: SpaceId) -> Result<(), RunnerError> {
         self.request(|reply| Command::LeaveSpace { space, reply })
             .await?
@@ -1402,6 +1439,21 @@ impl RunnerHandle {
         self.request(|reply| Command::Spaces { reply }).await
     }
 
+    /// The spaces we asked to join whose Welcome has not arrived yet
+    /// (DEFERRED.md #8). The runner keeps asking the invite's contacts, also
+    /// after a restart; [`Self::leave_space`] cancels a join.
+    pub async fn joining_spaces(&self) -> Result<Vec<SpaceId>, RunnerError> {
+        self.request(|reply| Command::JoiningSpaces { reply }).await
+    }
+
+    /// The contacts for an invite link to `space`: our own address first, then
+    /// up to three recently learned members, so the joiner can be admitted by
+    /// whichever of them is online (DEFERRED.md #8).
+    pub async fn invite_contacts(&self, space: SpaceId) -> Result<Vec<PeerAddr>, RunnerError> {
+        self.request(|reply| Command::InviteContacts { space, reply })
+            .await
+    }
+
     /// The current MLS roster of `space`: every active member's [`IdentityId`]
     /// (including our own), or an empty vec if we are not a member. Drives the
     /// members sidebar; pair each id with the cached profile for its display look.
@@ -1635,7 +1687,7 @@ impl RunnerHandle {
     /// Requires this device to hold the root.
     pub async fn certify_device(
         &self,
-        device_key: [u8; 32],
+        device_key: SignatureKey,
         label: String,
     ) -> Result<DeviceGrant, RunnerError> {
         self.request(|reply| Command::CertifyDevice {
@@ -1648,7 +1700,7 @@ impl RunnerHandle {
 
     /// Revoke another device of our account and announce it. Peers drop that
     /// device's frames once they see the record; its MLS leaves are then removed.
-    pub async fn revoke_device(&self, device_key: [u8; 32]) -> Result<(), RunnerError> {
+    pub async fn revoke_device(&self, device_key: SignatureKey) -> Result<(), RunnerError> {
         self.request(|reply| Command::RevokeDevice { device_key, reply })
             .await?
     }
@@ -1775,6 +1827,10 @@ impl Runner {
                 held_joins: HashMap::new(),
                 pending_invites: HashMap::new(),
                 keypackage_dest: HashMap::new(),
+                joins: HashMap::new(),
+                mailbox: HashMap::new(),
+                mailbox_schedule: HashMap::new(),
+                mailbox_dirty: HashSet::new(),
             },
             sync: crate::loop_state::sync::SyncState {
                 catch_up_peers: HashMap::new(),

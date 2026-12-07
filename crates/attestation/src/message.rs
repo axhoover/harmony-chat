@@ -4,7 +4,7 @@
 ///
 /// It carries a version token (`v1`) for future agility and — critically — is
 /// provably DISJOINT from MLS's signed-content label space. The SAME long-term
-/// Ed25519 key is also the MLS signature key, so an attestation signature must
+/// hybrid device key is also the MLS signature key, so an attestation signature must
 /// never be confusable with an MLS `SignContent` signature and vice versa.
 ///
 /// # Cross-protocol separation (verified against openmls 0.8.1)

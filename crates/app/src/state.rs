@@ -202,6 +202,11 @@ pub(crate) struct Ui {
     /// (deleted), reads as `#general`; see [`crate::helpers::channel_in_view`].
     pub(crate) selected_channel: Signal<HashMap<SpaceId, ChannelId>>,
     pub(crate) spaces: Signal<Vec<SpaceId>>,
+    /// Spaces we asked to join whose Welcome has not arrived yet (DEFERRED.md
+    /// #8). The runner keeps asking the invite's contacts; the rail lists these
+    /// as "waiting" with a cancel button. Cleared on `SpaceJoined` /
+    /// `SpaceLeft`.
+    pub(crate) joining: Signal<Vec<SpaceId>>,
     pub(crate) messages: Signal<HashMap<SpaceId, Vec<Message>>>,
     /// Per-space folded view of `messages` (edits, deletes, reactions, the custom-emoji
     /// set, call lines), kept current ONE op at a time so a render never re-folds the
