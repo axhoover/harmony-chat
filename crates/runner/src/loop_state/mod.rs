@@ -443,6 +443,51 @@ impl LoopState {
                 });
                 let _ = reply.send(history.map_err(RunnerError::Engine));
             }
+            Command::HistoryPage {
+                space,
+                channel,
+                before,
+                limit,
+                reply,
+            } => {
+                let now = now_ms();
+                let page = engine
+                    .history_page(
+                        &space,
+                        &channel,
+                        before.as_ref().map(|(l, id)| (*l, id)),
+                        limit,
+                    )
+                    .map(|mut page| {
+                        page.messages.retain(|m| !m.is_expired(now));
+                        page
+                    });
+                let _ = reply.send(page.map_err(RunnerError::Engine));
+            }
+            Command::SpaceMeta { space, reply } => {
+                let now = now_ms();
+                let meta = engine.space_meta(&space).map(|mut msgs| {
+                    msgs.retain(|m| !m.is_expired(now));
+                    msgs
+                });
+                let _ = reply.send(meta.map_err(RunnerError::Engine));
+            }
+            Command::ChannelLinesAfter {
+                space,
+                channel,
+                after,
+                limit,
+                reply,
+            } => {
+                let now = now_ms();
+                let lines = engine
+                    .channel_lines_after(&space, &channel, after, limit)
+                    .map(|mut msgs| {
+                        msgs.retain(|m| !m.is_expired(now));
+                        msgs
+                    });
+                let _ = reply.send(lines.map_err(RunnerError::Engine));
+            }
             Command::Epoch { space, reply } => {
                 let _ = reply.send(engine.epoch(&space));
             }

@@ -13,7 +13,7 @@ publish.workspace = true
 # runner that drives a real iroh transport is the NEXT milestone.
 #
 # It does NOT name any OpenMLS type directly: `harmony-crypto` re-exports the one
-# signer type it must hold (`SignatureKeyPair`) and owns the signer constructor,
+# signer type it must hold (`DeviceSigner`) and owns the signer constructor,
 # so the engine never hardcodes an MLS constant. blake3 is the content-addressed
 # MessageId hash (reuse the workspace-wide EXACT pin); postcard frames the
 # canonical Message encoding that is encrypted onto the wire.

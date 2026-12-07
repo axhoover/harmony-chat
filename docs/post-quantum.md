@@ -66,7 +66,7 @@ interoperates with OpenSSL 3.5's in both directions (checked by hand when it was
 
 ## 3. Signatures: hybrid Ed25519 + ML-DSA-44
 
-Since protocol 14 (DEFERRED #107) every harmony signature is a hybrid of Ed25519
+Since protocol 16 (DEFERRED #107) every harmony signature is a hybrid of Ed25519
 ([RFC 8032](https://www.rfc-editor.org/rfc/rfc8032)) and ML-DSA-44
 ([FIPS 204](https://doi.org/10.6028/NIST.FIPS.204), NIST category 2), built in one place,
 `crates/sig` (`harmony-sig`). Forging one needs BOTH components broken: a CRQC breaks
@@ -135,7 +135,7 @@ group-state persistence code.
 ## 4. Costs
 
 Measured with the pinned OpenMLS (bytes). The first column is the plain-Ed25519 X-Wing
-suite harmony used at protocol 7 to 13; the second is today's hybrid-signature suite.
+suite harmony used at protocol 7 to 15; the second is today's hybrid-signature suite.
 
 | Frame | X-Wing + Ed25519 (`0x004E`) | X-Wing + hybrid Ed25519/ML-DSA-44 (`0x0052`) |
 |---|---|---|
