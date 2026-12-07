@@ -35,6 +35,7 @@ mod paths;
 mod profile;
 mod render;
 mod revisions;
+mod search;
 mod settings;
 mod status;
 mod typing;
@@ -227,6 +228,7 @@ fn App() -> Element {
         status_popover: use_signal(|| false),
         nav_drawer: use_signal(|| false),
         members_drawer: use_signal(|| false),
+        search: use_signal(|| false),
         account_alert: use_signal(|| None),
         devices_rev: use_signal(|| 0),
     };
@@ -2141,6 +2143,9 @@ fn Shell() -> Element {
         if *ui.mention_inbox.read() {
             inbox::Inbox {}
         }
+        if *ui.search.read() {
+            search::SearchPanel {}
+        }
         if *ui.status_popover.read() {
             StatusPopover {}
         }
@@ -2560,6 +2565,17 @@ fn TopBar() -> Element {
                     },
                     span { aria_hidden: "true", "👥" }
                 }
+            }
+            // Message search (R14): the history on this device, nothing sent anywhere.
+            button {
+                class: "topbar-search",
+                title: "Search messages",
+                aria_label: "Search messages",
+                onclick: move |_| {
+                    let open = *ui.search.peek();
+                    ui.search.clone().set(!open);
+                },
+                span { aria_hidden: "true", "🔍" }
             }
             // The mentions-inbox bell (#89): toggles the aggregated "your mentions"
             // panel. A small accent badge shows the total unread mention count.
@@ -4261,6 +4277,7 @@ fn MsgLine(
     };
     let line_class = match send {
         Some(SendStatus::Sending) => "msg-line sending",
+        Some(SendStatus::Failed) if held => "msg-line sending",
         Some(SendStatus::Failed) => "msg-line failed",
         None if mentions_me => "msg-line mentioned-me",
         None => "msg-line",
@@ -4425,12 +4442,23 @@ fn MsgLine(
                     let resend_id = revise.send_id.clone();
                     let delete_ch = space.clone();
                     let delete_id = revise.send_id.clone();
+                    // Alone or unreachable is the expected state for a new space, not an
+                    // error: say "not sent yet" calmly instead of in red (R8).
+                    let (tag_class, tag_title, tag_text) = if held {
+                        (
+                            "msg-tag waiting",
+                            "No one else in this space is online, so nobody could take it. Press Retry once someone is.",
+                            "Not sent yet",
+                        )
+                    } else {
+                        (
+                            "msg-tag failed",
+                            "This device could not hand it to anyone. Retry once you are back online.",
+                            "Not sent",
+                        )
+                    };
                     rsx! {
-                        span {
-                            class: "msg-tag failed",
-                            title: "This device could not hand it to anyone. Retry once you are back online.",
-                            "Not sent"
-                        }
+                        span { class: "{tag_class}", title: "{tag_title}", "{tag_text}" }
                         button {
                             class: "msg-action",
                             onclick: move |_| {
@@ -7638,6 +7666,52 @@ fn build_feed(
 /// Format a wall-clock millisecond timestamp as local `HH:MM`. This is also the
 /// primary feed sort key (see [`display_key`]), so the displayed times read in
 /// order; the logical clock + id are deterministic tie-breaks beneath it.
+/// Format a wall-clock millisecond timestamp as a local date and time
+/// ("3 Dec 14:05"), for lists that span days (search results).
+fn fmt_day_time(wall_clock_ms: u64) -> String {
+    i64::try_from(wall_clock_ms)
+        .ok()
+        .and_then(|ms| jiff::Timestamp::from_millisecond(ms).ok())
+        .map(|ts| {
+            ts.to_zoned_datetime(jiff::tz::TimeZone::system())
+                .strftime("%-d %b %H:%M")
+                .to_string()
+        })
+        .unwrap_or_default()
+}
+
+/// The feed window that keeps message `id` of `channel` rendered: enough of the
+/// channel's newest lines to reach back to it, plus a little context above.
+fn window_reaching(list: &[Message], channel: &ChannelId, id: &MessageId) -> usize {
+    let Some(at) = list.iter().position(|m| &m.id == id) else {
+        return FEED_WINDOW_MESSAGES;
+    };
+    let from_it = list[at..]
+        .iter()
+        .filter(|m| shows_in_channel(m, channel))
+        .count();
+    from_it.saturating_add(10).max(FEED_WINDOW_MESSAGES)
+}
+
+/// Open the channel holding message `id`, widen the feed window so it is rendered,
+/// then scroll to it once the feed has mounted (search results, R14).
+fn open_message(mut ui: Ui, space: SpaceId, channel: ChannelId, id: MessageId) {
+    select_channel(ui, space.clone(), channel);
+    let window = ui
+        .messages
+        .peek()
+        .get(&space)
+        .map_or(FEED_WINDOW_MESSAGES, |list| {
+            window_reaching(list, &channel, &id)
+        });
+    ui.feed_window.set(window);
+    let anchor = msg_anchor(&id);
+    spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        jump_to_message(anchor);
+    });
+}
+
 fn fmt_time(wall_clock_ms: u64) -> String {
     i64::try_from(wall_clock_ms)
         .ok()

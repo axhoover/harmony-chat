@@ -345,16 +345,9 @@ pub(crate) fn Inbox() -> Element {
                                         class: "{row_class}",
                                         title: "Jump to message",
                                         onclick: move |_| {
-                                            // Close, switch to the channel, then scroll to the
-                                            // message once its feed has mounted.
+                                            // Close, then open the channel scrolled to it.
                                             ui.mention_inbox.clone().set(false);
-                                            select_channel(ui, jump_space.clone(), jump_channel);
-                                            let anchor = crate::msg_anchor(&jump_id);
-                                            spawn(async move {
-                                                tokio::time::sleep(std::time::Duration::from_millis(150))
-                                                    .await;
-                                                crate::jump_to_message(anchor);
-                                            });
+                                            crate::open_message(ui, jump_space.clone(), jump_channel, jump_id.clone());
                                         },
                                         div { class: "mention-row-meta",
                                             span { class: "mention-row-channel", "{entry.space.0} · # {name}" }

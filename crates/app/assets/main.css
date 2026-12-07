@@ -3897,3 +3897,38 @@ button.mention-row { display: block; width: 100%; text-align: left; }
   color: var(--verified-text);
   font-weight: 700;
 }
+
+/* ---- Message search (redesign R14) ---- */
+.topbar-search {
+  flex: 0 0 auto;
+  width: 34px;
+  height: 34px;
+  border-radius: 8px;
+  color: var(--text-muted);
+  font-size: 15px;
+  line-height: 1;
+}
+.topbar-search:hover { background: var(--surface-2); color: var(--text); }
+.search-panel { width: 440px; }
+.search-head {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border-bottom: 1px solid var(--border);
+}
+.search-input {
+  font: inherit;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text);
+}
+.search-hit-time { margin-left: auto; color: var(--text-muted); white-space: nowrap; }
+.search-hit mark {
+  background: color-mix(in srgb, var(--accent) 30%, transparent);
+  color: inherit;
+  border-radius: 3px;
+  padding: 0 1px;
+}

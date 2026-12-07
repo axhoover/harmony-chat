@@ -375,6 +375,8 @@ pub(crate) struct Ui {
     pub(crate) nav_drawer: Signal<bool>,
     /// Narrow windows (R13): the members list is a drawer from the right.
     pub(crate) members_drawer: Signal<bool>,
+    /// The message search panel (R14) is open.
+    pub(crate) search: Signal<bool>,
     /// Per-space set of identities currently IN the space's voice call, folded
     /// from the propagated [`CallEvent`] stream (`Join` inserts, `Leave` removes). A
     /// non-empty set means a call is live; its size is the participant count. Drives
