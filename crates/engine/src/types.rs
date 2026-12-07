@@ -558,6 +558,21 @@ pub enum EngineEvent {
         len: usize,
         max: usize,
     },
+    /// We are the designated member to remove revoked or departed devices from
+    /// `space`, but the removal commit would not fit its carrier
+    /// ([`EngineError::CommitTooLarge`]), so it was not sent. This is a
+    /// CONFIDENTIALITY problem, not just a failed change: until they are removed,
+    /// those devices still hold the epoch secrets and can DECRYPT new traffic
+    /// (their own frames are dropped). Retried on the next epoch change. The add
+    /// guard keeps rosters below the size where this can happen, so it should
+    /// never fire; the app shows it loudly if it does (DEFERRED.md #108).
+    RevokedDevicesNotRemoved {
+        space: SpaceId,
+        /// How many devices are still seated.
+        devices: usize,
+        len: usize,
+        max: usize,
+    },
     /// A non-fatal anomaly (a frame for an un-joined space, a stale commit, an
     /// undecryptable replayed frame). Surfaced rather than silently swallowed.
     Warning(String),

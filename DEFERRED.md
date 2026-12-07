@@ -1068,6 +1068,14 @@ ephemeral skippable `KIND_TYPING` beat. See CLAUDE.md for the invariants. Limits
      member (the lowest-leaf valid device of the affected account, else the lowest overall) next
      ticks. If that device stays offline, the leaf lingers (encrypting to it continues). A fallback
      designee after a timeout would close this; it must keep the single-concurrent-commit invariant.
+     **Oversized removals (PR #36):** if the designated member's removal commit would not fit its
+     carrier (#108), it is not sent. The engine emits `EngineEvent::RevokedDevicesNotRemoved` and the
+     app shows a security warning, then retries on the next epoch change. Until the removal goes
+     through, those devices can still DECRYPT new traffic, although their own frames are dropped. So
+     this is a confidentiality failure, not just a failed change. The add guard keeps rosters below
+     the size where a removal commit (path only, no KeyPackage) stops fitting, so this should not
+     fire today. A space that grows past that size by another route would need the blob-rail commit
+     option in #108.
 112. **Recovery does not learn the newest log first.** `Keystore::recover` is offline: it rotates one
      past the highest sequence it knows (0 on a fresh install). If an earlier recovery already
      rotated further, the new device sits under a retired root and peers drop its frames; the app

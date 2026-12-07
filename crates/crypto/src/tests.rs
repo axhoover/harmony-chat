@@ -1100,6 +1100,31 @@ fn the_cached_roster_follows_every_epoch_change() {
     assert_eq!(reloaded.members(), ab);
 }
 
+/// The verified-credential cache follows the roster: once a member is removed,
+/// the next roster read drops its credential, so churn does not grow memory.
+#[test]
+fn the_verified_cache_forgets_removed_members() {
+    let a = Peer::new(1);
+    let b = Peer::new(2);
+    let c = Peer::new(3);
+    let (mut group_a, mut group_b) = two_member_group(&a, &b);
+    let pending = PendingMember::new(&space());
+    let kp = pending.publish_key_package(&c.signer, &c.cred).unwrap();
+    let (commit, _welcome) = group_a.add_member(&a.signer, &kp).unwrap();
+    group_a.merge_pending().unwrap();
+    group_b.process_incoming(&commit).unwrap();
+    assert_eq!(group_a.devices().len(), 3);
+    assert_eq!(group_a.verified_cache_len(), 3);
+
+    let commit = group_a.remove_member(&a.signer, &c.identity).unwrap();
+    group_a.merge_pending().unwrap();
+    group_b.process_incoming(&commit).unwrap();
+    for group in [&group_a, &group_b] {
+        assert_eq!(group.devices().len(), 2);
+        assert_eq!(group.verified_cache_len(), 2);
+    }
+}
+
 // === Hybrid signatures in MLS (DEFERRED.md #107) ===
 
 #[test]

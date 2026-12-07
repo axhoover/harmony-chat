@@ -150,6 +150,14 @@ impl<S: EngineStore> Engine<S> {
         self.admitted_credentials.len()
     }
 
+    /// Test-only (`#[doc(hidden)]`): lower the commit-frame limit after setup, so
+    /// a test can build a space with normal limits and then make the NEXT commit
+    /// oversized. Production never calls it.
+    #[doc(hidden)]
+    pub fn set_max_commit_frame_bytes_for_test(&mut self, max: usize) {
+        self.config.max_commit_frame_bytes = max;
+    }
+
     /// Shared test-only helper: MLS-encrypt raw app-frame `plaintext` as us into a
     /// live broadcast [`Outbound`] on `space`.
     pub(super) fn encrypt_plaintext_for_test(

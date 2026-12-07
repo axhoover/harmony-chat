@@ -367,6 +367,45 @@ fn a_roster_credential_is_admitted_once_per_run() {
     );
 }
 
+/// When the designated member's removal commit for a revoked device is too large
+/// to send, nothing is staged and the engine says so LOUDLY (the device can still
+/// decrypt until it is removed), instead of a quiet warning.
+#[test]
+fn an_oversized_removal_of_a_revoked_device_is_reported_loudly() {
+    let ch = space();
+    let (mut laptop, phone, _bob) = alice_two_devices_and_bob();
+    let phone_key = phone.engine.device_key();
+    let epoch = laptop.engine.epoch(&ch);
+    laptop.engine.set_max_commit_frame_bytes_for_test(64);
+    let step = laptop
+        .engine
+        .revoke_device(phone_key.clone(), 40_000)
+        .unwrap();
+    let reported: Vec<_> = step
+        .events
+        .iter()
+        .filter_map(|e| match e {
+            EngineEvent::RevokedDevicesNotRemoved {
+                space,
+                devices,
+                len,
+                max,
+            } => Some((space.clone(), *devices, *len, *max)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reported.len(), 1, "{:?}", step.events);
+    let (space_of, devices, len, max) = &reported[0];
+    assert_eq!(space_of, &ch);
+    assert_eq!(*devices, 1);
+    assert_eq!(*max, 64);
+    assert!(len > max);
+    // Nothing staged, epoch unchanged; the revocation itself still stands.
+    assert!(!laptop.engine.has_pending_commit(&ch));
+    assert_eq!(laptop.engine.epoch(&ch), epoch);
+    assert!(!laptop.engine.device_is_valid(&laptop.id, &phone_key));
+}
+
 #[test]
 fn a_remembered_credential_does_not_shield_a_revoked_device() {
     let (mut laptop, phone, mut bob) = alice_two_devices_and_bob();

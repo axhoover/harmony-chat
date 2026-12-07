@@ -1327,6 +1327,17 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                     ),
                 );
             }
+            EngineEvent::RevokedDevicesNotRemoved { devices, .. } => {
+                show_notice(
+                    ui,
+                    format!(
+                        "Security warning: {devices} signed-out or departed device(s) could not \
+                         be removed from this space because it has too many members for one \
+                         change. Until they are removed they can still read new messages. \
+                         Harmony will keep retrying."
+                    ),
+                );
+            }
             EngineEvent::ScreenShareChanged {
                 space,
                 identity,

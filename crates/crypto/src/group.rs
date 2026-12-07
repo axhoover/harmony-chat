@@ -19,7 +19,7 @@ use crate::signal::SignalCache;
 use crate::wire::{credential_with_key, verify_leaf_binding};
 use crate::CIPHERSUITE;
 use harmony_account::{DeviceCredential, VerifiedDevice};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Mutex;
 
 /// The result of feeding one inbound frame to [`SpaceGroup::process_incoming`].
@@ -306,9 +306,32 @@ impl VerifiedCache {
             self.len += 1;
         }
     }
+
+    /// Keep only the `(signature key, credential)` pairs in `live`, the current
+    /// roster's leaves. Called once per epoch so a long-lived space with churn
+    /// does not hold every credential it ever saw (each is several KB with
+    /// post-quantum keys). A pruned entry only costs a re-verification if it
+    /// shows up again (a KeyPackage, a previous-epoch frame).
+    fn retain_live(&mut self, live: &HashMap<&[u8], HashSet<&[u8]>>) {
+        self.by_key
+            .retain(|key, by_cred| match live.get(key.as_slice()) {
+                Some(creds) => {
+                    by_cred.retain(|cred, _| creds.contains(cred.as_slice()));
+                    !by_cred.is_empty()
+                }
+                None => false,
+            });
+        self.len = self.by_key.values().map(HashMap::len).sum();
+    }
 }
 
 /// [`SpaceGroup::roster`]: the verified roster of one epoch.
+///
+/// Keyed by the epoch NUMBER alone, which is complete only because the tree
+/// never changes without the epoch advancing and a finalized epoch is never
+/// rolled back (CLAUDE.md, "Deferred boundary"). If multi-commit healing
+/// (DEFERRED.md #6) ever replaces an epoch E+1 with a different E+1, key this
+/// by the epoch authenticator or tree hash instead.
 struct RosterCache {
     epoch: u64,
     devices: Vec<(u32, VerifiedDevice)>,
@@ -372,6 +395,12 @@ impl SpaceGroup {
             cache.insert(bytes, signature_key, device.clone());
         }
         Ok(device)
+    }
+
+    /// How many verified credentials the cache holds (tests only).
+    #[cfg(test)]
+    pub(crate) fn verified_cache_len(&self) -> usize {
+        self.verified.lock().map(|c| c.len).unwrap_or(0)
     }
 
     /// The space this group serves.
@@ -555,15 +584,25 @@ impl SpaceGroup {
 
     /// Walk the ratchet tree into a verified roster (uncached).
     fn walk_roster(&self, epoch: u64) -> RosterCache {
-        let devices: Vec<(u32, VerifiedDevice)> = self
-            .group
-            .members()
+        let leaves: Vec<_> = self.group.members().collect();
+        let devices: Vec<(u32, VerifiedDevice)> = leaves
+            .iter()
             .filter_map(|m| {
                 self.verify_leaf(&m.credential, &m.signature_key)
                     .ok()
                     .map(|d| (m.index.u32(), d))
             })
             .collect();
+        // A new epoch: drop verified credentials no leaf carries any more.
+        let mut live: HashMap<&[u8], HashSet<&[u8]>> = HashMap::new();
+        for m in &leaves {
+            live.entry(m.signature_key.as_slice())
+                .or_default()
+                .insert(m.credential.serialized_content());
+        }
+        if let Ok(mut cache) = self.verified.lock() {
+            cache.retain_live(&live);
+        }
         let members = devices
             .iter()
             .map(|(_, d)| d.identity.clone())
@@ -1034,6 +1073,27 @@ mod verified_cache_tests {
         assert_eq!(cache.len, 1);
         assert_eq!(cache.get(b"cred-a", b"key-1"), None);
         assert_eq!(cache.get(b"cred-c", b"key-3"), Some(&device(3)));
+    }
+
+    #[test]
+    fn retain_live_keeps_only_the_current_pairs() {
+        let mut cache = VerifiedCache::default();
+        cache.insert(b"cred-a", b"key-1", device(1));
+        cache.insert(b"cred-b", b"key-1", device(2));
+        cache.insert(b"cred-c", b"key-2", device(3));
+        let mut live: HashMap<&[u8], HashSet<&[u8]>> = HashMap::new();
+        live.entry(b"key-1".as_slice())
+            .or_default()
+            .insert(b"cred-b".as_slice());
+        // A live credential under another key is not a live pair.
+        live.entry(b"key-3".as_slice())
+            .or_default()
+            .insert(b"cred-c".as_slice());
+        cache.retain_live(&live);
+        assert_eq!(cache.len, 1);
+        assert_eq!(cache.get(b"cred-b", b"key-1"), Some(&device(2)));
+        assert_eq!(cache.get(b"cred-a", b"key-1"), None);
+        assert_eq!(cache.get(b"cred-c", b"key-2"), None);
     }
 
     #[test]
