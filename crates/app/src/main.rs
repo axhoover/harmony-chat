@@ -147,6 +147,7 @@ mod file_asset;
 mod helpers;
 mod screen;
 mod share_picker;
+mod space_admin;
 mod state;
 use crate::file_asset::FileAssets;
 use crate::helpers::*;
@@ -184,6 +185,9 @@ fn App() -> Element {
         send_status: use_signal(HashMap::new),
         connections: use_signal(HashMap::new),
         joining: use_signal(Vec::new),
+        contexts: use_signal(HashMap::new),
+        join_names: use_signal(HashMap::new),
+        join_status: use_signal(HashMap::new),
         syncing: use_signal(HashSet::new),
         version_ahead: use_signal(HashSet::new),
         update_available: use_signal(|| None),
@@ -193,6 +197,7 @@ fn App() -> Element {
         space_menu: use_signal(|| None),
         user_menu: use_signal(|| None),
         invite: use_signal(|| None),
+        space_settings: use_signal(|| None),
         react_picker: use_signal(|| None),
         replying_to: use_signal(|| None),
         editing: use_signal(|| None),
@@ -819,6 +824,10 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
             if let Err(e) = session.handle.join_space(ch.clone(), Vec::new()).await {
                 tracing::warn!(space = ?ch, error = %e, "could not reconnect channel on restart");
             }
+            // The space's name, invites and approvals (DEFERRED.md #117).
+            if let Ok(Some(context)) = session.handle.space_context(ch.clone()).await {
+                ui.contexts.write().insert(ch.clone(), context);
+            }
             if let Ok(history) = session.handle.history(ch.clone()).await {
                 let history = sort_for_display(history);
                 // Compute the persisted unread and mention badges (#89) of each channel
@@ -1079,8 +1088,30 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 }
                 remove_space_message(ui, &space, &message);
             }
+            EngineEvent::SpaceContextChanged { space, context } => {
+                ui.contexts.write().insert(space, context);
+            }
+            EngineEvent::JoinRefused { space, reason } => {
+                let text = match reason {
+                    harmony_core_types::InviteRefusal::Unknown => "invite not recognised yet…",
+                    harmony_core_types::InviteRefusal::Expired => "invite expired",
+                    harmony_core_types::InviteRefusal::UsedUp => "invite used up",
+                    harmony_core_types::InviteRefusal::BadProof => "invite refused",
+                };
+                ui.join_status.write().insert(space, text.to_string());
+            }
+            EngineEvent::JoinAwaitingApproval { space } => {
+                ui.join_status
+                    .write()
+                    .insert(space, "waiting for approval…".to_string());
+            }
             EngineEvent::SpaceJoined(space) => {
                 ui.joining.write().retain(|c| c != &space);
+                ui.join_status.write().remove(&space);
+                ui.join_names.write().remove(&space);
+                if let Ok(Some(context)) = session.handle.space_context(space.clone()).await {
+                    ui.contexts.write().insert(space.clone(), context);
+                }
                 ensure_space_listed(ui, &space);
                 if let Ok(history) = session.handle.history(space.clone()).await {
                     let history = sort_for_display(history);
@@ -1101,6 +1132,9 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 // selected one, fall back to the first remaining space (or none).
                 ui.spaces.write().retain(|c| c != &space);
                 ui.joining.write().retain(|c| c != &space);
+                ui.contexts.write().remove(&space);
+                ui.join_names.write().remove(&space);
+                ui.join_status.write().remove(&space);
                 drop_space_messages(ui, &space);
                 ui.epochs.write().remove(&space);
                 ui.members.write().remove(&space);
@@ -2085,7 +2119,8 @@ fn Shell() -> Element {
             }
         }
         if ui.invite.read().is_some() {
-            InviteModal {}
+            space_admin::InviteModal {}
+            space_admin::SpaceSettingsModal {}
         }
         if ui.leave_confirm.read().is_some() {
             LeaveModal {}
@@ -2198,14 +2233,22 @@ fn Rail() -> Element {
                 for space in joining.iter() {
                     {
                         let cancel = space.clone();
+                        let label = space_label(ui, space);
+                        let key = space.to_hex();
+                        let status = ui
+                            .join_status
+                            .read()
+                            .get(space)
+                            .cloned()
+                            .unwrap_or_else(|| "waiting…".to_string());
                         rsx! {
                             div {
-                                key: "joining-{space.0}",
+                                key: "joining-{key}",
                                 class: "rail-item rail-joining",
-                                title: "Waiting for a member of #{space.0} to come online. The join continues in the background, also after a restart.",
+                                title: "Waiting for a member of {label} to come online. The join continues in the background, also after a restart.",
                                 span { class: "rail-hash", "#" }
-                                span { class: "rail-name", "{space.0}" }
-                                span { class: "rail-joining-label", "waiting…" }
+                                span { class: "rail-name", "{label}" }
+                                span { class: "rail-joining-label", "{status}" }
                                 button {
                                     class: "rail-joining-cancel",
                                     title: "Cancel this join",
@@ -2263,9 +2306,11 @@ fn Rail() -> Element {
                         } else {
                             unread_count.to_string()
                         };
+                        let label = space_label(ui, space);
+                        let key = space.to_hex();
                         rsx! {
                             button {
-                                key: "space-{space.0}",
+                                key: "space-{key}",
                                 class: "{item_class}",
                                 // Drag to reorder; the order persists (see `reorder_spaces`).
                                 draggable: true,
@@ -2293,7 +2338,7 @@ fn Rail() -> Element {
                                 },
                                 ondragend: move |_| ui.drag_space.clone().set(None),
                                 span { class: "{dot_class}", title: "{dot_title}" }
-                                span { class: "rail-name", title: "{space.0}", "{space.0}" }
+                                span { class: "rail-name", title: "{label}", "{label}" }
                                 if let Some(chip) = call_chip {
                                     span { class: "rail-call", title: "Voice call in progress", "{chip}" }
                                 }
@@ -2315,7 +2360,7 @@ fn Rail() -> Element {
                                 }
                             }
                             if is_selected {
-                                ChannelRows { key: "channels-{space.0}", space: space.clone() }
+                                ChannelRows { key: "channels-{key}", space: space.clone() }
                             }
                         }
                     }
@@ -2598,9 +2643,10 @@ fn TopBar() -> Element {
                 {
                     let (dot_class, label) = conn_indicator(connected);
                     let channel = channel_name_in_view(ui, &space);
+                    let space_name = space_label(ui, &space);
                     rsx! {
                         span { class: "{dot_class}" }
-                        span { class: "topbar-channel", "{space.0}  ·  # {channel}" }
+                        span { class: "topbar-channel", "{space_name}  ·  # {channel}" }
                         span { class: "topbar-conn", "{label}" }
                     }
                 }
@@ -2715,7 +2761,7 @@ fn MentionInbox() -> Element {
                                         });
                                     },
                                     div { class: "mention-row-meta",
-                                        span { class: "mention-row-channel", "{entry.space.0} · # {channel_name}" }
+                                        span { class: "mention-row-channel", "{space_label(ui, &entry.space)} · # {channel_name}" }
                                         span { class: "mention-row-author", "{name_of(&entry.author)}" }
                                         if entry.unread {
                                             span { class: "mention-row-dot", title: "Unread" }
@@ -3670,6 +3716,7 @@ fn content_snippet(content: &Content) -> String {
         }
         Content::Channel(ChannelChange::Delete { .. }) => "deleted a channel".to_string(),
         Content::Leave => "left the space".to_string(),
+        Content::Admission(_) => "join request".to_string(),
     };
     raw.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -6318,104 +6365,148 @@ fn AddSpaceModal() -> Element {
     // 0 = create, 1 = join.
     let mut tab = use_signal(|| 0u8);
     let mut name = use_signal(String::new);
-    let mut conn = use_signal(String::new);
+    let mut link = use_signal(String::new);
+    let mut note = use_signal(String::new);
+    let mut intro = use_signal(String::new);
+    let mut advanced = use_signal(|| false);
     let mut error = use_signal(String::new);
     let mut busy = use_signal(|| false);
+    // The preview of the pasted invite (DEFERRED.md #117): `None` = not asked,
+    // `Some(Err)` = nobody answered yet.
+    let mut card = use_signal(|| None::<Result<harmony_core_types::SpaceCard, String>>);
+    let mut card_for = use_signal(String::new);
 
     let close = move |_| ui.modal.clone().set(Modal::None);
+
+    // Ask the invite's contacts for the preview card whenever a new, valid link
+    // is pasted. Only a holder of a live invite gets an answer.
+    let mut fetch_card = move |pasted: String| {
+        let Ok(inv) = invite::decode(&pasted) else {
+            card.set(None);
+            return;
+        };
+        if *card_for.peek() == pasted {
+            return;
+        }
+        card_for.set(pasted.clone());
+        card.set(None);
+        let Some(session) = ui.session.peek().clone() else {
+            return;
+        };
+        spawn(async move {
+            let result = session
+                .handle
+                .fetch_space_card(inv.space, inv.secret, inv.contacts)
+                .await
+                .map_err(|e| e.to_string());
+            if *card_for.peek() == pasted {
+                card.set(Some(result));
+            }
+        });
+    };
 
     let submit = use_callback(move |_: ()| {
         if busy() {
             return;
         }
         let joining = *tab.peek() == 1;
-
-        // Resolve (space, bootstrap). On the Join tab, an invite link carries
-        // BOTH the space and its contacts (inviter first), so it is preferred and the name field is
-        // ignored; otherwise we fall back to the space-name field + a raw
-        // connection string. (Both are base64, so we key off the `harmony://join/`
-        // scheme to disambiguate — see `invite::is_invite_link`.)
-        let (space, bootstrap) = if joining {
-            let pasted = conn.peek().trim().to_string();
-            if invite::is_invite_link(&pasted) {
-                match invite::decode(&pasted) {
-                    Ok(inv) => (inv.space, inv.contacts),
-                    Err(e) => {
-                        error.set(format!("Invalid invite link: {e}"));
-                        return;
-                    }
-                }
-            } else {
-                let space_name = name.peek().trim().to_string();
-                if space_name.is_empty() {
-                    error.set("Enter a space name, or paste an invite link".to_string());
-                    return;
-                }
-                match connstr::decode(&pasted) {
-                    Ok(addr) => (SpaceId(space_name), vec![addr]),
-                    Err(e) => {
-                        error.set(format!("Invalid connection string: {e}"));
-                        return;
-                    }
-                }
-            }
-        } else {
-            // Validate + trim the name (non-empty, ≤ the char cap) at creation.
-            match SpaceId::validate_name(&name.peek()) {
-                Ok(valid) => (SpaceId(valid), Vec::new()),
-                Err(reason) => {
-                    error.set(reason);
-                    return;
-                }
-            }
-        };
-
         let Some(session) = ui.session.peek().clone() else {
             return;
         };
         error.set(String::new());
-        busy.set(true);
-        let mut ui = ui;
-        spawn(async move {
-            let result = if joining {
-                session
-                    .handle
-                    .join_space(space.clone(), bootstrap.clone())
-                    .await
-            } else {
-                session.handle.create_space(space.clone()).await
-            };
-            match result {
-                Ok(()) => {
-                    // No peer persistence here: the runner durably remembers every
-                    // member address it learns and re-dials them on reconnect.
-                    let _ = bootstrap;
-                    // A fresh join waits for a member to admit us (DEFERRED.md #8):
-                    // list it as pending until `SpaceJoined` arrives.
-                    if joining && !ui.spaces.peek().contains(&space) {
-                        let mut pending = ui.joining.write();
-                        if !pending.contains(&space) {
-                            pending.push(space.clone());
-                        }
-                    }
-                    select_space(ui, space);
-                    ui.modal.set(Modal::None);
-                }
+        if joining {
+            let inv = match invite::decode(link.peek().trim()) {
+                Ok(inv) => inv,
                 Err(e) => {
-                    error.set(format!("{e}"));
-                    busy.set(false);
+                    error.set(format!("Invalid invite link: {e}"));
+                    return;
                 }
-            }
-        });
+            };
+            let my_name = {
+                let typed = intro.peek().trim().to_string();
+                if typed.is_empty() {
+                    local_display_name(&ui.settings.peek(), &session.username)
+                } else {
+                    typed
+                }
+            };
+            let ticket = harmony_runner::JoinTicket {
+                invite: Some(inv.secret),
+                name: my_name,
+                note: note.peek().trim().to_string(),
+            };
+            busy.set(true);
+            let mut ui = ui;
+            spawn(async move {
+                let space = inv.space.clone();
+                match session
+                    .handle
+                    .join_space_with(space.clone(), inv.contacts, ticket)
+                    .await
+                {
+                    Ok(()) => {
+                        // A fresh join waits for a member to admit us (DEFERRED.md
+                        // #8): list it as pending until `SpaceJoined` arrives.
+                        if !ui.spaces.peek().contains(&space) {
+                            if !inv.name.is_empty() {
+                                ui.join_names.write().insert(space.clone(), inv.name);
+                            }
+                            ui.join_status.write().remove(&space);
+                            let mut pending = ui.joining.write();
+                            if !pending.contains(&space) {
+                                pending.push(space.clone());
+                            }
+                        }
+                        select_space(ui, space);
+                        ui.modal.set(Modal::None);
+                    }
+                    Err(e) => {
+                        error.set(format!("{e}"));
+                        busy.set(false);
+                    }
+                }
+            });
+        } else {
+            // Validate + trim the name (non-empty, ≤ the char cap) at creation.
+            let valid = match SpaceId::validate_name(&name.peek()) {
+                Ok(valid) => valid,
+                Err(reason) => {
+                    error.set(reason);
+                    return;
+                }
+            };
+            busy.set(true);
+            let mut ui = ui;
+            spawn(async move {
+                match session.handle.create_space(&valid).await {
+                    Ok(space) => {
+                        if let Ok(Some(context)) = session.handle.space_context(space.clone()).await
+                        {
+                            ui.contexts.write().insert(space.clone(), context);
+                        }
+                        select_space(ui, space.clone());
+                        ui.modal.set(Modal::None);
+                        // Straight on to inviting people: the new space is empty.
+                        ui.invite.set(Some(InvitePrompt { space, link: None }));
+                    }
+                    Err(e) => {
+                        error.set(format!("{e}"));
+                        busy.set(false);
+                    }
+                }
+            });
+        }
     });
 
     rsx! {
         div { class: "modal-scrim", onclick: close,
             div { class: "modal", onclick: move |e| e.stop_propagation(),
                 h3 { "Add a space" }
-                div { class: "tabs",
+                div { class: "tabs", role: "tablist",
                     button {
                         class: if tab() == 0 { "tab active" } else { "tab" },
+                        role: "tab",
+                        "aria-selected": tab() == 0,
                         onclick: move |_| {
                             tab.set(0);
                             error.set(String::new());
@@ -6424,6 +6515,8 @@ fn AddSpaceModal() -> Element {
                     }
                     button {
                         class: if tab() == 1 { "tab active" } else { "tab" },
+                        role: "tab",
+                        "aria-selected": tab() == 1,
                         onclick: move |_| {
                             tab.set(1);
                             error.set(String::new());
@@ -6431,33 +6524,111 @@ fn AddSpaceModal() -> Element {
                         "Join"
                     }
                 }
-                input {
-                    r#type: "text",
-                    placeholder: "space name (e.g. friends)",
-                    value: "{name}",
-                    maxlength: "30",
-                    autofocus: true,
-                    autocomplete: "off",
-                    "autocorrect": "off",
-                    "autocapitalize": "off",
-                    spellcheck: false,
-                    oninput: move |e| name.set(e.value()),
-                }
-                if tab() == 1 {
-                    textarea {
-                        placeholder: "paste an invite link, or a peer's connection string",
-                        value: "{conn}",
+                if tab() == 0 {
+                    input {
+                        r#type: "text",
+                        placeholder: "space name (e.g. friends)",
+                        "aria-label": "Space name",
+                        value: "{name}",
+                        maxlength: "30",
+                        autofocus: true,
                         autocomplete: "off",
                         "autocorrect": "off",
                         "autocapitalize": "off",
                         spellcheck: false,
-                        oninput: move |e| conn.set(e.value()),
+                        oninput: move |e| name.set(e.value()),
                     }
                     div { class: "settings-hint",
-                        "An invite link fills in the space for you. With a plain connection string, also enter the space name above."
+                        "You can rename it, add a description and make invite links afterwards."
+                    }
+                } else {
+                    textarea {
+                        placeholder: "paste an invite link (harmony://join/…)",
+                        "aria-label": "Invite link",
+                        value: "{link}",
+                        autofocus: true,
+                        autocomplete: "off",
+                        "autocorrect": "off",
+                        "autocapitalize": "off",
+                        spellcheck: false,
+                        oninput: move |e| {
+                            let value = e.value();
+                            fetch_card(value.trim().to_string());
+                            link.set(value);
+                        },
+                    }
+                    {
+                        let decoded = invite::decode(link().trim()).ok();
+                        match (decoded, card()) {
+                            (None, _) if !link().trim().is_empty() => rsx! {
+                                div { class: "join-preview muted", "This is not a Harmony invite link." }
+                            },
+                            (None, _) => rsx! {},
+                            (Some(inv), None) => rsx! {
+                                div { class: "join-preview",
+                                    div { class: "join-preview-name", "{inv.name}" }
+                                    div { class: "join-preview-meta muted", "Asking a member for details…" }
+                                }
+                            },
+                            (Some(inv), Some(Err(_))) => rsx! {
+                                div { class: "join-preview",
+                                    div { class: "join-preview-name", "{inv.name}" }
+                                    div { class: "join-preview-meta muted",
+                                        "No member is online right now. You can still join: Harmony keeps asking until one is."
+                                    }
+                                }
+                            },
+                            (Some(_), Some(Ok(card))) => {
+                                let members = if card.members == 1 {
+                                    "1 member".to_string()
+                                } else {
+                                    format!("{} members", card.members)
+                                };
+                                let tags = card.meta.tags.join(" · ");
+                                rsx! {
+                                    div { class: "join-preview",
+                                        div { class: "join-preview-name", "{card.meta.name}" }
+                                        if !card.meta.description.is_empty() {
+                                            div { class: "join-preview-desc", "{card.meta.description}" }
+                                        }
+                                        div { class: "join-preview-meta muted", "{members}" }
+                                        if !tags.is_empty() {
+                                            div { class: "join-preview-tags", "{tags}" }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    button {
+                        class: "btn-link",
+                        "aria-expanded": advanced(),
+                        onclick: move |_| advanced.set(!advanced()),
+                        if advanced() { "Hide options" } else { "Options" }
+                    }
+                    if advanced() {
+                        label { class: "field",
+                            span { "Your name (shown if a member must approve you)" }
+                            input {
+                                r#type: "text",
+                                maxlength: "{harmony_core_types::MAX_JOIN_NAME_CHARS}",
+                                value: "{intro}",
+                                oninput: move |e| intro.set(e.value()),
+                            }
+                        }
+                        label { class: "field",
+                            span { "A note to the members" }
+                            input {
+                                r#type: "text",
+                                maxlength: "{harmony_core_types::MAX_JOIN_NOTE_CHARS}",
+                                placeholder: "Sam from the meetup",
+                                value: "{note}",
+                                oninput: move |e| note.set(e.value()),
+                            }
+                        }
                     }
                 }
-                div { class: "modal-error", "{error}" }
+                div { class: "modal-error", role: "alert", "{error}" }
                 div { class: "modal-actions",
                     button { class: "btn-ghost", onclick: close, "Cancel" }
                     button {
@@ -6563,8 +6734,12 @@ fn SpaceMenuOverlay() -> Element {
     };
     let close = move |_| ui.space_menu.clone().set(None);
     // One clone per action closure (each is a `move` closure; `SpaceId` is not Copy).
-    let (label_space, invite_space, leave_space) =
-        (menu.space.clone(), menu.space.clone(), menu.space.clone());
+    let (label_space, invite_space, leave_space, settings_space) = (
+        menu.space.clone(),
+        menu.space.clone(),
+        menu.space.clone(),
+        menu.space.clone(),
+    );
     let (x, y) = (menu.x, menu.y);
 
     rsx! {
@@ -6575,41 +6750,32 @@ fn SpaceMenuOverlay() -> Element {
                 // is never pushed off-screen when right-clicking low/near an edge.
                 style: "left: max(8px, min({x}px, calc(100vw - 270px))); top: max(8px, min({y}px, calc(100vh - 140px)))",
                 onclick: move |e| e.stop_propagation(),
-                div { class: "context-menu-label", "# {label_space.0}" }
+                div { class: "context-menu-label", "{space_label(ui, &label_space)}" }
                 button {
                     class: "context-menu-item",
                     onclick: move |_| {
-                        let Some(session) = ui.session.peek().clone() else {
-                            return;
-                        };
-                        let space = invite_space.clone();
                         ui.space_menu.clone().set(None);
-                        spawn(async move {
-                            // Our address plus a few recently seen members, so the
-                            // joiner is admitted by whoever is online (DEFERRED.md #8).
-                            let contacts = match session
-                                .handle
-                                .invite_contacts(space.clone())
-                                .await
-                            {
-                                Ok(contacts) if !contacts.is_empty() => contacts,
-                                _ => vec![session.local_addr.clone()],
-                            };
-                            match invite::encode(&invite::Invite {
-                                space: space.clone(),
-                                contacts,
-                            }) {
-                                Ok(link) => {
-                                    // Auto-copy to the clipboard on creation (the modal still
-                                    // shows the link + a Copy button as a fallback).
-                                    copy_to_clipboard(link.clone());
-                                    ui.invite.clone().set(Some(InvitePrompt { space, link }));
-                                }
-                                Err(e) => tracing::warn!("could not encode invite: {e}"),
-                            }
-                        });
+                        ui.invite.clone().set(Some(InvitePrompt {
+                            space: invite_space.clone(),
+                            link: None,
+                        }));
                     },
-                    "Create invite link"
+                    {
+                        let waiting = space_admin::waiting_requests(ui, &invite_space).len();
+                        if waiting > 0 {
+                            format!("Invite people ({waiting} waiting)")
+                        } else {
+                            "Invite people".to_string()
+                        }
+                    }
+                }
+                button {
+                    class: "context-menu-item",
+                    onclick: move |_| {
+                        ui.space_menu.clone().set(None);
+                        ui.space_settings.clone().set(Some(settings_space.clone()));
+                    },
+                    "Space settings"
                 }
                 button {
                     class: "context-menu-item danger",
@@ -6639,7 +6805,7 @@ fn LeaveModal() -> Element {
     rsx! {
         div { class: "modal-scrim", onclick: close,
             div { class: "modal", onclick: move |e| e.stop_propagation(),
-                h3 { "Leave #{space.0}?" }
+                h3 { "Leave {space_label(ui, &space)}?" }
                 p { class: "settings-hint",
                     "You'll stop receiving messages and your local history for this space will be deleted. Others in the space are not affected. You can re-join later with an invite link."
                 }
@@ -6666,48 +6832,6 @@ fn LeaveModal() -> Element {
                         },
                         "Leave"
                     }
-                }
-            }
-        }
-    }
-}
-
-/// The invite-share modal: shows the generated `harmony://join/…` link with a Copy
-/// button. The recipient pastes it into the Join box to join in one step.
-#[component]
-fn InviteModal() -> Element {
-    let ui = use_context::<Ui>();
-    let Some(prompt) = ui.invite.read().clone() else {
-        return rsx! {};
-    };
-    let mut copied = use_signal(|| false);
-    let close = move |_| ui.invite.clone().set(None);
-    let link = prompt.link.clone();
-
-    rsx! {
-        div { class: "modal-scrim", onclick: close,
-            div { class: "modal", onclick: move |e| e.stop_propagation(),
-                h3 { "Invite to #{prompt.space.0}" }
-                p { class: "settings-hint",
-                    "Share this link. Anyone with it can join the space. It lists you and a few other members, and the join completes as soon as one of you is online."
-                }
-                div { class: "connstr",
-                    input { r#type: "text", readonly: true, value: "{prompt.link}" }
-                    button {
-                        class: "btn-ghost",
-                        onclick: move |_| {
-                            let value = link.clone();
-                            copied.set(true);
-                            copy_to_clipboard(value);
-                        },
-                        "Copy"
-                    }
-                    if copied() {
-                        span { class: "copied", "copied" }
-                    }
-                }
-                div { class: "modal-actions",
-                    button { class: "btn-ghost", onclick: close, "Close" }
                 }
             }
         }
@@ -7262,7 +7386,8 @@ fn shows_in_channel(message: &Message, channel: &ChannelId) -> bool {
         | Content::Edit { .. }
         | Content::Delete { .. }
         | Content::Moderate { .. }
-        | Content::Channel(_) => false,
+        | Content::Channel(_)
+        | Content::Admission(_) => false,
     }
 }
 
@@ -7459,6 +7584,8 @@ fn build_feed(
             | Content::Moderate { .. }
             | Content::Channel(_) => continue,
             Content::Leave => continue,
+            // Join requests show in the invite dialog, not the feed.
+            Content::Admission(_) => continue,
         };
         // Send status applies only to our own messages; a peer's is always normal. An
         // edited line shows its newest edit's status (that is what may still be
@@ -8048,6 +8175,7 @@ mod tests {
                 Content::Moderate { .. } => "<moderate>",
                 Content::Channel(_) => "<channel>",
                 Content::Leave => "<leave>",
+                Content::Admission(_) => "<admission>",
             })
             .collect()
     }
@@ -8150,7 +8278,10 @@ mod tests {
         // Saved order [c, a]; the live set {a, b, c, d} (discovery order) becomes
         // [c, a, b, d]: listed names in saved order, then unlisted in original order.
         let spaces = chans(&["a", "b", "c", "d"]);
-        let order = vec!["c".to_string(), "a".to_string()];
+        let order = vec![
+            SpaceId::from_label("c").to_hex(),
+            SpaceId::from_label("a").to_hex(),
+        ];
         assert_eq!(
             apply_space_order(spaces, &order),
             chans(&["c", "a", "b", "d"])
@@ -8162,7 +8293,13 @@ mod tests {
         // A saved name no longer present is simply ignored; an empty order is identity.
         let spaces = chans(&["a", "b"]);
         assert_eq!(
-            apply_space_order(spaces.clone(), &["gone".to_string(), "b".to_string()]),
+            apply_space_order(
+                spaces.clone(),
+                &[
+                    SpaceId::from_label("gone").to_hex(),
+                    SpaceId::from_label("b").to_hex()
+                ]
+            ),
             chans(&["b", "a"])
         );
         assert_eq!(

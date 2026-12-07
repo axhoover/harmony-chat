@@ -96,7 +96,19 @@ pub(crate) fn post_channel(message: &Message) -> Option<ChannelId> {
 /// The `Settings.last_read` key for one channel of a space.
 pub(crate) fn read_key(space: &SpaceId, channel: &ChannelId) -> String {
     let hex: String = channel.0.iter().map(|b| format!("{b:02x}")).collect();
-    format!("{}#{hex}", space.0)
+    format!("{}#{hex}", space.to_hex())
+}
+
+/// What to call `space` in the interface: its context's name, else the name its
+/// invite suggested while we join, else a short form of its id.
+pub(crate) fn space_label(ui: Ui, space: &SpaceId) -> String {
+    if let Some(context) = ui.contexts.read().get(space) {
+        return context.meta.name.clone();
+    }
+    if let Some(name) = ui.join_names.read().get(space) {
+        return name.clone();
+    }
+    format!("space {}", space.short())
 }
 
 /// The persisted last-read watermark of `channel` in `space` (0 = nothing read).
@@ -291,10 +303,10 @@ pub(crate) fn seed_badges(ui: Ui, space: &SpaceId, history: &[Message], me: &Ide
 
 /// Forget the persisted read watermarks of every channel of `space` (we left it).
 pub(crate) fn forget_read_markers(mut ui: Ui, space: &SpaceId) {
-    let prefix = format!("{}#", space.0);
+    let prefix = format!("{}#", space.to_hex());
     let mut next = ui.settings.peek().clone();
     let before = next.last_read.len();
-    // Exactly `<space>#<64 hex>`, so a space whose name holds a `#` keeps its own.
+    // Exactly `<space hex>#<64 hex>`.
     next.last_read
         .retain(|key, _| !(key.starts_with(&prefix) && key.len() == prefix.len() + 64));
     if next.last_read.len() != before {
@@ -382,10 +394,10 @@ pub(crate) fn reorder_spaces(mut ui: Ui, src: &SpaceId, target: &SpaceId) {
     persist_space_order(ui);
 }
 
-/// Persist the current rail order (space names, in order) to settings.json so it
+/// Persist the current rail order (space ids as hex, in order) to settings.json so it
 /// is restored on the next launch. A no-op if the order is unchanged.
 pub(crate) fn persist_space_order(mut ui: Ui) {
-    let order: Vec<String> = ui.spaces.peek().iter().map(|c| c.0.clone()).collect();
+    let order: Vec<String> = ui.spaces.peek().iter().map(SpaceId::to_hex).collect();
     let mut next = ui.settings.peek().clone();
     if next.space_order == order {
         return;
@@ -406,7 +418,7 @@ pub(crate) fn apply_space_order(mut spaces: Vec<SpaceId>, order: &[String]) -> V
     spaces.sort_by_key(|c| {
         order
             .iter()
-            .position(|name| name == &c.0)
+            .position(|hex| hex == &c.to_hex())
             .unwrap_or(usize::MAX)
     });
     spaces
@@ -1025,7 +1037,7 @@ mod tests {
         let ids: Vec<u8> = got.iter().map(|e| e.message_id.0[0]).collect();
         assert_eq!(ids, vec![5, 2, 1]);
         // Space comes from the map key, the snippet from the closure.
-        assert_eq!(got[0].space.0, "random");
+        assert_eq!(got[0].space, SpaceId::from_label("random"));
         assert_eq!(got[0].snippet, "snip");
         // Unread flags vs each space's marker.
         assert!(got[0].unread); // random logical 9 > 0
