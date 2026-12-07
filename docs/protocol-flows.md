@@ -344,7 +344,7 @@ Any other leading byte is a typed decode error; no older form is read.
 `content_kind` (`codec::content_kinds`): 0 `Post`, 1 `Edit`, 2 `Delete`, 3 `Reaction`,
 4 `Emoji`, 5 `Call`, 6 `Leave` (empty body). An unknown envelope `kind` is skipped with a
 warning; an unknown `content_kind`, or a body that does not decode canonically, becomes a
-stored `Content::Unknown` placeholder. `PROTOCOL_VERSION` is 14.
+stored `Content::Unknown` placeholder. `PROTOCOL_VERSION` is 15.
 
 ### Signal lane (`TAG_SIGNAL` = 0x02)
 
