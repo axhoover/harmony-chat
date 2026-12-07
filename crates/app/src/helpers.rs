@@ -517,7 +517,9 @@ pub(crate) async fn refresh_presence(mut ui: Ui, handle: &RunnerHandle, space: &
 /// it into the map (best effort). The view includes any locally-held avatar bytes.
 pub(crate) async fn refresh_profile_view(mut ui: Ui, handle: &RunnerHandle, identity: &IdentityId) {
     if let Ok(Some(view)) = handle.profile_view(identity.clone()).await {
-        ui.profiles.write().insert(identity.clone(), view);
+        ui.profiles
+            .write()
+            .insert(identity.clone(), crate::verify::displayable(view));
     }
 }
 
@@ -774,7 +776,9 @@ pub(crate) fn open_profile_card(mut ui: Ui, identity: IdentityId) {
         match session.handle.open_peer_profile(identity.clone()).await {
             Ok(opened) => {
                 if let Some(view) = opened.view {
-                    ui.profiles.write().insert(identity.clone(), view);
+                    ui.profiles
+                        .write()
+                        .insert(identity.clone(), crate::verify::displayable(view));
                 }
                 // Reflect whether a refresh is actually in flight (spinner) — but
                 // only if the card is still on this identity.

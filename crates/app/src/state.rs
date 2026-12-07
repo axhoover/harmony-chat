@@ -177,6 +177,9 @@ pub(crate) enum NoticeKind {
     WentOffline,
     /// The member's account root key was rotated (a recovery, or a planned rotation).
     KeyChanged,
+    /// The account root of a member we had VERIFIED was rotated, so the mark was
+    /// dropped (R11): a thief holding their recovery phrase could have done it.
+    VerifiedKeyChanged,
     /// The member signed out (revoked) this many of their devices.
     DevicesRemoved(usize),
     /// Two incompatible histories of the member's account were seen: someone else
@@ -192,6 +195,9 @@ impl NoticeKind {
             NoticeKind::KeyChanged => {
                 format!("{name}'s account key changed. Their earlier messages are still theirs.")
             }
+            NoticeKind::VerifiedKeyChanged => format!(
+                "{name}'s account key changed, so they are no longer marked verified. Ask them whether they made this change, then verify them again."
+            ),
             NoticeKind::DevicesRemoved(1) => format!("{name} signed out one of their devices"),
             NoticeKind::DevicesRemoved(n) => format!("{name} signed out {n} of their devices"),
             NoticeKind::AccountForked => format!(
@@ -202,7 +208,10 @@ impl NoticeKind {
 
     /// Whether the line should stand out (a possible compromise).
     pub(crate) fn is_warning(self) -> bool {
-        self == NoticeKind::AccountForked
+        matches!(
+            self,
+            NoticeKind::AccountForked | NoticeKind::VerifiedKeyChanged
+        )
     }
 }
 

@@ -597,12 +597,18 @@ that still binds new work:
   a code secret + a 6-digit confirmation number; it carries the cert, the record, the ROOT (decision D1),
   the channel list and the HISTORY (D2). `PROTOCOL_VERSION` 8→9. Never trust an identity that did not
   come from a verified credential, and never let a device's leaf in without a live cert.
-  **Verify a person (R11):** `harmony_account::safety_code(a, b)` = 12 groups of 5 digits from a
-  BLAKE3 derive-key XOF (`"harmony verify-a-person v1"`) over the two SORTED `IdentityId`s
-  (symmetric; fixed test vector). Comparing it out of band proves both sides see the same pair of
-  accounts, since every leaf is bound to its `IdentityId` by the verified credential. The app keeps
-  the "verified" mark locally (`Settings.verified`) and drops it on `AccountForked`. Changing the
-  derivation makes two builds disagree: bump the context string.
+  **Verify a person (R11):** `harmony_account::safety_code(a, b)` = 12 groups of 5 digits over the
+  two SORTED `IdentityId`s (symmetric; fixed test vector cross-checked in Python), derived SLOWLY:
+  BLAKE3 derive-key (`"harmony-chat 2026-12-07 verify-a-person safety code v2"`), then
+  `SAFETY_CODE_ROUNDS` (2^16) chained keyed-BLAKE3 rounds, then a keyed XOF, so grinding an
+  inception to match the leading groups costs 2^16 more per try. Comparing it out of band proves
+  both sides see the same pair of accounts, since every leaf is bound to its `IdentityId` by the
+  verified credential. The app keeps the "verified" mark locally (`Settings.verified`), memoizes
+  the code per pair, and drops the mark on `AccountForked` AND on a root rotation (a thief with
+  the phrase rotates silently; the feed asks to verify again). The badge is an SVG icon
+  (`verify::VerifiedBadge`) and peers' display names have check-like characters stripped at
+  ingest (`verify::displayable`), so no name can imitate it. Changing the derivation makes two
+  builds disagree: bump the context string.
 
 ## The two planes & design records
 Voice/video calls ride a media plane that is SEPARATE from and PARALLEL to the message

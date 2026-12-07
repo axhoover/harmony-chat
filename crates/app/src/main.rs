@@ -858,7 +858,7 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
     if let Ok(views) = session.handle.profile_views().await {
         let mut map = ui.profiles.write();
         for view in views {
-            map.insert(view.identity.clone(), view);
+            map.insert(view.identity.clone(), verify::displayable(view));
         }
     }
 
@@ -1500,7 +1500,16 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                     // R7: say so in the feed of every space they share with us. A
                     // newly certified device is routine and gets no line.
                     if rotated {
-                        push_member_notice(ui, &identity, NoticeKind::KeyChanged);
+                        // R11: a rotation is how a thief with someone's recovery
+                        // phrase takes the account over (a fork only shows if the
+                        // owner rotates too), so a verified mark does not survive
+                        // it: ask the person again, like a changed safety number.
+                        if verify::is_verified_now(ui, &identity) {
+                            verify::set_verified(ui, &identity, false);
+                            push_member_notice(ui, &identity, NoticeKind::VerifiedKeyChanged);
+                        } else {
+                            push_member_notice(ui, &identity, NoticeKind::KeyChanged);
+                        }
                     }
                     if !revoked.is_empty() {
                         push_member_notice(
@@ -4208,11 +4217,9 @@ fn Members() -> Element {
                                             span { class: "member-you", "you" }
                                         }
                                         if !is_me && verified_set.contains(&profile::identity_hex(identity)) {
-                                            span {
+                                            verify::VerifiedBadge {
                                                 class: "member-verified",
-                                                title: "Verified: you compared safety codes",
-                                                aria_label: "verified",
-                                                "✓"
+                                                label: "Verified: you compared safety codes".to_string(),
                                             }
                                         }
                                     }

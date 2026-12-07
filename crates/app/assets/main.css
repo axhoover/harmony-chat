@@ -3868,17 +3868,15 @@ button.mention-row { display: block; width: 100%; text-align: left; }
 .verify-text { flex: 1; color: var(--text-muted); margin: 0; }
 .verify-text strong { color: var(--text); }
 .verify.verified .verify-text strong { color: var(--verified-text); }
-.verify-badge {
-  width: 22px;
-  height: 22px;
-  border-radius: 50%;
-  background: #1b6e3f;
-  color: #fff;
+/* The verified badge is an SVG shield (verify::VerifiedBadge), never a text
+   glyph: display names have check-like characters stripped, so only this icon
+   can mean "verified". */
+.verified-badge {
   display: inline-flex;
-  align-items: center;
-  justify-content: center;
   flex: none;
+  color: var(--verified-text);
 }
+.verify-badge { width: 22px; height: 22px; }
 .verify-action { flex: none; }
 .verify-code {
   font-size: 17px;
@@ -3892,10 +3890,10 @@ button.mention-row { display: block; width: 100%; text-align: left; }
 }
 .verify-hint { margin: 0; font-size: 12px; color: var(--text-muted); }
 .member-verified {
+  width: 14px;
+  height: 14px;
   margin-left: 4px;
-  font-size: 11px;
-  color: var(--verified-text);
-  font-weight: 700;
+  vertical-align: -2px;
 }
 
 /* ---- Message search (redesign R14) ---- */
