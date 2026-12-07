@@ -29,7 +29,7 @@ struct Node {
 fn node(name: &str) -> Node {
     let dir = tempfile::tempdir().expect("tempdir");
     let keystore =
-        Keystore::create(&dir.path().join("keystore.json"), name, "correct horse").expect("ks");
+        Keystore::create(dir.path().join("keystore.json"), name, "correct horse").expect("ks");
     let id = keystore.identity();
     let config = EngineConfig {
         settle_window_ms: 1_000,
