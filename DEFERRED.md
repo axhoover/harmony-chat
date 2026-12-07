@@ -1106,9 +1106,14 @@ ephemeral skippable `KIND_TYPING` beat. See CLAUDE.md for the invariants. Limits
        `transport::lookup_domain`). Not built: a contacts' showcase (spaces your contacts
        choose to list, a new signed record), nearby spaces over mDNS, and subscribed curated
        feeds with block lists. A shared link stays listed after its invite expires; the
-       preview then simply gets no answer. Domain checks use plain DNS (no DNSSEC), so they
-       are as strong as the resolver path, and they were not tested against live DNS (the
-       build sandbox has none).
+       preview then simply gets no answer. Domain checks use plain DNS over UDP (no DNSSEC,
+       no DoH), so an on-path attacker can fake the mark AND swap the invite behind "join by
+       typing a domain"; the app only warns when a domain's invite leads to a space the same
+       records do not list. DNSSEC validation or DoH is the real fix. Answers are cached for
+       5 minutes per view. "No TXT data" is recognised by the resolver's error text (harmless
+       if it changes: the lookup then shows no mark). Not tested against live DNS (the build
+       sandbox has none). Space names refuse check-mark glyphs so a name cannot imitate the
+       badge.
      - **Space icon.** `SpaceMeta.icon` exists but has no picker; the rail shows the name.
      - **Declines do not refuse.** A logged `Decline` hides the request; the joiner keeps
        asking (and a later ask logs a fresh request) until its invite expires or is revoked.

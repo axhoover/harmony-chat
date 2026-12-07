@@ -195,6 +195,14 @@ mod tests {
     }
 
     #[test]
+    fn a_space_name_cannot_imitate_the_verified_mark() {
+        for name in ["Rust ✓ rust-lang.org", "Rust ✔", "☑ club", "✅ official"] {
+            assert!(crate::SpaceId::validate_name(name).is_err(), "{name}");
+        }
+        assert!(crate::SpaceId::validate_name("Rust club").is_ok());
+    }
+
+    #[test]
     fn a_space_may_claim_only_a_normalized_domain() {
         let mut meta = crate::SpaceMeta {
             name: "club".into(),

@@ -116,8 +116,12 @@ pub(crate) fn open_invite(mut ui: Ui, link: &str) {
     ui.modal.set(Modal::AddSpace);
 }
 
-/// Start looking up `domain`'s `_harmony` records unless they are known or
-/// being looked up. The answer lands in `ui.domains`.
+/// How long a domain's answer is trusted before the next view looks it up again
+/// (so a domain that stops listing a space loses its mark).
+pub(crate) const DOMAIN_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
+/// Start looking up `domain`'s `_harmony` records unless they were looked up
+/// within [`DOMAIN_CACHE_TTL`]. The answer lands in `ui.domains`.
 pub(crate) fn check_domain(ui: Ui, domain: &str) {
     let Some(domain) = normalize_domain(domain) else {
         return;
@@ -126,10 +130,21 @@ pub(crate) fn check_domain(ui: Ui, domain: &str) {
         return;
     };
     let mut domains = ui.domains;
-    if domains.peek().contains_key(&domain) {
+    let mut checked = ui.domain_checked;
+    if checked
+        .peek()
+        .get(&domain)
+        .is_some_and(|at| at.elapsed() < DOMAIN_CACHE_TTL)
+    {
         return;
     }
-    domains.write().insert(domain.clone(), None);
+    checked
+        .write()
+        .insert(domain.clone(), std::time::Instant::now());
+    // An older answer stays shown until the new one lands.
+    if !domains.peek().contains_key(&domain) {
+        domains.write().insert(domain.clone(), None);
+    }
     spawn(async move {
         let result = session
             .handle
@@ -167,7 +182,9 @@ pub(crate) fn DomainBadge(space: SpaceId, domain: String) -> Element {
             span {
                 class: "domain-badge",
                 title: "{domain} lists this space in its DNS records",
-                "✓ {domain}"
+                span { class: "domain-badge-mark", "aria-hidden": "true", "✓" }
+                span { class: "domain-badge-domain", "{domain}" }
+                span { class: "domain-badge-note", "verified by DNS" }
             }
         },
         _ => rsx! {},
@@ -198,20 +215,31 @@ pub(crate) fn DomainInvites(domain: String, on_pick: EventHandler<String>) -> El
             }
         },
         Some(Some(Ok(records))) => rsx! {
-            for link in records.invites {
+            for link in records.invites.clone() {
                 {
-                    let hint = invite::decode(&link)
-                        .ok()
+                    let decoded = invite::decode(&link).ok();
+                    let valid = decoded.is_some();
+                    // A domain should list the space its invite leads to; if it
+                    // does not, the record may have been tampered with on the way
+                    // (plain DNS) or is stale.
+                    let listed = decoded
+                        .as_ref()
+                        .is_some_and(|inv| records.vouches_for(&inv.space));
+                    let hint = decoded
                         .map(|inv| inv.name)
                         .filter(|n| !n.is_empty())
                         .unwrap_or_else(|| "A space".to_string());
-                    let valid = invite::decode(&link).is_ok();
                     rsx! {
                         div { key: "{link}", class: "invite-embed",
                             div { class: "invite-embed-text",
                                 span { class: "invite-embed-kicker", "Published by {normalized}" }
                                 span { class: "invite-embed-name",
                                     if valid { "{hint}" } else { "An invite this version cannot read" }
+                                }
+                                if valid && !listed {
+                                    span { class: "invite-embed-warning",
+                                        "{normalized} does not list this space's id (no “space=” record), so this link cannot be checked against the domain."
+                                    }
                                 }
                             }
                             if valid {

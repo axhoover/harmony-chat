@@ -308,6 +308,8 @@ pub(crate) struct Ui {
     /// What each looked-up domain's `_harmony` TXT records say, by normalized
     /// domain: `None` while the lookup runs, `Some(Err)` when it failed
     /// (`discover::check_domain`). Kept for the session.
+    /// When each domain was last looked up (`discover::DOMAIN_CACHE_TTL`).
+    pub(crate) domain_checked: Signal<HashMap<String, std::time::Instant>>,
     pub(crate) domains:
         Signal<HashMap<String, Option<Result<harmony_core_types::DomainRecords, String>>>>,
     /// The open emoji REACT picker popover (M3 reactions), if any.

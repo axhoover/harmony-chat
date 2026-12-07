@@ -108,7 +108,7 @@ pub fn decode(s: &str) -> Result<Invite, InviteError> {
     invite.name = invite
         .name
         .chars()
-        .filter(|c| !c.is_control())
+        .filter(|c| !c.is_control() && !harmony_core_types::is_verification_mark(*c))
         .take(harmony_core_types::MAX_SPACE_NAME_CHARS)
         .collect();
     if invite.contacts.is_empty() {
