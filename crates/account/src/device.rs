@@ -1,7 +1,7 @@
 //! Device certificates, revocations, and the self-contained MLS credential.
 
-use ed25519_dalek::SigningKey;
-use harmony_core_types::{DeviceId, IdentityId};
+use harmony_core_types::{DeviceId, IdentityId, SignatureKey};
+use harmony_sig::SigningKey;
 use serde::{Deserialize, Serialize};
 
 use crate::keys::{device_id, sign, DOMAIN_CERT, DOMAIN_REVOKE};
@@ -13,9 +13,9 @@ pub struct CertBody {
     pub identity: IdentityId,
     /// The root sequence `k` whose key signed this certificate.
     pub root_seq: u32,
-    /// The device's Ed25519 public key: its MLS leaf signature key, and the key
-    /// that signs its profile records, attestations and signals.
-    pub device_key: [u8; 32],
+    /// The device's hybrid Ed25519 + ML-DSA-44 public key: its MLS leaf signature
+    /// key, and the key that signs its profile records, attestations and signals.
+    pub device_key: SignatureKey,
     /// Issue time, display only.
     pub created_ms: u64,
     /// Cosmetic name ("MacBook"), capped at [`MAX_LABEL_BYTES`], no control chars.
@@ -34,7 +34,10 @@ pub struct DeviceCert {
 pub struct RevocationBody {
     pub identity: IdentityId,
     pub root_seq: u32,
-    pub device_key: [u8; 32],
+    /// The revoked device, by id (`device_id(key)`): naming it by id rather than
+    /// by its 1.3 KB key keeps the record small; a revocation is root-signed,
+    /// so only the account's owner can name a device here.
+    pub device: DeviceId,
     pub revoked_ms: u64,
 }
 
@@ -51,7 +54,7 @@ pub struct DeviceRevocation {
 pub struct VerifiedDevice {
     pub identity: IdentityId,
     pub device_id: DeviceId,
-    pub device_key: [u8; 32],
+    pub device_key: SignatureKey,
     pub root_seq: u32,
     pub label: String,
 }
@@ -69,7 +72,7 @@ impl DeviceCert {
     pub fn issue(
         log: &AccountLog,
         root: &SigningKey,
-        device_key: [u8; 32],
+        device_key: SignatureKey,
         created_ms: u64,
         label: impl Into<String>,
     ) -> Result<DeviceCert, AccountError> {
@@ -105,7 +108,7 @@ impl DeviceCert {
         Ok(VerifiedDevice {
             identity: b.identity.clone(),
             device_id: device_id(&b.device_key),
-            device_key: b.device_key,
+            device_key: b.device_key.clone(),
             root_seq: b.root_seq,
             label: b.label.clone(),
         })
@@ -113,11 +116,11 @@ impl DeviceCert {
 }
 
 impl DeviceRevocation {
-    /// Revoke `device_key` under the log's CURRENT root.
+    /// Revoke `device` under the log's CURRENT root.
     pub fn issue(
         log: &AccountLog,
         root: &SigningKey,
-        device_key: [u8; 32],
+        device: DeviceId,
         revoked_ms: u64,
     ) -> Result<DeviceRevocation, AccountError> {
         if !log.current_root().is_key_of(root) {
@@ -126,7 +129,7 @@ impl DeviceRevocation {
         let body = RevocationBody {
             identity: log.identity(),
             root_seq: log.seq(),
-            device_key,
+            device,
             revoked_ms,
         };
         let sig = sign(root, DOMAIN_REVOKE, &body)?;
@@ -167,7 +170,7 @@ impl DeviceCredential {
     pub fn verify(&self, presented_key: &[u8]) -> Result<VerifiedDevice, AccountError> {
         self.log.verify()?;
         let device = self.cert.verify(&self.log)?;
-        if device.device_key.as_slice() != presented_key {
+        if device.device_key.as_bytes() != presented_key {
             return Err(AccountError::DeviceKeyMismatch);
         }
         Ok(device)

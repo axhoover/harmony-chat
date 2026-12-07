@@ -93,13 +93,13 @@ pub(crate) fn blob_ref_key(space: &str, hash: &[u8; 32]) -> Vec<u8> {
 
 /// The channel whose feed shows `content` as a line of its own, or `None` for an
 /// op that folds onto something else. A post shows in its channel; a call line
-/// and an unsupported placeholder show in `#general`. The channel-lines index
+/// a leave line and an unsupported placeholder show in `#general`. The channel-lines index
 /// (and the windowed reads built on it) uses this, so a window of a channel is
 /// exactly what that channel's feed renders.
 pub fn feed_channel(content: &Content) -> Option<ChannelId> {
     match content {
         Content::Post(post) => Some(post.channel),
-        Content::Call(_) | Content::Unknown { .. } => Some(ChannelId::GENERAL),
+        Content::Call(_) | Content::Leave | Content::Unknown { .. } => Some(ChannelId::GENERAL),
         Content::Edit { .. }
         | Content::Delete { .. }
         | Content::Reaction(_)
@@ -118,6 +118,7 @@ pub fn is_space_meta(content: &Content) -> bool {
         | Content::Edit { .. }
         | Content::Delete { .. }
         | Content::Reaction(_)
+        | Content::Leave
         | Content::Unknown { .. } => false,
     }
 }
@@ -209,6 +210,24 @@ pub(crate) fn media_counter_key(space: &str, epoch: u64, kid: u64) -> Vec<u8> {
 }
 
 /// Decode a stored message value. A row that does not decode is a typed error.
+/// The [`MembershipStore`] row key: `[slot tag][space utf8]`, so one slot's rows
+/// are a contiguous range in space-name order.
+pub(crate) fn membership_key(slot: MembershipSlot, space: &str) -> Vec<u8> {
+    let mut key = Vec::with_capacity(1 + space.len());
+    key.push(slot.tag());
+    key.extend_from_slice(space.as_bytes());
+    key
+}
+
+/// Split a [`membership_key`] back into its space name (the slot tag is the
+/// caller's range). A non-UTF-8 name is corruption.
+pub(crate) fn membership_space(key: &[u8]) -> Result<harmony_core_types::SpaceId, StoreError> {
+    let name = key.get(1..).unwrap_or_default();
+    String::from_utf8(name.to_vec())
+        .map(harmony_core_types::SpaceId)
+        .map_err(|_| StoreError::Corrupt("membership row key is not UTF-8".into()))
+}
+
 pub(crate) fn decode_message(bytes: &[u8]) -> Result<Message, StoreError> {
     postcard::from_bytes::<Message>(bytes).map_err(error::serialization)
 }

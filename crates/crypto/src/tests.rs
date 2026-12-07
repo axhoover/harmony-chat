@@ -6,23 +6,31 @@
 
 use super::*;
 use harmony_account::DeviceCredential;
-use harmony_core_types::{IdentityId, SpaceId};
+use harmony_core_types::{IdentityId, SignatureKey, SpaceId};
+use harmony_sig::SigningKey;
 use openmls::prelude::SignatureScheme;
+use rand_core::RngCore;
+
+fn random_seed() -> [u8; 32] {
+    let mut seed = [0u8; 32];
+    rand_core::OsRng.fill_bytes(&mut seed);
+    seed
+}
 
 /// A test peer: one DEVICE of an account. Each peer gets its own random
 /// account (root key) and device signer; `cred` is the device credential the
 /// leaf carries. In production the keys come from `harmony-identity`.
 struct Peer {
     identity: IdentityId,
-    signer: SignatureKeyPair,
+    signer: DeviceSigner,
     cred: DeviceCredential,
-    root: ed25519_dalek::SigningKey,
+    root: SigningKey,
 }
 
 impl Peer {
     /// `_seed` only keeps call sites readable and visually distinct.
     fn new(_seed: u8) -> Self {
-        let root = ed25519_dalek::SigningKey::generate(&mut rand_core::OsRng);
+        let root = SigningKey::from_seed(&random_seed());
         let log = harmony_account::AccountLog::create(&root, [0u8; 32]).expect("account");
         Self::device_of(root, log)
     }
@@ -32,10 +40,9 @@ impl Peer {
         Self::device_of(self.root.clone(), self.cred.log.clone())
     }
 
-    fn device_of(root: ed25519_dalek::SigningKey, log: harmony_account::AccountLog) -> Self {
-        let signer =
-            SignatureKeyPair::new(SignatureScheme::ED25519).expect("generate ed25519 signer");
-        let key: [u8; 32] = signer.public().try_into().expect("32-byte key");
+    fn device_of(root: SigningKey, log: harmony_account::AccountLog) -> Self {
+        let signer = signer_from_device(&random_seed());
+        let key = signer.public().clone();
         let cert = harmony_account::DeviceCert::issue(&log, &root, key, 0, "test").expect("cert");
         let identity = log.identity();
         Self {
@@ -46,8 +53,8 @@ impl Peer {
         }
     }
 
-    fn device_key(&self) -> [u8; 32] {
-        self.cred.cert.body.device_key
+    fn device_key(&self) -> SignatureKey {
+        self.cred.cert.body.device_key.clone()
     }
 }
 
@@ -312,7 +319,7 @@ fn verify_leaf_binding_requires_a_credential_certifying_the_key() {
     let credential: Credential = BasicCredential::new(p.cred.to_bytes().unwrap()).into();
 
     // The honest case: the credential certifies the leaf's key.
-    let device = crate::wire::verify_leaf_binding(&credential, &p.device_key()).unwrap();
+    let device = crate::wire::verify_leaf_binding(&credential, p.device_key().as_bytes()).unwrap();
     assert_eq!(device.identity, p.identity);
 
     // A different signature key -> rejected as an identity mismatch.
@@ -321,20 +328,21 @@ fn verify_leaf_binding_requires_a_credential_certifying_the_key() {
         Err(CryptoError::LeafIdentityMismatch)
     ));
 
-    // A raw 32-byte key as the credential (the v1 format) is not a device
-    // credential -> typed error, never a panic.
-    let v1: Credential = BasicCredential::new(p.device_key().to_vec()).into();
+    // A raw key as the credential (the v1 format) is not a device credential ->
+    // typed error, never a panic.
+    let v1: Credential = BasicCredential::new(p.device_key().as_bytes().to_vec()).into();
     assert!(matches!(
-        crate::wire::verify_leaf_binding(&v1, &p.device_key()),
+        crate::wire::verify_leaf_binding(&v1, p.device_key().as_bytes()),
         Err(CryptoError::InvalidCredential(_))
     ));
 
     // A cert re-pointed at another key breaks the root signature.
     let mut forged = p.cred.clone();
-    forged.cert.body.device_key = [7u8; 32];
+    let other = Peer::new(7).device_key();
+    forged.cert.body.device_key = other.clone();
     let forged: Credential = BasicCredential::new(forged.to_bytes().unwrap()).into();
     assert!(matches!(
-        crate::wire::verify_leaf_binding(&forged, &[7u8; 32]),
+        crate::wire::verify_leaf_binding(&forged, other.as_bytes()),
         Err(CryptoError::InvalidCredential(_))
     ));
 }
@@ -662,21 +670,22 @@ fn a_signer_that_does_not_match_the_credential_cannot_build_a_leaf() {
     ));
 }
 
-/// The space ciphersuite is the post-quantum hybrid (X-Wing KEM) suite, and its
-/// signature scheme matches the Ed25519 identity signer. Pins the PQ choice so a
-/// refactor cannot silently fall back to a classical-only KEM.
+/// The space ciphersuite is the post-quantum hybrid (X-Wing KEM) suite whose
+/// signature code point harmony's provider verifies as hybrid Ed25519 + ML-DSA-44.
+/// Pins the PQ choice so a refactor cannot silently fall back to a classical-only
+/// KEM or signature.
 #[test]
 fn ciphersuite_is_the_post_quantum_hybrid() {
     use openmls::prelude::{Ciphersuite, HpkeKemType};
     assert_eq!(
         CIPHERSUITE,
-        Ciphersuite::MLS_128_MLKEM768X25519_AES256GCM_SHA384_Ed25519
+        Ciphersuite::MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44
     );
     assert_eq!(
         CIPHERSUITE.hpke_kem_algorithm(),
         HpkeKemType::XWingKemDraft6
     );
-    assert_eq!(CIPHERSUITE.signature_algorithm(), SignatureScheme::ED25519);
+    assert_eq!(CIPHERSUITE.signature_algorithm(), SignatureScheme::MLDSA44);
 
     // And the groups really run on it end to end (a KeyPackage carries an X-Wing
     // init key: 1 216-byte encapsulation key, far above a 32-byte X25519 key).
@@ -1041,4 +1050,74 @@ fn unmarked_and_forgotten_saves_are_repeated() {
     let again = group_a.state_delta().expect("delta");
     assert!(again.replace, "after forget_persisted the save is full");
     assert_eq!(again.put, group_a.state_entries().expect("entries"));
+}
+
+// === Hybrid signatures in MLS (DEFERRED.md #107) ===
+
+#[test]
+fn every_leaf_signature_key_is_a_hybrid_key() {
+    let a = Peer::new(1);
+    let b = Peer::new(2);
+    let (group_a, _group_b) = two_member_group(&a, &b);
+    for (_, device) in group_a.devices() {
+        assert_eq!(
+            device.device_key.as_bytes().len(),
+            harmony_core_types::SIGNATURE_KEY_LEN
+        );
+    }
+    // An application message carries a full hybrid signature (2 484 B) inside
+    // its ciphertext, so even a 1-byte message is larger than that.
+    let mut group_a = group_a;
+    let frame = group_a.encrypt_app(&a.signer, b"x").expect("encrypt");
+    assert!(
+        frame.len() > harmony_core_types::SIGNATURE_LEN,
+        "{}",
+        frame.len()
+    );
+}
+
+#[test]
+fn the_provider_accepts_only_full_hybrid_signatures() {
+    use openmls::prelude::OpenMlsCrypto;
+    let crypto = HybridCrypto::default();
+    let key = SigningKey::from_seed(&[3u8; 32]);
+    let sig = key.sign(b"payload").expect("sign");
+    let pk = key.public().as_bytes();
+    crypto
+        .verify_signature(SignatureScheme::MLDSA44, b"payload", pk, &sig)
+        .expect("a hybrid signature verifies under the suite scheme");
+    // Any other scheme is refused outright, whatever the bytes.
+    for other in [SignatureScheme::ED25519, SignatureScheme::MLDSA65] {
+        assert!(crypto
+            .verify_signature(other, b"payload", pk, &sig)
+            .is_err());
+    }
+    // A broken ML-DSA half with a valid Ed25519 half fails (and vice versa):
+    // a forger who can only break one of the two gets nowhere.
+    let ed_len = harmony_core_types::ED25519_SIGNATURE_LEN;
+    let mut ml_broken = sig.clone();
+    ml_broken[ed_len + 10] ^= 1;
+    let mut ed_broken = sig.clone();
+    ed_broken[0] ^= 1;
+    for bad in [&ml_broken, &ed_broken] {
+        assert!(crypto
+            .verify_signature(SignatureScheme::MLDSA44, b"payload", pk, bad)
+            .is_err());
+    }
+    // A stock ML-DSA-44 key pair (what a standard client would present) is not a
+    // harmony key: wrong length, refused.
+    let ml_only = &pk[harmony_core_types::ED25519_PUBLIC_KEY_LEN..];
+    assert!(crypto
+        .verify_signature(
+            SignatureScheme::MLDSA44,
+            b"payload",
+            ml_only,
+            &sig[ed_len..]
+        )
+        .is_err());
+    // The provider never signs or mints keys itself.
+    assert!(crypto.signature_key_gen(SignatureScheme::MLDSA44).is_err());
+    assert!(crypto
+        .sign(SignatureScheme::MLDSA44, b"payload", &[0u8; 32])
+        .is_err());
 }

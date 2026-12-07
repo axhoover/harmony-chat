@@ -20,7 +20,7 @@ thiserror.workspace = true
 # envelope encryption / signing
 argon2 = "0.5.3"                                                      # Argon2id KDF (password factor KEK)
 chacha20poly1305 = "0.10.1"                                           # XChaCha20-Poly1305 AEAD (DEK + key wrap)
-ed25519-dalek = { version = "2.2.0", features = ["rand_core", "zeroize"] }
+harmony-sig.workspace = true                                          # hybrid Ed25519 + ML-DSA-44 device/root keys
 hkdf = "0.12.4"                                                       # HKDF-SHA256 (passkey factor KEK)
 rand_core = { version = "0.6.4", features = ["getrandom"] }          # OsRng (matches dalek/aead's rand_core)
 sha2 = "0.10.9"

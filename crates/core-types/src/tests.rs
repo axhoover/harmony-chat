@@ -16,17 +16,21 @@ fn space_name_validation() {
     assert!(SpaceId::validate_name(&multibyte).is_ok());
 }
 
+fn key(fill: u8) -> SignatureKey {
+    SignatureKey::from_bytes(&[fill; SIGNATURE_KEY_LEN]).expect("exact length")
+}
+
 fn record() -> ProfileRecord {
     ProfileRecord {
         identity: IdentityId([0u8; 32]),
-        device_key: [5u8; 32],
+        device_key: key(5),
         version: 1,
         display_name: "a".to_string(),
         color: "#000000".to_string(),
         status: String::new(),
         updated_ms: 0,
         avatar: None,
-        signature: [0u8; 64],
+        signature: vec![0u8; SIGNATURE_LEN],
     }
 }
 
@@ -42,7 +46,7 @@ fn profile_record_postcard_round_trips() {
         size: 1234,
         mime: AvatarMime::Webp,
     });
-    rec.signature = [3u8; 64];
+    rec.signature = vec![3u8; SIGNATURE_LEN];
     let bytes = postcard::to_allocvec(&rec).expect("serialize");
     let back: ProfileRecord = postcard::from_bytes(&bytes).expect("deserialize");
     assert_eq!(rec, back);
@@ -57,7 +61,7 @@ fn signing_input_is_a_stable_golden() {
     let mut expected = Vec::new();
     expected.extend_from_slice(b"harmony-profile-record:v2");
     expected.extend_from_slice(&[0u8; 32]); // identity
-    expected.extend_from_slice(&[5u8; 32]); // device_key
+    expected.extend_from_slice(&[5u8; SIGNATURE_KEY_LEN]); // device_key
     expected.extend_from_slice(&1u64.to_le_bytes()); // version
     expected.extend_from_slice(&1u64.to_le_bytes()); // display_name len
     expected.push(b'a');
@@ -145,7 +149,7 @@ fn signing_input_changes_with_every_signable_field() {
     }
     // The signature itself is NOT part of the signing input.
     let mut sig = record();
-    sig.signature = [1u8; 64];
+    sig.signature = vec![1u8; SIGNATURE_LEN];
     assert_eq!(sig.signing_bytes(), base);
 }
 
@@ -298,6 +302,7 @@ fn content_validation_table() {
     ok(Content::Post(Post::text("hi")));
     ok(Content::Post(Post::file(file_ref())));
     ok(Content::Call(CallEvent::Join));
+    ok(Content::Leave);
     ok(Content::Unknown {
         kind: 99,
         raw: vec![1],
@@ -529,4 +534,21 @@ fn file_ref_rejects_invalid_fields() {
     f.mime = "video/mp4".to_string();
     assert!(f.is_video());
     assert!(!f.is_image());
+}
+
+#[test]
+fn signature_key_enforces_its_length_on_every_path() {
+    assert!(SignatureKey::from_bytes(&[0u8; SIGNATURE_KEY_LEN - 1]).is_none());
+    assert!(SignatureKey::from_bytes(&[0u8; SIGNATURE_KEY_LEN + 1]).is_none());
+    let k = key(7);
+    assert_eq!(k.as_bytes().len(), SIGNATURE_KEY_LEN);
+    // postcard (wire/disk) round-trips and refuses a wrong length.
+    let bytes = postcard::to_allocvec(&k).expect("serialize");
+    assert_eq!(
+        postcard::from_bytes::<SignatureKey>(&bytes).expect("decode"),
+        k
+    );
+    // A `Vec<u8>` encodes exactly like a byte string in postcard.
+    let short = postcard::to_allocvec(&vec![7u8; 32]).expect("serialize");
+    assert!(postcard::from_bytes::<SignatureKey>(&short).is_err());
 }

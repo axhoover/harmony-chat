@@ -294,6 +294,61 @@ pub trait SpaceTopicStore {
     fn delete_topic_key(&mut self, space: &SpaceId) -> Result<(), StoreError>;
 }
 
+/// Which per-space MEMBERSHIP record a [`MembershipStore`] row holds. Each slot is
+/// one opaque blob per space that its owner (engine or runner) encodes; this crate
+/// never interprets it. The discriminant is the on-disk key prefix: append-only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MembershipSlot {
+    /// The engine's set of DEPARTING devices of a space (DEFERRED.md #35): leaves
+    /// whose account sent a `Leave` and that a commit has not removed yet.
+    Departures = 0,
+    /// The engine's PENDING JOIN of a space (DEFERRED.md #8): the KeyPackage and
+    /// its private keys, kept until a Welcome arrives so the join survives a
+    /// restart (the runner keeps the invite's contacts in [`SpacePeerStore`]).
+    PendingJoin = 1,
+    /// The runner's WELCOME MAILBOX of a space (DEFERRED.md #8): Welcomes this
+    /// member issued and has not yet seen delivered, retried until the joiner is
+    /// reached or the entry expires.
+    WelcomeMailbox = 2,
+}
+
+impl MembershipSlot {
+    /// The on-disk key prefix byte of this slot.
+    pub fn tag(self) -> u8 {
+        self as u8
+    }
+}
+
+/// Durable per-space membership records (see [`MembershipSlot`]): one opaque blob
+/// per `(slot, space)`. A PendingJoin row exists BEFORE the space has any group
+/// state, so this is keyed independently of [`GroupStateStore`].
+pub trait MembershipStore {
+    /// Persist (overwriting) the `slot` blob of `space`. One atomic write.
+    fn save_membership(
+        &mut self,
+        slot: MembershipSlot,
+        space: &SpaceId,
+        blob: &[u8],
+    ) -> Result<(), StoreError>;
+
+    /// Load the `slot` blob of `space`, or `None` if none was saved.
+    fn load_membership(
+        &self,
+        slot: MembershipSlot,
+        space: &SpaceId,
+    ) -> Result<Option<Vec<u8>>, StoreError>;
+
+    /// Delete the `slot` blob of `space`. Idempotent: absent is a no-op.
+    fn delete_membership(
+        &mut self,
+        slot: MembershipSlot,
+        space: &SpaceId,
+    ) -> Result<(), StoreError>;
+
+    /// Every `(space, blob)` saved under `slot`, in space-name order.
+    fn list_membership(&self, slot: MembershipSlot) -> Result<Vec<(SpaceId, Vec<u8>)>, StoreError>;
+}
+
 /// Durable, last-writer-wins cache of peers' display [`ProfileRecord`]s, keyed by
 /// [`IdentityId`].
 ///

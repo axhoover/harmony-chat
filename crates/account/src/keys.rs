@@ -1,47 +1,51 @@
 //! Algorithm-tagged keys, domain-separated hashes, and signing helpers.
 
-use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
-use harmony_core_types::DeviceId;
+use harmony_core_types::{DeviceId, SignatureKey};
+use harmony_sig::SigningKey;
 use serde::{Deserialize, Serialize};
 
 use crate::AccountError;
 
 // BLAKE3 `derive_key` contexts ("[application] [date] [purpose]", per the BLAKE3
 // spec's guidance). Each is used for exactly one derivation.
-pub(crate) const CTX_IDENTITY: &str = "harmony-chat 2026-12-03 identity id v2";
-pub(crate) const CTX_NEXT_KEY: &str = "harmony-chat 2026-12-03 account next-key commitment v1";
-pub(crate) const CTX_EVENT: &str = "harmony-chat 2026-12-03 account event hash v1";
-pub(crate) const CTX_DEVICE_ID: &str = "harmony-chat 2026-12-03 device id v1";
+// Bumped with the move to hybrid signatures (2026-12-06) so no id, commitment or
+// event hash of the Ed25519-only generation can collide with a current one.
+pub(crate) const CTX_IDENTITY: &str = "harmony-chat 2026-12-06 identity id v3";
+pub(crate) const CTX_NEXT_KEY: &str = "harmony-chat 2026-12-06 account next-key commitment v2";
+pub(crate) const CTX_EVENT: &str = "harmony-chat 2026-12-06 account event hash v2";
+pub(crate) const CTX_DEVICE_ID: &str = "harmony-chat 2026-12-06 device id v2";
 
 // Signature domains. Each signed message is `domain ‖ 0x00 ‖ postcard(body)`, so
 // a signature in one context can never verify in another, nor as an MLS
 // `SignContent` (those start with "MLS 1.0 ") or an attestation.
-pub(crate) const DOMAIN_INCEPTION: &[u8] = b"harmony-account-inception-v1";
-pub(crate) const DOMAIN_ROTATION: &[u8] = b"harmony-account-rotation-v1";
-pub(crate) const DOMAIN_CERT: &[u8] = b"harmony-device-cert-v1";
-pub(crate) const DOMAIN_REVOKE: &[u8] = b"harmony-device-revocation-v1";
+pub(crate) const DOMAIN_INCEPTION: &[u8] = b"harmony-account-inception-v2";
+pub(crate) const DOMAIN_ROTATION: &[u8] = b"harmony-account-rotation-v2";
+pub(crate) const DOMAIN_CERT: &[u8] = b"harmony-device-cert-v2";
+pub(crate) const DOMAIN_REVOKE: &[u8] = b"harmony-device-revocation-v2";
 
-/// A root public key, tagged with its algorithm so a future root can be ML-DSA
-/// or hybrid (DEFERRED #107) without changing `IdentityId` or the log format.
-/// Append-only: never reorder variants (the tag is hashed into the identity).
+/// A root public key, tagged with its algorithm so a later root can use another
+/// scheme without changing `IdentityId`'s derivation or the log format. The tag
+/// is hashed into the identity (via the inception) and into every pre-rotation
+/// commitment. Append-only: never reorder variants.
 #[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum RootKey {
-    /// Ed25519 public key (RFC 8032), verified with `verify_strict`.
-    Ed25519([u8; 32]),
+    /// Hybrid Ed25519 + ML-DSA-44 (`harmony-sig`): forging a root statement needs
+    /// BOTH components broken (DEFERRED.md #107).
+    Hybrid(SignatureKey),
 }
 
 impl core::fmt::Debug for RootKey {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            RootKey::Ed25519(pk) => write!(f, "RootKey::Ed25519({})", hex4(pk)),
+            RootKey::Hybrid(pk) => write!(f, "RootKey::Hybrid({})", hex4(pk.as_bytes())),
         }
     }
 }
 
 impl RootKey {
-    /// The root key of an Ed25519 signing key.
-    pub fn from_ed25519(sk: &SigningKey) -> Self {
-        RootKey::Ed25519(sk.verifying_key().to_bytes())
+    /// The root key of a signing key.
+    pub fn of(sk: &SigningKey) -> Self {
+        RootKey::Hybrid(sk.public().clone())
     }
 
     /// The pre-rotation commitment to this key: what an earlier event's `next`
@@ -53,10 +57,10 @@ impl RootKey {
     /// `alg_tag ‖ public key`: a fixed, infallible encoding for hashing.
     fn canonical_bytes(&self) -> Vec<u8> {
         match self {
-            RootKey::Ed25519(pk) => {
-                let mut v = Vec::with_capacity(33);
+            RootKey::Hybrid(pk) => {
+                let mut v = Vec::with_capacity(1 + pk.as_bytes().len());
                 v.push(0u8);
-                v.extend_from_slice(pk);
+                v.extend_from_slice(pk.as_bytes());
                 v
             }
         }
@@ -69,20 +73,21 @@ impl RootKey {
         sig: &[u8],
     ) -> Result<(), AccountError> {
         match self {
-            RootKey::Ed25519(pk) => verify_ed25519(pk, &signed_message(domain, body)?, sig),
+            RootKey::Hybrid(pk) => harmony_sig::verify(pk, &signed_message(domain, body)?, sig)
+                .map_err(|_| AccountError::BadSignature),
         }
     }
 
     pub(crate) fn is_key_of(&self, sk: &SigningKey) -> bool {
         match self {
-            RootKey::Ed25519(pk) => *pk == sk.verifying_key().to_bytes(),
+            RootKey::Hybrid(pk) => pk == sk.public(),
         }
     }
 }
 
 /// The stable short id of a device key.
-pub fn device_id(device_key: &[u8; 32]) -> DeviceId {
-    let full = blake3::derive_key(CTX_DEVICE_ID, device_key);
+pub fn device_id(device_key: &SignatureKey) -> DeviceId {
+    let full = blake3::derive_key(CTX_DEVICE_ID, device_key.as_bytes());
     let mut id = [0u8; 16];
     id.copy_from_slice(&full[..16]);
     DeviceId(id)
@@ -106,14 +111,8 @@ pub(crate) fn sign(
     domain: &[u8],
     body: &impl Serialize,
 ) -> Result<Vec<u8>, AccountError> {
-    Ok(sk.sign(&signed_message(domain, body)?).to_bytes().to_vec())
-}
-
-pub(crate) fn verify_ed25519(pk: &[u8; 32], msg: &[u8], sig: &[u8]) -> Result<(), AccountError> {
-    let vk = VerifyingKey::from_bytes(pk).map_err(|_| AccountError::BadKey)?;
-    let sig = Signature::from_slice(sig).map_err(|_| AccountError::BadSignature)?;
-    vk.verify_strict(msg, &sig)
-        .map_err(|_| AccountError::BadSignature)
+    sk.sign(&signed_message(domain, body)?)
+        .map_err(|_| AccountError::Signing)
 }
 
 /// BLAKE3 `derive_key(ctx, postcard(value))`.

@@ -6,8 +6,8 @@
 //! carried; that key exists only as the recovery phrase, so whoever holds the
 //! CURRENT root (e.g. a thief with a stolen device) cannot rotate the account.
 
-use ed25519_dalek::SigningKey;
 use harmony_core_types::IdentityId;
+use harmony_sig::SigningKey;
 use serde::{Deserialize, Serialize};
 
 use crate::keys::{
@@ -67,7 +67,7 @@ impl AccountLog {
         next_commitment: [u8; 32],
     ) -> Result<AccountLog, AccountError> {
         let inception = Inception {
-            root: RootKey::from_ed25519(root),
+            root: RootKey::of(root),
             next: next_commitment,
         };
         let inception_sig = sign(root, DOMAIN_INCEPTION, &inception)?;
@@ -87,7 +87,7 @@ impl AccountLog {
         revealed: &SigningKey,
         new_next: [u8; 32],
     ) -> Result<AccountLog, AccountError> {
-        let root = RootKey::from_ed25519(revealed);
+        let root = RootKey::of(revealed);
         if root.commitment() != self.next_commitment() {
             return Err(AccountError::NextKeyMismatch);
         }

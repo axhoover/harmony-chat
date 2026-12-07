@@ -3,7 +3,7 @@
 //! A space's log is a set of logged ops ([`Message`]s carrying a [`Content`]).
 //! Only [`Content::Post`] is a line a person reads; every other kind folds onto a
 //! post (edits, deletes, reactions) or onto space state (the channel list, the
-//! custom-emoji set, call presence). This crate holds those folds, so the GUI only renders their
+//! custom-emoji set, call presence, who left). This crate holds those folds, so the GUI only renders their
 //! result and every client folds the same log the same way.
 //!
 //! **Every fold is a function of the op SET, not of arrival order.** Each rule picks
@@ -24,6 +24,7 @@ use harmony_core_types::{Content, Message, MessageId};
 
 mod calls;
 mod channels;
+mod departures;
 mod emoji;
 mod incremental;
 mod reactions;
@@ -32,6 +33,7 @@ mod unread;
 
 pub use calls::{fold_calls, CallFold, CallLine};
 pub use channels::{fold_channels, ChannelList, ChannelView};
+pub use departures::{fold_departures, Departures};
 pub use emoji::{emoji_named_in, filter_custom_emoji, fold_custom_emoji, EmojiSet, SpaceEmoji};
 pub use incremental::{Delta, SpaceModel};
 pub use reactions::{fold_reactions, ReactionGroup, Reactions};

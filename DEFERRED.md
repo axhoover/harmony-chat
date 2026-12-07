@@ -75,8 +75,16 @@ rather than renumbered. Shipped-feature design rationale lives in
    would add new protocol to the unaudited, security-sensitive transport for marginal benefit,
    whereas A3 reuses the proven send_file / FileRef / on-demand-fetch path with ~zero new wire
    surface. *files* were already handled out-of-band via iroh-blobs (feature 4).
-8. **No key-package directory.** Joining requires the inviter to be online at invite time;
-   there's no offline "leave a key package for later" store.
+8. **DONE (offline invites).** An invite lists the inviter plus up to 3 other members; the joiner
+   asks one at a time and keeps trying (durably, across restarts) until one admits it, and the
+   admitter keeps the Welcome in a durable mailbox until it is delivered (7 days). See CLAUDE.md
+   "Offline invites". Residual limits: (a) the join needs the joiner and SOME listed member online at
+   the same time; there is no always-on peer to hold a KeyPackage for later. (b) The link reveals up
+   to 4 members' transport endpoint ids (not identities) to whoever holds it. (c) Contacts are the
+   inviter's recently learned peers, not a liveness-ranked list. (d) If the member that admitted the
+   joiner goes offline for good before delivering the Welcome, the joiner's leaf is seated but unused
+   until someone removes it; nothing detects this yet. (e) The Welcome is still released only after the
+   30 s settle window.
 9. **Runner is network-tested only.** Its correctness rests on loopback integration tests, not a
    deterministic suite (correct for an I/O shell, but thinner coverage than the core).
 10. **Passkey unlock is still a stub (password and OS-keychain "stay signed in" are real).** The
@@ -383,11 +391,15 @@ ephemeral skippable `KIND_TYPING` beat. See CLAUDE.md for the invariants. Limits
       forward progress, or cap the defer duration with a timeout-to-failed.
     Still not covered (no per-message acks — item 4): a foreign concurrent commit can still race a
     third party's best-effort gossip send; manual resend is the recovery path.
-35. **Leaving a channel is LOCAL — it doesn't notify other members (the "ghost leaf").**
-    `leave_channel` purges all local state, but there's no MLS removal, so other members keep
-    encrypting to the departed leaf. A propagated self-removal needs an MLS self-Remove committed by
-    another online member through the resolver — out of scope. A left channel can be re-joined only
-    via a fresh invite.
+35. **DONE (leave notices).** Leaving broadcasts a logged `Content::Leave`; the members show a
+    "left the channel" line, the author's other devices leave too, and the designated member (the
+    same one that removes revoked devices) commits the removal of every leaf of the account. See
+    CLAUDE.md "Leaving notifies". Residual limits: (a) best-effort delivery: if no member receives
+    the `Leave` (nobody online, and the leaver's own relay buffer is purged), the ghost leaf stays
+    until someone removes it by hand; (b) the removal waits for the designated member to be online
+    (the same liveness gap as revocation); (c) a `Leave` sent while our own commit was pending or we
+    were behind is encrypted at our current epoch and may not decrypt for members already past it;
+    (d) there is no "joined the channel" line yet.
 
 ## File / image / video attachments (feature 4)
 
@@ -953,7 +965,7 @@ ephemeral skippable `KIND_TYPING` beat. See CLAUDE.md for the invariants. Limits
      grows only on epochs where we actually sent media, and can be pruned the same way later.
 
 103. **DONE (byte-bounded catch-up).** `Relay::handle_request` was frame-capped (8192) but not
-     byte-bounded, so a window past the carrier's size (≈4 KiB gossip, 1 MiB direct) could never
+     byte-bounded, so a window past the carrier's size (≈4 KiB gossip, 1 MiB direct at the time) could never
      be delivered and a far-behind peer stalled. Now every served batch is sized to its carrier with
      exact postcard accounting (`EngineConfig::catch_up_gossip_budget` = 3 968 B, under the measured
      4 057 B iroh-gossip payload limit; `catch_up_direct_budget` = 512 KiB), the oldest window first,
@@ -1006,27 +1018,33 @@ ephemeral skippable `KIND_TYPING` beat. See CLAUDE.md for the invariants. Limits
 
 ## Post-quantum cryptography (see docs/post-quantum.md)
 
-107. **Post-quantum SIGNATURES (ML-DSA) are deferred; only key exchange is PQ.** Channels use the hybrid
-     X-Wing MLS suite `MLS_128_MLKEM768X25519_AES256GCM_SHA384_Ed25519` and every iroh connection the
-     hybrid X25519MLKEM768 TLS group, so today's traffic resists harvest-now-decrypt-later. Signatures
-     (MLS leaf/message signatures, `IdentityId`, signed profiles, media attestation, iroh `EndpointId`)
-     are still Ed25519: a forgery needs a quantum computer at attack time, so this is a
-     migrate-before-a-CRQC item, not a today-exposure. Moving needs: `IdentityId` becomes a hash of an
-     ML-DSA public key (1 312-2 592 B), `verify_leaf_binding` compares `H(signature_key)`, an ML-DSA
-     MLS suite (OpenMLS has `..._MLDSA44` with the X-Wing KEM), ~2.4 KB more per chat message
-     (ML-DSA-44 signature vs 64 B), and iroh endpoint auth stays Ed25519 until upstream offers more.
-     OpenMLS has no hybrid Ed25519+ML-DSA signature. Also open: the MLS suite code point (`0x004E`) is
-     OpenMLS's provisional value for draft-ietf-mls-pq-ciphersuites TBD2 and will change on IANA
-     assignment (a coordinated wire break).
-108. **Large channels: PQ commits outgrow the gossip cap at ~200 members.** X-Wing keys (1 216 B) and
-     ciphertexts (1 120 B) make an add commit ~5.5 KB at 2 members, ~26 KB at 16 and ~85 KB at 64
-     (Welcomes slightly larger; they ride the 1 MiB direct channel). `GOSSIP_MAX_MESSAGE_BYTES` is 256 KiB,
-     so add commits stay deliverable up to roughly 200 members (measured: the add that would seat the
-     211th member is 262 892 B, `scale_perf`). Past that the engine REFUSES the change
-     (`EngineError::CommitTooLarge`, `EngineConfig::max_commit_frame_bytes` / `max_welcome_bytes`,
-     pinned to the carriers in the runner's tests) and rolls it back, instead of finalizing a commit
-     nobody received (a fork); the runner drops the space's queued join requests and the app shows a
-     notice (`EngineEvent::MembershipChangeTooLarge`). Options to lift the ceiling: commit by reference on the blob rail (broadcast a hash, fetch the bytes),
+107. **RESOLVED (protocol 14): signatures are hybrid Ed25519 + ML-DSA-44; iroh endpoint keys are not.**
+     Every harmony signature (MLS leaves and messages, the signal lane, account logs, device certs,
+     revocations, profiles, media attestation) is `harmony-sig`'s hybrid: Ed25519 ‖ ML-DSA-44 over a
+     labelled message, both must verify (docs/post-quantum.md §3). MLS runs the draft suite
+     `MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44` with harmony's provider giving the
+     ML-DSA-44 code point the hybrid meaning. What remains:
+     - **iroh endpoint authentication is still Ed25519** (TLS raw public keys; iroh offers nothing else).
+       The media attestation binds an endpoint to a device with a hybrid signature, so a forged
+       endpoint key impersonates a network address, not a person. Needs upstream.
+     - **Code points are local / provisional.** `0x0052` is OpenMLS's provisional value for the draft
+       suite, and the hybrid reading of its signature code point is harmony's own; an IANA assignment
+       (or a standard hybrid MLS signature) means a coordinated wire break.
+     - **ML-DSA-44 (category 2), not -65/-87,** to keep the per-message cost at ~2.4 KB. Moving is a
+       local change in `harmony-sig` and the `core-types` size constants.
+     - **Implementation assurance:** RustCrypto's `ml-dsa` 0.1 is pure Rust and not formally verified
+       or audited.
+108. **Large channels: PQ commits and Welcomes outgrow their carriers.** With X-Wing keys and hybrid
+     signature leaves (~13 KB per leaf in the ratchet tree), an add commit is ~33 KB at 2 members,
+     ~54 KB at 16 and ~113 KB at 64; a Welcome ~31 KB / ~215 KB / ~834 KB. `GOSSIP_MAX_MESSAGE_BYTES`
+     is 256 KiB, so add commits stay deliverable up to roughly 170 members, and `MAX_DIRECT_BYTES` is
+     4 MiB, so Welcomes reach about 300. The persisted group state is ~3 MB at 64 members and is
+     rewritten once per dirty batch, which per-key MLS storage (B2) addresses. Past either cap the
+     engine REFUSES the change (`EngineError::CommitTooLarge`, `EngineConfig::max_commit_frame_bytes` /
+     `max_welcome_bytes`, pinned to the carriers in the runner's tests) and rolls it back, instead of
+     finalizing a commit nobody received (a fork); the runner drops the space's queued join requests and
+     the app shows a notice (`EngineEvent::MembershipChangeTooLarge`). Options for larger
+     channels: commit and Welcome by reference on the blob rail (broadcast a hash, fetch the bytes),
      path-less add commits (`add_members_without_update`, smaller but less PCS), or a larger cap.
 
 ## Identity v2 residuals (see docs/identity.md §12)
@@ -1037,10 +1055,12 @@ ephemeral skippable `KIND_TYPING` beat. See CLAUDE.md for the invariants. Limits
      engine checks validity against the cached account record, not the leaf; but the leaf itself
      stays stale until an MLS Update swaps the credential, which is not built. (Every OTHER device is
      retired by a rotation by design and must be linked again.)
-110. **Account records ride inline, capped at `MAX_MESSAGE_CONTENT_BYTES` (3 KiB).** A record with
-     many devices or revocations is not announced (`MAX_ACCOUNT_ANNOUNCE_BYTES`). The gossip cap is
-     now 256 KiB (#108), so the cap could simply be raised, or the record could ride the blob rail
-     like a long message.
+110. **Account records ride inline, bounded by tight log limits.** Hybrid keys made a one-device
+     record ~7.8 KB, so the announce cap is now `harmony_account::MAX_RECORD_BYTES` (224 KiB, under
+     the 256 KiB gossip cap) and the record limits were cut to fit it: `MAX_ROTATIONS` 16 (was 64),
+     `MAX_REVOCATIONS` 32 (was 256), `MAX_CREDENTIAL_BYTES` 80 KiB. An account that rotates more
+     than 16 times or revokes more than 32 devices is refused. Moving records to the blob rail (like
+     a long message) would lift these limits.
 111. **Revoked leaves wait for the designated member.** Frames from a revoked device are dropped at
      once by every peer that holds the record, but its leaves are removed only when the designated
      member (the lowest-leaf valid device of the affected account, else the lowest overall) next
@@ -1055,7 +1075,7 @@ ephemeral skippable `KIND_TYPING` beat. See CLAUDE.md for the invariants. Limits
 
 ## Spaces and channels (see docs/core-architecture.md §8)
 
-113. **Channels are a first cut: no roles, no private channels, one call per space.** A space is
+116. **Channels are a first cut: no roles, no private channels, one call per space.** A space is
      one MLS group and its channels are `Content::Channel` ops (protocol v14). Not built yet:
      - **Roles.** Only a channel's creator may rename or delete it; nobody can moderate a channel
        or another member's posts. The plan is roles in an MLS group-context extension, so the
@@ -1066,7 +1086,7 @@ ephemeral skippable `KIND_TYPING` beat. See CLAUDE.md for the invariants. Limits
        channel would key the call by `(space, channel)` on the media plane.
      - **Ordering and categories.** Channels list `#general` first, then by creation; there is no
        reordering, no categories, and no un-delete.
-     - **Lazy windows: BUILT** (store schema 5). The app loads the space-wide ops plus the newest
+     - **Lazy windows: BUILT** (store schema 7). The app loads the space-wide ops plus the newest
        page of each channel and pages older ones in on "Show older messages". Residuals: the
        mention inbox lists only mentions in loaded pages (the badge still counts every unread
        one, up to `BADGE_SCAN_LINES`); there is no search across unloaded history; and messages

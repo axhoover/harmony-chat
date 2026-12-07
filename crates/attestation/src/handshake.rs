@@ -77,10 +77,10 @@ impl AttestationHandshake {
         peer_challenge: [u8; CHALLENGE_LEN],
         local_endpoint_id: [u8; ENDPOINT_ID_LEN],
         signer: &S,
-    ) -> HandshakeOut {
-        let att = signer.attest(local_endpoint_id, peer_challenge);
+    ) -> Result<HandshakeOut, AttestError> {
+        let att = signer.attest(local_endpoint_id, peer_challenge)?;
         self.sent_attestation = true;
-        HandshakeOut::Attestation(att)
+        Ok(HandshakeOut::Attestation(att))
     }
 
     /// Verify the peer's attestation against its authenticated `peer_endpoint_id`
