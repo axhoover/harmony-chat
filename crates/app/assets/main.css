@@ -1982,6 +1982,28 @@ select:focus {
   color: var(--text, #e8e8ea);
 }
 
+/* "Restart to update": the one action on a verified download. */
+.update-banner-action {
+  flex: 0 0 auto;
+  background: var(--accent, #7c9cff);
+  border: none;
+  color: #fff;
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 600;
+  padding: 4px 10px;
+  border-radius: 6px;
+}
+
+.update-banner-action:hover {
+  filter: brightness(1.1);
+}
+
+.update-banner-action:focus-visible {
+  outline: 2px solid var(--text, #e8e8ea);
+  outline-offset: 2px;
+}
+
 .update-banner-dismiss {
   flex: 0 0 auto;
   background: transparent;

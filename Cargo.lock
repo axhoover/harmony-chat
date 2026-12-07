@@ -3340,6 +3340,7 @@ dependencies = [
  "harmony-screen",
  "harmony-store",
  "harmony-transport",
+ "harmony-updater",
  "image",
  "jiff",
  "keyring",
@@ -3615,6 +3616,19 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "harmony-updater"
+version = "0.1.1"
+dependencies = [
+ "ed25519-dalek 2.2.0",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -11025,6 +11039,12 @@ name = "xtask"
 version = "0.1.1"
 dependencies = [
  "anyhow",
+ "ed25519-dalek 2.2.0",
+ "harmony-updater",
+ "hex",
+ "rand_core 0.6.4",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

@@ -33,6 +33,7 @@ mod render;
 mod revisions;
 mod settings;
 mod typing;
+mod updates;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::AtomicBool;
@@ -185,7 +186,10 @@ fn App() -> Element {
         connections: use_signal(HashMap::new),
         syncing: use_signal(HashSet::new),
         version_ahead: use_signal(HashSet::new),
-        update_available: use_signal(|| None),
+        update: use_signal(updates::UpdateState::default),
+        update_status: use_signal(String::new),
+        update_checking: use_signal(|| false),
+        update_dismissed: use_signal(|| None),
         show_settings: use_signal(|| false),
         modal: use_signal(|| Modal::None),
         profile_card: use_signal(|| None),
@@ -289,18 +293,19 @@ fn App() -> Element {
         }
     });
 
-    // Best-effort "newer release available" check (#94 v0): fire ONCE, after a session
-    // is up (so it never shows on the unlock gate). Hits the public GitHub Releases API;
-    // on a newer tag it populates `update_available`, which drives the dismissible banner
-    // below. Every failure path is silent (debug log) — it never blocks startup, never
-    // surfaces an error. A periodic / manual re-check is deferred (DEFERRED.md #94).
-    let mut update_checked = use_signal(|| false);
+    // Updates (#94): once a session is up (so nothing shows on the unlock gate), check
+    // for a newer release now and then every `RECHECK_INTERVAL`. With "Download updates
+    // automatically" on, a newer release is downloaded and verified in the background and
+    // the banner offers a one-click restart; otherwise the banner links to the release
+    // page. Every failure is quiet (a log line and a status line in Settings).
+    let mut update_loop_started = use_signal(|| false);
     use_effect(move || {
-        if ui.session.read().is_some() && !update_checked() {
-            update_checked.set(true);
+        if ui.session.read().is_some() && !update_loop_started() {
+            update_loop_started.set(true);
             spawn(async move {
-                if let Some(found) = check_for_update().await {
-                    ui.update_available.clone().set(Some(found));
+                loop {
+                    run_update_check(ui).await;
+                    tokio::time::sleep(updates::RECHECK_INTERVAL).await;
                 }
             });
         }
@@ -428,71 +433,67 @@ fn App() -> Element {
 }
 
 // ============================================================================
-// In-app update CHECK (#94 v0): a best-effort GitHub-Releases version check
+// In-app updates (#94): the UI side. The logic is in `updates.rs` + `harmony-updater`.
 // ============================================================================
 
-/// GitHub's unauthenticated "latest release" endpoint for the public repo. v0 only
-/// READS the tag; download / self-replace / signing stay deferred (DEFERRED.md #94).
-const RELEASES_API_URL: &str = "https://api.github.com/repos/axhoover/harmony-chat/releases/latest";
-
-/// The slice of the GitHub release JSON we care about: the tag to compare and the
-/// page to link to. Unknown fields are ignored by serde.
-#[derive(serde::Deserialize)]
-struct GithubRelease {
-    tag_name: String,
-    html_url: String,
+/// Run one update check and publish its result. Skipped while another check or an
+/// install is running. A check that finds NOTHING never takes away a download that is
+/// already verified and waiting (a later check may simply have failed to reach GitHub).
+async fn run_update_check(ui: Ui) {
+    if *ui.update_checking.peek()
+        || matches!(*ui.update.peek(), updates::UpdateState::Installing { .. })
+    {
+        return;
+    }
+    ui.update_checking.clone().set(true);
+    ui.update_status
+        .clone()
+        .set("Checking for updates…".to_string());
+    let auto_download = ui.settings.peek().auto_update;
+    let result = updates::check(auto_download).await;
+    let keep_ready = matches!(*ui.update.peek(), updates::UpdateState::Ready(_))
+        && result.state == updates::UpdateState::None;
+    if !keep_ready && *ui.update.peek() != result.state {
+        ui.update.clone().set(result.state);
+    }
+    ui.update_status.clone().set(result.status);
+    ui.update_checking.clone().set(false);
 }
 
-/// Best-effort check for a newer published build (#94 v0). Hits the public GitHub
-/// Releases API with the UA GitHub requires; on success, returns `Some((tag, html_url))`
-/// ONLY when the latest release tag is numerically newer than this build (per
-/// [`remote_is_newer`]). EVERY failure path — network error, timeout, a 404 (no releases
-/// yet), a rate-limit 403, or unparseable JSON — returns `None`, logged at debug, so the
-/// check is invisible to the user unless there is genuinely a newer version. Infallible
-/// from the caller's view: no `unwrap`/`expect`, no error surfaced.
-async fn check_for_update() -> Option<(String, String)> {
-    let client = match reqwest::Client::builder()
-        // GitHub returns 403 without a User-Agent.
-        .user_agent("harmony-chat")
-        .timeout(std::time::Duration::from_secs(10))
-        .build()
-    {
-        Ok(client) => client,
-        Err(e) => {
-            tracing::debug!("update check: client build failed: {e}");
-            return None;
+/// Install the verified download and restart into it. The order matters: the new version
+/// is put in place FIRST (the app is still fully usable if that fails), THEN the session
+/// is shut down so the new process can open the store, THEN the new version is started
+/// and this process exits.
+async fn install_update(ui: Ui, ready: updates::ReadyUpdate) {
+    let version = ready.version;
+    ui.update.clone().set(updates::UpdateState::Installing {
+        version: version.to_string(),
+    });
+    let fall_back = |message: String| {
+        tracing::warn!("update install failed: {message}");
+        ui.update.clone().set(updates::UpdateState::Available {
+            version: version.to_string(),
+            url: harmony_updater::release_page_url(&version),
+        });
+        ui.update_status.clone().set(message.clone());
+        show_notice(ui, message);
+    };
+    let relaunch = match updates::install(ready).await {
+        Ok(relaunch) => relaunch,
+        Err(message) => {
+            fall_back(format!("The update was not installed: {message}"));
+            return;
         }
     };
-    let response = match client
-        .get(RELEASES_API_URL)
-        .header("Accept", "application/vnd.github+json")
-        .send()
-        .await
-    {
-        Ok(response) => response,
-        Err(e) => {
-            tracing::debug!("update check: request failed: {e}");
-            return None;
-        }
-    };
-    // A 404 (no releases yet), a 403 (rate-limited), anything non-2xx -> no banner.
-    if !response.status().is_success() {
-        tracing::debug!("update check: non-success status {}", response.status());
-        return None;
+    if let Some(session) = ui.session.peek().clone() {
+        session.handle.shutdown().await;
+        // `shutdown` only ASKS the runner to stop; give it a moment to close the store
+        // before another process opens it.
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     }
-    let release = match response.json::<GithubRelease>().await {
-        Ok(release) => release,
-        Err(e) => {
-            tracing::debug!("update check: response did not parse: {e}");
-            return None;
-        }
-    };
-    if remote_is_newer(env!("CARGO_PKG_VERSION"), &release.tag_name) {
-        tracing::info!(tag = %release.tag_name, "a newer Harmony release is available");
-        Some((release.tag_name, release.html_url))
-    } else {
-        tracing::debug!(tag = %release.tag_name, "update check: already up to date");
-        None
+    match updates::launch(relaunch).await {
+        Ok(()) => std::process::exit(0),
+        Err(message) => fall_back(format!("{message} Quit Harmony and open it again.")),
     }
 }
 
@@ -2034,7 +2035,7 @@ fn Shell() -> Element {
         }
         // Non-blocking "a newer build is available" banner (#94 v0). A top overlay so it
         // never overlaps the composer's bottom-anchored peer-version banner (#93).
-        if ui.update_available.read().is_some() {
+        if *ui.update.read() != updates::UpdateState::None {
             UpdateBanner {}
         }
         if show_settings {
@@ -2110,45 +2111,73 @@ fn Toast() -> Element {
     }
 }
 
-/// The non-blocking "a newer build is available" banner (#94 v0). Mirrors the
-/// peer-version banner's muted/info look + dismiss behavior (see `.composer-version`),
-/// but is a top-anchored APP banner (the newer build is global, not space-scoped) so
-/// the two never overlap. Reads `update_available` (`Some((tag, html_url))`); "update"
-/// opens the release page in the system browser via the same [`open::that`] path the
-/// markdown links use, and ✕ hides it for the session.
+/// The non-blocking update banner (#94). Mirrors the peer-version banner's muted look
+/// (see `.composer-version`), but is a top-anchored APP banner (a newer build is global,
+/// not space-scoped) so the two never overlap. Three shapes, from [`updates::UpdateState`]:
+/// a verified download offers "Restart to update"; a release this copy cannot install by
+/// itself links to its page (opened in the system browser via the same [`open::that`]
+/// path markdown links use); an install in progress says so. ✕ hides the banner for that
+/// version until the next launch; Settings → Updates still shows it.
 #[component]
 fn UpdateBanner() -> Element {
     let ui = use_context::<Ui>();
-    let Some((tag, url)) = ui.update_available.read().clone() else {
-        return rsx! {};
+    let state = ui.update.read().clone();
+    let version = match &state {
+        updates::UpdateState::None => return rsx! {},
+        updates::UpdateState::Available { version, .. }
+        | updates::UpdateState::Installing { version } => version.clone(),
+        updates::UpdateState::Ready(ready) => ready.version.to_string(),
     };
+    if ui.update_dismissed.read().as_deref() == Some(version.as_str())
+        && !matches!(state, updates::UpdateState::Installing { .. })
+    {
+        return rsx! {};
+    }
     rsx! {
-        div { class: "update-banner",
+        div { class: "update-banner", role: "status",
             span { class: "update-banner-icon", "⬆" }
-            span { class: "update-banner-text",
-                "Harmony {tag} is available — "
-                span {
-                    class: "update-banner-link",
-                    role: "link",
-                    title: "{url}",
-                    onclick: {
-                        let url = url.clone();
-                        move |_| {
-                            // Open in the system default browser; the webview never
-                            // navigates. A failure is logged, never panicked.
-                            if let Err(e) = open::that(&url) {
-                                tracing::warn!("failed to open release page {url}: {e}");
-                            }
+            match state {
+                updates::UpdateState::Ready(ready) => rsx! {
+                    span { class: "update-banner-text", "Harmony {version} is ready to install." }
+                    button {
+                        class: "update-banner-action",
+                        title: "Install the update and restart Harmony",
+                        onclick: move |_| {
+                            let ready = ready.clone();
+                            spawn(async move { install_update(ui, ready).await });
+                        },
+                        "Restart to update"
+                    }
+                },
+                updates::UpdateState::Available { url, .. } => rsx! {
+                    span { class: "update-banner-text",
+                        "Harmony {version} is available — "
+                        span {
+                            class: "update-banner-link",
+                            role: "link",
+                            title: "{url}",
+                            onclick: move |_| {
+                                // Open in the system default browser; the webview never
+                                // navigates. A failure is logged, never panicked.
+                                if let Err(e) = open::that(&url) {
+                                    tracing::warn!("failed to open release page {url}: {e}");
+                                }
+                            },
+                            "update"
                         }
-                    },
-                    "update"
-                }
+                    }
+                },
+                _ => rsx! {
+                    span { class: "update-banner-text", "Installing Harmony {version}…" }
+                },
             }
-            button {
-                class: "update-banner-dismiss",
-                title: "Dismiss",
-                onclick: move |_| ui.update_available.clone().set(None),
-                "✕"
+            if !matches!(*ui.update.read(), updates::UpdateState::Installing { .. }) {
+                button {
+                    class: "update-banner-dismiss",
+                    title: "Dismiss",
+                    onclick: move |_| ui.update_dismissed.clone().set(Some(version.clone())),
+                    "✕"
+                }
             }
         }
     }

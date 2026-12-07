@@ -1,0 +1,25 @@
+[package]
+name = "harmony-updater"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Signed update manifests, verified downloads and in-place install for the Harmony app."
+
+[dependencies]
+# The release signature is Ed25519 over the manifest. Pinned to the version the rest of
+# the workspace already resolves, so this crate adds NO new crate to the lockfile.
+ed25519-dalek = "=2.2.0"
+# SHA-256 of each release asset (the digest every OS can check with its stock tools).
+sha2 = "=0.10.9"
+hex = "=0.4.3"
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[lints]
+workspace = true

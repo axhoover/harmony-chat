@@ -8,6 +8,18 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+# Release tooling (`release-keygen`, `release-manifest`, ...): the manifest format and its
+# checks are the app's own, so what CI signs is by construction what the app accepts.
+harmony-updater.workspace = true
+serde_json.workspace = true
+# Same pins as the rest of the workspace (no new crate in the lockfile). `rand_core` is
+# only for generating a release key from the OS RNG.
+ed25519-dalek = { version = "=2.2.0", features = ["rand_core"] }
+rand_core = { version = "0.6.4", features = ["getrandom"] }
+hex = "=0.4.3"
+
+[dev-dependencies]
+tempfile = "3.27.0"
 
 [lints]
 workspace = true
