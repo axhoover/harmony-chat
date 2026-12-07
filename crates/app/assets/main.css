@@ -3342,3 +3342,39 @@ select:focus {
 .pin-row-unpin:hover {
   color: var(--danger);
 }
+
+/* Local search (community bundle 3): a compact box in the top bar, results in the
+   pins-panel frame. */
+.topbar-search {
+  width: 200px;
+  max-width: 28vw;
+  padding: 5px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+  font-size: 13px;
+  transition: width 0.15s ease;
+}
+.topbar-search:focus {
+  width: 280px;
+  border-color: var(--accent);
+  outline: none;
+}
+.search-panel {
+  right: 16px;
+  width: 440px;
+}
+.search-row {
+  width: 100%;
+  display: block;
+  background: none;
+  border-left: none;
+  border-right: none;
+  border-top: none;
+  cursor: pointer;
+}
+.search-row:hover,
+.search-row:focus-visible {
+  background: var(--surface-2);
+}

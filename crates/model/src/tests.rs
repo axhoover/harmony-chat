@@ -1022,3 +1022,93 @@ fn thread_replies_do_not_count_as_channel_unread_but_mentions_do() {
     assert_eq!(unread_in_channel(&ops, &ChannelId::GENERAL, 0, &me), 1);
     assert_eq!(mentions_in_channel(&ops, &ChannelId::GENERAL, 0, &me), 1);
 }
+
+// === Search ===
+
+fn found(ops: &[Message], raw: &str) -> Vec<MessageId> {
+    let model = SpaceModel::build(ops);
+    let people = vec![
+        (who(ALICE), "Alice".to_string()),
+        (who(BOB), "Bob".to_string()),
+        (who(CAROL), "Carol".to_string()),
+    ];
+    let query = SearchQuery::resolve(parse_query(raw), &model, &people, who(ALICE));
+    search(ops, &model, &query, 50)
+        .into_iter()
+        .map(|m| m.id.clone())
+        .collect()
+}
+
+#[test]
+fn a_query_parses_words_phrases_and_filters() {
+    let q = parse_query(r#"Lunch "at noon" from:Bob in:#Design has:file is:pinned @me has:wat"#);
+    assert_eq!(q.terms, vec!["lunch", "at noon", "has:wat"]);
+    assert_eq!(q.from, vec!["bob"]);
+    assert_eq!(q.channels, vec!["design"]);
+    assert_eq!(q.has, vec![Has::File]);
+    assert!(q.pinned && q.mentions_me && !q.thread);
+    assert!(parse_query("   ").is_empty());
+    // An unterminated quote runs to the end.
+    assert_eq!(parse_query(r#"a "b c"#).terms, vec!["a", "b c"]);
+}
+
+#[test]
+fn search_finds_current_text_newest_first_and_skips_deleted_posts() {
+    let design = create(10, ALICE, 1, "design");
+    let in_design = op(
+        13,
+        CAROL,
+        6,
+        Content::Post(Post::text("Lunch in design").in_channel(ChannelId(id(10).0))),
+    );
+    let ops = vec![
+        text(1, ALICE, 2, "lunch today?"),
+        text(2, BOB, 3, "LUNCH at noon"),
+        edit(3, BOB, 4, 2, "dinner at noon"),
+        text(4, BOB, 5, "lunch for bob"),
+        delete(5, BOB, 7, 4),
+        file(6, CAROL, 8),
+        reply_in(7, CAROL, 9, 1, "lunch reply"),
+        pin(8, BOB, 10, 1, true),
+        design,
+        in_design,
+        poll(14, ALICE, 11, &["pizza", "lunch box"], false),
+        drop_channel(15, BOB, 12, 10), // not the creator: ignored
+    ];
+    // Edits are searched as they read now; the deleted post is gone; newest first.
+    assert_eq!(found(&ops, "lunch"), vec![id(14), id(7), id(13), id(1)]);
+    assert_eq!(found(&ops, "dinner"), vec![id(2)]);
+    assert_eq!(found(&ops, "\"at noon\" from:bo"), vec![id(2)]);
+    assert_eq!(found(&ops, "lunch from:carol"), vec![id(7), id(13)]);
+    assert_eq!(found(&ops, "lunch in:design"), vec![id(13)]);
+    assert_eq!(found(&ops, "lunch in:nowhere"), Vec::<MessageId>::new());
+    assert_eq!(found(&ops, "from:nobody"), Vec::<MessageId>::new());
+    assert_eq!(found(&ops, "has:image"), vec![id(6)]);
+    assert_eq!(found(&ops, "6.png"), vec![id(6)]);
+    assert_eq!(found(&ops, "is:pinned"), vec![id(1)]);
+    assert_eq!(found(&ops, "is:thread"), vec![id(7)]);
+    assert_eq!(found(&ops, "has:poll pizza"), vec![id(14)]);
+    assert_eq!(found(&ops, ""), Vec::<MessageId>::new());
+    // Arrival order does not matter.
+    let mut reversed = ops.clone();
+    reversed.reverse();
+    assert_eq!(found(&reversed, "lunch"), found(&ops, "lunch"));
+}
+
+#[test]
+fn search_finds_mentions_of_me_and_skips_deleted_channels() {
+    let mut mention = text(1, BOB, 1, "hey @Alice");
+    if let Content::Post(post) = &mut mention.content {
+        post.mentions = vec![who(ALICE)];
+    }
+    let gone = create(2, BOB, 2, "gone");
+    let in_gone = op(
+        3,
+        BOB,
+        3,
+        Content::Post(Post::text("hey there").in_channel(ChannelId(id(2).0))),
+    );
+    let ops = vec![mention, gone, in_gone, drop_channel(4, BOB, 4, 2)];
+    assert_eq!(found(&ops, "@me"), vec![id(1)]);
+    assert_eq!(found(&ops, "hey"), vec![id(1)]);
+}

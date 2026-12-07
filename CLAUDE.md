@@ -484,6 +484,12 @@ that still binds new work:
   all of this and the folds re-check it. Thread replies stay out of the channel feed and its
   unread count (mentions still count). Pins are space STATE (`is_space_state`), so newcomers
   get them, plus the pinned posts themselves, in the state bundle.
+- **Message search is LOCAL and pure (`harmony_model::search`).** The log is already decrypted on
+  this device, so a search never leaves it: `parse_query` (words, `"phrases"`, `from:` / `in:` /
+  `has:file|image|link|poll` / `is:pinned|thread` / `@me`), `SearchQuery::resolve` (names to ids
+  by substring) and `search(ops, model, query, limit)` (newest first by `OrderKey`; current text of
+  edited posts; deleted posts and posts in deleted channels never match). A linear scan of the
+  in-memory history; a persisted index is deferred until histories outgrow it.
 - **What a person sees is a PURE FOLD of the op log, in `harmony-model`.** Edits, deletes,
   reactions, the custom-emoji set, call lines and unread/mention counts are folded by
   `harmony_model::SpaceModel::build(ops)` and its helpers (`fold_revisions`, `fold_custom_emoji`,

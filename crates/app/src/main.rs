@@ -2079,6 +2079,9 @@ fn Shell() -> Element {
         if ui.community.read().pins {
             community::PinsPanel {}
         }
+        if ui.community.read().search_open {
+            community::SearchPanel {}
+        }
         if let Some(space) = ui.community.read().poll.clone() {
             community::PollModal { space }
         }
@@ -2655,7 +2658,10 @@ fn TopBar() -> Element {
                 span { class: "topbar-epoch", "no space selected" }
                 div { class: "topbar-spacer" }
             }
-            // The channel's pinned messages.
+            // Local search over the selected space, then the channel's pins.
+            if selected_for_pins {
+                community::SearchBox {}
+            }
             if selected_for_pins {
                 button {
                     class: "topbar-bell",

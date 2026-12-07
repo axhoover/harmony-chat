@@ -30,6 +30,7 @@ mod emoji;
 mod incremental;
 mod reactions;
 mod revisions;
+mod search;
 mod unread;
 
 pub use calls::{fold_calls, CallFold, CallLine};
@@ -42,6 +43,7 @@ pub use emoji::{emoji_named_in, filter_custom_emoji, fold_custom_emoji, EmojiSet
 pub use incremental::{Delta, SpaceModel};
 pub use reactions::{fold_reactions, ReactionGroup, Reactions};
 pub use revisions::{fold_revisions, last_editable, EditView, Revisions};
+pub use search::{parse_query, search, Has, ParsedQuery, SearchQuery};
 pub use unread::{mentions, mentions_after, mentions_in_channel, unread_after, unread_in_channel};
 
 /// The total order every fold uses: the op's Lamport `logical` clock, then its

@@ -11,6 +11,8 @@
 //! - [`PinsPanel`]: the channel's pinned posts, newest pin first, from the 📌
 //!   top-bar button.
 //! - [`PollModal`]: the "create a poll" dialog behind the composer's 📊 button.
+//! - [`SearchBox`] / [`SearchPanel`]: local message search over the selected space
+//!   (`harmony_model::search`), with `from:` / `in:` / `has:` / `is:` filters.
 
 use std::collections::HashMap;
 
@@ -22,7 +24,7 @@ use harmony_core_types::{
 use harmony_model::SpaceModel;
 use harmony_runner::ProfileView;
 
-use crate::helpers::{channel_in_view_now, show_notice};
+use crate::helpers::{channel_in_view_now, select_channel, show_notice};
 use crate::state::Ui;
 use crate::{fmt_time, jump_to_message, local_display_name, msg_anchor, profile};
 
@@ -35,6 +37,11 @@ pub(crate) struct Panels {
     pub(crate) pins: bool,
     /// The create-a-poll dialog is open for this space.
     pub(crate) poll: Option<SpaceId>,
+    /// The search box's text; the results panel shows while it is non-empty and
+    /// `search_open` is set.
+    pub(crate) search: String,
+    /// The search results panel is open.
+    pub(crate) search_open: bool,
 }
 
 /// What a feed line shows beyond its body. Derived per render from the model.
@@ -680,10 +687,227 @@ mod tests {
     }
 
     #[test]
+    fn a_search_jump_widens_the_feed_to_reach_an_old_post() {
+        use harmony_core_types::SendTime;
+        let post = |n: u8| Message {
+            id: MessageId([n; 32]),
+            space: SpaceId("s".to_string()),
+            author: IdentityId([1; 32]),
+            time: SendTime {
+                logical: u64::from(n),
+                wall_clock_ms: 0,
+            },
+            content: Content::Post(Post::text("x")),
+            lifetime_ms: None,
+        };
+        let list: Vec<Message> = (0..=250).map(|n| post(n as u8)).collect();
+        let general = ChannelId::GENERAL;
+        // 201 lines from #50 to the end, plus 5 of context.
+        assert_eq!(window_to_reach(&list, &general, &MessageId([50; 32])), 206);
+        // A recent post needs no more than the default window.
+        assert_eq!(
+            window_to_reach(&list, &general, &MessageId([249; 32])),
+            crate::FEED_WINDOW_MESSAGES
+        );
+    }
+
+    #[test]
     fn percent_rounds_and_handles_no_votes() {
         assert_eq!(percent(0, 0), 0);
         assert_eq!(percent(1, 3), 33);
         assert_eq!(percent(2, 3), 67);
         assert_eq!(percent(3, 3), 100);
+    }
+}
+
+/// The most results the search panel lists.
+const SEARCH_LIMIT: usize = 50;
+
+/// How many feed lines must show so that `target` is inside the window: the
+/// channel's lines from `target` to the end, plus a little context above. PURE.
+pub(crate) fn window_to_reach(list: &[Message], channel: &ChannelId, target: &MessageId) -> usize {
+    let Some(at) = list.iter().position(|m| &m.id == target) else {
+        return crate::FEED_WINDOW_MESSAGES;
+    };
+    let after = list[at..]
+        .iter()
+        .filter(|m| crate::shows_in_channel(m, channel))
+        .count();
+    after.saturating_add(5).max(crate::FEED_WINDOW_MESSAGES)
+}
+
+/// Open `channel`, widen the feed so `target` is rendered, and scroll to it.
+fn jump_to_result(ui: Ui, space: SpaceId, channel: ChannelId, target: MessageId) {
+    select_channel(ui, space.clone(), channel);
+    let window = {
+        let messages = ui.messages.peek();
+        let list: &[Message] = messages.get(&space).map_or(&[], Vec::as_slice);
+        window_to_reach(list, &channel, &target)
+    };
+    let mut feed_window = ui.feed_window;
+    feed_window.set(window);
+    let anchor = msg_anchor(&target);
+    spawn(async move {
+        // The feed of another channel needs a moment to mount.
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        jump_to_message(anchor);
+    });
+}
+
+/// The top-bar search box. Typing opens the results panel; Esc clears it.
+#[component]
+pub(crate) fn SearchBox() -> Element {
+    let ui = use_context::<Ui>();
+    let text = ui.community.read().search.clone();
+    rsx! {
+        input {
+            class: "topbar-search",
+            r#type: "search",
+            placeholder: "Search",
+            "aria-label": "Search messages in this space",
+            title: "Search this space. Filters: from:name in:channel has:file|image|link|poll is:pinned is:thread @me",
+            value: "{text}",
+            autocomplete: "off",
+            spellcheck: false,
+            oninput: move |e| {
+                let mut panels = ui.community;
+                let mut p = panels.write();
+                p.search = e.value();
+                p.search_open = !p.search.trim().is_empty();
+            },
+            onfocus: move |_| {
+                let mut panels = ui.community;
+                let open = !panels.peek().search.trim().is_empty();
+                panels.write().search_open = open;
+            },
+            onkeydown: move |e| {
+                if e.key() == Key::Escape {
+                    let mut panels = ui.community;
+                    let mut p = panels.write();
+                    p.search.clear();
+                    p.search_open = false;
+                }
+            },
+        }
+    }
+}
+
+/// One search hit, ready to render.
+#[derive(Clone, PartialEq)]
+struct SearchHit {
+    post: PanelPost,
+    channel: ChannelId,
+    channel_name: String,
+    /// The thread root, when the hit is a thread reply (opens the thread).
+    thread: Option<MessageId>,
+}
+
+/// The results of the search box's query over the selected space, newest first.
+#[component]
+pub(crate) fn SearchPanel() -> Element {
+    let ui = use_context::<Ui>();
+    let Some(session) = ui.session.read().clone() else {
+        return rsx! {};
+    };
+    let Some(space) = ui.selected.read().clone() else {
+        return rsx! {};
+    };
+    let raw = ui.community.read().search.clone();
+    let settings = ui.settings.read();
+    let my_name = local_display_name(&settings, &session.username);
+    drop(settings);
+    let profiles = ui.profiles.read();
+    let name_of = |id: &IdentityId| name_for(id, &session.me, &my_name, &profiles);
+    let mut people: Vec<(IdentityId, String)> = profiles
+        .iter()
+        .map(|(id, p)| (id.clone(), p.display_name.clone()))
+        .collect();
+    people.push((session.me.clone(), my_name.clone()));
+    let messages = ui.messages.read();
+    let models = ui.models.read();
+    let empty = SpaceModel::default();
+    let model = models.get(&space).unwrap_or(&empty);
+    let list: &[Message] = messages.get(&space).map_or(&[], Vec::as_slice);
+    let query = harmony_model::SearchQuery::resolve(
+        harmony_model::parse_query(&raw),
+        model,
+        &people,
+        session.me.clone(),
+    );
+    let hits: Vec<SearchHit> = harmony_model::search(list, model, &query, SEARCH_LIMIT)
+        .into_iter()
+        .filter_map(|m| {
+            let post = m.content.post()?;
+            Some(SearchHit {
+                channel: post.channel,
+                channel_name: model
+                    .channels
+                    .get(&post.channel)
+                    .map_or_else(String::new, |c| c.name.clone()),
+                thread: post.thread.clone(),
+                post: panel_post(model, m, &name_of)?,
+            })
+        })
+        .collect();
+    drop((messages, models, profiles));
+    let count = hits.len();
+    let head = match count {
+        0 => "No results".to_string(),
+        1 => "1 result".to_string(),
+        n if n >= SEARCH_LIMIT => format!("Newest {n} results"),
+        n => format!("{n} results"),
+    };
+    rsx! {
+        div {
+            class: "context-menu-scrim",
+            onclick: move |_| {
+                let mut panels = ui.community;
+                panels.write().search_open = false;
+            },
+        }
+        div { class: "pins-panel search-panel", role: "dialog", "aria-label": "Search results",
+            div { class: "mention-inbox-head", "🔍 {head}" }
+            if count == 0 {
+                div { class: "mention-inbox-empty",
+                    "Try fewer words, or a filter: from:name, in:channel, has:file, has:image, has:link, has:poll, is:pinned, is:thread, @me."
+                }
+            }
+            div { class: "mention-inbox-list", "aria-live": "polite",
+                for hit in hits {
+                    {
+                        let space = space.clone();
+                        let id = hit.post.id.clone();
+                        let channel = hit.channel;
+                        let thread = hit.thread.clone();
+                        rsx! {
+                            button {
+                                key: "{hit.post.id.0:?}",
+                                class: "pin-row pin-row-main search-row",
+                                title: if thread.is_some() { "Open thread" } else { "Jump to message" },
+                                onclick: move |_| {
+                                    let mut panels = ui.community;
+                                    panels.write().search_open = false;
+                                    match thread.clone() {
+                                        Some(root) => {
+                                            select_channel(ui, space.clone(), channel);
+                                            panels.write().thread = Some((space.clone(), root));
+                                        }
+                                        None => jump_to_result(ui, space.clone(), channel, id.clone()),
+                                    }
+                                },
+                                div { class: "thread-meta",
+                                    span { class: "thread-author", "{hit.post.author}" }
+                                    span { class: "thread-time",
+                                        "# {hit.channel_name} · {hit.post.time}"
+                                        if hit.thread.is_some() { " · in a thread" }
+                                    }
+                                }
+                                div { class: "pin-row-text", "{hit.post.text}" }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
