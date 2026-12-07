@@ -812,6 +812,28 @@ select:focus {
   font-weight: 600;
 }
 
+/* A join still waiting for a member to admit us (DEFERRED.md #8). */
+.rail-joining {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.rail-joining-label {
+  font-size: 0.8571rem;
+  font-style: italic;
+}
+
+.rail-joining-cancel {
+  color: var(--text-muted);
+  padding: 0 4px;
+  border-radius: 4px;
+}
+
+.rail-joining-cancel:hover {
+  color: var(--text);
+  background: var(--surface-2);
+}
+
 .rail-empty {
   color: var(--text-muted);
   font-size: 0.9286rem;
@@ -3399,6 +3421,7 @@ select:focus {
 .update-banner-dismiss,
 .composer-reply-cancel,
 .composer-version-dismiss,
+.rail-joining-cancel,
 .react-picker-remove {
   min-width: 24px;
   min-height: 24px;

@@ -2,6 +2,35 @@
 //! the per-space durable side tables (peers, topic key, media counters).
 
 use super::*;
+use harmony_store::MembershipSlot;
+
+/// The durable form of a [`Joining`] entry (DEFERRED.md #8): the pending member's
+/// key material (PRIVATE keys, stored like group state) and its KeyPackage.
+#[derive(Serialize, Deserialize)]
+struct PendingJoinRecord {
+    state: Vec<u8>,
+    key_package: Vec<u8>,
+}
+
+/// Load every persisted join still waiting for a Welcome.
+pub(super) fn load_pending_joins<S: EngineStore>(
+    store: &S,
+) -> Result<Vec<(SpaceId, Joining)>, EngineError> {
+    let mut out = Vec::new();
+    for (space, blob) in store.list_membership(MembershipSlot::PendingJoin)? {
+        out.push((space.clone(), decode_pending_join(&space, &blob)?));
+    }
+    Ok(out)
+}
+
+fn decode_pending_join(space: &SpaceId, blob: &[u8]) -> Result<Joining, EngineError> {
+    let record: PendingJoinRecord =
+        postcard::from_bytes(blob).map_err(|e| EngineError::Serialization(e.to_string()))?;
+    Ok(Joining {
+        member: PendingMember::load_state(space, &record.state)?,
+        key_package: record.key_package,
+    })
+}
 
 impl<S: EngineStore> Engine<S> {
     /// Found a brand-new space (MLS group) with us as the sole member.
@@ -41,14 +70,38 @@ impl<S: EngineStore> Engine<S> {
 
     /// Publish a KeyPackage so others can add us to `space`, retaining the
     /// private keys locally for a later [`Engine::join_from_welcome`].
+    ///
+    /// The join is durable (DEFERRED.md #8): the key material is saved before the
+    /// KeyPackage leaves, and a join still in progress (also one revived after a
+    /// restart) re-emits the SAME KeyPackage, so a member that already admitted
+    /// us can resend its Welcome and any Welcome we are sent still decrypts.
     pub fn publish_key_package(&mut self, space: &SpaceId) -> Result<EngineStep, EngineError> {
-        if self.spaces.contains_key(space) {
-            return Err(EngineError::AlreadyJoined(space.clone()));
-        }
-        let pending = PendingMember::new(space);
-        let kp = pending.publish_key_package(&self.signer, &self.credential)?;
-        self.spaces
-            .insert(space.clone(), SpaceEntry::Joining(Box::new(pending)));
+        let kp = match self.spaces.get(space) {
+            Some(SpaceEntry::Active(_)) => {
+                return Err(EngineError::AlreadyJoined(space.clone()));
+            }
+            Some(SpaceEntry::Joining(joining)) => joining.key_package.clone(),
+            None => {
+                let member = PendingMember::new(space);
+                let kp = member.publish_key_package(&self.signer, &self.credential)?;
+                let record = PendingJoinRecord {
+                    state: member.save_state()?,
+                    key_package: kp.clone(),
+                };
+                let blob = postcard::to_allocvec(&record)
+                    .map_err(|e| EngineError::Serialization(e.to_string()))?;
+                self.store
+                    .save_membership(MembershipSlot::PendingJoin, space, &blob)?;
+                self.spaces.insert(
+                    space.clone(),
+                    SpaceEntry::Joining(Box::new(Joining {
+                        member,
+                        key_package: kp.clone(),
+                    })),
+                );
+                kp
+            }
+        };
         let mut step = EngineStep::default();
         step.push(KeyExchange::KeyPackage {
             space: space.clone(),
@@ -59,16 +112,18 @@ impl<S: EngineStore> Engine<S> {
 
     /// Join `space` from a Welcome produced by another member's add-commit.
     ///
-    /// Consumes the staged [`PendingMember`]; a failed join therefore discards it
-    /// (the host must re-publish a key package to retry). On success also emits a
-    /// catch-up request so a freshly-joined peer pulls history it predates.
+    /// A Welcome that fails (stale, for another KeyPackage, or forged) leaves the
+    /// join in progress: the key material is reloaded from its durable record, so
+    /// a later, genuine Welcome still works (DEFERRED.md #8). On success the record
+    /// is deleted and a catch-up request is emitted so a freshly-joined peer pulls
+    /// history it predates.
     pub fn join_from_welcome(
         &mut self,
         space: &SpaceId,
         welcome: &[u8],
         now_ms: u64,
     ) -> Result<EngineStep, EngineError> {
-        let pending = match self.spaces.remove(space) {
+        let joining = match self.spaces.remove(space) {
             Some(SpaceEntry::Joining(p)) => p,
             Some(other) => {
                 // Not a join in progress: leave state untouched.
@@ -77,8 +132,25 @@ impl<S: EngineStore> Engine<S> {
             }
             None => return Err(EngineError::NotJoining(space.clone())),
         };
-        let mut group = pending.join_from_welcome(welcome)?;
+        let mut group = match joining.member.join_from_welcome(welcome) {
+            Ok(group) => group,
+            Err(e) => {
+                // The failed attempt consumed the in-memory key material (and may
+                // have touched it): restore the join from its durable record.
+                if let Some(blob) = self
+                    .store
+                    .load_membership(MembershipSlot::PendingJoin, space)?
+                {
+                    let revived = decode_pending_join(space, &blob)?;
+                    self.spaces
+                        .insert(space.clone(), SpaceEntry::Joining(Box::new(revived)));
+                }
+                return Err(e.into());
+            }
+        };
         self.save_new_group(space, &mut group)?;
+        self.store
+            .delete_membership(MembershipSlot::PendingJoin, space)?;
         self.spaces.insert(
             space.clone(),
             SpaceEntry::Active(Box::new(ActiveSpace {
@@ -113,12 +185,11 @@ impl<S: EngineStore> Engine<S> {
     /// per-space record — group-state snapshot, message history, relay mark, and
     /// learned peers. Emits [`EngineEvent::SpaceLeft`].
     ///
-    /// This is a LOCAL leave (CLAUDE.md scope): it does NOT issue an MLS removal, so
-    /// the OTHER members' group state still lists this peer as a member (a "ghost"
-    /// leaf) — they may keep encrypting to a member who is gone. A propagated
-    /// self-removal would need an MLS self-Remove proposal committed by another
-    /// member (online coordination through the conflict resolver) and is out of
-    /// scope; see DEFERRED.md. Because we delete the group-state snapshot,
+    /// The purge itself is LOCAL: the other members learn of the leave only from
+    /// the `Leave` the host broadcasts FIRST with [`Self::announce_leave`], after
+    /// which one designated member commits the removal of our leaves (DEFERRED.md
+    /// #35). It also cancels a join in progress (its persisted KeyPackage) and
+    /// drops any undelivered Welcomes we hold for the space. Because we delete the group-state snapshot,
     /// [`Self::active_spaces`] no longer lists the space, so a restart neither
     /// revives nor re-subscribes it — the durable record that we left.
     ///
@@ -145,6 +216,11 @@ impl<S: EngineStore> Engine<S> {
         self.store.delete_marks(space)?;
         self.store.delete_peers(space)?;
         self.store.delete_topic_key(space)?;
+        self.forget_departures(space)?;
+        self.store
+            .delete_membership(MembershipSlot::PendingJoin, space)?;
+        self.store
+            .delete_membership(MembershipSlot::WelcomeMailbox, space)?;
         let mut step = EngineStep::default();
         step.events.push(EngineEvent::SpaceLeft(space.clone()));
         Ok(step)
@@ -162,6 +238,31 @@ impl<S: EngineStore> Engine<S> {
     /// Load the persisted learned-peers blob for `space`, or `None` if none.
     pub fn space_peers(&self, space: &SpaceId) -> Result<Option<Vec<u8>>, EngineError> {
         Ok(self.store.load_peers(space)?)
+    }
+
+    /// Persist the runner's WELCOME MAILBOX blob for `space` (DEFERRED.md #8):
+    /// Welcomes it issued and has not delivered yet. A durable pass-through like
+    /// [`Self::save_space_peers`]; an EMPTY blob deletes the row.
+    /// [`Self::leave_space`] deletes it too.
+    pub fn save_welcome_mailbox(
+        &mut self,
+        space: &SpaceId,
+        blob: &[u8],
+    ) -> Result<(), EngineError> {
+        if blob.is_empty() {
+            self.store
+                .delete_membership(MembershipSlot::WelcomeMailbox, space)?;
+        } else {
+            self.store
+                .save_membership(MembershipSlot::WelcomeMailbox, space, blob)?;
+        }
+        Ok(())
+    }
+
+    /// Every persisted Welcome-mailbox blob, by space (see
+    /// [`Self::save_welcome_mailbox`]).
+    pub fn welcome_mailboxes(&self) -> Result<Vec<(SpaceId, Vec<u8>)>, EngineError> {
+        Ok(self.store.list_membership(MembershipSlot::WelcomeMailbox)?)
     }
 
     /// Persist `space`'s 32-byte gossip topic key (DEFERRED.md #105). A durable

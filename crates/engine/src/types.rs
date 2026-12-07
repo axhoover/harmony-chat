@@ -206,6 +206,10 @@ pub enum KeyExchange {
         space: SpaceId,
         bytes: Vec<u8>,
         route: Option<PeerHint>,
+        /// The device key of the member this Welcome seats (read from the add's
+        /// KeyPackage), so the host can keep the Welcome in a mailbox and resend
+        /// it when that device asks again (DEFERRED.md #8).
+        invitee: Option<[u8; 32]>,
     },
 }
 
@@ -358,9 +362,14 @@ pub enum EngineEvent {
     /// We founded or joined `space` (it is now active).
     SpaceJoined(SpaceId),
     /// We LEFT `space`: all local state for it (membership, history, relay
-    /// buffers/marks, learned peers) has been purged. A LOCAL action — other
-    /// members are not notified (see `Engine::leave_space`). The UI drops it.
+    /// buffers/marks, learned peers) has been purged. The UI drops it. Other
+    /// members learn of it only from the `Leave` the host sent first with
+    /// `Engine::announce_leave` (DEFERRED.md #35).
     SpaceLeft(SpaceId),
+    /// Another device of OUR account left `space` (its `Leave` arrived here).
+    /// Leaving is per account, so the host should leave `space` on this device
+    /// too, WITHOUT sending another `Leave`.
+    AccountLeftSpace(SpaceId),
     /// A foreign membership/self-update commit was applied; membership changed.
     MembershipChanged { space: SpaceId },
     /// A locally-issued commit was finalized (won its epoch / settled uncontested)
