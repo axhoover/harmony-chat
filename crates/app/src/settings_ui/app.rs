@@ -14,6 +14,7 @@ use crate::settings::{
     LETTER_SPACING_RANGE, LINE_HEIGHT_RANGE, TEXT_SCALE_RANGE, WORD_SPACING_RANGE,
 };
 use crate::state::Ui;
+use crate::updates::UpdateState;
 use crate::{connstr, notify, paths, DEFAULT_CSS_TEXT};
 
 /// Change the settings while a slider moves, WITHOUT writing the file; the slider's
@@ -824,56 +825,75 @@ pub(crate) fn AdvancedSection() -> Element {
 #[component]
 pub(crate) fn UpdatesSection() -> Element {
     let ui = use_context::<Ui>();
-    let mut checking = use_signal(|| false);
-    let mut note = use_signal(String::new);
-    let available = ui.update_available.read().clone();
+    let s = ui.settings.read().clone();
+    let state = ui.update.read().clone();
+    let status = ui.update_status.read().clone();
+    let checking = *ui.update_checking.read();
     let version = env!("CARGO_PKG_VERSION");
     let protocol = harmony_engine::PROTOCOL_VERSION;
+    let status_line = if status.is_empty() {
+        "Harmony checks for a new release when it starts and every 6 hours.".to_string()
+    } else {
+        status
+    };
     rsx! {
         SectionBlock { section: Section::Updates,
             Row { id: "updates-version",
                 span { id: ctl("updates-version"), class: "mono", "Harmony {version} · protocol {protocol}" }
             }
+            Row { id: "updates-auto",
+                input {
+                    id: ctl("updates-auto"),
+                    r#type: "checkbox",
+                    checked: s.auto_update,
+                    onchange: move |e| {
+                        update_settings(ui, |s| s.auto_update = e.checked());
+                    },
+                }
+            }
             Block { id: "updates-check",
-                match available {
-                    Some((tag, url)) => rsx! {
-                        div { class: "settings-row",
-                            span { "Harmony {tag} is available." }
+                div { class: "settings-row",
+                    span { class: "settings-hint", role: "status", "{status_line}" }
+                    match state {
+                        UpdateState::Ready(ready) => rsx! {
                             button {
+                                id: ctl("updates-check"),
+                                class: "btn-accent",
+                                onclick: move |_| {
+                                    let ready = ready.clone();
+                                    // The install restarts the app; nothing may cancel it.
+                                    dioxus::core::spawn_forever(crate::install_update(ui, ready));
+                                },
+                                "Restart to update"
+                            }
+                        },
+                        UpdateState::Installing { .. } => rsx! {
+                            button { id: ctl("updates-check"), class: "btn-ghost", disabled: true, "Installing…" }
+                        },
+                        UpdateState::Available { url, .. } => rsx! {
+                            button {
+                                id: ctl("updates-check"),
                                 class: "btn-accent",
                                 onclick: move |_| {
                                     if let Err(e) = open::that(&url) {
                                         tracing::warn!("could not open the release page: {e}");
                                     }
                                 },
-                                "Get the update"
+                                "Open the release page"
                             }
-                        }
-                    },
-                    None => rsx! {
-                        div { class: "settings-row",
-                            span { class: "settings-hint", role: "status",
-                                if note.read().is_empty() { "Harmony checks for a new release when it starts." } else { "{note}" }
-                            }
+                        },
+                        UpdateState::None => rsx! {
                             button {
                                 id: ctl("updates-check"),
                                 class: "btn-ghost",
-                                disabled: checking(),
+                                disabled: checking,
                                 onclick: move |_| {
-                                    checking.set(true);
-                                    spawn(async move {
-                                        let found = crate::check_for_update().await;
-                                        checking.set(false);
-                                        match found {
-                                            Some(update) => ui.update_available.clone().set(Some(update)),
-                                            None => note.set("You have the latest release (or none could be reached).".to_string()),
-                                        }
-                                    });
+                                    spawn(crate::run_update_check(ui));
                                 },
-                                if checking() { "Checking…" } else { "Check for updates" }
+                                if checking { "Checking…" } else { "Check for updates" }
                             }
-                        }
-                    },
+                        },
+                    }
                 }
             }
         }

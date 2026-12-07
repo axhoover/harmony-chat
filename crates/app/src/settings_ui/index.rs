@@ -401,7 +401,14 @@ pub(crate) const ENTRIES: &[Entry] = &[
     e("advanced-bug", S::Advanced, "Report a bug", "Opens a pre-filled GitHub issue (F2). Nothing is sent until you submit it.", "bug issue feedback github"),
     // --- Updates & about ---
     e("updates-version", S::Updates, "Version", "", "about build protocol release"),
-    e("updates-check", S::Updates, "Updates", "", "update upgrade new version release check"),
+    e(
+        "updates-auto",
+        S::Updates,
+        "Download updates automatically",
+        "Off: Harmony still checks, but only links to the release page.",
+        "auto update download install",
+    ),
+    e("updates-check", S::Updates, "Updates", "", "update upgrade new version release check restart"),
     // --- Space: overview ---
     e("space-about", S::SpaceOverview, "About", "", "name members channels summary"),
     e("space-encryption", S::SpaceOverview, "Encryption", "", "e2ee mls post-quantum security epoch keys"),
