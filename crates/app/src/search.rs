@@ -1,9 +1,10 @@
-//! Message search (redesign R14, first step). The app already holds every space's
-//! history in memory (`Ui.messages`, about 1 KB a message), so this searches it
-//! directly: no store index and no schema change. It matches the CURRENT text of a
+//! Message search (redesign R14, first step). It searches what the app holds in
+//! memory (`Ui.messages`): since lazy history that is the newest
+//! `HISTORY_PAGE_LINES` of each channel plus any older pages opened, not the
+//! whole log. No store index and no schema change. It matches the CURRENT text of a
 //! post (after its author's edits), skips deleted posts and posts in deleted
-//! channels, and is case-insensitive. A durable full-text index for very large
-//! histories stays future work.
+//! channels, and is case-insensitive. Searching the full
+//! history needs a store-side query or full-text index (future work).
 
 use std::collections::HashMap;
 
@@ -240,7 +241,7 @@ pub(crate) fn SearchPanel() -> Element {
                     }
                     if !has_query {
                         div { class: "mention-inbox-empty",
-                            "Searches the messages on this device, including edits. Nothing is sent anywhere."
+                            "Searches the recent messages loaded on this device (the newest few hundred per channel, plus any older ones you have opened), including edits. Nothing is sent anywhere."
                         }
                     }
                     for hit in hits.iter() {

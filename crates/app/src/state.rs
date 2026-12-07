@@ -444,6 +444,14 @@ pub(crate) struct Ui {
     /// read watermark as it stood just BEFORE the channel was last opened, kept while
     /// that channel stays in view. `None` = no divider (nothing was unread).
     pub(crate) new_since: Signal<Option<(SpaceId, ChannelId, u64)>>,
+    /// The `(space, channel)` feeds whose store holds lines OLDER than any we have
+    /// loaded (the app loads one page per channel, then a page per "Show older
+    /// messages" once the loaded ones are all shown). Absent = nothing older.
+    pub(crate) history_more: Signal<HashSet<(SpaceId, ChannelId)>>,
+    /// Per space, the posts quoted by loaded replies that are not loaded as lines
+    /// themselves (above the loaded pages, or in another channel), so a reply's
+    /// quote resolves without loading its target into the feed.
+    pub(crate) reply_targets: Signal<HashMap<SpaceId, HashMap<MessageId, Message>>>,
     /// An account alert to show (signed out / forked), if any.
     pub(crate) account_alert: Signal<Option<AccountAlert>>,
     /// Bumped whenever our account's device set may have changed, so the

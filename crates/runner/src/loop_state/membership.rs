@@ -669,6 +669,30 @@ impl LoopState {
                     }
                     return;
                 }
+                Err(harmony_engine::EngineError::CommitTooLarge {
+                    space: too_large,
+                    what,
+                    len,
+                    max,
+                }) => {
+                    // The space has outgrown what one add can carry: the engine rolled
+                    // the commit back (no fork). Every other queued request would fail
+                    // the same way, so drop them all and tell the person once.
+                    self.membership.welcome_dest.remove(space);
+                    let dropped = self
+                        .membership
+                        .pending_invites
+                        .remove(space)
+                        .map_or(0, |queue| queue.len());
+                    tracing::warn!(space = ?space, what, len, max, dropped, "space too large to add a member; dropping join requests");
+                    self.drain_events(vec![EngineEvent::MembershipChangeTooLarge {
+                        space: too_large,
+                        what,
+                        len,
+                        max,
+                    }]);
+                    return;
+                }
                 Err(e) => {
                     // Unroutable add (bad key package, or we are no longer a member
                     // here): drop it with a typed warning, leaving NO dangling

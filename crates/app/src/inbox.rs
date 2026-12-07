@@ -40,6 +40,28 @@ pub(crate) struct UnreadEntry {
 /// mentions of us is listed (a muted space returns false). `listed` says whether a channel still
 /// exists (a deleted channel's lines are never shown). Channels that mention us come
 /// first, then by newest unread line, then by space and channel for a stable order.
+/// Raise each entry's counts to the channel's badge counts where those are larger
+/// (the badges count lines past the watermark in the store, not just the loaded
+/// page). Entries keep their order (a channel whose only mentions are older than
+/// its loaded page is rare enough not to re-sort for).
+pub(crate) fn with_badge_counts(
+    mut entries: Vec<UnreadEntry>,
+    unread: &HashMap<SpaceId, HashMap<ChannelId, u32>>,
+    mentions: &HashMap<SpaceId, HashMap<ChannelId, u32>>,
+) -> Vec<UnreadEntry> {
+    let badge = |map: &HashMap<SpaceId, HashMap<ChannelId, u32>>, e: &UnreadEntry| {
+        map.get(&e.space)
+            .and_then(|m| m.get(&e.channel))
+            .copied()
+            .unwrap_or(0)
+    };
+    for entry in &mut entries {
+        entry.count = entry.count.max(badge(unread, entry));
+        entry.mentions = entry.mentions.max(badge(mentions, entry));
+    }
+    entries
+}
+
 pub(crate) fn collect_unread(
     messages: &HashMap<SpaceId, Vec<Message>>,
     last_read: &BTreeMap<String, u64>,
@@ -193,6 +215,10 @@ pub(crate) fn Inbox() -> Element {
         },
         |m| crate::content_snippet(&m.content),
     );
+    // Only the newest page of each channel is loaded (lazy history), so a reader
+    // far behind has more unread lines than the loaded ones show: take the count
+    // from the badges, which are seeded from the store past the watermark.
+    let unread = with_badge_counts(unread, &ui.unread.read(), &ui.mentions.read());
     let mentions: Vec<MentionEntry> = collect_mentions(
         &messages,
         &settings.last_read,
@@ -491,5 +517,27 @@ mod tests {
         let preview: Vec<&str> = got[0].preview.iter().map(|(_, s)| s.as_str()).collect();
         assert_eq!(preview, vec!["4", "5", "6"]);
         assert_eq!(got[0].count, 6);
+    }
+
+    #[test]
+    fn badge_counts_raise_loaded_counts() {
+        let space = SpaceId("a".into());
+        let entry = UnreadEntry {
+            space: space.clone(),
+            channel: ChannelId::GENERAL,
+            count: 3,
+            mentions: 0,
+            newest: 9,
+            preview: Vec::new(),
+        };
+        let mut unread = HashMap::new();
+        unread.insert(space.clone(), HashMap::from([(ChannelId::GENERAL, 450)]));
+        let mut mentions = HashMap::new();
+        mentions.insert(space, HashMap::from([(ChannelId::GENERAL, 1)]));
+        let got = with_badge_counts(vec![entry.clone()], &unread, &mentions);
+        assert_eq!((got[0].count, got[0].mentions), (450, 1));
+        // A smaller (stale) badge never lowers what the loaded lines show.
+        let got = with_badge_counts(vec![entry], &HashMap::new(), &HashMap::new());
+        assert_eq!((got[0].count, got[0].mentions), (3, 0));
     }
 }
