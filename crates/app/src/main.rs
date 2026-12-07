@@ -22,6 +22,7 @@
 //! [`RunnerHandle::events`] receiver and folds each event into signals; UI
 //! actions call handle methods via `spawn`. The UI thread never blocks.
 
+mod a11y;
 mod account;
 mod connstr;
 mod custom_emoji;
@@ -42,8 +43,8 @@ use dioxus::desktop::{use_asset_handler, Config, LogicalSize, WindowBuilder};
 use dioxus::prelude::*;
 
 use harmony_core_types::{
-    ChannelChange, ChannelId, Content, EmojiChange, EmojiRef, FileRef, IdentityId, Message,
-    MessageId, Post, PresenceState, Reaction, ReactionOp, SpaceId, MAX_FILE_BYTES,
+    CallEvent, ChannelChange, ChannelId, Content, EmojiChange, EmojiRef, FileRef, IdentityId,
+    Message, MessageId, Post, PresenceState, Reaction, ReactionOp, SpaceId, MAX_FILE_BYTES,
     MAX_POST_TEXT_BYTES, STATUS_CUSTOM_MAX_SCALARS,
 };
 use harmony_engine::{Engine, EngineConfig, EngineEvent};
@@ -218,6 +219,7 @@ fn App() -> Element {
         feed_window: use_signal(|| FEED_WINDOW_MESSAGES),
         account_alert: use_signal(|| None),
         devices_rev: use_signal(|| 0),
+        announcements: use_signal(Vec::new),
     };
     use_context_provider(|| ui);
 
@@ -410,6 +412,9 @@ fn App() -> Element {
     rsx! {
         document::Stylesheet { href: CSS }
         div { class: "app-root", "data-theme": theme_attr,
+            // Screen-reader live regions; mounted first and always, so they exist
+            // before anything is announced into them.
+            a11y::Announcer {}
             if ui.session.read().is_some() {
                 Shell {}
             } else {
@@ -420,6 +425,7 @@ fn App() -> Element {
             button {
                 class: "bug-report-fab",
                 title: "Report a bug (F2)",
+                "aria-label": "Report a bug (F2)",
                 onclick: move |_| open_bug_report(),
                 "🐛"
             }
@@ -955,6 +961,8 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 // The channel whose unread badge this counts toward: a post's own
                 // channel; an unsupported placeholder shows in #general.
                 let channel = post_channel(&message).unwrap_or(ChannelId::GENERAL);
+                // What a screen reader hears for this line, captured before the move.
+                let spoken = content_snippet(&message.content);
                 // Distinguish a FRESH local send from a re-receive (catch-up of our
                 // own old message already in the log) so only fresh sends go grey.
                 let already_present = ui
@@ -967,6 +975,15 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 // (drives the rail's active-call indicator + count).
                 if let Some(kind) = call_kind {
                     fold_call_event(ui, &space, &author, kind);
+                    // Tell a screen reader who came and went, while WE are in that call.
+                    if !is_own && !already_present && ui.calls.peek().contains(&space) {
+                        let name = spoken_name(ui, &author);
+                        let text = match kind {
+                            CallEvent::Join => format!("{name} joined the call"),
+                            CallEvent::Leave => format!("{name} left the call"),
+                        };
+                        a11y::announce(ui, a11y::Announcement::polite(text));
+                    }
                 }
                 // A message from someone ends their "typing…" indicator at once.
                 if !is_own && !already_present {
@@ -997,6 +1014,17 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 if is_chat && !is_own {
                     let viewing = ui.selected.peek().as_ref() == Some(&space)
                         && channel_in_view_now(ui, &space) == channel;
+                    if !already_present {
+                        announce_message(
+                            ui,
+                            &space,
+                            &channel,
+                            &author,
+                            &spoken,
+                            viewing,
+                            mentions_me,
+                        );
+                    }
                     if viewing {
                         mark_read(ui, &space, &channel, logical);
                     } else {
@@ -1048,6 +1076,7 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                     );
                 }
                 ui.send_status.write().insert(message, SendStatus::Failed);
+                a11y::announce(ui, a11y::Announcement::urgent("Message not sent"));
             }
             EngineEvent::Typing {
                 space,
@@ -1205,6 +1234,10 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
             // or we are catching up). Toggle the composer's non-blocking "Syncing…"
             // indicator. Flip-only from the engine, so this writes at most once per flip.
             EngineEvent::SyncStateChanged { space, syncing } => {
+                if ui.selected.peek().as_ref() == Some(&space) {
+                    let text = if syncing { "Syncing" } else { "Up to date" };
+                    a11y::announce(ui, a11y::Announcement::polite(text).grouped("sync changes"));
+                }
                 if syncing {
                     ui.syncing.write().insert(space);
                 } else {
@@ -1324,6 +1357,15 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 identity,
                 sharing,
             } => {
+                if identity != session.me && ui.calls.peek().contains(&space) {
+                    let name = spoken_name(ui, &identity);
+                    let text = if sharing {
+                        format!("{name} started sharing their screen")
+                    } else {
+                        format!("{name} stopped sharing their screen")
+                    };
+                    a11y::announce(ui, a11y::Announcement::polite(text));
+                }
                 if sharing {
                     screen_stopped.remove(&(space, identity));
                 } else {
@@ -2168,17 +2210,18 @@ fn Rail() -> Element {
     let chosen = ui.selected_channel.read();
 
     rsx! {
-        div { class: "rail",
+        nav { class: "rail", "aria-label": "Spaces and channels",
             div { class: "rail-header",
-                span { "Spaces" }
+                h2 { class: "rail-heading", id: "rail-spaces-heading", "Spaces" }
                 button {
                     class: "rail-add",
                     title: "Create or join a space",
+                    "aria-label": "Create or join a space",
                     onclick: move |_| ui.modal.clone().set(Modal::AddSpace),
                     "+"
                 }
             }
-            div { class: "rail-list",
+            div { class: "rail-list", role: "list", "aria-labelledby": "rail-spaces-heading",
                 if spaces.is_empty() {
                     div { class: "rail-empty", "No spaces yet.\nUse ＋ to start one." }
                 }
@@ -2218,13 +2261,39 @@ fn Rail() -> Element {
                         } else {
                             unread_count.to_string()
                         };
+                        let label = a11y::space_label(
+                            &space.0,
+                            dot_title,
+                            call_count,
+                            mention_count,
+                            unread_count,
+                        );
+                        let key_space = space.clone();
                         rsx! {
+                            div { key: "space-{space.0}", class: "rail-entry", role: "listitem",
                             button {
-                                key: "space-{space.0}",
                                 class: "{item_class}",
+                                "aria-label": "{label}",
+                                "aria-expanded": if is_selected { "true" } else { "false" },
+                                "aria-keyshortcuts": "Alt+ArrowUp Alt+ArrowDown",
                                 // Drag to reorder; the order persists (see `reorder_spaces`).
+                                // Alt+Up / Alt+Down does the same from the keyboard (WCAG
+                                // 2.5.7: dragging always has a single-pointer/keyboard path).
                                 draggable: true,
                                 onclick: move |_| select_space(ui, this.clone()),
+                                onkeydown: move |e| {
+                                    if e.modifiers().alt() {
+                                        let up = match e.key() {
+                                            Key::ArrowUp => Some(true),
+                                            Key::ArrowDown => Some(false),
+                                            _ => None,
+                                        };
+                                        if let Some(up) = up {
+                                            e.prevent_default();
+                                            move_space(ui, &key_space, up);
+                                        }
+                                    }
+                                },
                                 // Right-click: open the space context menu (e.g. to
                                 // create an invite link) anchored at the cursor.
                                 oncontextmenu: move |e| {
@@ -2272,14 +2341,17 @@ fn Rail() -> Element {
                             if is_selected {
                                 ChannelRows { key: "channels-{space.0}", space: space.clone() }
                             }
+                            }
                         }
                     }
                 }
             }
             button {
                 class: "rail-gear",
+                "aria-keyshortcuts": "Control+Comma Meta+Comma",
                 onclick: move |_| ui.show_settings.clone().set(true),
-                "⚙  Settings"
+                span { "aria-hidden": "true", "⚙  " }
+                "Settings"
             }
         }
     }
@@ -2306,10 +2378,11 @@ fn ChannelRows(space: SpaceId) -> Element {
     rsx! {
         div { class: "rail-channels",
             div { class: "rail-channels-head",
-                span { "Channels" }
+                h3 { class: "rail-heading", id: "rail-channels-heading", "Channels" }
                 button {
                     class: "rail-channel-add",
                     title: "Create a channel",
+                    "aria-label": "Create a channel",
                     onclick: move |_| {
                         ui.channel_prompt.clone().set(Some(ChannelPrompt {
                             space: create_space.clone(),
@@ -2319,6 +2392,7 @@ fn ChannelRows(space: SpaceId) -> Element {
                     "+"
                 }
             }
+            ul { class: "rail-channel-list", "aria-labelledby": "rail-channels-heading",
             for channel in model.channels.iter() {
                 {
                     let id = channel.id;
@@ -2352,12 +2426,19 @@ fn ChannelRows(space: SpaceId) -> Element {
                     } else {
                         unread_count.to_string()
                     };
+                    let label = a11y::channel_label(&name, mention_count, unread_count);
                     rsx! {
-                        div {
+                        li {
                             key: "{short_hex(&id.0)}",
                             class: "{class}",
-                            onclick: move |_| select_channel(ui, open_space.clone(), id),
-                            span { class: "rail-hash", "#" }
+                            // The row's main area is a real button (keyboard + screen
+                            // reader); the creator's tools sit beside it, not inside it.
+                            button {
+                                class: "rail-channel-open",
+                                "aria-label": "{label}",
+                                "aria-current": if is_open { "page" } else { "false" },
+                                onclick: move |_| select_channel(ui, open_space.clone(), id),
+                            span { class: "rail-hash", "aria-hidden": "true", "#" }
                             span { class: "rail-name", title: "{name}", "{name}" }
                             if mention_count > 0 {
                                 span {
@@ -2369,10 +2450,12 @@ fn ChannelRows(space: SpaceId) -> Element {
                             if unread_count > 0 {
                                 span { class: "rail-unread", title: "{unread_count} unread", "{unread_label}" }
                             }
+                            }
                             if mine {
                                 button {
                                     class: "rail-channel-tool",
                                     title: "Rename channel",
+                                    "aria-label": "Rename #{name}",
                                     onclick: move |e| {
                                         e.stop_propagation();
                                         ui.channel_prompt.clone().set(Some(ChannelPrompt {
@@ -2385,6 +2468,7 @@ fn ChannelRows(space: SpaceId) -> Element {
                                 button {
                                     class: "rail-channel-tool",
                                     title: "Delete channel",
+                                    "aria-label": "Delete #{name}",
                                     onclick: move |e| {
                                         e.stop_propagation();
                                         ui.channel_prompt.clone().set(Some(ChannelPrompt {
@@ -2398,6 +2482,7 @@ fn ChannelRows(space: SpaceId) -> Element {
                         }
                     }
                 }
+            }
             }
         }
     }
@@ -7461,6 +7546,60 @@ fn build_feed(
 /// Format a wall-clock millisecond timestamp as local `HH:MM`. This is also the
 /// primary feed sort key (see [`display_key`]), so the displayed times read in
 /// order; the logical clock + id are deterministic tie-breaks beneath it.
+/// A member's name as a screen reader should say it: their display name, else the
+/// short id label the UI shows.
+fn spoken_name(ui: Ui, identity: &IdentityId) -> String {
+    if let Some(session) = ui.session.peek().as_ref() {
+        if &session.me == identity {
+            return local_display_name(&ui.settings.peek(), &session.username);
+        }
+    }
+    ui.profiles
+        .peek()
+        .get(identity)
+        .map(|p| p.display_name.clone())
+        .filter(|n| !n.trim().is_empty())
+        .unwrap_or_else(|| profile::short_label(identity))
+}
+
+/// A channel's name (without `#`), for announcements. Falls back to "general".
+fn spoken_channel(ui: Ui, space: &SpaceId, channel: &ChannelId) -> String {
+    ui.models
+        .peek()
+        .get(space)
+        .and_then(|model| model.channels.get(channel))
+        .map_or_else(|| ChannelId::GENERAL_NAME.to_string(), |c| c.name.clone())
+}
+
+/// Announce one incoming chat line. In the open channel it is read politely
+/// ("Alex: lunch?"), grouped so a catch-up burst becomes "14 new messages in
+/// #general". Elsewhere only a mention of us is spoken, and urgently; ordinary
+/// traffic in other channels shows up as the channel's unread count instead.
+fn announce_message(
+    ui: Ui,
+    space: &SpaceId,
+    channel: &ChannelId,
+    author: &IdentityId,
+    snippet: &str,
+    viewing: bool,
+    mentions_me: bool,
+) {
+    let name = spoken_name(ui, author);
+    let channel_name = spoken_channel(ui, space, channel);
+    if viewing {
+        a11y::announce(
+            ui,
+            a11y::Announcement::polite(format!("{name}: {snippet}"))
+                .grouped(format!("new messages in #{channel_name}")),
+        );
+    } else if mentions_me {
+        a11y::announce(
+            ui,
+            a11y::Announcement::urgent(format!("{name} mentioned you in #{channel_name}")),
+        );
+    }
+}
+
 fn fmt_time(wall_clock_ms: u64) -> String {
     i64::try_from(wall_clock_ms)
         .ok()

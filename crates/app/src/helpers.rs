@@ -382,6 +382,44 @@ pub(crate) fn reorder_spaces(mut ui: Ui, src: &SpaceId, target: &SpaceId) {
     persist_space_order(ui);
 }
 
+/// Move `src` one place up or down the rail (the keyboard twin of drag-to-reorder),
+/// persist the order, announce the new position, and keep focus on the moved space.
+pub(crate) fn move_space(mut ui: Ui, src: &SpaceId, up: bool) {
+    let list = ui.spaces.peek().clone();
+    let Some(next) = step_space(&list, src, up) else {
+        return;
+    };
+    let position = next.iter().position(|s| s == src).map_or(0, |i| i + 1);
+    let total = next.len();
+    ui.spaces.set(next);
+    persist_space_order(ui);
+    crate::a11y::announce(
+        ui,
+        crate::a11y::Announcement::polite(format!(
+            "{} moved to position {position} of {total}",
+            src.0
+        )),
+    );
+}
+
+/// The rail order with `src` swapped one step up or down. `None` when it is already
+/// at that end, or not in the list. Pure.
+pub(crate) fn step_space(list: &[SpaceId], src: &SpaceId, up: bool) -> Option<Vec<SpaceId>> {
+    let from = list.iter().position(|s| s == src)?;
+    let to = if up {
+        from.checked_sub(1)?
+    } else {
+        let to = from + 1;
+        if to >= list.len() {
+            return None;
+        }
+        to
+    };
+    let mut next = list.to_vec();
+    next.swap(from, to);
+    Some(next)
+}
+
 /// Persist the current rail order (space names, in order) to settings.json so it
 /// is restored on the next launch. A no-op if the order is unchanged.
 pub(crate) fn persist_space_order(mut ui: Ui) {
@@ -432,6 +470,8 @@ pub(crate) async fn refresh_members(mut ui: Ui, handle: &RunnerHandle, space: &S
 /// message it set, so it never wipes a newer toast early.
 pub(crate) fn show_notice(mut ui: Ui, message: String) {
     ui.notice.set(Some(message.clone()));
+    // The toast is visual only; screen readers hear it through the live region.
+    crate::a11y::announce(ui, crate::a11y::Announcement::polite(message.clone()));
     spawn(async move {
         tokio::time::sleep(std::time::Duration::from_secs(6)).await;
         if ui.notice.peek().as_deref() == Some(message.as_str()) {
