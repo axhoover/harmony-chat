@@ -44,6 +44,10 @@ pub(crate) struct CallState {
     /// local, listening-side preference that never touches capture, the wire, or any
     /// peer. `0.0` locally mutes that speaker; `~2.0` boosts.
     pub(crate) volumes: BTreeMap<IdentityId, f32>,
+    /// The voice-processing stages (echo cancellation, noise suppression, auto gain) for
+    /// our captured audio, set via [`RunnerHandle::set_voice_processing`]. Every call's and
+    /// the self-test's [`VoiceProcessor`] is built from it and follows its changes.
+    pub(crate) voice_processing: VoiceProcessing,
     /// Per-channel, per-sender-DEVICE debounced ACTIVE-SPEAKER state (milestone call-ui;
     /// an account is speaking while any of its devices is, see [`LoopState::on_mix_tick`]),
     /// driven from the PRE-gain decoded energy each [`LoopState::on_mix_tick`]. A flip emits
@@ -105,6 +109,10 @@ pub(crate) struct MediaCallIo {
     pub(crate) source: Box<dyn AudioSource + Send>,
     /// The injected playback sink (the speaker). Fed ONE mixed frame per mix-pump tick.
     pub(crate) sink: Box<dyn AudioSink + Send>,
+    /// Echo cancellation / noise suppression / auto gain for this call's mic (DEFERRED.md
+    /// #69). Sees every frame the mix pump plays (render) and cleans every captured frame
+    /// before it is measured and encoded.
+    pub(crate) dsp: VoiceProcessor,
 }
 
 impl MediaCallIo {
@@ -158,6 +166,9 @@ pub(crate) struct SelfTestIo {
     pub(crate) source: Box<dyn AudioSource + Send>,
     pub(crate) sink: Box<dyn AudioSink + Send>,
     pub(crate) codec: OpusVoiceCodec,
+    /// The same voice processing a call applies, so the self-test plays back what peers
+    /// would hear (noise suppressed, level evened out).
+    pub(crate) dsp: VoiceProcessor,
 }
 
 /// RMS energy threshold (on the i16 sample scale, 0..32767) above which a decoded voice
@@ -397,6 +408,7 @@ impl LoopState {
                             owners: BTreeMap::new(),
                             source: backend.capture(),
                             sink: backend.playback(),
+                            dsp: VoiceProcessor::new(self.call.voice_processing),
                         },
                     );
                 }
@@ -888,13 +900,19 @@ impl LoopState {
         let mut encoded: Vec<(ChannelId, Vec<u8>)> = Vec::new();
         let mut mic_energy: Vec<(ChannelId, f32)> = Vec::new();
         for (channel, io) in self.call.media_io.iter_mut() {
-            let pcm = match io.source.next_frame() {
+            let mut pcm = match io.source.next_frame() {
                 Some(pcm) => pcm,
                 None => {
                     mic_energy.push((channel.clone(), 0.0));
                     continue; // mic produced nothing this tick (silence/exhausted)
                 }
             };
+            // Echo cancellation / noise suppression / auto gain BEFORE the energy is
+            // measured and the frame encoded, so the self speaking ring and the peers both
+            // get the cleaned signal. A processor error keeps the raw frame (never a drop).
+            if let Err(e) = io.dsp.process_capture(&mut pcm) {
+                tracing::debug!(error = %e, ?channel, "voice processing skipped a frame");
+            }
             mic_energy.push((channel.clone(), frame_rms(&pcm)));
             match io.encoder.encode(&pcm) {
                 Ok(bytes) => encoded.push((channel.clone(), bytes)),
@@ -958,9 +976,12 @@ impl LoopState {
         let Some(st) = self.call.self_test.as_mut() else {
             return;
         };
-        let Some(pcm) = st.source.next_frame() else {
+        let Some(mut pcm) = st.source.next_frame() else {
             return;
         };
+        if let Err(e) = st.dsp.process_capture(&mut pcm) {
+            tracing::debug!(error = %e, "self-test voice processing skipped a frame");
+        }
         let packet = match st.codec.encode(&pcm) {
             Ok(packet) => packet,
             Err(e) => {
@@ -972,6 +993,10 @@ impl LoopState {
         match st.codec.decode(&packet, &mut out) {
             Ok(n) => {
                 if let Some(frame) = out.get(..n) {
+                    // The echo canceller must see what the speaker plays.
+                    if let Err(e) = st.dsp.analyze_render(frame) {
+                        tracing::debug!(error = %e, "self-test render analysis skipped");
+                    }
                     st.sink.play_frame(frame);
                 }
             }
@@ -993,6 +1018,7 @@ impl LoopState {
                     source: backend.capture(),
                     sink: backend.playback(),
                     codec,
+                    dsp: VoiceProcessor::new(self.call.voice_processing),
                 });
                 tracing::info!("audio self-test started (hear yourself; no network)");
             }
@@ -1104,6 +1130,18 @@ impl LoopState {
         }
     }
 
+    /// Apply new voice-processing settings (DEFERRED.md #69): remembered for later calls
+    /// and pushed into every live call's and the self-test's processor at once.
+    pub(crate) fn set_voice_processing(&mut self, settings: VoiceProcessing) {
+        self.call.voice_processing = settings;
+        for io in self.call.media_io.values_mut() {
+            io.dsp.set_settings(settings);
+        }
+        if let Some(st) = self.call.self_test.as_mut() {
+            st.dsp.set_settings(settings);
+        }
+    }
+
     /// The ~20 ms voice MIX PUMP (milestone media-mixer): for each media-active call,
     /// pop ONE staged frame from every remote sender, saturating-sum them into a single
     /// frame, and play it ONCE. A sender with nothing staged this slot contributes
@@ -1173,7 +1211,13 @@ impl LoopState {
             }
 
             if popped.is_empty() {
-                continue; // every sender silent this slot — play nothing (as before the mixer)
+                // Every sender silent this slot: play nothing (as before the mixer), but
+                // tell the echo canceller the speaker is silent so its render timeline
+                // stays aligned with the mic's.
+                if let Err(e) = io.dsp.analyze_render(&[0i16; FRAME_SAMPLES]) {
+                    tracing::debug!(error = %e, ?channel, "render analysis skipped");
+                }
+                continue;
             }
             // Scale each sender's frame by its local playback gain, then saturating-sum.
             let gained: Vec<(&[i16], f32)> = popped
@@ -1190,6 +1234,10 @@ impl LoopState {
                 .collect();
             let mut out = [0i16; FRAME_SAMPLES];
             mix_gained(&mut out, &gained);
+            // The echo canceller learns the far end from exactly what the speaker plays.
+            if let Err(e) = io.dsp.analyze_render(&out) {
+                tracing::debug!(error = %e, ?channel, "render analysis skipped");
+            }
             io.sink.play_frame(&out);
         }
         // Emit only the flips (never per tick), after the media_io/speaking borrows end.

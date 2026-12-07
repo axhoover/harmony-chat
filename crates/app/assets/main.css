@@ -2854,3 +2854,96 @@ select:focus {
   0%, 60%, 100% { transform: translateY(0); opacity: 0.4; }
   30% { transform: translateY(-3px); opacity: 1; }
 }
+
+/* ===================== Screen-share picker (#86a) =====================
+   A wide modal of thumbnail cards: screens first, then windows. Reuses `.modal-scrim` /
+   `.modal`. */
+.modal.share-picker {
+  width: min(760px, 92vw);
+  max-height: 86vh;
+}
+
+.share-picker-body {
+  overflow-y: auto;
+  min-height: 120px;
+  padding-right: 4px;
+}
+
+.share-picker-section {
+  margin: 8px 0 8px;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.share-picker-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.share-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  border: 2px solid transparent;
+  border-radius: 10px;
+  background: var(--surface-2);
+  text-align: left;
+  color: var(--text);
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.share-card:hover {
+  border-color: var(--border);
+}
+
+.share-card.selected {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.share-card-thumb {
+  aspect-ratio: 16 / 9;
+  border-radius: 6px;
+  background: var(--bg);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+}
+
+.share-card-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+
+.share-card-placeholder {
+  font-size: 32px;
+  opacity: 0.5;
+}
+
+.share-card-title {
+  font-size: 13px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.share-card-app {
+  font-size: 12px;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.share-picker-error {
+  min-height: 0;
+}

@@ -18,7 +18,9 @@ use std::time::Duration;
 use harmony_core_types::{AvatarMime, ChannelId, Content, IdentityId, Post};
 use harmony_engine::{Engine, EngineConfig, EngineEvent};
 use harmony_identity::Keystore;
-use harmony_media_io::{frames_rms, AudioSink, AudioSource, ToneSource};
+use harmony_media_io::{
+    frames_rms, AudioSink, AudioSource, NoiseSuppression, ToneSource, VoiceProcessing,
+};
 use harmony_runner::{
     fresh_relay_instance, CallStats, DynMediaBackend, MediaBackend, MediaEvents, MediaTrackId,
     RawFile, RawImage, Runner, RunnerConfig, RunnerError, RunnerHandle, StateEvents,
@@ -3593,4 +3595,171 @@ async fn a_linked_device_gets_history_joins_and_speaks_as_the_account() {
         Some(laptop.id.clone())
     );
     phone.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Voice processing (DEFERRED.md #69): echo cancellation end to end.
+// ---------------------------------------------------------------------------
+
+/// A deterministic, speech-like mic: noise under a syllable-rate envelope (a broadband
+/// signal, which is what an echo canceller must learn; a pure tone is a poor probe).
+struct BabbleSource {
+    state: u64,
+    sample: u64,
+}
+
+impl AudioSource for BabbleSource {
+    fn next_frame(&mut self) -> Option<Vec<i16>> {
+        let mut frame = Vec::with_capacity(960);
+        for _ in 0..960 {
+            self.state = self
+                .state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let noise = ((self.state >> 33) as f32 / (1u64 << 31) as f32) * 2.0 - 1.0;
+            let env = (self.sample as f32 / 48_000.0 * 3.0).sin().abs();
+            self.sample += 1;
+            frame.push((noise * 8_000.0 * env) as i16);
+        }
+        Some(frame)
+    }
+}
+
+/// A "room": what the speaker plays comes back into the mic a few frames later at half
+/// level, like laptop speakers next to a laptop mic. Every frame the sink plays is queued;
+/// each mic poll takes the next one (silence if the speaker was idle) through a fixed
+/// delay line.
+#[derive(Clone, Default)]
+struct Room {
+    speaker: Arc<Mutex<std::collections::VecDeque<Vec<i16>>>>,
+}
+
+struct RoomSink(Room);
+impl AudioSink for RoomSink {
+    fn play_frame(&mut self, pcm: &[i16]) {
+        if let Ok(mut q) = self.0.speaker.lock() {
+            q.push_back(pcm.to_vec());
+            // A real speaker cannot fall behind forever; keep the backlog bounded.
+            while q.len() > 10 {
+                q.pop_front();
+            }
+        }
+    }
+}
+
+struct RoomMic {
+    room: Room,
+    delay_line: std::collections::VecDeque<Vec<i16>>,
+}
+impl AudioSource for RoomMic {
+    fn next_frame(&mut self) -> Option<Vec<i16>> {
+        let heard = self
+            .room
+            .speaker
+            .lock()
+            .ok()
+            .and_then(|mut q| q.pop_front())
+            .unwrap_or_else(|| vec![0; 960]);
+        self.delay_line
+            .push_back(heard.iter().map(|&s| s / 2).collect());
+        if self.delay_line.len() > 3 {
+            self.delay_line.pop_front()
+        } else {
+            Some(vec![0; 960])
+        }
+    }
+}
+
+/// B's backend: its mic hears only its own speaker (B says nothing itself).
+struct RoomBackend(Room);
+impl MediaBackend for RoomBackend {
+    fn capture(&self) -> Box<dyn AudioSource + Send> {
+        Box::new(RoomMic {
+            room: self.0.clone(),
+            delay_line: std::collections::VecDeque::new(),
+        })
+    }
+    fn playback(&self) -> Box<dyn AudioSink + Send> {
+        Box::new(RoomSink(self.0.clone()))
+    }
+}
+
+/// A's backend: a talking mic and a recording speaker.
+struct TalkerBackend(SharedFrames);
+impl MediaBackend for TalkerBackend {
+    fn capture(&self) -> Box<dyn AudioSource + Send> {
+        Box::new(BabbleSource {
+            state: 99,
+            sample: 0,
+        })
+    }
+    fn playback(&self) -> Box<dyn AudioSink + Send> {
+        Box::new(SharedSink(Arc::clone(&self.0)))
+    }
+}
+
+/// RMS of the last `n` frames A has played (what A hears of B).
+fn tail_rms(buf: &SharedFrames, n: usize) -> f64 {
+    let frames = buf.lock().expect("lock").clone();
+    let start = frames.len().saturating_sub(n);
+    frames_rms(frames.get(start..).unwrap_or_default())
+}
+
+/// 6. ECHO CANCELLATION, end to end. A talks; B sits in a "room" where its speaker leaks
+///    straight back into its mic. With voice processing OFF, A hears itself echoed back
+///    through B. With B's echo canceller on (changed mid-call), that echo collapses.
+#[tokio::test]
+async fn echo_canceller_stops_the_far_end_hearing_itself() {
+    init_tracing();
+    let a_played: SharedFrames = Arc::new(Mutex::new(Vec::new()));
+    let a = spawn_peer_with_media("alice", Arc::new(TalkerBackend(Arc::clone(&a_played)))).await;
+    let b = spawn_peer_with_media("bob", Arc::new(RoomBackend(Room::default()))).await;
+    let mut b_events = b.handle.events().expect("b events");
+    let ch = channel();
+
+    // B starts with processing OFF: the echo goes back to A untouched.
+    timeout(T, b.handle.set_voice_processing(VoiceProcessing::OFF))
+        .await
+        .expect("set timeout")
+        .expect("set ok");
+    found_and_join(&a, &b, &mut b_events, &ch).await;
+    for peer in [&a, &b] {
+        timeout(T, peer.handle.start_call(ch.clone()))
+            .await
+            .expect("start timeout")
+            .expect("start ok");
+    }
+
+    // Phase 1: let the echo path settle, then measure what A hears.
+    let _ = wait_for_frames(&a_played, 150).await;
+    let echo_off = tail_rms(&a_played, 100);
+    assert!(
+        echo_off > 300.0,
+        "with processing off A should hear its own echo back: rms={echo_off}"
+    );
+
+    // Phase 2: B turns echo cancellation on mid-call; give AEC3 a few seconds to find the
+    // delay and converge, then measure again over the same window length.
+    timeout(
+        T,
+        b.handle.set_voice_processing(VoiceProcessing {
+            echo_cancellation: true,
+            noise_suppression: NoiseSuppression::Off,
+            auto_gain: false,
+        }),
+    )
+    .await
+    .expect("set timeout")
+    .expect("set ok");
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    let echo_on = tail_rms(&a_played, 100);
+    assert!(
+        echo_on * 4.0 < echo_off,
+        "echo cancellation should cut A's echo by over 12 dB: off={echo_off:.0} on={echo_on:.0}"
+    );
+
+    a.handle.shutdown().await;
+    b.handle.shutdown().await;
+    timeout(T, a.join).await.expect("a ended").expect("a clean");
+    timeout(T, b.join).await.expect("b ended").expect("b clean");
 }

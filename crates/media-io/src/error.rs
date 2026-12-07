@@ -33,4 +33,9 @@ pub enum MediaIoError {
         /// The length actually supplied.
         got: usize,
     },
+
+    /// The voice processor (echo cancellation / noise suppression / gain) refused a
+    /// frame; the message is the flattened processor error.
+    #[error("voice processing error: {0}")]
+    Dsp(String),
 }

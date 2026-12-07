@@ -107,6 +107,9 @@ pub use harmony_engine::{TrackId as MediaTrackId, TrackKind as MediaTrackKind};
 /// implement [`MediaBackend`] — its real cpal capture/playback backends (M3) — without
 /// depending on `harmony-media-io` directly.
 pub use harmony_media_io::{AudioSink, AudioSource};
+/// Voice-processing settings (echo cancellation, noise suppression, auto gain), set with
+/// [`RunnerHandle::set_voice_processing`] (DEFERRED.md #69).
+pub use harmony_media_io::{NoiseSuppression, VoiceProcessing};
 
 /// The default shared call track layout — the negotiation stand-in (DEFERRED.md).
 /// `media-core`'s track-kind namespace is call-GLOBAL (a peer can only RECEIVE a kind
@@ -142,7 +145,7 @@ pub type DynMediaBackend = Arc<dyn MediaBackend>;
 
 /// Re-exported screen-capture seam so a host can implement [`ScreenBackend`] (its real
 /// macOS ScreenCaptureKit backend) without depending on `harmony-screen` directly.
-pub use harmony_screen::ScreenCapture;
+pub use harmony_screen::{ScreenCapture, ShareSourceId};
 
 /// The screen-capture backend the runner's screen-SHARE loop sits behind (milestone
 /// screen-share). Mirrors [`MediaBackend`]: supplied at [`Runner::spawn_with_screen`],
@@ -151,9 +154,17 @@ pub use harmony_screen::ScreenCapture;
 /// starts; the runner reads its `dimensions()` to size the H.264 encoder/muxer and pulls
 /// one frame per [`SCREEN_SHARE_FPS`] tick to encode + ship on [`CALL_SCREEN_TRACK`].
 pub trait ScreenBackend: Send + Sync {
-    /// A fresh screen-capture source for a starting share, downscaled to `max_height` and
-    /// captured at `fps` (the runner's current [`ScreenQuality`], chosen in settings).
-    fn capture(&self, max_height: u32, fps: u32) -> Box<dyn ScreenCapture + Send>;
+    /// A fresh screen-capture source for a starting share of `source` (a display or one
+    /// window, picked in the app's share picker), downscaled to `max_height` and captured
+    /// at `fps` (the runner's current [`ScreenQuality`], chosen in settings). An `Err` (the
+    /// window has closed since it was picked, permission denied, an unsupported OS) fails
+    /// the start with that message instead of sharing nothing.
+    fn capture(
+        &self,
+        source: ShareSourceId,
+        max_height: u32,
+        fps: u32,
+    ) -> Result<Box<dyn ScreenCapture + Send>, String>;
 }
 
 /// A shareable [`ScreenBackend`] — injected (optionally) at [`Runner::spawn_with_screen`].
@@ -815,6 +826,7 @@ pub(crate) enum Command {
     /// otherwise a no-op warn. Idempotent (re-starting replaces the prior capture).
     StartScreenShare {
         channel: ChannelId,
+        source: ShareSourceId,
         reply: oneshot::Sender<Result<(), RunnerError>>,
     },
     /// Stop sharing this peer's screen on `channel`: drop the capture + encoder (the macOS
@@ -878,6 +890,13 @@ pub(crate) enum Command {
     SetVolume {
         identity: IdentityId,
         gain: f32,
+        reply: oneshot::Sender<()>,
+    },
+    /// Set the voice-processing stages (echo cancellation, noise suppression, auto gain)
+    /// applied to our CAPTURED audio. Takes effect at once on every live call and the
+    /// self-test, and on every later call. Local only; produces no effects.
+    SetVoiceProcessing {
+        settings: VoiceProcessing,
         reply: oneshot::Sender<()>,
     },
     /// Set the screen-share quality (capture resolution + frame rate) applied to the NEXT
@@ -1317,9 +1336,22 @@ impl RunnerHandle {
     /// at [`Runner::spawn_with_screen`]; otherwise this returns an error / is a no-op warn.
     /// Frames are captured at [`SCREEN_SHARE_FPS`], all-intra H.264 + fMP4 encoded, and
     /// shipped on [`CALL_SCREEN_TRACK`]. Idempotent — re-starting replaces the capture.
-    pub async fn start_screen_share(&self, channel: ChannelId) -> Result<(), RunnerError> {
-        self.request(|reply| Command::StartScreenShare { channel, reply })
-            .await?
+    ///
+    /// `source` is what to capture: a display or one window, as listed by
+    /// `harmony_screen::list_sources` (the app's share picker). If that window is closed
+    /// mid-share the runner ends the share itself and emits
+    /// [`EngineEvent::ScreenShareEnded`].
+    pub async fn start_screen_share(
+        &self,
+        channel: ChannelId,
+        source: ShareSourceId,
+    ) -> Result<(), RunnerError> {
+        self.request(|reply| Command::StartScreenShare {
+            channel,
+            source,
+            reply,
+        })
+        .await?
     }
 
     /// Stop sharing this peer's screen on `channel`. Idempotent (a no-op if not sharing).
@@ -1401,6 +1433,16 @@ impl RunnerHandle {
     /// share); resolves once stored.
     pub async fn set_screen_quality(&self, quality: ScreenQuality) -> Result<(), RunnerError> {
         self.request(|reply| Command::SetScreenQuality { quality, reply })
+            .await
+    }
+
+    /// Set the voice-processing stages for our microphone (DEFERRED.md #69): echo
+    /// cancellation, noise suppression and automatic gain, all on by default. Applies at
+    /// once to every live call and the self-test (the echo canceller then re-converges in
+    /// about a second) and to every later call. A LOCAL capture-side preference: it changes
+    /// only the audio we send, never the wire format.
+    pub async fn set_voice_processing(&self, settings: VoiceProcessing) -> Result<(), RunnerError> {
+        self.request(|reply| Command::SetVoiceProcessing { settings, reply })
             .await
     }
 
@@ -1758,6 +1800,7 @@ impl Runner {
                 media_backend,
                 media_io: BTreeMap::new(),
                 volumes: BTreeMap::new(),
+                voice_processing: VoiceProcessing::default(),
                 speaking: BTreeMap::new(),
                 self_vad: BTreeMap::new(),
                 self_test: None,

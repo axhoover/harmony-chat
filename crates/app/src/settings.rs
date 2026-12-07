@@ -219,6 +219,57 @@ impl CallIndicatorStyle {
     }
 }
 
+/// How hard the mic's noise suppressor works (Settings → Audio). Mirrors the runner's
+/// [`harmony_runner::NoiseSuppression`], with a stable serialized name.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NoiseLevel {
+    Off,
+    Low,
+    #[default]
+    Moderate,
+    High,
+    VeryHigh,
+}
+
+impl NoiseLevel {
+    /// Every level with its `<select>` value and label, in menu order.
+    pub const OPTIONS: [(NoiseLevel, &'static str, &'static str); 5] = [
+        (NoiseLevel::Off, "off", "Off"),
+        (NoiseLevel::Low, "low", "Low"),
+        (NoiseLevel::Moderate, "moderate", "Moderate"),
+        (NoiseLevel::High, "high", "High"),
+        (NoiseLevel::VeryHigh, "veryhigh", "Very high"),
+    ];
+
+    /// The `<select>` option value identifying this level.
+    pub fn select_value(self) -> &'static str {
+        Self::OPTIONS
+            .iter()
+            .find(|(level, _, _)| *level == self)
+            .map_or("moderate", |(_, value, _)| value)
+    }
+
+    /// Parse a `<select>` value back into a level, defaulting to `Moderate`.
+    pub fn from_select(value: &str) -> Self {
+        Self::OPTIONS
+            .iter()
+            .find(|(_, v, _)| *v == value)
+            .map_or(NoiseLevel::Moderate, |(level, _, _)| *level)
+    }
+
+    fn to_runner(self) -> harmony_runner::NoiseSuppression {
+        use harmony_runner::NoiseSuppression as N;
+        match self {
+            NoiseLevel::Off => N::Off,
+            NoiseLevel::Low => N::Low,
+            NoiseLevel::Moderate => N::Moderate,
+            NoiseLevel::High => N::High,
+            NoiseLevel::VeryHigh => N::VeryHigh,
+        }
+    }
+}
+
 /// Persisted UI preferences. `#[serde(default)]` on every field means an older
 /// or partial file still loads, with missing keys filled from [`Default`].
 ///
@@ -297,6 +348,26 @@ pub struct Settings {
     /// Let channel members see when we are typing (sends the ephemeral typing beat).
     /// A LOCAL preference; when off we send no beats but still see others typing.
     pub show_typing: bool,
+    /// Cancel the far end's voice when it leaks from our speaker into our mic, so calls
+    /// work without headphones (DEFERRED.md #69). Seeded to the runner via
+    /// `set_voice_processing` on start and when changed; applies to live calls at once.
+    pub echo_cancellation: bool,
+    /// How hard to suppress steady background noise on our mic. See
+    /// [`Self::echo_cancellation`] for how it reaches the runner.
+    pub noise_suppression: NoiseLevel,
+    /// Even out our mic level (digital gain + limiter). See [`Self::echo_cancellation`].
+    pub auto_gain: bool,
+}
+
+impl Settings {
+    /// The runner's voice-processing settings for these preferences.
+    pub fn voice_processing(&self) -> harmony_runner::VoiceProcessing {
+        harmony_runner::VoiceProcessing {
+            echo_cancellation: self.echo_cancellation,
+            noise_suppression: self.noise_suppression.to_runner(),
+            auto_gain: self.auto_gain,
+        }
+    }
 }
 
 impl Default for Settings {
@@ -320,6 +391,9 @@ impl Default for Settings {
             screen_max_height: DEFAULT_SCREEN_HEIGHT,
             screen_fps: DEFAULT_SCREEN_FPS,
             show_typing: true,
+            echo_cancellation: true,
+            noise_suppression: NoiseLevel::Moderate,
+            auto_gain: true,
         }
     }
 }
@@ -435,6 +509,9 @@ mod tests {
             screen_max_height: 720,
             screen_fps: 60,
             show_typing: false,
+            echo_cancellation: false,
+            noise_suppression: NoiseLevel::VeryHigh,
+            auto_gain: false,
         };
         save(&path, &original).expect("save");
         assert_eq!(load(&path), original);
@@ -458,6 +535,28 @@ mod tests {
         // A file predating persisted unread loads with an empty last-read map (every
         // channel reads as logical 0 -> everything unread until first viewed).
         assert!(s.last_read.is_empty());
+    }
+
+    #[test]
+    fn voice_processing_defaults_on_and_maps_to_the_runner() {
+        let s = Settings::default();
+        assert_eq!(
+            s.voice_processing(),
+            harmony_runner::VoiceProcessing::default()
+        );
+        let off = Settings {
+            echo_cancellation: false,
+            noise_suppression: NoiseLevel::Off,
+            auto_gain: false,
+            ..Settings::default()
+        };
+        assert!(off.voice_processing().is_off());
+        // Every menu entry parses back to itself; junk falls back to the default level.
+        for (level, value, _) in NoiseLevel::OPTIONS {
+            assert_eq!(level.select_value(), value);
+            assert_eq!(NoiseLevel::from_select(value), level);
+        }
+        assert_eq!(NoiseLevel::from_select("loud"), NoiseLevel::Moderate);
     }
 
     #[test]

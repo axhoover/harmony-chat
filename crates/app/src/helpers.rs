@@ -474,15 +474,23 @@ pub(crate) async fn end_call(mut ui: Ui, channel: &ChannelId) {
     }
 }
 
-/// Start sharing our ENTIRE SCREEN on `channel` (milestone screen-share): ask the runner to
-/// begin (capture → all-intra H.264 → fMP4 on [`harmony_runner::CALL_SCREEN_TRACK`]). First
-/// capture triggers the macOS screen-recording permission prompt. Mirrors `ui.sharing`.
-/// (Per-window selection via the system `SCContentSharingPicker` is deferred — DEFERRED.md.)
-pub(crate) async fn start_screen_share(mut ui: Ui, channel: &ChannelId) {
+/// Start sharing `source` (a screen or one window, chosen in the share picker) on `channel`:
+/// ask the runner to begin (capture → H.264 → fMP4 on [`harmony_runner::CALL_SCREEN_TRACK`]).
+/// The first capture triggers the macOS screen-recording permission prompt. Mirrors
+/// `ui.sharing`.
+pub(crate) async fn start_screen_share(
+    mut ui: Ui,
+    channel: &ChannelId,
+    source: harmony_runner::ShareSourceId,
+) {
     let Some(session) = ui.session.peek().clone() else {
         return;
     };
-    match session.handle.start_screen_share(channel.clone()).await {
+    match session
+        .handle
+        .start_screen_share(channel.clone(), source)
+        .await
+    {
         Ok(()) => {
             ui.sharing.write().insert(channel.clone());
         }
@@ -521,6 +529,20 @@ pub(crate) async fn stop_screen_share(mut ui: Ui, channel: &ChannelId) {
     if ui.focused_share.peek().as_ref().map(|(c, _)| c) == Some(channel) {
         ui.focused_share.set(None);
     }
+}
+
+/// Push new voice-processing settings (echo cancellation, noise suppression, auto gain)
+/// to the runner, which applies them to live calls and the self-test at once. Detached
+/// (`spawn_forever`) so closing Settings mid-flight cannot cancel it.
+pub(crate) fn push_voice_processing(ui: Ui, settings: harmony_runner::VoiceProcessing) {
+    let Some(session) = ui.session.peek().clone() else {
+        return;
+    };
+    dioxus::core::spawn_forever(async move {
+        if let Err(e) = session.handle.set_voice_processing(settings).await {
+            tracing::warn!("set_voice_processing failed: {e}");
+        }
+    });
 }
 
 /// Apply a participant's LOCAL playback volume from a slider `percent` (0..=200) to the
