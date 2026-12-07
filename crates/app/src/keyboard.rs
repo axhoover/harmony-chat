@@ -72,10 +72,11 @@ pub(crate) const GLOBAL_KEYS_JS: &str = r#"
   const overlayOpen = () => !!document.querySelector('[aria-modal="true"], [role="menu"], #user-menu, #react-picker, #mention-inbox, #quick-switcher, #shortcut-sheet');
   const typing = (el) => el && (el.tagName === 'TEXTAREA' || (el.tagName === 'INPUT' && !['checkbox','radio','range','button'].includes(el.type)) || el.isContentEditable);
   const regions = () => [
-    document.querySelector('.rail .rail-item.selected') || document.querySelector('.rail .rail-item') || document.querySelector('.rail button'),
+    // Both rail layouts: the classic `.rail .rail-item` and the redesign's `.space-rail .space-icon`.
+    document.querySelector('.rail .rail-item.selected, .space-rail .space-icon.selected') || document.querySelector('.rail .rail-item, .space-rail .space-icon') || document.querySelector('.rail button, .space-rail button'),
     document.getElementById('message-feed'),
     document.getElementById('composer-input'),
-    document.querySelector('.members .member-row'),
+    document.querySelector('.members .member-row') || document.querySelector('.member-row'),
   ].filter(Boolean);
   const lines = () => [...document.querySelectorAll('#message-feed .msg-line')];
   const focusLine = (el) => { if (el) { el.focus(); el.scrollIntoView({ block: 'nearest' }); } };
@@ -96,7 +97,7 @@ pub(crate) const GLOBAL_KEYS_JS: &str = r#"
       e.preventDefault(); send(e.key === 'ArrowUp' ? 'space-prev' : 'space-next'); return;
     }
     // Alt+Up/Down on a space button reorders it (handled there); elsewhere it steps channels.
-    if (e.altKey && !mod && (e.key === 'ArrowUp' || e.key === 'ArrowDown') && !(t && t.classList && t.classList.contains('rail-item'))) {
+    if (e.altKey && !mod && (e.key === 'ArrowUp' || e.key === 'ArrowDown') && !(t && t.classList && (t.classList.contains('rail-item') || t.classList.contains('space-icon')))) {
       e.preventDefault();
       const dir = e.key === 'ArrowUp' ? 'prev' : 'next';
       send((e.shiftKey ? 'unread-' : 'channel-') + dir); return;
@@ -106,7 +107,7 @@ pub(crate) const GLOBAL_KEYS_JS: &str = r#"
     if (e.key === 'F6') {
       const list = regions(); if (!list.length) return;
       e.preventDefault();
-      let i = list.findIndex((r) => r === t || r.contains(t) || (t && t.closest && r === t.closest('.rail-item, .member-row')));
+      let i = list.findIndex((r) => r === t || r.contains(t) || (t && t.closest && r === t.closest('.rail-item, .space-icon, .member-row')));
       if (i < 0) { const owner = (el) => list.findIndex((r) => r.parentElement && el && r.parentElement.contains(el)); i = owner(t); }
       i = e.shiftKey ? (i <= 0 ? list.length - 1 : i - 1) : (i + 1) % list.length;
       list[i].focus(); return;
