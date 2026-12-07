@@ -326,6 +326,8 @@ pub(crate) struct Ui {
     pub(crate) mention_inbox: Signal<bool>,
     /// The space-info popover under the top bar (R1) is open.
     pub(crate) status_popover: Signal<bool>,
+    /// Whether the quick switcher (Ctrl/⌘+K, redesign R6) is open.
+    pub(crate) switcher: Signal<bool>,
     /// Per-space set of identities currently IN the space's voice call, folded
     /// from the propagated [`CallEvent`] stream (`Join` inserts, `Leave` removes). A
     /// non-empty set means a call is live; its size is the participant count. Drives

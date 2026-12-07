@@ -319,17 +319,17 @@ select:focus {
 
 .shell {
   display: grid;
-  grid-template-columns: 240px 1fr 0;
-  grid-template-rows: 52px 1fr;
+  grid-template-columns: 72px 240px minmax(0, 1fr) 0;
+  grid-template-rows: 52px minmax(0, 1fr);
   grid-template-areas:
-    "rail topbar  topbar"
-    "rail feed    members";
+    "spaces pane topbar  topbar"
+    "spaces pane feed    members";
   height: 100vh;
 }
 
 /* Reserve the members column only when a channel is open (not in Settings). */
 .shell.with-members {
-  grid-template-columns: 240px 1fr 220px;
+  grid-template-columns: 72px 240px minmax(0, 1fr) 240px;
 }
 
 /* Right-hand members sidebar */
@@ -460,61 +460,6 @@ select:focus {
   min-width: 120px;
 }
 
-/* Left rail */
-.rail {
-  grid-area: rail;
-  background: var(--surface);
-  border-right: 1px solid var(--border);
-  display: flex;
-  flex-direction: column;
-  padding: 12px 8px;
-}
-
-.rail-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 4px 10px 10px;
-  color: var(--text-muted);
-  font-size: 12px;
-  text-transform: uppercase;
-  letter-spacing: 0.06em;
-}
-
-.rail-add {
-  font-size: 18px;
-  line-height: 1;
-  width: 24px;
-  height: 24px;
-  border-radius: 6px;
-  color: var(--text-muted);
-}
-
-.rail-add:hover {
-  background: var(--accent-soft);
-  color: var(--text);
-}
-
-.rail-list {
-  flex: 1;
-  overflow-y: auto;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.rail-item {
-  text-align: left;
-  padding: 8px 10px;
-  border-radius: 8px;
-  color: var(--text-muted);
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  width: 100%;
-  transition: background 0.12s ease, color 0.12s ease;
-}
-
 /* A space or channel name truncates with an ellipsis so a long name can never widen the
    rail or push other controls around (the full name shows on hover via `title`). */
 .rail-name {
@@ -525,47 +470,9 @@ select:focus {
   white-space: nowrap;
 }
 
-/* A channel being dragged to reorder. */
-.rail-item.dragging {
-  opacity: 0.5;
-}
-
-.rail-item:hover {
-  background: var(--surface-2);
-  color: var(--text);
-}
-
-.rail-item.selected {
-  background: var(--accent-soft);
-  color: var(--text);
-}
-
 .rail-hash {
   color: var(--text-muted);
   font-weight: 600;
-}
-
-.rail-empty {
-  color: var(--text-muted);
-  font-size: 13px;
-  padding: 10px;
-  text-align: center;
-}
-
-.rail-gear {
-  margin-top: 8px;
-  padding: 8px 10px;
-  border-radius: 8px;
-  color: var(--text-muted);
-  text-align: left;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.rail-gear:hover {
-  background: var(--surface-2);
-  color: var(--text);
 }
 
 /* Top bar */
@@ -581,31 +488,6 @@ select:focus {
 
 .topbar-channel {
   font-weight: 600;
-}
-
-/* Per-channel connection indicator dot (rail + topbar). */
-.conn-dot {
-  display: inline-block;
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  margin-right: 6px;
-  flex: 0 0 auto;
-  background: var(--text-muted, #8b8b93);
-}
-
-.conn-dot.online {
-  background: var(--success, #3fb950);
-  box-shadow: 0 0 0 2px rgba(63, 145, 80, 0.18);
-}
-
-.conn-dot.offline {
-  background: var(--danger, #e5534b);
-}
-
-.conn-dot.unknown {
-  background: var(--text-muted, #8b8b93);
-  opacity: 0.5;
 }
 
 /* Push the voice-call controls to the right edge of the topbar. */
@@ -2300,20 +2182,6 @@ select:focus {
 
 /* ===================== Rail status indicators ===================== */
 
-/* An unread channel's name reads slightly stronger so the badge is not the only cue. */
-.rail-item.unread .rail-name {
-  color: var(--text);
-  font-weight: 600;
-}
-
-/* Live-call chip on a channel row (📞 or 📞 N). Sits before the unread badge. */
-.rail-call {
-  font-size: 12px;
-  line-height: 1;
-  color: var(--text-muted);
-  flex-shrink: 0;
-}
-
 /* Unread count pill on a channel row. */
 .rail-unread {
   min-width: 18px;
@@ -3363,4 +3231,452 @@ select:focus {
 .home-step .btn-ghost {
   flex: 0 0 auto;
   white-space: nowrap;
+}
+
+/* ===================== Redesign R5: space rail + side pane ===================== */
+
+.space-rail {
+  grid-area: spaces;
+  background: var(--rail-bg, color-mix(in srgb, var(--bg) 70%, #000));
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 12px 0;
+  gap: 8px;
+  min-height: 0;
+}
+
+[data-theme="light"] .space-rail {
+  --rail-bg: #e9e8ee;
+}
+
+@media (prefers-color-scheme: light) {
+  [data-theme="system"] .space-rail {
+    --rail-bg: #e9e8ee;
+  }
+}
+
+.space-rail-sep {
+  width: 32px;
+  height: 2px;
+  border-radius: 1px;
+  background: var(--border);
+  flex: 0 0 auto;
+}
+
+.space-rail-list {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 2px 0 8px;
+  scrollbar-width: none;
+}
+
+/* A space: a rounded square of its colour with its initials. The pill on the left
+   edge says "unread" (short) or "open" (tall); the badge counts mentions. */
+.space-icon {
+  position: relative;
+  width: 48px;
+  height: 48px;
+  flex: 0 0 auto;
+  padding: 0;
+  line-height: 1;
+  overflow: visible;
+  border-radius: 16px;
+  background: var(--space-color, var(--surface-2));
+  color: #fff;
+  font-weight: 700;
+  font-size: 16px;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  transition: border-radius 0.15s ease;
+}
+
+.space-icon:hover,
+.space-icon.selected {
+  border-radius: 12px;
+}
+
+.space-icon::before {
+  content: "";
+  position: absolute;
+  left: -12px;
+  width: 4px;
+  height: 0;
+  border-radius: 0 4px 4px 0;
+  background: var(--text);
+  transition: height 0.15s ease;
+}
+
+.space-icon.unread::before {
+  height: 8px;
+}
+
+.space-icon:hover::before {
+  height: 20px;
+}
+
+.space-icon.selected::before {
+  height: 36px;
+}
+
+.space-icon.dragging {
+  opacity: 0.5;
+}
+
+.space-icon.home,
+.space-icon.add {
+  background: var(--surface-2);
+  color: var(--text-muted);
+  font-size: 22px;
+  font-weight: 400;
+}
+
+.space-icon.home.selected,
+.space-icon.home:hover,
+.space-icon.add:hover {
+  background: var(--accent);
+  color: #fff;
+}
+
+.space-icon-badge {
+  position: absolute;
+  right: -4px;
+  bottom: -4px;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 5px;
+  border-radius: 10px;
+  border: 3px solid var(--rail-bg, color-mix(in srgb, var(--bg) 70%, #000));
+  background: var(--danger);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 800;
+  line-height: 14px;
+  text-align: center;
+  box-sizing: content-box;
+}
+
+.space-icon-call {
+  position: absolute;
+  right: -4px;
+  top: -4px;
+  min-width: 12px;
+  height: 12px;
+  padding: 0 3px;
+  border-radius: 8px;
+  border: 3px solid var(--rail-bg, color-mix(in srgb, var(--bg) 70%, #000));
+  background: var(--success, #3fb950);
+  color: #06210f;
+  font-size: 9px;
+  font-weight: 800;
+  line-height: 12px;
+  text-align: center;
+  box-sizing: content-box;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .space-icon,
+  .space-icon::before {
+    transition: none;
+  }
+}
+
+/* The pane beside the rail. */
+.side-pane {
+  grid-area: pane;
+  background: var(--surface);
+  border-right: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.space-header {
+  height: 52px;
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 14px;
+  border-bottom: 1px solid var(--border);
+  text-align: left;
+  width: 100%;
+  cursor: pointer;
+}
+
+.space-header.static {
+  cursor: default;
+}
+
+.space-header:not(.static):hover {
+  background: var(--surface-2);
+}
+
+.space-header-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  line-height: 1.25;
+}
+
+.space-header-name {
+  font-weight: 700;
+  font-size: 15px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.space-header-sub {
+  color: var(--text-muted);
+  font-size: 11.5px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.space-header-caret {
+  color: var(--text-muted);
+}
+
+.side-pane-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 8px 8px 12px;
+}
+
+.side-pane .rail-channels {
+  padding: 0;
+}
+
+.side-pane-hint {
+  margin: 8px 10px;
+  color: var(--text-muted);
+  font-size: 13px;
+}
+
+/* R10: the active call, visible in every space. */
+.call-panel {
+  margin: 0 8px 8px;
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.call-panel-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.call-panel-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--success, #3fb950);
+  flex: 0 0 auto;
+}
+
+.call-panel-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  line-height: 1.3;
+  font-size: 13px;
+}
+
+.call-panel-text strong {
+  color: var(--success-text, #3fb950);
+}
+
+[data-theme="light"] .call-panel-text strong {
+  color: #17723b;
+}
+
+.call-panel-text span,
+.call-panel-open {
+  color: var(--text-muted);
+  font-size: 12px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  text-align: left;
+}
+
+.call-panel-open:hover {
+  color: var(--text);
+  text-decoration: underline;
+}
+
+.call-panel-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.call-panel-controls .call-indicator {
+  display: none;
+}
+
+.call-panel-controls .call-btn {
+  flex: 1 1 auto;
+  margin: 0;
+}
+
+/* Your own name and status, with Settings. */
+.user-panel {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 8px;
+  border-top: 1px solid var(--border);
+  background: color-mix(in srgb, var(--surface) 85%, var(--bg));
+}
+
+.user-panel-me {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 4px 6px;
+  border-radius: 8px;
+  text-align: left;
+}
+
+.user-panel-me:hover,
+.user-panel-settings:hover {
+  background: var(--surface-2);
+}
+
+.user-panel-avatar {
+  position: relative;
+  flex: 0 0 auto;
+}
+
+.user-panel-avatar .avatar {
+  width: 34px;
+  height: 34px;
+  font-size: 14px;
+}
+
+.user-panel-avatar .member-presence {
+  position: absolute;
+  right: -2px;
+  bottom: -2px;
+  border: 2px solid var(--surface);
+}
+
+.user-panel-text {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  line-height: 1.25;
+}
+
+.user-panel-name {
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.user-panel-status {
+  color: var(--text-muted);
+  font-size: 12px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.user-panel-settings {
+  width: 34px;
+  height: 34px;
+  border-radius: 8px;
+  color: var(--text-muted);
+  font-size: 17px;
+  flex: 0 0 auto;
+}
+
+/* Members grouped by Online / Offline; offline rows recede. */
+.members-list h3.members-header {
+  margin: 8px 0 0;
+  font-weight: 600;
+}
+
+/* Offline members recede through their avatar only, so their names keep full
+   text contrast. */
+.member-row.away-from .avatar {
+  filter: grayscale(1);
+  opacity: 0.6;
+}
+
+.status-popover {
+  left: 328px;
+}
+
+/* ---- Quick switcher (redesign R6): Ctrl/⌘+K ---- */
+.switcher-scrim { align-items: flex-start; padding-top: 14vh; }
+.switcher {
+  width: min(560px, calc(100vw - 32px));
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  box-shadow: 0 16px 48px rgba(0, 0, 0, .45);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+.switcher-input {
+  font: inherit;
+  font-size: 16px;
+  padding: 14px 16px;
+  border: 0;
+  border-bottom: 1px solid var(--border);
+  background: transparent;
+  color: var(--text);
+}
+.switcher-list { list-style: none; margin: 0; padding: 6px; max-height: 50vh; overflow-y: auto; }
+.switcher-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  cursor: pointer;
+  min-width: 0;
+}
+.switcher-row.active { background: var(--surface-2); }
+.switcher-sigil { width: 18px; text-align: center; color: var(--text-muted); flex: none; }
+.switcher-label { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.switcher-detail {
+  flex: 1;
+  min-width: 0;
+  color: var(--text-muted);
+  font-size: 13px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.switcher-empty { padding: 14px 10px; color: var(--text-muted); }
+.switcher-hint {
+  margin: 0;
+  padding: 8px 16px;
+  border-top: 1px solid var(--border);
+  font-size: 12px;
+  color: var(--text-muted);
 }

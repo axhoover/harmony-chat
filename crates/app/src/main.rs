@@ -28,6 +28,7 @@ mod custom_emoji;
 mod endpoint_key;
 mod feed;
 mod invite;
+mod nav;
 mod onboarding;
 mod paths;
 mod profile;
@@ -35,6 +36,7 @@ mod render;
 mod revisions;
 mod settings;
 mod status;
+mod switcher;
 mod typing;
 
 use std::collections::{HashMap, HashSet};
@@ -221,6 +223,7 @@ fn App() -> Element {
         feed_window: use_signal(|| FEED_WINDOW_MESSAGES),
         new_since: use_signal(|| None),
         status_popover: use_signal(|| false),
+        switcher: use_signal(|| false),
         account_alert: use_signal(|| None),
         devices_rev: use_signal(|| 0),
     };
@@ -345,6 +348,12 @@ fn App() -> Element {
                  e.preventDefault(); dioxus.send('settings'); \
                } else if (e.key === 'F2') { \
                  e.preventDefault(); dioxus.send('bug'); \
+               } else if ((e.metaKey || e.ctrlKey) && !e.altKey && (e.key === 'k' || e.key === 'K')) { \
+                 e.preventDefault(); dioxus.send('switcher'); \
+               } else if (e.altKey && !e.metaKey && !e.ctrlKey && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) { \
+                 e.preventDefault(); \
+                 const dir = e.key === 'ArrowUp' ? 'prev' : 'next'; \
+                 dioxus.send(e.shiftKey ? dir + '-unread' : dir); \
                } \
              });",
         );
@@ -358,6 +367,18 @@ fn App() -> Element {
                     }
                 }
                 "bug" => open_bug_report(),
+                // Quick switcher (R6) and channel stepping: session-only too.
+                "switcher" => {
+                    if ui.session.peek().is_some() {
+                        let open = *ui.switcher.peek();
+                        ui.switcher.clone().set(!open);
+                    }
+                }
+                "prev" | "next" | "prev-unread" | "next-unread" if ui.session.peek().is_some() => {
+                    let forward = action.starts_with("next");
+                    let unread_only = action.ends_with("-unread");
+                    switcher::step_channel(ui, forward, unread_only);
+                }
                 _ => {}
             }
         }
@@ -2030,7 +2051,8 @@ fn Shell() -> Element {
     };
     rsx! {
         div { class: "{shell_class}",
-            Rail {}
+            nav::SpaceRail {}
+            nav::SidePane {}
             TopBar {}
             Feed {}
             if with_members {
@@ -2071,6 +2093,9 @@ fn Shell() -> Element {
         }
         if *ui.status_popover.read() {
             StatusPopover {}
+        }
+        if *ui.switcher.read() {
+            switcher::Switcher {}
         }
         // Exit-fullscreen control, shown over the full-window video overlay.
         if ui.fullscreen_share.read().is_some() {
@@ -2157,137 +2182,6 @@ fn UpdateBanner() -> Element {
                 title: "Dismiss",
                 onclick: move |_| ui.update_available.clone().set(None),
                 "✕"
-            }
-        }
-    }
-}
-
-#[component]
-fn Rail() -> Element {
-    let ui = use_context::<Ui>();
-    let spaces = ui.spaces.read().clone();
-    let selected = ui.selected.read().clone();
-    let connections = ui.connections.read().clone();
-    let unread = ui.unread.read().clone();
-    let mentions = ui.mentions.read().clone();
-    let call_participants = ui.call_participants.read().clone();
-    let call_indicator = ui.settings.read().call_indicator;
-    let models = ui.models.read();
-    let chosen = ui.selected_channel.read();
-
-    rsx! {
-        div { class: "rail",
-            div { class: "rail-header",
-                span { "Spaces" }
-                button {
-                    class: "rail-add",
-                    title: "Create or join a space",
-                    onclick: move |_| ui.modal.clone().set(Modal::AddSpace),
-                    "+"
-                }
-            }
-            div { class: "rail-list",
-                if spaces.is_empty() {
-                    div { class: "rail-empty", "No spaces yet.\nUse ＋ to start one." }
-                }
-                for space in spaces.iter() {
-                    {
-                        let is_selected = selected.as_ref() == Some(space);
-                        let this = space.clone();
-                        let menu_space = space.clone();
-                        let drag_src = space.clone();
-                        let drop_target = space.clone();
-                        let dragging = ui.drag_space.read().as_ref() == Some(space);
-                        // The space's badge sums its listed channels' counts. The channel
-                        // in view reads as zero even before the signal settles.
-                        let model = models.get(space);
-                        let in_view = is_selected
-                            .then(|| channel_in_view(&chosen, &models, space));
-                        let unread_count = space_badge(unread.get(space), model, in_view);
-                        // Unread MENTIONS (#89): a distinct accent `@` badge, summed the
-                        // same way.
-                        let mention_count = space_badge(mentions.get(space), model, in_view);
-                        // A non-empty participant set => a live call; its size is the count.
-                        let call_count = call_participants.get(space).map_or(0, |s| s.len());
-                        let mut item_class = String::from("rail-item");
-                        if is_selected {
-                            item_class.push_str(" selected");
-                        }
-                        if dragging {
-                            item_class.push_str(" dragging");
-                        }
-                        if unread_count > 0 {
-                            item_class.push_str(" unread");
-                        }
-                        let (dot_class, dot_title) = conn_indicator(connections.get(space).copied());
-                        let call_chip = call_chip_text(call_indicator, call_count);
-                        let unread_label = if unread_count > 99 {
-                            "99+".to_string()
-                        } else {
-                            unread_count.to_string()
-                        };
-                        rsx! {
-                            button {
-                                key: "space-{space.0}",
-                                class: "{item_class}",
-                                // Drag to reorder; the order persists (see `reorder_spaces`).
-                                draggable: true,
-                                onclick: move |_| select_space(ui, this.clone()),
-                                // Right-click: open the space context menu (e.g. to
-                                // create an invite link) anchored at the cursor.
-                                oncontextmenu: move |e| {
-                                    e.prevent_default();
-                                    let p = e.client_coordinates();
-                                    ui.space_menu.clone().set(Some(SpaceMenu {
-                                        space: menu_space.clone(),
-                                        x: p.x,
-                                        y: p.y,
-                                    }));
-                                },
-                                ondragstart: move |_| ui.drag_space.clone().set(Some(drag_src.clone())),
-                                // Allow a drop here (default would reject it).
-                                ondragover: move |e| e.prevent_default(),
-                                ondrop: move |e| {
-                                    e.prevent_default();
-                                    if let Some(src) = ui.drag_space.peek().clone() {
-                                        reorder_spaces(ui, &src, &drop_target);
-                                    }
-                                    ui.drag_space.clone().set(None);
-                                },
-                                ondragend: move |_| ui.drag_space.clone().set(None),
-                                span { class: "{dot_class}", title: "{dot_title}" }
-                                span { class: "rail-name", title: "{space.0}", "{space.0}" }
-                                if let Some(chip) = call_chip {
-                                    span { class: "rail-call", title: "Voice call in progress", "{chip}" }
-                                }
-                                // The mention badge sits before the plain unread count so
-                                // a pinged space reads "@N" at a glance.
-                                if mention_count > 0 {
-                                    span {
-                                        class: "rail-mention",
-                                        title: "{mention_count} unread mention(s)",
-                                        "@{mention_count}"
-                                    }
-                                }
-                                if unread_count > 0 {
-                                    span {
-                                        class: "rail-unread",
-                                        title: "{unread_count} unread",
-                                        "{unread_label}"
-                                    }
-                                }
-                            }
-                            if is_selected {
-                                ChannelRows { key: "channels-{space.0}", space: space.clone() }
-                            }
-                        }
-                    }
-                }
-            }
-            button {
-                class: "rail-gear",
-                onclick: move |_| ui.show_settings.clone().set(true),
-                "⚙  Settings"
             }
         }
     }
@@ -2581,7 +2475,11 @@ fn TopBar() -> Element {
                             "i"
                         }
                         div { class: "topbar-spacer" }
-                        CallControls { space }
+                        // In a call, its controls live in the side pane's call panel
+                        // (R10), which stays visible in every space.
+                        if !ui.calls.read().contains(&space) {
+                            CallControls { space }
+                        }
                     }
                 }
             } else {
@@ -2907,16 +2805,6 @@ fn call_chip_text(style: CallIndicatorStyle, count: usize) -> Option<String> {
         CallIndicatorStyle::None => None,
         CallIndicatorStyle::IconOnly => Some("📞".to_string()),
         CallIndicatorStyle::IconCount => Some(format!("📞 {count}")),
-    }
-}
-
-/// Map a space's known connectivity to a CSS dot class + human label.
-/// `None` = not yet known (just opened / connecting).
-fn conn_indicator(connected: Option<bool>) -> (&'static str, &'static str) {
-    match connected {
-        Some(true) => ("conn-dot online", "connected"),
-        Some(false) => ("conn-dot offline", "offline"),
-        None => ("conn-dot unknown", "connecting…"),
     }
 }
 
@@ -4238,13 +4126,21 @@ fn Members() -> Element {
         .unwrap_or_default();
     let settings = ui.settings.read().clone();
     let my_name = local_display_name(&settings, &session.username);
-    let count = roster.len();
+    // Online first, then everyone else (offline or not heard from yet), each
+    // under its own heading with a count (R5).
+    let is_online = |id: &IdentityId| id == &session.me || presence.get(id).copied() == Some(true);
+    let (online, offline): (Vec<IdentityId>, Vec<IdentityId>) =
+        roster.iter().cloned().partition(|id| is_online(id));
+    let sections = [("Online", online), ("Offline", offline)];
 
     rsx! {
         div { class: "members",
-            div { class: "members-header", "Members — {count}" }
             div { class: "members-list",
-                for identity in roster.iter() {
+                for (title, list) in sections.iter() {
+                    if !list.is_empty() {
+                        h3 { class: "members-header", "{title} — {list.len()}" }
+                    }
+                    for identity in list.iter() {
                     {
                         let is_me = identity == &session.me;
                         let (name, color) = if is_me {
@@ -4286,7 +4182,7 @@ fn Members() -> Element {
                         rsx! {
                             div {
                                 key: "{identity.0:?}",
-                                class: "member-row",
+                                class: if online == Some(true) { "member-row" } else { "member-row away-from" },
                                 title: "Click to view profile · right-click for volume/mute",
                                 onclick: move |_| open_profile_card(ui, on_click.clone()),
                                 // Right-click opens the per-user menu (volume + mute),
@@ -4319,6 +4215,7 @@ fn Members() -> Element {
                                 span { class: "{dot_class}", title: "{dot_title}" }
                             }
                         }
+                    }
                     }
                 }
             }
