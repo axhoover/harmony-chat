@@ -20,10 +20,10 @@ use harmony_store::MembershipSlot;
 /// corruption and fails the load, like any other store row.
 pub(super) fn load_all<S: EngineStore>(
     store: &S,
-) -> Result<HashMap<SpaceId, BTreeSet<[u8; 32]>>, EngineError> {
+) -> Result<HashMap<SpaceId, BTreeSet<SignatureKey>>, EngineError> {
     let mut out = HashMap::new();
     for (space, blob) in store.list_membership(MembershipSlot::Departures)? {
-        let devices: Vec<[u8; 32]> =
+        let devices: Vec<SignatureKey> =
             postcard::from_bytes(&blob).map_err(|e| EngineError::Serialization(e.to_string()))?;
         if !devices.is_empty() {
             out.insert(space, devices.into_iter().collect());
@@ -78,7 +78,7 @@ impl<S: EngineStore> Engine<S> {
     /// and has not been removed yet. An inviter uses this to tell a returning
     /// device (queue its KeyPackage until the old leaf is gone) from a device
     /// that is merely reconnecting (skip it).
-    pub fn is_departing(&self, space: &SpaceId, device_key: &[u8; 32]) -> bool {
+    pub fn is_departing(&self, space: &SpaceId, device_key: &SignatureKey) -> bool {
         self.departing
             .get(space)
             .is_some_and(|set| set.contains(device_key))
@@ -95,7 +95,7 @@ impl<S: EngineStore> Engine<S> {
         now_ms: u64,
         step: &mut EngineStep,
     ) -> Result<(), EngineError> {
-        let devices: Vec<[u8; 32]> = match self.spaces.get(space) {
+        let devices: Vec<SignatureKey> = match self.spaces.get(space) {
             Some(SpaceEntry::Active(a)) => a
                 .group
                 .devices()
@@ -128,7 +128,7 @@ impl<S: EngineStore> Engine<S> {
         let Some(set) = self.departing.get_mut(space) else {
             return Ok(());
         };
-        let seated: BTreeSet<[u8; 32]> = match self.spaces.get(space) {
+        let seated: BTreeSet<SignatureKey> = match self.spaces.get(space) {
             Some(SpaceEntry::Active(a)) => a
                 .group
                 .devices()
@@ -146,7 +146,7 @@ impl<S: EngineStore> Engine<S> {
     }
 
     /// The departing devices of `space` (empty if none).
-    pub(super) fn departing_devices(&self, space: &SpaceId) -> BTreeSet<[u8; 32]> {
+    pub(super) fn departing_devices(&self, space: &SpaceId) -> BTreeSet<SignatureKey> {
         self.departing.get(space).cloned().unwrap_or_default()
     }
 
@@ -162,7 +162,7 @@ impl<S: EngineStore> Engine<S> {
     fn persist_departures(&mut self, space: &SpaceId) -> Result<(), EngineError> {
         match self.departing.get(space).filter(|set| !set.is_empty()) {
             Some(set) => {
-                let devices: Vec<[u8; 32]> = set.iter().copied().collect();
+                let devices: Vec<SignatureKey> = set.iter().cloned().collect();
                 let blob = postcard::to_allocvec(&devices)
                     .map_err(|e| EngineError::Serialization(e.to_string()))?;
                 self.store

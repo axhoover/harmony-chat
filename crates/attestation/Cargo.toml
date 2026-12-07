@@ -7,7 +7,7 @@ repository.workspace = true
 publish.workspace = true
 
 # A PURE, sans-io protocol that binds a transport `EndpointId` to a long-term
-# `IdentityId` via a domain-separated Ed25519 challenge-response. It closes the
+# `IdentityId` via a domain-separated hybrid-signature challenge-response. It closes the
 # media plane's sender-authentication gap (RFC 9605 §7.2): SFrame has no
 # per-sender auth, and the media plane's `unprotect` binding check trusts the
 # `sender: IdentityId` it is handed — today nothing authenticates that the
@@ -23,10 +23,8 @@ publish.workspace = true
 harmony-core-types.workspace = true
 # The device credential an attestation carries, and its verification.
 harmony-account.workspace = true
-# Ed25519 verification only (verify_strict — RFC 8032 canonical/strict checks).
-# Pinned to the SAME version `harmony-identity` already uses, so the workspace
-# resolves one ed25519-dalek. No signing here; default features suffice.
-ed25519-dalek = "=2.2.0"
+# Hybrid Ed25519 + ML-DSA-44 verification (both components must verify).
+harmony-sig.workspace = true
 serde.workspace = true
 # The `Attestation` artifact crosses the (deferred) transport boundary as opaque
 # postcard bytes — the workspace's wire/disk format. `use-std` pulls `alloc` for
