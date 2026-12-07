@@ -146,7 +146,9 @@ reply target and attachments.
 | 3 `React` | `{ target: OpId, emoji: EmojiRef, add: bool }` | Key `(target, emoji, author)`; max `(lamport, id)` per key wins. |
 | 4 `EmojiDef` | `{ name, image: FileRef, add: bool }` | Name owned by the `Add` with min `(lamport, id)`; only the owner's `Remove` frees it. |
 | 5 `Call` | `{ join: bool }` | Feed line only. |
-| 6.. | reserved: `Pin`, `ThreadOpen`, `ChannelMeta`, `Role`, ... | |
+| 6 | reserved for the membership work's `Leave` | |
+| 7 `Channel` | `Create { name }` / `Rename { target, name }` / `Delete { target }` (as built in E; this table planned it as `ChannelMeta`) | See §8 "As built". |
+| 8.. | reserved: `Pin`, `ThreadOpen`, `Role`, ... | |
 
 **Fold rules are functions of the op set, not of arrival order.** Every rule above picks a
 winner by min or max over `(lamport, id)`, which is a total order. A model built from any
@@ -341,6 +343,29 @@ document.
   (32 ms at 50k messages). A `blob_refs: hash → refcount` table maintained on op insert and
   erase answers it without a scan and keeps blob GC cheap.
 
+*As built (B2):* the MLS state is stored per OpenMLS storage entry (`group_entries`, keyed
+`space ‖ openmls key`, plus a `groups` list), but `crypto` keeps the in-memory OpenMLS
+provider rather than a provider that writes to redb: `SpaceGroup::state_delta` compares the
+provider's map with a copy of what was last persisted and returns only the changed and removed
+entries, which the engine writes and then `mark_persisted`. This keeps `crypto` free of the
+database and `store` free of OpenMLS, catches every change whichever OpenMLS path made it, and
+costs a second in-memory copy of the state plus a byte comparison per save (31 µs at
+`G = 128`). An application message changes only the message-secrets entry (about 2 KB at
+`G = 2`, 3.5 KB at 32). A store batch is one redb write transaction that every read in the
+batch also goes through; a backend error in any write rolls the whole batch back, and the
+engine then makes each group written in it do a full rewrite on its next save. `blob_refs` is
+keyed `space ‖ hash` so the keep-set stays per active space. Store schema 4 (3 when written; E took 3 first). Measured with
+`core_perf` and `msg_perf` (bytes from `/proc/self/io` `wchar`, which includes redb's own
+page writes, about 38 KB per commit here):
+
+| | before | after |
+|---|---|---|
+| bytes written per sent message, `G = 2` | 103 KB | 39 KB |
+| bytes written per sent message, `G = 128` | 1,095 KB | 43 KB |
+| store writes for a 2,000-message catch-up, `G = 2` / 50 | 68.3 / 69.5 MiB | 0.9 / 1.0 MiB |
+| `referenced_blob_hashes`, 50k messages | 35.3 ms | 0.1 ms |
+| durable commits per send / receive | 1 / 1 | 1 / 1 |
+
 ---
 
 ## 7. Engine, effects and runner structure
@@ -435,6 +460,34 @@ The rejected alternatives were one group per channel with a client-side folder, 
 deferring. With identity v2 (PR #21), linking or revoking a device is one commit per group,
 so per-server groups also keep device management cheap.
 
+**As built (PR E).** The MLS-group concept is now called a *space* throughout the code
+(`SpaceId`, `SpaceModel`, `create_space`, `join_space`, `EngineEvent::SpaceJoined`, ...); the
+rename was scripted so it can be re-run on top of other
+branches. Inside a space:
+
+- `ChannelId([u8; 32])` names a channel. `ChannelId::GENERAL` (all zeros) is built in, is
+  always listed first, and can be neither renamed nor deleted. Any other channel's id is the
+  id of the `ChannelChange::Create` op that made it (`ChannelId::created_by`), so ids are
+  unforgeable and need no allocation.
+- `Content::Channel(ChannelChange { Create { name } | Rename { target, name } | Delete
+  { target } })` is content kind 7 (6 is reserved for the membership work's `Leave`). Names are
+  validated by `validate_channel_name` (trimmed, 1 to 30 characters, no control characters)
+  on send and on fold.
+- Only `Post` carries a channel (`Post.channel`). Edits, deletes and reactions follow their
+  target; custom emoji and calls stay space-wide (one call per space for now).
+  `TypingBeat` carries the channel being typed in.
+- The fold (`harmony_model::fold_channels`, kept incrementally in `SpaceModel::channels`) is
+  order-independent: creates are collected first, then a `Rename` or `Delete` counts only
+  when its author created the target; the newest rename by `OrderKey` wins and a delete is
+  permanent. A rename or delete that arrives before its create still applies.
+- A post in a deleted or unknown channel is kept and replicated but not shown. Unread and
+  mention counts are per channel (`unread_in_channel`, `mentions_in_channel`); the app keeps
+  one last-read watermark per (space, channel) and sums them for the space's badge.
+
+Not yet built: roles in a group-context extension (all channel management is
+creator-only until roles land), private channels as separate groups, per-channel voice,
+channel categories and ordering, and lazy windows. `PROTOCOL_VERSION` 14, store schema 3.
+
 ---
 
 ## 9. Adding a feature after this lands
@@ -465,10 +518,10 @@ app-polish and identity v2 (#21) PRs so that no two threads rewrite the same fil
 | D1 | **Ops + model.** One `Post` kind for text/file/mention/reply; `content_kinds` renumbered to the §3.1 registry; a generic `send_op` replacing every `send_*`; the per-kind `Content::validate` table (engine on send, model on receive); store `id` and `targets` indexes with order-independent delete erasure; the new `harmony-model` crate with the reaction, revision, custom-emoji, call and unread folds moved out of `app`, checked by a permutation test. `PROTOCOL_VERSION` 12, store schema 2. | wire + storage break |
 | D2 | **Effects + runner services.** `EngineStep { events, effects }` with one ordered `Effect` list (§7.2); the runner loop split into service modules, each owning its state; the app event stream split into a lossless state stream and a lossy media stream (§7.3). | runner/app API change |
 | D3 | **Incremental model.** The incremental per-channel `ChannelModel` with `Delta`s (§4), kept by the app as ops land; the beats merged into one `MemberState` (§5). Lazy windows deferred. `PROTOCOL_VERSION` 13. | app API change + wire break |
-| E | **Spaces** (§8). | wire + storage break |
+| E | **Spaces** (§8): the MLS group renamed to a space; channels as `ChannelChange` ops (kind 7) inside it; `Post.channel`; per-channel feed, typing, unread and mentions. Roles deferred. `PROTOCOL_VERSION` 14, store schema 3. | wire + storage break |
 
 After E, the planned features land as op kinds: pins, threads, channel categories,
-roles and moderation, and the offline key-package directory (DEFERRED #8).
+roles and moderation. (Offline invites, DEFERRED #8, landed without a key-package directory: multi-contact invites, durable joins and a Welcome mailbox.)
 
 Each PR keeps `cargo xtask ci` green and adds tests with every behaviour change, per
 CLAUDE.md. PR B rewrote CLAUDE.md's rules about frozen `Content` indices, the dual chat

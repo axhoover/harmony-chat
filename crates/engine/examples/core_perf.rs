@@ -1,5 +1,5 @@
 //! Core profiling harness: where does the message plane spend its time as a
-//! channel grows (more members, more history, more traffic)?
+//! space grows (more members, more history, more traffic)?
 //!
 //! Run: `cargo run --release -p harmony-engine --example core_perf -- [SECTION]`
 //! where SECTION is one of `group`, `catchup`, `history`, `relay`, or `all`
@@ -17,9 +17,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use harmony_core_types::{
-    ChannelId, Content, FileRef, IdentityId, Message, MessageId, Post, SendTime,
+    Content, FileRef, IdentityId, Message, MessageId, Post, SendTime, SpaceId,
 };
-use harmony_crypto::ChannelGroup;
+use harmony_crypto::SpaceGroup;
 use harmony_engine::{Engine, EngineConfig, EngineStep, KeyExchange, RelayInstance};
 use harmony_identity::Keystore;
 use harmony_relay::{FrameKind, Relay};
@@ -99,18 +99,18 @@ fn mean(v: &[Duration]) -> f64 {
 fn deliver(step: &EngineStep, from: &IdentityId, to: &mut Node, now: u64) {
     for out in step.outbound() {
         to.engine
-            .handle_inbound(&out.channel, from, &out.frame, now)
+            .handle_inbound(&out.space, from, &out.frame, now)
             .unwrap();
     }
 }
 
-/// A two-real-node channel (A founder, B joined) grown to `size` members by
+/// A two-real-node space (A founder, B joined) grown to `size` members by
 /// adding `size - 2` filler identities that only publish a KeyPackage (they never
 /// process anything; A and B are the measured peers). B processes every add.
-fn grown_group(size: usize, ch: &ChannelId, now: &mut u64) -> (Node, Node) {
+fn grown_group(size: usize, ch: &SpaceId, now: &mut u64) -> (Node, Node) {
     let mut a = node("alice");
     let mut b = node("bob");
-    a.engine.create_channel(ch).unwrap();
+    a.engine.create_space(ch).unwrap();
     let pk = kp(&b.engine.publish_key_package(ch).unwrap());
     a.engine.add_member(ch, &pk, *now).unwrap();
     *now += 5_000;
@@ -137,9 +137,9 @@ fn section_group(sizes: &[usize]) {
     println!(
         "{:>5} {:>11} {:>10} {:>12} {:>12} {:>12} {:>12} {:>12} {:>15} {:>15}",
         "G",
-        "state blob",
-        "kv save",
-        "kv load",
+        "MLS state",
+        "diff",
+        "load",
         "send_op (text)",
         "recv",
         "presence",
@@ -148,27 +148,30 @@ fn section_group(sizes: &[usize]) {
         "KB written/beat"
     );
     for &g in sizes {
-        let ch = ChannelId("general".into());
+        let ch = SpaceId("general".into());
         let mut now = 1_000u64;
         let t = Instant::now();
         let (mut a, mut b) = grown_group(g, &ch, &mut now);
         let build = t.elapsed();
 
-        // Crypto-only: serialize / revive A's whole OpenMLS key-value store, which
-        // the engine does on EVERY send and receive (`persist_group`).
+        // Crypto-only: diff A's whole OpenMLS key-value store against its persisted
+        // copy (what the engine does on EVERY send and receive, `persist_group`,
+        // before writing only the changed entries), and revive it from the store's
+        // entries (startup).
         let (ks, store) = a.engine.into_parts();
-        let blob = store.load_state(&ch).unwrap();
+        let entries = store.load_state(&ch).unwrap();
+        let state_bytes: usize = entries.iter().map(|(k, v)| k.len() + v.len()).sum();
         a.engine = Engine::new(ks, store, config(), relay_instance()).unwrap();
-        let group = ChannelGroup::load_state(&ch, &blob).unwrap();
+        let group = SpaceGroup::load_state(&ch, entries.clone()).unwrap();
         let reps = 50;
         let t = Instant::now();
         for _ in 0..reps {
-            std::hint::black_box(group.save_state().unwrap());
+            std::hint::black_box(group.state_delta().unwrap());
         }
         let kv_save = t.elapsed() / reps;
         let t = Instant::now();
         for _ in 0..reps {
-            std::hint::black_box(ChannelGroup::load_state(&ch, &blob).unwrap());
+            std::hint::black_box(SpaceGroup::load_state(&ch, entries.clone()).unwrap());
         }
         let kv_load = t.elapsed() / reps;
 
@@ -217,7 +220,7 @@ fn section_group(sizes: &[usize]) {
         println!(
             "{:>5} {:>9}KB {:>8.3}ms {:>10.3}ms {:>10.3}ms {:>10.3}ms {:>10.3}ms {:>10.3}ms {:>14.1} {:>14.1}   (setup {:.1}s)",
             g,
-            blob.len() / 1024,
+            state_bytes / 1024,
             ms(kv_save),
             ms(kv_load),
             mean(&send),
@@ -233,7 +236,7 @@ fn section_group(sizes: &[usize]) {
 
 fn section_catchup(g: usize, n: usize) {
     println!("\n== catchup: {g} members; B offline while A sends {n}, then B pulls over the direct channel ==");
-    let ch = ChannelId("general".into());
+    let ch = SpaceId("general".into());
     let mut now = 1_000u64;
     let (mut a, mut b) = grown_group(g, &ch, &mut now);
     let t = Instant::now();
@@ -295,7 +298,7 @@ fn section_catchup(g: usize, n: usize) {
     );
 }
 
-fn synthetic(ch: &ChannelId, author: &IdentityId, i: u64, logical: u64) -> Message {
+fn synthetic(ch: &SpaceId, author: &IdentityId, i: u64, logical: u64) -> Message {
     let content = if i.is_multiple_of(100) {
         Content::Post(Post::file(FileRef {
             hash: *blake3::hash(&i.to_le_bytes()).as_bytes(),
@@ -312,7 +315,7 @@ fn synthetic(ch: &ChannelId, author: &IdentityId, i: u64, logical: u64) -> Messa
     seed.extend_from_slice(ch.0.as_bytes());
     Message {
         id: MessageId(*blake3::hash(&seed).as_bytes()),
-        channel: ch.clone(),
+        space: ch.clone(),
         author: author.clone(),
         time: SendTime {
             logical,
@@ -325,10 +328,10 @@ fn synthetic(ch: &ChannelId, author: &IdentityId, i: u64, logical: u64) -> Messa
 
 fn section_history(n: u64) {
     println!("\n== history: startup + whole-log scans with {n} stored messages ==");
-    let ch = ChannelId("general".into());
+    let ch = SpaceId("general".into());
     let a = node("alice");
     let mut engine = a.engine;
-    engine.create_channel(&ch).unwrap();
+    engine.create_space(&ch).unwrap();
     let id = a.id.clone();
     let (ks, mut store) = engine.into_parts();
     store.begin_batch();
@@ -391,7 +394,7 @@ fn section_relay() {
     println!("\n== relay: buffer at its byte cap (every observe evicts) ==");
     for frames in [2_000usize, 8_000, 32_000] {
         let mut relay = Relay::new(relay_instance());
-        let ch = ChannelId("general".into());
+        let ch = SpaceId("general".into());
         let origin = IdentityId([7; 32]);
         // Cap = `frames` 1 KiB frames; we push 2x that, so the second half evicts.
         relay.set_max_buffered_bytes(frames * 1024);
@@ -421,7 +424,7 @@ fn section_relay() {
 /// A tight send+receive loop at `g` members, for running under a profiler
 /// (`valgrind --tool=callgrind --toggle-collect='*send_loop*'`).
 #[inline(never)]
-fn send_loop(a: &mut Node, b: &mut Node, ch: &ChannelId, now: &mut u64, n: usize) {
+fn send_loop(a: &mut Node, b: &mut Node, ch: &SpaceId, now: &mut u64, n: usize) {
     let from = a.id.clone();
     for i in 0..n {
         *now += 10;
@@ -439,7 +442,7 @@ fn send_loop(a: &mut Node, b: &mut Node, ch: &ChannelId, now: &mut u64, n: usize
 }
 
 fn section_profile(g: usize) {
-    let ch = ChannelId("general".into());
+    let ch = SpaceId("general".into());
     let mut now = 1_000u64;
     let (mut a, mut b) = grown_group(g, &ch, &mut now);
     send_loop(&mut a, &mut b, &ch, &mut now, 200);

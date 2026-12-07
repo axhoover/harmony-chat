@@ -6,11 +6,11 @@ use harmony_relay::DEFAULT_TTL_MS;
 use crate::engine::MEDIA_MAX_DATAGRAM_PAYLOAD;
 
 /// Default [`EngineConfig::catch_up_gossip_budget`]: 32 KiB. A gossip catch-up
-/// batch is broadcast to the whole channel overlay, so it stays far below
+/// batch is broadcast to the whole space overlay, so it stays far below
 /// `harmony_transport::MAX_GOSSIP_PAYLOAD_BYTES` (the 256 KiB gossip cap minus
 /// framing) to keep that fan-out cheap; a far-behind peer uses the direct carrier
 /// ([`CATCH_UP_DIRECT_BUDGET`]). 128 KiB holds several post-quantum commits
-/// (~5-26 KB each in channels of up to 16 members) and dozens of chat frames, each
+/// (~5-26 KB each in spaces of up to 16 members) and dozens of chat frames, each
 /// of which carries a ~2.5 KB hybrid Ed25519 + ML-DSA-44 MLS signature since
 /// protocol 14 (DEFERRED.md #107); a single larger commit is
 /// always served alone (a batch includes its first frame whatever its size), which
@@ -19,7 +19,7 @@ use crate::engine::MEDIA_MAX_DATAGRAM_PAYLOAD;
 pub const CATCH_UP_GOSSIP_BUDGET: usize = 128 * 1024;
 
 /// Default [`EngineConfig::catch_up_direct_budget`]: 512 KiB, an eighth of the
-/// direct channel's 4 MiB payload cap (`harmony_transport::MAX_DIRECT_BYTES`), so
+/// direct space's 4 MiB payload cap (`harmony_transport::MAX_DIRECT_BYTES`), so
 /// the runner's envelope around the batch (the reply-to address and the artifact
 /// framing) always fits, with a wide margin. Large windows keep a
 /// far-behind peer's catch-up to a few round trips.
@@ -94,7 +94,7 @@ pub struct EngineConfig {
     /// message. A far-behind requester pulls the rest window by window
     /// (DEFERRED.md #103). Default: [`CATCH_UP_GOSSIP_BUDGET`].
     pub catch_up_gossip_budget: usize,
-    /// Byte budget for a catch-up batch this peer serves over the DIRECT channel
+    /// Byte budget for a catch-up batch this peer serves over the DIRECT space
     /// ([`Engine::answer_catch_up`]). Must leave room under the direct payload cap
     /// for the runner's envelope. Default: [`CATCH_UP_DIRECT_BUDGET`].
     pub catch_up_direct_budget: usize,

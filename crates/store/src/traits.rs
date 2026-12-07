@@ -1,7 +1,7 @@
 //! The persistence traits. Each has a `RedbStore` (durable) and a `MemoryStore`
 //! (in-memory test fake) implementation in sibling modules.
 
-use harmony_core_types::{ChannelId, IdentityId, Message, MessageId, ProfileRecord};
+use harmony_core_types::{IdentityId, Message, MessageId, ProfileRecord, SpaceId};
 
 use crate::StoreError;
 
@@ -16,51 +16,56 @@ pub trait MessageLog {
     /// duplicate.
     fn append(&mut self, message: Message) -> Result<(), StoreError>;
 
-    /// All messages for `channel`, in the total order
+    /// All messages for `space`, in the total order
     /// `(logical timestamp, MessageId bytes)`.
-    fn history(&self, channel: &ChannelId) -> Result<Vec<Message>, StoreError>;
+    fn history(&self, space: &SpaceId) -> Result<Vec<Message>, StoreError>;
 
-    /// The highest logical timestamp among `channel`'s messages, or `None` if the
-    /// channel has none. The log is keyed in `(logical, MessageId)` order, so this
+    /// The highest logical timestamp among `space`'s messages, or `None` if the
+    /// space has none. The log is keyed in `(logical, MessageId)` order, so this
     /// reads only the LAST row; used at startup to seed the Lamport clock without
     /// decoding the whole history.
-    fn max_logical(&self, channel: &ChannelId) -> Result<Option<u64>, StoreError>;
+    fn max_logical(&self, space: &SpaceId) -> Result<Option<u64>, StoreError>;
 
-    /// The message with id `message` in `channel`, or `None` if absent. Served
-    /// from an id index: one lookup, never a scan of the channel.
-    fn get(&self, channel: &ChannelId, message: &MessageId) -> Result<Option<Message>, StoreError>;
+    /// The message with id `message` in `space`, or `None` if absent. Served
+    /// from an id index: one lookup, never a scan of the space.
+    fn get(&self, space: &SpaceId, message: &MessageId) -> Result<Option<Message>, StoreError>;
 
-    /// Every logged message in `channel` whose [`Content::target`] is `target` (its
+    /// Every logged message in `space` whose [`Content::target`] is `target` (its
     /// edits, deletes and reactions), in `(logical, id)` order. Served from an index,
-    /// never a scan of the channel.
+    /// never a scan of the space.
     ///
     /// [`Content::target`]: harmony_core_types::Content::target
-    fn targeting(
-        &self,
-        channel: &ChannelId,
-        target: &MessageId,
-    ) -> Result<Vec<Message>, StoreError>;
+    fn targeting(&self, space: &SpaceId, target: &MessageId) -> Result<Vec<Message>, StoreError>;
 
-    /// Remove a single message by id from `channel`, if present. Idempotent: a
+    /// Every blob hash referenced by a message stored in `space` (its
+    /// [`Content::file_refs`]: attachments and custom-emoji images), each once, in
+    /// byte order. Served from a reference-count index kept with the log, never a
+    /// decode of the history; the host hands the union to the blob GC as the set
+    /// of files to keep.
+    ///
+    /// [`Content::file_refs`]: harmony_core_types::Content::file_refs
+    fn blob_hashes(&self, space: &SpaceId) -> Result<Vec<[u8; 32]>, StoreError>;
+
+    /// Remove a single message by id from `space`, if present. Idempotent: a
     /// missing id is a silent no-op. Used to discard a FAILED local send (see
     /// `Engine::delete_message`) — there is no retraction of messages others hold.
-    fn remove(&mut self, channel: &ChannelId, message: &MessageId) -> Result<(), StoreError>;
+    fn remove(&mut self, space: &SpaceId, message: &MessageId) -> Result<(), StoreError>;
 
-    /// Remove ALL messages for `channel`. Idempotent: an empty channel is a no-op.
-    /// Used when LEAVING a channel (see `Engine::leave_channel`) — the local copy of
-    /// the channel's history is deleted; this never touches other peers' logs.
-    fn clear_channel(&mut self, channel: &ChannelId) -> Result<(), StoreError>;
+    /// Remove ALL messages for `space`. Idempotent: an empty space is a no-op.
+    /// Used when LEAVING a space (see `Engine::leave_space`) — the local copy of
+    /// the space's history is deleted; this never touches other peers' logs.
+    fn clear_space(&mut self, space: &SpaceId) -> Result<(), StoreError>;
 
     /// Remove every message whose auto-deletion window has elapsed by `now_ms`
-    /// (see [`Message::is_expired`]), across ALL channels, returning the
-    /// `(channel, id)` of each removed message so the caller can surface a deletion
+    /// (see [`Message::is_expired`]), across ALL spaces, returning the
+    /// `(space, id)` of each removed message so the caller can surface a deletion
     /// to the UI. Idempotent: nothing expired is a no-op returning an empty vec.
     /// One scan; the caller throttles how often it runs.
-    fn delete_expired(&mut self, now_ms: u64) -> Result<Vec<(ChannelId, MessageId)>, StoreError>;
+    fn delete_expired(&mut self, now_ms: u64) -> Result<Vec<(SpaceId, MessageId)>, StoreError>;
 }
 
 /// One persisted catch-up cursor: "of the frames the responder run `instance`
-/// numbered on this channel, everything up to and including `seq` is applied".
+/// numbered on this space, everything up to and including `seq` is applied".
 ///
 /// `instance` is the opaque 16-byte id of ONE run of ONE responder's relay
 /// buffer (`harmony_relay::RelayInstance`). Sequence numbers are only
@@ -73,142 +78,222 @@ pub struct RelayMark {
     pub seq: u64,
 }
 
-/// Durable per-channel store-and-forward catch-up cursors for `harmony-relay`.
+/// Durable per-space store-and-forward catch-up cursors for `harmony-relay`.
 ///
-/// A channel holds a small ordered SET of [`RelayMark`]s, one per responder run
+/// A space holds a small ordered SET of [`RelayMark`]s, one per responder run
 /// this node has caught up from (most recently used first). On rejoin the relay
 /// sends them all and each responder resumes from its own entry, so persisting
 /// them means a restarted peer does NOT re-request history it already applied.
-/// The opaque per-channel frame buffers themselves are intentionally NOT
-/// persisted (memory-only in the relay). Cursors are per channel; they never
-/// conflate progress across channels.
+/// The opaque per-space frame buffers themselves are intentionally NOT
+/// persisted (memory-only in the relay). Cursors are per space; they never
+/// conflate progress across spaces.
 pub trait RelayMarkStore {
-    /// Replace `channel`'s cursor set with `marks` (in the given order). One
+    /// Replace `space`'s cursor set with `marks` (in the given order). One
     /// atomic write.
-    fn save_marks(&mut self, channel: &ChannelId, marks: &[RelayMark]) -> Result<(), StoreError>;
+    fn save_marks(&mut self, space: &SpaceId, marks: &[RelayMark]) -> Result<(), StoreError>;
 
-    /// Load `channel`'s cursor set in saved order, or an empty set if none was
+    /// Load `space`'s cursor set in saved order, or an empty set if none was
     /// ever saved (empty == "caught up to nothing").
-    fn load_marks(&self, channel: &ChannelId) -> Result<Vec<RelayMark>, StoreError>;
+    fn load_marks(&self, space: &SpaceId) -> Result<Vec<RelayMark>, StoreError>;
 
-    /// Every channel's persisted cursor set. Used by the relay to warm its
+    /// Every space's persisted cursor set. Used by the relay to warm its
     /// in-memory cursors at startup.
-    fn list_marks(&self) -> Result<Vec<(ChannelId, Vec<RelayMark>)>, StoreError>;
+    fn list_marks(&self) -> Result<Vec<(SpaceId, Vec<RelayMark>)>, StoreError>;
 
-    /// Delete `channel`'s cursor set. Idempotent: a missing set is a no-op. Used
-    /// when leaving a channel so a re-join later starts catch-up afresh.
-    fn delete_marks(&mut self, channel: &ChannelId) -> Result<(), StoreError>;
+    /// Delete `space`'s cursor set. Idempotent: a missing set is a no-op. Used
+    /// when leaving a space so a re-join later starts catch-up afresh.
+    fn delete_marks(&mut self, space: &SpaceId) -> Result<(), StoreError>;
 }
 
-/// Durable per-`(channel, epoch, kid)` SFrame **send-counter reservation** for the
+/// Durable per-`(space, epoch, kid)` SFrame **send-counter reservation** for the
 /// media plane (milestone media-nonce-persist).
 ///
 /// The ACTIVE half of the NONCE-SAFETY invariant (CLAUDE.md). The persisted value is
 /// a *reserve-ahead high-water*: it is always written BEFORE the counter it covers is
 /// used, so on disk it is `>=` every SFrame send counter ever emitted for that
-/// `(channel, epoch, kid)`. On restart the shell resumes the in-memory send counter
+/// `(space, epoch, kid)`. On restart the shell resumes the in-memory send counter
 /// at this value, which is therefore `>=` anything used pre-crash — so the AES-CTR
 /// counter never restarts at 0 under a `base_key` it already used (a catastrophic GCM
 /// `(key, nonce)` reuse). The `kid` is the RFC 9605 §5.2 SFrame KID as a plain `u64`;
 /// this crate never interprets it (no media-core/SFrame type crosses the boundary),
-/// exactly like [`GroupStateStore`]'s opaque blob.
+/// exactly like [`GroupStateStore`]'s opaque entries.
 pub trait MediaCounterStore {
     /// Persist (overwriting any prior value) the send-counter reservation for
-    /// `(channel, epoch, kid)`. One atomic, durable write — atomicity is what makes
+    /// `(space, epoch, kid)`. One atomic, durable write — atomicity is what makes
     /// reserve-before-use sound (a half-written reservation can never be observed).
     fn save_media_counter(
         &mut self,
-        channel: &ChannelId,
+        space: &SpaceId,
         epoch: u64,
         kid: u64,
         reserved: u64,
     ) -> Result<(), StoreError>;
 
-    /// Load the send-counter reservation for `(channel, epoch, kid)`, or `None` if
+    /// Load the send-counter reservation for `(space, epoch, kid)`, or `None` if
     /// none was ever saved (a fresh epoch, or a legacy DB written before this table
     /// existed — `None`, never an error). A `None` here is the signal to fall back to
     /// the conservative post-restart epoch advance.
     fn load_media_counter(
         &self,
-        channel: &ChannelId,
+        space: &SpaceId,
         epoch: u64,
         kid: u64,
     ) -> Result<Option<u64>, StoreError>;
 }
 
-/// Durable storage for opaque MLS group-state snapshot blobs, keyed by channel.
+/// A space's MLS group state as stored: its opaque OpenMLS storage entries,
+/// `(key, value)`, in key order.
+pub type GroupStateEntries = Vec<(Vec<u8>, Vec<u8>)>;
+
+/// One save of a space's MLS group state: the OpenMLS storage entries that
+/// changed since the previous save, as opaque `(key, value)` byte pairs.
 ///
-/// The blob is produced and consumed by `harmony-crypto`; this crate never
-/// interprets it.
+/// The store keeps a space's group state as one row per OpenMLS storage key, so
+/// a ratchet step (which changes one small entry) rewrites only that entry rather
+/// than the whole state, whose size grows with the member count. `harmony-crypto`
+/// computes the change; this crate never interprets the keys or values.
+#[derive(Clone, Copy, Debug)]
+pub struct GroupStateWrite<'a> {
+    /// Drop every entry stored for the space before applying `put` (a full
+    /// write: `put` then holds the whole state). Used for a new group, and after
+    /// a failed batch, when what is on disk is no longer known.
+    pub replace: bool,
+    /// Entries to insert or overwrite.
+    pub put: &'a [(Vec<u8>, Vec<u8>)],
+    /// Keys to remove. Removing an absent key is a no-op.
+    pub delete: &'a [Vec<u8>],
+}
+
+/// Durable storage for MLS group state, keyed by space: the group's OpenMLS
+/// storage entries plus the engine's record of a commit staged in them.
+///
+/// The entries are produced and consumed by `harmony-crypto`; this crate never
+/// interprets them.
 pub trait GroupStateStore {
-    /// Persist (overwriting any prior snapshot) the group-state blob for
-    /// `channel`, TOGETHER WITH the engine's record of the local commit staged in
-    /// that blob (`pending_commit`), in ONE atomic write. `None` clears any prior
-    /// record. Saving both at once means the record on disk always describes the
-    /// blob saved with it, so a restart that finds a staged commit in the blob also
-    /// finds what it was for (DEFERRED.md #6c). Both blobs are opaque here.
+    /// Apply `write` to `space`'s stored entries, TOGETHER WITH the engine's
+    /// record of the local commit staged in that state (`pending_commit`), in ONE
+    /// atomic write. `None` clears any prior record. Saving both at once means the
+    /// record on disk always describes the state saved with it, so a restart that
+    /// finds a staged commit in the state also finds what it was for (DEFERRED.md
+    /// #6c). After this the space is listed by [`Self::list_spaces`], even if
+    /// it holds no entries.
     fn save_state(
         &mut self,
-        channel: &ChannelId,
-        blob: &[u8],
+        space: &SpaceId,
+        write: GroupStateWrite<'_>,
         pending_commit: Option<&[u8]>,
     ) -> Result<(), StoreError>;
 
-    /// The pending-commit record saved with `channel`'s current group state, if
+    /// The pending-commit record saved with `space`'s current group state, if
     /// any (see [`Self::save_state`]).
-    fn load_pending_commit(&self, channel: &ChannelId) -> Result<Option<Vec<u8>>, StoreError>;
+    fn load_pending_commit(&self, space: &SpaceId) -> Result<Option<Vec<u8>>, StoreError>;
 
-    /// Load the most recently saved group-state blob for `channel`, or
-    /// [`StoreError::NotFound`] if none was ever saved.
-    fn load_state(&self, channel: &ChannelId) -> Result<Vec<u8>, StoreError>;
+    /// Every stored entry of `space`'s group state, as `(key, value)` in key
+    /// order, or [`StoreError::NotFound`] if no state was ever saved for it.
+    fn load_state(&self, space: &SpaceId) -> Result<GroupStateEntries, StoreError>;
 
-    /// Every channel that currently has a saved group state.
-    fn list_channels(&self) -> Result<Vec<ChannelId>, StoreError>;
+    /// Every space that currently has a saved group state.
+    fn list_spaces(&self) -> Result<Vec<SpaceId>, StoreError>;
 
-    /// Delete `channel`'s group-state snapshot and its pending-commit record.
-    /// Idempotent: absent state is a no-op. After this, `list_channels` no longer reports the channel, so a
+    /// Delete `space`'s group state (every entry) and its pending-commit record.
+    /// Idempotent: absent state is a no-op. After this, `list_spaces` no longer reports the space, so a
     /// restarted peer does not revive (and re-subscribe to) it — the durable
     /// signal that we have LEFT.
-    fn delete_state(&mut self, channel: &ChannelId) -> Result<(), StoreError>;
+    fn delete_state(&mut self, space: &SpaceId) -> Result<(), StoreError>;
 }
 
-/// Durable storage for a per-channel **bootstrap-peers** blob, keyed by channel.
+/// Durable storage for a per-space **bootstrap-peers** blob, keyed by space.
 ///
 /// The runner persists the dialable addresses (`PeerAddr`s) it has learned for a
-/// channel so a restarted peer — including a founder, which has no join-time
+/// space so a restarted peer — including a founder, which has no join-time
 /// inviter — can re-dial known members and re-form the gossip mesh. The blob is
 /// opaque here (the runner postcard-encodes a `Vec<PeerAddr>`); this crate never
 /// interprets it, exactly like [`GroupStateStore`].
-pub trait ChannelPeerStore {
-    /// Persist (overwriting any prior blob) the learned-peers blob for `channel`.
+pub trait SpacePeerStore {
+    /// Persist (overwriting any prior blob) the learned-peers blob for `space`.
     /// One atomic write.
-    fn save_peers(&mut self, channel: &ChannelId, blob: &[u8]) -> Result<(), StoreError>;
+    fn save_peers(&mut self, space: &SpaceId, blob: &[u8]) -> Result<(), StoreError>;
 
-    /// Load the learned-peers blob for `channel`, or `None` if none was saved.
-    fn load_peers(&self, channel: &ChannelId) -> Result<Option<Vec<u8>>, StoreError>;
+    /// Load the learned-peers blob for `space`, or `None` if none was saved.
+    fn load_peers(&self, space: &SpaceId) -> Result<Option<Vec<u8>>, StoreError>;
 
-    /// Delete `channel`'s learned-peers blob. Idempotent: absent is a no-op. Used
-    /// when leaving so we stop re-dialing a channel we are no longer in.
-    fn delete_peers(&mut self, channel: &ChannelId) -> Result<(), StoreError>;
+    /// Delete `space`'s learned-peers blob. Idempotent: absent is a no-op. Used
+    /// when leaving so we stop re-dialing a space we are no longer in.
+    fn delete_peers(&mut self, space: &SpaceId) -> Result<(), StoreError>;
 }
 
-/// Durable storage for each channel's 32-byte gossip **topic key**
-/// (DEFERRED.md #105), keyed by channel.
+/// Durable storage for each space's 32-byte gossip **topic key**
+/// (DEFERRED.md #105), keyed by space.
 ///
-/// The key is mixed into the channel's gossip topic, so a restarted member must
+/// The key is mixed into the space's gossip topic, so a restarted member must
 /// read back the exact key to rejoin its overlay. Raw bytes here; the runner
-/// wraps them in the transport's `TopicKey`. Written BEFORE the channel's group
+/// wraps them in the transport's `TopicKey`. Written BEFORE the space's group
 /// state (create / join-from-Welcome), so a revived member always has its key.
-pub trait ChannelTopicStore {
-    /// Persist (overwriting any prior key) `channel`'s topic key. One atomic write.
-    fn save_topic_key(&mut self, channel: &ChannelId, key: &[u8; 32]) -> Result<(), StoreError>;
+pub trait SpaceTopicStore {
+    /// Persist (overwriting any prior key) `space`'s topic key. One atomic write.
+    fn save_topic_key(&mut self, space: &SpaceId, key: &[u8; 32]) -> Result<(), StoreError>;
 
-    /// Load `channel`'s topic key, or `None` if none was saved. A stored value of
+    /// Load `space`'s topic key, or `None` if none was saved. A stored value of
     /// the wrong length is [`StoreError::Corrupt`], never silently truncated.
-    fn load_topic_key(&self, channel: &ChannelId) -> Result<Option<[u8; 32]>, StoreError>;
+    fn load_topic_key(&self, space: &SpaceId) -> Result<Option<[u8; 32]>, StoreError>;
 
-    /// Delete `channel`'s topic key. Idempotent: absent is a no-op. Used on leave.
-    fn delete_topic_key(&mut self, channel: &ChannelId) -> Result<(), StoreError>;
+    /// Delete `space`'s topic key. Idempotent: absent is a no-op. Used on leave.
+    fn delete_topic_key(&mut self, space: &SpaceId) -> Result<(), StoreError>;
+}
+
+/// Which per-space MEMBERSHIP record a [`MembershipStore`] row holds. Each slot is
+/// one opaque blob per space that its owner (engine or runner) encodes; this crate
+/// never interprets it. The discriminant is the on-disk key prefix: append-only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MembershipSlot {
+    /// The engine's set of DEPARTING devices of a space (DEFERRED.md #35): leaves
+    /// whose account sent a `Leave` and that a commit has not removed yet.
+    Departures = 0,
+    /// The engine's PENDING JOIN of a space (DEFERRED.md #8): the KeyPackage and
+    /// its private keys, kept until a Welcome arrives so the join survives a
+    /// restart (the runner keeps the invite's contacts in [`SpacePeerStore`]).
+    PendingJoin = 1,
+    /// The runner's WELCOME MAILBOX of a space (DEFERRED.md #8): Welcomes this
+    /// member issued and has not yet seen delivered, retried until the joiner is
+    /// reached or the entry expires.
+    WelcomeMailbox = 2,
+}
+
+impl MembershipSlot {
+    /// The on-disk key prefix byte of this slot.
+    pub fn tag(self) -> u8 {
+        self as u8
+    }
+}
+
+/// Durable per-space membership records (see [`MembershipSlot`]): one opaque blob
+/// per `(slot, space)`. A PendingJoin row exists BEFORE the space has any group
+/// state, so this is keyed independently of [`GroupStateStore`].
+pub trait MembershipStore {
+    /// Persist (overwriting) the `slot` blob of `space`. One atomic write.
+    fn save_membership(
+        &mut self,
+        slot: MembershipSlot,
+        space: &SpaceId,
+        blob: &[u8],
+    ) -> Result<(), StoreError>;
+
+    /// Load the `slot` blob of `space`, or `None` if none was saved.
+    fn load_membership(
+        &self,
+        slot: MembershipSlot,
+        space: &SpaceId,
+    ) -> Result<Option<Vec<u8>>, StoreError>;
+
+    /// Delete the `slot` blob of `space`. Idempotent: absent is a no-op.
+    fn delete_membership(
+        &mut self,
+        slot: MembershipSlot,
+        space: &SpaceId,
+    ) -> Result<(), StoreError>;
+
+    /// Every `(space, blob)` saved under `slot`, in space-name order.
+    fn list_membership(&self, slot: MembershipSlot) -> Result<Vec<(SpaceId, Vec<u8>)>, StoreError>;
 }
 
 /// Durable, last-writer-wins cache of peers' display [`ProfileRecord`]s, keyed by
@@ -237,7 +322,7 @@ pub trait ProfileStore {
 /// account log, device certs and revocations), keyed by [`IdentityId`].
 ///
 /// The bytes are OPAQUE here (the engine encodes and verifies them with
-/// `harmony-account`), exactly like [`ChannelPeerStore`]: the store never
+/// `harmony-account`), exactly like [`SpacePeerStore`]: the store never
 /// interprets them. The engine merges before writing, so a plain overwrite is
 /// correct; the cache lets a restarted peer still refuse a revoked device it
 /// learned about earlier.
@@ -249,31 +334,40 @@ pub trait AccountStore {
     fn list_accounts(&self) -> Result<Vec<(IdentityId, Vec<u8>)>, StoreError>;
 }
 
-/// Coalesce several logical writes into ONE durable sync.
+/// Coalesce several logical writes into ONE atomic, durable commit.
 ///
 /// Every write method on the other traits is, by default, individually durable
 /// (one committed transaction + one fsync). Between [`Self::begin_batch`] and the
-/// matching [`Self::end_batch`] a store MAY instead commit writes non-durably —
-/// they are still immediately visible to later reads, atomic per call, and applied
-/// in order — and then make ALL of them durable together in `end_batch`, with one
-/// sync. A crash before `end_batch` returns rolls the store back to its state at
-/// `begin_batch` (every write of the batch lost, none torn).
+/// matching [`Self::end_batch`] a store MAY instead collect the writes into one
+/// transaction — still immediately visible to later reads through the store, and
+/// applied in order — and commit it in `end_batch`, with one sync. A crash before
+/// `end_batch` returns rolls the store back to its state at `begin_batch` (every
+/// write of the batch lost, none torn).
+///
+/// If a write inside a batch fails in the backend (so it may have been applied in
+/// part), the store rolls the WHOLE batch back at `end_batch` and returns an
+/// error from it; until then, later writes and reads in the batch may still see
+/// that partial write. A write that fails for any other reason (a value that
+/// does not encode or decode) never leaves a half-written row, and does not fail
+/// the batch.
 ///
 /// The caller's contract: produce NO externally visible effect that depends on a
 /// batched write (e.g. transmitting a frame whose MLS ratchet advance was batched)
-/// until `end_batch` has returned `Ok`. The engine upholds this by batching only
-/// within a single sans-io call, whose effects leave only via the returned step.
+/// until `end_batch` has returned `Ok`, and treat an `Err` from it as "nothing
+/// written since `begin_batch` is on disk". The engine upholds this by batching
+/// only within a single sans-io call, whose effects leave only via the returned
+/// step.
 ///
-/// Batches nest: only the outermost `end_batch` syncs. Both methods default to
+/// Batches nest: only the outermost `end_batch` commits. Both methods default to
 /// no-ops, which is correct for a store whose writes are already durable (or
 /// never durable, like [`crate::MemoryStore`]).
 pub trait WriteBatch {
     /// Start (or nest into) a batch.
     fn begin_batch(&mut self) {}
 
-    /// Leave the batch; the outermost call makes every batched write durable.
-    /// Returns an error if that sync fails, in which case the batched writes are
-    /// visible in this process but NOT guaranteed durable.
+    /// Leave the batch; the outermost call commits every batched write durably.
+    /// Returns an error if a write in the batch failed or the commit fails; then
+    /// none of the batch's writes is stored.
     fn end_batch(&mut self) -> Result<(), StoreError> {
         Ok(())
     }

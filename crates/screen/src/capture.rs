@@ -19,6 +19,13 @@ pub trait ScreenCapture: Send {
     /// The fixed capture dimensions (even width/height). The encoder + muxer are built
     /// from these once at share start.
     fn dimensions(&self) -> (u32, u32);
+
+    /// True once the source is gone for good (the shared window was closed, its display
+    /// unplugged): no frame will ever come again, so the share should end. Defaults to
+    /// `false` for sources that cannot end on their own.
+    fn ended(&self) -> bool {
+        false
+    }
 }
 
 /// A deterministic moving test pattern: a time-varying gradient plus a block that sweeps

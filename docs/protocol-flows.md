@@ -41,9 +41,18 @@ The founder is the only member and the only peer on the topic until someone join
 
 ## 2. Invite and join
 
-An invite link is `harmony://join/` ‖ base64url(postcard(`Invite { channel, inviter: PeerAddr }`))
-(`crates/app/src/invite.rs`). `PeerAddr` is the inviter's `EndpointId`, direct socket
-addresses, and relay URL. **The link holds no secret and no `IdentityId`.**
+An invite link is `harmony://join/` ‖ base64url(postcard(`Invite { channel, contacts: Vec<PeerAddr> }`))
+(`crates/app/src/invite.rs`). The contacts are the inviter first, then up to three members it
+recently learned; each `PeerAddr` is an `EndpointId`, direct socket addresses, and relay URL.
+**The link holds no secret and no `IdentityId`.**
+
+Since DEFERRED #8 the joiner asks ONE contact at a time and keeps asking (moving on when a
+contact is unreachable, backing off after a full round, resuming after a restart with the same
+persisted KeyPackage) until a Welcome arrives; "I" below is whichever contact admitted it. The
+admitter keeps the Welcome in a durable mailbox and redelivers it until it arrives (at most 7
+days), at once when the same joiner endpoint asks again. Leaving (DEFERRED #35) broadcasts a
+logged `Leave`; one designated member then commits the removal of the leaver's account leaves,
+as for a revoked device.
 
 ```mermaid
 sequenceDiagram
@@ -72,7 +81,7 @@ sequenceDiagram
 
 What is and is not checked along the way:
 
-- **The inviter admits automatically.** `on_key_package` (`crates/runner/src/loop_state/membership.rs`)
+- **Any member admits automatically.** `on_key_package` (`crates/runner/src/loop_state/membership.rs`)
   adds any well-formed KeyPackage for a channel the inviter is in. There is no user prompt,
   token, or allow-list. "Public channels everyone can join" is implemented literally: anyone
   who can reach a member's `harmony/direct/0` endpoint with a channel name can join it.
@@ -332,10 +341,10 @@ Any other leading byte is a typed decode error; no older form is read.
 | 1 | `KIND_PROFILE` | `postcard(ProfileRecord)` | cached; relayed best-effort |
 | 2 | `KIND_ACCOUNT` | `postcard(AccountAnnounce)` | cached; relayed |
 
-`content_kind` (`codec::content_kinds`): 0 `Text`, 1 `File`, 2 `Call`, 3 `Mention`,
-4 `Reaction`, 5 `Reply`, 6 `Emoji`, 7 `Edit`, 8 `Delete`. An unknown envelope `kind` is
-skipped with a warning; an unknown `content_kind`, or a body that does not decode
-canonically, becomes a stored `Content::Unknown` placeholder. `PROTOCOL_VERSION` is 11.
+`content_kind` (`codec::content_kinds`): 0 `Post`, 1 `Edit`, 2 `Delete`, 3 `Reaction`,
+4 `Emoji`, 5 `Call`, 6 `Leave` (empty body). An unknown envelope `kind` is skipped with a
+warning; an unknown `content_kind`, or a body that does not decode canonically, becomes a
+stored `Content::Unknown` placeholder. `PROTOCOL_VERSION` is 16.
 
 ### Signal lane (`TAG_SIGNAL` = 0x02)
 
@@ -372,12 +381,15 @@ for its local echo, so no check is needed and none can be bypassed.
 
 ```
 postcard(KxEnvelope { from: PeerAddr, artifact: KxArtifact })
-KxArtifact = KeyPackage { channel, bytes } | Welcome { channel, bytes }
+KxArtifact = KeyPackage { channel, bytes } | Welcome { channel, bytes, topic_key }
            | CatchUpRequest { channel, frame } | CatchUpBatch { channel, frame }
 ```
 
-`from` is self-asserted; nothing compares it to the QUIC peer's authenticated `EndpointId`
-(`crates/runner/src/lib.rs`, `KxEnvelope`).
+`from` is self-asserted. Two paths compare it to the QUIC peer's authenticated `EndpointId`:
+a catch-up request is answered only when they match, and a mailbox Welcome is redirected to a
+new `from` only when it, the authenticated sender and the Welcome's original destination are
+the same endpoint (DEFERRED #8). A first KeyPackage still routes its Welcome to the claimed
+`from` (`crates/runner/src/lib.rs`, `KxEnvelope`).
 
 ### Media
 

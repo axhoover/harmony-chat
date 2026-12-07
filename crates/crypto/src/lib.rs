@@ -1,6 +1,6 @@
 //! Group message encryption.
 //!
-//! A channel == an MLS group (RFC 9420), implemented with [OpenMLS]. This crate
+//! A space == an MLS group (RFC 9420), implemented with [OpenMLS]. This crate
 //! wraps group lifecycle (create / join / add / remove), application-message
 //! encrypt/decrypt, and handshake (Commit / Welcome) handling behind a small
 //! interface so the rest of the app never touches raw MLS types. Everything that
@@ -26,9 +26,10 @@
 //! point is verified by `harmony-sig` through [`HarmonyProvider`].
 //!
 //! Modules: [`mod@error`] (the boundary error + OpenMLS-error classifier),
-//! [`mod@wire`] (identity/credential helpers + the group-state snapshot codec),
-//! [`mod@group`] (the live [`ChannelGroup`] + [`PendingMember`] + inbound-frame
-//! classification), [`mod@signal`] (the per-epoch signal lane for ephemeral state).
+//! [`mod@wire`] (identity/credential helpers), [`mod@group`] (the live
+//! [`SpaceGroup`] + [`PendingMember`] + inbound-frame classification),
+//! [`mod@state`] (persisting a group as per-entry changes), [`mod@signal`] (the
+//! per-epoch signal lane for ephemeral state).
 //!
 //! [OpenMLS]: https://book.openmls.tech
 
@@ -38,16 +39,18 @@ mod error;
 mod group;
 mod provider;
 mod signal;
+mod state;
 mod wire;
 
 pub use error::CryptoError;
-pub use group::{frame_meta, ChannelGroup, FrameMeta, Incoming, PendingMember};
+pub use group::{frame_meta, FrameMeta, Incoming, PendingMember, SpaceGroup};
 pub use harmony_account::{DeviceCredential, VerifiedDevice};
 pub use provider::{DeviceSigner, HarmonyProvider, HybridCrypto};
 pub use signal::{OpenedSignal, MAX_SIGNAL_BODY, SIGNAL_EXPORTER_LABEL};
+pub use state::{StateDelta, StateEntries};
 pub use wire::{device_in_key_package, signer_from_device};
 
-/// The one ciphersuite every channel uses:
+/// The one ciphersuite every space uses:
 /// `MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44`
 /// (draft-ietf-mls-pq-ciphersuites; OpenMLS's provisional code point `0x0052`).
 ///

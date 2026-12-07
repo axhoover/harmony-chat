@@ -6,7 +6,7 @@
 //! future quantum computer ("harvest now, decrypt later"). Most of what crosses
 //! these connections is already MLS or SFrame ciphertext, but some of it is
 //! protected ONLY by this TLS layer: file and avatar blob bytes (iroh-blobs), the
-//! channel topic key sent beside a Welcome, catch-up batches, and all metadata.
+//! space topic key sent beside a Welcome, catch-up batches, and all metadata.
 //!
 //! This module adds the hybrid **X25519MLKEM768** group
 //! ([draft-ietf-tls-ecdhe-mlkem], IANA code point `0x11EC`, the group Chrome,

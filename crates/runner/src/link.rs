@@ -7,23 +7,23 @@
 //!
 //! When the existing device's user confirms, [`LinkRequest::approve`] certifies
 //! the key through the runner (which announces the updated record on every
-//! channel), then sends the grant: the record, the root (decision D1), the
-//! username, the channel list with this device's address as the bootstrap, the
-//! caller's opaque settings blob, and the channels' history (decision D2).
+//! space), then sends the grant: the record, the root (decision D1), the
+//! username, the space list with this device's address as the bootstrap, the
+//! caller's opaque settings blob, and the spaces' history (decision D2).
 //!
 //! The new device's user confirms the same number before
 //! [`LinkingDevice::receive`] is trusted: the number is derived from both
 //! endpoint ids, so a third party that dialed with a stolen code shows a
 //! different one. [`LinkedAccount::finish`] then writes the keystore; the caller
 //! imports the history into the store before building the engine and joins each
-//! channel through the normal KeyPackage → Welcome flow, bootstrapping from the
+//! space through the normal KeyPackage → Welcome flow, bootstrapping from the
 //! existing device.
 //!
 //! Avatar and file BYTES are not carried (they never propagate; the new device
 //! fetches them on demand like any member).
 
 use harmony_account::AccountRecord;
-use harmony_core_types::{ChannelId, Message, SignatureKey};
+use harmony_core_types::{Message, SignatureKey, SpaceId};
 use harmony_identity::{Keystore, PendingDevice, RootGrant};
 use harmony_store::MessageLog;
 use harmony_transport::{
@@ -50,7 +50,7 @@ enum LinkMessage {
         record: Vec<u8>,
         root: Option<(u32, [u8; 32])>,
         username: String,
-        channels: Vec<ChannelId>,
+        spaces: Vec<SpaceId>,
         bootstrap: PeerAddr,
         settings: Vec<u8>,
     },
@@ -114,7 +114,7 @@ impl LinkRequest {
     }
 
     /// The user confirmed the numbers match: certify the device, then send it
-    /// the account, the channel list, `settings` and every channel's history.
+    /// the account, the space list, `settings` and every space's history.
     pub async fn approve(
         mut self,
         runner: &RunnerHandle,
@@ -123,19 +123,19 @@ impl LinkRequest {
         let grant = runner
             .certify_device(self.device_key.clone(), self.label.clone())
             .await?;
-        let channels = runner.channels().await?;
+        let spaces = runner.spaces().await?;
         let message = LinkMessage::Grant {
             record: grant.record,
             root: grant.root.as_ref().map(|g| (g.seq, *g.seed)),
             username: grant.username,
-            channels: channels.clone(),
+            spaces: spaces.clone(),
             bootstrap: runner.local_peer_addr(),
             settings,
         };
         self.session.send(&encode(&message)?).await?;
         drop(message);
-        for channel in channels {
-            let history = runner.history(channel).await?;
+        for space in spaces {
+            let history = runner.history(space).await?;
             for chunk in history_chunks(history)? {
                 self.session
                     .send(&encode(&LinkMessage::History(chunk))?)
@@ -236,15 +236,15 @@ impl LinkingDevice {
     /// the numbers match.
     pub async fn receive(mut self) -> Result<LinkedAccount, RunnerError> {
         let first = Zeroizing::new(self.session.recv().await?);
-        let (record, root, username, channels, bootstrap, settings) = match decode(&first)? {
+        let (record, root, username, spaces, bootstrap, settings) = match decode(&first)? {
             LinkMessage::Grant {
                 record,
                 root,
                 username,
-                channels,
+                spaces,
                 bootstrap,
                 settings,
-            } => (record, root, username, channels, bootstrap, settings),
+            } => (record, root, username, spaces, bootstrap, settings),
             LinkMessage::Rejected => {
                 self.session.close().await;
                 return Err(RunnerError::Link(
@@ -267,8 +267,8 @@ impl LinkingDevice {
             let bytes = self.session.recv().await?;
             match decode(&bytes)? {
                 LinkMessage::History(chunk) => {
-                    // Only channels the grant named; anything else is dropped.
-                    history.extend(chunk.into_iter().filter(|m| channels.contains(&m.channel)));
+                    // Only spaces the grant named; anything else is dropped.
+                    history.extend(chunk.into_iter().filter(|m| spaces.contains(&m.space)));
                 }
                 LinkMessage::Done => break,
                 _ => {
@@ -283,7 +283,7 @@ impl LinkingDevice {
             record,
             root,
             username,
-            channels,
+            spaces,
             bootstrap,
             settings,
             history,
@@ -297,7 +297,7 @@ pub struct LinkedAccount {
     record: AccountRecord,
     root: Option<RootGrant>,
     username: String,
-    channels: Vec<ChannelId>,
+    spaces: Vec<SpaceId>,
     bootstrap: PeerAddr,
     settings: Vec<u8>,
     history: Vec<Message>,
@@ -307,7 +307,7 @@ impl std::fmt::Debug for LinkedAccount {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LinkedAccount")
             .field("username", &self.username)
-            .field("channels", &self.channels)
+            .field("channels", &self.spaces)
             .field("history", &self.history.len())
             .finish_non_exhaustive()
     }
@@ -315,10 +315,10 @@ impl std::fmt::Debug for LinkedAccount {
 
 /// What the caller does after [`LinkedAccount::finish`]: import `history`
 /// (see [`LinkedState::import_history`]), build the engine, then
-/// `join_channel(channel, vec![bootstrap])` for each of `channels`.
+/// `join_space(space, vec![bootstrap])` for each of `spaces`.
 #[derive(Debug)]
 pub struct LinkedState {
-    pub channels: Vec<ChannelId>,
+    pub spaces: Vec<SpaceId>,
     pub bootstrap: PeerAddr,
     pub settings: Vec<u8>,
     pub history: Vec<Message>,
@@ -355,7 +355,7 @@ impl LinkedAccount {
         Ok((
             keystore,
             LinkedState {
-                channels: self.channels,
+                spaces: self.spaces,
                 bootstrap: self.bootstrap,
                 settings: self.settings,
                 history: self.history,
@@ -375,7 +375,7 @@ mod tests {
     fn msg(i: u64, len: usize) -> Message {
         Message {
             id: MessageId([i as u8; 32]),
-            channel: ChannelId("c".into()),
+            space: SpaceId("c".into()),
             author: IdentityId([0; 32]),
             time: SendTime {
                 logical: i,

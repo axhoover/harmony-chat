@@ -7,7 +7,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use harmony_core_types::{ChannelId, Content, IdentityId, Post};
+use harmony_core_types::{Content, IdentityId, Post, SpaceId};
 use harmony_engine::{
     Effect, Engine, EngineConfig, EngineError, EngineEvent, EngineStep, KeyExchange, RelayInstance,
 };
@@ -33,8 +33,8 @@ fn config() -> EngineConfig {
     }
 }
 
-fn channel() -> ChannelId {
-    ChannelId("general".to_string())
+fn space() -> SpaceId {
+    SpaceId("general".to_string())
 }
 
 struct Dev {
@@ -56,7 +56,7 @@ fn new_account(name: &str) -> Dev {
 }
 
 /// Link a new device to `primary`'s account: certify its key (announced on
-/// every channel `primary` is in; returned) and hand it the record + root.
+/// every space `primary` is in; returned) and hand it the record + root.
 fn link(primary: &mut Dev, now: u64) -> (Dev, EngineStep) {
     let pending = PendingDevice::generate();
     let step = primary
@@ -91,7 +91,7 @@ fn deliver(step: &EngineStep, to: &mut Dev, from: &IdentityId, now: u64) -> Engi
     for out in step.outbound() {
         let produced = to
             .engine
-            .handle_inbound(&out.channel, from, &out.frame, now)
+            .handle_inbound(&out.space, from, &out.frame, now)
             .unwrap();
         acc.append(produced);
     }
@@ -131,7 +131,7 @@ fn text_from(step: &EngineStep) -> Option<(IdentityId, String)> {
 /// `committer` adds the device behind `kp`; the commit reaches `others`, the
 /// Welcome reaches `joiner`. Every party ends at the same epoch.
 fn add_device(committer: &mut Dev, others: &mut [&mut Dev], joiner: &mut Dev, now: u64) {
-    let ch = channel();
+    let ch = space();
     let kp = key_package(&joiner.engine.publish_key_package(&ch).unwrap());
     let commit = committer.engine.add_member(&ch, &kp, now).unwrap();
     let from = committer.id.clone();
@@ -146,13 +146,13 @@ fn add_device(committer: &mut Dev, others: &mut [&mut Dev], joiner: &mut Dev, no
         .unwrap();
 }
 
-/// Alice (laptop) founds the channel and adds Bob, then links her phone and
+/// Alice (laptop) founds the space and adds Bob, then links her phone and
 /// adds it. Returns (laptop, phone, bob), all at the same epoch.
 fn alice_two_devices_and_bob() -> (Dev, Dev, Dev) {
-    let ch = channel();
+    let ch = space();
     let mut laptop = new_account("alice");
     let mut bob = new_account("bob");
-    laptop.engine.create_channel(&ch).unwrap();
+    laptop.engine.create_space(&ch).unwrap();
     add_device(&mut laptop, &mut [], &mut bob, 1_000);
 
     let (mut phone, announce) = link(&mut laptop, 10_000);
@@ -170,7 +170,7 @@ fn alice_two_devices_and_bob() -> (Dev, Dev, Dev) {
 
 #[test]
 fn a_second_device_joins_and_speaks_as_the_account() {
-    let ch = channel();
+    let ch = space();
     let (laptop, mut phone, mut bob) = alice_two_devices_and_bob();
 
     // One account, two leaves.
@@ -212,7 +212,7 @@ fn a_second_device_joins_and_speaks_as_the_account() {
 
 #[test]
 fn a_revoked_device_is_dropped_then_removed_and_signed_out() {
-    let ch = channel();
+    let ch = space();
     let (mut laptop, mut phone, mut bob) = alice_two_devices_and_bob();
     let phone_key = phone.engine.device_key();
 
@@ -279,8 +279,8 @@ fn a_revoked_device_is_dropped_then_removed_and_signed_out() {
     );
 
     // Nobody seats the revoked device again.
-    let other = ChannelId("other".to_string());
-    bob.engine.create_channel(&other).unwrap();
+    let other = SpaceId("other".to_string());
+    bob.engine.create_space(&other).unwrap();
     let kp = key_package(&phone.engine.publish_key_package(&other).unwrap());
     assert!(matches!(
         bob.engine.add_member(&other, &kp, 50_000),
@@ -290,7 +290,7 @@ fn a_revoked_device_is_dropped_then_removed_and_signed_out() {
 
 #[test]
 fn only_the_designated_member_removes_a_revoked_leaf() {
-    let ch = channel();
+    let ch = space();
     let (mut laptop, phone, mut bob) = alice_two_devices_and_bob();
     let phone_key = phone.engine.device_key();
 

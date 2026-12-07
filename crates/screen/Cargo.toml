@@ -35,7 +35,10 @@ objc2-video-toolbox = { version = "=0.3.2", default-features = false, features =
 # cpal on the `alsa` native-library link (cargo forbids two `links="alsa"` crates). This
 # crate is pure Apple-framework bindings — no cpal — so it composes cleanly. macOS-only;
 # the capture path is MANUAL-tested (no display in CI). Pinned EXACT (fast-moving bindings).
-screencapturekit = "=7.0.1"
+# `macos_14_0` adds SCScreenshotManager (picker thumbnails) and SCShareableContentInfo
+# (a window's true pixel size); both are `#available`-guarded in the bridge, so on macOS 13
+# they just return an error and we fall back (placeholder thumbnail, point size).
+screencapturekit = { version = "=7.0.1", features = ["macos_14_0"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 # Real Windows screen capture via Windows.Graphics.Capture (WGC) + D3D11. The official
@@ -53,9 +56,12 @@ windows = { version = "=0.62.2", features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dwm",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
+    "Win32_Storage_Xps",
+    "Win32_System_Threading",
     "Win32_System_WinRT_Direct3D11",
     "Win32_System_WinRT_Graphics_Capture",
     "Win32_UI_WindowsAndMessaging",

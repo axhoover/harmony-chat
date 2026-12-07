@@ -248,8 +248,8 @@ fn drives_real_sframe_protector_for_two_senders_with_binding() {
 #[test]
 fn real_openmls_exporter_drives_the_protector() {
     use harmony_account::harmony_sig::SigningKey;
-    use harmony_core_types::ChannelId;
-    use harmony_crypto::{signer_from_device, ChannelGroup, DeviceSigner, PendingMember};
+    use harmony_core_types::SpaceId;
+    use harmony_crypto::{signer_from_device, DeviceSigner, PendingMember, SpaceGroup};
     use rand_core::RngCore;
 
     use crate::MlsEpochExporter;
@@ -274,15 +274,15 @@ fn real_openmls_exporter_drives_the_protector() {
         harmony_account::DeviceCredential { log, cert }
     }
 
-    // Build a 2-member group: A creates the channel and adds B.
-    let channel = ChannelId("call".to_string());
+    // Build a 2-member group: A creates the space and adds B.
+    let space = SpaceId("call".to_string());
     let signer_a = signer();
     let signer_b = signer();
     let id_a = device_of(&signer_a);
     let id_b = device_of(&signer_b);
 
-    let mut group_a = ChannelGroup::create(&channel, &signer_a, &id_a).expect("create");
-    let pending_b = PendingMember::new(&channel);
+    let mut group_a = SpaceGroup::create(&space, &signer_a, &id_a).expect("create");
+    let pending_b = PendingMember::new(&space);
     let kp_b = pending_b
         .publish_key_package(&signer_b, &id_b)
         .expect("publish key package");

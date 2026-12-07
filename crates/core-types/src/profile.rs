@@ -140,7 +140,7 @@ pub fn is_valid_hex_color(color: &str) -> bool {
 /// with one of that account's DEVICE keys (hybrid Ed25519 + ML-DSA-44) over a
 /// canonical encoding of every field except the signature, and verification needs
 /// the account's verified state (which says whether that device is live), so a
-/// record is verifiable out of band, not just inside the channel it arrived on. Newer records supersede older ones by [`version`](Self::version)
+/// record is verifiable out of band, not just inside the space it arrived on. Newer records supersede older ones by [`version`](Self::version)
 /// (author-incremented, last-writer-wins).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProfileRecord {

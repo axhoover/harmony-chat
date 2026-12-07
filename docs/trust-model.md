@@ -139,7 +139,7 @@ covered in DEFERRED.md at the time of writing.
 | F12 | Low | A Welcome's `GroupId` is not checked against the requested channel | G4 | new |
 | F13 | Low | Changing the password does not revoke old keystore copies | G7 | new |
 | F14 | Info | Plaintext commits leak membership | privacy | #2 |
-| F15 | Info | Leaving does not remove your leaf | G1 | #35 |
+| F15 | Info | Leaving does not remove your leaf (FIXED, best-effort) | G1 | #35 |
 | F16 | Info | Same-epoch forks are not detected | G4 | #6 |
 | F17 | Info | Channel names collide globally on gossip | privacy | #105 |
 
@@ -312,8 +312,9 @@ Decided with the design in [identity.md](identity.md) §9–10:
 
 ### F14 to F17. Already tracked
 
-Plaintext commits leak membership (DEFERRED #2); leaving does not remove your leaf, so
-members keep encrypting to it (#35); same-epoch forks are not detected (#6); channel names
+Plaintext commits leak membership (DEFERRED #2); leaving now broadcasts a `Leave` and one
+member removes the leaver's leaves, but that is best-effort, and until the removal lands members
+keep encrypting to them (#35); same-epoch forks are not detected (#6); channel names
 collide globally on gossip (#105). These are restated in section 5 so the capability table is
 complete.
 

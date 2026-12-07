@@ -1,7 +1,5 @@
-//! Boundary codecs: the device-credential↔MLS-credential helpers and the opaque
-//! group-state snapshot encoding. Nothing here mutates a live group.
-
-use std::collections::HashMap;
+//! Boundary codecs: the device-credential↔MLS-credential helpers. Nothing here
+//! mutates a live group.
 
 use harmony_account::{AccountError, DeviceCredential, VerifiedDevice};
 use openmls::prelude::tls_codec::Deserialize as _;
@@ -25,7 +23,7 @@ pub fn signer_from_device(seed: &[u8; 32]) -> DeviceSigner {
 /// NOT the KeyPackage signature.
 ///
 /// Used only for routing/membership decisions (is this device already in the
-/// group?). `ChannelGroup::add_member` re-deserializes and VALIDATES the key
+/// group?). `SpaceGroup::add_member` re-deserializes and VALIDATES the key
 /// package before touching any group state, so a forged package here can at
 /// worst make us SKIP an add, never admit an unverified member.
 pub fn device_in_key_package(key_package_bytes: &[u8]) -> Result<VerifiedDevice, CryptoError> {
@@ -89,62 +87,4 @@ pub(crate) fn credential_with_key(
         credential: BasicCredential::new(bytes).into(),
         signature_key: signer.public().as_bytes().into(),
     })
-}
-
-// === Group-state snapshot codec (PERSISTENCE PATH (A); see ChannelGroup) ===
-//
-// The pinned `openmls_rust_crypto` provider keeps all MLS state in an in-memory
-// `MemoryStorage` whose backing `values: RwLock<HashMap<Vec<u8>, Vec<u8>>>` map is
-// public. `ChannelGroup::save_state`/`load_state` snapshot that map verbatim;
-// `harmony-store` stores the bytes durably and NEVER inspects them, so the
-// (de)serialization lives here. Encoding: `count:u64` then `count` records of
-// `klen:u64 ‖ key ‖ vlen:u64 ‖ value`, all little-endian.
-
-/// Encode the provider's storage map as the length-prefixed snapshot blob.
-pub(crate) fn encode_kv(map: &HashMap<Vec<u8>, Vec<u8>>) -> Vec<u8> {
-    let mut out = Vec::new();
-    out.extend_from_slice(&(map.len() as u64).to_le_bytes());
-    for (k, v) in map {
-        out.extend_from_slice(&(k.len() as u64).to_le_bytes());
-        out.extend_from_slice(k);
-        out.extend_from_slice(&(v.len() as u64).to_le_bytes());
-        out.extend_from_slice(v);
-    }
-    out
-}
-
-/// Inverse of [`encode_kv`]. Framing errors (truncated input, lengths that run
-/// past the buffer) are typed, never a panic.
-pub(crate) fn decode_kv(bytes: &[u8]) -> Result<HashMap<Vec<u8>, Vec<u8>>, CryptoError> {
-    let mut cur = bytes;
-    let count = read_u64(&mut cur)?;
-    let mut map = HashMap::new();
-    for _ in 0..count {
-        let klen = read_u64(&mut cur)? as usize;
-        let key = read_bytes(&mut cur, klen)?;
-        let vlen = read_u64(&mut cur)? as usize;
-        let value = read_bytes(&mut cur, vlen)?;
-        map.insert(key, value);
-    }
-    Ok(map)
-}
-
-fn read_u64(cur: &mut &[u8]) -> Result<u64, CryptoError> {
-    if cur.len() < 8 {
-        return Err(CryptoError::Mls("truncated group-state snapshot".into()));
-    }
-    let (head, tail) = cur.split_at(8);
-    let mut buf = [0u8; 8];
-    buf.copy_from_slice(head);
-    *cur = tail;
-    Ok(u64::from_le_bytes(buf))
-}
-
-fn read_bytes(cur: &mut &[u8], len: usize) -> Result<Vec<u8>, CryptoError> {
-    if cur.len() < len {
-        return Err(CryptoError::Mls("truncated group-state snapshot".into()));
-    }
-    let (head, tail) = cur.split_at(len);
-    *cur = tail;
-    Ok(head.to_vec())
 }

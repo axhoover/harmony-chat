@@ -38,7 +38,7 @@ pub struct DirectFrame {
 
 /// [`ProtocolHandler`] for [`DIRECT_ALPN`]: accepts one bidirectional stream per
 /// connection, reads the whole payload, fans it into the shared direct-inbox
-/// channel, then acks so the sender can close cleanly.
+/// space, then acks so the sender can close cleanly.
 #[derive(Debug, Clone)]
 pub(crate) struct DirectProtocol {
     pub(crate) inbox: mpsc::Sender<DirectFrame>,

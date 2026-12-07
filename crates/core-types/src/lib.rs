@@ -1,25 +1,25 @@
 //! Core domain types shared across the workspace.
 //!
 //! These are deliberately transport- and crypto-agnostic: they describe *what*
-//! a message / channel / identity is, not how it is encrypted or moved. Keep
+//! a message / space / identity is, not how it is encrypted or moved. Keep
 //! heavy dependencies (iroh, OpenMLS, ...) OUT of this crate.
 //!
 //! Types are grouped by domain into submodules and re-exported flat, so callers
 //! keep using `harmony_core_types::{IdentityId, Message, ProfileRecord, ...}`.
 
-mod channel;
 mod file;
 mod identity;
 mod message;
 mod profile;
 mod sigkey;
+mod space;
 
-pub use channel::*;
 pub use file::*;
 pub use identity::*;
 pub use message::*;
 pub use profile::*;
 pub use sigkey::*;
+pub use space::*;
 
 /// Format the first 4 bytes of a hash/id as hex + an ellipsis, for `Debug`.
 pub(crate) fn hex_short(bytes: &[u8]) -> String {

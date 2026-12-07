@@ -1,4 +1,4 @@
-//! The OpenMLS provider every channel uses, and the device signer.
+//! The OpenMLS provider every space uses, and the device signer.
 //!
 //! OpenMLS has no hybrid signature scheme, so harmony runs the draft PQ suite
 //! `MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44` (X-Wing KEM, ML-DSA-44
@@ -255,7 +255,7 @@ impl OpenMlsCrypto for HybridCrypto {
     }
 }
 
-/// The provider behind every [`crate::ChannelGroup`] and
+/// The provider behind every [`crate::SpaceGroup`] and
 /// [`crate::PendingMember`]: [`HybridCrypto`], RustCrypto's RNG, and the
 /// in-memory storage whose map `save_state` snapshots.
 #[derive(Default, Debug)]

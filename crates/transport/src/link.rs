@@ -1,4 +1,4 @@
-//! The one-shot **device-link** channel (identity v2, docs/identity.md §6.2).
+//! The one-shot **device-link** space (identity v2, docs/identity.md §6.2).
 //!
 //! The NEW device (`B`) binds a throwaway endpoint with [`LinkListener::bind`]
 //! and shows its [`LinkCode`]: that endpoint's address plus a fresh 32-byte
@@ -31,7 +31,7 @@ use crate::config::{NetMode, PeerAddr};
 use crate::error::TransportError;
 use crate::iroh::{bind_endpoint, endpoint_peer_addr};
 
-/// ALPN of the device-link channel. Only the throwaway link endpoint speaks it.
+/// ALPN of the device-link space. Only the throwaway link endpoint speaks it.
 pub const LINK_ALPN: &[u8] = b"harmony/link/1";
 
 /// Domain separation for the link transcript.

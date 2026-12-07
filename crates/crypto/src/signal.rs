@@ -1,9 +1,9 @@
-//! The SIGNAL LANE: ephemeral, channel-confidential, sender-authenticated frames
+//! The SIGNAL LANE: ephemeral, space-confidential, sender-authenticated frames
 //! (presence, status, typing, ...) keyed from the MLS epoch WITHOUT touching the MLS
 //! application ratchet, so a beat costs no ratchet step and no group-state write.
 //!
 //! ```text
-//! k_sig[E]  = MLS-Exporter("harmony signal v1", channel id, 32)          (per epoch E)
+//! k_sig[E]  = MLS-Exporter("harmony signal v1", space id, 32)          (per epoch E)
 //! frame     = u64be(E) ‖ u32be(leaf) ‖ nonce[24] ‖ XChaCha20-Poly1305_{k_sig[E]}(sig[2484] ‖ body ; aad)
 //! aad       = "harmony-signal-aad:v1" ‖ u64be(len(gid)) ‖ gid ‖ u64be(E) ‖ u32be(leaf)
 //! sig       = HybridSig_{leaf key}("harmony-signal-sig:v1" ‖ u64be(len(gid)) ‖ gid ‖ u64be(E) ‖ u32be(leaf) ‖ body)
@@ -38,7 +38,7 @@ use openmls::prelude::{OpenMlsProvider, OpenMlsRand};
 use zeroize::Zeroizing;
 
 use crate::error::CryptoError;
-use crate::group::ChannelGroup;
+use crate::group::SpaceGroup;
 use crate::provider::DeviceSigner;
 use harmony_account::VerifiedDevice;
 
@@ -101,7 +101,7 @@ fn reject(reason: &str) -> CryptoError {
     CryptoError::SignalRejected(reason.to_string())
 }
 
-impl ChannelGroup {
+impl SpaceGroup {
     /// Make sure the cache holds the CURRENT epoch's context, rotating the old
     /// current one into `previous` when the epoch has moved on.
     fn refresh_signal_epoch(&mut self) -> Result<(), CryptoError> {

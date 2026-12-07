@@ -4,9 +4,9 @@ use super::*;
 
 /// Catch-up scheduling: who to ask, what we asked, and the retry budget.
 pub(crate) struct SyncState {
-    /// Per-channel: the bootstrap peers to request catch-up from point-to-point
+    /// Per-space: the bootstrap peers to request catch-up from point-to-point
     /// (see [`KxArtifact`]). Recorded on (re)join.
-    pub(crate) catch_up_peers: HashMap<ChannelId, Vec<PeerAddr>>,
+    pub(crate) catch_up_peers: HashMap<SpaceId, Vec<PeerAddr>>,
     /// The direct catch-up requests we sent, so a direct batch is applied only
     /// from a peer we asked (trust-model F1; see [`crate::catch_up`]).
     pub(crate) catch_up_asks: crate::catch_up::CatchUpAsks,
@@ -16,9 +16,9 @@ pub(crate) struct SyncState {
 }
 
 impl LoopState {
-    /// Schedule catch-up for `channel`, re-firing a few times so a transient drop
+    /// Schedule catch-up for `space`, re-firing a few times so a transient drop
     /// does not strand a rejoining peer. Runs as a detached helper that pokes the
-    /// loop over the internal channel; replays are idempotent.
+    /// loop over the internal space; replays are idempotent.
     ///
     /// # Connectivity ordering
     /// When we have bootstrap peers, catch-up is delivered POINT-TO-POINT (see
@@ -29,8 +29,8 @@ impl LoopState {
     /// there are no bootstrap peers, catch-up falls back to a gossip BROADCAST, so
     /// we first wait for a neighbor (bounded by `connectivity_timeout`) — the
     /// ordering the milestone sketch calls for.
-    pub(crate) fn schedule_catch_up(&mut self, channel: ChannelId) {
-        let direct = self.sync.catch_up_peers.contains_key(&channel);
+    pub(crate) fn schedule_catch_up(&mut self, space: SpaceId) {
+        let direct = self.sync.catch_up_peers.contains_key(&space);
         let transport = Arc::clone(&self.transport);
         let internal = self.internal_tx.clone();
         let timeout = self.sync.connectivity_timeout;
@@ -39,14 +39,14 @@ impl LoopState {
         self.tasks.spawn(async move {
             if !direct {
                 // Broadcast fallback: a gossip request needs a neighbor first.
-                match tokio::time::timeout(timeout, transport.wait_joined(&channel)).await {
+                match tokio::time::timeout(timeout, transport.wait_joined(&space)).await {
                     Ok(Ok(())) => {}
                     Ok(Err(e)) => {
-                        tracing::warn!(error = %e, channel = ?channel, "wait_joined failed; skipping catch-up");
+                        tracing::warn!(error = %e, space = ?space, "wait_joined failed; skipping catch-up");
                         return;
                     }
                     Err(_) => {
-                        tracing::warn!(channel = ?channel, "connectivity timed out before catch-up");
+                        tracing::warn!(space = ?space, "connectivity timed out before catch-up");
                         return;
                     }
                 }
@@ -55,7 +55,7 @@ impl LoopState {
                 if attempt > 0 {
                     tokio::time::sleep(interval).await;
                 }
-                if internal.send(Internal::CatchUp(channel.clone())).await.is_err() {
+                if internal.send(Internal::CatchUp(space.clone())).await.is_err() {
                     break; // loop is gone
                 }
             }
@@ -63,7 +63,7 @@ impl LoopState {
     }
 
     /// Wrap `artifact` in an envelope (with our reply-to address) and send it to
-    /// `dest` over the transport's direct channel. Spawned detached so a dial
+    /// `dest` over the transport's direct space. Spawned detached so a dial
     /// never stalls the loop, and RETRIED with a bounded backoff so a transiently
     /// unreachable peer is not stranded (see [`retry_send_direct`] / [`DIRECT_SEND_BACKOFF`]).
     ///
@@ -72,22 +72,22 @@ impl LoopState {
     /// Welcome actually ships, discovery/relay have usually converged, so the carried reply-to
     /// is address-richer (direct addrs + relay_url) and the peer can dial us back. We also
     /// refresh the cached snapshot so any later use sees the better address.
-    /// Send a relay-framed catch-up `request` for `channel` to `peer` over the
-    /// direct channel, recording it so that peer's batch is accepted (see
+    /// Send a relay-framed catch-up `request` for `space` to `peer` over the
+    /// direct space, recording it so that peer's batch is accepted (see
     /// [`crate::catch_up::CatchUpAsks`]).
     pub(crate) fn send_catch_up_request(
         &mut self,
-        channel: &ChannelId,
+        space: &SpaceId,
         peer: PeerAddr,
         request: Vec<u8>,
     ) {
         self.sync
             .catch_up_asks
-            .record(channel, peer.endpoint_pubkey, Instant::now());
+            .record(space, peer.endpoint_pubkey, Instant::now());
         self.direct_send(
             peer,
             KxArtifact::CatchUpRequest {
-                channel: channel.clone(),
+                space: space.clone(),
                 frame: request,
             },
         );

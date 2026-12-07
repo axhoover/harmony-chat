@@ -11,7 +11,7 @@
 //! protocol produces an AUTHENTICATED `EndpointId <-> IdentityId` binding that the
 //! media plane consumes via [`VerifiedBindings`].
 //!
-//! # The construction (challenge-response with channel binding)
+//! # The construction (challenge-response with space binding)
 //! The prover signs, with its DEVICE key, the domain-separated message
 //!
 //! ```text
@@ -24,7 +24,7 @@
 //! cert) — NOT the endpoint or challenge. The verifier reconstructs `M` from its connection's
 //! authenticated `remote_id()` and its own challenge and checks the signature with
 //! [`verify`] (hybrid Ed25519 `verify_strict` AND ML-DSA-44, `harmony-sig`). This yields:
-//! - **channel binding** — the endpoint id is the connection's authenticated
+//! - **space binding** — the endpoint id is the connection's authenticated
 //!   `remote_id()`, so a peer cannot claim an identity for a connection whose
 //!   transport key it does not control;
 //! - **freshness / replay resistance** — the verifier-chosen challenge means a
@@ -56,7 +56,7 @@
 //! remains deferred; see DEFERRED.md.)
 //!
 //! # Caveat
-//! This is a standard challenge-response / channel-binding construction, but it is
+//! This is a standard challenge-response / space-binding construction, but it is
 //! bespoke and UNAUDITED — review before any real use.
 
 #![forbid(unsafe_code)]

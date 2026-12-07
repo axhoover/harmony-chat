@@ -4,16 +4,16 @@
 
 //! Fsync budget of the message hot path, against the REAL `RedbStore`.
 //!
-//! A sent or received chat message touches the store twice (log append + MLS
-//! state snapshot); the engine coalesces each call's writes into ONE durable
-//! commit via `WriteBatch`. These tests pin that budget — an fsync costs
+//! A sent or received chat message touches the store twice (log append + the
+//! changed MLS state entries); the engine coalesces each call's writes into ONE
+//! durable commit via `WriteBatch`. These tests pin that budget — an fsync costs
 //! milliseconds on macOS (`F_FULLFSYNC`), so a regression here is directly
 //! visible as send/receive latency.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
-use harmony_core_types::{ChannelId, Content, IdentityId, Post, PresenceState};
+use harmony_core_types::{Content, IdentityId, Post, PresenceState, SpaceId};
 use harmony_engine::{Engine, EngineConfig, EngineEvent, EngineStep, KeyExchange, RelayInstance};
 use harmony_identity::Keystore;
 use harmony_store::RedbStore;
@@ -31,6 +31,8 @@ struct Node {
     engine: Engine<RedbStore>,
     commits: Arc<AtomicU64>,
     state_writes: Arc<AtomicU64>,
+    state_bytes: Arc<AtomicU64>,
+    fail_batch: Arc<AtomicBool>,
     dir: tempfile::TempDir,
 }
 
@@ -49,11 +51,15 @@ fn node(name: &str) -> Node {
     let store = RedbStore::open(dir.path().join("db.redb")).expect("store");
     let commits = store.durable_commit_counter();
     let state_writes = store.group_state_write_counter();
+    let state_bytes = store.group_state_bytes_counter();
+    let fail_batch = store.batch_failure_injector();
     let engine = Engine::new(keystore, store, config(), relay_instance()).expect("engine");
     Node {
         engine,
         commits,
         state_writes,
+        state_bytes,
+        fail_batch,
         dir,
     }
 }
@@ -75,10 +81,10 @@ fn delta(counter: &AtomicU64, before: u64) -> u64 {
 
 #[test]
 fn chat_send_and_receive_each_cost_one_durable_commit() {
-    let ch = ChannelId("general".to_string());
+    let ch = SpaceId("general".to_string());
     let mut a = node("alice");
     let mut b = node("bob");
-    a.engine.create_channel(&ch).expect("create");
+    a.engine.create_space(&ch).expect("create");
     let kp = key_exchange(&b.engine.publish_key_package(&ch).expect("kp"), false);
     a.engine.add_member(&ch, &kp, 1_000).expect("add");
     let welcome = key_exchange(&a.engine.tick(6_000).expect("tick"), true);
@@ -101,7 +107,7 @@ fn chat_send_and_receive_each_cost_one_durable_commit() {
         let before = b.commits.load(Ordering::Relaxed);
         for out in sent.outbound() {
             b.engine
-                .handle_inbound(&out.channel, &IdentityId([0; 32]), &out.frame, now)
+                .handle_inbound(&out.space, &IdentityId([0; 32]), &out.frame, now)
                 .expect("receive");
         }
         // Receive-ratchet snapshot + log append: ONE. (The sender hint is untrusted and
@@ -116,10 +122,10 @@ fn chat_send_and_receive_each_cost_one_durable_commit() {
 /// durable commit, the same budget as a single live receive.
 #[test]
 fn applying_a_direct_catch_up_batch_costs_one_durable_commit() {
-    let ch = ChannelId("general".to_string());
+    let ch = SpaceId("general".to_string());
     let mut a = node("alice");
     let mut b = node("bob");
-    a.engine.create_channel(&ch).expect("create");
+    a.engine.create_space(&ch).expect("create");
     let kp = key_exchange(&b.engine.publish_key_package(&ch).expect("kp"), false);
     a.engine.add_member(&ch, &kp, 1_000).expect("add");
     let welcome = key_exchange(&a.engine.tick(6_000).expect("tick"), true);
@@ -162,10 +168,10 @@ fn group_state_written_at_batch_end_is_the_final_state() {
     // The deferred write must capture the state AFTER the last frame of the batch:
     // a Bob revived from disk right after a catch-up must NOT re-deliver the
     // replayed frames (a stale ratchet would), and must decrypt Alice's next one.
-    let ch = ChannelId("general".to_string());
+    let ch = SpaceId("general".to_string());
     let mut a = node("alice");
     let mut b = node("bob");
-    a.engine.create_channel(&ch).expect("create");
+    a.engine.create_space(&ch).expect("create");
     let kp = key_exchange(&b.engine.publish_key_package(&ch).expect("kp"), false);
     a.engine.add_member(&ch, &kp, 1_000).expect("add");
     let welcome = key_exchange(&a.engine.tick(6_000).expect("tick"), true);
@@ -234,10 +240,10 @@ fn group_state_written_at_batch_end_is_the_final_state() {
 /// (no durable commit, no group-state snapshot) on either side, yet still delivers.
 #[test]
 fn signals_cost_no_disk_writes() {
-    let ch = ChannelId("general".to_string());
+    let ch = SpaceId("general".to_string());
     let mut a = node("alice");
     let mut b = node("bob");
-    a.engine.create_channel(&ch).expect("create");
+    a.engine.create_space(&ch).expect("create");
     let kp = key_exchange(&b.engine.publish_key_package(&ch).expect("kp"), false);
     a.engine.add_member(&ch, &kp, 1_000).expect("add");
     let welcome = key_exchange(&a.engine.tick(6_000).expect("tick"), true);
@@ -261,7 +267,9 @@ fn signals_cost_no_disk_writes() {
             .expect("status");
         let mut steps = vec![
             a.engine.send_member_state(&ch, true, now).expect("state"),
-            a.engine.send_typing(&ch, now).expect("typing"),
+            a.engine
+                .send_typing(&ch, harmony_core_types::ChannelId::GENERAL, now)
+                .expect("typing"),
             a.engine
                 .send_screen_share(&ch, i % 2 == 0, now)
                 .expect("screen share"),
@@ -270,7 +278,7 @@ fn signals_cost_no_disk_writes() {
             for out in step.outbound() {
                 let got = b
                     .engine
-                    .handle_inbound(&out.channel, &IdentityId([0; 32]), &out.frame, now)
+                    .handle_inbound(&out.space, &IdentityId([0; 32]), &out.frame, now)
                     .expect("receive");
                 events += got.events.len();
             }
@@ -283,4 +291,154 @@ fn signals_cost_no_disk_writes() {
     // First presence + first status flip, one typing event per beat, and one
     // screen-share flip per round.
     assert!(events >= 12, "signals were delivered ({events} events)");
+}
+
+/// `a` founds `ch` and adds `others` one at a time (each add a commit A merges
+/// after its settle window). Only `a`'s state matters to the callers, so the
+/// added members never join. Returns the clock after the last add.
+fn found_and_add(a: &mut Node, ch: &SpaceId, others: &mut [Node]) -> u64 {
+    a.engine.create_space(ch).expect("create");
+    let mut now = 1_000;
+    for other in others.iter_mut() {
+        let kp = key_exchange(&other.engine.publish_key_package(ch).expect("kp"), false);
+        a.engine.add_member(ch, &kp, now).expect("add");
+        now += 5_000;
+        a.engine.tick(now).expect("tick");
+    }
+    now
+}
+
+/// The total size of `node`'s persisted MLS state for `ch` (reopening its store).
+fn stored_state_bytes(node: Node, ch: &SpaceId) -> (Node, usize) {
+    use harmony_store::GroupStateStore;
+    let (keystore, store) = node.engine.into_parts();
+    let bytes = store
+        .load_state(ch)
+        .expect("state")
+        .iter()
+        .map(|(k, v)| k.len() + v.len())
+        .sum();
+    let engine = Engine::new(keystore, store, config(), relay_instance()).expect("engine");
+    (Node { engine, ..node }, bytes)
+}
+
+/// A sent message writes only the MLS entries it changed (the message secrets),
+/// not the whole group state: a few KB, much less than the state, and nearly the
+/// same at 2 and 6 members while the state grows.
+#[test]
+fn a_message_writes_only_the_changed_mls_entries() {
+    let ch = SpaceId("general".to_string());
+    let mut per_send = Vec::new();
+    let mut states = Vec::new();
+    for size in [2usize, 6] {
+        let mut a = node("alice");
+        let mut others: Vec<Node> = (1..size).map(|i| node(&format!("m{i}"))).collect();
+        let mut now = found_and_add(&mut a, &ch, &mut others);
+        let before = a.state_bytes.load(Ordering::Relaxed);
+        let sends = 5u64;
+        for _ in 0..sends {
+            now += 10;
+            a.engine
+                .send_op(&ch, Content::Post(Post::text("hi")), None, now)
+                .expect("send");
+        }
+        let written = delta(&a.state_bytes, before) / sends;
+        let (_a, state) = stored_state_bytes(a, &ch);
+        assert!(
+            (written as usize) * 4 < state,
+            "{size} members: a send wrote {written} B of a {state} B state"
+        );
+        per_send.push(written);
+        states.push(state);
+    }
+    assert!(states[1] > states[0] * 2, "the state grows: {states:?}");
+    assert!(
+        per_send[1] < per_send[0] * 2,
+        "the per-send write barely grows: {per_send:?}"
+    );
+}
+
+/// A batch whose commit fails leaves nothing on disk, so the engine must not
+/// believe its state writes happened: the next save rewrites the WHOLE group
+/// state, and a restart from disk is then consistent (the revived member keeps
+/// talking to its peer).
+#[test]
+fn a_batch_that_fails_to_commit_forces_a_full_state_rewrite() {
+    let ch = SpaceId("general".to_string());
+    let mut a = node("alice");
+    let mut b = node("bob");
+    a.engine.create_space(&ch).expect("create");
+    let kp = key_exchange(&b.engine.publish_key_package(&ch).expect("kp"), false);
+    a.engine.add_member(&ch, &kp, 1_000).expect("add");
+    let welcome = key_exchange(&a.engine.tick(6_000).expect("tick"), true);
+    b.engine
+        .join_from_welcome(&ch, &welcome, 6_000)
+        .expect("join");
+    let alice = a.engine.identity().clone();
+    let deliver = |b: &mut Node, step: &EngineStep, now: u64| {
+        for out in step.outbound() {
+            b.engine
+                .handle_inbound(&out.space, &alice, &out.frame, now)
+                .expect("receive");
+        }
+    };
+
+    let sent = a
+        .engine
+        .send_op(&ch, Content::Post(Post::text("one")), None, 10_000)
+        .expect("send");
+    deliver(&mut b, &sent, 10_000);
+    let (mut a, state) = stored_state_bytes(a, &ch);
+
+    // The next batch fails to commit: the send is refused, nothing is stored.
+    a.fail_batch.store(true, Ordering::Relaxed);
+    assert!(a
+        .engine
+        .send_op(&ch, Content::Post(Post::text("lost")), None, 11_000)
+        .is_err());
+
+    // The next save is a full rewrite, not a delta on top of the lost one.
+    let before = a.state_bytes.load(Ordering::Relaxed);
+    let sent = a
+        .engine
+        .send_op(&ch, Content::Post(Post::text("two")), None, 12_000)
+        .expect("send");
+    deliver(&mut b, &sent, 12_000);
+    // (Not `>= state`: the state's size wobbles by a few bytes from one ratchet
+    // step to the next, as OpenMLS serializes secrets as JSON numbers.)
+    let rewrite = delta(&a.state_bytes, before) as usize;
+    assert!(
+        rewrite * 10 >= state * 9,
+        "a full rewrite after the failed batch: {rewrite} B of a {state} B state"
+    );
+    // And the one after is a small delta again.
+    let before = a.state_bytes.load(Ordering::Relaxed);
+    let sent = a
+        .engine
+        .send_op(&ch, Content::Post(Post::text("three")), None, 13_000)
+        .expect("send");
+    deliver(&mut b, &sent, 13_000);
+    assert!((delta(&a.state_bytes, before) as usize) * 4 < state);
+
+    // Restart Alice from disk: the lost message is not in her log, and her next
+    // message still reaches Bob.
+    let (keystore, store) = a.engine.into_parts();
+    drop(store);
+    let store = RedbStore::open(a.dir.path().join("db.redb")).expect("reopen");
+    let mut revived = Engine::new(keystore, store, config(), relay_instance()).expect("revive");
+    let texts: Vec<String> = revived
+        .history(&ch)
+        .expect("history")
+        .into_iter()
+        .filter_map(|m| match m.content {
+            Content::Post(post) => Some(post.text),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(texts, vec!["one", "two", "three"]);
+    let sent = revived
+        .send_op(&ch, Content::Post(Post::text("after")), None, 14_000)
+        .expect("send after restart");
+    deliver(&mut b, &sent, 14_000);
+    assert_eq!(b.engine.history(&ch).expect("history").len(), 4);
 }

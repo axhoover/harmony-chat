@@ -17,16 +17,16 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU8, Ordering};
 
-use harmony_core_types::{ChannelId, IdentityId};
+use harmony_core_types::{IdentityId, SpaceId};
 use harmony_relay::{
     frame_relay, AppliedBatch, BufferedFrame, CatchUpCursor, FrameKind, Relay, RelayInstance,
-    RelayMsg, StoreForwardError, DEFAULT_MAX_BUFFERED_BYTES_PER_CHANNEL, DEFAULT_TTL_MS,
+    RelayMsg, StoreForwardError, DEFAULT_MAX_BUFFERED_BYTES_PER_SPACE, DEFAULT_TTL_MS,
     MAX_CATCH_UP_BATCH_FRAMES, MAX_CATCH_UP_CURSORS,
 };
 use harmony_store::RedbStore;
 
-fn channel() -> ChannelId {
-    ChannelId("general".to_string())
+fn space() -> SpaceId {
+    SpaceId("general".to_string())
 }
 
 /// A [`RelayInstance`] no other call in this test binary returns, standing in for
@@ -43,15 +43,15 @@ fn relay() -> Relay {
 
 /// An empty roster map: commit retention then falls back to the best-effort
 /// application rule. Tests that only exercise application frames use this.
-fn no_rosters() -> HashMap<ChannelId, Vec<IdentityId>> {
+fn no_rosters() -> HashMap<SpaceId, Vec<IdentityId>> {
     HashMap::new()
 }
 
-/// Everything `server` would serve on `channel` to a requester with no cursor,
+/// Everything `server` would serve on `space` to a requester with no cursor,
 /// under an unlimited byte budget. `None` when it has nothing to serve.
-fn serve_all(server: &Relay, channel: &ChannelId) -> Option<RelayMsg> {
+fn serve_all(server: &Relay, space: &SpaceId) -> Option<RelayMsg> {
     let req = RelayMsg::CatchUpRequest {
-        channel: channel.clone(),
+        space: space.clone(),
         cursors: Vec::new(),
     };
     server.handle_request(&req, usize::MAX).expect("serve")
@@ -69,25 +69,25 @@ fn batch_seqs(msg: &Option<RelayMsg>) -> Vec<u64> {
 
 /// Issue `client`'s request against `server` under `budget` and return the raw
 /// answer (without applying), so a test can inspect the served window.
-fn request(server: &Relay, client: &Relay, channel: &ChannelId, budget: usize) -> Option<RelayMsg> {
-    let req = client.make_catch_up_request(channel);
+fn request(server: &Relay, client: &Relay, space: &SpaceId, budget: usize) -> Option<RelayMsg> {
+    let req = client.make_catch_up_request(space);
     server.handle_request(&req, budget).expect("serve catch-up")
 }
 
-/// Drive `client`'s pull against `server` for `channel` until the server has
+/// Drive `client`'s pull against `server` for `space` until the server has
 /// nothing more, under `budget` bytes per batch, following `ask_more` exactly as
 /// the engine does. Returns every applied frame in replay order and the number
 /// of batches it took.
 fn pull_all(
     server: &Relay,
     client: &mut Relay,
-    channel: &ChannelId,
+    space: &SpaceId,
     budget: usize,
 ) -> (Vec<Vec<u8>>, usize) {
     let mut frames = Vec::new();
     let mut batches = 0;
     loop {
-        let Some(batch) = request(server, client, channel, budget) else {
+        let Some(batch) = request(server, client, space, budget) else {
             return (frames, batches);
         };
         batches += 1;
@@ -101,14 +101,14 @@ fn pull_all(
 }
 
 /// One unlimited-budget pull: the missing frames' bytes in replay order.
-fn catch_up(server: &Relay, client: &mut Relay, channel: &ChannelId) -> Vec<Vec<u8>> {
-    pull_all(server, client, channel, usize::MAX).0
+fn catch_up(server: &Relay, client: &mut Relay, space: &SpaceId) -> Vec<Vec<u8>> {
+    pull_all(server, client, space, usize::MAX).0
 }
 
 /// A hand-built batch from `instance` over `seqs` (each frame's bytes are its
 /// seq's low byte).
 fn batch(
-    channel: &ChannelId,
+    space: &SpaceId,
     instance: RelayInstance,
     head: u64,
     after: u64,
@@ -116,7 +116,7 @@ fn batch(
     more: bool,
 ) -> RelayMsg {
     RelayMsg::CatchUpBatch {
-        channel: channel.clone(),
+        space: space.clone(),
         instance,
         head,
         after,
@@ -131,20 +131,20 @@ fn batch(
     }
 }
 
-/// The cursors a request from `relay` for `channel` carries.
-fn request_cursors(relay: &Relay, channel: &ChannelId) -> Vec<CatchUpCursor> {
-    match relay.make_catch_up_request(channel) {
+/// The cursors a request from `relay` for `space` carries.
+fn request_cursors(relay: &Relay, space: &SpaceId) -> Vec<CatchUpCursor> {
+    match relay.make_catch_up_request(space) {
         RelayMsg::CatchUpRequest { cursors, .. } => cursors,
         other => panic!("expected a CatchUpRequest, got {other:?}"),
     }
 }
 
-// 1. PER-CHANNEL CURSORS: a peer caught up on channel X is still behind on
-//    channel Y; catch-up on Y returns Y's missing frames only, X unaffected.
+// 1. PER-SPACE CURSORS: a peer caught up on space X is still behind on
+//    space Y; catch-up on Y returns Y's missing frames only, X unaffected.
 #[test]
-fn cursors_are_per_channel_not_global() {
-    let x = ChannelId("x".to_string());
-    let y = ChannelId("y".to_string());
+fn cursors_are_per_space_not_global() {
+    let x = SpaceId("x".to_string());
+    let y = SpaceId("y".to_string());
     let a = IdentityId([1; 32]);
 
     let mut server = relay();
@@ -173,7 +173,7 @@ fn cursors_are_per_channel_not_global() {
 // 3. INCREMENTAL: a peer already at seq=k for a responder gets only seq>k.
 #[test]
 fn catch_up_is_incremental_from_the_cursor() {
-    let ch = channel();
+    let ch = space();
     let a = IdentityId([1; 32]);
     let mut server = relay();
     for i in 1u8..=5 {
@@ -205,7 +205,7 @@ fn catch_up_is_incremental_from_the_cursor() {
 //    though frames are buffered; re-enabling serves them again.
 #[test]
 fn disabled_relay_serves_nothing() {
-    let ch = channel();
+    let ch = space();
     let a = IdentityId([1; 32]);
     let mut server = relay();
     server.observe(&ch, &a, 0, FrameKind::App, b"f1".to_vec());
@@ -227,7 +227,7 @@ fn disabled_relay_serves_nothing() {
 //    by the ack rule.
 #[test]
 fn prune_drops_frames_every_member_has_acked_past() {
-    let ch = channel();
+    let ch = space();
     let a = IdentityId([1; 32]);
     let b = IdentityId([2; 32]);
 
@@ -259,7 +259,7 @@ fn prune_reaps_un_acked_frames_past_the_ttl() {
     assert_eq!(DEFAULT_TTL_MS, 3 * 24 * 60 * 60 * 1000);
     assert_eq!(relay().ttl_ms(), DEFAULT_TTL_MS);
 
-    let ch = channel();
+    let ch = space();
     let a = IdentityId([1; 32]);
     let lurker = IdentityId([2; 32]);
 
@@ -305,7 +305,7 @@ fn prune_reaps_un_acked_frames_past_the_ttl() {
 //     pins the commit until the TTL — while application frames stay best-effort.
 #[test]
 fn commit_is_retained_for_a_quiet_roster_member() {
-    let ch = channel();
+    let ch = space();
     let a = IdentityId([1; 32]); // talker (the committer)
     let b = IdentityId([2; 32]); // talker
     let c = IdentityId([3; 32]); // joined, but never originates (the quiet member)
@@ -364,7 +364,7 @@ fn commit_is_retained_for_a_quiet_roster_member() {
 //    order, so a rejoining peer requests only the tail from each responder.
 #[test]
 fn cursors_survive_a_store_restart() {
-    let ch = channel();
+    let ch = space();
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("store.redb");
     let older = fresh_instance();
@@ -402,8 +402,8 @@ fn cursors_survive_a_store_restart() {
         "both cursors survive, most recently used first"
     );
 
-    // A channel with no persisted cursors asks from the beginning of everyone.
-    assert!(request_cursors(&relay, &ChannelId("never-joined".to_string())).is_empty());
+    // A space with no persisted cursors asks from the beginning of everyone.
+    assert!(request_cursors(&relay, &SpaceId("never-joined".to_string())).is_empty());
 }
 
 // === 2. REPLAY ORDER, end-to-end through real crypto ===
@@ -415,7 +415,7 @@ fn cursors_survive_a_store_restart() {
 // correctness end-to-end, not just by sequence number.
 
 use harmony_account::harmony_sig::SigningKey;
-use harmony_crypto::{signer_from_device, ChannelGroup, DeviceSigner, Incoming, PendingMember};
+use harmony_crypto::{signer_from_device, DeviceSigner, Incoming, PendingMember, SpaceGroup};
 
 /// 32 fresh random bytes (a signing-key seed).
 fn random_seed() -> [u8; 32] {
@@ -443,17 +443,17 @@ fn device_of(signer: &DeviceSigner) -> (IdentityId, harmony_account::DeviceCrede
     )
 }
 
-/// A two-member group: A creates the channel and adds B, merging the add; B joins
+/// A two-member group: A creates the space and adds B, merging the add; B joins
 /// from the Welcome. Both end in lock-step at the same base epoch. Returns
 /// `(group_a, group_b, a_signer, a_identity)`.
-fn two_member_group() -> (ChannelGroup, ChannelGroup, DeviceSigner, IdentityId) {
-    let ch = channel();
+fn two_member_group() -> (SpaceGroup, SpaceGroup, DeviceSigner, IdentityId) {
+    let ch = space();
     let a_signer = new_signer();
     let b_signer = new_signer();
     let (a_id, a_cred) = device_of(&a_signer);
     let (_b_id, b_cred) = device_of(&b_signer);
 
-    let mut group_a = ChannelGroup::create(&ch, &a_signer, &a_cred).expect("create");
+    let mut group_a = SpaceGroup::create(&ch, &a_signer, &a_cred).expect("create");
     let pending_b = PendingMember::new(&ch);
     let kp_b = pending_b
         .publish_key_package(&b_signer, &b_cred)
@@ -467,7 +467,7 @@ fn two_member_group() -> (ChannelGroup, ChannelGroup, DeviceSigner, IdentityId) 
 #[test]
 fn replay_preserves_commit_before_app_frame_so_offline_peer_decrypts() {
     let (mut group_a, mut group_b, a_signer, a_id) = two_member_group();
-    let ch = channel();
+    let ch = space();
     let base = group_a.epoch();
     assert_eq!(base, group_b.epoch(), "members start in lock-step");
 
@@ -483,7 +483,7 @@ fn replay_preserves_commit_before_app_frame_so_offline_peer_decrypts() {
         .expect("encrypt app1");
 
     // A buffering server observes the three frames in that exact order: one
-    // per-channel sequence over BOTH app frames and the commit.
+    // per-space sequence over BOTH app frames and the commit.
     let mut server = relay();
     let s0 = server.observe(&ch, &a_id, 0, FrameKind::App, app0.clone());
     let s1 = server.observe(&ch, &a_id, 0, FrameKind::Commit, commit.clone());
@@ -528,12 +528,12 @@ fn replay_preserves_commit_before_app_frame_so_offline_peer_decrypts() {
     }
 }
 
-// LEAVE: forget_channel drops ALL in-memory state for one channel — its buffer,
-// ack marks, and catch-up cursor — while leaving a sibling channel fully intact.
+// LEAVE: forget_channel drops ALL in-memory state for one space — its buffer,
+// ack marks, and catch-up cursor — while leaving a sibling space fully intact.
 #[test]
-fn forget_channel_drops_only_that_channel() {
-    let x = ChannelId("x".to_string());
-    let y = ChannelId("y".to_string());
+fn forget_space_drops_only_that_space() {
+    let x = SpaceId("x".to_string());
+    let y = SpaceId("y".to_string());
     let a = IdentityId([1; 32]);
 
     let mut server = relay();
@@ -546,7 +546,7 @@ fn forget_channel_drops_only_that_channel() {
     assert_eq!(catch_up(&server, &mut before, &x), vec![b"x1", b"x2"]);
 
     // Leave X.
-    server.forget_channel(&x);
+    server.forget_space(&x);
 
     // X now serves nothing (its buffer is gone)...
     let mut after = relay();
@@ -556,31 +556,31 @@ fn forget_channel_drops_only_that_channel() {
     );
     // ...and a client that forgets X drops its cursors for it.
     assert_eq!(request_cursors(&before, &x).len(), 1);
-    before.forget_channel(&x);
+    before.forget_space(&x);
     assert!(request_cursors(&before, &x).is_empty());
 
     // Y is untouched: still serves its frame.
     let mut y_client = relay();
     assert_eq!(catch_up(&server, &mut y_client, &y), vec![b"y1"]);
 
-    // Idempotent: forgetting an already-forgotten (or never-seen) channel is fine.
-    server.forget_channel(&x);
-    server.forget_channel(&ChannelId("never".to_string()));
+    // Idempotent: forgetting an already-forgotten (or never-seen) space is fine.
+    server.forget_space(&x);
+    server.forget_space(&SpaceId("never".to_string()));
 }
 
-// === LOW-1: per-channel buffer memory cap (mem-DoS backstop) ===
+// === LOW-1: per-space buffer memory cap (mem-DoS backstop) ===
 
 // 8. The cap defaults to 64 MiB and is per-client-settable; the running byte
 //    counter tracks pushes accurately while under the cap.
 #[test]
 fn buffer_byte_cap_defaults_and_counter_tracks_pushes() {
-    assert_eq!(DEFAULT_MAX_BUFFERED_BYTES_PER_CHANNEL, 64 * 1024 * 1024);
+    assert_eq!(DEFAULT_MAX_BUFFERED_BYTES_PER_SPACE, 64 * 1024 * 1024);
     assert_eq!(
         relay().max_buffered_bytes(),
-        DEFAULT_MAX_BUFFERED_BYTES_PER_CHANNEL
+        DEFAULT_MAX_BUFFERED_BYTES_PER_SPACE
     );
 
-    let ch = channel();
+    let ch = space();
     let a = IdentityId([1; 32]);
     let mut relay = relay();
     relay.set_max_buffered_bytes(1_000); // generous; not tripped here
@@ -600,7 +600,7 @@ fn buffer_byte_cap_defaults_and_counter_tracks_pushes() {
 //    frames are dropped, and the byte counter stays accurate.
 #[test]
 fn observe_evicts_oldest_app_frames_before_commits_over_the_cap() {
-    let ch = channel();
+    let ch = space();
     let a = IdentityId([1; 32]);
     let mut relay = relay();
     relay.set_max_buffered_bytes(30); // holds ~3 ten-byte frames
@@ -658,7 +658,7 @@ fn observe_evicts_oldest_app_frames_before_commits_over_the_cap() {
 //     reflects only the survivors.
 #[test]
 fn prune_keeps_the_byte_counter_accurate() {
-    let ch = channel();
+    let ch = space();
     let a = IdentityId([1; 32]);
     let b = IdentityId([2; 32]);
     let mut relay = relay();
@@ -684,7 +684,7 @@ fn prune_keeps_the_byte_counter_accurate() {
 //     the cursor is unchanged (no truncation, which would skip history).
 #[test]
 fn apply_batch_rejects_an_oversized_batch_and_leaves_the_cursor_unchanged() {
-    let ch = channel();
+    let ch = space();
     let server = fresh_instance();
     let mut client = relay();
     client
@@ -714,7 +714,7 @@ fn apply_batch_rejects_an_oversized_batch_and_leaves_the_cursor_unchanged() {
 // 12. A batch exactly AT the cap still applies, in seq order.
 #[test]
 fn apply_batch_at_the_cap_still_applies_in_order() {
-    let ch = channel();
+    let ch = space();
     let mut client = relay();
     let seqs: Vec<u64> = (1..=(MAX_CATCH_UP_BATCH_FRAMES as u64)).collect();
     let head = MAX_CATCH_UP_BATCH_FRAMES as u64;
@@ -729,7 +729,7 @@ fn apply_batch_at_the_cap_still_applies_in_order() {
 //     and the requester follows `ask_more` to the end.
 #[test]
 fn handle_request_caps_the_served_frame_count_and_requester_follows_more() {
-    let ch = channel();
+    let ch = space();
     let a = IdentityId([1; 32]);
     let mut server = relay();
     let total = MAX_CATCH_UP_BATCH_FRAMES + 10;
@@ -758,12 +758,12 @@ fn handle_request_caps_the_served_frame_count_and_requester_follows_more() {
 // === F1 (trust model): cursors keyed by responder instance ===
 
 // The honest-peer case F1 describes: B catches up from A (far along), then from
-// C, which restarted (a fresh instance with a LOW counter). A single per-channel
+// C, which restarted (a fresh instance with a LOW counter). A single per-space
 // mark made B ask C for "after 5000" and miss everything. Per-instance cursors
 // pull C's buffer in full.
 #[test]
 fn catch_up_from_a_restarted_peer_after_a_far_along_peer_misses_nothing() {
-    let ch = channel();
+    let ch = space();
     let origin = IdentityId([1; 32]);
     let mut a = relay();
     for i in 0..5_000u32 {
@@ -798,7 +798,7 @@ fn catch_up_from_a_restarted_peer_after_a_far_along_peer_misses_nothing() {
 // cursor of the instance it names, so an honest responder's frames still apply.
 #[test]
 fn a_forged_max_seq_batch_cannot_disable_catch_up_from_honest_peers() {
-    let ch = channel();
+    let ch = space();
     let origin = IdentityId([1; 32]);
     let mut honest = relay();
     for i in 1u8..=5 {
@@ -830,7 +830,7 @@ fn a_forged_max_seq_batch_cannot_disable_catch_up_from_honest_peers() {
 // everything: the cursor heals instead of staying stuck above every frame.
 #[test]
 fn an_impossible_cursor_for_a_real_instance_self_heals() {
-    let ch = channel();
+    let ch = space();
     let origin = IdentityId([1; 32]);
     let mut honest = relay();
     for i in 1u8..=4 {
@@ -868,7 +868,7 @@ fn an_impossible_cursor_for_a_real_instance_self_heals() {
 // request asks from 0.
 #[test]
 fn an_ignored_batch_still_resets_an_impossible_cursor() {
-    let ch = channel();
+    let ch = space();
     let instance = fresh_instance();
     let mut client = relay();
     client
@@ -890,7 +890,7 @@ fn an_ignored_batch_still_resets_an_impossible_cursor() {
 // applied it, so it ignores it and keeps its cursor.
 #[test]
 fn a_batch_starting_past_our_cursor_is_ignored_not_applied_with_a_gap() {
-    let ch = channel();
+    let ch = space();
     let instance = fresh_instance();
     let mut bystander = relay();
     bystander
@@ -917,7 +917,7 @@ fn a_batch_starting_past_our_cursor_is_ignored_not_applied_with_a_gap() {
 // a pure duplicate neither asks for more nor changes the cursor (no loop).
 #[test]
 fn overlapping_and_duplicate_batches_apply_only_new_frames_and_never_loop() {
-    let ch = channel();
+    let ch = space();
     let instance = fresh_instance();
     let mut client = relay();
     client
@@ -941,7 +941,7 @@ fn overlapping_and_duplicate_batches_apply_only_new_frames_and_never_loop() {
 // outright: replay order is never repaired.
 #[test]
 fn malformed_batches_are_rejected_without_moving_the_cursor() {
-    let ch = channel();
+    let ch = space();
     let instance = fresh_instance();
     let mut client = relay();
     client
@@ -961,11 +961,11 @@ fn malformed_batches_are_rejected_without_moving_the_cursor() {
     }
 }
 
-// At most MAX_CATCH_UP_CURSORS cursors per channel; the least recently used is
+// At most MAX_CATCH_UP_CURSORS cursors per space; the least recently used is
 // evicted and the request lists the rest most recently used first.
 #[test]
 fn cursor_set_is_bounded_with_lru_eviction() {
-    let ch = channel();
+    let ch = space();
     let mut client = relay();
     let instances: Vec<RelayInstance> = (0..=MAX_CATCH_UP_CURSORS)
         .map(|i| RelayInstance([0xA0, i as u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]))
@@ -996,14 +996,14 @@ fn cursor_set_is_bounded_with_lru_eviction() {
 // serves from 0 for us.
 #[test]
 fn request_cursor_count_is_capped_and_only_our_own_entry_counts() {
-    let ch = channel();
+    let ch = space();
     let origin = IdentityId([1; 32]);
     let mut server = relay();
     for i in 1u8..=3 {
         server.observe(&ch, &origin, 0, FrameKind::App, vec![i]);
     }
     let too_many = RelayMsg::CatchUpRequest {
-        channel: ch.clone(),
+        space: ch.clone(),
         cursors: (0..=MAX_CATCH_UP_CURSORS)
             .map(|i| CatchUpCursor {
                 instance: RelayInstance([i as u8; 16]),
@@ -1017,7 +1017,7 @@ fn request_cursor_count_is_capped_and_only_our_own_entry_counts() {
     ));
 
     let others_only = RelayMsg::CatchUpRequest {
-        channel: ch.clone(),
+        space: ch.clone(),
         cursors: vec![CatchUpCursor {
             instance: fresh_instance(),
             seq: 2,
@@ -1045,7 +1045,7 @@ fn wire_len(msg: &RelayMsg) -> usize {
 // exactly once, in order, across many windows.
 #[test]
 fn byte_bounded_windows_fit_the_budget_and_deliver_everything_in_order() {
-    let ch = channel();
+    let ch = space();
     let origin = IdentityId([1; 32]);
     let mut server = relay();
     let mut expected = Vec::new();
@@ -1082,7 +1082,7 @@ fn byte_bounded_windows_fit_the_budget_and_deliver_everything_in_order() {
 // serves exactly k frames, and one byte less serves k-1.
 #[test]
 fn byte_budget_accounting_is_exact() {
-    let ch = channel();
+    let ch = space();
     let origin = IdentityId([1; 32]);
     let mut server = relay();
     for i in 0..300u32 {
@@ -1097,7 +1097,7 @@ fn byte_budget_accounting_is_exact() {
     let client = relay();
     let all = request(&server, &client, &ch, usize::MAX).expect("served");
     let RelayMsg::CatchUpBatch {
-        channel,
+        space,
         instance,
         head,
         after,
@@ -1110,7 +1110,7 @@ fn byte_budget_accounting_is_exact() {
     // k up to 200 crosses the frames-count varint boundary at 128.
     for k in [1usize, 2, 5, 127, 128, 129, 200] {
         let exact = RelayMsg::CatchUpBatch {
-            channel: channel.clone(),
+            space: space.clone(),
             instance,
             head,
             after,
@@ -1138,7 +1138,7 @@ fn byte_budget_accounting_is_exact() {
 // an MLS frame cannot be split and skipping it would lose it.
 #[test]
 fn an_oversized_frame_is_served_alone_never_skipped() {
-    let ch = channel();
+    let ch = space();
     let origin = IdentityId([1; 32]);
     let mut server = relay();
     server.observe(&ch, &origin, 0, FrameKind::App, vec![1; 5_000]);
@@ -1156,12 +1156,12 @@ fn an_oversized_frame_is_served_alone_never_skipped() {
     assert_eq!(batch_seqs(&request(&server, &client, &ch, 1_000)), vec![2]);
 }
 
-// With a gossip-sized budget a far-behind peer on a busy channel still makes
+// With a gossip-sized budget a far-behind peer on a busy space still makes
 // progress to the end (the #103 stall: one window past the carrier cap could
 // never be delivered).
 #[test]
 fn a_far_behind_peer_catches_up_through_a_gossip_sized_budget() {
-    let ch = channel();
+    let ch = space();
     let origin = IdentityId([1; 32]);
     let mut server = relay();
     for i in 0..2_000u32 {
