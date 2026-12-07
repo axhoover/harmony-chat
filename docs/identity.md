@@ -2,7 +2,7 @@
 
 Status: **implemented** (December 2026; known limits in §12). Replaces the single-key identity described in
 [keys-and-identity.md](keys-and-identity.md) §1–3. Tracks DEFERRED #10, #11, #22, #60, #98
-and #99. Since protocol 14 every key here is a hybrid Ed25519 + ML-DSA-44 key (#107, §7). Notation follows the
+and #99. Since protocol 16 every key here is a hybrid Ed25519 + ML-DSA-44 key (#107, §7). Notation follows the
 [docs index](README.md#notation).
 
 ## 1. Why change it now
@@ -63,7 +63,7 @@ An account is a short, append-only, self-certifying log in the style of KERI pre
 ([Smith, *Key Event Receipt Infrastructure*, arXiv:1907.02143](https://arxiv.org/abs/1907.02143)):
 
 ```rust
-/// Algorithm-tagged public key. Only the `harmony-sig` hybrid exists (protocol 14);
+/// Algorithm-tagged public key. Only the `harmony-sig` hybrid exists (protocol 16);
 /// the tag leaves room for another scheme later.
 pub enum RootKey { Hybrid(SignatureKey) /* Ed25519 pk (32 B) ‖ ML-DSA-44 pk (1 312 B) */ }
 
@@ -319,7 +319,7 @@ Password (Argon2id) stays the base factor. Two additions:
   only unlocks the local keystore; device linking, not passkey sync, is what carries an
   account to a new device.
 
-## 7. Post-quantum signatures (DEFERRED #107, done at protocol 14)
+## 7. Post-quantum signatures (DEFERRED #107, done at protocol 16)
 
 Every key in this design is a `harmony-sig` hybrid: Ed25519 ‖ ML-DSA-44
 ([FIPS 204](https://doi.org/10.6028/NIST.FIPS.204)), both halves derived from one 32-byte
