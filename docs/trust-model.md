@@ -185,7 +185,16 @@ digest of `MessageId`s it holds. Only apply a batch that answers an outstanding 
 that peer. Note that frames inside a batch are MLS-authenticated, so a forged batch cannot
 inject content; the damage is all to the cursor.
 
-### F2. Automatic admission (Medium, new as stated)
+### F2. Automatic admission (Medium, new as stated; mitigated by invites v2, DEFERRED #117)
+
+> **Status (invites v2):** an invite link now carries the seed of an invite key; a member admits
+> only a KeyPackage signed by a key the space's context lists (live, not used up), and the
+> context is agreed per epoch in the MLS group context. Invites expire (7 days by default), can
+> be limited in uses, revoked, or put in approval mode, where a member must approve each new
+> account. `SpaceId` is random, so a name alone reaches nothing. What remains: an open invite
+> still admits anyone holding the link until it expires or is revoked, and any member may
+> create, revoke or approve (roles are the next step). The text below describes the state
+> before invites v2.
 
 `on_key_package` adds any valid KeyPackage for a channel the receiving peer is in
 (`crates/runner/src/loop_state/membership.rs`). An invite link holds only the channel name and the

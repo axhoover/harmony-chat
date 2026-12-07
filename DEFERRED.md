@@ -1086,3 +1086,28 @@ ephemeral skippable `KIND_TYPING` beat. See CLAUDE.md for the invariants. Limits
        that history grows faster, so per-channel lazy windows (core-architecture.md §4) matter more.
      - A post may name a channel that does not exist (yet); it is kept and replicated but hidden,
        and it shows once a matching create arrives. A delete is final, so its posts stay hidden.
+
+## Invites v2 (see docs/protocol-flows.md §2)
+
+117. **Invites v2 is built; these parts are not.** Spaces have random 32-byte ids, a space
+     context in the MLS group context (name, description, tags, invites, approvals, a `roles`
+     slot), hybrid invite keys checked at admission, approval mode, and a preview card.
+     Not built yet:
+     - **Roles.** Any member may create or revoke an invite, approve a join, or rename the
+       space; `authorize_context_change` is the hook the roles work fills in.
+     - **Invite links shown again.** The seed is returned once when an invite is made and is
+       not stored, so an invite cannot be copied again later (make another, revoke the old).
+     - **Invite embeds.** A `harmony://join/` link pasted in chat is plain text; a card with a
+       Join button is not rendered.
+     - **Space icon.** `SpaceMeta.icon` exists but has no picker; the rail shows the name.
+     - **Declines do not refuse.** A logged `Decline` hides the request; the joiner keeps
+       asking (and a later ask logs a fresh request) until its invite expires or is revoked.
+     - **A join waits for a retry after approval** (`JOIN_WELCOME_WAIT`, 90 s) unless the joiner
+       pastes the link again; the admitter does not hold the KeyPackage until approval lands.
+     - **The name hint of a pending join is not persisted;** after a restart a pending join
+       shows the short id until it completes.
+     - **The card is unsigned:** it is whatever the answering member reports. Any member can
+       lie about the name or size; the real context arrives with the Welcome.
+     - **Context size.** At most 64 invites and 64 approvals; expired and used-up invites are
+       pruned by the next edit. A big context grows every commit and Welcome.
+
