@@ -300,6 +300,8 @@ pub(crate) struct Ui {
     pub(crate) invite: Signal<Option<InvitePrompt>>,
     /// The space whose settings dialog is open, if any.
     pub(crate) space_settings: Signal<Option<SpaceId>>,
+    /// The space whose Roles dialog is open.
+    pub(crate) roles_modal: Signal<Option<SpaceId>>,
     /// The open emoji REACT picker popover (M3 reactions), if any.
     pub(crate) react_picker: Signal<Option<ReactPicker>>,
     /// The message the composer is currently replying to (a quoted-reply draft), if

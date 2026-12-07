@@ -145,6 +145,7 @@ fn main() {
 
 mod file_asset;
 mod helpers;
+mod roles_ui;
 mod screen;
 mod share_picker;
 mod space_admin;
@@ -198,6 +199,7 @@ fn App() -> Element {
         user_menu: use_signal(|| None),
         invite: use_signal(|| None),
         space_settings: use_signal(|| None),
+        roles_modal: use_signal(|| None),
         react_picker: use_signal(|| None),
         replying_to: use_signal(|| None),
         editing: use_signal(|| None),
@@ -2122,6 +2124,9 @@ fn Shell() -> Element {
             space_admin::InviteModal {}
             space_admin::SpaceSettingsModal {}
         }
+        if ui.roles_modal.read().is_some() {
+            roles_ui::RolesModal {}
+        }
         if ui.leave_confirm.read().is_some() {
             LeaveModal {}
         }
@@ -2382,7 +2387,6 @@ fn Rail() -> Element {
 #[component]
 fn ChannelRows(space: SpaceId) -> Element {
     let ui = use_context::<Ui>();
-    let me = ui.session.read().as_ref().map(|s| s.me.clone());
     let models = ui.models.read();
     let empty = harmony_model::SpaceModel::default();
     let model = models.get(&space).unwrap_or(&empty);
@@ -2392,11 +2396,16 @@ fn ChannelRows(space: SpaceId) -> Element {
     let unread = unread.get(&space);
     let mentions = mentions.get(&space);
     let create_space = space.clone();
+    // Creating, renaming and deleting a channel all need Manage channels; every
+    // member's engine enforces it, this only hides controls that would be refused.
+    let can_manage =
+        roles_ui::allowed(ui, &space, harmony_core_types::Permissions::MANAGE_CHANNELS);
 
     rsx! {
         div { class: "rail-channels",
             div { class: "rail-channels-head",
                 span { "Channels" }
+                if can_manage {
                 button {
                     class: "rail-channel-add",
                     title: "Create a channel",
@@ -2407,6 +2416,7 @@ fn ChannelRows(space: SpaceId) -> Element {
                         }));
                     },
                     "+"
+                }
                 }
             }
             for channel in model.channels.iter() {
@@ -2423,7 +2433,7 @@ fn ChannelRows(space: SpaceId) -> Element {
                     } else {
                         mentions.and_then(|m| m.get(&id)).copied().unwrap_or(0)
                     };
-                    let mine = channel.creator.is_some() && channel.creator == me;
+                    let mine = can_manage && !id.is_general();
                     let mut class = String::from("rail-channel");
                     if is_open {
                         class.push_str(" selected");
@@ -4132,6 +4142,7 @@ fn Members() -> Element {
     let settings = ui.settings.read().clone();
     let my_name = local_display_name(&settings, &session.username);
     let count = roster.len();
+    let role_table = roles_ui::role_table(ui, &space);
 
     rsx! {
         div { class: "members",
@@ -4154,6 +4165,11 @@ fn Members() -> Element {
                         let avatar = profiles.get(identity).and_then(|p| p.avatar.clone());
                         let on_click = identity.clone();
                         let on_ctx = identity.clone();
+                        // In the member list the name takes the colour of the
+                        // member's highest coloured role (the avatar keeps theirs).
+                        let name_color = roles_ui::member_color(&role_table, identity)
+                            .unwrap_or_else(|| color.clone());
+                        let is_owner = role_table.is_owner(identity);
                         // Our own row is always online; for others, use the last
                         // heartbeat (absent = unknown until the first beat arrives).
                         let online = if is_me {
@@ -4200,7 +4216,10 @@ fn Members() -> Element {
                                 }
                                 div { class: "member-id",
                                     div { class: "member-name-row",
-                                        span { class: "member-name", style: "color:{color}", "{name}" }
+                                        span { class: "member-name", style: "color:{name_color}", "{name}" }
+                                        if is_owner {
+                                            span { class: "member-owner", title: "Owns this space", "owner" }
+                                        }
                                         if is_me {
                                             span { class: "member-you", "you" }
                                         }
@@ -4239,6 +4258,12 @@ fn MsgLine(
     // Editing this line in place / confirming its delete.
     let editing_here = ui.editing.read().as_ref().is_some_and(|d| d.id == id);
     let confirming_delete = ui.delete_confirm.read().as_ref() == Some(&id);
+    // A settled line of someone else's can be removed by a member who may manage
+    // messages (the engine checks again, on every member).
+    let can_moderate = !revise.own
+        && send.is_none()
+        && roles_ui::allowed(ui, &space, harmony_core_types::Permissions::MANAGE_MESSAGES);
+    let own_line = revise.own;
     let edit_ch = space.clone();
     let edit_id = id.clone();
     let edit_text = revise.text.clone();
@@ -4277,13 +4302,17 @@ fn MsgLine(
         div { id: "{anchor}", class: "{line_class}",
             // Hover affordances (top-right): delete 🗑 and edit ✎ on our own lines,
             // then reply ↩ and the react ☺ picker. Shift-click on 🗑 skips the confirm.
-            if revise.own && !editing_here {
+            if (revise.own || can_moderate) && !editing_here {
                 button {
                     class: "delete-btn",
-                    title: "Delete for everyone (Shift-click to skip the confirm)",
+                    title: if own_line {
+                        "Delete for everyone (Shift-click to skip the confirm)"
+                    } else {
+                        "Remove this message for everyone (Shift-click to skip the confirm)"
+                    },
                     onclick: move |e| {
                         if e.modifiers().shift() {
-                            delete_for_everyone(ui, delete_ch.clone(), delete_ask_id.clone());
+                            delete_for_everyone(ui, delete_ch.clone(), delete_ask_id.clone(), own_line);
                         } else {
                             ui.delete_confirm.clone().set(Some(delete_ask_id.clone()));
                         }
@@ -4394,7 +4423,7 @@ fn MsgLine(
                 }
             }
             if confirming_delete {
-                DeleteConfirm { space: space.clone(), id: id.clone() }
+                DeleteConfirm { space: space.clone(), id: id.clone(), own: revise.own }
             }
             match send {
                 Some(SendStatus::Sending) => rsx! {
@@ -4527,8 +4556,9 @@ fn MsgLine(
     }
 }
 
-/// Delete one of our own messages for everyone, reporting a failure as a toast.
-fn delete_for_everyone(ui: Ui, space: SpaceId, id: MessageId) {
+/// Delete a message for everyone, reporting a failure as a toast: our `own` one
+/// with a `Delete`, someone else's (as a moderator) with a `Moderate`.
+fn delete_for_everyone(ui: Ui, space: SpaceId, id: MessageId, own: bool) {
     ui.delete_confirm.clone().set(None);
     let Some(session) = ui.session.peek().clone() else {
         return;
@@ -4536,7 +4566,15 @@ fn delete_for_everyone(ui: Ui, space: SpaceId, id: MessageId) {
     spawn(async move {
         if let Err(e) = session
             .handle
-            .send_op(space, Content::Delete { target: id }, None)
+            .send_op(
+                space,
+                if own {
+                    Content::Delete { target: id }
+                } else {
+                    Content::Moderate { target: id }
+                },
+                None,
+            )
             .await
         {
             tracing::warn!("delete for everyone failed: {e}");
@@ -4679,17 +4717,23 @@ fn EditBox(
     }
 }
 
-/// The inline "delete for everyone?" confirm shown under one of our own lines.
+/// The inline "delete for everyone?" confirm shown under a line: our `own`, or
+/// someone else's when we may manage messages.
 #[component]
-fn DeleteConfirm(space: SpaceId, id: MessageId) -> Element {
+fn DeleteConfirm(space: SpaceId, id: MessageId, own: bool) -> Element {
     let ui = use_context::<Ui>();
+    let (ask, verb) = if own {
+        ("Delete this message for everyone?", "Delete")
+    } else {
+        ("Remove this person's message for everyone?", "Remove")
+    };
     rsx! {
         div { class: "delete-confirm",
-            span { "Delete this message for everyone?" }
+            span { "{ask}" }
             button {
                 class: "msg-action danger",
-                onclick: move |_| delete_for_everyone(ui, space.clone(), id.clone()),
-                "Delete"
+                onclick: move |_| delete_for_everyone(ui, space.clone(), id.clone(), own),
+                "{verb}"
             }
             button {
                 class: "msg-action ghost",
@@ -6734,7 +6778,8 @@ fn SpaceMenuOverlay() -> Element {
     };
     let close = move |_| ui.space_menu.clone().set(None);
     // One clone per action closure (each is a `move` closure; `SpaceId` is not Copy).
-    let (label_space, invite_space, leave_space, settings_space) = (
+    let (label_space, invite_space, leave_space, settings_space, roles_space) = (
+        menu.space.clone(),
         menu.space.clone(),
         menu.space.clone(),
         menu.space.clone(),
@@ -6776,6 +6821,14 @@ fn SpaceMenuOverlay() -> Element {
                         ui.space_settings.clone().set(Some(settings_space.clone()));
                     },
                     "Space settings"
+                }
+                button {
+                    class: "context-menu-item",
+                    onclick: move |_| {
+                        ui.space_menu.clone().set(None);
+                        ui.roles_modal.clone().set(Some(roles_space.clone()));
+                    },
+                    "Roles"
                 }
                 button {
                     class: "context-menu-item danger",
