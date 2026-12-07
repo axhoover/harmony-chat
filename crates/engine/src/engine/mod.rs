@@ -7,8 +7,8 @@ use harmony_account::{AccountRecord, AccountState, DeviceStatus, MergeOutcome};
 use harmony_core_types::{
     validate_status_custom, AccountAnnounce, AppPayload, AvatarRef, CallEvent, ChannelChange,
     ChannelId, Content, DeviceId, EmojiChange, FileRef, IdentityId, MemberState, Message,
-    MessageId, PinChange, Post, PresenceState, ProfileRecord, Reaction, SendTime, Signal,
-    SignatureKey, SpaceId, TypingBeat, Vote, MAX_MESSAGE_CONTENT_BYTES,
+    MessageId, PinChange, PolicyChange, Post, PresenceState, ProfileRecord, Reaction, SendTime,
+    Signal, SignatureKey, SpaceId, TypingBeat, Vote, MAX_MESSAGE_CONTENT_BYTES,
 };
 use harmony_crypto::{
     device_in_key_package, frame_meta, signer_from_device, CryptoError, DeviceCredential,

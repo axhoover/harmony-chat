@@ -741,36 +741,41 @@ impl LoopState {
                 route,
                 state,
                 invitee,
-            } => match self
-                .membership
-                .welcome_dest
-                .remove(&space)
-                .or_else(|| route.as_ref().and_then(crate::decode_peer))
-            {
-                // The newcomer needs the space's topic key to reach the overlay
-                // (#105); hand out exactly the key we are subscribed under.
-                Some(dest) => match (self.membership.topic_keys.get(&space).cloned(), invitee) {
-                    // Keep it in the mailbox until delivered (DEFERRED.md #8).
-                    (Some(topic_key), Some(device)) => {
-                        self.post_welcome(space, device, dest, bytes, topic_key, state);
+            } => {
+                let state = welcome_state_that_fits(&space, bytes.len(), state);
+                match self
+                    .membership
+                    .welcome_dest
+                    .remove(&space)
+                    .or_else(|| route.as_ref().and_then(crate::decode_peer))
+                {
+                    // The newcomer needs the space's topic key to reach the overlay
+                    // (#105); hand out exactly the key we are subscribed under.
+                    Some(dest) => {
+                        match (self.membership.topic_keys.get(&space).cloned(), invitee) {
+                            // Keep it in the mailbox until delivered (DEFERRED.md #8).
+                            (Some(topic_key), Some(device)) => {
+                                self.post_welcome(space, device, dest, bytes, topic_key, state);
+                            }
+                            (Some(topic_key), None) => self.direct_send(
+                                dest,
+                                KxArtifact::Welcome {
+                                    space,
+                                    bytes,
+                                    topic_key,
+                                    state,
+                                },
+                            ),
+                            (None, _) => {
+                                tracing::error!(space = ?space, "no topic key for a channel we admitted into; welcome not sent");
+                            }
+                        }
                     }
-                    (Some(topic_key), None) => self.direct_send(
-                        dest,
-                        KxArtifact::Welcome {
-                            space,
-                            bytes,
-                            topic_key,
-                            state,
-                        },
-                    ),
-                    (None, _) => {
-                        tracing::error!(space = ?space, "no topic key for a channel we admitted into; welcome not sent");
+                    None => {
+                        tracing::warn!(space = ?space, "no invitee recorded for welcome; cannot route");
                     }
-                },
-                None => {
-                    tracing::warn!(space = ?space, "no invitee recorded for welcome; cannot route");
                 }
-            },
+            }
         }
     }
 
@@ -825,5 +830,49 @@ impl LoopState {
                 let _ = internal.send(report(delivered)).await;
             }
         });
+    }
+}
+
+/// Room a Welcome's direct envelope needs besides the Welcome and the state bundle
+/// (space id, topic key, framing).
+const WELCOME_ENVELOPE_SLACK: usize = 64 * 1024;
+
+/// The state bundle to send beside a Welcome of `welcome_len` bytes, or `None` when
+/// the two would not fit in one direct message: the join must still go through, so
+/// the newcomer then starts without the shared history.
+pub(crate) fn welcome_state_that_fits(
+    space: &harmony_core_types::SpaceId,
+    welcome_len: usize,
+    state: Option<Vec<u8>>,
+) -> Option<Vec<u8>> {
+    let state = state?;
+    let total = welcome_len
+        .saturating_add(state.len())
+        .saturating_add(WELCOME_ENVELOPE_SLACK);
+    if total > harmony_transport::MAX_DIRECT_BYTES {
+        tracing::warn!(space = ?space, welcome_len, state_len = state.len(),
+            "welcome + history bundle exceed one direct message; sending the welcome alone");
+        return None;
+    }
+    Some(state)
+}
+
+#[cfg(test)]
+mod welcome_size_tests {
+    use super::*;
+
+    #[test]
+    fn a_bundle_that_would_overflow_the_direct_cap_is_dropped() {
+        let space = harmony_core_types::SpaceId("s".to_string());
+        let max = harmony_transport::MAX_DIRECT_BYTES;
+        assert_eq!(
+            welcome_state_that_fits(&space, 1000, Some(vec![1; 10])),
+            Some(vec![1; 10])
+        );
+        assert_eq!(
+            welcome_state_that_fits(&space, max - WELCOME_ENVELOPE_SLACK - 10, Some(vec![1; 11])),
+            None
+        );
+        assert_eq!(welcome_state_that_fits(&space, 10, None), None);
     }
 }

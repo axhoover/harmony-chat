@@ -74,6 +74,7 @@ pub(super) mod content_kinds {
                                                   // 8 is reserved for the invites work's `Admission`.
     pub(in crate::engine) const PIN: u32 = 9; // postcard(PinChange)
     pub(in crate::engine) const VOTE: u32 = 10; // postcard(Vote)
+    pub(in crate::engine) const POLICY: u32 = 11; // postcard(PolicyChange)
 }
 
 /// Body of a [`Content::Edit`].
@@ -111,6 +112,7 @@ pub(super) fn encode_content(content: &Content) -> Result<(u32, Vec<u8>), Engine
         Content::Channel(change) => (k::CHANNEL, postcard_body(change)?),
         Content::Pin(change) => (k::PIN, postcard_body(change)?),
         Content::Vote(vote) => (k::VOTE, postcard_body(vote)?),
+        Content::Policy(change) => (k::POLICY, postcard_body(change)?),
         Content::Leave => (k::LEAVE, Vec::new()),
         Content::Unknown { kind, raw } => (*kind, raw.clone()),
     })
@@ -137,6 +139,7 @@ pub(super) fn decode_content(content_kind: u32, content_body: Vec<u8>) -> Conten
         k::CHANNEL => decode_body::<ChannelChange>(&content_body).map(Content::Channel),
         k::PIN => decode_body::<PinChange>(&content_body).map(Content::Pin),
         k::VOTE => decode_body::<Vote>(&content_body).map(Content::Vote),
+        k::POLICY => decode_body::<PolicyChange>(&content_body).map(Content::Policy),
         k::LEAVE => Ok(Content::Leave),
         _ => Err(EngineError::UnsendableContent(content_kind)),
     };
@@ -422,6 +425,7 @@ mod payload_codec_tests {
                 poll: target.clone(),
                 choices: vec![0, 2],
             }),
+            Content::Policy(PolicyChange::ShareHistory(false)),
             Content::Channel(ChannelChange::Create {
                 name: "design".to_string(),
             }),
@@ -485,8 +489,8 @@ mod payload_codec_tests {
             .map(|c| encode_content(c).expect("encode").0)
             .collect();
         // The five channel changes share 7; 8 is reserved for `Admission`; pins
-        // are 9 and votes 10.
-        assert_eq!(kinds, vec![0, 9, 10, 7, 7, 7, 7, 7, 1, 2, 3, 4, 5, 6]);
+        // are 9, votes 10 and policies 11.
+        assert_eq!(kinds, vec![0, 9, 10, 11, 7, 7, 7, 7, 7, 1, 2, 3, 4, 5, 6]);
     }
 
     /// A `Leave` has an EMPTY body; any trailing bytes make it non-canonical, so it

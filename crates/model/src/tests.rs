@@ -776,6 +776,24 @@ fn mixed_log() -> Vec<Message> {
         ),
         op(60, CAROL, 14, Content::Leave),
         op(61, BOB, 3, Content::Leave),
+        op(
+            67,
+            CAROL,
+            9,
+            Content::Policy(harmony_core_types::PolicyChange::ShareHistory(true)),
+        ),
+        op(
+            68,
+            BOB,
+            12,
+            Content::Policy(harmony_core_types::PolicyChange::ShareHistory(false)),
+        ),
+        op(
+            69,
+            ALICE,
+            11,
+            Content::Policy(harmony_core_types::PolicyChange::ShareHistory(false)),
+        ),
     ]
 }
 
@@ -845,6 +863,7 @@ fn every_fold_is_independent_of_arrival_order() {
     );
     assert!(!reference.threads.contains_key(&id(98)));
     assert_eq!(reference.departures.lines.len(), 2);
+    assert_eq!(reference.policy.history_stopped_by, Some(who(ALICE)));
     let me = who(ALICE);
     for seed in 0..200 {
         let permuted = shuffled(&log, seed);
@@ -883,6 +902,7 @@ type Views = (
     Polls,
     Threads,
     Departures,
+    SpacePolicy,
 );
 
 fn batch_views(ops: &[Message]) -> Views {
@@ -896,6 +916,7 @@ fn batch_views(ops: &[Message]) -> Views {
         fold_polls(ops),
         fold_threads(ops),
         fold_departures(ops),
+        fold_policy(ops),
     )
 }
 
@@ -910,6 +931,7 @@ fn views(model: &SpaceModel) -> Views {
         model.polls.clone(),
         model.threads.clone(),
         model.departures.clone(),
+        model.policy.clone(),
     )
 }
 
@@ -1193,4 +1215,26 @@ fn topics_and_arrangement_come_from_the_creator_and_order_the_list() {
     assert!(!is_valid(&arrange(14, ALICE, 14, 0, "x", 0)));
     // A topic over the cap is invalid.
     assert!(!is_valid(&topic(15, ALICE, 15, 1, &"x".repeat(121))));
+}
+
+// === Space policy ===
+
+#[test]
+fn history_sharing_is_on_until_any_member_switches_it_off_for_good() {
+    use harmony_core_types::PolicyChange::ShareHistory;
+    assert!(fold_policy(&[]).share_history);
+    let on = op(1, ALICE, 5, Content::Policy(ShareHistory(true)));
+    assert!(fold_policy(std::slice::from_ref(&on)).share_history);
+    let off = op(2, BOB, 3, Content::Policy(ShareHistory(false)));
+    let later_off = op(3, CAROL, 4, Content::Policy(ShareHistory(false)));
+    let policy = fold_policy(&[on.clone(), later_off.clone(), off.clone()]);
+    assert!(!policy.share_history);
+    assert_eq!(policy.history_stopped_by, Some(who(BOB)));
+    // Incrementally: erasing the first "off" hands the credit to the next one.
+    let mut model = SpaceModel::build(&[on, off, later_off]);
+    assert!(!model.policy.share_history);
+    model.erase(&id(2));
+    assert_eq!(model.policy.history_stopped_by, Some(who(CAROL)));
+    model.erase(&id(3));
+    assert!(model.policy.share_history);
 }

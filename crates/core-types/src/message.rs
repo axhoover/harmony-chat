@@ -81,6 +81,8 @@ pub enum Content {
     Pin(PinChange),
     /// A vote in a poll: see [`Vote`].
     Vote(Vote),
+    /// A change to a space-wide policy: see [`PolicyChange`].
+    Policy(PolicyChange),
     /// The author's ACCOUNT left the space (DEFERRED.md #35). Sent by the device
     /// that leaves, just before it purges its local state. Every member shows it as a
     /// "left the space" line; the engine marks every leaf of the author's account
@@ -254,6 +256,18 @@ pub enum ChannelChange {
     },
 }
 
+/// A change to a space-wide policy, logged as [`Content::Policy`]. An append-only
+/// enum: a new policy is a new variant.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PolicyChange {
+    /// Whether members share the space's recent history with a newcomer (the state
+    /// bundle beside its Welcome). On by default. Until roles land, any member may
+    /// switch it OFF and it then stays off (`harmony-model`'s `fold_policy`); a
+    /// `ShareHistory(true)` is refused on send and ignored by the fold, so nobody
+    /// can widen what newcomers see against another member's choice.
+    ShareHistory(bool),
+}
+
 /// Why a [`Content`] failed validation ([`Content::validate`]).
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum ContentError {
@@ -397,6 +411,7 @@ impl Content {
             Content::Delete { .. }
             | Content::Call(_)
             | Content::Pin(_)
+            | Content::Policy(_)
             | Content::Leave
             | Content::Unknown { .. } => Ok(()),
         }
@@ -424,7 +439,7 @@ impl Content {
     pub fn is_space_state(&self) -> bool {
         matches!(
             self,
-            Content::Channel(_) | Content::Emoji(_) | Content::Pin(_)
+            Content::Channel(_) | Content::Emoji(_) | Content::Pin(_) | Content::Policy(_)
         )
     }
 

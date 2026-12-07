@@ -3425,3 +3425,13 @@ select:focus {
   gap: 8px;
   flex-wrap: wrap;
 }
+
+/* "History for new members" switch. */
+.history-sharing {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.btn-accent.danger {
+  background: var(--danger);
+}

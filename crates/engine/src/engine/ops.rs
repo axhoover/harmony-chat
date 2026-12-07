@@ -63,6 +63,10 @@ impl<S: EngineStore> Engine<S> {
                     Ok(step)
                 })
             }
+            Content::Policy(PolicyChange::ShareHistory(true)) => Err(EngineError::BadTarget {
+                action: "share history with new members again",
+                reason: "once switched off it stays off until roles land",
+            }),
             Content::Pin(change) => {
                 self.live_post(space, &change.target, "pin", now_ms)?;
                 self.send_content(space, content, lifetime_ms, now_ms)

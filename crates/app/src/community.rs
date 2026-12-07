@@ -11,6 +11,8 @@
 //! - [`PinsPanel`]: the channel's pinned posts, newest pin first, from the 📌
 //!   top-bar button.
 //! - [`PollModal`]: the "create a poll" dialog behind the composer's 📊 button.
+//! - [`HistorySharing`]: the space's "share history with new members" switch
+//!   (a block that Space settings can mount; for now in its own dialog).
 //! - [`ChannelEditModal`]: a channel's topic, category and position (bundle 4).
 //! - [`SearchBox`] / [`SearchPanel`]: local message search over the selected space
 //!   (`harmony_model::search`), with `from:` / `in:` / `has:` / `is:` filters.
@@ -20,7 +22,7 @@ use std::collections::HashMap;
 use dioxus::prelude::*;
 use harmony_core_types::{
     validate_category_name, validate_channel_topic, validate_poll, ChannelChange, ChannelId,
-    Content, IdentityId, Message, MessageId, PinChange, PinOp, Post, SpaceId, Vote,
+    Content, IdentityId, Message, MessageId, PinChange, PinOp, PolicyChange, Post, SpaceId, Vote,
     MAX_POLL_OPTIONS, MAX_POLL_OPTION_CHARS, MIN_POLL_OPTIONS,
 };
 use harmony_model::SpaceModel;
@@ -47,6 +49,8 @@ pub(crate) struct Panels {
     /// The channel-settings dialog (topic, category, position) is open for this
     /// channel.
     pub(crate) channel_edit: Option<(SpaceId, ChannelId)>,
+    /// The "history for new members" dialog is open for this space.
+    pub(crate) history: Option<SpaceId>,
 }
 
 /// What a feed line shows beyond its body. Derived per render from the model.
@@ -666,6 +670,103 @@ pub(crate) fn PollModal(space: SpaceId) -> Element {
                 div { class: "modal-actions",
                     button { class: "btn-ghost", onclick: close, "Cancel" }
                     button { class: "btn-accent", onclick: submit, "Post poll" }
+                }
+            }
+        }
+    }
+}
+
+/// The space's "share recent history with new members" switch. On by default; any
+/// member may switch it off, and it then stays off until roles land (see
+/// `harmony_model::SpacePolicy`). Space settings can mount this block as is.
+#[component]
+pub(crate) fn HistorySharing(space: SpaceId) -> Element {
+    let ui = use_context::<Ui>();
+    let mut confirming = use_signal(|| false);
+    let policy = ui
+        .models
+        .read()
+        .get(&space)
+        .map(|m| m.policy.clone())
+        .unwrap_or_default();
+    let stopped_by = policy.history_stopped_by.as_ref().map(|id| {
+        let session = ui.session.peek().clone();
+        let settings = ui.settings.peek();
+        match session {
+            Some(s) => name_for(
+                id,
+                &s.me,
+                &local_display_name(&settings, &s.username),
+                &ui.profiles.peek(),
+            ),
+            None => profile::short_label(id),
+        }
+    });
+    let stop_space = space.clone();
+    rsx! {
+        div { class: "history-sharing",
+            div { class: "history-sharing-state",
+                if policy.share_history {
+                    "On: a new member sees the newest {crate::NEWCOMER_HISTORY_LABEL} messages and every pin, shared by the member who lets them in."
+                } else {
+                    "Off: new members see channels and emoji but no earlier messages."
+                }
+            }
+            if let Some(who) = stopped_by {
+                div { class: "settings-hint", "Switched off by {who}." }
+            }
+            if policy.share_history {
+                div { class: "settings-hint",
+                    "Any member can switch this off. It then stays off for everyone until roles let an admin turn it back on."
+                }
+                if *confirming.read() {
+                    div { class: "modal-actions",
+                        button { class: "btn-ghost", onclick: move |_| confirming.set(false), "Keep sharing" }
+                        button {
+                            class: "btn-accent danger",
+                            onclick: move |_| {
+                                confirming.set(false);
+                                send(
+                                    ui,
+                                    stop_space.clone(),
+                                    Content::Policy(PolicyChange::ShareHistory(false)),
+                                    "Couldn't change the setting",
+                                );
+                            },
+                            "Stop sharing history"
+                        }
+                    }
+                } else {
+                    button {
+                        class: "btn-ghost",
+                        onclick: move |_| confirming.set(true),
+                        "Stop sharing history with new members…"
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// [`HistorySharing`] in its own dialog, from the space's right-click menu.
+#[component]
+pub(crate) fn HistorySharingModal(space: SpaceId) -> Element {
+    let ui = use_context::<Ui>();
+    let close = move |_| {
+        let mut panels = ui.community;
+        panels.write().history = None;
+    };
+    rsx! {
+        div { class: "modal-scrim", onclick: close,
+            div {
+                class: "modal",
+                role: "dialog",
+                "aria-label": "History for new members",
+                onclick: move |e| e.stop_propagation(),
+                h3 { "History for new members" }
+                HistorySharing { space }
+                div { class: "modal-actions",
+                    button { class: "btn-ghost", onclick: close, "Close" }
                 }
             }
         }

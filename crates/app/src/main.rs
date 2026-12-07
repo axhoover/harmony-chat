@@ -2085,6 +2085,9 @@ fn Shell() -> Element {
         if let Some((space, channel)) = ui.community.read().channel_edit.clone() {
             community::ChannelEditModal { space, channel }
         }
+        if let Some(space) = ui.community.read().history.clone() {
+            community::HistorySharingModal { space }
+        }
         if let Some(space) = ui.community.read().poll.clone() {
             community::PollModal { space }
         }
@@ -3790,6 +3793,7 @@ fn content_snippet(content: &Content) -> String {
         Content::Channel(ChannelChange::Arrange { .. }) => "moved a channel".to_string(),
         Content::Pin(_) => "pinned a message".to_string(),
         Content::Vote(_) => "voted in a poll".to_string(),
+        Content::Policy(_) => "changed a space setting".to_string(),
         Content::Leave => "left the space".to_string(),
     };
     raw.split_whitespace().collect::<Vec<_>>().join(" ")
@@ -3964,6 +3968,9 @@ fn short_hex(bytes: &[u8; 32]) -> String {
 /// channel's render cost and webview DOM size bounded instead of growing with its
 /// whole history.
 pub(crate) const FEED_WINDOW_MESSAGES: usize = 150;
+
+/// How many recent messages a newcomer is shared, for the settings text.
+pub(crate) const NEWCOMER_HISTORY_LABEL: usize = harmony_engine::NEWCOMER_HISTORY_OPS;
 
 /// Widen the feed window by one page of older messages, keeping the message the user
 /// is looking at in place: the newly rendered history appears ABOVE it, so without
@@ -6711,8 +6718,12 @@ fn SpaceMenuOverlay() -> Element {
     };
     let close = move |_| ui.space_menu.clone().set(None);
     // One clone per action closure (each is a `move` closure; `SpaceId` is not Copy).
-    let (label_space, invite_space, leave_space) =
-        (menu.space.clone(), menu.space.clone(), menu.space.clone());
+    let (label_space, invite_space, leave_space, history_space) = (
+        menu.space.clone(),
+        menu.space.clone(),
+        menu.space.clone(),
+        menu.space.clone(),
+    );
     let (x, y) = (menu.x, menu.y);
 
     rsx! {
@@ -6758,6 +6769,15 @@ fn SpaceMenuOverlay() -> Element {
                         });
                     },
                     "Create invite link"
+                }
+                button {
+                    class: "context-menu-item",
+                    onclick: move |_| {
+                        let mut panels = ui.community;
+                        panels.write().history = Some(history_space.clone());
+                        ui.space_menu.clone().set(None);
+                    },
+                    "History for new members…"
                 }
                 button {
                     class: "context-menu-item danger",
@@ -7412,7 +7432,8 @@ fn shows_in_channel(message: &Message, channel: &ChannelId) -> bool {
         | Content::Delete { .. }
         | Content::Channel(_)
         | Content::Pin(_)
-        | Content::Vote(_) => false,
+        | Content::Vote(_)
+        | Content::Policy(_) => false,
     }
 }
 
@@ -7607,7 +7628,8 @@ fn build_feed(
             | Content::Delete { .. }
             | Content::Channel(_)
             | Content::Pin(_)
-            | Content::Vote(_) => continue,
+            | Content::Vote(_)
+            | Content::Policy(_) => continue,
             Content::Leave => continue,
         };
         // Send status applies only to our own messages; a peer's is always normal. An
@@ -8201,6 +8223,7 @@ mod tests {
                 Content::Channel(_) => "<channel>",
                 Content::Pin(_) => "<pin>",
                 Content::Vote(_) => "<vote>",
+                Content::Policy(_) => "<policy>",
                 Content::Leave => "<leave>",
             })
             .collect()

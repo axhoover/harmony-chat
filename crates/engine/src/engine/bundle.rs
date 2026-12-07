@@ -71,6 +71,14 @@ impl<S: EngineStore> Engine<S> {
         let live: Vec<&Message> = history.iter().filter(|m| !m.is_expired(now_ms)).collect();
         let mut entries = Vec::new();
         let mut used = 0usize;
+        // A member switched history sharing off (`PolicyChange::ShareHistory(false)`,
+        // sticky until roles): the newcomer gets the space's state only.
+        let share_history = !live.iter().any(|m| {
+            matches!(
+                m.content,
+                Content::Policy(PolicyChange::ShareHistory(false))
+            ) && m.content.validate().is_ok()
+        });
         // State first: a newcomer must see every channel and emoji however old.
         for message in live.iter().filter(|m| m.content.is_space_state()) {
             let entry = entry_for(message)?;
@@ -91,7 +99,8 @@ impl<S: EngineStore> Engine<S> {
             })
             .collect();
         let mut sent: HashSet<&MessageId> = HashSet::new();
-        for message in live.iter().filter(|m| pinned.contains(&m.id)) {
+        let history: &[&Message] = if share_history { &live } else { &[] };
+        for message in history.iter().filter(|m| pinned.contains(&m.id)) {
             let entry = entry_for(message)?;
             let size = postcard_body(&entry)?.len();
             if used + size > BUNDLE_BUDGET {
@@ -102,7 +111,7 @@ impl<S: EngineStore> Engine<S> {
             entries.push(entry);
         }
         // Then the newest conversation, newest first, while it fits.
-        for message in live
+        for message in history
             .iter()
             .rev()
             .filter(|m| !m.content.is_space_state() && !sent.contains(&m.id))

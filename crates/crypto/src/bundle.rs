@@ -36,8 +36,9 @@ const NONCE_LEN: usize = 24;
 const HEADER_LEN: usize = 8 + 4 + NONCE_LEN;
 const SIG_LEN: usize = harmony_core_types::SIGNATURE_LEN;
 const TAG_LEN: usize = 16;
-/// The largest bundle body this seal accepts. It must fit, with its envelope,
-/// inside one direct transport message (1 MiB).
+/// The largest bundle body this seal accepts. It travels beside the Welcome in one
+/// direct transport message (4 MiB); the runner drops the bundle when the two would
+/// not fit together.
 pub const MAX_BUNDLE_BODY: usize = 768 * 1024;
 
 /// A bundle that decrypted and verified: who vouched for it and its body.

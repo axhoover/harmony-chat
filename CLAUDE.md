@@ -319,7 +319,7 @@ that still binds new work:
 - **Every logged message rides `KIND_CHAT` as `WireMessage { time, lifetime_ms, content_kind,
   content_body }`, and the RECEIVER derives its id, author and space.** `content_kind` is from
   the append-only `codec::content_kinds` registry (`POST`=0 / `EDIT`=1 / `DELETE`=2 /
-  `REACTION`=3 / `EMOJI`=4 / `CALL`=5 / `LEAVE`=6 / `CHANNEL`=7 / `PIN`=9 / `VOTE`=10, 8 reserved for `Admission`; renumbered at protocol v12 when
+  `REACTION`=3 / `EMOJI`=4 / `CALL`=5 / `LEAVE`=6 / `CHANNEL`=7 / `PIN`=9 / `VOTE`=10 / `POLICY`=11, 8 reserved for `Admission`; renumbered at protocol v12 when
   Text/File/Mention/Reply merged into ONE `Post { text, mentions, reply_to, attachments, channel }`);
   a new `Content` variant takes
   the next number and adds an arm to `encode_content` + `decode_content`, plus a row in
@@ -480,7 +480,13 @@ that still binds new work:
   `EngineEvent::HistoryShared { from, count }`. TRUST: the joiner learns which member vouched for
   the bundle, but the ops carry no signature of their original authors, so that member could
   invent history; the app names it ("shared with you by X"). Never treat bundle history as
-  MLS-authenticated.
+  MLS-authenticated, and NEVER derive authorization (roles, bans, private-channel membership)
+  from a fold a bundle can feed (DEFERRED.md #116). A space can switch post history off with
+  `Content::Policy(PolicyChange::ShareHistory(false))` (content kind `POLICY`=11, space state):
+  until roles, any member may switch it off and it stays off (`harmony_model::fold_policy`;
+  `send_op` refuses `ShareHistory(true)`); the bundle then carries state ops only. The runner
+  drops the bundle when Welcome + bundle would exceed one direct message
+  (`welcome_state_that_fits`).
 - **Pins, polls and threads are logged ops folded in `harmony-model` (protocol v17).**
   `Content::Pin(PinChange { target, op })` (content kind `PIN`=9) pins/unpins a live post; per
   target the pin op with the greatest `OrderKey` wins and any member may pin until roles land.

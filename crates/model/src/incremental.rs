@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use harmony_core_types::{
     CallEvent, ChannelChange, ChannelId, Content, EmojiChange, EmojiRef, IdentityId, Message,
-    MessageId, PinOp, PollSpec, ReactionOp,
+    MessageId, PinOp, PolicyChange, PollSpec, ReactionOp,
 };
 
 use crate::calls::{fold_call_events, CallFold};
@@ -22,6 +22,7 @@ use crate::channels::{fold_channel_changes, ChannelList};
 use crate::community::{thread_view, PinView, Pins, PollTally, Polls, Threads};
 use crate::departures::Departures;
 use crate::emoji::{fold_emoji_changes, EmojiSet};
+use crate::policy::{fold_policy_changes, SpacePolicy};
 use crate::reactions::{ReactionGroup, Reactions};
 use crate::revisions::{EditView, Revisions};
 use crate::{is_valid, order_key, OrderKey};
@@ -44,6 +45,8 @@ pub enum Delta {
     ChannelsChanged,
     /// A "left the space" line was added or erased (DEFERRED.md #35).
     DeparturesChanged,
+    /// A space-wide policy (history sharing) changed.
+    PolicyChanged,
 }
 
 /// Where an indexed op folds, so it can be found again on erase.
@@ -60,6 +63,7 @@ enum Slot {
     Call,
     Channel,
     Leave,
+    Policy,
 }
 
 #[derive(Clone, Debug)]
@@ -129,6 +133,8 @@ pub struct SpaceModel {
     pub threads: Threads,
     /// Who left the space, by their `Leave` op.
     pub departures: Departures,
+    /// Space-wide policies (history sharing with new members).
+    pub policy: SpacePolicy,
     index: HashMap<MessageId, (OrderKey, Slot)>,
     /// Per thread root, the posts that reply in it.
     thread_replies: HashMap<MessageId, BTreeMap<OrderKey, MessageId>>,
@@ -137,6 +143,7 @@ pub struct SpaceModel {
     emoji_ops: BTreeMap<OrderKey, (EmojiChange, IdentityId)>,
     call_ops: BTreeMap<OrderKey, (MessageId, IdentityId, CallEvent)>,
     channel_ops: BTreeMap<OrderKey, (MessageId, IdentityId, ChannelChange)>,
+    policy_ops: BTreeMap<OrderKey, (IdentityId, PolicyChange)>,
 }
 
 /// Two models are equal when they SHOW the same thing: the index is bookkeeping.
@@ -151,6 +158,7 @@ impl PartialEq for SpaceModel {
             && self.polls == other.polls
             && self.threads == other.threads
             && self.departures == other.departures
+            && self.policy == other.policy
     }
 }
 
@@ -262,6 +270,11 @@ impl SpaceModel {
                     .insert(key, (op.id.clone(), op.author.clone(), change.clone()));
                 Slot::Channel
             }
+            Content::Policy(change) => {
+                self.policy_ops
+                    .insert(key, (op.author.clone(), change.clone()));
+                Slot::Policy
+            }
             Content::Leave => {
                 self.departures
                     .lines
@@ -315,6 +328,9 @@ impl SpaceModel {
             }
             Slot::Leave => {
                 self.departures.lines.remove(id);
+            }
+            Slot::Policy => {
+                self.policy_ops.remove(&key);
             }
         }
         self.refresh(&slot, id, false)
@@ -389,6 +405,19 @@ impl SpaceModel {
                 }
             }
             Slot::Leave => vec![Delta::DeparturesChanged],
+            Slot::Policy => {
+                let next = fold_policy_changes(
+                    self.policy_ops
+                        .iter()
+                        .map(|(order, (author, change))| (*order, author, change)),
+                );
+                if next == self.policy {
+                    Vec::new()
+                } else {
+                    self.policy = next;
+                    vec![Delta::PolicyChanged]
+                }
+            }
         }
     }
 

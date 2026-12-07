@@ -503,3 +503,63 @@ fn a_pinned_post_older_than_the_window_reaches_a_newcomer() {
         "the pin and its post both arrived"
     );
 }
+
+/// With history sharing switched off, a newcomer gets the space's state (channels
+/// and the policy itself, so it honours it too) but no posts. Switching it back on
+/// is refused until roles land.
+#[test]
+fn a_space_that_stopped_sharing_history_sends_state_only() {
+    use harmony_core_types::PolicyChange;
+    let space = SpaceId("s".into());
+    let mut a = node("alice");
+    let mut b = node("bob");
+    a.engine.create_space(&space).expect("create");
+    a.engine
+        .send_op(
+            &space,
+            Content::Channel(ChannelChange::Create {
+                name: "design".into(),
+            }),
+            None,
+            1_000,
+        )
+        .expect("channel");
+    a.engine
+        .send_op(&space, post("secret"), None, 1_100)
+        .expect("post");
+    a.engine
+        .send_op(
+            &space,
+            Content::Policy(PolicyChange::ShareHistory(false)),
+            None,
+            1_200,
+        )
+        .expect("switch off");
+    assert!(matches!(
+        a.engine.send_op(
+            &space,
+            Content::Policy(PolicyChange::ShareHistory(true)),
+            None,
+            1_300
+        ),
+        Err(EngineError::BadTarget { .. })
+    ));
+    let state = admit(&mut a, &mut b, &space, 2_000).expect("bundle");
+    b.engine
+        .apply_state_bundle(&space, &state, 8_000)
+        .expect("apply");
+    let history = b.engine.history(&space).expect("history");
+    assert!(history
+        .iter()
+        .any(|m| matches!(m.content, Content::Channel(_))));
+    assert!(history.iter().any(|m| matches!(
+        m.content,
+        Content::Policy(PolicyChange::ShareHistory(false))
+    )));
+    assert!(
+        !history
+            .iter()
+            .any(|m| matches!(m.content, Content::Post(_))),
+        "no post may reach the newcomer"
+    );
+}
