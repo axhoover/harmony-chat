@@ -1,0 +1,502 @@
+//! The inbox (redesign R9): one panel behind the top bar's `@` button with two tabs,
+//! **Unread** (every channel with something new, newest first, with a short preview
+//! and a Mark read button) and **Mentions** (the @-mentions list from #89).
+//! [`collect_unread`] takes an `include` filter so a per-space notification level
+//! (the settings redesign's `NotifyLevel`) can leave muted spaces out.
+//!
+//! The collection rules are pure functions over the loaded messages and the read
+//! watermarks, tested below; the component only renders them.
+
+use std::collections::{BTreeMap, HashMap};
+
+use dioxus::prelude::*;
+use harmony_core_types::{ChannelId, IdentityId, Message, SpaceId};
+
+use crate::helpers::*;
+use crate::profile;
+use crate::state::*;
+
+/// How many of a channel's newest unread lines the Unread tab previews.
+const PREVIEW_LINES: usize = 3;
+
+/// One channel with unread lines, for the Unread tab.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct UnreadEntry {
+    pub(crate) space: SpaceId,
+    pub(crate) channel: ChannelId,
+    /// Unread lines by others (the rail's count).
+    pub(crate) count: u32,
+    /// Unread @-mentions of us among them.
+    pub(crate) mentions: u32,
+    /// The logical clock of the newest unread line, for ordering.
+    pub(crate) newest: u64,
+    /// Up to [`PREVIEW_LINES`] newest unread lines, oldest first: author and snippet.
+    pub(crate) preview: Vec<(IdentityId, String)>,
+}
+
+/// Every channel with unread lines by others, as the Unread tab lists them.
+///
+/// `include(space, mentions)` decides whether a channel with that many unread
+/// mentions of us is listed (a muted space returns false). `listed` says whether a channel still
+/// exists (a deleted channel's lines are never shown). Channels that mention us come
+/// first, then by newest unread line, then by space and channel for a stable order.
+pub(crate) fn collect_unread(
+    messages: &HashMap<SpaceId, Vec<Message>>,
+    last_read: &BTreeMap<String, u64>,
+    me: &IdentityId,
+    include: impl Fn(&SpaceId, u32) -> bool,
+    listed: impl Fn(&SpaceId, &ChannelId) -> bool,
+    snippet_of: impl Fn(&Message) -> String,
+) -> Vec<UnreadEntry> {
+    let mut out: Vec<UnreadEntry> = Vec::new();
+    for (space, list) in messages {
+        // Per channel: count, mentions, newest, and the unread lines in log order.
+        let mut per_channel: BTreeMap<ChannelId, (u32, u32, u64, Vec<&Message>)> = BTreeMap::new();
+        for m in list {
+            let Some(channel) = post_channel(m) else {
+                continue;
+            };
+            if &m.author == me || m.time.logical <= read_marker(last_read, space, &channel) {
+                continue;
+            }
+            let slot = per_channel.entry(channel).or_default();
+            slot.0 = slot.0.saturating_add(1);
+            if harmony_model::mentions(m, me) {
+                slot.1 = slot.1.saturating_add(1);
+            }
+            slot.2 = slot.2.max(m.time.logical);
+            slot.3.push(m);
+        }
+        for (channel, (count, mentions, newest, mut lines)) in per_channel {
+            if !listed(space, &channel) {
+                continue;
+            }
+            if !include(space, mentions) {
+                continue;
+            }
+            lines.sort_by(|a, b| {
+                a.time
+                    .logical
+                    .cmp(&b.time.logical)
+                    .then_with(|| a.id.0.cmp(&b.id.0))
+            });
+            let skip = lines.len().saturating_sub(PREVIEW_LINES);
+            let preview = lines
+                .iter()
+                .skip(skip)
+                .map(|m| (m.author.clone(), snippet_of(m)))
+                .collect();
+            out.push(UnreadEntry {
+                space: space.clone(),
+                channel,
+                count,
+                mentions,
+                newest,
+                preview,
+            });
+        }
+    }
+    out.sort_by(|a, b| {
+        (b.mentions > 0)
+            .cmp(&(a.mentions > 0))
+            .then_with(|| b.newest.cmp(&a.newest))
+            .then_with(|| a.space.0.cmp(&b.space.0))
+            .then_with(|| a.channel.0.cmp(&b.channel.0))
+    });
+    out
+}
+
+/// Mark one channel read without opening it: clear its badges and advance its
+/// watermark to the newest line loaded for it.
+pub(crate) fn mark_channel_read(mut ui: Ui, space: &SpaceId, channel: ChannelId) {
+    for mut map in [ui.unread, ui.mentions] {
+        let mut map = map.write();
+        if let Some(per_channel) = map.get_mut(space) {
+            per_channel.remove(&channel);
+            if per_channel.is_empty() {
+                map.remove(space);
+            }
+        }
+    }
+    let high = ui
+        .messages
+        .peek()
+        .get(space)
+        .map(|msgs| {
+            msgs.iter()
+                .filter(|m| post_channel(m) == Some(channel))
+                .map(|m| m.time.logical)
+                .max()
+                .unwrap_or(0)
+        })
+        .unwrap_or(0);
+    if high > 0 {
+        mark_read(ui, space, &channel, high);
+    }
+    // Keep the "new" divider of a channel that is not in view from pointing at
+    // lines that are now read.
+    if ui
+        .new_since
+        .peek()
+        .as_ref()
+        .is_some_and(|(s, c, _)| s == space && *c == channel)
+    {
+        ui.new_since.set(None);
+    }
+}
+
+/// Which inbox tab is open.
+#[derive(Clone, Copy, PartialEq)]
+enum Tab {
+    Unread,
+    Mentions,
+}
+
+/// The inbox panel.
+#[component]
+pub(crate) fn Inbox() -> Element {
+    let ui = use_context::<Ui>();
+    let mut tab = use_signal(|| Tab::Unread);
+    let Some(session) = ui.session.read().clone() else {
+        return rsx! {};
+    };
+    let settings = ui.settings.read().clone();
+    let my_name = crate::local_display_name(&settings, &session.username);
+    let profiles = ui.profiles.read().clone();
+    let me = session.me.clone();
+    let name_of = move |id: &IdentityId| -> String {
+        if id == &me {
+            my_name.clone()
+        } else if let Some(p) = profiles.get(id) {
+            p.display_name.clone()
+        } else {
+            profile::short_label(id)
+        }
+    };
+    let messages = ui.messages.read();
+    let models = ui.models.read();
+    let channel_name = |space: &SpaceId, channel: &ChannelId| -> String {
+        models
+            .get(space)
+            .and_then(|m| m.channels.get(channel))
+            .map_or_else(|| "deleted channel".to_string(), |c| c.name.clone())
+    };
+    let unread = collect_unread(
+        &messages,
+        &settings.last_read,
+        &session.me,
+        |_, _| true,
+        |space, channel| {
+            models
+                .get(space)
+                .is_none_or(|m| m.channels.contains(channel))
+        },
+        |m| crate::content_snippet(&m.content),
+    );
+    let mentions: Vec<MentionEntry> = collect_mentions(
+        &messages,
+        &settings.last_read,
+        &session.me,
+        MENTION_INBOX_CAP,
+        crate::content_snippet,
+    );
+    let current = *tab.read();
+    let unread_tab_class = if current == Tab::Unread {
+        "inbox-tab active"
+    } else {
+        "inbox-tab"
+    };
+    let mention_tab_class = if current == Tab::Mentions {
+        "inbox-tab active"
+    } else {
+        "inbox-tab"
+    };
+    let unread_mentions = mentions.iter().filter(|e| e.unread).count();
+    let all_read: Vec<(SpaceId, ChannelId)> = unread
+        .iter()
+        .map(|e| (e.space.clone(), e.channel))
+        .collect();
+
+    rsx! {
+        div {
+            class: "context-menu-scrim",
+            onclick: move |_| ui.mention_inbox.clone().set(false),
+            div {
+                id: "mention-inbox",
+                class: "mention-inbox inbox",
+                role: "dialog",
+                aria_label: "Inbox",
+                onclick: move |e| e.stop_propagation(),
+                onkeydown: move |e| {
+                    if e.key() == Key::Escape {
+                        ui.mention_inbox.clone().set(false);
+                    }
+                },
+                div { class: "inbox-head",
+                    div { class: "inbox-tabs", role: "tablist",
+                        button {
+                            class: "{unread_tab_class}",
+                            role: "tab",
+                            aria_selected: "{current == Tab::Unread}",
+                            onclick: move |_| tab.set(Tab::Unread),
+                            "Unread"
+                            if !unread.is_empty() {
+                                span { class: "inbox-tab-count", "{unread.len()}" }
+                            }
+                        }
+                        button {
+                            class: "{mention_tab_class}",
+                            role: "tab",
+                            aria_selected: "{current == Tab::Mentions}",
+                            onclick: move |_| tab.set(Tab::Mentions),
+                            "Mentions"
+                            if unread_mentions > 0 {
+                                span { class: "inbox-tab-count", "{unread_mentions}" }
+                            }
+                        }
+                    }
+                    if current == Tab::Unread && !unread.is_empty() {
+                        button {
+                            class: "btn-ghost inbox-mark-all",
+                            onclick: move |_| {
+                                for (space, channel) in all_read.iter() {
+                                    mark_channel_read(ui, space, *channel);
+                                }
+                            },
+                            "Mark all read"
+                        }
+                    }
+                }
+                if current == Tab::Unread {
+                    if unread.is_empty() {
+                        div { class: "mention-inbox-empty", "You're all caught up." }
+                    }
+                    div { class: "mention-inbox-list",
+                        for entry in unread.iter() {
+                            {
+                                let open_space = entry.space.clone();
+                                let open_channel = entry.channel;
+                                let read_space = entry.space.clone();
+                                let read_channel = entry.channel;
+                                let name = channel_name(&entry.space, &entry.channel);
+                                let count_label = if entry.count == 1 {
+                                    "1 new".to_string()
+                                } else {
+                                    format!("{} new", entry.count)
+                                };
+                                rsx! {
+                                    div {
+                                        key: "{entry.space.0}-{entry.channel.0:?}",
+                                        class: "inbox-unread",
+                                        div { class: "inbox-unread-head",
+                                            button {
+                                                class: "inbox-unread-open",
+                                                title: "Open #{name}",
+                                                onclick: move |_| {
+                                                    ui.mention_inbox.clone().set(false);
+                                                    select_channel(ui, open_space.clone(), open_channel);
+                                                },
+                                                span { class: "inbox-unread-where", "# {name}" }
+                                                span { class: "inbox-unread-space", "{entry.space.0}" }
+                                                span { class: "inbox-unread-count", "{count_label}" }
+                                                if entry.mentions > 0 {
+                                                    span { class: "rail-mention", "@{entry.mentions}" }
+                                                }
+                                            }
+                                            button {
+                                                class: "btn-ghost inbox-unread-read",
+                                                aria_label: "Mark #{name} in {entry.space.0} read",
+                                                onclick: move |_| mark_channel_read(ui, &read_space, read_channel),
+                                                "Mark read"
+                                            }
+                                        }
+                                        ul { class: "inbox-unread-preview",
+                                            for (i, (author, snippet)) in entry.preview.iter().enumerate() {
+                                                li { key: "{i}",
+                                                    span { class: "inbox-unread-author", "{name_of(author)}" }
+                                                    span { class: "inbox-unread-snippet", "{snippet}" }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    if mentions.is_empty() {
+                        div { class: "mention-inbox-empty", "No mentions yet." }
+                    }
+                    div { class: "mention-inbox-list",
+                        for entry in mentions.iter() {
+                            {
+                                let jump_space = entry.space.clone();
+                                let jump_channel = entry.channel;
+                                let jump_id = entry.message_id.clone();
+                                let name = channel_name(&entry.space, &entry.channel);
+                                let row_class = if entry.unread {
+                                    "mention-row unread"
+                                } else {
+                                    "mention-row"
+                                };
+                                rsx! {
+                                    button {
+                                        key: "{entry.message_id.0:?}",
+                                        class: "{row_class}",
+                                        title: "Jump to message",
+                                        onclick: move |_| {
+                                            // Close, switch to the channel, then scroll to the
+                                            // message once its feed has mounted.
+                                            ui.mention_inbox.clone().set(false);
+                                            select_channel(ui, jump_space.clone(), jump_channel);
+                                            let anchor = crate::msg_anchor(&jump_id);
+                                            spawn(async move {
+                                                tokio::time::sleep(std::time::Duration::from_millis(150))
+                                                    .await;
+                                                crate::jump_to_message(anchor);
+                                            });
+                                        },
+                                        div { class: "mention-row-meta",
+                                            span { class: "mention-row-channel", "{entry.space.0} · # {name}" }
+                                            span { class: "mention-row-author", "{name_of(&entry.author)}" }
+                                            if entry.unread {
+                                                span { class: "mention-row-dot", title: "Unread" }
+                                            }
+                                        }
+                                        div { class: "mention-row-snippet", "{entry.snippet}" }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use harmony_core_types::{Content, MessageId, Post, SendTime};
+
+    const ME: [u8; 32] = [1; 32];
+    const OTHER: [u8; 32] = [2; 32];
+
+    fn post(
+        logical: u64,
+        id: u8,
+        author: [u8; 32],
+        channel: ChannelId,
+        mention_me: bool,
+    ) -> Message {
+        let mut p = Post::text(format!("line {logical}")).in_channel(channel);
+        if mention_me {
+            p = p.with_mentions(vec![IdentityId(ME)]);
+        }
+        Message {
+            id: MessageId([id; 32]),
+            author: IdentityId(author),
+            space: SpaceId("s".into()),
+            time: SendTime {
+                logical,
+                wall_clock_ms: logical * 1_000,
+            },
+            lifetime_ms: None,
+            content: Content::Post(p),
+        }
+    }
+
+    #[test]
+    fn unread_lists_channels_above_the_watermark_mentions_first() {
+        let general = ChannelId::GENERAL;
+        let other = ChannelId([9; 32]);
+        let mut messages = HashMap::new();
+        messages.insert(
+            SpaceId("a".into()),
+            vec![
+                post(1, 1, OTHER, general, false), // read
+                post(3, 2, OTHER, general, false),
+                post(4, 3, ME, general, false), // ours
+                post(5, 4, OTHER, general, false),
+                post(2, 5, OTHER, other, true), // a mention, older
+            ],
+        );
+        let mut last_read = BTreeMap::new();
+        last_read.insert(read_key(&SpaceId("a".into()), &general), 1);
+        let me = IdentityId(ME);
+        let got = collect_unread(
+            &messages,
+            &last_read,
+            &me,
+            |_, _| true,
+            |_, _| true,
+            |m| format!("{}", m.time.logical),
+        );
+        assert_eq!(got.len(), 2);
+        // The channel with a mention comes first although its line is older.
+        assert_eq!(got[0].channel, other);
+        assert_eq!(got[0].mentions, 1);
+        assert_eq!(got[1].channel, general);
+        assert_eq!(got[1].count, 2);
+        assert_eq!(got[1].newest, 5);
+        let preview: Vec<&str> = got[1].preview.iter().map(|(_, s)| s.as_str()).collect();
+        assert_eq!(preview, vec!["3", "5"]);
+    }
+
+    #[test]
+    fn unread_respects_the_filter_and_deleted_channels() {
+        let general = ChannelId::GENERAL;
+        let gone = ChannelId([7; 32]);
+        let mut messages = HashMap::new();
+        messages.insert(
+            SpaceId("quiet".into()),
+            vec![post(2, 1, OTHER, general, false)],
+        );
+        messages.insert(
+            SpaceId("pings".into()),
+            vec![
+                post(2, 2, OTHER, general, false),
+                post(3, 3, OTHER, ChannelId([8; 32]), true),
+            ],
+        );
+        messages.insert(SpaceId("all".into()), vec![post(2, 4, OTHER, gone, false)]);
+        let me = IdentityId(ME);
+        let got = collect_unread(
+            &messages,
+            &BTreeMap::new(),
+            &me,
+            // As a mute / mentions-only level would decide.
+            |space, mentions| match space.0.as_str() {
+                "quiet" => false,
+                "pings" => mentions > 0,
+                _ => true,
+            },
+            |_, channel| *channel != gone,
+            |_| String::new(),
+        );
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].space, SpaceId("pings".into()));
+        assert_eq!(got[0].channel, ChannelId([8; 32]));
+    }
+
+    #[test]
+    fn preview_keeps_the_newest_lines_in_order() {
+        let mut messages = HashMap::new();
+        let list = (1..=6)
+            .map(|i| post(i, i as u8, OTHER, ChannelId::GENERAL, false))
+            .collect();
+        messages.insert(SpaceId("a".into()), list);
+        let got = collect_unread(
+            &messages,
+            &BTreeMap::new(),
+            &IdentityId(ME),
+            |_, _| true,
+            |_, _| true,
+            |m| m.time.logical.to_string(),
+        );
+        let preview: Vec<&str> = got[0].preview.iter().map(|(_, s)| s.as_str()).collect();
+        assert_eq!(preview, vec!["4", "5", "6"]);
+        assert_eq!(got[0].count, 6);
+    }
+}

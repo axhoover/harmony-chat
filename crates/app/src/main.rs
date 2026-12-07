@@ -27,6 +27,7 @@ mod connstr;
 mod custom_emoji;
 mod endpoint_key;
 mod feed;
+mod inbox;
 mod invite;
 mod nav;
 mod onboarding;
@@ -36,7 +37,6 @@ mod render;
 mod revisions;
 mod settings;
 mod status;
-mod switcher;
 mod typing;
 
 use std::collections::{HashMap, HashSet};
@@ -224,7 +224,6 @@ fn App() -> Element {
         feed_window: use_signal(|| FEED_WINDOW_MESSAGES),
         new_since: use_signal(|| None),
         status_popover: use_signal(|| false),
-        switcher: use_signal(|| false),
         account_alert: use_signal(|| None),
         devices_rev: use_signal(|| 0),
     };
@@ -349,12 +348,6 @@ fn App() -> Element {
                  e.preventDefault(); dioxus.send('settings'); \
                } else if (e.key === 'F2') { \
                  e.preventDefault(); dioxus.send('bug'); \
-               } else if ((e.metaKey || e.ctrlKey) && !e.altKey && (e.key === 'k' || e.key === 'K')) { \
-                 e.preventDefault(); dioxus.send('switcher'); \
-               } else if (e.altKey && !e.metaKey && !e.ctrlKey && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) { \
-                 e.preventDefault(); \
-                 const dir = e.key === 'ArrowUp' ? 'prev' : 'next'; \
-                 dioxus.send(e.shiftKey ? dir + '-unread' : dir); \
                } \
              });",
         );
@@ -368,18 +361,6 @@ fn App() -> Element {
                     }
                 }
                 "bug" => open_bug_report(),
-                // Quick switcher (R6) and channel stepping: session-only too.
-                "switcher" => {
-                    if ui.session.peek().is_some() {
-                        let open = *ui.switcher.peek();
-                        ui.switcher.clone().set(!open);
-                    }
-                }
-                "prev" | "next" | "prev-unread" | "next-unread" if ui.session.peek().is_some() => {
-                    let forward = action.starts_with("next");
-                    let unread_only = action.ends_with("-unread");
-                    switcher::step_channel(ui, forward, unread_only);
-                }
                 _ => {}
             }
         }
@@ -2100,13 +2081,10 @@ fn Shell() -> Element {
             ReactPickerOverlay {}
         }
         if *ui.mention_inbox.read() {
-            MentionInbox {}
+            inbox::Inbox {}
         }
         if *ui.status_popover.read() {
             StatusPopover {}
-        }
-        if *ui.switcher.read() {
-            switcher::Switcher {}
         }
         // Exit-fullscreen control, shown over the full-window video overlay.
         if ui.fullscreen_share.read().is_some() {
@@ -2500,8 +2478,8 @@ fn TopBar() -> Element {
             // panel. A small accent badge shows the total unread mention count.
             button {
                 class: if total_mentions > 0 { "topbar-bell has-mentions" } else { "topbar-bell" },
-                title: "Your mentions",
-                aria_label: "Your mentions",
+                title: "Inbox: unread and mentions",
+                aria_label: "Inbox",
                 onclick: move |_| {
                     let open = *ui.mention_inbox.peek();
                     ui.mention_inbox.clone().set(!open);
@@ -2620,105 +2598,6 @@ fn StatusPopover() -> Element {
                         dd { "v{harmony_engine::PROTOCOL_VERSION}" }
                         dt { "Key exchange" }
                         dd { "X-Wing (ML-KEM-768 + X25519)" }
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// The aggregated "your mentions" inbox (#89): a dismissible top-right panel listing
-/// recent @-mentions of us across ALL spaces, newest first, unread ones highlighted.
-/// Clicking a row selects that space and scrolls to the message (the reply-jump
-/// path). Pure presentation over [`collect_mentions`] — no protocol; viewing a space
-/// clears its highlights via the shared last-read watermark.
-#[component]
-fn MentionInbox() -> Element {
-    let ui = use_context::<Ui>();
-    let Some(session) = ui.session.read().clone() else {
-        return rsx! {};
-    };
-    let settings = ui.settings.read().clone();
-    let my_name = local_display_name(&settings, &session.username);
-    let profiles = ui.profiles.read().clone();
-    let name_of = |id: &IdentityId| -> String {
-        if id == &session.me {
-            my_name.clone()
-        } else if let Some(p) = profiles.get(id) {
-            p.display_name.clone()
-        } else {
-            profile::short_label(id)
-        }
-    };
-    let messages = ui.messages.read();
-    let models = ui.models.read();
-    let entries = collect_mentions(
-        &messages,
-        &settings.last_read,
-        &session.me,
-        MENTION_INBOX_CAP,
-        content_snippet,
-    );
-
-    rsx! {
-        // A full-window scrim (click anywhere outside to dismiss) hosting the panel.
-        div {
-            class: "context-menu-scrim",
-            onclick: move |_| ui.mention_inbox.clone().set(false),
-            div {
-                class: "mention-inbox",
-                // A click inside the panel must not bubble to the scrim (which closes it).
-                onclick: move |e| e.stop_propagation(),
-                div { class: "mention-inbox-head", "Your mentions" }
-                if entries.is_empty() {
-                    div { class: "mention-inbox-empty", "No mentions yet." }
-                }
-                div { class: "mention-inbox-list",
-                    for entry in entries.iter() {
-                        {
-                            let jump_ch = entry.space.clone();
-                            let jump_channel = entry.channel;
-                            let jump_id = entry.message_id.clone();
-                            let channel_name = models
-                                .get(&entry.space)
-                                .and_then(|m| m.channels.get(&entry.channel))
-                                .map_or_else(|| "deleted channel".to_string(), |c| c.name.clone());
-                            let row_class = if entry.unread {
-                                "mention-row unread"
-                            } else {
-                                "mention-row"
-                            };
-                            rsx! {
-                                div {
-                                    key: "{entry.message_id.0:?}",
-                                    class: "{row_class}",
-                                    title: "Jump to message",
-                                    onclick: move |_| {
-                                        // Close, switch to the space, then scroll to the
-                                        // message once its feed has mounted (a small delay —
-                                        // the cross-space feed needs a moment to render).
-                                        ui.mention_inbox.clone().set(false);
-                                        select_channel(ui, jump_ch.clone(), jump_channel);
-                                        let anchor = msg_anchor(&jump_id);
-                                        spawn(async move {
-                                            tokio::time::sleep(
-                                                std::time::Duration::from_millis(150),
-                                            )
-                                            .await;
-                                            jump_to_message(anchor);
-                                        });
-                                    },
-                                    div { class: "mention-row-meta",
-                                        span { class: "mention-row-channel", "{entry.space.0} · # {channel_name}" }
-                                        span { class: "mention-row-author", "{name_of(&entry.author)}" }
-                                        if entry.unread {
-                                            span { class: "mention-row-dot", title: "Unread" }
-                                        }
-                                    }
-                                    div { class: "mention-row-snippet", "{entry.snippet}" }
-                                }
-                            }
-                        }
                     }
                 }
             }

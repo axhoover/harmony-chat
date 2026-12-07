@@ -3629,58 +3629,6 @@ select:focus {
   left: 328px;
 }
 
-/* ---- Quick switcher (redesign R6): Ctrl/⌘+K ---- */
-.switcher-scrim { align-items: flex-start; padding-top: 14vh; }
-.switcher {
-  width: min(560px, calc(100vw - 32px));
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 12px;
-  box-shadow: 0 16px 48px rgba(0, 0, 0, .45);
-  overflow: hidden;
-  display: flex;
-  flex-direction: column;
-}
-.switcher-input {
-  font: inherit;
-  font-size: 16px;
-  padding: 14px 16px;
-  border: 0;
-  border-bottom: 1px solid var(--border);
-  background: transparent;
-  color: var(--text);
-}
-.switcher-list { list-style: none; margin: 0; padding: 6px; max-height: 50vh; overflow-y: auto; }
-.switcher-row {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 8px 10px;
-  border-radius: 8px;
-  cursor: pointer;
-  min-width: 0;
-}
-.switcher-row.active { background: var(--surface-2); }
-.switcher-sigil { width: 18px; text-align: center; color: var(--text-muted); flex: none; }
-.switcher-label { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.switcher-detail {
-  flex: 1;
-  min-width: 0;
-  color: var(--text-muted);
-  font-size: 13px;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.switcher-empty { padding: 14px 10px; color: var(--text-muted); }
-.switcher-hint {
-  margin: 0;
-  padding: 8px 16px;
-  border-top: 1px solid var(--border);
-  font-size: 12px;
-  color: var(--text-muted);
-}
-
 /* ---- Pending joins (DEFERRED.md #8) in the rail and on Home ---- */
 .space-icon.joining { opacity: .55; }
 .space-icon-wait {
@@ -3713,3 +3661,76 @@ select:focus {
   padding: 4px 0;
 }
 .home-joining-name { font-weight: 600; }
+
+/* ---- Inbox (redesign R9): Unread and Mentions tabs ---- */
+.inbox { width: 400px; }
+.inbox-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border);
+}
+.inbox-tabs { display: flex; gap: 4px; }
+.inbox-tab {
+  padding: 6px 10px;
+  border-radius: 8px;
+  color: var(--text-muted);
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.inbox-tab:hover { color: var(--text); background: var(--surface-2); }
+.inbox-tab.active { color: var(--text); background: var(--surface-2); }
+.inbox-tab-count {
+  font-size: 11px;
+  min-width: 18px;
+  padding: 0 5px;
+  border-radius: 9px;
+  background: var(--accent);
+  color: #fff;
+  line-height: 18px;
+  text-align: center;
+}
+.inbox-mark-all { font-size: 12px; padding: 4px 8px; }
+.inbox-unread { padding: 8px 10px; border-bottom: 1px solid var(--border); }
+.inbox-unread-head { display: flex; align-items: center; gap: 6px; }
+.inbox-unread-open {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  text-align: left;
+  padding: 4px;
+  border-radius: 6px;
+}
+.inbox-unread-open:hover { background: var(--surface-2); }
+.inbox-unread-where { font-weight: 700; white-space: nowrap; }
+.inbox-unread-space {
+  color: var(--text-muted);
+  font-size: 12px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.inbox-unread-count { color: var(--accent-text, #b9a2ff); font-size: 12px; margin-left: auto; white-space: nowrap; }
+.inbox-unread-read { font-size: 12px; padding: 3px 8px; white-space: nowrap; }
+.inbox-unread-preview { list-style: none; margin: 2px 0 0; padding: 0 4px; font-size: 13px; }
+.inbox-unread-preview li {
+  display: flex;
+  gap: 6px;
+  padding: 1px 0;
+  min-width: 0;
+}
+.inbox-unread-author { font-weight: 600; white-space: nowrap; }
+.inbox-unread-snippet {
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* Mention rows are buttons now: full width, left aligned. */
+button.mention-row { display: block; width: 100%; text-align: left; }
