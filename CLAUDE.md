@@ -599,7 +599,7 @@ MUST preserve:
   OpenMLS feature `draft-ietf-mls-pq-ciphersuites`), SFrame defaults to AES-256-GCM (0x0005) keyed
   from that group's exporter, and transport TLS uses X25519MLKEM768 (above). Never reintroduce a
   classical-only key agreement or a 128-bit-key default. Every SIGNATURE is `harmony-sig`'s hybrid
-  Ed25519 + ML-DSA-44 (protocol 14): OpenMLS has no hybrid scheme, so `crypto::HarmonyProvider`
+  Ed25519 + ML-DSA-44 (protocol 16): OpenMLS has no hybrid scheme, so `crypto::HarmonyProvider`
   verifies the suite's ML-DSA-44 code point as the hybrid and refuses every other scheme and its own
   signing; the only MLS signer is `DeviceSigner`. Never add a signature that bypasses `harmony-sig`.
   The one classical signature left is iroh's Ed25519 endpoint key (DEFERRED.md #107). Sizes: a leaf
