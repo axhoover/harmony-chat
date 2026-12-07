@@ -1137,7 +1137,11 @@ fn the_space_context_travels_in_the_welcome_and_changes_by_commit() {
         .update_space_context(&a.signer, b"ctx-2")
         .expect("stage context");
     assert!(group_a.has_pending_commit());
-    assert_eq!(group_a.space_context(), Some(&b"ctx"[..]), "not before merge");
+    assert_eq!(
+        group_a.space_context(),
+        Some(&b"ctx"[..]),
+        "not before merge"
+    );
     group_a.merge_pending().expect("merge");
     group_b.process_incoming(&commit).expect("b applies");
     assert_eq!(group_a.space_context(), Some(&b"ctx-2"[..]));

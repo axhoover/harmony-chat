@@ -148,7 +148,7 @@ impl GroupStateStore for MemoryStore {
         write: GroupStateWrite<'_>,
         pending_commit: Option<&[u8]>,
     ) -> Result<(), StoreError> {
-        let entries = self.group_state.entry(space.0.clone()).or_default();
+        let entries = self.group_state.entry(space.0).or_default();
         if write.replace {
             entries.clear();
         }
@@ -160,8 +160,7 @@ impl GroupStateStore for MemoryStore {
         }
         match pending_commit {
             Some(record) => {
-                self.pending_commits
-                    .insert(space.0.clone(), record.to_vec());
+                self.pending_commits.insert(space.0, record.to_vec());
             }
             None => {
                 self.pending_commits.remove(&space.0);
@@ -187,11 +186,7 @@ impl GroupStateStore for MemoryStore {
     }
 
     fn list_spaces(&self) -> Result<Vec<SpaceId>, StoreError> {
-        Ok(self
-            .group_state
-            .keys()
-            .map(|k| SpaceId(*k))
-            .collect())
+        Ok(self.group_state.keys().map(|k| SpaceId(*k)).collect())
     }
 
     fn delete_state(&mut self, space: &SpaceId) -> Result<(), StoreError> {
@@ -203,7 +198,7 @@ impl GroupStateStore for MemoryStore {
 
 impl SpacePeerStore for MemoryStore {
     fn save_peers(&mut self, space: &SpaceId, blob: &[u8]) -> Result<(), StoreError> {
-        self.space_peers.insert(space.0.clone(), blob.to_vec());
+        self.space_peers.insert(space.0, blob.to_vec());
         Ok(())
     }
 
@@ -219,7 +214,7 @@ impl SpacePeerStore for MemoryStore {
 
 impl SpaceTopicStore for MemoryStore {
     fn save_topic_key(&mut self, space: &SpaceId, key: &[u8; 32]) -> Result<(), StoreError> {
-        self.space_topic_keys.insert(space.0.clone(), *key);
+        self.space_topic_keys.insert(space.0, *key);
         Ok(())
     }
 
@@ -276,7 +271,7 @@ impl MembershipStore for MemoryStore {
 
 impl RelayMarkStore for MemoryStore {
     fn save_marks(&mut self, space: &SpaceId, marks: &[RelayMark]) -> Result<(), StoreError> {
-        self.relay_marks.insert(space.0.clone(), marks.to_vec());
+        self.relay_marks.insert(space.0, marks.to_vec());
         Ok(())
     }
 

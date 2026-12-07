@@ -1753,7 +1753,7 @@ fn active_spaces_lists_members_and_set_ttl_is_accepted() {
     let other = SpaceId::from_label("random");
     a.engine.create_space(&other, "test").expect("create other");
     let mut got = a.engine.active_spaces();
-    got.sort_by(|x, y| x.0.cmp(&y.0));
+    got.sort_by_key(|x| x.0);
     assert_eq!(got, vec![ch.clone(), other]);
 
     // Runtime TTL change is accepted and does not drop our memberships.

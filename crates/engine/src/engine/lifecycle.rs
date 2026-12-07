@@ -233,6 +233,8 @@ impl<S: EngineStore> Engine<S> {
             .delete_membership(MembershipSlot::PendingJoin, space)?;
         self.store
             .delete_membership(MembershipSlot::WelcomeMailbox, space)?;
+        self.store
+            .delete_membership(MembershipSlot::JoinTicket, space)?;
         let mut step = EngineStep::default();
         step.events.push(EngineEvent::SpaceLeft(space.clone()));
         Ok(step)
@@ -275,6 +277,28 @@ impl<S: EngineStore> Engine<S> {
     /// [`Self::save_welcome_mailbox`]).
     pub fn welcome_mailboxes(&self) -> Result<Vec<(SpaceId, Vec<u8>)>, EngineError> {
         Ok(self.store.list_membership(MembershipSlot::WelcomeMailbox)?)
+    }
+
+    /// Persist the runner's JOIN TICKET blob for `space` (DEFERRED.md #117): the
+    /// invite secret and note a pending join presents. A durable pass-through like
+    /// [`Self::save_welcome_mailbox`]; an EMPTY blob deletes the row.
+    /// [`Self::leave_space`] deletes it too.
+    pub fn save_join_ticket(&mut self, space: &SpaceId, blob: &[u8]) -> Result<(), EngineError> {
+        if blob.is_empty() {
+            self.store
+                .delete_membership(MembershipSlot::JoinTicket, space)?;
+        } else {
+            self.store
+                .save_membership(MembershipSlot::JoinTicket, space, blob)?;
+        }
+        Ok(())
+    }
+
+    /// `space`'s persisted join ticket blob, if any (see [`Self::save_join_ticket`]).
+    pub fn join_ticket(&self, space: &SpaceId) -> Result<Option<Vec<u8>>, EngineError> {
+        Ok(self
+            .store
+            .load_membership(MembershipSlot::JoinTicket, space)?)
     }
 
     /// Persist `space`'s 32-byte gossip topic key (DEFERRED.md #105). A durable

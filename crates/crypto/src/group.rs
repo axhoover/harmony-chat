@@ -18,11 +18,11 @@ use crate::provider::{DeviceSigner, HarmonyProvider};
 use crate::signal::SignalCache;
 use crate::wire::{credential_with_key, verify_leaf_binding};
 use crate::CIPHERSUITE;
-use openmls::prelude::{
-    Capabilities, Extension, ExtensionType, Extensions, GroupContext, RequiredCapabilitiesExtension,
-    UnknownExtension,
-};
 use harmony_account::{DeviceCredential, VerifiedDevice};
+use openmls::prelude::{
+    Capabilities, Extension, ExtensionType, Extensions, GroupContext,
+    RequiredCapabilitiesExtension, UnknownExtension,
+};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Mutex;
 
@@ -640,18 +640,15 @@ impl SpaceGroup {
             .map_err(CryptoError::mls)?
             .load_psks(self.provider.storage())
             .map_err(CryptoError::mls)?
-            .build(
-                self.provider.rand(),
-                self.provider.crypto(),
-                signer,
-                |_| true,
-            )
+            .build(self.provider.rand(), self.provider.crypto(), signer, |_| {
+                true
+            })
             .map_err(CryptoError::mls)?
             .stage_commit(&self.provider)
             .map_err(CryptoError::mls)?;
         let (commit, welcome, _group_info) = bundle.into_contents();
-        let welcome = welcome
-            .ok_or_else(|| CryptoError::Mls("an add commit produced no Welcome".into()))?;
+        let welcome =
+            welcome.ok_or_else(|| CryptoError::Mls("an add commit produced no Welcome".into()))?;
         let welcome = MlsMessageOut::from_welcome(welcome, ProtocolVersion::Mls10);
         Ok((
             commit.tls_serialize_detached().map_err(CryptoError::mls)?,
@@ -674,6 +671,21 @@ impl SpaceGroup {
             .map(|u| u.0.as_slice())
     }
 
+    /// The space context our own PENDING commit would install, if one is staged
+    /// and carries a context (`None` otherwise). Lets an admitter accept a joiner
+    /// whose invite is in a context change it has staged but not finalized yet.
+    pub fn pending_space_context(&self) -> Option<&[u8]> {
+        self.group
+            .pending_commit()
+            .and_then(|staged| {
+                staged
+                    .group_context()
+                    .extensions()
+                    .unknown(SPACE_CONTEXT_EXTENSION)
+            })
+            .map(|u| u.0.as_slice())
+    }
+
     /// Stage a commit that sets the space context to `context` (a
     /// GroupContextExtensions commit). Like every other commit it is PENDING:
     /// apply it with [`Self::merge_pending`] once it won its epoch, or roll it back
@@ -691,12 +703,9 @@ impl SpaceGroup {
             .map_err(CryptoError::mls)?
             .load_psks(self.provider.storage())
             .map_err(CryptoError::mls)?
-            .build(
-                self.provider.rand(),
-                self.provider.crypto(),
-                signer,
-                |_| true,
-            )
+            .build(self.provider.rand(), self.provider.crypto(), signer, |_| {
+                true
+            })
             .map_err(CryptoError::mls)?
             .stage_commit(&self.provider)
             .map_err(CryptoError::mls)?;
@@ -1074,10 +1083,7 @@ fn context_extensions(context: &[u8]) -> Result<Extensions<GroupContext>, Crypto
             &[],
             &[],
         )),
-        Extension::Unknown(
-            SPACE_CONTEXT_EXTENSION,
-            UnknownExtension(context.to_vec()),
-        ),
+        Extension::Unknown(SPACE_CONTEXT_EXTENSION, UnknownExtension(context.to_vec())),
     ])
     .map_err(CryptoError::mls)
 }

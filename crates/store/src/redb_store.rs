@@ -17,10 +17,10 @@ use crate::error::{backend, serialization};
 use crate::{
     blob_ref_key, decode_message, expiry_index_key, group_entry_key, id_index_key,
     media_counter_key, membership_key, membership_space, message_blob_hashes, message_key,
-    space_bounds, space_from_str, space_prefix, space_str, target_index_key, AccountStore, GroupStateEntries, GroupStateStore,
-    GroupStateWrite, MediaCounterStore, MembershipSlot, MembershipStore, MessageLog, ProfileStore,
-    RelayMark, RelayMarkStore, SpacePeerStore, SpaceTopicStore, StoreError, WriteBatch,
-    EXPIRY_PREFIX_LEN,
+    space_bounds, space_from_str, space_prefix, space_str, target_index_key, AccountStore,
+    GroupStateEntries, GroupStateStore, GroupStateWrite, MediaCounterStore, MembershipSlot,
+    MembershipStore, MessageLog, ProfileStore, RelayMark, RelayMarkStore, SpacePeerStore,
+    SpaceTopicStore, StoreError, WriteBatch, EXPIRY_PREFIX_LEN,
 };
 
 const MESSAGES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("messages");
@@ -693,11 +693,15 @@ impl GroupStateStore for RedbStore {
                     .map_err(backend)?;
             }
             let mut groups = txn.open_table(GROUPS).map_err(backend)?;
-            groups.insert(space_str(space).as_str(), ()).map_err(backend)?;
+            groups
+                .insert(space_str(space).as_str(), ())
+                .map_err(backend)?;
             let mut pending = txn.open_table(PENDING_COMMITS).map_err(backend)?;
             match pending_commit {
                 Some(record) => {
-                    pending.insert(space_str(space).as_str(), record).map_err(backend)?;
+                    pending
+                        .insert(space_str(space).as_str(), record)
+                        .map_err(backend)?;
                 }
                 None => {
                     pending.remove(space_str(space).as_str()).map_err(backend)?;
@@ -726,7 +730,11 @@ impl GroupStateStore for RedbStore {
     fn load_state(&self, space: &SpaceId) -> Result<GroupStateEntries, StoreError> {
         with_read_txn!(self, |txn| {
             let groups = txn.open_table(GROUPS).map_err(backend)?;
-            if groups.get(space_str(space).as_str()).map_err(backend)?.is_none() {
+            if groups
+                .get(space_str(space).as_str())
+                .map_err(backend)?
+                .is_none()
+            {
                 return Err(StoreError::NotFound(space.clone()));
             }
             let entries = txn.open_table(GROUP_ENTRIES).map_err(backend)?;
@@ -794,7 +802,9 @@ impl SpacePeerStore for RedbStore {
     fn save_peers(&mut self, space: &SpaceId, blob: &[u8]) -> Result<(), StoreError> {
         self.write(|txn| {
             let mut table = txn.open_table(SPACE_PEERS).map_err(backend)?;
-            table.insert(space_str(space).as_str(), blob).map_err(backend)?;
+            table
+                .insert(space_str(space).as_str(), blob)
+                .map_err(backend)?;
             Ok(((), true))
         })
     }

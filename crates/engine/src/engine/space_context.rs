@@ -113,6 +113,27 @@ impl<S: EngineStore> Engine<S> {
         }
     }
 
+    /// The invite `key` of `space`, from the current context or else from the
+    /// context our own staged commit would install (an invite created a moment
+    /// ago). `None` if neither holds it.
+    pub fn invite_entry(
+        &self,
+        space: &SpaceId,
+        key: &InviteKey,
+    ) -> Option<harmony_core_types::InviteEntry> {
+        let Some(SpaceEntry::Active(active)) = self.spaces.get(space) else {
+            return None;
+        };
+        [
+            active.group.space_context(),
+            active.group.pending_space_context(),
+        ]
+        .into_iter()
+        .flatten()
+        .filter_map(|bytes| decode_space_context(bytes).ok())
+        .find_map(|context| context.invite(key).cloned())
+    }
+
     /// Stage a commit applying `edit` to `space`'s context. Like every commit it
     /// is PENDING until finalized; a second local commit is refused meanwhile
     /// ([`EngineError::CommitInFlight`]). An edit that would break a limit is
@@ -197,7 +218,20 @@ impl<S: EngineStore> Engine<S> {
             }
             None => None,
         };
-        Ok(check(context.admission(&device.identity, invite, now_ms)))
+        let admission = context.admission(&device.identity, invite, now_ms);
+        // An invite we created a moment ago may still sit in our own staged
+        // commit: let that context decide too. The add itself waits for the
+        // staged commit to finalize (one commit in flight) and is re-checked then.
+        if let Admission::Refused(harmony_core_types::InviteRefusal::Unknown) = admission {
+            if let Some(staged) = active
+                .group
+                .pending_space_context()
+                .and_then(|bytes| decode_space_context(bytes).ok())
+            {
+                return Ok(check(staged.admission(&device.identity, invite, now_ms)));
+            }
+        }
+        Ok(check(admission))
     }
 
     /// [`Self::add_member_routed`] for a joiner [`Self::admission`] admitted

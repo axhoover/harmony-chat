@@ -387,3 +387,47 @@ fn an_existing_accounts_new_device_needs_no_invite_and_edits_are_validated() {
         .unwrap_err();
     assert!(matches!(err, EngineError::CommitInFlight(_)));
 }
+
+#[test]
+fn an_invite_still_in_our_staged_commit_admits_and_the_add_waits_for_it() {
+    let ch = space();
+    let mut alice = new_account("alice");
+    let mut bob = new_account("bob");
+    alice.engine.create_space(&ch, "test").unwrap();
+    let secret = InviteSecret::from_seed([8; 32]);
+    let entry = invite_entry(&secret, &alice.id);
+    alice
+        .engine
+        .edit_space_context(&ch, &ContextEdit::CreateInvite(entry), 1_000)
+        .unwrap();
+
+    let kp = key_package(&mut bob);
+    let proof = secret.prove_join(&ch, &kp);
+    let check = alice
+        .engine
+        .admission(&ch, &kp, Some(&proof), 1_100)
+        .unwrap();
+    assert_eq!(
+        check.admission,
+        Admission::Admit {
+            invite: Some(secret.public())
+        }
+    );
+    let err = alice
+        .engine
+        .add_member_admitted(&ch, &kp, None, Some(secret.public()), 1_100)
+        .unwrap_err();
+    assert!(matches!(err, EngineError::CommitInFlight(_)));
+
+    alice.engine.tick(6_000).unwrap();
+    let commit = alice
+        .engine
+        .add_member_admitted(&ch, &kp, None, Some(secret.public()), 6_100)
+        .unwrap();
+    assert!(!commit.outbound().is_empty());
+    let done = alice.engine.tick(12_000).unwrap();
+    bob.engine
+        .join_from_welcome(&ch, &welcome(&done), 12_000)
+        .unwrap();
+    assert_eq!(bob.engine.space_context(&ch).unwrap().invites[0].uses, 1);
+}

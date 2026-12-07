@@ -298,6 +298,16 @@ impl SpaceContext {
     }
 }
 
+/// What someone holding an invite sees before joining (DEFERRED.md #117): the
+/// space's metadata and how many accounts it has, as one member reported it.
+/// Served only to a requester that proves it holds a live invite.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpaceCard {
+    pub meta: SpaceMeta,
+    /// Accounts in the space when the card was served.
+    pub members: u32,
+}
+
 /// One change to a space's context, as a member asks for it. Applied to the
 /// context AS IT IS when the commit is staged ([`SpaceContext::apply`]), so an edit
 /// re-originated after its commit lost an epoch does not undo the winner's change.

@@ -62,12 +62,17 @@ pub(crate) const DIRECT_SEND_BACKOFF: &[Duration] = &[
 /// OS CSPRNG. The runner is the impure shell, so randomness lives here, never in
 /// the engine or transport derivation.
 pub(crate) fn generate_topic_key() -> Result<TopicKey, RunnerError> {
+    Ok(TopicKey(random_bytes()?))
+}
+
+/// 32 bytes from the OS CSPRNG: a topic key, a space id or an invite seed.
+pub(crate) fn random_bytes() -> Result<[u8; 32], RunnerError> {
     use rand_core::RngCore as _;
-    let mut key = [0u8; 32];
+    let mut bytes = [0u8; 32];
     rand_core::OsRng
-        .try_fill_bytes(&mut key)
+        .try_fill_bytes(&mut bytes)
         .map_err(|e| RunnerError::Rng(e.to_string()))?;
-    Ok(TopicKey(key))
+    Ok(bytes)
 }
 
 /// Wrap a key-exchange `artifact` plus our reply-to `from` address into a postcard-encoded
@@ -132,6 +137,7 @@ impl LoopState {
         &mut self,
         engine: &mut Engine<S>,
         space: SpaceId,
+        name: String,
     ) -> Result<(), RunnerError> {
         // Mint the space's random gossip topic key (#105) and persist it BEFORE
         // the group state exists, so a crash can never revive a member without
@@ -141,7 +147,7 @@ impl LoopState {
         let topic_key = generate_topic_key()?;
         let prior = engine.topic_key(&space)?;
         engine.save_topic_key(&space, &topic_key.0)?;
-        let step = match engine.create_space(&space, "test") {
+        let step = match engine.create_space(&space, &name) {
             Ok(step) => step,
             Err(e) => {
                 let restored = match prior {
@@ -174,6 +180,7 @@ impl LoopState {
         engine: &mut Engine<S>,
         space: SpaceId,
         bootstrap: Vec<PeerAddr>,
+        ticket: JoinTicket,
     ) -> Result<(), RunnerError> {
         // Build the dial set: peers PERSISTED for this space (members learned in
         // prior sessions) ∪ the caller's bootstrap. This is what lets a reconnect —
@@ -220,7 +227,9 @@ impl LoopState {
         // The caller's bootstrap peers are the invite's contacts, inviter first.
         // The pending join asks ONE at a time (several members racing to add us
         // would collide), moving on when one is unreachable and retrying until a
-        // Welcome arrives, also across restarts (DEFERRED.md #8).
+        // Welcome arrives, also across restarts (DEFERRED.md #8). The ticket (the
+        // invite secret and our note, #117) is kept with it.
+        self.set_join_ticket(engine, &space, ticket);
         self.start_join(engine, space, bootstrap).await
     }
 
@@ -267,8 +276,9 @@ impl LoopState {
             tracing::warn!(error = %e, space = ?space, "joined from welcome but could not subscribe the overlay");
         }
         self.membership.topic_keys.insert(space.clone(), topic_key);
-        // The pending join is done (DEFERRED.md #8).
+        // The pending join is done (DEFERRED.md #8), and its ticket (#117).
         self.membership.joins.remove(&space);
+        self.drop_join_ticket(engine, &space);
         self.membership.keypackage_dest.remove(&space);
         self.watch_connection(space.clone());
         // The overlay was only subscribed just now (the key arrived with this
@@ -363,6 +373,7 @@ impl LoopState {
         self.membership.joins.remove(&space);
         self.membership.mailbox.remove(&space);
         self.membership.mailbox_dirty.remove(&space);
+        self.admission.forget_space(&space);
         self.membership
             .mailbox_schedule
             .retain(|(c, _), _| c != &space);
@@ -519,6 +530,7 @@ impl LoopState {
         key_package: Vec<u8>,
         reply: PeerAddr,
         sender: [u8; 32],
+        request: super::admission::JoinRequestInfo,
     ) {
         // Read the would-be member's DEVICE (its credential verifies; the package's
         // own signature is re-checked by the real add in `Engine::add_member`).
@@ -548,6 +560,14 @@ impl LoopState {
             );
             return;
         }
+        // Invites v2 (DEFERRED.md #117): does the space's context let it in?
+        // Refused or awaiting approval answers the joiner and stops here.
+        if !self
+            .admit_or_answer(engine, &space, &key_package, &reply, sender, &request)
+            .await
+        {
+            return;
+        }
         // BUG 2: serialize. Enqueue, then pump (issues the add now only if no
         // commit is already in flight for this space).
         // A joiner retries its request until it is seated (DEFERRED.md #8), so a
@@ -563,6 +583,7 @@ impl LoopState {
             key_package,
             reply,
             sender,
+            proof: request.proof,
         };
         match queue.iter_mut().find(|q| q.invitee == request.invitee) {
             Some(queued) => *queued = request,
@@ -642,6 +663,26 @@ impl LoopState {
                 }
                 continue;
             }
+            // Re-check the invite at issue time (DEFERRED.md #117): it may have
+            // been revoked, used up or expired while the request waited.
+            let invite_key = match engine.admission(
+                space,
+                &invite.key_package,
+                invite.proof.as_ref(),
+                now_ms(),
+            ) {
+                Ok(check) => match check.admission {
+                    harmony_core_types::Admission::Admit { invite } => invite,
+                    other => {
+                        tracing::info!(space = ?space, admission = ?other, "queued joiner no longer admitted; dropping");
+                        continue;
+                    }
+                },
+                Err(e) => {
+                    tracing::warn!(error = %e, space = ?space, "could not check a queued joiner; dropping");
+                    continue;
+                }
+            };
             // Record where THIS add's Welcome goes, ATOMICALLY with issuing it. The
             // in-flight gate above guarantees we never clobber an entry whose
             // Welcome is still pending.
@@ -650,10 +691,11 @@ impl LoopState {
                 .insert(space.clone(), invite.reply.clone());
             // The route rides the engine's durable pending-commit record too, so the
             // Welcome still finds the invitee if we restart before it finalizes.
-            match engine.add_member_routed(
+            match engine.add_member_admitted(
                 space,
                 &invite.key_package,
                 Some(crate::encode_peer(&invite.reply)),
+                invite_key,
                 now_ms(),
             ) {
                 Ok(step) => {
@@ -701,9 +743,10 @@ impl LoopState {
                     // contact and when to ask (DEFERRED.md #8).
                     Some(dest) => {
                         let report_space = space.clone();
+                        let artifact = self.join_request_artifact(space, bytes);
                         self.direct_send_reporting(
                             dest,
-                            KxArtifact::KeyPackage { space, bytes },
+                            artifact,
                             super::invites::OUTREACH_BACKOFF,
                             Some(Box::new(move |delivered| Internal::JoinRequestSent {
                                 space: report_space,

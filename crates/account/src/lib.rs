@@ -19,8 +19,8 @@
 //! `harmony-identity`; this crate only takes a `&SigningKey` to sign with.
 
 mod device;
-pub mod invite;
 mod error;
+pub mod invite;
 mod keys;
 mod log;
 mod record;

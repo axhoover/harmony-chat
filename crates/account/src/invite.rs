@@ -135,7 +135,10 @@ mod tests {
         assert_eq!(proof.key, secret.public());
         assert!(proof.verify_join(&space(), b"kp-1"));
         assert!(!proof.verify_join(&space(), b"kp-2"), "another device");
-        assert!(!proof.verify_join(&SpaceId([8; 32]), b"kp-1"), "another space");
+        assert!(
+            !proof.verify_join(&SpaceId([8; 32]), b"kp-1"),
+            "another space"
+        );
         assert!(!proof.verify_card(&space(), &[0; 32]), "another purpose");
     }
 

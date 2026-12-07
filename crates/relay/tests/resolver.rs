@@ -65,7 +65,9 @@ fn build_group(peers: &[&Peer]) -> Vec<SpaceGroup> {
     assert!(!peers.is_empty(), "need at least a creator");
     let ch = space();
     let mut groups: Vec<SpaceGroup> = Vec::with_capacity(peers.len());
-    groups.push(SpaceGroup::create(&ch, &peers[0].signer, &peers[0].cred).expect("create channel"));
+    groups.push(
+        SpaceGroup::create(&ch, &peers[0].signer, &peers[0].cred, b"ctx").expect("create channel"),
+    );
 
     for newcomer in &peers[1..] {
         let pending = PendingMember::new(&ch);

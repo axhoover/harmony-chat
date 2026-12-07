@@ -453,7 +453,7 @@ fn two_member_group() -> (SpaceGroup, SpaceGroup, DeviceSigner, IdentityId) {
     let (a_id, a_cred) = device_of(&a_signer);
     let (_b_id, b_cred) = device_of(&b_signer);
 
-    let mut group_a = SpaceGroup::create(&ch, &a_signer, &a_cred).expect("create");
+    let mut group_a = SpaceGroup::create(&ch, &a_signer, &a_cred, b"ctx").expect("create");
     let pending_b = PendingMember::new(&ch);
     let kp_b = pending_b
         .publish_key_package(&b_signer, &b_cred)

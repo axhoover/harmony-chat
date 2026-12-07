@@ -74,10 +74,12 @@ pub(crate) fn fold_admission_ops<'a>(
 
 /// Fold `ops` (one space's log, in ANY order) into its pending [`JoinRequests`].
 pub fn fold_join_requests(ops: &[Message]) -> JoinRequests {
-    fold_admission_ops(ops.iter().filter(|op| is_valid(op)).filter_map(|op| {
-        match &op.content {
-            Content::Admission(a) => Some((order_key(op), &op.id, &op.author, a)),
-            _ => None,
-        }
-    }))
+    fold_admission_ops(
+        ops.iter()
+            .filter(|op| is_valid(op))
+            .filter_map(|op| match &op.content {
+                Content::Admission(a) => Some((order_key(op), &op.id, &op.author, a)),
+                _ => None,
+            }),
+    )
 }

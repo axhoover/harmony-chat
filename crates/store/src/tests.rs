@@ -648,7 +648,7 @@ fn relay_cursor_sets_round_trip_in_order_and_survive_reopen() {
     store.save_marks(&ch, &[mark(5)]).expect("replace");
     assert_eq!(store.load_marks(&ch).expect("replaced"), vec![mark(5)]);
     let mut listed = store.list_marks().expect("list");
-    listed.sort_by(|a, b| a.0 .0.cmp(&b.0 .0));
+    listed.sort_by_key(|a| a.0 .0);
     assert_eq!(
         listed,
         vec![(ch.clone(), vec![mark(5)]), (other, vec![mark(7)])]
@@ -953,7 +953,7 @@ fn get_finds_one_message_by_id_on_both_backends() {
     ];
     // `Message` has no `PartialEq`; compare the identifying fields.
     let key = |m: Option<Message>| m.map(|m| (m.space.0, m.id.0, m.time.logical));
-    let want = |m: &Message| Some((m.space.0.clone(), m.id.0, m.time.logical));
+    let want = |m: &Message| Some((m.space.0, m.id.0, m.time.logical));
     let check = |store: &dyn MessageLog| {
         let get = |c: &SpaceId, id: u8| key(store.get(c, &MessageId([id; 32])).expect("get"));
         assert_eq!(get(&ch, 2), want(&rows[1]));
@@ -1294,7 +1294,9 @@ fn max_logical_is_the_highest_logical_time_per_space() {
         assert_eq!(store.max_logical(&other).expect("max"), Some(100));
         assert_eq!(store.max_logical(&neighbour).expect("max"), Some(500));
         assert_eq!(
-            store.max_logical(&SpaceId::from_label("empty")).expect("max"),
+            store
+                .max_logical(&SpaceId::from_label("empty"))
+                .expect("max"),
             None
         );
     }

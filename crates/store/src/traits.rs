@@ -257,6 +257,10 @@ pub enum MembershipSlot {
     /// member issued and has not yet seen delivered, retried until the joiner is
     /// reached or the entry expires.
     WelcomeMailbox = 2,
+    /// The runner's JOIN TICKET of a space (DEFERRED.md #117): the invite secret
+    /// and the note a pending join presents with its KeyPackage, kept until the
+    /// join completes or is abandoned.
+    JoinTicket = 3,
 }
 
 impl MembershipSlot {

@@ -43,6 +43,7 @@ use harmony_transport::{
 
 use crate::*;
 
+pub(crate) mod admission;
 pub(crate) mod call;
 mod files;
 pub(crate) mod invites;
@@ -84,6 +85,9 @@ pub(crate) struct LoopState {
     pub(crate) last_protect_refresh_ms: u64,
     /// Space membership: invites, Welcome routing, topic keys and held joins.
     pub(crate) membership: membership::MembershipState,
+    /// Invites v2 (DEFERRED.md #117): join tickets, queued context edits,
+    /// logged join requests and space-card requests.
+    pub(crate) admission: admission::AdmissionState,
     /// Catch-up scheduling: who to ask, what we asked, and the retry budget.
     pub(crate) sync: sync::SyncState,
     /// Signal-lane beat throttles and our own manual status.
@@ -259,16 +263,36 @@ impl LoopState {
 
     async fn on_command<S: RunnerStore>(&mut self, engine: &mut Engine<S>, command: Command) {
         match command {
-            Command::CreateSpace { space, reply } => {
-                let _ = reply.send(self.do_create(engine, space).await);
+            Command::CreateSpace { space, name, reply } => {
+                let _ = reply.send(self.do_create(engine, space, name).await);
             }
             Command::JoinSpace {
                 space,
                 bootstrap,
+                ticket,
                 reply,
             } => {
-                let _ = reply.send(self.do_join(engine, space, bootstrap).await);
+                let _ = reply.send(self.do_join(engine, space, bootstrap, ticket).await);
             }
+            Command::EditSpaceContext { space, edit, reply } => {
+                let _ = reply.send(self.queue_context_edit(engine, space, edit).await);
+            }
+            Command::CreateInvite {
+                space,
+                options,
+                reply,
+            } => {
+                let _ = reply.send(self.do_create_invite(engine, space, options).await);
+            }
+            Command::SpaceContext { space, reply } => {
+                let _ = reply.send(engine.space_context(&space));
+            }
+            Command::FetchSpaceCard {
+                space,
+                invite,
+                contacts,
+                reply,
+            } => self.do_fetch_space_card(space, invite, contacts, reply),
             Command::LeaveSpace { space, reply } => {
                 let _ = reply.send(self.do_leave(engine, space, true).await);
             }
@@ -650,14 +674,43 @@ impl LoopState {
         };
         let KxEnvelope { from, artifact } = envelope;
         match artifact {
-            KxArtifact::KeyPackage { space, bytes } => {
+            KxArtifact::KeyPackage {
+                space,
+                bytes,
+                invite,
+                name,
+                note,
+            } => {
+                // Only for a space we are in: a stranger's address is not worth
+                // remembering, and there is nobody to admit it into.
+                if engine.epoch(&space).is_none() {
+                    tracing::debug!(space = ?space, "join request for a space we are not in; ignored");
+                    return;
+                }
                 // Remember the newcomer's address so we can re-dial it on a later
                 // reconnect (this is how a founder learns its members).
                 self.learn_peer(engine, &space, from.clone());
                 // A newcomer wants in. Dedup reconnects and serialize concurrent
                 // invites before issuing any add (see `on_key_package`).
-                self.on_key_package(engine, space, bytes, from, blob.sender)
+                let request = admission::JoinRequestInfo {
+                    proof: invite,
+                    name,
+                    note,
+                };
+                self.on_key_package(engine, space, bytes, from, blob.sender, request)
                     .await;
+            }
+            KxArtifact::JoinRefused { space, reason } => {
+                self.on_join_refused(engine, space, reason, blob.sender);
+            }
+            KxArtifact::JoinPending { space } => {
+                self.on_join_pending(space, blob.sender);
+            }
+            KxArtifact::CardRequest { space, proof } => {
+                self.on_card_request(engine, space, proof, from, blob.sender);
+            }
+            KxArtifact::CardResponse { space, card } => {
+                self.on_card_response(space, card, blob.sender);
             }
             KxArtifact::Welcome {
                 space,
@@ -862,6 +915,7 @@ impl LoopState {
                 device,
                 delivered,
             } => self.on_mailbox_delivered(engine, &space, device, delivered),
+            Internal::CardTimeout(space) => self.on_card_timeout(&space),
             Internal::LeaveQuietly(space) => {
                 if let Err(e) = self.do_leave(engine, space.clone(), false).await {
                     tracing::warn!(error = %e, space = ?space, "could not follow our account's leave");
@@ -898,6 +952,8 @@ impl LoopState {
         // A finalized membership commit (above) frees the next queued add per
         // space — issue it now so serialized joiners drain one tick at a time.
         self.pump_all_invites(engine).await;
+        // Context edits (DEFERRED.md #117) wait for the same in-flight gate.
+        self.pump_context_edits(engine).await;
         // Offline invites (DEFERRED.md #8): ask the next contact of each pending
         // join that is due, and redeliver each due undelivered Welcome.
         self.pump_joins(engine).await;
@@ -976,6 +1032,12 @@ impl LoopState {
                 }
                 // Leaving is per account: follow another device's leave (after this
                 // step's effects, from the loop, which owns the engine).
+                // A context edit whose commit lost its epoch is re-originated on
+                // the winner's context (DEFERRED.md #117).
+                EngineEvent::CommitRejected {
+                    space,
+                    intent: harmony_engine::CommitIntent::UpdateContext { edit },
+                } => self.admission.requeue_edit(space, edit.clone()),
                 EngineEvent::AccountLeftSpace(space)
                     if self
                         .internal_tx

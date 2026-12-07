@@ -196,6 +196,7 @@ impl LoopState {
     /// space's persisted contacts) and every undelivered Welcome.
     pub(crate) fn resume_membership<S: RunnerStore>(&mut self, engine: &mut Engine<S>) {
         let now = Instant::now();
+        self.load_join_tickets(engine);
         for space in engine.joining_spaces() {
             let contacts = self.load_persisted_peers(engine, &space);
             for peer in &contacts {

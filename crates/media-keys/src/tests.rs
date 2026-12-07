@@ -281,7 +281,7 @@ fn real_openmls_exporter_drives_the_protector() {
     let id_a = device_of(&signer_a);
     let id_b = device_of(&signer_b);
 
-    let mut group_a = SpaceGroup::create(&space, &signer_a, &id_a).expect("create");
+    let mut group_a = SpaceGroup::create(&space, &signer_a, &id_a, b"ctx").expect("create");
     let pending_b = PendingMember::new(&space);
     let kp_b = pending_b
         .publish_key_package(&signer_b, &id_b)
