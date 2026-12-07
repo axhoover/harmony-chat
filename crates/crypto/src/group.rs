@@ -232,6 +232,12 @@ pub struct SpaceGroup {
     /// holds credentials that passed [`verify_leaf_binding`] against the exact
     /// signature key in the key; bounded by [`MAX_VERIFIED_CACHE`].
     verified: Mutex<VerifiedCache>,
+    /// The verified roster ([`Self::devices`]) and its accounts ([`Self::members`])
+    /// as of one epoch. A roster changes only when a commit is merged, which
+    /// always advances the epoch, so the epoch is the whole cache key. Saves
+    /// re-walking and re-hashing every leaf on the per-second tick and every
+    /// announce, which cost about 0.2 ms per call at 512 members.
+    roster: Mutex<Option<RosterCache>>,
     /// The provider's storage entries as they were last persisted, so a save
     /// writes only what changed (`state.rs`). `None` when unknown (a group not
     /// yet saved, or after [`Self::forget_persisted`]): the next save is a full
@@ -269,6 +275,13 @@ impl VerifiedCache {
     }
 }
 
+/// [`SpaceGroup::roster`]: the verified roster of one epoch.
+struct RosterCache {
+    epoch: u64,
+    devices: Vec<(u32, VerifiedDevice)>,
+    members: Vec<IdentityId>,
+}
+
 /// Cap on the verified-credential cache (cleared when full; it only saves work).
 /// It must stay well above the largest roster we expect: a roster with more
 /// leaves than this would empty the cache on every walk and re-verify every
@@ -304,6 +317,7 @@ impl SpaceGroup {
             provider,
             signals: SignalCache::default(),
             verified: Mutex::new(VerifiedCache::default()),
+            roster: Mutex::new(None),
             persisted: None,
         }
     }
@@ -474,26 +488,56 @@ impl SpaceGroup {
     /// The current roster as ACCOUNTS: each member once, however many devices
     /// it has here. Plain identities (no MLS types).
     pub fn members(&self) -> Vec<IdentityId> {
-        self.devices()
-            .into_iter()
-            .map(|(_, d)| d.identity)
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect()
+        self.with_roster(|roster| roster.members.clone())
     }
 
     /// Every leaf with a valid device credential, as `(leaf_index, device)`.
     /// SECURITY (#1): a leaf that fails the binding is never surfaced; the
     /// seat-time gates already guarantee none exists.
     pub fn devices(&self) -> Vec<(u32, VerifiedDevice)> {
-        self.group
+        self.with_roster(|roster| roster.devices.clone())
+    }
+
+    /// Run `f` over this epoch's verified roster, walking the tree only when the
+    /// cached roster is of another epoch (or absent).
+    fn with_roster<T>(&self, f: impl FnOnce(&RosterCache) -> T) -> T {
+        let epoch = self.epoch();
+        let mut slot = match self.roster.lock() {
+            Ok(slot) => slot,
+            // A poisoned lock only loses the cache: build a fresh roster.
+            Err(_) => return f(&self.walk_roster(epoch)),
+        };
+        if slot.as_ref().is_none_or(|cached| cached.epoch != epoch) {
+            *slot = Some(self.walk_roster(epoch));
+        }
+        match slot.as_ref() {
+            Some(roster) => f(roster),
+            None => f(&self.walk_roster(epoch)),
+        }
+    }
+
+    /// Walk the ratchet tree into a verified roster (uncached).
+    fn walk_roster(&self, epoch: u64) -> RosterCache {
+        let devices: Vec<(u32, VerifiedDevice)> = self
+            .group
             .members()
             .filter_map(|m| {
                 self.verify_leaf(&m.credential, &m.signature_key)
                     .ok()
                     .map(|d| (m.index.u32(), d))
             })
-            .collect()
+            .collect();
+        let members = devices
+            .iter()
+            .map(|(_, d)| d.identity.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        RosterCache {
+            epoch,
+            devices,
+            members,
+        }
     }
 
     /// Every leaf's full device credential (account log + cert), for leaves whose

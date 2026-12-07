@@ -271,6 +271,28 @@ pub(crate) const PRESENCE_CHECK_INTERVAL: Duration = Duration::from_secs(60);
 /// appear at once, while still replying within a few seconds.
 pub(crate) const PRESENCE_REPLY_DEBOUNCE_MS: u64 = 4_000;
 
+/// Extra reply-handshake debounce per member of the space (see
+/// [`presence_reply_debounce_ms`]).
+pub(crate) const PRESENCE_REPLY_DEBOUNCE_PER_MEMBER_MS: u64 = 20;
+
+/// Ceiling on the reply-handshake debounce, so even a huge space answers a
+/// newcomer within half a minute (its periodic heartbeat covers the rest).
+pub(crate) const PRESENCE_REPLY_DEBOUNCE_MAX_MS: u64 = 30_000;
+
+/// The reply-handshake debounce for a space of `members` members. Every online
+/// member answers an arrival with one beat that every member receives, so while
+/// people keep arriving each peer receives about `members / debounce` beats per
+/// second. Growing the debounce with the roster holds that near 50 beats per
+/// second (one signature check each) instead of letting it grow with the space,
+/// at the price of a slower first presence view for a newcomer in a big space.
+/// PURE.
+pub(crate) fn presence_reply_debounce_ms(members: usize) -> u64 {
+    let members = u64::try_from(members).unwrap_or(u64::MAX);
+    members
+        .saturating_mul(PRESENCE_REPLY_DEBOUNCE_PER_MEMBER_MS)
+        .clamp(PRESENCE_REPLY_DEBOUNCE_MS, PRESENCE_REPLY_DEBOUNCE_MAX_MS)
+}
+
 /// How long a file blob fetch may go WITHOUT PROGRESS before we give up and report it
 /// failed: no first byte within this long of starting (a dial to an OFFLINE sender —
 /// iroh's own dial timeout is much longer), or a stall this long mid-transfer. It is a
@@ -1949,6 +1971,32 @@ pub struct CallStats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_presence_reply_debounce_grows_with_the_space_within_bounds() {
+        // Small spaces keep the snappy 4 s reply.
+        assert_eq!(presence_reply_debounce_ms(0), PRESENCE_REPLY_DEBOUNCE_MS);
+        assert_eq!(presence_reply_debounce_ms(2), PRESENCE_REPLY_DEBOUNCE_MS);
+        assert_eq!(presence_reply_debounce_ms(200), PRESENCE_REPLY_DEBOUNCE_MS);
+        // Past that it holds each peer near 50 received beats per second...
+        assert_eq!(presence_reply_debounce_ms(500), 10_000);
+        for members in [250usize, 500, 1_000, 1_500] {
+            let beats_per_s = members as f64 * 1_000.0 / presence_reply_debounce_ms(members) as f64;
+            assert!(
+                beats_per_s <= 50.0 + f64::EPSILON,
+                "{members}: {beats_per_s}"
+            );
+        }
+        // ...and never waits longer than the ceiling.
+        assert_eq!(
+            presence_reply_debounce_ms(100_000),
+            PRESENCE_REPLY_DEBOUNCE_MAX_MS
+        );
+        assert_eq!(
+            presence_reply_debounce_ms(usize::MAX),
+            PRESENCE_REPLY_DEBOUNCE_MAX_MS
+        );
+    }
 
     /// Encode a fresh PNG of `w`x`h` so a test has a valid image to normalize.
     fn png(w: u32, h: u32) -> Vec<u8> {

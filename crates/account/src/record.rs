@@ -157,11 +157,19 @@ impl AccountState {
     /// Merge a log (verified here). On a rotation, every device and revocation
     /// under the old root is retired.
     pub fn merge_log(&mut self, other: &AccountLog) -> Result<MergeOutcome, AccountError> {
+        if other != &self.log {
+            other.verify()?;
+        }
+        self.merge_verified_log(other)
+    }
+
+    /// [`Self::merge_log`] for a log the caller has ALREADY verified (its chain
+    /// signatures checked), so it is not checked a second time.
+    fn merge_verified_log(&mut self, other: &AccountLog) -> Result<MergeOutcome, AccountError> {
         let mut out = MergeOutcome::default();
         if other == &self.log {
             return Ok(out);
         }
-        other.verify()?;
         let (chosen, forked) = match AccountLog::choose(&self.log, other)? {
             ForkChoice::Linear(l) => (l.clone(), false),
             ForkChoice::Diverged(l) => (l.clone(), true),
@@ -214,13 +222,33 @@ impl AccountState {
         credential: &DeviceCredential,
         presented_key: &[u8],
     ) -> Result<(VerifiedDevice, MergeOutcome), AccountError> {
-        // Self-contained check first, against the credential's own log.
-        credential.verify(presented_key)?;
+        // Self-contained check first, against the credential's own log. This
+        // verifies that log's chain AND the cert under it; the steps below reuse
+        // both results instead of checking the same signatures again.
+        let presented = credential.verify(presented_key)?;
+        self.admit_presented(credential, presented)
+    }
+
+    /// The rest of [`Self::admit`], for a credential [`DeviceCredential::verify`]
+    /// already accepted as `presented`.
+    fn admit_presented(
+        &mut self,
+        credential: &DeviceCredential,
+        presented: VerifiedDevice,
+    ) -> Result<(VerifiedDevice, MergeOutcome), AccountError> {
         if credential.log.identity() != self.identity() {
             return Err(AccountError::WrongIdentity);
         }
-        let mut out = self.merge_log(&credential.log)?;
-        if let Some(key) = self.apply_cert(&credential.cert).or_else(|e| match e {
+        let mut out = self.merge_verified_log(&credential.log)?;
+        // The common case: our log IS the credential's, so its cert was just
+        // verified under our current root and needs no second check.
+        let same_log = credential.log == self.log;
+        let learned = if same_log {
+            self.insert_verified_cert(&credential.cert)
+        } else {
+            self.apply_cert(&credential.cert)
+        };
+        if let Some(key) = learned.or_else(|e| match e {
             // The credential's root was retired by a rotation we know of.
             AccountError::RetiredRoot | AccountError::UnknownRoot => Ok(None),
             other => Err(other),
@@ -228,6 +256,7 @@ impl AccountState {
             out.added.push(key);
         }
         match self.status(&credential.cert.body.device_key) {
+            DeviceStatus::Valid if same_log => Ok((presented, out)),
             DeviceStatus::Valid => {
                 let device = credential.cert.verify(&self.log)?;
                 Ok((device, out))
@@ -242,8 +271,14 @@ impl AccountState {
         credential: &DeviceCredential,
         presented_key: &[u8],
     ) -> Result<(AccountState, VerifiedDevice), AccountError> {
-        let mut state = AccountState::new(credential.log.clone())?;
-        let (device, _) = state.admit(credential, presented_key)?;
+        // Verifies the credential's log too, so the state is built from it as is.
+        let presented = credential.verify(presented_key)?;
+        let mut state = AccountState {
+            log: credential.log.clone(),
+            devices: BTreeMap::new(),
+            revoked: BTreeMap::new(),
+        };
+        let (device, _) = state.admit_presented(credential, presented)?;
         Ok((state, device))
     }
 
@@ -257,6 +292,23 @@ impl AccountState {
             Err(AccountError::RetiredRoot) => return Ok(None),
             Err(e) => return Err(e),
         }
+        let key = cert.body.device_key;
+        if self.revoked.contains_key(&key) || self.devices.contains_key(&key) {
+            return Ok(None);
+        }
+        if self.devices.len() >= MAX_LIVE_DEVICES {
+            return Err(AccountError::TooManyDevices);
+        }
+        self.devices.insert(key, cert.clone());
+        Ok(Some(key))
+    }
+
+    /// [`Self::apply_cert`] for a cert already verified under our CURRENT log
+    /// (same root sequence), so only the bookkeeping is left.
+    fn insert_verified_cert(
+        &mut self,
+        cert: &DeviceCert,
+    ) -> Result<Option<[u8; 32]>, AccountError> {
         let key = cert.body.device_key;
         if self.revoked.contains_key(&key) || self.devices.contains_key(&key) {
             return Ok(None);

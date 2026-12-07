@@ -277,3 +277,40 @@ fn recovery_seed_rebuilds_the_log_offline() {
         l0.identity()
     );
 }
+
+#[test]
+fn admit_reuses_its_checks_without_changing_any_outcome() {
+    let a = account();
+    let c = cred(&a, &key(1), 10);
+    // The reference: every statement checked on its own.
+    let expected = c.cert.verify(&a).unwrap();
+
+    let (mut state, device) = AccountState::admit_new(&c, &pk(10)).unwrap();
+    assert_eq!(device, expected);
+    assert_eq!(state.status(&pk(10)), DeviceStatus::Valid);
+    let (again, out) = state.admit(&c, &pk(10)).unwrap();
+    assert_eq!(again, expected);
+    assert!(!out.changed(), "a repeat admit teaches nothing");
+
+    // A second device of the same log is learned through the fast path.
+    let (other, out) = state.admit(&cred(&a, &key(1), 11), &pk(11)).unwrap();
+    assert_eq!(other.device_key, pk(11));
+    assert_eq!(out.added, vec![pk(11)]);
+
+    // The shortcut never skips the checks themselves: a forged cert signature,
+    // a mismatched presented key and a cert from another account still fail.
+    let mut forged = cred(&a, &key(1), 12);
+    forged.cert.sig[0] ^= 1;
+    assert!(state.admit(&forged, &pk(12)).is_err());
+    assert!(AccountState::admit_new(&forged, &pk(12)).is_err());
+    assert_eq!(state.status(&pk(12)), DeviceStatus::Unknown);
+    assert_eq!(
+        state.admit(&c, &pk(11)).unwrap_err(),
+        AccountError::DeviceKeyMismatch
+    );
+    let b = AccountLog::create(&key(5), RootKey::from_ed25519(&key(6)).commitment()).unwrap();
+    assert_eq!(
+        state.admit(&cred(&b, &key(5), 13), &pk(13)).unwrap_err(),
+        AccountError::WrongIdentity
+    );
+}

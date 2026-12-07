@@ -1042,3 +1042,51 @@ fn unmarked_and_forgotten_saves_are_repeated() {
     assert!(again.replace, "after forget_persisted the save is full");
     assert_eq!(again.put, group_a.state_entries().expect("entries"));
 }
+
+/// The roster is cached per epoch: reading it while a commit is staged or after
+/// one is discarded still shows the current members, and merging a commit (or
+/// applying a foreign one) shows the new roster at once.
+#[test]
+fn the_cached_roster_follows_every_epoch_change() {
+    let a = Peer::new(1);
+    let b = Peer::new(2);
+    let c = Peer::new(3);
+    let (mut group_a, mut group_b) = two_member_group(&a, &b);
+    let ab = {
+        let mut m = vec![a.identity.clone(), b.identity.clone()];
+        m.sort();
+        m
+    };
+    assert_eq!(group_a.members(), ab);
+    assert_eq!(group_b.members(), ab);
+
+    // Staging (then discarding) an add leaves the roster as it was.
+    let pending = PendingMember::new(&space());
+    let kp = pending.publish_key_package(&c.signer, &c.cred).unwrap();
+    group_a.add_member(&a.signer, &kp).unwrap();
+    assert_eq!(group_a.members(), ab);
+    group_a.discard_pending_commit().unwrap();
+    assert_eq!(group_a.members(), ab);
+    assert!(!group_a.has_device(&c.device_key()));
+
+    // Merging it, or applying it as a foreign commit, shows the new member.
+    let (commit, _welcome) = group_a.add_member(&a.signer, &kp).unwrap();
+    group_a.merge_pending().unwrap();
+    group_b.process_incoming(&commit).unwrap();
+    for group in [&group_a, &group_b] {
+        assert!(group.is_member(&c.identity));
+        assert!(group.has_device(&c.device_key()));
+        assert_eq!(group.devices().len(), 3);
+    }
+
+    // A removal shrinks it again, for the committer and the receiver alike.
+    let commit = group_a.remove_member(&a.signer, &c.identity).unwrap();
+    group_a.merge_pending().unwrap();
+    group_b.process_incoming(&commit).unwrap();
+    assert_eq!(group_a.members(), ab);
+    assert_eq!(group_b.members(), ab);
+
+    // A reloaded group starts with no cache and reads the same roster.
+    let reloaded = SpaceGroup::load_state(&space(), group_a.state_entries().unwrap()).unwrap();
+    assert_eq!(reloaded.members(), ab);
+}
