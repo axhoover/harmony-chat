@@ -8,7 +8,7 @@ use rand_core::{OsRng, RngCore};
 use zeroize::ZeroizeOnDrop;
 
 /// Data-encryption key. A single random 256-bit key encrypts the long-term
-/// Ed25519 private key. The same DEK is independently wrapped under one KEK per
+/// hybrid signing-key seed (Ed25519 + ML-DSA-44, `harmony-sig`). The same DEK is independently wrapped under one KEK per
 /// unlock factor, so every factor recovers the *same* DEK — which is what keeps
 /// the `IdentityId` stable across factors and across password changes.
 #[derive(ZeroizeOnDrop)]

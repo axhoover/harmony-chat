@@ -23,11 +23,12 @@ struct ProfileAnswer {
     account: Vec<u8>,
 }
 
-/// Largest account record we broadcast inline. A record rides one gossip frame,
-/// so it shares the inline-content budget; an account with enough devices and
-/// revocations to exceed it is not announced (DEFERRED.md #99 notes the blob-rail
-/// follow-up). Sixteen devices with short labels fit comfortably.
-const MAX_ACCOUNT_ANNOUNCE_BYTES: usize = MAX_MESSAGE_CONTENT_BYTES;
+/// Largest account record we broadcast inline: any record the account crate
+/// accepts. A record rides one gossip frame; with hybrid keys a one-device record
+/// is already ~7.8 KB (far over the 3 KiB chat-content cap), and the largest
+/// legal one (~213 KB) still fits the 256 KiB gossip cap with its MLS envelope
+/// (DEFERRED.md #107 / #110).
+const MAX_ACCOUNT_ANNOUNCE_BYTES: usize = harmony_account::MAX_RECORD_BYTES;
 
 /// Cap on [`Engine::admitted_credentials`] (cleared when full: it only saves
 /// work). Far above any roster, so a large space never empties it mid-walk.
@@ -35,11 +36,12 @@ const MAX_ADMITTED_CREDENTIALS: usize = 1 << 20;
 
 /// The key of one admitted leaf credential in [`Engine::admitted_credentials`]:
 /// a domain-separated BLAKE3 of the leaf's device key and its exact credential
-/// bytes (the key is fixed-length, so the concatenation is unambiguous).
-fn admitted_digest(device_key: &[u8; 32], credential: &[u8]) -> [u8; 32] {
+/// bytes (the key is fixed-length, `SIGNATURE_KEY_LEN`, so the concatenation
+/// is unambiguous).
+fn admitted_digest(device_key: &SignatureKey, credential: &[u8]) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"harmony-admitted-credential:v1");
-    hasher.update(device_key);
+    hasher.update(device_key.as_bytes());
     hasher.update(credential);
     *hasher.finalize().as_bytes()
 }
@@ -59,7 +61,7 @@ impl<S: EngineStore> Engine<S> {
     /// under the account's current root and not revoked. An account we hold no
     /// state for counts as valid, because MLS only seats a leaf whose credential
     /// verified on its own and we have learned of no revocation.
-    pub fn device_is_valid(&self, identity: &IdentityId, device_key: &[u8; 32]) -> bool {
+    pub fn device_is_valid(&self, identity: &IdentityId, device_key: &SignatureKey) -> bool {
         match self.account_of(identity) {
             Some(state) => state.status(device_key) == DeviceStatus::Valid,
             None => true,
@@ -70,7 +72,7 @@ impl<S: EngineStore> Engine<S> {
     /// updated record on every space. Requires this device to hold the root.
     pub fn certify_device(
         &mut self,
-        device_key: [u8; 32],
+        device_key: SignatureKey,
         label: &str,
         now_ms: u64,
     ) -> Result<EngineStep, EngineError> {
@@ -83,10 +85,10 @@ impl<S: EngineStore> Engine<S> {
     /// designated member removes its leaves (see [`Self::remove_revoked_leaves`]).
     pub fn revoke_device(
         &mut self,
-        device_key: [u8; 32],
+        device_key: SignatureKey,
         now_ms: u64,
     ) -> Result<EngineStep, EngineError> {
-        self.keystore.revoke_device(device_key)?;
+        self.keystore.revoke_device(&device_key)?;
         let mut step = self.announce_own_account(now_ms)?;
         step.events.push(EngineEvent::AccountChanged {
             identity: self.me.clone(),
@@ -202,11 +204,11 @@ impl<S: EngineStore> Engine<S> {
                 continue;
             }
             let outcome = match self.accounts.get_mut(&identity) {
-                Some(state) => match state.admit(&credential, &device_key) {
+                Some(state) => match state.admit(&credential, device_key.as_bytes()) {
                     Ok((_, out)) => Some((out, false)),
                     Err(_) => None,
                 },
-                None => match AccountState::admit_new(&credential, &device_key) {
+                None => match AccountState::admit_new(&credential, device_key.as_bytes()) {
                     Ok((state, _)) => {
                         self.accounts.insert(identity.clone(), state);
                         Some((MergeOutcome::default(), true))
@@ -398,7 +400,8 @@ impl<S: EngineStore> Engine<S> {
     }
 
     /// Remove the leaves of devices that are no longer valid for their account
-    /// (revoked, or retired by a recovery rotation) from `space`, if WE are the
+    /// (revoked, or retired by a recovery rotation) or whose account LEFT the
+    /// space (DEFERRED.md #35) from `space`, if WE are the
     /// designated member and no commit is in flight. Until a leaf is removed its
     /// device still receives the group's keys, so this is what actually cuts a
     /// stolen device off; dropping its frames only stops it from speaking.
@@ -415,14 +418,23 @@ impl<S: EngineStore> Engine<S> {
         now_ms: u64,
         step: &mut EngineStep,
     ) -> Result<(), EngineError> {
+        // Never stage a removal at an epoch we know is stale: it could not win.
+        if self.is_behind(space) {
+            return Ok(());
+        }
         let devices = match self.spaces.get(space) {
             Some(SpaceEntry::Active(a)) if !commit_blocked(a) => a.group.devices(),
             _ => return Ok(()),
         };
+        // A device whose account LEFT (DEFERRED.md #35) is removed exactly like a
+        // revoked one, by the same single designated member.
+        let departing = self.departing_devices(space);
         let mut invalid: Vec<(u32, VerifiedDevice)> = Vec::new();
         let mut valid: Vec<(u32, VerifiedDevice)> = Vec::new();
         for (leaf, device) in devices {
-            if self.device_is_valid(&device.identity, &device.device_key) {
+            if !departing.contains(&device.device_key)
+                && self.device_is_valid(&device.identity, &device.device_key)
+            {
                 valid.push((leaf, device));
             } else {
                 invalid.push((leaf, device));
@@ -439,11 +451,11 @@ impl<S: EngineStore> Engine<S> {
             .filter(|(_, d)| Some(&d.identity) == first)
             .min_by_key(|(leaf, _)| *leaf)
             .or_else(|| valid.iter().min_by_key(|(leaf, _)| *leaf))
-            .map(|(_, d)| d.device_key);
-        if designee != Some(self.device_key) {
+            .map(|(_, d)| &d.device_key);
+        if designee != Some(&self.device_key) {
             return Ok(());
         }
-        let keys: Vec<[u8; 32]> = invalid.iter().map(|(_, d)| d.device_key).collect();
+        let keys: Vec<SignatureKey> = invalid.iter().map(|(_, d)| d.device_key.clone()).collect();
         let commit = {
             let active = match self.spaces.get_mut(space) {
                 Some(SpaceEntry::Active(a)) => a,

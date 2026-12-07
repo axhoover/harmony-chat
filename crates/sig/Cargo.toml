@@ -1,0 +1,27 @@
+[package]
+name = "harmony-sig"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Pure, sans-io HYBRID Ed25519 + ML-DSA-44 signatures: the one signature scheme every harmony device and account root signs with."
+
+# The ONLY crate that implements harmony's signature scheme (DEFERRED.md #107,
+# docs/post-quantum.md). Pure: no I/O, no clock, no RNG (keys derive from a
+# caller-supplied 32-byte seed, signing is deterministic), so the account log
+# stays a pure function of the recovery seed.
+[dependencies]
+# `SignatureKey` and the length constants (the bytes only; no crypto there).
+harmony-core-types.workspace = true
+# Same pin as the rest of the workspace so one ed25519-dalek resolves.
+ed25519-dalek = { version = "=2.2.0", features = ["zeroize"] }
+# FIPS 204 ML-DSA. Pinned to the version OpenMLS's PQ suites already pull in, so
+# the workspace resolves one ml-dsa.
+ml-dsa = { version = "=0.1.2", default-features = false, features = ["alloc", "zeroize"] }
+blake3 = "=1.8.5"
+thiserror.workspace = true
+zeroize = "=1.9.0"
+
+[lints]
+workspace = true

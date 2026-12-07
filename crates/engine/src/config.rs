@@ -9,17 +9,19 @@ use crate::engine::MEDIA_MAX_DATAGRAM_PAYLOAD;
 /// batch is broadcast to the whole space overlay, so it stays far below
 /// `harmony_transport::MAX_GOSSIP_PAYLOAD_BYTES` (the 256 KiB gossip cap minus
 /// framing) to keep that fan-out cheap; a far-behind peer uses the direct carrier
-/// ([`CATCH_UP_DIRECT_BUDGET`]). 32 KiB still holds several post-quantum commits
-/// (~5-26 KB each in spaces of up to 16 members), and a single larger commit is
+/// ([`CATCH_UP_DIRECT_BUDGET`]). 128 KiB holds several post-quantum commits
+/// (~5-26 KB each in spaces of up to 16 members) and dozens of chat frames, each
+/// of which carries a ~2.5 KB hybrid Ed25519 + ML-DSA-44 MLS signature since
+/// protocol 14 (DEFERRED.md #107); a single larger commit is
 /// always served alone (a batch includes its first frame whatever its size), which
 /// the gossip cap covers. The engine does not depend on the transport, so the
 /// runner's tests pin the two together.
-pub const CATCH_UP_GOSSIP_BUDGET: usize = 32 * 1024;
+pub const CATCH_UP_GOSSIP_BUDGET: usize = 128 * 1024;
 
-/// Default [`EngineConfig::catch_up_direct_budget`]: 512 KiB, half of the direct
-/// space's 1 MiB payload cap (`harmony_transport::MAX_DIRECT_BYTES`). The other
-/// half is room for the runner's envelope around the batch (the reply-to address
-/// and the artifact framing), with a wide margin. Large windows keep a
+/// Default [`EngineConfig::catch_up_direct_budget`]: 512 KiB, an eighth of the
+/// direct space's 4 MiB payload cap (`harmony_transport::MAX_DIRECT_BYTES`), so
+/// the runner's envelope around the batch (the reply-to address and the artifact
+/// framing) always fits, with a wide margin. Large windows keep a
 /// far-behind peer's catch-up to a few round trips.
 pub const CATCH_UP_DIRECT_BUDGET: usize = 512 * 1024;
 
@@ -29,11 +31,12 @@ pub const CATCH_UP_DIRECT_BUDGET: usize = 512 * 1024;
 /// space. The runner's tests pin the two together.
 pub const MAX_COMMIT_FRAME_BYTES: usize = 256 * 1024 - 128;
 
-/// Default [`EngineConfig::max_welcome_bytes`]: 960 KiB. A Welcome travels over the
-/// direct space (1 MiB payload cap, `harmony_transport::MAX_DIRECT_BYTES`) inside
-/// the runner's envelope (reply-to address, topic key); 64 KiB is left for that.
-/// The runner's tests pin the two together.
-pub const MAX_WELCOME_BYTES: usize = 960 * 1024;
+/// Default [`EngineConfig::max_welcome_bytes`]: 4 MiB less 64 KiB. A Welcome
+/// travels over the direct space (4 MiB payload cap,
+/// `harmony_transport::MAX_DIRECT_BYTES`) inside the runner's envelope (reply-to
+/// address, topic key); 64 KiB is left for that. The runner's tests pin the two
+/// together.
+pub const MAX_WELCOME_BYTES: usize = 4 * 1024 * 1024 - 64 * 1024;
 
 #[derive(Clone, Debug)]
 pub struct EngineConfig {

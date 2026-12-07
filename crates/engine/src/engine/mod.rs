@@ -7,12 +7,12 @@ use harmony_account::{AccountRecord, AccountState, DeviceStatus, MergeOutcome};
 use harmony_core_types::{
     validate_status_custom, AccountAnnounce, AppPayload, AvatarRef, CallEvent, ChannelChange,
     ChannelId, Content, DeviceId, EmojiChange, FileRef, IdentityId, MemberState, Message,
-    MessageId, Post, PresenceState, ProfileRecord, Reaction, SendTime, Signal, SpaceId, TypingBeat,
-    MAX_MESSAGE_CONTENT_BYTES,
+    MessageId, Post, PresenceState, ProfileRecord, Reaction, SendTime, Signal, SignatureKey,
+    SpaceId, TypingBeat, MAX_MESSAGE_CONTENT_BYTES,
 };
 use harmony_crypto::{
-    device_in_key_package, frame_meta, signer_from_device, CryptoError, DeviceCredential, Incoming,
-    PendingMember, SignatureKeyPair, SpaceGroup, VerifiedDevice,
+    device_in_key_package, frame_meta, signer_from_device, CryptoError, DeviceCredential,
+    DeviceSigner, Incoming, PendingMember, SpaceGroup, VerifiedDevice,
 };
 use harmony_identity::{verify_profile, Keystore};
 // The MLS-exporter -> SFrame `base_key` bridge (`harmony-media-keys`) + the real
@@ -30,8 +30,8 @@ use harmony_relay::{
     FrameKind, InboundFrame, Outcome, Relay, RelayInstance, RelayMsg,
 };
 use harmony_store::{
-    AccountStore, GroupStateStore, GroupStateWrite, MediaCounterStore, MessageLog, ProfileStore,
-    RelayMarkStore, SpacePeerStore, SpaceTopicStore, WriteBatch,
+    AccountStore, GroupStateStore, GroupStateWrite, MediaCounterStore, MembershipStore, MessageLog,
+    ProfileStore, RelayMarkStore, SpacePeerStore, SpaceTopicStore, WriteBatch,
 };
 use serde::{Deserialize, Serialize};
 
@@ -52,6 +52,7 @@ pub trait EngineStore:
     + AccountStore
     + SpacePeerStore
     + SpaceTopicStore
+    + MembershipStore
     + WriteBatch
 {
 }
@@ -64,6 +65,7 @@ impl<S> EngineStore for S where
         + AccountStore
         + SpacePeerStore
         + SpaceTopicStore
+        + MembershipStore
         + WriteBatch
 {
 }
@@ -136,7 +138,11 @@ const RECENT_MESSAGE_MS: u64 = 5 * 60_000;
 /// signal (kind 5; kinds 0 to 3 retired). 14 made a group a SPACE with channels inside
 /// it: `Post` carries its channel, `TypingBeat` names one, and the `CHANNEL` content
 /// kind (7) creates, renames and deletes channels.
-pub const PROTOCOL_VERSION: u32 = 14;
+/// 15 added the `Leave` content kind (6, DEFERRED.md #35).
+/// 16 made every signature hybrid Ed25519 + ML-DSA-44 (`harmony-sig`): MLS leaves,
+/// signals, account logs, device certs, revocations, profiles and attestation
+/// (DEFERRED.md #107).
+pub const PROTOCOL_VERSION: u32 = 16;
 
 /// Bounded trust on a peer's ADVERTISED protocol version (mirrors
 /// [`EPOCH_BEHIND_LOOKAHEAD`]). A beat's `protocol` is self-asserted by the (authenticated)
@@ -474,8 +480,17 @@ fn derive_call_keys(
 /// or we hold an active membership. Both arms are boxed — each wraps a heavy
 /// provider-backed OpenMLS value — to keep the enum (and the space map) compact.
 enum SpaceEntry {
-    Joining(Box<PendingMember>),
+    Joining(Box<Joining>),
     Active(Box<ActiveSpace>),
+}
+
+/// A join in progress: our KeyPackage's private keys and the KeyPackage itself,
+/// kept so a retried request re-sends the SAME KeyPackage (DEFERRED.md #8) and
+/// persisted ([`harmony_store::MembershipSlot::PendingJoin`]) so the join
+/// survives a restart.
+struct Joining {
+    member: PendingMember,
+    key_package: Vec<u8>,
 }
 
 /// The headless client core. Generic over the durable stores so tests inject
@@ -486,9 +501,9 @@ pub struct Engine<S> {
     /// This device (identity v2): its id, public key, and the self-contained
     /// credential (account log + root-signed cert) carried in our MLS leaves.
     device: DeviceId,
-    device_key: [u8; 32],
+    device_key: SignatureKey,
     credential: DeviceCredential,
-    signer: SignatureKeyPair,
+    signer: DeviceSigner,
     /// Other accounts' verified state (log, live devices, revocations), learned
     /// from roster credentials and [`AppPayload::Account`] records and persisted
     /// via [`AccountStore`]. The receive path drops frames from any device this
@@ -594,6 +609,13 @@ pub struct Engine<S> {
     /// group forgets what it believes is persisted and its next save is a full
     /// one ([`SpaceGroup::forget_persisted`]). Always empty outside a batch.
     batch_saved: BTreeSet<SpaceId>,
+    /// Per space, the device keys of leaves whose account LEFT (a received
+    /// [`Content::Leave`], DEFERRED.md #35) and that no commit has removed yet. The
+    /// designated member removes them (see [`Self::remove_revoked_leaves`]); every
+    /// applied commit prunes the devices it removed. Durable
+    /// ([`harmony_store::MembershipSlot::Departures`]) so a restart of the designated member still
+    /// removes them: the `Leave` op that marked them is never re-processed.
+    departing: HashMap<SpaceId, BTreeSet<SignatureKey>>,
     config: EngineConfig,
 }
 
@@ -626,7 +648,7 @@ impl<S: EngineStore> Engine<S> {
         // export, consumed immediately to build the MLS signer, then dropped.
         let signer = {
             let seed = keystore.export_device_seed();
-            signer_from_device(&seed, &device_key)
+            signer_from_device(&seed)
         };
         // Warm the account cache from disk. An undecodable or unverifiable row
         // is skipped (the roster and fresh announces will re-teach it).
@@ -646,6 +668,12 @@ impl<S: EngineStore> Engine<S> {
 
         let mut clock = LamportClock::new();
         let mut spaces = HashMap::new();
+        let departing = departures::load_all(&store)?;
+        // Joins still waiting for a Welcome (DEFERRED.md #8). A space that also
+        // has group state is a join that completed; group state wins.
+        for (space, joining) in lifecycle::load_pending_joins(&store)? {
+            spaces.insert(space, SpaceEntry::Joining(Box::new(joining)));
+        }
         for space in store.list_spaces()? {
             let entries = store.load_state(&space)?;
             let mut group = SpaceGroup::load_state(&space, entries)?;
@@ -745,6 +773,7 @@ impl<S: EngineStore> Engine<S> {
             batch_depth: 0,
             dirty_groups: BTreeSet::new(),
             batch_saved: BTreeSet::new(),
+            departing,
             config,
         };
         // Learn every revived roster's accounts (rotations and devices certified
@@ -885,7 +914,7 @@ impl<S: EngineStore> Engine<S> {
 
     /// Whether this exact device has a leaf in `space` (re-adding it would fail
     /// MLS's duplicate-signature-key check).
-    pub fn has_device(&self, space: &SpaceId, device_key: &[u8; 32]) -> bool {
+    pub fn has_device(&self, space: &SpaceId, device_key: &SignatureKey) -> bool {
         matches!(self.spaces.get(space), Some(SpaceEntry::Active(a)) if a.group.has_device(device_key))
     }
 
@@ -895,8 +924,8 @@ impl<S: EngineStore> Engine<S> {
     }
 
     /// This device's public signing key.
-    pub fn device_key(&self) -> [u8; 32] {
-        self.device_key
+    pub fn device_key(&self) -> SignatureKey {
+        self.device_key.clone()
     }
 
     /// The OTHER devices seated in `space` (every leaf but ours), as
@@ -949,6 +978,18 @@ impl<S: EngineStore> Engine<S> {
             .filter_map(|(id, entry)| match entry {
                 SpaceEntry::Active(_) => Some(id.clone()),
                 SpaceEntry::Joining(_) => None,
+            })
+            .collect()
+    }
+
+    /// The spaces whose join is still waiting for a Welcome (DEFERRED.md #8):
+    /// the host keeps retrying the join request for each, also after a restart.
+    pub fn joining_spaces(&self) -> Vec<SpaceId> {
+        self.spaces
+            .iter()
+            .filter_map(|(id, entry)| match entry {
+                SpaceEntry::Joining(_) => Some(id.clone()),
+                SpaceEntry::Active(_) => None,
             })
             .collect()
     }
@@ -1197,6 +1238,7 @@ mod accounts;
 mod call;
 mod codec;
 mod commit;
+mod departures;
 mod inbound;
 mod lifecycle;
 mod ops;

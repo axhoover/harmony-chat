@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use harmony_core_types::IdentityId;
+use harmony_core_types::{DeviceId, IdentityId, SignatureKey};
 use serde::{Deserialize, Serialize};
 
 use crate::keys::device_id;
@@ -68,9 +68,9 @@ pub struct MergeOutcome {
     /// The incoming log forked from ours (a leaked recovery phrase). Surface it.
     pub forked: bool,
     /// Devices that became valid.
-    pub added: Vec<[u8; 32]>,
+    pub added: Vec<SignatureKey>,
     /// Devices that stopped being valid (revoked, or retired by a rotation).
-    pub removed: Vec<[u8; 32]>,
+    pub removed: Vec<SignatureKey>,
 }
 
 impl MergeOutcome {
@@ -84,10 +84,10 @@ impl MergeOutcome {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AccountState {
     log: AccountLog,
-    /// Live devices (certified under the current root, not revoked).
-    devices: BTreeMap<[u8; 32], DeviceCert>,
-    /// Revocations under the current root.
-    revoked: BTreeMap<[u8; 32], DeviceRevocation>,
+    /// Live devices (certified under the current root, not revoked), by id.
+    devices: BTreeMap<DeviceId, DeviceCert>,
+    /// Revocations under the current root, by the device id they name.
+    revoked: BTreeMap<DeviceId, DeviceRevocation>,
 }
 
 impl AccountState {
@@ -130,24 +130,29 @@ impl AccountState {
     }
 
     /// Status of a device key.
-    pub fn status(&self, device_key: &[u8; 32]) -> DeviceStatus {
-        if self.revoked.contains_key(device_key) {
+    pub fn status(&self, device_key: &SignatureKey) -> DeviceStatus {
+        let id = device_id(device_key);
+        if self.revoked.contains_key(&id) {
             DeviceStatus::Revoked
-        } else if self.devices.contains_key(device_key) {
+        } else if self
+            .devices
+            .get(&id)
+            .is_some_and(|c| &c.body.device_key == device_key)
+        {
             DeviceStatus::Valid
         } else {
             DeviceStatus::Unknown
         }
     }
 
-    /// The live devices, ordered by key.
+    /// The live devices, ordered by device id.
     pub fn live_devices(&self) -> Vec<VerifiedDevice> {
         self.devices
-            .values()
-            .map(|c| VerifiedDevice {
+            .iter()
+            .map(|(id, c)| VerifiedDevice {
                 identity: c.body.identity.clone(),
-                device_id: device_id(&c.body.device_key),
-                device_key: c.body.device_key,
+                device_id: *id,
+                device_key: c.body.device_key.clone(),
                 root_seq: c.body.root_seq,
                 label: c.body.label.clone(),
             })
@@ -182,7 +187,11 @@ impl AccountState {
         // fork. Both retire every statement under a root the new head does not
         // end at.
         out.rotated = true;
-        out.removed = self.devices.keys().copied().collect();
+        out.removed = self
+            .devices
+            .values()
+            .map(|c| c.body.device_key.clone())
+            .collect();
         self.devices.clear();
         self.revoked.clear();
         self.log = chosen;
@@ -285,22 +294,25 @@ impl AccountState {
     /// Add a certificate. `Ok(Some(key))` if it made a device newly valid;
     /// `Ok(None)` if already known or revoked. Errors on a bad signature, a
     /// retired root, or the live-device cap.
-    pub fn apply_cert(&mut self, cert: &DeviceCert) -> Result<Option<[u8; 32]>, AccountError> {
+    pub fn apply_cert(&mut self, cert: &DeviceCert) -> Result<Option<SignatureKey>, AccountError> {
         match cert.verify(&self.log) {
             Ok(_) => {}
             // Stale (retired) statements are dropped, not fatal.
             Err(AccountError::RetiredRoot) => return Ok(None),
             Err(e) => return Err(e),
         }
-        let key = cert.body.device_key;
-        if self.revoked.contains_key(&key) || self.devices.contains_key(&key) {
+        let id = device_id(&cert.body.device_key);
+        // A second cert for an id we already hold is a no-op: ids are a hash of
+        // the key, so an equal id is the same device (a 128-bit collision between
+        // two of one account's own keys is not a concern).
+        if self.revoked.contains_key(&id) || self.devices.contains_key(&id) {
             return Ok(None);
         }
         if self.devices.len() >= MAX_LIVE_DEVICES {
             return Err(AccountError::TooManyDevices);
         }
-        self.devices.insert(key, cert.clone());
-        Ok(Some(key))
+        self.devices.insert(id, cert.clone());
+        Ok(Some(cert.body.device_key.clone()))
     }
 
     /// [`Self::apply_cert`] for a cert already verified under our CURRENT log
@@ -308,41 +320,41 @@ impl AccountState {
     fn insert_verified_cert(
         &mut self,
         cert: &DeviceCert,
-    ) -> Result<Option<[u8; 32]>, AccountError> {
-        let key = cert.body.device_key;
-        if self.revoked.contains_key(&key) || self.devices.contains_key(&key) {
+    ) -> Result<Option<SignatureKey>, AccountError> {
+        let id = device_id(&cert.body.device_key);
+        if self.revoked.contains_key(&id) || self.devices.contains_key(&id) {
             return Ok(None);
         }
         if self.devices.len() >= MAX_LIVE_DEVICES {
             return Err(AccountError::TooManyDevices);
         }
-        self.devices.insert(key, cert.clone());
-        Ok(Some(key))
+        self.devices.insert(id, cert.clone());
+        Ok(Some(cert.body.device_key.clone()))
     }
 
     /// Add a revocation. `Ok(Some(key))` if it removed a live device.
     pub fn apply_revocation(
         &mut self,
         rev: &DeviceRevocation,
-    ) -> Result<Option<[u8; 32]>, AccountError> {
+    ) -> Result<Option<SignatureKey>, AccountError> {
         match rev.verify(&self.log) {
             Ok(()) => {}
             Err(AccountError::RetiredRoot) => return Ok(None),
             Err(e) => return Err(e),
         }
-        let key = rev.body.device_key;
-        if self.revoked.contains_key(&key) {
+        let id = rev.body.device;
+        if self.revoked.contains_key(&id) {
             return Ok(None);
         }
         if self.revoked.len() >= MAX_REVOCATIONS {
             return Err(AccountError::TooManyRevocations);
         }
-        self.revoked.insert(key, rev.clone());
-        Ok(self.devices.remove(&key).map(|_| key))
+        self.revoked.insert(id, rev.clone());
+        Ok(self.devices.remove(&id).map(|c| c.body.device_key))
     }
 
-    /// Keys of every revoked device (for leaf cleanup).
-    pub fn revoked_keys(&self) -> BTreeSet<[u8; 32]> {
+    /// Ids of every revoked device (for leaf cleanup).
+    pub fn revoked_ids(&self) -> BTreeSet<DeviceId> {
         self.revoked.keys().copied().collect()
     }
 }

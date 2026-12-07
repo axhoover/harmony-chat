@@ -18,7 +18,10 @@ deliberately unbuilt see **[DEFERRED.md](DEFERRED.md)**.
 
 ## Crate map (who owns what — keep these boundaries)
 Message plane:
-- `core-types`  — pure domain types (message/channel/identity/profile/time). NO heavy deps.
+- `core-types`  — pure domain types (message/channel/identity/profile/time, the `SignatureKey`). NO heavy deps.
+- `sig`         — `harmony-sig`: THE signature scheme, hybrid Ed25519 + ML-DSA-44 (both must verify),
+                  derived from one 32-byte seed, deterministic. Every signature in harmony (MLS, signals,
+                  account log, certs, revocations, profiles, attestation) is made and checked here.
 - `account`     — PURE identity-v2 account model (no I/O): the KERI-style account log (inception,
                   pre-rotation, recovery), root-signed device certs + revocations, `AccountRecord` merge,
                   and the self-contained `DeviceCredential` an MLS leaf / attestation carries.
@@ -85,7 +88,7 @@ Media plane (SEPARATE from and PARALLEL to the message plane):
                   per-epoch `base_key` + the RFC 9605 §5.2 KID structure. No OpenMLS type
                   reaches `media-sframe`; no SFrame label reaches `crypto`.
 - `attestation` — PURE, sans-io protocol binding a transport `EndpointId` to an
-                  `IdentityId` (domain-separated Ed25519 challenge-response). Closes the
+                  `IdentityId` (domain-separated hybrid-signature challenge-response). Closes the
                   media plane's sender-auth gap (RFC 9605 §7.2). Names NO transport/iroh/
                   MLS/media type; the real signer lives in `identity`.
 - `media-io`    — Opus voice codec + the `AudioSource`/`AudioSink` device seam + the pure
@@ -128,7 +131,7 @@ Shell / tooling:
    how the resolver is built and what it deliberately does NOT do yet.
 2. **A passkey is NOT the messaging key.** WebAuthn credentials only sign
    challenges; they can't do key agreement. The passkey unlocks a locally-stored
-   long-term Ed25519 key. The app is its own Relying Party.
+   long-term signing key. (Passkeys are dropped for now, 2026-12-06.) The app is its own Relying Party.
 3. **Store-and-forward replays an ORDERED stream, not one blob.** An offline
    peer missed group-state changes too and needs them in causal order to decrypt
    what follows.
@@ -316,9 +319,9 @@ that still binds new work:
 - **Every logged message rides `KIND_CHAT` as `WireMessage { time, lifetime_ms, content_kind,
   content_body }`, and the RECEIVER derives its id, author and space.** `content_kind` is from
   the append-only `codec::content_kinds` registry (`POST`=0 / `EDIT`=1 / `DELETE`=2 /
-  `REACTION`=3 / `EMOJI`=4 / `CALL`=5 / `CHANNEL`=7, with 6 reserved for the membership work's
-  `Leave`; renumbered at protocol v12 when Text/File/Mention/Reply merged into ONE
-  `Post { text, mentions, reply_to, attachments, channel }`); a new `Content` variant takes
+  `REACTION`=3 / `EMOJI`=4 / `CALL`=5 / `LEAVE`=6 / `CHANNEL`=7; renumbered at protocol v12 when
+  Text/File/Mention/Reply merged into ONE `Post { text, mentions, reply_to, attachments, channel }`);
+  a new `Content` variant takes
   the next number and adds an arm to `encode_content` + `decode_content`, plus a row in
   `Content::validate` (the per-kind rules: non-empty post, ≤ `MAX_POST_ATTACHMENTS` files, ≤
   `MAX_MENTIONS`, valid file refs, valid custom emoji, a sane unicode glyph). Every send goes through
@@ -353,8 +356,8 @@ that still binds new work:
   `PresenceChanged` / `PeerVersionAhead` / `StatusChanged` / `ScreenShareChanged`); a beat with an
   invalid `custom` is dropped whole with a `Warning`. Signals are sealed by `crypto::SpaceGroup::seal_signal`
   (`crates/crypto/src/signal.rs`): key = MLS exporter `"harmony signal v1"` per epoch,
-  XChaCha20-Poly1305 with a random 192-bit nonce (no counter, no persistence), and an Ed25519
-  signature by the sending leaf's key inside the ciphertext, bound to group id, epoch and leaf. The
+  XChaCha20-Poly1305 with a random 192-bit nonce (no counter, no persistence), and a hybrid Ed25519 + ML-DSA-44
+  signature (`harmony-sig`) by the sending leaf's key inside the ciphertext, bound to group id, epoch and leaf. The
   frame goes out as `TAG_SIGNAL`=0x02 (`relay::frame_signal`), which store-and-forward NEVER
   buffers. `open_signal` verifies under the leaf's key in that epoch's roster (one member cannot
   forge another's state), rejects our own leaf, accepts the PREVIOUS epoch only from a device that
@@ -366,7 +369,7 @@ that still binds new work:
   not per message (accepted for ephemeral state; chat keeps MLS's). This is the one new
   cryptographic construction in the core plan: treat changes to it like the attestation protocol.
 - **Peers advertise a protocol VERSION and the UI warns on skew.**
-  `harmony_engine::PROTOCOL_VERSION: u32` (= 14) is this build's wire generation; **BUMP IT ON
+  `harmony_engine::PROTOCOL_VERSION: u32` (= 16) is this build's wire generation; **BUMP IT ON
   EVERY WIRE-FORMAT CHANGE** (a new envelope or signal kind, a new `content_kinds` entry, any change
   to an existing wire struct). It is advertised as `MemberState::protocol` on every member-state
   beat (never logged, never relay-observed). On receipt the engine
@@ -377,13 +380,40 @@ that still binds new work:
   stamps a new database with `SCHEMA_VERSION` in the `meta` table and refuses any other version,
   or an unversioned database that holds data, with `StoreError::SchemaMismatch`. There are NO
   migrations or backfills: **BUMP `SCHEMA_VERSION` on any change to a stored layout**, including
-  any change to `Message`/`Content` (stored as postcard). (= 5: the `CHANNEL_LINES` + `SPACE_META` indexes behind lazy history windows; 4: B2's per-entry MLS state and `BLOB_REFS`; 3 added `Post.channel` and `Content::Channel`; 2 added the `Post` kind plus the index
+  any change to `Message`/`Content` (stored as postcard). (= 7: the `CHANNEL_LINES` + `SPACE_META` indexes behind lazy history windows; 6: hybrid Ed25519 + ML-DSA-44 signature keys in stored state; 5: `Content::Leave` and the `MEMBERSHIP` table (see below); 4: B2's per-entry MLS state and `BLOB_REFS`; 3 added `Post.channel` and `Content::Channel`; 2 added the `Post` kind plus the index
   tables, `MESSAGE_IDS` (id → logical, so `get`/`remove` never scan), `TARGETS` (target → the edits,
   deletes and reactions that name it, `MessageLog::targeting`) and `BLOB_REFS` (blob hash → how many
   messages reference it, `MessageLog::blob_hashes`); and per-entry MLS group state (`GROUPS` +
   `GROUP_ENTRIES`). Like `expiry_index`, EVERY MESSAGES-removal path must clean all of them;
   `redb_store::LogTables` keeps the row and all six indexes (now also `CHANNEL_LINES` and `SPACE_META`) in one write and is the only way the
   store touches them.)
+- **Leaving notifies the other members, and ONE member removes the leaver (#35).** `do_leave` first
+  broadcasts a logged `Content::Leave` (content kind `LEAVE`=6, empty body) via
+  `Engine::announce_leave`, which is NEVER deferred and NOT echoed (the log is about to be purged),
+  then keeps the overlay up for `LEAVE_FLUSH_GRACE` so gossip can hand it on. Leaving is per ACCOUNT:
+  a receiver marks every leaf of the author's account as DEPARTING (`Engine::on_leave_op`), and the
+  author's other devices get `EngineEvent::AccountLeftSpace` and leave quietly (no second `Leave`).
+  Departing leaves are removed by the SAME single designated member as revoked ones
+  (`remove_revoked_leaves`), so leaving adds no concurrent commit (#5). The departing set is durable
+  (`MembershipSlot::Departures`) because the `Leave` is processed once (MLS refuses a replayed frame),
+  and every epoch advance prunes it (`prune_departures`). An inviter QUEUES a KeyPackage from a seated
+  device that is departing (a returning device) until the old leaf is gone, instead of skipping it as a
+  reconnect. `harmony-model` folds each `Leave` into a "left the space" line (`Departures`).
+- **Offline invites: several contacts, durable joins, a Welcome mailbox (#8).** An invite link is
+  `Invite { space, contacts }`: our address plus up to 3 recently learned members
+  (`RunnerHandle::invite_contacts`, `MAX_INVITE_CONTACTS`). Any member admits a joiner on its own, so
+  the joiner's `JoinRetry` (`runner/src/loop_state/invites.rs`) asks ONE contact at a time (never
+  several at once: racing adds collide), moves on when one is unreachable (`OUTREACH_TIMEOUT`), waits
+  `JOIN_WELCOME_WAIT` after a delivered request, and backs off per full round. The engine persists the
+  KeyPackage and its private keys (`MembershipSlot::PendingJoin`; `publish_key_package` re-emits the
+  SAME KeyPackage while joining; a failed Welcome restores the join from disk), the contacts are the
+  learned peers, and `resume_membership` restarts both at launch. The admitter keeps each Welcome it
+  issues in a durable MAILBOX (`KeyExchange::Welcome::invitee` names the device;
+  `MembershipSlot::WelcomeMailbox`, flushed after every loop handler) and redelivers it every
+  `MAILBOX_RETRY_INTERVAL` for `MAILBOX_TTL_MS`, and at once when the joiner asks again. Only an ask
+  from the SAME QUIC-authenticated endpoint the Welcome is addressed to may redirect it, so a replayed
+  KeyPackage cannot pull the Welcome or topic key elsewhere. A join completes once the joiner and any
+  listed member are online at the same time; with no overlap it cannot (no always-on peer).
 - **Presence carries a MANUAL STATE + custom message (presence-status).**
   A member's manual availability (`PresenceState::{Active,Away,Dnd}` in `core-types`) + an optional
   capped, control-char-free `custom` message rides every `MemberState` beat (`availability`,
@@ -553,7 +583,7 @@ that still binds new work:
   above or the invariants below.
 
 - **Identity v2: an ACCOUNT has many DEVICES, each its OWN MLS leaf (docs/identity.md).** `IdentityId`
-  = BLAKE3 of the account log's inception (NOT a public key). Every device has its own Ed25519 key,
+  = BLAKE3 of the account log's inception (NOT a public key). Every device has its own hybrid Ed25519 + ML-DSA-44 key,
   certified by the account's current ROOT; the leaf's `BasicCredential` is postcard(`DeviceCredential
   { log, cert }`), verified on every leaf we trust (add, commit, Welcome) and the leaf signature key MUST
   equal the cert's device key. Messages are authored by the ACCOUNT (any of its leaves); media, SFrame
@@ -575,13 +605,17 @@ planes — every crate, the keying chain, the carrier, the call loop — lives i
 **[ARCHITECTURE.md](ARCHITECTURE.md)**. These are the load-bearing invariants any change
 MUST preserve:
 
-- **POST-QUANTUM KEY EXCHANGE everywhere (docs/post-quantum.md).** Channels use the hybrid MLS
-  suite `MLS_128_MLKEM768X25519_AES256GCM_SHA384_Ed25519` (X-Wing KEM; `crypto::CIPHERSUITE`, OpenMLS
-  feature `draft-ietf-mls-pq-ciphersuites`), SFrame defaults to AES-256-GCM (0x0005) keyed from that
-  group's exporter, and transport TLS uses X25519MLKEM768 (above). Never reintroduce a classical-only
-  key agreement or a 128-bit-key default. SIGNATURES are still Ed25519 (identity, MLS, profiles,
-  attestation, iroh endpoints) — a known, deferred gap (DEFERRED.md #107), not a today-exposure.
-  PQ commits are large (~5.5 KB at 2 members, ~85 KB at 64), hence the 256 KiB gossip cap (#108). The move was a hard wire break: `PROTOCOL_VERSION` 6→7.
+- **POST-QUANTUM KEY EXCHANGE AND SIGNATURES everywhere (docs/post-quantum.md).** Channels use the MLS
+  suite `MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44` (X-Wing KEM; `crypto::CIPHERSUITE`,
+  OpenMLS feature `draft-ietf-mls-pq-ciphersuites`), SFrame defaults to AES-256-GCM (0x0005) keyed
+  from that group's exporter, and transport TLS uses X25519MLKEM768 (above). Never reintroduce a
+  classical-only key agreement or a 128-bit-key default. Every SIGNATURE is `harmony-sig`'s hybrid
+  Ed25519 + ML-DSA-44 (protocol 14): OpenMLS has no hybrid scheme, so `crypto::HarmonyProvider`
+  verifies the suite's ML-DSA-44 code point as the hybrid and refuses every other scheme and its own
+  signing; the only MLS signer is `DeviceSigner`. Never add a signature that bypasses `harmony-sig`.
+  The one classical signature left is iroh's Ed25519 endpoint key (DEFERRED.md #107). Sizes: a leaf
+  ~13 KB, a KeyPackage ~16.5 KB, +2.4 KB per chat message, a Welcome ~834 KB at 64 members, hence the
+  256 KiB gossip and 4 MiB direct caps (#108).
 - **NONCE-SAFETY.** SFrame resets its AES-CTR counter to 0 per `(epoch, kid)`; that is
   safe ONLY because a fresh MLS epoch yields a fresh exporter secret → fresh `base_key`,
   so CTR=0 never recurs under a key that already used it (GCM nonce reuse is catastrophic

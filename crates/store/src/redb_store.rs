@@ -16,10 +16,11 @@ use redb::{Database, ReadableDatabase, ReadableTable, Table, TableDefinition, Wr
 use crate::error::{backend, serialization};
 use crate::{
     blob_ref_key, decode_message, expiry_index_key, feed_channel, group_entry_key, id_index_key,
-    is_space_meta, line_index_key, media_counter_key, message_blob_hashes, message_key,
-    space_bounds, space_prefix, target_index_key, AccountStore, GroupStateEntries, GroupStateStore,
-    GroupStateWrite, MediaCounterStore, MessageLog, ProfileStore, RelayMark, RelayMarkStore,
-    SpacePeerStore, SpaceTopicStore, StoreError, WriteBatch, EXPIRY_PREFIX_LEN,
+    is_space_meta, line_index_key, media_counter_key, membership_key, membership_space,
+    message_blob_hashes, message_key, space_bounds, space_prefix, target_index_key, AccountStore,
+    GroupStateEntries, GroupStateStore, GroupStateWrite, MediaCounterStore, MembershipSlot,
+    MembershipStore, MessageLog, ProfileStore, RelayMark, RelayMarkStore, SpacePeerStore,
+    SpaceTopicStore, StoreError, WriteBatch, EXPIRY_PREFIX_LEN,
 };
 
 const MESSAGES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("messages");
@@ -66,7 +67,11 @@ const SCHEMA_VERSION_KEY: &str = "schema_version";
 /// stored layout (a table's key or value encoding, `postcard(Message)` included,
 /// so any change to `Message` or `Content`). There are no migrations: a database
 /// with another version is refused with [`StoreError::SchemaMismatch`].
-pub const SCHEMA_VERSION: u64 = 5;
+/// History: 2 the `Post` kind + the `MESSAGE_IDS`/`TARGETS` indexes; 3 `Post.channel` and
+/// `Content::Channel`; 4 per-entry MLS state and `BLOB_REFS`; 5 `Content::Leave` and the
+/// `MEMBERSHIP` table; 6 hybrid Ed25519 + ML-DSA-44 keys in the stored MLS state, account
+/// records and profiles; 7 the `CHANNEL_LINES` and `SPACE_META` indexes (lazy history windows).
+pub const SCHEMA_VERSION: u64 = 7;
 /// Per-space relay catch-up cursor sets (trust-model F1). Key is the space
 /// name; value is the cursors in saved order, each a fixed
 /// [`RELAY_MARK_RECORD_LEN`]-byte record (see [`encode_relay_marks`]). The table
@@ -133,6 +138,10 @@ const SPACE_PEERS: TableDefinition<&str, &[u8]> = TableDefinition::new("channel_
 /// name; the value is the raw key, length-checked on load.
 const SPACE_TOPIC_KEYS: TableDefinition<&str, &[u8]> = TableDefinition::new("channel_topic_keys");
 
+/// Per-space membership records ([`MembershipStore`]), keyed by
+/// [`membership_key`] = `[slot tag][space utf8]`; values are opaque blobs.
+const MEMBERSHIP: TableDefinition<&[u8], &[u8]> = TableDefinition::new("membership");
+
 /// A durable store backed by a single redb database file. Implements every
 /// persistence trait over distinct tables in that file.
 pub struct RedbStore {
@@ -195,6 +204,7 @@ impl RedbStore {
             txn.open_table(ACCOUNTS).map_err(backend)?;
             txn.open_table(SPACE_PEERS).map_err(backend)?;
             txn.open_table(SPACE_TOPIC_KEYS).map_err(backend)?;
+            txn.open_table(MEMBERSHIP).map_err(backend)?;
             txn.open_table(EXPIRY_INDEX).map_err(backend)?;
             txn.open_table(MESSAGE_IDS).map_err(backend)?;
             txn.open_table(TARGETS).map_err(backend)?;
@@ -976,6 +986,68 @@ impl SpaceTopicStore for RedbStore {
             let mut table = txn.open_table(SPACE_TOPIC_KEYS).map_err(backend)?;
             table.remove(space.0.as_str()).map_err(backend)?;
             Ok(((), true))
+        })
+    }
+}
+
+impl MembershipStore for RedbStore {
+    fn save_membership(
+        &mut self,
+        slot: MembershipSlot,
+        space: &SpaceId,
+        blob: &[u8],
+    ) -> Result<(), StoreError> {
+        let key = membership_key(slot, &space.0);
+        self.write(|txn| {
+            let mut table = txn.open_table(MEMBERSHIP).map_err(backend)?;
+            table.insert(key.as_slice(), blob).map_err(backend)?;
+            Ok(((), true))
+        })
+    }
+
+    fn load_membership(
+        &self,
+        slot: MembershipSlot,
+        space: &SpaceId,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        let key = membership_key(slot, &space.0);
+        with_read_txn!(self, |txn| {
+            let table = txn.open_table(MEMBERSHIP).map_err(backend)?;
+            let blob = table
+                .get(key.as_slice())
+                .map_err(backend)?
+                .map(|blob| blob.value().to_vec());
+            Ok(blob)
+        })
+    }
+
+    fn delete_membership(
+        &mut self,
+        slot: MembershipSlot,
+        space: &SpaceId,
+    ) -> Result<(), StoreError> {
+        let key = membership_key(slot, &space.0);
+        self.write(|txn| {
+            let mut table = txn.open_table(MEMBERSHIP).map_err(backend)?;
+            let removed = table.remove(key.as_slice()).map_err(backend)?.is_some();
+            Ok(((), removed))
+        })
+    }
+
+    fn list_membership(&self, slot: MembershipSlot) -> Result<Vec<(SpaceId, Vec<u8>)>, StoreError> {
+        with_read_txn!(self, |txn| {
+            let table = txn.open_table(MEMBERSHIP).map_err(backend)?;
+            let start = [slot.tag()];
+            let mut out = Vec::new();
+            for row in table.range(start.as_slice()..).map_err(backend)? {
+                let (key, value) = row.map_err(backend)?;
+                let key = key.value();
+                if key.first() != Some(&slot.tag()) {
+                    break;
+                }
+                out.push((membership_space(key)?, value.value().to_vec()));
+            }
+            Ok(out)
         })
     }
 }

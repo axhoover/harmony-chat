@@ -24,8 +24,18 @@ pub(crate) struct MembershipState {
     /// over the single per-space Welcome route. See [`LoopState::pump_invites`].
     pub(crate) pending_invites: HashMap<SpaceId, VecDeque<PendingInvite>>,
     /// Per-space: where to send the KeyPackage we are about to publish (the
-    /// inviter, i.e. the first bootstrap peer of a join).
+    /// contact a pending join asks next, see [`super::invites::JoinRetry`]).
     pub(crate) keypackage_dest: HashMap<SpaceId, PeerAddr>,
+    /// Per-space pending joins still waiting for a Welcome (DEFERRED.md #8).
+    pub(crate) joins: HashMap<SpaceId, super::invites::JoinRetry>,
+    /// Per-space Welcomes we issued and have not delivered yet (DEFERRED.md
+    /// #8). Durable through the engine's mailbox pass-through.
+    pub(crate) mailbox: HashMap<SpaceId, Vec<super::invites::MailboxEntry>>,
+    /// When each mailbox entry is next delivered, by `(space, device)`.
+    pub(crate) mailbox_schedule:
+        HashMap<(SpaceId, harmony_core_types::SignatureKey), super::invites::MailboxSchedule>,
+    /// Spaces whose mailbox changed in `drain` and is not written yet.
+    pub(crate) mailbox_dirty: HashSet<SpaceId>,
 }
 
 /// Backoff delays BEFORE each retry of a key-exchange direct dial ([`LoopState::direct_send`]).
@@ -80,7 +90,14 @@ pub(crate) fn encode_kx_envelope(
 /// `Vec<u8>`) and returns the dial result. Generic over the send future so the runner's unit
 /// tests can drive the exact retry behaviour against a fake (no network, no real transport); the
 /// production caller passes [`IrohTransport::send_direct`].
-pub(crate) async fn retry_send_direct<F, Fut>(backoff: &[Duration], payload: Vec<u8>, mut send: F)
+///
+/// Returns whether the payload was delivered (a caller that retries at a higher level,
+/// such as a pending join or the Welcome mailbox, uses it to schedule its next try).
+pub(crate) async fn retry_send_direct<F, Fut>(
+    backoff: &[Duration],
+    payload: Vec<u8>,
+    mut send: F,
+) -> bool
 where
     F: FnMut(Vec<u8>) -> Fut,
     Fut: std::future::Future<Output = Result<(), harmony_transport::TransportError>>,
@@ -88,7 +105,7 @@ where
     let mut attempt: usize = 0;
     loop {
         match send(payload.clone()).await {
-            Ok(()) => return,
+            Ok(()) => return true,
             Err(e) => {
                 if attempt >= backoff.len() {
                     tracing::warn!(
@@ -96,7 +113,7 @@ where
                         attempts = attempt + 1,
                         "failed to deliver direct artifact after retries; giving up"
                     );
-                    return;
+                    return false;
                 }
                 tracing::debug!(
                     error = %e,
@@ -200,19 +217,11 @@ impl LoopState {
         // our Welcome (#105) — so the overlay is subscribed in `on_welcome`, not
         // here. Key exchange rides the direct space and needs no overlay.
         //
-        // The FIRST caller-provided bootstrap peer is our inviter.
-        // Sending the KeyPackage to exactly one peer avoids several members racing
-        // to add us.
-        let inviter = bootstrap
-            .into_iter()
-            .next()
-            .ok_or_else(|| RunnerError::NoInviter(space.clone()))?;
-        self.membership
-            .keypackage_dest
-            .insert(space.clone(), inviter);
-        let step = engine.publish_key_package(&space)?;
-        self.drain(step).await;
-        Ok(())
+        // The caller's bootstrap peers are the invite's contacts, inviter first.
+        // The pending join asks ONE at a time (several members racing to add us
+        // would collide), moving on when one is unreachable and retrying until a
+        // Welcome arrives, also across restarts (DEFERRED.md #8).
+        self.start_join(engine, space, bootstrap).await
     }
 
     /// Complete a fresh join from an inviter's Welcome + the space's gossip
@@ -258,6 +267,9 @@ impl LoopState {
             tracing::warn!(error = %e, space = ?space, "joined from welcome but could not subscribe the overlay");
         }
         self.membership.topic_keys.insert(space.clone(), topic_key);
+        // The pending join is done (DEFERRED.md #8).
+        self.membership.joins.remove(&space);
+        self.membership.keypackage_dest.remove(&space);
         self.watch_connection(space.clone());
         // The overlay was only subscribed just now (the key arrived with this
         // Welcome), so we have no gossip neighbour yet: anything broadcast —
@@ -297,17 +309,41 @@ impl LoopState {
         self.schedule_catch_up(space);
     }
 
-    /// Leave `space`: tear down the transport overlay, drop ALL per-space
-    /// routing state we hold for it, then have the engine purge its local state
-    /// (which emits [`EngineEvent::SpaceLeft`]). Transport teardown happens FIRST
-    /// so no further frames for the space arrive while the engine drops it.
+    /// Leave `space`: when `notify`, first broadcast our `Leave` (DEFERRED.md
+    /// #35) so the other members remove this account; then drop ALL per-space
+    /// routing state we hold for it, and have the engine purge its local state
+    /// (which emits [`EngineEvent::SpaceLeft`]). The overlay goes down at once
+    /// without a notice, or after [`crate::LEAVE_FLUSH_GRACE`] with one, so the
+    /// `Leave` can reach a neighbour first. Frames that arrive meanwhile are for a
+    /// space the engine no longer has and are dropped.
     pub(crate) async fn do_leave<S: RunnerStore>(
         &mut self,
         engine: &mut Engine<S>,
         space: SpaceId,
+        notify: bool,
     ) -> Result<(), RunnerError> {
-        // Stop receiving/broadcasting on the overlay.
-        self.transport.leave_space(&space).await;
+        let mut announced = false;
+        if notify && engine.epoch(&space).is_some() {
+            match engine.announce_leave(&space, now_ms()) {
+                Ok(step) => {
+                    self.drain(step).await;
+                    announced = true;
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, space = ?space, "could not announce leave; leaving locally");
+                }
+            }
+        }
+        if announced {
+            let internal = self.internal_tx.clone();
+            let later = space.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(crate::LEAVE_FLUSH_GRACE).await;
+                let _ = internal.send(Internal::OverlayLeave(later)).await;
+            });
+        } else {
+            self.transport.leave_space(&space).await;
+        }
         // Tear down any active call on this space (drop tracks, disconnect peers).
         self.do_end_call(engine, space.clone()).await;
         self.call.media_rekey_pending.remove(&space);
@@ -324,6 +360,12 @@ impl LoopState {
         self.membership.welcome_dest.remove(&space);
         self.membership.keypackage_dest.remove(&space);
         self.membership.pending_invites.remove(&space);
+        self.membership.joins.remove(&space);
+        self.membership.mailbox.remove(&space);
+        self.membership.mailbox_dirty.remove(&space);
+        self.membership
+            .mailbox_schedule
+            .retain(|(c, _), _| c != &space);
         // Purge the engine's local state for the space; emits ChannelLeft (the
         // engine also drops any messages still queued behind a pending commit).
         let step = engine.leave_space(&space)?;
@@ -476,6 +518,7 @@ impl LoopState {
         space: SpaceId,
         key_package: Vec<u8>,
         reply: PeerAddr,
+        sender: [u8; 32],
     ) {
         // Read the would-be member's DEVICE (its credential verifies; the package's
         // own signature is re-checked by the real add in `Engine::add_member`).
@@ -490,7 +533,15 @@ impl LoopState {
         // BUG 1 (inviter side): a device already seated is RECONNECTING, not joining
         // new. Re-adding it errors, so skip the add entirely. (A NEW device of an
         // existing member is added: each device is its own leaf.)
-        if engine.has_device(&space, &invitee) {
+        // A seated device whose account LEFT (DEFERRED.md #35) is a returning
+        // device: its old leaf is still owed a removal, so queue it (the pump
+        // holds it until that removal lands) instead of treating it as a reconnect.
+        if engine.has_device(&space, &invitee) && !engine.is_departing(&space, &invitee) {
+            // A device we seated but whose Welcome has not reached it yet asks
+            // again (DEFERRED.md #8): resend it from the mailbox.
+            if self.resend_welcome(engine, &space, invitee, reply, sender) {
+                return;
+            }
             tracing::info!(
                 space = ?space,
                 "key package from a seated device; skipping add (reconnect, not a new join)"
@@ -499,15 +550,24 @@ impl LoopState {
         }
         // BUG 2: serialize. Enqueue, then pump (issues the add now only if no
         // commit is already in flight for this space).
-        self.membership
+        // A joiner retries its request until it is seated (DEFERRED.md #8), so a
+        // queued request from the same device is REPLACED by the newest one (its
+        // current KeyPackage and reply address), never queued twice.
+        let queue = self
+            .membership
             .pending_invites
             .entry(space.clone())
-            .or_default()
-            .push_back(PendingInvite {
-                invitee,
-                key_package,
-                reply,
-            });
+            .or_default();
+        let request = PendingInvite {
+            invitee,
+            key_package,
+            reply,
+            sender,
+        };
+        match queue.iter_mut().find(|q| q.invitee == request.invitee) {
+            Some(queued) => *queued = request,
+            None => queue.push_back(request),
+        }
         self.pump_invites(engine, &space).await;
     }
 
@@ -527,6 +587,28 @@ impl LoopState {
         if engine.has_pending_commit(space) {
             return;
         }
+        // Returning devices whose old leaf is not removed yet (DEFERRED.md #35):
+        // set aside while the rest of the queue is served, then put back.
+        let mut waiting: Vec<PendingInvite> = Vec::new();
+        self.pump_invites_inner(engine, space, &mut waiting).await;
+        if !waiting.is_empty() {
+            let queue = self
+                .membership
+                .pending_invites
+                .entry(space.clone())
+                .or_default();
+            queue.extend(waiting);
+        }
+    }
+
+    /// The body of [`Self::pump_invites`]: issue at most one add, moving each
+    /// returning device whose old leaf is still seated into `waiting`.
+    async fn pump_invites_inner<S: RunnerStore>(
+        &mut self,
+        engine: &mut Engine<S>,
+        space: &SpaceId,
+        waiting: &mut Vec<PendingInvite>,
+    ) {
         loop {
             let invite = match self
                 .membership
@@ -545,7 +627,19 @@ impl LoopState {
             // path, may have admitted this identity while it waited. Re-adding a
             // member fails the duplicate-key check, so skip it (BUG 1 backstop).
             if engine.has_device(space, &invite.invitee) {
-                tracing::info!(space = ?space, "queued invitee already seated; skipping add");
+                if engine.is_departing(space, &invite.invitee) {
+                    waiting.push(invite);
+                } else if !self.resend_welcome(
+                    engine,
+                    space,
+                    invite.invitee,
+                    invite.reply,
+                    invite.sender,
+                ) {
+                    // Seated, and no Welcome of ours is waiting for it (DEFERRED.md
+                    // #8): a reconnect, or another member admitted it.
+                    tracing::info!(space = ?space, "queued invitee already seated; skipping add");
+                }
                 continue;
             }
             // Record where THIS add's Welcome goes, ATOMICALLY with issuing it. The
@@ -627,7 +721,20 @@ impl LoopState {
         match artifact {
             KeyExchange::KeyPackage { space, bytes } => {
                 match self.membership.keypackage_dest.remove(&space) {
-                    Some(dest) => self.direct_send(dest, KxArtifact::KeyPackage { space, bytes }),
+                    // Report delivery to the pending join, which picks the next
+                    // contact and when to ask (DEFERRED.md #8).
+                    Some(dest) => {
+                        let report_space = space.clone();
+                        self.direct_send_reporting(
+                            dest,
+                            KxArtifact::KeyPackage { space, bytes },
+                            super::invites::OUTREACH_BACKOFF,
+                            Some(Box::new(move |delivered| Internal::JoinRequestSent {
+                                space: report_space,
+                                delivered,
+                            })),
+                        );
+                    }
                     None => {
                         tracing::warn!(space = ?space, "no inviter recorded for key package; cannot route");
                     }
@@ -637,6 +744,7 @@ impl LoopState {
                 space,
                 bytes,
                 route,
+                invitee,
             } => match self
                 .membership
                 .welcome_dest
@@ -645,8 +753,12 @@ impl LoopState {
             {
                 // The newcomer needs the space's topic key to reach the overlay
                 // (#105); hand out exactly the key we are subscribed under.
-                Some(dest) => match self.membership.topic_keys.get(&space).cloned() {
-                    Some(topic_key) => self.direct_send(
+                Some(dest) => match (self.membership.topic_keys.get(&space).cloned(), invitee) {
+                    // Keep it in the mailbox until delivered (DEFERRED.md #8).
+                    (Some(topic_key), Some(device)) => {
+                        self.post_welcome(space, device, dest, bytes, topic_key);
+                    }
+                    (Some(topic_key), None) => self.direct_send(
                         dest,
                         KxArtifact::Welcome {
                             space,
@@ -654,7 +766,7 @@ impl LoopState {
                             topic_key,
                         },
                     ),
-                    None => {
+                    (None, _) => {
                         tracing::error!(space = ?space, "no topic key for a channel we admitted into; welcome not sent");
                     }
                 },
@@ -666,6 +778,20 @@ impl LoopState {
     }
 
     pub(crate) fn direct_send(&mut self, dest: PeerAddr, artifact: KxArtifact) {
+        self.direct_send_reporting(dest, artifact, DIRECT_SEND_BACKOFF, None);
+    }
+
+    /// [`Self::direct_send`], then (when `report` is given) tell the loop whether
+    /// the artifact was delivered: `report(delivered)` is sent on the internal
+    /// channel once the bounded dial retries finish. A pending join and the
+    /// Welcome mailbox (DEFERRED.md #8) schedule their next try from it.
+    pub(crate) fn direct_send_reporting(
+        &mut self,
+        dest: PeerAddr,
+        artifact: KxArtifact,
+        backoff: &'static [Duration],
+        report: Option<Box<dyn FnOnce(bool) -> Internal + Send>>,
+    ) {
         // Fix A: read a live address now rather than reuse the address-poor spawn-time snapshot.
         let from = self.transport.local_peer_addr();
         self.local_addr = from.clone();
@@ -673,17 +799,34 @@ impl LoopState {
             Ok(p) => p,
             Err(e) => {
                 tracing::warn!(error = %e, "failed to encode direct envelope");
+                if let Some(report) = report {
+                    let _ = self.internal_tx.try_send(report(false));
+                }
                 return;
             }
         };
         let transport = Arc::clone(&self.transport);
+        let internal = self.internal_tx.clone();
         self.tasks.spawn(async move {
-            retry_send_direct(DIRECT_SEND_BACKOFF, payload, move |payload| {
+            let attempts = retry_send_direct(backoff, payload, move |payload| {
                 let transport = Arc::clone(&transport);
                 let dest = dest.clone();
                 async move { transport.send_direct(&dest, payload).await }
-            })
-            .await;
+            });
+            // A reported send is bounded as a whole: a dial to an endpoint that is
+            // gone can hang until QUIC gives up, and the caller would rather move
+            // on (a join to its next contact). An unreported send keeps the old,
+            // unbounded behaviour.
+            let delivered = if report.is_some() {
+                tokio::time::timeout(super::invites::OUTREACH_TIMEOUT, attempts)
+                    .await
+                    .unwrap_or(false)
+            } else {
+                attempts.await
+            };
+            if let Some(report) = report {
+                let _ = internal.send(report(delivered)).await;
+            }
         });
     }
 }

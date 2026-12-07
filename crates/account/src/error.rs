@@ -7,7 +7,7 @@ pub enum AccountError {
     /// A signature did not verify (or was not a well-formed signature).
     #[error("signature does not verify")]
     BadSignature,
-    /// A public key was malformed (e.g. not a valid Ed25519 point).
+    /// A public key was malformed (wrong length, or not a valid key).
     #[error("malformed public key")]
     BadKey,
     /// A rotation revealed a root key whose hash is not the previous event's
@@ -49,6 +49,9 @@ pub enum AccountError {
     /// The account log has more rotations than the cap.
     #[error("too many rotations")]
     TooManyRotations,
+    /// Signing failed (ML-DSA rejection sampling gave up; negligible).
+    #[error("signing failed")]
+    Signing,
     /// Bytes did not decode, or exceeded the size cap.
     #[error("malformed account encoding")]
     Encoding,

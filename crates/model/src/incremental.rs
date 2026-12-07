@@ -3,7 +3,7 @@
 //!
 //! The model keeps a small index of the space's valid ops by what they fold onto:
 //! the posts, and per target post the edits, deletes and reactions that name it,
-//! plus the (rare) custom-emoji and call ops. Applying an op updates its index entry
+//! plus the (rare) custom-emoji, call and leave ops. Applying an op updates its index entry
 //! and recomputes only its target post (or the emoji set, or the call state), from
 //! that target's own ops. The result is exactly the batch folds' result over the same
 //! op SET, whatever order the ops were applied or erased in; `tests.rs` checks this
@@ -19,6 +19,7 @@ use harmony_core_types::{
 
 use crate::calls::{fold_call_events, CallFold};
 use crate::channels::{fold_channel_changes, ChannelList};
+use crate::departures::Departures;
 use crate::emoji::{fold_emoji_changes, EmojiSet};
 use crate::reactions::{ReactionGroup, Reactions};
 use crate::revisions::{EditView, Revisions};
@@ -40,6 +41,8 @@ pub enum Delta {
     CallsChanged,
     /// The space's channel list (a channel created, renamed or deleted) changed.
     ChannelsChanged,
+    /// A "left the space" line was added or erased (DEFERRED.md #35).
+    DeparturesChanged,
 }
 
 /// Where an indexed op folds, so it can be found again on erase.
@@ -52,6 +55,7 @@ enum Slot {
     Emoji,
     Call,
     Channel,
+    Leave,
 }
 
 #[derive(Clone, Debug)]
@@ -96,6 +100,8 @@ pub struct SpaceModel {
     pub calls: CallFold,
     /// The space's channels, `#general` first.
     pub channels: ChannelList,
+    /// Who left the space, by their `Leave` op.
+    pub departures: Departures,
     index: HashMap<MessageId, (OrderKey, Slot)>,
     posts: HashMap<MessageId, PostInfo>,
     targets: HashMap<MessageId, TargetOps>,
@@ -112,6 +118,7 @@ impl PartialEq for SpaceModel {
             && self.emoji == other.emoji
             && self.calls == other.calls
             && self.channels == other.channels
+            && self.departures == other.departures
     }
 }
 
@@ -198,6 +205,12 @@ impl SpaceModel {
                     .insert(key, (op.id.clone(), op.author.clone(), change.clone()));
                 Slot::Channel
             }
+            Content::Leave => {
+                self.departures
+                    .lines
+                    .insert(op.id.clone(), op.author.clone());
+                Slot::Leave
+            }
             Content::Unknown { .. } => return Vec::new(),
         };
         self.index.insert(op.id.clone(), (key, slot.clone()));
@@ -232,6 +245,9 @@ impl SpaceModel {
             }
             Slot::Channel => {
                 self.channel_ops.remove(&key);
+            }
+            Slot::Leave => {
+                self.departures.lines.remove(id);
             }
         }
         self.refresh(&slot, id, false)
@@ -286,6 +302,7 @@ impl SpaceModel {
                     vec![Delta::ChannelsChanged]
                 }
             }
+            Slot::Leave => vec![Delta::DeparturesChanged],
         }
     }
 

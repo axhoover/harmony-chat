@@ -219,7 +219,10 @@ fn a_revoked_device_is_dropped_then_removed_and_signed_out() {
     // The laptop revokes the phone: it announces the record and, as the
     // designated member (the account's own lowest-leaf live device), stages
     // the removal commit in the same step.
-    let revoke = laptop.engine.revoke_device(phone_key, 40_000).unwrap();
+    let revoke = laptop
+        .engine
+        .revoke_device(phone_key.clone(), 40_000)
+        .unwrap();
     assert_eq!(
         revoke.outbound().len(),
         2,
@@ -236,7 +239,7 @@ fn a_revoked_device_is_dropped_then_removed_and_signed_out() {
     assert!(at_bob.events.iter().any(|e| matches!(
         e,
         EngineEvent::AccountChanged { identity, revoked, .. }
-            if identity == &laptop.id && revoked == &vec![phone_key]
+            if identity == &laptop.id && revoked == &vec![phone_key.clone()]
     )));
     assert!(!bob.engine.device_is_valid(&laptop.id, &phone_key));
 
@@ -293,7 +296,10 @@ fn only_the_designated_member_removes_a_revoked_leaf() {
 
     // Bob learns of the revocation but does NOT commit: Alice's laptop (a live
     // device of the affected account) is the designated remover.
-    let revoke = laptop.engine.revoke_device(phone_key, 40_000).unwrap();
+    let revoke = laptop
+        .engine
+        .revoke_device(phone_key.clone(), 40_000)
+        .unwrap();
     let record_only = EngineStep {
         effects: vec![Effect::Broadcast(revoke.outbound()[0].clone())],
         ..EngineStep::default()
@@ -371,7 +377,10 @@ fn a_remembered_credential_does_not_shield_a_revoked_device() {
     assert_eq!(remembered, 2, "the laptop's and the phone's credentials");
 
     // Bob learns the revocation from the record alone; the phone's leaf stays.
-    let revoke = laptop.engine.revoke_device(phone_key, 40_000).unwrap();
+    let revoke = laptop
+        .engine
+        .revoke_device(phone_key.clone(), 40_000)
+        .unwrap();
     let record_only = EngineStep {
         effects: vec![Effect::Broadcast(revoke.outbound()[0].clone())],
         ..EngineStep::default()

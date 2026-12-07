@@ -172,20 +172,20 @@ fn history_is_scoped_per_space() {
 //    restart) a message A encrypted before the restart.
 #[test]
 fn group_state_restart_roundtrip_b_still_decrypts() {
-    use harmony_crypto::{Incoming, PendingMember, SpaceGroup, StateDelta};
-    use openmls_basic_credential::SignatureKeyPair;
-    use openmls_traits::types::SignatureScheme;
+    use harmony_crypto::{
+        signer_from_device, DeviceSigner, Incoming, PendingMember, SpaceGroup, StateDelta,
+    };
 
     let ch = space();
-    let a_signer = SignatureKeyPair::new(SignatureScheme::ED25519).expect("a signer");
-    let b_signer = SignatureKeyPair::new(SignatureScheme::ED25519).expect("b signer");
+    let a_signer = signer_from_device(&[101u8; 32]);
+    let b_signer = signer_from_device(&[102u8; 32]);
     // Identity v2: each member is one device of an account; the credential is
     // the account log plus a root-signed cert for the signer's key.
-    let device = |seed: u8, signer: &SignatureKeyPair| {
-        use harmony_account::ed25519_dalek::SigningKey;
-        let root = SigningKey::from_bytes(&[seed; 32]);
+    let device = |seed: u8, signer: &DeviceSigner| {
+        use harmony_account::harmony_sig::SigningKey;
+        let root = SigningKey::from_seed(&[seed; 32]);
         let log = harmony_account::AccountLog::create(&root, [0u8; 32]).expect("log");
-        let key: [u8; 32] = signer.public().try_into().expect("32-byte key");
+        let key = signer.public().clone();
         let cert = harmony_account::DeviceCert::issue(&log, &root, key, 0, "test").expect("cert");
         harmony_crypto::DeviceCredential { log, cert }
     };
@@ -272,7 +272,9 @@ fn group_state_restart_roundtrip_b_still_decrypts() {
 fn profile(identity: u8, version: u64, name: &str) -> ProfileRecord {
     ProfileRecord {
         identity: IdentityId([identity; 32]),
-        device_key: [identity; 32],
+        device_key: harmony_core_types::SignatureKey::from_array(
+            &[identity; harmony_core_types::SIGNATURE_KEY_LEN],
+        ),
         version,
         display_name: name.to_string(),
         color: "#abcdef".to_string(),
@@ -286,7 +288,7 @@ fn profile(identity: u8, version: u64, name: &str) -> ProfileRecord {
             size: version as u32,
             mime: AvatarMime::Webp,
         }),
-        signature: [identity; 64],
+        signature: vec![identity; harmony_core_types::SIGNATURE_LEN],
     }
 }
 
@@ -454,6 +456,84 @@ fn space_topic_key_roundtrip_overwrite_delete_and_absent() {
         reopened.load_topic_key(&other).expect("load other"),
         Some([4u8; 32]),
         "deleting one channel's key spares the others"
+    );
+}
+
+/// The membership slots (DEFERRED.md #35 / #8): per `(slot, space)` blobs that
+/// overwrite, list per slot in space order without leaking across slots, delete
+/// idempotently, and survive a reopen.
+fn exercise_membership<S: MembershipStore>(store: &mut S) {
+    let a = SpaceId("alpha".to_string());
+    let b = SpaceId("beta".to_string());
+    assert_eq!(
+        store
+            .load_membership(MembershipSlot::Departures, &a)
+            .expect("load absent"),
+        None
+    );
+    store
+        .save_membership(MembershipSlot::Departures, &b, b"b1")
+        .expect("save");
+    store
+        .save_membership(MembershipSlot::Departures, &a, b"a1")
+        .expect("save");
+    store
+        .save_membership(MembershipSlot::Departures, &a, b"a2")
+        .expect("overwrite");
+    store
+        .save_membership(MembershipSlot::PendingJoin, &a, b"join")
+        .expect("save other slot");
+    store
+        .save_membership(MembershipSlot::WelcomeMailbox, &b, b"mail")
+        .expect("save third slot");
+    assert_eq!(
+        store
+            .list_membership(MembershipSlot::Departures)
+            .expect("list"),
+        vec![(a.clone(), b"a2".to_vec()), (b.clone(), b"b1".to_vec())]
+    );
+    assert_eq!(
+        store
+            .list_membership(MembershipSlot::PendingJoin)
+            .expect("list"),
+        vec![(a.clone(), b"join".to_vec())]
+    );
+    store
+        .delete_membership(MembershipSlot::Departures, &a)
+        .expect("delete");
+    store
+        .delete_membership(MembershipSlot::Departures, &a)
+        .expect("delete again is a no-op");
+    assert_eq!(
+        store
+            .load_membership(MembershipSlot::Departures, &a)
+            .expect("load deleted"),
+        None
+    );
+    assert_eq!(
+        store
+            .load_membership(MembershipSlot::PendingJoin, &a)
+            .expect("other slot kept"),
+        Some(b"join".to_vec())
+    );
+}
+
+#[test]
+fn membership_slots_roundtrip_list_and_delete() {
+    exercise_membership(&mut MemoryStore::new());
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("store.redb");
+    {
+        let mut store = RedbStore::open(&path).expect("open");
+        exercise_membership(&mut store);
+    }
+    let reopened = RedbStore::open(&path).expect("reopen");
+    assert_eq!(
+        reopened
+            .list_membership(MembershipSlot::WelcomeMailbox)
+            .expect("list after reopen"),
+        vec![(SpaceId("beta".to_string()), b"mail".to_vec())],
+        "membership rows survive a restart"
     );
 }
 

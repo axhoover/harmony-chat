@@ -4,7 +4,7 @@
 use harmony_account::AccountError;
 use harmony_core_types::{
     AvatarRef, ContentError, DeviceId, FileRef, IdentityId, Message, MessageId, PresenceState,
-    SpaceId, StatusError,
+    SignatureKey, SpaceId, StatusError,
 };
 use harmony_crypto::CryptoError;
 use harmony_identity::IdentityError;
@@ -206,6 +206,10 @@ pub enum KeyExchange {
         space: SpaceId,
         bytes: Vec<u8>,
         route: Option<PeerHint>,
+        /// The device key of the member this Welcome seats (read from the add's
+        /// KeyPackage), so the host can keep the Welcome in a mailbox and resend
+        /// it when that device asks again (DEFERRED.md #8).
+        invitee: Option<harmony_core_types::SignatureKey>,
     },
 }
 
@@ -358,9 +362,14 @@ pub enum EngineEvent {
     /// We founded or joined `space` (it is now active).
     SpaceJoined(SpaceId),
     /// We LEFT `space`: all local state for it (membership, history, relay
-    /// buffers/marks, learned peers) has been purged. A LOCAL action — other
-    /// members are not notified (see `Engine::leave_space`). The UI drops it.
+    /// buffers/marks, learned peers) has been purged. The UI drops it. Other
+    /// members learn of it only from the `Leave` the host sent first with
+    /// `Engine::announce_leave` (DEFERRED.md #35).
     SpaceLeft(SpaceId),
+    /// Another device of OUR account left `space` (its `Leave` arrived here).
+    /// Leaving is per account, so the host should leave `space` on this device
+    /// too, WITHOUT sending another `Leave`.
+    AccountLeftSpace(SpaceId),
     /// A foreign membership/self-update commit was applied; membership changed.
     MembershipChanged { space: SpaceId },
     /// A locally-issued commit was finalized (won its epoch / settled uncontested)
@@ -408,7 +417,7 @@ pub enum EngineEvent {
     AccountChanged {
         identity: IdentityId,
         rotated: bool,
-        revoked: Vec<[u8; 32]>,
+        revoked: Vec<SignatureKey>,
     },
     /// Two incompatible histories of `identity`'s account were seen: someone holds
     /// its recovery phrase. The lowest-hash branch was kept; surface a loud warning.
@@ -565,7 +574,7 @@ pub enum CommitIntent {
     /// Rotate our own leaf key.
     SelfUpdate,
     /// Remove these revoked device leaves (identity v2).
-    RemoveDevices { device_keys: Vec<[u8; 32]> },
+    RemoveDevices { device_keys: Vec<SignatureKey> },
 }
 
 /// Typed engine errors, wrapping the source errors of every layer it drives.
