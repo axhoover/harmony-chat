@@ -9,9 +9,13 @@
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use harmony_transport::PeerAddr;
+#[cfg(test)]
 use thiserror::Error;
 
 /// Why a connection string could not be decoded.
+// Joining takes an invite link since invites v2 (#117); decoding a bare
+// connection string is kept for the round-trip tests only.
+#[cfg(test)]
 #[derive(Debug, Error)]
 pub enum ConnStrError {
     #[error("not valid base64: {0}")]
@@ -28,6 +32,7 @@ pub fn encode(addr: &PeerAddr) -> Result<String, postcard::Error> {
 
 /// Decode a connection string back into a [`PeerAddr`]. Surrounding whitespace
 /// (from a sloppy paste) is trimmed first.
+#[cfg(test)]
 pub fn decode(s: &str) -> Result<PeerAddr, ConnStrError> {
     let bytes = URL_SAFE_NO_PAD.decode(s.trim())?;
     Ok(postcard::from_bytes(&bytes)?)
