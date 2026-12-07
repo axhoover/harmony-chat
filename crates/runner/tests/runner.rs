@@ -3363,6 +3363,16 @@ async fn three_party_voice_mixes_both_speakers() {
         .expect("c join ok");
     wait_for(&mut c_events, "C joined (mixer)", |e| is_joined(e, &ch)).await;
 
+    // Voice processing off: noise suppression treats a steady test tone as noise and
+    // fades it over a long (slow-runner) call, which would starve the energy check.
+    // This test is about the mixer, not the DSP.
+    for peer in [&a, &b, &c] {
+        timeout(T, peer.handle.set_voice_processing(VoiceProcessing::OFF))
+            .await
+            .expect("set timeout")
+            .expect("set ok");
+    }
+
     // All three enter the call: A and B fan their tones out to the roster (incl. C).
     for peer in [&a, &b, &c] {
         timeout(T, peer.handle.start_call(ch.clone()))
