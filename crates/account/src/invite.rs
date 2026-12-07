@@ -1,9 +1,11 @@
 //! Invite keys: the signatures behind an invite link.
 //!
-//! An invite is an Ed25519 key pair. Its 32-byte SEED is the secret an invite link
-//! carries; its public key is listed in the space's context
-//! ([`harmony_core_types::SpaceContext::invites`]). A link holder proves it holds
-//! the seed with a domain-separated signature:
+//! An invite is a `harmony-sig` hybrid Ed25519 + ML-DSA-44 key pair derived from a
+//! 32-byte SEED, which is the secret an invite link carries. The space's context
+//! lists only the invite's [`InviteKey`], a 32-byte BLAKE3 hash of its public key
+//! (a hybrid public key is 1.3 KB, and the context holds up to 64 invites). A link
+//! holder proves it holds the seed with a domain-separated hybrid signature that
+//! carries the full public key:
 //!
 //! - **join**: over the space id and the BLAKE3 hash of the exact KeyPackage it
 //!   asks to be added with, so the proof admits that one device only and a member
@@ -12,20 +14,25 @@
 //!   the QUIC connection authenticates), so only link holders can read a space's
 //!   card before joining, and a proof cannot be replayed from another endpoint.
 //!
-//! Members hold only public keys, so a copied database cannot mint a join.
+//! Members hold only key hashes, so a copied database cannot mint a join.
 //! Pure: no I/O, no clock, no randomness (the caller mints the seed).
 
-use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
-use harmony_core_types::{InviteKey, SpaceId};
+use harmony_core_types::{InviteKey, SignatureKey, SpaceId};
+use harmony_sig::SigningKey;
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroizing;
 
 const JOIN_DOMAIN: &[u8] = b"harmony-invite-join:v1\0";
 const CARD_DOMAIN: &[u8] = b"harmony-invite-card:v1\0";
+const KEY_ID_CONTEXT: &str = "harmony-chat 2026-12-07 invite key id v1";
 
-/// An invite's secret seed, as carried in a link. Zeroized on drop.
+/// The [`InviteKey`] (key id) of a hybrid public key.
+pub fn invite_key_of(public: &SignatureKey) -> InviteKey {
+    InviteKey(blake3::derive_key(KEY_ID_CONTEXT, public.as_bytes()))
+}
+
+/// An invite's secret, as carried in a link. The seed is zeroized on drop.
 #[derive(Clone)]
-pub struct InviteSecret(Zeroizing<[u8; 32]>);
+pub struct InviteSecret(SigningKey);
 
 impl std::fmt::Debug for InviteSecret {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -34,49 +41,52 @@ impl std::fmt::Debug for InviteSecret {
 }
 
 impl InviteSecret {
-    /// Wrap a seed (from a link, or fresh from the OS RNG).
+    /// Derive the invite key pair from a seed (from a link, or fresh from the OS RNG).
     pub fn from_seed(seed: [u8; 32]) -> Self {
-        Self(Zeroizing::new(seed))
+        let mut seed = seed;
+        let key = SigningKey::from_seed(&seed);
+        zeroize::Zeroize::zeroize(&mut seed);
+        Self(key)
     }
 
     /// The seed bytes, for encoding into a link.
     pub fn seed(&self) -> &[u8; 32] {
-        &self.0
+        self.0.seed()
     }
 
-    fn signing_key(&self) -> SigningKey {
-        SigningKey::from_bytes(&self.0)
-    }
-
-    /// The public key the space lists for this invite.
+    /// The key id the space lists for this invite.
     pub fn public(&self) -> InviteKey {
-        InviteKey(self.signing_key().verifying_key().to_bytes())
+        invite_key_of(self.0.public())
     }
 
     /// Prove we hold this invite, for adding the device behind `key_package`.
     pub fn prove_join(&self, space: &SpaceId, key_package: &[u8]) -> InviteProof {
-        let sig = self.signing_key().sign(&join_message(space, key_package));
-        InviteProof {
-            key: self.public(),
-            signature: sig.to_bytes().to_vec(),
-        }
+        self.prove(&join_message(space, key_package))
     }
 
     /// Prove we hold this invite, to read `space`'s card from endpoint `requester`.
     pub fn prove_card(&self, space: &SpaceId, requester: &[u8; 32]) -> InviteProof {
-        let sig = self.signing_key().sign(&card_message(space, requester));
+        self.prove(&card_message(space, requester))
+    }
+
+    fn prove(&self, message: &[u8]) -> InviteProof {
         InviteProof {
             key: self.public(),
-            signature: sig.to_bytes().to_vec(),
+            public: self.0.public().clone(),
+            // Signing from a valid seed does not fail; an empty signature simply
+            // never verifies.
+            signature: self.0.sign(message).unwrap_or_default(),
         }
     }
 }
 
-/// A signature by an invite key: which invite, and the proof.
+/// A signature by an invite key: which invite, its public key, and the proof.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InviteProof {
     pub key: InviteKey,
-    /// An Ed25519 signature (64 bytes).
+    /// The hybrid public key whose id is `key`.
+    pub public: SignatureKey,
+    /// A hybrid Ed25519 + ML-DSA-44 signature.
     pub signature: Vec<u8>,
 }
 
@@ -93,14 +103,8 @@ impl InviteProof {
     }
 
     fn verify(&self, message: &[u8]) -> bool {
-        let Ok(key) = VerifyingKey::from_bytes(&self.key.0) else {
-            return false;
-        };
-        let Ok(bytes) = <[u8; 64]>::try_from(self.signature.as_slice()) else {
-            return false;
-        };
-        key.verify_strict(message, &Signature::from_bytes(&bytes))
-            .is_ok()
+        invite_key_of(&self.public) == self.key
+            && harmony_sig::verify(&self.public, message, &self.signature).is_ok()
     }
 }
 
@@ -162,18 +166,17 @@ mod tests {
     }
 
     #[test]
-    fn the_public_key_is_stable_for_a_seed() {
-        // Known answer: the RFC 8032 test vector 1 secret key gives its public key.
-        let seed: [u8; 32] = [
-            0x9d, 0x61, 0xb1, 0x9d, 0xef, 0xfd, 0x5a, 0x60, 0xba, 0x84, 0x4a, 0xf4, 0x92, 0xec,
-            0x2c, 0xc4, 0x44, 0x49, 0xc5, 0x69, 0x7b, 0x32, 0x69, 0x19, 0x70, 0x3b, 0xac, 0x03,
-            0x1c, 0xae, 0x7f, 0x60,
-        ];
-        let public: [u8; 32] = [
-            0xd7, 0x5a, 0x98, 0x01, 0x82, 0xb1, 0x0a, 0xb7, 0xd5, 0x4b, 0xfe, 0xd3, 0xc9, 0x64,
-            0x07, 0x3a, 0x0e, 0xe1, 0x72, 0xf3, 0xda, 0xa6, 0x23, 0x25, 0xaf, 0x02, 0x1a, 0x68,
-            0xf7, 0x07, 0x51, 0x1a,
-        ];
-        assert_eq!(InviteSecret::from_seed(seed).public(), InviteKey(public));
+    fn the_key_id_is_stable_for_a_seed_and_binds_the_public_key() {
+        let a = InviteSecret::from_seed([5; 32]);
+        assert_eq!(a.public(), InviteSecret::from_seed([5; 32]).public());
+        assert_ne!(a.public(), InviteSecret::from_seed([6; 32]).public());
+        assert_eq!(a.seed(), &[5; 32]);
+        // A proof whose carried public key is not the listed key's fails, even
+        // with a valid signature under that other key.
+        let mut proof = a.prove_join(&space(), b"kp");
+        let other = InviteSecret::from_seed([6; 32]).prove_join(&space(), b"kp");
+        proof.public = other.public;
+        proof.signature = other.signature;
+        assert!(!proof.verify_join(&space(), b"kp"));
     }
 }

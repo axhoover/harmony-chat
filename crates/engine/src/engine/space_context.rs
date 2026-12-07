@@ -97,7 +97,7 @@ pub struct AdmissionCheck {
     /// credential).
     pub account: IdentityId,
     /// The device key.
-    pub device: [u8; 32],
+    pub device: harmony_core_types::SignatureKey,
     pub admission: Admission,
 }
 
@@ -199,7 +199,7 @@ impl<S: EngineStore> Engine<S> {
         };
         let check = |admission| AdmissionCheck {
             account: device.identity.clone(),
-            device: device.device_key,
+            device: device.device_key.clone(),
             admission,
         };
         if active.group.is_member(&device.identity) && !self.is_departing(space, &device.device_key)

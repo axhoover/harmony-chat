@@ -613,7 +613,7 @@ impl SpaceGroup {
     /// with it. `None` is exactly [`Self::add_member`].
     pub fn add_member_with_context(
         &mut self,
-        signer: &SignatureKeyPair,
+        signer: &DeviceSigner,
         key_package_bytes: &[u8],
         context: Option<&[u8]>,
     ) -> Result<(Vec<u8>, Vec<u8>), CryptoError> {
@@ -692,7 +692,7 @@ impl SpaceGroup {
     /// with [`Self::discard_pending_commit`]. Returns the Commit bytes.
     pub fn update_space_context(
         &mut self,
-        signer: &SignatureKeyPair,
+        signer: &DeviceSigner,
         context: &[u8],
     ) -> Result<Vec<u8>, CryptoError> {
         let extensions = self.extensions_with_context(context)?;
