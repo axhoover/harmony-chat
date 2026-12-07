@@ -56,15 +56,54 @@ impl<S: EngineStore> Engine<S> {
         }
     }
 
-    /// `space`'s role table, if it has one.
+    /// `space`'s role table: decoded from the roles slot of its agreed context. An
+    /// EMPTY slot is the empty table; a slot this build cannot read is
+    /// [`RoleTable::sealed`] (never guess permissions). `None` if we are not a
+    /// member or the space has no readable context.
     fn role_table_of(&self, space: &SpaceId) -> Option<RoleTable> {
-        self.role_tables.get(space).cloned()
+        if let Some(table) = self.role_overrides.get(space) {
+            return Some(table.clone());
+        }
+        let context = self.space_context(space)?;
+        Some(decode_roles(&context.roles).unwrap_or_else(|_| RoleTable::sealed()))
     }
 
-    /// Test-only, INTERIM: set `space`'s role table directly. Replaced by a commit
-    /// to the space context once that lands.
+    /// Test-only: make this engine believe `table` instead of `space`'s agreed role
+    /// table, to play a MODIFIED client whose own checks are gone. `#[doc(hidden)]`;
+    /// production never calls it.
     #[doc(hidden)]
-    pub fn set_role_table_for_test(&mut self, space: &SpaceId, table: RoleTable) {
-        self.role_tables.insert(space.clone(), table);
+    pub fn override_role_table_for_test(&mut self, space: &SpaceId, table: RoleTable) {
+        self.role_overrides.insert(space.clone(), table);
+    }
+}
+
+/// The version byte in front of an encoded [`RoleTable`].
+pub const ROLES_VERSION: u8 = 1;
+
+/// Encode a role table for the roles slot of a space context:
+/// `[ROLES_VERSION] ‖ postcard(RoleTable)`.
+pub fn encode_roles(table: &RoleTable) -> Result<Vec<u8>, EngineError> {
+    let mut out = vec![ROLES_VERSION];
+    out.extend(
+        postcard::to_allocvec(table).map_err(|e| EngineError::Serialization(e.to_string()))?,
+    );
+    Ok(out)
+}
+
+/// Decode a roles slot. An EMPTY slot is the empty table (a context without roles).
+/// Anything else must be exactly what [`encode_roles`] writes for the table it
+/// decodes to (canonical), so two different byte strings never mean one table.
+pub fn decode_roles(bytes: &[u8]) -> Result<RoleTable, EngineError> {
+    let bad = |why: &str| EngineError::Serialization(format!("role table: {why}"));
+    match bytes.split_first() {
+        None => Ok(RoleTable::default()),
+        Some((&ROLES_VERSION, body)) => {
+            let table: RoleTable = postcard::from_bytes(body).map_err(|e| bad(&e.to_string()))?;
+            if encode_roles(&table)? != bytes {
+                return Err(bad("not in canonical form"));
+            }
+            Ok(table)
+        }
+        Some((version, _)) => Err(bad(&format!("version {version} is not {ROLES_VERSION}"))),
     }
 }

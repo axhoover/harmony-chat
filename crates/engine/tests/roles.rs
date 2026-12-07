@@ -7,8 +7,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use harmony_core_types::{
-    ChannelChange, Content, IdentityId, MessageId, Permissions, Post, RoleId, RoleTable, RolesEdit,
-    SpaceId,
+    ChannelChange, Content, ContextEdit, IdentityId, MessageId, Permissions, Post, RoleId,
+    RoleTable, RolesEdit, SpaceId, SpaceMeta,
 };
 use harmony_engine::{
     Engine, EngineConfig, EngineError, EngineEvent, EngineStep, KeyExchange, RelayInstance,
@@ -36,7 +36,7 @@ fn config() -> EngineConfig {
 }
 
 fn space() -> SpaceId {
-    SpaceId("general".to_string())
+    SpaceId([7u8; 32])
 }
 
 struct Dev {
@@ -103,6 +103,20 @@ fn add_device(committer: &mut Dev, others: &mut [&mut Dev], joiner: &mut Dev, no
         .unwrap();
 }
 
+/// `committer` stages a context edit, `others` apply it, and it finalizes.
+fn edit(committer: &mut Dev, others: &mut [&mut Dev], edit: ContextEdit, now: u64) {
+    let staged = committer
+        .engine
+        .edit_space_context(&space(), &edit, now)
+        .unwrap();
+    let from = committer.id.clone();
+    for other in others.iter_mut() {
+        deliver(&staged, other, &from, now);
+        other.engine.tick(now + 10).unwrap();
+    }
+    committer.engine.tick(now + 5_000).unwrap();
+}
+
 /// Alice owns the space; Bob is a moderator (manage messages); Carol has no role
 /// and `everyone` may only send messages. All three hold the same table.
 fn alice_bob_carol() -> (Dev, Dev, Dev) {
@@ -110,11 +124,11 @@ fn alice_bob_carol() -> (Dev, Dev, Dev) {
     let mut alice = new_account("alice");
     let mut bob = new_account("bob");
     let mut carol = new_account("carol");
-    alice.engine.create_space(&ch).unwrap();
+    alice.engine.create_space(&ch, "general").unwrap();
     add_device(&mut alice, &mut [], &mut bob, 1_000);
     add_device(&mut alice, &mut [&mut bob], &mut carol, 10_000);
-    let mut table = RoleTable::founded_by(alice.id.clone());
-    for edit in [
+    let mut now = 20_000;
+    for roles_edit in [
         RolesEdit::SetEveryone {
             permissions: Permissions::SEND_MESSAGES,
         },
@@ -128,11 +142,18 @@ fn alice_bob_carol() -> (Dev, Dev, Dev) {
             role: RoleId(0),
         },
     ] {
-        table = table.apply(&edit).unwrap();
+        edit(
+            &mut alice,
+            &mut [&mut bob, &mut carol],
+            ContextEdit::Roles(roles_edit),
+            now,
+        );
+        now += 10_000;
     }
-    for dev in [&mut alice, &mut bob, &mut carol] {
-        dev.engine.set_role_table_for_test(&ch, table.clone());
-    }
+    let table = alice.engine.role_table(&ch);
+    assert!(table.is_owner(&alice.id), "the founder owns the space");
+    assert_eq!(bob.engine.role_table(&ch), table);
+    assert_eq!(carol.engine.role_table(&ch), table);
     (alice, bob, carol)
 }
 
@@ -167,20 +188,20 @@ fn send_op_refuses_what_our_roles_do_not_allow() {
         name: "design".into(),
     });
     // Carol may post, but not manage channels; the refusal changes nothing.
-    assert!(carol.engine.send_op(&ch, post("hi"), None, 20_000).is_ok());
+    assert!(carol.engine.send_op(&ch, post("hi"), None, 100_000).is_ok());
     let before = ids(&carol);
     assert!(matches!(
-        carol.engine.send_op(&ch, create.clone(), None, 20_001),
+        carol.engine.send_op(&ch, create.clone(), None, 100_001),
         Err(EngineError::NotPermitted { needed }) if needed == Permissions::MANAGE_CHANNELS
     ));
     assert_eq!(ids(&carol), before);
     // Bob moderates messages but does not manage channels either.
     assert!(matches!(
-        bob.engine.send_op(&ch, create.clone(), None, 20_002),
+        bob.engine.send_op(&ch, create.clone(), None, 100_002),
         Err(EngineError::NotPermitted { .. })
     ));
     // The owner may.
-    assert!(alice.engine.send_op(&ch, create, None, 20_003).is_ok());
+    assert!(alice.engine.send_op(&ch, create, None, 100_003).is_ok());
     assert_eq!(alice.engine.permissions(&ch, &alice.id), Permissions::ALL);
     assert_eq!(
         alice.engine.permissions(&ch, &carol.id),
@@ -195,7 +216,7 @@ fn a_received_op_its_author_may_not_send_is_never_stored() {
     // A modified client: Carol's engine believes she may do anything.
     carol
         .engine
-        .set_role_table_for_test(&ch, RoleTable::default());
+        .override_role_table_for_test(&ch, RoleTable::default());
     let create = carol
         .engine
         .send_op(
@@ -204,12 +225,12 @@ fn a_received_op_its_author_may_not_send_is_never_stored() {
                 name: "mine".into(),
             }),
             None,
-            20_000,
+            100_000,
         )
         .unwrap();
     for peer in [&mut alice, &mut bob] {
         let before = ids(peer);
-        let got = deliver(&create, peer, &carol.id, 20_010);
+        let got = deliver(&create, peer, &carol.id, 100_010);
         assert!(
             !got.events
                 .iter()
@@ -225,9 +246,9 @@ fn a_received_op_its_author_may_not_send_is_never_stored() {
     // Her ordinary post still lands.
     let hello = carol
         .engine
-        .send_op(&ch, post("hello"), None, 20_020)
+        .send_op(&ch, post("hello"), None, 100_020)
         .unwrap();
-    let got = deliver(&hello, &mut alice, &carol.id, 20_030);
+    let got = deliver(&hello, &mut alice, &carol.id, 100_030);
     assert!(got
         .events
         .iter()
@@ -240,16 +261,19 @@ fn a_moderator_removes_someone_elses_message_for_everyone() {
     let (mut alice, mut bob, mut carol) = alice_bob_carol();
     let spam = carol
         .engine
-        .send_op(&ch, post("spam"), None, 20_000)
+        .send_op(&ch, post("spam"), None, 100_000)
         .unwrap();
     let target = sent_id(&spam);
-    deliver(&spam, &mut alice, &carol.id, 20_010);
-    deliver(&spam, &mut bob, &carol.id, 20_010);
+    deliver(&spam, &mut alice, &carol.id, 100_010);
+    deliver(&spam, &mut bob, &carol.id, 100_010);
 
     // Carol cannot remove Bob's messages, and Bob cannot "moderate" his own.
-    let bobs = bob.engine.send_op(&ch, post("mine"), None, 20_020).unwrap();
+    let bobs = bob
+        .engine
+        .send_op(&ch, post("mine"), None, 100_020)
+        .unwrap();
     let bobs_id = sent_id(&bobs);
-    deliver(&bobs, &mut carol, &bob.id, 20_030);
+    deliver(&bobs, &mut carol, &bob.id, 100_030);
     assert!(matches!(
         carol.engine.send_op(
             &ch,
@@ -257,13 +281,13 @@ fn a_moderator_removes_someone_elses_message_for_everyone() {
                 target: bobs_id.clone()
             },
             None,
-            20_040
+            100_040
         ),
         Err(EngineError::NotPermitted { .. })
     ));
     assert!(matches!(
         bob.engine
-            .send_op(&ch, Content::Moderate { target: bobs_id }, None, 20_041),
+            .send_op(&ch, Content::Moderate { target: bobs_id }, None, 100_041),
         Err(EngineError::NotRevisable { .. })
     ));
 
@@ -276,7 +300,7 @@ fn a_moderator_removes_someone_elses_message_for_everyone() {
                 target: target.clone(),
             },
             None,
-            20_050,
+            100_050,
         )
         .unwrap();
     assert!(removal
@@ -286,7 +310,7 @@ fn a_moderator_removes_someone_elses_message_for_everyone() {
     assert!(!ids(&bob).contains(&target));
     // ...and from Alice's and Carol's when it arrives.
     for peer in [&mut alice, &mut carol] {
-        let got = deliver(&removal, peer, &bob.id, 20_060);
+        let got = deliver(&removal, peer, &bob.id, 100_060);
         assert!(got.events.iter().any(
             |e| matches!(e, EngineEvent::MessageDeleted { message, .. } if *message == target)
         ));
@@ -300,10 +324,10 @@ fn a_removal_that_arrives_first_keeps_the_message_out() {
     let (mut alice, mut bob, mut carol) = alice_bob_carol();
     let spam = carol
         .engine
-        .send_op(&ch, post("spam"), None, 20_000)
+        .send_op(&ch, post("spam"), None, 100_000)
         .unwrap();
     let target = sent_id(&spam);
-    deliver(&spam, &mut bob, &carol.id, 20_010);
+    deliver(&spam, &mut bob, &carol.id, 100_010);
     let removal = bob
         .engine
         .send_op(
@@ -312,12 +336,12 @@ fn a_removal_that_arrives_first_keeps_the_message_out() {
                 target: target.clone(),
             },
             None,
-            20_020,
+            100_020,
         )
         .unwrap();
     // Alice sees the removal BEFORE the post.
-    deliver(&removal, &mut alice, &bob.id, 20_030);
-    let got = deliver(&spam, &mut alice, &carol.id, 20_040);
+    deliver(&removal, &mut alice, &bob.id, 100_030);
+    let got = deliver(&spam, &mut alice, &carol.id, 100_040);
     assert!(!got
         .events
         .iter()
@@ -331,15 +355,15 @@ fn a_removal_by_someone_without_the_permission_is_dropped() {
     let (mut alice, mut bob, mut carol) = alice_bob_carol();
     let note = bob
         .engine
-        .send_op(&ch, post("keep me"), None, 20_000)
+        .send_op(&ch, post("keep me"), None, 100_000)
         .unwrap();
     let target = sent_id(&note);
-    deliver(&note, &mut alice, &bob.id, 20_010);
-    deliver(&note, &mut carol, &bob.id, 20_010);
+    deliver(&note, &mut alice, &bob.id, 100_010);
+    deliver(&note, &mut carol, &bob.id, 100_010);
     // A modified client again.
     carol
         .engine
-        .set_role_table_for_test(&ch, RoleTable::default());
+        .override_role_table_for_test(&ch, RoleTable::default());
     let forged = carol
         .engine
         .send_op(
@@ -348,11 +372,254 @@ fn a_removal_by_someone_without_the_permission_is_dropped() {
                 target: target.clone(),
             },
             None,
-            20_020,
+            100_020,
         )
         .unwrap();
-    deliver(&forged, &mut alice, &carol.id, 20_030);
-    deliver(&forged, &mut bob, &carol.id, 20_030);
+    deliver(&forged, &mut alice, &carol.id, 100_030);
+    deliver(&forged, &mut bob, &carol.id, 100_030);
     assert!(ids(&alice).contains(&target));
     assert!(ids(&bob).contains(&target));
+}
+
+#[test]
+fn a_joiner_gets_the_role_table_with_its_welcome() {
+    let ch = space();
+    let (mut alice, mut bob, mut carol) = alice_bob_carol();
+    let mut dave = new_account("dave");
+    add_device(&mut alice, &mut [&mut bob, &mut carol], &mut dave, 100_000);
+    assert_eq!(dave.engine.role_table(&ch), alice.engine.role_table(&ch));
+    assert_eq!(
+        dave.engine.permissions(&ch, &dave.id),
+        Permissions::SEND_MESSAGES
+    );
+}
+
+#[test]
+fn context_changes_need_the_matching_permission() {
+    let ch = space();
+    let (mut alice, mut bob, mut carol) = alice_bob_carol();
+    let grant_self = ContextEdit::Roles(RolesEdit::Grant {
+        account: carol.id.clone(),
+        role: RoleId(0),
+    });
+    let rename = ContextEdit::SetMeta(SpaceMeta {
+        name: "carols".into(),
+        ..SpaceMeta::default()
+    });
+    // Our own engine refuses to stage either.
+    for change in [&grant_self, &rename] {
+        assert!(matches!(
+            carol.engine.edit_space_context(&ch, change, 100_000),
+            Err(EngineError::InvalidSpaceContext(_))
+        ));
+    }
+    // The owner may do both, and the change reaches everyone.
+    edit(
+        &mut alice,
+        &mut [&mut bob, &mut carol],
+        ContextEdit::Roles(RolesEdit::CreateRole {
+            name: "admin".into(),
+            color: Some([200, 0, 0]),
+            permissions: Permissions::MANAGE_ROLES | Permissions::MANAGE_SPACE,
+        }),
+        200_000,
+    );
+    assert_eq!(carol.engine.role_table(&ch).roles.len(), 2);
+    edit(&mut alice, &mut [&mut bob, &mut carol], rename, 220_000);
+    assert_eq!(bob.engine.space_context(&ch).unwrap().meta.name, "carols");
+}
+
+// === The context guard's rule, as the pure function every member runs ===
+
+mod guard {
+    use harmony_core_types::{
+        IdentityId, InviteEntry, InviteKey, Permissions, RoleId, RoleTable, RolesEdit,
+        RolesRefusal, SpaceContext,
+    };
+    use harmony_engine::{authorize_context_change, encode_roles, ContextRefusal};
+
+    fn who(n: u8) -> IdentityId {
+        IdentityId([n; 32])
+    }
+
+    const OWNER: u8 = 1;
+    const HELPER: u8 = 2;
+    const NOBODY: u8 = 3;
+
+    /// Owner 1; helper 2 holds a role with every invite/admission/space permission
+    /// but not manage-roles; `everyone` may create invites.
+    fn base() -> SpaceContext {
+        let mut table = RoleTable::founded_by(who(OWNER));
+        for edit in [
+            RolesEdit::SetEveryone {
+                permissions: Permissions::SEND_MESSAGES | Permissions::CREATE_INVITES,
+            },
+            RolesEdit::CreateRole {
+                name: "helper".into(),
+                color: None,
+                permissions: Permissions::MANAGE_SPACE
+                    | Permissions::MANAGE_INVITES
+                    | Permissions::ADMIT_MEMBERS,
+            },
+            RolesEdit::Grant {
+                account: who(HELPER),
+                role: RoleId(0),
+            },
+        ] {
+            table = table.apply(&edit).unwrap();
+        }
+        let mut context = SpaceContext::new("space".into());
+        context.roles = encode_roles(&table).unwrap();
+        context
+    }
+
+    fn invite(key: u8, creator: u8) -> InviteEntry {
+        InviteEntry {
+            key: InviteKey([key; 32]),
+            creator: who(creator),
+            created_ms: 0,
+            expires_ms: None,
+            max_uses: Some(2),
+            uses: 0,
+            approval: false,
+            label: String::new(),
+        }
+    }
+
+    fn check(old: &SpaceContext, new: &SpaceContext, by: u8) -> Result<(), ContextRefusal> {
+        authorize_context_change(old, new, &who(by))
+    }
+
+    #[test]
+    fn metadata_needs_manage_space() {
+        let old = base();
+        let mut new = old.clone();
+        new.meta.description = "hello".into();
+        assert_eq!(check(&old, &new, NOBODY), Err(ContextRefusal::Meta));
+        assert_eq!(check(&old, &new, HELPER), Ok(()));
+        assert_eq!(check(&old, &new, OWNER), Ok(()));
+    }
+
+    #[test]
+    fn roles_follow_the_role_table_rules() {
+        let old = base();
+        let table = harmony_engine::decode_roles(&old.roles).unwrap();
+        let mut new = old.clone();
+        new.roles = encode_roles(
+            &table
+                .apply(&RolesEdit::Grant {
+                    account: who(NOBODY),
+                    role: RoleId(0),
+                })
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            check(&old, &new, HELPER),
+            Err(ContextRefusal::Roles(RolesRefusal::NotAllowed))
+        );
+        assert_eq!(check(&old, &new, OWNER), Ok(()));
+        // Garbage, a non-canonical encoding, and an emptied slot are all refused.
+        let mut garbage = old.clone();
+        garbage.roles = vec![1, 2, 3];
+        assert_eq!(
+            check(&old, &garbage, OWNER),
+            Err(ContextRefusal::RolesUnreadable)
+        );
+        let mut padded = new.clone();
+        padded.roles.push(0);
+        assert_eq!(
+            check(&old, &padded, OWNER),
+            Err(ContextRefusal::RolesUnreadable)
+        );
+        let mut emptied = old.clone();
+        emptied.roles.clear();
+        assert!(matches!(
+            check(&old, &emptied, OWNER),
+            Err(ContextRefusal::Roles(_))
+        ));
+    }
+
+    #[test]
+    fn a_new_invite_is_the_committers_own_and_unused() {
+        let old = base();
+        let mut new = old.clone();
+        new.invites.push(invite(9, NOBODY));
+        assert_eq!(check(&old, &new, NOBODY), Ok(()));
+        // Not in someone else's name, and not pre-used.
+        assert_eq!(check(&old, &new, HELPER), Err(ContextRefusal::Invites));
+        new.invites[0].uses = 1;
+        assert_eq!(check(&old, &new, NOBODY), Err(ContextRefusal::Invites));
+        // Without the permission, not at all.
+        let mut locked = old.clone();
+        let table = harmony_engine::decode_roles(&old.roles)
+            .unwrap()
+            .apply(&RolesEdit::SetEveryone {
+                permissions: Permissions::SEND_MESSAGES,
+            })
+            .unwrap();
+        locked.roles = encode_roles(&table).unwrap();
+        let mut new = locked.clone();
+        new.invites.push(invite(9, NOBODY));
+        assert_eq!(check(&locked, &new, NOBODY), Err(ContextRefusal::Invites));
+    }
+
+    #[test]
+    fn an_invite_changes_only_by_one_use_and_is_revoked_by_its_creator_or_a_manager() {
+        let mut old = base();
+        old.invites.push(invite(8, OWNER));
+        old.invites.push(invite(9, OWNER));
+        // One use, by anyone (it rides the add commit).
+        let mut used = old.clone();
+        used.invites[0].uses = 1;
+        assert_eq!(check(&old, &used, NOBODY), Ok(()));
+        // Not two uses, not two invites at once, not any other field.
+        let mut twice = old.clone();
+        twice.invites[0].uses = 2;
+        assert_eq!(check(&old, &twice, NOBODY), Err(ContextRefusal::Invites));
+        let mut both = used.clone();
+        both.invites[1].uses = 1;
+        assert_eq!(check(&old, &both, HELPER), Err(ContextRefusal::Invites));
+        let mut relabelled = old.clone();
+        relabelled.invites[0].max_uses = None;
+        assert_eq!(
+            check(&old, &relabelled, HELPER),
+            Err(ContextRefusal::Invites)
+        );
+        // Revoking: the creator or a manager, not a bystander...
+        let mut revoked = old.clone();
+        revoked.invites.remove(0);
+        assert_eq!(check(&old, &revoked, NOBODY), Err(ContextRefusal::Invites));
+        assert_eq!(check(&old, &revoked, HELPER), Ok(()));
+        assert_eq!(check(&old, &revoked, OWNER), Ok(()));
+        // ...unless it is used up (anyone prunes it).
+        let mut spent = old.clone();
+        spent.invites[0].uses = 2;
+        let mut pruned = spent.clone();
+        pruned.invites.remove(0);
+        assert_eq!(check(&spent, &pruned, NOBODY), Ok(()));
+    }
+
+    #[test]
+    fn approving_needs_admit_members_and_consuming_an_approval_does_not() {
+        let old = base();
+        let mut approved = old.clone();
+        approved.approved.push(who(50));
+        assert_eq!(
+            check(&old, &approved, NOBODY),
+            Err(ContextRefusal::Approvals)
+        );
+        assert_eq!(check(&old, &approved, HELPER), Ok(()));
+        // The add commit of ANY member consumes it.
+        assert_eq!(check(&approved, &old, NOBODY), Ok(()));
+    }
+
+    #[test]
+    fn an_unreadable_old_table_seals_the_context() {
+        let mut old = base();
+        old.roles = vec![99];
+        let mut new = old.clone();
+        new.meta.description = "x".into();
+        assert_eq!(check(&old, &new, OWNER), Err(ContextRefusal::Meta));
+    }
 }

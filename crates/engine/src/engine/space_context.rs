@@ -49,27 +49,124 @@ pub fn decode_space_context(bytes: &[u8]) -> Result<SpaceContext, EngineError> {
 pub enum ContextRefusal {
     #[error("the new context is invalid: {0}")]
     Invalid(String),
-    #[error("the roles slot can only be changed by the roles rules")]
-    Roles,
+    #[error("the roles change is refused: {0}")]
+    Roles(#[from] harmony_core_types::RolesRefusal),
+    #[error("the role table is unreadable")]
+    RolesUnreadable,
+    #[error(
+        "changing the space's name, description, icon or tags needs the manage-space permission"
+    )]
+    Meta,
+    #[error("that change to the invites is not permitted")]
+    Invites,
+    #[error("approving a request to join needs the admit-members permission")]
+    Approvals,
 }
 
-/// Whether `committer` may change the space context from `old` to `new`.
+/// Whether `committer` may change the space context from `old` to `new`, judged by
+/// the role table in `old` (the roles of the epoch the commit was made in).
 ///
-/// Today any member may change the metadata, invites and approvals (there are no
-/// roles yet); nobody may change the reserved `roles` slot. This is the hook the
-/// roles work replaces with its permission checks. It must stay deterministic: every
-/// member runs it on the same agreed state and must reach the same answer.
+/// - `roles`: [`RoleTable::authorize_change`](harmony_core_types::RoleTable::authorize_change).
+/// - metadata: needs `MANAGE_SPACE`.
+/// - invites: a NEW invite needs `CREATE_INVITES`, must name the committer as its
+///   creator and start at zero uses. REMOVING one needs `MANAGE_INVITES`, unless the
+///   committer created it, it is used up, or it carries an expiry (expired invites
+///   are pruned by whoever changes the context next, and this check has no clock).
+///   The only change to a kept invite is ONE more use, open to every member: it
+///   rides the add commit of whoever admitted the joiner.
+/// - approvals: adding one needs `ADMIT_MEMBERS`; removing one is open to every
+///   member (the add commit that admits the account consumes it).
+///
+/// It must stay deterministic: every member runs it on the same agreed state and
+/// must reach the same answer. No clock, no local state.
 pub fn authorize_context_change(
     old: &SpaceContext,
     new: &SpaceContext,
-    _committer: &IdentityId,
+    committer: &IdentityId,
 ) -> Result<(), ContextRefusal> {
+    use harmony_core_types::Permissions;
     new.validate()
         .map_err(|e| ContextRefusal::Invalid(e.to_string()))?;
+    // An old table we cannot read is sealed: nobody may change anything.
+    let table = super::roles::decode_roles(&old.roles)
+        .unwrap_or_else(|_| harmony_core_types::RoleTable::sealed());
+    let mine = table.permissions_of(committer);
+
     if new.roles != old.roles {
-        return Err(ContextRefusal::Roles);
+        let next =
+            super::roles::decode_roles(&new.roles).map_err(|_| ContextRefusal::RolesUnreadable)?;
+        table.authorize_change(&next, committer)?;
+    }
+    if new.meta != old.meta && !mine.contains(Permissions::MANAGE_SPACE) {
+        return Err(ContextRefusal::Meta);
+    }
+
+    let mut used = 0u32;
+    for invite in &new.invites {
+        match old.invites.iter().find(|i| i.key == invite.key) {
+            None => {
+                let allowed = mine.contains(Permissions::CREATE_INVITES)
+                    && invite.creator == *committer
+                    && invite.uses == 0;
+                if !allowed {
+                    return Err(ContextRefusal::Invites);
+                }
+            }
+            Some(before) if before == invite => {}
+            Some(before) => {
+                let mut bumped = before.clone();
+                bumped.uses = bumped.uses.saturating_add(1);
+                used += 1;
+                if bumped != *invite || used > 1 {
+                    return Err(ContextRefusal::Invites);
+                }
+            }
+        }
+    }
+    for invite in &old.invites {
+        if new.invites.iter().any(|i| i.key == invite.key) {
+            continue;
+        }
+        let used_up = invite.max_uses.is_some_and(|max| invite.uses >= max);
+        let allowed = mine.contains(Permissions::MANAGE_INVITES)
+            || invite.creator == *committer
+            || used_up
+            || invite.expires_ms.is_some();
+        if !allowed {
+            return Err(ContextRefusal::Invites);
+        }
+    }
+
+    let approves_someone = new.approved.iter().any(|a| !old.approved.contains(a));
+    if approves_someone && !mine.contains(Permissions::ADMIT_MEMBERS) {
+        return Err(ContextRefusal::Approvals);
     }
     Ok(())
+}
+
+/// The context after `edit`. A roles edit is applied here (the engine owns the
+/// roles slot's encoding); everything else is [`SpaceContext::apply`].
+pub fn apply_context_edit(
+    current: &SpaceContext,
+    edit: &ContextEdit,
+    now_ms: u64,
+) -> Result<SpaceContext, EngineError> {
+    let invalid = |e: String| EngineError::InvalidSpaceContext(e);
+    match edit {
+        ContextEdit::Roles(roles_edit) => {
+            let table = super::roles::decode_roles(&current.roles)?;
+            let next_table = table
+                .apply(roles_edit)
+                .map_err(|e| invalid(e.to_string()))?;
+            let mut next = current.clone();
+            next.roles = super::roles::encode_roles(&next_table)?;
+            next.validate().map_err(|e| invalid(e.to_string()))?;
+            Ok(next)
+        }
+        _ => current
+            .apply(edit, now_ms)
+            .map_err(|e| invalid(e.to_string())),
+    }
 }
 
 /// The [`harmony_crypto::ContextGuard`] every group carries: decode both sides and
@@ -147,9 +244,7 @@ impl<S: EngineStore> Engine<S> {
         let current = self
             .space_context(space)
             .ok_or_else(|| EngineError::NoSpaceContext(space.clone()))?;
-        let next = current
-            .apply(edit, now_ms)
-            .map_err(|e| EngineError::InvalidSpaceContext(e.to_string()))?;
+        let next = apply_context_edit(&current, edit, now_ms)?;
         authorize_context_change(&current, &next, &self.me)
             .map_err(|e| EngineError::InvalidSpaceContext(e.to_string()))?;
         let encoded = encode_space_context(&next)?;

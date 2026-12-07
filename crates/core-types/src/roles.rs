@@ -288,6 +288,17 @@ pub fn valid_role_name(name: &str) -> bool {
 }
 
 impl RoleTable {
+    /// A table under which NOBODY may do anything that needs a permission: what a
+    /// member assumes when a space's roles are unreadable to its build (it must
+    /// not guess). Its owner is the all-zero id, which no account has.
+    pub fn sealed() -> Self {
+        RoleTable {
+            owner: Some(IdentityId([0; 32])),
+            everyone: Permissions::NONE,
+            ..RoleTable::default()
+        }
+    }
+
     /// A new space's table: `owner` owns it, no roles yet.
     pub fn founded_by(owner: IdentityId) -> Self {
         RoleTable {
@@ -620,6 +631,10 @@ pub fn permission_for(content: &Content) -> Permissions {
         Content::Call(CallEvent::Join) => Permissions::JOIN_CALLS,
         Content::Channel(_) => Permissions::MANAGE_CHANNELS,
         Content::Moderate { .. } => Permissions::MANAGE_MESSAGES,
+        // Logging a request to join is open to any member (whoever the joiner
+        // reached relays it); declining one is an admission decision.
+        Content::Admission(crate::AdmissionOp::Request { .. }) => Permissions::NONE,
+        Content::Admission(crate::AdmissionOp::Decline { .. }) => Permissions::ADMIT_MEMBERS,
         Content::Delete { .. }
         | Content::Call(CallEvent::Leave)
         | Content::Leave

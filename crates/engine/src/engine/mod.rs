@@ -566,9 +566,9 @@ pub struct Engine<S> {
     /// at the new epoch — once the commit finalizes, so they are never encrypted to an
     /// epoch a peer is about to supersede. See [`Engine::dispatch_send`].
     pending_sends: HashMap<SpaceId, Vec<Message>>,
-    /// INTERIM (until the space context lands): role tables set by a test. The
-    /// real table is read from the space's agreed context.
-    role_tables: HashMap<SpaceId, harmony_core_types::RoleTable>,
+    /// Test-only: a role table this engine BELIEVES instead of the space's agreed
+    /// one, to play a modified client (`override_role_table_for_test`).
+    role_overrides: HashMap<SpaceId, harmony_core_types::RoleTable>,
     /// The HIGHEST MLS epoch we have WITNESSED on an inbound frame's cleartext framing
     /// for a space, folded up ONLY for values within [`EPOCH_BEHIND_LOOKAHEAD`] of our
     /// current epoch (SECURITY engine-1 — a crafted/unreachable cleartext epoch is NOT
@@ -767,7 +767,7 @@ impl<S: EngineStore> Engine<S> {
             context_seen: HashMap::new(),
             last_expiry_sweep_ms: 0,
             pending_sends: HashMap::new(),
-            role_tables: HashMap::new(),
+            role_overrides: HashMap::new(),
             witnessed_epoch: HashMap::new(),
             sync_emitted: HashMap::new(),
             available_files: HashSet::new(),
@@ -1179,9 +1179,10 @@ mod profile;
 mod roles;
 mod signals;
 mod space_context;
+pub use roles::{decode_roles, encode_roles, ROLES_VERSION};
 pub use space_context::{
-    authorize_context_change, decode_space_context, encode_space_context, AdmissionCheck,
-    ContextRefusal,
+    apply_context_edit, authorize_context_change, decode_space_context, encode_space_context,
+    AdmissionCheck, ContextRefusal,
 };
 mod sync;
 mod testing;

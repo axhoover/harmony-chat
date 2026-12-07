@@ -40,7 +40,11 @@ impl<S: EngineStore> Engine<S> {
             return Err(EngineError::AlreadyJoined(space.clone()));
         }
         let name = SpaceId::validate_name(name).map_err(EngineError::InvalidSpaceContext)?;
-        let context = harmony_core_types::SpaceContext::new(name);
+        // The founder owns the space: its role table starts with them as owner.
+        let mut context = harmony_core_types::SpaceContext::new(name);
+        context.roles = super::roles::encode_roles(&harmony_core_types::RoleTable::founded_by(
+            self.me.clone(),
+        ))?;
         context
             .validate()
             .map_err(|e| EngineError::InvalidSpaceContext(e.to_string()))?;
