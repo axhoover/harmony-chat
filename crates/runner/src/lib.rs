@@ -103,6 +103,9 @@ use harmony_transport::{IrohTransport, PeerAddr, TopicKey, Transport, TransportE
 /// without depending on `harmony-media-core` directly.
 pub use harmony_engine::{TrackId as MediaTrackId, TrackKind as MediaTrackKind};
 
+/// One page of a channel's feed, as [`RunnerHandle::history_page`] returns it.
+pub use harmony_engine::HistoryPage;
+
 /// Re-exported audio device seam so a host can
 /// implement [`MediaBackend`] — its real cpal capture/playback backends (M3) — without
 /// depending on `harmony-media-io` directly.
@@ -856,6 +859,24 @@ pub(crate) enum Command {
         space: SpaceId,
         reply: oneshot::Sender<Result<Vec<Message>, RunnerError>>,
     },
+    HistoryPage {
+        space: SpaceId,
+        channel: ChannelId,
+        before: Option<(u64, MessageId)>,
+        limit: usize,
+        reply: oneshot::Sender<Result<HistoryPage, RunnerError>>,
+    },
+    SpaceMeta {
+        space: SpaceId,
+        reply: oneshot::Sender<Result<Vec<Message>, RunnerError>>,
+    },
+    ChannelLinesAfter {
+        space: SpaceId,
+        channel: ChannelId,
+        after: u64,
+        limit: usize,
+        reply: oneshot::Sender<Result<Vec<Message>, RunnerError>>,
+    },
     Epoch {
         space: SpaceId,
         reply: oneshot::Sender<Option<u64>>,
@@ -1388,6 +1409,53 @@ impl RunnerHandle {
     pub async fn history(&self, space: SpaceId) -> Result<Vec<Message>, RunnerError> {
         self.request(|reply| Command::History { space, reply })
             .await?
+    }
+
+    /// One page of `channel`'s feed in `space` (see [`Engine::history_page`]):
+    /// up to `limit` lines older than `before` (`None`: the newest) with the
+    /// edits, deletes and reactions that target them. Expired messages are left
+    /// out, as in [`Self::history`].
+    pub async fn history_page(
+        &self,
+        space: SpaceId,
+        channel: ChannelId,
+        before: Option<(u64, MessageId)>,
+        limit: usize,
+    ) -> Result<HistoryPage, RunnerError> {
+        self.request(|reply| Command::HistoryPage {
+            space,
+            channel,
+            before,
+            limit,
+            reply,
+        })
+        .await?
+    }
+
+    /// Every space-wide op of `space` (channel list, custom emoji, calls), which
+    /// a view folds whatever page of a channel it shows.
+    pub async fn space_meta(&self, space: SpaceId) -> Result<Vec<Message>, RunnerError> {
+        self.request(|reply| Command::SpaceMeta { space, reply })
+            .await?
+    }
+
+    /// Up to `limit` of `channel`'s feed lines newer than the logical clock
+    /// `after`, oldest first: what its unread and mention badges count.
+    pub async fn channel_lines_after(
+        &self,
+        space: SpaceId,
+        channel: ChannelId,
+        after: u64,
+        limit: usize,
+    ) -> Result<Vec<Message>, RunnerError> {
+        self.request(|reply| Command::ChannelLinesAfter {
+            space,
+            channel,
+            after,
+            limit,
+            reply,
+        })
+        .await?
     }
 
     /// The current MLS epoch for `space`, or `None` if not an active member.

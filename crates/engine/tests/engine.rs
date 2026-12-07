@@ -5743,3 +5743,112 @@ fn the_default_limits_admit_a_normal_add() {
     bob.engine.join_from_welcome(&ch, &w, 5_000).expect("join");
     assert_eq!(alice.engine.epoch(&ch), bob.engine.epoch(&ch));
 }
+
+// === Paged history ===
+
+#[test]
+fn history_page_returns_a_window_with_its_dependants_and_says_when_more_remain() {
+    let ch = space();
+    let mut alice = node("alice");
+    alice.engine.create_space(&ch).expect("create");
+    for i in 0..10u64 {
+        alice
+            .engine
+            .send_op(
+                &ch,
+                Content::Post(Post::text(format!("p{i}"))),
+                None,
+                1_000 + i,
+            )
+            .expect("send");
+    }
+    let ids: Vec<MessageId> = alice
+        .engine
+        .history(&ch)
+        .expect("history")
+        .into_iter()
+        .map(|m| m.id)
+        .collect();
+    assert_eq!(ids.len(), 10);
+    // A reaction on the 7th post, sent after every post.
+    alice
+        .engine
+        .send_op(
+            &ch,
+            Content::Reaction(Reaction {
+                target: ids[6].clone(),
+                emoji: EmojiRef::Unicode("👍".into()),
+                op: ReactionOp::Add,
+            }),
+            None,
+            2_000,
+        )
+        .expect("react");
+
+    // Newest 4 posts (6..=9) and the reaction on post 6.
+    let page = alice
+        .engine
+        .history_page(&ch, &ChannelId::GENERAL, None, 4)
+        .expect("page");
+    assert!(page.more);
+    let posts: Vec<_> = page
+        .messages
+        .iter()
+        .filter(|m| m.content.post().is_some())
+        .map(|m| m.id.clone())
+        .collect();
+    assert_eq!(posts, ids[6..].to_vec());
+    assert_eq!(page.messages.len(), 5, "the reaction rides with its target");
+    assert!(page
+        .messages
+        .windows(2)
+        .all(|w| w[0].time.logical <= w[1].time.logical));
+
+    // The next page starts before the oldest line shown and runs out.
+    let oldest = page
+        .messages
+        .iter()
+        .find(|m| m.id == ids[6])
+        .expect("oldest line");
+    let older = alice
+        .engine
+        .history_page(
+            &ch,
+            &ChannelId::GENERAL,
+            Some((oldest.time.logical, &oldest.id)),
+            10,
+        )
+        .expect("older");
+    assert!(!older.more);
+    let older_posts: Vec<_> = older.messages.iter().map(|m| m.id.clone()).collect();
+    assert_eq!(older_posts, ids[..6].to_vec());
+    // A reply to the oldest post, sent last: its page carries the quoted target
+    // on the side, not as a line of the page.
+    alice
+        .engine
+        .send_op(
+            &ch,
+            Content::Post(Post::text("re").replying_to(ids[0].clone())),
+            None,
+            3_000,
+        )
+        .expect("reply");
+    let page = alice
+        .engine
+        .history_page(&ch, &ChannelId::GENERAL, None, 1)
+        .expect("reply page");
+    assert_eq!(page.messages.len(), 1);
+    assert_eq!(
+        page.reply_targets
+            .iter()
+            .map(|m| m.id.clone())
+            .collect::<Vec<_>>(),
+        vec![ids[0].clone()]
+    );
+    // Another channel's page is empty; nothing leaks across.
+    let empty = alice
+        .engine
+        .history_page(&ch, &ChannelId([7; 32]), None, 10)
+        .expect("empty");
+    assert!(empty.messages.is_empty() && !empty.more);
+}

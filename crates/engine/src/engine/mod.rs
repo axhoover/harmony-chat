@@ -37,8 +37,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::EngineConfig;
 use crate::types::{
-    CatchUpApplied, CommitIntent, EngineError, EngineEvent, EngineStep, FileEffect, KeyExchange,
-    Outbound, PeerHint, ProfileEffect,
+    CatchUpApplied, CommitIntent, EngineError, EngineEvent, EngineStep, FileEffect, HistoryPage,
+    KeyExchange, Outbound, PeerHint, ProfileEffect,
 };
 
 /// Every durable store the engine is generic over (a trait alias with a blanket
@@ -769,6 +769,74 @@ impl<S: EngineStore> Engine<S> {
     /// The decrypted, totally-ordered message history for `space`.
     pub fn history(&self, space: &SpaceId) -> Result<Vec<Message>, EngineError> {
         Ok(self.store.history(space)?)
+    }
+
+    /// One page of `channel`'s feed in `space`: up to `limit` feed lines (posts,
+    /// and in `#general` call lines and unsupported placeholders) older than
+    /// `before` (`None`: the newest), together with every edit, delete and
+    /// reaction that targets them, all in `(logical, id)` order. `more` says
+    /// whether older lines remain. Reads only those rows (indexes), never the
+    /// whole space, so a view can open a channel of any size at once.
+    pub fn history_page(
+        &self,
+        space: &SpaceId,
+        channel: &ChannelId,
+        before: Option<(u64, &MessageId)>,
+        limit: usize,
+    ) -> Result<HistoryPage, EngineError> {
+        let mut lines =
+            self.store
+                .channel_lines(space, channel, before, limit.saturating_add(1))?;
+        let more = lines.len() > limit;
+        if more {
+            lines.remove(0);
+        }
+        let mut messages = Vec::with_capacity(lines.len());
+        let in_page: HashSet<&MessageId> = lines.iter().map(|m| &m.id).collect();
+        let mut quoted: Vec<&MessageId> = Vec::new();
+        for line in &lines {
+            messages.extend(self.store.targeting(space, &line.id)?);
+            if let Some(target) = line.content.post().and_then(|p| p.reply_to.as_ref()) {
+                if !in_page.contains(target) && !quoted.contains(&target) {
+                    quoted.push(target);
+                }
+            }
+        }
+        let mut reply_targets = Vec::with_capacity(quoted.len());
+        for target in quoted {
+            if let Some(message) = self.store.get(space, target)? {
+                reply_targets.push(message);
+            }
+        }
+        messages.extend(lines);
+        messages.sort_by(|a, b| (a.time.logical, &a.id).cmp(&(b.time.logical, &b.id)));
+        messages.dedup_by(|a, b| a.id == b.id);
+        Ok(HistoryPage {
+            messages,
+            more,
+            reply_targets,
+        })
+    }
+
+    /// Every space-wide op of `space` (channel changes, custom-emoji changes and
+    /// call events), which every view of it folds whatever page it shows.
+    pub fn space_meta(&self, space: &SpaceId) -> Result<Vec<Message>, EngineError> {
+        Ok(self.store.space_meta(space)?)
+    }
+
+    /// Up to `limit` of `channel`'s feed lines in `space` newer than the logical
+    /// clock `after`, oldest first: what the channel's unread and mention badges
+    /// count past its last-read watermark.
+    pub fn channel_lines_after(
+        &self,
+        space: &SpaceId,
+        channel: &ChannelId,
+        after: u64,
+        limit: usize,
+    ) -> Result<Vec<Message>, EngineError> {
+        Ok(self
+            .store
+            .channel_lines_after(space, channel, after, limit)?)
     }
 
     /// One logged message by id, or `None` if it is not in `space`'s log. Prefer

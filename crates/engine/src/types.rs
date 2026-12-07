@@ -669,6 +669,21 @@ pub enum EngineError {
     UnexpectedFrame(&'static str),
 }
 
+/// One page of a channel's feed ([`Engine::history_page`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HistoryPage {
+    /// The page's feed lines and the ops that target them, in `(logical, id)`
+    /// order.
+    pub messages: Vec<Message>,
+    /// Whether the channel has older lines than this page holds.
+    pub more: bool,
+    /// The posts that the page's replies quote but that are NOT in the page
+    /// (older, or in another channel), so a view can show the quote without
+    /// loading those posts as lines of its own. A deleted target is absent (its
+    /// row is erased), which a view shows as a deleted quote.
+    pub reply_targets: Vec<Message>,
+}
+
 /// The result of [`Engine::apply_catch_up`] (a batch received over the direct
 /// space).
 #[derive(Debug, Default)]

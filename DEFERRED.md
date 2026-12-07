@@ -1066,7 +1066,10 @@ ephemeral skippable `KIND_TYPING` beat. See CLAUDE.md for the invariants. Limits
        channel would key the call by `(space, channel)` on the media plane.
      - **Ordering and categories.** Channels list `#general` first, then by creation; there is no
        reordering, no categories, and no un-delete.
-     - **Lazy windows.** The app still loads a space's whole history at once; with many channels
-       that history grows faster, so per-channel lazy windows (core-architecture.md §4) matter more.
+     - **Lazy windows: BUILT** (store schema 5). The app loads the space-wide ops plus the newest
+       page of each channel and pages older ones in on "Show older messages". Residuals: the
+       mention inbox lists only mentions in loaded pages (the badge still counts every unread
+       one, up to `BADGE_SCAN_LINES`); there is no search across unloaded history; and messages
+       that arrive during a session stay loaded until restart.
      - A post may name a channel that does not exist (yet); it is kept and replicated but hidden,
        and it shows once a matching create arrives. A delete is final, so its posts stay hidden.
