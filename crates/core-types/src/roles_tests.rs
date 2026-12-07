@@ -30,7 +30,7 @@ fn table() -> RoleTable {
             "mod",
             Permissions::MANAGE_ROLES | Permissions::MANAGE_MESSAGES,
         ),
-        create("helper", Permissions::MANAGE_EMOJI),
+        create("helper", Permissions::ADMIT_MEMBERS),
         grant(2, 0),
         grant(3, 1),
         grant(4, 2),
@@ -213,7 +213,7 @@ fn nobody_grants_a_permission_they_lack() {
             &t,
             3,
             RolesEdit::SetEveryone {
-                permissions: Permissions::DEFAULT_EVERYONE | Permissions::KICK_MEMBERS
+                permissions: Permissions::DEFAULT_EVERYONE | Permissions::MANAGE_SPACE
             }
         ),
         Err(RolesRefusal::Escalation)
@@ -226,7 +226,7 @@ fn nobody_grants_a_permission_they_lack() {
             id: RoleId(2),
             name: "helper".into(),
             color: Some([1, 2, 3]),
-            permissions: Permissions::MANAGE_EMOJI | Permissions::MANAGE_MESSAGES
+            permissions: Permissions::ADMIT_MEMBERS | Permissions::MANAGE_MESSAGES
         }
     )
     .is_ok());

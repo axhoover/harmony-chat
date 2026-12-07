@@ -121,6 +121,21 @@ impl<S: EngineStore> Engine<S> {
             return Ok(());
         }
 
+        // A queued send goes out at a LATER epoch than it was checked in, and the
+        // roles may have changed meanwhile. Receivers judge it by the epoch it is
+        // encrypted in, so re-check here: if we may no longer send it, take our local
+        // echo back instead of broadcasting an op every other member would drop.
+        if !self.permitted(space, &self.me, &message.content) {
+            self.store.remove(space, &message.id)?;
+            step.events.push(EngineEvent::MessageDeleted {
+                space: space.clone(),
+                message: message.id.clone(),
+            });
+            step.events.push(EngineEvent::Warning(
+                "a queued message was dropped: you no longer have permission to send it".into(),
+            ));
+            return Ok(());
+        }
         let origin = message.id.clone();
         let plaintext = encode_payload(&AppPayload::Chat(message))?;
         let mls = {

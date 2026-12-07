@@ -8,7 +8,10 @@
 //!   else's post), and an edit only when the post has text;
 //! - of several edits of one post, the one with the greatest [`OrderKey`] wins. One
 //!   author's clock only moves forward, so that is always their latest edit;
-//! - a delete hides the post, and makes its edits irrelevant.
+//! - a delete hides the post, and makes its edits irrelevant;
+//! - a [`Content::Moderate`] (a moderator removing someone else's post) hides the
+//!   post like a delete, whoever wrote it. The model does not judge permissions:
+//!   the engine never stores an op its author was not allowed to send.
 //!
 //! The engine also erases a deleted post (and its edits) from the local log, in
 //! either arrival order, so this fold mainly covers the moment between the two.
@@ -53,12 +56,12 @@ impl EditView {
 pub struct Revisions {
     /// The winning edit of each edited post.
     pub edits: HashMap<MessageId, EditView>,
-    /// The posts their authors deleted.
+    /// The posts their authors deleted, or a moderator removed.
     pub deleted: HashSet<MessageId>,
 }
 
 impl Revisions {
-    /// Whether `id` was deleted by its author.
+    /// Whether `id` was deleted by its author or removed by a moderator.
     pub fn is_deleted(&self, id: &MessageId) -> bool {
         self.deleted.contains(id)
     }
@@ -86,6 +89,13 @@ pub fn fold_revisions(ops: &[Message]) -> Revisions {
                     .get(target)
                     .is_some_and(|(author, _)| **author == op.author)
                 {
+                    out.deleted.insert(target.clone());
+                }
+            }
+            // A moderator's removal: logged only if its author was allowed (the
+            // engine checks), so it counts whoever wrote the post.
+            Content::Moderate { target } => {
+                if targets.contains_key(target) {
                     out.deleted.insert(target.clone());
                 }
             }

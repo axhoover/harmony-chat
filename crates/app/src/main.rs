@@ -3663,6 +3663,7 @@ fn content_snippet(content: &Content) -> String {
         Content::Emoji(change) => format!(":{}:", change.name),
         Content::Edit { text, .. } => text.clone(),
         Content::Delete { .. } => "deleted a message".to_string(),
+        Content::Moderate { .. } => "removed a message".to_string(),
         Content::Channel(ChannelChange::Create { name }) => format!("created #{name}"),
         Content::Channel(ChannelChange::Rename { name, .. }) => {
             format!("renamed a channel to #{name}")
@@ -7260,6 +7261,7 @@ fn shows_in_channel(message: &Message, channel: &ChannelId) -> bool {
         | Content::Emoji(_)
         | Content::Edit { .. }
         | Content::Delete { .. }
+        | Content::Moderate { .. }
         | Content::Channel(_) => false,
     }
 }
@@ -7399,6 +7401,7 @@ fn build_feed(
                 | Content::Emoji(_)
                 | Content::Edit { .. }
                 | Content::Delete { .. }
+                | Content::Moderate { .. }
         ) {
             continue;
         }
@@ -7453,6 +7456,7 @@ fn build_feed(
             | Content::Emoji(_)
             | Content::Edit { .. }
             | Content::Delete { .. }
+            | Content::Moderate { .. }
             | Content::Channel(_) => continue,
             Content::Leave => continue,
         };
@@ -8041,6 +8045,7 @@ mod tests {
                 Content::Emoji(_) => "<emoji>",
                 Content::Edit { .. } => "<edit>",
                 Content::Delete { .. } => "<delete>",
+                Content::Moderate { .. } => "<moderate>",
                 Content::Channel(_) => "<channel>",
                 Content::Leave => "<leave>",
             })

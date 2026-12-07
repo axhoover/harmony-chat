@@ -72,6 +72,7 @@ pub(super) mod content_kinds {
     pub(in crate::engine) const LEAVE: u32 = 6; // empty body (DEFERRED.md #35)
     pub(in crate::engine) const CHANNEL: u32 = 7; // postcard(ChannelChange)
     pub(in crate::engine) const ADMISSION: u32 = 8; // postcard(AdmissionOp)
+    pub(in crate::engine) const MODERATE: u32 = 9; // postcard(MessageId)
 }
 
 /// Body of a [`Content::Edit`].
@@ -109,6 +110,7 @@ pub(super) fn encode_content(content: &Content) -> Result<(u32, Vec<u8>), Engine
         Content::Channel(change) => (k::CHANNEL, postcard_body(change)?),
         Content::Leave => (k::LEAVE, Vec::new()),
         Content::Admission(op) => (k::ADMISSION, postcard_body(op)?),
+        Content::Moderate { target } => (k::MODERATE, postcard_body(target)?),
         Content::Unknown { kind, raw } => (*kind, raw.clone()),
     })
 }
@@ -135,6 +137,9 @@ pub(super) fn decode_content(content_kind: u32, content_body: Vec<u8>) -> Conten
         k::LEAVE => Ok(Content::Leave),
         k::ADMISSION => {
             decode_body::<harmony_core_types::AdmissionOp>(&content_body).map(Content::Admission)
+        }
+        k::MODERATE => {
+            decode_body::<MessageId>(&content_body).map(|target| Content::Moderate { target })
         }
         _ => Err(EngineError::UnsendableContent(content_kind)),
     };
@@ -437,6 +442,9 @@ mod payload_codec_tests {
             }),
             Content::Call(CallEvent::Join),
             Content::Leave,
+            Content::Moderate {
+                target: MessageId([7; 32]),
+            },
         ]
     }
 
@@ -461,7 +469,7 @@ mod payload_codec_tests {
             .map(|c| encode_content(c).expect("encode").0)
             .collect();
         // The three channel changes share 7.
-        assert_eq!(kinds, vec![0, 7, 7, 7, 1, 2, 3, 4, 5, 6]);
+        assert_eq!(kinds, vec![0, 7, 7, 7, 1, 2, 3, 4, 5, 6, 9]);
     }
 
     /// A `Leave` has an EMPTY body; any trailing bytes make it non-canonical, so it

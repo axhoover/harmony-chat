@@ -645,6 +645,12 @@ pub enum EngineError {
         action: &'static str,
         reason: &'static str,
     },
+    /// Our roles in the space do not allow sending this op.
+    #[error("you do not have permission to do that in this space")]
+    NotPermitted {
+        /// What sending it needs ([`harmony_core_types::permission_for`]).
+        needed: harmony_core_types::Permissions,
+    },
     #[error("invalid profile: {0}")]
     InvalidProfile(String),
     #[error("not joined to channel {0:?}")]

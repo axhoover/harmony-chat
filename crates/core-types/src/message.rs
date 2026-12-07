@@ -86,6 +86,12 @@ pub enum Content {
     /// A request to join the space, or a member's answer to one: see
     /// [`AdmissionOp`].
     Admission(AdmissionOp),
+    /// A member with the manage-messages permission removes SOMEONE ELSE'S post
+    /// (`target`) for everyone. Unlike [`Content::Delete`] it needs no link to the
+    /// target's author: the engine only stores one whose author held the permission
+    /// in the epoch it was sent, so a logged `Moderate` always counts, in either
+    /// arrival order.
+    Moderate { target: MessageId },
     /// A placeholder for a wire content kind this build does NOT understand (or a
     /// body that does not decode canonically), produced ONLY on decode, so a future
     /// op kind renders as a visible "unsupported message" line instead of vanishing.
@@ -261,6 +267,7 @@ impl Content {
                 Ok(())
             }
             Content::Delete { .. }
+            | Content::Moderate { .. }
             | Content::Call(_)
             | Content::Leave
             | Content::Admission(AdmissionOp::Decline { .. })
@@ -294,12 +301,14 @@ impl Content {
             .map(|post| (post.text.as_str(), post.mentions.as_slice()))
     }
 
-    /// The op this content revises or reacts to (an edit's, delete's or reaction's
-    /// target), which the store indexes so the target's dependants are found without
+    /// The op this content revises or reacts to (an edit's, delete's, moderator
+    /// removal's or reaction's target), which the store indexes so the target's dependants are found without
     /// a scan. A reply's quoted post is not a target: deleting it leaves the reply.
     pub fn target(&self) -> Option<&MessageId> {
         match self {
-            Content::Edit { target, .. } | Content::Delete { target } => Some(target),
+            Content::Edit { target, .. }
+            | Content::Delete { target }
+            | Content::Moderate { target } => Some(target),
             Content::Reaction(reaction) => Some(&reaction.target),
             _ => None,
         }

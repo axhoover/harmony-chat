@@ -163,7 +163,9 @@ fn channels_list_general_first_then_by_creation() {
 }
 
 #[test]
-fn only_the_creator_renames_or_deletes_and_the_newest_rename_wins() {
+fn any_logged_rename_or_delete_counts_and_the_newest_rename_wins() {
+    // Who MAY change channels is the engine's check (the manage-channels
+    // permission); an op that reached the log counts, whoever sent it.
     let log = vec![
         create(1, ALICE, 1, "design"),
         rename(2, BOB, 9, 1, "bob-was-here"),
@@ -172,15 +174,11 @@ fn only_the_creator_renames_or_deletes_and_the_newest_rename_wins() {
         create(5, BOB, 2, "random"),
         drop_channel(6, ALICE, 7, 5),
     ];
-    assert_eq!(
-        names(&fold_channels(&log)),
-        vec!["general", "newest", "random"]
-    );
-    // Bob deletes his own channel: gone for good, even if renamed afterwards.
+    assert_eq!(names(&fold_channels(&log)), vec!["general", "bob-was-here"]);
+    // A deleted channel is gone for good, even if renamed afterwards.
     let mut log = log;
-    log.push(drop_channel(7, BOB, 8, 5));
     log.push(rename(8, BOB, 9, 5, "back"));
-    assert_eq!(names(&fold_channels(&log)), vec!["general", "newest"]);
+    assert_eq!(names(&fold_channels(&log)), vec!["general", "bob-was-here"]);
 }
 
 #[test]
@@ -680,6 +678,8 @@ fn mixed_log() -> Vec<Message> {
         decline(53, BOB, 4, EVE),
         decline(54, CAROL, 2, FRANK),
         request(55, ALICE, 6, FRANK, "frank"),
+        op(42, BOB, 12, Content::Moderate { target: id(43) }),
+        text(43, CAROL, 15, "removed by a moderator"),
     ]
 }
 
@@ -733,6 +733,10 @@ fn every_fold_is_independent_of_arrival_order() {
         !reference.revisions.is_deleted(&id(1)),
         "carol cannot delete alice's"
     );
+    assert!(
+        reference.revisions.is_deleted(&id(43)),
+        "a moderator removed carol's, before it arrived"
+    );
     assert_eq!(reference.reactions.get(&id(1)).map(Vec::len), Some(1));
     assert_eq!(
         reference.emoji.get("parrot").map(|e| e.owner.clone()),
@@ -741,7 +745,7 @@ fn every_fold_is_independent_of_arrival_order() {
     assert_eq!(reference.calls.lines.len(), 3);
     assert_eq!(
         names(&reference.channels),
-        vec!["general", "before-its-create", "design-2"]
+        vec!["general", "before-its-create", "bob-renames"]
     );
     assert_eq!(reference.departures.lines.len(), 2);
     let pending: Vec<_> = reference
@@ -895,13 +899,29 @@ fn deltas_name_what_changed() {
         model.apply(&create(8, ALICE, 9, "design")),
         vec![Delta::ChannelsChanged]
     );
-    assert!(
-        model.apply(&rename(9, BOB, 10, 8, "nope")).is_empty(),
-        "a foreign rename changes nothing"
+    assert_eq!(
+        model.apply(&rename(9, BOB, 10, 8, "renamed")),
+        vec![Delta::ChannelsChanged],
+        "any logged rename counts"
     );
+    // A moderator's removal hides someone else's post.
+    assert_eq!(
+        model.apply(&text(10, BOB, 11, "spam")),
+        vec![Delta::PostInserted(id(10))]
+    );
+    assert_eq!(
+        model.apply(&op(11, ALICE, 12, Content::Moderate { target: id(10) })),
+        vec![Delta::PostChanged(id(10))]
+    );
+    assert!(model.revisions.is_deleted(&id(10)));
+    assert!(fold_revisions(&[
+        op(11, ALICE, 12, Content::Moderate { target: id(10) }),
+        text(10, BOB, 11, "spam"),
+    ])
+    .is_deleted(&id(10)));
     // Erasing the post removes it and everything that hung off it.
     assert_eq!(model.erase(&id(1)), vec![Delta::PostRemoved(id(1))]);
-    assert!(model.reactions.is_empty() && model.revisions.deleted.is_empty());
+    assert!(model.reactions.is_empty() && !model.revisions.is_deleted(&id(1)));
     // Erasing something the model never held is a no-op.
     assert!(model.erase(&id(99)).is_empty());
 }

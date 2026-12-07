@@ -1,9 +1,13 @@
 //! A space's channel list, folded from its [`Content::Channel`] ops.
 //!
 //! - Every space has the built-in [`ChannelId::GENERAL`], listed first.
-//! - A `Create` op makes a channel whose id is the op's id, owned by its author.
-//! - A `Rename` or `Delete` counts only when its author created the target. The
-//!   newest rename by [`OrderKey`] wins; a delete removes the channel for good.
+//! - A `Create` op makes a channel whose id is the op's id.
+//! - The newest `Rename` by [`OrderKey`] wins; a `Delete` removes the channel for
+//!   good.
+//!
+//! WHO may change channels is not judged here: the engine only stores a channel op
+//! whose author held the manage-channels permission in the epoch it was sent
+//! (`harmony_core_types::permission_for`), so every logged channel op counts.
 //!
 //! Renames and deletes are matched to their target by id after all creates are
 //! known, so a rename that sorts (or arrives) before its create still applies.
@@ -22,8 +26,7 @@ pub struct ChannelView {
     pub id: ChannelId,
     /// The current name (after the newest valid rename).
     pub name: String,
-    /// Who created it (the only member whose rename or delete counts); `None` for
-    /// [`ChannelId::GENERAL`].
+    /// Who created it; `None` for [`ChannelId::GENERAL`].
     pub creator: Option<IdentityId>,
 }
 
@@ -115,13 +118,13 @@ pub(crate) fn fold_channel_changes<'a>(
             );
         }
     }
-    for (order, _, author, change) in &changes {
+    for (order, _, _, change) in &changes {
         match change {
             ChannelChange::Create { .. } => {}
             ChannelChange::Rename { target, name } => {
                 if let Some(channel) = made.get_mut(target) {
                     let newer = channel.renamed.is_none_or(|last| *order > last);
-                    if channel.creator == **author && newer {
+                    if newer {
                         channel.name = validate_channel_name(name).unwrap_or_else(|_| name.clone());
                         channel.renamed = Some(*order);
                     }
@@ -129,9 +132,7 @@ pub(crate) fn fold_channel_changes<'a>(
             }
             ChannelChange::Delete { target } => {
                 if let Some(channel) = made.get_mut(target) {
-                    if channel.creator == **author {
-                        channel.deleted = true;
-                    }
+                    channel.deleted = true;
                 }
             }
         }

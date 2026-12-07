@@ -28,7 +28,7 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::IdentityId;
+use crate::{CallEvent, Content, IdentityId, ReactionOp};
 
 /// Most roles in one space.
 pub const MAX_ROLES: usize = 50;
@@ -61,12 +61,10 @@ impl Permissions {
     pub const MANAGE_INVITES: Permissions = Permissions(1 << 4);
     /// Approve requests to join.
     pub const ADMIT_MEMBERS: Permissions = Permissions(1 << 5);
-    /// Remove a lower-ranked member from the space.
-    pub const KICK_MEMBERS: Permissions = Permissions(1 << 6);
+    // Bit 6 is reserved for removing (kicking) a lower-ranked member.
     /// Delete other members' messages.
     pub const MANAGE_MESSAGES: Permissions = Permissions(1 << 7);
-    /// Remove other members' custom emoji.
-    pub const MANAGE_EMOJI: Permissions = Permissions(1 << 8);
+    // Bit 8 is reserved for removing other members' custom emoji.
     /// Post messages.
     pub const SEND_MESSAGES: Permissions = Permissions(1 << 9);
     /// React to messages.
@@ -77,10 +75,9 @@ impl Permissions {
     pub const ADD_EMOJI: Permissions = Permissions(1 << 12);
     /// Create invites (and revoke one's own).
     pub const CREATE_INVITES: Permissions = Permissions(1 << 13);
-    /// Start a call.
-    pub const START_CALLS: Permissions = Permissions(1 << 14);
-    /// Share a screen in a call.
-    pub const SHARE_SCREEN: Permissions = Permissions(1 << 15);
+    /// Join the space's call.
+    pub const JOIN_CALLS: Permissions = Permissions(1 << 14);
+    // Bit 15 is reserved for sharing a screen in a call.
 
     /// What a member with no role may do in a new space: take part, not manage.
     pub const DEFAULT_EVERYONE: Permissions = Permissions(
@@ -89,28 +86,25 @@ impl Permissions {
             | Self::ATTACH_FILES.0
             | Self::ADD_EMOJI.0
             | Self::CREATE_INVITES.0
-            | Self::START_CALLS.0
-            | Self::SHARE_SCREEN.0,
+            | Self::JOIN_CALLS.0,
     );
 
-    /// Every permission this build knows, with its stable name, in display order.
-    pub const NAMED: [(Permissions, &'static str); 16] = [
+    /// Every permission this build knows AND ENFORCES, with its stable name, in
+    /// display order. A permission is added here only together with its check.
+    pub const NAMED: [(Permissions, &'static str); 13] = [
         (Self::ADMINISTRATOR, "administrator"),
         (Self::MANAGE_SPACE, "manage_space"),
         (Self::MANAGE_ROLES, "manage_roles"),
         (Self::MANAGE_CHANNELS, "manage_channels"),
         (Self::MANAGE_INVITES, "manage_invites"),
         (Self::ADMIT_MEMBERS, "admit_members"),
-        (Self::KICK_MEMBERS, "kick_members"),
         (Self::MANAGE_MESSAGES, "manage_messages"),
-        (Self::MANAGE_EMOJI, "manage_emoji"),
         (Self::SEND_MESSAGES, "send_messages"),
         (Self::ADD_REACTIONS, "add_reactions"),
         (Self::ATTACH_FILES, "attach_files"),
         (Self::ADD_EMOJI, "add_emoji"),
         (Self::CREATE_INVITES, "create_invites"),
-        (Self::START_CALLS, "start_calls"),
-        (Self::SHARE_SCREEN, "share_screen"),
+        (Self::JOIN_CALLS, "join_calls"),
     ];
 
     /// Whether every bit of `other` is set here.
@@ -400,7 +394,7 @@ impl RoleTable {
             .map_or(self.roles.len() + 1, |i| i + 1)
     }
 
-    /// Whether `actor` outranks `target` (strictly), as needed to kick them.
+    /// Whether `actor` outranks `target` (strictly).
     pub fn outranks(&self, actor: &IdentityId, target: &IdentityId) -> bool {
         !self.is_owner(target) && self.rank_of(actor) < self.rank_of(target)
     }
@@ -600,5 +594,35 @@ impl RoleTable {
             }
         }
         Ok(())
+    }
+}
+
+/// What a member must hold to SEND `content`. The engine checks it before sending
+/// and again on every received op, against the role table of the epoch the op was
+/// sent in, and never stores an op that fails; so an op in the log was allowed.
+///
+/// Taking something back needs nothing: removing one's own reaction or emoji,
+/// deleting one's own message, leaving a call or the space. (That an edit or
+/// delete names the author's OWN message is a separate rule.)
+pub fn permission_for(content: &Content) -> Permissions {
+    match content {
+        Content::Post(post) if post.attachments.is_empty() => Permissions::SEND_MESSAGES,
+        Content::Post(_) => Permissions::SEND_MESSAGES.union(Permissions::ATTACH_FILES),
+        Content::Edit { .. } => Permissions::SEND_MESSAGES,
+        Content::Reaction(reaction) => match reaction.op {
+            ReactionOp::Add => Permissions::ADD_REACTIONS,
+            ReactionOp::Remove => Permissions::NONE,
+        },
+        Content::Emoji(change) => match change.op {
+            ReactionOp::Add => Permissions::ADD_EMOJI,
+            ReactionOp::Remove => Permissions::NONE,
+        },
+        Content::Call(CallEvent::Join) => Permissions::JOIN_CALLS,
+        Content::Channel(_) => Permissions::MANAGE_CHANNELS,
+        Content::Moderate { .. } => Permissions::MANAGE_MESSAGES,
+        Content::Delete { .. }
+        | Content::Call(CallEvent::Leave)
+        | Content::Leave
+        | Content::Unknown { .. } => Permissions::NONE,
     }
 }

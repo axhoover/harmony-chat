@@ -521,6 +521,18 @@ impl<S: EngineStore> Engine<S> {
                             self.clock.observe(message.time.logical);
                             return Ok(());
                         }
+                        // An op its author was not permitted to send, judged by the
+                        // roles of THIS epoch, which is the epoch it was sent in (an
+                        // application message only decrypts in its own epoch): never
+                        // log or surface it. Every member holds the same role table
+                        // in the same epoch, so every member drops the same ops.
+                        if !self.permitted(space, &sender, &message.content) {
+                            self.clock.observe(message.time.logical);
+                            step.events.push(EngineEvent::Warning(format!(
+                                "dropped an op {sender:?} was not permitted to send"
+                            )));
+                            return Ok(());
+                        }
                         self.store.append(message.clone())?;
                         self.relay
                             .observe(space, &sender, now_ms, FrameKind::App, mls);
@@ -542,6 +554,12 @@ impl<S: EngineStore> Engine<S> {
                                 .store
                                 .get(space, target)?
                                 .filter(|t| t.author == sender && t.content.is_chat_line()),
+                            // A moderator's removal (permitted, checked above)
+                            // erases anyone's post.
+                            Content::Moderate { target } => self
+                                .store
+                                .get(space, target)?
+                                .filter(|t| t.content.is_chat_line()),
                             _ => None,
                         };
                         let left = matches!(message.content, Content::Leave);
