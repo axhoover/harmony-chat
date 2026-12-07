@@ -306,3 +306,27 @@ fn a_departed_device_can_rejoin_once_its_old_leaf_is_removed() {
     assert_eq!(carol.engine.members(&ch), expected);
     assert!(!bob.engine.is_departing(&ch, &carol_key));
 }
+
+#[test]
+fn an_account_that_left_needs_an_invite_for_a_new_device() {
+    use harmony_core_types::{Admission, InviteRefusal};
+
+    let ch = space();
+    let (_alice, mut bob, mut carol) = alice_bob_carol();
+    // Carol links a phone while still a member, so Bob learns its cert.
+    let (mut phone, announce) = link(&mut carol, 20_000);
+    deliver(&announce, &mut bob, &carol.id, 20_000);
+    let kp = key_package(&phone.engine.publish_key_package(&ch).unwrap());
+    let before = bob.engine.admission(&ch, &kp, None, 20_100).unwrap();
+    assert_eq!(before.admission, Admission::Admit { invite: None });
+
+    // Carol leaves: every leaf of her account is departing at Bob.
+    let leave = carol.engine.announce_leave(&ch, 30_000).unwrap();
+    deliver(&leave, &mut bob, &carol.id, 30_000);
+    let after = bob.engine.admission(&ch, &kp, None, 30_100).unwrap();
+    assert_eq!(
+        after.admission,
+        Admission::Refused(InviteRefusal::Unknown),
+        "a departed account comes back through an invite"
+    );
+}

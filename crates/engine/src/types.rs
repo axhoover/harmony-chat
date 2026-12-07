@@ -379,8 +379,9 @@ pub enum EngineEvent {
         context: harmony_core_types::SpaceContext,
     },
     /// RUNNER-emitted: a member refused our request to join `space` (DEFERRED.md
-    /// #117). For `Unknown` the join keeps asking other contacts (a contact may
-    /// not have seen the invite yet); for any other reason it stops.
+    /// #117). For `Unknown` the join keeps asking (a contact may not have seen
+    /// the invite yet), once per refusal. Any other reason is reported only once
+    /// EVERY contact of the join has refused, and the join then stops.
     JoinRefused {
         space: SpaceId,
         reason: harmony_core_types::InviteRefusal,

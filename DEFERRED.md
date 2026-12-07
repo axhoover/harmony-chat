@@ -1118,6 +1118,9 @@ ephemeral skippable `KIND_TYPING` beat. See CLAUDE.md for the invariants. Limits
        shows the short id until it completes.
      - **The card is unsigned:** it is whatever the answering member reports. Any member can
        lie about the name or size; the real context arrives with the Welcome.
-     - **Context size.** At most 64 invites and 64 approvals; expired and used-up invites are
-       pruned by the next edit. A big context grows every commit and Welcome.
+     - **Join-request spam.** Accounts cost nothing to make, so a holder of an approval-mode
+       invite can log one `Admission::Request` per fresh account per member per hour
+       (`JOIN_REQUEST_REPOST`). No per-invite cap on logged requests yet.
+     - **Context size.** At most 64 invites and 64 approvals; used-up invites, and invites expired
+       for over 7 days, are pruned by the next edit. A big context grows every commit and Welcome.
 

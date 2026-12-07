@@ -202,8 +202,13 @@ impl<S: EngineStore> Engine<S> {
             device: device.device_key.clone(),
             admission,
         };
-        if active.group.is_member(&device.identity) && !self.is_departing(space, &device.device_key)
-        {
+        // A new device of a member account needs no invite, but only while that
+        // account still has a leaf that is NOT departing: an account that left
+        // (every leaf departing) comes back through an invite like anyone else.
+        let account_stays = active.group.devices().iter().any(|(_, d)| {
+            d.identity == device.identity && !self.is_departing(space, &d.device_key)
+        });
+        if account_stays && !self.is_departing(space, &device.device_key) {
             return Ok(check(Admission::Admit { invite: None }));
         }
         let context = self

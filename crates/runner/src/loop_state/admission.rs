@@ -173,12 +173,24 @@ impl LoopState {
             return;
         }
         tracing::info!(space = ?space, reason = ?reason, "join request refused");
-        if reason != InviteRefusal::Unknown {
+        // `Unknown` may just be a contact that has not seen the invite's commit
+        // yet. Any other refusal ends the join only once every contact refused,
+        // so one contact with a skewed clock (or a hostile one) cannot end it.
+        if reason == InviteRefusal::Unknown {
+            let _ = self.events.send(EngineEvent::JoinRefused { space, reason });
+            return;
+        }
+        let all_refused = self
+            .membership
+            .joins
+            .get_mut(&space)
+            .is_some_and(|retry| retry.on_refused(sender, Instant::now()));
+        if all_refused {
             self.membership.joins.remove(&space);
             self.membership.keypackage_dest.remove(&space);
             self.drop_join_ticket(engine, &space);
+            let _ = self.events.send(EngineEvent::JoinRefused { space, reason });
         }
-        let _ = self.events.send(EngineEvent::JoinRefused { space, reason });
     }
 
     /// A contact holds our join for a member's approval.
