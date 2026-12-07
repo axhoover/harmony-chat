@@ -2312,6 +2312,20 @@ select:focus {
   opacity: 0.9;
 }
 
+/* A security warning in the feed (redesign R7): stands out from grey status lines. */
+.msg-system.warning {
+  margin: 6px 0;
+  padding: 8px 12px;
+  border: 1px solid var(--status-warn-border);
+  border-radius: 8px;
+  background: var(--status-warn-bg);
+  color: var(--status-warn-text);
+  font-style: normal;
+  font-size: 13px;
+  justify-content: flex-start;
+}
+.msg-system.warning .msg-system-text { opacity: 1; }
+
 /* ===================== Settings popup ===================== */
 
 /* A wide settings modal: a header (title + close) over a two-column body

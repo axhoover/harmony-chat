@@ -549,6 +549,9 @@ that still binds new work:
   trains people to stop looking. The same fold decides whether an unsent message reads
   "Waiting for a peer" or "Sending…" (R8). Feed grouping, day dividers and the "new since you
   were last here" divider are pure rules in `crates/app/src/feed.rs`, applied by `build_feed`.
+  A member's account events show as LOCAL, session-only feed lines (R7, `state::NoticeKind`, the
+  same rail as "went offline"): a rotated root ("account key changed"), revoked devices, and an
+  `AccountForked` as a highlighted warning (`role="alert"`). A newly linked device gets no line.
 - **Chat renders markdown DISPLAY-ONLY (app-side, `crates/app/src/render`).** The wire stays
   a post's plain `text`; `render::markdown` is a PURE, panic-free transform (text → `Block` tree),
   mapped to TYPED rsx elements (NEVER an HTML string / `dangerous_inner_html`). It now renders GFM

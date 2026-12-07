@@ -165,6 +165,45 @@ pub(crate) struct StatusView {
 pub(crate) struct OfflineNotice {
     pub(crate) wall_clock_ms: u64,
     pub(crate) identity: IdentityId,
+    /// What happened. Besides "went offline", the account events of a member
+    /// (redesign R7) use the same local, session-only feed line.
+    pub(crate) kind: NoticeKind,
+}
+
+/// The kind of a local feed notice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NoticeKind {
+    /// The member's presence flipped from online to offline.
+    WentOffline,
+    /// The member's account root key was rotated (a recovery, or a planned rotation).
+    KeyChanged,
+    /// The member signed out (revoked) this many of their devices.
+    DevicesRemoved(usize),
+    /// Two incompatible histories of the member's account were seen: someone else
+    /// may hold their recovery phrase.
+    AccountForked,
+}
+
+impl NoticeKind {
+    /// The feed text for a member named `name`.
+    pub(crate) fn text(self, name: &str) -> String {
+        match self {
+            NoticeKind::WentOffline => format!("{name} went offline"),
+            NoticeKind::KeyChanged => {
+                format!("{name}'s account key changed. Their earlier messages are still theirs.")
+            }
+            NoticeKind::DevicesRemoved(1) => format!("{name} signed out one of their devices"),
+            NoticeKind::DevicesRemoved(n) => format!("{name} signed out {n} of their devices"),
+            NoticeKind::AccountForked => format!(
+                "Warning: two different versions of {name}'s account exist. Someone else may have their recovery phrase. Check with them in person."
+            ),
+        }
+    }
+
+    /// Whether the line should stand out (a possible compromise).
+    pub(crate) fn is_warning(self) -> bool {
+        self == NoticeKind::AccountForked
+    }
 }
 
 /// UI delivery state for one of OUR OWN messages. Absent from the map = settled

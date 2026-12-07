@@ -1273,6 +1273,7 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                             .push(OfflineNotice {
                                 wall_clock_ms: screen::now_ms(),
                                 identity: identity.clone(),
+                                kind: NoticeKind::WentOffline,
                             });
                     }
                     let mut map = ui.call_participants.write();
@@ -1483,15 +1484,34 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
             EngineEvent::Warning(warning) => tracing::debug!(%warning, "engine warning"),
             // Identity v2: a peer's (or our own) account record changed. Re-read
             // our device list; a revocation's frames are already dropped engine-side.
-            EngineEvent::AccountChanged { identity, .. } => {
+            EngineEvent::AccountChanged {
+                identity,
+                rotated,
+                revoked,
+            } => {
                 if identity == session.me {
                     *ui.devices_rev.write() += 1;
+                } else {
+                    // R7: say so in the feed of every space they share with us. A
+                    // newly certified device is routine and gets no line.
+                    if rotated {
+                        push_member_notice(ui, &identity, NoticeKind::KeyChanged);
+                    }
+                    if !revoked.is_empty() {
+                        push_member_notice(
+                            ui,
+                            &identity,
+                            NoticeKind::DevicesRemoved(revoked.len()),
+                        );
+                    }
                 }
             }
             EngineEvent::AccountForked { identity } => {
                 tracing::warn!(?identity, "account fork observed");
                 if identity == session.me {
                     ui.account_alert.set(Some(AccountAlert::Forked));
+                } else {
+                    push_member_notice(ui, &identity, NoticeKind::AccountForked);
                 }
             }
             EngineEvent::DeviceSignedOut => ui.account_alert.set(Some(AccountAlert::SignedOut)),
@@ -3665,6 +3685,8 @@ struct SystemLine {
     key: String,
     time: String,
     text: String,
+    /// A security warning (R7) that must stand out from the grey status lines.
+    warning: bool,
 }
 
 /// One item in the rendered feed: a run of one author's chat lines, or a standalone
@@ -3898,7 +3920,10 @@ fn Feed() -> Element {
                             }
                         },
                         FeedItem::System(line) => rsx! {
-                            div { key: "{line.key}", class: "msg-system",
+                            div {
+                                key: "{line.key}",
+                                class: if line.warning { "msg-system warning" } else { "msg-system" },
+                                role: if line.warning { "alert" },
                                 span { class: "msg-system-text", "{line.text}" }
                                 span { class: "msg-time mono", "{line.time}" }
                             }
@@ -6552,6 +6577,28 @@ fn open_invite(ui: Ui, space: SpaceId) {
     });
 }
 
+/// Add a local feed notice about `identity` (redesign R7) to every space we know
+/// them in. Session-only, like the "went offline" lines.
+fn push_member_notice(ui: Ui, identity: &IdentityId, kind: NoticeKind) {
+    let spaces: Vec<SpaceId> = ui
+        .members
+        .peek()
+        .iter()
+        .filter(|(_, roster)| roster.contains(identity))
+        .map(|(space, _)| space.clone())
+        .collect();
+    let now = screen::now_ms();
+    let mut notices = ui.offline_notices;
+    let mut notices = notices.write();
+    for space in spaces {
+        notices.entry(space).or_default().push(OfflineNotice {
+            wall_clock_ms: now,
+            identity: identity.clone(),
+            kind,
+        });
+    }
+}
+
 /// Confirmation modal for leaving a space. Leaving is irreversible-ish (it
 /// deletes the local history), so we confirm before calling the runner.
 #[component]
@@ -7294,7 +7341,8 @@ fn build_feed(
                 items.push(FeedItem::System(SystemLine {
                     key: format!("n{notice_idx}"),
                     time: fmt_time(n.wall_clock_ms),
-                    text: format!("{} went offline", name_of(&n.identity)),
+                    text: n.kind.text(&name_of(&n.identity)),
+                    warning: n.kind.is_warning(),
                 }));
                 current_author = None;
             }
@@ -7319,6 +7367,7 @@ fn build_feed(
                     key: format!("c{}", short_hex(&message.id.0)),
                     time: fmt_time(message.time.wall_clock_ms),
                     text,
+                    warning: false,
                 }));
                 current_author = None;
             }
@@ -7333,6 +7382,7 @@ fn build_feed(
                     key: format!("l{}", short_hex(&message.id.0)),
                     time: fmt_time(message.time.wall_clock_ms),
                     text: format!("{} left the space", name_of(who)),
+                    warning: false,
                 }));
                 current_author = None;
             }
@@ -7500,7 +7550,8 @@ fn build_feed(
         items.push(FeedItem::System(SystemLine {
             key: format!("n{notice_idx}"),
             time: fmt_time(n.wall_clock_ms),
-            text: format!("{} went offline", name_of(&n.identity)),
+            text: n.kind.text(&name_of(&n.identity)),
+            warning: n.kind.is_warning(),
         }));
         notice_idx += 1;
     }
@@ -7802,6 +7853,53 @@ mod tests {
     /// `build_feed` interleaves LOCAL "X went offline" notices as grey system lines by
     /// wall-clock time: one whose stamp falls between two messages lands between them,
     /// and one stamped after the last message trails the feed.
+    /// Account events (R7) render as their own lines, and only a fork is a warning.
+    #[test]
+    fn build_feed_shows_account_notices_and_flags_forks() {
+        let me = IdentityId([9; 32]);
+        let list = vec![msg(1_000, 1, 1, "hi")];
+        let notice = |kind| OfflineNotice {
+            wall_clock_ms: 2_000,
+            identity: IdentityId([1; 32]),
+            kind,
+        };
+        let notices = vec![
+            notice(NoticeKind::KeyChanged),
+            notice(NoticeKind::DevicesRemoved(2)),
+            notice(NoticeKind::AccountForked),
+        ];
+        let items = build_feed(
+            &list,
+            &harmony_model::SpaceModel::build(&list),
+            &me,
+            "me",
+            "#fff",
+            "",
+            &HashMap::new(),
+            &HashMap::new(),
+            &notices,
+            ChannelId::GENERAL,
+            0,
+            None,
+            None,
+        );
+        let systems: Vec<(&str, bool)> = items
+            .iter()
+            .filter_map(|i| match i {
+                FeedItem::System(s) => Some((s.text.as_str(), s.warning)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(systems.len(), 3);
+        assert!(systems[0].0.contains("account key changed") && !systems[0].1);
+        assert!(systems[1].0.contains("signed out 2 of their devices") && !systems[1].1);
+        assert!(systems[2].0.starts_with("Warning:") && systems[2].1);
+        assert_eq!(
+            NoticeKind::DevicesRemoved(1).text("Ana"),
+            "Ana signed out one of their devices"
+        );
+    }
+
     #[test]
     fn build_feed_interleaves_offline_notices() {
         let me = IdentityId([9; 32]);
@@ -7813,11 +7911,13 @@ mod tests {
             OfflineNotice {
                 wall_clock_ms: 2_000,
                 identity: IdentityId([1; 32]),
+                kind: NoticeKind::WentOffline,
             },
             // After the last message -> trails the feed.
             OfflineNotice {
                 wall_clock_ms: 9_000,
                 identity: IdentityId([1; 32]),
+                kind: NoticeKind::WentOffline,
             },
         ];
         let items = build_feed(
@@ -7951,11 +8051,13 @@ mod tests {
             OfflineNotice {
                 wall_clock_ms: 1_500,
                 identity: IdentityId([1; 32]),
+                kind: NoticeKind::WentOffline,
             },
             // Inside the window: kept.
             OfflineNotice {
                 wall_clock_ms: 5_500,
                 identity: IdentityId([1; 32]),
+                kind: NoticeKind::WentOffline,
             },
         ];
         let build = |first| {
