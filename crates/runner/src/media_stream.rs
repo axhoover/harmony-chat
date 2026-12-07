@@ -7,7 +7,7 @@
 //! chat. Each kind has its own drop policy:
 //!
 //! - [`EngineEvent::SpeakingChanged`] and [`EngineEvent::PeerRtt`] are STATE about a
-//!   participant: only the newest per `(channel, identity)` matters, so a newer one
+//!   participant: only the newest per `(space, identity)` matters, so a newer one
 //!   replaces a queued older one and nothing is ever lost that still matters.
 //! - [`EngineEvent::ScreenFrame`]s are an inter-frame H.264 stream per sender: a
 //!   P-frame is undecodable without its predecessors. When the queue is over its
@@ -23,7 +23,7 @@
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use harmony_core_types::{ChannelId, IdentityId};
+use harmony_core_types::{IdentityId, SpaceId};
 use harmony_engine::EngineEvent;
 use tokio::sync::Notify;
 
@@ -46,7 +46,7 @@ pub fn is_media_event(event: &EngineEvent) -> bool {
     )
 }
 
-type Key = (ChannelId, IdentityId);
+type Key = (SpaceId, IdentityId);
 
 #[derive(Default)]
 struct Queue {
@@ -65,28 +65,28 @@ impl Queue {
     fn push(&mut self, event: EngineEvent) {
         match event {
             EngineEvent::SpeakingChanged {
-                ref channel,
+                ref space,
                 ref identity,
                 ..
             } => {
                 self.speaking
-                    .insert((channel.clone(), identity.clone()), event);
+                    .insert((space.clone(), identity.clone()), event);
             }
             EngineEvent::PeerRtt {
-                ref channel,
+                ref space,
                 ref identity,
                 ..
             } => {
-                self.rtt.insert((channel.clone(), identity.clone()), event);
+                self.rtt.insert((space.clone(), identity.clone()), event);
             }
             EngineEvent::ScreenFrame {
-                ref channel,
+                ref space,
                 ref sender,
                 keyframe,
                 ref data,
                 ..
             } => {
-                let key = (channel.clone(), sender.clone());
+                let key = (space.clone(), sender.clone());
                 if self.resync.contains(&key) {
                     if !keyframe {
                         return;
@@ -239,15 +239,15 @@ pub(crate) fn media_stream() -> (MediaSender, MediaEvents) {
 mod tests {
     use super::*;
 
-    fn ch() -> ChannelId {
-        ChannelId("c".into())
+    fn ch() -> SpaceId {
+        SpaceId("c".into())
     }
     fn who(n: u8) -> IdentityId {
         IdentityId([n; 32])
     }
     fn frame(sender: u8, seq: u32, keyframe: bool, len: usize) -> EngineEvent {
         EngineEvent::ScreenFrame {
-            channel: ch(),
+            space: ch(),
             sender: who(sender),
             frame_seq: seq,
             keyframe,
@@ -279,7 +279,7 @@ mod tests {
     fn routes_only_media_events() {
         assert!(is_media_event(&frame(1, 0, true, 1)));
         assert!(!is_media_event(&EngineEvent::Warning("x".into())));
-        assert!(!is_media_event(&EngineEvent::ChannelJoined(ch())));
+        assert!(!is_media_event(&EngineEvent::SpaceJoined(ch())));
     }
 
     #[test]
@@ -287,20 +287,20 @@ mod tests {
         let (tx, mut rx) = media_stream();
         for speaking in [true, false, true] {
             tx.send(EngineEvent::SpeakingChanged {
-                channel: ch(),
+                space: ch(),
                 identity: who(1),
                 speaking,
             });
         }
         for rtt_ms in [10, 20] {
             tx.send(EngineEvent::PeerRtt {
-                channel: ch(),
+                space: ch(),
                 identity: who(1),
                 rtt_ms,
             });
         }
         tx.send(EngineEvent::PeerRtt {
-            channel: ch(),
+            space: ch(),
             identity: who(2),
             rtt_ms: 5,
         });

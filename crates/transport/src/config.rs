@@ -4,7 +4,7 @@
 use std::future::Future;
 use std::net::SocketAddr;
 
-use harmony_core_types::ChannelId;
+use harmony_core_types::SpaceId;
 use iroh::{EndpointAddr, PublicKey, RelayUrl};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
@@ -83,7 +83,7 @@ impl PeerAddr {
     }
 }
 
-/// An inbound opaque frame, tagged with the channel it arrived on and the
+/// An inbound opaque frame, tagged with the space it arrived on and the
 /// transport-level sender.
 ///
 /// `sender` is the raw iroh endpoint public-key bytes of the **delivering
@@ -97,8 +97,8 @@ impl PeerAddr {
 /// [`IdentityId`]: harmony_core_types::IdentityId
 #[derive(Clone, Debug)]
 pub struct IncomingFrame {
-    /// Channel (gossip topic) the frame arrived on.
-    pub channel: ChannelId,
+    /// Space (gossip topic) the frame arrived on.
+    pub space: SpaceId,
     /// Raw iroh endpoint public-key bytes of the delivering neighbor.
     pub sender: [u8; 32],
     /// The opaque frame payload, exactly as broadcast.
@@ -109,15 +109,15 @@ pub struct IncomingFrame {
 /// in-memory fake can implement this trait so `harmony-engine` is testable with
 /// no network.
 pub trait Transport {
-    /// Broadcast an opaque (already-encrypted) frame to a channel's overlay.
+    /// Broadcast an opaque (already-encrypted) frame to a space's overlay.
     fn broadcast(
         &self,
-        channel: &ChannelId,
+        space: &SpaceId,
         frame: Vec<u8>,
     ) -> impl Future<Output = Result<(), TransportError>> + Send;
 
     /// Take the single aggregate stream of inbound frames across all joined
-    /// channels.
+    /// spaces.
     ///
     /// This is single-consumer: the receiver is handed out once. Calling it
     /// again returns an already-closed receiver (it never panics) — hold on to

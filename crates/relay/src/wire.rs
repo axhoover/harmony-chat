@@ -1,20 +1,20 @@
 //! The catch-up WIRE VOCABULARY for store-and-forward, plus the framing that
-//! lets a peer tell a relay control message apart from a live channel frame.
+//! lets a peer tell a relay control message apart from a live space frame.
 //!
 //! # The vocabulary
-//! Catch-up is PULL-based. A peer returning to a channel sends a
+//! Catch-up is PULL-based. A peer returning to a space sends a
 //! [`RelayMsg::CatchUpRequest`] carrying one cursor per responder
 //! [`RelayInstance`] it has caught up from; every buffering peer answers with a
 //! [`RelayMsg::CatchUpBatch`] of the frames it is missing. Each
 //! [`BufferedFrame`] is an OPAQUE original frame (a live MLS handshake or
-//! application frame, verbatim) tagged with the answering peer's per-channel
+//! application frame, verbatim) tagged with the answering peer's per-space
 //! monotonic `seq`. The relay never decrypts these bytes — it only orders and
 //! replays them; authentication happens downstream in `harmony-crypto` (a forged
 //! frame is rejected there, never trusted here).
 //!
 //! # Framing (the tag)
-//! These control messages ride the SAME opaque transport as live channel frames,
-//! so a receiver must distinguish them. Every frame harmony puts on a channel
+//! These control messages ride the SAME opaque transport as live space frames,
+//! so a receiver must distinguish them. Every frame harmony puts on a space
 //! overlay carries a one-byte leading DISCRIMINANT:
 //!
 //! - [`TAG_LIVE`] (`0x00`) — bytes `1..` are a live, opaque MLS frame, fed
@@ -29,11 +29,11 @@
 //! `harmony-transport`'s opaque `broadcast` / `subscribe`; this module stays
 //! network-agnostic (it never sees iroh) and so is unit-testable directly.
 
-use harmony_core_types::ChannelId;
+use harmony_core_types::SpaceId;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-/// Discriminant byte for a live, opaque channel frame (MLS bytes follow).
+/// Discriminant byte for a live, opaque space frame (MLS bytes follow).
 pub const TAG_LIVE: u8 = 0x00;
 /// Discriminant byte for a [`postcard`]-encoded [`RelayMsg`] (relay control).
 pub const TAG_RELAY: u8 = 0x01;
@@ -43,7 +43,7 @@ pub const TAG_SIGNAL: u8 = 0x02;
 /// The identity of ONE run of ONE peer's relay buffer: 16 random bytes the host
 /// mints from the OS CSPRNG each time it constructs a [`crate::Relay`].
 ///
-/// A buffering peer numbers frames with its own per-channel counter, in its own
+/// A buffering peer numbers frames with its own per-space counter, in its own
 /// receive order, and that counter restarts at 1 whenever the peer restarts
 /// (buffers are memory-only). A sequence number is therefore meaningful ONLY
 /// relative to the instance that assigned it, so every catch-up cursor is keyed
@@ -69,7 +69,7 @@ pub struct CatchUpCursor {
 }
 
 /// One buffered frame in a catch-up batch: an opaque original frame plus the
-/// answering peer's per-channel sequence number.
+/// answering peer's per-space sequence number.
 ///
 /// `seq` is assigned by the BUFFERING peer in its local receive order (see
 /// [`crate::Relay::observe`]); `bytes` is the original frame verbatim. The seq
@@ -79,35 +79,35 @@ pub struct CatchUpCursor {
 /// new epoch).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BufferedFrame {
-    /// The buffering peer's per-channel monotonic sequence number.
+    /// The buffering peer's per-space monotonic sequence number.
     pub seq: u64,
     /// The original opaque frame (live MLS handshake or application bytes).
     pub bytes: Vec<u8>,
 }
 
 /// The store-and-forward catch-up protocol: a request for missing frames and the
-/// batch that answers it. Per channel; never a global cursor.
+/// batch that answers it. Per space; never a global cursor.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RelayMsg {
-    /// "Send me everything on `channel` that I have not applied." Carries the
+    /// "Send me everything on `space` that I have not applied." Carries the
     /// requester's cursor for every responder instance it has caught up from
     /// (at most [`crate::MAX_CATCH_UP_CURSORS`], most recently used first). A
     /// responder looks up ITS OWN instance; no entry means "send from your
     /// oldest buffered frame".
     CatchUpRequest {
-        /// Channel being caught up on (one at a time; cursors are per channel).
-        channel: ChannelId,
+        /// Space being caught up on (one at a time; cursors are per space).
+        space: SpaceId,
         /// The requester's per-instance cursors.
         cursors: Vec<CatchUpCursor>,
     },
     /// One responder's answer: a contiguous window of its buffer, oldest first,
     /// bounded by the carrier's byte budget (see [`crate::Relay::handle_request`]).
     CatchUpBatch {
-        /// Channel the batch belongs to.
-        channel: ChannelId,
+        /// Space the batch belongs to.
+        space: SpaceId,
         /// The responder run that numbered `frames`.
         instance: RelayInstance,
-        /// The highest seq `instance` has assigned on `channel`. A requester
+        /// The highest seq `instance` has assigned on `space`. A requester
         /// whose cursor for `instance` is ABOVE this holds an impossible cursor
         /// (forged, or from a collided instance) and resets it to 0.
         head: u64,
@@ -140,7 +140,7 @@ pub enum WireError {
     UnknownTag(u8),
 }
 
-/// A decoded inbound frame: either an opaque live channel frame or a relay
+/// A decoded inbound frame: either an opaque live space frame or a relay
 /// control message. Produced by [`decode_frame`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InboundFrame {
@@ -196,8 +196,8 @@ pub fn decode_frame(bytes: &[u8]) -> Result<InboundFrame, WireError> {
 mod tests {
     use super::*;
 
-    fn channel() -> ChannelId {
-        ChannelId("general".to_string())
+    fn space() -> SpaceId {
+        SpaceId("general".to_string())
     }
 
     #[test]
@@ -224,7 +224,7 @@ mod tests {
     #[test]
     fn relay_msg_round_trips_and_is_tagged_relay() {
         let msg = RelayMsg::CatchUpRequest {
-            channel: channel(),
+            space: space(),
             cursors: vec![CatchUpCursor {
                 instance: RelayInstance([7; 16]),
                 seq: 7,

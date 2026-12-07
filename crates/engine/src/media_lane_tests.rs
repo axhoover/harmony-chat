@@ -11,7 +11,7 @@
 //! [`Engine::call_keys`] surface and the `#[cfg(test)]` staleness hook, which an
 //! external integration crate cannot name.
 
-use harmony_core_types::{ChannelId, DeviceId, IdentityId};
+use harmony_core_types::{DeviceId, IdentityId, SpaceId};
 use harmony_identity::Keystore;
 use harmony_media_sframe::{BaseKeyProvider, FrameProtector};
 use harmony_store::MemoryStore;
@@ -49,8 +49,8 @@ fn node(name: &str) -> Node {
     node_with(name, config())
 }
 
-fn channel() -> ChannelId {
-    ChannelId("call".to_string())
+fn space() -> SpaceId {
+    SpaceId("call".to_string())
 }
 
 /// Small settle window so a single `tick` past the issue time finalizes; the passive
@@ -105,15 +105,15 @@ fn first_welcome(step: &EngineStep) -> Vec<u8> {
 fn deliver_all(step: &EngineStep, to: &mut Node, from: &IdentityId, now_ms: u64) {
     for out in step.outbound() {
         to.engine
-            .handle_inbound(&out.channel, from, &out.frame, now_ms)
+            .handle_inbound(&out.space, from, &out.frame, now_ms)
             .expect("handle_inbound");
     }
 }
 
 /// A founds `ch`, B publishes a key package, A adds B and ticks to finalize, B joins
 /// from the released welcome. Leaves A and B active at epoch 1, lock-step.
-fn found_and_add(a: &mut Node, b: &mut Node, ch: &ChannelId, now: u64) {
-    a.engine.create_channel(ch).expect("create");
+fn found_and_add(a: &mut Node, b: &mut Node, ch: &SpaceId, now: u64) {
+    a.engine.create_space(ch).expect("create");
     let published = b.engine.publish_key_package(ch).expect("publish kp");
     let kp = first_key_package(&published);
     a.engine.add_member(ch, &kp, now).expect("add b");
@@ -124,11 +124,11 @@ fn found_and_add(a: &mut Node, b: &mut Node, ch: &ChannelId, now: u64) {
         .expect("b joins");
 }
 
-/// Add a third member `c` to a 2-member channel founded by `a` (B is already in).
+/// Add a third member `c` to a 2-member space founded by `a` (B is already in).
 /// `a` adds, ticks to finalize, the welcome goes to `c`, and `b` — a PASSIVE peer —
 /// buffers `a`'s add-commit and applies it on the settle tick, so all three converge to
 /// the same epoch (HIGH-1).
-fn add_third(a: &mut Node, b: &mut Node, c: &mut Node, ch: &ChannelId, now: u64) {
+fn add_third(a: &mut Node, b: &mut Node, c: &mut Node, ch: &SpaceId, now: u64) {
     let published = c.engine.publish_key_package(ch).expect("c publish kp");
     let kp = first_key_package(&published);
     let add = a.engine.add_member(ch, &kp, now).expect("add c");
@@ -144,7 +144,7 @@ fn add_third(a: &mut Node, b: &mut Node, c: &mut Node, ch: &ChannelId, now: u64)
 
 /// Register the same VOICE track on every node so each can both send and receive it
 /// (the call-global track-kind namespace).
-fn register_voice(nodes: &mut [&mut Node], ch: &ChannelId) {
+fn register_voice(nodes: &mut [&mut Node], ch: &SpaceId) {
     for n in nodes {
         n.engine
             .add_local_track(ch, VOICE, TrackKind::Voice)
@@ -188,7 +188,7 @@ fn count_media_frames(step: &EngineStep) -> usize {
 
 #[test]
 fn lane_round_trip_two_members() {
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000);
@@ -234,7 +234,7 @@ fn lane_round_trip_two_members() {
 
 #[test]
 fn multi_fragment_reassembles_to_one_frame() {
-    let ch = channel();
+    let ch = space();
     // Small MTU so the 3 KB payload actually fragments (production never does).
     let mut a = node_with("alice", config_fragmenting());
     let mut b = node_with("bob", config_fragmenting());
@@ -283,7 +283,7 @@ fn multi_fragment_reassembles_to_one_frame() {
 
 #[test]
 fn binding_rejects_forged_and_non_roster_senders() {
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
     let carol = node("carol"); // never added to the group
@@ -332,7 +332,7 @@ fn binding_rejects_forged_and_non_roster_senders() {
 
 #[test]
 fn epoch_change_rekeys_and_retains_window() {
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000);
@@ -389,7 +389,7 @@ fn epoch_change_rekeys_and_retains_window() {
 
 #[test]
 fn membership_change_updates_recipients() {
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
     let mut c = node("carol");
@@ -429,7 +429,7 @@ fn membership_change_updates_recipients() {
 
 #[test]
 fn voice_drop_old_and_loss_surface_through_events() {
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000);
@@ -482,7 +482,7 @@ fn voice_drop_old_and_loss_surface_through_events() {
 
 #[test]
 fn tick_releases_voice_and_gcs_incomplete() {
-    let ch = channel();
+    let ch = space();
     // Small MTU so part (b)'s 3 KB screen frame fragments (so an incomplete partial
     // can be GC'd); production never fragments.
     let mut a = node_with("alice", config_fragmenting());
@@ -541,7 +541,7 @@ fn tick_releases_voice_and_gcs_incomplete() {
 
 #[test]
 fn send_media_refuses_a_stale_epoch() {
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000);
@@ -574,8 +574,8 @@ fn send_media_refuses_a_stale_epoch() {
 // === 9. Leave drops media state ===
 
 #[test]
-fn leaving_channel_drops_media_state() {
-    let ch = channel();
+fn leaving_space_drops_media_state() {
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000);
@@ -584,7 +584,7 @@ fn leaving_channel_drops_media_state() {
         .send_media(&ch, VOICE, b"pre", false, 10_000)
         .expect("send works");
 
-    a.engine.leave_channel(&ch).expect("leave");
+    a.engine.leave_space(&ch).expect("leave");
     assert!(
         a.engine.call_keys(&ch).is_none(),
         "no call-key state survives leave"
@@ -609,7 +609,7 @@ fn leaving_channel_drops_media_state() {
 #[test]
 fn media_lane_outcome_is_deterministic() {
     fn run() -> (usize, Vec<DeviceId>, u32, Vec<u8>) {
-        let ch = channel();
+        let ch = space();
         let mut a = node("alice");
         let mut b = node("bob");
         found_and_add(&mut a, &mut b, &ch, 1_000);
@@ -651,7 +651,7 @@ fn media_lane_outcome_is_deterministic() {
 
 #[test]
 fn media_lane_surface_is_opaque_bytes_and_ids() {
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000);
@@ -680,7 +680,7 @@ fn media_lane_surface_is_opaque_bytes_and_ids() {
     let mut saw_frame = false;
     for ev in &released.events {
         if let EngineEvent::MediaFrame {
-            channel,
+            space,
             sender,
             device,
             track,
@@ -689,7 +689,7 @@ fn media_lane_surface_is_opaque_bytes_and_ids() {
             payload,
         } = ev
         {
-            let _c: &ChannelId = channel;
+            let _c: &SpaceId = space;
             let _s: &IdentityId = sender;
             let _d: &DeviceId = device;
             let _t: &TrackId = track;
@@ -713,7 +713,7 @@ fn media_lane_surface_is_opaque_bytes_and_ids() {
 // start INSTANTLY (no forced epoch advance) while staying nonce-safe.
 #[test]
 fn restart_resumes_send_counter_past_every_used_value() {
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000);
@@ -791,7 +791,7 @@ fn restart_resumes_send_counter_past_every_used_value() {
 // epoch's key matters on restore — a fresh epoch is already CTR-0-safe.
 #[test]
 fn seed_media_send_ctr_is_monotonic_and_current_epoch_only() {
-    let ch = channel();
+    let ch = space();
     let mut a = node("alice");
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000);
@@ -814,8 +814,8 @@ fn seed_media_send_ctr_is_monotonic_and_current_epoch_only() {
         "seeding is monotonic; backward is ignored"
     );
 
-    // An inactive channel is a no-op (no panic, None coordinates).
-    let nope = ChannelId("nope".to_string());
+    // An inactive space is a no-op (no panic, None coordinates).
+    let nope = SpaceId("nope".to_string());
     a.engine.seed_media_send_ctr(&nope, 0, kid, 7);
     assert_eq!(a.engine.media_send_ctr(&nope), None);
 }

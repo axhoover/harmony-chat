@@ -1,6 +1,6 @@
 //! Group message encryption.
 //!
-//! A channel == an MLS group (RFC 9420), implemented with [OpenMLS]. This crate
+//! A space == an MLS group (RFC 9420), implemented with [OpenMLS]. This crate
 //! wraps group lifecycle (create / join / add / remove), application-message
 //! encrypt/decrypt, and handshake (Commit / Welcome) handling behind a small
 //! interface so the rest of the app never touches raw MLS types. Everything that
@@ -24,7 +24,7 @@
 //!
 //! Modules: [`mod@error`] (the boundary error + OpenMLS-error classifier),
 //! [`mod@wire`] (identity/credential helpers + the group-state snapshot codec),
-//! [`mod@group`] (the live [`ChannelGroup`] + [`PendingMember`] + inbound-frame
+//! [`mod@group`] (the live [`SpaceGroup`] + [`PendingMember`] + inbound-frame
 //! classification), [`mod@signal`] (the per-epoch signal lane for ephemeral state).
 //!
 //! [OpenMLS]: https://book.openmls.tech
@@ -37,13 +37,13 @@ mod signal;
 mod wire;
 
 pub use error::CryptoError;
-pub use group::{frame_meta, ChannelGroup, FrameMeta, Incoming, PendingMember};
+pub use group::{frame_meta, FrameMeta, Incoming, PendingMember, SpaceGroup};
 pub use harmony_account::{DeviceCredential, VerifiedDevice};
 pub use openmls_basic_credential::SignatureKeyPair;
 pub use signal::{OpenedSignal, MAX_SIGNAL_BODY, SIGNAL_EXPORTER_LABEL};
 pub use wire::{device_in_key_package, signer_from_device};
 
-/// The one ciphersuite every channel uses: the post-quantum HYBRID suite
+/// The one ciphersuite every space uses: the post-quantum HYBRID suite
 /// `MLS_128_MLKEM768X25519_AES256GCM_SHA384_Ed25519` (draft-ietf-mls-pq-ciphersuites
 /// TBD2; OpenMLS's provisional code point `0x004E`). Its HPKE KEM is X-Wing
 /// (ML-KEM-768 + X25519, KEM id `0x647a`), so every KeyPackage, UpdatePath and Welcome

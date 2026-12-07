@@ -10,8 +10,8 @@
 //! postcard `Content` enum. A content kind this build does not know decodes to the
 //! [`Content::Unknown`] placeholder, so it is still stored, ordered and replayed.
 //!
-//! The message header carries neither the id, the author nor the channel. The
-//! receiver takes the author from the MLS-authenticated sender and the channel from
+//! The message header carries neither the id, the author nor the space. The
+//! receiver takes the author from the MLS-authenticated sender and the space from
 //! the group the frame arrived on, and computes the content-addressed id itself
 //! ([`message_id`] over the raw `content_body`), so none of the three can be forged.
 //!
@@ -43,7 +43,7 @@ pub(super) const KIND_PROFILE: u32 = 1; // body = postcard(ProfileRecord)
 pub(super) const KIND_ACCOUNT: u32 = 2; // body = postcard(AccountAnnounce)
 
 /// The wire form of a logged chat [`Message`]. Only the fields the receiver cannot
-/// derive travel: the author is the MLS sender, the channel is the arrival group,
+/// derive travel: the author is the MLS sender, the space is the arrival group,
 /// and the id is computed from the rest (see the module docs). Append fields to the
 /// end only.
 #[derive(Debug, Serialize, Deserialize)]
@@ -69,6 +69,8 @@ pub(super) mod content_kinds {
     pub(in crate::engine) const REACTION: u32 = 3; // postcard(Reaction)
     pub(in crate::engine) const EMOJI: u32 = 4; // postcard(EmojiChange)
     pub(in crate::engine) const CALL: u32 = 5; // postcard(CallEvent)
+                                               // 6 is reserved for the membership work's `Leave` op.
+    pub(in crate::engine) const CHANNEL: u32 = 7; // postcard(ChannelChange)
 }
 
 /// Body of a [`Content::Edit`].
@@ -103,6 +105,7 @@ pub(super) fn encode_content(content: &Content) -> Result<(u32, Vec<u8>), Engine
         Content::Reaction(reaction) => (k::REACTION, postcard_body(reaction)?),
         Content::Emoji(change) => (k::EMOJI, postcard_body(change)?),
         Content::Call(event) => (k::CALL, postcard_body(event)?),
+        Content::Channel(change) => (k::CHANNEL, postcard_body(change)?),
         Content::Unknown { kind, raw } => (*kind, raw.clone()),
     })
 }
@@ -125,6 +128,7 @@ pub(super) fn decode_content(content_kind: u32, content_body: Vec<u8>) -> Conten
         k::REACTION => decode_body::<Reaction>(&content_body).map(Content::Reaction),
         k::EMOJI => decode_body::<EmojiChange>(&content_body).map(Content::Emoji),
         k::CALL => decode_body::<CallEvent>(&content_body).map(Content::Call),
+        k::CHANNEL => decode_body::<ChannelChange>(&content_body).map(Content::Channel),
         _ => Err(EngineError::UnsendableContent(content_kind)),
     };
     // Canonical form only: postcard ignores trailing bytes, so two different bodies
@@ -144,24 +148,24 @@ pub(super) fn decode_content(content_kind: u32, content_body: Vec<u8>) -> Conten
 }
 
 /// Content-addressed [`MessageId`]:
-/// `H("harmony-message-id:v2" ‖ author ‖ len(channel) ‖ channel ‖ logical ‖ content_kind ‖ len(body) ‖ body)`
+/// `H("harmony-message-id:v2" ‖ author ‖ len(space) ‖ space ‖ logical ‖ content_kind ‖ len(body) ‖ body)`
 /// with every integer little-endian (`u64` lengths). It hashes the WIRE bytes of the
 /// content, so a receiver computes the same id from the bytes it received, for every
 /// kind including ones it cannot decode.
 pub(super) fn message_id(
     author: &IdentityId,
-    channel: &ChannelId,
+    space: &SpaceId,
     logical: u64,
     content: &Content,
 ) -> Result<MessageId, EngineError> {
     let (kind, body) = encode_content(content)?;
-    Ok(message_id_raw(author, channel, logical, kind, &body))
+    Ok(message_id_raw(author, space, logical, kind, &body))
 }
 
 /// [`message_id`] over an already-encoded content body.
 pub(super) fn message_id_raw(
     author: &IdentityId,
-    channel: &ChannelId,
+    space: &SpaceId,
     logical: u64,
     content_kind: u32,
     content_body: &[u8],
@@ -169,7 +173,7 @@ pub(super) fn message_id_raw(
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"harmony-message-id:v2");
     hasher.update(&author.0);
-    let chan = channel.0.as_bytes();
+    let chan = space.0.as_bytes();
     hasher.update(&(chan.len() as u64).to_le_bytes());
     hasher.update(chan);
     hasher.update(&logical.to_le_bytes());
@@ -221,14 +225,14 @@ pub(super) fn postcard_body<T: Serialize>(value: &T) -> Result<Vec<u8>, EngineEr
 /// a chat [`Message`] from its [`WireMessage`].
 pub(super) struct FrameOrigin<'a> {
     /// The group the frame arrived on.
-    pub(super) channel: &'a ChannelId,
+    pub(super) space: &'a SpaceId,
     /// The account of the MLS-authenticated sending leaf.
     pub(super) sender: &'a IdentityId,
 }
 
 /// Inverse of [`encode_payload`]:
 /// - `Ok(Some(_))`: a kind we know, decoded. A chat message is rebuilt with the
-///   author and channel from `origin` and its id computed from the received bytes.
+///   author and space from `origin` and its id computed from the received bytes.
 /// - `Ok(None)`: an envelope kind we do not know; the caller skips the frame.
 /// - `Err(_)`: empty bytes, a version byte other than [`FRAME_VERSION`], a malformed
 ///   envelope, or a malformed body for a known kind.
@@ -254,14 +258,14 @@ pub(super) fn decode_payload(
             let wire: WireMessage = decode_body(body)?;
             let id = message_id_raw(
                 origin.sender,
-                origin.channel,
+                origin.space,
                 wire.time.logical,
                 wire.content_kind,
                 &wire.content_body,
             );
             AppPayload::Chat(Message {
                 id,
-                channel: origin.channel.clone(),
+                space: origin.space.clone(),
                 author: origin.sender.clone(),
                 time: wire.time,
                 content: decode_content(wire.content_kind, wire.content_body),
@@ -345,16 +349,16 @@ mod payload_codec_tests {
     use super::*;
     use harmony_core_types::{EmojiRef, ReactionOp};
 
-    fn channel() -> ChannelId {
-        ChannelId("general".to_string())
+    fn space() -> SpaceId {
+        SpaceId("general".to_string())
     }
 
     fn author() -> IdentityId {
         IdentityId([3u8; 32])
     }
 
-    fn origin<'a>(channel: &'a ChannelId, sender: &'a IdentityId) -> FrameOrigin<'a> {
-        FrameOrigin { channel, sender }
+    fn origin<'a>(space: &'a SpaceId, sender: &'a IdentityId) -> FrameOrigin<'a> {
+        FrameOrigin { space, sender }
     }
 
     /// A message as the SENDER builds it: id computed by `message_id`.
@@ -364,8 +368,8 @@ mod payload_codec_tests {
             wall_clock_ms: 1_000,
         };
         Message {
-            id: message_id(&author(), &channel(), time.logical, &content).expect("id"),
-            channel: channel(),
+            id: message_id(&author(), &space(), time.logical, &content).expect("id"),
+            space: space(),
             author: author(),
             time,
             content,
@@ -373,8 +377,8 @@ mod payload_codec_tests {
         }
     }
 
-    fn decode_chat(bytes: &[u8], channel: &ChannelId, sender: &IdentityId) -> Message {
-        match decode_payload(bytes, origin(channel, sender)).expect("decode") {
+    fn decode_chat(bytes: &[u8], space: &SpaceId, sender: &IdentityId) -> Message {
+        match decode_payload(bytes, origin(space, sender)).expect("decode") {
             Some(AppPayload::Chat(m)) => m,
             other => panic!("expected Some(Chat), got {other:?}"),
         }
@@ -394,6 +398,17 @@ mod payload_codec_tests {
                 mentions: vec![IdentityId([4u8; 32])],
                 reply_to: Some(target.clone()),
                 attachments: vec![file.clone()],
+                channel: ChannelId([6; 32]),
+            }),
+            Content::Channel(ChannelChange::Create {
+                name: "design".to_string(),
+            }),
+            Content::Channel(ChannelChange::Rename {
+                target: ChannelId([6; 32]),
+                name: "design-2".to_string(),
+            }),
+            Content::Channel(ChannelChange::Delete {
+                target: ChannelId([6; 32]),
             }),
             Content::Edit {
                 target: target.clone(),
@@ -418,14 +433,14 @@ mod payload_codec_tests {
     }
 
     /// Every content kind round-trips, and the receiver rebuilds exactly the
-    /// sender's message: same id, author, channel, time, lifetime and content.
+    /// sender's message: same id, author, space, time, lifetime and content.
     #[test]
     fn every_content_kind_round_trips_with_the_senders_id() {
         for content in all_contents() {
             let sent = message(content);
             let bytes = encode_payload(&AppPayload::Chat(sent.clone())).expect("encode");
             assert_eq!(bytes[0], FRAME_VERSION);
-            let got = decode_chat(&bytes, &channel(), &author());
+            let got = decode_chat(&bytes, &space(), &author());
             assert_eq!(got, sent);
         }
     }
@@ -437,23 +452,24 @@ mod payload_codec_tests {
             .iter()
             .map(|c| encode_content(c).expect("encode").0)
             .collect();
-        assert_eq!(kinds, vec![0, 1, 2, 3, 4, 5]);
+        // 6 is reserved for the membership work's `Leave`; the three channel changes share 7.
+        assert_eq!(kinds, vec![0, 7, 7, 7, 1, 2, 3, 4, 5]);
     }
 
-    /// The author and channel come from where the frame arrived, never from the
+    /// The author and space come from where the frame arrived, never from the
     /// frame: a different sender or arrival group yields a different message with a
     /// different id, so a member cannot speak for another or plant rows elsewhere.
     #[test]
-    fn author_and_channel_come_from_the_origin() {
+    fn author_and_space_come_from_the_origin() {
         let sent = message(Content::Post(Post::text("hi")));
         let bytes = encode_payload(&AppPayload::Chat(sent.clone())).expect("encode");
         let mallory = IdentityId([8u8; 32]);
-        let other = ChannelId("random".to_string());
-        let as_mallory = decode_chat(&bytes, &channel(), &mallory);
+        let other = SpaceId("random".to_string());
+        let as_mallory = decode_chat(&bytes, &space(), &mallory);
         assert_eq!(as_mallory.author, mallory);
         assert_ne!(as_mallory.id, sent.id);
         let elsewhere = decode_chat(&bytes, &other, &author());
-        assert_eq!(elsewhere.channel, other);
+        assert_eq!(elsewhere.space, other);
         assert_ne!(elsewhere.id, sent.id);
     }
 
@@ -471,18 +487,18 @@ mod payload_codec_tests {
             content_body: vec![0xab, 0xcd],
         };
         let bytes = encode_envelope(KIND_CHAT, postcard_body(&wire).expect("wire")).expect("env");
-        let got = decode_chat(&bytes, &channel(), &author());
+        let got = decode_chat(&bytes, &space(), &author());
         assert!(matches!(
             &got.content,
             Content::Unknown { kind: 999, raw } if raw == &[0xab, 0xcd]
         ));
         assert_eq!(
             got.id,
-            message_id_raw(&author(), &channel(), 5, 999, &[0xab, 0xcd])
+            message_id_raw(&author(), &space(), 5, 999, &[0xab, 0xcd])
         );
         // The placeholder re-hashes to the same id from the stored content.
         assert_eq!(
-            message_id(&author(), &channel(), 5, &got.content).expect("id"),
+            message_id(&author(), &space(), 5, &got.content).expect("id"),
             got.id
         );
     }
@@ -520,7 +536,7 @@ mod payload_codec_tests {
         let bytes = encode_payload(&payload).expect("encode");
         let envelope: AppEnvelope = decode_body(&bytes[1..]).expect("envelope");
         assert_eq!(envelope.kind, KIND_PROFILE);
-        let got = decode_payload(&bytes, origin(&channel(), &author()))
+        let got = decode_payload(&bytes, origin(&space(), &author()))
             .expect("decode")
             .expect("known kind");
         assert_eq!(format!("{got:?}"), format!("{payload:?}"));
@@ -544,7 +560,10 @@ mod payload_codec_tests {
             ),
             (
                 signal_kinds::TYPING,
-                Signal::Typing(TypingBeat { sent_ms: 42 }),
+                Signal::Typing(TypingBeat {
+                    sent_ms: 42,
+                    channel: ChannelId([5; 32]),
+                }),
             ),
         ];
         for (kind, signal) in cases {
@@ -585,7 +604,7 @@ mod payload_codec_tests {
     fn unknown_envelope_kind_is_skipped() {
         let bytes = encode_envelope(99, vec![0xde, 0xad]).expect("env");
         assert!(matches!(
-            decode_payload(&bytes, origin(&channel(), &author())),
+            decode_payload(&bytes, origin(&space(), &author())),
             Ok(None)
         ));
         assert!(!is_account_frame(&bytes));
@@ -607,7 +626,7 @@ mod payload_codec_tests {
         for frame in frames {
             assert!(
                 matches!(
-                    decode_payload(&frame, origin(&channel(), &author())),
+                    decode_payload(&frame, origin(&space(), &author())),
                     Err(EngineError::Serialization(_))
                 ),
                 "{frame:?}"

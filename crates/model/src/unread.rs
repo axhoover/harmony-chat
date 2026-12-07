@@ -1,9 +1,9 @@
-//! Unread and mention counts against a per-channel last-read watermark (#74).
+//! Unread and mention counts against a per-space last-read watermark (#74).
 //!
-//! The watermark is a Lamport `logical` clock the app persists per channel: every
+//! The watermark is a Lamport `logical` clock the app persists per space: every
 //! post by someone else with a greater clock is unread. A tie is already read.
 
-use harmony_core_types::{Content, IdentityId, Message};
+use harmony_core_types::{ChannelId, Content, IdentityId, Message};
 
 use crate::is_valid;
 
@@ -36,11 +36,47 @@ pub fn mentions(op: &Message, me: &IdentityId) -> bool {
 }
 
 /// Count the unread posts in `ops` that @-mention `me` ([`mentions`]), so a mention
-/// badge clears exactly when the channel's watermark passes them.
+/// badge clears exactly when the space's watermark passes them.
 pub fn mentions_after(ops: &[Message], last_read: u64, me: &IdentityId) -> u32 {
     let count = ops
         .iter()
         .filter(|op| unread_post(op, last_read, me) && mentions(op, me))
+        .count();
+    u32::try_from(count).unwrap_or(u32::MAX)
+}
+
+/// Whether `op` is a post in `channel`.
+fn in_channel(op: &Message, channel: &ChannelId) -> bool {
+    op.content
+        .post()
+        .is_some_and(|post| post.channel == *channel)
+}
+
+/// [`unread_after`] for one channel of the space: unread posts in `channel` against
+/// that channel's own watermark.
+pub fn unread_in_channel(
+    ops: &[Message],
+    channel: &ChannelId,
+    last_read: u64,
+    me: &IdentityId,
+) -> u32 {
+    let count = ops
+        .iter()
+        .filter(|op| in_channel(op, channel) && unread_post(op, last_read, me))
+        .count();
+    u32::try_from(count).unwrap_or(u32::MAX)
+}
+
+/// [`mentions_after`] for one channel of the space.
+pub fn mentions_in_channel(
+    ops: &[Message],
+    channel: &ChannelId,
+    last_read: u64,
+    me: &IdentityId,
+) -> u32 {
+    let count = ops
+        .iter()
+        .filter(|op| in_channel(op, channel) && unread_post(op, last_read, me) && mentions(op, me))
         .count();
     u32::try_from(count).unwrap_or(u32::MAX)
 }

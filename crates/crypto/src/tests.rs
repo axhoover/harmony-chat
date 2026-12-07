@@ -1,12 +1,12 @@
 //! Deterministic, in-memory tests. No network, no persistence.
 //!
-//! Each test wires up two or three [`ChannelGroup`]s in the same process and
+//! Each test wires up two or three [`SpaceGroup`]s in the same process and
 //! hand-delivers the opaque frames between them, exactly as the relay layer
 //! eventually will — so we can prove ordering/conflict behavior with no I/O.
 
 use super::*;
 use harmony_account::DeviceCredential;
-use harmony_core_types::{ChannelId, IdentityId};
+use harmony_core_types::{IdentityId, SpaceId};
 use openmls::prelude::SignatureScheme;
 
 /// A test peer: one DEVICE of an account. Each peer gets its own random
@@ -51,15 +51,15 @@ impl Peer {
     }
 }
 
-fn channel() -> ChannelId {
-    ChannelId("general".to_string())
+fn space() -> SpaceId {
+    SpaceId("general".to_string())
 }
 
-/// Build a 2-member group: `a` creates the channel and adds `b` via its
+/// Build a 2-member group: `a` creates the space and adds `b` via its
 /// published key package. Returns both live groups, in lock-step.
-fn two_member_group(a: &Peer, b: &Peer) -> (ChannelGroup, ChannelGroup) {
-    let ch = channel();
-    let mut group_a = ChannelGroup::create(&ch, &a.signer, &a.cred).expect("create");
+fn two_member_group(a: &Peer, b: &Peer) -> (SpaceGroup, SpaceGroup) {
+    let ch = space();
+    let mut group_a = SpaceGroup::create(&ch, &a.signer, &a.cred).expect("create");
 
     let pending_b = PendingMember::new(&ch);
     let kp_b = pending_b
@@ -143,7 +143,7 @@ fn removed_member_cannot_decrypt_subsequent_message() {
         .encrypt_app(&a.signer, b"members only")
         .expect("a encrypts post-removal");
     match group_b.process_incoming(&frame) {
-        Err(CryptoError::NotAMember(ch)) => assert_eq!(ch, channel()),
+        Err(CryptoError::NotAMember(ch)) => assert_eq!(ch, space()),
         other => panic!("expected NotAMember, got {other:?}"),
     }
 }
@@ -155,7 +155,7 @@ fn concurrent_commits_detected_not_corrupting() {
     let a = Peer::new(1);
     let b = Peer::new(2);
     let c = Peer::new(3);
-    let ch = channel();
+    let ch = space();
 
     // Build A + B.
     let (mut group_a, mut group_b) = two_member_group(&a, &b);
@@ -276,7 +276,7 @@ fn is_member_reflects_group_membership() {
 #[test]
 fn device_in_key_package_reads_the_credential_device() {
     let b = Peer::new(7);
-    let pending = PendingMember::new(&channel());
+    let pending = PendingMember::new(&space());
     let kp = pending
         .publish_key_package(&b.signer, &b.cred)
         .expect("publish key package");
@@ -299,7 +299,7 @@ fn device_in_key_package_reads_the_credential_device() {
 /// but is signed by the attacker's key — a well-formed, self-signed leaf that
 /// impersonates another account. Exactly the modified-client attack #1 closes.
 fn spoofed_key_package(attacker: &Peer, victim: &Peer) -> Vec<u8> {
-    PendingMember::new(&channel())
+    PendingMember::new(&space())
         .spoofed_key_package(&attacker.signer, &victim.cred)
         .expect("publish spoofed key package")
 }
@@ -344,8 +344,8 @@ fn add_member_rejects_credential_signature_key_mismatch() {
     let a = Peer::new(1);
     let attacker = Peer::new(9);
     let victim = Peer::new(2);
-    let ch = channel();
-    let mut group_a = ChannelGroup::create(&ch, &a.signer, &a.cred).expect("create");
+    let ch = space();
+    let mut group_a = SpaceGroup::create(&ch, &a.signer, &a.cred).expect("create");
 
     // A KeyPackage that claims to be `victim` but is signed by the attacker's key.
     let kp_spoof = spoofed_key_package(&attacker, &victim);
@@ -407,8 +407,8 @@ fn joining_a_welcome_that_carries_a_spoofed_leaf_is_rejected() {
     let attacker = Peer::new(9);
     let victim = Peer::new(7);
     let b = Peer::new(2);
-    let ch = channel();
-    let mut group_a = ChannelGroup::create(&ch, &a.signer, &a.cred).expect("create");
+    let ch = space();
+    let mut group_a = SpaceGroup::create(&ch, &a.signer, &a.cred).expect("create");
 
     // A (malicious) seats a spoofed leaf into its OWN tree.
     let kp_spoof = spoofed_key_package(&attacker, &victim);
@@ -441,7 +441,7 @@ fn reprocessing_a_stale_commit_is_a_typed_error_and_changes_nothing() {
 
     // Produce a broadcastable, already-applied commit by adding a fresh member.
     let c = Peer::new(3);
-    let pending_c = PendingMember::new(&channel());
+    let pending_c = PendingMember::new(&space());
     let kp_c = pending_c
         .publish_key_package(&c.signer, &c.cred)
         .expect("publish c");
@@ -484,12 +484,12 @@ fn reprocessing_a_stale_commit_is_a_typed_error_and_changes_nothing() {
 /// the engine's restart-time orphan reconciliation depends on: a peer that persists
 /// its group inside the settle window (app closed / crashed after staging a commit
 /// but before merge/discard) carries `has_pending_commit() == true` into the next
-/// launch, where the engine must discard it to avoid wedging the channel.
+/// launch, where the engine must discard it to avoid wedging the space.
 #[test]
 fn save_state_round_trips_a_staged_pending_commit() {
     let a = Peer::new(1);
-    let ch = channel();
-    let mut group = ChannelGroup::create(&ch, &a.signer, &a.cred).expect("create");
+    let ch = space();
+    let mut group = SpaceGroup::create(&ch, &a.signer, &a.cred).expect("create");
 
     // Stage a self-update WITHOUT merging it -> a pending commit now lives in the
     // provider storage that `save_state` snapshots.
@@ -504,7 +504,7 @@ fn save_state_round_trips_a_staged_pending_commit() {
     // NOT dropped), so a revived group reports it as pending — the orphan the engine
     // must reconcile on restart.
     let blob = group.save_state().expect("save_state");
-    let revived = ChannelGroup::load_state(&ch, &blob).expect("load_state");
+    let revived = SpaceGroup::load_state(&ch, &blob).expect("load_state");
     assert!(
         revived.has_pending_commit(),
         "a persisted-while-pending blob revives WITH the pending commit"
@@ -569,7 +569,7 @@ fn two_devices_of_one_account_are_one_member_with_two_leaves() {
     let (mut group_a, mut group_b) = two_member_group(&a, &b);
 
     // A adds B's second device; both of B's devices end up in the group.
-    let pending = PendingMember::new(&channel());
+    let pending = PendingMember::new(&space());
     let kp = pending.publish_key_package(&b2.signer, &b2.cred).unwrap();
     assert_eq!(
         device_in_key_package(&kp).unwrap().device_key,
@@ -634,7 +634,7 @@ fn removing_an_account_removes_all_its_leaves_in_one_commit() {
     let b = Peer::new(2);
     let b2 = b.second_device();
     let (mut group_a, _group_b) = two_member_group(&a, &b);
-    let kp = PendingMember::new(&channel())
+    let kp = PendingMember::new(&space())
         .publish_key_package(&b2.signer, &b2.cred)
         .unwrap();
     group_a.add_member(&a.signer, &kp).unwrap();
@@ -657,12 +657,12 @@ fn a_signer_that_does_not_match_the_credential_cannot_build_a_leaf() {
     let a = Peer::new(1);
     let b = Peer::new(2);
     assert!(matches!(
-        ChannelGroup::create(&channel(), &a.signer, &b.cred),
+        SpaceGroup::create(&space(), &a.signer, &b.cred),
         Err(CryptoError::LeafIdentityMismatch)
     ));
 }
 
-/// The channel ciphersuite is the post-quantum hybrid (X-Wing KEM) suite, and its
+/// The space ciphersuite is the post-quantum hybrid (X-Wing KEM) suite, and its
 /// signature scheme matches the Ed25519 identity signer. Pins the PQ choice so a
 /// refactor cannot silently fall back to a classical-only KEM.
 #[test]
@@ -681,7 +681,7 @@ fn ciphersuite_is_the_post_quantum_hybrid() {
     // And the groups really run on it end to end (a KeyPackage carries an X-Wing
     // init key: 1 216-byte encapsulation key, far above a 32-byte X25519 key).
     let a = Peer::new(1);
-    let kp = PendingMember::new(&channel())
+    let kp = PendingMember::new(&space())
         .publish_key_package(&a.signer, &a.cred)
         .expect("key package");
     assert!(
@@ -694,9 +694,9 @@ fn ciphersuite_is_the_post_quantum_hybrid() {
 // === Signal lane ===
 
 /// `a`, `b` and `c` in one group at the same epoch.
-fn three_member_group(a: &Peer, b: &Peer, c: &Peer) -> (ChannelGroup, ChannelGroup, ChannelGroup) {
+fn three_member_group(a: &Peer, b: &Peer, c: &Peer) -> (SpaceGroup, SpaceGroup, SpaceGroup) {
     let (mut group_a, mut group_b) = two_member_group(a, b);
-    let pending_c = PendingMember::new(&channel());
+    let pending_c = PendingMember::new(&space());
     let kp_c = pending_c
         .publish_key_package(&c.signer, &c.cred)
         .expect("publish c");
@@ -709,7 +709,7 @@ fn three_member_group(a: &Peer, b: &Peer, c: &Peer) -> (ChannelGroup, ChannelGro
 
 /// Re-seal `frame`'s plaintext (signature included) under a different header, as a
 /// member holding the shared signal key could. Only the signature can catch it.
-fn reseal_with_leaf(group: &ChannelGroup, frame: &[u8], new_leaf: u32) -> Vec<u8> {
+fn reseal_with_leaf(group: &SpaceGroup, frame: &[u8], new_leaf: u32) -> Vec<u8> {
     use chacha20poly1305::aead::{Aead, KeyInit, Payload};
     use chacha20poly1305::{XChaCha20Poly1305, XNonce};
     let key = group

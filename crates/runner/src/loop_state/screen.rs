@@ -9,12 +9,12 @@ pub(crate) struct ScreenState {
     /// per-share encode worker; when `None` (the default) `screen_io` stays empty and behavior
     /// is unchanged.
     pub(crate) screen_backend: Option<DynScreenBackend>,
-    /// Per-channel screen-share sender state for channels WE are currently sharing on
+    /// Per-space screen-share sender state for spaces WE are currently sharing on
     /// (the worker-thread handle + its stop flag + generation). Inserted by
     /// [`LoopState::do_start_screen_share`], dropped (signalling the worker to stop, which stops
     /// capture) on `stop_screen_share` / `end_call` / leave. Empty without a screen backend.
-    pub(crate) screen_io: BTreeMap<ChannelId, ScreenShareIo>,
-    /// Sender half of the per-share worker → loop segment channel (milestone
+    pub(crate) screen_io: BTreeMap<SpaceId, ScreenShareIo>,
+    /// Sender half of the per-share worker → loop segment space (milestone
     /// screen-hwencode). Each worker holds a CLONE; the single receiver is owned by
     /// [`run_loop`] and drained into [`LoopState::on_screen_segment`]. Bounded
     /// ([`SCREEN_SEGMENT_BUFFER`]).
@@ -29,14 +29,14 @@ pub(crate) struct ScreenState {
     pub(crate) screen_quality: ScreenQuality,
 }
 
-/// Per-channel SCREEN-SHARE sender state (milestone screen-hwencode): the handle to the
+/// Per-space SCREEN-SHARE sender state (milestone screen-hwencode): the handle to the
 /// dedicated per-share ENCODE WORKER thread. Present ONLY while THIS peer is sharing its
-/// screen on the channel (between [`RunnerHandle::start_screen_share`] and `stop`).
+/// screen on the space (between [`RunnerHandle::start_screen_share`] and `stop`).
 ///
 /// Capture + encode no longer run on the runner's `select!` loop — a slow 1080p encode would
 /// stall voice/timers. Instead [`Self::do_start_screen_share`] spawns a worker that OWNS the
 /// capture + [`ScreenEncoder`], paces itself at [`SCREEN_SHARE_FPS`], and sends each finished
-/// [`EncodedSegment`] back over a channel; the loop's only screen work is the engine-touching
+/// [`EncodedSegment`] back over a space; the loop's only screen work is the engine-touching
 /// gate+send ([`Self::on_screen_segment`]). Dropping this struct signals the worker to stop
 /// (its [`Drop`] sets `stop`); the worker then drops its capture (stopping the macOS
 /// `SCStream`). Independent of [`MediaCallIo`] — screen share has no audio/decoders/mixer.
@@ -46,7 +46,7 @@ pub(crate) struct ScreenShareIo {
     pub(crate) stop: Arc<AtomicBool>,
     /// Monotonic per-share id. Stamped on every segment the worker emits and checked in
     /// [`Self::on_screen_segment`], so a few late segments from a DETACHED prior worker (after
-    /// a stop, or a restart on the same channel) are dropped instead of mixed into the new
+    /// a stop, or a restart on the same space) are dropped instead of mixed into the new
     /// share's stream.
     pub(crate) generation: u64,
     /// The worker join handle. Held only so it is dropped (DETACHED) on stop — we never join
@@ -64,10 +64,10 @@ impl Drop for ScreenShareIo {
 }
 
 /// One encoded screen segment shipped from a per-share encode worker back to the runner loop
-/// (milestone screen-hwencode). Carries the sharing `channel` + the worker's `generation` (a
+/// (milestone screen-hwencode). Carries the sharing `space` + the worker's `generation` (a
 /// stale-frame guard) alongside the [`EncodedSegment`].
 pub(crate) struct ScreenSegmentMsg {
-    pub(crate) channel: ChannelId,
+    pub(crate) space: SpaceId,
     pub(crate) generation: u64,
     /// The encoded frame, or `None` as the worker's LAST message when the capture source
     /// ended by itself (the shared window closed): the loop then stops the share.
@@ -86,7 +86,7 @@ pub(crate) const SCREEN_SEGMENT_BUFFER: usize = 4;
 /// chain); and sends each finished segment over `tx` stamped with `generation`. Exits when
 /// `stop` is set or the receiver is gone, dropping the capture (stopping the stream).
 pub(crate) fn run_screen_worker(
-    channel: ChannelId,
+    space: SpaceId,
     generation: u64,
     mut capture: Box<dyn ScreenCapture + Send>,
     mut encoder: ScreenEncoder,
@@ -100,9 +100,9 @@ pub(crate) fn run_screen_worker(
         if capture.ended() {
             // The shared window closed (or its display went away): no frame will come again.
             // Tell the loop so it stops the share, then exit.
-            tracing::info!(?channel, "screen capture source ended");
+            tracing::info!(?space, "screen capture source ended");
             let _ = tx.blocking_send(ScreenSegmentMsg {
-                channel: channel.clone(),
+                space: space.clone(),
                 generation,
                 segment: None,
             });
@@ -114,7 +114,7 @@ pub(crate) fn run_screen_worker(
             match encoder.encode_frame(&frame) {
                 Ok(Some(segment)) => {
                     let msg = ScreenSegmentMsg {
-                        channel: channel.clone(),
+                        space: space.clone(),
                         generation,
                         segment: Some(segment),
                     };
@@ -126,7 +126,7 @@ pub(crate) fn run_screen_worker(
                 }
                 Ok(None) => {} // encoder skipped this frame (rate control)
                 Err(e) => {
-                    tracing::warn!(error = %e, ?channel, "screen encode failed; frame dropped")
+                    tracing::warn!(error = %e, ?space, "screen encode failed; frame dropped")
                 }
             }
         }
@@ -135,7 +135,7 @@ pub(crate) fn run_screen_worker(
             std::thread::sleep(rem);
         }
     }
-    tracing::debug!(?channel, "screen encode worker stopped");
+    tracing::debug!(?space, "screen encode worker stopped");
     // `capture` + `encoder` drop here, stopping the capture stream.
 }
 
@@ -150,7 +150,7 @@ pub(crate) fn map_screen_frames(events: Vec<EngineEvent>) -> Vec<EngineEvent> {
         .into_iter()
         .map(|event| match event {
             EngineEvent::MediaFrame {
-                channel,
+                space,
                 sender,
                 track,
                 frame_seq,
@@ -163,11 +163,11 @@ pub(crate) fn map_screen_frames(events: Vec<EngineEvent>) -> Vec<EngineEvent> {
                 // (the "reset"). Pair with the send-side log to see where frames die.
                 tracing::info!(
                     target: "screen_diag",
-                    ?channel, frame_seq, keyframe, bytes = payload.len(),
+                    ?space, frame_seq, keyframe, bytes = payload.len(),
                     "screen frame <- recv"
                 );
                 EngineEvent::ScreenFrame {
-                    channel,
+                    space,
                     sender,
                     frame_seq,
                     keyframe,
@@ -190,7 +190,7 @@ pub(crate) fn map_screen_frames(events: Vec<EngineEvent>) -> Vec<EngineEvent> {
 }
 
 impl LoopState {
-    /// Start sharing our screen on `channel` (milestone screen-hwencode). Requires an active
+    /// Start sharing our screen on `space` (milestone screen-hwencode). Requires an active
     /// call there (the screen track is registered at [`Self::do_start_call`]) and an injected
     /// [`ScreenBackend`]. Builds the capture + a hardware-or-software [`ScreenEncoder`] sized
     /// to the capture's dimensions, then MOVES both onto a dedicated worker thread
@@ -202,19 +202,19 @@ impl LoopState {
     pub(crate) fn do_start_screen_share<S: RunnerStore>(
         &mut self,
         engine: &Engine<S>,
-        channel: ChannelId,
+        space: SpaceId,
         source: ShareSourceId,
     ) -> Result<(), RunnerError> {
         let Some(backend) = self.screen.screen_backend.clone() else {
             tracing::warn!(
-                ?channel,
+                ?space,
                 "screen share requested but no screen backend configured"
             );
             return Err(RunnerError::Screen("no screen backend configured".into()));
         };
         // Screen frames ride the call's attested media connections + registered screen
         // track, so a call must be active first.
-        if !self.call.media_channels.contains(&channel) || engine.epoch(&channel).is_none() {
+        if !self.call.media_spaces.contains(&space) || engine.epoch(&space).is_none() {
             return Err(RunnerError::Screen(
                 "no active call on this channel; start the call first".into(),
             ));
@@ -223,7 +223,7 @@ impl LoopState {
         let capture = backend
             .capture(source, quality.max_height, quality.fps)
             .map_err(|e| {
-                tracing::warn!(error = %e, ?channel, ?source, "screen capture unavailable");
+                tracing::warn!(error = %e, ?space, ?source, "screen capture unavailable");
                 RunnerError::Screen(e)
             })?;
         let (w, h) = capture.dimensions();
@@ -236,7 +236,7 @@ impl LoopState {
         let encoder = match ScreenEncoder::new(w, h, cfg) {
             Ok(encoder) => encoder,
             Err(e) => {
-                tracing::warn!(error = %e, ?channel, "screen encoder init failed; not sharing");
+                tracing::warn!(error = %e, ?space, "screen encoder init failed; not sharing");
                 return Err(RunnerError::Screen(e.to_string()));
             }
         };
@@ -246,12 +246,12 @@ impl LoopState {
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = Arc::clone(&stop);
         let tx = self.screen.screen_tx.clone();
-        let worker_channel = channel.clone();
+        let worker_space = space.clone();
         let handle = std::thread::Builder::new()
             .name("harmony-screen-encode".into())
             .spawn(move || {
                 run_screen_worker(
-                    worker_channel,
+                    worker_space,
                     generation,
                     capture,
                     encoder,
@@ -265,7 +265,7 @@ impl LoopState {
         // Inserting drops any prior entry → signals the old worker to stop (its later segments
         // are filtered by the new `generation`).
         self.screen.screen_io.insert(
-            channel.clone(),
+            space.clone(),
             ScreenShareIo {
                 stop,
                 generation,
@@ -273,7 +273,7 @@ impl LoopState {
             },
         );
         tracing::info!(
-            ?channel,
+            ?space,
             width = w,
             height = h,
             fps = quality.fps,
@@ -282,34 +282,34 @@ impl LoopState {
         Ok(())
     }
 
-    /// Stop sharing our screen on `channel`: drop the [`ScreenShareIo`] (its `Drop` signals
+    /// Stop sharing our screen on `space`: drop the [`ScreenShareIo`] (its `Drop` signals
     /// the worker to stop, which drops its capture, stopping the stream), then broadcast the
     /// stop so viewers drop our tile at once (DEFERRED.md #85a). Idempotent — a no-op (and
     /// no beat) if not sharing there.
     pub(crate) async fn do_stop_screen_share<S: RunnerStore>(
         &mut self,
         engine: &mut Engine<S>,
-        channel: ChannelId,
+        space: SpaceId,
     ) {
-        if self.screen.screen_io.remove(&channel).is_some() {
-            tracing::info!(?channel, "screen share stopped");
-            self.announce_screen_share(engine, &channel, false).await;
+        if self.screen.screen_io.remove(&space).is_some() {
+            tracing::info!(?space, "screen share stopped");
+            self.announce_screen_share(engine, &space, false).await;
         }
     }
 
-    /// Broadcast a screen-share transition on `channel` over the message plane
+    /// Broadcast a screen-share transition on `space` over the message plane
     /// ([`Engine::send_screen_share`]; DEFERRED.md #85a) and drain the step, which also
     /// carries our own `ScreenShareChanged` for the local UI. Best-effort: a failure only
     /// means viewers fall back to the idle timeout, so it is logged, never surfaced.
     pub(crate) async fn announce_screen_share<S: RunnerStore>(
         &mut self,
         engine: &mut Engine<S>,
-        channel: &ChannelId,
+        space: &SpaceId,
         sharing: bool,
     ) {
-        match engine.send_screen_share(channel, sharing, now_ms()) {
+        match engine.send_screen_share(space, sharing, now_ms()) {
             Ok(step) => self.drain(step).await,
-            Err(e) => tracing::warn!(error = %e, ?channel, sharing, "screen-share beat failed"),
+            Err(e) => tracing::warn!(error = %e, ?space, sharing, "screen-share beat failed"),
         }
     }
 
@@ -326,30 +326,30 @@ impl LoopState {
         msg: ScreenSegmentMsg,
     ) {
         let ScreenSegmentMsg {
-            channel,
+            space,
             generation,
             segment,
         } = msg;
-        // Generation guard: a detached prior worker (after stop / restart on the same channel)
+        // Generation guard: a detached prior worker (after stop / restart on the same space)
         // may emit a few buffered segments; drop anything not from the CURRENT share.
-        if self.screen.screen_io.get(&channel).map(|io| io.generation) != Some(generation) {
+        if self.screen.screen_io.get(&space).map(|io| io.generation) != Some(generation) {
             return;
         }
         // The source ended by itself (the shared window closed): stop the share as if the
         // user had pressed Stop, and tell the app why its Share button flipped back.
         let Some(segment) = segment else {
-            self.do_stop_screen_share(engine, channel.clone()).await;
-            self.drain_events(vec![EngineEvent::ScreenShareEnded { channel }]);
+            self.do_stop_screen_share(engine, space.clone()).await;
+            self.drain_events(vec![EngineEvent::ScreenShareEnded { space }]);
             return;
         };
         let me = engine.identity().clone();
         // Same post-restart nonce-safety gate as voice: a closed gate drops this frame.
-        if !self.ensure_media_ready(engine, &channel).await {
+        if !self.ensure_media_ready(engine, &space).await {
             return;
         }
         // Reserve-before-use: persist the counter reservation ahead of this frame; a failed
         // durable write drops the frame rather than risk a nonce reuse.
-        if !self.reserve_media_ahead(engine, &channel) {
+        if !self.reserve_media_ahead(engine, &space) {
             return;
         }
         // Inter-frame coding: the wire keyframe bit VARIES — true on the periodic IDR (a
@@ -361,10 +361,10 @@ impl LoopState {
         // is dialed in (DEFERRED.md #80).
         tracing::info!(
             target: "screen_diag",
-            ?channel, keyframe, bytes = bytes.len(),
+            ?space, keyframe, bytes = bytes.len(),
             "screen frame -> send_media"
         );
-        match engine.send_media(&channel, CALL_SCREEN_TRACK, &bytes, keyframe, now_ms()) {
+        match engine.send_media(&space, CALL_SCREEN_TRACK, &bytes, keyframe, now_ms()) {
             Ok(step) => {
                 self.drain(step).await;
                 // Local SELF-PREVIEW: render our own screen in our own tile so the sharer can
@@ -372,14 +372,14 @@ impl LoopState {
                 // the runner emits a local `ScreenFrame` for ourselves (sender = us) — the same
                 // GUI path a remote viewer uses. Moves `bytes` (no clone).
                 self.drain_events(vec![EngineEvent::ScreenFrame {
-                    channel: channel.clone(),
+                    space: space.clone(),
                     sender: me.clone(),
                     frame_seq: 0,
                     keyframe,
                     data: bytes,
                 }]);
             }
-            Err(e) => tracing::warn!(error = %e, ?channel, "screen send_media failed"),
+            Err(e) => tracing::warn!(error = %e, ?space, "screen send_media failed"),
         }
     }
 }

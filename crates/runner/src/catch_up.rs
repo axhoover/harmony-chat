@@ -1,19 +1,19 @@
-//! Direct-channel catch-up bookkeeping (trust-model F1): which peers we asked,
+//! Direct-space catch-up bookkeeping (trust-model F1): which peers we asked,
 //! so only THEIR batches are applied, and the per-run relay instance.
 //!
 //! A catch-up batch is unauthenticated (its frames are MLS-authenticated, but
 //! the batch's cursor fields are not), and anyone who knows a member's address
 //! can open a direct connection to it. So a batch that arrives over the direct
-//! channel is applied only when its sender — the QUIC-authenticated remote
+//! space is applied only when its sender — the QUIC-authenticated remote
 //! endpoint, never the self-reported reply-to address — is a peer we sent a
-//! catch-up request for that channel within [`CATCH_UP_REPLY_WINDOW`]. The gossip
+//! catch-up request for that space within [`CATCH_UP_REPLY_WINDOW`]. The gossip
 //! overlay needs no such gate: since DEFERRED.md #105 only members hold the
 //! topic key.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use harmony_core_types::ChannelId;
+use harmony_core_types::SpaceId;
 use harmony_engine::RelayInstance;
 
 use crate::RunnerError;
@@ -24,34 +24,34 @@ use crate::RunnerError;
 /// scheduled attempts, a follow-up for the next window) restarts the window.
 pub(crate) const CATCH_UP_REPLY_WINDOW: Duration = Duration::from_secs(60);
 
-/// The catch-up requests we have sent over the direct channel, keyed by channel
+/// The catch-up requests we have sent over the direct space, keyed by space
 /// and the 32-byte endpoint id we addressed.
 #[derive(Debug, Default)]
 pub(crate) struct CatchUpAsks {
-    asked: HashMap<(ChannelId, [u8; 32]), Instant>,
+    asked: HashMap<(SpaceId, [u8; 32]), Instant>,
 }
 
 impl CatchUpAsks {
-    /// Record that we sent `peer` a catch-up request for `channel` at `now`, and
+    /// Record that we sent `peer` a catch-up request for `space` at `now`, and
     /// drop every record older than the reply window (so the map stays bounded
     /// by the peers asked within one window).
-    pub(crate) fn record(&mut self, channel: &ChannelId, peer: [u8; 32], now: Instant) {
+    pub(crate) fn record(&mut self, space: &SpaceId, peer: [u8; 32], now: Instant) {
         self.asked
             .retain(|_, at| now.saturating_duration_since(*at) <= CATCH_UP_REPLY_WINDOW);
-        self.asked.insert((channel.clone(), peer), now);
+        self.asked.insert((space.clone(), peer), now);
     }
 
-    /// Whether a batch for `channel` from the authenticated endpoint `sender`
+    /// Whether a batch for `space` from the authenticated endpoint `sender`
     /// answers a request we sent it within the reply window.
-    pub(crate) fn answers_ours(&self, channel: &ChannelId, sender: [u8; 32], now: Instant) -> bool {
+    pub(crate) fn answers_ours(&self, space: &SpaceId, sender: [u8; 32], now: Instant) -> bool {
         self.asked
-            .get(&(channel.clone(), sender))
+            .get(&(space.clone(), sender))
             .is_some_and(|at| now.saturating_duration_since(*at) <= CATCH_UP_REPLY_WINDOW)
     }
 
-    /// Forget every request for `channel` (we left it).
-    pub(crate) fn forget_channel(&mut self, channel: &ChannelId) {
-        self.asked.retain(|(ch, _), _| ch != channel);
+    /// Forget every request for `space` (we left it).
+    pub(crate) fn forget_space(&mut self, space: &SpaceId) {
+        self.asked.retain(|(ch, _), _| ch != space);
     }
 }
 
@@ -74,12 +74,12 @@ pub fn fresh_relay_instance() -> Result<RelayInstance, RunnerError> {
 mod tests {
     use super::*;
 
-    fn ch(name: &str) -> ChannelId {
-        ChannelId(name.to_string())
+    fn ch(name: &str) -> SpaceId {
+        SpaceId(name.to_string())
     }
 
     #[test]
-    fn only_a_peer_we_asked_on_that_channel_within_the_window_is_accepted() {
+    fn only_a_peer_we_asked_on_that_space_within_the_window_is_accepted() {
         let t0 = Instant::now();
         let mut asks = CatchUpAsks::default();
         let asked = [1u8; 32];
@@ -126,12 +126,12 @@ mod tests {
     }
 
     #[test]
-    fn forgetting_a_channel_drops_only_its_requests() {
+    fn forgetting_a_space_drops_only_its_requests() {
         let t0 = Instant::now();
         let mut asks = CatchUpAsks::default();
         asks.record(&ch("a"), [1u8; 32], t0);
         asks.record(&ch("b"), [1u8; 32], t0);
-        asks.forget_channel(&ch("a"));
+        asks.forget_space(&ch("a"));
         assert!(!asks.answers_ours(&ch("a"), [1u8; 32], t0));
         assert!(asks.answers_ours(&ch("b"), [1u8; 32], t0));
     }
@@ -146,7 +146,7 @@ mod tests {
         const { assert!(CATCH_UP_GOSSIP_BUDGET <= MAX_GOSSIP_PAYLOAD_BYTES) };
 
         // A full-budget direct batch inside the runner's envelope, with a
-        // generously addressed reply-to and the longest channel name.
+        // generously addressed reply-to and the longest space name.
         let from = PeerAddr {
             endpoint_pubkey: [0xFF; 32],
             direct_addrs: (0..64u16)
@@ -162,7 +162,7 @@ mod tests {
         let envelope = crate::KxEnvelope {
             from,
             artifact: crate::KxArtifact::CatchUpBatch {
-                channel: ChannelId("\u{1D11E}".repeat(30)),
+                space: SpaceId("\u{1D11E}".repeat(30)),
                 frame: vec![0xAB; CATCH_UP_DIRECT_BUDGET],
             },
         };

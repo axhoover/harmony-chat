@@ -139,7 +139,7 @@ pub fn is_valid_hex_color(color: &str) -> bool {
 /// the MLS-authenticated sender of the frame that carried it), the record is signed
 /// with that identity's long-term Ed25519 key over a canonical encoding of every
 /// field except the signature, and verification needs only the public [`IdentityId`]
-/// — so a record is verifiable out of band, not just inside the channel it arrived
+/// — so a record is verifiable out of band, not just inside the space it arrived
 /// on. Newer records supersede older ones by [`version`](Self::version)
 /// (author-incremented, last-writer-wins).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

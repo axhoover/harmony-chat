@@ -76,14 +76,14 @@ impl LoopState {
 
     /// Open a peer's profile: build its cached [`ProfileView`] for instant render,
     /// then (best-effort) fire exactly one out-of-band refresh if a provider peer is
-    /// resolvable from shared-channel membership. No resolvable peer ⇒ no fetch.
+    /// resolvable from shared-space membership. No resolvable peer ⇒ no fetch.
     pub(crate) async fn do_open_peer_profile<S: RunnerStore>(
         &mut self,
         engine: &mut Engine<S>,
         identity: IdentityId,
     ) -> OpenedProfile {
         // Read the cached record synchronously, then resolve a provider (a learned
-        // peer on a channel where `identity` is a member).
+        // peer on a space where `identity` is a member).
         let record = engine.profile(&identity);
         let refreshing = match self.resolve_provider(engine, &identity) {
             Some(peer) => {
@@ -93,7 +93,7 @@ impl LoopState {
                 self.drain(step).await;
                 // ...AND, independently of record freshness, fetch the avatar bytes
                 // if we hold only the ref (the common case: the ref arrived via the
-                // in-channel announce, which never fetches the image). Without this a
+                // in-space announce, which never fetches the image). Without this a
                 // pull-on-click of an already-cached record is a no-op and the avatar
                 // never appears.
                 let step = engine.fetch_avatar_if_missing(&identity, hint);
@@ -107,10 +107,10 @@ impl LoopState {
     }
 
     /// Resolve ONE provider peer for an out-of-band profile/avatar pull for
-    /// `identity`: the first peer we have learned on a channel where `identity` is a
+    /// `identity`: the first peer we have learned on a space where `identity` is a
     /// member. (The transport endpoint key is distinct from the messaging identity,
     /// so we cannot address the identity directly; the profile responder serves any
-    /// cached record, and the author serves its own avatar bytes — a shared-channel
+    /// cached record, and the author serves its own avatar bytes — a shared-space
     /// peer is the best available provider.) `None` if none is known (the caller then
     /// performs no fetch). Synchronous, so it holds no `&Engine` across an await.
     pub(crate) fn resolve_provider<S: RunnerStore>(
@@ -118,21 +118,21 @@ impl LoopState {
         engine: &Engine<S>,
         identity: &IdentityId,
     ) -> Option<PeerAddr> {
-        let member_channels: Vec<ChannelId> = engine
-            .active_channels()
+        let member_spaces: Vec<SpaceId> = engine
+            .active_spaces()
             .into_iter()
-            .filter(|channel| engine.is_member(channel, identity))
+            .filter(|space| engine.is_member(space, identity))
             .collect();
-        first_learned_peer(&member_channels, &self.sync.catch_up_peers)
+        first_learned_peer(&member_spaces, &self.sync.catch_up_peers)
     }
 
     /// For every peer `ProfileUpdated` in `step` (a record accepted off the wire),
     /// fetch its avatar bytes from a resolvable provider IF we hold the ref but not
-    /// the image. The in-channel announce rail caches the ref WITHOUT fetching bytes
+    /// the image. The in-space announce rail caches the ref WITHOUT fetching bytes
     /// (see [`Engine::fetch_avatar_if_missing`]), so this is what makes a peer's
     /// avatar appear without an explicit click. Dispatches only the resulting
     /// blob-fetch effects — no events, no recursion (the result rejoins via the
-    /// internal channel and emits `AvatarUpdated`). Fetches at most once per unheld
+    /// internal space and emits `AvatarUpdated`). Fetches at most once per unheld
     /// avatar (`available_avatars` gates re-announces).
     pub(crate) fn auto_fetch_avatars<S: RunnerStore>(
         &mut self,
@@ -237,7 +237,7 @@ impl LoopState {
 
     /// Dispatch one [`ProfileEffect`]: publish our record to the responder (sync),
     /// or spawn a detached task that pulls a record / fetches an avatar over the
-    /// transport and pokes the result back via the internal channel. Avatar BYTES
+    /// transport and pokes the result back via the internal space. Avatar BYTES
     /// move ONLY through [`IrohTransport::fetch_blob`] here — never the record path.
     pub(crate) fn dispatch_profile_effect(&mut self, effect: ProfileEffect) {
         match effect {

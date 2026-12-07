@@ -1,7 +1,7 @@
-//! The incremental [`ChannelModel`]: apply or erase ONE op and recompute only what
+//! The incremental [`SpaceModel`]: apply or erase ONE op and recompute only what
 //! it touches.
 //!
-//! The model keeps a small index of the channel's valid ops by what they fold onto:
+//! The model keeps a small index of the space's valid ops by what they fold onto:
 //! the posts, and per target post the edits, deletes and reactions that name it,
 //! plus the (rare) custom-emoji and call ops. Applying an op updates its index entry
 //! and recomputes only its target post (or the emoji set, or the call state), from
@@ -13,16 +13,18 @@
 use std::collections::{BTreeMap, HashMap};
 
 use harmony_core_types::{
-    CallEvent, Content, EmojiChange, EmojiRef, IdentityId, Message, MessageId, ReactionOp,
+    CallEvent, ChannelChange, Content, EmojiChange, EmojiRef, IdentityId, Message, MessageId,
+    ReactionOp,
 };
 
 use crate::calls::{fold_call_events, CallFold};
+use crate::channels::{fold_channel_changes, ChannelList};
 use crate::emoji::{fold_emoji_changes, EmojiSet};
 use crate::reactions::{ReactionGroup, Reactions};
 use crate::revisions::{EditView, Revisions};
 use crate::{is_valid, order_key, OrderKey};
 
-/// What one [`ChannelModel::apply`] or [`ChannelModel::erase`] changed, so a view can
+/// What one [`SpaceModel::apply`] or [`SpaceModel::erase`] changed, so a view can
 /// refresh only that.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Delta {
@@ -32,10 +34,12 @@ pub enum Delta {
     PostChanged(MessageId),
     /// A post was erased from the log.
     PostRemoved(MessageId),
-    /// The channel's custom-emoji set changed.
+    /// The space's custom-emoji set changed.
     EmojiSetChanged,
     /// The call state (participants or call lines) changed.
     CallsChanged,
+    /// The space's channel list (a channel created, renamed or deleted) changed.
+    ChannelsChanged,
 }
 
 /// Where an indexed op folds, so it can be found again on erase.
@@ -47,6 +51,7 @@ enum Slot {
     Reaction(MessageId),
     Emoji,
     Call,
+    Channel,
 }
 
 #[derive(Clone, Debug)]
@@ -77,39 +82,43 @@ impl TargetOps {
     }
 }
 
-/// Every fold of one channel's ops: the views a render reads, plus the index that
+/// Every fold of one space's ops: the views a render reads, plus the index that
 /// keeps them current one op at a time.
 #[derive(Clone, Debug, Default)]
-pub struct ChannelModel {
+pub struct SpaceModel {
     /// Edits and deletes of posts by their authors.
     pub revisions: Revisions,
     /// Reactions on posts, grouped by emoji.
     pub reactions: Reactions,
-    /// The channel's shared custom-emoji set (DEFERRED.md #90).
+    /// The space's shared custom-emoji set (DEFERRED.md #90).
     pub emoji: EmojiSet,
     /// Call presence: who is in the call, and which ops open or close it.
     pub calls: CallFold,
+    /// The space's channels, `#general` first.
+    pub channels: ChannelList,
     index: HashMap<MessageId, (OrderKey, Slot)>,
     posts: HashMap<MessageId, PostInfo>,
     targets: HashMap<MessageId, TargetOps>,
     emoji_ops: BTreeMap<OrderKey, (EmojiChange, IdentityId)>,
     call_ops: BTreeMap<OrderKey, (MessageId, IdentityId, CallEvent)>,
+    channel_ops: BTreeMap<OrderKey, (MessageId, IdentityId, ChannelChange)>,
 }
 
 /// Two models are equal when they SHOW the same thing: the index is bookkeeping.
-impl PartialEq for ChannelModel {
+impl PartialEq for SpaceModel {
     fn eq(&self, other: &Self) -> bool {
         self.revisions == other.revisions
             && self.reactions == other.reactions
             && self.emoji == other.emoji
             && self.calls == other.calls
+            && self.channels == other.channels
     }
 }
 
-impl ChannelModel {
-    /// Fold `ops` (one channel's log, in ANY order) into its model.
+impl SpaceModel {
+    /// Fold `ops` (one space's log, in ANY order) into its model.
     pub fn build(ops: &[Message]) -> Self {
-        let mut model = ChannelModel::default();
+        let mut model = SpaceModel::default();
         for op in ops {
             model.apply(op);
         }
@@ -184,6 +193,11 @@ impl ChannelModel {
                     .insert(key, (op.id.clone(), op.author.clone(), *event));
                 Slot::Call
             }
+            Content::Channel(change) => {
+                self.channel_ops
+                    .insert(key, (op.id.clone(), op.author.clone(), change.clone()));
+                Slot::Channel
+            }
             Content::Unknown { .. } => return Vec::new(),
         };
         self.index.insert(op.id.clone(), (key, slot.clone()));
@@ -215,6 +229,9 @@ impl ChannelModel {
             }
             Slot::Call => {
                 self.call_ops.remove(&key);
+            }
+            Slot::Channel => {
+                self.channel_ops.remove(&key);
             }
         }
         self.refresh(&slot, id, false)
@@ -254,6 +271,19 @@ impl ChannelModel {
                 } else {
                     self.calls = next;
                     vec![Delta::CallsChanged]
+                }
+            }
+            Slot::Channel => {
+                let next = fold_channel_changes(
+                    self.channel_ops
+                        .iter()
+                        .map(|(order, (id, author, change))| (*order, id, author, change)),
+                );
+                if next == self.channels {
+                    Vec::new()
+                } else {
+                    self.channels = next;
+                    vec![Delta::ChannelsChanged]
                 }
             }
         }

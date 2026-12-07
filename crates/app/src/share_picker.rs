@@ -14,7 +14,7 @@ use std::collections::HashMap;
 
 use base64::Engine as _;
 use dioxus::prelude::*;
-use harmony_core_types::ChannelId;
+use harmony_core_types::SpaceId;
 use harmony_screen::{PixelFormat, RawFrame, ShareSource, ShareSourceId};
 
 use crate::helpers::start_screen_share;
@@ -60,16 +60,16 @@ fn list_error_text(error: &str) -> String {
     }
 }
 
-/// Start sharing `source` on `channel` and close the picker. Detached from the picker's
+/// Start sharing `source` on `space` and close the picker. Detached from the picker's
 /// scope (see the module docs).
-fn share(mut ui: Ui, channel: ChannelId, source: ShareSourceId) {
+fn share(mut ui: Ui, space: SpaceId, source: ShareSourceId) {
     ui.share_picker.set(None);
     dioxus::core::spawn_forever(async move {
-        start_screen_share(ui, &channel, source).await;
+        start_screen_share(ui, &space, source).await;
     });
 }
 
-/// The picker modal. Rendered at the app root while `ui.share_picker` names a channel.
+/// The picker modal. Rendered at the app root while `ui.share_picker` names a space.
 #[component]
 pub(crate) fn SharePicker() -> Element {
     let mut ui = use_context::<Ui>();
@@ -128,7 +128,7 @@ pub(crate) fn SharePicker() -> Element {
         }
     });
 
-    let Some(channel) = open_on else {
+    let Some(space) = open_on else {
         return rsx! {};
     };
     let close = move |_| ui.share_picker.set(None);
@@ -157,7 +157,7 @@ pub(crate) fn SharePicker() -> Element {
                                 source: source.clone(),
                                 thumb: thumbs.read().get(&source.id).cloned(),
                                 selected: picked == Some(source.id),
-                                channel: channel.clone(),
+                                space: space.clone(),
                                 on_select: move |id| selected.set(Some(id)),
                             }
                         }
@@ -172,7 +172,7 @@ pub(crate) fn SharePicker() -> Element {
                                 source: source.clone(),
                                 thumb: thumbs.read().get(&source.id).cloned(),
                                 selected: picked == Some(source.id),
-                                channel: channel.clone(),
+                                space: space.clone(),
                                 on_select: move |id| selected.set(Some(id)),
                             }
                         }
@@ -194,7 +194,7 @@ pub(crate) fn SharePicker() -> Element {
     } else {
         "Share"
     };
-    let share_channel = channel.clone();
+    let share_space = space.clone();
 
     rsx! {
         div { class: "modal-scrim", onclick: close,
@@ -213,7 +213,7 @@ pub(crate) fn SharePicker() -> Element {
                         disabled: share_target.is_none(),
                         onclick: move |_| {
                             if let Some(source) = share_target {
-                                share(ui, share_channel.clone(), source);
+                                share(ui, share_space.clone(), source);
                             }
                         },
                         "{share_label}"
@@ -231,7 +231,7 @@ fn SourceCard(
     source: ShareSource,
     thumb: Option<String>,
     selected: bool,
-    channel: ChannelId,
+    space: SpaceId,
     on_select: EventHandler<ShareSourceId>,
 ) -> Element {
     let ui = use_context::<Ui>();
@@ -247,7 +247,7 @@ fn SourceCard(
             class: "{class}",
             title: "{source.title}",
             onclick: move |_| on_select.call(id),
-            ondoubleclick: move |_| share(ui, channel.clone(), id),
+            ondoubleclick: move |_| share(ui, space.clone(), id),
             div { class: "share-card-thumb",
                 if let Some(url) = thumb {
                     img { src: "{url}", alt: "" }

@@ -13,7 +13,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use harmony_core_types::{ChannelId, Content, IdentityId, Post, PresenceState};
+use harmony_core_types::{Content, IdentityId, Post, PresenceState, SpaceId};
 use harmony_engine::{Engine, EngineConfig, EngineEvent, EngineStep, KeyExchange, RelayInstance};
 use harmony_identity::Keystore;
 use harmony_store::RedbStore;
@@ -75,10 +75,10 @@ fn delta(counter: &AtomicU64, before: u64) -> u64 {
 
 #[test]
 fn chat_send_and_receive_each_cost_one_durable_commit() {
-    let ch = ChannelId("general".to_string());
+    let ch = SpaceId("general".to_string());
     let mut a = node("alice");
     let mut b = node("bob");
-    a.engine.create_channel(&ch).expect("create");
+    a.engine.create_space(&ch).expect("create");
     let kp = key_exchange(&b.engine.publish_key_package(&ch).expect("kp"), false);
     a.engine.add_member(&ch, &kp, 1_000).expect("add");
     let welcome = key_exchange(&a.engine.tick(6_000).expect("tick"), true);
@@ -101,7 +101,7 @@ fn chat_send_and_receive_each_cost_one_durable_commit() {
         let before = b.commits.load(Ordering::Relaxed);
         for out in sent.outbound() {
             b.engine
-                .handle_inbound(&out.channel, &IdentityId([0; 32]), &out.frame, now)
+                .handle_inbound(&out.space, &IdentityId([0; 32]), &out.frame, now)
                 .expect("receive");
         }
         // Receive-ratchet snapshot + log append: ONE. (The sender hint is untrusted and
@@ -116,10 +116,10 @@ fn chat_send_and_receive_each_cost_one_durable_commit() {
 /// durable commit, the same budget as a single live receive.
 #[test]
 fn applying_a_direct_catch_up_batch_costs_one_durable_commit() {
-    let ch = ChannelId("general".to_string());
+    let ch = SpaceId("general".to_string());
     let mut a = node("alice");
     let mut b = node("bob");
-    a.engine.create_channel(&ch).expect("create");
+    a.engine.create_space(&ch).expect("create");
     let kp = key_exchange(&b.engine.publish_key_package(&ch).expect("kp"), false);
     a.engine.add_member(&ch, &kp, 1_000).expect("add");
     let welcome = key_exchange(&a.engine.tick(6_000).expect("tick"), true);
@@ -162,10 +162,10 @@ fn group_state_written_at_batch_end_is_the_final_state() {
     // The deferred write must capture the state AFTER the last frame of the batch:
     // a Bob revived from disk right after a catch-up must NOT re-deliver the
     // replayed frames (a stale ratchet would), and must decrypt Alice's next one.
-    let ch = ChannelId("general".to_string());
+    let ch = SpaceId("general".to_string());
     let mut a = node("alice");
     let mut b = node("bob");
-    a.engine.create_channel(&ch).expect("create");
+    a.engine.create_space(&ch).expect("create");
     let kp = key_exchange(&b.engine.publish_key_package(&ch).expect("kp"), false);
     a.engine.add_member(&ch, &kp, 1_000).expect("add");
     let welcome = key_exchange(&a.engine.tick(6_000).expect("tick"), true);
@@ -234,10 +234,10 @@ fn group_state_written_at_batch_end_is_the_final_state() {
 /// (no durable commit, no group-state snapshot) on either side, yet still delivers.
 #[test]
 fn signals_cost_no_disk_writes() {
-    let ch = ChannelId("general".to_string());
+    let ch = SpaceId("general".to_string());
     let mut a = node("alice");
     let mut b = node("bob");
-    a.engine.create_channel(&ch).expect("create");
+    a.engine.create_space(&ch).expect("create");
     let kp = key_exchange(&b.engine.publish_key_package(&ch).expect("kp"), false);
     a.engine.add_member(&ch, &kp, 1_000).expect("add");
     let welcome = key_exchange(&a.engine.tick(6_000).expect("tick"), true);
@@ -261,7 +261,9 @@ fn signals_cost_no_disk_writes() {
             .expect("status");
         let mut steps = vec![
             a.engine.send_member_state(&ch, true, now).expect("state"),
-            a.engine.send_typing(&ch, now).expect("typing"),
+            a.engine
+                .send_typing(&ch, harmony_core_types::ChannelId::GENERAL, now)
+                .expect("typing"),
             a.engine
                 .send_screen_share(&ch, i % 2 == 0, now)
                 .expect("screen share"),
@@ -270,7 +272,7 @@ fn signals_cost_no_disk_writes() {
             for out in step.outbound() {
                 let got = b
                     .engine
-                    .handle_inbound(&out.channel, &IdentityId([0; 32]), &out.frame, now)
+                    .handle_inbound(&out.space, &IdentityId([0; 32]), &out.frame, now)
                     .expect("receive");
                 events += got.events.len();
             }

@@ -1,6 +1,6 @@
 //! The transport-boundary error type (+ the boxed-source alias).
 
-use harmony_core_types::ChannelId;
+use harmony_core_types::SpaceId;
 use thiserror::Error;
 
 /// A library error wrapped behind one of [`TransportError`]'s typed categories.
@@ -17,9 +17,9 @@ pub enum TransportError {
     /// The transport has not been started (or is no longer usable).
     #[error("transport not started")]
     NotStarted,
-    /// Broadcast was attempted on a channel whose topic was never joined.
+    /// Broadcast was attempted on a space whose topic was never joined.
     #[error("gossip topic for channel {0:?} not joined")]
-    NotJoined(ChannelId),
+    NotJoined(SpaceId),
     /// Building or binding the iroh endpoint failed.
     #[error("failed to bind iroh endpoint")]
     Bind(#[source] BoxError),
@@ -65,7 +65,7 @@ pub enum TransportError {
     /// A media frame exceeded [`MAX_MEDIA_FRAME_BYTES`] and was not sent.
     #[error("media frame too large")]
     MediaFrameTooLarge,
-    /// The device-link channel failed (wrong code, expired code, unreachable
+    /// The device-link space failed (wrong code, expired code, unreachable
     /// peer, or a stream error).
     #[error("device link failed: {0}")]
     Link(String),

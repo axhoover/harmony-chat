@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use harmony_core_types::{ChannelId, Content, IdentityId, Post};
+use harmony_core_types::{Content, IdentityId, Post, SpaceId};
 use harmony_engine::{Engine, EngineConfig, EngineStep, KeyExchange, RelayInstance};
 use harmony_identity::Keystore;
 use harmony_store::{GroupStateStore, RedbStore};
@@ -103,7 +103,7 @@ fn main() {
         .nth(1)
         .and_then(|s| s.parse().ok())
         .unwrap_or(500);
-    let ch = ChannelId("general".into());
+    let ch = SpaceId("general".into());
     let mut now = 1_000u64;
 
     let t = Instant::now();
@@ -114,7 +114,7 @@ fn main() {
         t.elapsed().as_secs_f64() * 1e3
     );
 
-    a.engine.create_channel(&ch).unwrap();
+    a.engine.create_space(&ch).unwrap();
     let pk = kp(&b.engine.publish_key_package(&ch).unwrap());
     a.engine.add_member(&ch, &pk, now).unwrap();
     now += 5_000;
@@ -139,7 +139,7 @@ fn main() {
         for out in step.outbound() {
             let t = Instant::now();
             b.engine
-                .handle_inbound(&out.channel, &a.id, &out.frame, now)
+                .handle_inbound(&out.space, &a.id, &out.frame, now)
                 .unwrap();
             recv.push(t.elapsed());
         }

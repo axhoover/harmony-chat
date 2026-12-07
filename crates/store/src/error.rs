@@ -1,6 +1,6 @@
 //! The persistence-boundary error type + its `map_err` helpers.
 
-use harmony_core_types::ChannelId;
+use harmony_core_types::SpaceId;
 use thiserror::Error;
 
 /// Errors surfaced at the persistence boundary.
@@ -15,9 +15,9 @@ pub enum StoreError {
     /// A value could not be (de)serialized.
     #[error("serialization error: {0}")]
     Serialization(String),
-    /// The requested key (e.g. a channel's group state) does not exist.
+    /// The requested key (e.g. a space's group state) does not exist.
     #[error("not found: {0:?}")]
-    NotFound(ChannelId),
+    NotFound(SpaceId),
     /// Stored bytes are present but structurally invalid.
     #[error("corrupt data: {0}")]
     Corrupt(String),
