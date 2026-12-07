@@ -158,3 +158,58 @@ impl SpaceGroup {
         Ok(revived)
     }
 }
+
+/// The flat key-value encoding of a [`crate::PendingMember`]'s key material
+/// (DEFERRED.md #8): a count, then length-prefixed key and value bytes. Group state
+/// is stored per entry instead (above); a pending member is small and written once.
+pub(crate) fn encode_kv(map: &HashMap<Vec<u8>, Vec<u8>>) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&(map.len() as u64).to_le_bytes());
+    for (k, v) in map {
+        out.extend_from_slice(&(k.len() as u64).to_le_bytes());
+        out.extend_from_slice(k);
+        out.extend_from_slice(&(v.len() as u64).to_le_bytes());
+        out.extend_from_slice(v);
+    }
+    out
+}
+
+/// Decode [`encode_kv`]; a truncated blob is an error.
+pub(crate) fn decode_kv(bytes: &[u8]) -> Result<HashMap<Vec<u8>, Vec<u8>>, CryptoError> {
+    let mut cur = bytes;
+    let count = read_u64(&mut cur)?;
+    let mut map = HashMap::new();
+    for _ in 0..count {
+        let klen = read_len(&mut cur)?;
+        let key = read_bytes(&mut cur, klen)?;
+        let vlen = read_len(&mut cur)?;
+        let value = read_bytes(&mut cur, vlen)?;
+        map.insert(key, value);
+    }
+    Ok(map)
+}
+
+fn read_u64(cur: &mut &[u8]) -> Result<u64, CryptoError> {
+    if cur.len() < 8 {
+        return Err(CryptoError::Mls("truncated pending-member snapshot".into()));
+    }
+    let (head, tail) = cur.split_at(8);
+    let mut buf = [0u8; 8];
+    buf.copy_from_slice(head);
+    *cur = tail;
+    Ok(u64::from_le_bytes(buf))
+}
+
+fn read_len(cur: &mut &[u8]) -> Result<usize, CryptoError> {
+    usize::try_from(read_u64(cur)?)
+        .map_err(|_| CryptoError::Mls("pending-member snapshot length overflows".into()))
+}
+
+fn read_bytes(cur: &mut &[u8], len: usize) -> Result<Vec<u8>, CryptoError> {
+    if cur.len() < len {
+        return Err(CryptoError::Mls("truncated pending-member snapshot".into()));
+    }
+    let (head, tail) = cur.split_at(len);
+    *cur = tail;
+    Ok(head.to_vec())
+}

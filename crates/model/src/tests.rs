@@ -533,6 +533,35 @@ fn only_the_opening_join_and_closing_leave_earn_lines() {
     );
 }
 
+// === Departures (DEFERRED.md #35) ===
+
+#[test]
+fn every_leave_is_a_line_naming_its_author() {
+    let list = vec![
+        text(1, ALICE, 1, "hi"),
+        op(2, BOB, 2, Content::Leave),
+        op(3, CAROL, 3, Content::Call(CallEvent::Join)),
+        op(4, CAROL, 4, Content::Leave),
+    ];
+    let departures = fold_departures(&list);
+    assert_eq!(departures.lines.len(), 2);
+    assert_eq!(departures.lines.get(&id(2)), Some(&who(BOB)));
+    assert_eq!(departures.lines.get(&id(4)), Some(&who(CAROL)));
+    // A leave is not a post: it never counts as unread.
+    assert_eq!(unread_after(&list, 0, &who(ALICE)), 0);
+}
+
+#[test]
+fn a_leave_reports_its_own_delta_and_erases_cleanly() {
+    let mut model = SpaceModel::default();
+    let leave = op(1, BOB, 1, Content::Leave);
+    assert_eq!(model.apply(&leave), vec![Delta::DeparturesChanged]);
+    assert!(model.apply(&leave).is_empty(), "idempotent per op id");
+    assert_eq!(model.departures.lines.get(&id(1)), Some(&who(BOB)));
+    assert_eq!(model.erase(&id(1)), vec![Delta::DeparturesChanged]);
+    assert!(model.departures.lines.is_empty());
+}
+
 // === Unread and mentions ===
 
 #[test]
@@ -641,6 +670,8 @@ fn mixed_log() -> Vec<Message> {
                 raw: vec![1],
             },
         ),
+        op(40, CAROL, 14, Content::Leave),
+        op(41, BOB, 3, Content::Leave),
     ]
 }
 
@@ -675,6 +706,7 @@ fn every_fold_is_independent_of_arrival_order() {
         names(&reference.channels),
         vec!["general", "before-its-create", "design-2"]
     );
+    assert_eq!(reference.departures.lines.len(), 2);
     let me = who(ALICE);
     for seed in 0..200 {
         let permuted = shuffled(&log, seed);
@@ -703,7 +735,14 @@ fn applying_a_subset_twice_is_idempotent() {
 // === The incremental model ===
 
 /// The batch folds over `ops`: the reference the incremental model must match.
-type Views = (Revisions, Reactions, EmojiSet, CallFold, ChannelList);
+type Views = (
+    Revisions,
+    Reactions,
+    EmojiSet,
+    CallFold,
+    ChannelList,
+    Departures,
+);
 
 fn batch_views(ops: &[Message]) -> Views {
     (
@@ -712,6 +751,7 @@ fn batch_views(ops: &[Message]) -> Views {
         fold_custom_emoji(ops),
         fold_calls(ops),
         fold_channels(ops),
+        fold_departures(ops),
     )
 }
 
@@ -722,6 +762,7 @@ fn views(model: &SpaceModel) -> Views {
         model.emoji.clone(),
         model.calls.clone(),
         model.channels.clone(),
+        model.departures.clone(),
     )
 }
 

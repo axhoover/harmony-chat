@@ -184,6 +184,39 @@ impl PendingMember {
             .map_err(CryptoError::mls)
     }
 
+    /// Snapshot this pending member's key material (the KeyPackage private keys)
+    /// so a join can survive a restart (DEFERRED.md #8), as one opaque blob
+    /// (`state::encode_kv`); the blob holds PRIVATE keys and must be stored like
+    /// group state.
+    pub fn save_state(&self) -> Result<Vec<u8>, CryptoError> {
+        let values = self
+            .provider
+            .storage()
+            .values
+            .read()
+            .map_err(|_| CryptoError::Mls("provider storage lock poisoned".into()))?;
+        Ok(crate::state::encode_kv(&values))
+    }
+
+    /// Rebuild a pending member for `space` from [`Self::save_state`], so the
+    /// Welcome for a KeyPackage published before a restart still decrypts.
+    pub fn load_state(space: &SpaceId, bytes: &[u8]) -> Result<Self, CryptoError> {
+        let provider = OpenMlsRustCrypto::default();
+        let decoded = crate::state::decode_kv(bytes)?;
+        {
+            let mut values = provider
+                .storage()
+                .values
+                .write()
+                .map_err(|_| CryptoError::Mls("provider storage lock poisoned".into()))?;
+            *values = decoded;
+        }
+        Ok(Self {
+            space: space.clone(),
+            provider,
+        })
+    }
+
     /// Join the space from a Welcome produced by [`SpaceGroup::add_member`].
     ///
     /// Consumes `self`; the resulting [`SpaceGroup`] reuses this member's
