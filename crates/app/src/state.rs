@@ -370,6 +370,11 @@ pub(crate) struct Ui {
     pub(crate) mention_inbox: Signal<bool>,
     /// The space-info popover under the top bar (R1) is open.
     pub(crate) status_popover: Signal<bool>,
+    /// Narrow windows (R13): the channel list (and, narrower still, the space rail)
+    /// is a drawer over the feed; this says whether it is open.
+    pub(crate) nav_drawer: Signal<bool>,
+    /// Narrow windows (R13): the members list is a drawer from the right.
+    pub(crate) members_drawer: Signal<bool>,
     /// Per-space set of identities currently IN the space's voice call, folded
     /// from the propagated [`CallEvent`] stream (`Join` inserts, `Leave` removes). A
     /// non-empty set means a call is live; its size is the participant count. Drives

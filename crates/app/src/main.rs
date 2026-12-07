@@ -224,6 +224,8 @@ fn App() -> Element {
         feed_window: use_signal(|| FEED_WINDOW_MESSAGES),
         new_since: use_signal(|| None),
         status_popover: use_signal(|| false),
+        nav_drawer: use_signal(|| false),
+        members_drawer: use_signal(|| false),
         account_alert: use_signal(|| None),
         devices_rev: use_signal(|| 0),
     };
@@ -2056,19 +2058,51 @@ fn Shell() -> Element {
     // members sidebar stay mounted behind it. The members column shows whenever a
     // space is selected; the grid collapses it to zero otherwise (see `.shell`).
     let with_members = ui.selected.read().is_some();
-    let shell_class = if with_members {
-        "shell with-members"
-    } else {
-        "shell"
-    };
+    // Narrow windows (R13): drawers close once a channel is picked. Switching space
+    // keeps the drawer open, so the person can pick a channel there next.
+    use_effect(move || {
+        let _ = ui.selected_channel.read();
+        ui.nav_drawer.clone().set(false);
+        ui.members_drawer.clone().set(false);
+    });
+    let nav_open = *ui.nav_drawer.read();
+    let members_open = *ui.members_drawer.read();
+    let mut shell_class = String::from("shell");
+    if with_members {
+        shell_class.push_str(" with-members");
+    }
+    if nav_open {
+        shell_class.push_str(" nav-open");
+    }
+    if members_open {
+        shell_class.push_str(" members-open");
+    }
     rsx! {
-        div { class: "{shell_class}",
+        div {
+            class: "{shell_class}",
+            onkeydown: move |e| {
+                if e.key() == Key::Escape && (nav_open || members_open) {
+                    ui.nav_drawer.clone().set(false);
+                    ui.members_drawer.clone().set(false);
+                }
+            },
             nav::SpaceRail {}
             nav::SidePane {}
             TopBar {}
             Feed {}
             if with_members {
                 Members {}
+            }
+            // Click-away layer behind an open drawer (narrow windows only).
+            if nav_open || members_open {
+                div {
+                    class: "drawer-scrim",
+                    aria_hidden: "true",
+                    onclick: move |_| {
+                        ui.nav_drawer.clone().set(false);
+                        ui.members_drawer.clone().set(false);
+                    },
+                }
             }
         }
         // Non-blocking "a newer build is available" banner (#94 v0). A top overlay so it
@@ -2450,9 +2484,24 @@ fn TopBar() -> Element {
         total_mentions.to_string()
     };
     let popover_open = *ui.status_popover.read();
+    let nav_open = *ui.nav_drawer.read();
+    let members_open = *ui.members_drawer.read();
+    let has_space = selected.is_some();
 
     rsx! {
         div { class: "topbar",
+            // Narrow windows (R13): opens the channel list (CSS hides it otherwise).
+            button {
+                class: "topbar-menu",
+                title: "Channels and spaces",
+                aria_label: "Channels and spaces",
+                aria_expanded: "{nav_open}",
+                onclick: move |_| {
+                    ui.members_drawer.clone().set(false);
+                    ui.nav_drawer.clone().set(!nav_open);
+                },
+                span { aria_hidden: "true", "☰" }
+            }
             if let Some(space) = selected {
                 {
                     // R1: the channel and space in words, and at most ONE status chip,
@@ -2493,6 +2542,20 @@ fn TopBar() -> Element {
                 }
             } else {
                 div { class: "topbar-spacer" }
+            }
+            // Narrow windows (R13): opens the members drawer (CSS hides it otherwise).
+            if has_space {
+                button {
+                    class: "topbar-members",
+                    title: "Members",
+                    aria_label: "Members",
+                    aria_expanded: "{members_open}",
+                    onclick: move |_| {
+                        ui.nav_drawer.clone().set(false);
+                        ui.members_drawer.clone().set(!members_open);
+                    },
+                    span { aria_hidden: "true", "👥" }
+                }
             }
             // The mentions-inbox bell (#89): toggles the aggregated "your mentions"
             // panel. A small accent badge shows the total unread mention count.
