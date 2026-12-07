@@ -540,6 +540,28 @@ select:focus {
   font-weight: 600;
 }
 
+/* A join still waiting for a member to admit us (DEFERRED.md #8). */
+.rail-joining {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.rail-joining-label {
+  font-size: 12px;
+  font-style: italic;
+}
+
+.rail-joining-cancel {
+  color: var(--text-muted);
+  padding: 0 4px;
+  border-radius: 4px;
+}
+
+.rail-joining-cancel:hover {
+  color: var(--text);
+  background: var(--surface-2);
+}
+
 .rail-empty {
   color: var(--text-muted);
   font-size: 13px;

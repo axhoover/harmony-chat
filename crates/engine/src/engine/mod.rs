@@ -30,8 +30,8 @@ use harmony_relay::{
     FrameKind, InboundFrame, Outcome, Relay, RelayInstance, RelayMsg,
 };
 use harmony_store::{
-    AccountStore, GroupStateStore, GroupStateWrite, MediaCounterStore, MessageLog, ProfileStore,
-    RelayMarkStore, SpacePeerStore, SpaceTopicStore, WriteBatch,
+    AccountStore, GroupStateStore, GroupStateWrite, MediaCounterStore, MembershipStore, MessageLog,
+    ProfileStore, RelayMarkStore, SpacePeerStore, SpaceTopicStore, WriteBatch,
 };
 use serde::{Deserialize, Serialize};
 
@@ -52,6 +52,7 @@ pub trait EngineStore:
     + AccountStore
     + SpacePeerStore
     + SpaceTopicStore
+    + MembershipStore
     + WriteBatch
 {
 }
@@ -64,6 +65,7 @@ impl<S> EngineStore for S where
         + AccountStore
         + SpacePeerStore
         + SpaceTopicStore
+        + MembershipStore
         + WriteBatch
 {
 }
@@ -135,11 +137,12 @@ const RECENT_MESSAGE_MS: u64 = 5 * 60_000;
 /// merged the presence, version, status and screen-share beats into one `MemberState`
 /// signal (kind 5; kinds 0 to 3 retired). 14 made a group a SPACE with channels inside
 /// it: `Post` carries its channel, `TypingBeat` names one, and the `CHANNEL` content
-/// kind (7) creates, renames and deletes channels. 15 sends a newcomer the admitter's
-/// sealed STATE BUNDLE (space state + recent history) beside the Welcome, and adds
-/// pins (`PIN` = 9), poll votes (`VOTE` = 10) and the `thread` and `poll` fields of
-/// `Post`.
-pub const PROTOCOL_VERSION: u32 = 15;
+/// kind (7) creates, renames and deletes channels.
+/// 15 added the `Leave` content kind (6, DEFERRED.md #35). 16 sends a newcomer the
+/// admitter's sealed STATE BUNDLE (space state + recent history) beside the Welcome,
+/// and adds pins (`PIN` = 9), poll votes (`VOTE` = 10) and the `thread` and `poll`
+/// fields of `Post`.
+pub const PROTOCOL_VERSION: u32 = 16;
 
 /// Bounded trust on a peer's ADVERTISED protocol version (mirrors
 /// [`EPOCH_BEHIND_LOOKAHEAD`]). A beat's `protocol` is self-asserted by the (authenticated)
@@ -477,8 +480,17 @@ fn derive_call_keys(
 /// or we hold an active membership. Both arms are boxed — each wraps a heavy
 /// provider-backed OpenMLS value — to keep the enum (and the space map) compact.
 enum SpaceEntry {
-    Joining(Box<PendingMember>),
+    Joining(Box<Joining>),
     Active(Box<ActiveSpace>),
+}
+
+/// A join in progress: our KeyPackage's private keys and the KeyPackage itself,
+/// kept so a retried request re-sends the SAME KeyPackage (DEFERRED.md #8) and
+/// persisted ([`harmony_store::MembershipSlot::PendingJoin`]) so the join
+/// survives a restart.
+struct Joining {
+    member: PendingMember,
+    key_package: Vec<u8>,
 }
 
 /// The headless client core. Generic over the durable stores so tests inject
@@ -586,6 +598,13 @@ pub struct Engine<S> {
     /// group forgets what it believes is persisted and its next save is a full
     /// one ([`SpaceGroup::forget_persisted`]). Always empty outside a batch.
     batch_saved: BTreeSet<SpaceId>,
+    /// Per space, the device keys of leaves whose account LEFT (a received
+    /// [`Content::Leave`], DEFERRED.md #35) and that no commit has removed yet. The
+    /// designated member removes them (see [`Self::remove_revoked_leaves`]); every
+    /// applied commit prunes the devices it removed. Durable
+    /// ([`harmony_store::MembershipSlot::Departures`]) so a restart of the designated member still
+    /// removes them: the `Leave` op that marked them is never re-processed.
+    departing: HashMap<SpaceId, BTreeSet<[u8; 32]>>,
     config: EngineConfig,
 }
 
@@ -638,6 +657,12 @@ impl<S: EngineStore> Engine<S> {
 
         let mut clock = LamportClock::new();
         let mut spaces = HashMap::new();
+        let departing = departures::load_all(&store)?;
+        // Joins still waiting for a Welcome (DEFERRED.md #8). A space that also
+        // has group state is a join that completed; group state wins.
+        for (space, joining) in lifecycle::load_pending_joins(&store)? {
+            spaces.insert(space, SpaceEntry::Joining(Box::new(joining)));
+        }
         for space in store.list_spaces()? {
             let entries = store.load_state(&space)?;
             let mut group = SpaceGroup::load_state(&space, entries)?;
@@ -736,6 +761,7 @@ impl<S: EngineStore> Engine<S> {
             batch_depth: 0,
             dirty_groups: BTreeSet::new(),
             batch_saved: BTreeSet::new(),
+            departing,
             config,
         };
         // Learn every revived roster's accounts (rotations and devices certified
@@ -872,6 +898,18 @@ impl<S: EngineStore> Engine<S> {
             .filter_map(|(id, entry)| match entry {
                 SpaceEntry::Active(_) => Some(id.clone()),
                 SpaceEntry::Joining(_) => None,
+            })
+            .collect()
+    }
+
+    /// The spaces whose join is still waiting for a Welcome (DEFERRED.md #8):
+    /// the host keeps retrying the join request for each, also after a restart.
+    pub fn joining_spaces(&self) -> Vec<SpaceId> {
+        self.spaces
+            .iter()
+            .filter_map(|(id, entry)| match entry {
+                SpaceEntry::Joining(_) => Some(id.clone()),
+                SpaceEntry::Active(_) => None,
             })
             .collect()
     }
@@ -1121,6 +1159,7 @@ mod bundle;
 mod call;
 mod codec;
 mod commit;
+mod departures;
 mod inbound;
 mod lifecycle;
 mod ops;

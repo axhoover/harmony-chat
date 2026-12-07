@@ -484,7 +484,7 @@ branches. Inside a space:
   mention counts are per channel (`unread_in_channel`, `mentions_in_channel`); the app keeps
   one last-read watermark per (space, channel) and sums them for the space's badge.
 
-**History for new members (protocol 15).** A joiner can decrypt nothing from before its
+**History for new members (protocol 16).** A joiner can decrypt nothing from before its
 first epoch, and nothing used to re-send space state, so a newcomer saw only `#general`
 and an empty feed. When an add finalizes, the admitter now seals a *state bundle* to the
 new epoch and sends it beside the Welcome: every live space-state op
@@ -534,7 +534,7 @@ app-polish and identity v2 (#21) PRs so that no two threads rewrite the same fil
 | E | **Spaces** (§8): the MLS group renamed to a space; channels as `ChannelChange` ops (kind 7) inside it; `Post.channel`; per-channel feed, typing, unread and mentions. Roles deferred. `PROTOCOL_VERSION` 14, store schema 3. | wire + storage break |
 
 After E, the planned features land as op kinds: pins, threads, channel categories,
-roles and moderation, and the offline key-package directory (DEFERRED #8).
+roles and moderation. (Offline invites, DEFERRED #8, landed without a key-package directory: multi-contact invites, durable joins and a Welcome mailbox.)
 
 Each PR keeps `cargo xtask ci` green and adds tests with every behaviour change, per
 CLAUDE.md. PR B rewrote CLAUDE.md's rules about frozen `Content` indices, the dual chat

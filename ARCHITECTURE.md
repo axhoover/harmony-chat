@@ -238,7 +238,7 @@ carry the channel, and the app keeps unread and mention watermarks per channel. 
 trade-off: every member of a space receives all its channels' traffic, which is fine at
 the group sizes MLS commits allow here (DEFERRED.md #108). Private channels (a separate
 group scoped to the space), roles and per-channel voice are deferred
-(DEFERRED.md #113).
+(DEFERRED.md #116).
 
 ### Signed profiles + avatars
 A self-verifying `ProfileRecord` (name/colour/status/avatar-ref, last-writer-wins,

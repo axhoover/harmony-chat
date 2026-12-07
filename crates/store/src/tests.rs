@@ -457,6 +457,84 @@ fn space_topic_key_roundtrip_overwrite_delete_and_absent() {
     );
 }
 
+/// The membership slots (DEFERRED.md #35 / #8): per `(slot, space)` blobs that
+/// overwrite, list per slot in space order without leaking across slots, delete
+/// idempotently, and survive a reopen.
+fn exercise_membership<S: MembershipStore>(store: &mut S) {
+    let a = SpaceId("alpha".to_string());
+    let b = SpaceId("beta".to_string());
+    assert_eq!(
+        store
+            .load_membership(MembershipSlot::Departures, &a)
+            .expect("load absent"),
+        None
+    );
+    store
+        .save_membership(MembershipSlot::Departures, &b, b"b1")
+        .expect("save");
+    store
+        .save_membership(MembershipSlot::Departures, &a, b"a1")
+        .expect("save");
+    store
+        .save_membership(MembershipSlot::Departures, &a, b"a2")
+        .expect("overwrite");
+    store
+        .save_membership(MembershipSlot::PendingJoin, &a, b"join")
+        .expect("save other slot");
+    store
+        .save_membership(MembershipSlot::WelcomeMailbox, &b, b"mail")
+        .expect("save third slot");
+    assert_eq!(
+        store
+            .list_membership(MembershipSlot::Departures)
+            .expect("list"),
+        vec![(a.clone(), b"a2".to_vec()), (b.clone(), b"b1".to_vec())]
+    );
+    assert_eq!(
+        store
+            .list_membership(MembershipSlot::PendingJoin)
+            .expect("list"),
+        vec![(a.clone(), b"join".to_vec())]
+    );
+    store
+        .delete_membership(MembershipSlot::Departures, &a)
+        .expect("delete");
+    store
+        .delete_membership(MembershipSlot::Departures, &a)
+        .expect("delete again is a no-op");
+    assert_eq!(
+        store
+            .load_membership(MembershipSlot::Departures, &a)
+            .expect("load deleted"),
+        None
+    );
+    assert_eq!(
+        store
+            .load_membership(MembershipSlot::PendingJoin, &a)
+            .expect("other slot kept"),
+        Some(b"join".to_vec())
+    );
+}
+
+#[test]
+fn membership_slots_roundtrip_list_and_delete() {
+    exercise_membership(&mut MemoryStore::new());
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("store.redb");
+    {
+        let mut store = RedbStore::open(&path).expect("open");
+        exercise_membership(&mut store);
+    }
+    let reopened = RedbStore::open(&path).expect("reopen");
+    assert_eq!(
+        reopened
+            .list_membership(MembershipSlot::WelcomeMailbox)
+            .expect("list after reopen"),
+        vec![(SpaceId("beta".to_string()), b"mail".to_vec())],
+        "membership rows survive a restart"
+    );
+}
+
 // 6a. MediaCounterStore: the SFrame send-counter reservation round-trips per
 //     `(space, epoch, kid)`, overwrites in place, is keyed independently across
 //     epochs/kids/spaces, and an absent key reads back `None` (never an error) —

@@ -3819,3 +3819,270 @@ async fn echo_canceller_stops_the_far_end_hearing_itself() {
     timeout(T, a.join).await.expect("a ended").expect("a clean");
     timeout(T, b.join).await.expect("b ended").expect("b clean");
 }
+
+// =============================================================================
+// LEAVE NOTICES (#35) AND OFFLINE INVITES (#8)
+// =============================================================================
+
+/// Like [`spawn_peer_cfg`] but with a FIXED transport endpoint key, so a restart
+/// keeps the same endpoint id (as the app does): only the bound port changes.
+async fn spawn_peer_keyed(name: &str, secret: [u8; 32], config: EngineConfig) -> Peer {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let keystore_path = dir.path().join("keystore.json");
+    let store_path = dir.path().join("store.redb");
+    let keystore = Keystore::create(&keystore_path, name, PASSWORD).expect("create keystore");
+    let id = keystore.identity();
+    let device = keystore.device_id();
+    let store = RedbStore::open(&store_path).expect("open store");
+    let engine = Engine::new(
+        keystore,
+        store,
+        config,
+        fresh_relay_instance().expect("rng"),
+    )
+    .expect("engine::new");
+    let transport = IrohTransport::spawn(
+        NetMode::Local,
+        Some(secret),
+        std::sync::Arc::new(engine.keystore().attestation_signer().expect("signer")),
+    )
+    .await
+    .expect("spawn transport");
+    let (handle, join) = Runner::spawn(engine, transport, runner_config());
+    Peer {
+        handle,
+        join,
+        id,
+        device,
+        keystore_path,
+        store_path,
+        _dir: dir,
+    }
+}
+
+/// [`restart_peer`] keeping the endpoint key `secret`.
+async fn restart_peer_keyed(peer: Peer, secret: [u8; 32]) -> Peer {
+    let (_, shell) = stop_peer(peer).await;
+    let Peer {
+        id,
+        device,
+        keystore_path,
+        store_path,
+        _dir,
+        ..
+    } = shell;
+    let keystore = Keystore::open(&keystore_path)
+        .expect("reopen keystore")
+        .unlock_with_password(PASSWORD)
+        .expect("unlock");
+    let store = RedbStore::open(&store_path).expect("reopen store");
+    let engine = Engine::new(
+        keystore,
+        store,
+        engine_config(),
+        fresh_relay_instance().expect("rng"),
+    )
+    .expect("rebuild engine");
+    let transport = IrohTransport::spawn(
+        NetMode::Local,
+        Some(secret),
+        std::sync::Arc::new(engine.keystore().attestation_signer().expect("signer")),
+    )
+    .await
+    .expect("respawn transport");
+    let (handle, join) = Runner::spawn(engine, transport, runner_config());
+    Peer {
+        handle,
+        join,
+        id,
+        device,
+        keystore_path,
+        store_path,
+        _dir,
+    }
+}
+
+async fn shutdown_all(peers: Vec<Peer>) {
+    for peer in peers {
+        peer.handle.shutdown().await;
+        timeout(T, peer.join)
+            .await
+            .expect("task ended")
+            .expect("no panic");
+    }
+}
+
+fn is_leave_from(ev: &EngineEvent, who: &IdentityId) -> bool {
+    matches!(ev, EngineEvent::MessageReceived(m)
+        if matches!(m.content, Content::Leave) && &m.author == who)
+}
+
+/// #35 over the wire: a member who leaves is shown as a "left" line to the
+/// others, and its leaf is removed from the roster.
+#[tokio::test]
+async fn leaving_notifies_the_others_and_removes_the_leaf() {
+    init_tracing();
+    let ch = space();
+    let a = spawn_peer("alice").await;
+    let b = spawn_peer("bob").await;
+    let c = spawn_peer("carol").await;
+    let mut a_events = a.handle.events().expect("a events");
+    let mut b_events = b.handle.events().expect("b events");
+    let mut c_events = c.handle.events().expect("c events");
+    found_and_join(&a, &b, &mut b_events, &ch).await;
+    let a_addr = a.handle.local_peer_addr();
+    timeout(T, c.handle.join_space(ch.clone(), vec![a_addr]))
+        .await
+        .expect("join timeout")
+        .expect("join ok");
+    wait_for(&mut c_events, "C joined", |e| is_joined(e, &ch)).await;
+    // Let the roster settle at B too (C's add reached it).
+    timeout(T, async {
+        while b.handle.members(ch.clone()).await.expect("members").len() < 3 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("B sees three members");
+
+    timeout(T, c.handle.leave_space(ch.clone()))
+        .await
+        .expect("leave timeout")
+        .expect("leave ok");
+    wait_for(
+        &mut c_events,
+        "C left",
+        |e| matches!(e, EngineEvent::SpaceLeft(x) if x == &ch),
+    )
+    .await;
+    let carol = c.id.clone();
+    wait_for(&mut a_events, "A got C's leave", |e| {
+        is_leave_from(e, &carol)
+    })
+    .await;
+    wait_for(&mut b_events, "B got C's leave", |e| {
+        is_leave_from(e, &carol)
+    })
+    .await;
+
+    // The designated member removes C's leaf; both remaining members converge.
+    let mut expected = vec![a.id.clone(), b.id.clone()];
+    expected.sort();
+    for (name, handle) in [("A", &a.handle), ("B", &b.handle)] {
+        timeout(T, async {
+            loop {
+                let mut members = handle.members(ch.clone()).await.expect("members");
+                members.sort();
+                if members == expected {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{name} still lists the leaver"));
+    }
+    shutdown_all(vec![a, b, c]).await;
+}
+
+/// #8: the inviter is offline, so the joiner asks the invite's next contact,
+/// another member, who admits it.
+#[tokio::test]
+async fn another_contact_admits_when_the_inviter_is_offline() {
+    init_tracing();
+    let ch = space();
+    let a = spawn_peer("alice").await;
+    let b = spawn_peer("bob").await;
+    let c = spawn_peer("carol").await;
+    let mut b_events = b.handle.events().expect("b events");
+    let mut c_events = c.handle.events().expect("c events");
+    found_and_join(&a, &b, &mut b_events, &ch).await;
+    let (a_addr, b_addr) = (a.handle.local_peer_addr(), b.handle.local_peer_addr());
+    // The inviter goes offline before the invite is redeemed.
+    let (_, a_down) = stop_peer(a).await;
+
+    timeout(T, c.handle.join_space(ch.clone(), vec![a_addr, b_addr]))
+        .await
+        .expect("join timeout")
+        .expect("join ok");
+    assert_eq!(
+        c.handle.joining_spaces().await.expect("joining"),
+        vec![ch.clone()],
+        "the join is pending"
+    );
+    timeout(Duration::from_secs(60), async {
+        loop {
+            match c_events.recv().await {
+                Some(ev) if is_joined(&ev, &ch) => break,
+                Some(_) => continue,
+                None => panic!("stream closed"),
+            }
+        }
+    })
+    .await
+    .expect("C admitted by B while A is offline");
+    let mut members = c.handle.members(ch.clone()).await.expect("members");
+    members.sort();
+    let mut expected = vec![a_down.id.clone(), b.id.clone(), c.id.clone()];
+    expected.sort();
+    assert_eq!(members, expected);
+    assert!(c.handle.joining_spaces().await.expect("joining").is_empty());
+    shutdown_all(vec![b, c]).await;
+}
+
+/// #8: the joiner restarts (new port, same endpoint) after its request reached
+/// the admitter but before the Welcome: it resumes the join with the SAME
+/// KeyPackage, and the admitter redirects the mailbox Welcome to the new address.
+#[tokio::test]
+async fn a_join_survives_a_restart_of_the_joiner() {
+    init_tracing();
+    let ch = space();
+    // A slow settle window keeps A's add pending while C restarts.
+    let a = spawn_peer_cfg("alice", engine_config_settle(3_000)).await;
+    let c_secret = [42u8; 32];
+    let c = spawn_peer_keyed("carol", c_secret, engine_config()).await;
+    let mut a_events = a.handle.events().expect("a events");
+    timeout(T, a.handle.create_space(ch.clone()))
+        .await
+        .expect("create timeout")
+        .expect("create ok");
+    let a_addr = a.handle.local_peer_addr();
+    timeout(T, c.handle.join_space(ch.clone(), vec![a_addr]))
+        .await
+        .expect("join timeout")
+        .expect("join ok");
+    // A staged C's add (its commit is pending, so the space shows syncing).
+    wait_for(&mut a_events, "A staged the add", |e| {
+        matches!(e, EngineEvent::SyncStateChanged { syncing: true, .. })
+    })
+    .await;
+
+    let c = restart_peer_keyed(c, c_secret).await;
+    let mut c_events = c.handle.events().expect("c events");
+    assert_eq!(
+        c.handle.joining_spaces().await.expect("joining"),
+        vec![ch.clone()],
+        "the join was resumed from disk"
+    );
+    timeout(Duration::from_secs(60), async {
+        loop {
+            match c_events.recv().await {
+                Some(ev) if is_joined(&ev, &ch) => break,
+                Some(_) => continue,
+                None => panic!("stream closed"),
+            }
+        }
+    })
+    .await
+    .expect("C joined after restarting mid-join");
+    // C is a working member: A hears it.
+    timeout(T, c.handle.send_op(ch.clone(), post("back again"), None))
+        .await
+        .expect("send timeout")
+        .expect("send ok");
+    wait_for(&mut a_events, "A got C's post", |e| {
+        is_text(e, "back again")
+    })
+    .await;
+    shutdown_all(vec![a, c]).await;
+}

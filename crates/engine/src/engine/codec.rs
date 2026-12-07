@@ -69,7 +69,7 @@ pub(super) mod content_kinds {
     pub(in crate::engine) const REACTION: u32 = 3; // postcard(Reaction)
     pub(in crate::engine) const EMOJI: u32 = 4; // postcard(EmojiChange)
     pub(in crate::engine) const CALL: u32 = 5; // postcard(CallEvent)
-                                               // 6 is reserved for the membership work's `Leave` op.
+    pub(in crate::engine) const LEAVE: u32 = 6; // empty body (DEFERRED.md #35)
     pub(in crate::engine) const CHANNEL: u32 = 7; // postcard(ChannelChange)
                                                   // 8 is reserved for the invites work's `Admission`.
     pub(in crate::engine) const PIN: u32 = 9; // postcard(PinChange)
@@ -111,6 +111,7 @@ pub(super) fn encode_content(content: &Content) -> Result<(u32, Vec<u8>), Engine
         Content::Channel(change) => (k::CHANNEL, postcard_body(change)?),
         Content::Pin(change) => (k::PIN, postcard_body(change)?),
         Content::Vote(vote) => (k::VOTE, postcard_body(vote)?),
+        Content::Leave => (k::LEAVE, Vec::new()),
         Content::Unknown { kind, raw } => (*kind, raw.clone()),
     })
 }
@@ -136,6 +137,7 @@ pub(super) fn decode_content(content_kind: u32, content_body: Vec<u8>) -> Conten
         k::CHANNEL => decode_body::<ChannelChange>(&content_body).map(Content::Channel),
         k::PIN => decode_body::<PinChange>(&content_body).map(Content::Pin),
         k::VOTE => decode_body::<Vote>(&content_body).map(Content::Vote),
+        k::LEAVE => Ok(Content::Leave),
         _ => Err(EngineError::UnsendableContent(content_kind)),
     };
     // Canonical form only: postcard ignores trailing bytes, so two different bodies
@@ -449,6 +451,7 @@ mod payload_codec_tests {
                 op: ReactionOp::Add,
             }),
             Content::Call(CallEvent::Join),
+            Content::Leave,
         ]
     }
 
@@ -472,9 +475,26 @@ mod payload_codec_tests {
             .iter()
             .map(|c| encode_content(c).expect("encode").0)
             .collect();
-        // 6 is reserved for the membership work's `Leave` and 8 for `Admission`;
-        // the three channel changes share 7; pins are 9 and votes 10.
-        assert_eq!(kinds, vec![0, 9, 10, 7, 7, 7, 1, 2, 3, 4, 5]);
+        // The three channel changes share 7; 8 is reserved for `Admission`; pins
+        // are 9 and votes 10.
+        assert_eq!(kinds, vec![0, 9, 10, 7, 7, 7, 1, 2, 3, 4, 5, 6]);
+    }
+
+    /// A `Leave` has an EMPTY body; any trailing bytes make it non-canonical, so it
+    /// degrades to the inert placeholder instead of hashing two ways.
+    #[test]
+    fn a_leave_with_a_body_is_not_a_leave() {
+        assert_eq!(
+            decode_content(content_kinds::LEAVE, Vec::new()),
+            Content::Leave
+        );
+        assert_eq!(
+            decode_content(content_kinds::LEAVE, vec![0]),
+            Content::Unknown {
+                kind: content_kinds::LEAVE,
+                raw: vec![0],
+            }
+        );
     }
 
     /// The author and space come from where the frame arrived, never from the
