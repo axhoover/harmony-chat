@@ -35,14 +35,28 @@ Message plane:
                   each hot entry point (`send_*`, `handle_inbound`, `apply_catch_up`, `tick`, `resend`) in one, so a
                   sent/received message costs ONE fsync, made before the step (and its outbound
                   frame) is returned — keep effects out of a batch until `end_batch` succeeds.
-                  Inside a batch the engine's `persist_group` only MARKS the channel dirty; the
-                  blob (whole OpenMLS storage, grows with member count) is written ONCE per dirty
-                  channel just before `end_batch` (`flush_dirty_groups`), so a catch-up batch of N
-                  frames rewrites it once, not N times. A just-staged commit is the exception
+                  A batch is ONE redb write transaction (begun at its first write, committed by
+                  the outermost `end_batch`; every read inside the batch goes through it, via
+                  `with_read_txn!`), so it is atomic on disk; a backend error in any of its writes
+                  rolls the WHOLE batch back and `end_batch` returns the error. Every store write
+                  goes through `RedbStore::write`, never its own `begin_write` (a second write
+                  transaction would deadlock against the open batch).
+                  MLS group state is stored PER OpenMLS STORAGE ENTRY (`group_entries`, keyed
+                  `space ‖ openmls key`), not as one blob: `crypto` diffs the provider's map
+                  against a copy of what was last persisted (`SpaceGroup::state_delta` /
+                  `mark_persisted`), so a message writes only the message-secrets entry (~2 KB),
+                  not the whole state (which grows with member count). Mark a delta persisted only
+                  after its write succeeded; a batch that fails to commit makes every group written
+                  in it `forget_persisted` (next save is full).
+                  Inside a batch the engine's `persist_group` only MARKS the space dirty; its
+                  changed entries are written ONCE per dirty space just before `end_batch`
+                  (`flush_dirty_groups`). A just-staged commit is the exception
                   (`persist_staged` writes at once so a failure can still roll it back).
                   A channel's group state is saved TOGETHER with the engine's record of any commit
-                  staged in it (`save_state(space, blob, pending_commit)`, one txn), so a restart
-                  RESUMES an in-flight commit instead of discarding it (DEFERRED.md #6c).
+                  staged in it (`save_state(space, GroupStateWrite, pending_commit)`, one txn), so a
+                  restart RESUMES an in-flight commit instead of discarding it (DEFERRED.md #6c).
+                  `blob_refs` (`space ‖ hash` → count) answers `MessageLog::blob_hashes` for the
+                  blob GC keep-set without decoding the history.
 - `relay`       — commit-conflict RESOLVER + store-and-forward (every online peer =
                   partial Delivery Service).
 - `transport`   — iroh endpoint, iroh-gossip channels, iroh-blobs files, media carrier.
@@ -363,11 +377,13 @@ that still binds new work:
   stamps a new database with `SCHEMA_VERSION` in the `meta` table and refuses any other version,
   or an unversioned database that holds data, with `StoreError::SchemaMismatch`. There are NO
   migrations or backfills: **BUMP `SCHEMA_VERSION` on any change to a stored layout**, including
-  any change to `Message`/`Content` (stored as postcard). (= 3: `Post.channel` and `Content::Channel`; 2 added the `Post` kind and two index tables,
-  `MESSAGE_IDS` (id → logical, so `get`/`remove` never scan) and `TARGETS` (target → the edits,
-  deletes and reactions that name it, `MessageLog::targeting`). Like `expiry_index`, EVERY
-  MESSAGES-removal path must clean both; `redb_store::LogTables` keeps the row and all three indexes
-  in one write and is the only way the store touches them.)
+  any change to `Message`/`Content` (stored as postcard). (= 4: B2's per-entry MLS state and `BLOB_REFS`; 3 added `Post.channel` and `Content::Channel`; 2 added the `Post` kind plus the index
+  tables, `MESSAGE_IDS` (id → logical, so `get`/`remove` never scan), `TARGETS` (target → the edits,
+  deletes and reactions that name it, `MessageLog::targeting`) and `BLOB_REFS` (blob hash → how many
+  messages reference it, `MessageLog::blob_hashes`); and per-entry MLS group state (`GROUPS` +
+  `GROUP_ENTRIES`). Like `expiry_index`, EVERY MESSAGES-removal path must clean all of them;
+  `redb_store::LogTables` keeps the row and all four indexes in one write and is the only way the
+  store touches them.)
 - **Presence carries a MANUAL STATE + custom message (presence-status).**
   A member's manual availability (`PresenceState::{Active,Away,Dnd}` in `core-types`) + an optional
   capped, control-char-free `custom` message rides every `MemberState` beat (`availability`,

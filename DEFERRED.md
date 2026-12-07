@@ -53,10 +53,10 @@ rather than renumbered. Shipped-feature design rationale lives in
        applied could mint a different E+1′ — and could never process its own commit when catch-up replayed
        it (OpenMLS refuses a member's own commit; that error aborted the batch). Now the engine saves a
        `PendingCommitRecord` (commit bytes, intent, Welcome + its host route) in the SAME store transaction
-       as the group-state blob that holds the commit staged, and `Engine::new` RESUMES it: the first
+       as the group-state entries that hold the commit staged, and `Engine::new` RESUMES it: the first
        `tick` re-broadcasts it and restarts its settle window (as if we had been offline), and our own
        commit replayed back by catch-up finalizes it (`CryptoError::OwnCommit` → `OwnCommitConfirmed`).
-       Residual: a blob with a staged commit but no readable record (a corrupt store) is still discarded,
+       Residual: a state with a staged commit but no readable record (a corrupt store) is still discarded,
        with the old fork risk; and a resumed commit that meets a competitor resolves by the usual hash
        tie-break, so a competitor the network finalized while we were down is the (b)/late-arrival case.
    Until fork detection lands, (a) and (b) are accepted, documented boundaries (single concurrent commits

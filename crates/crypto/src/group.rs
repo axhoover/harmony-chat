@@ -16,7 +16,7 @@ use zeroize::Zeroizing;
 
 use crate::error::{classify_process_error, CryptoError};
 use crate::signal::SignalCache;
-use crate::wire::{credential_with_key, decode_kv, encode_kv, verify_leaf_binding};
+use crate::wire::{credential_with_key, verify_leaf_binding};
 use crate::CIPHERSUITE;
 use harmony_account::{DeviceCredential, VerifiedDevice};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -232,6 +232,11 @@ pub struct SpaceGroup {
     /// holds credentials that passed [`verify_leaf_binding`] against the exact
     /// signature key in the key; bounded by [`MAX_VERIFIED_CACHE`].
     verified: Mutex<VerifiedCache>,
+    /// The provider's storage entries as they were last persisted, so a save
+    /// writes only what changed (`state.rs`). `None` when unknown (a group not
+    /// yet saved, or after [`Self::forget_persisted`]): the next save is a full
+    /// write.
+    pub(crate) persisted: Option<HashMap<Vec<u8>, Vec<u8>>>,
 }
 
 /// `(credential bytes, signature key)` -> the device they verified as.
@@ -262,13 +267,14 @@ impl SpaceGroup {
         Ok(Self::from_parts(space.clone(), group, provider))
     }
 
-    fn from_parts(space: SpaceId, group: MlsGroup, provider: OpenMlsRustCrypto) -> Self {
+    pub(crate) fn from_parts(space: SpaceId, group: MlsGroup, provider: OpenMlsRustCrypto) -> Self {
         Self {
             space,
             group,
             provider,
             signals: SignalCache::default(),
             verified: Mutex::new(HashMap::new()),
+            persisted: None,
         }
     }
 
@@ -754,50 +760,6 @@ impl SpaceGroup {
                     .into(),
             )),
         }
-    }
-
-    /// Serialize this group's *entire* provider storage as one opaque snapshot
-    /// blob, for durable persistence by `harmony-store`.
-    ///
-    /// PERSISTENCE PATH (A): the pinned `openmls_rust_crypto` provider keeps all MLS
-    /// state in an in-memory `MemoryStorage` whose backing `values` map is public;
-    /// we snapshot it verbatim ([`encode_kv`](crate::wire)). `harmony-store` stores
-    /// the bytes durably and NEVER inspects them. Round-trips with [`Self::load_state`].
-    pub fn save_state(&self) -> Result<Vec<u8>, CryptoError> {
-        let values = self
-            .provider
-            .storage()
-            .values
-            .read()
-            .map_err(|_| CryptoError::Mls("provider storage lock poisoned".into()))?;
-        Ok(encode_kv(&values))
-    }
-
-    /// Reconstruct a [`SpaceGroup`] from a snapshot produced by [`Self::save_state`].
-    ///
-    /// Revives a fresh provider's storage from the blob, then re-loads the
-    /// `MlsGroup` by its (space-derived) group id. After this the group can
-    /// decrypt messages encrypted *before* the snapshot was taken. `space` must be
-    /// the same space the snapshot was taken for.
-    ///
-    /// Returns [`CryptoError::NotAMember`] if the snapshot does not contain a
-    /// loadable group for `space`; framing errors surface as [`CryptoError::Mls`].
-    pub fn load_state(space: &SpaceId, bytes: &[u8]) -> Result<Self, CryptoError> {
-        let provider = OpenMlsRustCrypto::default();
-        let decoded = decode_kv(bytes)?;
-        {
-            let mut values = provider
-                .storage()
-                .values
-                .write()
-                .map_err(|_| CryptoError::Mls("provider storage lock poisoned".into()))?;
-            *values = decoded;
-        }
-        let group_id = GroupId::from_slice(space.0.as_bytes());
-        let group = MlsGroup::load(provider.storage(), &group_id)
-            .map_err(CryptoError::mls)?
-            .ok_or_else(|| CryptoError::NotAMember(space.clone()))?;
-        Ok(Self::from_parts(space.clone(), group, provider))
     }
 
     /// Derive the MLS-authenticated sender's verified device (account + device

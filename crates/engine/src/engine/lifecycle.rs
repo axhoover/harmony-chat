@@ -9,9 +9,8 @@ impl<S: EngineStore> Engine<S> {
         if self.spaces.contains_key(space) {
             return Err(EngineError::AlreadyJoined(space.clone()));
         }
-        let group = SpaceGroup::create(space, &self.signer, &self.credential)?;
-        let blob = group.save_state()?;
-        self.store.save_state(space, &blob, None)?;
+        let mut group = SpaceGroup::create(space, &self.signer, &self.credential)?;
+        self.save_new_group(space, &mut group)?;
         self.spaces.insert(
             space.clone(),
             SpaceEntry::Active(Box::new(ActiveSpace {
@@ -78,9 +77,8 @@ impl<S: EngineStore> Engine<S> {
             }
             None => return Err(EngineError::NotJoining(space.clone())),
         };
-        let group = pending.join_from_welcome(welcome)?;
-        let blob = group.save_state()?;
-        self.store.save_state(space, &blob, None)?;
+        let mut group = pending.join_from_welcome(welcome)?;
+        self.save_new_group(space, &mut group)?;
         self.spaces.insert(
             space.clone(),
             SpaceEntry::Active(Box::new(ActiveSpace {

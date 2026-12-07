@@ -30,8 +30,8 @@ use harmony_relay::{
     FrameKind, InboundFrame, Outcome, Relay, RelayInstance, RelayMsg,
 };
 use harmony_store::{
-    AccountStore, GroupStateStore, MediaCounterStore, MessageLog, ProfileStore, RelayMarkStore,
-    SpacePeerStore, SpaceTopicStore, WriteBatch,
+    AccountStore, GroupStateStore, GroupStateWrite, MediaCounterStore, MessageLog, ProfileStore,
+    RelayMarkStore, SpacePeerStore, SpaceTopicStore, WriteBatch,
 };
 use serde::{Deserialize, Serialize};
 
@@ -575,9 +575,14 @@ pub struct Engine<S> {
     /// Spaces whose group state changed inside the open batch and has not been
     /// written yet (see [`Self::persist_group`]). Written once each by
     /// [`Self::flush_dirty_groups`] just before the outermost batch ends, so a
-    /// catch-up batch of N frames writes the (whole-group-sized) state blob once,
-    /// not N times. Always empty outside a batch.
+    /// catch-up batch of N frames writes each changed state entry once, not N
+    /// times. Always empty outside a batch.
     dirty_groups: BTreeSet<SpaceId>,
+    /// Spaces whose group state was written inside the open batch. If the
+    /// batch then fails to commit, those writes never reached the disk, so each
+    /// group forgets what it believes is persisted and its next save is a full
+    /// one ([`SpaceGroup::forget_persisted`]). Always empty outside a batch.
+    batch_saved: BTreeSet<SpaceId>,
     config: EngineConfig,
 }
 
@@ -631,8 +636,8 @@ impl<S: EngineStore> Engine<S> {
         let mut clock = LamportClock::new();
         let mut spaces = HashMap::new();
         for space in store.list_spaces()? {
-            let blob = store.load_state(&space)?;
-            let mut group = SpaceGroup::load_state(&space, &blob)?;
+            let entries = store.load_state(&space)?;
+            let mut group = SpaceGroup::load_state(&space, entries)?;
             // Staged-commit revival (DEFERRED.md #6c). A commit we staged (via
             // add/remove/self_update) is saved with the group state, together with
             // its PendingCommitRecord, the moment it is staged; so a blob that comes
@@ -727,6 +732,7 @@ impl<S: EngineStore> Engine<S> {
             available_files: HashSet::new(),
             batch_depth: 0,
             dirty_groups: BTreeSet::new(),
+            batch_saved: BTreeSet::new(),
             config,
         };
         // Learn every revived roster's accounts (rotations and devices certified
@@ -895,12 +901,11 @@ impl<S: EngineStore> Engine<S> {
     pub fn referenced_blob_hashes(&self) -> HashSet<[u8; 32]> {
         let mut keep = HashSet::new();
         for space in self.active_spaces() {
-            if let Ok(history) = self.store.history(&space) {
-                // Attachments, and custom-emoji images (#90) from the space's
-                // emoji set and from reactions that carry one.
-                for message in history {
-                    keep.extend(message.content.file_refs().into_iter().map(|f| f.hash));
-                }
+            // Attachments, and custom-emoji images (#90) from the space's emoji
+            // set and from reactions that carry one: the store's reference index,
+            // not a decode of the history.
+            if let Ok(hashes) = self.store.blob_hashes(&space) {
+                keep.extend(hashes);
             }
         }
         for profile in self.store.list_profiles().unwrap_or_default() {
@@ -940,13 +945,18 @@ impl<S: EngineStore> Engine<S> {
     /// persist did before. `f`'s own error takes precedence over a flush or sync
     /// error.
     ///
-    /// Group-state snapshots changed inside the batch are written ONCE per space,
-    /// at the end ([`Self::flush_dirty_groups`]), before the sync. That is the same
-    /// durability as writing each one as it happens (none is durable before the
+    /// Group state changed inside the batch is written ONCE per space, at the
+    /// end ([`Self::flush_dirty_groups`]), before the sync. That is the same
+    /// durability as writing it as it happens (nothing is durable before the
     /// sync, and no effect leaves before it), but a batch that advances a space's
-    /// ratchet many times (a catch-up replay) rewrites the blob once, not per frame.
-    /// The flush runs even when `f` fails: the in-memory ratchet may have advanced
-    /// before the failure, and persisting it is what prevents secret reuse.
+    /// ratchet many times (a catch-up replay) writes the changed entries once, not
+    /// per frame. The flush runs even when `f` fails: the in-memory ratchet may
+    /// have advanced before the failure, and persisting it is what prevents
+    /// secret reuse.
+    ///
+    /// The store commits the whole batch as one transaction. If that fails,
+    /// nothing written in the batch is on disk, so every group written in it
+    /// forgets its persisted baseline and is written in full next time.
     fn batched<T>(
         &mut self,
         f: impl FnOnce(&mut Self) -> Result<T, EngineError>,
@@ -954,13 +964,26 @@ impl<S: EngineStore> Engine<S> {
         self.store.begin_batch();
         self.batch_depth = self.batch_depth.saturating_add(1);
         let result = f(self);
-        self.batch_depth = self.batch_depth.saturating_sub(1);
-        let flushed = if self.batch_depth == 0 {
+        let outermost = self.batch_depth == 1;
+        // Flushed while `batch_depth` still counts this batch, so the writes are
+        // recorded in `batch_saved` (they are part of the store batch too).
+        let flushed = if outermost {
             self.flush_dirty_groups()
         } else {
             Ok(())
         };
+        self.batch_depth = self.batch_depth.saturating_sub(1);
         let synced = self.store.end_batch();
+        if outermost {
+            let saved = std::mem::take(&mut self.batch_saved);
+            if synced.is_err() {
+                for space in saved {
+                    if let Some(SpaceEntry::Active(a)) = self.spaces.get_mut(&space) {
+                        a.group.forget_persisted();
+                    }
+                }
+            }
+        }
         let value = result?;
         flushed?;
         synced?;
@@ -985,7 +1008,8 @@ impl<S: EngineStore> Engine<S> {
         first_err.map_or(Ok(()), Err)
     }
 
-    /// Snapshot a space's MLS group state and persist it durably, together with
+    /// Persist a space's MLS group state (the entries changed since its last
+    /// save) durably, together with
     /// the record of any commit staged in it ([`PendingCommitRecord`]; one store
     /// transaction, so the two never disagree on disk — DEFERRED.md #6c).
     fn persist_group(&mut self, space: &SpaceId) -> Result<(), EngineError> {
@@ -1005,29 +1029,41 @@ impl<S: EngineStore> Engine<S> {
     /// Write `space`'s group state (and its pending-commit record) to the store
     /// now, regardless of any open batch.
     fn write_group(&mut self, space: &SpaceId) -> Result<(), EngineError> {
-        let (blob, record) = match self.spaces.get(space) {
-            Some(SpaceEntry::Active(a)) => {
-                let record = match &a.pending {
-                    Some(p) => Some(postcard_body(&PendingCommitRecord {
-                        commit_bytes: p.commit_bytes.clone(),
-                        intent: p.intent.clone(),
-                        welcome: p.welcome.clone(),
-                        welcome_route: p.welcome_route.clone(),
-                    })?),
-                    None => None,
-                };
-                (a.group.save_state()?, record)
-            }
-            _ => {
-                return Err(EngineError::Inconsistent(
-                    "persist_group called for a non-active channel",
-                ))
-            }
+        let Some(SpaceEntry::Active(a)) = self.spaces.get_mut(space) else {
+            return Err(EngineError::Inconsistent(
+                "persist_group called for a non-active channel",
+            ));
         };
-        self.store.save_state(space, &blob, record.as_deref())?;
+        let record = match &a.pending {
+            Some(p) => Some(postcard_body(&PendingCommitRecord {
+                commit_bytes: p.commit_bytes.clone(),
+                intent: p.intent.clone(),
+                welcome: p.welcome.clone(),
+                welcome_route: p.welcome_route.clone(),
+            })?),
+            None => None,
+        };
+        save_group_state(&mut self.store, space, &mut a.group, record.as_deref())?;
+        if self.batch_depth > 0 {
+            self.batch_saved.insert(space.clone());
+        }
         // This write covers any deferred one for the space. Only on success: a
         // failed write leaves the space dirty, so the batch-end flush retries it.
         self.dirty_groups.remove(space);
+        Ok(())
+    }
+
+    /// Write the whole state of a group we just created or joined, before it is
+    /// inserted as an active space (so a failure leaves no space behind).
+    fn save_new_group(
+        &mut self,
+        space: &SpaceId,
+        group: &mut SpaceGroup,
+    ) -> Result<(), EngineError> {
+        save_group_state(&mut self.store, space, group, None)?;
+        if self.batch_depth > 0 {
+            self.batch_saved.insert(space.clone());
+        }
         Ok(())
     }
 
@@ -1052,6 +1088,29 @@ impl<S: EngineStore> Engine<S> {
         }
         Err(e)
     }
+}
+
+/// Write the entries of `group` changed since its last save (and `record`, the
+/// pending-commit record, in the same store write), then mark them persisted.
+/// On a store error nothing is marked, so the next save repeats the change.
+fn save_group_state<S: EngineStore>(
+    store: &mut S,
+    space: &SpaceId,
+    group: &mut SpaceGroup,
+    record: Option<&[u8]>,
+) -> Result<(), EngineError> {
+    let delta = group.state_delta()?;
+    store.save_state(
+        space,
+        GroupStateWrite {
+            replace: delta.replace,
+            put: &delta.put,
+            delete: &delta.delete,
+        },
+        record,
+    )?;
+    group.mark_persisted(delta);
+    Ok(())
 }
 
 mod accounts;

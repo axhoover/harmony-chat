@@ -37,6 +37,15 @@ pub trait MessageLog {
     /// [`Content::target`]: harmony_core_types::Content::target
     fn targeting(&self, space: &SpaceId, target: &MessageId) -> Result<Vec<Message>, StoreError>;
 
+    /// Every blob hash referenced by a message stored in `space` (its
+    /// [`Content::file_refs`]: attachments and custom-emoji images), each once, in
+    /// byte order. Served from a reference-count index kept with the log, never a
+    /// decode of the history; the host hands the union to the blob GC as the set
+    /// of files to keep.
+    ///
+    /// [`Content::file_refs`]: harmony_core_types::Content::file_refs
+    fn blob_hashes(&self, space: &SpaceId) -> Result<Vec<[u8; 32]>, StoreError>;
+
     /// Remove a single message by id from `space`, if present. Idempotent: a
     /// missing id is a silent no-op. Used to discard a FAILED local send (see
     /// `Engine::delete_message`) — there is no retraction of messages others hold.
@@ -107,7 +116,7 @@ pub trait RelayMarkStore {
 /// counter never restarts at 0 under a `base_key` it already used (a catastrophic GCM
 /// `(key, nonce)` reuse). The `kid` is the RFC 9605 §5.2 SFrame KID as a plain `u64`;
 /// this crate never interprets it (no media-core/SFrame type crosses the boundary),
-/// exactly like [`GroupStateStore`]'s opaque blob.
+/// exactly like [`GroupStateStore`]'s opaque entries.
 pub trait MediaCounterStore {
     /// Persist (overwriting any prior value) the send-counter reservation for
     /// `(space, epoch, kid)`. One atomic, durable write — atomicity is what makes
@@ -132,21 +141,46 @@ pub trait MediaCounterStore {
     ) -> Result<Option<u64>, StoreError>;
 }
 
-/// Durable storage for opaque MLS group-state snapshot blobs, keyed by space.
+/// A space's MLS group state as stored: its opaque OpenMLS storage entries,
+/// `(key, value)`, in key order.
+pub type GroupStateEntries = Vec<(Vec<u8>, Vec<u8>)>;
+
+/// One save of a space's MLS group state: the OpenMLS storage entries that
+/// changed since the previous save, as opaque `(key, value)` byte pairs.
 ///
-/// The blob is produced and consumed by `harmony-crypto`; this crate never
-/// interprets it.
+/// The store keeps a space's group state as one row per OpenMLS storage key, so
+/// a ratchet step (which changes one small entry) rewrites only that entry rather
+/// than the whole state, whose size grows with the member count. `harmony-crypto`
+/// computes the change; this crate never interprets the keys or values.
+#[derive(Clone, Copy, Debug)]
+pub struct GroupStateWrite<'a> {
+    /// Drop every entry stored for the space before applying `put` (a full
+    /// write: `put` then holds the whole state). Used for a new group, and after
+    /// a failed batch, when what is on disk is no longer known.
+    pub replace: bool,
+    /// Entries to insert or overwrite.
+    pub put: &'a [(Vec<u8>, Vec<u8>)],
+    /// Keys to remove. Removing an absent key is a no-op.
+    pub delete: &'a [Vec<u8>],
+}
+
+/// Durable storage for MLS group state, keyed by space: the group's OpenMLS
+/// storage entries plus the engine's record of a commit staged in them.
+///
+/// The entries are produced and consumed by `harmony-crypto`; this crate never
+/// interprets them.
 pub trait GroupStateStore {
-    /// Persist (overwriting any prior snapshot) the group-state blob for
-    /// `space`, TOGETHER WITH the engine's record of the local commit staged in
-    /// that blob (`pending_commit`), in ONE atomic write. `None` clears any prior
-    /// record. Saving both at once means the record on disk always describes the
-    /// blob saved with it, so a restart that finds a staged commit in the blob also
-    /// finds what it was for (DEFERRED.md #6c). Both blobs are opaque here.
+    /// Apply `write` to `space`'s stored entries, TOGETHER WITH the engine's
+    /// record of the local commit staged in that state (`pending_commit`), in ONE
+    /// atomic write. `None` clears any prior record. Saving both at once means the
+    /// record on disk always describes the state saved with it, so a restart that
+    /// finds a staged commit in the state also finds what it was for (DEFERRED.md
+    /// #6c). After this the space is listed by [`Self::list_spaces`], even if
+    /// it holds no entries.
     fn save_state(
         &mut self,
         space: &SpaceId,
-        blob: &[u8],
+        write: GroupStateWrite<'_>,
         pending_commit: Option<&[u8]>,
     ) -> Result<(), StoreError>;
 
@@ -154,14 +188,14 @@ pub trait GroupStateStore {
     /// any (see [`Self::save_state`]).
     fn load_pending_commit(&self, space: &SpaceId) -> Result<Option<Vec<u8>>, StoreError>;
 
-    /// Load the most recently saved group-state blob for `space`, or
-    /// [`StoreError::NotFound`] if none was ever saved.
-    fn load_state(&self, space: &SpaceId) -> Result<Vec<u8>, StoreError>;
+    /// Every stored entry of `space`'s group state, as `(key, value)` in key
+    /// order, or [`StoreError::NotFound`] if no state was ever saved for it.
+    fn load_state(&self, space: &SpaceId) -> Result<GroupStateEntries, StoreError>;
 
     /// Every space that currently has a saved group state.
     fn list_spaces(&self) -> Result<Vec<SpaceId>, StoreError>;
 
-    /// Delete `space`'s group-state snapshot and its pending-commit record.
+    /// Delete `space`'s group state (every entry) and its pending-commit record.
     /// Idempotent: absent state is a no-op. After this, `list_spaces` no longer reports the space, so a
     /// restarted peer does not revive (and re-subscribe to) it — the durable
     /// signal that we have LEFT.
@@ -245,31 +279,40 @@ pub trait AccountStore {
     fn list_accounts(&self) -> Result<Vec<(IdentityId, Vec<u8>)>, StoreError>;
 }
 
-/// Coalesce several logical writes into ONE durable sync.
+/// Coalesce several logical writes into ONE atomic, durable commit.
 ///
 /// Every write method on the other traits is, by default, individually durable
 /// (one committed transaction + one fsync). Between [`Self::begin_batch`] and the
-/// matching [`Self::end_batch`] a store MAY instead commit writes non-durably —
-/// they are still immediately visible to later reads, atomic per call, and applied
-/// in order — and then make ALL of them durable together in `end_batch`, with one
-/// sync. A crash before `end_batch` returns rolls the store back to its state at
-/// `begin_batch` (every write of the batch lost, none torn).
+/// matching [`Self::end_batch`] a store MAY instead collect the writes into one
+/// transaction — still immediately visible to later reads through the store, and
+/// applied in order — and commit it in `end_batch`, with one sync. A crash before
+/// `end_batch` returns rolls the store back to its state at `begin_batch` (every
+/// write of the batch lost, none torn).
+///
+/// If a write inside a batch fails in the backend (so it may have been applied in
+/// part), the store rolls the WHOLE batch back at `end_batch` and returns an
+/// error from it; until then, later writes and reads in the batch may still see
+/// that partial write. A write that fails for any other reason (a value that
+/// does not encode or decode) never leaves a half-written row, and does not fail
+/// the batch.
 ///
 /// The caller's contract: produce NO externally visible effect that depends on a
 /// batched write (e.g. transmitting a frame whose MLS ratchet advance was batched)
-/// until `end_batch` has returned `Ok`. The engine upholds this by batching only
-/// within a single sans-io call, whose effects leave only via the returned step.
+/// until `end_batch` has returned `Ok`, and treat an `Err` from it as "nothing
+/// written since `begin_batch` is on disk". The engine upholds this by batching
+/// only within a single sans-io call, whose effects leave only via the returned
+/// step.
 ///
-/// Batches nest: only the outermost `end_batch` syncs. Both methods default to
+/// Batches nest: only the outermost `end_batch` commits. Both methods default to
 /// no-ops, which is correct for a store whose writes are already durable (or
 /// never durable, like [`crate::MemoryStore`]).
 pub trait WriteBatch {
     /// Start (or nest into) a batch.
     fn begin_batch(&mut self) {}
 
-    /// Leave the batch; the outermost call makes every batched write durable.
-    /// Returns an error if that sync fails, in which case the batched writes are
-    /// visible in this process but NOT guaranteed durable.
+    /// Leave the batch; the outermost call commits every batched write durably.
+    /// Returns an error if a write in the batch failed or the commit fails; then
+    /// none of the batch's writes is stored.
     fn end_batch(&mut self) -> Result<(), StoreError> {
         Ok(())
     }

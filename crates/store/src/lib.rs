@@ -6,13 +6,15 @@
 //!    order is a *total* order over `(logical timestamp, MessageId bytes)`:
 //!    Lamport timestamps can tie across peers, so the content-addressed
 //!    [`MessageId`] is the deterministic tiebreak. `append` is idempotent
-//!    (store-and-forward redelivers), and the order survives restart. Three
+//!    (store-and-forward redelivers), and the order survives restart. Four
 //!    secondary indexes ride along in the same transactions: by id, by target
-//!    (the edits, deletes and reactions of a message) and by expiry.
+//!    (the edits, deletes and reactions of a message), by expiry, and the
+//!    referenced blobs (for blob GC).
 //!
-//! 2. **MLS group state** — opaque snapshot blobs keyed by [`SpaceId`]. This
-//!    crate treats them as bytes and **does not depend on `openmls`**;
-//!    `harmony-crypto` owns what is inside.
+//! 2. **MLS group state** — each space's OpenMLS storage entries, one row per
+//!    opaque `(key, value)` pair, so a ratchet step rewrites only the entry it
+//!    changed. This crate treats them as bytes and **does not depend on
+//!    `openmls`**; `harmony-crypto` owns what is inside.
 //!
 //! The backend is [`redb`] (pure Rust, embedded, transactional); values are
 //! serialized with [`postcard`]. The traits live in [`mod@traits`]; the two
@@ -77,6 +79,34 @@ pub(crate) fn target_index_key(space: &str, target: &[u8; 32], id: &[u8; 32]) ->
     key.extend_from_slice(target);
     key.extend_from_slice(id);
     key
+}
+
+/// Key of the redb blob-reference index: `space_prefix ‖ blob_hash`, valued by
+/// how many stored messages of the space reference that blob.
+pub(crate) fn blob_ref_key(space: &str, hash: &[u8; 32]) -> Vec<u8> {
+    let mut key = space_prefix(space, 32);
+    key.extend_from_slice(hash);
+    key
+}
+
+/// Key of one OpenMLS storage entry of a space's group state:
+/// `space_prefix ‖ openmls_key`. A prefix range scan over [`space_prefix`]
+/// lists the space's whole state.
+pub(crate) fn group_entry_key(space: &str, entry: &[u8]) -> Vec<u8> {
+    let mut key = space_prefix(space, entry.len());
+    key.extend_from_slice(entry);
+    key
+}
+
+/// The distinct blob hashes `message` references, in byte order: each blob counts
+/// once per message in the blob-reference index, however often it appears.
+pub(crate) fn message_blob_hashes(message: &Message) -> std::collections::BTreeSet<[u8; 32]> {
+    message
+        .content
+        .file_refs()
+        .into_iter()
+        .map(|file| file.hash)
+        .collect()
 }
 
 /// Inclusive `[lo, hi]` byte-key bounds covering exactly `space`'s messages.

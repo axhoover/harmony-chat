@@ -173,7 +173,12 @@ fn main() {
     let unlock = t.elapsed();
     let t = Instant::now();
     let store = RedbStore::open(dir.path().join("db.redb")).unwrap();
-    let blob = store.load_state(&ch).unwrap().len();
+    let blob: usize = store
+        .load_state(&ch)
+        .unwrap()
+        .iter()
+        .map(|(k, v)| k.len() + v.len())
+        .sum();
     let engine = Engine::new(ks, store, config(), relay_instance()).unwrap();
     let revive = t.elapsed();
     println!(
@@ -191,5 +196,5 @@ fn main() {
         h.len(),
         t.elapsed().as_secs_f64() * 1e3
     );
-    println!("persisted MLS state blob (B)            {blob} bytes");
+    println!("persisted MLS state (B)                 {blob} bytes");
 }

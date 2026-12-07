@@ -170,13 +170,15 @@ Pure, deterministic causal ordering of the display log by logical clock + `Messa
 tie-break. No wall-clock time.
 
 ### `store` — durable log + persisted MLS state
-A `redb`-backed durable, ordered message log plus persisted MLS group snapshots,
-relay marks, learned-peer address books, and the profile cache. Defines the
+A `redb`-backed durable, ordered message log plus persisted MLS group state (one row per
+OpenMLS storage entry, so a ratchet step rewrites only the entry it changed), relay marks,
+learned-peer address books, and the profile cache. Defines the
 `MessageLog`/`GroupStateStore`/`RelayMarkStore`/`SpacePeerStore`/`SpaceTopicStore`/`ProfileStore`
 traits; ships a `RedbStore` and an in-memory `MemoryStore` for tests. A `WriteBatch`
-coalesces several writes into ONE durable commit (redb `Durability::None` commits made
-durable by a closing `Immediate` one); the engine batches each send/receive/tick call, so
-a chat message costs one fsync instead of two, synced before its outbound frame leaves.
+runs several writes in ONE redb write transaction, committed durably at its end (atomic
+on disk; a failed write rolls the batch back); the engine batches each send/receive/tick
+call, so a chat message costs one commit and one fsync, synced before its outbound frame
+leaves.
 
 ### `transport` — iroh endpoint, gossip, blobs, media carrier
 The network. iroh-gossip topics per channel (message rail; each topic is keyed by the
