@@ -176,7 +176,7 @@ each a deployment gets depends on how often members commit.
 | Recover | `E` re-derives the log and `R_{k+1}`; a rotation event retires every certificate under earlier roots; this device is certified under `R_{k+1}`. |
 | Create or join a channel | New MLS group or Welcome; leaf HPKE key created; snapshot saved to `store.redb`. |
 | Any commit | New epoch secrets; new SFrame `base_key`; snapshot saved. |
-| Leave a channel | Local state for the channel purged. Other members are **not** told and keep encrypting to the departed leaf (DEFERRED #35). |
+| Leave a channel | A `Leave` is broadcast, then local state for the channel is purged. Members show a "left" line and one designated member commits the removal of every leaf of the account; until it lands, members still encrypt to the departed leaves (DEFERRED #35). |
 | Reset account | The app deletes the data directory's contents and the keychain entry. The account survives if another device or the phrase does. |
 | Lost password | Link the device again from another device, or recover with the phrase. |
 

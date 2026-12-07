@@ -7,6 +7,7 @@
 use dioxus::prelude::*;
 
 use crate::state::{Modal, Ui};
+use harmony_core_types::SpaceId;
 
 /// The home screen when no space is open.
 #[component]
@@ -23,6 +24,7 @@ pub(crate) fn Home() -> Element {
         return rsx! {
             div { class: "home",
                 div { class: "home-card",
+                    PendingJoins {}
                     h2 { class: "home-title", "Pick a space" }
                     p { class: "home-text", "Choose a space on the left to open its channels." }
                     button {
@@ -38,6 +40,7 @@ pub(crate) fn Home() -> Element {
         div { class: "home",
             div { class: "home-card",
                 h2 { class: "home-title", "Welcome to Harmony, {name}" }
+                PendingJoins {}
                 p { class: "home-text",
                     "There is no server. Your spaces live on your devices and on the devices of the people you share them with."
                 }
@@ -77,4 +80,53 @@ pub(crate) fn Home() -> Element {
             }
         }
     }
+}
+
+/// Joins that are waiting for a member of the space to come online and admit us
+/// (DEFERRED.md #8). The join keeps going in the background, across restarts, so
+/// the list says so and offers a way to give up.
+#[component]
+fn PendingJoins() -> Element {
+    let ui = use_context::<Ui>();
+    let joining = ui.joining.read().clone();
+    if joining.is_empty() {
+        return rsx! {};
+    }
+    rsx! {
+        section { class: "home-joining", aria_label: "Waiting to join",
+            h3 { class: "home-joining-title", "Waiting to join" }
+            p { class: "home-text",
+                "Someone already in the space has to be online to let you in. This keeps trying in the background, even after you restart."
+            }
+            ul { class: "home-joining-list",
+                for space in joining.iter() {
+                    li { key: "{space.0}", class: "home-joining-row",
+                        span { class: "home-joining-name", "{space.0}" }
+                        button {
+                            class: "btn-ghost",
+                            aria_label: "Cancel joining {space.0}",
+                            onclick: {
+                                let space = space.clone();
+                                move |_| cancel_join(ui, space.clone())
+                            },
+                            "Cancel"
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Give up on a pending join. The runner drops the stored join and reports the
+/// change back, which removes the row.
+fn cancel_join(ui: Ui, space: SpaceId) {
+    let Some(session) = ui.session.peek().clone() else {
+        return;
+    };
+    spawn(async move {
+        if let Err(e) = session.handle.leave_space(space.clone()).await {
+            tracing::warn!(?space, "could not cancel join: {e}");
+        }
+    });
 }

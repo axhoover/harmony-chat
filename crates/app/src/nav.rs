@@ -61,6 +61,7 @@ pub(crate) fn space_color(name: &str) -> String {
 pub(crate) fn SpaceRail() -> Element {
     let ui = use_context::<Ui>();
     let spaces = ui.spaces.read().clone();
+    let joining = ui.joining.read().clone();
     let selected = ui.selected.read().clone();
     let unread = ui.unread.read().clone();
     let mentions = ui.mentions.read().clone();
@@ -85,6 +86,21 @@ pub(crate) fn SpaceRail() -> Element {
             }
             div { class: "space-rail-sep" }
             div { class: "space-rail-list",
+                // Joins still waiting for a member to admit us (DEFERRED.md #8): a
+                // dimmed icon that opens Home, where the wait is explained and can
+                // be cancelled.
+                for space in joining.iter() {
+                    button {
+                        key: "joining-{space.0}",
+                        class: "space-icon joining",
+                        style: "--space-color: {space_color(&space.0)}",
+                        title: "Joining {space.0}: waiting for a member to come online",
+                        aria_label: "Joining {space.0}, waiting for a member to come online",
+                        onclick: move |_| ui.selected.clone().set(None),
+                        span { aria_hidden: "true", "{space_initials(&space.0)}" }
+                        span { class: "space-icon-wait", aria_hidden: "true", "…" }
+                    }
+                }
                 for space in spaces.iter() {
                     {
                         let is_selected = selected.as_ref() == Some(space);
