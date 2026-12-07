@@ -911,17 +911,6 @@ impl SpaceGroup {
                 sender_device: device.device_key.clone(),
             }),
             ProcessedMessageContent::StagedCommitMessage(staged) => {
-                if had_pending {
-                    // Our own pending commit would be made stale by merging this
-                    // one: a same-epoch concurrent collision. Don't merge; leave
-                    // state intact at the base epoch and hand the resolution layer
-                    // the foreign commit's exact wire bytes. (We drop `staged`.)
-                    let _ = staged;
-                    return Ok(Incoming::Conflict {
-                        foreign_commit: frame.to_vec(),
-                        committer: originator,
-                    });
-                }
                 // SECURITY (#1): before adopting a foreign commit, enforce the
                 // leaf-identity binding on every leaf it would SEAT or ROTATE (added
                 // members, update proposals, and the committer's update-path leaf).
@@ -941,6 +930,23 @@ impl SpaceGroup {
                         guard(self.space_context(), new_context, &originator)
                             .map_err(CryptoError::ContextRefused)?;
                     }
+                }
+                // Both checks run BEFORE the conflict hand-off below: a competitor
+                // that harmony would refuse must never enter the tie-break. If it
+                // did, a refused commit with the lower hash would make us discard
+                // our own valid commit and then fail to apply the "winner", leaving
+                // us a commit behind every passive peer (which skips refused
+                // candidates in `resolve_passive_settle`) with no way to recover.
+                if had_pending {
+                    // Our own pending commit would be made stale by merging this
+                    // one: a same-epoch concurrent collision. Don't merge; leave
+                    // state intact at the base epoch and hand the resolution layer
+                    // the foreign commit's exact wire bytes. (We drop `staged`.)
+                    let _ = staged;
+                    return Ok(Incoming::Conflict {
+                        foreign_commit: frame.to_vec(),
+                        committer: originator,
+                    });
                 }
                 self.remember_signal_epoch();
                 self.group
