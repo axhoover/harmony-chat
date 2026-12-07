@@ -193,8 +193,21 @@ inject content; the damage is all to the cursor.
 > be limited in uses, revoked, or put in approval mode, where a member must approve each new
 > account. `SpaceId` is random, so a name alone reaches nothing. What remains: an open invite
 > still admits anyone holding the link until it expires or is revoked, and any member may
-> create, revoke or approve (roles are the next step). The text below describes the state
-> before invites v2.
+> create, revoke or approve (roles are the next step), and a member can still add any
+> KeyPackage itself (a foreign Add is not checked against an invite). Without roles any member
+> can also reset an invite's `uses`, extend its expiry or un-revoke it.
+>
+> **Metadata:** commits are MLS public messages, so the whole space context (name,
+> description, domain, invite labels, invite key ids, approved account ids) is readable by
+> anyone holding the space's topic key, including a removed member until the key changes.
+> Invite key ids are hashes of public keys, so they do not reveal an invite's seed. Rosters
+> were already visible the same way; approved ids and labels are new.
+>
+> **Clocks:** expiry is judged by the admitting member's clock. Pruning (by the editing
+> member's clock) waits `INVITE_PRUNE_GRACE_MS` (7 days) past expiry, so a clock running
+> ahead by less than that cannot delete invites that are still valid for others. A join ends
+> only when EVERY contact in the link refused it, so one skewed or hostile contact cannot end
+> it. The text below describes the state before invites v2.
 
 `on_key_package` adds any valid KeyPackage for a channel the receiving peer is in
 (`crates/runner/src/loop_state/membership.rs`). An invite link holds only the channel name and the

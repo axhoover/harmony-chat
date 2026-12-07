@@ -202,6 +202,8 @@ fn App() -> Element {
         space_settings: use_signal(|| None),
         roles_modal: use_signal(|| None),
         join_prefill: use_signal(String::new),
+        domains: use_signal(HashMap::new),
+        domain_checked: use_signal(HashMap::new),
         react_picker: use_signal(|| None),
         replying_to: use_signal(|| None),
         editing: use_signal(|| None),
@@ -6450,6 +6452,8 @@ fn AddSpaceModal() -> Element {
     // `Some(Err)` = nobody answered yet.
     let mut card = use_signal(|| None::<Result<harmony_core_types::SpaceCard, String>>);
     let mut card_for = use_signal(String::new);
+    // The domain the person asked to look up in the join box, if any.
+    let mut domain_query = use_signal(|| None::<String>);
 
     let close = move |_| ui.modal.clone().set(Modal::None);
 
@@ -6625,7 +6629,7 @@ fn AddSpaceModal() -> Element {
                     }
                 } else {
                     textarea {
-                        placeholder: "paste an invite link (harmony://join/…)",
+                        placeholder: "paste an invite link (harmony://join/…) or type a domain",
                         "aria-label": "Invite link",
                         value: "{link}",
                         autofocus: true,
@@ -6642,8 +6646,33 @@ fn AddSpaceModal() -> Element {
                     {
                         let decoded = invite::decode(link().trim()).ok();
                         match (decoded, card()) {
+                            // A domain is looked up only on request (not per
+                            // keystroke), so partial names never reach the resolver.
+                            (None, _) if harmony_core_types::normalize_domain(link().trim()).is_some() => {
+                                let typed = harmony_core_types::normalize_domain(link().trim()).unwrap_or_default();
+                                if domain_query().as_deref() == Some(typed.as_str()) {
+                                    rsx! {
+                                        discover::DomainInvites {
+                                            key: "{typed}",
+                                            domain: typed.clone(),
+                                            on_pick: move |picked: String| {
+                                                fetch_card(picked.clone());
+                                                link.set(picked);
+                                            },
+                                        }
+                                    }
+                                } else {
+                                    rsx! {
+                                        button {
+                                            class: "btn-ghost",
+                                            onclick: move |_| domain_query.set(Some(typed.clone())),
+                                            "Look up {typed}"
+                                        }
+                                    }
+                                }
+                            }
                             (None, _) if !link().trim().is_empty() => rsx! {
-                                div { class: "join-preview muted", "This is not a Harmony invite link." }
+                                div { class: "join-preview muted", "This is not a Harmony invite link or a domain." }
                             },
                             (None, _) => rsx! {},
                             (Some(inv), None) => rsx! {
@@ -6660,7 +6689,8 @@ fn AddSpaceModal() -> Element {
                                     }
                                 }
                             },
-                            (Some(_), Some(Ok(card))) => {
+                            (Some(inv), Some(Ok(card))) => {
+                                let inv_space = inv.space.clone();
                                 let members = if card.members == 1 {
                                     "1 member".to_string()
                                 } else {
@@ -6676,6 +6706,9 @@ fn AddSpaceModal() -> Element {
                                         div { class: "join-preview-meta muted", "{members}" }
                                         if !tags.is_empty() {
                                             div { class: "join-preview-tags", "{tags}" }
+                                        }
+                                        if let Some(domain) = card.meta.domain.clone() {
+                                            discover::DomainBadge { space: inv_space.clone(), domain }
                                         }
                                     }
                                 }

@@ -32,6 +32,9 @@ pub const MAX_ROLES_BYTES: usize = 16 * 1024;
 pub const MAX_JOIN_NOTE_CHARS: usize = 200;
 /// Most characters in the name a joiner gives with a request to join.
 pub const MAX_JOIN_NAME_CHARS: usize = 64;
+/// How long past its expiry an invite stays in the context before an edit
+/// prunes it (see [`SpaceContext::pruned`]).
+pub const INVITE_PRUNE_GRACE_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 
 /// An invite's public key (Ed25519). The matching 32-byte seed is the secret an
 /// invite link carries; a joiner proves it holds the seed by signing its
@@ -72,6 +75,10 @@ pub struct SpaceMeta {
     pub tags: Vec<String>,
     /// Members may show this space to people they share another space with.
     pub discoverable: bool,
+    /// A DNS domain this space claims (normalized, see
+    /// [`crate::normalize_domain`]). Shown only once the domain's
+    /// `_harmony.<domain>` TXT records list this space ([`crate::DomainRecords`]).
+    pub domain: Option<String>,
 }
 
 /// One invite.
@@ -143,6 +150,8 @@ pub enum SpaceContextError {
     ControlChar,
     #[error("a roles edit is applied by the engine, not here")]
     RolesEdit,
+    #[error("not a valid domain name")]
+    Domain,
 }
 
 fn has_control(s: &str) -> bool {
@@ -179,6 +188,11 @@ impl SpaceMeta {
         }
         if self.tags.len() > MAX_SPACE_TAGS || !self.tags.iter().all(|t| valid_space_tag(t)) {
             return Err(SpaceContextError::Tags);
+        }
+        if let Some(domain) = &self.domain {
+            if crate::normalize_domain(domain).as_ref() != Some(domain) {
+                return Err(SpaceContextError::Domain);
+            }
         }
         Ok(())
     }
@@ -291,11 +305,20 @@ impl SpaceContext {
         next
     }
 
-    /// The context with expired and used-up invites dropped (housekeeping folded
-    /// into the next change).
+    /// The context with used-up invites, and invites expired for more than
+    /// [`INVITE_PRUNE_GRACE_MS`], dropped (housekeeping folded into the next
+    /// change). The grace is there because `now_ms` is the EDITING member's
+    /// clock: a member whose clock runs ahead by less than the grace cannot
+    /// delete invites that are still valid for everyone else.
     pub fn pruned(&self, now_ms: u64) -> Self {
         let mut next = self.clone();
-        next.invites.retain(|i| i.check(now_ms).is_ok());
+        next.invites.retain(|i| {
+            let used_up = i.max_uses.is_some_and(|m| i.uses >= m);
+            let long_expired = i
+                .expires_ms
+                .is_some_and(|t| now_ms >= t.saturating_add(INVITE_PRUNE_GRACE_MS));
+            !used_up && !long_expired
+        });
         next
     }
 }
@@ -354,5 +377,48 @@ impl SpaceContext {
         }
         next.validate()?;
         Ok(next)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn invite(tag: u8, expires_ms: Option<u64>, max_uses: Option<u32>, uses: u32) -> InviteEntry {
+        InviteEntry {
+            key: InviteKey([tag; 32]),
+            creator: IdentityId([0; 32]),
+            created_ms: 0,
+            expires_ms,
+            max_uses,
+            uses,
+            approval: false,
+            label: String::new(),
+        }
+    }
+
+    #[test]
+    fn pruning_drops_used_up_invites_and_expired_ones_only_after_the_grace() {
+        let mut context = SpaceContext::new("club".into());
+        context.invites = vec![
+            invite(1, Some(1_000), None, 0),
+            invite(2, None, Some(2), 2),
+            invite(3, None, None, 5),
+        ];
+        // Expired, but within the grace: a fast clock on the editor cannot drop it.
+        let kept: Vec<u8> = context
+            .pruned(1_000 + INVITE_PRUNE_GRACE_MS - 1)
+            .invites
+            .iter()
+            .map(|i| i.key.0[0])
+            .collect();
+        assert_eq!(kept, vec![1, 3]);
+        let kept: Vec<u8> = context
+            .pruned(1_000 + INVITE_PRUNE_GRACE_MS)
+            .invites
+            .iter()
+            .map(|i| i.key.0[0])
+            .collect();
+        assert_eq!(kept, vec![3]);
     }
 }

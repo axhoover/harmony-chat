@@ -70,6 +70,9 @@ impl SpaceId {
                 "Space name is too long ({len}/{MAX_SPACE_NAME_CHARS} characters)"
             ));
         }
+        if trimmed.chars().any(is_verification_mark) {
+            return Err("A space name cannot contain a check mark".to_string());
+        }
         Ok(trimmed.to_string())
     }
 }
@@ -147,4 +150,14 @@ pub enum ChannelNameError {
     TooLong,
     #[error("a channel name cannot contain control characters")]
     ControlChar,
+}
+
+/// Whether `c` looks like the "verified" mark the app shows for a DNS-verified
+/// domain (✓ ✔ ☑ ✅ 🗸 and the heavy ballot ✔︎ forms). Space names refuse
+/// these, so a name cannot imitate the badge (DEFERRED.md #117).
+pub fn is_verification_mark(c: char) -> bool {
+    matches!(
+        c,
+        '\u{2611}' | '\u{2705}' | '\u{2713}' | '\u{2714}' | '\u{1F5F8}' | '\u{1F5F9}' | '\u{2612}'
+    )
 }

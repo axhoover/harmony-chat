@@ -1358,6 +1358,16 @@ impl RunnerHandle {
         .await?
     }
 
+    /// Look up what `domain`'s `_harmony` TXT records say: the spaces it vouches
+    /// for and the invite links it publishes (domain-verified spaces, DEFERRED.md
+    /// #117). A plain DNS query off the loop; no peer is contacted.
+    pub async fn lookup_domain(
+        &self,
+        domain: &str,
+    ) -> Result<harmony_core_types::DomainRecords, RunnerError> {
+        Ok(harmony_transport::lookup_domain(domain).await?)
+    }
+
     /// Leave `space`: tell the other members (a logged `Leave`, after which one
     /// member removes this account's leaves, DEFERRED.md #35), unsubscribe its
     /// overlay, drop the runner's per-space routing state, and have the engine

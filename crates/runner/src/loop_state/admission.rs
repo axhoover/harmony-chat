@@ -173,12 +173,24 @@ impl LoopState {
             return;
         }
         tracing::info!(space = ?space, reason = ?reason, "join request refused");
-        if reason != InviteRefusal::Unknown {
+        // `Unknown` may just be a contact that has not seen the invite's commit
+        // yet. Any other refusal ends the join only once every contact refused,
+        // so one contact with a skewed clock (or a hostile one) cannot end it.
+        if reason == InviteRefusal::Unknown {
+            let _ = self.events.send(EngineEvent::JoinRefused { space, reason });
+            return;
+        }
+        let all_refused = self
+            .membership
+            .joins
+            .get_mut(&space)
+            .is_some_and(|retry| retry.on_refused(sender, Instant::now()));
+        if all_refused {
             self.membership.joins.remove(&space);
             self.membership.keypackage_dest.remove(&space);
             self.drop_join_ticket(engine, &space);
+            let _ = self.events.send(EngineEvent::JoinRefused { space, reason });
         }
-        let _ = self.events.send(EngineEvent::JoinRefused { space, reason });
     }
 
     /// A contact holds our join for a member's approval.
@@ -439,11 +451,10 @@ impl LoopState {
         let context = engine
             .space_context(&space)
             .ok_or_else(|| harmony_engine::EngineError::NoSpaceContext(space.clone()))?;
-        context.apply(&edit, now_ms()).map_err(|e| {
-            RunnerError::Engine(harmony_engine::EngineError::InvalidSpaceContext(
-                e.to_string(),
-            ))
-        })?;
+        // The engine applies the edit (it owns the roles slot's encoding) and
+        // checks that OUR roles allow it, so a refusal reaches the caller now
+        // instead of being dropped when the queued edit is committed.
+        engine.check_context_edit(&context, &edit, now_ms())?;
         self.admission
             .edits
             .entry(space.clone())

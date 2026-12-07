@@ -10,7 +10,9 @@
 use std::collections::HashMap;
 
 use dioxus::prelude::*;
-use harmony_core_types::{IdentityId, Message, SpaceCard, SpaceId};
+use harmony_core_types::{
+    normalize_domain, DomainRecords, IdentityId, Message, SpaceCard, SpaceId,
+};
 
 use crate::helpers::{select_space, space_label};
 use crate::invite;
@@ -114,6 +116,147 @@ pub(crate) fn open_invite(mut ui: Ui, link: &str) {
     ui.modal.set(Modal::AddSpace);
 }
 
+/// How long a domain's answer is trusted before the next view looks it up again
+/// (so a domain that stops listing a space loses its mark).
+pub(crate) const DOMAIN_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
+/// Start looking up `domain`'s `_harmony` records unless they were looked up
+/// within [`DOMAIN_CACHE_TTL`]. The answer lands in `ui.domains`.
+pub(crate) fn check_domain(ui: Ui, domain: &str) {
+    let Some(domain) = normalize_domain(domain) else {
+        return;
+    };
+    let Some(session) = ui.session.peek().clone() else {
+        return;
+    };
+    let mut domains = ui.domains;
+    let mut checked = ui.domain_checked;
+    if checked
+        .peek()
+        .get(&domain)
+        .is_some_and(|at| at.elapsed() < DOMAIN_CACHE_TTL)
+    {
+        return;
+    }
+    checked
+        .write()
+        .insert(domain.clone(), std::time::Instant::now());
+    // An older answer stays shown until the new one lands.
+    if !domains.peek().contains_key(&domain) {
+        domains.write().insert(domain.clone(), None);
+    }
+    spawn(async move {
+        let result = session
+            .handle
+            .lookup_domain(&domain)
+            .await
+            .map_err(|e| e.to_string());
+        domains.write().insert(domain, Some(result));
+    });
+}
+
+/// Whether `domain` vouches for `space`, as far as we know now: `None` while
+/// unknown or being looked up.
+pub(crate) fn domain_vouches(
+    domains: &HashMap<String, Option<Result<DomainRecords, String>>>,
+    domain: &str,
+    space: &SpaceId,
+) -> Option<bool> {
+    match domains.get(domain)? {
+        None => None,
+        Some(Ok(records)) => Some(records.vouches_for(space)),
+        Some(Err(_)) => Some(false),
+    }
+}
+
+/// A space's domain, shown only once the domain's records list the space
+/// (an unverified claim shows nothing).
+#[component]
+pub(crate) fn DomainBadge(space: SpaceId, domain: String) -> Element {
+    let ui = use_context::<Ui>();
+    let lookup = domain.clone();
+    use_hook(move || check_domain(ui, &lookup));
+    let vouched = domain_vouches(&ui.domains.read(), &domain, &space);
+    match vouched {
+        Some(true) => rsx! {
+            span {
+                class: "domain-badge",
+                title: "{domain} lists this space in its DNS records",
+                span { class: "domain-badge-mark", "aria-hidden": "true", "✓" }
+                span { class: "domain-badge-domain", "{domain}" }
+                span { class: "domain-badge-note", "verified by DNS" }
+            }
+        },
+        _ => rsx! {},
+    }
+}
+
+/// The invite links `domain` publishes in its `_harmony` records, each with a
+/// button that hands the link to `on_pick`.
+#[component]
+pub(crate) fn DomainInvites(domain: String, on_pick: EventHandler<String>) -> Element {
+    let ui = use_context::<Ui>();
+    let lookup = domain.clone();
+    use_effect(use_reactive!(|lookup| check_domain(ui, &lookup)));
+    let Some(normalized) = normalize_domain(&domain) else {
+        return rsx! {};
+    };
+    let state = ui.domains.read().get(&normalized).cloned();
+    match state {
+        None | Some(None) => rsx! {
+            div { class: "join-preview muted", "Looking up {normalized}…" }
+        },
+        Some(Some(Err(e))) => rsx! {
+            div { class: "join-preview muted", "Could not look up {normalized}: {e}" }
+        },
+        Some(Some(Ok(records))) if records.invites.is_empty() => rsx! {
+            div { class: "join-preview muted",
+                "{normalized} publishes no Harmony invite. Its owner can add a TXT record at _harmony.{normalized} reading “v=harmony1 invite=<link>”."
+            }
+        },
+        Some(Some(Ok(records))) => rsx! {
+            for link in records.invites.clone() {
+                {
+                    let decoded = invite::decode(&link).ok();
+                    let valid = decoded.is_some();
+                    // A domain should list the space its invite leads to; if it
+                    // does not, the record may have been tampered with on the way
+                    // (plain DNS) or is stale.
+                    let listed = decoded
+                        .as_ref()
+                        .is_some_and(|inv| records.vouches_for(&inv.space));
+                    let hint = decoded
+                        .map(|inv| inv.name)
+                        .filter(|n| !n.is_empty())
+                        .unwrap_or_else(|| "A space".to_string());
+                    rsx! {
+                        div { key: "{link}", class: "invite-embed",
+                            div { class: "invite-embed-text",
+                                span { class: "invite-embed-kicker", "Published by {normalized}" }
+                                span { class: "invite-embed-name",
+                                    if valid { "{hint}" } else { "An invite this version cannot read" }
+                                }
+                                if valid && !listed {
+                                    span { class: "invite-embed-warning",
+                                        "{normalized} does not list this space's id (no “space=” record), so this link cannot be checked against the domain."
+                                    }
+                                }
+                            }
+                            if valid {
+                                button {
+                                    class: "btn-accent",
+                                    onclick: move |_| on_pick.call(link.clone()),
+                                    "Use"
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+    }
+}
+
 /// An invite link inside a post, shown as a small card with a Join button.
 #[component]
 pub(crate) fn InviteEmbed(link: String) -> Element {
@@ -159,7 +302,14 @@ pub(crate) fn DiscoverModal() -> Element {
     let ui = use_context::<Ui>();
     let mut query = use_signal(String::new);
     let mut cards = use_signal(HashMap::<SpaceId, Result<SpaceCard, String>>::new);
+    let mut domain = use_signal(String::new);
+    let mut looked_up = use_signal(|| None::<String>);
     let close = move |_| ui.modal.clone().set(Modal::None);
+    let mut look_up = move || {
+        if let Some(d) = normalize_domain(&domain.peek()) {
+            looked_up.set(Some(d));
+        }
+    };
 
     let exclude: Vec<SpaceId> = ui
         .spaces
@@ -197,6 +347,31 @@ pub(crate) fn DiscoverModal() -> Element {
                     "aria-label": "Search spaces",
                     value: "{query}",
                     oninput: move |e| query.set(e.value()),
+                }
+                div { class: "discover-domain",
+                    input {
+                        r#type: "text",
+                        placeholder: "Find by domain, e.g. example.org",
+                        "aria-label": "Find a space by domain",
+                        value: "{domain}",
+                        autocomplete: "off",
+                        spellcheck: false,
+                        oninput: move |e| domain.set(e.value()),
+                        onkeydown: move |e| {
+                            if e.key() == Key::Enter {
+                                look_up();
+                            }
+                        },
+                    }
+                    button {
+                        class: "btn-ghost",
+                        disabled: normalize_domain(&domain()).is_none(),
+                        onclick: move |_| look_up(),
+                        "Look up"
+                    }
+                }
+                if let Some(d) = looked_up() {
+                    DomainInvites { key: "{d}", domain: d.clone(), on_pick: move |link: String| open_invite(ui, &link) }
                 }
                 if total == 0 {
                     div { class: "discover-empty",
@@ -248,6 +423,9 @@ pub(crate) fn DiscoverModal() -> Element {
                                                     span { class: "join-preview-meta", "{members}" }
                                                     if !tags.is_empty() {
                                                         span { class: "join-preview-tags", "{tags}" }
+                                                    }
+                                                    if let Some(domain) = card.meta.domain.clone() {
+                                                        DomainBadge { space: space_id.clone(), domain }
                                                     }
                                                 }
                                             }
@@ -357,6 +535,31 @@ mod tests {
         assert_eq!(names, vec!["Games", "Rust Club"]);
         assert_eq!(got[1].shares, 2);
         assert_eq!(got[1].shared_by, IdentityId([3; 32]));
+    }
+
+    #[test]
+    fn a_domain_vouches_only_once_its_records_list_the_space() {
+        let space = SpaceId([7; 32]);
+        let mut domains = HashMap::new();
+        assert_eq!(domain_vouches(&domains, "example.org", &space), None);
+        domains.insert("example.org".to_string(), None);
+        assert_eq!(domain_vouches(&domains, "example.org", &space), None);
+        domains.insert(
+            "example.org".to_string(),
+            Some(Ok(DomainRecords::parse(&[
+                harmony_core_types::space_txt_record(&SpaceId([8; 32])),
+            ]))),
+        );
+        assert_eq!(domain_vouches(&domains, "example.org", &space), Some(false));
+        domains.insert(
+            "example.org".to_string(),
+            Some(Ok(DomainRecords::parse(&[
+                harmony_core_types::space_txt_record(&space),
+            ]))),
+        );
+        assert_eq!(domain_vouches(&domains, "example.org", &space), Some(true));
+        domains.insert("example.org".to_string(), Some(Err("timeout".into())));
+        assert_eq!(domain_vouches(&domains, "example.org", &space), Some(false));
     }
 
     #[test]

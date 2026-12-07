@@ -1096,10 +1096,21 @@ ephemeral skippable `KIND_TYPING` beat. See CLAUDE.md for the invariants. Limits
        not stored, so an invite cannot be copied again later (make another, revoke the old).
      - **Discover has one source.** The Discover dialog (`app/src/discover.rs`) lists spaces
        whose invite links were posted in your spaces (plus an embed with a Join button under
-       any post that carries a link). Not built: a contacts' showcase (spaces your contacts
-       choose to list, a new signed record), nearby spaces over mDNS, DNS-verified spaces
-       (`_harmony.<domain>` TXT), and subscribed curated feeds with block lists. A shared link
-       stays listed after its invite expires; the preview then simply gets no answer.
+       any post that carries a link) and DOMAIN-VERIFIED spaces: a space may claim a domain
+       (`SpaceMeta.domain`), shown as "✓ example.org" only when `_harmony.<domain>` TXT lists
+       the space (`v=harmony1 space=<hex>`), and a domain may publish invites
+       (`v=harmony1 invite=<link>`) so people join by typing it (`core-types::domain`,
+       `transport::lookup_domain`). Not built: a contacts' showcase (spaces your contacts
+       choose to list, a new signed record), nearby spaces over mDNS, and subscribed curated
+       feeds with block lists. A shared link stays listed after its invite expires; the
+       preview then simply gets no answer. Domain checks use plain DNS over UDP (no DNSSEC,
+       no DoH), so an on-path attacker can fake the mark AND swap the invite behind "join by
+       typing a domain"; the app only warns when a domain's invite leads to a space the same
+       records do not list. DNSSEC validation or DoH is the real fix. Answers are cached for
+       5 minutes per view. "No TXT data" is recognised by the resolver's error text (harmless
+       if it changes: the lookup then shows no mark). Not tested against live DNS (the build
+       sandbox has none). Space names refuse check-mark glyphs so a name cannot imitate the
+       badge.
      - **Space icon.** `SpaceMeta.icon` exists but has no picker; the rail shows the name.
      - **Declines do not refuse.** A logged `Decline` hides the request; the joiner keeps
        asking (and a later ask logs a fresh request) until its invite expires or is revoked.
@@ -1109,8 +1120,11 @@ ephemeral skippable `KIND_TYPING` beat. See CLAUDE.md for the invariants. Limits
        shows the short id until it completes.
      - **The card is unsigned:** it is whatever the answering member reports. Any member can
        lie about the name or size; the real context arrives with the Welcome.
-     - **Context size.** At most 64 invites and 64 approvals; expired and used-up invites are
-       pruned by the next edit. A big context grows every commit and Welcome.
+     - **Join-request spam.** Accounts cost nothing to make, so a holder of an approval-mode
+       invite can log one `Admission::Request` per fresh account per member per hour
+       (`JOIN_REQUEST_REPOST`). No per-invite cap on logged requests yet.
+     - **Context size.** At most 64 invites and 64 approvals; used-up invites, and invites expired
+       for over 7 days, are pruned by the next edit. A big context grows every commit and Welcome.
 
 ## Roles and permissions (see CLAUDE.md "Roles and permissions")
 
@@ -1118,21 +1132,27 @@ ephemeral skippable `KIND_TYPING` beat. See CLAUDE.md for the invariants. Limits
      permissions and colours, and an `everyone` set, all in the space context's `roles` slot;
      every member's engine checks each context change and each logged op against it. Not built
      or knowingly loose:
-     - **Kick and ban.** Bits are reserved (6 = kick). Removing a member is still only the
-       revoked / departing-leaf path; a ban also needs admission to refuse the account.
+     - **Ban.** Kick is built (`Engine::remove_member`, Remove members permission, checked
+       by every member on the commit), but a kicked account can come back with any valid
+       invite. A ban needs a list in the context that admission and `authorize_commit` refuse.
+     - **A departed or revoked device of ANOTHER account is removed only by someone who may
+       kick it** (the owner, or a higher-ranked member with Remove members), because every
+       member must be able to check a removal without local knowledge. While no such member
+       is online the leaf stays (it still receives keys). Carrying the revocation record in
+       the commit would let any member remove a revoked leaf.
      - **Manage emoji and share screen** bits are reserved (8, 15) but nothing checks them: only
        an emoji's adder can remove it, and anyone in a call may share.
      - **Join calls gates the logged `Call` op only.** The media plane does not check it, so a
        modified client can still send audio to a call it could not announce.
-     - **An owner who leaves without transferring ownership** leaves the space with no owner:
-       roles below the top one keep working, but nobody can change the top role, `everyone`
-       above their own permissions, or appoint an owner. The app should force a transfer first.
+     - **An owner cannot leave a space that has other members** until they transfer
+       ownership (`EngineError::OwnerMustTransfer`); the app only reports the refusal, it
+       does not walk them through the transfer. An owner whose every device is lost recovers
+       the account (identity v2) rather than the space choosing a new owner.
      - **Assignments of members who left stay in the table** (they are harmless and capped at
        `MAX_ROLE_MEMBERS` = 256 accounts, 50 roles); nothing prunes them yet.
-     - **Three context changes any member may still make,** because the check has no clock and
-       cannot see the commit's proposals: raise ONE invite's `uses` by one per commit (what an
-       admission does), drop an approval, and drop an invite that has an expiry or is used up.
-       The worst case is wasting invite uses or making a joiner ask again.
+     - **Any member may still drop an invite that has an expiry or is used up,** because the
+       check has no clock. (Counting an invite use, and dropping an approval, now need the
+       matching add in the same commit.)
      - **No per-channel overrides.** Permissions are space-wide; private channels (#116) will
        bring a per-channel audience.
      - **The newcomer history bundle and device-link history are not re-checked** against the

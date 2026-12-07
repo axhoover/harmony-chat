@@ -334,7 +334,8 @@ impl<S: EngineStore> Engine<S> {
             .space_context(space)
             .ok_or_else(|| EngineError::NoSpaceContext(space.clone()))?;
         let next = apply_context_edit(&current, edit, now_ms)?;
-        authorize_context_change(&current, &next, &self.me)
+        // The rule our peers apply to this commit (it adds and removes nobody).
+        authorize_commit(&current, &next, &self.me, &[], &[])
             .map_err(|e| EngineError::InvalidSpaceContext(e.to_string()))?;
         let encoded = encode_space_context(&next)?;
         let commit = {
@@ -386,8 +387,13 @@ impl<S: EngineStore> Engine<S> {
             device: device.device_key.clone(),
             admission,
         };
-        if active.group.is_member(&device.identity) && !self.is_departing(space, &device.device_key)
-        {
+        // A new device of a member account needs no invite, but only while that
+        // account still has a leaf that is NOT departing: an account that left
+        // (every leaf departing) comes back through an invite like anyone else.
+        let account_stays = active.group.devices().iter().any(|(_, d)| {
+            d.identity == device.identity && !self.is_departing(space, &d.device_key)
+        });
+        if account_stays && !self.is_departing(space, &device.device_key) {
             return Ok(check(Admission::Admit { invite: None }));
         }
         let context = self
@@ -416,6 +422,21 @@ impl<S: EngineStore> Engine<S> {
             }
         }
         Ok(check(admission))
+    }
+
+    /// Whether WE may make `edit` to `context` (the space's current one): the edit
+    /// applies cleanly and our roles allow the change. What
+    /// [`Self::edit_space_context`] checks, without staging anything, so a shell
+    /// can refuse an edit before queueing it.
+    pub fn check_context_edit(
+        &self,
+        context: &SpaceContext,
+        edit: &ContextEdit,
+        now_ms: u64,
+    ) -> Result<(), EngineError> {
+        let next = apply_context_edit(context, edit, now_ms)?;
+        authorize_commit(context, &next, &self.me, &[], &[])
+            .map_err(|e| EngineError::InvalidSpaceContext(e.to_string()))
     }
 
     /// [`Self::add_member_routed`] for a joiner [`Self::admission`] admitted

@@ -182,6 +182,7 @@ pub(crate) const MEDIA_MAX_INFLIGHT_STREAMS: usize = 64;
 pub(crate) const MAX_HANDSHAKE_MSG_BYTES: usize = harmony_attestation::MAX_ARTIFACT_BYTES;
 
 mod config;
+mod dns;
 mod error;
 mod iroh;
 mod link;
@@ -189,6 +190,7 @@ mod pq_tls;
 mod protocols;
 
 pub use config::{IncomingFrame, NetMode, PeerAddr, Transport};
+pub use dns::{lookup_domain, DOMAIN_LOOKUP_TIMEOUT};
 pub use error::TransportError;
 pub use iroh::IrohTransport;
 pub use link::{

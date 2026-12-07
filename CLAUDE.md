@@ -416,6 +416,11 @@ that still binds new work:
   mode logs `Content::Admission(Request)` (folded by `harmony-model::fold_join_requests`) and a member
   approves with `ContextEdit::Approve`. The joiner keeps a durable `JoinTicket` (MembershipSlot 3).
   A link holder can fetch a `SpaceCard` preview with a proof over its own endpoint id.
+  Discovery has NO global index: the app's Discover dialog lists invite links posted in your
+  spaces, and a space's claimed `SpaceMeta.domain` is shown only when that domain's
+  `_harmony.<domain>` TXT records list the space (`core-types::domain`, looked up by
+  `transport::lookup_domain`); a domain's records may also publish invite links. A domain
+  label grants nothing in the space.
 - **Roles and permissions live in the space context; the ENGINE gates every logged op (#118).**
   The context's `roles` slot holds `[ROLES_VERSION=1] ‖ postcard(RoleTable)` (`core-types/src/roles.rs`,
   PURE): one `owner` (every permission, rank 0), `roles` in RANK order (highest first), `everyone`
@@ -440,6 +445,20 @@ that still binds new work:
   with `Content::Moderate { target }` (kind `MODERATE`=12, needs Manage messages; erases like a
   `Delete` and hides in either arrival order). The app's Roles dialog (`app/src/roles_ui.rs`)
   only hides controls; it decides nothing.
+- **Every member checks WHOM a commit adds or removes (`authorize_commit`, #118).** The crypto
+  guard (`crypto::ContextGuard`) runs on EVERY foreign commit, before the merge and before the
+  conflict tie-break, with a `CommitChange` (old and new context, committer, `added` leaves with
+  whether the account is new, `removed` accounts) built only from the commit and the agreed group
+  state. A NEW account must be covered by an approval the same commit consumes, by the ONE invite
+  use it counts, or by the committer's Admit members; an invite use or a dropped approval with no
+  matching add is refused; a removal needs `RoleTable::may_remove` (one's own account's devices,
+  or Remove members (`KICK_MEMBERS`) plus a strictly higher rank; the owner's leaves only by the
+  owner). So invites and kicks are enforced by every member, not by the admitter's honesty. The
+  engine applies the SAME rule to its own adds and to `Engine::remove_member` (the kick) so an
+  honest client never makes a commit its peers refuse, and the designated remover of revoked /
+  departed leaves (`remove_revoked_leaves`) is chosen among members who MAY remove them. An OWNER
+  of a space with other members cannot leave (`EngineError::OwnerMustTransfer`): transfer first.
+  The rule must stay deterministic: no clock, no local knowledge (revocations, departures).
 - **Offline invites: several contacts, durable joins, a Welcome mailbox (#8).** An invite link is
   `Invite { version, space, secret, name, contacts }`: our address plus up to 3 recently learned members
   (`RunnerHandle::invite_contacts`, `MAX_INVITE_CONTACTS`). Any member admits a joiner on its own, so

@@ -307,6 +307,13 @@ pub(crate) struct Ui {
     /// An invite link the next join dialog opens with (set by an invite embed
     /// or the Discover dialog, taken by `AddSpaceModal`).
     pub(crate) join_prefill: Signal<String>,
+    /// What each looked-up domain's `_harmony` TXT records say, by normalized
+    /// domain: `None` while the lookup runs, `Some(Err)` when it failed
+    /// (`discover::check_domain`). Kept for the session.
+    /// When each domain was last looked up (`discover::DOMAIN_CACHE_TTL`).
+    pub(crate) domain_checked: Signal<HashMap<String, std::time::Instant>>,
+    pub(crate) domains:
+        Signal<HashMap<String, Option<Result<harmony_core_types::DomainRecords, String>>>>,
     /// The open emoji REACT picker popover (M3 reactions), if any.
     pub(crate) react_picker: Signal<Option<ReactPicker>>,
     /// The message the composer is currently replying to (a quoted-reply draft), if

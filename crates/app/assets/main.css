@@ -3305,6 +3305,71 @@ select:focus {
   font-size: 13px;
 }
 
+/* Domain-verified spaces. */
+/* The verified mark is a separate pill (icon, domain, note), never inline with
+   the space name, so a name cannot imitate it. */
+.domain-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  align-self: flex-start;
+  font-size: 12px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--success, #3fb950);
+  color: var(--text);
+}
+
+.domain-badge-mark {
+  color: var(--success, #3fb950);
+  font-weight: 700;
+}
+
+.domain-badge-domain {
+  font-weight: 600;
+}
+
+.domain-badge-note {
+  color: var(--text-muted);
+}
+
+.invite-embed-warning {
+  font-size: 12px;
+  color: var(--warning, #d29922);
+}
+
+.discover-domain {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.discover-domain input {
+  flex: 1;
+}
+
+.domain-setup {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+
+.domain-record-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.domain-record {
+  flex: 1;
+  font-size: 12px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--surface-2);
+  overflow-wrap: anywhere;
+}
+
 /* ---- Roles dialog (roles_ui.rs) ---------------------------------------- */
 .modal.roles-modal {
   width: min(860px, 94vw);
