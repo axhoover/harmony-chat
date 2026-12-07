@@ -325,3 +325,118 @@ fn account_state_survives_a_restart() {
         Some(2)
     );
 }
+
+#[test]
+fn a_roster_credential_is_admitted_once_per_run() {
+    let ch = space();
+    let mut alice = new_account("alice");
+    let mut bob = new_account("bob");
+    let mut carol = new_account("carol");
+    alice.engine.create_space(&ch).unwrap();
+    assert_eq!(
+        alice.engine.admitted_credentials_for_test(),
+        0,
+        "our own credential is never remembered"
+    );
+
+    add_device(&mut alice, &mut [], &mut bob, 1_000);
+    assert_eq!(alice.engine.admitted_credentials_for_test(), 1);
+    assert_eq!(bob.engine.admitted_credentials_for_test(), 1);
+
+    // A new member adds exactly one credential on each peer already there; the
+    // ones seen before are skipped, not admitted again.
+    add_device(&mut alice, &mut [&mut bob], &mut carol, 10_000);
+    assert_eq!(alice.engine.admitted_credentials_for_test(), 2);
+    assert_eq!(bob.engine.admitted_credentials_for_test(), 2);
+    assert_eq!(carol.engine.admitted_credentials_for_test(), 2);
+
+    // Skipping changes nothing anyone can observe: everyone still holds every
+    // other account, with its device valid, and frames flow.
+    let (bob_key, carol_key) = (bob.engine.device_key(), carol.engine.device_key());
+    assert!(alice.engine.device_is_valid(&bob.id, &bob_key));
+    assert!(alice.engine.device_is_valid(&carol.id, &carol_key));
+    assert!(bob.engine.device_is_valid(&carol.id, &carol_key));
+    let sent = carol
+        .engine
+        .send_op(&ch, Content::Post(Post::text("hello")), None, 20_000)
+        .unwrap();
+    let got = deliver(&sent, &mut bob, &carol.id, 20_000);
+    assert_eq!(
+        text_from(&got),
+        Some((carol.id.clone(), "hello".to_string()))
+    );
+}
+
+/// When the designated member's removal commit for a revoked device is too large
+/// to send, nothing is staged and the engine says so LOUDLY (the device can still
+/// decrypt until it is removed), instead of a quiet warning.
+#[test]
+fn an_oversized_removal_of_a_revoked_device_is_reported_loudly() {
+    let ch = space();
+    let (mut laptop, phone, _bob) = alice_two_devices_and_bob();
+    let phone_key = phone.engine.device_key();
+    let epoch = laptop.engine.epoch(&ch);
+    laptop.engine.set_max_commit_frame_bytes_for_test(64);
+    let step = laptop
+        .engine
+        .revoke_device(phone_key.clone(), 40_000)
+        .unwrap();
+    let reported: Vec<_> = step
+        .events
+        .iter()
+        .filter_map(|e| match e {
+            EngineEvent::RevokedDevicesNotRemoved {
+                space,
+                devices,
+                len,
+                max,
+            } => Some((space.clone(), *devices, *len, *max)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reported.len(), 1, "{:?}", step.events);
+    let (space_of, devices, len, max) = &reported[0];
+    assert_eq!(space_of, &ch);
+    assert_eq!(*devices, 1);
+    assert_eq!(*max, 64);
+    assert!(len > max);
+    // Nothing staged, epoch unchanged; the revocation itself still stands.
+    assert!(!laptop.engine.has_pending_commit(&ch));
+    assert_eq!(laptop.engine.epoch(&ch), epoch);
+    assert!(!laptop.engine.device_is_valid(&laptop.id, &phone_key));
+}
+
+#[test]
+fn a_remembered_credential_does_not_shield_a_revoked_device() {
+    let (mut laptop, phone, mut bob) = alice_two_devices_and_bob();
+    let phone_key = phone.engine.device_key();
+    // Bob admitted the phone's credential when its leaf was seated.
+    assert!(bob.engine.device_is_valid(&laptop.id, &phone_key));
+    let remembered = bob.engine.admitted_credentials_for_test();
+    assert_eq!(remembered, 2, "the laptop's and the phone's credentials");
+
+    // Bob learns the revocation from the record alone; the phone's leaf stays.
+    let revoke = laptop
+        .engine
+        .revoke_device(phone_key.clone(), 40_000)
+        .unwrap();
+    let record_only = EngineStep {
+        effects: vec![Effect::Broadcast(revoke.outbound()[0].clone())],
+        ..EngineStep::default()
+    };
+    deliver(&record_only, &mut bob, &laptop.id, 40_000);
+    assert!(!bob.engine.device_is_valid(&laptop.id, &phone_key));
+
+    // A later epoch change walks the roster again with the phone's credential
+    // still in it (the removal commit seats nothing new but does advance the
+    // epoch). The remembered credential is skipped, and must not bring the
+    // revoked device back.
+    let commit_only = EngineStep {
+        effects: vec![Effect::Broadcast(revoke.outbound()[1].clone())],
+        ..EngineStep::default()
+    };
+    deliver(&commit_only, &mut bob, &laptop.id, 40_300);
+    bob.engine.tick(40_400).unwrap();
+    assert!(!bob.engine.device_is_valid(&laptop.id, &phone_key));
+    assert_eq!(bob.engine.admitted_credentials_for_test(), remembered);
+}
