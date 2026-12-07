@@ -997,6 +997,12 @@ pub(crate) enum Command {
         space: SpaceId,
         reply: oneshot::Sender<Vec<IdentityId>>,
     },
+    /// Read `space`'s role table (owner, roles, who holds which) as of its current
+    /// epoch. A pure engine read; produces no effects.
+    RoleTable {
+        space: SpaceId,
+        reply: oneshot::Sender<harmony_core_types::RoleTable>,
+    },
     /// Read a snapshot of `space`'s per-member presence (`(identity, online)` for
     /// every member we have heard a beat from). Seeds the members-sidebar dots on
     /// space select; live changes arrive via [`EngineEvent::PresenceChanged`].
@@ -1644,6 +1650,17 @@ impl RunnerHandle {
     /// members sidebar; pair each id with the cached profile for its display look.
     pub async fn members(&self, space: SpaceId) -> Result<Vec<IdentityId>, RunnerError> {
         self.request(|reply| Command::Members { space, reply })
+            .await
+    }
+
+    /// `space`'s role table as of its current epoch: who owns it, its roles, and
+    /// who holds which. A space with no roles has the empty table, in which every
+    /// member may do everything.
+    pub async fn role_table(
+        &self,
+        space: SpaceId,
+    ) -> Result<harmony_core_types::RoleTable, RunnerError> {
+        self.request(|reply| Command::RoleTable { space, reply })
             .await
     }
 

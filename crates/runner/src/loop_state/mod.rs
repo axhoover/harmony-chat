@@ -485,6 +485,9 @@ impl LoopState {
             Command::Presence { space, reply } => {
                 let _ = reply.send(engine.presence(&space));
             }
+            Command::RoleTable { space, reply } => {
+                let _ = reply.send(engine.role_table(&space));
+            }
             Command::SetTtl { ttl_ms, reply } => {
                 engine.set_ttl_ms(ttl_ms);
                 let _ = reply.send(());
