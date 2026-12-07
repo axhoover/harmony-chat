@@ -1,0 +1,382 @@
+//! The Discover tab (DEFERRED.md #117 follow-ups, design idea 13) and invite
+//! embeds in chat (idea 5).
+//!
+//! There is no global index. Discover lists spaces whose invite links were
+//! shared in the spaces you are already in, so every entry comes from a person
+//! you share a space with (a "directory space" is simply a channel where people
+//! post links). A preview card is fetched only when asked, from the invite's own
+//! contacts, with a proof that we hold the invite.
+
+use std::collections::HashMap;
+
+use dioxus::prelude::*;
+use harmony_core_types::{IdentityId, Message, SpaceCard, SpaceId};
+
+use crate::helpers::{select_space, space_label};
+use crate::invite;
+use crate::state::{Modal, Ui};
+
+/// One space found in a shared invite link.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SharedInvite {
+    pub(crate) link: String,
+    pub(crate) invite: invite::Invite,
+    /// Where it was shared, by whom, and when (wall-clock ms of the post).
+    pub(crate) shared_in: SpaceId,
+    pub(crate) shared_by: IdentityId,
+    pub(crate) shared_ms: u64,
+    /// How many posts shared a link to this space.
+    pub(crate) shares: usize,
+}
+
+/// Every space linked from a post in `messages`, newest share first, one entry
+/// per space (its newest link), leaving out spaces in `exclude`.
+pub(crate) fn shared_invites(
+    messages: &HashMap<SpaceId, Vec<Message>>,
+    exclude: &[SpaceId],
+) -> Vec<SharedInvite> {
+    let mut by_space: HashMap<SpaceId, SharedInvite> = HashMap::new();
+    for (space, list) in messages {
+        for message in list {
+            let Some(post) = message.content.post() else {
+                continue;
+            };
+            for link in invite::find_links(&post.text) {
+                let Ok(inv) = invite::decode(&link) else {
+                    continue;
+                };
+                if exclude.contains(&inv.space) {
+                    continue;
+                }
+                let when = message.time.wall_clock_ms;
+                let entry = by_space
+                    .entry(inv.space.clone())
+                    .or_insert_with(|| SharedInvite {
+                        link: link.clone(),
+                        invite: inv.clone(),
+                        shared_in: space.clone(),
+                        shared_by: message.author.clone(),
+                        shared_ms: when,
+                        shares: 0,
+                    });
+                entry.shares += 1;
+                if when > entry.shared_ms {
+                    entry.link = link;
+                    entry.invite = inv;
+                    entry.shared_in = space.clone();
+                    entry.shared_by = message.author.clone();
+                    entry.shared_ms = when;
+                }
+            }
+        }
+    }
+    let mut out: Vec<SharedInvite> = by_space.into_values().collect();
+    out.sort_by(|a, b| {
+        b.shared_ms
+            .cmp(&a.shared_ms)
+            .then_with(|| a.invite.space.cmp(&b.invite.space))
+    });
+    out
+}
+
+/// Whether `entry` matches a search `query` (name hint, card name, description
+/// or tags; case-insensitive). An empty query matches everything.
+pub(crate) fn matches_query(entry: &SharedInvite, card: Option<&SpaceCard>, query: &str) -> bool {
+    let query = query.trim().to_lowercase();
+    if query.is_empty() {
+        return true;
+    }
+    let mut hay = entry.invite.name.to_lowercase();
+    if let Some(card) = card {
+        hay.push(' ');
+        hay.push_str(&card.meta.name.to_lowercase());
+        hay.push(' ');
+        hay.push_str(&card.meta.description.to_lowercase());
+        for tag in &card.meta.tags {
+            hay.push(' ');
+            hay.push_str(tag);
+        }
+    }
+    query.split_whitespace().all(|word| hay.contains(word))
+}
+
+/// Open the join dialog with `link` filled in, or go to the space if we are in it.
+pub(crate) fn open_invite(mut ui: Ui, link: &str) {
+    let Ok(inv) = invite::decode(link) else {
+        return;
+    };
+    if ui.spaces.peek().contains(&inv.space) || ui.joining.peek().contains(&inv.space) {
+        ui.modal.set(Modal::None);
+        select_space(ui, inv.space);
+        return;
+    }
+    ui.join_prefill.set(link.to_string());
+    ui.modal.set(Modal::AddSpace);
+}
+
+/// An invite link inside a post, shown as a small card with a Join button.
+#[component]
+pub(crate) fn InviteEmbed(link: String) -> Element {
+    let ui = use_context::<Ui>();
+    let Ok(inv) = invite::decode(&link) else {
+        return rsx! {};
+    };
+    let member = ui.spaces.read().contains(&inv.space);
+    let joining = ui.joining.read().contains(&inv.space);
+    let name = if member {
+        space_label(ui, &inv.space)
+    } else if inv.name.is_empty() {
+        "a Harmony space".to_string()
+    } else {
+        inv.name.clone()
+    };
+    let action = if member {
+        "Open"
+    } else if joining {
+        "Joining…"
+    } else {
+        "Join"
+    };
+    rsx! {
+        div { class: "invite-embed",
+            div { class: "invite-embed-text",
+                span { class: "invite-embed-kicker", "Invite to a space" }
+                span { class: "invite-embed-name", "{name}" }
+            }
+            button {
+                class: if member { "btn-ghost" } else { "btn-accent" },
+                onclick: move |_| open_invite(ui, &link),
+                "{action}"
+            }
+        }
+    }
+}
+
+/// The Discover dialog: spaces shared in your spaces, searchable, previewed on
+/// request.
+#[component]
+pub(crate) fn DiscoverModal() -> Element {
+    let ui = use_context::<Ui>();
+    let mut query = use_signal(String::new);
+    let mut cards = use_signal(HashMap::<SpaceId, Result<SpaceCard, String>>::new);
+    let close = move |_| ui.modal.clone().set(Modal::None);
+
+    let exclude: Vec<SpaceId> = ui
+        .spaces
+        .read()
+        .iter()
+        .chain(ui.joining.read().iter())
+        .cloned()
+        .collect();
+    let all = shared_invites(&ui.messages.read(), &exclude);
+    let total = all.len();
+    let shown: Vec<SharedInvite> = {
+        let cards = cards.read();
+        all.into_iter()
+            .filter(|e| {
+                let card = cards.get(&e.invite.space).and_then(|c| c.as_ref().ok());
+                matches_query(e, card, &query())
+            })
+            .collect()
+    };
+
+    rsx! {
+        div { class: "modal-scrim", onclick: close,
+            div {
+                class: "modal modal-wide discover",
+                role: "dialog",
+                "aria-label": "Discover spaces",
+                onclick: move |e| e.stop_propagation(),
+                h3 { "Discover spaces" }
+                p { class: "settings-hint",
+                    "Spaces whose invite links were shared in your spaces. There is no global directory: everything here was posted by someone you share a space with."
+                }
+                input {
+                    r#type: "search",
+                    placeholder: "Search by name, description or tag",
+                    "aria-label": "Search spaces",
+                    value: "{query}",
+                    oninput: move |e| query.set(e.value()),
+                }
+                if total == 0 {
+                    div { class: "discover-empty",
+                        "Nothing yet. When someone posts an invite link in one of your spaces, it shows up here. A space can keep a channel just for links to partner spaces."
+                    }
+                } else if shown.is_empty() {
+                    div { class: "discover-empty", "No space matches “{query}”." }
+                }
+                ul { class: "discover-list",
+                    for entry in shown {
+                        {
+                            let card = cards.read().get(&entry.invite.space).cloned();
+                            let space_id = entry.invite.space.clone();
+                            let fetch_inv = entry.invite.clone();
+                            let link = entry.link.clone();
+                            let shared_in = space_label(ui, &entry.shared_in);
+                            let by = ui
+                                .profiles
+                                .read()
+                                .get(&entry.shared_by)
+                                .map(|p| p.display_name.clone())
+                                .unwrap_or_else(|| crate::profile::short_label(&entry.shared_by));
+                            let shares = if entry.shares > 1 {
+                                format!(" · shared {} times", entry.shares)
+                            } else {
+                                String::new()
+                            };
+                            let hint = if entry.invite.name.is_empty() {
+                                "Unnamed space".to_string()
+                            } else {
+                                entry.invite.name.clone()
+                            };
+                            rsx! {
+                                li { key: "{space_id.to_hex()}", class: "discover-card",
+                                    div { class: "discover-card-main",
+                                        match &card {
+                                            Some(Ok(card)) => {
+                                                let members = if card.members == 1 {
+                                                    "1 member".to_string()
+                                                } else {
+                                                    format!("{} members", card.members)
+                                                };
+                                                let tags = card.meta.tags.join(" · ");
+                                                rsx! {
+                                                    span { class: "join-preview-name", "{card.meta.name}" }
+                                                    if !card.meta.description.is_empty() {
+                                                        span { class: "join-preview-desc", "{card.meta.description}" }
+                                                    }
+                                                    span { class: "join-preview-meta", "{members}" }
+                                                    if !tags.is_empty() {
+                                                        span { class: "join-preview-tags", "{tags}" }
+                                                    }
+                                                }
+                                            }
+                                            Some(Err(_)) => rsx! {
+                                                span { class: "join-preview-name", "{hint}" }
+                                                span { class: "join-preview-meta", "No member answered. The invite may have expired, or nobody is online." }
+                                            },
+                                            None => rsx! {
+                                                span { class: "join-preview-name", "{hint}" }
+                                            },
+                                        }
+                                        span { class: "discover-card-source", "Shared by {by} in {shared_in}{shares}" }
+                                    }
+                                    div { class: "discover-card-actions",
+                                        if card.is_none() {
+                                            button {
+                                                class: "btn-ghost",
+                                                onclick: move |_| {
+                                                    let Some(session) = ui.session.peek().clone() else {
+                                                        return;
+                                                    };
+                                                    let inv = fetch_inv.clone();
+                                                    spawn(async move {
+                                                        let space = inv.space.clone();
+                                                        let result = session
+                                                            .handle
+                                                            .fetch_space_card(inv.space, inv.secret, inv.contacts)
+                                                            .await
+                                                            .map_err(|e| e.to_string());
+                                                        cards.write().insert(space, result);
+                                                    });
+                                                },
+                                                "Preview"
+                                            }
+                                        }
+                                        button {
+                                            class: "btn-accent",
+                                            onclick: move |_| open_invite(ui, &link),
+                                            "Join"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                div { class: "modal-actions",
+                    button { class: "btn-ghost", onclick: close, "Close" }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use harmony_core_types::{ChannelId, Content, MessageId, Post, SendTime};
+
+    fn link(space: u8, name: &str) -> String {
+        invite::encode(&invite::Invite {
+            version: invite::INVITE_VERSION,
+            space: SpaceId([space; 32]),
+            secret: [1; 32],
+            name: name.into(),
+            contacts: vec![harmony_transport::PeerAddr {
+                endpoint_pubkey: [2; 32],
+                direct_addrs: Vec::new(),
+                relay_url: None,
+            }],
+        })
+        .expect("encode")
+    }
+
+    fn post(id: u8, wall: u64, text: &str) -> Message {
+        Message {
+            id: MessageId([id; 32]),
+            space: SpaceId([100; 32]),
+            author: IdentityId([id; 32]),
+            time: SendTime {
+                logical: wall,
+                wall_clock_ms: wall,
+            },
+            lifetime_ms: None,
+            content: Content::Post(Post {
+                text: text.into(),
+                channel: ChannelId::GENERAL,
+                ..Post::default()
+            }),
+        }
+    }
+
+    #[test]
+    fn shared_links_are_one_per_space_newest_first_minus_our_spaces() {
+        let mut messages = HashMap::new();
+        messages.insert(
+            SpaceId([100; 32]),
+            vec![
+                post(1, 10, &format!("try {}", link(1, "Rust"))),
+                post(2, 30, &format!("also {}", link(2, "Games"))),
+                post(3, 20, &format!("again {}", link(1, "Rust Club"))),
+                post(4, 40, &format!("ours {}", link(9, "Mine"))),
+            ],
+        );
+        let got = shared_invites(&messages, &[SpaceId([9; 32])]);
+        let names: Vec<&str> = got.iter().map(|e| e.invite.name.as_str()).collect();
+        assert_eq!(names, vec!["Games", "Rust Club"]);
+        assert_eq!(got[1].shares, 2);
+        assert_eq!(got[1].shared_by, IdentityId([3; 32]));
+    }
+
+    #[test]
+    fn search_matches_every_word_in_the_hint_or_the_card() {
+        let mut messages = HashMap::new();
+        messages.insert(SpaceId([100; 32]), vec![post(1, 1, &link(1, "Rust Club"))]);
+        let entry = &shared_invites(&messages, &[])[0];
+        assert!(matches_query(entry, None, ""));
+        assert!(matches_query(entry, None, "rust"));
+        assert!(!matches_query(entry, None, "games"));
+        let card = SpaceCard {
+            meta: harmony_core_types::SpaceMeta {
+                name: "Rust Club".into(),
+                description: "Weekly meetups".into(),
+                tags: vec!["gamedev".into()],
+                ..Default::default()
+            },
+            members: 3,
+        };
+        assert!(matches_query(entry, Some(&card), "club gamedev"));
+        assert!(matches_query(entry, Some(&card), "WEEKLY"));
+    }
+}
