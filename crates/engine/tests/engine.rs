@@ -5670,3 +5670,207 @@ fn signals_are_delivered_and_a_removed_member_cannot_send_them() {
         )));
     }
 }
+
+// === Oversized commits are refused, not forked ===
+
+fn node_with(name: &str, config: EngineConfig) -> Node {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let keystore =
+        Keystore::create(dir.path().join("keystore.json"), name, "pw").expect("keystore");
+    let id = keystore.identity();
+    let engine = Engine::new(keystore, MemoryStore::new(), config, relay_instance()).expect("new");
+    Node { engine, id }
+}
+
+#[test]
+fn a_commit_over_the_carrier_limit_is_rolled_back_with_a_typed_error() {
+    let ch = space();
+    // A commit frame limit far below any real commit (the smallest is a few KB).
+    let mut alice = node_with(
+        "alice",
+        EngineConfig {
+            max_commit_frame_bytes: 64,
+            ..config()
+        },
+    );
+    let mut bob = node("bob");
+    alice.engine.create_space(&ch, "test").expect("create");
+    let epoch = alice.engine.epoch(&ch);
+    let kp = first_key_package(&bob.engine.publish_key_package(&ch).expect("kp"));
+
+    for attempt in [
+        alice.engine.add_member(&ch, &kp, 1_000),
+        alice.engine.self_update(&ch, 1_000),
+        alice.engine.remove_member(&ch, &bob.id, 1_000),
+    ] {
+        match attempt {
+            Err(EngineError::CommitTooLarge { what, len, max, .. }) => {
+                assert_eq!(what, "commit");
+                assert!(len > max);
+                assert_eq!(max, 64);
+            }
+            // Removing a non-member fails before any commit is built.
+            Err(EngineError::Crypto(_)) => {}
+            other => panic!("expected CommitTooLarge, got {other:?}"),
+        }
+        // Nothing staged, nothing broadcast, epoch unchanged: no fork.
+        assert!(!alice.engine.has_pending_commit(&ch));
+        assert_eq!(alice.engine.epoch(&ch), epoch);
+    }
+    // A tick long after does not finalize anything either.
+    let step = alice.engine.tick(100_000).expect("tick");
+    assert!(step.outbound().is_empty());
+    assert_eq!(alice.engine.epoch(&ch), epoch);
+
+    // The space still works: chat goes out at the unchanged epoch.
+    let sent = alice
+        .engine
+        .send_op(&ch, Content::Post(Post::text("still here")), None, 100_100)
+        .expect("send");
+    assert_eq!(sent.outbound().len(), 1);
+}
+
+#[test]
+fn a_welcome_over_the_direct_limit_rolls_the_add_back() {
+    let ch = space();
+    let mut alice = node_with(
+        "alice",
+        EngineConfig {
+            max_welcome_bytes: 64,
+            ..config()
+        },
+    );
+    let mut bob = node("bob");
+    alice.engine.create_space(&ch, "test").expect("create");
+    let kp = first_key_package(&bob.engine.publish_key_package(&ch).expect("kp"));
+    match alice.engine.add_member(&ch, &kp, 1_000) {
+        Err(EngineError::CommitTooLarge { what, .. }) => assert_eq!(what, "welcome"),
+        other => panic!("expected CommitTooLarge, got {other:?}"),
+    }
+    assert!(!alice.engine.has_pending_commit(&ch));
+    // A self-update (no Welcome) is unaffected by the Welcome limit.
+    alice.engine.self_update(&ch, 2_000).expect("self update");
+    assert!(alice.engine.has_pending_commit(&ch));
+}
+
+#[test]
+fn the_default_limits_admit_a_normal_add() {
+    let ch = space();
+    let mut alice = node("alice");
+    let mut bob = node("bob");
+    alice.engine.create_space(&ch, "test").expect("create");
+    let kp = first_key_package(&bob.engine.publish_key_package(&ch).expect("kp"));
+    alice.engine.add_member(&ch, &kp, 1_000).expect("add");
+    let w = first_welcome(&alice.engine.tick(5_000).expect("tick"));
+    bob.engine.join_from_welcome(&ch, &w, 5_000).expect("join");
+    assert_eq!(alice.engine.epoch(&ch), bob.engine.epoch(&ch));
+}
+
+// === Paged history ===
+
+#[test]
+fn history_page_returns_a_window_with_its_dependants_and_says_when_more_remain() {
+    let ch = space();
+    let mut alice = node("alice");
+    alice.engine.create_space(&ch, "test").expect("create");
+    for i in 0..10u64 {
+        alice
+            .engine
+            .send_op(
+                &ch,
+                Content::Post(Post::text(format!("p{i}"))),
+                None,
+                1_000 + i,
+            )
+            .expect("send");
+    }
+    let ids: Vec<MessageId> = alice
+        .engine
+        .history(&ch)
+        .expect("history")
+        .into_iter()
+        .map(|m| m.id)
+        .collect();
+    assert_eq!(ids.len(), 10);
+    // A reaction on the 7th post, sent after every post.
+    alice
+        .engine
+        .send_op(
+            &ch,
+            Content::Reaction(Reaction {
+                target: ids[6].clone(),
+                emoji: EmojiRef::Unicode("👍".into()),
+                op: ReactionOp::Add,
+            }),
+            None,
+            2_000,
+        )
+        .expect("react");
+
+    // Newest 4 posts (6..=9) and the reaction on post 6.
+    let page = alice
+        .engine
+        .history_page(&ch, &ChannelId::GENERAL, None, 4)
+        .expect("page");
+    assert!(page.more);
+    let posts: Vec<_> = page
+        .messages
+        .iter()
+        .filter(|m| m.content.post().is_some())
+        .map(|m| m.id.clone())
+        .collect();
+    assert_eq!(posts, ids[6..].to_vec());
+    assert_eq!(page.messages.len(), 5, "the reaction rides with its target");
+    assert!(page
+        .messages
+        .windows(2)
+        .all(|w| w[0].time.logical <= w[1].time.logical));
+
+    // The next page starts before the oldest line shown and runs out.
+    let oldest = page
+        .messages
+        .iter()
+        .find(|m| m.id == ids[6])
+        .expect("oldest line");
+    let older = alice
+        .engine
+        .history_page(
+            &ch,
+            &ChannelId::GENERAL,
+            Some((oldest.time.logical, &oldest.id)),
+            10,
+        )
+        .expect("older");
+    assert!(!older.more);
+    let older_posts: Vec<_> = older.messages.iter().map(|m| m.id.clone()).collect();
+    assert_eq!(older_posts, ids[..6].to_vec());
+    // A reply to the oldest post, sent last: its page carries the quoted target
+    // on the side, not as a line of the page.
+    alice
+        .engine
+        .send_op(
+            &ch,
+            Content::Post(Post::text("re").replying_to(ids[0].clone())),
+            None,
+            3_000,
+        )
+        .expect("reply");
+    let page = alice
+        .engine
+        .history_page(&ch, &ChannelId::GENERAL, None, 1)
+        .expect("reply page");
+    assert_eq!(page.messages.len(), 1);
+    assert_eq!(
+        page.reply_targets
+            .iter()
+            .map(|m| m.id.clone())
+            .collect::<Vec<_>>(),
+        vec![ids[0].clone()]
+    );
+    // Another channel's page is empty; nothing leaks across.
+    let empty = alice
+        .engine
+        .history_page(&ch, &ChannelId([7; 32]), None, 10)
+        .expect("empty");
+    assert!(empty.messages.is_empty() && !empty.more);
+}

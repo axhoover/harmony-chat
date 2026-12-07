@@ -352,6 +352,14 @@ fn section_history(n: u64) {
     let hist = t.elapsed();
     let oldest = h[0].id.clone();
     let newest = h[h.len() - 1].id.clone();
+    // What the app now loads instead of `history()`: the space-wide ops and the
+    // newest page of a channel (with the ops that target it).
+    let t = Instant::now();
+    let meta = engine.space_meta(&ch).unwrap();
+    let page = engine
+        .history_page(&ch, &harmony_core_types::ChannelId::GENERAL, None, 300)
+        .unwrap();
+    let windowed = t.elapsed();
     let t = Instant::now();
     let keep = engine.referenced_blob_hashes();
     let refs = t.elapsed();
@@ -370,6 +378,11 @@ fn section_history(n: u64) {
         "history() -> {} msgs              {:>9.3}ms",
         h.len(),
         ms(hist)
+    );
+    println!(
+        "space_meta + history_page -> {} msgs  {:>9.3}ms",
+        meta.len() + page.messages.len(),
+        ms(windowed)
     );
     println!(
         "referenced_blob_hashes ({} hashes)    {:>9.3}ms",

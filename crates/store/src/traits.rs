@@ -1,7 +1,7 @@
 //! The persistence traits. Each has a `RedbStore` (durable) and a `MemoryStore`
 //! (in-memory test fake) implementation in sibling modules.
 
-use harmony_core_types::{IdentityId, Message, MessageId, ProfileRecord, SpaceId};
+use harmony_core_types::{ChannelId, IdentityId, Message, MessageId, ProfileRecord, SpaceId};
 
 use crate::StoreError;
 
@@ -36,6 +36,59 @@ pub trait MessageLog {
     ///
     /// [`Content::target`]: harmony_core_types::Content::target
     fn targeting(&self, space: &SpaceId, target: &MessageId) -> Result<Vec<Message>, StoreError>;
+
+    /// Up to `limit` of `channel`'s feed lines (see [`crate::feed_channel`]) in
+    /// `space` that sort strictly BEFORE `before` in `(logical, id)` order (`None`:
+    /// the newest), returned oldest first. This is one page of a channel's feed;
+    /// the redb store answers it from its channel-lines index, reading only the
+    /// rows it returns. The default implementation scans the history.
+    fn channel_lines(
+        &self,
+        space: &SpaceId,
+        channel: &ChannelId,
+        before: Option<(u64, &MessageId)>,
+        limit: usize,
+    ) -> Result<Vec<Message>, StoreError> {
+        let mut lines: Vec<Message> = self
+            .history(space)?
+            .into_iter()
+            .filter(|m| crate::feed_channel(&m.content) == Some(*channel))
+            .filter(|m| before.is_none_or(|(logical, id)| (m.time.logical, &m.id) < (logical, id)))
+            .collect();
+        let skip = lines.len().saturating_sub(limit);
+        Ok(lines.split_off(skip))
+    }
+
+    /// Up to `limit` of `channel`'s feed lines in `space` with a logical clock
+    /// strictly AFTER `after`, oldest first: what a channel's unread and mention
+    /// badges count past its last-read watermark. Index-served on redb; the
+    /// default implementation scans the history.
+    fn channel_lines_after(
+        &self,
+        space: &SpaceId,
+        channel: &ChannelId,
+        after: u64,
+        limit: usize,
+    ) -> Result<Vec<Message>, StoreError> {
+        Ok(self
+            .history(space)?
+            .into_iter()
+            .filter(|m| crate::feed_channel(&m.content) == Some(*channel))
+            .filter(|m| m.time.logical > after)
+            .take(limit)
+            .collect())
+    }
+
+    /// Every space-wide op of `space` (see [`crate::is_space_meta`]): channel
+    /// changes, custom-emoji changes and call events, oldest first. Index-served
+    /// on redb; the default implementation scans the history.
+    fn space_meta(&self, space: &SpaceId) -> Result<Vec<Message>, StoreError> {
+        Ok(self
+            .history(space)?
+            .into_iter()
+            .filter(|m| crate::is_space_meta(&m.content))
+            .collect())
+    }
 
     /// Every blob hash referenced by a message stored in `space` (its
     /// [`Content::file_refs`]: attachments and custom-emoji images), each once, in

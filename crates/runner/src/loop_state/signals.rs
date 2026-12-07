@@ -111,7 +111,9 @@ impl LoopState {
     /// The reply half of the presence handshake: for every space where `step`
     /// reports a peer that just came ONLINE, announce ourselves back (so the
     /// newcomer learns us promptly) — debounced per space so a burst of peers
-    /// appearing at once coalesces into a single reply. A no-op if we are offline on
+    /// appearing at once coalesces into a single reply. The debounce grows with
+    /// the roster ([`crate::presence_reply_debounce_ms`]) so a large space's
+    /// arrivals do not cost every member a flood of beats. A no-op if we are offline on
     /// the space (the beat is simply lost). Engine-driven beats here are NOT bound
     /// by the periodic gap; this is what makes presence snappy on (re)connect.
     pub(crate) async fn reply_to_new_presence<S: RunnerStore>(
@@ -136,7 +138,8 @@ impl LoopState {
         }
         for space in spaces {
             let last = self.signals.last_beat_ms.get(&space).copied().unwrap_or(0);
-            if now.saturating_sub(last) >= PRESENCE_REPLY_DEBOUNCE_MS {
+            let debounce = crate::presence_reply_debounce_ms(engine.members(&space).len());
+            if now.saturating_sub(last) >= debounce {
                 // A peer just came online: reply with our whole state so the newcomer
                 // learns our presence, status, share state and version at once.
                 self.beat_space(engine, &space, true).await;

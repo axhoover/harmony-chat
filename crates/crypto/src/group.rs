@@ -23,7 +23,7 @@ use openmls::prelude::{
     Capabilities, Extension, ExtensionType, Extensions, GroupContext,
     RequiredCapabilitiesExtension, UnknownExtension,
 };
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Mutex;
 
 /// The result of feeding one inbound frame to [`SpaceGroup::process_incoming`].
@@ -271,6 +271,12 @@ pub struct SpaceGroup {
     /// holds credentials that passed [`verify_leaf_binding`] against the exact
     /// signature key in the key; bounded by [`MAX_VERIFIED_CACHE`].
     verified: Mutex<VerifiedCache>,
+    /// The verified roster ([`Self::devices`]) and its accounts ([`Self::members`])
+    /// as of one epoch. A roster changes only when a commit is merged, which
+    /// always advances the epoch, so the epoch is the whole cache key. Saves
+    /// re-walking and re-hashing every leaf on the per-second tick and every
+    /// announce, which cost about 0.2 ms per call at 512 members.
+    roster: Mutex<Option<RosterCache>>,
     /// The provider's storage entries as they were last persisted, so a save
     /// writes only what changed (`state.rs`). `None` when unknown (a group not
     /// yet saved, or after [`Self::forget_persisted`]): the next save is a full
@@ -315,11 +321,71 @@ pub struct AddedLeaf {
     pub already_member: bool,
 }
 
-/// `(credential bytes, signature key)` -> the device they verified as.
-type VerifiedCache = HashMap<(Vec<u8>, Vec<u8>), VerifiedDevice>;
+/// `signature key -> credential bytes ->` the device they verified as. Nested so
+/// a lookup borrows both byte strings (no allocation on the hit path, which runs
+/// once per leaf on every roster walk).
+#[derive(Default)]
+struct VerifiedCache {
+    by_key: HashMap<Vec<u8>, HashMap<Vec<u8>, VerifiedDevice>>,
+    len: usize,
+}
+
+impl VerifiedCache {
+    fn get(&self, credential: &[u8], signature_key: &[u8]) -> Option<&VerifiedDevice> {
+        self.by_key.get(signature_key)?.get(credential)
+    }
+
+    fn insert(&mut self, credential: &[u8], signature_key: &[u8], device: VerifiedDevice) {
+        if self.len >= MAX_VERIFIED_CACHE {
+            self.by_key.clear();
+            self.len = 0;
+        }
+        let previous = self
+            .by_key
+            .entry(signature_key.to_vec())
+            .or_default()
+            .insert(credential.to_vec(), device);
+        if previous.is_none() {
+            self.len += 1;
+        }
+    }
+
+    /// Keep only the `(signature key, credential)` pairs in `live`, the current
+    /// roster's leaves. Called once per epoch so a long-lived space with churn
+    /// does not hold every credential it ever saw (each is several KB with
+    /// post-quantum keys). A pruned entry only costs a re-verification if it
+    /// shows up again (a KeyPackage, a previous-epoch frame).
+    fn retain_live(&mut self, live: &HashMap<&[u8], HashSet<&[u8]>>) {
+        self.by_key
+            .retain(|key, by_cred| match live.get(key.as_slice()) {
+                Some(creds) => {
+                    by_cred.retain(|cred, _| creds.contains(cred.as_slice()));
+                    !by_cred.is_empty()
+                }
+                None => false,
+            });
+        self.len = self.by_key.values().map(HashMap::len).sum();
+    }
+}
+
+/// [`SpaceGroup::roster`]: the verified roster of one epoch.
+///
+/// Keyed by the epoch NUMBER alone, which is complete only because the tree
+/// never changes without the epoch advancing and a finalized epoch is never
+/// rolled back (CLAUDE.md, "Deferred boundary"). If multi-commit healing
+/// (DEFERRED.md #6) ever replaces an epoch E+1 with a different E+1, key this
+/// by the epoch authenticator or tree hash instead.
+struct RosterCache {
+    epoch: u64,
+    devices: Vec<(u32, VerifiedDevice)>,
+    members: Vec<IdentityId>,
+}
 
 /// Cap on the verified-credential cache (cleared when full; it only saves work).
-const MAX_VERIFIED_CACHE: usize = 1024;
+/// It must stay well above the largest roster we expect: a roster with more
+/// leaves than this would empty the cache on every walk and re-verify every
+/// credential's signatures each time.
+const MAX_VERIFIED_CACHE: usize = 65_536;
 
 impl SpaceGroup {
     /// Create a brand-new space (MLS group) with us as the sole member.
@@ -360,7 +426,8 @@ impl SpaceGroup {
             group,
             provider,
             signals: SignalCache::default(),
-            verified: Mutex::new(HashMap::new()),
+            verified: Mutex::new(VerifiedCache::default()),
+            roster: Mutex::new(None),
             persisted: None,
             context_guard: None,
         }
@@ -372,23 +439,23 @@ impl SpaceGroup {
         credential: &openmls::prelude::Credential,
         signature_key: &[u8],
     ) -> Result<VerifiedDevice, CryptoError> {
-        let key = (
-            credential.serialized_content().to_vec(),
-            signature_key.to_vec(),
-        );
+        let bytes = credential.serialized_content();
         if let Ok(cache) = self.verified.lock() {
-            if let Some(hit) = cache.get(&key) {
+            if let Some(hit) = cache.get(bytes, signature_key) {
                 return Ok(hit.clone());
             }
         }
         let device = verify_leaf_binding(credential, signature_key)?;
         if let Ok(mut cache) = self.verified.lock() {
-            if cache.len() >= MAX_VERIFIED_CACHE {
-                cache.clear();
-            }
-            cache.insert(key, device.clone());
+            cache.insert(bytes, signature_key, device.clone());
         }
         Ok(device)
+    }
+
+    /// How many verified credentials the cache holds (tests only).
+    #[cfg(test)]
+    pub(crate) fn verified_cache_len(&self) -> usize {
+        self.verified.lock().map(|c| c.len).unwrap_or(0)
     }
 
     /// The space this group serves.
@@ -542,26 +609,66 @@ impl SpaceGroup {
     /// The current roster as ACCOUNTS: each member once, however many devices
     /// it has here. Plain identities (no MLS types).
     pub fn members(&self) -> Vec<IdentityId> {
-        self.devices()
-            .into_iter()
-            .map(|(_, d)| d.identity)
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect()
+        self.with_roster(|roster| roster.members.clone())
     }
 
     /// Every leaf with a valid device credential, as `(leaf_index, device)`.
     /// SECURITY (#1): a leaf that fails the binding is never surfaced; the
     /// seat-time gates already guarantee none exists.
     pub fn devices(&self) -> Vec<(u32, VerifiedDevice)> {
-        self.group
-            .members()
+        self.with_roster(|roster| roster.devices.clone())
+    }
+
+    /// Run `f` over this epoch's verified roster, walking the tree only when the
+    /// cached roster is of another epoch (or absent).
+    fn with_roster<T>(&self, f: impl FnOnce(&RosterCache) -> T) -> T {
+        let epoch = self.epoch();
+        let mut slot = match self.roster.lock() {
+            Ok(slot) => slot,
+            // A poisoned lock only loses the cache: build a fresh roster.
+            Err(_) => return f(&self.walk_roster(epoch)),
+        };
+        if slot.as_ref().is_none_or(|cached| cached.epoch != epoch) {
+            *slot = Some(self.walk_roster(epoch));
+        }
+        match slot.as_ref() {
+            Some(roster) => f(roster),
+            None => f(&self.walk_roster(epoch)),
+        }
+    }
+
+    /// Walk the ratchet tree into a verified roster (uncached).
+    fn walk_roster(&self, epoch: u64) -> RosterCache {
+        let leaves: Vec<_> = self.group.members().collect();
+        let devices: Vec<(u32, VerifiedDevice)> = leaves
+            .iter()
             .filter_map(|m| {
                 self.verify_leaf(&m.credential, &m.signature_key)
                     .ok()
                     .map(|d| (m.index.u32(), d))
             })
-            .collect()
+            .collect();
+        // A new epoch: drop verified credentials no leaf carries any more.
+        let mut live: HashMap<&[u8], HashSet<&[u8]>> = HashMap::new();
+        for m in &leaves {
+            live.entry(m.signature_key.as_slice())
+                .or_default()
+                .insert(m.credential.serialized_content());
+        }
+        if let Ok(mut cache) = self.verified.lock() {
+            cache.retain_live(&live);
+        }
+        let members = devices
+            .iter()
+            .map(|(_, d)| d.identity.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        RosterCache {
+            epoch,
+            devices,
+            members,
+        }
     }
 
     /// Every leaf's full device credential (account log + cert), for leaves whose
@@ -575,6 +682,23 @@ impl SpaceGroup {
                 let device = self.verify_leaf(&m.credential, &m.signature_key).ok()?;
                 let cred = DeviceCredential::from_bytes(m.credential.serialized_content()).ok()?;
                 Some((device.device_key, cred))
+            })
+            .collect()
+    }
+
+    /// Every leaf's device credential as its RAW bytes, for leaves whose binding
+    /// verifies, as `(device_key, credential bytes)`. The cheap form of
+    /// [`Self::device_credentials`]: a caller that remembers which credentials it
+    /// has already merged can skip those without decoding them again.
+    pub fn device_credential_bytes(&self) -> Vec<(SignatureKey, Vec<u8>)> {
+        self.group
+            .members()
+            .filter_map(|m| {
+                let device = self.verify_leaf(&m.credential, &m.signature_key).ok()?;
+                Some((
+                    device.device_key,
+                    m.credential.serialized_content().to_vec(),
+                ))
             })
             .collect()
     }
@@ -1157,4 +1281,76 @@ fn join_config() -> MlsGroupJoinConfig {
         .use_ratchet_tree_extension(true)
         .wire_format_policy(PURE_PLAINTEXT_WIRE_FORMAT_POLICY)
         .build()
+}
+
+#[cfg(test)]
+mod verified_cache_tests {
+    use super::*;
+
+    fn device(n: u8) -> VerifiedDevice {
+        let device_key =
+            SignatureKey::from_bytes(&[n; harmony_core_types::SIGNATURE_KEY_LEN]).unwrap();
+        VerifiedDevice {
+            identity: IdentityId([n; 32]),
+            device_id: harmony_account::device_id(&device_key),
+            device_key,
+            root_seq: 0,
+            label: String::new(),
+        }
+    }
+
+    #[test]
+    fn a_hit_needs_both_the_credential_and_the_signature_key() {
+        let mut cache = VerifiedCache::default();
+        cache.insert(b"cred-a", b"key-1", device(1));
+        assert_eq!(cache.get(b"cred-a", b"key-1"), Some(&device(1)));
+        // The same credential under another key (an impersonating leaf), or
+        // another credential under the same key, was never verified.
+        assert_eq!(cache.get(b"cred-a", b"key-2"), None);
+        assert_eq!(cache.get(b"cred-b", b"key-1"), None);
+    }
+
+    #[test]
+    fn len_counts_entries_once_and_a_full_cache_starts_over() {
+        let mut cache = VerifiedCache::default();
+        cache.insert(b"cred-a", b"key-1", device(1));
+        cache.insert(b"cred-a", b"key-1", device(1));
+        cache.insert(b"cred-b", b"key-1", device(2));
+        assert_eq!(cache.len, 2);
+
+        cache.len = MAX_VERIFIED_CACHE;
+        cache.insert(b"cred-c", b"key-3", device(3));
+        assert_eq!(cache.len, 1);
+        assert_eq!(cache.get(b"cred-a", b"key-1"), None);
+        assert_eq!(cache.get(b"cred-c", b"key-3"), Some(&device(3)));
+    }
+
+    #[test]
+    fn retain_live_keeps_only_the_current_pairs() {
+        let mut cache = VerifiedCache::default();
+        cache.insert(b"cred-a", b"key-1", device(1));
+        cache.insert(b"cred-b", b"key-1", device(2));
+        cache.insert(b"cred-c", b"key-2", device(3));
+        let mut live: HashMap<&[u8], HashSet<&[u8]>> = HashMap::new();
+        live.entry(b"key-1".as_slice())
+            .or_default()
+            .insert(b"cred-b".as_slice());
+        // A live credential under another key is not a live pair.
+        live.entry(b"key-3".as_slice())
+            .or_default()
+            .insert(b"cred-c".as_slice());
+        cache.retain_live(&live);
+        assert_eq!(cache.len, 1);
+        assert_eq!(cache.get(b"cred-b", b"key-1"), Some(&device(2)));
+        assert_eq!(cache.get(b"cred-a", b"key-1"), None);
+        assert_eq!(cache.get(b"cred-c", b"key-2"), None);
+    }
+
+    #[test]
+    fn the_cap_is_far_above_a_large_roster() {
+        // A roster with more leaves than the cap would empty the cache on every
+        // walk; keep the cap well past any space size the rest of the design
+        // could carry.
+        const { assert!(MAX_VERIFIED_CACHE >= 50_000) };
+    }
 }

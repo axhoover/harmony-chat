@@ -270,25 +270,143 @@ pub(crate) fn mark_read(mut ui: Ui, space: &SpaceId, channel: &ChannelId, logica
     persist_settings(ui);
 }
 
-/// Seed the unread and mention badges of every channel `space` lists from a
-/// freshly-loaded `history` and the persisted per-channel watermarks. The BACKFILL
-/// path (startup repopulation + `SpaceJoined`): unlike a live post it does NOT
-/// increment, it recomputes ([`harmony_model::unread_in_channel`] /
-/// [`harmony_model::mentions_in_channel`]), so badges survive a restart.
-pub(crate) fn seed_badges(ui: Ui, space: &SpaceId, history: &[Message], me: &IdentityId) {
-    let channels = harmony_model::fold_channels(history);
+/// How many of a channel's newest feed lines the app loads when it opens a space,
+/// and again per "Show older messages" once the loaded ones are all shown. Larger
+/// than [`crate::FEED_WINDOW_MESSAGES`] so the first widening needs no store read.
+pub(crate) const HISTORY_PAGE_LINES: usize = 300;
+
+/// The most lines past a channel's watermark read to seed its badges at startup.
+/// A badge counts at most this many (a reader this far behind sees a large number
+/// either way), so a huge backlog never costs a full read.
+pub(crate) const BADGE_SCAN_LINES: usize = 10_000;
+
+/// Load what the app shows of `space` (startup repopulation and `SpaceJoined`):
+/// its space-wide ops (channel list, custom emoji, calls) and the newest
+/// [`HISTORY_PAGE_LINES`] lines of every listed channel with the ops that target
+/// them, NOT the whole history; then seed every channel's badges from its lines
+/// past the watermark and mark held the files already on disk. Best-effort: a
+/// failed read leaves that part empty, as a failed history load did.
+pub(crate) async fn load_space_window(
+    mut ui: Ui,
+    handle: &RunnerHandle,
+    space: &SpaceId,
+    me: &IdentityId,
+) {
+    let Ok(meta) = handle.space_meta(space.clone()).await else {
+        return;
+    };
+    let channels = harmony_model::fold_channels(&meta);
     let last_read = ui.settings.peek().last_read.clone();
+    let mut loaded = meta;
+    let mut more = Vec::new();
+    let mut counts = Vec::new();
+    let mut quoted: Vec<Message> = Vec::new();
+    for channel in channels.iter() {
+        if let Ok(page) = handle
+            .history_page(space.clone(), channel.id, None, HISTORY_PAGE_LINES)
+            .await
+        {
+            if page.more {
+                more.push(channel.id);
+            }
+            quoted.extend(page.reply_targets);
+            loaded.extend(page.messages);
+        }
+        let marker = read_marker(&last_read, space, &channel.id);
+        if let Ok(lines) = handle
+            .channel_lines_after(space.clone(), channel.id, marker, BADGE_SCAN_LINES)
+            .await
+        {
+            counts.push((channel.id, badge_counts(&lines, &channel.id, marker, me)));
+        }
+    }
+    let mut seen = HashSet::new();
+    loaded.retain(|m| seen.insert(m.id.clone()));
+    let loaded = sort_for_display(loaded);
+    seed_badges(ui, space, &counts);
+    seed_files_held(ui, handle, &loaded).await;
+    {
+        let mut flags = ui.history_more.write();
+        flags.retain(|(s, _)| s != space);
+        flags.extend(more.into_iter().map(|channel| (space.clone(), channel)));
+    }
+    ui.reply_targets.write().insert(
+        space.clone(),
+        quoted.into_iter().map(|m| (m.id.clone(), m)).collect(),
+    );
+    set_space_history(ui, space, loaded);
+}
+
+/// The `(unread, mentions)` badge counts of `channel` over `lines` (its feed lines
+/// past the watermark `marker`). PURE.
+pub(crate) fn badge_counts(
+    lines: &[Message],
+    channel: &ChannelId,
+    marker: u64,
+    me: &IdentityId,
+) -> (u32, u32) {
+    (
+        harmony_model::unread_in_channel(lines, channel, marker, me),
+        harmony_model::mentions_in_channel(lines, channel, marker, me),
+    )
+}
+
+/// Load the next page of `channel`'s feed in `space` (the lines older than every
+/// one already loaded, with the ops that target them) into the message list and
+/// model. Returns how many lines it added. Called by "Show older messages" once
+/// the loaded lines are all shown.
+pub(crate) async fn load_older_page(
+    mut ui: Ui,
+    handle: &RunnerHandle,
+    space: &SpaceId,
+    channel: ChannelId,
+) -> usize {
+    // The oldest loaded line of the channel in the STORE's (logical, id) order.
+    let cursor = ui.messages.peek().get(space).and_then(|list| {
+        list.iter()
+            .filter(|m| harmony_store::feed_channel(&m.content) == Some(channel))
+            .map(|m| (m.time.logical, m.id.clone()))
+            .min()
+    });
+    let Ok(page) = handle
+        .history_page(space.clone(), channel, cursor, HISTORY_PAGE_LINES)
+        .await
+    else {
+        return 0;
+    };
+    if !page.more {
+        ui.history_more.write().remove(&(space.clone(), channel));
+    }
+    let lines = page
+        .messages
+        .iter()
+        .filter(|m| harmony_store::feed_channel(&m.content) == Some(channel))
+        .count();
+    seed_files_held(ui, handle, &page.messages).await;
+    ui.reply_targets
+        .write()
+        .entry(space.clone())
+        .or_default()
+        .extend(page.reply_targets.into_iter().map(|m| (m.id.clone(), m)));
+    for message in page.messages {
+        add_space_message(ui, space, message);
+    }
+    lines
+}
+
+/// Set the unread and mention badges of `space` from per-channel `(unread,
+/// mentions)` counts. The BACKFILL path (startup repopulation + `SpaceJoined`):
+/// unlike a live post it does NOT increment, it recomputes, so badges survive a
+/// restart.
+pub(crate) fn seed_badges(ui: Ui, space: &SpaceId, counts: &[(ChannelId, (u32, u32))]) {
     let mut unread = HashMap::new();
     let mut mentions = HashMap::new();
-    for channel in channels.iter() {
-        let marker = read_marker(&last_read, space, &channel.id);
-        let n = harmony_model::unread_in_channel(history, &channel.id, marker, me);
-        if n > 0 {
-            unread.insert(channel.id, n);
+    for (channel, (u, m)) in counts {
+        if *u > 0 {
+            unread.insert(*channel, *u);
         }
-        let n = harmony_model::mentions_in_channel(history, &channel.id, marker, me);
-        if n > 0 {
-            mentions.insert(channel.id, n);
+        if *m > 0 {
+            mentions.insert(*channel, *m);
         }
     }
     for (mut signal, counts) in [(ui.unread, unread), (ui.mentions, mentions)] {
@@ -352,6 +470,8 @@ pub(crate) fn remove_space_message(mut ui: Ui, space: &SpaceId, message: &Messag
 
 /// Forget `space`'s messages and model (we left it).
 pub(crate) fn drop_space_messages(mut ui: Ui, space: &SpaceId) {
+    ui.history_more.write().retain(|(s, _)| s != space);
+    ui.reply_targets.write().remove(space);
     ui.models.write().remove(space);
     ui.messages.write().remove(space);
 }
