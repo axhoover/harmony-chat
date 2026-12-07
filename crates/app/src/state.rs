@@ -385,4 +385,10 @@ pub(crate) struct Ui {
     pub(crate) devices_rev: Signal<u64>,
     /// Screen-reader announcements waiting for the next flush (see [`crate::a11y`]).
     pub(crate) announcements: Signal<Vec<crate::a11y::Announcement>>,
+    /// The keyboard shortcut sheet (Ctrl/Cmd+/) is open.
+    pub(crate) shortcut_sheet: Signal<bool>,
+    /// The quick switcher (Ctrl/Cmd+K) is open.
+    pub(crate) quick_switcher: Signal<bool>,
+    /// The webview zoom factor (Ctrl/Cmd +/-/0), 1.0 = 100%. Session-only.
+    pub(crate) zoom: Signal<f64>,
 }

@@ -222,6 +222,7 @@ pub(crate) fn DevicesSection() -> Element {
                                             revoke_target.set(Some((key, label.clone())));
                                         }
                                     },
+                                    "aria-label": "Remove {device.label}",
                                     "Remove"
                                 }
                             }
@@ -240,6 +241,7 @@ pub(crate) fn DevicesSection() -> Element {
                             input {
                                 r#type: "text",
                                 placeholder: "harmony://link/…",
+                                "aria-label": "Link code from your new device",
                                 value: "{code_text}",
                                 autocomplete: "off",
                                 spellcheck: false,
@@ -274,17 +276,29 @@ pub(crate) fn DevicesSection() -> Element {
                 },
                 LinkPhase::Sending => rsx! { p { class: "settings-hint", "Sending your account and history…" } },
                 LinkPhase::Done(message) => rsx! { p { class: "settings-hint", "{message}" } },
-                LinkPhase::Failed(message) => rsx! { div { class: "gate-error", "{message}" } },
+                LinkPhase::Failed(message) => rsx! { div { class: "gate-error", role: "alert", "{message}" } },
             }
         }
         if let Some((key, label)) = revoke_target.read().clone() {
             div { class: "modal-scrim", onclick: move |_| revoke_target.set(None),
-                div { class: "modal", onclick: move |e| e.stop_propagation(),
-                    h3 { "Remove “{label}”?" }
+                div {
+                    class: "modal",
+                    id: "revoke-dialog",
+                    role: "alertdialog",
+                    "aria-modal": "true",
+                    "aria-labelledby": "revoke-dialog-title",
+                    onclick: move |e| e.stop_propagation(),
+                    onkeydown: move |e| {
+                        if crate::a11y::is_escape(&e) {
+                            revoke_target.set(None);
+                        }
+                    },
+                    crate::a11y::FocusScope { id: "revoke-dialog", kind: crate::a11y::ScopeKind::Dialog }
+                    h3 { id: "revoke-dialog-title", "Remove “{label}”?" }
                     p { class: "settings-hint",
                         "That device is signed out everywhere: your contacts stop accepting its messages and it is removed from your spaces. It keeps whatever it already downloaded."
                     }
-                    div { class: "gate-error", "{revoke_error}" }
+                    div { class: "gate-error", role: "alert", "{revoke_error}" }
                     div { class: "modal-actions",
                         button { class: "btn-ghost", onclick: move |_| revoke_target.set(None), "Cancel" }
                         button {
@@ -329,12 +343,18 @@ pub(crate) fn AccountAlertOverlay() -> Element {
     match alert {
         AccountAlert::SignedOut => rsx! {
             div { class: "modal-scrim",
-                div { class: "modal",
-                    h3 { "This device was signed out" }
+                div {
+                    class: "modal",
+                    id: "signed-out-dialog",
+                    role: "alertdialog",
+                    "aria-modal": "true",
+                    "aria-labelledby": "signed-out-dialog-title",
+                    crate::a11y::FocusScope { id: "signed-out-dialog", kind: crate::a11y::ScopeKind::Dialog }
+                    h3 { id: "signed-out-dialog-title", "This device was signed out" }
                     p { class: "settings-hint",
                         "Another of your devices removed this one from your account. It can no longer send or receive messages as you. Erase it to start over, or link it again from a device you still use."
                     }
-                    div { class: "gate-error", "{error}" }
+                    div { class: "gate-error", role: "alert", "{error}" }
                     div { class: "modal-actions",
                         button {
                             class: "btn-danger",
@@ -362,14 +382,15 @@ pub(crate) fn AccountAlertOverlay() -> Element {
             }
         },
         AccountAlert::Forked => rsx! {
-            div { class: "update-banner",
-                span { class: "update-banner-icon", "⚠" }
+            div { class: "update-banner", role: "alert",
+                span { class: "update-banner-icon", "aria-hidden": "true", "⚠" }
                 span { class: "update-banner-text",
                     "Your account was recovered on two devices at once. If you did not do this, recover it again with your recovery phrase."
                 }
                 button {
                     class: "update-banner-dismiss",
                     title: "Dismiss",
+                    "aria-label": "Dismiss warning",
                     onclick: move |_| ui.account_alert.clone().set(None),
                     "✕"
                 }
@@ -405,7 +426,7 @@ pub(crate) fn SignOutRow() -> Element {
                 "Sign out and quit"
             }
         }
-        div { class: "gate-error", "{error}" }
+        div { class: "gate-error", role: "alert", "{error}" }
     }
 }
 

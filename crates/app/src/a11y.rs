@@ -176,7 +176,7 @@ pub(crate) fn Announcer() -> Element {
 }
 
 /// What a focus scope does with the keyboard.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum ScopeKind {
     /// A modal dialog: focus moves in, Tab and Shift+Tab wrap inside it.
     Dialog,
@@ -276,18 +276,19 @@ pub(crate) fn use_focus_scope(id: &'static str, kind: ScopeKind) {
     });
 }
 
+/// A render-nothing component that makes the element with `id` a focus scope for
+/// as long as it is mounted. Put it INSIDE the dialog's markup, so it mounts and
+/// unmounts with the dialog even when the parent component stays (e.g. a confirm
+/// that is one `if` inside a larger view).
+#[component]
+pub(crate) fn FocusScope(id: &'static str, kind: ScopeKind) -> Element {
+    use_focus_scope(id, kind);
+    rsx! {}
+}
+
 /// Whether a key event is Escape.
 pub(crate) fn is_escape(e: &KeyboardEvent) -> bool {
     e.key() == Key::Escape
-}
-
-/// Whether a key event activates a button-like element (Enter or Space).
-pub(crate) fn is_activate(e: &KeyboardEvent) -> bool {
-    match e.key() {
-        Key::Enter => true,
-        Key::Character(c) => c == " ",
-        _ => false,
-    }
 }
 
 /// Whether a key event is the keyboard "right-click": Shift+F10 or the Menu key.
@@ -683,5 +684,226 @@ mod tests {
         let js = focus_scope_js("dlg", ScopeKind::Dialog);
         assert!(js.contains("const MENU = false"));
         assert!(restore_focus_js("dlg").contains("\"dlg\""));
+    }
+
+    // ---- Stylesheet guards: the CSS is data, so test it like data. ----
+
+    const CSS_SOURCE: &str = include_str!("../assets/main.css");
+
+    /// The stylesheet with `/* ... */` comments blanked out (line count preserved).
+    fn css() -> String {
+        let mut out = String::with_capacity(CSS_SOURCE.len());
+        let mut rest = CSS_SOURCE;
+        while let Some(start) = rest.find("/*") {
+            out.push_str(&rest[..start]);
+            let after = &rest[start + 2..];
+            let end = after.find("*/").map_or(after.len(), |e| e + 2);
+            out.extend(after[..end].chars().filter(|c| *c == '\n'));
+            rest = &after[end..];
+        }
+        out.push_str(rest);
+        out
+    }
+
+    /// The `--token: #hex;` declarations of the first rule whose selector text ends
+    /// with `header` (e.g. `[data-theme="light"] {`).
+    fn palette(header: &str) -> std::collections::HashMap<String, (u8, u8, u8)> {
+        let css = css();
+        let start = css
+            .find(header)
+            .unwrap_or_else(|| panic!("no rule {header}"));
+        let body = &css[start + header.len()..];
+        let end = body.find('}').unwrap();
+        body[..end]
+            .lines()
+            .filter_map(|l| {
+                let l = l.trim();
+                let (name, rest) = l.strip_prefix("--")?.split_once(':')?;
+                let value = rest.split_whitespace().next()?.trim_end_matches(';');
+                Some((name.to_string(), parse_hex(value)?))
+            })
+            .collect()
+    }
+
+    fn check(name: &str, p: &std::collections::HashMap<String, (u8, u8, u8)>) {
+        let get = |k: &str| *p.get(k).unwrap_or_else(|| panic!("{name}: --{k} missing"));
+        let surfaces = ["bg", "surface", "surface-2"];
+        let white = (255, 255, 255);
+        for s in surfaces {
+            for (fg, min) in [
+                ("text", 4.5),
+                ("text-muted", 4.5),
+                ("accent-text", 4.5),
+                ("danger", 4.5),
+                ("border-strong", 3.0),
+                ("focus", 3.0),
+            ] {
+                let ratio = contrast(get(fg), get(s));
+                assert!(
+                    ratio >= min,
+                    "{name}: --{fg} on --{s} is {ratio:.2}:1, needs {min}:1"
+                );
+            }
+        }
+        for (bg, min) in [("danger-bg", 4.5), ("accent", 4.5)] {
+            let ratio = contrast(white, get(bg));
+            assert!(
+                ratio >= min,
+                "{name}: white on --{bg} is {ratio:.2}:1, needs {min}:1"
+            );
+        }
+    }
+
+    #[test]
+    fn theme_contrast_meets_wcag_aa_in_every_palette() {
+        check("dark", &palette("[data-theme=\"system\"] {"));
+        check("light", &palette("[data-theme=\"light\"] {"));
+        check(
+            "high contrast dark",
+            &palette(":root[data-contrast=\"high\"] [data-theme] {"),
+        );
+        check(
+            "high contrast light",
+            &palette(":root[data-contrast=\"high\"] [data-theme=\"light\"] {"),
+        );
+    }
+
+    #[test]
+    fn the_stylesheet_never_removes_the_focus_outline() {
+        for (n, line) in css().lines().enumerate() {
+            let l = line.replace(' ', "");
+            assert!(
+                !(l.contains("outline:none") || l.contains("outline:0;")),
+                "main.css:{}: `{}` hides keyboard focus; use the global :focus-visible ring",
+                n + 1,
+                line.trim()
+            );
+        }
+    }
+
+    #[test]
+    fn every_hover_reveal_also_reveals_on_keyboard_focus() {
+        // A rule that shows something only on `X:hover Y` must have an
+        // `X:focus-within Y` twin, or keyboard users never see that control.
+        let css = css();
+        for line in css.lines() {
+            let l = line
+                .trim()
+                .trim_end_matches(',')
+                .trim_end_matches('{')
+                .trim();
+            if let Some((parent, child)) = l.split_once(":hover ") {
+                if parent.contains(' ') || child.is_empty() {
+                    continue;
+                }
+                let twin = format!("{parent}:focus-within {child}");
+                assert!(css.contains(&twin), "`{l}` has no `{twin}` twin");
+            }
+        }
+    }
+
+    #[test]
+    fn font_sizes_are_relative_so_text_scales() {
+        for (n, line) in css().lines().enumerate() {
+            let l = line.trim();
+            // The one root size is px by design: it is what everything else scales from.
+            if l.starts_with("font-size:") && !l.contains("var(--text-scale") {
+                assert!(
+                    !l.contains("px"),
+                    "main.css:{}: `{l}` is fixed; use rem so the text-size setting scales it",
+                    n + 1
+                );
+            }
+        }
+    }
+
+    /// The attribute text of the rsx element that opens on `lines[start]`: its own
+    /// `name: value` entries (values may span lines), stopping at its first child.
+    fn element_attributes(lines: &[&str], start: usize) -> String {
+        let first = lines[start];
+        let mut out = first.to_string();
+        // Inline attributes on the opening line count too: `div { class: "x", onclick: ...`.
+        let mut depth: i32 = first.matches('{').count() as i32 - first.matches('}').count() as i32;
+        if depth <= 0 {
+            return out;
+        }
+        for line in lines.iter().skip(start + 1) {
+            let t = line.trim_start();
+            if depth == 1 {
+                let is_attr = t.split_once(": ").is_some_and(|(name, _)| {
+                    !name.is_empty()
+                        && name
+                            .trim_start_matches("r#")
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '"' || c == '-')
+                });
+                if !is_attr && !t.starts_with("//") {
+                    break;
+                }
+            }
+            out.push('\n');
+            out.push_str(line);
+            depth += line.matches('{').count() as i32 - line.matches('}').count() as i32;
+            if depth <= 0 {
+                break;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn the_rsx_scanner_reads_only_an_elements_own_attributes() {
+        let src = [
+            "div { class: \"row\",",
+            "    onclick: move |_| {",
+            "        go();",
+            "    },",
+            "    span { onclick: move |_| child() }",
+            "}",
+        ];
+        let head = element_attributes(&src, 0);
+        assert!(head.contains("go();"));
+        assert!(!head.contains("child()"));
+    }
+
+    #[test]
+    fn rsx_has_no_click_only_divs_or_spans() {
+        // A `div`/`span` with `onclick` is invisible to the keyboard. The allowed ones
+        // are scrims/containers that only stop propagation or close on a backdrop click
+        // (their dialog has Escape), and elements made operable by hand (role + tabindex
+        // + onkeydown). New UI must use <button> / <a>.
+        let sources = [
+            ("main.rs", include_str!("main.rs")),
+            ("account.rs", include_str!("account.rs")),
+            ("share_picker.rs", include_str!("share_picker.rs")),
+            ("render/mod.rs", include_str!("render/mod.rs")),
+            ("keyboard.rs", include_str!("keyboard.rs")),
+        ];
+        for (file, src) in sources {
+            let lines: Vec<&str> = src.lines().collect();
+            for (i, line) in lines.iter().enumerate() {
+                let t = line.trim_start();
+                let tag = t.split_whitespace().next().unwrap_or("");
+                if !(t.starts_with("div {") || t.starts_with("span {") || t.starts_with("li {")) {
+                    continue;
+                }
+                let head = element_attributes(&lines, i);
+                let clicks = head.contains("onclick:")
+                    && !head.contains("onclick: move |e| e.stop_propagation()")
+                    && !head.contains("onclick: move |ev| ev.stop_propagation()");
+                if !clicks {
+                    continue;
+                }
+                let backdrop = head.contains("scrim")
+                    || head.contains("\"aria-hidden\": \"true\"")
+                    || head.contains("role: \"group\"");
+                let operable = head.contains("tabindex") && head.contains("onkeydown");
+                assert!(
+                    backdrop || operable,
+                    "{file}:{}: a clickable {tag} with no keyboard path; use a <button>",
+                    i + 1
+                );
+            }
+        }
     }
 }

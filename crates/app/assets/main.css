@@ -3540,3 +3540,84 @@ select:focus {
 :root[data-contrast="high"] [data-theme="dark"] [style*="--name-dark"] {
   color: var(--name-dark);
 }
+
+/* ===================== Keyboard shortcut sheet + quick switcher ===================== */
+.shortcut-sheet {
+  width: min(640px, 92vw);
+  max-height: 80vh;
+  overflow-y: auto;
+}
+
+.shortcut-table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 8px 0 12px;
+}
+
+.shortcut-table th,
+.shortcut-table td {
+  text-align: left;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--border);
+  vertical-align: top;
+}
+
+.shortcut-table th {
+  color: var(--text-muted);
+  font-weight: 600;
+  font-size: 0.8571rem;
+}
+
+kbd {
+  font-family: "Courier New", ui-monospace, monospace;
+  font-size: 0.8571rem;
+  padding: 1px 6px;
+  border: 1px solid var(--border-strong);
+  border-radius: 4px;
+  background: var(--surface-2);
+  white-space: nowrap;
+}
+
+.quick-switcher {
+  width: min(520px, 92vw);
+}
+
+.quick-switcher input {
+  width: 100%;
+}
+
+.quick-switcher-list {
+  list-style: none;
+  margin: 10px 0 0;
+  padding: 0;
+  max-height: 50vh;
+  overflow-y: auto;
+}
+
+.quick-switcher-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  cursor: pointer;
+}
+
+.quick-switcher-item.active,
+.quick-switcher-item:hover {
+  background: var(--accent-soft);
+}
+
+@media (forced-colors: active) {
+  .quick-switcher-item.active {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+}
+
+/* A message line focused from the keyboard (arrow keys in the message list). */
+.msg-line:focus-visible {
+  outline-offset: 0;
+  border-radius: 6px;
+}
