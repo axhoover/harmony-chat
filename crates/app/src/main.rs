@@ -2082,6 +2082,9 @@ fn Shell() -> Element {
         if ui.community.read().search_open {
             community::SearchPanel {}
         }
+        if let Some((space, channel)) = ui.community.read().channel_edit.clone() {
+            community::ChannelEditModal { space, channel }
+        }
         if let Some(space) = ui.community.read().poll.clone() {
             community::PollModal { space }
         }
@@ -2389,6 +2392,8 @@ fn ChannelRows(space: SpaceId) -> Element {
     let unread = unread.get(&space);
     let mentions = mentions.get(&space);
     let create_space = space.clone();
+    // Categories folded shut in the rail (local, per session).
+    let mut collapsed_categories = use_signal(std::collections::BTreeSet::<String>::new);
 
     rsx! {
         div { class: "rail-channels",
@@ -2406,9 +2411,21 @@ fn ChannelRows(space: SpaceId) -> Element {
                     "+"
                 }
             }
-            for channel in model.channels.iter() {
+            for (index, channel) in model.channels.iter().enumerate() {
                 {
                     let id = channel.id;
+                    // A category header before the first channel of each category
+                    // (the list is grouped by category already).
+                    let header = (!channel.category.is_empty()
+                        && model.channels.iter().nth(index.wrapping_sub(1)).map(|p| &p.category)
+                            != Some(&channel.category))
+                        .then(|| channel.category.clone());
+                    let collapsed = !channel.category.is_empty()
+                        && collapsed_categories.read().contains(&channel.category);
+                    let toggle_category = channel.category.clone();
+                    let can_edit = (channel.creator.is_some() && channel.creator == me)
+                        || id.is_general();
+                    let edit_space = space.clone();
                     let is_open = id == in_view;
                     let unread_count = if is_open {
                         0
@@ -2440,9 +2457,26 @@ fn ChannelRows(space: SpaceId) -> Element {
                         unread_count.to_string()
                     };
                     rsx! {
+                        if let Some(name) = header {
+                            button {
+                                key: "cat-{name}",
+                                class: "rail-category",
+                                "aria-expanded": "{!collapsed}",
+                                onclick: move |_| {
+                                    let mut set = collapsed_categories.write();
+                                    if !set.remove(&toggle_category) {
+                                        set.insert(toggle_category.clone());
+                                    }
+                                },
+                                span { class: "rail-category-caret", if collapsed { "▸" } else { "▾" } }
+                                "{name}"
+                            }
+                        }
+                        if !collapsed || is_open {
                         div {
                             key: "{short_hex(&id.0)}",
                             class: "{class}",
+                            title: "{channel.topic}",
                             onclick: move |_| select_channel(ui, open_space.clone(), id),
                             span { class: "rail-hash", "#" }
                             span { class: "rail-name", title: "{name}", "{name}" }
@@ -2482,6 +2516,19 @@ fn ChannelRows(space: SpaceId) -> Element {
                                     "✕"
                                 }
                             }
+                            if can_edit {
+                                button {
+                                    class: "rail-channel-tool",
+                                    title: "Channel settings: topic, category, position",
+                                    onclick: move |e| {
+                                        e.stop_propagation();
+                                        let mut panels = ui.community;
+                                        panels.write().channel_edit = Some((edit_space.clone(), id));
+                                    },
+                                    "⚙"
+                                }
+                            }
+                        }
                         }
                     }
                 }
@@ -2641,9 +2688,20 @@ fn TopBar() -> Element {
                 {
                     let (dot_class, label) = conn_indicator(connected);
                     let channel = channel_name_in_view(ui, &space);
+                    let topic = {
+                        let in_view = channel_in_view_now(ui, &space);
+                        ui.models
+                            .read()
+                            .get(&space)
+                            .and_then(|m| m.channels.get(&in_view).map(|c| c.topic.clone()))
+                            .unwrap_or_default()
+                    };
                     rsx! {
                         span { class: "{dot_class}" }
                         span { class: "topbar-channel", "{space.0}  ·  # {channel}" }
+                        if !topic.is_empty() {
+                            span { class: "topbar-topic", title: "{topic}", "{topic}" }
+                        }
                         span { class: "topbar-conn", "{label}" }
                     }
                 }
@@ -3728,6 +3786,8 @@ fn content_snippet(content: &Content) -> String {
             format!("renamed a channel to #{name}")
         }
         Content::Channel(ChannelChange::Delete { .. }) => "deleted a channel".to_string(),
+        Content::Channel(ChannelChange::Topic { .. }) => "set a channel topic".to_string(),
+        Content::Channel(ChannelChange::Arrange { .. }) => "moved a channel".to_string(),
         Content::Pin(_) => "pinned a message".to_string(),
         Content::Vote(_) => "voted in a poll".to_string(),
         Content::Leave => "left the space".to_string(),

@@ -192,6 +192,31 @@ fn reply_in(tag: u8, author: u8, logical: u64, root: u8, body: &str) -> Message 
     )
 }
 
+fn topic(tag: u8, author: u8, logical: u64, target: u8, topic: &str) -> Message {
+    channel_op(
+        tag,
+        author,
+        logical,
+        ChannelChange::Topic {
+            target: ChannelId(id(target).0),
+            topic: topic.to_string(),
+        },
+    )
+}
+
+fn arrange(tag: u8, author: u8, logical: u64, target: u8, category: &str, rank: i32) -> Message {
+    channel_op(
+        tag,
+        author,
+        logical,
+        ChannelChange::Arrange {
+            target: ChannelId(id(target).0),
+            category: category.to_string(),
+            rank,
+        },
+    )
+}
+
 fn names(list: &ChannelList) -> Vec<String> {
     list.iter().map(|c| c.name.clone()).collect()
 }
@@ -708,6 +733,11 @@ fn mixed_log() -> Vec<Message> {
         drop_channel(34, BOB, 9, 33),
         rename(35, ALICE, 1, 36, "before-its-create"),
         create(36, ALICE, 1, "x"),
+        topic(62, ALICE, 7, 30, "all things design"),
+        topic(63, BOB, 9, 30, "not bob's channel"),
+        topic(64, CAROL, 4, 0, "welcome"),
+        arrange(65, ALICE, 7, 36, "Work", -1),
+        arrange(66, ALICE, 2, 36, "Old", 5),
         // Pins: Bob pins Alice's post, Carol unpins it later; Alice pins it again
         // later still. A pin of a deleted post shows nothing.
         pin(40, BOB, 3, 1, true),
@@ -778,8 +808,20 @@ fn every_fold_is_independent_of_arrival_order() {
     assert_eq!(reference.calls.lines.len(), 3);
     assert_eq!(
         names(&reference.channels),
-        vec!["general", "before-its-create", "design-2"]
+        // "x" (renamed before-its-create) was filed under "Work", after the
+        // uncategorized channels.
+        vec!["general", "design-2", "before-its-create"]
     );
+    let design = reference
+        .channels
+        .get(&ChannelId(id(30).0))
+        .expect("design");
+    assert_eq!(design.topic, "all things design");
+    let general = reference
+        .channels
+        .get(&ChannelId::GENERAL)
+        .expect("general");
+    assert_eq!(general.topic, "welcome");
     assert_eq!(
         reference.pins.get(&id(1)).map(|p| p.by.clone()),
         Some(who(ALICE))
@@ -1111,4 +1153,44 @@ fn search_finds_mentions_of_me_and_skips_deleted_channels() {
     let ops = vec![mention, gone, in_gone, drop_channel(4, BOB, 4, 2)];
     assert_eq!(found(&ops, "@me"), vec![id(1)]);
     assert_eq!(found(&ops, "hey"), vec![id(1)]);
+}
+
+// === Channel topics, categories and order ===
+
+#[test]
+fn topics_and_arrangement_come_from_the_creator_and_order_the_list() {
+    let ops = vec![
+        create(1, ALICE, 1, "a"),
+        create(2, ALICE, 2, "b"),
+        create(3, BOB, 3, "c"),
+        create(4, BOB, 4, "d"),
+        // b and c go into "Games" (c first), d into "Art".
+        arrange(5, ALICE, 5, 2, "Games", 2),
+        arrange(6, BOB, 6, 3, "  Games ", 1),
+        arrange(7, BOB, 7, 4, "Art", 9),
+        // Not the creator: ignored.
+        arrange(8, ALICE, 8, 4, "", 0),
+        topic(9, ALICE, 9, 1, "  first topic "),
+        topic(10, ALICE, 10, 1, "second topic"),
+        topic(11, BOB, 11, 1, "bob's"),
+        // Anyone may set #general's topic; the newest wins.
+        topic(12, BOB, 12, 0, "hi"),
+        topic(13, CAROL, 13, 0, "hello"),
+    ];
+    let list = fold_channels(&ops);
+    // #general, uncategorized a, then Games (its first channel c ranks 1 before
+    // Art's d at 9), then Art.
+    assert_eq!(names(&list), vec!["general", "a", "c", "b", "d"]);
+    let a = list.get(&ChannelId(id(1).0)).expect("a");
+    assert_eq!(a.topic, "second topic");
+    let general = list.get(&ChannelId::GENERAL).expect("general");
+    assert_eq!(general.topic, "hello");
+    let c = list.get(&ChannelId(id(3).0)).expect("c");
+    assert_eq!((c.category.as_str(), c.rank), ("Games", 1));
+    let d = list.get(&ChannelId(id(4).0)).expect("d");
+    assert_eq!(d.category, "Art");
+    // #general cannot be arranged (the op is invalid).
+    assert!(!is_valid(&arrange(14, ALICE, 14, 0, "x", 0)));
+    // A topic over the cap is invalid.
+    assert!(!is_valid(&topic(15, ALICE, 15, 1, &"x".repeat(121))));
 }

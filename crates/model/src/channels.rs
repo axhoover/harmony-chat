@@ -4,6 +4,12 @@
 //! - A `Create` op makes a channel whose id is the op's id, owned by its author.
 //! - A `Rename` or `Delete` counts only when its author created the target. The
 //!   newest rename by [`OrderKey`] wins; a delete removes the channel for good.
+//! - A `Topic` or `Arrange` counts only from the target's creator (any member for
+//!   `#general`'s topic; `#general` cannot be arranged). The newest of each wins.
+//! - Display order: `#general`, then the uncategorized channels, then each
+//!   category; within a group by `(rank, create order)`. Categories are ordered by
+//!   the smallest `(rank, create order)` among their channels, so moving a
+//!   category's first channel up moves the category.
 //!
 //! Renames and deletes are matched to their target by id after all creates are
 //! known, so a rename that sorts (or arrives) before its create still applies.
@@ -11,7 +17,8 @@
 use std::collections::HashMap;
 
 use harmony_core_types::{
-    validate_channel_name, ChannelChange, ChannelId, Content, IdentityId, Message, MessageId,
+    validate_category_name, validate_channel_name, validate_channel_topic, ChannelChange,
+    ChannelId, Content, IdentityId, Message, MessageId,
 };
 
 use crate::{order_key, ordered_valid, OrderKey};
@@ -25,6 +32,12 @@ pub struct ChannelView {
     /// Who created it (the only member whose rename or delete counts); `None` for
     /// [`ChannelId::GENERAL`].
     pub creator: Option<IdentityId>,
+    /// Its one-line topic (empty = none).
+    pub topic: String,
+    /// The category it is filed under (empty = none).
+    pub category: String,
+    /// Its rank within the category (lower first).
+    pub rank: i32,
 }
 
 /// A space's channels in display order: [`ChannelId::GENERAL`] first, then the rest
@@ -41,6 +54,9 @@ impl Default for ChannelList {
                 id: ChannelId::GENERAL,
                 name: ChannelId::GENERAL_NAME.to_string(),
                 creator: None,
+                topic: String::new(),
+                category: String::new(),
+                rank: 0,
             }],
         }
     }
@@ -96,8 +112,11 @@ pub(crate) fn fold_channel_changes<'a>(
         name: String,
         renamed: Option<OrderKey>,
         deleted: bool,
+        topic: Option<(OrderKey, String)>,
+        arranged: Option<(OrderKey, String, i32)>,
     }
     let changes: Vec<_> = changes.collect();
+    let mut general_topic: Option<(OrderKey, String)> = None;
     let mut made: HashMap<ChannelId, Made> = HashMap::new();
     for (order, id, author, change) in &changes {
         if let ChannelChange::Create { name } = change {
@@ -111,6 +130,8 @@ pub(crate) fn fold_channel_changes<'a>(
                     name,
                     renamed: None,
                     deleted: false,
+                    topic: None,
+                    arranged: None,
                 },
             );
         }
@@ -134,24 +155,90 @@ pub(crate) fn fold_channel_changes<'a>(
                     }
                 }
             }
+            ChannelChange::Topic { target, topic } => {
+                let topic = validate_channel_topic(topic).unwrap_or_else(|_| topic.clone());
+                if target.is_general() {
+                    if general_topic
+                        .as_ref()
+                        .is_none_or(|(last, _)| *order > *last)
+                    {
+                        general_topic = Some((*order, topic));
+                    }
+                } else if let Some(channel) = made.get_mut(target) {
+                    let newer = channel
+                        .topic
+                        .as_ref()
+                        .is_none_or(|(last, _)| *order > *last);
+                    if channel.creator == **author && newer {
+                        channel.topic = Some((*order, topic));
+                    }
+                }
+            }
+            ChannelChange::Arrange {
+                target,
+                category,
+                rank,
+            } => {
+                if let Some(channel) = made.get_mut(target) {
+                    let newer = channel
+                        .arranged
+                        .as_ref()
+                        .is_none_or(|(last, _, _)| *order > *last);
+                    if channel.creator == **author && newer {
+                        let category =
+                            validate_category_name(category).unwrap_or_else(|_| category.clone());
+                        channel.arranged = Some((*order, category, *rank));
+                    }
+                }
+            }
         }
     }
     let mut rest: Vec<(OrderKey, ChannelView)> = made
         .into_iter()
         .filter(|(_, m)| !m.deleted)
         .map(|(id, m)| {
+            let (category, rank) = m
+                .arranged
+                .map_or((String::new(), 0), |(_, category, rank)| (category, rank));
             (
                 m.created,
                 ChannelView {
                     id,
                     name: m.name,
                     creator: Some(m.creator),
+                    topic: m.topic.map(|(_, t)| t).unwrap_or_default(),
+                    category,
+                    rank,
                 },
             )
         })
         .collect();
-    rest.sort_by_key(|(created, _)| *created);
+    // Each category sorts at its first channel's (rank, create order); the
+    // uncategorized group comes first.
+    let mut category_key: HashMap<String, (i32, OrderKey)> = HashMap::new();
+    for (created, view) in &rest {
+        let key = (view.rank, *created);
+        category_key
+            .entry(view.category.clone())
+            .and_modify(|k| *k = (*k).min(key))
+            .or_insert(key);
+    }
+    rest.sort_by(|(a_created, a), (b_created, b)| {
+        let group = |v: &ChannelView| {
+            (
+                !v.category.is_empty(),
+                category_key.get(&v.category).copied(),
+                v.category.clone(),
+            )
+        };
+        group(a)
+            .cmp(&group(b))
+            .then((a.rank, *a_created).cmp(&(b.rank, *b_created)))
+    });
     let mut list = ChannelList::default();
+    if let Some(general) = list.channels.first_mut() {
+        general.topic = general_topic.map(|(_, t)| t).unwrap_or_default();
+    }
     list.channels.extend(rest.into_iter().map(|(_, view)| view));
     list
 }

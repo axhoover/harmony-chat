@@ -451,7 +451,12 @@ that still binds new work:
   names where someone types. The fold (`harmony_model::fold_channels`, kept incrementally as
   `SpaceModel::channels`) collects creates FIRST, then honours a rename/delete ONLY from the
   target's creator (until roles land); the newest rename by `OrderKey` wins, a delete is
-  permanent, and either still applies when it arrives before its create. A post in a deleted or
+  permanent, and either still applies when it arrives before its create. `ChannelChange::Topic
+  { target, topic }` (≤ `MAX_CHANNEL_TOPIC_CHARS` = 120) and `ChannelChange::Arrange { target,
+  category, rank }` (protocol v16) follow the same creator-only, newest-wins rule (any member may
+  set `#general`'s topic; `#general` cannot be arranged and stays first). The list is ordered
+  `#general`, uncategorized, then each category (placed at its first channel's `(rank, create
+  order)`), and by `(rank, create order)` inside a group. A post in a deleted or
   unknown channel is stored and replicated but never shown. Unread and mentions are PER CHANNEL
   (`unread_in_channel` / `mentions_in_channel`; the app keeps one `Settings.last_read` watermark
   per (space, channel) and sums listed channels for the rail badge). Call lines, offline notices

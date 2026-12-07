@@ -237,6 +237,21 @@ pub enum ChannelChange {
     },
     /// Delete `target`: it leaves the channel list and its posts stop showing.
     Delete { target: crate::ChannelId },
+    /// Set `target`'s one-line topic (empty clears it). The newest topic by
+    /// `target`'s creator wins; `#general`'s topic may be set by any member until
+    /// roles land.
+    Topic {
+        target: crate::ChannelId,
+        topic: String,
+    },
+    /// File `target` under `category` (empty = none) at `rank` within it (lower
+    /// first). The newest arrangement by `target`'s creator wins. `#general` is
+    /// always listed first and cannot be arranged.
+    Arrange {
+        target: crate::ChannelId,
+        category: String,
+        rank: i32,
+    },
 }
 
 /// Why a [`Content`] failed validation ([`Content::validate`]).
@@ -256,6 +271,8 @@ pub enum ContentError {
     BadEmoji,
     #[error("invalid channel name: {0}")]
     ChannelName(#[from] crate::ChannelNameError),
+    #[error("invalid channel topic: {0}")]
+    ChannelTopic(#[from] crate::ChannelTopicError),
     #[error("the general channel cannot be renamed or deleted")]
     GeneralChannel,
     #[error("invalid poll: {0}")]
@@ -361,6 +378,19 @@ impl Content {
                     if target.is_general() {
                         return Err(ContentError::GeneralChannel);
                     }
+                    Ok(())
+                }
+                ChannelChange::Topic { topic, .. } => {
+                    crate::validate_channel_topic(topic)?;
+                    Ok(())
+                }
+                ChannelChange::Arrange {
+                    target, category, ..
+                } => {
+                    if target.is_general() {
+                        return Err(ContentError::GeneralChannel);
+                    }
+                    crate::validate_category_name(category)?;
                     Ok(())
                 }
             },

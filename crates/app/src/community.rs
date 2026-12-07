@@ -11,6 +11,7 @@
 //! - [`PinsPanel`]: the channel's pinned posts, newest pin first, from the 📌
 //!   top-bar button.
 //! - [`PollModal`]: the "create a poll" dialog behind the composer's 📊 button.
+//! - [`ChannelEditModal`]: a channel's topic, category and position (bundle 4).
 //! - [`SearchBox`] / [`SearchPanel`]: local message search over the selected space
 //!   (`harmony_model::search`), with `from:` / `in:` / `has:` / `is:` filters.
 
@@ -18,8 +19,9 @@ use std::collections::HashMap;
 
 use dioxus::prelude::*;
 use harmony_core_types::{
-    validate_poll, ChannelId, Content, IdentityId, Message, MessageId, PinChange, PinOp, Post,
-    SpaceId, Vote, MAX_POLL_OPTIONS, MAX_POLL_OPTION_CHARS, MIN_POLL_OPTIONS,
+    validate_category_name, validate_channel_topic, validate_poll, ChannelChange, ChannelId,
+    Content, IdentityId, Message, MessageId, PinChange, PinOp, Post, SpaceId, Vote,
+    MAX_POLL_OPTIONS, MAX_POLL_OPTION_CHARS, MIN_POLL_OPTIONS,
 };
 use harmony_model::SpaceModel;
 use harmony_runner::ProfileView;
@@ -42,6 +44,9 @@ pub(crate) struct Panels {
     pub(crate) search: String,
     /// The search results panel is open.
     pub(crate) search_open: bool,
+    /// The channel-settings dialog (topic, category, position) is open for this
+    /// channel.
+    pub(crate) channel_edit: Option<(SpaceId, ChannelId)>,
 }
 
 /// What a feed line shows beyond its body. Derived per render from the model.
@@ -712,6 +717,53 @@ mod tests {
     }
 
     #[test]
+    fn moving_a_channel_jumps_just_past_its_neighbour() {
+        use harmony_core_types::SendTime;
+        let make = |tag: u8, logical: u64, change: ChannelChange| Message {
+            id: MessageId([tag; 32]),
+            space: SpaceId("s".to_string()),
+            author: IdentityId([1; 32]),
+            time: SendTime {
+                logical,
+                wall_clock_ms: 0,
+            },
+            content: Content::Channel(change),
+            lifetime_ms: None,
+        };
+        let create = |tag: u8| {
+            make(
+                tag,
+                u64::from(tag),
+                ChannelChange::Create {
+                    name: format!("c{tag}"),
+                },
+            )
+        };
+        let ch = |tag: u8| ChannelId([tag; 32]);
+        let ops = vec![
+            create(1),
+            create(2),
+            create(3),
+            make(
+                9,
+                9,
+                ChannelChange::Arrange {
+                    target: ch(3),
+                    category: "Games".to_string(),
+                    rank: 0,
+                },
+            ),
+        ];
+        let list = harmony_model::fold_channels(&ops);
+        // c1, c2 uncategorized (rank 0 each), c3 alone in Games.
+        assert_eq!(rank_to_move(&list, &ch(2), true), Some(-1));
+        assert_eq!(rank_to_move(&list, &ch(1), true), None);
+        assert_eq!(rank_to_move(&list, &ch(1), false), Some(1));
+        assert_eq!(rank_to_move(&list, &ch(3), true), None);
+        assert_eq!(rank_to_move(&list, &ChannelId::GENERAL, true), None);
+    }
+
+    #[test]
     fn percent_rounds_and_handles_no_votes() {
         assert_eq!(percent(0, 0), 0);
         assert_eq!(percent(1, 3), 33);
@@ -906,6 +958,189 @@ pub(crate) fn SearchPanel() -> Element {
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+/// The rank that moves `target` one place up (`up`) or down within its category in
+/// `list`, or `None` when it is already at that end. Only `target`'s own rank
+/// changes (each channel's arrangement is single-writer), so it jumps just past its
+/// neighbour. PURE.
+pub(crate) fn rank_to_move(
+    list: &harmony_model::ChannelList,
+    target: &ChannelId,
+    up: bool,
+) -> Option<i32> {
+    let me = list.get(target)?;
+    let group: Vec<&harmony_model::ChannelView> = list
+        .iter()
+        .filter(|c| !c.id.is_general() && c.category == me.category)
+        .collect();
+    let at = group.iter().position(|c| c.id == *target)?;
+    if up {
+        let prev = group.get(at.checked_sub(1)?)?;
+        Some(prev.rank.saturating_sub(1))
+    } else {
+        let next = group.get(at + 1)?;
+        Some(next.rank.saturating_add(1))
+    }
+}
+
+/// A channel's settings: its topic (any member for `#general`, else its creator),
+/// and for a channel of our own its category and position.
+#[component]
+pub(crate) fn ChannelEditModal(space: SpaceId, channel: ChannelId) -> Element {
+    let ui = use_context::<Ui>();
+    let (current, categories) = {
+        let models = ui.models.read();
+        let Some(model) = models.get(&space) else {
+            return rsx! {};
+        };
+        let Some(view) = model.channels.get(&channel) else {
+            return rsx! {};
+        };
+        let mut categories: Vec<String> = model
+            .channels
+            .iter()
+            .map(|c| c.category.clone())
+            .filter(|c| !c.is_empty())
+            .collect();
+        categories.dedup();
+        (view.clone(), categories)
+    };
+    let mut topic = use_signal(|| current.topic.clone());
+    let mut category = use_signal(|| current.category.clone());
+    let mut error = use_signal(String::new);
+    let general = channel.is_general();
+    let close = move |_| {
+        let mut panels = ui.community;
+        panels.write().channel_edit = None;
+    };
+    let send_change = move |space: SpaceId, change: ChannelChange| {
+        let Some(session) = ui.session.peek().clone() else {
+            return;
+        };
+        spawn(async move {
+            if let Err(e) = session
+                .handle
+                .send_op(space, Content::Channel(change), None)
+                .await
+            {
+                error.set(format!("{e}"));
+            }
+        });
+    };
+    let save_space = space.clone();
+    let save_current = current.clone();
+    let save = move |_| {
+        let new_topic = match validate_channel_topic(&topic.peek()) {
+            Ok(t) => t,
+            Err(e) => {
+                error.set(format!("{e}"));
+                return;
+            }
+        };
+        let new_category = match validate_category_name(&category.peek()) {
+            Ok(c) => c,
+            Err(e) => {
+                error.set(format!("{e}"));
+                return;
+            }
+        };
+        if new_topic != save_current.topic {
+            send_change(
+                save_space.clone(),
+                ChannelChange::Topic {
+                    target: channel,
+                    topic: new_topic,
+                },
+            );
+        }
+        if !general && new_category != save_current.category {
+            send_change(
+                save_space.clone(),
+                ChannelChange::Arrange {
+                    target: channel,
+                    category: new_category,
+                    rank: save_current.rank,
+                },
+            );
+        }
+        let mut panels = ui.community;
+        panels.write().channel_edit = None;
+    };
+    let mover = move |up: bool| {
+        let rank = {
+            let models = ui.models.peek();
+            models
+                .get(&space)
+                .and_then(|m| rank_to_move(&m.channels, &channel, up))
+        };
+        let Some(rank) = rank else {
+            return;
+        };
+        let category = category.peek().clone();
+        let category = validate_category_name(&category).unwrap_or_default();
+        send_change(
+            space.clone(),
+            ChannelChange::Arrange {
+                target: channel,
+                category,
+                rank,
+            },
+        );
+    };
+    let move_up = mover.clone();
+    let move_down = mover;
+    rsx! {
+        div { class: "modal-scrim", onclick: close,
+            div {
+                class: "modal channel-edit",
+                role: "dialog",
+                "aria-label": "Channel settings",
+                onclick: move |e| e.stop_propagation(),
+                h3 { "# {current.name}" }
+                label { class: "modal-label", r#for: "channel-topic", "Topic" }
+                input {
+                    id: "channel-topic",
+                    r#type: "text",
+                    placeholder: "What this channel is for",
+                    maxlength: "{harmony_core_types::MAX_CHANNEL_TOPIC_CHARS}",
+                    value: "{topic}",
+                    oninput: move |e| topic.set(e.value()),
+                }
+                if !general {
+                    label { class: "modal-label", r#for: "channel-category", "Category" }
+                    input {
+                        id: "channel-category",
+                        r#type: "text",
+                        list: "channel-categories",
+                        placeholder: "None",
+                        maxlength: "{harmony_core_types::MAX_CHANNEL_NAME_CHARS}",
+                        value: "{category}",
+                        oninput: move |e| category.set(e.value()),
+                    }
+                    datalist { id: "channel-categories",
+                        for name in categories {
+                            option { key: "{name}", value: "{name}" }
+                        }
+                    }
+                    div { class: "channel-edit-move",
+                        span { class: "settings-hint", "Position in its category" }
+                        button { class: "btn-ghost", onclick: move |_| move_up(true), "↑ Move up" }
+                        button { class: "btn-ghost", onclick: move |_| move_down(false), "↓ Move down" }
+                    }
+                } else {
+                    div { class: "settings-hint", "#general is always listed first. Any member can set its topic." }
+                }
+                if !error.read().is_empty() {
+                    div { class: "modal-error", "{error}" }
+                }
+                div { class: "modal-actions",
+                    button { class: "btn-ghost", onclick: close, "Cancel" }
+                    button { class: "btn-accent", onclick: save, "Save" }
                 }
             }
         }

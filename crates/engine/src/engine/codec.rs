@@ -432,6 +432,15 @@ mod payload_codec_tests {
             Content::Channel(ChannelChange::Delete {
                 target: ChannelId([6; 32]),
             }),
+            Content::Channel(ChannelChange::Topic {
+                target: ChannelId([6; 32]),
+                topic: "a topic".to_string(),
+            }),
+            Content::Channel(ChannelChange::Arrange {
+                target: ChannelId([6; 32]),
+                category: "Games".to_string(),
+                rank: -3,
+            }),
             Content::Edit {
                 target: target.clone(),
                 text: "fixed".to_string(),
@@ -475,9 +484,9 @@ mod payload_codec_tests {
             .iter()
             .map(|c| encode_content(c).expect("encode").0)
             .collect();
-        // The three channel changes share 7; 8 is reserved for `Admission`; pins
+        // The five channel changes share 7; 8 is reserved for `Admission`; pins
         // are 9 and votes 10.
-        assert_eq!(kinds, vec![0, 9, 10, 7, 7, 7, 1, 2, 3, 4, 5, 6]);
+        assert_eq!(kinds, vec![0, 9, 10, 7, 7, 7, 7, 7, 1, 2, 3, 4, 5, 6]);
     }
 
     /// A `Leave` has an EMPTY body; any trailing bytes make it non-canonical, so it
