@@ -232,9 +232,10 @@ channels are folded from logged `Content::Channel` ops (content kind 7), so crea
 renaming or deleting a channel is an ordinary post-sized op, not a commit. `#general`
 (`ChannelId::GENERAL`) always exists; any other channel's id is the id of the op that
 created it. Only a `Post` names a channel; edits, deletes and reactions follow their
-target, while custom emoji and the call stay space-wide. Only a channel's creator may
-rename or delete it until roles exist; the fold (`harmony_model::fold_channels`) applies
-the creator's newest rename and any delete regardless of arrival order. Typing beats
+target, while custom emoji and the call stay space-wide. Creating, renaming
+or deleting a channel needs the Manage channels permission, which every member's engine
+checks before the op is logged (see Roles below); the fold (`harmony_model::fold_channels`)
+applies the newest rename and any delete regardless of arrival order. Typing beats
 carry the channel, and the app keeps unread and mention watermarks per channel. The
 trade-off: every member of a space receives all its channels' traffic, which is fine at
 the group sizes MLS commits allow here (DEFERRED.md #108). Private channels (a separate

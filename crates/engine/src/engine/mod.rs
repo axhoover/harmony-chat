@@ -145,7 +145,9 @@ const RECENT_MESSAGE_MS: u64 = 5 * 60_000;
 /// 17 (invites v2, DEFERRED.md #117): 32-byte random `SpaceId`s (topic domain v3), the
 /// space context in MLS group-context extension 0xF0A1, and the `ADMISSION` content
 /// kind (8).
-pub const PROTOCOL_VERSION: u32 = 17;
+/// 18 (roles, DEFERRED.md #118): the role table in the space context's `roles` slot,
+/// permission checks on every logged op, and the `MODERATE` content kind (11).
+pub const PROTOCOL_VERSION: u32 = 18;
 
 /// Bounded trust on a peer's ADVERTISED protocol version (mirrors
 /// [`EPOCH_BEHIND_LOOKAHEAD`]). A beat's `protocol` is self-asserted by the (authenticated)

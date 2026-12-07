@@ -1073,9 +1073,7 @@ ephemeral skippable `KIND_TYPING` beat. See CLAUDE.md for the invariants. Limits
 
 116. **Channels are a first cut: no roles, no private channels, one call per space.** A space is
      one MLS group and its channels are `Content::Channel` ops (protocol v14). Not built yet:
-     - **Roles.** Only a channel's creator may rename or delete it; nobody can moderate a channel
-       or another member's posts. The plan is roles in an MLS group-context extension, so the
-       membership-gating ones are fixed per epoch (core-architecture.md §8).
+     - **Roles** are built (#118 below).
      - **Private channels.** Every member of a space receives every channel's traffic. A private
        channel would be a separate MLS group scoped to the space.
      - **Per-channel voice.** The call is space-wide (call lines show in `#general`); a voice
@@ -1093,8 +1091,7 @@ ephemeral skippable `KIND_TYPING` beat. See CLAUDE.md for the invariants. Limits
      context in the MLS group context (name, description, tags, invites, approvals, a `roles`
      slot), hybrid invite keys checked at admission, approval mode, and a preview card.
      Not built yet:
-     - **Roles.** Any member may create or revoke an invite, approve a join, or rename the
-       space; `authorize_context_change` is the hook the roles work fills in.
+     - **Roles** now gate the context (#118 below).
      - **Invite links shown again.** The seed is returned once when an invite is made and is
        not stored, so an invite cannot be copied again later (make another, revoke the old).
      - **Discover has one source.** The Discover dialog (`app/src/discover.rs`) lists spaces
@@ -1115,3 +1112,33 @@ ephemeral skippable `KIND_TYPING` beat. See CLAUDE.md for the invariants. Limits
      - **Context size.** At most 64 invites and 64 approvals; expired and used-up invites are
        pruned by the next edit. A big context grows every commit and Welcome.
 
+## Roles and permissions (see CLAUDE.md "Roles and permissions")
+
+118. **Roles are built; these parts are not.** A space has an owner, ranked roles with
+     permissions and colours, and an `everyone` set, all in the space context's `roles` slot;
+     every member's engine checks each context change and each logged op against it. Not built
+     or knowingly loose:
+     - **Kick and ban.** Bits are reserved (6 = kick). Removing a member is still only the
+       revoked / departing-leaf path; a ban also needs admission to refuse the account.
+     - **Manage emoji and share screen** bits are reserved (8, 15) but nothing checks them: only
+       an emoji's adder can remove it, and anyone in a call may share.
+     - **Join calls gates the logged `Call` op only.** The media plane does not check it, so a
+       modified client can still send audio to a call it could not announce.
+     - **An owner who leaves without transferring ownership** leaves the space with no owner:
+       roles below the top one keep working, but nobody can change the top role, `everyone`
+       above their own permissions, or appoint an owner. The app should force a transfer first.
+     - **Assignments of members who left stay in the table** (they are harmless and capped at
+       `MAX_ROLE_MEMBERS` = 256 accounts, 50 roles); nothing prunes them yet.
+     - **Three context changes any member may still make,** because the check has no clock and
+       cannot see the commit's proposals: raise ONE invite's `uses` by one per commit (what an
+       admission does), drop an approval, and drop an invite that has an expiry or is used up.
+       The worst case is wasting invite uses or making a joiner ask again.
+     - **No per-channel overrides.** Permissions are space-wide; private channels (#116) will
+       bring a per-channel audience.
+     - **The newcomer history bundle and device-link history are not re-checked** against the
+       roles of the epoch each op was sent in (that table is gone). They are only as trustworthy
+       as the member who supplied them, which is already the stated rule for bundles.
+     - **Role changes are commits,** so they share the one-commit-at-a-time gate (#5): two
+       managers editing at once means one edit is re-originated by the runner after the other.
+     - **No audit log** of who changed which role or removed which message (the `Moderate` op
+       names its author, but the app shows nothing).

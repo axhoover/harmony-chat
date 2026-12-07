@@ -319,7 +319,7 @@ that still binds new work:
 - **Every logged message rides `KIND_CHAT` as `WireMessage { time, lifetime_ms, content_kind,
   content_body }`, and the RECEIVER derives its id, author and space.** `content_kind` is from
   the append-only `codec::content_kinds` registry (`POST`=0 / `EDIT`=1 / `DELETE`=2 /
-  `REACTION`=3 / `EMOJI`=4 / `CALL`=5 / `LEAVE`=6 / `CHANNEL`=7 / `ADMISSION`=8; renumbered at protocol v12 when
+  `REACTION`=3 / `EMOJI`=4 / `CALL`=5 / `LEAVE`=6 / `CHANNEL`=7 / `ADMISSION`=8 / `MODERATE`=11 (9 and 10 are pins and votes); renumbered at protocol v12 when
   Text/File/Mention/Reply merged into ONE `Post { text, mentions, reply_to, attachments, channel }`);
   a new `Content` variant takes
   the next number and adds an arm to `encode_content` + `decode_content`, plus a row in
@@ -369,7 +369,7 @@ that still binds new work:
   not per message (accepted for ephemeral state; chat keeps MLS's). This is the one new
   cryptographic construction in the core plan: treat changes to it like the attestation protocol.
 - **Peers advertise a protocol VERSION and the UI warns on skew.**
-  `harmony_engine::PROTOCOL_VERSION: u32` (= 17) is this build's wire generation; **BUMP IT ON
+  `harmony_engine::PROTOCOL_VERSION: u32` (= 18) is this build's wire generation; **BUMP IT ON
   EVERY WIRE-FORMAT CHANGE** (a new envelope or signal kind, a new `content_kinds` entry, any change
   to an existing wire struct). It is advertised as `MemberState::protocol` on every member-state
   beat (never logged, never relay-observed). On receipt the engine
@@ -380,7 +380,7 @@ that still binds new work:
   stamps a new database with `SCHEMA_VERSION` in the `meta` table and refuses any other version,
   or an unversioned database that holds data, with `StoreError::SchemaMismatch`. There are NO
   migrations or backfills: **BUMP `SCHEMA_VERSION` on any change to a stored layout**, including
-  any change to `Message`/`Content` (stored as postcard). (= 7: 32-byte `SpaceId` keys,
+  any change to `Message`/`Content` (stored as postcard). (= 8: `Content::Moderate`; 7: 32-byte `SpaceId` keys,
   `Content::Admission`, the `JoinTicket` membership slot; 6: hybrid Ed25519 + ML-DSA-44 signature keys in stored state; 5: `Content::Leave` and the `MEMBERSHIP` table (see below); 4: B2's per-entry MLS state and `BLOB_REFS`; 3 added `Post.channel` and `Content::Channel`; 2 added the `Post` kind plus the index
   tables, `MESSAGE_IDS` (id → logical, so `get`/`remove` never scan), `TARGETS` (target → the edits,
   deletes and reactions that name it, `MessageLog::targeting`) and `BLOB_REFS` (blob hash → how many
@@ -416,6 +416,30 @@ that still binds new work:
   mode logs `Content::Admission(Request)` (folded by `harmony-model::fold_join_requests`) and a member
   approves with `ContextEdit::Approve`. The joiner keeps a durable `JoinTicket` (MembershipSlot 3).
   A link holder can fetch a `SpaceCard` preview with a proof over its own endpoint id.
+- **Roles and permissions live in the space context; the ENGINE gates every logged op (#118).**
+  The context's `roles` slot holds `[ROLES_VERSION=1] ‖ postcard(RoleTable)` (`core-types/src/roles.rs`,
+  PURE): one `owner` (every permission, rank 0), `roles` in RANK order (highest first), `everyone`
+  (what a member with no role may do), and per-account assignments. `Permissions` is a `u64` bit set
+  with APPEND-ONLY bits (never renumber; `ADMINISTRATOR` implies all). The founder's
+  `create_space` writes `RoleTable::founded_by(me)`; an EMPTY slot means "everyone may do
+  everything", and a slot this build cannot read is `RoleTable::sealed()` (nothing that needs a
+  permission is allowed). Change it ONLY with `ContextEdit::Roles(RolesEdit)` through
+  `edit_space_context`; every member's `authorize_context_change` re-derives what the COMMITTER
+  could do under the OLD table (`RoleTable::authorize_change`: Manage roles, only strictly BELOW
+  your own rank, never granting a permission you lack, role ids never reused, only the owner
+  transfers ownership) and also gates the rest of the context (Manage space for the name, Create
+  invites / Manage invites, Admit members for approvals). A logged op needs
+  `roles::permission_for(&Content)` (the ONE table: add a row with every new `Content` variant):
+  `send_op` refuses with `EngineError::NotPermitted`, a queued send is re-checked when it is
+  flushed, and the INBOUND path drops an op its author was not allowed to send (never stored, a
+  `Warning`). Because `max_past_epochs` is 0 a message decrypts only in the epoch it was sent in,
+  and the roles are part of that epoch's group context, so every member judges an op against the
+  SAME table: an op in the log WAS permitted, and `harmony-model` folds need no role knowledge.
+  NEVER derive authority from folded ops (a newcomer's history bundle carries no author
+  signatures); authority is the MLS group context only. A moderator removes someone else's message
+  with `Content::Moderate { target }` (kind `MODERATE`=11, needs Manage messages; erases like a
+  `Delete` and hides in either arrival order). The app's Roles dialog (`app/src/roles_ui.rs`)
+  only hides controls; it decides nothing.
 - **Offline invites: several contacts, durable joins, a Welcome mailbox (#8).** An invite link is
   `Invite { version, space, secret, name, contacts }`: our address plus up to 3 recently learned members
   (`RunnerHandle::invite_contacts`, `MAX_INVITE_CONTACTS`). Any member admits a joiner on its own, so
@@ -469,8 +493,8 @@ that still binds new work:
   channel (`Post.channel`, default GENERAL); edits, deletes and reactions follow their target,
   custom emoji and calls are space-wide (ONE call per space for now), and `TypingBeat.channel`
   names where someone types. The fold (`harmony_model::fold_channels`, kept incrementally as
-  `SpaceModel::channels`) collects creates FIRST, then honours a rename/delete ONLY from the
-  target's creator (until roles land); the newest rename by `OrderKey` wins, a delete is
+  `SpaceModel::channels`) collects creates FIRST, then honours every logged rename/delete (the ENGINE
+  already refused one from a member without Manage channels, see roles below); the newest rename by `OrderKey` wins, a delete is
   permanent, and either still applies when it arrives before its create. A post in a deleted or
   unknown channel is stored and replicated but never shown. Unread and mentions are PER CHANNEL
   (`unread_in_channel` / `mentions_in_channel`; the app keeps one `Settings.last_read` watermark
