@@ -1,4 +1,4 @@
-//! Reactions on posts, folded from a channel's ops.
+//! Reactions on posts, folded from a space's ops.
 //!
 //! A [`Content::Reaction`] says that its author (the reactor) added or removed one
 //! emoji on one post. Each `(post, emoji, reactor)` key has a single writer, the
@@ -27,7 +27,7 @@ pub struct ReactionGroup {
 /// entry; a group never has zero reactors.
 pub type Reactions = HashMap<MessageId, Vec<ReactionGroup>>;
 
-/// Fold `ops` (one channel's ops, in ANY order) into its [`Reactions`]. A reaction
+/// Fold `ops` (one space's ops, in ANY order) into its [`Reactions`]. A reaction
 /// on a missing or non-post target, or an invalid one (for example a custom emoji
 /// that fails validation), folds onto nothing.
 pub fn fold_reactions(ops: &[Message]) -> Reactions {

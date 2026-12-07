@@ -32,11 +32,11 @@ pub const MAX_MENTIONS: usize = 64;
 /// sequence such as a family with skin tones is about 40).
 pub const MAX_EMOJI_GLYPH_BYTES: usize = 64;
 
-/// Logged, replicated channel content (an "op"), before encryption.
+/// Logged, replicated space content (an "op"), before encryption.
 ///
 /// Every variant rides the same ordered, encrypted, store-and-forwarded rail and is
 /// authored by the MLS-authenticated sender. A person reads only [`Content::Post`]
-/// as a feed line; the others fold onto posts or onto channel state in
+/// as a feed line; the others fold onto posts or onto space state in
 /// `harmony-model` (edits, deletes, reactions, the custom-emoji set, call presence).
 ///
 /// The variant order is a STORAGE detail (the store logs `postcard(Message)` behind
@@ -63,7 +63,7 @@ pub enum Content {
     Delete { target: MessageId },
     /// A reaction to a post: see [`Reaction`].
     Reaction(Reaction),
-    /// A change to the channel's shared custom-emoji set (DEFERRED.md #90): see
+    /// A change to the space's shared custom-emoji set (DEFERRED.md #90): see
     /// [`EmojiChange`].
     Emoji(EmojiChange),
     /// A voice-call presence transition (the author joined or left the call).
@@ -329,7 +329,7 @@ pub fn validate_custom_emoji(name: &str, image: &crate::FileRef) -> Result<(), C
     Ok(())
 }
 
-/// Adds a custom emoji to, or removes it from, a channel's shared emoji set
+/// Adds a custom emoji to, or removes it from, a space's shared emoji set
 /// (DEFERRED.md #90), carried as a logged [`Content::Emoji`]. The set is FOLDED
 /// APP-SIDE from the ordered log, like reactions: an `Add` claims `name` for `image`
 /// if the name is free (the first claim in log order wins, so every peer converges);
@@ -340,7 +340,7 @@ pub struct EmojiChange {
     pub name: String,
     /// The image, by content hash (fetched on demand, never carried inline).
     pub image: crate::FileRef,
-    /// Add to or remove from the channel's set.
+    /// Add to or remove from the space's set.
     pub op: ReactionOp,
 }
 
@@ -374,9 +374,9 @@ pub struct Reaction {
 /// author is the [`Message`] author, so "X started a call" needs no extra field.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum CallEvent {
-    /// The author joined (or opened) the channel's call.
+    /// The author joined (or opened) the space's call.
     Join,
-    /// The author left the channel's call.
+    /// The author left the space's call.
     Leave,
 }
 
@@ -385,13 +385,13 @@ pub enum CallEvent {
 /// `lifetime_ms` is the author-chosen auto-deletion window (disappearing
 /// messages): `None` means keep forever, `Some(ms)` means every peer deletes this
 /// message once `ms` have elapsed since [`SendTime::wall_clock_ms`]. It is NOT part
-/// of the content-addressed [`MessageId`] (which hashes only author/channel/logical
+/// of the content-addressed [`MessageId`] (which hashes only author/space/logical
 /// /content), so a message's identity does not depend on its lifetime; only its
 /// author can send it (author == MLS sender), so no one else can re-stamp it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Message {
     pub id: MessageId,
-    pub channel: crate::ChannelId,
+    pub space: crate::SpaceId,
     pub author: crate::IdentityId,
     pub time: SendTime,
     pub content: Content,
@@ -428,7 +428,7 @@ impl core::fmt::Debug for MessageId {
 }
 
 /// What an MLS *application* frame carries, once decrypted: the LOGGED and
-/// RECORD traffic of a channel. The encrypted-and-framed wire form is owned by
+/// RECORD traffic of a space. The encrypted-and-framed wire form is owned by
 /// `harmony-engine`; this is just the in-memory shape. Ephemeral member state rides
 /// the separate signal lane instead (see [`Signal`]).
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -439,7 +439,7 @@ pub enum AppPayload {
     /// announcing identity). Updates the profile cache; never logged as chat.
     Profile(ProfileRecord),
     /// A member's ACCOUNT RECORD (identity v2: account log, device certificates and
-    /// revocations), so the channel learns that member's rotations and revoked
+    /// revocations), so the space learns that member's rotations and revoked
     /// devices. Self-authenticating (every statement in it is signed by an account
     /// root), so it is safe to relay; like [`Self::Profile`] it is broadcast live and
     /// buffered for catch-up, and the receiver persists the merged result.
@@ -447,7 +447,7 @@ pub enum AppPayload {
 }
 
 /// Ephemeral member state, carried on the per-epoch SIGNAL LANE rather than the
-/// MLS application ratchet: confidential to the channel, signed by the sending
+/// MLS application ratchet: confidential to the space, signed by the sending
 /// device, NEVER logged and NEVER buffered for store-and-forward (meaningless once
 /// stale). Sending one costs no ratchet step and no group-state write.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -458,7 +458,7 @@ pub enum Signal {
     Typing(TypingBeat),
 }
 
-/// One member's whole ephemeral state on a channel, in ONE beat: whether it is
+/// One member's whole ephemeral state on a space, in ONE beat: whether it is
 /// online, its manual availability and custom message, whether it is sharing its
 /// screen there, and the wire-protocol generation it speaks. It replaces the four
 /// separate presence, version, status and screen-share beats.
@@ -486,7 +486,7 @@ pub struct MemberState {
     pub availability: PresenceState,
     /// An optional free-text status message (empty = none). Capped/validated.
     pub custom: String,
-    /// Whether the sender is sharing its screen on this channel. The video itself
+    /// Whether the sender is sharing its screen on this space. The video itself
     /// rides the media plane; this lets a viewer clear the tile the moment the
     /// sharer stops instead of waiting for the idle timeout.
     pub sharing_screen: bool,
@@ -498,7 +498,7 @@ pub struct MemberState {
     pub sent_ms: u64,
 }
 
-/// An ephemeral "I am typing in this channel" beat. The sender repeats it at most
+/// An ephemeral "I am typing in this space" beat. The sender repeats it at most
 /// every few seconds while its composer holds a draft; a receiver shows the sender
 /// as typing for a short window after the newest beat, and stops as soon as a
 /// message from them arrives. A [`Signal`]: authenticated to its sender, NEVER logged

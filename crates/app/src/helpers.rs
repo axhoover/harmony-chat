@@ -1,4 +1,4 @@
-//! Pure-ish view helpers the components call: channel-list bookkeeping, the
+//! Pure-ish view helpers the components call: space-list bookkeeping, the
 //! display fold, notices, and the small `Ui`-mutating actions. No `rsx!` here —
 //! these are functions over the shared state in `crate::state`.
 
@@ -9,7 +9,7 @@ use std::sync::Mutex;
 use dioxus::prelude::*;
 
 use harmony_core_types::{
-    CallEvent, ChannelId, Content, IdentityId, Message, MessageId, PresenceState,
+    CallEvent, Content, IdentityId, Message, MessageId, PresenceState, SpaceId,
 };
 use harmony_media_cpal::DeviceSelection;
 use harmony_runner::RunnerHandle;
@@ -17,80 +17,80 @@ use harmony_runner::RunnerHandle;
 use crate::state::*;
 use crate::{paths, profile, settings};
 
-/// Add `channel` to the rail if it is not already there.
-pub(crate) fn ensure_channel_listed(mut ui: Ui, channel: &ChannelId) {
-    if !ui.channels.peek().contains(channel) {
-        ui.channels.write().push(channel.clone());
+/// Add `space` to the rail if it is not already there.
+pub(crate) fn ensure_space_listed(mut ui: Ui, space: &SpaceId) {
+    if !ui.spaces.peek().contains(space) {
+        ui.spaces.write().push(space.clone());
     }
 }
 
-/// Select `channel` for viewing: switch to it, clear its unread count, advance the
-/// durable last-read watermark, and leave Settings. The single place a channel becomes
-/// the active view, so opening a channel always marks it read — both in-session (the
+/// Select `space` for viewing: switch to it, clear its unread count, advance the
+/// durable last-read watermark, and leave Settings. The single place a space becomes
+/// the active view, so opening a space always marks it read — both in-session (the
 /// `ui.unread` badge) and durably (`Settings.last_read`, so it stays read across a
 /// restart).
-pub(crate) fn select_channel(mut ui: Ui, channel: ChannelId) {
-    ui.unread.write().remove(&channel);
+pub(crate) fn select_space(mut ui: Ui, space: SpaceId) {
+    ui.unread.write().remove(&space);
     // The mention badge clears on view too (it is recomputed from the same watermark,
     // which `mark_read` below advances).
-    ui.mentions.write().remove(&channel);
+    ui.mentions.write().remove(&space);
     // Advance the persisted watermark to the highest logical clock we have loaded for
-    // this channel (0 if empty). Opening a channel IS the mark-as-read event, so unread
+    // this space (0 if empty). Opening a space IS the mark-as-read event, so unread
     // is recomputed from here — at 0 — after a restart.
     let high = ui
         .messages
         .peek()
-        .get(&channel)
+        .get(&space)
         .map(|msgs| msgs.iter().map(|m| m.time.logical).max().unwrap_or(0))
         .unwrap_or(0);
-    mark_read(ui, &channel, high);
-    // A freshly opened channel renders only its newest page again.
+    mark_read(ui, &space, high);
+    // A freshly opened space renders only its newest page again.
     ui.feed_window.set(crate::FEED_WINDOW_MESSAGES);
-    ui.selected.set(Some(channel));
+    ui.selected.set(Some(space));
     ui.show_settings.set(false);
 }
 
 /// One row in the aggregated mentions inbox: a single @-mention-of-me, with enough to
-/// render the row and to JUMP to it (select the channel + scroll to `#msg-<hex>`).
+/// render the row and to JUMP to it (select the space + scroll to `#msg-<hex>`).
 #[derive(Clone, PartialEq)]
 pub(crate) struct MentionEntry {
-    pub(crate) channel: ChannelId,
+    pub(crate) space: SpaceId,
     pub(crate) message_id: MessageId,
     pub(crate) author: IdentityId,
     /// A one-line preview of the message (built by the caller's `snippet_of`).
     pub(crate) snippet: String,
     /// The message's Lamport logical clock (the newest-first sort key).
     pub(crate) logical: u64,
-    /// True while the mention is UNREAD — its logical clock is above its channel's
-    /// last-read watermark (so viewing the channel clears the highlight, like the badge).
+    /// True while the mention is UNREAD — its logical clock is above its space's
+    /// last-read watermark (so viewing the space clears the highlight, like the badge).
     pub(crate) unread: bool,
 }
 
 /// Max rows the mentions inbox holds (bounded so a long history never blows it up).
 pub(crate) const MENTION_INBOX_CAP: usize = 50;
 
-/// Collect recent @-mentions-of-`me` across ALL channels into one flat, newest-first
+/// Collect recent @-mentions-of-`me` across ALL spaces into one flat, newest-first
 /// list for the mentions inbox. A message qualifies when it mentions `me`
 /// ([`harmony_model::mentions`])
 /// and is NOT authored by `me`. Each row's `unread` flag is true when its logical clock
-/// is ABOVE that channel's last-read watermark in `last_read` (the #74 marker), so
-/// viewing a channel clears its inbox highlights too. Sorted newest-first by
+/// is ABOVE that space's last-read watermark in `last_read` (the #74 marker), so
+/// viewing a space clears its inbox highlights too. Sorted newest-first by
 /// `(logical, MessageId)` — a deterministic tie-break so the order is stable — and
 /// capped at `cap`. PURE; `snippet_of` renders a one-line content preview.
 pub(crate) fn collect_mentions(
-    messages: &HashMap<ChannelId, Vec<Message>>,
+    messages: &HashMap<SpaceId, Vec<Message>>,
     last_read: &BTreeMap<String, u64>,
     me: &IdentityId,
     cap: usize,
     snippet_of: impl Fn(&Content) -> String,
 ) -> Vec<MentionEntry> {
     let mut out: Vec<MentionEntry> = Vec::new();
-    for (channel, list) in messages {
-        let marker = last_read.get(&channel.0).copied().unwrap_or(0);
+    for (space, list) in messages {
+        let marker = last_read.get(&space.0).copied().unwrap_or(0);
         for m in list {
             if &m.author != me && harmony_model::mentions(m, me) {
                 out.push(MentionEntry {
-                    channel: channel.clone(),
+                    space: space.clone(),
                     message_id: m.id.clone(),
                     author: m.author.clone(),
                     snippet: snippet_of(&m.content),
@@ -135,15 +135,15 @@ pub(crate) fn member_dot(
     }
 }
 
-/// Advance the durable last-read watermark for `channel` to `logical` (FORWARD-only)
-/// and persist Settings. The mark-as-read primitive shared by [`select_channel`] and
-/// the "message arrived in the channel I am viewing" path. A no-op (no write) when the
-/// watermark would not move, so re-opening a channel with no new messages does not
+/// Advance the durable last-read watermark for `space` to `logical` (FORWARD-only)
+/// and persist Settings. The mark-as-read primitive shared by [`select_space`] and
+/// the "message arrived in the space I am viewing" path. A no-op (no write) when the
+/// watermark would not move, so re-opening a space with no new messages does not
 /// churn the file. Persisting on each advance is fine at chat scale; a save error is
 /// logged by [`persist_settings`], never fatal.
-pub(crate) fn mark_read(mut ui: Ui, channel: &ChannelId, logical: u64) {
+pub(crate) fn mark_read(mut ui: Ui, space: &SpaceId, logical: u64) {
     let mut next = ui.settings.peek().clone();
-    let entry = next.last_read.entry(channel.0.clone()).or_insert(0);
+    let entry = next.last_read.entry(space.0.clone()).or_insert(0);
     if logical <= *entry {
         return;
     }
@@ -152,112 +152,105 @@ pub(crate) fn mark_read(mut ui: Ui, channel: &ChannelId, logical: u64) {
     persist_settings(ui);
 }
 
-/// Seed the rail unread badge for `channel` from a freshly-loaded `history` and the
-/// persisted last-read marker. The BACKFILL path (startup repopulation + `ChannelJoined`):
+/// Seed the rail unread badge for `space` from a freshly-loaded `history` and the
+/// persisted last-read marker. The BACKFILL path (startup repopulation + `SpaceJoined`):
 /// unlike a live frame it does NOT increment — it recomputes the count from the durable
 /// watermark via [`harmony_model::unread_after`]. Writes the count when non-zero, else clears any stale
-/// entry (e.g. a re-join after the channel was read elsewhere).
-pub(crate) fn seed_unread(mut ui: Ui, channel: &ChannelId, history: &[Message], me: &IdentityId) {
+/// entry (e.g. a re-join after the space was read elsewhere).
+pub(crate) fn seed_unread(mut ui: Ui, space: &SpaceId, history: &[Message], me: &IdentityId) {
     let marker = ui
         .settings
         .peek()
         .last_read
-        .get(&channel.0)
+        .get(&space.0)
         .copied()
         .unwrap_or(0);
     let count = harmony_model::unread_after(history, marker, me);
     let mut map = ui.unread.write();
     if count > 0 {
-        map.insert(channel.clone(), count);
+        map.insert(space.clone(), count);
     } else {
-        map.remove(channel);
+        map.remove(space);
     }
 }
 
-/// Seed the rail MENTION badge for `channel` from a freshly-loaded `history` and the
+/// Seed the rail MENTION badge for `space` from a freshly-loaded `history` and the
 /// persisted last-read marker — the mention analogue of [`seed_unread`] (the BACKFILL
-/// path: startup repopulation + `ChannelJoined`). Recomputes the count from the durable
+/// path: startup repopulation + `SpaceJoined`). Recomputes the count from the durable
 /// watermark via [`harmony_model::mentions_after`] (never increments), so a mention badge survives a
 /// restart. Writes when non-zero, else clears any stale entry.
-pub(crate) fn seed_mentions(mut ui: Ui, channel: &ChannelId, history: &[Message], me: &IdentityId) {
+pub(crate) fn seed_mentions(mut ui: Ui, space: &SpaceId, history: &[Message], me: &IdentityId) {
     let marker = ui
         .settings
         .peek()
         .last_read
-        .get(&channel.0)
+        .get(&space.0)
         .copied()
         .unwrap_or(0);
     let count = harmony_model::mentions_after(history, marker, me);
     let mut map = ui.mentions.write();
     if count > 0 {
-        map.insert(channel.clone(), count);
+        map.insert(space.clone(), count);
     } else {
-        map.remove(channel);
+        map.remove(space);
     }
 }
 
-// === A channel's message list and its folded model change together ===
+// === A space's message list and its folded model change together ===
 
-/// Replace `channel`'s loaded history (already in display order) and rebuild its
+/// Replace `space`'s loaded history (already in display order) and rebuild its
 /// model from it once.
-pub(crate) fn set_channel_history(mut ui: Ui, channel: &ChannelId, history: Vec<Message>) {
-    let model = harmony_model::ChannelModel::build(&history);
-    ui.models.write().insert(channel.clone(), model);
-    ui.messages.write().insert(channel.clone(), history);
+pub(crate) fn set_space_history(mut ui: Ui, space: &SpaceId, history: Vec<Message>) {
+    let model = harmony_model::SpaceModel::build(&history);
+    ui.models.write().insert(space.clone(), model);
+    ui.messages.write().insert(space.clone(), history);
 }
 
-/// Add one message to `channel` (a duplicate id is ignored) and fold it into the
-/// channel's model, touching only what it changes.
-pub(crate) fn add_channel_message(mut ui: Ui, channel: &ChannelId, message: Message) {
+/// Add one message to `space` (a duplicate id is ignored) and fold it into the
+/// space's model, touching only what it changes.
+pub(crate) fn add_space_message(mut ui: Ui, space: &SpaceId, message: Message) {
     ui.models
         .write()
-        .entry(channel.clone())
+        .entry(space.clone())
         .or_default()
         .apply(&message);
     insert_message(
-        ui.messages.write().entry(channel.clone()).or_default(),
+        ui.messages.write().entry(space.clone()).or_default(),
         message,
     );
 }
 
-/// Remove one message from `channel` (expired, discarded, or erased after a
-/// delete) and take it back out of the channel's model.
-pub(crate) fn remove_channel_message(mut ui: Ui, channel: &ChannelId, message: &MessageId) {
-    if let Some(model) = ui.models.write().get_mut(channel) {
+/// Remove one message from `space` (expired, discarded, or erased after a
+/// delete) and take it back out of the space's model.
+pub(crate) fn remove_space_message(mut ui: Ui, space: &SpaceId, message: &MessageId) {
+    if let Some(model) = ui.models.write().get_mut(space) {
         model.erase(message);
     }
-    if let Some(list) = ui.messages.write().get_mut(channel) {
+    if let Some(list) = ui.messages.write().get_mut(space) {
         list.retain(|m| &m.id != message);
     }
 }
 
-/// Forget `channel`'s messages and model (we left it).
-pub(crate) fn drop_channel_messages(mut ui: Ui, channel: &ChannelId) {
-    ui.models.write().remove(channel);
-    ui.messages.write().remove(channel);
+/// Forget `space`'s messages and model (we left it).
+pub(crate) fn drop_space_messages(mut ui: Ui, space: &SpaceId) {
+    ui.models.write().remove(space);
+    ui.messages.write().remove(space);
 }
 
-/// Fold a propagated [`CallEvent`] into the per-channel call-participant set: `Join`
+/// Fold a propagated [`CallEvent`] into the per-space call-participant set: `Join`
 /// adds the author, `Leave` removes them; an empty set drops the key (no active call).
-/// This is how every peer learns who is in a channel's call from the message rail.
-pub(crate) fn fold_call_event(
-    mut ui: Ui,
-    channel: &ChannelId,
-    author: &IdentityId,
-    kind: CallEvent,
-) {
+/// This is how every peer learns who is in a space's call from the message rail.
+pub(crate) fn fold_call_event(mut ui: Ui, space: &SpaceId, author: &IdentityId, kind: CallEvent) {
     let mut map = ui.call_participants.write();
     match kind {
         CallEvent::Join => {
-            map.entry(channel.clone())
-                .or_default()
-                .insert(author.clone());
+            map.entry(space.clone()).or_default().insert(author.clone());
         }
         CallEvent::Leave => {
-            if let Some(set) = map.get_mut(channel) {
+            if let Some(set) = map.get_mut(space) {
                 set.remove(author);
                 if set.is_empty() {
-                    map.remove(channel);
+                    map.remove(space);
                 }
             }
         }
@@ -266,11 +259,11 @@ pub(crate) fn fold_call_event(
 
 /// Reorder the rail by moving `src` to `target`'s position, then persist the new
 /// order. A no-op if `src == target` or `src` is not in the rail.
-pub(crate) fn reorder_channels(mut ui: Ui, src: &ChannelId, target: &ChannelId) {
+pub(crate) fn reorder_spaces(mut ui: Ui, src: &SpaceId, target: &SpaceId) {
     if src == target {
         return;
     }
-    let mut list = ui.channels.peek().clone();
+    let mut list = ui.spaces.peek().clone();
     let Some(from) = list.iter().position(|c| c == src) else {
         return;
     };
@@ -278,19 +271,19 @@ pub(crate) fn reorder_channels(mut ui: Ui, src: &ChannelId, target: &ChannelId) 
     // Drop `src` just before `target` (or at the end if `target` vanished).
     let at = list.iter().position(|c| c == target).unwrap_or(list.len());
     list.insert(at, src.clone());
-    ui.channels.set(list);
-    persist_channel_order(ui);
+    ui.spaces.set(list);
+    persist_space_order(ui);
 }
 
-/// Persist the current rail order (channel names, in order) to settings.json so it
+/// Persist the current rail order (space names, in order) to settings.json so it
 /// is restored on the next launch. A no-op if the order is unchanged.
-pub(crate) fn persist_channel_order(mut ui: Ui) {
-    let order: Vec<String> = ui.channels.peek().iter().map(|c| c.0.clone()).collect();
+pub(crate) fn persist_space_order(mut ui: Ui) {
+    let order: Vec<String> = ui.spaces.peek().iter().map(|c| c.0.clone()).collect();
     let mut next = ui.settings.peek().clone();
-    if next.channel_order == order {
+    if next.space_order == order {
         return;
     }
-    next.channel_order = order;
+    next.space_order = order;
     ui.settings.set(next.clone());
     if let Some(path) = paths::settings_path() {
         if let Err(e) = settings::save(&path, &next) {
@@ -299,34 +292,31 @@ pub(crate) fn persist_channel_order(mut ui: Ui) {
     }
 }
 
-/// Apply the saved channel order to a freshly-loaded channel list. Stable: channels
+/// Apply the saved space order to a freshly-loaded space list. Stable: spaces
 /// named in `order` come first (in that order); any others keep their original
 /// (discovery) order, after the listed ones.
-pub(crate) fn apply_channel_order(
-    mut channels: Vec<ChannelId>,
-    order: &[String],
-) -> Vec<ChannelId> {
-    channels.sort_by_key(|c| {
+pub(crate) fn apply_space_order(mut spaces: Vec<SpaceId>, order: &[String]) -> Vec<SpaceId> {
+    spaces.sort_by_key(|c| {
         order
             .iter()
             .position(|name| name == &c.0)
             .unwrap_or(usize::MAX)
     });
-    channels
+    spaces
 }
 
-/// Pull the current epoch for `channel` and store it (best effort).
-pub(crate) async fn refresh_epoch(mut ui: Ui, handle: &RunnerHandle, channel: &ChannelId) {
-    if let Ok(Some(epoch)) = handle.epoch(channel.clone()).await {
-        ui.epochs.write().insert(channel.clone(), epoch);
+/// Pull the current epoch for `space` and store it (best effort).
+pub(crate) async fn refresh_epoch(mut ui: Ui, handle: &RunnerHandle, space: &SpaceId) {
+    if let Ok(Some(epoch)) = handle.epoch(space.clone()).await {
+        ui.epochs.write().insert(space.clone(), epoch);
     }
 }
 
-/// Refresh the cached roster for `channel` from the runner (best effort). Drives
-/// the members sidebar; called on channel select and on any membership change.
-pub(crate) async fn refresh_members(mut ui: Ui, handle: &RunnerHandle, channel: &ChannelId) {
-    if let Ok(roster) = handle.members(channel.clone()).await {
-        ui.members.write().insert(channel.clone(), roster);
+/// Refresh the cached roster for `space` from the runner (best effort). Drives
+/// the members sidebar; called on space select and on any membership change.
+pub(crate) async fn refresh_members(mut ui: Ui, handle: &RunnerHandle, space: &SpaceId) {
+    if let Ok(roster) = handle.members(space.clone()).await {
+        ui.members.write().insert(space.clone(), roster);
     }
 }
 
@@ -354,7 +344,7 @@ pub(crate) async fn refresh_file_held(mut ui: Ui, handle: &RunnerHandle, hash: [
 }
 
 /// The file hashes a message makes us want locally: a post's attachments, the image
-/// of a custom emoji added to the channel's set, or the image of a custom-emoji
+/// of a custom emoji added to the space's set, or the image of a custom-emoji
 /// reaction (#90). Pure.
 pub(crate) fn wanted_file_hashes(message: &Message) -> Vec<[u8; 32]> {
     message
@@ -387,12 +377,12 @@ pub(crate) fn progress_percent(received: u64, total: u64) -> u8 {
     u8::try_from(pct).unwrap_or(100)
 }
 
-/// Seed the per-member presence snapshot for `channel` from the runner (best
+/// Seed the per-member presence snapshot for `space` from the runner (best
 /// effort). Live changes thereafter arrive via `EngineEvent::PresenceChanged`.
-pub(crate) async fn refresh_presence(mut ui: Ui, handle: &RunnerHandle, channel: &ChannelId) {
-    if let Ok(snapshot) = handle.presence(channel.clone()).await {
+pub(crate) async fn refresh_presence(mut ui: Ui, handle: &RunnerHandle, space: &SpaceId) {
+    if let Ok(snapshot) = handle.presence(space.clone()).await {
         let map = snapshot.into_iter().collect();
-        ui.presence.write().insert(channel.clone(), map);
+        ui.presence.write().insert(space.clone(), map);
     }
 }
 
@@ -419,10 +409,10 @@ pub(crate) fn clear_card_fetching(mut ui: Ui, identity: &IdentityId) {
 // Voice call controls — the GUI only drives the handle.
 // ============================================================================
 
-/// Start a voice call on `channel`: ask the runner to start it (dial + attest the
+/// Start a voice call on `space`: ask the runner to start it (dial + attest the
 /// other members), then mark it in-call locally and ensure we begin unmuted. A
 /// failure surfaces as a toast; no protocol logic lives here.
-pub(crate) async fn start_call(mut ui: Ui, channel: &ChannelId) {
+pub(crate) async fn start_call(mut ui: Ui, space: &SpaceId) {
     let Some(session) = ui.session.peek().clone() else {
         return;
     };
@@ -433,9 +423,9 @@ pub(crate) async fn start_call(mut ui: Ui, channel: &ChannelId) {
         ui.self_test.set(false);
         let _ = session.handle.stop_self_test().await;
     }
-    match session.handle.start_call(channel.clone()).await {
+    match session.handle.start_call(space.clone()).await {
         Ok(()) => {
-            ui.calls.write().insert(channel.clone());
+            ui.calls.write().insert(space.clone());
             // A fresh call begins unmuted (keep the flag and the UI mirror in step).
             session.muted.store(false, Ordering::Relaxed);
             ui.muted.set(false);
@@ -454,33 +444,33 @@ pub(crate) async fn start_call(mut ui: Ui, channel: &ChannelId) {
     }
 }
 
-/// End the voice call on `channel`: tear it down in the runner and clear the local
+/// End the voice call on `space`: tear it down in the runner and clear the local
 /// in-call + speaking + screen-share markers. Idempotent.
-pub(crate) async fn end_call(mut ui: Ui, channel: &ChannelId) {
+pub(crate) async fn end_call(mut ui: Ui, space: &SpaceId) {
     if let Some(session) = ui.session.peek().clone() {
-        let _ = session.handle.end_call(channel.clone()).await;
+        let _ = session.handle.end_call(space.clone()).await;
     }
-    ui.calls.write().remove(channel);
-    ui.speaking.write().remove(channel);
+    ui.calls.write().remove(space);
+    ui.speaking.write().remove(space);
     // Per-participant pings are call-scoped; drop them so no stale ping lingers. Keyed
     // by identity, so clear the whole map (a call is single-instance in practice).
     ui.rtt.write().clear();
     // The runner stops any screen share on end_call; clear the local markers too.
-    ui.sharing.write().remove(channel);
-    ui.screen_sharers.write().remove(channel);
-    ui.screen_last_seen.write().remove(channel);
-    if ui.focused_share.peek().as_ref().map(|(c, _)| c) == Some(channel) {
+    ui.sharing.write().remove(space);
+    ui.screen_sharers.write().remove(space);
+    ui.screen_last_seen.write().remove(space);
+    if ui.focused_share.peek().as_ref().map(|(c, _)| c) == Some(space) {
         ui.focused_share.set(None);
     }
 }
 
-/// Start sharing `source` (a screen or one window, chosen in the share picker) on `channel`:
+/// Start sharing `source` (a screen or one window, chosen in the share picker) on `space`:
 /// ask the runner to begin (capture → H.264 → fMP4 on [`harmony_runner::CALL_SCREEN_TRACK`]).
 /// The first capture triggers the macOS screen-recording permission prompt. Mirrors
 /// `ui.sharing`.
 pub(crate) async fn start_screen_share(
     mut ui: Ui,
-    channel: &ChannelId,
+    space: &SpaceId,
     source: harmony_runner::ShareSourceId,
 ) {
     let Some(session) = ui.session.peek().clone() else {
@@ -488,11 +478,11 @@ pub(crate) async fn start_screen_share(
     };
     match session
         .handle
-        .start_screen_share(channel.clone(), source)
+        .start_screen_share(space.clone(), source)
         .await
     {
         Ok(()) => {
-            ui.sharing.write().insert(channel.clone());
+            ui.sharing.write().insert(space.clone());
         }
         Err(e) => show_notice(ui, format!("Couldn't share screen: {e}")),
     }
@@ -520,13 +510,13 @@ pub(crate) fn exit_fullscreen(mut ui: Ui) {
     }
 }
 
-/// Stop sharing our screen on `channel`. Idempotent; clears the local marker + any expand.
-pub(crate) async fn stop_screen_share(mut ui: Ui, channel: &ChannelId) {
+/// Stop sharing our screen on `space`. Idempotent; clears the local marker + any expand.
+pub(crate) async fn stop_screen_share(mut ui: Ui, space: &SpaceId) {
     if let Some(session) = ui.session.peek().clone() {
-        let _ = session.handle.stop_screen_share(channel.clone()).await;
+        let _ = session.handle.stop_screen_share(space.clone()).await;
     }
-    ui.sharing.write().remove(channel);
-    if ui.focused_share.peek().as_ref().map(|(c, _)| c) == Some(channel) {
+    ui.sharing.write().remove(space);
+    if ui.focused_share.peek().as_ref().map(|(c, _)| c) == Some(space) {
         ui.focused_share.set(None);
     }
 }
@@ -828,7 +818,7 @@ mod tests {
     fn message(logical: u64, id: u8, author: [u8; 32], content: Content) -> Message {
         Message {
             id: MessageId([id; 32]),
-            channel: ChannelId("general".to_string()),
+            space: SpaceId("general".to_string()),
             author: IdentityId(author),
             time: SendTime {
                 logical,
@@ -899,11 +889,11 @@ mod tests {
     }
 
     #[test]
-    fn collect_mentions_cross_channel_newest_first_capped_unread() {
+    fn collect_mentions_cross_space_newest_first_capped_unread() {
         let me = IdentityId(ME);
-        let mut messages: HashMap<ChannelId, Vec<Message>> = HashMap::new();
+        let mut messages: HashMap<SpaceId, Vec<Message>> = HashMap::new();
         messages.insert(
-            ChannelId("general".to_string()),
+            SpaceId("general".to_string()),
             vec![
                 mention_of(1, 1, OTHER, &[ME]), // read (marker 2)
                 mention_of(5, 2, OTHER, &[ME]), // unread (5 > 2)
@@ -912,7 +902,7 @@ mod tests {
             ],
         );
         messages.insert(
-            ChannelId("random".to_string()),
+            SpaceId("random".to_string()),
             vec![mention_of(9, 5, OTHER, &[ME])], // unread (no marker -> 0)
         );
         let mut last_read: BTreeMap<String, u64> = BTreeMap::new();
@@ -924,10 +914,10 @@ mod tests {
         // Three mentions of me, sorted newest-first by logical clock (9, 5, 1).
         let ids: Vec<u8> = got.iter().map(|e| e.message_id.0[0]).collect();
         assert_eq!(ids, vec![5, 2, 1]);
-        // Channel comes from the map key, the snippet from the closure.
-        assert_eq!(got[0].channel.0, "random");
+        // Space comes from the map key, the snippet from the closure.
+        assert_eq!(got[0].space.0, "random");
         assert_eq!(got[0].snippet, "snip");
-        // Unread flags vs each channel's marker.
+        // Unread flags vs each space's marker.
         assert!(got[0].unread); // random logical 9 > 0
         assert!(got[1].unread); // general logical 5 > 2
         assert!(!got[2].unread); // general logical 1 <= 2 (already read)
@@ -941,9 +931,9 @@ mod tests {
         );
 
         // No mentions of me anywhere -> empty.
-        let mut others: HashMap<ChannelId, Vec<Message>> = HashMap::new();
+        let mut others: HashMap<SpaceId, Vec<Message>> = HashMap::new();
         others.insert(
-            ChannelId("x".to_string()),
+            SpaceId("x".to_string()),
             vec![text(1, 1, OTHER), mention_of(2, 2, OTHER, &[OTHER])],
         );
         assert!(collect_mentions(&others, &last_read, &me, 50, |_| "_".to_string()).is_empty());

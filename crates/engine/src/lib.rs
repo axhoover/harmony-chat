@@ -8,7 +8,7 @@
 //! - [`EngineStep::effects`] — side effects in the order they were produced, each
 //!   naming its carrier ([`Effect`]): a relay-framed [`Outbound`] broadcast, an
 //!   addressed [`KeyExchange`] artifact (KeyPackages and Welcomes do NOT ride a
-//!   channel broadcast), a profile or file blob operation, or a media datagram.
+//!   space broadcast), a profile or file blob operation, or a media datagram.
 //!
 //! The async driver (`harmony-runner`) carries out each effect via
 //! `harmony-transport` and hands `events` to the UI. Because the core is

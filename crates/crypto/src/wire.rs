@@ -29,7 +29,7 @@ pub fn signer_from_device(seed: &[u8; 32], device_key: &[u8; 32]) -> SignatureKe
 /// NOT the KeyPackage signature.
 ///
 /// Used only for routing/membership decisions (is this device already in the
-/// group?). `ChannelGroup::add_member` re-deserializes and VALIDATES the key
+/// group?). `SpaceGroup::add_member` re-deserializes and VALIDATES the key
 /// package before touching any group state, so a forged package here can at
 /// worst make us SKIP an add, never admit an unverified member.
 pub fn device_in_key_package(key_package_bytes: &[u8]) -> Result<VerifiedDevice, CryptoError> {
@@ -99,7 +99,7 @@ pub(crate) fn credential_with_key(
 //
 // The pinned `openmls_rust_crypto` provider keeps all MLS state in an in-memory
 // `MemoryStorage` whose backing `values: RwLock<HashMap<Vec<u8>, Vec<u8>>>` map is
-// public. `ChannelGroup::save_state`/`load_state` snapshot that map verbatim;
+// public. `SpaceGroup::save_state`/`load_state` snapshot that map verbatim;
 // `harmony-store` stores the bytes durably and NEVER inspects them, so the
 // (de)serialization lives here. Encoding: `count:u64` then `count` records of
 // `klen:u64 ‖ key ‖ vlen:u64 ‖ value`, all little-endian.

@@ -100,7 +100,7 @@ impl<P: FrameProtector> MediaEngine<P> {
     }
 
     /// Mutable access to the injected protector, so a host that OWNS the protector
-    /// (e.g. the message-plane engine's per-channel call-key state) can push
+    /// (e.g. the message-plane engine's per-space call-key state) can push
     /// new-epoch base keys into its provider as the MLS epoch advances — e.g.
     /// `media.protector_mut().provider_mut().insert_epoch(epoch, base_key)`.
     ///

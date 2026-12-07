@@ -12,9 +12,9 @@
 //!   in-memory convergence: a coordinator-free BLAKE3 tie-break over commit wire
 //!   bytes that every peer computes identically. This is implemented.
 //! - **Two — store-and-forward ([`store_forward`], [`wire`]).** Every online peer
-//!   BUFFERS a channel's ordered encrypted + handshake stream so an offline peer
+//!   BUFFERS a space's ordered encrypted + handshake stream so an offline peer
 //!   can PULL "everything I have not applied" on return and replay it in the
-//!   one order that decrypts. Implemented: the [`Relay`] buffer, per-(channel,
+//!   one order that decrypts. Implemented: the [`Relay`] buffer, per-(space,
 //!   responder instance) catch-up cursors (persisted via `harmony-store`),
 //!   byte-bounded windowed batches, the [`RelayMsg`] wire
 //!   vocabulary + framing, and explicit (timer-free) GC. The iroh wiring and the
@@ -25,7 +25,7 @@
 //! drives `harmony-crypto`'s opaque-bytes primitives, `harmony-core-types`, and
 //! `harmony-store`'s offline persistence only; commits and buffered frames cross
 //! the boundary as opaque `Vec<u8>`. The [`wire`] framing defines how a relay
-//! control message rides the SAME opaque transport as a live channel frame, but
+//! control message rides the SAME opaque transport as a live space frame, but
 //! references no iroh type — the engine wires it to `harmony-transport`.
 //!
 //! # Threat model
@@ -49,7 +49,7 @@ mod wire;
 
 pub use resolver::{resolve_epoch, CommitBytes, Outcome, RelayError};
 pub use store_forward::{
-    AppliedBatch, FrameKind, Relay, StoreForwardError, DEFAULT_MAX_BUFFERED_BYTES_PER_CHANNEL,
+    AppliedBatch, FrameKind, Relay, StoreForwardError, DEFAULT_MAX_BUFFERED_BYTES_PER_SPACE,
     DEFAULT_TTL_MS, MAX_CATCH_UP_BATCH_FRAMES, MAX_CATCH_UP_CURSORS,
 };
 pub use winner::{winner, CommitId};

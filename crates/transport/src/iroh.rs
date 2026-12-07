@@ -1,5 +1,5 @@
 //! The iroh-backed `Transport` implementation: the endpoint, gossip overlay,
-//! blob store, attested media carrier, and the per-channel state behind them.
+//! blob store, attested media carrier, and the per-space state behind them.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
@@ -10,7 +10,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use futures_lite::StreamExt;
 use harmony_attestation::VerifiedBindings;
-use harmony_core_types::{ChannelId, DeviceId};
+use harmony_core_types::{DeviceId, SpaceId};
 use iroh::address_lookup::MemoryLookup;
 use iroh::endpoint::presets;
 use iroh::protocol::Router;
@@ -36,7 +36,7 @@ use crate::protocols::{
     MEDIA_HANDSHAKE_TIMEOUT,
 };
 use crate::{
-    channel_topic, lock, TopicKey, BLOB_GC_INTERVAL, DIRECT_ACK, DIRECT_ALPN,
+    lock, space_topic, TopicKey, BLOB_GC_INTERVAL, DIRECT_ACK, DIRECT_ALPN,
     GOSSIP_MAX_MESSAGE_BYTES, INBOUND_CAPACITY, MAX_MEDIA_FRAME_BYTES, MAX_PROFILE_BYTES,
     MEDIA_ALPN, MEDIA_MAX_INFLIGHT_STREAMS, PROFILE_ALPN,
 };
@@ -52,8 +52,8 @@ const ROUTER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(8);
 /// no-op: the router step already closed it).
 const ENDPOINT_CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// Per-channel state we keep after joining its gossip topic.
-struct ChannelState {
+/// Per-space state we keep after joining its gossip topic.
+struct SpaceState {
     /// Sender half of the gossip topic, used by [`Transport::broadcast`].
     sender: GossipSender,
     /// Flips to `true` once the topic has at least one neighbor. Lets callers
@@ -61,7 +61,7 @@ struct ChannelState {
     /// sleeping before a first broadcast.
     joined: watch::Receiver<bool>,
     /// Abort handle for the spawned task draining this topic's gossip stream. Held
-    /// so a re-subscribe (reconnect) and [`IrohTransport::leave_channel`] can stop
+    /// so a re-subscribe (reconnect) and [`IrohTransport::leave_space`] can stop
     /// the old task — dropping it together with `sender` releases BOTH halves of the
     /// gossip topic, unsubscribing it. Without this the draining task (which owns
     /// the receiver half) would outlive a removed entry.
@@ -90,8 +90,8 @@ impl std::ops::Deref for BlobStore {
 /// iroh-backed [`Transport`].
 ///
 /// Holds the endpoint, the gossip handle, and a [`Router`] that accepts inbound
-/// gossip connections. Each joined channel runs a background task that drains
-/// that topic's gossip stream into the shared inbound channel.
+/// gossip connections. Each joined space runs a background task that drains
+/// that topic's gossip stream into the shared inbound space.
 pub struct IrohTransport {
     endpoint: Endpoint,
     gossip: Gossip,
@@ -104,10 +104,10 @@ pub struct IrohTransport {
     lookup: MemoryLookup,
     inbound_tx: mpsc::Sender<IncomingFrame>,
     inbound_rx: Mutex<Option<mpsc::Receiver<IncomingFrame>>>,
-    /// Receiver half of the direct-inbox channel (see [`Self::subscribe_direct`]).
+    /// Receiver half of the direct-inbox space (see [`Self::subscribe_direct`]).
     /// Single-consumer, handed out once, exactly like [`Self::subscribe`].
     direct_rx: Mutex<Option<mpsc::Receiver<DirectFrame>>>,
-    channels: Mutex<HashMap<ChannelId, ChannelState>>,
+    spaces: Mutex<HashMap<SpaceId, SpaceState>>,
     /// Content-addressed blob store (avatars + file attachments). Served over
     /// [`iroh_blobs::ALPN`] via the [`BlobsProtocol`] registered on [`Self::router`].
     blobs: BlobStore,
@@ -213,7 +213,7 @@ impl IrohTransport {
             .spawn(endpoint.clone());
 
         // The direct-delivery inbox: its protocol handler fans accepted blobs
-        // into a single receiver, mirroring the gossip inbound channel.
+        // into a single receiver, mirroring the gossip inbound space.
         let (direct_tx, direct_rx) = mpsc::channel(INBOUND_CAPACITY);
 
         // The media inbox + the authenticated-binding store, shared with the
@@ -226,7 +226,7 @@ impl IrohTransport {
 
         // Content-addressed blob store + its protocol (avatars + files ride this),
         // and the profile-pull responder. Both register their own ALPN on the same
-        // router, alongside gossip and the direct channel. The store is durable
+        // router, alongside gossip and the direct space. The store is durable
         // on-disk when a directory is given, else in-memory.
         // The GC keep-set. The on-disk store's GC protect-callback reads this each
         // run; the host keeps it current (referenced files + avatars). Unused by the
@@ -304,7 +304,7 @@ impl IrohTransport {
             inbound_tx,
             inbound_rx: Mutex::new(Some(inbound_rx)),
             direct_rx: Mutex::new(Some(direct_rx)),
-            channels: Mutex::new(HashMap::new()),
+            spaces: Mutex::new(HashMap::new()),
             blobs,
             protected_blobs,
             served_profiles,
@@ -329,22 +329,22 @@ impl IrohTransport {
         endpoint_peer_addr(&self.endpoint)
     }
 
-    /// Join a channel's gossip topic, seeding the swarm with `bootstrap_peers`.
+    /// Join a space's gossip topic, seeding the swarm with `bootstrap_peers`.
     ///
     /// `topic_key` selects the topic together with the name (see
-    /// [`channel_topic`]). Every member of a channel must pass the same key, or
+    /// [`space_topic`]). Every member of a space must pass the same key, or
     /// they land on different topics and never see each other's frames.
     ///
     /// Returns as soon as the subscription is registered; it does NOT block on
-    /// connectivity (the first peer of a channel has no one to connect to). Use
+    /// connectivity (the first peer of a space has no one to connect to). Use
     /// [`Self::wait_joined`] to await a neighbor before the first broadcast.
-    pub async fn join_channel(
+    pub async fn join_space(
         &self,
-        channel: &ChannelId,
+        space: &SpaceId,
         topic_key: &TopicKey,
         bootstrap_peers: &[PeerAddr],
     ) -> Result<(), TransportError> {
-        let topic = channel_topic(channel, topic_key);
+        let topic = space_topic(space, topic_key);
 
         // Teach our address book about each bootstrap peer, and collect their
         // endpoint ids to seed the gossip swarm.
@@ -364,9 +364,9 @@ impl IrohTransport {
 
         let (joined_tx, joined_rx) = watch::channel(false);
         let inbound_tx = self.inbound_tx.clone();
-        let channel_id = channel.clone();
+        let space_id = space.clone();
 
-        // Drain this topic's gossip stream into the shared inbound channel,
+        // Drain this topic's gossip stream into the shared inbound space,
         // tracking connectivity as we go.
         let task = tokio::spawn(async move {
             while let Some(event) = receiver.next().await {
@@ -378,12 +378,12 @@ impl IrohTransport {
 
                 // Reflect CURRENT connectivity (NOT latched): true with >=1 gossip
                 // neighbor, false at 0. Drives both `wait_joined` and the live
-                // per-channel connection indicator (`connection_status`). Only emit
+                // per-space connection indicator (`connection_status`). Only emit
                 // on an actual transition so watchers are not woken spuriously.
                 let connected = receiver.neighbors().next().is_some();
                 if *joined_tx.borrow() != connected {
                     tracing::debug!(
-                        channel = ?channel_id,
+                        space = ?space_id,
                         connected,
                         "gossip topic connectivity changed"
                     );
@@ -392,7 +392,7 @@ impl IrohTransport {
 
                 if let Event::Received(message) = event {
                     let frame = IncomingFrame {
-                        channel: channel_id.clone(),
+                        space: space_id.clone(),
                         sender: *message.delivered_from.as_bytes(),
                         bytes: message.content.to_vec(),
                     };
@@ -404,15 +404,15 @@ impl IrohTransport {
             }
         });
 
-        // Replace any prior subscription for this channel (a reconnect re-subscribes
+        // Replace any prior subscription for this space (a reconnect re-subscribes
         // the same topic): abort the old draining task so it does not linger holding
         // a stale receiver, then install the new state. Dropping the old `sender`
         // (via `insert`) plus aborting the old task releases both halves of the old
         // topic.
-        let mut channels = lock(&self.channels);
-        if let Some(old) = channels.insert(
-            channel.clone(),
-            ChannelState {
+        let mut spaces = lock(&self.spaces);
+        if let Some(old) = spaces.insert(
+            space.clone(),
+            SpaceState {
                 sender,
                 joined: joined_rx,
                 task: task.abort_handle(),
@@ -423,27 +423,27 @@ impl IrohTransport {
         Ok(())
     }
 
-    /// Leave `channel`'s overlay: stop draining its gossip stream and drop our
+    /// Leave `space`'s overlay: stop draining its gossip stream and drop our
     /// ability to broadcast to it. Aborting the draining task drops the receiver
-    /// half and removing the [`ChannelState`] drops the sender half, so the gossip
-    /// topic is released (unsubscribed). Idempotent: leaving a channel we never
+    /// half and removing the [`SpaceState`] drops the sender half, so the gossip
+    /// topic is released (unsubscribed). Idempotent: leaving a space we never
     /// joined is a no-op. Local only — peers are not notified.
-    pub async fn leave_channel(&self, channel: &ChannelId) {
-        if let Some(state) = lock(&self.channels).remove(channel) {
+    pub async fn leave_space(&self, space: &SpaceId) {
+        if let Some(state) = lock(&self.spaces).remove(space) {
             state.task.abort();
         }
     }
 
-    /// Await until `channel` has at least one neighbor (initial connectivity).
+    /// Await until `space` has at least one neighbor (initial connectivity).
     ///
     /// Resolves immediately if already connected. Errors with
-    /// [`TransportError::NotJoined`] if the channel was never joined. Callers
+    /// [`TransportError::NotJoined`] if the space was never joined. Callers
     /// should wrap this in their own timeout.
-    pub async fn wait_joined(&self, channel: &ChannelId) -> Result<(), TransportError> {
-        let mut joined = lock(&self.channels)
-            .get(channel)
+    pub async fn wait_joined(&self, space: &SpaceId) -> Result<(), TransportError> {
+        let mut joined = lock(&self.spaces)
+            .get(space)
             .map(|state| state.joined.clone())
-            .ok_or_else(|| TransportError::NotJoined(channel.clone()))?;
+            .ok_or_else(|| TransportError::NotJoined(space.clone()))?;
         joined
             .wait_for(|connected| *connected)
             .await
@@ -452,12 +452,12 @@ impl IrohTransport {
     }
 
     /// A [`watch::Receiver`] of `channel`'s LIVE connectivity (true with >=1 gossip
-    /// neighbor, false at 0), for a per-channel online/offline indicator. `None` if
-    /// the channel was never joined. The current value is readable immediately and
+    /// neighbor, false at 0), for a per-space online/offline indicator. `None` if
+    /// the space was never joined. The current value is readable immediately and
     /// `changed()` resolves on each transition.
-    pub fn connection_status(&self, channel: &ChannelId) -> Option<watch::Receiver<bool>> {
-        lock(&self.channels)
-            .get(channel)
+    pub fn connection_status(&self, space: &SpaceId) -> Option<watch::Receiver<bool>> {
+        lock(&self.spaces)
+            .get(space)
             .map(|state| state.joined.clone())
     }
 
@@ -477,7 +477,7 @@ impl IrohTransport {
     }
 
     /// Deliver one opaque blob directly to a single addressed peer, out of band
-    /// from any channel overlay.
+    /// from any space overlay.
     ///
     /// Dials `to` over [`DIRECT_ALPN`] using the addresses carried in its
     /// [`PeerAddr`] (no dependency on the gossip address book — fully
@@ -782,7 +782,7 @@ impl IrohTransport {
         Ok(Some(bytes))
     }
 
-    // === Profile-record pull (out-of-channel, by IdentityId) ===
+    // === Profile-record pull (out-of-space, by IdentityId) ===
 
     /// Make `record_bytes` (opaque postcard `ProfileRecord` bytes) the answer this
     /// endpoint serves for profile pulls of `identity`. Overwrites any previous
@@ -1045,17 +1045,17 @@ impl IrohTransport {
 impl Transport for IrohTransport {
     fn broadcast(
         &self,
-        channel: &ChannelId,
+        space: &SpaceId,
         frame: Vec<u8>,
     ) -> impl Future<Output = Result<(), TransportError>> + Send {
         // Resolve the sender synchronously so we never hold the lock across an
         // await, and so the returned future owns everything it needs (Send).
-        let channel = channel.clone();
-        let sender = lock(&self.channels)
-            .get(&channel)
+        let space = space.clone();
+        let sender = lock(&self.spaces)
+            .get(&space)
             .map(|state| state.sender.clone());
         async move {
-            let sender = sender.ok_or(TransportError::NotJoined(channel))?;
+            let sender = sender.ok_or(TransportError::NotJoined(space))?;
             sender
                 .broadcast(Bytes::from(frame))
                 .await

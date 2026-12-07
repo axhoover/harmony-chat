@@ -1,7 +1,7 @@
-//! The incremental [`ChannelModel`]: apply or erase ONE op and recompute only what
+//! The incremental [`SpaceModel`]: apply or erase ONE op and recompute only what
 //! it touches.
 //!
-//! The model keeps a small index of the channel's valid ops by what they fold onto:
+//! The model keeps a small index of the space's valid ops by what they fold onto:
 //! the posts, and per target post the edits, deletes and reactions that name it,
 //! plus the (rare) custom-emoji and call ops. Applying an op updates its index entry
 //! and recomputes only its target post (or the emoji set, or the call state), from
@@ -22,7 +22,7 @@ use crate::reactions::{ReactionGroup, Reactions};
 use crate::revisions::{EditView, Revisions};
 use crate::{is_valid, order_key, OrderKey};
 
-/// What one [`ChannelModel::apply`] or [`ChannelModel::erase`] changed, so a view can
+/// What one [`SpaceModel::apply`] or [`SpaceModel::erase`] changed, so a view can
 /// refresh only that.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Delta {
@@ -32,7 +32,7 @@ pub enum Delta {
     PostChanged(MessageId),
     /// A post was erased from the log.
     PostRemoved(MessageId),
-    /// The channel's custom-emoji set changed.
+    /// The space's custom-emoji set changed.
     EmojiSetChanged,
     /// The call state (participants or call lines) changed.
     CallsChanged,
@@ -77,15 +77,15 @@ impl TargetOps {
     }
 }
 
-/// Every fold of one channel's ops: the views a render reads, plus the index that
+/// Every fold of one space's ops: the views a render reads, plus the index that
 /// keeps them current one op at a time.
 #[derive(Clone, Debug, Default)]
-pub struct ChannelModel {
+pub struct SpaceModel {
     /// Edits and deletes of posts by their authors.
     pub revisions: Revisions,
     /// Reactions on posts, grouped by emoji.
     pub reactions: Reactions,
-    /// The channel's shared custom-emoji set (DEFERRED.md #90).
+    /// The space's shared custom-emoji set (DEFERRED.md #90).
     pub emoji: EmojiSet,
     /// Call presence: who is in the call, and which ops open or close it.
     pub calls: CallFold,
@@ -97,7 +97,7 @@ pub struct ChannelModel {
 }
 
 /// Two models are equal when they SHOW the same thing: the index is bookkeeping.
-impl PartialEq for ChannelModel {
+impl PartialEq for SpaceModel {
     fn eq(&self, other: &Self) -> bool {
         self.revisions == other.revisions
             && self.reactions == other.reactions
@@ -106,10 +106,10 @@ impl PartialEq for ChannelModel {
     }
 }
 
-impl ChannelModel {
-    /// Fold `ops` (one channel's log, in ANY order) into its model.
+impl SpaceModel {
+    /// Fold `ops` (one space's log, in ANY order) into its model.
     pub fn build(ops: &[Message]) -> Self {
-        let mut model = ChannelModel::default();
+        let mut model = SpaceModel::default();
         for op in ops {
             model.apply(op);
         }

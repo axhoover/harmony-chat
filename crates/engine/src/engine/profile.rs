@@ -12,7 +12,7 @@ impl<S: EngineStore> Engine<S> {
     /// returns [`EngineError::InvalidProfile`] and changes nothing. On success it
     /// persists the record, emits [`EngineEvent::ProfileUpdated`] for ourselves,
     /// emits [`ProfileEffect::PublishOwnProfileRecord`] so the runner makes the
-    /// record answerable to direct profile pulls, and announces it to every channel
+    /// record answerable to direct profile pulls, and announces it to every space
     /// we are an active member of.
     ///
     /// `avatar` is an [`AvatarRef`] the runner has ALREADY served as a blob (its
@@ -48,24 +48,24 @@ impl<S: EngineStore> Engine<S> {
                 answer,
             });
         }
-        // Announce to every active channel. The dedup mark re-broadcasts on later
+        // Announce to every active space. The dedup mark re-broadcasts on later
         // membership growth, so new joiners still learn us (see `maybe_announce`).
-        let channels: Vec<ChannelId> = self
-            .channels
+        let spaces: Vec<SpaceId> = self
+            .spaces
             .iter()
             .filter_map(|(id, entry)| match entry {
-                ChannelEntry::Active(_) => Some(id.clone()),
-                ChannelEntry::Joining(_) => None,
+                SpaceEntry::Active(_) => Some(id.clone()),
+                SpaceEntry::Joining(_) => None,
             })
             .collect();
-        for channel in channels {
-            self.maybe_announce(&channel, now_ms, &mut step)?;
+        for space in spaces {
+            self.maybe_announce(&space, now_ms, &mut step)?;
         }
         Ok(step)
     }
 
     /// Verify and (last-writer-wins) accept an inbound [`ProfileRecord`] decoded
-    /// from an [`AppPayload::Profile`] app frame on `channel`. `sender` is the
+    /// from an [`AppPayload::Profile`] app frame on `space`. `sender` is the
     /// MLS-authenticated originator. Every rejection is a typed event, never a
     /// panic and never a partial cache update:
     /// - identity != sender (a member announcing someone else's profile) -> drop;
@@ -76,7 +76,7 @@ impl<S: EngineStore> Engine<S> {
     /// On acceptance the cache is updated and [`EngineEvent::ProfileUpdated`] fires.
     pub(super) fn handle_profile_record(
         &mut self,
-        channel: &ChannelId,
+        space: &SpaceId,
         record: ProfileRecord,
         sender: &IdentityId,
         step: &mut EngineStep,
@@ -84,7 +84,7 @@ impl<S: EngineStore> Engine<S> {
         // (a) A member may announce only their OWN profile.
         if &record.identity != sender {
             step.events.push(EngineEvent::Dropped {
-                channel: channel.clone(),
+                space: space.clone(),
                 reason: format!(
                     "profile identity {:?} != MLS-authenticated sender {:?}",
                     record.identity, sender
@@ -99,7 +99,7 @@ impl<S: EngineStore> Engine<S> {
         match self.evaluate_record(&record) {
             ProfileVerdict::Reject(reason) => {
                 step.events.push(EngineEvent::Dropped {
-                    channel: channel.clone(),
+                    space: space.clone(),
                     reason: format!("profile for {:?} rejected: {reason}", record.identity),
                 });
             }
@@ -114,7 +114,7 @@ impl<S: EngineStore> Engine<S> {
         Ok(())
     }
 
-    // === Out-of-channel profile pull + avatar fetch ===
+    // === Out-of-space profile pull + avatar fetch ===
 
     /// Verify + validate + last-writer-wins check for an inbound record WITHOUT
     /// mutating state. Pure CPU: domain-separated signature (binds to the record's
@@ -166,7 +166,7 @@ impl<S: EngineStore> Engine<S> {
     }
 
     /// Intent: pull `identity`'s latest profile record directly from `peer`, out of
-    /// band from any channel. Emits [`ProfileEffect::RequestProfileRecord`]; the
+    /// band from any space. Emits [`ProfileEffect::RequestProfileRecord`]; the
     /// runner performs the pull and feeds the answer to
     /// [`Self::on_profile_record_received`]. Pure: no state change here.
     pub fn refresh_profile(&mut self, identity: &IdentityId, peer: PeerHint) -> EngineStep {
@@ -184,7 +184,7 @@ impl<S: EngineStore> Engine<S> {
     ///
     /// Unlike [`Self::on_profile_record_received`] (which fetches only on a strictly
     /// newer record), this is independent of record freshness — it covers the common
-    /// case where we ALREADY cached the [`AvatarRef`] (e.g. via the in-channel
+    /// case where we ALREADY cached the [`AvatarRef`] (e.g. via the in-space
     /// announce rail, which deliberately does not fetch bytes) but never pulled the
     /// image. The host calls it on a profile open (pull-on-click) and when a record
     /// referencing an unheld avatar is accepted, so the bytes actually arrive.
@@ -203,7 +203,7 @@ impl<S: EngineStore> Engine<S> {
 
     /// Ingest opaque postcard bytes of a [`ProfileRecord`] pulled from `provider`.
     /// Decodes, verifies (the signature binds to the record's OWN identity — no
-    /// channel/sender context needed), validates fields/colour and the avatar size
+    /// space/sender context needed), validates fields/colour and the avatar size
     /// cap, and last-writer-wins upserts. A silently-invalid or stale record is
     /// dropped with a diagnostic [`EngineEvent::Warning`] and NO state change. On a
     /// fresh accept, if the record references an avatar whose bytes we do not already
@@ -296,10 +296,10 @@ impl<S: EngineStore> Engine<S> {
         step
     }
 
-    /// Broadcast our own profile to `channel`, deduped via the per-channel
+    /// Broadcast our own profile to `space`, deduped via the per-space
     /// [`AnnounceMark`]: skip if we already announced this exact version to a
     /// membership that already contained everyone currently present (no new member
-    /// to inform). A no-op until we have set a profile, or for a channel we are not
+    /// to inform). A no-op until we have set a profile, or for a space we are not
     /// an active member of.
     ///
     /// The announce is BOTH broadcast live AND buffered for store-and-forward
@@ -312,22 +312,22 @@ impl<S: EngineStore> Engine<S> {
     /// (version, new-membership) is announced at most once.
     pub(super) fn maybe_announce(
         &mut self,
-        channel: &ChannelId,
+        space: &SpaceId,
         now_ms: u64,
         step: &mut EngineStep,
     ) -> Result<(), EngineError> {
         // Our account record first, so a new member can verify the profile below
         // even when it was signed on another of our devices.
-        self.maybe_announce_account(channel, now_ms, step)?;
+        self.maybe_announce_account(space, now_ms, step)?;
         let record = match self.own_profile() {
             Some(record) => record,
             None => return Ok(()), // nothing to announce yet
         };
-        let roster: HashSet<IdentityId> = match self.channels.get(channel) {
-            Some(ChannelEntry::Active(a)) => a.group.members().into_iter().collect(),
+        let roster: HashSet<IdentityId> = match self.spaces.get(space) {
+            Some(SpaceEntry::Active(a)) => a.group.members().into_iter().collect(),
             _ => return Ok(()), // not an active member: nothing to announce on
         };
-        if let Some(mark) = self.announced.get(channel) {
+        if let Some(mark) = self.announced.get(space) {
             // Same version AND no member here we have not already announced to.
             if mark.version == record.version && roster.is_subset(&mark.roster) {
                 return Ok(());
@@ -335,21 +335,21 @@ impl<S: EngineStore> Engine<S> {
         }
         let plaintext = encode_payload(&AppPayload::Profile(record.clone()))?;
         let mls = {
-            let active = match self.channels.get_mut(channel) {
-                Some(ChannelEntry::Active(a)) => a,
+            let active = match self.spaces.get_mut(space) {
+                Some(SpaceEntry::Active(a)) => a,
                 _ => return Ok(()),
             };
             active.group.encrypt_app(&self.signer, &plaintext)?
         };
         // Buffer for catch-up (reliable joiner delivery) and broadcast live.
         self.relay
-            .observe(channel, &self.me, now_ms, FrameKind::App, mls.clone());
+            .observe(space, &self.me, now_ms, FrameKind::App, mls.clone());
         // A profile announce is an app frame too: `encrypt_app` advanced the sender
         // ratchet, so persist it or a restart rewinds it (same rule as `send_op`).
-        self.persist_group(channel)?;
-        step.push(Outbound::broadcast(channel.clone(), frame_live(&mls)));
+        self.persist_group(space)?;
+        step.push(Outbound::broadcast(space.clone(), frame_live(&mls)));
         self.announced.insert(
-            channel.clone(),
+            space.clone(),
             AnnounceMark {
                 version: record.version,
                 roster,

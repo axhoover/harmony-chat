@@ -1,6 +1,6 @@
-//! Unread and mention counts against a per-channel last-read watermark (#74).
+//! Unread and mention counts against a per-space last-read watermark (#74).
 //!
-//! The watermark is a Lamport `logical` clock the app persists per channel: every
+//! The watermark is a Lamport `logical` clock the app persists per space: every
 //! post by someone else with a greater clock is unread. A tie is already read.
 
 use harmony_core_types::{Content, IdentityId, Message};
@@ -36,7 +36,7 @@ pub fn mentions(op: &Message, me: &IdentityId) -> bool {
 }
 
 /// Count the unread posts in `ops` that @-mention `me` ([`mentions`]), so a mention
-/// badge clears exactly when the channel's watermark passes them.
+/// badge clears exactly when the space's watermark passes them.
 pub fn mentions_after(ops: &[Message], last_read: u64, me: &IdentityId) -> u32 {
     let count = ops
         .iter()

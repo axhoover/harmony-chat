@@ -3,8 +3,8 @@
 
 use super::*;
 use harmony_core_types::{
-    CallEvent, ChannelId, EmojiChange, EmojiRef, FileRef, IdentityId, Post, Reaction, ReactionOp,
-    SendTime, MAX_CUSTOM_EMOJI_BYTES,
+    CallEvent, EmojiChange, EmojiRef, FileRef, IdentityId, Post, Reaction, ReactionOp, SendTime,
+    SpaceId, MAX_CUSTOM_EMOJI_BYTES,
 };
 
 const ALICE: u8 = 1;
@@ -22,7 +22,7 @@ fn id(tag: u8) -> MessageId {
 fn op(tag: u8, author: u8, logical: u64, content: Content) -> Message {
     Message {
         id: id(tag),
-        channel: ChannelId("c".to_string()),
+        space: SpaceId("c".to_string()),
         author: who(author),
         time: SendTime {
             logical,
@@ -354,7 +354,7 @@ fn filter_ranks_prefix_before_substring_and_caps() {
         emoji(4, ALICE, 4, "dog", image(4), true),
     ];
     let set = fold_custom_emoji(&list);
-    let names = |v: Vec<&ChannelEmoji>| v.into_iter().map(|e| e.name.clone()).collect::<Vec<_>>();
+    let names = |v: Vec<&SpaceEmoji>| v.into_iter().map(|e| e.name.clone()).collect::<Vec<_>>();
     assert_eq!(
         names(filter_custom_emoji(&set, "CAT", 10)),
         ["cat_jam", "catto", "blob_cat"]
@@ -467,7 +467,7 @@ fn shuffled<T: Clone>(items: &[T], seed: u64) -> Vec<T> {
     out
 }
 
-/// A channel exercising every fold at once, including the tricky cases: ties on
+/// A space exercising every fold at once, including the tricky cases: ties on
 /// `logical`, toggles, contested emoji names, a delete before its target, foreign
 /// revisions and invalid ops.
 fn mixed_log() -> Vec<Message> {
@@ -515,7 +515,7 @@ fn mixed_log() -> Vec<Message> {
 #[test]
 fn every_fold_is_independent_of_arrival_order() {
     let log = mixed_log();
-    let reference = ChannelModel::build(&log);
+    let reference = SpaceModel::build(&log);
     // Sanity: the reference really exercises each fold.
     assert_eq!(
         reference.revisions.current_text(&log[0]).map(|(t, _)| t),
@@ -542,7 +542,7 @@ fn every_fold_is_independent_of_arrival_order() {
     let me = who(ALICE);
     for seed in 0..200 {
         let permuted = shuffled(&log, seed);
-        assert_eq!(ChannelModel::build(&permuted), reference, "seed {seed}");
+        assert_eq!(SpaceModel::build(&permuted), reference, "seed {seed}");
         assert_eq!(
             unread_after(&permuted, 1, &me),
             unread_after(&log, 1, &me),
@@ -552,7 +552,7 @@ fn every_fold_is_independent_of_arrival_order() {
     // Reversed is the adversarial order for "first claim wins" rules.
     let mut reversed = log.clone();
     reversed.reverse();
-    assert_eq!(ChannelModel::build(&reversed), reference);
+    assert_eq!(SpaceModel::build(&reversed), reference);
 }
 
 #[test]
@@ -561,7 +561,7 @@ fn applying_a_subset_twice_is_idempotent() {
     let log = mixed_log();
     let mut doubled = log.clone();
     doubled.extend(log.iter().take(12).cloned());
-    assert_eq!(ChannelModel::build(&doubled), ChannelModel::build(&log));
+    assert_eq!(SpaceModel::build(&doubled), SpaceModel::build(&log));
 }
 
 // === The incremental model ===
@@ -576,7 +576,7 @@ fn batch_views(ops: &[Message]) -> (Revisions, Reactions, EmojiSet, CallFold) {
     )
 }
 
-fn views(model: &ChannelModel) -> (Revisions, Reactions, EmojiSet, CallFold) {
+fn views(model: &SpaceModel) -> (Revisions, Reactions, EmojiSet, CallFold) {
     (
         model.revisions.clone(),
         model.reactions.clone(),
@@ -591,7 +591,7 @@ fn incremental_apply_and_erase_match_the_batch_folds_in_any_order() {
     for seed in 0..200 {
         // Apply in a random order: equal to the batch folds over the whole log.
         let order = shuffled(&log, seed);
-        let mut model = ChannelModel::default();
+        let mut model = SpaceModel::default();
         for op in &order {
             model.apply(op);
         }
@@ -625,7 +625,7 @@ fn incremental_apply_and_erase_match_the_batch_folds_in_any_order() {
 
 #[test]
 fn deltas_name_what_changed() {
-    let mut model = ChannelModel::default();
+    let mut model = SpaceModel::default();
     // An edit whose post has not arrived changes nothing visible yet.
     assert!(model.apply(&edit(2, ALICE, 3, 1, "edited")).is_empty());
     // The post arrives: inserted, and its waiting edit now applies.

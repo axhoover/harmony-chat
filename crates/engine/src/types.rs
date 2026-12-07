@@ -3,8 +3,8 @@
 
 use harmony_account::AccountError;
 use harmony_core_types::{
-    AvatarRef, ChannelId, ContentError, DeviceId, FileRef, IdentityId, Message, MessageId,
-    PresenceState, StatusError,
+    AvatarRef, ContentError, DeviceId, FileRef, IdentityId, Message, MessageId, PresenceState,
+    SpaceId, StatusError,
 };
 use harmony_crypto::CryptoError;
 use harmony_identity::IdentityError;
@@ -17,7 +17,7 @@ use thiserror::Error;
 /// What one engine call produced: UI [`events`](Self::events) and the side effects
 /// the async driver must carry out, in the order the engine produced them.
 ///
-/// Every effect names its carrier ([`Effect`]): a channel broadcast, an addressed
+/// Every effect names its carrier ([`Effect`]): a space broadcast, an addressed
 /// key-exchange artifact, a profile or file blob operation, or a media datagram.
 /// The runner dispatches `effects` in order with one `match`; tests route them by
 /// hand through the typed views ([`Self::outbound`], [`Self::key_exchange`], ...).
@@ -32,14 +32,14 @@ pub struct EngineStep {
 /// One side effect for the runner to carry out. See [`EngineStep`].
 #[derive(Clone, Debug)]
 pub enum Effect {
-    /// A relay-framed frame to broadcast on a channel overlay.
+    /// A relay-framed frame to broadcast on a space overlay.
     Broadcast(Outbound),
     /// Addressed key material (a KeyPackage or a Welcome). The recipient is not
-    /// yet a channel member, so it cannot ride a channel broadcast, and a Welcome
+    /// yet a space member, so it cannot ride a space broadcast, and a Welcome
     /// is released only once the add-commit behind it is finalized.
     KeyExchange(KeyExchange),
     /// A profile/avatar operation that rides neither a broadcast nor key exchange:
-    /// an out-of-channel record pull, an avatar fetch, or serving our own record.
+    /// an out-of-space record pull, an avatar fetch, or serving our own record.
     Profile(ProfileEffect),
     /// An on-demand fetch of a post's attachment or a custom emoji's image.
     File(FileEffect),
@@ -91,7 +91,7 @@ impl EngineStep {
         self.events.is_empty() && self.effects.is_empty()
     }
 
-    /// The channel broadcasts, in order.
+    /// The space broadcasts, in order.
     pub fn outbound(&self) -> Vec<&Outbound> {
         self.effects
             .iter()
@@ -146,7 +146,7 @@ impl EngineStep {
             .collect()
     }
 
-    /// Take the channel broadcasts out of the step, leaving every other effect.
+    /// Take the space broadcasts out of the step, leaving every other effect.
     pub fn take_outbound(&mut self) -> Vec<Outbound> {
         let mut taken = Vec::new();
         self.effects.retain(|e| match e {
@@ -160,10 +160,10 @@ impl EngineStep {
     }
 }
 
-/// An opaque, already-relay-framed frame to broadcast on a channel overlay.
+/// An opaque, already-relay-framed frame to broadcast on a space overlay.
 #[derive(Clone, Debug)]
 pub struct Outbound {
-    pub channel: ChannelId,
+    pub space: SpaceId,
     /// Relay-framed bytes (a `TAG_LIVE` MLS frame or a `TAG_RELAY` control
     /// message); feed verbatim into a peer's [`Engine::handle_inbound`].
     pub frame: Vec<u8>,
@@ -179,23 +179,23 @@ pub struct Outbound {
 impl Outbound {
     /// A broadcast frame with no user-visible origin message (relay / commit /
     /// profile-announce / catch-up).
-    pub(crate) fn broadcast(channel: ChannelId, frame: Vec<u8>) -> Self {
+    pub(crate) fn broadcast(space: SpaceId, frame: Vec<u8>) -> Self {
         Self {
-            channel,
+            space,
             frame,
             origin: None,
         }
     }
 }
 
-/// Addressed key material that does not ride a channel broadcast.
+/// Addressed key material that does not ride a space broadcast.
 #[derive(Clone, Debug)]
 pub enum KeyExchange {
-    /// A KeyPackage we published so a peer can add us to `channel`. The async
+    /// A KeyPackage we published so a peer can add us to `space`. The async
     /// runner advertises it (directory / direct send); a peer feeds `bytes` into
     /// [`Engine::add_member`].
-    KeyPackage { channel: ChannelId, bytes: Vec<u8> },
-    /// A Welcome inviting a new member to `channel`, released once our add-commit
+    KeyPackage { space: SpaceId, bytes: Vec<u8> },
+    /// A Welcome inviting a new member to `space`, released once our add-commit
     /// finalized. Deliver `bytes` to the invitee's [`Engine::join_from_welcome`].
     /// We do not surface the invitee id — the crypto layer does not expose it; the
     /// deliverer knows its target out of band, or passed it as the opaque `route`
@@ -203,7 +203,7 @@ pub enum KeyExchange {
     /// commit, so it survives a restart between staging the add and releasing the
     /// Welcome (DEFERRED.md #6c).
     Welcome {
-        channel: ChannelId,
+        space: SpaceId,
         bytes: Vec<u8>,
         route: Option<PeerHint>,
     },
@@ -218,9 +218,9 @@ pub enum KeyExchange {
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PeerHint(pub Vec<u8>);
 
-/// Profile / avatar effects: out-of-channel pulls and content-addressed blob I/O
+/// Profile / avatar effects: out-of-space pulls and content-addressed blob I/O
 /// the runner performs against `harmony-transport`. Distinct from [`Outbound`]
-/// (channel broadcast) and [`KeyExchange`] (addressed key material).
+/// (space broadcast) and [`KeyExchange`] (addressed key material).
 ///
 /// CORE INVARIANT: none of these ever carries avatar BYTES. A record carries an
 /// [`AvatarRef`] (hash/size/mime); the bytes move only via [`Self::FetchAvatar`]
@@ -229,7 +229,7 @@ pub struct PeerHint(pub Vec<u8>);
 pub enum ProfileEffect {
     /// Make our latest signed record answerable to profile pulls. The runner
     /// registers `answer` (opaque, engine-encoded: the record plus our account
-    /// record, so a puller who shares no channel with us can still verify it)
+    /// record, so a puller who shares no space with us can still verify it)
     /// under our [`IdentityId`] on the transport's profile responder. Re-emitted
     /// whenever our profile or our account changes.
     PublishOwnProfileRecord {
@@ -269,47 +269,41 @@ pub enum EngineEvent {
     /// A decrypted, author-verified message was appended to the log (a peer's
     /// message OR our own local echo).
     MessageReceived(Message),
-    /// One of OUR messages was handed to a LIVE channel overlay (broadcast with at
+    /// One of OUR messages was handed to a LIVE space overlay (broadcast with at
     /// least one connected neighbour). Emitted by the RUNNER, not the engine core —
     /// only the transport shell knows whether a frame reached the overlay. Lets the
     /// UI clear a message's "sending…" state. NOT a delivery/read receipt: gossip is
     /// best-effort and there is no per-message ack (see DEFERRED.md).
-    MessageSent {
-        channel: ChannelId,
-        message: MessageId,
-    },
+    MessageSent { space: SpaceId, message: MessageId },
     /// One of OUR messages could NOT be put on a live overlay (no connected peer
     /// within the send window, or the broadcast errored). RUNNER-emitted. The UI
     /// marks it failed and offers resend/delete; the runner retains the frame so a
     /// resend re-broadcasts the SAME bytes (no new MLS generation, no duplicate id).
     MessageSendFailed {
-        channel: ChannelId,
+        space: SpaceId,
         message: MessageId,
         reason: String,
     },
     /// A locally-held message was removed from the durable log (a user discarding a
     /// failed send). Engine-emitted from [`Engine::delete_message`]; the UI drops it.
-    MessageDeleted {
-        channel: ChannelId,
-        message: MessageId,
-    },
-    /// This client's live connectivity to `channel`'s overlay changed: `connected`
+    MessageDeleted { space: SpaceId, message: MessageId },
+    /// This client's live connectivity to `space`'s overlay changed: `connected`
     /// is true when at least one gossip neighbour is present, false when none are.
     /// RUNNER-emitted (only the transport shell knows the mesh state); drives the
-    /// per-channel online/offline indicator. NOT per-member presence.
-    ConnectionChanged { channel: ChannelId, connected: bool },
-    /// A specific member's PER-MEMBER presence on `channel` changed: `online` is
+    /// per-space online/offline indicator. NOT per-member presence.
+    ConnectionChanged { space: SpaceId, connected: bool },
+    /// A specific member's PER-MEMBER presence on `space` changed: `online` is
     /// true when we have a fresh heartbeat from them, false when they sent a
     /// goodbye OR their last beat aged past the freshness window. Engine-emitted
     /// from an inbound [`harmony_core_types::MemberState`] (signed by `identity`'s device) or the
     /// [`Engine::tick`] staleness sweep. Drives the members-sidebar dots. Distinct
     /// from [`Self::ConnectionChanged`], which is OUR OWN overlay connectivity.
     PresenceChanged {
-        channel: ChannelId,
+        space: SpaceId,
         identity: IdentityId,
         online: bool,
     },
-    /// A peer on `channel` advertised a wire-protocol version NEWER than ours: they
+    /// A peer on `space` advertised a wire-protocol version NEWER than ours: they
     /// run a build whose wire format this build may not fully understand (Compat-M3,
     /// DEFERRED.md #93). Engine-emitted from an inbound [`harmony_core_types::MemberState`]
     /// (signed by `identity`'s device). FLIP-ONLY, like [`Self::PresenceChanged`]
@@ -318,11 +312,11 @@ pub enum EngineEvent {
     /// banner. A LOCAL signal — never propagated. `peer_protocol` is the version they
     /// advertised (always `> harmony_engine::PROTOCOL_VERSION`).
     PeerVersionAhead {
-        channel: ChannelId,
+        space: SpaceId,
         identity: IdentityId,
         peer_protocol: u32,
     },
-    /// A member's manual PRESENCE STATUS on `channel` changed: their chosen
+    /// A member's manual PRESENCE STATUS on `space` changed: their chosen
     /// [`PresenceState`] and/or `custom` free-text message. Engine-emitted from an
     /// inbound [`harmony_core_types::MemberState`] (signed by `identity`'s
     /// device). FLIP-ONLY, like [`Self::PresenceChanged`]: pushed only when the recorded
@@ -331,23 +325,23 @@ pub enum EngineEvent {
     /// distinct from the profile bio. The app colours the member's dot by `state`
     /// (Active/Away/Dnd) and shows `custom`. Ephemeral — never logged or relayed.
     StatusChanged {
-        channel: ChannelId,
+        space: SpaceId,
         identity: IdentityId,
         state: PresenceState,
         custom: String,
     },
-    /// `identity` is typing in `channel`: an inbound [`harmony_core_types::TypingBeat`]
+    /// `identity` is typing in `space`: an inbound [`harmony_core_types::TypingBeat`]
     /// (authenticated to `identity` by MLS). Pushed for EVERY beat, because each one
     /// renews the indicator; the app shows `identity` as typing for a short window
     /// after the newest beat and clears it when a message from them arrives. Senders
     /// repeat a beat at most every few seconds, so this is low-rate. Ephemeral —
     /// never logged or relayed.
     Typing {
-        channel: ChannelId,
+        space: SpaceId,
         identity: IdentityId,
     },
     /// A member STARTED (`sharing = true`) or STOPPED (`sharing = false`) sharing
-    /// their screen on `channel` (DEFERRED.md #85a). Engine-emitted when an inbound
+    /// their screen on `space` (DEFERRED.md #85a). Engine-emitted when an inbound
     /// [`harmony_core_types::MemberState`] (signed by `identity`'s device) CHANGES the
     /// recorded share state, and for OUR OWN transitions from
     /// [`crate::Engine::send_screen_share`]. FLIP-ONLY: every heartbeat repeats the
@@ -356,39 +350,39 @@ pub enum EngineEvent {
     /// at once on `false`; the video itself still rides the media plane. Ephemeral —
     /// never logged or relayed.
     ScreenShareChanged {
-        channel: ChannelId,
+        space: SpaceId,
         identity: IdentityId,
         sharing: bool,
     },
-    /// We founded or joined `channel` (it is now active).
-    ChannelJoined(ChannelId),
-    /// We LEFT `channel`: all local state for it (membership, history, relay
+    /// We founded or joined `space` (it is now active).
+    SpaceJoined(SpaceId),
+    /// We LEFT `space`: all local state for it (membership, history, relay
     /// buffers/marks, learned peers) has been purged. A LOCAL action — other
-    /// members are not notified (see `Engine::leave_channel`). The UI drops it.
-    ChannelLeft(ChannelId),
+    /// members are not notified (see `Engine::leave_space`). The UI drops it.
+    SpaceLeft(SpaceId),
     /// A foreign membership/self-update commit was applied; membership changed.
-    MembershipChanged { channel: ChannelId },
+    MembershipChanged { space: SpaceId },
     /// A locally-issued commit was finalized (won its epoch / settled uncontested)
     /// and merged.
-    CommitFinalized { channel: ChannelId },
+    CommitFinalized { space: SpaceId },
     /// A locally-issued commit LOST its epoch and was rolled back. The `intent`
     /// is returned so the host MAY re-originate it on the new epoch; the engine
     /// never auto-retries (see CLAUDE.md "rollback != intent").
     CommitRejected {
-        channel: ChannelId,
+        space: SpaceId,
         intent: CommitIntent,
     },
     /// An inbound frame's CLEARTEXT epoch is AHEAD of our local epoch: we missed a
     /// commit and are stranded on a stale epoch. NOT a stale/wrong-epoch drop — the
     /// engine has flagged this so the host pulls the gap (the runner routes a
-    /// catch-up request over the reliable direct channel). Rate-limited so a burst
+    /// catch-up request over the reliable direct space). Rate-limited so a burst
     /// of future-epoch frames does not spam catch-up.
     BehindDetected {
-        channel: ChannelId,
+        space: SpaceId,
         /// The epoch the incoming frame was produced at; we must reach at least it.
         target_epoch: u64,
     },
-    /// `channel`'s MLS epoch is (or is no longer) IN FLUX: `syncing` is true while a
+    /// `space`'s MLS epoch is (or is no longer) IN FLUX: `syncing` is true while a
     /// membership commit / self-update is propagating and we are not yet converged —
     /// either our OWN commit is pending OR we have witnessed an inbound frame at a
     /// higher epoch than ours (we are behind, catch-up in flight). During this window
@@ -399,10 +393,10 @@ pub enum EngineEvent {
     /// composer's non-blocking "Syncing…" indicator (the user keeps typing; sends ride
     /// the existing "sending…" path and deliver once converged). A LOCAL, derived
     /// signal — never propagated.
-    SyncStateChanged { channel: ChannelId, syncing: bool },
+    SyncStateChanged { space: SpaceId, syncing: bool },
     /// A frame was authenticated by MLS but its self-declared author did not match
     /// the authenticated sender; it was dropped (not stored, not buffered).
-    Dropped { channel: ChannelId, reason: String },
+    Dropped { space: SpaceId, reason: String },
     /// A verified, newer [`ProfileRecord`] for `identity` was accepted into the
     /// profile cache (last-writer-wins). Carries the display fields so the UI can
     /// update its name/colour map without re-reading the store. Emitted for our
@@ -466,14 +460,14 @@ pub enum EngineEvent {
         identity: IdentityId,
         reason: String,
     },
-    /// A decrypted, fully reassembled MEDIA frame from `sender` on `channel` — the
+    /// A decrypted, fully reassembled MEDIA frame from `sender` on `space` — the
     /// media-plane analogue of [`Self::MessageReceived`]. `payload` is the opaque
     /// encoded media (Opus / screen codec) the shell decodes and renders; the engine
     /// never interprets it. Surfaced by [`Engine::handle_media_inbound`] (a screen
     /// frame, released immediately) or [`Engine::tick`] (a voice frame whose jitter
     /// playout instant arrived).
     MediaFrame {
-        channel: ChannelId,
+        space: SpaceId,
         /// The sending account.
         sender: IdentityId,
         /// The sending device (each device is its own decoder stream).
@@ -483,18 +477,18 @@ pub enum EngineEvent {
         keyframe: bool,
         payload: Vec<u8>,
     },
-    /// A voice gap on `channel` from `sender`: `missing_seq` never arrived before its
+    /// A voice gap on `space` from `sender`: `missing_seq` never arrived before its
     /// playout instant. The shell MAY run packet-loss concealment for that slot;
     /// playout continues with later frames. Surfaced from the jitter buffer via
     /// [`Engine::tick`] / [`Engine::handle_media_inbound`].
     MediaLoss {
-        channel: ChannelId,
+        space: SpaceId,
         sender: IdentityId,
         device: DeviceId,
         track: TrackId,
         missing_seq: u32,
     },
-    /// A call participant's ACTIVE-SPEAKER state on `channel` flipped: `speaking` is
+    /// A call participant's ACTIVE-SPEAKER state on `space` flipped: `speaking` is
     /// true when `identity`'s decoded voice crossed the energy threshold, false after
     /// a short hold window of silence. RUNNER-emitted from the playback mix pump — the
     /// engine never sees PCM, so this is computed shell-side on the PRE-gain decoded
@@ -502,11 +496,11 @@ pub enum EngineEvent {
     /// listener's per-user volume). Emitted ONLY on a flip (debounced), never per tick,
     /// so it cannot flood the event stream. Drives the call UI's speaking indicator.
     SpeakingChanged {
-        channel: ChannelId,
+        space: SpaceId,
         identity: IdentityId,
         speaking: bool,
     },
-    /// The estimated round-trip time to a call participant `identity` on `channel`,
+    /// The estimated round-trip time to a call participant `identity` on `space`,
     /// in milliseconds. RUNNER-emitted from iroh's per-peer media-connection RTT — the
     /// engine never sees transport RTT, so (like [`Self::SpeakingChanged`] /
     /// [`Self::PeerVersionAhead`]) this is a shell-side event the engine core never
@@ -516,11 +510,11 @@ pub enum EngineEvent {
     /// sample, and the call UI re-renders cheaply. Drives a small per-participant ping
     /// label. A LOCAL, derived signal — never propagated.
     PeerRtt {
-        channel: ChannelId,
+        space: SpaceId,
         identity: IdentityId,
         rtt_ms: u32,
     },
-    /// A decrypted SCREEN-share frame from `sender` on `channel` — the screen-plane
+    /// A decrypted SCREEN-share frame from `sender` on `space` — the screen-plane
     /// analogue of a voice [`Self::MediaFrame`], but RUNNER-EMITTED: the runner
     /// translates the inbound screen-track [`Self::MediaFrame`] into this so the GUI
     /// gets a clean, screen-specific event (and the heavy bytes move ONCE, not cloned
@@ -531,18 +525,18 @@ pub enum EngineEvent {
     /// a shell-side event the engine core never originates. `keyframe` is always true in
     /// M1 (every screen frame is independently decodable).
     ScreenFrame {
-        channel: ChannelId,
+        space: SpaceId,
         sender: IdentityId,
         frame_seq: u32,
         keyframe: bool,
         data: Vec<u8>,
     },
-    /// OUR screen share on `channel` ended by itself: the shared window was closed or its
+    /// OUR screen share on `space` ended by itself: the shared window was closed or its
     /// display disconnected, so the runner stopped the share (and told the viewers, which
     /// also yields our own [`Self::ScreenShareChanged`]). RUNNER-emitted and LOCAL, like
     /// [`Self::SpeakingChanged`]; lets the app flip its Share button back and say why.
-    ScreenShareEnded { channel: ChannelId },
-    /// A non-fatal anomaly (a frame for an un-joined channel, a stale commit, an
+    ScreenShareEnded { space: SpaceId },
+    /// A non-fatal anomaly (a frame for an un-joined space, a stale commit, an
     /// undecryptable replayed frame). Surfaced rather than silently swallowed.
     Warning(String),
 }
@@ -578,7 +572,7 @@ pub enum EngineError {
         "media call keys are stale for channel {0:?}: the media epoch lags the MLS \
          epoch and could not be refreshed; refused to encrypt on a superseded epoch"
     )]
-    MediaKeysStale(ChannelId),
+    MediaKeysStale(SpaceId),
     #[error("store-and-forward error: {0}")]
     StoreForward(#[from] StoreForwardError),
     #[error("transport frame error: {0}")]
@@ -589,7 +583,7 @@ pub enum EngineError {
     Identity(#[from] IdentityError),
     #[error("account error: {0}")]
     Account(#[from] AccountError),
-    /// The device is not a valid device of a channel member's account (revoked,
+    /// The device is not a valid device of a space member's account (revoked,
     /// retired by a rotation, or never certified).
     #[error("device is not valid for its account")]
     DeviceNotValid,
@@ -622,24 +616,24 @@ pub enum EngineError {
     #[error("invalid profile: {0}")]
     InvalidProfile(String),
     #[error("not joined to channel {0:?}")]
-    NotJoined(ChannelId),
+    NotJoined(SpaceId),
     #[error("already have channel {0:?}")]
-    AlreadyJoined(ChannelId),
+    AlreadyJoined(SpaceId),
     #[error("no pending key package for channel {0:?}")]
-    NotJoining(ChannelId),
+    NotJoining(SpaceId),
     #[error("a commit is already in flight for channel {0:?}; finalize or resolve it first")]
-    CommitInFlight(ChannelId),
+    CommitInFlight(SpaceId),
     #[error("engine state inconsistency: {0}")]
     Inconsistent(&'static str),
-    /// A relay-control message named a different channel than the one it
-    /// arrived on (the gossip topic, or the direct envelope's channel). Serving
-    /// or applying it would cross channels, so it is dropped.
+    /// A relay-control message named a different space than the one it
+    /// arrived on (the gossip topic, or the direct envelope's space). Serving
+    /// or applying it would cross spaces, so it is dropped.
     #[error("catch-up message for channel {named:?} arrived on channel {carrier:?}")]
-    CatchUpChannelMismatch {
-        /// The channel the frame arrived on.
-        carrier: ChannelId,
-        /// The channel the relay message names.
-        named: ChannelId,
+    CatchUpSpaceMismatch {
+        /// The space the frame arrived on.
+        carrier: SpaceId,
+        /// The space the relay message names.
+        named: SpaceId,
     },
     /// A frame handed to a direct catch-up entry point was not the kind it
     /// expects ([`Engine::answer_catch_up`] takes a request,
@@ -649,14 +643,14 @@ pub enum EngineError {
 }
 
 /// The result of [`Engine::apply_catch_up`] (a batch received over the direct
-/// channel).
+/// space).
 #[derive(Debug, Default)]
 pub struct CatchUpApplied {
     /// Effects of replaying the batch's frames, handled like any other step
     /// (events to surface, frames to broadcast).
     pub step: EngineStep,
     /// When the responder has more past this window, the relay-framed catch-up
-    /// request to send BACK TO THAT SAME PEER over the direct channel, so a
+    /// request to send BACK TO THAT SAME PEER over the direct space, so a
     /// far-behind peer pulls window by window (DEFERRED.md #103). `None` when the
     /// batch finished the catch-up or made no progress.
     pub follow_up: Option<Vec<u8>>,

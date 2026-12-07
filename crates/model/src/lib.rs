@@ -1,8 +1,8 @@
-//! `harmony-model`: what a person sees in a channel, folded from its op log.
+//! `harmony-model`: what a person sees in a space, folded from its op log.
 //!
-//! A channel's log is a set of logged ops ([`Message`]s carrying a [`Content`]).
+//! A space's log is a set of logged ops ([`Message`]s carrying a [`Content`]).
 //! Only [`Content::Post`] is a line a person reads; every other kind folds onto a
-//! post (edits, deletes, reactions) or onto channel state (the custom-emoji set,
+//! post (edits, deletes, reactions) or onto space state (the custom-emoji set,
 //! call presence). This crate holds those folds, so the GUI only renders their
 //! result and every client folds the same log the same way.
 //!
@@ -30,8 +30,8 @@ mod revisions;
 mod unread;
 
 pub use calls::{fold_calls, CallFold, CallLine};
-pub use emoji::{emoji_named_in, filter_custom_emoji, fold_custom_emoji, ChannelEmoji, EmojiSet};
-pub use incremental::{ChannelModel, Delta};
+pub use emoji::{emoji_named_in, filter_custom_emoji, fold_custom_emoji, EmojiSet, SpaceEmoji};
+pub use incremental::{Delta, SpaceModel};
 pub use reactions::{fold_reactions, ReactionGroup, Reactions};
 pub use revisions::{fold_revisions, last_editable, EditView, Revisions};
 pub use unread::{mentions, mentions_after, unread_after};
