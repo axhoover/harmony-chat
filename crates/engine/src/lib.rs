@@ -60,9 +60,9 @@ mod types;
 
 pub use config::{EngineConfig, CATCH_UP_DIRECT_BUDGET, CATCH_UP_GOSSIP_BUDGET};
 pub use engine::{
-    apply_context_edit, authorize_context_change, decode_roles, decode_space_context, encode_roles,
-    encode_space_context, AdmissionCheck, ContextRefusal, Engine, EngineStore, PROTOCOL_VERSION,
-    ROLES_VERSION,
+    apply_context_edit, authorize_commit, authorize_context_change, decode_roles,
+    decode_space_context, encode_roles, encode_space_context, AdmissionCheck, ContextRefusal,
+    Engine, EngineStore, PROTOCOL_VERSION, ROLES_VERSION,
 };
 pub use types::*;
 

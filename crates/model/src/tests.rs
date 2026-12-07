@@ -144,6 +144,60 @@ fn drop_channel(tag: u8, author: u8, logical: u64, target: u8) -> Message {
     )
 }
 
+fn private(
+    tag: u8,
+    author: u8,
+    logical: u64,
+    space: u8,
+    invited: &[u8],
+    contact: Option<u8>,
+) -> Message {
+    channel_op(
+        tag,
+        author,
+        logical,
+        ChannelChange::Private {
+            space: SpaceId([space; 32]),
+            invited: invited.iter().map(|a| who(*a)).collect(),
+            contacts: contact.map(|c| vec![c; 8]).into_iter().collect(),
+        },
+    )
+}
+
+/// Private links: one entry per linked space, ordered by its oldest link; the
+/// invitees of every link are united; the newest link with contacts supplies them.
+#[test]
+fn private_links_unite_invitees_and_keep_the_newest_contacts() {
+    let log = [
+        private(3, BOB, 9, 70, &[CAROL], Some(2)),
+        private(1, ALICE, 4, 70, &[BOB], Some(1)),
+        private(2, ALICE, 2, 71, &[CAROL], Some(5)),
+        // A later link with no contacts invites nobody new and keeps the contacts.
+        private(4, ALICE, 12, 70, &[], None),
+        // An invalid link (invitees but nobody to ask) changes nothing.
+        private(5, ALICE, 13, 72, &[BOB], None),
+    ];
+    let list = fold_channels(&log);
+    assert_eq!(names(&list), vec!["general"]);
+    assert_eq!(
+        list.private().to_vec(),
+        vec![
+            PrivateLink {
+                space: SpaceId([71; 32]),
+                linked_by: vec![who(ALICE)],
+                invited: vec![who(CAROL)],
+                contacts: vec![vec![5; 8]],
+            },
+            PrivateLink {
+                space: SpaceId([70; 32]),
+                linked_by: vec![who(ALICE), who(BOB)],
+                invited: vec![who(BOB), who(CAROL)],
+                contacts: vec![vec![2; 8]],
+            },
+        ]
+    );
+}
+
 fn names(list: &ChannelList) -> Vec<String> {
     list.iter().map(|c| c.name.clone()).collect()
 }
@@ -658,6 +712,9 @@ fn mixed_log() -> Vec<Message> {
         drop_channel(34, BOB, 9, 33),
         rename(35, ALICE, 1, 36, "before-its-create"),
         create(36, ALICE, 1, "x"),
+        private(60, ALICE, 5, 70, &[BOB], Some(1)),
+        private(61, BOB, 5, 70, &[CAROL], Some(2)),
+        private(62, CAROL, 2, 71, &[ALICE], Some(3)),
         op(27, BOB, 12, Content::Post(Post::default())),
         op(
             28,

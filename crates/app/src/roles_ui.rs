@@ -84,6 +84,10 @@ pub(crate) fn permission_text(name: &str) -> (&'static str, &'static str) {
             "Approve join requests",
             "Approve or decline people who ask to join.",
         ),
+        "kick_members" => (
+            "Remove members",
+            "Remove lower-ranked members from the space. They can rejoin with an invite.",
+        ),
         "manage_messages" => ("Manage messages", "Remove other people's messages."),
         "send_messages" => ("Send messages", "Post and edit messages."),
         "add_reactions" => ("Add reactions", "React to messages."),
@@ -124,7 +128,7 @@ fn commit(ui: Ui, space: SpaceId, edit: RolesEdit) {
 }
 
 /// A member's display name, as the members sidebar shows it.
-fn display_name(ui: Ui, identity: &IdentityId) -> String {
+pub(crate) fn display_name(ui: Ui, identity: &IdentityId) -> String {
     if let Some(session) = ui.session.read().as_ref() {
         if &session.me == identity {
             let settings = ui.settings.read();

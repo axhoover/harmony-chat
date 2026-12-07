@@ -44,8 +44,8 @@ mod wire;
 
 pub use error::CryptoError;
 pub use group::{
-    frame_meta, ContextGuard, FrameMeta, Incoming, PendingMember, SpaceGroup,
-    SPACE_CONTEXT_EXTENSION,
+    frame_meta, AddedLeaf, CommitChange, ContextGuard, FrameMeta, Incoming, PendingMember,
+    SpaceGroup, SPACE_CONTEXT_EXTENSION,
 };
 pub use harmony_account::{DeviceCredential, VerifiedDevice};
 pub use provider::{DeviceSigner, HarmonyProvider, HybridCrypto};

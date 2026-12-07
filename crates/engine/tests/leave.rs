@@ -234,6 +234,29 @@ fn leaving_on_one_device_leaves_the_whole_account() {
     let (mut laptop, mut phone, mut bob) = alice_two_devices_and_bob();
     let (laptop_key, phone_key) = (laptop.engine.device_key(), phone.engine.device_key());
 
+    // Alice owns the space, and nobody else may remove an owner's devices, so
+    // she cannot just leave: she makes Bob the owner first.
+    assert!(matches!(
+        phone.engine.announce_leave(&ch, 30_000),
+        Err(harmony_engine::EngineError::OwnerMustTransfer)
+    ));
+    let handover = laptop
+        .engine
+        .edit_space_context(
+            &ch,
+            &harmony_core_types::ContextEdit::Roles(
+                harmony_core_types::RolesEdit::TransferOwnership { to: bob.id.clone() },
+            ),
+            30_000,
+        )
+        .unwrap();
+    deliver(&handover, &mut phone, &laptop.id, 30_000);
+    deliver(&handover, &mut bob, &laptop.id, 30_000);
+    phone.engine.tick(31_100).unwrap();
+    bob.engine.tick(31_100).unwrap();
+    laptop.engine.tick(35_000).unwrap();
+    assert!(bob.engine.role_table(&ch).is_owner(&bob.id));
+
     let leave = phone.engine.announce_leave(&ch, 40_000).unwrap();
     phone.engine.leave_space(&ch).unwrap();
 

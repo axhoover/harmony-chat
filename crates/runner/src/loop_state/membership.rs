@@ -339,6 +339,11 @@ impl LoopState {
                     self.drain(step).await;
                     announced = true;
                 }
+                // An owner must hand the space over first (nobody else may
+                // remove an owner's devices): refuse, and stay in the space.
+                Err(e @ harmony_engine::EngineError::OwnerMustTransfer) => {
+                    return Err(RunnerError::Engine(e));
+                }
                 Err(e) => {
                     tracing::warn!(error = %e, space = ?space, "could not announce leave; leaving locally");
                 }

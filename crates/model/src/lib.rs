@@ -33,7 +33,7 @@ mod revisions;
 mod unread;
 
 pub use calls::{fold_calls, CallFold, CallLine};
-pub use channels::{fold_channels, ChannelList, ChannelView};
+pub use channels::{fold_channels, ChannelList, ChannelView, PrivateLink};
 pub use departures::{fold_departures, Departures};
 pub use emoji::{emoji_named_in, filter_custom_emoji, fold_custom_emoji, EmojiSet, SpaceEmoji};
 pub use incremental::{Delta, SpaceModel};

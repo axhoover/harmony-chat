@@ -61,6 +61,12 @@ pub enum ContextRefusal {
     Invites,
     #[error("approving a request to join needs the admit-members permission")]
     Approvals,
+    #[error("the commit adds a member with no invite use, approval or admit-members permission")]
+    Admission,
+    #[error("the commit counts an invite use or drops an approval without adding that member")]
+    Unmatched,
+    #[error("the commit removes a member its author may not remove")]
+    Removal,
 }
 
 /// Whether `committer` may change the space context from `old` to `new`, judged by
@@ -75,7 +81,8 @@ pub enum ContextRefusal {
 ///   The only change to a kept invite is ONE more use, open to every member: it
 ///   rides the add commit of whoever admitted the joiner.
 /// - approvals: adding one needs `ADMIT_MEMBERS`; removing one is open to every
-///   member (the add commit that admits the account consumes it).
+///   member HERE (the add commit that admits the account consumes it), and
+///   [`authorize_commit`] then requires that the account really is added.
 ///
 /// It must stay deterministic: every member runs it on the same agreed state and
 /// must reach the same answer. No clock, no local state.
@@ -144,6 +151,83 @@ pub fn authorize_context_change(
     Ok(())
 }
 
+/// Whether `committer` may make a commit that changes the context from `old` to
+/// `new`, ADDS the leaves in `added` and REMOVES a leaf of each account in
+/// `removed`. This is the whole rule every member applies to every foreign commit
+/// (and the engine to its own, so an honest client never makes a commit its peers
+/// refuse). On top of [`authorize_context_change`]:
+///
+/// - **Adds.** A new device of an account that already has a leaf is always
+///   allowed. Every NEW account must be covered: by an approval the same commit
+///   consumes, by the ONE invite use the same commit counts, or by the
+///   committer's `ADMIT_MEMBERS` permission. So an invite is enforced by every
+///   member, not only by the admitter.
+/// - **No unmatched bookkeeping.** An invite use counts only in a commit that adds
+///   a new account, and an approval disappears only when its account is added or
+///   the committer holds `ADMIT_MEMBERS` (taking the approval back).
+/// - **Removes.** A leaf of the committer's own account, or of an account the
+///   committer outranks while holding `KICK_MEMBERS`
+///   ([`RoleTable::may_remove`](harmony_core_types::RoleTable::may_remove)); the
+///   owner's leaves only by the owner's own devices.
+///
+/// Like the context rule it is deterministic: only the agreed group state and the
+/// commit itself, no clock and no local knowledge (so a revoked or departed
+/// device of ANOTHER account is removed by someone with `KICK_MEMBERS`, not by
+/// whoever happens to know about it).
+pub fn authorize_commit(
+    old: &SpaceContext,
+    new: &SpaceContext,
+    committer: &IdentityId,
+    added: &[harmony_crypto::AddedLeaf],
+    removed: &[IdentityId],
+) -> Result<(), ContextRefusal> {
+    use harmony_core_types::Permissions;
+    if new != old {
+        authorize_context_change(old, new, committer)?;
+    }
+    let table = super::roles::decode_roles(&old.roles)
+        .unwrap_or_else(|_| harmony_core_types::RoleTable::sealed());
+    let admits = table
+        .permissions_of(committer)
+        .contains(Permissions::ADMIT_MEMBERS);
+
+    let mut newcomers: Vec<&IdentityId> = added
+        .iter()
+        .filter(|leaf| !leaf.already_member)
+        .map(|leaf| &leaf.account)
+        .collect();
+    newcomers.sort();
+    newcomers.dedup();
+    // At most one invite gains a use per commit (the context rule above).
+    let invite_used = new.invites.iter().any(|invite| {
+        old.invites
+            .iter()
+            .any(|before| before.key == invite.key && before.uses != invite.uses)
+    });
+    let consumed =
+        |account: &IdentityId| old.approved.contains(account) && !new.approved.contains(account);
+    let uncovered = newcomers.iter().filter(|a| !consumed(a)).count();
+    if !admits && uncovered > usize::from(invite_used) {
+        return Err(ContextRefusal::Admission);
+    }
+    if invite_used && newcomers.is_empty() {
+        return Err(ContextRefusal::Unmatched);
+    }
+    let dropped_unadmitted = old.approved.iter().any(|account| {
+        !new.approved.contains(account) && !added.iter().any(|leaf| &leaf.account == account)
+    });
+    if dropped_unadmitted && !admits {
+        return Err(ContextRefusal::Unmatched);
+    }
+    if removed
+        .iter()
+        .any(|target| !table.may_remove(committer, target))
+    {
+        return Err(ContextRefusal::Removal);
+    }
+    Ok(())
+}
+
 /// The context after `edit`. A roles edit is applied here (the engine owns the
 /// roles slot's encoding); everything else is [`SpaceContext::apply`].
 pub fn apply_context_edit(
@@ -170,21 +254,26 @@ pub fn apply_context_edit(
 }
 
 /// The [`harmony_crypto::ContextGuard`] every group carries: decode both sides and
-/// run [`authorize_context_change`]. Removing the context, or a new context this
-/// build cannot read, is refused; an unreadable OLD context counts as empty.
-pub(super) fn context_guard(
-    old: Option<&[u8]>,
-    new: Option<&[u8]>,
-    committer: &IdentityId,
-) -> Result<(), String> {
-    let new = match new {
+/// run [`authorize_commit`]. Removing the context, or a new context this build
+/// cannot read, is refused; an unreadable OLD context counts as empty. A commit
+/// that changes neither the context nor the membership (a key update) passes.
+pub(super) fn context_guard(change: &harmony_crypto::CommitChange<'_>) -> Result<(), String> {
+    if change.new_context == change.old_context
+        && change.added.is_empty()
+        && change.removed.is_empty()
+    {
+        return Ok(());
+    }
+    let new = match change.new_context {
         Some(bytes) => decode_space_context(bytes).map_err(|e| e.to_string())?,
         None => return Err("a commit may not remove the space context".into()),
     };
-    let old = old
+    let old = change
+        .old_context
         .and_then(|bytes| decode_space_context(bytes).ok())
         .unwrap_or_default();
-    authorize_context_change(&old, &new, committer).map_err(|e| e.to_string())
+    authorize_commit(&old, &new, change.committer, change.added, change.removed)
+        .map_err(|e| e.to_string())
 }
 
 /// The result of [`Engine::admission`]: whose device asks, and what to do with it.

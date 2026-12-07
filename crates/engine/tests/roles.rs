@@ -431,6 +431,140 @@ fn context_changes_need_the_matching_permission() {
 
 // === The context guard's rule, as the pure function every member runs ===
 
+/// Kicking: a moderator without the kick permission is refused; the owner
+/// removes Carol and every remaining member applies it.
+#[test]
+fn a_kick_needs_the_permission_and_removes_the_member_for_everyone() {
+    let (mut alice, mut bob, mut carol) = alice_bob_carol();
+    let ch = space();
+    assert!(matches!(
+        bob.engine.remove_member(&ch, &carol.id, 60_000),
+        Err(EngineError::NotPermitted { .. })
+    ));
+    assert!(matches!(
+        carol.engine.remove_member(&ch, &alice.id, 60_000),
+        Err(EngineError::NotPermitted { .. })
+    ));
+    let kick = alice.engine.remove_member(&ch, &carol.id, 61_000).unwrap();
+    deliver(&kick, &mut bob, &alice.id, 61_000);
+    bob.engine.tick(62_100).unwrap();
+    alice.engine.tick(66_000).unwrap();
+    let mut left = vec![alice.id.clone(), bob.id.clone()];
+    left.sort();
+    assert_eq!(alice.engine.members(&ch), left);
+    assert_eq!(bob.engine.members(&ch), left);
+    assert_eq!(alice.engine.epoch(&ch), bob.engine.epoch(&ch));
+}
+
+/// A private channel is a space of its own: linking it into the parent needs
+/// Manage channels there, being named in the link admits nobody, and only an
+/// account the private channel's own context approved gets in (with no invite).
+#[test]
+fn a_private_channel_admits_only_whom_its_own_context_approved() {
+    use harmony_core_types::{Admission, InviteRefusal};
+    let (mut alice, mut bob, mut carol) = alice_bob_carol();
+    let parent = space();
+    let secret = SpaceId([8u8; 32]);
+    alice.engine.create_space(&secret, "secret").unwrap();
+    alice
+        .engine
+        .edit_space_context(&secret, &ContextEdit::Approve(bob.id.clone()), 60_000)
+        .unwrap();
+    alice.engine.tick(66_000).unwrap();
+
+    // The link is an ordinary channel op in the parent: the owner may send it,
+    // Carol (send messages only) may not, even naming herself.
+    let link = |invited: &IdentityId| {
+        Content::Channel(ChannelChange::Private {
+            space: secret.clone(),
+            invited: vec![invited.clone()],
+            contacts: vec![vec![1, 2, 3]],
+        })
+    };
+    let sent = alice
+        .engine
+        .send_op(&parent, link(&bob.id), None, 70_000)
+        .unwrap();
+    deliver(&sent, &mut bob, &alice.id, 70_000);
+    deliver(&sent, &mut carol, &alice.id, 70_000);
+    assert!(matches!(
+        carol.engine.send_op(&parent, link(&carol.id), None, 71_000),
+        Err(EngineError::NotPermitted { .. })
+    ));
+
+    let key_package = |dev: &mut Dev| {
+        dev.engine
+            .publish_key_package(&secret)
+            .unwrap()
+            .key_exchange()
+            .iter()
+            .find_map(|k| match k {
+                KeyExchange::KeyPackage { bytes, .. } => Some(bytes.clone()),
+                _ => None,
+            })
+            .expect("a key package")
+    };
+    // Carol saw the link too, but nothing approved her.
+    let carol_kp = key_package(&mut carol);
+    let refused = alice
+        .engine
+        .admission(&secret, &carol_kp, None, 72_000)
+        .unwrap();
+    assert_eq!(
+        refused.admission,
+        Admission::Refused(InviteRefusal::Unknown)
+    );
+    // Bob was approved: admitted with no invite, and the approval is used up.
+    let bob_kp = key_package(&mut bob);
+    let check = alice
+        .engine
+        .admission(&secret, &bob_kp, None, 72_000)
+        .unwrap();
+    assert_eq!(check.account, bob.id);
+    assert_eq!(check.admission, Admission::Admit { invite: None });
+    alice
+        .engine
+        .add_member_admitted(&secret, &bob_kp, None, None, 73_000)
+        .unwrap();
+    let finalized = alice.engine.tick(79_000).unwrap();
+    let welcome = finalized
+        .key_exchange()
+        .iter()
+        .find_map(|k| match k {
+            KeyExchange::Welcome { bytes, .. } => Some(bytes.clone()),
+            _ => None,
+        })
+        .expect("a welcome");
+    bob.engine
+        .join_from_welcome(&secret, &welcome, 79_000)
+        .unwrap();
+    assert!(alice
+        .engine
+        .space_context(&secret)
+        .unwrap()
+        .approved
+        .is_empty());
+    assert!(bob.engine.role_table(&secret).is_owner(&alice.id));
+
+    // What is said in the private channel reaches its members only.
+    let said = alice
+        .engine
+        .send_op(&secret, post("just us"), None, 80_000)
+        .unwrap();
+    deliver(&said, &mut bob, &alice.id, 80_000);
+    assert_eq!(bob.engine.history(&secret).unwrap().len(), 1);
+    let frame = &said.outbound()[0];
+    // Carol (still asking to join) gets nothing out of the frame.
+    let _ = carol
+        .engine
+        .handle_inbound(&frame.space, &alice.id, &frame.frame, 80_000);
+    assert!(carol
+        .engine
+        .history(&secret)
+        .map(|h| h.is_empty())
+        .unwrap_or(true));
+}
+
 mod guard {
     use harmony_core_types::{
         IdentityId, InviteEntry, InviteKey, Permissions, RoleId, RoleTable, RolesEdit,
@@ -621,5 +755,145 @@ mod guard {
         let mut new = old.clone();
         new.meta.description = "x".into();
         assert_eq!(check(&old, &new, OWNER), Err(ContextRefusal::Meta));
+    }
+
+    // ---- membership: who a commit adds and removes (`authorize_commit`) ----
+
+    use harmony_crypto::AddedLeaf;
+    use harmony_engine::authorize_commit;
+
+    fn newcomer(n: u8) -> AddedLeaf {
+        AddedLeaf {
+            account: who(n),
+            already_member: false,
+        }
+    }
+
+    fn commit(
+        old: &SpaceContext,
+        new: &SpaceContext,
+        by: u8,
+        added: &[AddedLeaf],
+        removed: &[u8],
+    ) -> Result<(), ContextRefusal> {
+        let removed: Vec<IdentityId> = removed.iter().map(|n| who(*n)).collect();
+        authorize_commit(old, new, &who(by), added, &removed)
+    }
+
+    #[test]
+    fn a_new_member_needs_an_invite_use_an_approval_or_an_admitter() {
+        let mut old = base();
+        old.invites.push(invite(9, OWNER));
+        // No invite, no approval, no permission: refused, whoever it is.
+        assert_eq!(
+            commit(&old, &old, NOBODY, &[newcomer(50)], &[]),
+            Err(ContextRefusal::Admission)
+        );
+        // Someone who may admit members adds freely.
+        assert_eq!(commit(&old, &old, HELPER, &[newcomer(50)], &[]), Ok(()));
+        assert_eq!(commit(&old, &old, OWNER, &[newcomer(50)], &[]), Ok(()));
+        // A new device of a member needs nothing.
+        let device = AddedLeaf {
+            account: who(NOBODY),
+            already_member: true,
+        };
+        assert_eq!(commit(&old, &old, NOBODY, &[device], &[]), Ok(()));
+
+        // One invite use covers ONE newcomer, not two.
+        let mut used = old.clone();
+        used.invites[0].uses = 1;
+        assert_eq!(commit(&old, &used, NOBODY, &[newcomer(50)], &[]), Ok(()));
+        assert_eq!(
+            commit(&old, &used, NOBODY, &[newcomer(50), newcomer(51)], &[]),
+            Err(ContextRefusal::Admission)
+        );
+        // Two devices of the same new account are one newcomer.
+        assert_eq!(
+            commit(&old, &used, NOBODY, &[newcomer(50), newcomer(50)], &[]),
+            Ok(())
+        );
+
+        // A consumed approval covers exactly its account.
+        let mut approved = old.clone();
+        approved.approved.push(who(50));
+        assert_eq!(
+            commit(&approved, &old, NOBODY, &[newcomer(50)], &[]),
+            Ok(())
+        );
+        assert_eq!(
+            commit(&approved, &old, NOBODY, &[newcomer(51)], &[]),
+            Err(ContextRefusal::Admission)
+        );
+        // An approval that is NOT consumed admits nobody yet.
+        assert_eq!(
+            commit(&approved, &approved, NOBODY, &[newcomer(51)], &[]),
+            Err(ContextRefusal::Admission)
+        );
+    }
+
+    #[test]
+    fn invite_uses_and_approvals_change_only_with_the_matching_add() {
+        let mut old = base();
+        old.invites.push(invite(9, OWNER));
+        // Counting a use with nobody added burns the invite: refused for everyone.
+        let mut used = old.clone();
+        used.invites[0].uses = 1;
+        assert_eq!(
+            commit(&old, &used, NOBODY, &[], &[]),
+            Err(ContextRefusal::Unmatched)
+        );
+        assert_eq!(
+            commit(&old, &used, OWNER, &[], &[]),
+            Err(ContextRefusal::Unmatched)
+        );
+        // Dropping someone's approval without admitting them needs admit-members.
+        let mut approved = old.clone();
+        approved.approved.push(who(50));
+        assert_eq!(
+            commit(&approved, &old, NOBODY, &[], &[]),
+            Err(ContextRefusal::Unmatched)
+        );
+        assert_eq!(commit(&approved, &old, HELPER, &[], &[]), Ok(()));
+    }
+
+    #[test]
+    fn removing_a_member_needs_the_kick_permission_and_a_higher_rank() {
+        const BOUNCER: u8 = 4;
+        let mut old = base();
+        let mut table = harmony_engine::decode_roles(&old.roles).unwrap();
+        for edit in [
+            RolesEdit::CreateRole {
+                name: "bouncer".into(),
+                color: None,
+                permissions: Permissions::KICK_MEMBERS,
+            },
+            RolesEdit::Grant {
+                account: who(BOUNCER),
+                role: RoleId(1),
+            },
+        ] {
+            table = table.apply(&edit).unwrap();
+        }
+        old.roles = encode_roles(&table).unwrap();
+        let remove = |by: u8, target: u8| commit(&old, &old, by, &[], &[target]);
+
+        // Without the permission: only one's own account's devices.
+        assert_eq!(remove(NOBODY, NOBODY), Ok(()));
+        assert_eq!(remove(NOBODY, 60), Err(ContextRefusal::Removal));
+        assert_eq!(remove(HELPER, NOBODY), Err(ContextRefusal::Removal));
+        // With it: members below, never an equal, a higher role or the owner.
+        assert_eq!(remove(BOUNCER, NOBODY), Ok(()));
+        assert_eq!(remove(BOUNCER, BOUNCER), Ok(()));
+        assert_eq!(remove(BOUNCER, HELPER), Err(ContextRefusal::Removal));
+        assert_eq!(remove(BOUNCER, OWNER), Err(ContextRefusal::Removal));
+        // The owner removes anyone else; the owner's devices only by the owner.
+        assert_eq!(remove(OWNER, HELPER), Ok(()));
+        assert_eq!(remove(OWNER, BOUNCER), Ok(()));
+        assert_eq!(remove(OWNER, OWNER), Ok(()));
+        // One refused removal refuses the whole commit.
+        assert_eq!(
+            commit(&old, &old, BOUNCER, &[], &[NOBODY, HELPER]),
+            Err(ContextRefusal::Removal)
+        );
     }
 }

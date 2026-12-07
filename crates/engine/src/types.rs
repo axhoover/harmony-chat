@@ -651,6 +651,9 @@ pub enum EngineError {
         /// What sending it needs ([`harmony_core_types::permission_for`]).
         needed: harmony_core_types::Permissions,
     },
+    /// The owner of a space that has other members tried to leave it.
+    #[error("you own this space: make someone else the owner before you leave")]
+    OwnerMustTransfer,
     #[error("invalid profile: {0}")]
     InvalidProfile(String),
     #[error("not joined to channel {0:?}")]

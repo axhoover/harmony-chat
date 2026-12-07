@@ -146,7 +146,7 @@ const RECENT_MESSAGE_MS: u64 = 5 * 60_000;
 /// space context in MLS group-context extension 0xF0A1, and the `ADMISSION` content
 /// kind (8).
 /// 18 (roles, DEFERRED.md #118): the role table in the space context's `roles` slot,
-/// permission checks on every logged op, and the `MODERATE` content kind (11).
+/// permission checks on every logged op, and the `MODERATE` content kind (12).
 pub const PROTOCOL_VERSION: u32 = 18;
 
 /// Bounded trust on a peer's ADVERTISED protocol version (mirrors
@@ -1183,8 +1183,8 @@ mod signals;
 mod space_context;
 pub use roles::{decode_roles, encode_roles, ROLES_VERSION};
 pub use space_context::{
-    apply_context_edit, authorize_context_change, decode_space_context, encode_space_context,
-    AdmissionCheck, ContextRefusal,
+    apply_context_edit, authorize_commit, authorize_context_change, decode_space_context,
+    encode_space_context, AdmissionCheck, ContextRefusal,
 };
 mod sync;
 mod testing;

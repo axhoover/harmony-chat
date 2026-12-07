@@ -73,7 +73,7 @@ pub(super) mod content_kinds {
     pub(in crate::engine) const CHANNEL: u32 = 7; // postcard(ChannelChange)
     pub(in crate::engine) const ADMISSION: u32 = 8; // postcard(AdmissionOp)
                                                     // 9 and 10 are taken by pins and votes (PR 35).
-    pub(in crate::engine) const MODERATE: u32 = 11; // postcard(MessageId)
+    pub(in crate::engine) const MODERATE: u32 = 12; // postcard(MessageId)
 }
 
 /// Body of a [`Content::Edit`].
@@ -423,6 +423,11 @@ mod payload_codec_tests {
             Content::Channel(ChannelChange::Delete {
                 target: ChannelId([6; 32]),
             }),
+            Content::Channel(ChannelChange::Private {
+                space: SpaceId([8; 32]),
+                invited: vec![IdentityId([4u8; 32])],
+                contacts: vec![vec![1, 2, 3]],
+            }),
             Content::Edit {
                 target: target.clone(),
                 text: "fixed".to_string(),
@@ -470,7 +475,7 @@ mod payload_codec_tests {
             .map(|c| encode_content(c).expect("encode").0)
             .collect();
         // The three channel changes share 7.
-        assert_eq!(kinds, vec![0, 7, 7, 7, 1, 2, 3, 4, 5, 6, 11]);
+        assert_eq!(kinds, vec![0, 7, 7, 7, 7, 1, 2, 3, 4, 5, 6, 12]);
     }
 
     /// A `Leave` has an EMPTY body; any trailing bytes make it non-canonical, so it

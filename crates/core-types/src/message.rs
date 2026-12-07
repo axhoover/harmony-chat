@@ -158,11 +158,11 @@ impl Post {
     }
 }
 
-/// A change to a space's channel list, logged as [`Content::Channel`]. Any member
-/// may create a channel; only a channel's creator may rename or delete it, and the
-/// built-in [`ChannelId::GENERAL`](crate::ChannelId::GENERAL) can be neither. The
-/// fold (`harmony-model`) applies these rules, so an op that breaks them is ignored
-/// by every peer alike. A created channel's id is the creating op's id.
+/// A change to a space's channel list, logged as [`Content::Channel`]. Each needs
+/// the Manage channels permission, which every member's engine checks before the
+/// op is logged; the built-in [`ChannelId::GENERAL`](crate::ChannelId::GENERAL)
+/// can be neither renamed nor deleted. A created channel's id is the creating op's
+/// id. APPEND-ONLY: a new change takes the next variant.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ChannelChange {
     /// Create a text channel named `name`.
@@ -174,7 +174,31 @@ pub enum ChannelChange {
     },
     /// Delete `target`: it leaves the channel list and its posts stop showing.
     Delete { target: crate::ChannelId },
+    /// Link the PRIVATE channel `space` into this space and tell `invited` they
+    /// may join it. A private channel is a space of its own (its own MLS group,
+    /// so only its members can read it); this op is only the pointer that lets the
+    /// invited accounts find it and lists it under this space for its members.
+    /// Being named here admits nobody: the private channel's own context must
+    /// approve the account. Repeating the op for the same `space` invites more
+    /// people (the fold unions `invited`) and refreshes `contacts`.
+    Private {
+        space: crate::SpaceId,
+        /// Accounts told to join (at most [`MAX_PRIVATE_INVITED`], no repeats).
+        invited: Vec<crate::IdentityId>,
+        /// Transport addresses of members of `space` who can admit a joiner,
+        /// each an opaque encoding the shell understands (at most
+        /// [`MAX_PRIVATE_CONTACTS`], each at most [`MAX_PRIVATE_CONTACT_BYTES`]).
+        contacts: Vec<Vec<u8>>,
+    },
 }
+
+/// The most accounts one [`ChannelChange::Private`] op may invite (more people
+/// take another op).
+pub const MAX_PRIVATE_INVITED: usize = 32;
+/// The most admitting contacts one [`ChannelChange::Private`] op may carry.
+pub const MAX_PRIVATE_CONTACTS: usize = 3;
+/// The most bytes one such contact may take.
+pub const MAX_PRIVATE_CONTACT_BYTES: usize = 384;
 
 /// Why a [`Content`] failed validation ([`Content::validate`]).
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
@@ -195,6 +219,8 @@ pub enum ContentError {
     ChannelName(#[from] crate::ChannelNameError),
     #[error("the general channel cannot be renamed or deleted")]
     GeneralChannel,
+    #[error("a private channel link invites too many or repeated accounts, or has bad contacts")]
+    PrivateLink,
     #[error("a join request's name or note is too long or holds a control character")]
     JoinRequestText,
 }
@@ -253,6 +279,26 @@ impl Content {
                 ChannelChange::Delete { target } => {
                     if target.is_general() {
                         return Err(ContentError::GeneralChannel);
+                    }
+                    Ok(())
+                }
+                ChannelChange::Private {
+                    invited, contacts, ..
+                } => {
+                    let repeats = invited
+                        .iter()
+                        .enumerate()
+                        .any(|(i, account)| invited[..i].contains(account));
+                    let bad_contact = contacts
+                        .iter()
+                        .any(|c| c.is_empty() || c.len() > MAX_PRIVATE_CONTACT_BYTES);
+                    if invited.len() > MAX_PRIVATE_INVITED
+                        || repeats
+                        || contacts.len() > MAX_PRIVATE_CONTACTS
+                        || bad_contact
+                        || (!invited.is_empty() && contacts.is_empty())
+                    {
+                        return Err(ContentError::PrivateLink);
                     }
                     Ok(())
                 }

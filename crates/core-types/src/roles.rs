@@ -63,6 +63,9 @@ impl Permissions {
     pub const ADMIT_MEMBERS: Permissions = Permissions(1 << 5);
     // Bit 6 is reserved for removing (kicking) a lower-ranked member.
     /// Delete other members' messages.
+    /// Remove a lower-ranked member from the space (all their devices). They can
+    /// come back with a valid invite.
+    pub const KICK_MEMBERS: Permissions = Permissions(1 << 6);
     pub const MANAGE_MESSAGES: Permissions = Permissions(1 << 7);
     // Bit 8 is reserved for removing other members' custom emoji.
     /// Post messages.
@@ -91,13 +94,14 @@ impl Permissions {
 
     /// Every permission this build knows AND ENFORCES, with its stable name, in
     /// display order. A permission is added here only together with its check.
-    pub const NAMED: [(Permissions, &'static str); 13] = [
+    pub const NAMED: [(Permissions, &'static str); 14] = [
         (Self::ADMINISTRATOR, "administrator"),
         (Self::MANAGE_SPACE, "manage_space"),
         (Self::MANAGE_ROLES, "manage_roles"),
         (Self::MANAGE_CHANNELS, "manage_channels"),
         (Self::MANAGE_INVITES, "manage_invites"),
         (Self::ADMIT_MEMBERS, "admit_members"),
+        (Self::KICK_MEMBERS, "kick_members"),
         (Self::MANAGE_MESSAGES, "manage_messages"),
         (Self::SEND_MESSAGES, "send_messages"),
         (Self::ADD_REACTIONS, "add_reactions"),
@@ -403,6 +407,19 @@ impl RoleTable {
             .iter()
             .position(|r| held.contains(&r.id))
             .map_or(self.roles.len() + 1, |i| i + 1)
+    }
+
+    /// Whether a commit by `actor` may remove a leaf of `target` from the space:
+    /// one's own account's devices always; anyone else's needs
+    /// [`Permissions::KICK_MEMBERS`] and a strictly higher rank (so never the
+    /// owner's). In an ownerless table everyone may do everything.
+    pub fn may_remove(&self, actor: &IdentityId, target: &IdentityId) -> bool {
+        self.owner.is_none()
+            || actor == target
+            || (self
+                .permissions_of(actor)
+                .contains(Permissions::KICK_MEMBERS)
+                && self.outranks(actor, target))
     }
 
     /// Whether `actor` outranks `target` (strictly).

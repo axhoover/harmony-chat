@@ -9,13 +9,17 @@
 //! whose author held the manage-channels permission in the epoch it was sent
 //! (`harmony_core_types::permission_for`), so every logged channel op counts.
 //!
+//! - A `Private` op links a private channel (a space of its own) and names who was
+//!   invited to it; see [`PrivateLink`].
+//!
 //! Renames and deletes are matched to their target by id after all creates are
 //! known, so a rename that sorts (or arrives) before its create still applies.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use harmony_core_types::{
     validate_channel_name, ChannelChange, ChannelId, Content, IdentityId, Message, MessageId,
+    SpaceId,
 };
 
 use crate::{order_key, ordered_valid, OrderKey};
@@ -35,6 +39,7 @@ pub struct ChannelView {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChannelList {
     channels: Vec<ChannelView>,
+    private: Vec<PrivateLink>,
 }
 
 impl Default for ChannelList {
@@ -45,14 +50,37 @@ impl Default for ChannelList {
                 name: ChannelId::GENERAL_NAME.to_string(),
                 creator: None,
             }],
+            private: Vec::new(),
         }
     }
+}
+
+/// A private channel linked into a space (`ChannelChange::Private`): a pointer to
+/// a space of its own. It says nothing about who IS in it (only that space's
+/// members know), nor its name (that space's context holds it).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrivateLink {
+    /// The private channel's own space.
+    pub space: SpaceId,
+    /// Everyone who logged a link op for it, sorted. A shell should only treat
+    /// `space` as belonging here if one of them runs that space, so a member
+    /// cannot tuck someone else's space under this one.
+    pub linked_by: Vec<IdentityId>,
+    /// Everyone any link op for it invited, sorted.
+    pub invited: Vec<IdentityId>,
+    /// The admitting contacts of the NEWEST link op that carried any.
+    pub contacts: Vec<Vec<u8>>,
 }
 
 impl ChannelList {
     /// The channels in display order (never empty: `#general` is always first).
     pub fn iter(&self) -> impl Iterator<Item = &ChannelView> {
         self.channels.iter()
+    }
+
+    /// The private channels linked into the space, oldest link first.
+    pub fn private(&self) -> &[PrivateLink] {
+        &self.private
     }
 
     /// The channel `id`, if it is listed (created and not deleted).
@@ -135,8 +163,55 @@ pub(crate) fn fold_channel_changes<'a>(
                     channel.deleted = true;
                 }
             }
+            ChannelChange::Private { .. } => {}
         }
     }
+    // Private links: per linked space, the oldest link orders it, every link's
+    // invitees are united, and the newest link that names contacts supplies them.
+    struct Linked {
+        first: OrderKey,
+        linked_by: BTreeSet<IdentityId>,
+        invited: BTreeSet<IdentityId>,
+        contacts: Option<(OrderKey, Vec<Vec<u8>>)>,
+    }
+    let mut linked: HashMap<SpaceId, Linked> = HashMap::new();
+    for (order, _, author, change) in &changes {
+        if let ChannelChange::Private {
+            space,
+            invited,
+            contacts,
+        } = change
+        {
+            let link = linked.entry(space.clone()).or_insert_with(|| Linked {
+                first: *order,
+                linked_by: BTreeSet::new(),
+                invited: BTreeSet::new(),
+                contacts: None,
+            });
+            link.first = link.first.min(*order);
+            link.linked_by.insert((*author).clone());
+            link.invited.extend(invited.iter().cloned());
+            let newer = link.contacts.as_ref().is_none_or(|(at, _)| *order > *at);
+            if !contacts.is_empty() && newer {
+                link.contacts = Some((*order, contacts.clone()));
+            }
+        }
+    }
+    let mut private: Vec<(OrderKey, PrivateLink)> = linked
+        .into_iter()
+        .map(|(space, link)| {
+            (
+                link.first,
+                PrivateLink {
+                    space,
+                    linked_by: link.linked_by.into_iter().collect(),
+                    invited: link.invited.into_iter().collect(),
+                    contacts: link.contacts.map(|(_, c)| c).unwrap_or_default(),
+                },
+            )
+        })
+        .collect();
+    private.sort_by_key(|(first, _)| *first);
     let mut rest: Vec<(OrderKey, ChannelView)> = made
         .into_iter()
         .filter(|(_, m)| !m.deleted)
@@ -154,5 +229,6 @@ pub(crate) fn fold_channel_changes<'a>(
     rest.sort_by_key(|(created, _)| *created);
     let mut list = ChannelList::default();
     list.channels.extend(rest.into_iter().map(|(_, view)| view));
+    list.private = private.into_iter().map(|(_, link)| link).collect();
     list
 }

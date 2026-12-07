@@ -3739,6 +3739,9 @@ fn content_snippet(content: &Content) -> String {
             format!("renamed a channel to #{name}")
         }
         Content::Channel(ChannelChange::Delete { .. }) => "deleted a channel".to_string(),
+        Content::Channel(ChannelChange::Private { .. }) => {
+            "invited people to a private channel".to_string()
+        }
         Content::Leave => "left the space".to_string(),
         Content::Admission(_) => "join request".to_string(),
     };
@@ -6914,6 +6917,8 @@ fn LeaveModal() -> Element {
                             spawn(async move {
                                 if let Err(e) = session.handle.leave_space(space).await {
                                     tracing::warn!("leave failed: {e}");
+                                    // E.g. the owner must hand the space over first.
+                                    show_notice(ui, format!("Couldn't leave: {e}"));
                                 }
                                 ui.leave_confirm.clone().set(None);
                             });

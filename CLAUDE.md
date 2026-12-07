@@ -319,7 +319,7 @@ that still binds new work:
 - **Every logged message rides `KIND_CHAT` as `WireMessage { time, lifetime_ms, content_kind,
   content_body }`, and the RECEIVER derives its id, author and space.** `content_kind` is from
   the append-only `codec::content_kinds` registry (`POST`=0 / `EDIT`=1 / `DELETE`=2 /
-  `REACTION`=3 / `EMOJI`=4 / `CALL`=5 / `LEAVE`=6 / `CHANNEL`=7 / `ADMISSION`=8 / `MODERATE`=11 (9 and 10 are pins and votes); renumbered at protocol v12 when
+  `REACTION`=3 / `EMOJI`=4 / `CALL`=5 / `LEAVE`=6 / `CHANNEL`=7 / `ADMISSION`=8 / `MODERATE`=12 (9 to 11 are pins, votes and space policy); renumbered at protocol v12 when
   Text/File/Mention/Reply merged into ONE `Post { text, mentions, reply_to, attachments, channel }`);
   a new `Content` variant takes
   the next number and adds an arm to `encode_content` + `decode_content`, plus a row in
@@ -437,7 +437,7 @@ that still binds new work:
   SAME table: an op in the log WAS permitted, and `harmony-model` folds need no role knowledge.
   NEVER derive authority from folded ops (a newcomer's history bundle carries no author
   signatures); authority is the MLS group context only. A moderator removes someone else's message
-  with `Content::Moderate { target }` (kind `MODERATE`=11, needs Manage messages; erases like a
+  with `Content::Moderate { target }` (kind `MODERATE`=12, needs Manage messages; erases like a
   `Delete` and hides in either arrival order). The app's Roles dialog (`app/src/roles_ui.rs`)
   only hides controls; it decides nothing.
 - **Offline invites: several contacts, durable joins, a Welcome mailbox (#8).** An invite link is
