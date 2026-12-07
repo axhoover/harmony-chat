@@ -38,6 +38,7 @@ mod revisions;
 mod settings;
 mod status;
 mod typing;
+mod verify;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::AtomicBool;
@@ -1514,6 +1515,9 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                     ui.account_alert.set(Some(AccountAlert::Forked));
                 } else {
                     push_member_notice(ui, &identity, NoticeKind::AccountForked);
+                    // A fork means someone else may hold their phrase: the old
+                    // comparison no longer proves who is behind the account (R11).
+                    verify::set_verified(ui, &identity, false);
                 }
             }
             EngineEvent::DeviceSignedOut => ui.account_alert.set(Some(AccountAlert::SignedOut)),
@@ -4104,6 +4108,7 @@ fn Members() -> Element {
         .cloned()
         .unwrap_or_default();
     let settings = ui.settings.read().clone();
+    let verified_set = settings.verified.clone();
     let my_name = local_display_name(&settings, &session.username);
     // Online first, then everyone else (offline or not heard from yet), each
     // under its own heading with a count (R5).
@@ -4185,6 +4190,14 @@ fn Members() -> Element {
                                         span { class: "member-name", style: "color:{color}", "{name}" }
                                         if is_me {
                                             span { class: "member-you", "you" }
+                                        }
+                                        if !is_me && verified_set.contains(&profile::identity_hex(identity)) {
+                                            span {
+                                                class: "member-verified",
+                                                title: "Verified: you compared safety codes",
+                                                aria_label: "verified",
+                                                "✓"
+                                            }
                                         }
                                     }
                                     if show_custom {
@@ -6554,6 +6567,7 @@ fn ProfileCardPanel() -> Element {
                 if card.refresh_failed {
                     div { class: "profile-card-note", "Couldn't refresh — showing the last known profile." }
                 }
+                verify::VerifySection { identity: identity.clone(), name: name.clone() }
                 div { class: "modal-actions",
                     button { class: "btn-ghost", onclick: close, "Close" }
                 }

@@ -8,7 +8,7 @@
 //! never corrupts the file. Both take an explicit path, so the round-trip is
 //! unit-tested in a tempdir with no dependency on the real data directory.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use harmony_core_types::PresenceState;
@@ -357,6 +357,10 @@ pub struct Settings {
     pub noise_suppression: NoiseLevel,
     /// Even out our mic level (digital gain + limiter). See [`Self::echo_cancellation`].
     pub auto_gain: bool,
+    /// Accounts we compared safety codes with and marked verified (redesign R11),
+    /// as identity hex. LOCAL: never on the wire. Cleared for an account whose
+    /// history forks.
+    pub verified: BTreeSet<String>,
 }
 
 impl Settings {
@@ -394,6 +398,7 @@ impl Default for Settings {
             echo_cancellation: true,
             noise_suppression: NoiseLevel::Moderate,
             auto_gain: true,
+            verified: BTreeSet::new(),
         }
     }
 }
@@ -512,6 +517,7 @@ mod tests {
             echo_cancellation: false,
             noise_suppression: NoiseLevel::VeryHigh,
             auto_gain: false,
+            verified: BTreeSet::from(["ab".repeat(32)]),
         };
         save(&path, &original).expect("save");
         assert_eq!(load(&path), original);

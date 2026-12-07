@@ -195,7 +195,7 @@ impl NoticeKind {
             NoticeKind::DevicesRemoved(1) => format!("{name} signed out one of their devices"),
             NoticeKind::DevicesRemoved(n) => format!("{name} signed out {n} of their devices"),
             NoticeKind::AccountForked => format!(
-                "Warning: two different versions of {name}'s account exist. Someone else may have their recovery phrase. Check with them in person."
+                "Warning: two different versions of {name}'s account exist. Someone else may have their recovery phrase. Verify them again in person."
             ),
         }
     }

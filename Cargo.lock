@@ -3331,6 +3331,7 @@ dependencies = [
  "directories",
  "emojis",
  "form_urlencoded",
+ "harmony-account",
  "harmony-core-types",
  "harmony-engine",
  "harmony-identity",

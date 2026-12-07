@@ -23,6 +23,7 @@ mod keys;
 mod log;
 mod record;
 mod recovery;
+mod verify;
 
 pub use crate::device::{
     CertBody, DeviceCert, DeviceCredential, DeviceRevocation, RevocationBody, VerifiedDevice,
@@ -32,6 +33,7 @@ pub use crate::keys::{device_id, RootKey};
 pub use crate::log::{AccountLog, ForkChoice, Inception, Rotation, RotationBody};
 pub use crate::record::{AccountRecord, AccountState, DeviceStatus, MergeOutcome};
 pub use crate::recovery::RecoverySeed;
+pub use crate::verify::{safety_code, SAFETY_CODE_GROUPS};
 pub use ed25519_dalek;
 
 /// Most live devices one account may have.
