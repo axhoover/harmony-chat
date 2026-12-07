@@ -270,6 +270,171 @@ impl NoiseLevel {
     }
 }
 
+/// Declares a small `<select>`-backed preference enum: its variants with their stable
+/// `<select>` value (also the serialized name) and a human label, in menu order. Gives
+/// `OPTIONS`, `select_value`, `label` and a total `from_select` that falls back to the
+/// first-listed variant (the default) for unknown input, so a hand-edited settings file
+/// or a stale DOM value never fails.
+macro_rules! select_enum {
+    (
+        $(#[$meta:meta])*
+        $vis:vis enum $name:ident {
+            $( $(#[$vmeta:meta])* $variant:ident => ($value:literal, $label:literal) ),+ $(,)?
+        }
+    ) => {
+        $(#[$meta])*
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+        $vis enum $name {
+            $( $(#[$vmeta])* #[serde(rename = $value)] $variant ),+
+        }
+
+        impl $name {
+            /// Every variant with its `<select>` value and label, in menu order.
+            pub const OPTIONS: &'static [($name, &'static str, &'static str)] =
+                &[ $( ($name::$variant, $value, $label) ),+ ];
+
+            /// The `<select>` option value identifying this variant.
+            #[allow(dead_code)] // not every enum's menu needs it
+            pub fn select_value(self) -> &'static str {
+                match self { $( $name::$variant => $value ),+ }
+            }
+
+            /// The human label shown in the menu.
+            #[allow(dead_code)] // not every enum's menu needs it
+            pub fn label(self) -> &'static str {
+                match self { $( $name::$variant => $label ),+ }
+            }
+
+            /// Parse a `<select>` value, falling back to the first-listed variant.
+            pub fn from_select(value: &str) -> Self {
+                Self::OPTIONS
+                    .iter()
+                    .find(|(_, v, _)| *v == value)
+                    .map_or(Self::OPTIONS[0].0, |(variant, _, _)| *variant)
+            }
+        }
+
+        impl Default for $name {
+            fn default() -> Self {
+                Self::OPTIONS[0].0
+            }
+        }
+    };
+}
+
+select_enum! {
+    /// Animation preference (Settings → Accessibility). `System` follows the OS
+    /// "reduce motion" setting (`prefers-reduced-motion`): no root attribute is set.
+    pub enum Motion {
+        System => ("system", "Follow system"),
+        Reduced => ("reduced", "Reduce motion"),
+        Full => ("full", "Full motion"),
+    }
+}
+
+select_enum! {
+    /// Contrast preference (Settings → Accessibility). `System` follows the OS
+    /// (`prefers-contrast: more`): no root attribute is set.
+    pub enum Contrast {
+        System => ("system", "Follow system"),
+        Standard => ("standard", "Standard"),
+        High => ("high", "High contrast"),
+    }
+}
+
+select_enum! {
+    /// What the screen-reader live region announces (Settings → Accessibility).
+    pub enum Announce {
+        All => ("all", "Every new message"),
+        MentionsAndErrors => ("mentions", "Mentions and errors only"),
+        Off => ("off", "Nothing"),
+    }
+}
+
+select_enum! {
+    /// Which new messages notify (OS notification + sound) and which raise a rail
+    /// badge, as a default (Settings → Notifications) or a per-space override (Space
+    /// settings → Notifications). `Nothing` mutes the space: no notification and no
+    /// badge.
+    pub enum NotifyLevel {
+        All => ("all", "All messages"),
+        Mentions => ("mentions", "Only @mentions"),
+        Nothing => ("nothing", "Nothing (mute)"),
+    }
+}
+
+impl NotifyLevel {
+    /// Whether a new post (that @-mentions us or not) notifies at this level.
+    pub fn notifies(self, mentions_me: bool) -> bool {
+        match self {
+            NotifyLevel::All => true,
+            NotifyLevel::Mentions => mentions_me,
+            NotifyLevel::Nothing => false,
+        }
+    }
+
+    /// Which rail badges show at this level: `(unread count, mention count)`. An
+    /// `@mentions` space hides its plain unread count but keeps the mention badge; a
+    /// muted space shows neither.
+    pub fn badges(self) -> (bool, bool) {
+        match self {
+            NotifyLevel::All => (true, true),
+            NotifyLevel::Mentions => (false, true),
+            NotifyLevel::Nothing => (false, false),
+        }
+    }
+}
+
+/// Text-size range for Settings → Accessibility (a multiple of the 14 px base).
+pub const TEXT_SCALE_RANGE: (f32, f32) = (0.85, 1.75);
+/// Default message line height (unitless).
+pub const DEFAULT_LINE_HEIGHT: f32 = 1.5;
+/// Line-height range offered by the reading-spacing slider.
+pub const LINE_HEIGHT_RANGE: (f32, f32) = (1.2, 2.2);
+/// Letter-spacing range offered (em).
+pub const LETTER_SPACING_RANGE: (f32, f32) = (0.0, 0.12);
+/// Word-spacing range offered (em).
+pub const WORD_SPACING_RANGE: (f32, f32) = (0.0, 0.5);
+
+/// Clamp `value` into `range`, mapping NaN to `fallback`. Total: a hand-edited settings
+/// file can never push a CSS variable out of the range the UI was designed for.
+pub fn clamp_pref(value: f32, range: (f32, f32), fallback: f32) -> f32 {
+    if value.is_nan() {
+        return fallback;
+    }
+    value.clamp(range.0, range.1)
+}
+
+/// The appearance hooks a [`Settings`] value puts on the document root
+/// (`document.documentElement`): data attributes (`None` = remove it, so CSS follows
+/// the OS) and CSS custom properties. The CSS behind each hook lives in
+/// `assets/main.css`. Pure, so the mapping is unit-tested.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RootHooks {
+    pub attrs: Vec<(&'static str, Option<&'static str>)>,
+    pub vars: Vec<(&'static str, String)>,
+}
+
+impl RootHooks {
+    /// The JavaScript that applies these hooks to `document.documentElement`. Every
+    /// value is a fixed string or a formatted number, so nothing user-typed reaches
+    /// the script.
+    pub fn script(&self) -> String {
+        let mut js = String::from("(() => { const r = document.documentElement; ");
+        for (name, value) in &self.attrs {
+            match value {
+                Some(v) => js.push_str(&format!("r.setAttribute('{name}', '{v}'); ")),
+                None => js.push_str(&format!("r.removeAttribute('{name}'); ")),
+            }
+        }
+        for (name, value) in &self.vars {
+            js.push_str(&format!("r.style.setProperty('{name}', '{value}'); "));
+        }
+        js.push_str("})()");
+        js
+    }
+}
+
 /// Persisted UI preferences. `#[serde(default)]` on every field means an older
 /// or partial file still loads, with missing keys filled from [`Default`].
 ///
@@ -357,9 +522,106 @@ pub struct Settings {
     pub noise_suppression: NoiseLevel,
     /// Even out our mic level (digital gain + limiter). See [`Self::echo_cancellation`].
     pub auto_gain: bool,
+
+    // --- Accessibility (Settings → Accessibility); applied as root hooks, see
+    // [`Settings::root_hooks`]. ---
+    /// Text size as a multiple of the 14 px base (`--text-scale`).
+    pub text_scale: f32,
+    /// Animation preference (`data-motion`).
+    pub motion: Motion,
+    /// Contrast preference (`data-contrast`).
+    pub contrast: Contrast,
+    /// Always underline links, not only on hover (`data-underline-links`).
+    pub underline_links: bool,
+    /// Extra letter spacing in message text, in em (`--letter-spacing`).
+    pub letter_spacing_em: f32,
+    /// Extra word spacing in message text, in em (`--word-spacing`).
+    pub word_spacing_em: f32,
+    /// Message text line height, unitless (`--line-height`).
+    pub line_height: f32,
+    /// Colour author names with each person's chosen colour (`data-name-colors`).
+    pub name_colors: bool,
+    /// What the screen-reader live region announces.
+    pub announce: Announce,
+
+    // --- Notifications (Settings → Notifications; per space in Space settings). ---
+    /// Show an OS notification for a new message that passes the notify level.
+    pub desktop_notifications: bool,
+    /// Play a short sound for a new message that passes the notify level.
+    pub notification_sound: bool,
+    /// Put the message text in the OS notification (off = "New message" only, so
+    /// nothing readable shows on a locked or shared screen).
+    pub notification_preview: bool,
+    /// Also notify while Harmony is the focused window (never for the channel in view).
+    pub notify_when_focused: bool,
+    /// Default notify level for every space without an override.
+    pub notify_level: NotifyLevel,
+    /// Per-space notify level overrides, keyed by space name (`SpaceId.0`). Absent =
+    /// [`Self::notify_level`]. A `BTreeMap` for stable serialization.
+    pub space_notify: BTreeMap<String, NotifyLevel>,
 }
 
 impl Settings {
+    /// The notify level in force for `space` (its override, else the default).
+    pub fn notify_level_for(&self, space: &str) -> NotifyLevel {
+        self.space_notify
+            .get(space)
+            .copied()
+            .unwrap_or(self.notify_level)
+    }
+
+    /// The root attributes and CSS variables these preferences put on the document
+    /// root (see [`RootHooks`]). Numeric values are clamped into their UI ranges.
+    pub fn root_hooks(&self) -> RootHooks {
+        let motion = match self.motion {
+            Motion::System => None,
+            Motion::Reduced => Some("reduced"),
+            Motion::Full => Some("full"),
+        };
+        let contrast = match self.contrast {
+            Contrast::System => None,
+            Contrast::Standard => Some("standard"),
+            Contrast::High => Some("high"),
+        };
+        let attrs = vec![
+            ("data-motion", motion),
+            ("data-contrast", contrast),
+            (
+                "data-underline-links",
+                self.underline_links.then_some("true"),
+            ),
+            ("data-name-colors", (!self.name_colors).then_some("off")),
+        ];
+        let vars = vec![
+            (
+                "--text-scale",
+                format!("{:.2}", clamp_pref(self.text_scale, TEXT_SCALE_RANGE, 1.0)),
+            ),
+            (
+                "--letter-spacing",
+                format!(
+                    "{:.3}em",
+                    clamp_pref(self.letter_spacing_em, LETTER_SPACING_RANGE, 0.0)
+                ),
+            ),
+            (
+                "--word-spacing",
+                format!(
+                    "{:.3}em",
+                    clamp_pref(self.word_spacing_em, WORD_SPACING_RANGE, 0.0)
+                ),
+            ),
+            (
+                "--line-height",
+                format!(
+                    "{:.2}",
+                    clamp_pref(self.line_height, LINE_HEIGHT_RANGE, DEFAULT_LINE_HEIGHT)
+                ),
+            ),
+        ];
+        RootHooks { attrs, vars }
+    }
+
     /// The runner's voice-processing settings for these preferences.
     pub fn voice_processing(&self) -> harmony_runner::VoiceProcessing {
         harmony_runner::VoiceProcessing {
@@ -394,6 +656,21 @@ impl Default for Settings {
             echo_cancellation: true,
             noise_suppression: NoiseLevel::Moderate,
             auto_gain: true,
+            text_scale: 1.0,
+            motion: Motion::System,
+            contrast: Contrast::System,
+            underline_links: false,
+            letter_spacing_em: 0.0,
+            word_spacing_em: 0.0,
+            line_height: DEFAULT_LINE_HEIGHT,
+            name_colors: true,
+            announce: Announce::All,
+            desktop_notifications: true,
+            notification_sound: true,
+            notification_preview: true,
+            notify_when_focused: false,
+            notify_level: NotifyLevel::All,
+            space_notify: BTreeMap::new(),
         }
     }
 }
@@ -512,6 +789,21 @@ mod tests {
             echo_cancellation: false,
             noise_suppression: NoiseLevel::VeryHigh,
             auto_gain: false,
+            text_scale: 1.25,
+            motion: Motion::Reduced,
+            contrast: Contrast::High,
+            underline_links: true,
+            letter_spacing_em: 0.05,
+            word_spacing_em: 0.1,
+            line_height: 1.8,
+            name_colors: false,
+            announce: Announce::MentionsAndErrors,
+            desktop_notifications: false,
+            notification_sound: false,
+            notification_preview: false,
+            notify_when_focused: true,
+            notify_level: NotifyLevel::Mentions,
+            space_notify: BTreeMap::from([("noisy".to_string(), NotifyLevel::Nothing)]),
         };
         save(&path, &original).expect("save");
         assert_eq!(load(&path), original);
@@ -656,6 +948,103 @@ mod tests {
         let s = load(&path);
         assert_eq!(s.status_state, PresenceState::Active);
         assert!(s.status_custom.is_empty());
+    }
+
+    #[test]
+    fn select_enums_round_trip_and_fall_back_to_the_default() {
+        fn check<T: Copy + PartialEq + std::fmt::Debug + Default>(
+            options: &[(T, &str, &str)],
+            from: fn(&str) -> T,
+            value: fn(T) -> &'static str,
+        ) {
+            for (variant, v, _) in options {
+                assert_eq!(value(*variant), *v);
+                assert_eq!(from(v), *variant);
+            }
+            assert_eq!(from("junk"), T::default());
+            assert_eq!(T::default(), options[0].0);
+        }
+        check(Motion::OPTIONS, Motion::from_select, Motion::select_value);
+        check(
+            Contrast::OPTIONS,
+            Contrast::from_select,
+            Contrast::select_value,
+        );
+        check(
+            Announce::OPTIONS,
+            Announce::from_select,
+            Announce::select_value,
+        );
+        check(
+            NotifyLevel::OPTIONS,
+            NotifyLevel::from_select,
+            NotifyLevel::select_value,
+        );
+        // The serialized name is the select value.
+        assert_eq!(
+            serde_json::to_string(&NotifyLevel::Mentions).unwrap(),
+            "\"mentions\""
+        );
+    }
+
+    #[test]
+    fn notify_levels_gate_notifications_and_badges() {
+        assert!(NotifyLevel::All.notifies(false));
+        assert!(NotifyLevel::Mentions.notifies(true));
+        assert!(!NotifyLevel::Mentions.notifies(false));
+        assert!(!NotifyLevel::Nothing.notifies(true));
+        assert_eq!(NotifyLevel::All.badges(), (true, true));
+        assert_eq!(NotifyLevel::Mentions.badges(), (false, true));
+        assert_eq!(NotifyLevel::Nothing.badges(), (false, false));
+
+        let mut s = Settings::default();
+        assert_eq!(s.notify_level_for("any"), NotifyLevel::All);
+        s.notify_level = NotifyLevel::Mentions;
+        s.space_notify
+            .insert("loud".to_string(), NotifyLevel::Nothing);
+        assert_eq!(s.notify_level_for("loud"), NotifyLevel::Nothing);
+        assert_eq!(s.notify_level_for("other"), NotifyLevel::Mentions);
+    }
+
+    #[test]
+    fn root_hooks_follow_the_system_by_default_and_clamp() {
+        let hooks = Settings::default().root_hooks();
+        // Defaults set no attribute, so CSS follows prefers-reduced-motion/-contrast.
+        assert!(hooks.attrs.iter().all(|(_, v)| v.is_none()), "{hooks:?}");
+        assert!(hooks.vars.contains(&("--text-scale", "1.00".to_string())));
+        assert!(hooks.vars.contains(&("--line-height", "1.50".to_string())));
+
+        let s = Settings {
+            motion: Motion::Reduced,
+            contrast: Contrast::High,
+            underline_links: true,
+            name_colors: false,
+            text_scale: 9.0,
+            line_height: f32::NAN,
+            letter_spacing_em: -1.0,
+            ..Settings::default()
+        };
+        let hooks = s.root_hooks();
+        assert!(hooks.attrs.contains(&("data-motion", Some("reduced"))));
+        assert!(hooks.attrs.contains(&("data-contrast", Some("high"))));
+        assert!(hooks
+            .attrs
+            .contains(&("data-underline-links", Some("true"))));
+        assert!(hooks.attrs.contains(&("data-name-colors", Some("off"))));
+        assert!(hooks.vars.contains(&("--text-scale", "1.75".to_string())));
+        assert!(hooks.vars.contains(&("--line-height", "1.50".to_string())));
+        assert!(hooks
+            .vars
+            .contains(&("--letter-spacing", "0.000em".to_string())));
+        let js = hooks.script();
+        assert!(
+            js.contains("r.setAttribute('data-motion', 'reduced');"),
+            "{js}"
+        );
+        assert!(
+            js.contains("r.style.setProperty('--text-scale', '1.75');"),
+            "{js}"
+        );
     }
 
     #[test]
