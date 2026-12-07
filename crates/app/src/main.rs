@@ -5701,35 +5701,11 @@ fn SpaceMenuOverlay() -> Element {
                 button {
                     class: "context-menu-item",
                     onclick: move |_| {
-                        let Some(session) = ui.session.peek().clone() else {
-                            return;
-                        };
                         let space = invite_space.clone();
                         ui.space_menu.clone().set(None);
-                        spawn(async move {
-                            // Our address plus a few recently seen members, so the
-                            // joiner is admitted by whoever is online (DEFERRED.md #8).
-                            let contacts = match session
-                                .handle
-                                .invite_contacts(space.clone())
-                                .await
-                            {
-                                Ok(contacts) if !contacts.is_empty() => contacts,
-                                _ => vec![session.local_addr.clone()],
-                            };
-                            match invite::encode(&invite::Invite {
-                                space: space.clone(),
-                                contacts,
-                            }) {
-                                Ok(link) => {
-                                    // Auto-copy to the clipboard on creation (the modal still
-                                    // shows the link + a Copy button as a fallback).
-                                    copy_to_clipboard(link.clone());
-                                    ui.invite.clone().set(Some(InvitePrompt { space, link }));
-                                }
-                                Err(e) => tracing::warn!("could not encode invite: {e}"),
-                            }
-                        });
+                        // `spawn_forever`: closing the menu unmounts this scope, which
+                        // would cancel a task spawned in it.
+                        dioxus::core::spawn_forever(settings_ui::space::open_invite(ui, space));
                     },
                     "Create invite link"
                 }

@@ -56,17 +56,23 @@ fn name_of(ui: Ui, identity: &IdentityId) -> String {
         .unwrap_or_else(|| profile::short_label(identity))
 }
 
-/// Build an invite link for `space` (our own address as the inviter), copy it and
-/// show the share dialog.
-pub(crate) fn open_invite(ui: Ui, space: SpaceId) {
+/// Build an invite link for `space` (our address plus a few recently seen members,
+/// so whoever is online can admit the joiner, DEFERRED.md #8), copy it and show the
+/// share dialog. The one place both the space menu and Space settings make invites.
+pub(crate) async fn open_invite(ui: Ui, space: SpaceId) {
     let Some(session) = ui.session.peek().clone() else {
         return;
     };
+    let contacts = match session.handle.invite_contacts(space.clone()).await {
+        Ok(contacts) if !contacts.is_empty() => contacts,
+        _ => vec![session.local_addr.clone()],
+    };
     match invite::encode(&invite::Invite {
         space: space.clone(),
-        inviter: session.local_addr,
+        contacts,
     }) {
         Ok(link) => {
+            // Auto-copy on creation (the dialog also shows the link with a Copy button).
             crate::copy_to_clipboard(link.clone());
             ui.invite.clone().set(Some(InvitePrompt { space, link }));
         }
@@ -131,7 +137,9 @@ fn OverviewSection(space: SpaceId) -> Element {
                 button {
                     id: ctl("space-invite"),
                     class: "btn-accent",
-                    onclick: move |_| open_invite(ui, invite_space.clone()),
+                    onclick: move |_| {
+                        spawn(open_invite(ui, invite_space.clone()));
+                    },
                     "Create invite link"
                 }
             }
