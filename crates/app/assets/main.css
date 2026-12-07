@@ -72,9 +72,14 @@ body {
 }
 
 #main,
+/* The theme attribute sits on `.app-root`, not on <body>, so the text colour must be
+   re-resolved here: inherited from <body> it would keep the :root (dark) value, and
+   any element without its own colour would be near-white on the light theme. */
 .app-root {
   height: 100vh;
   width: 100vw;
+  color: var(--text);
+  background: var(--bg);
 }
 
 .mono {
@@ -574,30 +579,8 @@ select:focus {
   padding: 0 20px;
 }
 
-.wordmark {
-  font-size: 18px;
-  font-weight: 700;
-  color: var(--text);
-}
-
-.topbar-divider {
-  width: 1px;
-  height: 22px;
-  background: var(--border);
-}
-
 .topbar-channel {
   font-weight: 600;
-}
-
-.topbar-epoch {
-  color: var(--text-muted);
-  font-size: 12px;
-}
-
-.topbar-conn {
-  color: var(--text-muted);
-  font-size: 12px;
 }
 
 /* Per-channel connection indicator dot (rail + topbar). */
@@ -1056,12 +1039,6 @@ select:focus {
   display: flex;
   flex-direction: column;
   gap: 2px;
-}
-
-.feed-empty {
-  margin: auto;
-  color: var(--text-muted);
-  text-align: center;
 }
 
 .msg-group {
@@ -1850,98 +1827,9 @@ select:focus {
   color: var(--text-muted);
 }
 
-/* M4 epoch-awareness: the channel's MLS epoch is in flux (a membership commit
-   propagating, or we are catching up). A small, NON-BLOCKING pill floated above the
-   input — the textarea stays usable; a send is queued + auto-flushed at the converged
-   epoch. Anchored by `.composer { position: relative }`; sits below the autocomplete
-   (z-index 30) so the rare both-shown case keeps the picker on top. */
-.composer-sync {
-  position: absolute;
-  bottom: calc(100% - 4px);
-  left: 24px;
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  padding: 5px 11px;
-  border-radius: 999px;
-  background: var(--surface, #1f1f25);
-  border: 1px solid var(--border, #3a3a42);
-  color: var(--text-muted);
-  font-size: 12px;
-  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.3);
-  z-index: 20;
-}
-
-/* A gently pulsing accent dot, so the "settling" state reads as transient/in-progress. */
-.composer-sync-dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: var(--accent, #6d28d9);
-  animation: composer-sync-pulse 1s ease-in-out infinite;
-}
-
-@keyframes composer-sync-pulse {
-  0%, 100% { opacity: 0.35; }
-  50% { opacity: 1; }
-}
-
-/* Subtle tint while syncing — felt, not blocking (no lockout of the input/Send). */
-.composer.syncing .composer-input {
-  box-shadow: inset 0 0 0 1px var(--accent-soft, rgba(109, 40, 217, 0.4));
-}
-
-/* Cross-version "a peer is on a newer version — update" banner (Compat-M3, #93).
-   Floated above the composer like the sync pill; muted/info styling, dismissible,
-   and NEVER blocks the input. */
-.composer-version {
-  position: absolute;
-  bottom: calc(100% - 4px);
-  left: 24px;
-  right: 24px;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 6px 10px;
-  border-radius: 8px;
-  background: var(--surface, #1f1f25);
-  border: 1px solid var(--border, #3a3a42);
-  color: var(--text-muted);
-  font-size: 12px;
-  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.3);
-  z-index: 20;
-}
-
-.composer-version-icon {
-  flex: 0 0 auto;
-  opacity: 0.8;
-}
-
-.composer-version-text {
-  flex: 1 1 auto;
-}
-
-.composer-version-dismiss {
-  flex: 0 0 auto;
-  background: transparent;
-  border: none;
-  color: var(--text-muted);
-  cursor: pointer;
-  font-size: 12px;
-  line-height: 1;
-  padding: 2px 4px;
-  border-radius: 4px;
-}
-
-.composer-version-dismiss:hover {
-  background: var(--border, #3a3a42);
-  color: var(--text, #e8e8ea);
-}
-
 /* In-app "a newer build is available" banner (#94 v0). Mirrors the peer-version
    banner's muted/info look + dismiss, but is a TOP-anchored, centred app overlay (the
-   newer build is global, not channel-scoped) so it never overlaps the composer's
-   bottom-anchored peer-version banner. Non-blocking; dismissible. */
+   newer build is global, not channel-scoped). Non-blocking; dismissible. */
 .update-banner {
   position: fixed;
   top: 12px;
@@ -3027,4 +2915,452 @@ select:focus {
 
 .share-picker-error {
   min-height: 0;
+}
+
+/* ===================== Redesign R1: top-bar status ===================== */
+
+/* Status colours for the redesign's chips and delivery tags, per theme. Text on its
+   background is at least 4.5:1 in both themes. */
+[data-theme="dark"],
+[data-theme="system"] {
+  --status-warn-text: #f0c060;
+  --status-warn-border: #5a4313;
+  --status-warn-bg: #2a2009;
+  --status-bad-text: #ff9b9e;
+  --status-bad-border: #6b2326;
+  --status-bad-bg: #2b1012;
+}
+
+[data-theme="light"] {
+  --status-warn-text: #7a5200;
+  --status-warn-border: #e7cf98;
+  --status-warn-bg: #fdf5e2;
+  --status-bad-text: #a4161a;
+  --status-bad-border: #f1b9bb;
+  --status-bad-bg: #fdecec;
+}
+
+@media (prefers-color-scheme: light) {
+  [data-theme="system"] {
+    --status-warn-text: #7a5200;
+    --status-warn-border: #e7cf98;
+    --status-warn-bg: #fdf5e2;
+    --status-bad-text: #a4161a;
+    --status-bad-border: #f1b9bb;
+    --status-bad-bg: #fdecec;
+  }
+}
+
+.topbar-title {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  min-width: 0;
+}
+
+.topbar-channel {
+  font-size: 15px;
+  white-space: nowrap;
+}
+
+.topbar-space {
+  color: var(--text-muted);
+  font-size: 13px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* The one status chip: shown only when something is not normal, always with words
+   (colour is never the only signal). */
+.status-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 3px 11px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.status-chip-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--text-muted);
+  flex: 0 0 auto;
+}
+
+.status-chip.neutral .status-chip-dot {
+  animation: status-pulse 1.2s ease-in-out infinite;
+}
+
+.status-chip.warn {
+  color: var(--status-warn-text);
+  border-color: var(--status-warn-border);
+  background: var(--status-warn-bg);
+}
+
+.status-chip.warn .status-chip-dot {
+  background: var(--status-warn-text);
+}
+
+@keyframes status-pulse {
+  0%, 100% { opacity: 0.35; }
+  50% { opacity: 1; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .status-chip.neutral .status-chip-dot {
+    animation: none;
+  }
+}
+
+/* "About this space": a small round info button beside the title. */
+.topbar-info {
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  border: 1px solid var(--border);
+  color: var(--text-muted);
+  font: italic 700 13px Georgia, "Times New Roman", serif;
+  line-height: 22px;
+  text-align: center;
+  flex: 0 0 auto;
+  cursor: pointer;
+}
+
+.topbar-info:hover,
+.topbar-info[aria-expanded="true"] {
+  color: var(--text);
+  background: var(--surface-2);
+}
+
+.popover-scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 55;
+}
+
+.status-popover {
+  position: fixed;
+  top: 56px;
+  left: 252px;
+  width: 380px;
+  max-width: calc(100vw - 32px);
+  max-height: calc(100vh - 72px);
+  overflow-y: auto;
+  padding: 16px 18px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.4);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.status-popover-title {
+  font-size: 16px;
+  margin: 0;
+}
+
+.status-popover-sub {
+  margin: -6px 0 0;
+  color: var(--text-muted);
+  font-size: 12.5px;
+}
+
+.status-popover-state {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 9px 12px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+}
+
+.status-popover-state p {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 13px;
+}
+
+.status-popover-state.warn {
+  border-color: var(--status-warn-border);
+}
+
+.status-popover-facts {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 13px;
+}
+
+.status-popover-tech {
+  border-top: 1px solid var(--border);
+  padding-top: 8px;
+  color: var(--text-muted);
+  font-size: 12.5px;
+}
+
+.status-popover-tech summary {
+  cursor: pointer;
+  color: var(--text);
+  font-weight: 600;
+}
+
+.status-popover-tech dl {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 4px 14px;
+  margin: 8px 0 0;
+}
+
+.status-popover-tech dt {
+  color: var(--text-muted);
+}
+
+.status-popover-tech dd {
+  margin: 0;
+  font-family: ui-monospace, Menlo, Consolas, monospace;
+  color: var(--text);
+}
+
+/* ===================== Redesign R3: a readable message list ===================== */
+
+/* The start of a channel: what this place is (and, while empty, how to fill it). */
+.feed-intro {
+  padding: 24px 0 16px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+}
+
+.feed-intro-hash {
+  width: 56px;
+  height: 56px;
+  border-radius: 50%;
+  background: var(--surface-2);
+  display: grid;
+  place-items: center;
+  font-size: 30px;
+  font-weight: 700;
+  color: var(--text-muted);
+}
+
+.feed-intro-title {
+  margin: 6px 0 0;
+  font-size: 22px;
+}
+
+.feed-intro-text {
+  margin: 0;
+  color: var(--text-muted);
+  max-width: 60ch;
+}
+
+.feed-intro-actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-top: 8px;
+}
+
+.feed-intro-hint {
+  color: var(--text-muted);
+  font-size: 13px;
+}
+
+/* Day and "new" dividers: a rule with a centred label. */
+.feed-day,
+.feed-new {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 12px 0 4px;
+  color: var(--text-muted);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.feed-day::before,
+.feed-day::after,
+.feed-new::before,
+.feed-new::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--border);
+}
+
+.feed-new {
+  color: var(--status-bad-text);
+}
+
+.feed-new::before,
+.feed-new::after {
+  background: color-mix(in srgb, var(--status-bad-text) 55%, transparent);
+}
+
+/* A continuation line's time sits in the avatar gutter, shown on hover or focus. */
+.msg-line-time {
+  position: absolute;
+  left: -52px;
+  width: 42px;
+  text-align: right;
+  top: 3px;
+  font-size: 10.5px;
+  color: var(--text-muted);
+  opacity: 0;
+  pointer-events: none;
+}
+
+.msg-line:hover .msg-line-time,
+.msg-line:focus-within .msg-line-time {
+  opacity: 1;
+}
+
+/* "Jump to present": appears once the reader scrolls up (see `feed_scroll_js`). */
+.feed-wrap {
+  position: relative;
+}
+
+.jump-present {
+  position: absolute;
+  right: 24px;
+  bottom: 92px;
+  z-index: 15;
+  padding: 6px 14px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: #fff;
+  font-size: 13px;
+  font-weight: 600;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35);
+  cursor: pointer;
+  opacity: 0;
+  visibility: hidden;
+  transform: translateY(6px);
+  transition: opacity 0.15s ease, transform 0.15s ease, visibility 0.15s;
+}
+
+.feed-wrap.scrolled-up .jump-present {
+  opacity: 1;
+  visibility: visible;
+  transform: none;
+}
+
+.jump-present:hover {
+  background: var(--accent-pressed);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .jump-present {
+    transition: none;
+  }
+}
+
+/* ===================== Redesign R8: delivery states ===================== */
+
+.msg-tag.waiting {
+  color: var(--status-warn-text);
+  font-style: normal;
+}
+
+/* ===================== Redesign R4: the home screen ===================== */
+
+.home {
+  flex: 1;
+  overflow-y: auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 32px 24px;
+}
+
+.home-card {
+  width: 100%;
+  max-width: 560px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 12px;
+}
+
+.home-title {
+  margin: 0;
+  font-size: 24px;
+}
+
+.home-text {
+  margin: 0;
+  color: var(--text-muted);
+}
+
+.home-steps {
+  list-style: none;
+  margin: 8px 0 0;
+  padding: 0;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.home-step {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 14px 16px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+}
+
+.home-step-mark {
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  border: 2px solid var(--border);
+  display: grid;
+  place-items: center;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text-muted);
+  flex: 0 0 auto;
+}
+
+.home-step.done .home-step-mark {
+  background: var(--success, #3fb950);
+  border-color: var(--success, #3fb950);
+  color: #fff;
+}
+
+.home-step-text {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.home-step-text span {
+  color: var(--text-muted);
+  font-size: 13px;
+}
+
+.home-step .btn-accent,
+.home-step .btn-ghost {
+  flex: 0 0 auto;
+  white-space: nowrap;
 }

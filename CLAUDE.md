@@ -371,8 +371,8 @@ that still binds new work:
   to an existing wire struct). It is advertised as `MemberState::protocol` on every member-state
   beat (never logged, never relay-observed). On receipt the engine
   records the sender's version per `(channel, identity)` and, when it is `> PROTOCOL_VERSION` and
-  NEWLY ahead, emits a FLIP-ONLY `EngineEvent::PeerVersionAhead`; the app shows a dismissible
-  "update" banner. Receiver-side only (capability negotiation stays deferred, #93/#61).
+  NEWLY ahead, emits a FLIP-ONLY `EngineEvent::PeerVersionAhead`; the app shows it as the
+  top bar's dismissible "Update available" status chip. Receiver-side only (capability negotiation stays deferred, #93/#61).
 - **The store refuses a database from another schema (`store::SCHEMA_VERSION`).** `RedbStore::open`
   stamps a new database with `SCHEMA_VERSION` in the `meta` table and refuses any other version,
   or an unversioned database that holds data, with `StoreError::SchemaMismatch`. There are NO
@@ -496,8 +496,8 @@ that still binds new work:
   multi-epoch gap re-queues and the next applied commit retries — self-correcting). `is_syncing =
   has_pending_commit || is_behind` drives `EngineEvent::SyncStateChanged { space, syncing }`,
   which is FLIP-ONLY (emitted via `emit_sync_if_changed` only when the state changes, never per
-  frame — like `SpeakingChanged`). The app shows a NON-BLOCKING composer pill; the textarea + Send
-  stay usable (a queued send rides the existing "sending…" path). Do NOT repurpose the `behind`
+  frame — like `SpeakingChanged`). The app shows it as the top bar's "Catching up…" status chip;
+  the textarea + Send stay usable (a queued send rides the existing "Sending…" path). Do NOT repurpose the `behind`
   rate-limit map for this — it is cleared on any successful frame and is NOT a durable behind signal.
 - **A message over `MAX_MESSAGE_CONTENT_BYTES` rides the BLOB rail, not gossip (#7).** Gossip
   frames were capped at ~4 KiB when this was built (the cap is now 256 KiB, raised for post-quantum
@@ -514,6 +514,14 @@ that still binds new work:
   `Post`, not-own, logical > marker), and the marker is advanced FORWARD-only when a
   channel is VIEWED (opened, or a message arrives while it is selected). Live in-session increment for
   a non-selected channel is unchanged. See DEFERRED.md #74.
+- **A space shows at most ONE status, in plain words (redesign R1, `crates/app/src/status.rs`).**
+  Reachability, catch-up and a newer peer fold through the pure `status::space_status` into one
+  top-bar chip that is SILENT while all is normal; protocol detail (the MLS epoch) lives only in
+  the "About this space" popover. Do not add a permanent "connected"/"encrypted" badge or a lock
+  icon to the chrome: indicator research says a sentence beats an icon and an always-on badge
+  trains people to stop looking. The same fold decides whether an unsent message reads
+  "Waiting for a peer" or "Sending…" (R8). Feed grouping, day dividers and the "new since you
+  were last here" divider are pure rules in `crates/app/src/feed.rs`, applied by `build_feed`.
 - **Chat renders markdown DISPLAY-ONLY (app-side, `crates/app/src/render`).** The wire stays
   a post's plain `text`; `render::markdown` is a PURE, panic-free transform (text → `Block` tree),
   mapped to TYPED rsx elements (NEVER an HTML string / `dangerous_inner_html`). It now renders GFM

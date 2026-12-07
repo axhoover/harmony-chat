@@ -324,6 +324,8 @@ pub(crate) struct Ui {
     /// global popover listing recent @-mentions across all spaces; a row click
     /// jumps to the message. Toggled by the header bell control.
     pub(crate) mention_inbox: Signal<bool>,
+    /// The space-info popover under the top bar (R1) is open.
+    pub(crate) status_popover: Signal<bool>,
     /// Per-space set of identities currently IN the space's voice call, folded
     /// from the propagated [`CallEvent`] stream (`Join` inserts, `Leave` removes). A
     /// non-empty set means a call is live; its size is the participant count. Drives
@@ -378,6 +380,10 @@ pub(crate) struct Ui {
     /// feed window). Starts at [`crate::FEED_WINDOW_MESSAGES`], grows a page per
     /// "Show older messages", and resets when a space is selected.
     pub(crate) feed_window: Signal<usize>,
+    /// Where the "new since you were last here" divider goes (R3): the channel's
+    /// read watermark as it stood just BEFORE the channel was last opened, kept while
+    /// that channel stays in view. `None` = no divider (nothing was unread).
+    pub(crate) new_since: Signal<Option<(SpaceId, ChannelId, u64)>>,
     /// An account alert to show (signed out / forked), if any.
     pub(crate) account_alert: Signal<Option<AccountAlert>>,
     /// Bumped whenever our account's device set may have changed, so the
