@@ -226,6 +226,8 @@ fn App() -> Element {
         focused_share: use_signal(|| None),
         fullscreen_share: use_signal(|| None),
         feed_window: use_signal(|| FEED_WINDOW_MESSAGES),
+        history_more: use_signal(HashSet::new),
+        reply_targets: use_signal(HashMap::new),
         account_alert: use_signal(|| None),
         devices_rev: use_signal(|| 0),
     };
@@ -832,16 +834,10 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
             if let Ok(Some(context)) = session.handle.space_context(ch.clone()).await {
                 ui.contexts.write().insert(ch.clone(), context);
             }
-            if let Ok(history) = session.handle.history(ch.clone()).await {
-                let history = sort_for_display(history);
-                // Compute the persisted unread and mention badges (#89) of each channel
-                // from its durable last-read marker (backfill does NOT increment; it
-                // recomputes), so they survive a restart.
-                seed_badges(ui, ch, &history, &session.me);
-                // Attachments and custom emoji already on disk render without a click.
-                seed_files_held(ui, &session.handle, &history).await;
-                set_space_history(ui, ch, history);
-            }
+            // The space-wide ops plus the newest page of each channel, never the
+            // whole history (DEFERRED.md #113 lazy windows); badges are recomputed
+            // from each channel's lines past its watermark, so they survive a restart.
+            load_space_window(ui, &session.handle, ch, &session.me).await;
             refresh_epoch(ui, &session.handle, ch).await;
         }
         if ui.selected.peek().is_none() {
@@ -1117,14 +1113,8 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                     ui.contexts.write().insert(space.clone(), context);
                 }
                 ensure_space_listed(ui, &space);
-                if let Ok(history) = session.handle.history(space.clone()).await {
-                    let history = sort_for_display(history);
-                    // Seed the unread badge from the persisted marker (same backfill rule
-                    // as the startup repopulation above): recompute, never increment.
-                    seed_badges(ui, &space, &history, &session.me);
-                    seed_files_held(ui, &session.handle, &history).await;
-                    set_space_history(ui, &space, history);
-                }
+                // Same window + badge backfill as the startup repopulation above.
+                load_space_window(ui, &session.handle, &space, &session.me).await;
                 refresh_epoch(ui, &session.handle, &space).await;
                 refresh_members(ui, &session.handle, &space).await;
                 if ui.selected.peek().is_none() {
@@ -1363,6 +1353,27 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 show_notice(
                     ui,
                     "Screen share ended: the shared window was closed.".to_string(),
+                );
+            }
+            EngineEvent::MembershipChangeTooLarge { what, len, .. } => {
+                show_notice(
+                    ui,
+                    format!(
+                        "Couldn't add someone to this space: it has too many members for \
+                         one membership change (the {what} would be {} KB). Nobody was added.",
+                        len / 1024
+                    ),
+                );
+            }
+            EngineEvent::RevokedDevicesNotRemoved { devices, .. } => {
+                show_notice(
+                    ui,
+                    format!(
+                        "Security warning: {devices} signed-out or departed device(s) could not \
+                         be removed from this space because it has too many members for one \
+                         change. Until they are removed they can still read new messages. \
+                         Harmony will keep retrying."
+                    ),
                 );
             }
             EngineEvent::ScreenShareChanged {
@@ -3693,6 +3704,7 @@ const REPLY_SNIPPET_MAX: usize = 80;
 /// to its current display name.
 fn reply_preview(
     list: &[Message],
+    quoted: &HashMap<MessageId, Message>,
     revisions: &revisions::Revisions,
     reply_to: &MessageId,
     name_of: impl Fn(&IdentityId) -> String,
@@ -3700,7 +3712,11 @@ fn reply_preview(
     if revisions.is_deleted(reply_to) {
         return None;
     }
-    let target = list.iter().find(|m| &m.id == reply_to)?;
+    // A target above the loaded pages comes from the quoted-targets side map.
+    let target = list
+        .iter()
+        .find(|m| &m.id == reply_to)
+        .or_else(|| quoted.get(reply_to))?;
     // Quote the target as it reads now: its newest edit, if any.
     let snippet = match revisions.edits.get(reply_to) {
         Some(edit) => edit.text.split_whitespace().collect::<Vec<_>>().join(" "),
@@ -3908,13 +3924,24 @@ pub(crate) const FEED_WINDOW_MESSAGES: usize = 150;
 /// is looking at in place: the newly rendered history appears ABOVE it, so without
 /// this the viewport would stay at the same `scrollTop` and jump into the new rows.
 /// The distance from the bottom is recorded before the render and restored after it.
-fn show_older_messages(mut ui: Ui) {
+///
+/// When fewer than a page of the channel's loaded lines are still hidden and the
+/// store holds older ones, the next page is loaded first (see
+/// [`helpers::load_older_page`]).
+fn show_older_messages(mut ui: Ui, space: SpaceId, channel: ChannelId, hidden: usize) {
     spawn(async move {
         let _ = document::eval(
             "{ const f = document.querySelector('.feed'); \
                if (f) window.__harmonyFeedFromBottom = f.scrollHeight - f.scrollTop; }",
         )
         .await;
+        let in_store = ui.history_more.peek().contains(&(space.clone(), channel));
+        if in_store && hidden < FEED_WINDOW_MESSAGES {
+            let handle = ui.session.peek().as_ref().map(|s| s.handle.clone());
+            if let Some(handle) = handle {
+                load_older_page(ui, &handle, &space, channel).await;
+            }
+        }
         let wider = ui.feed_window.peek().saturating_add(FEED_WINDOW_MESSAGES);
         ui.feed_window.set(wider);
         // Two frames: the first lets Dioxus apply the edits, the second runs after
@@ -4007,8 +4034,14 @@ fn Feed() -> Element {
     };
     // Render only the channel's newest `feed_window` lines (see `FEED_WINDOW_MESSAGES`).
     let (first_shown, older) = feed_window_start(list, &channel, *ui.feed_window.read());
+    let quoted_map = ui.reply_targets.read();
+    let no_quotes = HashMap::new();
+    let quoted = quoted_map.get(&space).unwrap_or(&no_quotes);
+    // Older lines may also wait in the store, beyond the loaded pages.
+    let older_in_store = ui.history_more.read().contains(&(space.clone(), channel));
     let items = build_feed(
         list,
+        quoted,
         model,
         &session.me,
         &my_name,
@@ -4020,7 +4053,7 @@ fn Feed() -> Element {
         channel,
         first_shown,
     );
-    drop((messages, models, notices, settings));
+    drop((messages, models, notices, settings, quoted_map));
     // The call participant view sits above the feed while we are in this space's call
     // (per-user volume + active-speaker indicators); it renders nothing otherwise.
     let in_call = ui.calls.read().contains(&space);
@@ -4031,11 +4064,18 @@ fn Feed() -> Element {
                 CallView { space: space.clone() }
             }
             div { class: "feed",
-                if older > 0 {
+                if older > 0 || older_in_store {
                     button {
                         class: "feed-older",
-                        onclick: move |_| show_older_messages(ui),
-                        "Show older messages ({older} more)"
+                        onclick: {
+                            let space = space.clone();
+                            move |_| show_older_messages(ui, space.clone(), channel, older)
+                        },
+                        if older_in_store {
+                            "Show older messages"
+                        } else {
+                            "Show older messages ({older} more)"
+                        }
                     }
                 }
                 if items.is_empty() {
@@ -7483,6 +7523,7 @@ fn feed_window_start(list: &[Message], channel: &ChannelId, window: usize) -> (u
 #[allow(clippy::too_many_arguments)]
 fn build_feed(
     list: &[Message],
+    quoted: &HashMap<MessageId, Message>,
     model: &harmony_model::SpaceModel,
     me: &IdentityId,
     my_name: &str,
@@ -7628,7 +7669,7 @@ fn build_feed(
                     reply: post.reply_to.as_ref().map(|target| {
                         (
                             target.clone(),
-                            reply_preview(list, revisions, target, name_of),
+                            reply_preview(list, quoted, revisions, target, name_of),
                         )
                     }),
                     text: text.to_string(),
@@ -7860,6 +7901,7 @@ mod tests {
         ];
         let items = build_feed(
             &list,
+            &HashMap::new(),
             &harmony_model::SpaceModel::build(&list),
             &me,
             "me",
@@ -7922,6 +7964,7 @@ mod tests {
         let list = vec![msg(1_000, 1, 1, "original"), reply, empty];
         let items = build_feed(
             &list,
+            &HashMap::new(),
             &harmony_model::SpaceModel::build(&list),
             &me,
             "me",
@@ -7984,6 +8027,7 @@ mod tests {
         let send_status = HashMap::from([(MessageId([3; 32]), SendStatus::Sending)]);
         let items = build_feed(
             &list,
+            &HashMap::new(),
             &harmony_model::SpaceModel::build(&list),
             &me,
             "me",
@@ -8039,6 +8083,7 @@ mod tests {
         ];
         let items = build_feed(
             &list,
+            &HashMap::new(),
             &harmony_model::SpaceModel::build(&list),
             &me,
             "me",
@@ -8173,6 +8218,7 @@ mod tests {
         let build = |first| {
             build_feed(
                 &list,
+                &HashMap::new(),
                 &harmony_model::SpaceModel::build(&list),
                 &me,
                 "me",
@@ -8258,6 +8304,7 @@ mod tests {
         let lines = |channel: ChannelId| -> Vec<String> {
             build_feed(
                 &list,
+                &HashMap::new(),
                 &model,
                 &me,
                 "me",
@@ -8846,6 +8893,7 @@ mod tests {
         // Present target -> author + snippet.
         let got = reply_preview(
             &list,
+            &HashMap::new(),
             &revisions::Revisions::default(),
             &MessageId([7; 32]),
             name_of,
@@ -8857,11 +8905,27 @@ mod tests {
         // Missing target -> None (renders ‹message deleted›).
         assert!(reply_preview(
             &list,
+            &HashMap::new(),
             &revisions::Revisions::default(),
             &MessageId([99; 32]),
             name_of
         )
         .is_none());
+
+        // A target above the loaded pages resolves from the quoted side map.
+        let quoted: HashMap<MessageId, Message> =
+            [(MessageId([42; 32]), msg(500, 1, 42, "from long ago"))]
+                .into_iter()
+                .collect();
+        let got = reply_preview(
+            &list,
+            &quoted,
+            &revisions::Revisions::default(),
+            &MessageId([42; 32]),
+            name_of,
+        )
+        .expect("quoted preview");
+        assert_eq!(got.snippet, "from long ago");
     }
 
     /// Timing probe, not a correctness test: the app-side cost of ONE inbound chat
@@ -8933,6 +8997,7 @@ mod tests {
                 let t = Instant::now();
                 std::hint::black_box(build_feed(
                     &list,
+                    &HashMap::new(),
                     &model,
                     &me,
                     "me",

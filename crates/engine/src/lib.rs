@@ -58,7 +58,10 @@ mod config;
 mod engine;
 mod types;
 
-pub use config::{EngineConfig, CATCH_UP_DIRECT_BUDGET, CATCH_UP_GOSSIP_BUDGET};
+pub use config::{
+    EngineConfig, CATCH_UP_DIRECT_BUDGET, CATCH_UP_GOSSIP_BUDGET, MAX_COMMIT_FRAME_BYTES,
+    MAX_WELCOME_BYTES,
+};
 pub use engine::{
     authorize_context_change, decode_space_context, encode_space_context, AdmissionCheck,
     ContextRefusal, Engine, EngineStore, PROTOCOL_VERSION,

@@ -10,17 +10,17 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
-use harmony_core_types::{IdentityId, Message, MessageId, ProfileRecord, SpaceId};
+use harmony_core_types::{ChannelId, IdentityId, Message, MessageId, ProfileRecord, SpaceId};
 use redb::{Database, ReadableDatabase, ReadableTable, Table, TableDefinition, WriteTransaction};
 
 use crate::error::{backend, serialization};
 use crate::{
-    blob_ref_key, decode_message, expiry_index_key, group_entry_key, id_index_key,
-    media_counter_key, membership_key, membership_space, message_blob_hashes, message_key,
-    space_bounds, space_from_str, space_prefix, space_str, target_index_key, AccountStore,
-    GroupStateEntries, GroupStateStore, GroupStateWrite, MediaCounterStore, MembershipSlot,
-    MembershipStore, MessageLog, ProfileStore, RelayMark, RelayMarkStore, SpacePeerStore,
-    SpaceTopicStore, StoreError, WriteBatch, EXPIRY_PREFIX_LEN,
+    blob_ref_key, decode_message, expiry_index_key, feed_channel, group_entry_key, id_index_key,
+    is_space_meta, line_index_key, media_counter_key, membership_key, membership_space,
+    message_blob_hashes, message_key, space_bounds, space_from_str, space_prefix, space_str,
+    target_index_key, AccountStore, GroupStateEntries, GroupStateStore, GroupStateWrite,
+    MediaCounterStore, MembershipSlot, MembershipStore, MessageLog, ProfileStore, RelayMark,
+    RelayMarkStore, SpacePeerStore, SpaceTopicStore, StoreError, WriteBatch, EXPIRY_PREFIX_LEN,
 };
 
 const MESSAGES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("messages");
@@ -53,6 +53,13 @@ const TARGETS: TableDefinition<&[u8], ()> = TableDefinition::new("targets");
 const BLOB_REFS: TableDefinition<&[u8], u64> = TableDefinition::new("blob_refs");
 /// Store-internal metadata, keyed by a sentinel string. Kept distinct from the
 /// per-space tables so a key can never collide with a space name.
+/// The channel-lines index (`line_index_key` → `()`): every message that shows as
+/// a feed line, by `(space, channel, logical, id)`, so a page of one channel is a
+/// short range scan (see [`MessageLog::channel_lines`]).
+const CHANNEL_LINES: TableDefinition<&[u8], ()> = TableDefinition::new("channel_lines");
+/// The space-wide-ops index (the MESSAGES key → `()`): channel, custom-emoji and
+/// call ops, which every view of a space folds (see [`MessageLog::space_meta`]).
+const SPACE_META: TableDefinition<&[u8], ()> = TableDefinition::new("space_meta");
 const META: TableDefinition<&str, u64> = TableDefinition::new("meta");
 /// Key (in [`META`]) of the storage schema version the database was written with.
 const SCHEMA_VERSION_KEY: &str = "schema_version";
@@ -63,9 +70,10 @@ const SCHEMA_VERSION_KEY: &str = "schema_version";
 /// History: 2 the `Post` kind + the `MESSAGE_IDS`/`TARGETS` indexes; 3 `Post.channel` and
 /// `Content::Channel`; 4 per-entry MLS state and `BLOB_REFS`; 5 `Content::Leave` and the
 /// `MEMBERSHIP` table; 6 hybrid Ed25519 + ML-DSA-44 keys in the stored MLS state, account
-/// records and profiles; 7 32-byte `SpaceId`s in every key, `Content::Admission` and the
-/// `JoinTicket` membership slot (DEFERRED.md #117).
-pub const SCHEMA_VERSION: u64 = 7;
+/// records and profiles; 7 the `CHANNEL_LINES` and `SPACE_META` indexes (lazy history windows);
+/// 8 32-byte `SpaceId`s in every key, `Content::Admission` and the `JoinTicket` membership
+/// slot (DEFERRED.md #117).
+pub const SCHEMA_VERSION: u64 = 8;
 /// Per-space relay catch-up cursor sets (trust-model F1). Key is the space
 /// name; value is the cursors in saved order, each a fixed
 /// [`RELAY_MARK_RECORD_LEN`]-byte record (see [`encode_relay_marks`]). The table
@@ -356,7 +364,7 @@ fn check_schema(txn: &WriteTransaction) -> Result<(), StoreError> {
     }
 }
 
-/// The message log's row table and its four secondary indexes, opened together
+/// The message log's row table and its six secondary indexes, opened together
 /// in one write transaction. Every insert and removal goes through [`Self::insert`]
 /// and [`Self::remove`], so a row and its index entries always commit atomically
 /// (an index never points at a missing row, nor misses a committed one). This is
@@ -367,6 +375,8 @@ struct LogTables<'txn> {
     ids: Table<'txn, &'static [u8], u64>,
     targets: Table<'txn, &'static [u8], ()>,
     blobs: Table<'txn, &'static [u8], u64>,
+    lines: Table<'txn, &'static [u8], ()>,
+    meta: Table<'txn, &'static [u8], ()>,
 }
 
 impl<'txn> LogTables<'txn> {
@@ -377,6 +387,8 @@ impl<'txn> LogTables<'txn> {
             ids: txn.open_table(MESSAGE_IDS).map_err(backend)?,
             targets: txn.open_table(TARGETS).map_err(backend)?,
             blobs: txn.open_table(BLOB_REFS).map_err(backend)?,
+            lines: txn.open_table(CHANNEL_LINES).map_err(backend)?,
+            meta: txn.open_table(SPACE_META).map_err(backend)?,
         })
     }
 
@@ -417,6 +429,13 @@ impl<'txn> LogTables<'txn> {
                 .insert(bkey.as_slice(), count.saturating_add(1))
                 .map_err(backend)?;
         }
+        if let Some(channel) = feed_channel(&message.content) {
+            let lkey = line_index_key(space, &channel, message.time.logical, &message.id.0);
+            self.lines.insert(lkey.as_slice(), ()).map_err(backend)?;
+        }
+        if is_space_meta(&message.content) {
+            self.meta.insert(key.as_slice(), ()).map_err(backend)?;
+        }
         Ok(true)
     }
 
@@ -452,12 +471,46 @@ impl<'txn> LogTables<'txn> {
                 self.blobs.remove(bkey.as_slice()).map_err(backend)?;
             }
         }
+        if let Some(channel) = feed_channel(&message.content) {
+            let lkey = line_index_key(space, &channel, message.time.logical, &message.id.0);
+            self.lines.remove(lkey.as_slice()).map_err(backend)?;
+        }
+        if is_space_meta(&message.content) {
+            self.meta.remove(key.as_slice()).map_err(backend)?;
+        }
         Ok(())
     }
 
     /// The stored message with id `id` in `space`, found through the id index.
     fn get(&self, space: &[u8], id: &[u8; 32]) -> Result<Option<Message>, StoreError> {
         get_by_id(&self.ids, &self.messages, space, id)
+    }
+}
+
+/// The MESSAGES row a channel-lines index key points at: its trailing
+/// `logical ‖ id` completes the row's [`message_key`].
+fn line_row(
+    messages: &impl ReadableTable<&'static [u8], &'static [u8]>,
+    space: &[u8],
+    line_key: &[u8],
+) -> Result<Message, StoreError> {
+    let corrupt = || StoreError::Corrupt("malformed channel-lines key".into());
+    let tail = line_key.len().checked_sub(8 + 32).ok_or_else(corrupt)?;
+    let logical = line_key
+        .get(tail..tail + 8)
+        .and_then(|b| <[u8; 8]>::try_from(b).ok())
+        .map(u64::from_be_bytes)
+        .ok_or_else(corrupt)?;
+    let id = line_key
+        .get(tail + 8..)
+        .and_then(|b| <[u8; 32]>::try_from(b).ok())
+        .ok_or_else(corrupt)?;
+    let key = message_key(space, logical, &id);
+    match messages.get(key.as_slice()).map_err(backend)? {
+        Some(value) => decode_message(value.value()),
+        None => Err(StoreError::Corrupt(
+            "channel-lines entry without a row".into(),
+        )),
     }
 }
 
@@ -558,6 +611,89 @@ impl MessageLog for RedbStore {
                 }
             }
             out.sort_by(|a, b| (a.time.logical, &a.id).cmp(&(b.time.logical, &b.id)));
+            Ok(out)
+        })
+    }
+
+    fn channel_lines(
+        &self,
+        space: &SpaceId,
+        channel: &ChannelId,
+        before: Option<(u64, &MessageId)>,
+        limit: usize,
+    ) -> Result<Vec<Message>, StoreError> {
+        with_read_txn!(self, |txn| {
+            let lines = txn.open_table(CHANNEL_LINES).map_err(backend)?;
+            let messages = txn.open_table(MESSAGES).map_err(backend)?;
+            let lo = line_index_key(&space.0, channel, u64::MIN, &[0x00; 32]);
+            // Exclusive upper bound: the cursor's own key (it is already shown),
+            // else one past the channel's last possible key.
+            let hi = match before {
+                Some((logical, id)) => line_index_key(&space.0, channel, logical, &id.0),
+                None => {
+                    let mut hi = line_index_key(&space.0, channel, u64::MAX, &[0xFF; 32]);
+                    hi.push(0);
+                    hi
+                }
+            };
+            let mut out = Vec::with_capacity(limit.min(1024));
+            for entry in lines
+                .range(lo.as_slice()..hi.as_slice())
+                .map_err(backend)?
+                .rev()
+                .take(limit)
+            {
+                let (key, _) = entry.map_err(backend)?;
+                out.push(line_row(&messages, &space.0, key.value())?);
+            }
+            out.reverse();
+            Ok(out)
+        })
+    }
+
+    fn channel_lines_after(
+        &self,
+        space: &SpaceId,
+        channel: &ChannelId,
+        after: u64,
+        limit: usize,
+    ) -> Result<Vec<Message>, StoreError> {
+        with_read_txn!(self, |txn| {
+            let lines = txn.open_table(CHANNEL_LINES).map_err(backend)?;
+            let messages = txn.open_table(MESSAGES).map_err(backend)?;
+            let Some(first) = after.checked_add(1) else {
+                return Ok(Vec::new());
+            };
+            let lo = line_index_key(&space.0, channel, first, &[0x00; 32]);
+            let hi = line_index_key(&space.0, channel, u64::MAX, &[0xFF; 32]);
+            let mut out = Vec::new();
+            for entry in lines
+                .range(lo.as_slice()..=hi.as_slice())
+                .map_err(backend)?
+                .take(limit)
+            {
+                let (key, _) = entry.map_err(backend)?;
+                out.push(line_row(&messages, &space.0, key.value())?);
+            }
+            Ok(out)
+        })
+    }
+
+    fn space_meta(&self, space: &SpaceId) -> Result<Vec<Message>, StoreError> {
+        with_read_txn!(self, |txn| {
+            let meta = txn.open_table(SPACE_META).map_err(backend)?;
+            let messages = txn.open_table(MESSAGES).map_err(backend)?;
+            let (lo, hi) = space_bounds(&space.0);
+            let mut out = Vec::new();
+            for entry in meta.range(lo.as_slice()..=hi.as_slice()).map_err(backend)? {
+                let (key, _) = entry.map_err(backend)?;
+                match messages.get(key.value()).map_err(backend)? {
+                    Some(value) => out.push(decode_message(value.value())?),
+                    None => {
+                        return Err(StoreError::Corrupt("space-meta entry without a row".into()))
+                    }
+                }
+            }
             Ok(out)
         })
     }
@@ -1119,6 +1255,18 @@ impl RedbStore {
         Ok((
             ids.len().map_err(backend)? as usize,
             targets.len().map_err(backend)? as usize,
+        ))
+    }
+
+    /// Test-only: `(channel-lines, space-meta)` index entry counts.
+    pub(crate) fn test_window_index_lens(&self) -> Result<(usize, usize), StoreError> {
+        use redb::ReadableTableMetadata;
+        let txn = self.db.begin_read().map_err(backend)?;
+        let lines = txn.open_table(CHANNEL_LINES).map_err(backend)?;
+        let meta = txn.open_table(SPACE_META).map_err(backend)?;
+        Ok((
+            lines.len().map_err(backend)? as usize,
+            meta.len().map_err(backend)? as usize,
         ))
     }
 

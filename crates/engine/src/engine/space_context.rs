@@ -162,6 +162,7 @@ impl<S: EngineStore> Engine<S> {
                 return Err(EngineError::CommitInFlight(space.clone()));
             }
             let commit = active.group.update_space_context(&self.signer, &encoded)?;
+            commit::check_commit_size(space, active, &self.config, &commit, None)?;
             active.pending = Some(PendingCommit {
                 commit_bytes: commit.clone(),
                 intent: CommitIntent::UpdateContext { edit: edit.clone() },

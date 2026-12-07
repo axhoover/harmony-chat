@@ -1018,7 +1018,7 @@ ephemeral skippable `KIND_TYPING` beat. See CLAUDE.md for the invariants. Limits
 
 ## Post-quantum cryptography (see docs/post-quantum.md)
 
-107. **RESOLVED (protocol 14): signatures are hybrid Ed25519 + ML-DSA-44; iroh endpoint keys are not.**
+107. **RESOLVED (protocol 16): signatures are hybrid Ed25519 + ML-DSA-44; iroh endpoint keys are not.**
      Every harmony signature (MLS leaves and messages, the signal lane, account logs, device certs,
      revocations, profiles, media attestation) is `harmony-sig`'s hybrid: Ed25519 ‖ ML-DSA-44 over a
      labelled message, both must verify (docs/post-quantum.md §3). MLS runs the draft suite
@@ -1037,8 +1037,14 @@ ephemeral skippable `KIND_TYPING` beat. See CLAUDE.md for the invariants. Limits
 108. **Large channels: PQ commits and Welcomes outgrow their carriers.** With X-Wing keys and hybrid
      signature leaves (~13 KB per leaf in the ratchet tree), an add commit is ~33 KB at 2 members,
      ~54 KB at 16 and ~113 KB at 64; a Welcome ~31 KB / ~215 KB / ~834 KB. `GOSSIP_MAX_MESSAGE_BYTES`
-     is 256 KiB, so add commits stay deliverable up to roughly 170 members, and `MAX_DIRECT_BYTES` is
-     4 MiB, so Welcomes reach about 300. The persisted group state is ~3 MB at 64 members and is
+     is 256 KiB, so add commits stay deliverable up to 186 members (measured with `--example
+     scale_perf`: the 187th add's commit is 262,816 bytes), and `MAX_DIRECT_BYTES` is 4 MiB, so
+     Welcomes reach about 310. **Guarded since PR #36:** the engine checks every staged commit and
+     Welcome against `EngineConfig::{max_commit_frame_bytes, max_welcome_bytes}` (the carrier caps
+     less framing room) and, when one is over, discards the staged commit and returns
+     `EngineError::CommitTooLarge`; the runner drops the queued invites and the app shows a notice
+     (`EngineEvent::MembershipChangeTooLarge`). So an oversized add no longer forks the committer
+     (it used to merge a commit no peer could receive); the space just stops growing at the cap. The persisted group state is ~3 MB at 64 members and is
      rewritten once per dirty batch, which per-key MLS storage (B2) addresses. Options for larger
      channels: commit and Welcome by reference on the blob rail (broadcast a hash, fetch the bytes),
      path-less add commits (`add_members_without_update`, smaller but less PCS), or a larger cap.
@@ -1062,6 +1068,14 @@ ephemeral skippable `KIND_TYPING` beat. See CLAUDE.md for the invariants. Limits
      member (the lowest-leaf valid device of the affected account, else the lowest overall) next
      ticks. If that device stays offline, the leaf lingers (encrypting to it continues). A fallback
      designee after a timeout would close this; it must keep the single-concurrent-commit invariant.
+     **Oversized removals (PR #36):** if the designated member's removal commit would not fit its
+     carrier (#108), it is not sent. The engine emits `EngineEvent::RevokedDevicesNotRemoved` and the
+     app shows a security warning, then retries on the next epoch change. Until the removal goes
+     through, those devices can still DECRYPT new traffic, although their own frames are dropped. So
+     this is a confidentiality failure, not just a failed change. The add guard keeps rosters below
+     the size where a removal commit (path only, no KeyPackage) stops fitting, so this should not
+     fire today. A space that grows past that size by another route would need the blob-rail commit
+     option in #108.
 112. **Recovery does not learn the newest log first.** `Keystore::recover` is offline: it rotates one
      past the highest sequence it knows (0 on a fresh install). If an earlier recovery already
      rotated further, the new device sits under a retired root and peers drop its frames; the app
@@ -1082,8 +1096,11 @@ ephemeral skippable `KIND_TYPING` beat. See CLAUDE.md for the invariants. Limits
        channel would key the call by `(space, channel)` on the media plane.
      - **Ordering and categories.** Channels list `#general` first, then by creation; there is no
        reordering, no categories, and no un-delete.
-     - **Lazy windows.** The app still loads a space's whole history at once; with many channels
-       that history grows faster, so per-channel lazy windows (core-architecture.md §4) matter more.
+     - **Lazy windows: BUILT** (store schema 5). The app loads the space-wide ops plus the newest
+       page of each channel and pages older ones in on "Show older messages". Residuals: the
+       mention inbox lists only mentions in loaded pages (the badge still counts every unread
+       one, up to `BADGE_SCAN_LINES`); there is no search across unloaded history; and messages
+       that arrive during a session stay loaded until restart.
      - A post may name a channel that does not exist (yet); it is kept and replicated but hidden,
        and it shows once a matching create arrives. A delete is final, so its posts stay hidden.
 

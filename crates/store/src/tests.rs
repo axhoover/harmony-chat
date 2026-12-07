@@ -9,8 +9,8 @@
 
 use super::*;
 use harmony_core_types::{
-    AvatarMime, AvatarRef, Content, EmojiRef, IdentityId, Message, MessageId, Post, ProfileRecord,
-    Reaction, ReactionOp, SendTime, SpaceId,
+    AvatarMime, AvatarRef, CallEvent, ChannelChange, ChannelId, Content, EmojiRef, IdentityId,
+    Message, MessageId, Post, ProfileRecord, Reaction, ReactionOp, SendTime, SpaceId,
 };
 
 fn space() -> SpaceId {
@@ -1548,4 +1548,172 @@ fn blob_hashes_track_every_insert_and_removal() {
     let (_dir, mut redb) = temp_store();
     exercise(&mut redb);
     exercise(&mut MemoryStore::new());
+}
+
+// === Windowed reads: channel lines and space-wide ops ===
+
+/// A mixed log: posts in #general and in another channel, their reactions, a
+/// channel create, a call line and an unsupported placeholder, plus a post in
+/// another space. Ids are `[logical; 32]` so they read back as their clocks.
+fn window_rows(ch: &SpaceId, other_space: &SpaceId, design: ChannelId) -> Vec<Message> {
+    let at =
+        |logical: u8, content: Content| dependant(ch, u64::from(logical), logical, content, None);
+    let mut rows = Vec::new();
+    rows.push(at(
+        1,
+        Content::Channel(ChannelChange::Create {
+            name: "design".into(),
+        }),
+    ));
+    for logical in 2..=40u8 {
+        let channel = if logical % 3 == 0 {
+            design
+        } else {
+            ChannelId::GENERAL
+        };
+        rows.push(at(
+            logical,
+            Content::Post(Post::text(format!("post {logical}")).in_channel(channel)),
+        ));
+    }
+    rows.push(at(
+        41,
+        Content::Reaction(Reaction {
+            target: MessageId([40; 32]),
+            emoji: EmojiRef::Unicode("👍".into()),
+            op: ReactionOp::Add,
+        }),
+    ));
+    rows.push(at(42, Content::Call(CallEvent::Join)));
+    rows.push(at(
+        43,
+        Content::Unknown {
+            kind: 99,
+            raw: vec![1, 2, 3],
+        },
+    ));
+    rows.push(dependant(
+        other_space,
+        44,
+        44,
+        Content::Post(Post::text("elsewhere")),
+        None,
+    ));
+    rows
+}
+
+fn clocks(messages: &[Message]) -> Vec<u64> {
+    messages.iter().map(|m| m.time.logical).collect()
+}
+
+/// Every windowed read returns the same thing on redb (index-served) as the
+/// trait's reference implementation (a history scan, used by `MemoryStore`), and
+/// pages tile a channel's lines exactly, newest page first.
+#[test]
+fn windowed_reads_agree_with_the_reference_scan_and_tile_the_channel() {
+    let ch = space();
+    let other_space = SpaceId([0x0e; 32]);
+    let design = ChannelId::created_by(&MessageId([1; 32]));
+    let rows = window_rows(&ch, &other_space, design);
+    let mut mem = MemoryStore::new();
+    let (_dir, mut redb) = temp_store();
+    for m in &rows {
+        mem.append(m.clone()).expect("append");
+        redb.append(m.clone()).expect("append");
+    }
+    for store in [&mem as &dyn MessageLog, &redb as &dyn MessageLog] {
+        // #general: posts not divisible by 3, then the call line and the placeholder.
+        let general: Vec<u64> = (2..=40).filter(|n| n % 3 != 0).chain([42, 43]).collect();
+        let mut paged = Vec::new();
+        let mut before: Option<Message> = None;
+        loop {
+            let page = store
+                .channel_lines(
+                    &ch,
+                    &ChannelId::GENERAL,
+                    before.as_ref().map(|m| (m.time.logical, &m.id)),
+                    7,
+                )
+                .expect("page");
+            assert!(page.len() <= 7);
+            let mut next = clocks(&page);
+            next.append(&mut paged);
+            paged = next;
+            if page.len() < 7 {
+                break;
+            }
+            before = page.first().cloned();
+        }
+        assert_eq!(paged, general);
+        assert_eq!(
+            clocks(&store.channel_lines(&ch, &design, None, 3).expect("design")),
+            vec![33, 36, 39]
+        );
+        assert_eq!(
+            clocks(
+                &store
+                    .channel_lines_after(&ch, &design, 30, 100)
+                    .expect("after")
+            ),
+            vec![33, 36, 39]
+        );
+        assert_eq!(
+            clocks(
+                &store
+                    .channel_lines_after(&ch, &ChannelId::GENERAL, 38, 2)
+                    .expect("after")
+            ),
+            vec![40, 42]
+        );
+        assert!(store
+            .channel_lines_after(&ch, &design, u64::MAX, 10)
+            .expect("after max")
+            .is_empty());
+        assert_eq!(clocks(&store.space_meta(&ch).expect("meta")), vec![1, 42]);
+        assert_eq!(
+            clocks(
+                &store
+                    .channel_lines(&other_space, &ChannelId::GENERAL, None, 10)
+                    .expect("other")
+            ),
+            vec![44]
+        );
+    }
+}
+
+/// On redb every removal path (remove, expiry sweep, clear) drops a message's
+/// channel-lines and space-meta entries with its row.
+#[test]
+fn every_removal_cleans_the_window_indexes() {
+    let ch = space();
+    let other_space = SpaceId([0x0e; 32]);
+    let design = ChannelId::created_by(&MessageId([1; 32]));
+    let (_dir, mut store) = temp_store();
+    let mut rows = window_rows(&ch, &other_space, design);
+    // One expiring #general post.
+    rows.push(dependant(
+        &ch,
+        45,
+        45,
+        Content::Post(Post::text("brief")),
+        Some(10),
+    ));
+    for m in &rows {
+        store.append(m.clone()).expect("append");
+    }
+    // Lines: 39 posts + call + placeholder + other space's post + the brief one.
+    // Meta: the channel create and the call.
+    assert_eq!(store.test_window_index_lens().expect("lens"), (43, 2));
+    store.append(rows[5].clone()).expect("redeliver");
+    assert_eq!(store.test_window_index_lens().expect("lens"), (43, 2));
+
+    store
+        .remove(&ch, &MessageId([42; 32]))
+        .expect("remove call");
+    assert_eq!(store.test_window_index_lens().expect("lens"), (42, 1));
+    let swept = store.delete_expired(10).expect("sweep");
+    assert_eq!(swept, vec![(ch.clone(), MessageId([45; 32]))]);
+    assert_eq!(store.test_window_index_lens().expect("lens"), (41, 1));
+    store.clear_space(&ch).expect("clear");
+    assert_eq!(store.test_window_index_lens().expect("lens"), (1, 0));
 }
