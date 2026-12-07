@@ -283,12 +283,12 @@ a new signal kind. `PROTOCOL_VERSION` 13.
 
 **Cost, per beat.** Today: one MLS encrypt (sender ratchet step), one full group-state
 serialization and redb write at the sender, and one ratchet step at every receiver. After:
-one Ed25519 signature and one XChaCha20-Poly1305 encryption at the sender, one verify and
+one hybrid Ed25519 + ML-DSA-44 signature and one XChaCha20-Poly1305 encryption at the sender, one verify and
 one decrypt at each receiver, and no disk write anywhere.
 
 **Trade-offs, stated.** Signals have per-epoch, not per-message, forward secrecy: a member
 who later leaks `k_sig[E]` exposes that epoch's presence and typing traffic. Signatures are
-Ed25519, consistent with the identity scheme until DEFERRED #107 (ML-DSA) lands; the
+the hybrid Ed25519 + ML-DSA-44 of the identity scheme (DEFERRED #107, protocol 14), ~2.5 KB a beat; the
 encryption is 256-bit symmetric, so harvest-now-decrypt-later is not a concern. The relay
 gets a separate `RelayMsg::Signal` frame type, which store-and-forward never buffers.
 

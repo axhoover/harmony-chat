@@ -86,11 +86,15 @@ pub(crate) const TOPIC_DOMAIN: &[u8] = b"harmony-channel-topic:v2\0";
 /// disjoint from gossip's. Transport stays opaque — it never interprets the blob.
 pub(crate) const DIRECT_ALPN: &[u8] = b"harmony/direct/0";
 
-/// Upper bound on a single direct payload (a KeyPackage / Welcome is a few KB; a
-/// catch-up batch is byte-bounded well under this, see the engine's
-/// `catch_up_direct_budget`). Caps `read_to_end` so a peer cannot make us buffer
-/// unboundedly; a larger payload is never delivered.
-pub const MAX_DIRECT_BYTES: usize = 1024 * 1024;
+/// Upper bound on a single direct payload. Caps `read_to_end` so a peer cannot
+/// make us buffer unboundedly; a larger payload is never delivered. The largest
+/// payload is a Welcome, which carries the whole ratchet tree: with hybrid
+/// Ed25519 + ML-DSA-44 leaves (~13 KB each: credential, keys, signature) it is
+/// ~31 KB at 2 members, ~215 KB at 16 and ~834 KB at 64. 4 MiB keeps a Welcome
+/// deliverable to ~300 members, past the gossip commit limit (DEFERRED.md #108).
+/// A KeyPackage is ~16.5 KB; a catch-up batch is byte-bounded well under this
+/// (the engine's `catch_up_direct_budget`).
+pub const MAX_DIRECT_BYTES: usize = 4 * 1024 * 1024;
 
 /// The per-message cap we configure on iroh-gossip
 /// (`Gossip::builder().max_message_size`): 256 KiB, up from the library's 4 KiB
@@ -131,9 +135,11 @@ pub(crate) const DIRECT_ACK: &[u8] = &[1];
 /// [`IdentityId`]: harmony_core_types::IdentityId
 pub(crate) const PROFILE_ALPN: &[u8] = b"harmony/profile/0";
 
-/// Upper bound on a profile request/response payload. A `ProfileRecord` is well
-/// under a KiB; this is a generous cap that bounds `read_to_end`.
-pub(crate) const MAX_PROFILE_BYTES: usize = 64 * 1024;
+/// Upper bound on a profile request/response payload: a `ProfileRecord` (~4 KB
+/// with its hybrid key and signature) plus the account record the answer carries
+/// (at most `harmony_account::MAX_RECORD_BYTES`, 224 KiB), with margin. Bounds
+/// `read_to_end`.
+pub(crate) const MAX_PROFILE_BYTES: usize = 256 * 1024;
 
 /// How often the on-disk blob store runs garbage collection. Each run reaps every
 /// blob NOT in the protected keep-set (see [`IrohTransport::set_protected_blobs`]).

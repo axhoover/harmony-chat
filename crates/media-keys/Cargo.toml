@@ -25,16 +25,13 @@ zeroize = "=1.9.0"
 thiserror.workspace = true
 
 [dev-dependencies]
-# Test 9 (real-openmls integration) mints a valid Ed25519 MLS signer through the
-# `SignatureKeyPair` that `harmony-crypto` re-exports, which needs OpenMLS's
-# `SignatureScheme`. OpenMLS is therefore a TEST-ONLY dependency — the production
-# surface above keeps OpenMLS out of `harmony-media-keys`. `harmony-core-types`
-# supplies `IdentityId` for the test credentials.
-openmls = { version = "=0.9.2", features = ["draft-ietf-mls-pq-ciphersuites"] }
+# Test 9 (real-openmls integration) builds real MLS groups through
+# `harmony-crypto` with hybrid device signers; OpenMLS stays out of
+# `harmony-media-keys`'s production surface. `harmony-core-types` supplies
+# `IdentityId` for the test credentials.
 harmony-core-types.workspace = true
 # Test members are real account devices (a root, a log, a device cert).
 harmony-account.workspace = true
-ed25519-dalek = { version = "=2.2.0", features = ["rand_core"] }
 rand_core = { version = "0.6.4", features = ["getrandom"] }
 
 [lints]

@@ -1,21 +1,22 @@
 //! The recovery seed: one 256-bit secret per account, shown once as the
 //! recovery phrase, from which EVERY root key is derived:
-//! `R_k = Ed25519(BLAKE3-derive_key(CTX_ROOT, E ‖ u32le(k)))`.
+//! `R_k = harmony_sig::SigningKey::from_seed(BLAKE3-derive_key(CTX_ROOT, E ‖ u32le(k)))`
+//! (a hybrid Ed25519 + ML-DSA-44 key).
 //!
-//! Because account events carry no timestamps and Ed25519 signing is
-//! deterministic, the whole log up to any `k` is a pure function of `E`, so a
+//! Because account events carry no timestamps and hybrid signing is
+//! deterministic (Ed25519, and ML-DSA's deterministic variant), the whole log up to any `k` is a pure function of `E`, so a
 //! user who lost every device can rebuild their account offline from the phrase
 //! alone. Devices hold only the CURRENT root `R_k`, never `E`, so a stolen device
 //! cannot derive `R_{k+1}` and cannot rotate the account.
 
-use ed25519_dalek::SigningKey;
 use harmony_core_types::IdentityId;
+use harmony_sig::SigningKey;
 use zeroize::Zeroizing;
 
 use crate::keys::RootKey;
 use crate::{AccountError, AccountLog, MAX_ROTATIONS};
 
-const CTX_ROOT: &str = "harmony-chat 2026-12-03 recovery root key v1";
+const CTX_ROOT: &str = "harmony-chat 2026-12-06 recovery root key seed v2";
 
 /// The account's recovery secret `E`. Zeroized on drop; never persisted by the
 /// app (only shown to the user as a phrase).
@@ -45,7 +46,7 @@ impl RecoverySeed {
         input[..32].copy_from_slice(self.0.as_ref());
         input[32..].copy_from_slice(&k.to_le_bytes());
         let seed = Zeroizing::new(blake3::derive_key(CTX_ROOT, input.as_ref()));
-        SigningKey::from_bytes(&seed)
+        SigningKey::from_seed(&seed)
     }
 
     /// The account log at root sequence `k` (`k` rotations).
@@ -66,6 +67,6 @@ impl RecoverySeed {
     }
 
     fn commitment(&self, k: u32) -> [u8; 32] {
-        RootKey::from_ed25519(&self.root(k)).commitment()
+        RootKey::of(&self.root(k)).commitment()
     }
 }

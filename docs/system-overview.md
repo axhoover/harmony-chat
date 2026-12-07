@@ -151,10 +151,10 @@ Points worth noticing, because they differ from the hand-drawn diagram in
 
 | Crate (pinned version) | Used by | For |
 |---|---|---|
-| `openmls =0.9.2`, `openmls_rust_crypto =0.6.0`, `openmls_basic_credential =0.6.0` (feature `draft-ietf-mls-pq-ciphersuites`) | `crypto`, `media-keys` | MLS groups, post-quantum hybrid ciphersuite `MLS_128_MLKEM768X25519_AES256GCM_SHA384_Ed25519` (see [post-quantum.md](post-quantum.md)) |
+| `openmls =0.9.2`, `openmls_rust_crypto =0.6.0` (feature `draft-ietf-mls-pq-ciphersuites`) | `crypto`, `media-keys` | MLS groups, post-quantum ciphersuite `MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44` with harmony's hybrid signature provider (see [post-quantum.md](post-quantum.md)) |
 | `rustls =0.23.47` (ring) + `ml-kem =0.3.4` | `transport` | the hybrid X25519MLKEM768 TLS 1.3 key exchange on every iroh connection (`crates/transport/src/pq_tls.rs`) |
 | `iroh =1.0.0`, `iroh-gossip =0.101.0`, `iroh-blobs =0.103.1` | `transport` | QUIC endpoint, gossip overlay, BLAKE3-verified blob transfer |
-| `ed25519-dalek 2.2.0` | `identity`, `attestation`, `transport` | identity, profile, and attestation signatures |
+| `ed25519-dalek 2.2.0`, `ml-dsa 0.1.2` | `sig` | the hybrid Ed25519 + ML-DSA-44 signature every other crate uses |
 | `argon2`, `chacha20poly1305`, `hkdf` | `identity` | keystore envelope encryption |
 | `aes-gcm =0.10.3` (plus RustCrypto HMAC/SHA-2) | `media-sframe` | SFrame AEAD (default suite AES-256-GCM) |
 | `redb =4.1.0` | `store` | the local database (not encrypted, see [keys-and-identity.md](keys-and-identity.md#4-data-at-rest)) |

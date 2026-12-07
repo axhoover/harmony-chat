@@ -32,7 +32,8 @@ pub(crate) struct MembershipState {
     /// #8). Durable through the engine's mailbox pass-through.
     pub(crate) mailbox: HashMap<SpaceId, Vec<super::invites::MailboxEntry>>,
     /// When each mailbox entry is next delivered, by `(space, device)`.
-    pub(crate) mailbox_schedule: HashMap<(SpaceId, [u8; 32]), super::invites::MailboxSchedule>,
+    pub(crate) mailbox_schedule:
+        HashMap<(SpaceId, harmony_core_types::SignatureKey), super::invites::MailboxSchedule>,
     /// Spaces whose mailbox changed in `drain` and is not written yet.
     pub(crate) mailbox_dirty: HashSet<SpaceId>,
 }

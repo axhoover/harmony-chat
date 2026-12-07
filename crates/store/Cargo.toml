@@ -18,14 +18,12 @@ redb = "=4.1.0"
 serde.workspace = true
 thiserror.workspace = true
 
-# harmony-crypto (+ the openmls signer crates) are DEV-only, for the restart
-# round-trip integration test. The `store` crate itself never depends on openmls;
-# it persists opaque bytes.
+# harmony-crypto (+ harmony-account for the test credentials) are DEV-only, for
+# the restart round-trip integration test. The `store` crate itself never depends on openmls;
+# it persists opaque blobs.
 [dev-dependencies]
 harmony-crypto.workspace = true
 harmony-account.workspace = true
-openmls_basic_credential = "=0.6.0"
-openmls_traits = "=0.6.0"
 tempfile = "3.27.0"
 
 [lints]
