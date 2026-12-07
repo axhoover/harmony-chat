@@ -1099,10 +1099,16 @@ ephemeral skippable `KIND_TYPING` beat. See CLAUDE.md for the invariants. Limits
        not stored, so an invite cannot be copied again later (make another, revoke the old).
      - **Discover has one source.** The Discover dialog (`app/src/discover.rs`) lists spaces
        whose invite links were posted in your spaces (plus an embed with a Join button under
-       any post that carries a link). Not built: a contacts' showcase (spaces your contacts
-       choose to list, a new signed record), nearby spaces over mDNS, DNS-verified spaces
-       (`_harmony.<domain>` TXT), and subscribed curated feeds with block lists. A shared link
-       stays listed after its invite expires; the preview then simply gets no answer.
+       any post that carries a link) and DOMAIN-VERIFIED spaces: a space may claim a domain
+       (`SpaceMeta.domain`), shown as "✓ example.org" only when `_harmony.<domain>` TXT lists
+       the space (`v=harmony1 space=<hex>`), and a domain may publish invites
+       (`v=harmony1 invite=<link>`) so people join by typing it (`core-types::domain`,
+       `transport::lookup_domain`). Not built: a contacts' showcase (spaces your contacts
+       choose to list, a new signed record), nearby spaces over mDNS, and subscribed curated
+       feeds with block lists. A shared link stays listed after its invite expires; the
+       preview then simply gets no answer. Domain checks use plain DNS (no DNSSEC), so they
+       are as strong as the resolver path, and they were not tested against live DNS (the
+       build sandbox has none).
      - **Space icon.** `SpaceMeta.icon` exists but has no picker; the rail shows the name.
      - **Declines do not refuse.** A logged `Decline` hides the request; the joiner keeps
        asking (and a later ask logs a fresh request) until its invite expires or is revoked.

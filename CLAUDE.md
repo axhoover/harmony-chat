@@ -416,6 +416,11 @@ that still binds new work:
   mode logs `Content::Admission(Request)` (folded by `harmony-model::fold_join_requests`) and a member
   approves with `ContextEdit::Approve`. The joiner keeps a durable `JoinTicket` (MembershipSlot 3).
   A link holder can fetch a `SpaceCard` preview with a proof over its own endpoint id.
+  Discovery has NO global index: the app's Discover dialog lists invite links posted in your
+  spaces, and a space's claimed `SpaceMeta.domain` is shown only when that domain's
+  `_harmony.<domain>` TXT records list the space (`core-types::domain`, looked up by
+  `transport::lookup_domain`); a domain's records may also publish invite links. A domain
+  label grants nothing in the space.
 - **Offline invites: several contacts, durable joins, a Welcome mailbox (#8).** An invite link is
   `Invite { version, space, secret, name, contacts }`: our address plus up to 3 recently learned members
   (`RunnerHandle::invite_contacts`, `MAX_INVITE_CONTACTS`). Any member admits a joiner on its own, so

@@ -13,6 +13,7 @@ use harmony_core_types::{
 };
 use harmony_runner::InviteOptions;
 
+use crate::discover;
 use crate::helpers::space_label;
 use crate::invite;
 use crate::state::{InvitePrompt, Ui};
@@ -506,10 +507,13 @@ pub(crate) fn SpaceSettingsModal() -> Element {
     let mut name = use_signal(|| initial.name.clone());
     let mut description = use_signal(|| initial.description.clone());
     let mut tags = use_signal(|| initial.tags.join(", "));
+    let mut domain = use_signal(|| initial.domain.clone().unwrap_or_default());
     let mut error = use_signal(String::new);
     let mut busy = use_signal(|| false);
     let close = move |_| ui.space_settings.clone().set(None);
 
+    let shown_space = space.clone();
+    let saved_domain = initial.domain.clone();
     let save = move |_| {
         let Some(session) = ui.session.peek().clone() else {
             return;
@@ -518,6 +522,22 @@ pub(crate) fn SpaceSettingsModal() -> Element {
             name: name.peek().trim().to_string(),
             description: description.peek().trim().to_string(),
             tags: parse_tags(&tags.peek()),
+            domain: {
+                let typed = domain.peek().trim().to_string();
+                if typed.is_empty() {
+                    None
+                } else {
+                    match harmony_core_types::normalize_domain(&typed) {
+                        Some(d) => Some(d),
+                        None => {
+                            error.set(format!(
+                                "“{typed}” is not a domain name (like example.org)."
+                            ));
+                            return;
+                        }
+                    }
+                }
+            },
             ..current.meta.clone()
         };
         if let Err(e) = meta.validate() {
@@ -570,6 +590,41 @@ pub(crate) fn SpaceSettingsModal() -> Element {
                         placeholder: "rust, games",
                         value: "{tags}",
                         oninput: move |e| tags.set(e.value()),
+                    }
+                }
+                label { class: "field",
+                    span { "Domain (optional)" }
+                    input {
+                        r#type: "text",
+                        placeholder: "example.org",
+                        autocomplete: "off",
+                        spellcheck: false,
+                        value: "{domain}",
+                        oninput: move |e| domain.set(e.value()),
+                    }
+                }
+                if let Some(d) = harmony_core_types::normalize_domain(&domain()) {
+                    {
+                        let record = harmony_core_types::space_txt_record(&shown_space);
+                        rsx! {
+                            div { class: "domain-setup",
+                                p { class: "settings-hint",
+                                    "To show ✓ {d} on this space, the domain's owner adds this TXT record at _harmony.{d} (an invite link can go in another record as “v=harmony1 invite=<link>”, so people can join by typing the domain):"
+                                }
+                                div { class: "domain-record-row",
+                                    code { class: "domain-record", "{record}" }
+                                    button {
+                                        class: "btn-ghost",
+                                        onclick: move |_| crate::copy_to_clipboard(record.clone()),
+                                        "Copy"
+                                    }
+                                }
+                                // Checked only for the saved domain, not on every keystroke.
+                                if saved_domain.as_deref() == Some(d.as_str()) {
+                                    discover::DomainBadge { key: "{d}", space: shown_space.clone(), domain: d.clone() }
+                                }
+                            }
+                        }
                     }
                 }
                 p { class: "settings-hint",

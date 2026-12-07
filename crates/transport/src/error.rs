@@ -58,6 +58,10 @@ pub enum TransportError {
     /// address). The connection is closed — a liveness failure, never a media leak.
     #[error("media connection identity mismatch")]
     MediaIdentityMismatch,
+    /// A `_harmony.<domain>` lookup failed (an invalid name, a timeout, or a
+    /// resolver error).
+    #[error("domain lookup failed: {0}")]
+    Dns(String),
     /// A media frame was addressed to an identity we hold no attested connection
     /// to. Call [`IrohTransport::connect_media`] first.
     #[error("no attested media connection to the target identity")]

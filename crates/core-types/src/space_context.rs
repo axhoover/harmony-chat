@@ -72,6 +72,10 @@ pub struct SpaceMeta {
     pub tags: Vec<String>,
     /// Members may show this space to people they share another space with.
     pub discoverable: bool,
+    /// A DNS domain this space claims (normalized, see
+    /// [`crate::normalize_domain`]). Shown only once the domain's
+    /// `_harmony.<domain>` TXT records list this space ([`crate::DomainRecords`]).
+    pub domain: Option<String>,
 }
 
 /// One invite.
@@ -141,6 +145,8 @@ pub enum SpaceContextError {
     Roles,
     #[error("text contains a control character")]
     ControlChar,
+    #[error("not a valid domain name")]
+    Domain,
 }
 
 fn has_control(s: &str) -> bool {
@@ -177,6 +183,11 @@ impl SpaceMeta {
         }
         if self.tags.len() > MAX_SPACE_TAGS || !self.tags.iter().all(|t| valid_space_tag(t)) {
             return Err(SpaceContextError::Tags);
+        }
+        if let Some(domain) = &self.domain {
+            if crate::normalize_domain(domain).as_ref() != Some(domain) {
+                return Err(SpaceContextError::Domain);
+            }
         }
         Ok(())
     }

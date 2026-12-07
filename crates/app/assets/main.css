@@ -3304,3 +3304,42 @@ select:focus {
   color: var(--text-muted);
   font-size: 13px;
 }
+
+/* Domain-verified spaces. */
+.domain-badge {
+  font-size: 12px;
+  color: var(--success, #3fb950);
+  font-weight: 600;
+}
+
+.discover-domain {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.discover-domain input {
+  flex: 1;
+}
+
+.domain-setup {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+
+.domain-record-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.domain-record {
+  flex: 1;
+  font-size: 12px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--surface-2);
+  overflow-wrap: anywhere;
+}
