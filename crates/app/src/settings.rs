@@ -675,6 +675,41 @@ impl Default for Settings {
     }
 }
 
+impl Settings {
+    /// These settings as a file to move to another device: everything but this
+    /// device's read markers (they belong to the history on this device).
+    pub fn for_export(&self) -> Settings {
+        Settings {
+            last_read: BTreeMap::new(),
+            ..self.clone()
+        }
+    }
+
+    /// `incoming` preferences (an imported file, or the defaults for a reset) with
+    /// THIS device's own state kept from `self`: read markers, space order, and the
+    /// chosen microphone and speaker (device names differ per machine).
+    pub fn replaced_by(&self, incoming: Settings) -> Settings {
+        Settings {
+            last_read: self.last_read.clone(),
+            space_order: self.space_order.clone(),
+            input_device: self.input_device.clone(),
+            output_device: self.output_device.clone(),
+            ..incoming
+        }
+    }
+}
+
+/// Parse a settings file the person chose to import. Unlike [`load`] this is strict:
+/// a file that is not Harmony settings JSON is an error to show, not a silent reset.
+/// Missing keys still take their defaults.
+pub fn parse_import(bytes: &[u8]) -> Result<Settings, SettingsError> {
+    let value: serde_json::Value = serde_json::from_slice(bytes)?;
+    if !value.is_object() {
+        return Err(SettingsError::NotSettings);
+    }
+    Ok(serde_json::from_value(value)?)
+}
+
 /// Why settings could not be saved.
 #[derive(Debug, Error)]
 pub enum SettingsError {
@@ -682,6 +717,8 @@ pub enum SettingsError {
     Io(#[from] std::io::Error),
     #[error("settings serialization error: {0}")]
     Serialize(#[from] serde_json::Error),
+    #[error("that file does not hold Harmony settings")]
+    NotSettings,
 }
 
 /// Load settings from `path`. Total: returns [`Settings::default`] when the file
@@ -1045,6 +1082,51 @@ mod tests {
             js.contains("r.style.setProperty('--text-scale', '1.75');"),
             "{js}"
         );
+    }
+
+    #[test]
+    fn export_import_and_reset_keep_this_devices_state() {
+        let mine = Settings {
+            display_name: "ann".into(),
+            last_read: BTreeMap::from([("s".to_string(), 9)]),
+            space_order: vec!["b".into(), "a".into()],
+            input_device: Some("USB mic".into()),
+            ..Settings::default()
+        };
+        let exported = mine.for_export();
+        assert!(exported.last_read.is_empty());
+        assert_eq!(exported.display_name, "ann");
+
+        let other = Settings {
+            display_name: "bea".into(),
+            theme: Theme::Light,
+            input_device: Some("Other mic".into()),
+            ..Settings::default()
+        };
+        let merged = mine.replaced_by(other);
+        assert_eq!(merged.display_name, "bea");
+        assert_eq!(merged.theme, Theme::Light);
+        assert_eq!(merged.last_read, mine.last_read);
+        assert_eq!(merged.space_order, mine.space_order);
+        assert_eq!(merged.input_device, mine.input_device);
+
+        let reset = mine.replaced_by(Settings::default());
+        assert_eq!(reset.display_name, "");
+        assert_eq!(reset.last_read, mine.last_read);
+    }
+
+    #[test]
+    fn import_is_strict_about_the_file_but_fills_missing_keys() {
+        let s = parse_import(br#"{"display_name":"cy","theme":"light"}"#).unwrap();
+        assert_eq!(s.display_name, "cy");
+        assert_eq!(s.ttl_ms, DEFAULT_TTL_MS);
+        assert!(parse_import(b"not json").is_err());
+        assert!(matches!(
+            parse_import(b"[1,2]"),
+            Err(SettingsError::NotSettings)
+        ));
+        let round = parse_import(&serde_json::to_vec(&Settings::default()).unwrap()).unwrap();
+        assert_eq!(round, Settings::default());
     }
 
     #[test]

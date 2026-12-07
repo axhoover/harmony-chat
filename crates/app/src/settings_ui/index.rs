@@ -390,6 +390,13 @@ pub(crate) const ENTRIES: &[Entry] = &[
         "How long this device stores and forwards messages for people who are offline.",
         "ttl buffer store forward relay offline delivery",
     ),
+    e(
+        "advanced-backup",
+        S::Advanced,
+        "Your settings",
+        "Move your preferences to another device, or start over. Read markers and audio devices stay as they are on this device.",
+        "export import backup reset defaults restore transfer json",
+    ),
     e("advanced-data", S::Advanced, "Data folder", "Where this device keeps your keys, messages and files.", "folder directory path storage files"),
     e("advanced-bug", S::Advanced, "Report a bug", "Opens a pre-filled GitHub issue (F2). Nothing is sent until you submit it.", "bug issue feedback github"),
     // --- Updates & about ---

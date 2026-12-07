@@ -52,6 +52,42 @@ pub(crate) fn update_settings(mut ui: Ui, change: impl FnOnce(&mut Settings)) ->
     next
 }
 
+/// Push every preference the runner holds (profile, availability, voice processing,
+/// screen-share quality, offline buffer) and the audio device choice, after the
+/// settings were replaced wholesale (an import or a reset). Errors are logged.
+pub(crate) async fn push_all_to_runner(ui: Ui) {
+    let s = ui.settings.peek().clone();
+    let Some(session) = ui.session.peek().clone() else {
+        return;
+    };
+    crate::helpers::update_device_selection(&session.devices, true, s.input_device.clone());
+    crate::helpers::update_device_selection(&session.devices, false, s.output_device.clone());
+    let h = &session.handle;
+    let name = crate::local_display_name(&s, &session.username);
+    if let Err(e) = h
+        .set_own_profile(name, s.status.clone(), s.message_color.clone(), None)
+        .await
+    {
+        tracing::warn!("set_own_profile failed: {e}");
+    }
+    if let Err(e) = h.set_status(s.status_state, s.status_custom.clone()).await {
+        tracing::warn!("set_status failed: {e}");
+    }
+    if let Err(e) = h.set_voice_processing(s.voice_processing()).await {
+        tracing::warn!("set_voice_processing failed: {e}");
+    }
+    let quality = harmony_runner::ScreenQuality {
+        max_height: s.screen_max_height,
+        fps: s.screen_fps,
+    };
+    if let Err(e) = h.set_screen_quality(quality).await {
+        tracing::warn!("set_screen_quality failed: {e}");
+    }
+    if let Err(e) = h.set_ttl_ms(s.ttl_ms).await {
+        tracing::warn!("set_ttl_ms failed: {e}");
+    }
+}
+
 /// The DOM id of the control for row `id` (the row's `<label for>` points at it).
 pub(crate) fn ctl(id: &str) -> String {
     format!("ctl-{id}")

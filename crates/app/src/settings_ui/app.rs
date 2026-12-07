@@ -659,6 +659,9 @@ pub(crate) fn AdvancedSection() -> Element {
     let s = ui.settings.read().clone();
     let conn = connstr::encode(&session.local_addr).unwrap_or_default();
     let mut copied = use_signal(|| false);
+    let mut backup_note = use_signal(String::new);
+    // Reset asks for a second click instead of a dialog.
+    let mut confirm_reset = use_signal(|| false);
     let ttl_days = s.ttl_ms as f64 / 86_400_000.0;
     let data_dir = paths::data_dir();
     let data_label = data_dir
@@ -710,6 +713,81 @@ pub(crate) fn AdvancedSection() -> Element {
                             });
                         }
                     },
+                }
+            }
+            Block { id: "advanced-backup",
+                div { class: "css-actions",
+                    button {
+                        id: ctl("advanced-backup"),
+                        class: "btn-ghost",
+                        onclick: move |_| {
+                            let snapshot = ui.settings.peek().for_export();
+                            spawn(async move {
+                                let Ok(bytes) = serde_json::to_vec_pretty(&snapshot) else {
+                                    return;
+                                };
+                                let Some(file) = rfd::AsyncFileDialog::new()
+                                    .add_filter("Harmony settings", &["json"])
+                                    .set_file_name("harmony-settings.json")
+                                    .set_title("Export settings")
+                                    .save_file()
+                                    .await
+                                else {
+                                    return;
+                                };
+                                match file.write(&bytes).await {
+                                    Ok(()) => backup_note.set(format!("Exported to {}", file.file_name())),
+                                    Err(e) => backup_note.set(format!("Could not export: {e}")),
+                                }
+                            });
+                        },
+                        "Export…"
+                    }
+                    button {
+                        class: "btn-ghost",
+                        onclick: move |_| {
+                            spawn(async move {
+                                let Some(file) = rfd::AsyncFileDialog::new()
+                                    .add_filter("Harmony settings", &["json"])
+                                    .set_title("Import settings")
+                                    .pick_file()
+                                    .await
+                                else {
+                                    return;
+                                };
+                                match settings::parse_import(&file.read().await) {
+                                    Ok(incoming) => {
+                                        let current = ui.settings.peek().clone();
+                                        update_settings(ui, |s| *s = current.replaced_by(incoming));
+                                        super::push_all_to_runner(ui).await;
+                                        backup_note.set(format!("Imported {}", file.file_name()));
+                                    }
+                                    Err(e) => backup_note.set(format!("Could not import: {e}")),
+                                }
+                            });
+                        },
+                        "Import…"
+                    }
+                    button {
+                        class: if confirm_reset() { "btn-danger" } else { "btn-ghost" },
+                        onclick: move |_| {
+                            if !confirm_reset() {
+                                confirm_reset.set(true);
+                                return;
+                            }
+                            confirm_reset.set(false);
+                            let current = ui.settings.peek().clone();
+                            update_settings(ui, |s| *s = current.replaced_by(Settings::default()));
+                            spawn(async move {
+                                super::push_all_to_runner(ui).await;
+                                backup_note.set("All settings are back to their defaults.".to_string());
+                            });
+                        },
+                        if confirm_reset() { "Click again to reset" } else { "Reset to defaults…" }
+                    }
+                }
+                if !backup_note.read().is_empty() {
+                    div { class: "settings-hint", role: "status", "{backup_note}" }
                 }
             }
             Block { id: "advanced-data",
