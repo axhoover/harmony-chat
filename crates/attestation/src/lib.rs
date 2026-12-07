@@ -23,7 +23,7 @@
 //! device's self-contained `DeviceCredential` (account log + root-signed device
 //! cert) — NOT the endpoint or challenge. The verifier reconstructs `M` from its connection's
 //! authenticated `remote_id()` and its own challenge and checks the signature with
-//! [`verify`] / `verify_strict`. This yields:
+//! [`verify`] (hybrid Ed25519 `verify_strict` AND ML-DSA-44, `harmony-sig`). This yields:
 //! - **space binding** — the endpoint id is the connection's authenticated
 //!   `remote_id()`, so a peer cannot claim an identity for a connection whose
 //!   transport key it does not control;

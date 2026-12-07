@@ -19,9 +19,10 @@ use thiserror::Error;
 /// and the `verify_strict` error).
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum AttestError {
-    /// The claimed `identity_id` is not a canonical Ed25519 verifying key (it does
-    /// not decompress to a valid curve point). Caught BEFORE any signature work.
-    #[error("attestation device key is not a valid Ed25519 verifying key")]
+    /// The credential's device key is not a valid hybrid signature key (an
+    /// Ed25519 half that does not decompress, or a malformed ML-DSA-44 half).
+    /// Caught BEFORE any signature work.
+    #[error("attestation device key is not a valid signature key")]
     MalformedKey,
 
     /// `verify_strict` rejected the signature over the reconstructed message.
@@ -42,6 +43,9 @@ pub enum AttestError {
     /// The carried device credential is invalid (bad account log or cert).
     #[error("attestation credential is invalid: {0}")]
     Credential(harmony_account::AccountError),
+
+    #[error("attestation could not be signed")]
+    Signing,
 
     #[error("endpoint is already bound to a different device")]
     IdentityConflict,

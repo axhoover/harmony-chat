@@ -1848,8 +1848,15 @@ async fn profile_and_avatar_pull_round_trip() {
     // avatar bytes — only a small fixed-size reference. Its wire encoding is far
     // smaller than the image it points at.
     let record_wire = postcard::to_allocvec(&rec1).expect("encode record");
+    // The record carries the hybrid device key + signature (~3.8 KB) plus a
+    // small fixed-size avatar ref: bounded by those, never by the image.
+    let record_cap =
+        harmony_core_types::SIGNATURE_KEY_LEN + harmony_core_types::SIGNATURE_LEN + 1024;
     assert!(
-        record_wire.len() < bytes1.len() && record_wire.len() < 1024,
+        record_wire.len() < record_cap
+            && !record_wire
+                .windows(bytes1.len().min(64))
+                .any(|w| w == &bytes1[..bytes1.len().min(64)]),
         "the profile record is a tiny reference, not an image ({} bytes)",
         record_wire.len()
     );

@@ -27,7 +27,7 @@ fn space() -> SpaceId {
 /// the engine's `me`, satisfying the leaf-binding rule).
 fn store_with_orphaned_pending(keystore: &Keystore, space: &SpaceId) -> MemoryStore {
     let seed = keystore.export_device_seed();
-    let signer = signer_from_device(&seed, &keystore.device_key());
+    let signer = signer_from_device(&seed);
     let credential = keystore.credential().expect("credential");
 
     let mut group = SpaceGroup::create(space, &signer, &credential).expect("create group");

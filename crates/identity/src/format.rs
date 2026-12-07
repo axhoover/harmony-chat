@@ -1,13 +1,14 @@
 //! Versioned, serde-serialized on-disk keystore layout.
 //!
 //! Everything here is non-secret *ciphertext + parameters*: the cleartext
-//! identity public key, the Ed25519 private key sealed under the DEK, and one
+//! identity public key, the device signing seed sealed under the DEK, and one
 //! wrapped-DEK blob per unlock factor. No key material is ever stored in the
 //! clear. The file is JSON for debuggability; byte fields serialize as arrays.
 
 use crate::{PRF_SALT_LEN, PW_SALT_LEN, XNONCE_LEN};
 
 use harmony_account::AccountRecord;
+use harmony_core_types::SignatureKey;
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 
@@ -120,8 +121,8 @@ pub(crate) struct KeystoreFile {
     pub(crate) username: String,
     /// The account id (hash of the inception event), readable while locked.
     pub(crate) identity: [u8; 32],
-    /// This device's Ed25519 public key (its MLS leaf signature key).
-    pub(crate) device_pubkey: [u8; 32],
+    /// This device's hybrid public key (its MLS leaf signature key).
+    pub(crate) device_pubkey: SignatureKey,
     /// The account's public record as this device last knew it. Public data,
     /// re-verified on every load; the device's own cert must be live in it.
     pub(crate) account: AccountRecord,
@@ -143,10 +144,10 @@ impl KeystoreFile {
     }
 }
 
-pub(crate) fn binding(identity: &[u8; 32], device_pubkey: &[u8; 32]) -> Vec<u8> {
-    let mut b = Vec::with_capacity(64);
+pub(crate) fn binding(identity: &[u8; 32], device_pubkey: &SignatureKey) -> Vec<u8> {
+    let mut b = Vec::with_capacity(32 + device_pubkey.as_bytes().len());
     b.extend_from_slice(identity);
-    b.extend_from_slice(device_pubkey);
+    b.extend_from_slice(device_pubkey.as_bytes());
     b
 }
 

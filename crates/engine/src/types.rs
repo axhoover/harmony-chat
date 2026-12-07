@@ -4,7 +4,7 @@
 use harmony_account::AccountError;
 use harmony_core_types::{
     AvatarRef, ContentError, DeviceId, FileRef, IdentityId, Message, MessageId, PresenceState,
-    SpaceId, StatusError,
+    SignatureKey, SpaceId, StatusError,
 };
 use harmony_crypto::CryptoError;
 use harmony_identity::IdentityError;
@@ -209,7 +209,7 @@ pub enum KeyExchange {
         /// The device key of the member this Welcome seats (read from the add's
         /// KeyPackage), so the host can keep the Welcome in a mailbox and resend
         /// it when that device asks again (DEFERRED.md #8).
-        invitee: Option<[u8; 32]>,
+        invitee: Option<harmony_core_types::SignatureKey>,
     },
 }
 
@@ -417,7 +417,7 @@ pub enum EngineEvent {
     AccountChanged {
         identity: IdentityId,
         rotated: bool,
-        revoked: Vec<[u8; 32]>,
+        revoked: Vec<SignatureKey>,
     },
     /// Two incompatible histories of `identity`'s account were seen: someone holds
     /// its recovery phrase. The lowest-hash branch was kept; surface a loud warning.
@@ -562,7 +562,7 @@ pub enum CommitIntent {
     /// Rotate our own leaf key.
     SelfUpdate,
     /// Remove these revoked device leaves (identity v2).
-    RemoveDevices { device_keys: Vec<[u8; 32]> },
+    RemoveDevices { device_keys: Vec<SignatureKey> },
 }
 
 /// Typed engine errors, wrapping the source errors of every layer it drives.
