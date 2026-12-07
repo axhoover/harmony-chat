@@ -88,9 +88,13 @@ pub(crate) fn Block(id: &'static str, children: Element) -> Element {
         return rsx! {};
     }
     let (label, hint) = index::entry(id).map_or((id, ""), |e| (e.label, e.hint));
+    // A block named like its section (the only block in it) needs no second title.
+    let titled = index::entry(id).is_none_or(|e| e.label != e.section.label());
     rsx! {
         div { class: "settings-block", id: "set-{id}",
-            h4 { class: "settings-block-title", "{label}" }
+            if titled {
+                h4 { class: "settings-block-title", "{label}" }
+            }
             if !hint.is_empty() {
                 div { class: "settings-hint", "{hint}" }
             }
@@ -140,8 +144,18 @@ pub(crate) fn Frame(
     let terms = search.terms();
     let searching = !terms.is_empty();
     let mut active = use_signal(|| sections.first().copied());
-    let current = *active.read();
     let matches = index::match_count(sections, &terms);
+    // The highlighted section: the one in view, or the first shown when a search hid
+    // it.
+    let current = active
+        .read()
+        .filter(|s| index::section_visible(*s, &terms))
+        .or_else(|| {
+            sections
+                .iter()
+                .copied()
+                .find(|s| index::section_visible(*s, &terms))
+        });
 
     // Focus the search box when the dialog opens, so typing searches at once.
     use_effect(move || {

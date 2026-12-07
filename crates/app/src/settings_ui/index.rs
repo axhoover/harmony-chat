@@ -143,6 +143,19 @@ impl Section {
         }
     }
 
+    /// Words that find every row of the section ("" = none), beyond its label.
+    pub(crate) fn keywords(self) -> &'static str {
+        match self {
+            Section::Profile => "account me",
+            Section::Voice => "audio sound call calls camera",
+            Section::Notifications => "alerts",
+            Section::Accessibility => "a11y",
+            Section::Updates => "upgrade",
+            Section::SpaceRoles => "admin permissions",
+            _ => "",
+        }
+    }
+
     pub(crate) fn group(self) -> Group {
         match self {
             Section::Profile | Section::Devices | Section::Privacy => Group::Account,
@@ -424,11 +437,12 @@ pub(crate) fn matches(entry: &Entry, terms: &[String]) -> bool {
         return true;
     }
     let haystack = format!(
-        "{} {} {} {}",
+        "{} {} {} {} {}",
         entry.label,
         entry.hint,
         entry.keywords,
-        entry.section.label()
+        entry.section.label(),
+        entry.section.keywords()
     )
     .to_lowercase();
     terms.iter().all(|t| haystack.contains(t.as_str()))
@@ -507,6 +521,8 @@ mod tests {
             .iter()
             .filter(|e| e.section == Section::Voice)
             .all(|e| matches(e, &audio)));
+        // A section keyword finds the whole section.
+        assert!(row_visible("voice-input", &terms("audio")));
         // A keyword (synonym) finds the row.
         assert!(row_visible("a11y-text-size", &terms("font")));
         assert!(row_visible("profile-availability", &terms("dnd")));

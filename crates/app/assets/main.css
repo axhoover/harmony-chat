@@ -2625,7 +2625,7 @@ select:focus {
 
 .settings-modal-body {
   display: grid;
-  grid-template-columns: 180px 1fr;
+  grid-template-columns: 216px 1fr;
   min-height: 0;
   flex: 1;
 }
@@ -3095,7 +3095,7 @@ select:focus {
 }
 
 .settings-intro {
-  margin: -4px 0 8px;
+  margin: 4px 0 8px;
 }
 
 /* A row: label and hint on the left, the control on the right. */
@@ -3103,15 +3103,22 @@ select:focus {
   display: flex;
   flex-direction: column;
   min-width: 0;
-  flex: 1 1 auto;
+  flex: 1 1 0;
 }
 
+/* The control keeps its natural width; the label column takes the squeeze. */
 .settings-row-control {
   display: flex;
   align-items: center;
+  justify-content: flex-end;
   gap: 8px;
-  flex: 0 1 auto;
-  min-width: 0;
+  flex: 0 0 auto;
+  max-width: 60%;
+}
+
+.settings-row-control button,
+.settings-block-body button {
+  white-space: nowrap;
 }
 
 .settings-row-control input[type="text"],
@@ -3310,6 +3317,10 @@ select:focus {
 
 .app-root {
   zoom: var(--text-scale, 1);
+  /* The palette variables live on .app-root ([data-theme]), so text must take its
+     colour here: inheriting body's colour gave the dark palette's light grey to
+     every heading in the light theme. */
+  color: var(--text);
 }
 
 :root[data-motion="reduced"] *,
@@ -3352,4 +3363,62 @@ select:focus {
    per-person colour). */
 :root[data-name-colors="off"] .msg-author {
   color: var(--text) !important;
+}
+
+/* Settings on/off controls render as switches (still native checkboxes, so keyboard,
+   labels and screen readers work unchanged). */
+.settings-modal input[type="checkbox"] {
+  appearance: none;
+  -webkit-appearance: none;
+  position: relative;
+  flex: 0 0 auto;
+  width: 40px;
+  height: 22px;
+  padding: 0;
+  margin: 0;
+  border: none;
+  border-radius: 11px;
+  background: var(--border);
+  cursor: pointer;
+  transition: background 0.15s ease;
+}
+
+.settings-modal input[type="checkbox"]::before {
+  content: "";
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: #fff;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.3);
+  transition: transform 0.15s ease;
+}
+
+.settings-modal input[type="checkbox"]:checked {
+  background: var(--accent);
+}
+
+.settings-modal input[type="checkbox"]:checked::before {
+  transform: translateX(18px);
+}
+
+.settings-modal input[type="checkbox"]:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.settings-modal input[type="checkbox"]:focus-visible {
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.settings-modal .settings-row-control select,
+.settings-modal .settings-row-control input[type="text"],
+.settings-modal .settings-row-control input[type="number"] {
+  padding: 7px 10px;
+}
+
+.settings-modal .settings-block-body .settings-row select {
+  padding: 7px 10px;
 }

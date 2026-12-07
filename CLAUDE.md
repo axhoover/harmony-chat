@@ -541,6 +541,19 @@ that still binds new work:
   `Post`, not-own, logical > marker), and the marker is advanced FORWARD-only when a
   channel is VIEWED (opened, or a message arrives while it is selected). Live in-session increment for
   a non-selected channel is unchanged. See DEFERRED.md #74.
+- **Settings live in `crates/app/src/settings_ui/`, and every row is in the search index.**
+  Two dialogs share one `Frame` (search box + grouped nav + one scrolling pane): your settings
+  (`user.rs` Account sections, `app.rs` App sections) and a space's settings (`space.rs`, from the
+  space's right-click menu). A setting is a `Row { id: "…" }` (label beside control) or a
+  `Block { id: "…" }` (full width) whose label, hint and search keywords come from
+  `settings_ui::index::ENTRIES`, never from the rsx; `index::tests::every_row_id_in_the_sections_is_indexed`
+  fails if a rendered id is not indexed or an indexed id is not rendered. Preferences are app-only
+  (`settings.rs`, a JSON file) and change through `update_settings` (which persists). Accessibility
+  preferences reach CSS as root hooks (`Settings::root_hooks`: `data-motion`, `data-contrast`,
+  `data-underline-links`, `data-name-colors`, `--text-scale`, `--line-height`, `--letter-spacing`,
+  `--word-spacing` on `<html>`). Notifications (`notify.rs`): a pure `decide` (notify level with
+  per-space override, Do not disturb, catch-up age, focus, per-space throttle) then an OS
+  notification (`notify-rust`) and a WebAudio chime; the rail hides badges by level.
 - **Chat renders markdown DISPLAY-ONLY (app-side, `crates/app/src/render`).** The wire stays
   a post's plain `text`; `render::markdown` is a PURE, panic-free transform (text → `Block` tree),
   mapped to TYPED rsx elements (NEVER an HTML string / `dangerous_inner_html`). It now renders GFM
