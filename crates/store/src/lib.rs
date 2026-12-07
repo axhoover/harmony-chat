@@ -6,10 +6,12 @@
 //!    order is a *total* order over `(logical timestamp, MessageId bytes)`:
 //!    Lamport timestamps can tie across peers, so the content-addressed
 //!    [`MessageId`] is the deterministic tiebreak. `append` is idempotent
-//!    (store-and-forward redelivers), and the order survives restart. Four
+//!    (store-and-forward redelivers), and the order survives restart. Six
 //!    secondary indexes ride along in the same transactions: by id, by target
-//!    (the edits, deletes and reactions of a message), by expiry, and the
-//!    referenced blobs (for blob GC).
+//!    (the edits, deletes and reactions of a message), by expiry, the
+//!    referenced blobs (for blob GC), the feed lines of each channel (so a view
+//!    loads one window of a channel, not the whole space) and the space-wide ops
+//!    every view needs (channel list, custom emoji, calls).
 //!
 //! 2. **MLS group state** — each space's OpenMLS storage entries, one row per
 //!    opaque `(key, value)` pair, so a ratchet step rewrites only the entry it
@@ -20,7 +22,7 @@
 //! serialized with [`postcard`]. The traits live in [`mod@traits`]; the two
 //! implementations in [`mod@redb_store`] (durable) and [`mod@memory`] (test fake).
 
-use harmony_core_types::Message;
+use harmony_core_types::{ChannelId, Content, Message};
 
 mod error;
 mod memory;
@@ -86,6 +88,55 @@ pub(crate) fn target_index_key(space: &str, target: &[u8; 32], id: &[u8; 32]) ->
 pub(crate) fn blob_ref_key(space: &str, hash: &[u8; 32]) -> Vec<u8> {
     let mut key = space_prefix(space, 32);
     key.extend_from_slice(hash);
+    key
+}
+
+/// The channel whose feed shows `content` as a line of its own, or `None` for an
+/// op that folds onto something else. A post shows in its channel; a call line
+/// and an unsupported placeholder show in `#general`. The channel-lines index
+/// (and the windowed reads built on it) uses this, so a window of a channel is
+/// exactly what that channel's feed renders.
+pub fn feed_channel(content: &Content) -> Option<ChannelId> {
+    match content {
+        Content::Post(post) => Some(post.channel),
+        Content::Call(_) | Content::Leave | Content::Unknown { .. } => Some(ChannelId::GENERAL),
+        Content::Edit { .. }
+        | Content::Delete { .. }
+        | Content::Reaction(_)
+        | Content::Emoji(_)
+        | Content::Channel(_) => None,
+    }
+}
+
+/// Whether `content` is a SPACE-WIDE op that every view of the space folds
+/// whatever window it shows: the channel list, the custom-emoji set and call
+/// presence. These are few next to posts, so they are always loaded whole.
+pub fn is_space_meta(content: &Content) -> bool {
+    match content {
+        Content::Channel(_) | Content::Emoji(_) | Content::Call(_) => true,
+        Content::Post(_)
+        | Content::Edit { .. }
+        | Content::Delete { .. }
+        | Content::Reaction(_)
+        | Content::Leave
+        | Content::Unknown { .. } => false,
+    }
+}
+
+/// Key of the redb channel-lines index: `space_prefix ‖ channel ‖ logical BE ‖
+/// message_id`, one entry per message [`feed_channel`] places in a feed. A range
+/// scan over `space_prefix ‖ channel` lists that channel's lines in `(logical, id)`
+/// order, newest last.
+pub(crate) fn line_index_key(
+    space: &str,
+    channel: &ChannelId,
+    logical: u64,
+    id: &[u8; 32],
+) -> Vec<u8> {
+    let mut key = space_prefix(space, 32 + 8 + 32);
+    key.extend_from_slice(&channel.0);
+    key.extend_from_slice(&logical.to_be_bytes());
+    key.extend_from_slice(id);
     key
 }
 

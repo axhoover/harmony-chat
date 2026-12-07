@@ -380,12 +380,12 @@ that still binds new work:
   stamps a new database with `SCHEMA_VERSION` in the `meta` table and refuses any other version,
   or an unversioned database that holds data, with `StoreError::SchemaMismatch`. There are NO
   migrations or backfills: **BUMP `SCHEMA_VERSION` on any change to a stored layout**, including
-  any change to `Message`/`Content` (stored as postcard). (= 6: hybrid Ed25519 + ML-DSA-44 signature keys in stored state; 5: `Content::Leave` and the `MEMBERSHIP` table (see below); 4: B2's per-entry MLS state and `BLOB_REFS`; 3 added `Post.channel` and `Content::Channel`; 2 added the `Post` kind plus the index
+  any change to `Message`/`Content` (stored as postcard). (= 7: the `CHANNEL_LINES` + `SPACE_META` indexes behind lazy history windows; 6: hybrid Ed25519 + ML-DSA-44 signature keys in stored state; 5: `Content::Leave` and the `MEMBERSHIP` table (see below); 4: B2's per-entry MLS state and `BLOB_REFS`; 3 added `Post.channel` and `Content::Channel`; 2 added the `Post` kind plus the index
   tables, `MESSAGE_IDS` (id → logical, so `get`/`remove` never scan), `TARGETS` (target → the edits,
   deletes and reactions that name it, `MessageLog::targeting`) and `BLOB_REFS` (blob hash → how many
   messages reference it, `MessageLog::blob_hashes`); and per-entry MLS group state (`GROUPS` +
   `GROUP_ENTRIES`). Like `expiry_index`, EVERY MESSAGES-removal path must clean all of them;
-  `redb_store::LogTables` keeps the row and all four indexes in one write and is the only way the
+  `redb_store::LogTables` keeps the row and all six indexes (now also `CHANNEL_LINES` and `SPACE_META`) in one write and is the only way the
   store touches them.)
 - **Leaving notifies the other members, and ONE member removes the leaver (#35).** `do_leave` first
   broadcasts a logged `Content::Leave` (content kind `LEAVE`=6, empty body) via
@@ -557,6 +557,17 @@ that still binds new work:
   `--word-spacing` on `<html>`). Notifications (`notify.rs`): a pure `decide` (notify level with
   per-space override, Do not disturb, catch-up age, focus, per-space throttle) then an OS
   notification (`notify-rust`) and a WebAudio chime; the rail hides badges by level.
+- **The app loads a WINDOW of each channel, never a whole space (lazy history).** On start and on
+  join (`helpers::load_space_window`) it reads the space-wide ops (`Engine::space_meta`: channel,
+  custom-emoji and call ops, `store::is_space_meta`) and the newest `HISTORY_PAGE_LINES` feed lines
+  of each listed channel with the ops that target them (`Engine::history_page`, served by the
+  store's `CHANNEL_LINES` index; `store::feed_channel` decides which channel's feed a message is a
+  line of). "Show older messages" loads the next page once the loaded lines are all shown
+  (`load_older_page`, cursor = the oldest loaded line's `(logical, id)`). Badges are recomputed
+  from each channel's lines past its watermark (`channel_lines_after`, capped at
+  `BADGE_SCAN_LINES`). A reply's quoted target outside the window rides beside the page
+  (`HistoryPage::reply_targets` → `ui.reply_targets`), never as a line. A new kind of feed line or
+  space-wide op MUST get an arm in `feed_channel` / `is_space_meta` (exhaustive matches).
 - **Chat renders markdown DISPLAY-ONLY (app-side, `crates/app/src/render`).** The wire stays
   a post's plain `text`; `render::markdown` is a PURE, panic-free transform (text → `Block` tree),
   mapped to TYPED rsx elements (NEVER an HTML string / `dangerous_inner_html`). It now renders GFM
