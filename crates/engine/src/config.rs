@@ -25,6 +25,19 @@ pub const CATCH_UP_GOSSIP_BUDGET: usize = 128 * 1024;
 /// far-behind peer's catch-up to a few round trips.
 pub const CATCH_UP_DIRECT_BUDGET: usize = 512 * 1024;
 
+/// Default [`EngineConfig::max_commit_frame_bytes`]: 256 KiB less 128 bytes,
+/// equal to `harmony_transport::MAX_GOSSIP_PAYLOAD_BYTES`. A commit is broadcast as
+/// ONE live gossip frame (`TAG_LIVE ‖ commit`), so a bigger one never reaches the
+/// space. The runner's tests pin the two together.
+pub const MAX_COMMIT_FRAME_BYTES: usize = 256 * 1024 - 128;
+
+/// Default [`EngineConfig::max_welcome_bytes`]: 4 MiB less 64 KiB. A Welcome
+/// travels over the direct space (4 MiB payload cap,
+/// `harmony_transport::MAX_DIRECT_BYTES`) inside the runner's envelope (reply-to
+/// address, topic key); 64 KiB is left for that. The runner's tests pin the two
+/// together.
+pub const MAX_WELCOME_BYTES: usize = 4 * 1024 * 1024 - 64 * 1024;
+
 #[derive(Clone, Debug)]
 pub struct EngineConfig {
     /// How long (ms) a locally-issued commit must sit uncontested before
@@ -98,6 +111,17 @@ pub struct EngineConfig {
     /// ([`Engine::answer_catch_up`]). Must leave room under the direct payload cap
     /// for the runner's envelope. Default: [`CATCH_UP_DIRECT_BUDGET`].
     pub catch_up_direct_budget: usize,
+    /// Largest framed commit (`TAG_LIVE ‖ commit`) this peer will stage. A commit
+    /// grows with the space (post-quantum UpdatePath, about 1.2 KB per member), and
+    /// one too big for the broadcast carrier would reach nobody while we still
+    /// finalized it alone, forking the space. Over the limit, the commit is rolled
+    /// back and [`crate::EngineError::CommitTooLarge`] returned instead. Default:
+    /// [`MAX_COMMIT_FRAME_BYTES`].
+    pub max_commit_frame_bytes: usize,
+    /// Largest Welcome this peer will stage with an add (it carries the whole
+    /// ratchet tree, about 1.7 KB per member). Over the limit the add is rolled
+    /// back with [`crate::EngineError::CommitTooLarge`]. Default: [`MAX_WELCOME_BYTES`].
+    pub max_welcome_bytes: usize,
 }
 
 impl Default for EngineConfig {
@@ -117,6 +141,8 @@ impl Default for EngineConfig {
             media_max_datagram_payload: MEDIA_MAX_DATAGRAM_PAYLOAD,
             catch_up_gossip_budget: CATCH_UP_GOSSIP_BUDGET,
             catch_up_direct_budget: CATCH_UP_DIRECT_BUDGET,
+            max_commit_frame_bytes: MAX_COMMIT_FRAME_BYTES,
+            max_welcome_bytes: MAX_WELCOME_BYTES,
         }
     }
 }
