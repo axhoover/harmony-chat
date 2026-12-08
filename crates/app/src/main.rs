@@ -37,6 +37,7 @@ mod nav;
 mod notify;
 mod onboarding;
 mod paths;
+mod private_channels;
 mod profile;
 mod render;
 mod revisions;
@@ -216,6 +217,8 @@ fn App() -> Element {
         invite: use_signal(|| None),
         space_settings: use_signal(|| None),
         roles_modal: use_signal(|| None),
+        private_prompt: use_signal(|| None),
+        private_asked: use_signal(HashSet::new),
         join_prefill: use_signal(String::new),
         domains: use_signal(HashMap::new),
         domain_checked: use_signal(HashMap::new),
@@ -2353,6 +2356,9 @@ fn Shell() -> Element {
         if ui.roles_modal.read().is_some() {
             roles_ui::RolesModal {}
         }
+        if ui.private_prompt.read().is_some() {
+            private_channels::PrivateModal {}
+        }
         if ui.leave_confirm.read().is_some() {
             LeaveModal {}
         }
@@ -2478,6 +2484,10 @@ fn ChannelRows(space: SpaceId) -> Element {
     let unread = unread.get(&space);
     let mentions = mentions.get(&space);
     let create_space = space.clone();
+    let private_space = space.clone();
+    // While one of this space's private channels is open, none of its own
+    // channels is the one in view.
+    let this_space_open = ui.selected.read().as_ref() == Some(&space);
     // Creating, renaming and deleting a channel all need Manage channels; every
     // member's engine enforces it, this only hides controls that would be refused.
     let can_manage =
@@ -2502,6 +2512,18 @@ fn ChannelRows(space: SpaceId) -> Element {
                     },
                     "+"
                 }
+                button {
+                    class: "rail-channel-add",
+                    title: "Create a private channel",
+                    "aria-label": "Create a private channel",
+                    onclick: move |_| {
+                        ui.private_prompt.clone().set(Some(private_channels::PrivatePrompt {
+                            parent: private_space.clone(),
+                            channel: None,
+                        }));
+                    },
+                    "🔒"
+                }
                 }
             }
             ul { class: "rail-channel-list", "aria-labelledby": "rail-channels-heading",
@@ -2520,7 +2542,7 @@ fn ChannelRows(space: SpaceId) -> Element {
                     // Topic, category and position need Manage channels too.
                     let can_edit = can_manage;
                     let edit_space = space.clone();
-                    let is_open = id == in_view;
+                    let is_open = this_space_open && id == in_view;
                     let unread_count = if is_open {
                         0
                     } else {
@@ -2640,6 +2662,7 @@ fn ChannelRows(space: SpaceId) -> Element {
                 }
             }
             }
+            private_channels::PrivateRows { parent: space.clone() }
         }
     }
 }
@@ -6739,11 +6762,21 @@ fn LeaveModal() -> Element {
                             // and Dioxus would cancel the task spawned in its scope,
                             // dropping the leave before it reaches the runner (the bug
                             // that made "Leave" do nothing). Mirror `AddSpaceModal`.
+                            // Leaving a private channel: its old invitation must
+                            // not pull this device back in.
+                            let was_private =
+                                private_channels::family_now(ui).contains_key(&space);
                             spawn(async move {
-                                if let Err(e) = session.handle.leave_space(space).await {
-                                    tracing::warn!("leave failed: {e}");
-                                    // E.g. the owner must hand the space over first.
-                                    show_notice(ui, format!("Couldn't leave: {e}"));
+                                match session.handle.leave_space(space.clone()).await {
+                                    Ok(()) if was_private => {
+                                        private_channels::remember_left(ui, &space);
+                                    }
+                                    Ok(()) => {}
+                                    Err(e) => {
+                                        tracing::warn!("leave failed: {e}");
+                                        // E.g. the owner must hand the space over first.
+                                        show_notice(ui, format!("Couldn't leave: {e}"));
+                                    }
                                 }
                                 ui.leave_confirm.clone().set(None);
                             });

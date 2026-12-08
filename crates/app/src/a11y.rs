@@ -887,6 +887,8 @@ mod tests {
             ("space_admin.rs", include_str!("space_admin.rs")),
             ("discover.rs", include_str!("discover.rs")),
             ("roles_ui.rs", include_str!("roles_ui.rs")),
+            ("private_channels.rs", include_str!("private_channels.rs")),
+            ("nav.rs", include_str!("nav.rs")),
         ];
         for (file, src) in sources {
             let lines: Vec<&str> = src.lines().collect();

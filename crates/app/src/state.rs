@@ -358,6 +358,11 @@ pub(crate) struct Ui {
     pub(crate) invite: Signal<Option<InvitePrompt>>,
     /// The space whose Roles dialog is open.
     pub(crate) roles_modal: Signal<Option<SpaceId>>,
+    /// The open private-channel dialog (create one, or invite people to one).
+    pub(crate) private_prompt: Signal<Option<crate::private_channels::PrivatePrompt>>,
+    /// Private channels this run already asked to join (so one invitation is
+    /// acted on once, whatever happens to the join).
+    pub(crate) private_asked: Signal<std::collections::HashSet<SpaceId>>,
     /// An invite link the next join dialog opens with (set by an invite embed
     /// or the Discover dialog, taken by `AddSpaceModal`).
     pub(crate) join_prefill: Signal<String>,

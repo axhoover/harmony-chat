@@ -514,6 +514,18 @@ that still binds new work:
   departed leaves (`remove_revoked_leaves`) is chosen among members who MAY remove them. An OWNER
   of a space with other members cannot leave (`EngineError::OwnerMustTransfer`): transfer first.
   The rule must stay deterministic: no clock, no local knowledge (revocations, departures).
+- **A PRIVATE channel is a space of its own, linked from its parent (#118).** Only an MLS group
+  keeps content from members who are not in it, so a private channel is a separate space; the
+  parent only logs a pointer, `ChannelChange::Private { space, invited, contacts }` (needs Manage
+  channels; `harmony_model::ChannelList::private()` folds the links into `PrivateLink`s: invitees
+  united, newest contacts win). The pointer admits NOBODY: the private channel's own context
+  must hold an approval for the account (`ContextEdit::Approve`), and the invitee joins it with
+  no invite (`join_space(child, contacts)`). The app (`app/src/private_channels.rs`) approves and
+  links in one action, joins an invitation once per run (`Ui::private_asked`; never again after
+  leaving, `Settings.private_left`), and lists a linked space UNDER its parent (not in the rail)
+  only when one of the people who linked it holds Manage space in it, so nobody can tuck
+  someone else's space under this one. Parent members can see that a private channel exists and
+  who was invited, not its name or content. Never decide access from the link fold.
 - **Offline invites: several contacts, durable joins, a Welcome mailbox (#8).** An invite link is
   `Invite { version, space, secret, name, contacts }`: our address plus up to 3 recently learned members
   (`RunnerHandle::invite_contacts`, `MAX_INVITE_CONTACTS`). Any member admits a joiner on its own, so

@@ -502,6 +502,9 @@ pub struct Settings {
     /// space reads as `0` (everything unread). A pure UI concern, never on the wire; a
     /// `BTreeMap` for stable serialization, like `volumes`.
     pub last_read: BTreeMap<String, u64>,
+    /// Private channels (their space id, hex) this device LEFT or declined, so an
+    /// old invitation to one is not acted on again. Local, never on the wire.
+    pub private_left: std::collections::BTreeSet<String>,
     /// Screen-share capture height in pixels (`720` or `1080`; width follows the display
     /// aspect). Seeds the runner's [`harmony_runner::ScreenQuality`] via `set_screen_quality`
     /// on start + when changed; applies to the NEXT share. A LOCAL preference, never on the
@@ -658,6 +661,7 @@ impl Default for Settings {
             call_indicator: CallIndicatorStyle::IconOnly,
             volumes: BTreeMap::new(),
             last_read: BTreeMap::new(),
+            private_left: std::collections::BTreeSet::new(),
             screen_max_height: DEFAULT_SCREEN_HEIGHT,
             screen_fps: DEFAULT_SCREEN_FPS,
             show_typing: true,
@@ -829,6 +833,7 @@ mod tests {
             output_device: None,
             call_indicator: CallIndicatorStyle::IconCount,
             volumes: BTreeMap::from([("ab12".to_string(), 0.0), ("cd34".to_string(), 1.5)]),
+            private_left: std::collections::BTreeSet::from(["ef56".to_string()]),
             last_read: BTreeMap::from([("general".to_string(), 42), ("random".to_string(), 7)]),
             screen_max_height: 720,
             screen_fps: 60,
