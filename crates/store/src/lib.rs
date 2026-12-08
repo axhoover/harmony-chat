@@ -93,7 +93,8 @@ pub(crate) fn blob_ref_key(space: &[u8], hash: &[u8; 32]) -> Vec<u8> {
 
 /// The channel whose feed shows `content` as a line of its own, or `None` for an
 /// op that folds onto something else. A post shows in its channel; a call line
-/// and an unsupported placeholder show in `#general`. The channel-lines index
+/// shows in the channel whose call it names; an unsupported placeholder shows in
+/// `#general`. The channel-lines index
 /// (and the windowed reads built on it) uses this, so a window of a channel is
 /// exactly what that channel's feed renders. A thread reply is a post of its
 /// root's channel, so it pages in with that channel (the feed hides it; the
@@ -101,7 +102,9 @@ pub(crate) fn blob_ref_key(space: &[u8], hash: &[u8; 32]) -> Vec<u8> {
 pub fn feed_channel(content: &Content) -> Option<ChannelId> {
     match content {
         Content::Post(post) => Some(post.channel),
-        Content::Call(_) | Content::Leave | Content::Unknown { .. } => Some(ChannelId::GENERAL),
+        // A call line shows in the channel whose call it is about.
+        Content::Call(event) => Some(event.channel()),
+        Content::Leave | Content::Unknown { .. } => Some(ChannelId::GENERAL),
         Content::Edit { .. }
         | Content::Delete { .. }
         | Content::Reaction(_)

@@ -7,7 +7,7 @@
 //! - every live SPACE-STATE op ([`Content::is_space_state`]: channels, custom
 //!   emoji, pins), however old, with every pinned post, and
 //! - the newest [`NEWCOMER_HISTORY_OPS`] other ops (posts, edits, deletes,
-//!   reactions, call lines), within a byte budget,
+//!   reactions), within a byte budget, but NEVER a call op (see below),
 //!
 //! each as `(author, WireMessage)`, seals it to the new epoch
 //! (`SpaceGroup::seal_bundle`: the epoch's exporter key plus the admitting
@@ -19,6 +19,14 @@
 //! it carry no signature of their original authors, so that member could invent
 //! history. The newcomer already trusts it for the Welcome; the app labels the
 //! history as shared by it. Ops sent after the join arrive under MLS as usual.
+//!
+//! CALL OPS NEVER TRAVEL IN A BUNDLE, in either direction ([`travels_in_bundle`]):
+//! the builder leaves them out and the receiver drops any it finds. The runner
+//! decides whose voice to play from the logged call ops (voice rooms), so every
+//! call op in the store must have arrived under MLS from its author; otherwise
+//! the vouching member could forge "X joined another room" and silence X for
+//! the newcomer. Members who are in a call when someone joins announce their
+//! room again, so the newcomer still learns of a running call.
 //!
 //! ```text
 //! body = BUNDLE_VERSION ‖ postcard(StateBundle { entries: [BundleEntry { author, wire }] })
@@ -47,6 +55,12 @@ struct StateBundle {
     entries: Vec<BundleEntry>,
 }
 
+/// Whether an op may ride a state bundle at all (see the module docs): everything
+/// but call ops, whose only trusted source is the MLS-authenticated live stream.
+fn travels_in_bundle(content: &Content) -> bool {
+    !matches!(content, Content::Call(_))
+}
+
 fn entry_for(message: &Message) -> Result<BundleEntry, EngineError> {
     let (content_kind, content_body) = encode_content(&message.content)?;
     Ok(BundleEntry {
@@ -68,7 +82,10 @@ impl<S: EngineStore> Engine<S> {
         now_ms: u64,
     ) -> Result<Vec<u8>, EngineError> {
         let history = self.store.history(space)?;
-        let live: Vec<&Message> = history.iter().filter(|m| !m.is_expired(now_ms)).collect();
+        let live: Vec<&Message> = history
+            .iter()
+            .filter(|m| !m.is_expired(now_ms) && travels_in_bundle(&m.content))
+            .collect();
         let mut entries = Vec::new();
         let mut used = 0usize;
         // A member switched history sharing off (`PolicyChange::ShareHistory(false)`,
@@ -252,6 +269,7 @@ impl<S: EngineStore> Engine<S> {
         for message in messages {
             self.clock.observe(message.time.logical);
             if message.is_expired(now_ms)
+                || !travels_in_bundle(&message.content)
                 || self.store.get(space, &message.id)?.is_some()
                 || self.already_deleted(space, &message)?
             {
@@ -277,5 +295,23 @@ impl<S: EngineStore> Engine<S> {
             count,
         });
         Ok(step)
+    }
+
+    /// TEST-ONLY: seal a bundle holding exactly `ops` (author, time and content as
+    /// given; ids are recomputed by the receiver), as a member that invents history
+    /// would. Lets the in-crate tests feed a newcomer ops an honest build never sends.
+    #[cfg(test)]
+    pub(crate) fn seal_forged_bundle(
+        &mut self,
+        space: &SpaceId,
+        ops: &[Message],
+    ) -> Result<Vec<u8>, EngineError> {
+        let entries = ops.iter().map(entry_for).collect::<Result<Vec<_>, _>>()?;
+        let mut body = vec![BUNDLE_VERSION];
+        body.extend_from_slice(&postcard_body(&StateBundle { entries })?);
+        match self.spaces.get_mut(space) {
+            Some(SpaceEntry::Active(a)) => Ok(a.group.seal_bundle(&self.signer, &body)?),
+            _ => Err(EngineError::NotJoined(space.clone())),
+        }
     }
 }

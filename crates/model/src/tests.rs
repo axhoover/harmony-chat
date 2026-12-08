@@ -110,6 +110,17 @@ fn channel_op(tag: u8, author: u8, logical: u64, change: ChannelChange) -> Messa
     op(tag, author, logical, Content::Channel(change))
 }
 
+fn create_voice(tag: u8, author: u8, logical: u64, name: &str) -> Message {
+    channel_op(
+        tag,
+        author,
+        logical,
+        ChannelChange::CreateVoice {
+            name: name.to_string(),
+        },
+    )
+}
+
 fn create(tag: u8, author: u8, logical: u64, name: &str) -> Message {
     channel_op(
         tag,
@@ -276,6 +287,37 @@ fn names(list: &ChannelList) -> Vec<String> {
 }
 
 // === Channels ===
+
+/// A voice channel is a channel like any other (listed, renamed, deleted, arranged)
+/// whose kind is fixed by its create op; `#general` and `Create` channels are text.
+#[test]
+fn a_voice_channel_is_listed_with_its_kind() {
+    use harmony_core_types::ChannelKind;
+    let ops = [
+        create(1, ALICE, 1, "design"),
+        create_voice(2, BOB, 2, " General "),
+        rename(3, ALICE, 5, 2, "Lounge"),
+        create_voice(4, BOB, 3, "gone"),
+        drop_channel(5, ALICE, 6, 4),
+    ];
+    let list = fold_channels(&ops);
+    assert_eq!(names(&list), vec!["general", "design", "Lounge"]);
+    let voice = ChannelId(id(2).0);
+    assert_eq!(list.get(&voice).map(|c| c.kind), Some(ChannelKind::Voice));
+    assert_eq!(
+        list.get(&ChannelId(id(1).0)).map(|c| c.kind),
+        Some(ChannelKind::Text)
+    );
+    assert!(list.is_voice(&voice));
+    // Text channels, `#general`, a deleted voice channel and an unknown id are not.
+    assert!(!list.is_voice(&ChannelId(id(1).0)));
+    assert!(!list.is_voice(&ChannelId::GENERAL));
+    assert!(!list.is_voice(&ChannelId(id(4).0)));
+    assert!(!list.is_voice(&ChannelId([99; 32])));
+    let mut reversed = ops.to_vec();
+    reversed.reverse();
+    assert_eq!(fold_channels(&reversed), list);
+}
 
 #[test]
 fn channels_list_general_first_then_by_creation() {
@@ -658,6 +700,36 @@ fn only_the_opening_join_and_closing_leave_earn_lines() {
     );
 }
 
+/// Every channel holds its own call: lines open and close per room, a member is in
+/// one room at a time, and a leave counts only for the room they are in.
+#[test]
+fn each_channel_has_its_own_call() {
+    let room = ChannelId(id(30).0);
+    let list = vec![
+        call(1, ALICE, 1, CallEvent::Join),
+        call(2, BOB, 2, CallEvent::JoinIn(room)), // opens the room's call
+        call(3, CAROL, 3, CallEvent::JoinIn(room)),
+        call(4, BOB, 4, CallEvent::Leave), // not in #general: ignored
+        call(5, CAROL, 5, CallEvent::Join), // moves to #general
+        call(6, BOB, 6, CallEvent::LeaveIn(room)), // closes the room's call
+        call(7, ALICE, 7, CallEvent::Leave),
+    ];
+    let calls = fold_calls(&list);
+    assert_eq!(
+        calls.lines.get(&id(1)),
+        Some(&CallLine::Started(who(ALICE)))
+    );
+    assert_eq!(calls.lines.get(&id(2)), Some(&CallLine::Started(who(BOB))));
+    assert_eq!(calls.lines.get(&id(6)), Some(&CallLine::Ended));
+    assert_eq!(calls.lines.len(), 3, "#general's call is still open");
+    assert_eq!(calls.in_room(&ChannelId::GENERAL), vec![who(CAROL)]);
+    assert!(calls.in_room(&room).is_empty());
+    assert_eq!(
+        calls.participants.iter().cloned().collect::<Vec<_>>(),
+        vec![who(CAROL)]
+    );
+}
+
 // === Departures (DEFERRED.md #35) ===
 
 #[test]
@@ -777,6 +849,9 @@ fn mixed_log() -> Vec<Message> {
         call(23, ALICE, 4, CallEvent::Leave),
         call(24, BOB, 5, CallEvent::Leave),
         call(25, CAROL, 6, CallEvent::Join),
+        call(84, ALICE, 7, CallEvent::JoinIn(ChannelId([30; 32]))),
+        call(85, BOB, 8, CallEvent::JoinIn(ChannelId([30; 32]))),
+        call(86, ALICE, 9, CallEvent::LeaveIn(ChannelId([30; 32]))),
         file(26, BOB, 11),
         create(30, ALICE, 3, "design"),
         rename(31, BOB, 8, 30, "bob-renames"),
@@ -785,6 +860,8 @@ fn mixed_log() -> Vec<Message> {
         drop_channel(34, BOB, 9, 33),
         rename(35, ALICE, 1, 36, "before-its-create"),
         create(36, ALICE, 1, "x"),
+        create_voice(87, BOB, 4, "lounge"),
+        rename(88, ALICE, 10, 87, "lounge-2"),
         topic(62, ALICE, 7, 30, "all things design"),
         topic(63, BOB, 9, 30, "a newer topic"),
         topic(64, CAROL, 4, 0, "welcome"),
@@ -921,13 +998,19 @@ fn every_fold_is_independent_of_arrival_order() {
         reference.emoji.get("parrot").map(|e| e.owner.clone()),
         Some(who(BOB))
     );
-    assert_eq!(reference.calls.lines.len(), 3);
+    // #general: started, ended, started again; channel 30's room: started.
+    assert_eq!(reference.calls.lines.len(), 4);
+    assert_eq!(
+        reference.calls.in_room(&ChannelId([30; 32])),
+        vec![who(BOB)]
+    );
     assert_eq!(
         names(&reference.channels),
         // "x" (renamed before-its-create) was filed under "Work", after the
         // uncategorized channels.
-        vec!["general", "bob-renames", "before-its-create"]
+        vec!["general", "bob-renames", "lounge-2", "before-its-create"]
     );
+    assert!(reference.channels.is_voice(&ChannelId(id(87).0)));
     let design = reference
         .channels
         .get(&ChannelId(id(30).0))

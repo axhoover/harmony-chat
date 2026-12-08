@@ -148,6 +148,7 @@ fn ChannelsSection(space: SpaceId) -> Element {
         .map(|m| m.channels.iter().cloned().collect())
         .unwrap_or_default();
     let create_space = space.clone();
+    let voice_space = space.clone();
     let can_manage = roles_ui::allowed(ui, &space, Permissions::MANAGE_CHANNELS);
     rsx! {
         SectionBlock { section: Section::SpaceChannels,
@@ -163,10 +164,15 @@ fn ChannelsSection(space: SpaceId) -> Element {
                             };
                             let (rename_space, delete_space) = (space.clone(), space.clone());
                             let (rename_ch, delete_ch) = (channel.clone(), channel.clone());
+                            let icon = if channel.kind == harmony_core_types::ChannelKind::Voice {
+                                "🔊"
+                            } else {
+                                "#"
+                            };
                             rsx! {
                                 li { key: "{channel_key(&channel.id)}", class: "settings-list-item",
                                     div { class: "settings-list-text",
-                                        span { class: "settings-list-name", "# {channel.name}" }
+                                        span { class: "settings-list-name", "{icon} {channel.name}" }
                                         span { class: "settings-hint", "{by}" }
                                     }
                                     if mine {
@@ -213,7 +219,18 @@ fn ChannelsSection(space: SpaceId) -> Element {
                             action: ChannelAction::Create,
                         }));
                     },
-                    "＋ Create channel"
+                    "＋ Create text channel"
+                }
+                button {
+                    class: "btn-ghost",
+                    disabled: !can_manage,
+                    onclick: move |_| {
+                        ui.channel_prompt.clone().set(Some(ChannelPrompt {
+                            space: voice_space.clone(),
+                            action: ChannelAction::CreateVoice,
+                        }));
+                    },
+                    "＋ Create voice channel"
                 }
             }
         }
@@ -322,6 +339,11 @@ fn MembersSection(space: SpaceId) -> Element {
         .get(&space)
         .cloned()
         .unwrap_or_default();
+    // Removing someone needs Remove members (`Permissions::KICK_MEMBERS`) and a
+    // higher rank; every member's
+    // engine checks the commit, this only hides a button that would be refused.
+    let table = roles_ui::role_table(ui, &space);
+    let mut confirming = use_signal(|| None::<IdentityId>);
     // (name, id, online?, dot class, dot title, is me)
     let mut rows: Vec<(String, IdentityId, bool, &'static str, &'static str, bool)> = members
         .iter()
@@ -359,24 +381,78 @@ fn MembersSection(space: SpaceId) -> Element {
                 p { class: "settings-hint", "{count(rows.len(), \"member\", \"members\")}" }
                 ul { class: "settings-list",
                     for (name , id , _ , dot , status , is_me) in rows {
-                        li { key: "{profile::identity_hex(&id)}", class: "settings-list-item",
-                            div { class: "settings-list-text",
-                                button {
-                                    class: "link-button settings-list-name",
-                                    onclick: move |_| helpers::open_profile_card(ui, id.clone()),
-                                    "{name}"
-                                }
-                                span { class: "settings-hint",
-                                    if is_me { "You · {status}" } else { "{status}" }
+                        {
+                            let removable = !is_me
+                                && me.as_ref().is_some_and(|me| table.may_remove(me, &id));
+                            let asking = confirming.read().as_ref() == Some(&id);
+                            let (card_id, ask_id, remove_id) = (id.clone(), id.clone(), id.clone());
+                            let remove_space = space.clone();
+                            let remove_name = name.clone();
+                            rsx! {
+                                li { key: "{profile::identity_hex(&id)}", class: "settings-list-item",
+                                    div { class: "settings-list-text",
+                                        button {
+                                            class: "link-button settings-list-name",
+                                            onclick: move |_| helpers::open_profile_card(ui, card_id.clone()),
+                                            "{name}"
+                                        }
+                                        span { class: "settings-hint",
+                                            if is_me { "You · {status}" } else { "{status}" }
+                                        }
+                                    }
+                                    if removable && !asking {
+                                        div { class: "settings-list-actions",
+                                            button {
+                                                class: "btn-ghost danger",
+                                                "aria-label": "Remove {name} from this space",
+                                                onclick: move |_| confirming.set(Some(ask_id.clone())),
+                                                "Remove"
+                                            }
+                                        }
+                                    }
+                                    if removable && asking {
+                                        div { class: "settings-list-actions",
+                                            span { class: "settings-hint", "They can come back with an invite. They stay in any private channel they are in until removed there too." }
+                                            button {
+                                                class: "btn-ghost",
+                                                onclick: move |_| confirming.set(None),
+                                                "Cancel"
+                                            }
+                                            button {
+                                                class: "btn-danger",
+                                                "aria-label": "Confirm removing {name}",
+                                                onclick: move |_| {
+                                                    confirming.set(None);
+                                                    remove_member(ui, remove_space.clone(), remove_id.clone(), remove_name.clone());
+                                                },
+                                                "Remove from space"
+                                            }
+                                        }
+                                    }
+                                    span { class: "{dot}", title: "{status}", "aria-hidden": "true" }
                                 }
                             }
-                            span { class: "{dot}", title: "{status}", "aria-hidden": "true" }
                         }
                     }
                 }
             }
         }
     }
+}
+
+/// Remove `identity` (every device of that account) from `space`. The runner makes
+/// the removal commit; every member checks that we were allowed to.
+fn remove_member(ui: Ui, space: SpaceId, identity: IdentityId, name: String) {
+    let Some(session) = ui.session.peek().clone() else {
+        return;
+    };
+    // Not a task of this dialog's scope: closing the dialog must not cancel it.
+    dioxus::core::spawn_forever(async move {
+        match session.handle.remove_member(space, identity).await {
+            Ok(()) => helpers::show_notice(ui, format!("Removed {name} from the space.")),
+            Err(e) => helpers::show_notice(ui, format!("Couldn't remove {name}: {e}")),
+        }
+    });
 }
 
 #[component]

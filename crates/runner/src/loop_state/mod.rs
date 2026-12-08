@@ -408,8 +408,12 @@ impl LoopState {
                 };
                 let _ = reply.send(result);
             }
-            Command::StartCall { space, reply } => {
-                let _ = reply.send(self.do_start_call(engine, space).await);
+            Command::StartCall {
+                space,
+                channel,
+                reply,
+            } => {
+                let _ = reply.send(self.do_start_call(engine, space, channel).await);
             }
             Command::EndCall { space, reply } => {
                 self.do_end_call(engine, space).await;
@@ -1011,7 +1015,8 @@ impl LoopState {
         // Keep each active call's media connections in step with its live roster: dial
         // a newly-added member, `disconnect_media` a departed one (a membership change
         // surfaces as an event but carries no identity, so we diff the roster here).
-        self.sync_all_media_connections(engine);
+        let follow_ups = self.sync_all_media_connections(engine);
+        self.follow_up_calls(engine, follow_ups).await;
         // Periodically refresh the blob GC keep-set so an expired file (just swept
         // above) drops out and its bytes are reclaimed on the store's next GC.
         let now = now_ms();
@@ -1103,6 +1108,11 @@ impl LoopState {
         // frames into the call's audio sink BEFORE the events are forwarded. The events
         // are still forwarded afterward (a future "who's talking" indicator uses them).
         // A no-op when no call has an audio backend.
+        // Voice rooms: learn who is in which channel's call from the logged call ops,
+        // then drop media from members of ANOTHER room before anything plays or shows.
+        let mut step = step;
+        self.note_call_ops(&step.events);
+        self.drop_other_rooms(&mut step.events);
         self.play_media_events(&step.events);
         // Translate inbound SCREEN-track frames into the GUI-facing `ScreenFrame` event
         // (the heavy fMP4 bytes move ONCE — into ScreenFrame — instead of being cloned
@@ -1270,6 +1280,119 @@ mod tests {
             throttle.should_report(t0 + Duration::from_millis(401), 1_000, 1_000),
             "the final report is never throttled"
         );
+    }
+
+    /// Voice rooms: a member's newest call op (by `(logical, id)`, whatever the
+    /// arrival order) says which room they are in, and only a member KNOWN to be in
+    /// another room is filtered out.
+    #[test]
+    fn rooms_follow_the_newest_call_op_and_filter_only_known_strangers() {
+        use harmony_core_types::{CallEvent, SendTime};
+        let who = |n: u8| IdentityId([n; 32]);
+        let room = |n: u8| ChannelId([n; 32]);
+        let op = |tag: u8, author: u8, logical: u64, event: CallEvent| Message {
+            id: MessageId([tag; 32]),
+            space: SpaceId([1; 32]),
+            author: who(author),
+            time: SendTime {
+                logical,
+                wall_clock_ms: 0,
+            },
+            content: Content::Call(event),
+            lifetime_ms: None,
+        };
+        let ops = [
+            op(1, 1, 1, CallEvent::Join),
+            op(2, 2, 2, CallEvent::JoinIn(room(7))),
+            op(3, 3, 3, CallEvent::JoinIn(room(7))),
+            op(4, 3, 5, CallEvent::LeaveIn(room(7))),
+            // Invalid (the general room has one encoding): ignored.
+            op(5, 1, 9, CallEvent::JoinIn(ChannelId::GENERAL)),
+            // Not a call op: ignored.
+            Message {
+                content: Content::Leave,
+                ..op(6, 2, 10, CallEvent::Join)
+            },
+        ];
+        let fold = |ops: &[Message]| {
+            let mut rooms = HashMap::new();
+            for op in ops {
+                note_call_op(&mut rooms, op);
+            }
+            rooms
+        };
+        let rooms = fold(&ops);
+        let mut reversed = ops.to_vec();
+        reversed.reverse();
+        assert_eq!(rooms, fold(&reversed), "arrival order must not matter");
+        assert_eq!(
+            rooms.get(&who(1)).map(|r| r.2),
+            Some(Some(ChannelId::GENERAL))
+        );
+        assert_eq!(rooms.get(&who(2)).map(|r| r.2), Some(Some(room(7))));
+        assert_eq!(rooms.get(&who(3)).map(|r| r.2), Some(None));
+        // In room 7: the #general member is filtered, the roommate is not; someone
+        // who left, or whom we know nothing about, is let through.
+        assert!(in_other_room(Some(&rooms), &who(1), room(7)));
+        assert!(!in_other_room(Some(&rooms), &who(2), room(7)));
+        assert!(!in_other_room(Some(&rooms), &who(3), room(7)));
+        assert!(!in_other_room(Some(&rooms), &who(9), room(7)));
+        assert!(!in_other_room(None, &who(1), room(7)));
+        assert!(in_other_room(Some(&rooms), &who(2), ChannelId::GENERAL));
+    }
+
+    /// One room per account: when the newest call op of OUR account joins another
+    /// room than the one this device is in, another of our devices took the call
+    /// there and this one must hang up. Our own join, a leave, or an older op from
+    /// the other device (catch-up) must not.
+    #[test]
+    fn a_newer_join_elsewhere_by_our_account_takes_the_call_over() {
+        use harmony_core_types::{CallEvent, SendTime};
+        let me = IdentityId([1; 32]);
+        let room = |n: u8| ChannelId([n; 32]);
+        let op = |tag: u8, logical: u64, event: CallEvent| Message {
+            id: MessageId([tag; 32]),
+            space: SpaceId([1; 32]),
+            author: me.clone(),
+            time: SendTime {
+                logical,
+                wall_clock_ms: 0,
+            },
+            content: Content::Call(event),
+            lifetime_ms: None,
+        };
+        let mut rooms = HashMap::new();
+        // This device joined room 7.
+        note_call_op(&mut rooms, &op(1, 10, CallEvent::JoinIn(room(7))));
+        assert!(!in_other_room(Some(&rooms), &me, room(7)));
+        // An OLDER join elsewhere by our other device arrives late: nothing happens.
+        note_call_op(&mut rooms, &op(2, 5, CallEvent::JoinIn(room(8))));
+        assert!(!in_other_room(Some(&rooms), &me, room(7)));
+        // A NEWER one: the call moved to that device.
+        note_call_op(&mut rooms, &op(3, 11, CallEvent::JoinIn(room(8))));
+        assert!(in_other_room(Some(&rooms), &me, room(7)));
+        // The leave this device then logs settles it (and the other device, in room
+        // 8, sees no reason to hang up).
+        note_call_op(&mut rooms, &op(4, 12, CallEvent::LeaveIn(room(7))));
+        assert!(!in_other_room(Some(&rooms), &me, room(7)));
+        assert!(!in_other_room(Some(&rooms), &me, room(8)));
+    }
+
+    /// People in a call announce their room again only for a new ACCOUNT.
+    #[test]
+    fn only_a_new_account_triggers_a_room_announcement() {
+        let me = IdentityId([1; 32]);
+        let dev = |n: u8| DeviceId([n; 16]);
+        let who = |n: u8| IdentityId([n; 32]);
+        let previous = BTreeMap::from([(dev(2), who(2))]);
+        assert!(!new_account_joined(&previous, &previous, &me));
+        // Another device of a known member, or of ours: no.
+        let more = BTreeMap::from([(dev(2), who(2)), (dev(3), who(2)), (dev(4), me.clone())]);
+        assert!(!new_account_joined(&previous, &more, &me));
+        // A new member: yes. A departure: no.
+        let grown = BTreeMap::from([(dev(2), who(2)), (dev(5), who(5))]);
+        assert!(new_account_joined(&previous, &grown, &me));
+        assert!(!new_account_joined(&grown, &previous, &me));
     }
 
     /// `frame_rms` is 0 for silence/empty and tracks amplitude for a constant signal.

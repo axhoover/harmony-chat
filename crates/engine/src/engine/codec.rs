@@ -438,6 +438,9 @@ mod payload_codec_tests {
             Content::Channel(ChannelChange::Create {
                 name: "design".to_string(),
             }),
+            Content::Channel(ChannelChange::CreateVoice {
+                name: "General".to_string(),
+            }),
             Content::Channel(ChannelChange::Rename {
                 target: ChannelId([6; 32]),
                 name: "design-2".to_string(),
@@ -478,6 +481,8 @@ mod payload_codec_tests {
                 op: ReactionOp::Add,
             }),
             Content::Call(CallEvent::Join),
+            Content::Call(CallEvent::JoinIn(ChannelId([6; 32]))),
+            Content::Call(CallEvent::LeaveIn(ChannelId([6; 32]))),
             Content::Leave,
             Content::Moderate {
                 target: MessageId([7; 32]),
@@ -505,11 +510,11 @@ mod payload_codec_tests {
             .iter()
             .map(|c| encode_content(c).expect("encode").0)
             .collect();
-        // The six channel changes share 7; 8 is reserved for `Admission`; pins
+        // The seven channel changes share 7; 8 is reserved for `Admission`; pins
         // are 9, votes 10, policies 11 and moderator removals 12.
         assert_eq!(
             kinds,
-            vec![0, 9, 10, 11, 7, 7, 7, 7, 7, 7, 1, 2, 3, 4, 5, 6, 12]
+            vec![0, 9, 10, 11, 7, 7, 7, 7, 7, 7, 7, 1, 2, 3, 4, 5, 5, 5, 6, 12]
         );
     }
 

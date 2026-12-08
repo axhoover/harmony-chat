@@ -152,7 +152,8 @@ const RECENT_MESSAGE_MS: u64 = 5 * 60_000;
 /// 19 (roles, DEFERRED.md #118): the role table in the space context's `roles` slot,
 /// permission checks on every logged op, every member checking whom a commit adds
 /// or removes, the `MODERATE` content kind (12) and `ChannelChange::Private`.
-pub const PROTOCOL_VERSION: u32 = 19;
+/// 20: a call per channel (`CallEvent::{JoinIn, LeaveIn}` inside the `CALL` body).
+pub const PROTOCOL_VERSION: u32 = 20;
 
 /// Bounded trust on a peer's ADVERTISED protocol version (mirrors
 /// [`EPOCH_BEHIND_LOOKAHEAD`]). A beat's `protocol` is self-asserted by the (authenticated)

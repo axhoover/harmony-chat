@@ -1222,6 +1222,30 @@ ephemeral skippable `KIND_TYPING` beat. See CLAUDE.md for the invariants. Limits
        members can see that a private channel exists and who was invited to it (not its name
        or content); there is no unlink op; and membership is managed in the private channel's
        own space (approve to add, kick to remove).
+     - **Voice channels are an app rule, not a protocol rule.** The app offers a call only
+       in a voice channel (`ChannelChange::CreateVoice`), but the engine accepts a call op
+       for any channel id, including `#general` (`CallEvent::Join`, which the runner's
+       `start_call(space)` and most call tests still use). Enforcing the kind on send and in
+       the call fold, and dropping the `#general` room, is a mechanical follow-up. A voice
+       channel has no user limit, no "who may join" permission of its own (Join calls is
+       space-wide) and no separate bitrate; a space created before this change (or by
+       another client) has no voice channel until someone with Manage channels creates one.
+     - **Per-channel calls share the space's media plane.** A member in any call of a space
+       still dials every member and receives every room's frames; the runner only drops the
+       ones from another room. Dialing only one's own room (and a per-room key) would save
+       bandwidth and make a room private; today a private channel is the private call. A
+       peer who drops out of a call without a `Leave` op stays listed until they go offline.
+       Rooms are per ACCOUNT: two devices of one account cannot be in two rooms of a space
+       (the older device hangs up); per-device rooms would need the device in the call op.
+       A `JoinIn` for a channel that does not exist or was deleted is accepted, like a post
+       in one (stored, never shown; the app only offers listed channels). Call ops never ride
+       a newcomer's history bundle, so a newcomer sees a running call only once its members
+       announce their room again (they do, on the roster change) and sees no call lines from
+       before it joined.
+     - **Inviting to a private channel is two steps that can half-fail** (approvals in the
+       child, then the link in the parent): a failure in between leaves approvals with no
+       link, and pressing Invite again recovers. Removing someone from a space does NOT
+       remove them from its private channels (each is its own space; the dialog says so).
      - **Role changes are commits,** so they share the one-commit-at-a-time gate (#5): two
        managers editing at once means one edit is re-originated by the runner after the other.
      - **No audit log** of who changed which role or removed which message (the `Moderate` op
