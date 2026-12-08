@@ -70,8 +70,9 @@ const SCHEMA_VERSION_KEY: &str = "schema_version";
 /// History: 2 the `Post` kind + the `MESSAGE_IDS`/`TARGETS` indexes; 3 `Post.channel` and
 /// `Content::Channel`; 4 per-entry MLS state and `BLOB_REFS`; 5 `Content::Leave` and the
 /// `MEMBERSHIP` table; 6 hybrid Ed25519 + ML-DSA-44 keys in the stored MLS state, account
-/// records and profiles; 7 the `CHANNEL_LINES` and `SPACE_META` indexes (lazy history windows).
-pub const SCHEMA_VERSION: u64 = 7;
+/// records and profiles; 7 the `CHANNEL_LINES` and `SPACE_META` indexes (lazy history windows);
+/// 8 pins, poll votes, `Post.{thread,poll}`, channel topics/arrangement and `Content::Policy`.
+pub const SCHEMA_VERSION: u64 = 8;
 /// Per-space relay catch-up cursor sets (trust-model F1). Key is the space
 /// name; value is the cursors in saved order, each a fixed
 /// [`RELAY_MARK_RECORD_LEN`]-byte record (see [`encode_relay_marks`]). The table

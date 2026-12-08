@@ -1102,12 +1102,41 @@ ephemeral skippable `KIND_TYPING` beat. See CLAUDE.md for the invariants. Limits
        channel would be a separate MLS group scoped to the space.
      - **Per-channel voice.** The call is space-wide (call lines show in `#general`); a voice
        channel would key the call by `(space, channel)` on the media plane.
-     - **Ordering and categories.** Channels list `#general` first, then by creation; there is no
-       reordering, no categories, and no un-delete.
+     - **Ordering and categories: first cut shipped (protocol 17).** `ChannelChange::{Topic,
+       Arrange}`, creator-only until roles. No un-delete; a category has no settings of its own.
      - **Lazy windows: BUILT** (store schema 5). The app loads the space-wide ops plus the newest
        page of each channel and pages older ones in on "Show older messages". Residuals: the
        mention inbox lists only mentions in loaded pages (the badge still counts every unread
        one, up to `BADGE_SCAN_LINES`); there is no search across unloaded history; and messages
-       that arrive during a session stay loaded until restart.
+       that arrive during a session stay loaded until restart. Community features: the pins
+       panel lists only pinned posts that are loaded, a thread shows only the replies in loaded
+       pages of its channel, and search covers loaded history only.
+     - **History for new members: first cut shipped (protocol 17).** The admitter sends a sealed
+       state bundle beside the Welcome (all space-state ops + the newest 500 other ops). A
+       per-space switch (`PolicyChange::ShareHistory`, content kind 11) turns post history off:
+       until roles, ANY member may switch it off and it stays off (privacy-safe direction; an
+       honest admitter then sends state only, a malicious one could ignore it, as it could leak
+       history by any other means). Security review of PR #35 (2026-12-07), still open:
+       - **Forged history spreads.** Bundle ops carry no signature of their original author, so
+         the admitter can invent posts and state attributed to anyone. Once stored they cannot be
+         told from MLS-authenticated ops (the "shared by X" notice is one line, not a per-message
+         mark), and when the newcomer later admits someone, or links a device, it re-bundles them,
+         so a forgery is re-vouched by an honest member. Cheap mitigation: store a provenance flag
+         on bundle-applied ops, render them as shared, and do not re-bundle ops not received
+         under MLS (or keep the original voucher). Real fix: ship each op's original MLS
+         FramedContent signature by the author's leaf so a newcomer verifies authorship itself.
+       - **Never derive authorization from bundle ops.** Roles, bans and private-channel
+         membership must live in the MLS group context (`SpaceContext`) or in MLS-authenticated
+         ops only, never in a fold a bundle can feed.
+       - **Filter by access once private channels land.** `state_bundle_body` takes the newest
+         ops across ALL channels; the private-channels PR must exclude channels the newcomer
+         cannot read, or the bundle widens access.
+       - **Lamport jumps.** `apply_state_bundle` observes each entry's logical clock before any
+         check, so an admitter can push the newcomer's clock near `u64::MAX` (as one live message
+         from any member already can). A sanity bound on logical-clock jumps would cover both.
+       Also not built: per-op author signatures (the joiner trusts the admitter for pre-join history); file BYTES
+       for attachments in that history are fetched on demand, not auto-fetched; and a member
+       admitted while the bundle exceeds its 752 KiB budget gets the state ops and as much recent
+       history as fits.
      - A post may name a channel that does not exist (yet); it is kept and replicated but hidden,
        and it shows once a matching create arrives. A delete is final, so its posts stay hidden.

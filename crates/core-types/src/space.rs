@@ -95,6 +95,42 @@ pub fn validate_channel_name(name: &str) -> Result<String, ChannelNameError> {
     Ok(trimmed.to_string())
 }
 
+/// The most characters a channel topic may have.
+pub const MAX_CHANNEL_TOPIC_CHARS: usize = 120;
+
+/// Check a channel TOPIC (the one-line description under its name): trimmed, at
+/// most [`MAX_CHANNEL_TOPIC_CHARS`] scalars, no control characters. Empty clears
+/// it. Returns the trimmed topic.
+pub fn validate_channel_topic(topic: &str) -> Result<String, ChannelTopicError> {
+    let trimmed = topic.trim();
+    if trimmed.chars().count() > MAX_CHANNEL_TOPIC_CHARS {
+        return Err(ChannelTopicError::TooLong);
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(ChannelTopicError::ControlChar);
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Why a channel topic was refused ([`validate_channel_topic`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum ChannelTopicError {
+    #[error("a channel topic can be at most {MAX_CHANNEL_TOPIC_CHARS} characters")]
+    TooLong,
+    #[error("a channel topic cannot contain control characters")]
+    ControlChar,
+}
+
+/// Check a CATEGORY name a channel is filed under: empty (no category), or a valid
+/// channel name ([`validate_channel_name`]). Returns the trimmed name.
+pub fn validate_category_name(name: &str) -> Result<String, ChannelNameError> {
+    if name.trim().is_empty() {
+        Ok(String::new())
+    } else {
+        validate_channel_name(name)
+    }
+}
+
 /// Why a channel name was refused ([`validate_channel_name`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum ChannelNameError {
