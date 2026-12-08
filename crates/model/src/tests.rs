@@ -144,6 +144,79 @@ fn drop_channel(tag: u8, author: u8, logical: u64, target: u8) -> Message {
     )
 }
 
+fn pin(tag: u8, author: u8, logical: u64, target: u8, add: bool) -> Message {
+    op(
+        tag,
+        author,
+        logical,
+        Content::Pin(harmony_core_types::PinChange {
+            target: id(target),
+            op: if add {
+                harmony_core_types::PinOp::Add
+            } else {
+                harmony_core_types::PinOp::Remove
+            },
+        }),
+    )
+}
+
+fn poll(tag: u8, author: u8, logical: u64, options: &[&str], multi: bool) -> Message {
+    op(
+        tag,
+        author,
+        logical,
+        Content::Post(
+            Post::text("which?").with_poll(options.iter().map(|o| o.to_string()).collect(), multi),
+        ),
+    )
+}
+
+fn vote(tag: u8, author: u8, logical: u64, poll: u8, choices: &[u8]) -> Message {
+    op(
+        tag,
+        author,
+        logical,
+        Content::Vote(harmony_core_types::Vote {
+            poll: id(poll),
+            choices: choices.to_vec(),
+        }),
+    )
+}
+
+fn reply_in(tag: u8, author: u8, logical: u64, root: u8, body: &str) -> Message {
+    op(
+        tag,
+        author,
+        logical,
+        Content::Post(Post::text(body).in_thread(id(root))),
+    )
+}
+
+fn topic(tag: u8, author: u8, logical: u64, target: u8, topic: &str) -> Message {
+    channel_op(
+        tag,
+        author,
+        logical,
+        ChannelChange::Topic {
+            target: ChannelId(id(target).0),
+            topic: topic.to_string(),
+        },
+    )
+}
+
+fn arrange(tag: u8, author: u8, logical: u64, target: u8, category: &str, rank: i32) -> Message {
+    channel_op(
+        tag,
+        author,
+        logical,
+        ChannelChange::Arrange {
+            target: ChannelId(id(target).0),
+            category: category.to_string(),
+            rank,
+        },
+    )
+}
+
 fn names(list: &ChannelList) -> Vec<String> {
     list.iter().map(|c| c.name.clone()).collect()
 }
@@ -660,6 +733,37 @@ fn mixed_log() -> Vec<Message> {
         drop_channel(34, BOB, 9, 33),
         rename(35, ALICE, 1, 36, "before-its-create"),
         create(36, ALICE, 1, "x"),
+        topic(62, ALICE, 7, 30, "all things design"),
+        topic(63, BOB, 9, 30, "not bob's channel"),
+        topic(64, CAROL, 4, 0, "welcome"),
+        arrange(65, ALICE, 7, 36, "Work", -1),
+        arrange(66, ALICE, 2, 36, "Old", 5),
+        // Pins: Bob pins Alice's post, Carol unpins it later; Alice pins it again
+        // later still. A pin of a deleted post shows nothing.
+        pin(40, BOB, 3, 1, true),
+        pin(41, CAROL, 5, 1, false),
+        pin(42, ALICE, 6, 1, true),
+        pin(43, ALICE, 7, 2, true),
+        pin(44, CAROL, 2, 99, true),
+        // Polls: a single-choice poll; Bob changes his mind, Carol withdraws, an
+        // out-of-range and a two-choice vote fold onto nothing.
+        poll(45, ALICE, 4, &["red", "blue", "green"], false),
+        vote(46, BOB, 5, 45, &[0]),
+        vote(47, BOB, 6, 45, &[2]),
+        vote(48, CAROL, 5, 45, &[1]),
+        vote(49, CAROL, 7, 45, &[]),
+        vote(50, ALICE, 5, 45, &[0, 1]),
+        vote(51, ALICE, 6, 45, &[7]),
+        vote(52, ALICE, 4, 45, &[1]),
+        poll(53, BOB, 4, &["a"], false),
+        // Threads: two replies (one later deleted), a reply arriving before its
+        // root, a reply in a reply (ignored), and one naming a missing root.
+        reply_in(54, BOB, 5, 1, "in thread"),
+        reply_in(55, CAROL, 6, 1, "me too"),
+        delete(56, CAROL, 8, 55),
+        reply_in(57, CAROL, 9, 1, "again"),
+        reply_in(58, ALICE, 10, 54, "nested"),
+        reply_in(59, ALICE, 3, 98, "orphan"),
         op(27, BOB, 12, Content::Post(Post::default())),
         op(
             28,
@@ -670,16 +774,34 @@ fn mixed_log() -> Vec<Message> {
                 raw: vec![1],
             },
         ),
-        op(40, CAROL, 14, Content::Leave),
-        op(41, BOB, 3, Content::Leave),
+        op(60, CAROL, 14, Content::Leave),
+        op(61, BOB, 3, Content::Leave),
+        op(
+            67,
+            CAROL,
+            9,
+            Content::Policy(harmony_core_types::PolicyChange::ShareHistory(true)),
+        ),
+        op(
+            68,
+            BOB,
+            12,
+            Content::Policy(harmony_core_types::PolicyChange::ShareHistory(false)),
+        ),
+        op(
+            69,
+            ALICE,
+            11,
+            Content::Policy(harmony_core_types::PolicyChange::ShareHistory(false)),
+        ),
         // Join requests: DAVE asked twice (the newer wins), EVE asked and was
         // declined after, FRANK was declined BEFORE his newer request (shown).
-        request(50, ALICE, 2, DAVE, "dave"),
-        request(51, BOB, 5, DAVE, "dave again"),
-        request(52, ALICE, 3, EVE, "eve"),
-        decline(53, BOB, 4, EVE),
-        decline(54, CAROL, 2, FRANK),
-        request(55, ALICE, 6, FRANK, "frank"),
+        request(70, ALICE, 2, DAVE, "dave"),
+        request(71, BOB, 5, DAVE, "dave again"),
+        request(72, ALICE, 3, EVE, "eve"),
+        decline(73, BOB, 4, EVE),
+        decline(74, CAROL, 2, FRANK),
+        request(75, ALICE, 6, FRANK, "frank"),
     ]
 }
 
@@ -741,8 +863,42 @@ fn every_fold_is_independent_of_arrival_order() {
     assert_eq!(reference.calls.lines.len(), 3);
     assert_eq!(
         names(&reference.channels),
-        vec!["general", "before-its-create", "design-2"]
+        // "x" (renamed before-its-create) was filed under "Work", after the
+        // uncategorized channels.
+        vec!["general", "design-2", "before-its-create"]
     );
+    let design = reference
+        .channels
+        .get(&ChannelId(id(30).0))
+        .expect("design");
+    assert_eq!(design.topic, "all things design");
+    let general = reference
+        .channels
+        .get(&ChannelId::GENERAL)
+        .expect("general");
+    assert_eq!(general.topic, "welcome");
+    assert_eq!(
+        reference.pins.get(&id(1)).map(|p| p.by.clone()),
+        Some(who(ALICE))
+    );
+    assert!(!reference.pins.contains_key(&id(2)), "a deleted post");
+    assert!(!reference.pins.contains_key(&id(99)), "a missing post");
+    let tally = reference.polls.get(&id(45)).expect("poll");
+    assert_eq!(tally.counts, vec![0, 1, 1]);
+    assert_eq!(tally.choices_of(&who(BOB)), &[2]);
+    assert!(
+        !reference.polls.contains_key(&id(53)),
+        "a one-option poll is invalid"
+    );
+    let thread = reference.threads.get(&id(1)).expect("thread");
+    assert_eq!(thread.replies, 2);
+    assert_eq!(thread.participants, vec![who(BOB), who(CAROL)]);
+    assert_eq!(thread.last.1, who(CAROL));
+    assert!(
+        !reference.threads.contains_key(&id(54)),
+        "no thread in a thread"
+    );
+    assert!(!reference.threads.contains_key(&id(98)));
     assert_eq!(reference.departures.lines.len(), 2);
     let pending: Vec<_> = reference
         .join_requests
@@ -755,6 +911,7 @@ fn every_fold_is_independent_of_arrival_order() {
         vec![(who(DAVE), "dave again"), (who(FRANK), "frank")],
         "newest request wins; a later decline hides one"
     );
+    assert_eq!(reference.policy.history_stopped_by, Some(who(ALICE)));
     let me = who(ALICE);
     for seed in 0..200 {
         let permuted = shuffled(&log, seed);
@@ -789,8 +946,12 @@ type Views = (
     EmojiSet,
     CallFold,
     ChannelList,
+    Pins,
+    Polls,
+    Threads,
     Departures,
     JoinRequests,
+    SpacePolicy,
 );
 
 fn batch_views(ops: &[Message]) -> Views {
@@ -800,8 +961,12 @@ fn batch_views(ops: &[Message]) -> Views {
         fold_custom_emoji(ops),
         fold_calls(ops),
         fold_channels(ops),
+        fold_pins(ops),
+        fold_polls(ops),
+        fold_threads(ops),
         fold_departures(ops),
         fold_join_requests(ops),
+        fold_policy(ops),
     )
 }
 
@@ -812,8 +977,12 @@ fn views(model: &SpaceModel) -> Views {
         model.emoji.clone(),
         model.calls.clone(),
         model.channels.clone(),
+        model.pins.clone(),
+        model.polls.clone(),
+        model.threads.clone(),
         model.departures.clone(),
         model.join_requests.clone(),
+        model.policy.clone(),
     )
 }
 
@@ -904,4 +1073,219 @@ fn deltas_name_what_changed() {
     assert!(model.reactions.is_empty() && model.revisions.deleted.is_empty());
     // Erasing something the model never held is a no-op.
     assert!(model.erase(&id(99)).is_empty());
+}
+
+#[test]
+fn a_thread_reply_in_another_channel_does_not_count() {
+    let design = ChannelId([7; 32]);
+    let root = text(1, ALICE, 1, "root");
+    let elsewhere = op(
+        2,
+        BOB,
+        2,
+        Content::Post(Post::text("x").in_thread(id(1)).in_channel(design)),
+    );
+    let model = SpaceModel::build(&[root, elsewhere]);
+    assert!(model.threads.is_empty());
+}
+
+#[test]
+fn pins_polls_and_threads_report_deltas_on_their_post() {
+    let mut model = SpaceModel::default();
+    model.apply(&text(1, ALICE, 1, "hi"));
+    assert_eq!(
+        model.apply(&pin(2, BOB, 2, 1, true)),
+        vec![Delta::PostChanged(id(1))]
+    );
+    assert_eq!(
+        model.apply(&reply_in(3, BOB, 3, 1, "re")),
+        vec![Delta::PostInserted(id(3)), Delta::PostChanged(id(1))]
+    );
+    model.apply(&poll(4, ALICE, 4, &["x", "y"], true));
+    assert_eq!(
+        model.polls.get(&id(4)).map(|t| t.counts.clone()),
+        Some(vec![0, 0])
+    );
+    assert_eq!(
+        model.apply(&vote(5, BOB, 5, 4, &[0, 1])),
+        vec![Delta::PostChanged(id(4))]
+    );
+    // Deleting the reply empties the thread and reports the root.
+    assert_eq!(
+        model.apply(&delete(6, BOB, 6, 3)),
+        vec![Delta::PostChanged(id(3)), Delta::PostChanged(id(1))]
+    );
+    assert!(model.threads.is_empty());
+}
+
+#[test]
+fn thread_replies_do_not_count_as_channel_unread_but_mentions_do() {
+    let me = who(ALICE);
+    let root = text(1, BOB, 1, "root");
+    let reply = reply_in(2, BOB, 2, 1, "quiet");
+    let ping = op(
+        3,
+        CAROL,
+        3,
+        Content::Post(
+            Post::text("@alice")
+                .in_thread(id(1))
+                .with_mentions(vec![me.clone()]),
+        ),
+    );
+    let ops = vec![root, reply, ping];
+    assert_eq!(unread_in_channel(&ops, &ChannelId::GENERAL, 0, &me), 1);
+    assert_eq!(mentions_in_channel(&ops, &ChannelId::GENERAL, 0, &me), 1);
+}
+
+// === Search ===
+
+fn found(ops: &[Message], raw: &str) -> Vec<MessageId> {
+    let model = SpaceModel::build(ops);
+    let people = vec![
+        (who(ALICE), "Alice".to_string()),
+        (who(BOB), "Bob".to_string()),
+        (who(CAROL), "Carol".to_string()),
+    ];
+    let query = SearchQuery::resolve(parse_query(raw), &model, &people, who(ALICE));
+    search(ops, &model, &query, 50)
+        .into_iter()
+        .map(|m| m.id.clone())
+        .collect()
+}
+
+#[test]
+fn a_query_parses_words_phrases_and_filters() {
+    let q = parse_query(r#"Lunch "at noon" from:Bob in:#Design has:file is:pinned @me has:wat"#);
+    assert_eq!(q.terms, vec!["lunch", "at noon", "has:wat"]);
+    assert_eq!(q.from, vec!["bob"]);
+    assert_eq!(q.channels, vec!["design"]);
+    assert_eq!(q.has, vec![Has::File]);
+    assert!(q.pinned && q.mentions_me && !q.thread);
+    assert!(parse_query("   ").is_empty());
+    // An unterminated quote runs to the end.
+    assert_eq!(parse_query(r#"a "b c"#).terms, vec!["a", "b c"]);
+}
+
+#[test]
+fn search_finds_current_text_newest_first_and_skips_deleted_posts() {
+    let design = create(10, ALICE, 1, "design");
+    let in_design = op(
+        13,
+        CAROL,
+        6,
+        Content::Post(Post::text("Lunch in design").in_channel(ChannelId(id(10).0))),
+    );
+    let ops = vec![
+        text(1, ALICE, 2, "lunch today?"),
+        text(2, BOB, 3, "LUNCH at noon"),
+        edit(3, BOB, 4, 2, "dinner at noon"),
+        text(4, BOB, 5, "lunch for bob"),
+        delete(5, BOB, 7, 4),
+        file(6, CAROL, 8),
+        reply_in(7, CAROL, 9, 1, "lunch reply"),
+        pin(8, BOB, 10, 1, true),
+        design,
+        in_design,
+        poll(14, ALICE, 11, &["pizza", "lunch box"], false),
+        drop_channel(15, BOB, 12, 10), // not the creator: ignored
+    ];
+    // Edits are searched as they read now; the deleted post is gone; newest first.
+    assert_eq!(found(&ops, "lunch"), vec![id(14), id(7), id(13), id(1)]);
+    assert_eq!(found(&ops, "dinner"), vec![id(2)]);
+    assert_eq!(found(&ops, "\"at noon\" from:bo"), vec![id(2)]);
+    assert_eq!(found(&ops, "lunch from:carol"), vec![id(7), id(13)]);
+    assert_eq!(found(&ops, "lunch in:design"), vec![id(13)]);
+    assert_eq!(found(&ops, "lunch in:nowhere"), Vec::<MessageId>::new());
+    assert_eq!(found(&ops, "from:nobody"), Vec::<MessageId>::new());
+    assert_eq!(found(&ops, "has:image"), vec![id(6)]);
+    assert_eq!(found(&ops, "6.png"), vec![id(6)]);
+    assert_eq!(found(&ops, "is:pinned"), vec![id(1)]);
+    assert_eq!(found(&ops, "is:thread"), vec![id(7)]);
+    assert_eq!(found(&ops, "has:poll pizza"), vec![id(14)]);
+    assert_eq!(found(&ops, ""), Vec::<MessageId>::new());
+    // Arrival order does not matter.
+    let mut reversed = ops.clone();
+    reversed.reverse();
+    assert_eq!(found(&reversed, "lunch"), found(&ops, "lunch"));
+}
+
+#[test]
+fn search_finds_mentions_of_me_and_skips_deleted_channels() {
+    let mut mention = text(1, BOB, 1, "hey @Alice");
+    if let Content::Post(post) = &mut mention.content {
+        post.mentions = vec![who(ALICE)];
+    }
+    let gone = create(2, BOB, 2, "gone");
+    let in_gone = op(
+        3,
+        BOB,
+        3,
+        Content::Post(Post::text("hey there").in_channel(ChannelId(id(2).0))),
+    );
+    let ops = vec![mention, gone, in_gone, drop_channel(4, BOB, 4, 2)];
+    assert_eq!(found(&ops, "@me"), vec![id(1)]);
+    assert_eq!(found(&ops, "hey"), vec![id(1)]);
+}
+
+// === Channel topics, categories and order ===
+
+#[test]
+fn topics_and_arrangement_come_from_the_creator_and_order_the_list() {
+    let ops = vec![
+        create(1, ALICE, 1, "a"),
+        create(2, ALICE, 2, "b"),
+        create(3, BOB, 3, "c"),
+        create(4, BOB, 4, "d"),
+        // b and c go into "Games" (c first), d into "Art".
+        arrange(5, ALICE, 5, 2, "Games", 2),
+        arrange(6, BOB, 6, 3, "  Games ", 1),
+        arrange(7, BOB, 7, 4, "Art", 9),
+        // Not the creator: ignored.
+        arrange(8, ALICE, 8, 4, "", 0),
+        topic(9, ALICE, 9, 1, "  first topic "),
+        topic(10, ALICE, 10, 1, "second topic"),
+        topic(11, BOB, 11, 1, "bob's"),
+        // Anyone may set #general's topic; the newest wins.
+        topic(12, BOB, 12, 0, "hi"),
+        topic(13, CAROL, 13, 0, "hello"),
+    ];
+    let list = fold_channels(&ops);
+    // #general, uncategorized a, then Games (its first channel c ranks 1 before
+    // Art's d at 9), then Art.
+    assert_eq!(names(&list), vec!["general", "a", "c", "b", "d"]);
+    let a = list.get(&ChannelId(id(1).0)).expect("a");
+    assert_eq!(a.topic, "second topic");
+    let general = list.get(&ChannelId::GENERAL).expect("general");
+    assert_eq!(general.topic, "hello");
+    let c = list.get(&ChannelId(id(3).0)).expect("c");
+    assert_eq!((c.category.as_str(), c.rank), ("Games", 1));
+    let d = list.get(&ChannelId(id(4).0)).expect("d");
+    assert_eq!(d.category, "Art");
+    // #general cannot be arranged (the op is invalid).
+    assert!(!is_valid(&arrange(14, ALICE, 14, 0, "x", 0)));
+    // A topic over the cap is invalid.
+    assert!(!is_valid(&topic(15, ALICE, 15, 1, &"x".repeat(121))));
+}
+
+// === Space policy ===
+
+#[test]
+fn history_sharing_is_on_until_any_member_switches_it_off_for_good() {
+    use harmony_core_types::PolicyChange::ShareHistory;
+    assert!(fold_policy(&[]).share_history);
+    let on = op(1, ALICE, 5, Content::Policy(ShareHistory(true)));
+    assert!(fold_policy(std::slice::from_ref(&on)).share_history);
+    let off = op(2, BOB, 3, Content::Policy(ShareHistory(false)));
+    let later_off = op(3, CAROL, 4, Content::Policy(ShareHistory(false)));
+    let policy = fold_policy(&[on.clone(), later_off.clone(), off.clone()]);
+    assert!(!policy.share_history);
+    assert_eq!(policy.history_stopped_by, Some(who(BOB)));
+    // Incrementally: erasing the first "off" hands the credit to the next one.
+    let mut model = SpaceModel::build(&[on, off, later_off]);
+    assert!(!model.policy.share_history);
+    model.erase(&id(2));
+    assert_eq!(model.policy.history_stopped_by, Some(who(CAROL)));
+    model.erase(&id(3));
+    assert!(model.policy.share_history);
 }

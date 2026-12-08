@@ -348,6 +348,10 @@ pub struct Settings {
     /// Let space members see when we are typing (sends the ephemeral typing beat).
     /// A LOCAL preference; when off we send no beats but still see others typing.
     pub show_typing: bool,
+    /// Download a newer release in the background and offer a one-click restart
+    /// (DEFERRED.md #94). Off: the app still checks, but only links to the release page.
+    /// A LOCAL preference.
+    pub auto_update: bool,
     /// Cancel the far end's voice when it leaks from our speaker into our mic, so calls
     /// work without headphones (DEFERRED.md #69). Seeded to the runner via
     /// `set_voice_processing` on start and when changed; applies to live calls at once.
@@ -391,6 +395,7 @@ impl Default for Settings {
             screen_max_height: DEFAULT_SCREEN_HEIGHT,
             screen_fps: DEFAULT_SCREEN_FPS,
             show_typing: true,
+            auto_update: true,
             echo_cancellation: true,
             noise_suppression: NoiseLevel::Moderate,
             auto_gain: true,
@@ -509,6 +514,7 @@ mod tests {
             screen_max_height: 720,
             screen_fps: 60,
             show_typing: false,
+            auto_update: false,
             echo_cancellation: false,
             noise_suppression: NoiseLevel::VeryHigh,
             auto_gain: false,

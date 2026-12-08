@@ -95,7 +95,9 @@ pub(crate) fn blob_ref_key(space: &[u8], hash: &[u8; 32]) -> Vec<u8> {
 /// op that folds onto something else. A post shows in its channel; a call line
 /// and an unsupported placeholder show in `#general`. The channel-lines index
 /// (and the windowed reads built on it) uses this, so a window of a channel is
-/// exactly what that channel's feed renders.
+/// exactly what that channel's feed renders. A thread reply is a post of its
+/// root's channel, so it pages in with that channel (the feed hides it; the
+/// thread panel shows it); a vote, like a reaction, loads with the poll it targets.
 pub fn feed_channel(content: &Content) -> Option<ChannelId> {
     match content {
         Content::Post(post) => Some(post.channel),
@@ -105,19 +107,29 @@ pub fn feed_channel(content: &Content) -> Option<ChannelId> {
         | Content::Reaction(_)
         | Content::Emoji(_)
         | Content::Channel(_)
+        | Content::Pin(_)
+        | Content::Vote(_)
+        | Content::Policy(_)
         | Content::Admission(_) => None,
     }
 }
 
 /// Whether `content` is a SPACE-WIDE op that every view of the space folds
 /// whatever window it shows: the channel list, the custom-emoji set, call
-/// presence and join requests. These are few next to posts, so they are always loaded whole.
+/// presence, pins, the space's policy (history sharing) and join requests. These are
+/// few next to posts, so they are always loaded whole.
 pub fn is_space_meta(content: &Content) -> bool {
     match content {
         // Join requests and their answers (DEFERRED.md #117) are folded space-wide
         // (the invite dialog's waiting list), so they load whole like the rest.
-        Content::Channel(_) | Content::Emoji(_) | Content::Call(_) | Content::Admission(_) => true,
+        Content::Channel(_)
+        | Content::Emoji(_)
+        | Content::Call(_)
+        | Content::Pin(_)
+        | Content::Policy(_)
+        | Content::Admission(_) => true,
         Content::Post(_)
+        | Content::Vote(_)
         | Content::Edit { .. }
         | Content::Delete { .. }
         | Content::Reaction(_)

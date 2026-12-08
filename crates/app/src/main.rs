@@ -23,6 +23,7 @@
 //! actions call handle methods via `spawn`. The UI thread never blocks.
 
 mod account;
+mod community;
 mod connstr;
 mod custom_emoji;
 mod discover;
@@ -34,6 +35,7 @@ mod render;
 mod revisions;
 mod settings;
 mod typing;
+mod updates;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::AtomicBool;
@@ -191,7 +193,10 @@ fn App() -> Element {
         join_status: use_signal(HashMap::new),
         syncing: use_signal(HashSet::new),
         version_ahead: use_signal(HashSet::new),
-        update_available: use_signal(|| None),
+        update: use_signal(updates::UpdateState::default),
+        update_status: use_signal(String::new),
+        update_checking: use_signal(|| false),
+        update_dismissed: use_signal(|| None),
         show_settings: use_signal(|| false),
         modal: use_signal(|| Modal::None),
         profile_card: use_signal(|| None),
@@ -204,6 +209,7 @@ fn App() -> Element {
         domain_checked: use_signal(HashMap::new),
         react_picker: use_signal(|| None),
         replying_to: use_signal(|| None),
+        community: use_signal(community::Panels::default),
         editing: use_signal(|| None),
         delete_confirm: use_signal(|| None),
         typing: use_signal(HashMap::new),
@@ -301,18 +307,19 @@ fn App() -> Element {
         }
     });
 
-    // Best-effort "newer release available" check (#94 v0): fire ONCE, after a session
-    // is up (so it never shows on the unlock gate). Hits the public GitHub Releases API;
-    // on a newer tag it populates `update_available`, which drives the dismissible banner
-    // below. Every failure path is silent (debug log) — it never blocks startup, never
-    // surfaces an error. A periodic / manual re-check is deferred (DEFERRED.md #94).
-    let mut update_checked = use_signal(|| false);
+    // Updates (#94): once a session is up (so nothing shows on the unlock gate), check
+    // for a newer release now and then every `RECHECK_INTERVAL`. With "Download updates
+    // automatically" on, a newer release is downloaded and verified in the background and
+    // the banner offers a one-click restart; otherwise the banner links to the release
+    // page. Every failure is quiet (a log line and a status line in Settings).
+    let mut update_loop_started = use_signal(|| false);
     use_effect(move || {
-        if ui.session.read().is_some() && !update_checked() {
-            update_checked.set(true);
+        if ui.session.read().is_some() && !update_loop_started() {
+            update_loop_started.set(true);
             spawn(async move {
-                if let Some(found) = check_for_update().await {
-                    ui.update_available.clone().set(Some(found));
+                loop {
+                    run_update_check(ui).await;
+                    tokio::time::sleep(updates::RECHECK_INTERVAL).await;
                 }
             });
         }
@@ -440,71 +447,67 @@ fn App() -> Element {
 }
 
 // ============================================================================
-// In-app update CHECK (#94 v0): a best-effort GitHub-Releases version check
+// In-app updates (#94): the UI side. The logic is in `updates.rs` + `harmony-updater`.
 // ============================================================================
 
-/// GitHub's unauthenticated "latest release" endpoint for the public repo. v0 only
-/// READS the tag; download / self-replace / signing stay deferred (DEFERRED.md #94).
-const RELEASES_API_URL: &str = "https://api.github.com/repos/axhoover/harmony-chat/releases/latest";
-
-/// The slice of the GitHub release JSON we care about: the tag to compare and the
-/// page to link to. Unknown fields are ignored by serde.
-#[derive(serde::Deserialize)]
-struct GithubRelease {
-    tag_name: String,
-    html_url: String,
+/// Run one update check and publish its result. Skipped while another check or an
+/// install is running. A check that finds NOTHING never takes away a download that is
+/// already verified and waiting (a later check may simply have failed to reach GitHub).
+async fn run_update_check(ui: Ui) {
+    if *ui.update_checking.peek()
+        || matches!(*ui.update.peek(), updates::UpdateState::Installing { .. })
+    {
+        return;
+    }
+    ui.update_checking.clone().set(true);
+    ui.update_status
+        .clone()
+        .set("Checking for updates…".to_string());
+    let auto_download = ui.settings.peek().auto_update;
+    let result = updates::check(auto_download).await;
+    let keep_ready = matches!(*ui.update.peek(), updates::UpdateState::Ready(_))
+        && result.state == updates::UpdateState::None;
+    if !keep_ready && *ui.update.peek() != result.state {
+        ui.update.clone().set(result.state);
+    }
+    ui.update_status.clone().set(result.status);
+    ui.update_checking.clone().set(false);
 }
 
-/// Best-effort check for a newer published build (#94 v0). Hits the public GitHub
-/// Releases API with the UA GitHub requires; on success, returns `Some((tag, html_url))`
-/// ONLY when the latest release tag is numerically newer than this build (per
-/// [`remote_is_newer`]). EVERY failure path — network error, timeout, a 404 (no releases
-/// yet), a rate-limit 403, or unparseable JSON — returns `None`, logged at debug, so the
-/// check is invisible to the user unless there is genuinely a newer version. Infallible
-/// from the caller's view: no `unwrap`/`expect`, no error surfaced.
-async fn check_for_update() -> Option<(String, String)> {
-    let client = match reqwest::Client::builder()
-        // GitHub returns 403 without a User-Agent.
-        .user_agent("harmony-chat")
-        .timeout(std::time::Duration::from_secs(10))
-        .build()
-    {
-        Ok(client) => client,
-        Err(e) => {
-            tracing::debug!("update check: client build failed: {e}");
-            return None;
+/// Install the verified download and restart into it. The order matters: the new version
+/// is put in place FIRST (the app is still fully usable if that fails), THEN the session
+/// is shut down so the new process can open the store, THEN the new version is started
+/// and this process exits.
+async fn install_update(ui: Ui, ready: updates::ReadyUpdate) {
+    let version = ready.version;
+    ui.update.clone().set(updates::UpdateState::Installing {
+        version: version.to_string(),
+    });
+    let fall_back = |message: String| {
+        tracing::warn!("update install failed: {message}");
+        ui.update.clone().set(updates::UpdateState::Available {
+            version: version.to_string(),
+            url: harmony_updater::release_page_url(&version),
+        });
+        ui.update_status.clone().set(message.clone());
+        show_notice(ui, message);
+    };
+    let relaunch = match updates::install(ready).await {
+        Ok(relaunch) => relaunch,
+        Err(message) => {
+            fall_back(format!("The update was not installed: {message}"));
+            return;
         }
     };
-    let response = match client
-        .get(RELEASES_API_URL)
-        .header("Accept", "application/vnd.github+json")
-        .send()
-        .await
-    {
-        Ok(response) => response,
-        Err(e) => {
-            tracing::debug!("update check: request failed: {e}");
-            return None;
-        }
-    };
-    // A 404 (no releases yet), a 403 (rate-limited), anything non-2xx -> no banner.
-    if !response.status().is_success() {
-        tracing::debug!("update check: non-success status {}", response.status());
-        return None;
+    if let Some(session) = ui.session.peek().clone() {
+        session.handle.shutdown().await;
+        // `shutdown` only ASKS the runner to stop; give it a moment to close the store
+        // before another process opens it.
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     }
-    let release = match response.json::<GithubRelease>().await {
-        Ok(release) => release,
-        Err(e) => {
-            tracing::debug!("update check: response did not parse: {e}");
-            return None;
-        }
-    };
-    if remote_is_newer(env!("CARGO_PKG_VERSION"), &release.tag_name) {
-        tracing::info!(tag = %release.tag_name, "a newer Harmony release is available");
-        Some((release.tag_name, release.html_url))
-    } else {
-        tracing::debug!(tag = %release.tag_name, "update check: already up to date");
-        None
+    match updates::launch(relaunch).await {
+        Ok(()) => std::process::exit(0),
+        Err(message) => fall_back(format!("{message} Quit Harmony and open it again.")),
     }
 }
 
@@ -1345,6 +1348,24 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
             // START only lifts that grace: the tile itself still appears on the first frame.
             // The runner ended OUR share itself (the shared window was closed): flip the
             // Share button back and say why. The viewers were already told.
+            EngineEvent::HistoryShared { space, from, count } => {
+                // The admitter's state bundle landed after we joined: its messages are
+                // already in the history the held `SpaceJoined` reloads. Say who vouched
+                // for that history (its authors did not sign it).
+                let who = ui
+                    .profiles
+                    .read()
+                    .get(&from)
+                    .map(|p| p.display_name.clone())
+                    .unwrap_or_else(|| profile::short_label(&from));
+                tracing::info!(?space, count, "applied a history bundle from {who}");
+                if count > 0 {
+                    show_notice(
+                        ui,
+                        format!("Earlier messages and channels were shared with you by {who}."),
+                    );
+                }
+            }
             EngineEvent::ScreenShareEnded { space } => {
                 ui.sharing.write().remove(&space);
                 if ui.focused_share.peek().as_ref().map(|(c, _)| c) == Some(&space) {
@@ -2078,6 +2099,14 @@ fn Shell() -> Element {
     // members sidebar stay mounted behind it. The members column shows whenever a
     // space is selected; the grid collapses it to zero otherwise (see `.shell`).
     let with_members = ui.selected.read().is_some();
+    let thread_here = {
+        let selected = ui.selected.read();
+        ui.community
+            .read()
+            .thread
+            .as_ref()
+            .is_some_and(|(space, _)| selected.as_ref() == Some(space))
+    };
     let shell_class = if with_members {
         "shell with-members"
     } else {
@@ -2089,12 +2118,32 @@ fn Shell() -> Element {
             TopBar {}
             Feed {}
             if with_members {
-                Members {}
+                // An open thread of the selected space takes the members column.
+                if thread_here {
+                    community::ThreadPanel {}
+                } else {
+                    Members {}
+                }
             }
+        }
+        if ui.community.read().pins {
+            community::PinsPanel {}
+        }
+        if ui.community.read().search_open {
+            community::SearchPanel {}
+        }
+        if let Some((space, channel)) = ui.community.read().channel_edit.clone() {
+            community::ChannelEditModal { space, channel }
+        }
+        if let Some(space) = ui.community.read().history.clone() {
+            community::HistorySharingModal { space }
+        }
+        if let Some(space) = ui.community.read().poll.clone() {
+            community::PollModal { space }
         }
         // Non-blocking "a newer build is available" banner (#94 v0). A top overlay so it
         // never overlaps the composer's bottom-anchored peer-version banner (#93).
-        if ui.update_available.read().is_some() {
+        if *ui.update.read() != updates::UpdateState::None {
             UpdateBanner {}
         }
         if show_settings {
@@ -2174,45 +2223,73 @@ fn Toast() -> Element {
     }
 }
 
-/// The non-blocking "a newer build is available" banner (#94 v0). Mirrors the
-/// peer-version banner's muted/info look + dismiss behavior (see `.composer-version`),
-/// but is a top-anchored APP banner (the newer build is global, not space-scoped) so
-/// the two never overlap. Reads `update_available` (`Some((tag, html_url))`); "update"
-/// opens the release page in the system browser via the same [`open::that`] path the
-/// markdown links use, and ✕ hides it for the session.
+/// The non-blocking update banner (#94). Mirrors the peer-version banner's muted look
+/// (see `.composer-version`), but is a top-anchored APP banner (a newer build is global,
+/// not space-scoped) so the two never overlap. Three shapes, from [`updates::UpdateState`]:
+/// a verified download offers "Restart to update"; a release this copy cannot install by
+/// itself links to its page (opened in the system browser via the same [`open::that`]
+/// path markdown links use); an install in progress says so. ✕ hides the banner for that
+/// version until the next launch; Settings → Updates still shows it.
 #[component]
 fn UpdateBanner() -> Element {
     let ui = use_context::<Ui>();
-    let Some((tag, url)) = ui.update_available.read().clone() else {
-        return rsx! {};
+    let state = ui.update.read().clone();
+    let version = match &state {
+        updates::UpdateState::None => return rsx! {},
+        updates::UpdateState::Available { version, .. }
+        | updates::UpdateState::Installing { version } => version.clone(),
+        updates::UpdateState::Ready(ready) => ready.version.to_string(),
     };
+    if ui.update_dismissed.read().as_deref() == Some(version.as_str())
+        && !matches!(state, updates::UpdateState::Installing { .. })
+    {
+        return rsx! {};
+    }
     rsx! {
-        div { class: "update-banner",
+        div { class: "update-banner", role: "status",
             span { class: "update-banner-icon", "⬆" }
-            span { class: "update-banner-text",
-                "Harmony {tag} is available — "
-                span {
-                    class: "update-banner-link",
-                    role: "link",
-                    title: "{url}",
-                    onclick: {
-                        let url = url.clone();
-                        move |_| {
-                            // Open in the system default browser; the webview never
-                            // navigates. A failure is logged, never panicked.
-                            if let Err(e) = open::that(&url) {
-                                tracing::warn!("failed to open release page {url}: {e}");
-                            }
+            match state {
+                updates::UpdateState::Ready(ready) => rsx! {
+                    span { class: "update-banner-text", "Harmony {version} is ready to install." }
+                    button {
+                        class: "update-banner-action",
+                        title: "Install the update and restart Harmony",
+                        onclick: move |_| {
+                            let ready = ready.clone();
+                            spawn(async move { install_update(ui, ready).await });
+                        },
+                        "Restart to update"
+                    }
+                },
+                updates::UpdateState::Available { url, .. } => rsx! {
+                    span { class: "update-banner-text",
+                        "Harmony {version} is available — "
+                        span {
+                            class: "update-banner-link",
+                            role: "link",
+                            title: "{url}",
+                            onclick: move |_| {
+                                // Open in the system default browser; the webview never
+                                // navigates. A failure is logged, never panicked.
+                                if let Err(e) = open::that(&url) {
+                                    tracing::warn!("failed to open release page {url}: {e}");
+                                }
+                            },
+                            "update"
                         }
-                    },
-                    "update"
-                }
+                    }
+                },
+                _ => rsx! {
+                    span { class: "update-banner-text", "Installing Harmony {version}…" }
+                },
             }
-            button {
-                class: "update-banner-dismiss",
-                title: "Dismiss",
-                onclick: move |_| ui.update_available.clone().set(None),
-                "✕"
+            if !matches!(*ui.update.read(), updates::UpdateState::Installing { .. }) {
+                button {
+                    class: "update-banner-dismiss",
+                    title: "Dismiss",
+                    onclick: move |_| ui.update_dismissed.clone().set(Some(version.clone())),
+                    "✕"
+                }
             }
         }
     }
@@ -2419,6 +2496,8 @@ fn ChannelRows(space: SpaceId) -> Element {
     let unread = unread.get(&space);
     let mentions = mentions.get(&space);
     let create_space = space.clone();
+    // Categories folded shut in the rail (local, per session).
+    let mut collapsed_categories = use_signal(std::collections::BTreeSet::<String>::new);
 
     rsx! {
         div { class: "rail-channels",
@@ -2436,9 +2515,21 @@ fn ChannelRows(space: SpaceId) -> Element {
                     "+"
                 }
             }
-            for channel in model.channels.iter() {
+            for (index, channel) in model.channels.iter().enumerate() {
                 {
                     let id = channel.id;
+                    // A category header before the first channel of each category
+                    // (the list is grouped by category already).
+                    let header = (!channel.category.is_empty()
+                        && model.channels.iter().nth(index.wrapping_sub(1)).map(|p| &p.category)
+                            != Some(&channel.category))
+                        .then(|| channel.category.clone());
+                    let collapsed = !channel.category.is_empty()
+                        && collapsed_categories.read().contains(&channel.category);
+                    let toggle_category = channel.category.clone();
+                    let can_edit = (channel.creator.is_some() && channel.creator == me)
+                        || id.is_general();
+                    let edit_space = space.clone();
                     let is_open = id == in_view;
                     let unread_count = if is_open {
                         0
@@ -2470,9 +2561,26 @@ fn ChannelRows(space: SpaceId) -> Element {
                         unread_count.to_string()
                     };
                     rsx! {
+                        if let Some(name) = header {
+                            button {
+                                key: "cat-{name}",
+                                class: "rail-category",
+                                "aria-expanded": "{!collapsed}",
+                                onclick: move |_| {
+                                    let mut set = collapsed_categories.write();
+                                    if !set.remove(&toggle_category) {
+                                        set.insert(toggle_category.clone());
+                                    }
+                                },
+                                span { class: "rail-category-caret", if collapsed { "▸" } else { "▾" } }
+                                "{name}"
+                            }
+                        }
+                        if !collapsed || is_open {
                         div {
                             key: "{short_hex(&id.0)}",
                             class: "{class}",
+                            title: "{channel.topic}",
                             onclick: move |_| select_channel(ui, open_space.clone(), id),
                             span { class: "rail-hash", "#" }
                             span { class: "rail-name", title: "{name}", "{name}" }
@@ -2512,6 +2620,19 @@ fn ChannelRows(space: SpaceId) -> Element {
                                     "✕"
                                 }
                             }
+                            if can_edit {
+                                button {
+                                    class: "rail-channel-tool",
+                                    title: "Channel settings: topic, category, position",
+                                    onclick: move |e| {
+                                        e.stop_propagation();
+                                        let mut panels = ui.community;
+                                        panels.write().channel_edit = Some((edit_space.clone(), id));
+                                    },
+                                    "⚙"
+                                }
+                            }
+                        }
                         }
                     }
                 }
@@ -2642,6 +2763,7 @@ fn ChannelModal(prompt: ChannelPrompt) -> Element {
 fn TopBar() -> Element {
     let ui = use_context::<Ui>();
     let selected = ui.selected.read().clone();
+    let selected_for_pins = selected.is_some();
     let epoch = selected
         .as_ref()
         .and_then(|ch| ui.epochs.read().get(ch).copied());
@@ -2671,9 +2793,20 @@ fn TopBar() -> Element {
                     let (dot_class, label) = conn_indicator(connected);
                     let channel = channel_name_in_view(ui, &space);
                     let space_name = space_label(ui, &space);
+                    let topic = {
+                        let in_view = channel_in_view_now(ui, &space);
+                        ui.models
+                            .read()
+                            .get(&space)
+                            .and_then(|m| m.channels.get(&in_view).map(|c| c.topic.clone()))
+                            .unwrap_or_default()
+                    };
                     rsx! {
                         span { class: "{dot_class}" }
                         span { class: "topbar-channel", "{space_name}  ·  # {channel}" }
+                        if !topic.is_empty() {
+                            span { class: "topbar-topic", title: "{topic}", "{topic}" }
+                        }
                         span { class: "topbar-conn", "{label}" }
                     }
                 }
@@ -2687,6 +2820,23 @@ fn TopBar() -> Element {
             } else {
                 span { class: "topbar-epoch", "no space selected" }
                 div { class: "topbar-spacer" }
+            }
+            // Local search over the selected space, then the channel's pins.
+            if selected_for_pins {
+                community::SearchBox {}
+            }
+            if selected_for_pins {
+                button {
+                    class: "topbar-bell",
+                    title: "Pinned messages",
+                    "aria-label": "Pinned messages",
+                    onclick: move |_| {
+                        let mut panels = ui.community;
+                        let open = panels.peek().pins;
+                        panels.write().pins = !open;
+                    },
+                    "📌"
+                }
             }
             // The mentions-inbox bell (#89): toggles the aggregated "your mentions"
             // panel. A small accent badge shows the total unread mention count.
@@ -3746,6 +3896,11 @@ fn content_snippet(content: &Content) -> String {
             format!("renamed a channel to #{name}")
         }
         Content::Channel(ChannelChange::Delete { .. }) => "deleted a channel".to_string(),
+        Content::Channel(ChannelChange::Topic { .. }) => "set a channel topic".to_string(),
+        Content::Channel(ChannelChange::Arrange { .. }) => "moved a channel".to_string(),
+        Content::Pin(_) => "pinned a message".to_string(),
+        Content::Vote(_) => "voted in a poll".to_string(),
+        Content::Policy(_) => "changed a space setting".to_string(),
         Content::Leave => "left the space".to_string(),
         Content::Admission(_) => "join request".to_string(),
     };
@@ -3833,6 +3988,8 @@ struct Line {
     emoji: Vec<custom_emoji::SpaceEmoji>,
     /// What the local user may do to this line and how it reads now.
     revise: LineRevise,
+    /// Pinned tag, poll card and thread chip (see [`community::LineExtras`]).
+    extras: community::LineExtras,
 }
 
 /// The edit/delete view-state of one line: whether it is ours (✎ / 🗑 shown),
@@ -3919,6 +4076,9 @@ fn short_hex(bytes: &[u8; 32]) -> String {
 /// channel's render cost and webview DOM size bounded instead of growing with its
 /// whole history.
 pub(crate) const FEED_WINDOW_MESSAGES: usize = 150;
+
+/// How many recent messages a newcomer is shared, for the settings text.
+pub(crate) const NEWCOMER_HISTORY_LABEL: usize = harmony_engine::NEWCOMER_HISTORY_OPS;
 
 /// Widen the feed window by one page of older messages, keeping the message the user
 /// is looking at in place: the newly rendered history appears ABOVE it, so without
@@ -4133,6 +4293,7 @@ fn Feed() -> Element {
                                                 reactions: line.reactions.clone(),
                                                 emoji: line.emoji.clone(),
                                                 revise: line.revise.clone(),
+                                                extras: line.extras.clone(),
                                             }
                                         }
                                     }
@@ -4289,6 +4450,7 @@ fn MsgLine(
     reactions: Vec<ReactionChip>,
     emoji: Vec<custom_emoji::SpaceEmoji>,
     revise: LineRevise,
+    extras: community::LineExtras,
 ) -> Element {
     let ui = use_context::<Ui>();
     // Editing this line in place / confirming its delete.
@@ -4393,6 +4555,15 @@ fn MsgLine(
                 },
                 "☺"
             }
+            if !editing_here && send.is_none() {
+                community::LineTools {
+                    space: space.clone(),
+                    id: id.clone(),
+                    own: revise.own,
+                    pinned: extras.pinned,
+                    threadable: extras.threadable,
+                }
+            }
             if editing_here {
                 EditBox {
                     space: space.clone(),
@@ -4458,6 +4629,7 @@ fn MsgLine(
                 if revise.edited {
                     span { class: "msg-edited", title: "This message was edited", "(edited)" }
                 }
+                community::LineExtrasView { space: space.clone(), id: id.clone(), extras }
             }
             if confirming_delete {
                 DeleteConfirm { space: space.clone(), id: id.clone() }
@@ -5401,6 +5573,19 @@ fn Composer(space: SpaceId) -> Element {
                 title: "Attach a file",
                 onclick: move |_| attach.call(()),
                 "📎"
+            }
+            button {
+                class: "composer-attach",
+                title: "Create a poll",
+                "aria-label": "Create a poll",
+                onclick: {
+                    let space = space.clone();
+                    move |_| {
+                        let mut panels = ui.community;
+                        panels.write().poll = Some(space.clone());
+                    }
+                },
+                "📊"
             }
             textarea {
                 id: "{COMPOSER_INPUT_ID}",
@@ -6841,7 +7026,8 @@ fn SpaceMenuOverlay() -> Element {
     };
     let close = move |_| ui.space_menu.clone().set(None);
     // One clone per action closure (each is a `move` closure; `SpaceId` is not Copy).
-    let (label_space, invite_space, leave_space, settings_space) = (
+    let (label_space, invite_space, leave_space, settings_space, history_space) = (
+        menu.space.clone(),
         menu.space.clone(),
         menu.space.clone(),
         menu.space.clone(),
@@ -6883,6 +7069,15 @@ fn SpaceMenuOverlay() -> Element {
                         ui.space_settings.clone().set(Some(settings_space.clone()));
                     },
                     "Space settings"
+                }
+                button {
+                    class: "context-menu-item",
+                    onclick: move |_| {
+                        let mut panels = ui.community;
+                        panels.write().history = Some(history_space.clone());
+                        ui.space_menu.clone().set(None);
+                    },
+                    "History for new members…"
                 }
                 button {
                     class: "context-menu-item danger",
@@ -7481,18 +7676,22 @@ fn feed_scroll_js(force: bool) -> String {
 /// Offline notices timed before the first shown message are dropped with them.
 /// Whether `message` is a line of `channel`'s feed: a post in that channel, or (in
 /// `#general` only) a call line, a "left the space" line or an unsupported-message
-/// placeholder. Edits,
-/// deletes, reactions, emoji and channel changes are never lines; they fold onto
-/// their targets wherever those are shown. PURE.
+/// placeholder. Edits, deletes, reactions, emoji, channel changes, pins and votes are
+/// never lines; they fold onto their targets wherever those are shown. Thread replies
+/// show only in the thread panel. PURE.
 fn shows_in_channel(message: &Message, channel: &ChannelId) -> bool {
     match &message.content {
-        Content::Post(post) => post.channel == *channel,
+        // A thread reply shows in its thread's panel, not in the channel feed.
+        Content::Post(post) => post.channel == *channel && post.thread.is_none(),
         Content::Call(_) | Content::Leave | Content::Unknown { .. } => channel.is_general(),
         Content::Reaction(_)
         | Content::Emoji(_)
         | Content::Edit { .. }
         | Content::Delete { .. }
         | Content::Channel(_)
+        | Content::Pin(_)
+        | Content::Vote(_)
+        | Content::Policy(_)
         | Content::Admission(_) => false,
     }
 }
@@ -7687,7 +7886,10 @@ fn build_feed(
             | Content::Emoji(_)
             | Content::Edit { .. }
             | Content::Delete { .. }
-            | Content::Channel(_) => continue,
+            | Content::Channel(_)
+            | Content::Pin(_)
+            | Content::Vote(_)
+            | Content::Policy(_) => continue,
             Content::Leave => continue,
             // Join requests show in the invite dialog, not the feed.
             Content::Admission(_) => continue,
@@ -7724,6 +7926,7 @@ fn build_feed(
                 None => Vec::new(),
             },
             revise,
+            extras: community::line_extras(model, message, me, name_of),
         };
 
         if current_author.as_ref() == Some(&message.author) {
@@ -7958,6 +8161,8 @@ mod tests {
             reply_to: Some(MessageId([1; 32])),
             attachments: vec![file.clone()],
             channel: ChannelId::GENERAL,
+            thread: None,
+            poll: None,
         });
         let mut empty = msg(1_200, 3, 3, "");
         empty.content = Content::Post(Post::default());
@@ -8283,10 +8488,51 @@ mod tests {
                 Content::Edit { .. } => "<edit>",
                 Content::Delete { .. } => "<delete>",
                 Content::Channel(_) => "<channel>",
+                Content::Pin(_) => "<pin>",
+                Content::Vote(_) => "<vote>",
+                Content::Policy(_) => "<policy>",
                 Content::Leave => "<leave>",
                 Content::Admission(_) => "<admission>",
             })
             .collect()
+    }
+
+    /// A thread reply stays out of the channel feed; its root shows a "1 reply" chip,
+    /// pins mark their post, and a poll's tally reaches its card.
+    #[test]
+    fn threads_pins_and_polls_fold_onto_their_feed_lines() {
+        let me = IdentityId([0; 32]);
+        let root = msg(1_000, 1, 1, "root");
+        let mut reply = msg(1_100, 2, 2, "in thread");
+        reply.content = Content::Post(Post::text("in thread").in_thread(root.id.clone()));
+        let mut poll = msg(1_200, 3, 3, "lunch?");
+        poll.content =
+            Content::Post(Post::text("lunch?").with_poll(vec!["yes".into(), "no".into()], false));
+        let mut pin = msg(1_300, 4, 4, "");
+        pin.content = Content::Pin(harmony_core_types::PinChange {
+            target: root.id.clone(),
+            op: harmony_core_types::PinOp::Add,
+        });
+        let mut vote = msg(1_400, 5, 5, "");
+        vote.content = Content::Vote(harmony_core_types::Vote {
+            poll: poll.id.clone(),
+            choices: vec![1],
+        });
+        let list = vec![root.clone(), reply.clone(), poll.clone(), pin, vote];
+        let general = ChannelId::GENERAL;
+        assert!(shows_in_channel(&root, &general));
+        assert!(!shows_in_channel(&reply, &general));
+        let model = harmony_model::SpaceModel::build(&list);
+        let name = |_: &IdentityId| "me".to_string();
+        let root_extras = community::line_extras(&model, &root, &me, name);
+        assert!(root_extras.pinned && root_extras.threadable);
+        assert_eq!(root_extras.thread.map(|t| t.replies), Some(1));
+        let poll_card = community::line_extras(&model, &poll, &me, name)
+            .poll
+            .expect("a poll card");
+        assert_eq!(poll_card.counts, vec![0, 1]);
+        assert_eq!(poll_card.mine, vec![1]);
+        assert!(!community::line_extras(&model, &reply, &me, name).threadable);
     }
 
     #[test]

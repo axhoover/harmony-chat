@@ -64,7 +64,7 @@ pub use config::{
 };
 pub use engine::{
     authorize_context_change, decode_space_context, encode_space_context, AdmissionCheck,
-    ContextRefusal, Engine, EngineStore, PROTOCOL_VERSION,
+    ContextRefusal, Engine, EngineStore, NEWCOMER_HISTORY_OPS, PROTOCOL_VERSION,
 };
 pub use types::*;
 

@@ -122,7 +122,13 @@ Media plane (SEPARATE from and PARALLEL to the message plane):
 
 Shell / tooling:
 - `app`         — Dioxus (`dioxus-desktop`) GUI. Thin: it drives `runner`, holds no protocol logic.
-- `xtask`       — dev task runner.
+- `updater`     — `harmony-updater`: the signed UPDATE MANIFEST (hybrid `harmony-sig` release key, domain-separated),
+                  the verified staged download (size + SHA-256) and the per-OS in-place install. NO
+                  networking (the app fetches and feeds it bytes) and NO protocol crate: it depends on
+                  none of the planes. EVERY decision about what may be installed lives here.
+- `xtask`       — dev task runner (`ci`) + release tooling (`release-keygen`, `release-check-key`,
+                  `release-manifest`, `release-verify`), which reuses `updater`'s manifest code so what
+                  CI signs is by construction what the app accepts.
 
 ## The three things this design gets wrong if you're not careful
 1. **MLS needs a single agreed Commit order; we have no central orderer.**
@@ -299,6 +305,35 @@ MUST run this). Mirrors the macOS checklist; the Windows-specific deltas:**
    bug in the staging-texture row copy would show as a sheared image).
 6. **Echo cancellation:** same as the Windows audio item 6 above (speakers, no echo with AEC on).
 
+## Releases and in-app updates (docs/releasing.md, DEFERRED.md #94)
+- **A release is cut by bumping `[workspace.package] version` on `main`.** `.github/workflows/release.yml`
+  runs on pushes to `main` that touch `Cargo.toml` and stops in seconds if `v<version>` is already
+  published, so macOS/Windows build minutes are spent ONLY on a new version. Versions are exactly
+  `major.minor.patch` (`harmony_updater::Version` is strict; a suffix would be refused by the app).
+- **The GitHub release IS the update feed, and the trust anchor is the RELEASE KEY, not TLS or GitHub.**
+  `publish` signs `harmony-update.json` (version + per-target asset name, size, SHA-256) with the
+  `HARMONY_RELEASE_KEY` secret (a `harmony-sig` HYBRID key, like every other signature); the
+  secret is only in the env of a step that RUNS the prebuilt xtask (never a `cargo` build), and the
+  build jobs have a read-only token; the app accepts a manifest only under a public key in
+  `crates/updater/src/release_key.rs`. Load-bearing rules, each unit-tested in `harmony-updater`:
+  verify the signature over the raw bytes BEFORE parsing; install only a STRICTLY NEWER version;
+  never take a URL or a path from a manifest or a server response (URLs are built from the verified
+  version + a validated file name); cut a download off at the promised size and keep it only if size
+  and SHA-256 match; verify the staged file AGAIN right before installing. Treat a change to any of
+  these like a change to the attestation protocol.
+- **Never remove or replace a key in `TRUSTED_RELEASE_KEYS` casually:** every installed copy that trusts
+  only that key would refuse every later update (rotation order is in `release_key.rs`).
+- **Asset names are a contract** between the workflow and `harmony_updater::target::asset_name`
+  (`Harmony-<v>-<target>.<ext>`); so is the macOS bundle identifier (`install::BUNDLE_IDENTIFIER` ==
+  `crates/app/Dioxus.toml` `[bundle] identifier`, checked by the workflow before it publishes).
+- **Only a release build replaces itself** (`HARMONY_RELEASE_BUILD` set at compile time by the
+  workflow → `updates::RELEASE_BUILD`). `cargo run` and a `.deb` install only ever show a link.
+- The install order in the app is: put the new version in place, THEN shut the session down, THEN
+  start the new version and exit (two processes must not open the store at once).
+- The per-OS install (bundle swap / AppImage rename / MSI helper script) cannot be CI-verified: a human
+  runs the hand test in docs/releasing.md after the first release and after any change to
+  `crates/updater/src/install.rs`.
+
 ## Scope discipline
 The original build-order spec (identity+unlock → one MLS channel → persistence →
 store-and-forward → multiple channels → UI → media plane) is complete. The discipline
@@ -319,7 +354,7 @@ that still binds new work:
 - **Every logged message rides `KIND_CHAT` as `WireMessage { time, lifetime_ms, content_kind,
   content_body }`, and the RECEIVER derives its id, author and space.** `content_kind` is from
   the append-only `codec::content_kinds` registry (`POST`=0 / `EDIT`=1 / `DELETE`=2 /
-  `REACTION`=3 / `EMOJI`=4 / `CALL`=5 / `LEAVE`=6 / `CHANNEL`=7 / `ADMISSION`=8; renumbered at protocol v12 when
+  `REACTION`=3 / `EMOJI`=4 / `CALL`=5 / `LEAVE`=6 / `CHANNEL`=7 / `ADMISSION`=8 / `PIN`=9 / `VOTE`=10 / `POLICY`=11; renumbered at protocol v12 when
   Text/File/Mention/Reply merged into ONE `Post { text, mentions, reply_to, attachments, channel }`);
   a new `Content` variant takes
   the next number and adds an arm to `encode_content` + `decode_content`, plus a row in
@@ -369,7 +404,7 @@ that still binds new work:
   not per message (accepted for ephemeral state; chat keeps MLS's). This is the one new
   cryptographic construction in the core plan: treat changes to it like the attestation protocol.
 - **Peers advertise a protocol VERSION and the UI warns on skew.**
-  `harmony_engine::PROTOCOL_VERSION: u32` (= 17) is this build's wire generation; **BUMP IT ON
+  `harmony_engine::PROTOCOL_VERSION: u32` (= 18) is this build's wire generation; **BUMP IT ON
   EVERY WIRE-FORMAT CHANGE** (a new envelope or signal kind, a new `content_kinds` entry, any change
   to an existing wire struct). It is advertised as `MemberState::protocol` on every member-state
   beat (never logged, never relay-observed). On receipt the engine
@@ -380,8 +415,8 @@ that still binds new work:
   stamps a new database with `SCHEMA_VERSION` in the `meta` table and refuses any other version,
   or an unversioned database that holds data, with `StoreError::SchemaMismatch`. There are NO
   migrations or backfills: **BUMP `SCHEMA_VERSION` on any change to a stored layout**, including
-  any change to `Message`/`Content` (stored as postcard). (= 8: 32-byte `SpaceId` keys,
-  `Content::Admission`, the `JoinTicket` membership slot; 7: the `CHANNEL_LINES` + `SPACE_META` indexes behind lazy history windows; 6: hybrid Ed25519 + ML-DSA-44 signature keys in stored state; 5: `Content::Leave` and the `MEMBERSHIP` table (see below); 4: B2's per-entry MLS state and `BLOB_REFS`; 3 added `Post.channel` and `Content::Channel`; 2 added the `Post` kind plus the index
+  any change to `Message`/`Content` (stored as postcard). (= 9: 32-byte `SpaceId` keys,
+  `Content::Admission`, the `JoinTicket` membership slot; 8: pins, poll votes, `Post.{thread,poll}`, channel topics/arrangement and `Content::Policy`; 7: the `CHANNEL_LINES` + `SPACE_META` indexes behind lazy history windows; 6: hybrid Ed25519 + ML-DSA-44 signature keys in stored state; 5: `Content::Leave` and the `MEMBERSHIP` table (see below); 4: B2's per-entry MLS state and `BLOB_REFS`; 3 added `Post.channel` and `Content::Channel`; 2 added the `Post` kind plus the index
   tables, `MESSAGE_IDS` (id → logical, so `get`/`remove` never scan), `TARGETS` (target → the edits,
   deletes and reactions that name it, `MessageLog::targeting`) and `BLOB_REFS` (blob hash → how many
   messages reference it, `MessageLog::blob_hashes`); and per-entry MLS group state (`GROUPS` +
@@ -476,12 +511,56 @@ that still binds new work:
   names where someone types. The fold (`harmony_model::fold_channels`, kept incrementally as
   `SpaceModel::channels`) collects creates FIRST, then honours a rename/delete ONLY from the
   target's creator (until roles land); the newest rename by `OrderKey` wins, a delete is
-  permanent, and either still applies when it arrives before its create. A post in a deleted or
+  permanent, and either still applies when it arrives before its create. `ChannelChange::Topic
+  { target, topic }` (≤ `MAX_CHANNEL_TOPIC_CHARS` = 120) and `ChannelChange::Arrange { target,
+  category, rank }` (protocol v17) follow the same creator-only, newest-wins rule (any member may
+  set `#general`'s topic; `#general` cannot be arranged and stays first). The list is ordered
+  `#general`, uncategorized, then each category (placed at its first channel's `(rank, create
+  order)`), and by `(rank, create order)` inside a group. A post in a deleted or
   unknown channel is stored and replicated but never shown. Unread and mentions are PER CHANNEL
   (`unread_in_channel` / `mentions_in_channel`; the app keeps one `Settings.last_read` watermark
   per (space, channel) and sums listed channels for the rail badge). Call lines, offline notices
   and unsupported placeholders render in `#general`. The app's long-paste fallback uses
   `MAX_POST_TEXT_BYTES` (the content cap less room for the channel id and other post fields).
+- **A newcomer gets the space's STATE and recent HISTORY in a sealed bundle beside its Welcome
+  (protocol v17).** A joiner cannot decrypt anything from before its first epoch, so when an add
+  finalizes the admitter builds `engine::bundle`: EVERY live op whose `Content::is_space_state()`
+  is true (channels, custom emoji; ANY new state-bearing kind MUST be added there or newcomers never
+  see it) plus the newest `NEWCOMER_HISTORY_OPS` (500) other ops, within a byte budget, each as
+  `(author, WireMessage)`. It is sealed to the NEW epoch by `crypto::SpaceGroup::seal_bundle`
+  (`crates/crypto/src/bundle.rs`: the signal-lane construction with its own exporter label
+  `"harmony state bundle v1"` and domains, current epoch only, ≤ 768 KiB) and rides
+  `KeyExchange::Welcome.state` → `KxArtifact::Welcome.state`. The joiner calls
+  `Engine::apply_state_bundle` right after `join_from_welcome`: it opens the bundle (another leaf
+  of its current epoch, valid device), RECOMPUTES every id from the wire bytes, skips what it holds,
+  what expired and what is already deleted, appends the rest, and emits one
+  `EngineEvent::HistoryShared { from, count }`. TRUST: the joiner learns which member vouched for
+  the bundle, but the ops carry no signature of their original authors, so that member could
+  invent history; the app names it ("shared with you by X"). Never treat bundle history as
+  MLS-authenticated, and NEVER derive authorization (roles, bans, private-channel membership)
+  from a fold a bundle can feed (DEFERRED.md #116). A space can switch post history off with
+  `Content::Policy(PolicyChange::ShareHistory(false))` (content kind `POLICY`=11, space state):
+  until roles, any member may switch it off and it stays off (`harmony_model::fold_policy`;
+  `send_op` refuses `ShareHistory(true)`); the bundle then carries state ops only. The runner
+  drops the bundle when Welcome + bundle would exceed one direct message
+  (`welcome_state_that_fits`).
+- **Pins, polls and threads are logged ops folded in `harmony-model` (protocol v17).**
+  `Content::Pin(PinChange { target, op })` (content kind `PIN`=9) pins/unpins a live post; per
+  target the pin op with the greatest `OrderKey` wins and any member may pin until roles land.
+  A poll is a `Post` with `poll: Some(PollSpec { options (2..=10, ≤ 55 chars), multi })` whose
+  text is the question; `Content::Vote(Vote { poll, choices })` (`VOTE`=10, choices strictly
+  increasing) is single-writer per `(poll, voter)`: the newest vote that FITS the poll counts,
+  an empty one withdraws, and a vote lives as long as its poll. A thread reply is a `Post` with
+  `thread: Some(root)`, where root is a top-level post of the SAME channel; `send_op` checks
+  all of this and the folds re-check it. Thread replies stay out of the channel feed and its
+  unread count (mentions still count). Pins are space STATE (`is_space_state`), so newcomers
+  get them, plus the pinned posts themselves, in the state bundle.
+- **Message search is LOCAL and pure (`harmony_model::search`).** The log is already decrypted on
+  this device, so a search never leaves it: `parse_query` (words, `"phrases"`, `from:` / `in:` /
+  `has:file|image|link|poll` / `is:pinned|thread` / `@me`), `SearchQuery::resolve` (names to ids
+  by substring) and `search(ops, model, query, limit)` (newest first by `OrderKey`; current text of
+  edited posts; deleted posts and posts in deleted channels never match). A linear scan of the
+  in-memory history; a persisted index is deferred until histories outgrow it.
 - **What a person sees is a PURE FOLD of the op log, in `harmony-model`.** Edits, deletes,
   reactions, the custom-emoji set, call lines and unread/mention counts are folded by
   `harmony_model::SpaceModel::build(ops)` and its helpers (`fold_revisions`, `fold_custom_emoji`,

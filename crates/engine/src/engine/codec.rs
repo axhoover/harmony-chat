@@ -72,6 +72,9 @@ pub(super) mod content_kinds {
     pub(in crate::engine) const LEAVE: u32 = 6; // empty body (DEFERRED.md #35)
     pub(in crate::engine) const CHANNEL: u32 = 7; // postcard(ChannelChange)
     pub(in crate::engine) const ADMISSION: u32 = 8; // postcard(AdmissionOp)
+    pub(in crate::engine) const PIN: u32 = 9; // postcard(PinChange)
+    pub(in crate::engine) const VOTE: u32 = 10; // postcard(Vote)
+    pub(in crate::engine) const POLICY: u32 = 11; // postcard(PolicyChange)
 }
 
 /// Body of a [`Content::Edit`].
@@ -107,6 +110,9 @@ pub(super) fn encode_content(content: &Content) -> Result<(u32, Vec<u8>), Engine
         Content::Emoji(change) => (k::EMOJI, postcard_body(change)?),
         Content::Call(event) => (k::CALL, postcard_body(event)?),
         Content::Channel(change) => (k::CHANNEL, postcard_body(change)?),
+        Content::Pin(change) => (k::PIN, postcard_body(change)?),
+        Content::Vote(vote) => (k::VOTE, postcard_body(vote)?),
+        Content::Policy(change) => (k::POLICY, postcard_body(change)?),
         Content::Leave => (k::LEAVE, Vec::new()),
         Content::Admission(op) => (k::ADMISSION, postcard_body(op)?),
         Content::Unknown { kind, raw } => (*kind, raw.clone()),
@@ -132,6 +138,9 @@ pub(super) fn decode_content(content_kind: u32, content_body: Vec<u8>) -> Conten
         k::EMOJI => decode_body::<EmojiChange>(&content_body).map(Content::Emoji),
         k::CALL => decode_body::<CallEvent>(&content_body).map(Content::Call),
         k::CHANNEL => decode_body::<ChannelChange>(&content_body).map(Content::Channel),
+        k::PIN => decode_body::<PinChange>(&content_body).map(Content::Pin),
+        k::VOTE => decode_body::<Vote>(&content_body).map(Content::Vote),
+        k::POLICY => decode_body::<PolicyChange>(&content_body).map(Content::Policy),
         k::LEAVE => Ok(Content::Leave),
         k::ADMISSION => {
             decode_body::<harmony_core_types::AdmissionOp>(&content_body).map(Content::Admission)
@@ -354,7 +363,7 @@ pub(super) fn decode_body<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result
 #[cfg(test)]
 mod payload_codec_tests {
     use super::*;
-    use harmony_core_types::{EmojiRef, ReactionOp};
+    use harmony_core_types::{EmojiRef, PinOp, PollSpec, ReactionOp};
 
     fn space() -> SpaceId {
         SpaceId::from_label("general")
@@ -406,7 +415,21 @@ mod payload_codec_tests {
                 reply_to: Some(target.clone()),
                 attachments: vec![file.clone()],
                 channel: ChannelId([6; 32]),
+                thread: Some(MessageId([7u8; 32])),
+                poll: Some(Box::new(PollSpec {
+                    options: vec!["yes".to_string(), "no".to_string()],
+                    multi: false,
+                })),
             }),
+            Content::Pin(PinChange {
+                target: target.clone(),
+                op: PinOp::Add,
+            }),
+            Content::Vote(Vote {
+                poll: target.clone(),
+                choices: vec![0, 2],
+            }),
+            Content::Policy(PolicyChange::ShareHistory(false)),
             Content::Channel(ChannelChange::Create {
                 name: "design".to_string(),
             }),
@@ -416,6 +439,15 @@ mod payload_codec_tests {
             }),
             Content::Channel(ChannelChange::Delete {
                 target: ChannelId([6; 32]),
+            }),
+            Content::Channel(ChannelChange::Topic {
+                target: ChannelId([6; 32]),
+                topic: "a topic".to_string(),
+            }),
+            Content::Channel(ChannelChange::Arrange {
+                target: ChannelId([6; 32]),
+                category: "Games".to_string(),
+                rank: -3,
             }),
             Content::Edit {
                 target: target.clone(),
@@ -460,8 +492,9 @@ mod payload_codec_tests {
             .iter()
             .map(|c| encode_content(c).expect("encode").0)
             .collect();
-        // The three channel changes share 7.
-        assert_eq!(kinds, vec![0, 7, 7, 7, 1, 2, 3, 4, 5, 6]);
+        // The five channel changes share 7; 8 is reserved for `Admission`; pins
+        // are 9, votes 10 and policies 11.
+        assert_eq!(kinds, vec![0, 9, 10, 11, 7, 7, 7, 7, 7, 1, 2, 3, 4, 5, 6]);
     }
 
     /// A `Leave` has an EMPTY body; any trailing bytes make it non-canonical, so it
