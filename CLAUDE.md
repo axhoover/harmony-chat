@@ -429,8 +429,8 @@ that still binds new work:
   to an existing wire struct). It is advertised as `MemberState::protocol` on every member-state
   beat (never logged, never relay-observed). On receipt the engine
   records the sender's version per `(channel, identity)` and, when it is `> PROTOCOL_VERSION` and
-  NEWLY ahead, emits a FLIP-ONLY `EngineEvent::PeerVersionAhead`; the app shows a dismissible
-  "update" banner. Receiver-side only (capability negotiation stays deferred, #93/#61).
+  NEWLY ahead, emits a FLIP-ONLY `EngineEvent::PeerVersionAhead`; the app shows it as the
+  top bar's dismissible "Update available" status chip. Receiver-side only (capability negotiation stays deferred, #93/#61).
 - **The store refuses a database from another schema (`store::SCHEMA_VERSION`).** `RedbStore::open`
   stamps a new database with `SCHEMA_VERSION` in the `meta` table and refuses any other version,
   or an unversioned database that holds data, with `StoreError::SchemaMismatch`. There are NO
@@ -647,8 +647,8 @@ that still binds new work:
   multi-epoch gap re-queues and the next applied commit retries — self-correcting). `is_syncing =
   has_pending_commit || is_behind` drives `EngineEvent::SyncStateChanged { space, syncing }`,
   which is FLIP-ONLY (emitted via `emit_sync_if_changed` only when the state changes, never per
-  frame — like `SpeakingChanged`). The app shows a NON-BLOCKING composer pill; the textarea + Send
-  stay usable (a queued send rides the existing "sending…" path). Do NOT repurpose the `behind`
+  frame — like `SpeakingChanged`). The app shows it as the top bar's "Catching up…" status chip;
+  the textarea + Send stay usable (a queued send rides the existing "Sending…" path). Do NOT repurpose the `behind`
   rate-limit map for this — it is cleared on any successful frame and is NOT a durable behind signal.
 - **A message over `MAX_MESSAGE_CONTENT_BYTES` rides the BLOB rail, not gossip (#7).** Gossip
   frames were capped at ~4 KiB when this was built (the cap is now 256 KiB, raised for post-quantum
@@ -665,6 +665,17 @@ that still binds new work:
   `Post`, not-own, logical > marker), and the marker is advanced FORWARD-only when a
   channel is VIEWED (opened, or a message arrives while it is selected). Live in-session increment for
   a non-selected channel is unchanged. See DEFERRED.md #74.
+- **A space shows at most ONE status, in plain words (redesign R1, `crates/app/src/status.rs`).**
+  Reachability, catch-up and a newer peer fold through the pure `status::space_status` into one
+  top-bar chip that is SILENT while all is normal; protocol detail (the MLS epoch) lives only in
+  the "About this space" popover. Do not add a permanent "connected"/"encrypted" badge or a lock
+  icon to the chrome: indicator research says a sentence beats an icon and an always-on badge
+  trains people to stop looking. The same fold decides whether an unsent message reads
+  "Waiting for a peer" or "Sending…" (R8). Feed grouping, day dividers and the "new since you
+  were last here" divider are pure rules in `crates/app/src/feed.rs`, applied by `build_feed`.
+  A member's account events show as LOCAL, session-only feed lines (R7, `state::NoticeKind`, the
+  same rail as "went offline"): a rotated root ("account key changed"), revoked devices, and an
+  `AccountForked` as a highlighted warning (`role="alert"`). A newly linked device gets no line.
 - **The app meets WCAG 2.2 AA, and tests hold it there (`crates/app/src/a11y.rs`, `keyboard.rs`).**
   Everything is app-side and display-only (no wire, engine or store change). New UI MUST:
   use `button` / `a` for anything clickable (never `onclick` on a `div`/`span`/`li` unless
@@ -754,6 +765,18 @@ that still binds new work:
   a code secret + a 6-digit confirmation number; it carries the cert, the record, the ROOT (decision D1),
   the channel list and the HISTORY (D2). `PROTOCOL_VERSION` 8→9. Never trust an identity that did not
   come from a verified credential, and never let a device's leaf in without a live cert.
+  **Verify a person (R11):** `harmony_account::safety_code(a, b)` = 12 groups of 5 digits over the
+  two SORTED `IdentityId`s (symmetric; fixed test vector cross-checked in Python), derived SLOWLY:
+  BLAKE3 derive-key (`"harmony-chat 2026-12-07 verify-a-person safety code v2"`), then
+  `SAFETY_CODE_ROUNDS` (2^16) chained keyed-BLAKE3 rounds, then a keyed XOF, so grinding an
+  inception to match the leading groups costs 2^16 more per try. Comparing it out of band proves
+  both sides see the same pair of accounts, since every leaf is bound to its `IdentityId` by the
+  verified credential. The app keeps the "verified" mark locally (`Settings.verified`), memoizes
+  the code per pair, and drops the mark on `AccountForked` AND on a root rotation (a thief with
+  the phrase rotates silently; the feed asks to verify again). The badge is an SVG icon
+  (`verify::VerifiedBadge`) and peers' display names have check-like characters stripped at
+  ingest (`verify::displayable`), so no name can imitate it. Changing the derivation makes two
+  builds disagree: bump the context string.
 
 ## The two planes & design records
 Voice/video calls ride a media plane that is SEPARATE from and PARALLEL to the message

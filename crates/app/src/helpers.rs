@@ -125,7 +125,7 @@ pub(crate) fn read_marker(
 
 /// Mark `channel` of `space` read: clear its unread and mention badges and advance
 /// its durable watermark to the newest logical clock loaded for the space.
-pub(crate) fn view_channel(ui: Ui, space: &SpaceId, channel: ChannelId) {
+pub(crate) fn view_channel(mut ui: Ui, space: &SpaceId, channel: ChannelId) {
     for mut map in [ui.unread, ui.mentions] {
         let mut map = map.write();
         if let Some(per_channel) = map.get_mut(space) {
@@ -141,7 +141,27 @@ pub(crate) fn view_channel(ui: Ui, space: &SpaceId, channel: ChannelId) {
         .get(space)
         .map(|msgs| msgs.iter().map(|m| m.time.logical).max().unwrap_or(0))
         .unwrap_or(0);
+    // Remember where the reader left off, for the feed's "new" divider (R3), unless
+    // this is the channel already in view (a re-open must not move the divider).
+    let marker = read_marker(&ui.settings.peek().last_read, space, &channel);
+    let already = ui
+        .new_since
+        .peek()
+        .as_ref()
+        .is_some_and(|(s, c, _)| s == space && *c == channel);
+    if !already {
+        let next = new_divider_marker(marker, high).map(|m| (space.clone(), channel, m));
+        ui.new_since.set(next);
+    }
     mark_read(ui, space, &channel, high);
+}
+
+/// The watermark the "new" divider should sit above when a channel opens with read
+/// marker `marker` and newest loaded clock `high`: `None` when nothing is new, or
+/// when the channel was never read at all (a fresh join would put the divider above
+/// the whole history). PURE.
+pub(crate) fn new_divider_marker(marker: u64, high: u64) -> Option<u64> {
+    (marker > 0 && high > marker).then_some(marker)
 }
 
 /// The sum of a space's per-channel counts over the channels it still lists,
@@ -669,7 +689,9 @@ pub(crate) async fn refresh_presence(mut ui: Ui, handle: &RunnerHandle, space: &
 /// it into the map (best effort). The view includes any locally-held avatar bytes.
 pub(crate) async fn refresh_profile_view(mut ui: Ui, handle: &RunnerHandle, identity: &IdentityId) {
     if let Ok(Some(view)) = handle.profile_view(identity.clone()).await {
-        ui.profiles.write().insert(identity.clone(), view);
+        ui.profiles
+            .write()
+            .insert(identity.clone(), crate::verify::displayable(view));
     }
 }
 
@@ -926,7 +948,9 @@ pub(crate) fn open_profile_card(mut ui: Ui, identity: IdentityId) {
         match session.handle.open_peer_profile(identity.clone()).await {
             Ok(opened) => {
                 if let Some(view) = opened.view {
-                    ui.profiles.write().insert(identity.clone(), view);
+                    ui.profiles
+                        .write()
+                        .insert(identity.clone(), crate::verify::displayable(view));
                 }
                 // Reflect whether a refresh is actually in flight (spinner) — but
                 // only if the card is still on this identity.
@@ -1037,6 +1061,14 @@ pub(crate) fn build_bug_report_url(version: &str, protocol: u32, os: &str, arch:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_divider_only_when_something_was_read_before_and_more_arrived() {
+        assert_eq!(new_divider_marker(0, 10), None, "never read: no divider");
+        assert_eq!(new_divider_marker(10, 10), None, "nothing new");
+        assert_eq!(new_divider_marker(12, 10), None, "marker ahead of history");
+        assert_eq!(new_divider_marker(7, 10), Some(7));
+    }
     use harmony_core_types::{MessageId, Post, SendTime};
 
     const ME: [u8; 32] = [9; 32];
