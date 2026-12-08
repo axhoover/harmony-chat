@@ -50,7 +50,7 @@ fn node(name: &str) -> Node {
 }
 
 fn space() -> SpaceId {
-    SpaceId("call".to_string())
+    SpaceId::from_label("call")
 }
 
 /// Small settle window so a single `tick` past the issue time finalizes; the passive
@@ -113,7 +113,7 @@ fn deliver_all(step: &EngineStep, to: &mut Node, from: &IdentityId, now_ms: u64)
 /// A founds `ch`, B publishes a key package, A adds B and ticks to finalize, B joins
 /// from the released welcome. Leaves A and B active at epoch 1, lock-step.
 fn found_and_add(a: &mut Node, b: &mut Node, ch: &SpaceId, now: u64) {
-    a.engine.create_space(ch).expect("create");
+    a.engine.create_space(ch, "test").expect("create");
     let published = b.engine.publish_key_package(ch).expect("publish kp");
     let kp = first_key_package(&published);
     a.engine.add_member(ch, &kp, now).expect("add b");
@@ -815,7 +815,7 @@ fn seed_media_send_ctr_is_monotonic_and_current_epoch_only() {
     );
 
     // An inactive space is a no-op (no panic, None coordinates).
-    let nope = SpaceId("nope".to_string());
+    let nope = SpaceId::from_label("nope");
     a.engine.seed_media_send_ctr(&nope, 0, kid, 7);
     assert_eq!(a.engine.media_send_ctr(&nope), None);
 }

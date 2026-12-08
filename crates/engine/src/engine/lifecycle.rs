@@ -33,12 +33,20 @@ fn decode_pending_join(space: &SpaceId, blob: &[u8]) -> Result<Joining, EngineEr
 }
 
 impl<S: EngineStore> Engine<S> {
-    /// Found a brand-new space (MLS group) with us as the sole member.
-    pub fn create_space(&mut self, space: &SpaceId) -> Result<EngineStep, EngineError> {
+    /// Found a brand-new space (MLS group) with us as the sole member, named
+    /// `name` (its first [`SpaceContext`](harmony_core_types::SpaceContext)).
+    pub fn create_space(&mut self, space: &SpaceId, name: &str) -> Result<EngineStep, EngineError> {
         if self.spaces.contains_key(space) {
             return Err(EngineError::AlreadyJoined(space.clone()));
         }
-        let mut group = SpaceGroup::create(space, &self.signer, &self.credential)?;
+        let name = SpaceId::validate_name(name).map_err(EngineError::InvalidSpaceContext)?;
+        let context = harmony_core_types::SpaceContext::new(name);
+        context
+            .validate()
+            .map_err(|e| EngineError::InvalidSpaceContext(e.to_string()))?;
+        let encoded = super::space_context::encode_space_context(&context)?;
+        let mut group = SpaceGroup::create(space, &self.signer, &self.credential, &encoded)?;
+        group.set_context_guard(super::space_context::context_guard);
         self.save_new_group(space, &mut group)?;
         self.spaces.insert(
             space.clone(),
@@ -133,7 +141,10 @@ impl<S: EngineStore> Engine<S> {
             None => return Err(EngineError::NotJoining(space.clone())),
         };
         let mut group = match joining.member.join_from_welcome(welcome) {
-            Ok(group) => group,
+            Ok(mut group) => {
+                group.set_context_guard(super::space_context::context_guard);
+                group
+            }
             Err(e) => {
                 // The failed attempt consumed the in-memory key material (and may
                 // have touched it): restore the join from its durable record.
@@ -198,6 +209,7 @@ impl<S: EngineStore> Engine<S> {
     pub fn leave_space(&mut self, space: &SpaceId) -> Result<EngineStep, EngineError> {
         // Drop in-memory membership and per-space bookkeeping.
         self.spaces.remove(space);
+        self.context_seen.remove(space);
         self.dirty_groups.remove(space);
         self.behind.remove(space);
         self.witnessed_epoch.remove(space);
@@ -221,6 +233,8 @@ impl<S: EngineStore> Engine<S> {
             .delete_membership(MembershipSlot::PendingJoin, space)?;
         self.store
             .delete_membership(MembershipSlot::WelcomeMailbox, space)?;
+        self.store
+            .delete_membership(MembershipSlot::JoinTicket, space)?;
         let mut step = EngineStep::default();
         step.events.push(EngineEvent::SpaceLeft(space.clone()));
         Ok(step)
@@ -263,6 +277,28 @@ impl<S: EngineStore> Engine<S> {
     /// [`Self::save_welcome_mailbox`]).
     pub fn welcome_mailboxes(&self) -> Result<Vec<(SpaceId, Vec<u8>)>, EngineError> {
         Ok(self.store.list_membership(MembershipSlot::WelcomeMailbox)?)
+    }
+
+    /// Persist the runner's JOIN TICKET blob for `space` (DEFERRED.md #117): the
+    /// invite secret and note a pending join presents. A durable pass-through like
+    /// [`Self::save_welcome_mailbox`]; an EMPTY blob deletes the row.
+    /// [`Self::leave_space`] deletes it too.
+    pub fn save_join_ticket(&mut self, space: &SpaceId, blob: &[u8]) -> Result<(), EngineError> {
+        if blob.is_empty() {
+            self.store
+                .delete_membership(MembershipSlot::JoinTicket, space)?;
+        } else {
+            self.store
+                .save_membership(MembershipSlot::JoinTicket, space, blob)?;
+        }
+        Ok(())
+    }
+
+    /// `space`'s persisted join ticket blob, if any (see [`Self::save_join_ticket`]).
+    pub fn join_ticket(&self, space: &SpaceId) -> Result<Option<Vec<u8>>, EngineError> {
+        Ok(self
+            .store
+            .load_membership(MembershipSlot::JoinTicket, space)?)
     }
 
     /// Persist `space`'s 32-byte gossip topic key (DEFERRED.md #105). A durable

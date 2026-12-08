@@ -1,6 +1,7 @@
 //! Shareable space **invite links** for one-step joins.
 //!
-//! An invite bundles the space name and a few CONTACTS (DEFERRED.md #8): the
+//! An invite (v2, DEFERRED.md #117) bundles the space's 32-byte id, the invite's
+//! SECRET seed, the space's name as a hint, and a few CONTACTS (DEFERRED.md #8): the
 //! inviter first, then up to three other members it recently heard from
 //! (`RunnerHandle::invite_contacts`). The recipient pastes it into the Join box and
 //! the app calls `RunnerHandle::join_space(space, contacts)`. The runner asks
@@ -8,6 +9,10 @@
 //! restarts, so the inviter does NOT have to be online when the invite is redeemed:
 //! any member admits a joiner on its own. A contact is a transport address (an
 //! endpoint key plus addresses), not a messaging identity.
+//!
+//! The secret is what admits: the joiner signs its KeyPackage with the invite key
+//! derived from it, and a member admits only a proof under a key the space's
+//! context lists (live, not used up). It also unlocks the space's preview card.
 //!
 //! An invite deliberately carries NO gossip topic key: the space's `TopicKey`
 //! reaches the joiner only with its MLS Welcome, after a member admits it
@@ -32,11 +37,21 @@ const INVITE_PREFIX: &str = "harmony://join/";
 /// A decoded invite: which space, and the members to ask for admission.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Invite {
+    /// [`INVITE_VERSION`]; any other value is refused (no older form is read).
+    pub version: u8,
     pub space: SpaceId,
+    /// The invite's secret seed (DEFERRED.md #117).
+    pub secret: [u8; 32],
+    /// The space's name when the link was made: a hint shown while joining,
+    /// replaced by the real name once we are in.
+    pub name: String,
     /// Transport addresses of members who can admit the joiner, inviter first.
     /// Never empty in a link this app creates; [`decode`] refuses an empty list.
     pub contacts: Vec<PeerAddr>,
 }
+
+/// The invite-link format version (2 = invites v2: a secret and a name hint).
+pub const INVITE_VERSION: u8 = 2;
 
 /// Why an invite link could not be decoded.
 #[derive(Debug, Error)]
@@ -47,13 +62,29 @@ pub enum InviteError {
     Postcard(#[from] postcard::Error),
     #[error("the invite names no one to ask")]
     NoContacts,
+    #[error("this invite link is from another version of Harmony")]
+    Version,
 }
 
-/// Whether `s` looks like an invite link (carries the `harmony://join/` scheme).
-/// The Join UI uses this to choose the invite path vs a raw connection string —
-/// both are base64, so keying off the scheme avoids ambiguity.
-pub fn is_invite_link(s: &str) -> bool {
-    s.trim().starts_with(INVITE_PREFIX)
+/// Every invite link in `text` (a post's plain text), in order, deduplicated.
+/// A link ends at the first character outside the URL-safe base64 alphabet.
+pub fn find_links(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut rest = text;
+    while let Some(at) = rest.find(INVITE_PREFIX) {
+        let after = &rest[at + INVITE_PREFIX.len()..];
+        let len = after
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+            .unwrap_or(after.len());
+        if len > 0 {
+            let link = format!("{INVITE_PREFIX}{}", &after[..len]);
+            if !out.contains(&link) {
+                out.push(link);
+            }
+        }
+        rest = &after[len..];
+    }
+    out
 }
 
 /// Encode an [`Invite`] as a `harmony://join/<base64>` link.
@@ -69,7 +100,17 @@ pub fn decode(s: &str) -> Result<Invite, InviteError> {
     let trimmed = s.trim();
     let payload = trimmed.strip_prefix(INVITE_PREFIX).unwrap_or(trimmed);
     let bytes = URL_SAFE_NO_PAD.decode(payload)?;
-    let invite: Invite = postcard::from_bytes(&bytes)?;
+    if bytes.first() != Some(&INVITE_VERSION) {
+        return Err(InviteError::Version);
+    }
+    let mut invite: Invite = postcard::from_bytes(&bytes)?;
+    // The name is only a hint, but keep it displayable.
+    invite.name = invite
+        .name
+        .chars()
+        .filter(|c| !c.is_control() && !harmony_core_types::is_verification_mark(*c))
+        .take(harmony_core_types::MAX_SPACE_NAME_CHARS)
+        .collect();
     if invite.contacts.is_empty() {
         return Err(InviteError::NoContacts);
     }
@@ -91,7 +132,10 @@ mod tests {
 
     fn sample() -> Invite {
         Invite {
-            space: SpaceId("general".to_string()),
+            version: INVITE_VERSION,
+            space: SpaceId([5; 32]),
+            secret: [6; 32],
+            name: "Rust Club".into(),
             contacts: vec![contact(7), contact(8), contact(9)],
         }
     }
@@ -99,8 +143,8 @@ mod tests {
     #[test]
     fn an_invite_with_no_contacts_is_refused() {
         let empty = Invite {
-            space: SpaceId("general".to_string()),
             contacts: Vec::new(),
+            ..sample()
         };
         let link = encode(&empty).expect("encode");
         assert!(matches!(decode(&link), Err(InviteError::NoContacts)));
@@ -109,8 +153,8 @@ mod tests {
     #[test]
     fn four_contacts_still_make_a_pasteable_link() {
         let invite = Invite {
-            space: SpaceId("general".to_string()),
             contacts: (1..=4).map(contact).collect(),
+            ..sample()
         };
         let link = encode(&invite).expect("encode");
         assert!(link.len() < 1_000, "{} chars", link.len());
@@ -139,6 +183,41 @@ mod tests {
         let link = encode(&invite).expect("encode");
         let padded = format!("  \n{link}\t ");
         assert_eq!(decode(&padded).expect("decode"), invite);
+    }
+
+    #[test]
+    fn another_version_is_refused_and_the_name_hint_is_cleaned() {
+        let old = Invite {
+            version: 1,
+            ..sample()
+        };
+        let link = encode(&old).expect("encode");
+        assert!(matches!(decode(&link), Err(InviteError::Version)));
+        let odd = Invite {
+            name: format!("a\u{7}b{}", "x".repeat(100)),
+            ..sample()
+        };
+        let got = decode(&encode(&odd).expect("encode")).expect("decode");
+        assert!(got.name.starts_with("abx"));
+        assert_eq!(
+            got.name.chars().count(),
+            harmony_core_types::MAX_SPACE_NAME_CHARS
+        );
+    }
+
+    #[test]
+    fn links_are_found_in_text_and_deduplicated() {
+        let link = encode(&sample()).expect("encode");
+        let text = format!("join us: {link}. or ({link}) harmony://join/ end");
+        assert_eq!(find_links(&text), vec![link.clone()]);
+        assert!(decode(&find_links(&text)[0]).is_ok());
+        assert!(find_links("no links here").is_empty());
+        let other = encode(&Invite {
+            space: SpaceId([9; 32]),
+            ..sample()
+        })
+        .expect("encode");
+        assert_eq!(find_links(&format!("{other}\n{link}")), vec![other, link]);
     }
 
     #[test]

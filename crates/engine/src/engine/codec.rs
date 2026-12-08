@@ -71,7 +71,7 @@ pub(super) mod content_kinds {
     pub(in crate::engine) const CALL: u32 = 5; // postcard(CallEvent)
     pub(in crate::engine) const LEAVE: u32 = 6; // empty body (DEFERRED.md #35)
     pub(in crate::engine) const CHANNEL: u32 = 7; // postcard(ChannelChange)
-                                                  // 8 is reserved for the invites work's `Admission`.
+    pub(in crate::engine) const ADMISSION: u32 = 8; // postcard(AdmissionOp)
     pub(in crate::engine) const PIN: u32 = 9; // postcard(PinChange)
     pub(in crate::engine) const VOTE: u32 = 10; // postcard(Vote)
     pub(in crate::engine) const POLICY: u32 = 11; // postcard(PolicyChange)
@@ -114,6 +114,7 @@ pub(super) fn encode_content(content: &Content) -> Result<(u32, Vec<u8>), Engine
         Content::Vote(vote) => (k::VOTE, postcard_body(vote)?),
         Content::Policy(change) => (k::POLICY, postcard_body(change)?),
         Content::Leave => (k::LEAVE, Vec::new()),
+        Content::Admission(op) => (k::ADMISSION, postcard_body(op)?),
         Content::Unknown { kind, raw } => (*kind, raw.clone()),
     })
 }
@@ -141,6 +142,9 @@ pub(super) fn decode_content(content_kind: u32, content_body: Vec<u8>) -> Conten
         k::VOTE => decode_body::<Vote>(&content_body).map(Content::Vote),
         k::POLICY => decode_body::<PolicyChange>(&content_body).map(Content::Policy),
         k::LEAVE => Ok(Content::Leave),
+        k::ADMISSION => {
+            decode_body::<harmony_core_types::AdmissionOp>(&content_body).map(Content::Admission)
+        }
         _ => Err(EngineError::UnsendableContent(content_kind)),
     };
     // Canonical form only: postcard ignores trailing bytes, so two different bodies
@@ -185,7 +189,7 @@ pub(super) fn message_id_raw(
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"harmony-message-id:v2");
     hasher.update(&author.0);
-    let chan = space.0.as_bytes();
+    let chan = &space.0;
     hasher.update(&(chan.len() as u64).to_le_bytes());
     hasher.update(chan);
     hasher.update(&logical.to_le_bytes());
@@ -362,7 +366,7 @@ mod payload_codec_tests {
     use harmony_core_types::{EmojiRef, PinOp, PollSpec, ReactionOp};
 
     fn space() -> SpaceId {
-        SpaceId("general".to_string())
+        SpaceId::from_label("general")
     }
 
     fn author() -> IdentityId {
@@ -518,7 +522,7 @@ mod payload_codec_tests {
         let sent = message(Content::Post(Post::text("hi")));
         let bytes = encode_payload(&AppPayload::Chat(sent.clone())).expect("encode");
         let mallory = IdentityId([8u8; 32]);
-        let other = SpaceId("random".to_string());
+        let other = SpaceId::from_label("random");
         let as_mallory = decode_chat(&bytes, &space(), &mallory);
         assert_eq!(as_mallory.author, mallory);
         assert_ne!(as_mallory.id, sent.id);

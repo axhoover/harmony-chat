@@ -92,15 +92,27 @@ pub(crate) fn SpaceRail() -> Element {
                 // dimmed icon that opens Home, where the wait is explained and can
                 // be cancelled.
                 for space in joining.iter() {
-                    button {
-                        key: "joining-{space.0}",
-                        class: "space-icon joining",
-                        style: "--space-color: {space_color(&space.0)}",
-                        title: "Joining {space.0}: waiting for a member to come online",
-                        aria_label: "Joining {space.0}, waiting for a member to come online",
-                        onclick: move |_| ui.selected.clone().set(None),
-                        span { aria_hidden: "true", "{space_initials(&space.0)}" }
-                        span { class: "space-icon-wait", aria_hidden: "true", "…" }
+                    {
+                        let name = crate::space_label(ui, space);
+                        let key = space.to_hex();
+                        let status = ui
+                            .join_status
+                            .read()
+                            .get(space)
+                            .cloned()
+                            .unwrap_or_else(|| "waiting for a member to come online".to_string());
+                        rsx! {
+                            button {
+                                key: "joining-{key}",
+                                class: "space-icon joining",
+                                style: "--space-color: {space_color(&key)}",
+                                title: "Joining {name}: {status}",
+                                aria_label: "Joining {name}, {status}",
+                                onclick: move |_| ui.selected.clone().set(None),
+                                span { aria_hidden: "true", "{space_initials(&name)}" }
+                                span { class: "space-icon-wait", aria_hidden: "true", "…" }
+                            }
+                        }
                     }
                 }
                 for space in spaces.iter() {
@@ -111,7 +123,7 @@ pub(crate) fn SpaceRail() -> Element {
                         // The space's notify level hides badges (Settings → Notifications):
                         // `@mentions` keeps only the mention badge, a muted space shows none.
                         let (show_unread, show_mentions) =
-                            settings.notify_level_for(&space.0).badges();
+                            settings.notify_level_for(&space.to_hex()).badges();
                         let unread_count = if show_unread {
                             space_badge(unread.get(space), model, in_view)
                         } else {
@@ -152,8 +164,10 @@ pub(crate) fn SpaceRail() -> Element {
                             Some(true) => "",
                             other => crate::conn_indicator(other).1,
                         };
+                        let name = crate::space_label(ui, space);
+                        let key = space.to_hex();
                         let label = crate::a11y::space_label(
-                            &space.0,
+                            &name,
                             connection,
                             call_count,
                             mention_count,
@@ -164,14 +178,14 @@ pub(crate) fn SpaceRail() -> Element {
                         let menu_space = space.clone();
                         let drag_src = space.clone();
                         let drop_target = space.clone();
-                        let initials = space_initials(&space.0);
-                        let color = space_color(&space.0);
+                        let initials = space_initials(&name);
+                        let color = space_color(&key);
                         rsx! {
                             button {
-                                key: "space-{space.0}",
+                                key: "space-{key}",
                                 class: "{class}",
                                 style: "--space-color: {color}",
-                                title: "{space.0}",
+                                title: "{name}",
                                 aria_label: "{label}",
                                 aria_current: if is_selected { "page" } else { "false" },
                                 "aria-haspopup": "menu",
@@ -237,6 +251,13 @@ pub(crate) fn SpaceRail() -> Element {
                 }
                 button {
                     class: "space-icon add",
+                    title: "Discover spaces",
+                    aria_label: "Discover spaces",
+                    onclick: move |_| ui.modal.clone().set(Modal::Discover),
+                    span { aria_hidden: "true", "🧭" }
+                }
+                button {
+                    class: "space-icon add",
                     title: "Create or join a space",
                     aria_label: "Create or join a space",
                     onclick: move |_| ui.modal.clone().set(Modal::AddSpace),
@@ -259,7 +280,7 @@ pub(crate) fn SidePane() -> Element {
                 Some(space) => rsx! {
                     SpaceHeader { space: space.clone() }
                     div { class: "side-pane-scroll",
-                        crate::ChannelRows { key: "channels-{space.0}", space: space.clone() }
+                        crate::ChannelRows { key: "channels-{space.to_hex()}", space: space.clone() }
                     }
                 },
                 None => rsx! {
@@ -291,6 +312,7 @@ fn SpaceHeader(space: SpaceId) -> Element {
     let members = inputs.others + 1;
     let online = inputs.others_online + 1;
     let menu_space = space.clone();
+    let name = crate::space_label(ui, &space);
     rsx! {
         button {
             class: "space-header",
@@ -305,7 +327,7 @@ fn SpaceHeader(space: SpaceId) -> Element {
                 }));
             },
             span { class: "space-header-text",
-                span { class: "space-header-name", "{space.0}" }
+                span { class: "space-header-name", "{name}" }
                 span { class: "space-header-sub",
                     if members == 1 {
                         "Only you · end-to-end encrypted"
@@ -334,6 +356,7 @@ fn CallPanel() -> Element {
         .map_or(0, |s| s.len());
     let open_space = space.clone();
     let here = ui.selected.read().as_ref() == Some(&space);
+    let name = crate::space_label(ui, &space);
     rsx! {
         section { class: "call-panel", aria_label: "Voice call",
             div { class: "call-panel-head",
@@ -341,13 +364,13 @@ fn CallPanel() -> Element {
                 div { class: "call-panel-text",
                     strong { "In a call" }
                     if here {
-                        span { "{space.0} · {people} here" }
+                        span { "{name} · {people} here" }
                     } else {
                         button {
                             class: "call-panel-open",
                             title: "Go to the call",
                             onclick: move |_| select_space(ui, open_space.clone()),
-                            "{space.0} · {people} here"
+                            "{name} · {people} here"
                         }
                     }
                 }

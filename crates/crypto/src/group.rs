@@ -19,6 +19,10 @@ use crate::signal::SignalCache;
 use crate::wire::{credential_with_key, verify_leaf_binding};
 use crate::CIPHERSUITE;
 use harmony_account::{DeviceCredential, VerifiedDevice};
+use openmls::prelude::{
+    Capabilities, Extension, ExtensionType, Extensions, GroupContext,
+    RequiredCapabilitiesExtension, UnknownExtension,
+};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Mutex;
 
@@ -147,6 +151,7 @@ impl PendingMember {
         credential: &DeviceCredential,
     ) -> Result<Vec<u8>, CryptoError> {
         let bundle = KeyPackage::builder()
+            .leaf_node_capabilities(leaf_capabilities())
             .build(
                 CIPHERSUITE,
                 &self.provider,
@@ -177,6 +182,7 @@ impl PendingMember {
             signature_key: attacker.public().as_bytes().into(),
         };
         let bundle = KeyPackage::builder()
+            .leaf_node_capabilities(leaf_capabilities())
             .build(CIPHERSUITE, &self.provider, attacker, cwk)
             .map_err(CryptoError::mls)?;
         MlsMessageOut::from(bundle.key_package().clone())
@@ -276,7 +282,17 @@ pub struct SpaceGroup {
     /// yet saved, or after [`Self::forget_persisted`]): the next save is a full
     /// write.
     pub(crate) persisted: Option<HashMap<Vec<u8>, Vec<u8>>>,
+    /// Checked before a foreign commit that changes the space context is merged
+    /// ([`Self::set_context_guard`]).
+    context_guard: Option<ContextGuard>,
 }
+
+/// The host's rule for a foreign commit that changes the space context:
+/// `(old context, new context, committer account)`, each context as its encoded
+/// bytes (`None`: none). `Err(reason)` refuses the commit, which is then never
+/// merged. Every member runs the same rule on the same agreed state, so they all
+/// accept or all refuse.
+pub type ContextGuard = fn(Option<&[u8]>, Option<&[u8]>, &IdentityId) -> Result<(), String>;
 
 /// `signature key -> credential bytes ->` the device they verified as. Nested so
 /// a lookup borrows both byte strings (no allocation on the hit path, which runs
@@ -349,17 +365,28 @@ impl SpaceGroup {
     ///
     /// The group id is derived from the [`SpaceId`] so every peer that talks
     /// about the same space agrees on the same MLS group id.
+    ///
+    /// `context` is the space context's encoded bytes, stored in the group context
+    /// ([`SPACE_CONTEXT_EXTENSION`]) from epoch 0.
     pub fn create(
         space: &SpaceId,
         signer: &DeviceSigner,
         credential: &DeviceCredential,
+        context: &[u8],
     ) -> Result<Self, CryptoError> {
         let provider = HarmonyProvider::default();
+        let config = MlsGroupCreateConfig::builder()
+            .ciphersuite(CIPHERSUITE)
+            .use_ratchet_tree_extension(true)
+            .wire_format_policy(PURE_PLAINTEXT_WIRE_FORMAT_POLICY)
+            .capabilities(leaf_capabilities())
+            .with_group_context_extensions(context_extensions(context)?)
+            .build();
         let group = MlsGroup::new_with_group_id(
             &provider,
             signer,
-            &create_config(),
-            GroupId::from_slice(space.0.as_bytes()),
+            &config,
+            GroupId::from_slice(&space.0),
             credential_with_key(signer, credential)?,
         )
         .map_err(CryptoError::mls)?;
@@ -375,6 +402,7 @@ impl SpaceGroup {
             verified: Mutex::new(VerifiedCache::default()),
             roster: Mutex::new(None),
             persisted: None,
+            context_guard: None,
         }
     }
 
@@ -703,6 +731,129 @@ impl SpaceGroup {
         Ok((commit_bytes, welcome_bytes))
     }
 
+    /// Like [`Self::add_member`], and in the SAME commit set the space context to
+    /// `context` (a GroupContextExtensions proposal beside the Add), so a change
+    /// that belongs to the admission (an invite's use counter) lands atomically
+    /// with it. `None` is exactly [`Self::add_member`].
+    pub fn add_member_with_context(
+        &mut self,
+        signer: &DeviceSigner,
+        key_package_bytes: &[u8],
+        context: Option<&[u8]>,
+    ) -> Result<(Vec<u8>, Vec<u8>), CryptoError> {
+        let Some(context) = context else {
+            return self.add_member(signer, key_package_bytes);
+        };
+        let key_package = match MlsMessageIn::tls_deserialize_exact(key_package_bytes)
+            .map_err(CryptoError::mls)?
+            .extract()
+        {
+            MlsMessageBodyIn::KeyPackage(kp) => kp
+                .validate(self.provider.crypto(), ProtocolVersion::Mls10)
+                .map_err(CryptoError::mls)?,
+            _ => return Err(CryptoError::Mls("expected a KeyPackage message".into())),
+        };
+        let joining = key_package.leaf_node();
+        verify_leaf_binding(joining.credential(), joining.signature_key().as_slice())?;
+        let extensions = self.extensions_with_context(context)?;
+        let bundle = self
+            .group
+            .commit_builder()
+            .propose_adds(Some(key_package))
+            .propose_group_context_extensions(extensions)
+            .map_err(CryptoError::mls)?
+            .load_psks(self.provider.storage())
+            .map_err(CryptoError::mls)?
+            .build(self.provider.rand(), self.provider.crypto(), signer, |_| {
+                true
+            })
+            .map_err(CryptoError::mls)?
+            .stage_commit(&self.provider)
+            .map_err(CryptoError::mls)?;
+        let (commit, welcome, _group_info) = bundle.into_contents();
+        let welcome =
+            welcome.ok_or_else(|| CryptoError::Mls("an add commit produced no Welcome".into()))?;
+        let welcome = MlsMessageOut::from_welcome(welcome, ProtocolVersion::Mls10);
+        Ok((
+            commit.tls_serialize_detached().map_err(CryptoError::mls)?,
+            welcome.tls_serialize_detached().map_err(CryptoError::mls)?,
+        ))
+    }
+
+    /// Install the rule a foreign context change must pass ([`ContextGuard`]).
+    /// Not persisted: the host sets it whenever it creates or loads a group.
+    pub fn set_context_guard(&mut self, guard: ContextGuard) {
+        self.context_guard = Some(guard);
+    }
+
+    /// The space context's encoded bytes in the CURRENT epoch's group context, or
+    /// `None` if the group carries none.
+    pub fn space_context(&self) -> Option<&[u8]> {
+        self.group
+            .extensions()
+            .unknown(SPACE_CONTEXT_EXTENSION)
+            .map(|u| u.0.as_slice())
+    }
+
+    /// The space context our own PENDING commit would install, if one is staged
+    /// and carries a context (`None` otherwise). Lets an admitter accept a joiner
+    /// whose invite is in a context change it has staged but not finalized yet.
+    pub fn pending_space_context(&self) -> Option<&[u8]> {
+        self.group
+            .pending_commit()
+            .and_then(|staged| {
+                staged
+                    .group_context()
+                    .extensions()
+                    .unknown(SPACE_CONTEXT_EXTENSION)
+            })
+            .map(|u| u.0.as_slice())
+    }
+
+    /// Stage a commit that sets the space context to `context` (a
+    /// GroupContextExtensions commit). Like every other commit it is PENDING:
+    /// apply it with [`Self::merge_pending`] once it won its epoch, or roll it back
+    /// with [`Self::discard_pending_commit`]. Returns the Commit bytes.
+    pub fn update_space_context(
+        &mut self,
+        signer: &DeviceSigner,
+        context: &[u8],
+    ) -> Result<Vec<u8>, CryptoError> {
+        let extensions = self.extensions_with_context(context)?;
+        let bundle = self
+            .group
+            .commit_builder()
+            .propose_group_context_extensions(extensions)
+            .map_err(CryptoError::mls)?
+            .load_psks(self.provider.storage())
+            .map_err(CryptoError::mls)?
+            .build(self.provider.rand(), self.provider.crypto(), signer, |_| {
+                true
+            })
+            .map_err(CryptoError::mls)?
+            .stage_commit(&self.provider)
+            .map_err(CryptoError::mls)?;
+        bundle
+            .into_commit()
+            .tls_serialize_detached()
+            .map_err(CryptoError::mls)
+    }
+
+    /// The current group-context extensions with the space context replaced by
+    /// `context` (every other extension kept).
+    fn extensions_with_context(
+        &self,
+        context: &[u8],
+    ) -> Result<Extensions<GroupContext>, CryptoError> {
+        let mut extensions = self.group.extensions().clone();
+        for extension in context_extensions(context)?.iter() {
+            extensions
+                .add_or_replace(extension.clone())
+                .map_err(CryptoError::mls)?;
+        }
+        Ok(extensions)
+    }
+
     /// Remove an ACCOUNT: every leaf of `identity` in ONE commit.
     ///
     /// Like [`Self::add_member`], this stages a *pending* Commit and does NOT merge
@@ -884,6 +1035,32 @@ impl SpaceGroup {
                 sender_device: device.device_key.clone(),
             }),
             ProcessedMessageContent::StagedCommitMessage(staged) => {
+                // SECURITY (#1): before adopting a foreign commit, enforce the
+                // leaf-identity binding on every leaf it would SEAT or ROTATE (added
+                // members, update proposals, and the committer's update-path leaf).
+                // We check BEFORE merging, so a commit that would seat an
+                // impersonating leaf is REJECTED outright and our state is never
+                // advanced onto a spoofed-identity epoch.
+                verify_staged_commit_bindings(&staged)?;
+                // A commit that changes the space context must pass the host's
+                // guard (the engine's authorization rule) BEFORE we adopt it.
+                let new_context = staged
+                    .group_context()
+                    .extensions()
+                    .unknown(SPACE_CONTEXT_EXTENSION)
+                    .map(|u| u.0.as_slice());
+                if new_context != self.space_context() {
+                    if let Some(guard) = self.context_guard {
+                        guard(self.space_context(), new_context, &originator)
+                            .map_err(CryptoError::ContextRefused)?;
+                    }
+                }
+                // Both checks run BEFORE the conflict hand-off below: a competitor
+                // that harmony would refuse must never enter the tie-break. If it
+                // did, a refused commit with the lower hash would make us discard
+                // our own valid commit and then fail to apply the "winner", leaving
+                // us a commit behind every passive peer (which skips refused
+                // candidates in `resolve_passive_settle`) with no way to recover.
                 if had_pending {
                     // Our own pending commit would be made stale by merging this
                     // one: a same-epoch concurrent collision. Don't merge; leave
@@ -895,13 +1072,6 @@ impl SpaceGroup {
                         committer: originator,
                     });
                 }
-                // SECURITY (#1): before adopting a foreign commit, enforce the
-                // leaf-identity binding on every leaf it would SEAT or ROTATE (added
-                // members, update proposals, and the committer's update-path leaf).
-                // We check BEFORE merging, so a commit that would seat an
-                // impersonating leaf is REJECTED outright and our state is never
-                // advanced onto a spoofed-identity epoch.
-                verify_staged_commit_bindings(&staged)?;
                 self.remember_signal_epoch();
                 self.group
                     .merge_staged_commit(&self.provider, *staged)
@@ -1009,20 +1179,43 @@ impl SpaceGroup {
     }
 }
 
-/// Group-creation config. Handshake messages are sent as plaintext
-/// (`PURE_PLAINTEXT`) so the ordering layer can read Commit epochs and detect
-/// concurrent commits; application messages are always encrypted regardless.
-/// `use_ratchet_tree_extension` lets joiners reconstruct the tree from the Welcome
-/// alone (no out-of-band transfer).
-///
-/// TODO(privacy): production may prefer encrypted handshakes once the ordering
-/// layer carries epoch metadata out of band.
-fn create_config() -> MlsGroupCreateConfig {
-    MlsGroupCreateConfig::builder()
-        .ciphersuite(CIPHERSUITE)
-        .use_ratchet_tree_extension(true)
-        .wire_format_policy(PURE_PLAINTEXT_WIRE_FORMAT_POLICY)
+// Group creation (`SpaceGroup::create`) sends handshakes as plaintext
+// (`PURE_PLAINTEXT`) so the ordering layer can read Commit epochs and detect
+// concurrent commits; application messages are always encrypted regardless.
+// `use_ratchet_tree_extension` lets joiners rebuild the tree from the Welcome alone.
+// TODO(privacy): production may prefer encrypted handshakes once the ordering layer
+// carries epoch metadata out of band. Note this makes the space context (above)
+// visible to every holder of the space's gossip topic key, like the roster.
+
+/// The MLS extension type that carries a space's CONTEXT in its group context: the
+/// encoded `SpaceContext` (metadata, invite keys, approvals), opaque to this crate.
+/// Every member agrees on it per epoch, it changes only by commit, and a joiner
+/// receives it inside its Welcome. An application-private value (RFC 9420 §17.3).
+pub const SPACE_CONTEXT_EXTENSION: u16 = 0xF0A1;
+
+/// The leaf capabilities every device advertises: the defaults plus
+/// [`SPACE_CONTEXT_EXTENSION`], which a group-context extension requires of
+/// every member (RFC 9420 §12.1.7).
+fn leaf_capabilities() -> Capabilities {
+    Capabilities::builder()
+        .extensions(vec![ExtensionType::Unknown(SPACE_CONTEXT_EXTENSION)])
         .build()
+}
+
+/// A group-context extension set holding `context`, plus the required-capabilities
+/// extension that names [`SPACE_CONTEXT_EXTENSION`] (OpenMLS refuses a group-context
+/// extension no required capability lists, and the requirement keeps a device
+/// that cannot carry the context out of the group).
+fn context_extensions(context: &[u8]) -> Result<Extensions<GroupContext>, CryptoError> {
+    Extensions::from_vec(vec![
+        Extension::RequiredCapabilities(RequiredCapabilitiesExtension::new(
+            &[ExtensionType::Unknown(SPACE_CONTEXT_EXTENSION)],
+            &[],
+            &[],
+        )),
+        Extension::Unknown(SPACE_CONTEXT_EXTENSION, UnknownExtension(context.to_vec())),
+    ])
+    .map_err(CryptoError::mls)
 }
 
 /// Join config, matching [`create_config`].

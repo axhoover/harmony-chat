@@ -89,6 +89,9 @@ pub enum Content {
     /// as departing so ONE designated member commits their removal, and the author's
     /// other devices leave too. Carries no body: the author is the MLS sender.
     Leave,
+    /// A request to join the space, or a member's answer to one: see
+    /// [`AdmissionOp`].
+    Admission(AdmissionOp),
     /// A placeholder for a wire content kind this build does NOT understand (or a
     /// body that does not decode canonically), produced ONLY on decode, so a future
     /// op kind renders as a visible "unsupported message" line instead of vanishing.
@@ -289,6 +292,8 @@ pub enum ContentError {
     ChannelTopic(#[from] crate::ChannelTopicError),
     #[error("the general channel cannot be renamed or deleted")]
     GeneralChannel,
+    #[error("a join request's name or note is too long or holds a control character")]
+    JoinRequestText,
     #[error("invalid poll: {0}")]
     BadPoll(&'static str),
     #[error("invalid vote: choices must be distinct option numbers in increasing order")]
@@ -408,11 +413,21 @@ impl Content {
                     Ok(())
                 }
             },
+            Content::Admission(AdmissionOp::Request { name, note, .. }) => {
+                let bad = |s: &str, max: usize| {
+                    s.chars().count() > max || s.chars().any(char::is_control)
+                };
+                if bad(name, crate::MAX_JOIN_NAME_CHARS) || bad(note, crate::MAX_JOIN_NOTE_CHARS) {
+                    return Err(ContentError::JoinRequestText);
+                }
+                Ok(())
+            }
             Content::Delete { .. }
             | Content::Call(_)
             | Content::Pin(_)
             | Content::Policy(_)
             | Content::Leave
+            | Content::Admission(AdmissionOp::Decline { .. })
             | Content::Unknown { .. } => Ok(()),
         }
     }
@@ -436,6 +451,12 @@ impl Content {
     /// sends a newcomer ALL of these, however old, beside the Welcome, plus only a
     /// window of recent conversation (`harmony-engine`'s state bundle). A new state
     /// kind MUST be added here, or newcomers will never see it.
+    ///
+    /// [`Content::Admission`] is deliberately NOT space state: invites, their uses and
+    /// approvals live in the MLS group context (agreed per epoch, and in the Welcome
+    /// itself), and a join request is a transient prompt the joiner re-logs while it
+    /// waits, so a newcomer sees open requests within the repost interval. Nothing is
+    /// ever authorized from the join-request fold.
     pub fn is_space_state(&self) -> bool {
         matches!(
             self,
@@ -937,4 +958,22 @@ mod tests {
         // at it (never above), so a valid scalar count is always within the byte cap.
         assert_eq!(STATUS_CUSTOM_MAX_BYTES, STATUS_CUSTOM_MAX_SCALARS * 4);
     }
+}
+
+/// A request to join through an invite that needs approval, and the answers to it
+/// (DEFERRED.md #117). The approval itself is a change to the space CONTEXT (an
+/// approved account is admitted on its next request); these ops only let every
+/// member SEE the pending requests and hide the declined ones.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AdmissionOp {
+    /// The member that received a request to join logs it for everyone. `name` and
+    /// `note` are what the joiner typed (unverified: the account id is the fact).
+    Request {
+        account: crate::IdentityId,
+        name: String,
+        note: String,
+        invite: crate::InviteKey,
+    },
+    /// A member declined `account`'s request; it stays hidden until a newer request.
+    Decline { account: crate::IdentityId },
 }

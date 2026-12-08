@@ -20,6 +20,7 @@
 
 mod device;
 mod error;
+pub mod invite;
 mod keys;
 mod log;
 mod record;

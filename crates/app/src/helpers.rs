@@ -96,7 +96,19 @@ pub(crate) fn post_channel(message: &Message) -> Option<ChannelId> {
 /// The `Settings.last_read` key for one channel of a space.
 pub(crate) fn read_key(space: &SpaceId, channel: &ChannelId) -> String {
     let hex: String = channel.0.iter().map(|b| format!("{b:02x}")).collect();
-    format!("{}#{hex}", space.0)
+    format!("{}#{hex}", space.to_hex())
+}
+
+/// What to call `space` in the interface: its context's name, else the name its
+/// invite suggested while we join, else a short form of its id.
+pub(crate) fn space_label(ui: Ui, space: &SpaceId) -> String {
+    if let Some(context) = ui.contexts.read().get(space) {
+        return context.meta.name.clone();
+    }
+    if let Some(name) = ui.join_names.read().get(space) {
+        return name.clone();
+    }
+    format!("space {}", space.short())
 }
 
 /// The persisted last-read watermark of `channel` in `space` (0 = nothing read).
@@ -429,10 +441,10 @@ pub(crate) fn seed_badges(ui: Ui, space: &SpaceId, counts: &[(ChannelId, (u32, u
 
 /// Forget the persisted read watermarks of every channel of `space` (we left it).
 pub(crate) fn forget_read_markers(mut ui: Ui, space: &SpaceId) {
-    let prefix = format!("{}#", space.0);
+    let prefix = format!("{}#", space.to_hex());
     let mut next = ui.settings.peek().clone();
     let before = next.last_read.len();
-    // Exactly `<space>#<64 hex>`, so a space whose name holds a `#` keeps its own.
+    // Exactly `<space hex>#<64 hex>`.
     next.last_read
         .retain(|key, _| !(key.starts_with(&prefix) && key.len() == prefix.len() + 64));
     if next.last_read.len() != before {
@@ -537,7 +549,7 @@ pub(crate) fn move_space(mut ui: Ui, src: &SpaceId, up: bool) {
         ui,
         crate::a11y::Announcement::polite(format!(
             "{} moved to position {position} of {total}",
-            src.0
+            space_label(ui, src)
         )),
     );
 }
@@ -560,10 +572,10 @@ pub(crate) fn step_space(list: &[SpaceId], src: &SpaceId, up: bool) -> Option<Ve
     Some(next)
 }
 
-/// Persist the current rail order (space names, in order) to settings.json so it
+/// Persist the current rail order (space ids as hex, in order) to settings.json so it
 /// is restored on the next launch. A no-op if the order is unchanged.
 pub(crate) fn persist_space_order(mut ui: Ui) {
-    let order: Vec<String> = ui.spaces.peek().iter().map(|c| c.0.clone()).collect();
+    let order: Vec<String> = ui.spaces.peek().iter().map(SpaceId::to_hex).collect();
     let mut next = ui.settings.peek().clone();
     if next.space_order == order {
         return;
@@ -584,7 +596,7 @@ pub(crate) fn apply_space_order(mut spaces: Vec<SpaceId>, order: &[String]) -> V
     spaces.sort_by_key(|c| {
         order
             .iter()
-            .position(|name| name == &c.0)
+            .position(|hex| hex == &c.to_hex())
             .unwrap_or(usize::MAX)
     });
     spaces
@@ -1079,7 +1091,7 @@ mod tests {
     fn message(logical: u64, id: u8, author: [u8; 32], content: Content) -> Message {
         Message {
             id: MessageId([id; 32]),
-            space: SpaceId("general".to_string()),
+            space: SpaceId::from_label("general"),
             author: IdentityId(author),
             time: SendTime {
                 logical,
@@ -1154,7 +1166,7 @@ mod tests {
         let me = IdentityId(ME);
         let mut messages: HashMap<SpaceId, Vec<Message>> = HashMap::new();
         messages.insert(
-            SpaceId("general".to_string()),
+            SpaceId::from_label("general"),
             vec![
                 mention_of(1, 1, OTHER, &[ME]), // read (marker 2)
                 mention_of(5, 2, OTHER, &[ME]), // unread (5 > 2)
@@ -1163,12 +1175,12 @@ mod tests {
             ],
         );
         messages.insert(
-            SpaceId("random".to_string()),
+            SpaceId::from_label("random"),
             vec![mention_of(9, 5, OTHER, &[ME])], // unread (no marker -> 0)
         );
         let mut last_read: BTreeMap<String, u64> = BTreeMap::new();
         last_read.insert(
-            read_key(&SpaceId("general".to_string()), &ChannelId::GENERAL),
+            read_key(&SpaceId::from_label("general"), &ChannelId::GENERAL),
             2,
         );
 
@@ -1179,7 +1191,7 @@ mod tests {
         let ids: Vec<u8> = got.iter().map(|e| e.message_id.0[0]).collect();
         assert_eq!(ids, vec![5, 2, 1]);
         // Space comes from the map key, the snippet from the closure.
-        assert_eq!(got[0].space.0, "random");
+        assert_eq!(got[0].space, SpaceId::from_label("random"));
         assert_eq!(got[0].snippet, "snip");
         // Unread flags vs each space's marker.
         assert!(got[0].unread); // random logical 9 > 0
@@ -1197,7 +1209,7 @@ mod tests {
         // No mentions of me anywhere -> empty.
         let mut others: HashMap<SpaceId, Vec<Message>> = HashMap::new();
         others.insert(
-            SpaceId("x".to_string()),
+            SpaceId::from_label("x"),
             vec![text(1, 1, OTHER), mention_of(2, 2, OTHER, &[OTHER])],
         );
         assert!(collect_mentions(&others, &last_read, &me, 50, |_| "_".to_string()).is_empty());
@@ -1206,7 +1218,7 @@ mod tests {
     #[test]
     fn mentions_in_another_channel_use_that_channels_marker() {
         let me = IdentityId(ME);
-        let space = SpaceId("s".to_string());
+        let space = SpaceId::from_label("s");
         let design = ChannelId([7; 32]);
         let mut in_design = mention_of(3, 1, OTHER, &[ME]);
         if let Content::Post(post) = &mut in_design.content {
@@ -1226,7 +1238,7 @@ mod tests {
 
     #[test]
     fn channel_in_view_falls_back_to_general_once_unlisted() {
-        let space = SpaceId("s".to_string());
+        let space = SpaceId::from_label("s");
         let gone = ChannelId([9; 32]);
         let chosen = HashMap::from([(space.clone(), gone)]);
         let models = HashMap::from([(space.clone(), harmony_model::SpaceModel::default())]);
@@ -1274,21 +1286,19 @@ mod tests {
 
     #[test]
     fn step_space_swaps_with_a_neighbour_and_stops_at_the_ends() {
-        let list: Vec<SpaceId> = ["a", "b", "c"]
-            .iter()
-            .map(|n| SpaceId(n.to_string()))
-            .collect();
-        let names = |v: Vec<SpaceId>| v.into_iter().map(|s| s.0).collect::<Vec<_>>();
-        assert_eq!(
-            names(step_space(&list, &list[1], true).unwrap()),
-            ["b", "a", "c"]
+        let (a, b, c) = (
+            SpaceId::from_label("a"),
+            SpaceId::from_label("b"),
+            SpaceId::from_label("c"),
         );
+        let list = vec![a.clone(), b.clone(), c.clone()];
         assert_eq!(
-            names(step_space(&list, &list[1], false).unwrap()),
-            ["a", "c", "b"]
+            step_space(&list, &b, true),
+            Some(vec![b.clone(), a.clone(), c.clone()])
         );
+        assert_eq!(step_space(&list, &b, false), Some(vec![a, c, b]));
         assert_eq!(step_space(&list, &list[0], true), None);
         assert_eq!(step_space(&list, &list[2], false), None);
-        assert_eq!(step_space(&list, &SpaceId("x".into()), true), None);
+        assert_eq!(step_space(&list, &SpaceId::from_label("x"), true), None);
     }
 }

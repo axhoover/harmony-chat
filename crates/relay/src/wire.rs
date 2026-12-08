@@ -197,7 +197,7 @@ mod tests {
     use super::*;
 
     fn space() -> SpaceId {
-        SpaceId("general".to_string())
+        SpaceId::from_label("general")
     }
 
     #[test]

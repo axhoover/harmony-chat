@@ -100,11 +100,14 @@ fn PendingJoins() -> Element {
             }
             ul { class: "home-joining-list",
                 for space in joining.iter() {
-                    li { key: "{space.0}", class: "home-joining-row",
-                        span { class: "home-joining-name", "{space.0}" }
+                    li { key: "{space.to_hex()}", class: "home-joining-row",
+                        span { class: "home-joining-name", "{crate::space_label(ui, space)}" }
+                        if let Some(status) = ui.join_status.read().get(space).cloned() {
+                            span { class: "home-joining-status", "{status}" }
+                        }
                         button {
                             class: "btn-ghost",
-                            aria_label: "Cancel joining {space.0}",
+                            aria_label: "Cancel joining {crate::space_label(ui, space)}",
                             onclick: {
                                 let space = space.clone();
                                 move |_| cancel_join(ui, space.clone())

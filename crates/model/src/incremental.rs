@@ -45,6 +45,8 @@ pub enum Delta {
     ChannelsChanged,
     /// A "left the space" line was added or erased (DEFERRED.md #35).
     DeparturesChanged,
+    /// The pending requests to join changed (DEFERRED.md #117).
+    JoinRequestsChanged,
     /// A space-wide policy (history sharing) changed.
     PolicyChanged,
 }
@@ -63,6 +65,7 @@ enum Slot {
     Call,
     Channel,
     Leave,
+    Admission,
     Policy,
 }
 
@@ -133,6 +136,8 @@ pub struct SpaceModel {
     pub threads: Threads,
     /// Who left the space, by their `Leave` op.
     pub departures: Departures,
+    /// Pending requests to join (DEFERRED.md #117).
+    pub join_requests: crate::JoinRequests,
     /// Space-wide policies (history sharing with new members).
     pub policy: SpacePolicy,
     index: HashMap<MessageId, (OrderKey, Slot)>,
@@ -143,6 +148,7 @@ pub struct SpaceModel {
     emoji_ops: BTreeMap<OrderKey, (EmojiChange, IdentityId)>,
     call_ops: BTreeMap<OrderKey, (MessageId, IdentityId, CallEvent)>,
     channel_ops: BTreeMap<OrderKey, (MessageId, IdentityId, ChannelChange)>,
+    admission_ops: BTreeMap<OrderKey, (MessageId, IdentityId, harmony_core_types::AdmissionOp)>,
     policy_ops: BTreeMap<OrderKey, (IdentityId, PolicyChange)>,
 }
 
@@ -158,6 +164,7 @@ impl PartialEq for SpaceModel {
             && self.polls == other.polls
             && self.threads == other.threads
             && self.departures == other.departures
+            && self.join_requests == other.join_requests
             && self.policy == other.policy
     }
 }
@@ -281,6 +288,11 @@ impl SpaceModel {
                     .insert(op.id.clone(), op.author.clone());
                 Slot::Leave
             }
+            Content::Admission(admission) => {
+                self.admission_ops
+                    .insert(key, (op.id.clone(), op.author.clone(), admission.clone()));
+                Slot::Admission
+            }
             Content::Unknown { .. } => return Vec::new(),
         };
         self.index.insert(op.id.clone(), (key, slot.clone()));
@@ -328,6 +340,9 @@ impl SpaceModel {
             }
             Slot::Leave => {
                 self.departures.lines.remove(id);
+            }
+            Slot::Admission => {
+                self.admission_ops.remove(&key);
             }
             Slot::Policy => {
                 self.policy_ops.remove(&key);
@@ -405,6 +420,19 @@ impl SpaceModel {
                 }
             }
             Slot::Leave => vec![Delta::DeparturesChanged],
+            Slot::Admission => {
+                let next = crate::joins::fold_admission_ops(
+                    self.admission_ops
+                        .iter()
+                        .map(|(order, (id, author, op))| (*order, id, author, op)),
+                );
+                if next == self.join_requests {
+                    Vec::new()
+                } else {
+                    self.join_requests = next;
+                    vec![Delta::JoinRequestsChanged]
+                }
+            }
             Slot::Policy => {
                 let next = fold_policy_changes(
                     self.policy_ops

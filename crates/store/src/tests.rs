@@ -14,7 +14,7 @@ use harmony_core_types::{
 };
 
 fn space() -> SpaceId {
-    SpaceId("general".to_string())
+    SpaceId::from_label("general")
 }
 
 /// Build a message with explicit logical timestamp and id; the id is what makes
@@ -146,8 +146,8 @@ fn equal_logical_timestamps_break_ties_by_message_id() {
 // History is scoped to one space.
 #[test]
 fn history_is_scoped_per_space() {
-    let general = SpaceId("general".to_string());
-    let random = SpaceId("random".to_string());
+    let general = SpaceId::from_label("general");
+    let random = SpaceId::from_label("random");
 
     let (_dir, mut store) = temp_store();
     store
@@ -163,7 +163,7 @@ fn history_is_scoped_per_space() {
     );
     assert_eq!(ids(&store.history(&random).expect("random")), vec![[2; 32]]);
     assert!(store
-        .history(&SpaceId("empty".to_string()))
+        .history(&SpaceId::from_label("empty"))
         .expect("empty")
         .is_empty());
 }
@@ -193,7 +193,7 @@ fn group_state_restart_roundtrip_b_still_decrypts() {
     let b_id = device(2, &b_signer);
 
     // A creates the space and adds B.
-    let mut group_a = SpaceGroup::create(&ch, &a_signer, &a_id).expect("create");
+    let mut group_a = SpaceGroup::create(&ch, &a_signer, &a_id, b"ctx").expect("create");
     let pending_b = PendingMember::new(&ch);
     let kp_b = pending_b
         .publish_key_package(&b_signer, &b_id)
@@ -357,7 +357,7 @@ fn profiles_are_lww_by_version_and_survive_reopen() {
 // 5. load_state for an unknown space -> typed NotFound, no panic.
 #[test]
 fn load_state_unknown_space_is_not_found() {
-    let unknown = SpaceId("does-not-exist".to_string());
+    let unknown = SpaceId::from_label("does-not-exist");
 
     let mem = MemoryStore::new();
     match mem.load_state(&unknown) {
@@ -377,7 +377,7 @@ fn load_state_unknown_space_is_not_found() {
 #[test]
 fn space_peers_roundtrip_overwrite_and_absent() {
     let ch = space();
-    let other = SpaceId("random".to_string());
+    let other = SpaceId::from_label("random");
 
     // In-memory backend.
     let mut mem = MemoryStore::new();
@@ -418,7 +418,7 @@ fn space_peers_roundtrip_overwrite_and_absent() {
 #[test]
 fn space_topic_key_roundtrip_overwrite_delete_and_absent() {
     let ch = space();
-    let other = SpaceId("random".to_string());
+    let other = SpaceId::from_label("random");
 
     let mut mem = MemoryStore::new();
     assert_eq!(mem.load_topic_key(&ch).expect("load absent"), None);
@@ -463,8 +463,8 @@ fn space_topic_key_roundtrip_overwrite_delete_and_absent() {
 /// overwrite, list per slot in space order without leaking across slots, delete
 /// idempotently, and survive a reopen.
 fn exercise_membership<S: MembershipStore>(store: &mut S) {
-    let a = SpaceId("alpha".to_string());
-    let b = SpaceId("beta".to_string());
+    let a = SpaceId::from_label("alpha");
+    let b = SpaceId::from_label("beta");
     assert_eq!(
         store
             .load_membership(MembershipSlot::Departures, &a)
@@ -532,7 +532,7 @@ fn membership_slots_roundtrip_list_and_delete() {
         reopened
             .list_membership(MembershipSlot::WelcomeMailbox)
             .expect("list after reopen"),
-        vec![(SpaceId("beta".to_string()), b"mail".to_vec())],
+        vec![(SpaceId::from_label("beta"), b"mail".to_vec())],
         "membership rows survive a restart"
     );
 }
@@ -545,7 +545,7 @@ fn membership_slots_roundtrip_list_and_delete() {
 #[test]
 fn media_counter_roundtrip_overwrite_and_absent() {
     let ch = space();
-    let other = SpaceId("random".to_string());
+    let other = SpaceId::from_label("random");
 
     // In-memory backend.
     let mut mem = MemoryStore::new();
@@ -618,7 +618,7 @@ fn mark(seq: u64) -> RelayMark {
 #[test]
 fn relay_cursor_sets_round_trip_in_order_and_survive_reopen() {
     let ch = space();
-    let other = SpaceId("other".to_string());
+    let other = SpaceId::from_label("other");
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("store.redb");
     let first = vec![
@@ -648,7 +648,7 @@ fn relay_cursor_sets_round_trip_in_order_and_survive_reopen() {
     store.save_marks(&ch, &[mark(5)]).expect("replace");
     assert_eq!(store.load_marks(&ch).expect("replaced"), vec![mark(5)]);
     let mut listed = store.list_marks().expect("list");
-    listed.sort_by(|a, b| a.0 .0.cmp(&b.0 .0));
+    listed.sort_by_key(|a| a.0 .0);
     assert_eq!(
         listed,
         vec![(ch.clone(), vec![mark(5)]), (other, vec![mark(7)])]
@@ -664,7 +664,7 @@ fn relay_cursor_sets_round_trip_in_order_and_survive_reopen() {
 #[test]
 fn per_space_deletes_purge_one_space_and_spare_others() {
     let ch = space();
-    let other = SpaceId("other".to_string());
+    let other = SpaceId::from_label("other");
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("store.redb");
     {
@@ -836,7 +836,7 @@ fn delete_expired_uses_index_and_keeps_it_consistent() {
 #[test]
 fn remove_and_clear_space_keep_the_expiry_index_consistent() {
     let ch = space();
-    let other = SpaceId("other".to_string());
+    let other = SpaceId::from_label("other");
     let (_dir, mut store) = temp_store();
     store
         .append(expiring(&ch, 3, 1_000, Some(2_000)))
@@ -943,7 +943,7 @@ fn unversioned_database_is_refused_only_when_it_holds_data() {
 #[test]
 fn get_finds_one_message_by_id_on_both_backends() {
     let ch = space();
-    let other = SpaceId("other".to_string());
+    let other = SpaceId::from_label("other");
     let rows = vec![
         msg(&ch, 1, 1, [1; 32]),
         msg(&ch, 2, 2, [2; 32]),
@@ -953,7 +953,7 @@ fn get_finds_one_message_by_id_on_both_backends() {
     ];
     // `Message` has no `PartialEq`; compare the identifying fields.
     let key = |m: Option<Message>| m.map(|m| (m.space.0, m.id.0, m.time.logical));
-    let want = |m: &Message| Some((m.space.0.clone(), m.id.0, m.time.logical));
+    let want = |m: &Message| Some((m.space.0, m.id.0, m.time.logical));
     let check = |store: &dyn MessageLog| {
         let get = |c: &SpaceId, id: u8| key(store.get(c, &MessageId([id; 32])).expect("get"));
         assert_eq!(get(&ch, 2), want(&rows[1]));
@@ -1011,7 +1011,7 @@ fn dependant(
 #[test]
 fn targeting_lists_dependants_and_every_removal_cleans_the_indexes() {
     let ch = space();
-    let other = SpaceId("other".to_string());
+    let other = SpaceId::from_label("other");
     let target = MessageId([1; 32]);
     let edit = |text: &str| Content::Edit {
         target: target.clone(),
@@ -1271,9 +1271,9 @@ fn account_records_overwrite_and_survive_reopen() {
 #[test]
 fn max_logical_is_the_highest_logical_time_per_space() {
     let ch = space();
-    let other = SpaceId("other".to_string());
+    let other = SpaceId::from_label("other");
     // A space name that sorts right after "general" must not leak into it.
-    let neighbour = SpaceId("generalx".to_string());
+    let neighbour = SpaceId::from_label("generalx");
     let appended = vec![
         msg(&ch, 1, 7, [7; 32]),
         msg(&ch, 1, 42, [1; 32]),
@@ -1294,7 +1294,9 @@ fn max_logical_is_the_highest_logical_time_per_space() {
         assert_eq!(store.max_logical(&other).expect("max"), Some(100));
         assert_eq!(store.max_logical(&neighbour).expect("max"), Some(500));
         assert_eq!(
-            store.max_logical(&SpaceId("empty".into())).expect("max"),
+            store
+                .max_logical(&SpaceId::from_label("empty"))
+                .expect("max"),
             None
         );
     }
@@ -1309,8 +1311,8 @@ fn max_logical_is_the_highest_logical_time_per_space() {
 fn group_state_entries_apply_per_key_on_both_stores() {
     let (_dir, mut redb) = temp_store();
     let mut mem = MemoryStore::new();
-    let ch = SpaceId("ab".to_string());
-    let short = SpaceId("a".to_string());
+    let ch = SpaceId::from_label("ab");
+    let short = SpaceId::from_label("a");
     fn e(k: &str, v: &str) -> (Vec<u8>, Vec<u8>) {
         (k.as_bytes().to_vec(), v.as_bytes().to_vec())
     }
@@ -1511,7 +1513,7 @@ fn post_with(space: &SpaceId, id: u8, files: &[u8], lifetime_ms: Option<u64>) ->
 fn blob_hashes_track_every_insert_and_removal() {
     fn exercise(store: &mut (impl MessageLog + ?Sized)) {
         let ch = space();
-        let other = SpaceId("other".to_string());
+        let other = SpaceId::from_label("other");
         // Blob 1 in two messages (twice in the first), blob 2 in an expiring one.
         store.append(post_with(&ch, 1, &[1, 1], None)).expect("a");
         store.append(post_with(&ch, 2, &[1, 3], None)).expect("b");
@@ -1610,7 +1612,7 @@ fn clocks(messages: &[Message]) -> Vec<u64> {
 #[test]
 fn windowed_reads_agree_with_the_reference_scan_and_tile_the_channel() {
     let ch = space();
-    let other_space = SpaceId("other".to_string());
+    let other_space = SpaceId([0x0e; 32]);
     let design = ChannelId::created_by(&MessageId([1; 32]));
     let rows = window_rows(&ch, &other_space, design);
     let mut mem = MemoryStore::new();
@@ -1684,7 +1686,7 @@ fn windowed_reads_agree_with_the_reference_scan_and_tile_the_channel() {
 #[test]
 fn every_removal_cleans_the_window_indexes() {
     let ch = space();
-    let other_space = SpaceId("other".to_string());
+    let other_space = SpaceId([0x0e; 32]);
     let design = ChannelId::created_by(&MessageId([1; 32]));
     let (_dir, mut store) = temp_store();
     let mut rows = window_rows(&ch, &other_space, design);

@@ -494,7 +494,7 @@ pub struct Settings {
     /// user drags a participant's slider, so per-person balance sticks per-machine across
     /// calls. Never sent on the wire. A `BTreeMap` for stable serialization.
     pub volumes: BTreeMap<String, f32>,
-    /// Per-space last-READ Lamport LOGICAL clock, keyed by space name (`SpaceId.0`).
+    /// Per-space last-READ Lamport LOGICAL clock, keyed by the space id in hex (`SpaceId::to_hex`).
     /// The durable watermark behind the rail's unread badge: a space's unread count is
     /// the chat messages (not our own) whose logical clock is ABOVE this marker. Advanced
     /// when the space is viewed — opened, or a message arrives while it is selected — so

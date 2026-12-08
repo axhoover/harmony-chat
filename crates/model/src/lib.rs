@@ -28,6 +28,7 @@ mod community;
 mod departures;
 mod emoji;
 mod incremental;
+mod joins;
 mod policy;
 mod reactions;
 mod revisions;
@@ -42,6 +43,7 @@ pub use community::{
 pub use departures::{fold_departures, Departures};
 pub use emoji::{emoji_named_in, filter_custom_emoji, fold_custom_emoji, EmojiSet, SpaceEmoji};
 pub use incremental::{Delta, SpaceModel};
+pub use joins::{fold_join_requests, JoinRequestView, JoinRequests};
 pub use policy::{fold_policy, SpacePolicy};
 pub use reactions::{fold_reactions, ReactionGroup, Reactions};
 pub use revisions::{fold_revisions, last_editable, EditView, Revisions};

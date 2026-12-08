@@ -185,7 +185,29 @@ digest of `MessageId`s it holds. Only apply a batch that answers an outstanding 
 that peer. Note that frames inside a batch are MLS-authenticated, so a forged batch cannot
 inject content; the damage is all to the cursor.
 
-### F2. Automatic admission (Medium, new as stated)
+### F2. Automatic admission (Medium, new as stated; mitigated by invites v2, DEFERRED #117)
+
+> **Status (invites v2):** an invite link now carries the seed of an invite key; a member admits
+> only a KeyPackage signed by a key the space's context lists (live, not used up), and the
+> context is agreed per epoch in the MLS group context. Invites expire (7 days by default), can
+> be limited in uses, revoked, or put in approval mode, where a member must approve each new
+> account. `SpaceId` is random, so a name alone reaches nothing. What remains: an open invite
+> still admits anyone holding the link until it expires or is revoked, and any member may
+> create, revoke or approve (roles are the next step), and a member can still add any
+> KeyPackage itself (a foreign Add is not checked against an invite). Without roles any member
+> can also reset an invite's `uses`, extend its expiry or un-revoke it.
+>
+> **Metadata:** commits are MLS public messages, so the whole space context (name,
+> description, domain, invite labels, invite key ids, approved account ids) is readable by
+> anyone holding the space's topic key, including a removed member until the key changes.
+> Invite key ids are hashes of public keys, so they do not reveal an invite's seed. Rosters
+> were already visible the same way; approved ids and labels are new.
+>
+> **Clocks:** expiry is judged by the admitting member's clock. Pruning (by the editing
+> member's clock) waits `INVITE_PRUNE_GRACE_MS` (7 days) past expiry, so a clock running
+> ahead by less than that cannot delete invites that are still valid for others. A join ends
+> only when EVERY contact in the link refused it, so one skewed or hostile contact cannot end
+> it. The text below describes the state before invites v2.
 
 `on_key_package` adds any valid KeyPackage for a channel the receiving peer is in
 (`crates/runner/src/loop_state/membership.rs`). An invite link holds only the channel name and the

@@ -884,6 +884,8 @@ mod tests {
             ("settings_ui/app.rs", include_str!("settings_ui/app.rs")),
             ("settings_ui/space.rs", include_str!("settings_ui/space.rs")),
             ("settings_ui/user.rs", include_str!("settings_ui/user.rs")),
+            ("space_admin.rs", include_str!("space_admin.rs")),
+            ("discover.rs", include_str!("discover.rs")),
         ];
         for (file, src) in sources {
             let lines: Vec<&str> = src.lines().collect();

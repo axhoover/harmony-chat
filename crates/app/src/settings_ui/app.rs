@@ -479,7 +479,7 @@ pub(crate) fn set_space_level(ui: Ui, space: &str, value: &str) {
 
 /// A per-space notify menu: "Default (…)" then each level.
 #[component]
-pub(crate) fn SpaceLevelSelect(space: String, id: String) -> Element {
+pub(crate) fn SpaceLevelSelect(space: String, name: String, id: String) -> Element {
     let ui = use_context::<Ui>();
     let s = ui.settings.read();
     let current = s.space_notify.get(&space).copied();
@@ -488,7 +488,7 @@ pub(crate) fn SpaceLevelSelect(space: String, id: String) -> Element {
     rsx! {
         select {
             id: "{id}",
-            "aria-label": "Notifications for {space}",
+            "aria-label": "Notifications for {name}",
             onchange: move |e| set_space_level(ui, &target, &e.value()),
             option {
                 value: DEFAULT_LEVEL_VALUE,
@@ -584,9 +584,13 @@ pub(crate) fn NotificationsSection() -> Element {
                     p { class: "settings-hint", "Join a space to set its notifications here." }
                 }
                 for (i , space) in spaces.iter().enumerate() {
-                    div { key: "{space.0}", class: "settings-row",
-                        label { r#for: "space-level-{i}", "{space.0}" }
-                        SpaceLevelSelect { space: space.0.clone(), id: format!("space-level-{i}") }
+                    div { key: "{space.to_hex()}", class: "settings-row",
+                        label { r#for: "space-level-{i}", "{crate::helpers::space_label(ui, space)}" }
+                        SpaceLevelSelect {
+                            space: space.to_hex(),
+                            name: crate::helpers::space_label(ui, space),
+                            id: format!("space-level-{i}"),
+                        }
                     }
                 }
             }

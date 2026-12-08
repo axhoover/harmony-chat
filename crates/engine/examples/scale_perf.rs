@@ -98,11 +98,11 @@ fn main() {
         .nth(1)
         .and_then(|s| s.parse().ok())
         .unwrap_or(512);
-    let ch = SpaceId("general".into());
+    let ch = SpaceId([7; 32]);
     let mut now = 1_000u64;
     let mut a = node("alice");
     let mut b = node("bob");
-    a.engine.create_space(&ch).unwrap();
+    a.engine.create_space(&ch, "general").unwrap();
     let pk = kp(&b.engine.publish_key_package(&ch).unwrap());
     a.engine.add_member(&ch, &pk, now).unwrap();
     now += 5_000;

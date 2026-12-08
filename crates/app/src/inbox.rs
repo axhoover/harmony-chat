@@ -213,7 +213,11 @@ pub(crate) fn Inbox() -> Element {
         // A space's notify level (Settings → Notifications) filters the Unread tab
         // the way it filters the rail: `@mentions` lists only channels that mention
         // us, a muted space is left out.
-        |space, mentions| settings.notify_level_for(&space.0).notifies(mentions > 0),
+        |space, mentions| {
+            settings
+                .notify_level_for(&space.to_hex())
+                .notifies(mentions > 0)
+        },
         |space, channel| {
             models
                 .get(space)
@@ -318,7 +322,7 @@ pub(crate) fn Inbox() -> Element {
                                 };
                                 rsx! {
                                     div {
-                                        key: "{entry.space.0}-{entry.channel.0:?}",
+                                        key: "{entry.space.to_hex()}-{entry.channel.0:?}",
                                         class: "inbox-unread",
                                         div { class: "inbox-unread-head",
                                             button {
@@ -329,7 +333,7 @@ pub(crate) fn Inbox() -> Element {
                                                     select_channel(ui, open_space.clone(), open_channel);
                                                 },
                                                 span { class: "inbox-unread-where", "# {name}" }
-                                                span { class: "inbox-unread-space", "{entry.space.0}" }
+                                                span { class: "inbox-unread-space", "{crate::space_label(ui, &entry.space)}" }
                                                 span { class: "inbox-unread-count", "{count_label}" }
                                                 if entry.mentions > 0 {
                                                     span { class: "rail-mention", "@{entry.mentions}" }
@@ -337,7 +341,7 @@ pub(crate) fn Inbox() -> Element {
                                             }
                                             button {
                                                 class: "btn-ghost inbox-unread-read",
-                                                aria_label: "Mark #{name} in {entry.space.0} read",
+                                                aria_label: "Mark #{name} in {crate::space_label(ui, &entry.space)} read",
                                                 onclick: move |_| mark_channel_read(ui, &read_space, read_channel),
                                                 "Mark read"
                                             }
@@ -382,7 +386,7 @@ pub(crate) fn Inbox() -> Element {
                                             crate::open_message(ui, jump_space.clone(), jump_channel, jump_id.clone());
                                         },
                                         div { class: "mention-row-meta",
-                                            span { class: "mention-row-channel", "{entry.space.0} · # {name}" }
+                                            span { class: "mention-row-channel", "{crate::space_label(ui, &entry.space)} · # {name}" }
                                             span { class: "mention-row-author", "{name_of(&entry.author)}" }
                                             if entry.unread {
                                                 span { class: "mention-row-dot", title: "Unread" }
@@ -422,7 +426,7 @@ mod tests {
         Message {
             id: MessageId([id; 32]),
             author: IdentityId(author),
-            space: SpaceId("s".into()),
+            space: SpaceId::from_label("s"),
             time: SendTime {
                 logical,
                 wall_clock_ms: logical * 1_000,
@@ -438,7 +442,7 @@ mod tests {
         let other = ChannelId([9; 32]);
         let mut messages = HashMap::new();
         messages.insert(
-            SpaceId("a".into()),
+            SpaceId::from_label("a"),
             vec![
                 post(1, 1, OTHER, general, false), // read
                 post(3, 2, OTHER, general, false),
@@ -448,7 +452,7 @@ mod tests {
             ],
         );
         let mut last_read = BTreeMap::new();
-        last_read.insert(read_key(&SpaceId("a".into()), &general), 1);
+        last_read.insert(read_key(&SpaceId::from_label("a"), &general), 1);
         let me = IdentityId(ME);
         let got = collect_unread(
             &messages,
@@ -475,33 +479,40 @@ mod tests {
         let gone = ChannelId([7; 32]);
         let mut messages = HashMap::new();
         messages.insert(
-            SpaceId("quiet".into()),
+            SpaceId::from_label("quiet"),
             vec![post(2, 1, OTHER, general, false)],
         );
         messages.insert(
-            SpaceId("pings".into()),
+            SpaceId::from_label("pings"),
             vec![
                 post(2, 2, OTHER, general, false),
                 post(3, 3, OTHER, ChannelId([8; 32]), true),
             ],
         );
-        messages.insert(SpaceId("all".into()), vec![post(2, 4, OTHER, gone, false)]);
+        messages.insert(
+            SpaceId::from_label("all"),
+            vec![post(2, 4, OTHER, gone, false)],
+        );
         let me = IdentityId(ME);
         let got = collect_unread(
             &messages,
             &BTreeMap::new(),
             &me,
             // As a mute / mentions-only level would decide.
-            |space, mentions| match space.0.as_str() {
-                "quiet" => false,
-                "pings" => mentions > 0,
-                _ => true,
+            |space, mentions| {
+                if *space == SpaceId::from_label("quiet") {
+                    false
+                } else if *space == SpaceId::from_label("pings") {
+                    mentions > 0
+                } else {
+                    true
+                }
             },
             |_, channel| *channel != gone,
             |_| String::new(),
         );
         assert_eq!(got.len(), 1);
-        assert_eq!(got[0].space, SpaceId("pings".into()));
+        assert_eq!(got[0].space, SpaceId::from_label("pings"));
         assert_eq!(got[0].channel, ChannelId([8; 32]));
     }
 
@@ -511,7 +522,7 @@ mod tests {
         let list = (1..=6)
             .map(|i| post(i, i as u8, OTHER, ChannelId::GENERAL, false))
             .collect();
-        messages.insert(SpaceId("a".into()), list);
+        messages.insert(SpaceId::from_label("a"), list);
         let got = collect_unread(
             &messages,
             &BTreeMap::new(),
@@ -527,7 +538,7 @@ mod tests {
 
     #[test]
     fn badge_counts_raise_loaded_counts() {
-        let space = SpaceId("a".into());
+        let space = SpaceId::from_label("a");
         let entry = UnreadEntry {
             space: space.clone(),
             channel: ChannelId::GENERAL,
