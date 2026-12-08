@@ -14,7 +14,7 @@
 #   harmony-update.json   (the update manifest the app reads)
 #   SHA256SUMS
 #
-# NO SIGNING KEY (Alex, 2026-12-08, the same way as the FreeTube fork and CCwiki's unsigned
+# NO SIGNING KEY (Alex, 2026-12-08, the same way as the FreeTube fork's unsigned
 # builds): the builds carry no paid certificate and the manifest is not signed. A person
 # approves Harmony once on first launch (macOS: right-click > Open; Windows SmartScreen:
 # More info > Run anyway); the app's own updates then install without asking. The app
