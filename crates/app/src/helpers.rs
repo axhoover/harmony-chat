@@ -500,20 +500,33 @@ pub(crate) fn drop_space_messages(mut ui: Ui, space: &SpaceId) {
 /// puts the author in the room (channel) the event names, a leave of the room they
 /// are in removes them; an empty map drops the key (no active call). This is how
 /// every peer learns who is in which call from the message rail.
-pub(crate) fn fold_call_event(mut ui: Ui, space: &SpaceId, author: &IdentityId, kind: CallEvent) {
+///
+/// Returns whether anything changed: a member already in a room says so again when
+/// a newcomer joins the space (the runner's re-announce), which is not news.
+pub(crate) fn fold_call_event(
+    mut ui: Ui,
+    space: &SpaceId,
+    author: &IdentityId,
+    kind: CallEvent,
+) -> bool {
     let mut map = ui.call_participants.write();
     let room = kind.channel();
     if kind.is_join() {
         map.entry(space.clone())
             .or_default()
-            .insert(author.clone(), room);
+            .insert(author.clone(), room)
+            != Some(room)
     } else if let Some(rooms) = map.get_mut(space) {
-        if rooms.get(author) == Some(&room) {
+        let left = rooms.get(author) == Some(&room);
+        if left {
             rooms.remove(author);
         }
         if rooms.is_empty() {
             map.remove(space);
         }
+        left
+    } else {
+        false
     }
 }
 
@@ -777,10 +790,16 @@ pub(crate) async fn start_call(mut ui: Ui, space: &SpaceId, channel: ChannelId) 
 
 /// End the voice call on `space`: tear it down in the runner and clear the local
 /// in-call + speaking + screen-share markers. Idempotent.
-pub(crate) async fn end_call(mut ui: Ui, space: &SpaceId) {
+pub(crate) async fn end_call(ui: Ui, space: &SpaceId) {
     if let Some(session) = ui.session.peek().clone() {
         let _ = session.handle.end_call(space.clone()).await;
     }
+    clear_call_ui(ui, space);
+}
+
+/// Forget this device's call on `space` in the UI (the runner has already ended it,
+/// or is told to by [`end_call`]).
+pub(crate) fn clear_call_ui(mut ui: Ui, space: &SpaceId) {
     ui.calls.write().remove(space);
     ui.call_rooms.write().remove(space);
     ui.speaking.write().remove(space);

@@ -5837,6 +5837,25 @@ kbd {
   font-style: italic;
 }
 
+.rail-private-invitation {
+  flex-wrap: wrap;
+}
+
+.rail-private-answer {
+  margin: 0 0 4px 8px;
+  padding: 2px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text);
+  font-size: 0.8571rem;
+  cursor: pointer;
+}
+
+.rail-private-answer:hover {
+  background: var(--surface);
+}
+
 .modal.private-modal {
   width: min(440px, 92vw);
   gap: 10px;

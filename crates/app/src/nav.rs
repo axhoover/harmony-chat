@@ -60,9 +60,6 @@ pub(crate) fn space_color(name: &str) -> String {
 #[component]
 pub(crate) fn SpaceRail() -> Element {
     let ui = use_context::<Ui>();
-    // Invitations to private channels are acted on from here: the rail is always
-    // mounted, and the effect re-runs when a link or a space arrives.
-    use_effect(move || crate::private_channels::join_invited(ui));
     // A private channel is listed under its parent space, not in the rail.
     let family = crate::private_channels::family_now(ui);
     let all_spaces = ui.spaces.read().clone();

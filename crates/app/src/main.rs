@@ -1015,10 +1015,10 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 // Fold a call presence signal into the per-space participant set
                 // (drives the rail's active-call indicator + count).
                 if let Some(kind) = call_kind {
-                    fold_call_event(ui, &space, &author, kind);
+                    let changed = fold_call_event(ui, &space, &author, kind);
                     // Tell a screen reader who came and went, while WE are in that call.
                     let my_room = ui.call_rooms.peek().get(&space).copied();
-                    if !is_own && !already_present && my_room == Some(kind.channel()) {
+                    if changed && !is_own && !already_present && my_room == Some(kind.channel()) {
                         let name = spoken_name(ui, &author);
                         let text = if kind.is_join() {
                             format!("{name} joined the call")
@@ -1437,6 +1437,14 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 show_notice(
                     ui,
                     "Screen share ended: the shared window was closed.".to_string(),
+                );
+            }
+            EngineEvent::CallMovedToAnotherDevice { space } => {
+                helpers::clear_call_ui(ui, &space);
+                show_notice(
+                    ui,
+                    "This call ended here: another of your devices joined a call in a different channel."
+                        .to_string(),
                 );
             }
             EngineEvent::MembershipChangeTooLarge { what, len, .. } => {

@@ -78,8 +78,9 @@ pub(crate) fn family(
 }
 
 /// [`family`] over the live state (subscribes the caller). A space we are still
-/// joining has no role table yet, so its link is taken at its word; nothing of it
-/// can be opened until we are in.
+/// joining has no role table yet, so its link is taken at its word for where the
+/// "joining…" row shows; nothing of it can be opened until we are in, and a join
+/// only ever starts from the person's own click ([`accept_invitation`]).
 pub(crate) fn family_now(ui: Ui) -> HashMap<SpaceId, SpaceId> {
     let spaces = ui.spaces.read().clone();
     let pending = ui.joining.read().clone();
@@ -97,18 +98,37 @@ pub(crate) fn family_now(ui: Ui) -> HashMap<SpaceId, SpaceId> {
     })
 }
 
-/// The private channels we were invited to and should now ask to join, as
-/// `(channel, contacts)`. PURE. Skips ones we are in, are joining, already asked
-/// for this run, or left; and ones whose link names nobody to ask.
-pub(crate) fn wanted_joins(
+/// An invitation to a private channel that the person has not answered yet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Invitation {
+    /// The space whose channel list holds the link.
+    pub(crate) parent: SpaceId,
+    /// The private channel's own space.
+    pub(crate) space: SpaceId,
+    /// Who the link says linked it (shown, never trusted: see [`invitations`]).
+    pub(crate) linked_by: Vec<IdentityId>,
+    /// Whom to ask for admission.
+    pub(crate) contacts: Vec<Vec<u8>>,
+}
+
+/// The private channels we were invited to and have not answered. PURE. Skips ones
+/// we are in, are joining, already asked for this run, or left; and ones whose
+/// link names nobody to ask.
+///
+/// An invitation is only ever OFFERED, never acted on by itself: a link is a
+/// folded op, and a newcomer's history bundle can feed that fold with links no
+/// member with Manage channels ever logged (bundle ops carry no author
+/// signature and skip the engine's permission gate). Joining dials the link's
+/// contacts and enters a space, so the person decides ([`accept_invitation`]).
+pub(crate) fn invitations(
     me: &IdentityId,
     spaces: &[SpaceId],
     pending: &[SpaceId],
     models: &HashMap<SpaceId, SpaceModel>,
     asked: &HashSet<SpaceId>,
     left: &BTreeSet<String>,
-) -> Vec<(SpaceId, Vec<Vec<u8>>)> {
-    let mut wanted: Vec<(SpaceId, Vec<Vec<u8>>)> = Vec::new();
+) -> Vec<Invitation> {
+    let mut open: Vec<Invitation> = Vec::new();
     for parent in spaces {
         let Some(model) = models.get(parent) else {
             continue;
@@ -120,13 +140,37 @@ pub(crate) fn wanted_joins(
                 || pending.contains(&link.space)
                 || asked.contains(&link.space)
                 || left.contains(&link.space.to_hex())
-                || wanted.iter().any(|(space, _)| space == &link.space);
+                || open.iter().any(|known| known.space == link.space);
             if !skip {
-                wanted.push((link.space.clone(), link.contacts.clone()));
+                open.push(Invitation {
+                    parent: parent.clone(),
+                    space: link.space.clone(),
+                    linked_by: link.linked_by.clone(),
+                    contacts: link.contacts.clone(),
+                });
             }
         }
     }
-    wanted
+    open
+}
+
+/// [`invitations`] over the live state (subscribes the caller).
+pub(crate) fn invitations_now(ui: Ui) -> Vec<Invitation> {
+    let Some(session) = ui.session.read().clone() else {
+        return Vec::new();
+    };
+    let spaces = ui.spaces.read();
+    let pending = ui.joining.read();
+    let models = ui.models.read();
+    let asked = ui.private_asked.read();
+    invitations(
+        &session.me,
+        &spaces,
+        &pending,
+        &models,
+        &asked,
+        &ui.settings.read().private_left,
+    )
 }
 
 /// Admitting contacts as the opaque bytes a link carries: at most
@@ -148,46 +192,33 @@ pub(crate) fn decode_contacts(contacts: &[Vec<u8>]) -> Vec<PeerAddr> {
         .collect()
 }
 
-/// Ask to join every private channel we were invited to and have not acted on
-/// yet. Runs as an effect (it subscribes to the spaces, the pending joins and the
-/// models), so an invitation is picked up when its link arrives and again after a
-/// restart; `Ui::private_asked` keeps it to one ask per run.
-pub(crate) fn join_invited(mut ui: Ui) {
-    let Some(session) = ui.session.read().clone() else {
+/// The person accepted `invitation`: ask its contacts to let us into the private
+/// channel. No invite is needed, the channel's own context approved our account
+/// (and if it did not, the join is simply refused). `Ui::private_asked` hides the
+/// invitation for the rest of this run.
+pub(crate) fn accept_invitation(mut ui: Ui, invitation: &Invitation) {
+    let Some(session) = ui.session.peek().clone() else {
         return;
     };
-    let wanted = {
-        let spaces = ui.spaces.read();
-        let pending = ui.joining.read();
-        let models = ui.models.read();
-        wanted_joins(
-            &session.me,
-            &spaces,
-            &pending,
-            &models,
-            &ui.private_asked.peek(),
-            &ui.settings.peek().private_left,
-        )
-    };
-    for (space, contacts) in wanted {
-        ui.private_asked.write().insert(space.clone());
-        let contacts = decode_contacts(&contacts);
-        if contacts.is_empty() {
-            continue;
-        }
-        let session = session.clone();
-        spawn(async move {
-            // No invite: the private channel's own context approved our account.
-            match session.handle.join_space(space.clone(), contacts).await {
-                Ok(()) => {
-                    if !ui.spaces.peek().contains(&space) && !ui.joining.peek().contains(&space) {
-                        ui.joining.write().push(space);
-                    }
-                }
-                Err(e) => tracing::warn!(?space, "could not join a private channel: {e}"),
-            }
-        });
+    let space = invitation.space.clone();
+    let contacts = decode_contacts(&invitation.contacts);
+    if contacts.is_empty() {
+        return;
     }
+    ui.private_asked.write().insert(space.clone());
+    dioxus::core::spawn_forever(async move {
+        match session.handle.join_space(space.clone(), contacts).await {
+            Ok(()) => {
+                if !ui.spaces.peek().contains(&space) && !ui.joining.peek().contains(&space) {
+                    ui.joining.write().push(space);
+                }
+            }
+            Err(e) => {
+                ui.private_asked.write().remove(&space);
+                tracing::warn!(?space, "could not join a private channel: {e}");
+            }
+        }
+    });
 }
 
 /// Remember that this device left (or turned down) the private channel `space`,
@@ -225,12 +256,52 @@ pub(crate) fn PrivateRows(parent: SpaceId) -> Element {
         .filter(|space| family.get(space) == Some(&parent))
         .collect();
 
-    if rows.is_empty() {
+    let invited: Vec<Invitation> = invitations_now(ui)
+        .into_iter()
+        .filter(|invitation| invitation.parent == parent)
+        .collect();
+
+    if rows.is_empty() && invited.is_empty() {
         return rsx! {};
     }
     rsx! {
         h3 { class: "rail-heading rail-private-heading", id: "rail-private-heading", "Private" }
         ul { class: "rail-channel-list", "aria-labelledby": "rail-private-heading",
+        for invitation in invited.iter() {
+            {
+                let key = invitation.space.to_hex();
+                let from = invitation
+                    .linked_by
+                    .iter()
+                    .map(|who| roles_ui::display_name(ui, who))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let (accept, decline) = (invitation.clone(), invitation.space.clone());
+                rsx! {
+                    li {
+                        key: "invitation-{key}",
+                        class: "rail-channel rail-private rail-private-invitation",
+                        title: "Joining connects you to the people this invitation names and adds the private channel to this space.",
+                        span { class: "rail-private-wait",
+                            span { class: "rail-hash", "aria-hidden": "true", "🔒" }
+                            span { class: "rail-name", "Invitation from {from}" }
+                        }
+                        button {
+                            class: "rail-private-answer",
+                            "aria-label": "Join the private channel {from} invited you to",
+                            onclick: move |_| accept_invitation(ui, &accept),
+                            "Join"
+                        }
+                        button {
+                            class: "rail-private-answer",
+                            "aria-label": "Decline the private channel invitation from {from}",
+                            onclick: move |_| remember_left(ui, &decline),
+                            "Decline"
+                        }
+                    }
+                }
+            }
+        }
         for space in rows.iter() {
             {
                 let key = space.to_hex();
@@ -671,7 +742,7 @@ mod tests {
     }
 
     #[test]
-    fn an_invitation_is_acted_on_once_and_never_after_leaving() {
+    fn an_invitation_is_offered_once_and_never_after_leaving() {
         let me = who(5);
         let spaces = [space(1)];
         let models = HashMap::from([(
@@ -680,20 +751,38 @@ mod tests {
         )]);
         let none = HashSet::new();
         let left = BTreeSet::new();
-        let wanted = wanted_joins(&me, &spaces, &[], &models, &none, &left);
+        let open = invitations(&me, &spaces, &[], &models, &none, &left);
         // Space 3 invited someone else.
         assert_eq!(
-            wanted.iter().map(|(s, _)| s.clone()).collect::<Vec<_>>(),
+            open.iter().map(|i| i.space.clone()).collect::<Vec<_>>(),
             vec![space(2), space(4)]
         );
-        // Already joining 2, already asked for 4 this run.
+        // Each names its parent and who linked it, for the person to judge.
+        assert!(open
+            .iter()
+            .all(|i| i.parent == space(1) && i.linked_by == vec![who(9)]));
+        // Already joining 2, already accepted 4 this run.
         let asked = HashSet::from([space(4)]);
-        assert!(wanted_joins(&me, &spaces, &[space(2)], &models, &asked, &left).is_empty());
-        // We left 2 earlier: its old invitation stays unanswered.
+        assert!(invitations(&me, &spaces, &[space(2)], &models, &asked, &left).is_empty());
+        // We left (or declined) 2 earlier: its old invitation is not offered again.
         let left = BTreeSet::from([space(2).to_hex()]);
-        let wanted = wanted_joins(&me, &spaces, &[], &models, &none, &left);
-        assert_eq!(wanted.len(), 1);
-        assert_eq!(wanted[0].0, space(4));
+        let open = invitations(&me, &spaces, &[], &models, &none, &left);
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].space, space(4));
+    }
+
+    /// The review's case: nothing in this module starts a join from a link by
+    /// itself. The only caller of `join_space` here is `accept_invitation`, which
+    /// runs from the Join button, so a link planted in a newcomer's history bundle
+    /// can at most show an invitation row.
+    #[test]
+    fn no_join_starts_without_the_persons_click() {
+        let source = include_str!("private_channels.rs");
+        let production = source.split("#[cfg(test)]").next().unwrap_or_default();
+        assert_eq!(production.matches(".join_space(").count(), 1);
+        assert!(!production.contains("use_effect"));
+        let nav = include_str!("nav.rs");
+        assert!(!nav.contains("accept_invitation") && !nav.contains("join_invited"));
     }
 
     #[test]

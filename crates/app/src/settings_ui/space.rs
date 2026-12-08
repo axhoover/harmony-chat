@@ -322,7 +322,8 @@ fn MembersSection(space: SpaceId) -> Element {
         .get(&space)
         .cloned()
         .unwrap_or_default();
-    // Removing someone needs Remove members and a higher rank; every member's
+    // Removing someone needs Remove members (`Permissions::KICK_MEMBERS`) and a
+    // higher rank; every member's
     // engine checks the commit, this only hides a button that would be refused.
     let table = roles_ui::role_table(ui, &space);
     let mut confirming = use_signal(|| None::<IdentityId>);
@@ -394,7 +395,7 @@ fn MembersSection(space: SpaceId) -> Element {
                                     }
                                     if removable && asking {
                                         div { class: "settings-list-actions",
-                                            span { class: "settings-hint", "They can come back with an invite." }
+                                            span { class: "settings-hint", "They can come back with an invite. They stay in any private channel they are in until removed there too." }
                                             button {
                                                 class: "btn-ghost",
                                                 onclick: move |_| confirming.set(None),

@@ -521,8 +521,10 @@ that still binds new work:
   united, newest contacts win). The pointer admits NOBODY: the private channel's own context
   must hold an approval for the account (`ContextEdit::Approve`), and the invitee joins it with
   no invite (`join_space(child, contacts)`). The app (`app/src/private_channels.rs`) approves and
-  links in one action, joins an invitation once per run (`Ui::private_asked`; never again after
-  leaving, `Settings.private_left`), and lists a linked space UNDER its parent (not in the rail)
+  links in one action, OFFERS an invitation as a Join / Decline row (`invitations`; never again
+  after leaving or declining, `Settings.private_left`) and joins only on the person's click
+  (`accept_invitation`: a link can come from a newcomer's history bundle, which skips the Manage
+  channels gate, so nothing may dial its contacts or join its space unasked), and lists a linked space UNDER its parent (not in the rail)
   only when one of the people who linked it holds Manage space in it, so nobody can tuck
   someone else's space under this one. Parent members can see that a private channel exists and
   who was invited, not its name or content. Never decide access from the link fold.
@@ -539,7 +541,14 @@ that still binds new work:
   to be in another room (`LoopState::drop_other_rooms`), before decode, mix or display. A room
   is a courtesy, NOT a confidentiality boundary: every member of the space holds the media
   keys and a member in any call still receives the frames. Use a private channel (its own
-  space, so its own call and keys) when a call must be private.
+  space, so its own call and keys) when a call must be private. CALL OPS NEVER RIDE A STATE
+  BUNDLE (`engine::bundle::travels_in_bundle`: the builder leaves them out and the receiver
+  drops them), so every call op in the store arrived under MLS from its author and a bundle
+  cannot forge "X moved to another room" to silence X; members in a call log their join again
+  when a new account joins the space (`CallFollowUps::announce`) so the newcomer still sees the
+  call. Rooms are per ACCOUNT, not per device (an op names its author's account): when another
+  device of our account joins another room, this device hangs up
+  (`EngineEvent::CallMovedToAnotherDevice`).
 - **Offline invites: several contacts, durable joins, a Welcome mailbox (#8).** An invite link is
   `Invite { version, space, secret, name, contacts }`: our address plus up to 3 recently learned members
   (`RunnerHandle::invite_contacts`, `MAX_INVITE_CONTACTS`). Any member admits a joiner on its own, so
