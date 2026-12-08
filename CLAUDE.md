@@ -623,6 +623,19 @@ that still binds new work:
   `Post`, not-own, logical > marker), and the marker is advanced FORWARD-only when a
   channel is VIEWED (opened, or a message arrives while it is selected). Live in-session increment for
   a non-selected channel is unchanged. See DEFERRED.md #74.
+- **Settings live in `crates/app/src/settings_ui/`, and every row is in the search index.**
+  Two dialogs share one `Frame` (search box + grouped nav + one scrolling pane): your settings
+  (`user.rs` Account sections, `app.rs` App sections) and a space's settings (`space.rs`, from the
+  space's right-click menu). A setting is a `Row { id: "…" }` (label beside control) or a
+  `Block { id: "…" }` (full width) whose label, hint and search keywords come from
+  `settings_ui::index::ENTRIES`, never from the rsx; `index::tests::every_row_id_in_the_sections_is_indexed`
+  fails if a rendered id is not indexed or an indexed id is not rendered. Preferences are app-only
+  (`settings.rs`, a JSON file) and change through `update_settings` (which persists). Accessibility
+  preferences reach CSS as root hooks (`Settings::root_hooks`: `data-motion`, `data-contrast`,
+  `data-underline-links`, `data-name-colors`, `--text-scale`, `--line-height`, `--letter-spacing`,
+  `--word-spacing` on `<html>`). Notifications (`notify.rs`): a pure `decide` (notify level with
+  per-space override, Do not disturb, catch-up age, focus, per-space throttle) then an OS
+  notification (`notify-rust`) and a WebAudio chime; the rail hides badges by level.
 - **The app loads a WINDOW of each channel, never a whole space (lazy history).** On start and on
   join (`helpers::load_space_window`) it reads the space-wide ops (`Engine::space_meta`: channel,
   custom-emoji and call ops, `store::is_space_meta`) and the newest `HISTORY_PAGE_LINES` feed lines

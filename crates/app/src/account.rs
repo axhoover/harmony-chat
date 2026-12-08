@@ -115,7 +115,8 @@ fn short_id(id: &harmony_core_types::DeviceId) -> String {
     id.0[..4].iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Settings → Devices: this account's devices, link a new one, revoke one.
+/// Settings → Devices & sign-in: this account's devices, link a new one, revoke one.
+/// Rendered inside the section's block (no heading of its own).
 #[component]
 pub(crate) fn DevicesSection() -> Element {
     let ui = use_context::<Ui>();
@@ -197,8 +198,7 @@ pub(crate) fn DevicesSection() -> Element {
     let list = devices.read().clone().flatten();
     let current = phase.read().clone();
     rsx! {
-        div { class: "settings-section",
-            h3 { "Devices" }
+        div { class: "devices-body",
             p { class: "settings-hint",
                 "Every device listed here signs in as you. Linking a device gives it your account, your spaces and their history."
             }

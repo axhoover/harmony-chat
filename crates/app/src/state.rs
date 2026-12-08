@@ -285,6 +285,9 @@ pub(crate) struct Ui {
     /// The version whose banner the person dismissed this session, if any.
     pub(crate) update_dismissed: Signal<Option<String>>,
     pub(crate) show_settings: Signal<bool>,
+    /// The space whose settings dialog is open, if any (the space's right-click menu
+    /// → Space settings…).
+    pub(crate) space_settings: Signal<Option<SpaceId>>,
     pub(crate) modal: Signal<Modal>,
     /// The open click-to-view peer profile card, if any.
     pub(crate) profile_card: Signal<Option<ProfileCard>>,
