@@ -1,8 +1,9 @@
 //! The inbox (redesign R9): one panel behind the top bar's `@` button with two tabs,
 //! **Unread** (every channel with something new, newest first, with a short preview
 //! and a Mark read button) and **Mentions** (the @-mentions list from #89).
-//! [`collect_unread`] takes an `include` filter so a per-space notification level
-//! (the settings redesign's `NotifyLevel`) can leave muted spaces out.
+//! [`collect_unread`] takes an `include` filter; the panel passes the space's
+//! notification level (`Settings::notify_level_for`), so a muted space is left out
+//! and an `@mentions` space lists only channels that mention us.
 //!
 //! The collection rules are pure functions over the loaded messages and the read
 //! watermarks, tested below; the component only renders them.
@@ -178,6 +179,8 @@ enum Tab {
 #[component]
 pub(crate) fn Inbox() -> Element {
     let ui = use_context::<Ui>();
+    // Focus moves in, arrows move between rows, focus returns to the bell on close.
+    crate::a11y::use_focus_scope("mention-inbox", crate::a11y::ScopeKind::Menu);
     let mut tab = use_signal(|| Tab::Unread);
     let Some(session) = ui.session.read().clone() else {
         return rsx! {};
@@ -207,7 +210,10 @@ pub(crate) fn Inbox() -> Element {
         &messages,
         &settings.last_read,
         &session.me,
-        |_, _| true,
+        // A space's notify level (Settings → Notifications) filters the Unread tab
+        // the way it filters the rail: `@mentions` lists only channels that mention
+        // us, a muted space is left out.
+        |space, mentions| settings.notify_level_for(&space.0).notifies(mentions > 0),
         |space, channel| {
             models
                 .get(space)

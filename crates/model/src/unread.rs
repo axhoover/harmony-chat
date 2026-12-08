@@ -52,8 +52,15 @@ fn in_channel(op: &Message, channel: &ChannelId) -> bool {
         .is_some_and(|post| post.channel == *channel)
 }
 
+/// Whether `op` is a reply inside a thread (it shows in its thread, not the feed).
+fn in_thread(op: &Message) -> bool {
+    op.content.post().is_some_and(|post| post.thread.is_some())
+}
+
 /// [`unread_after`] for one channel of the space: unread posts in `channel` against
-/// that channel's own watermark.
+/// that channel's own watermark. Thread replies do not count (they show in their
+/// thread, like Discord's), but a thread reply that @-mentions `me` still counts
+/// toward [`mentions_in_channel`].
 pub fn unread_in_channel(
     ops: &[Message],
     channel: &ChannelId,
@@ -62,7 +69,7 @@ pub fn unread_in_channel(
 ) -> u32 {
     let count = ops
         .iter()
-        .filter(|op| in_channel(op, channel) && unread_post(op, last_read, me))
+        .filter(|op| in_channel(op, channel) && !in_thread(op) && unread_post(op, last_read, me))
         .count();
     u32::try_from(count).unwrap_or(u32::MAX)
 }

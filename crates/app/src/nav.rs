@@ -66,7 +66,9 @@ pub(crate) fn SpaceRail() -> Element {
     let unread = ui.unread.read().clone();
     let mentions = ui.mentions.read().clone();
     let calls = ui.call_participants.read().clone();
-    let call_style = ui.settings.read().call_indicator;
+    let connections = ui.connections.read().clone();
+    let settings = ui.settings.read().clone();
+    let call_style = settings.call_indicator;
     let models = ui.models.read();
     let chosen = ui.selected_channel.read();
     let home_class = if selected.is_none() {
@@ -106,10 +108,22 @@ pub(crate) fn SpaceRail() -> Element {
                         let is_selected = selected.as_ref() == Some(space);
                         let model = models.get(space);
                         let in_view = is_selected.then(|| channel_in_view(&chosen, &models, space));
-                        let unread_count = space_badge(unread.get(space), model, in_view);
-                        let mention_count = space_badge(mentions.get(space), model, in_view);
+                        // The space's notify level hides badges (Settings → Notifications):
+                        // `@mentions` keeps only the mention badge, a muted space shows none.
+                        let (show_unread, show_mentions) =
+                            settings.notify_level_for(&space.0).badges();
+                        let unread_count = if show_unread {
+                            space_badge(unread.get(space), model, in_view)
+                        } else {
+                            0
+                        };
+                        let mention_count = if show_mentions {
+                            space_badge(mentions.get(space), model, in_view)
+                        } else {
+                            0
+                        };
+                        let muted = !show_unread && !show_mentions;
                         let call_count = calls.get(space).map_or(0, |s| s.len());
-                        let in_call = call_count > 0;
                         // The person's call-indicator preference decides whether the
                         // marker shows, and whether it carries the count.
                         let call_marker = crate::call_chip_text(call_style, call_count)
@@ -128,16 +142,25 @@ pub(crate) fn SpaceRail() -> Element {
                         if dragging {
                             class.push_str(" dragging");
                         }
-                        let mut label = space.0.clone();
-                        if mention_count > 0 {
-                            label.push_str(&format!(", {mention_count} mentions"));
-                        } else if unread_count > 0 {
-                            label.push_str(", unread messages");
+                        if muted {
+                            class.push_str(" muted");
                         }
-                        if in_call {
-                            label.push_str(", call in progress");
-                        }
+                        // The icon shows no connection dot (R1 keeps status to one chip
+                        // in the top bar), but a screen reader still hears it when the
+                        // space is not connected.
+                        let connection = match connections.get(space).copied() {
+                            Some(true) => "",
+                            other => crate::conn_indicator(other).1,
+                        };
+                        let label = crate::a11y::space_label(
+                            &space.0,
+                            connection,
+                            call_count,
+                            mention_count,
+                            unread_count,
+                        );
                         let this = space.clone();
+                        let key_space = space.clone();
                         let menu_space = space.clone();
                         let drag_src = space.clone();
                         let drop_target = space.clone();
@@ -151,8 +174,35 @@ pub(crate) fn SpaceRail() -> Element {
                                 title: "{space.0}",
                                 aria_label: "{label}",
                                 aria_current: if is_selected { "page" } else { "false" },
+                                "aria-haspopup": "menu",
+                                "aria-keyshortcuts": "Alt+ArrowUp Alt+ArrowDown",
+                                // Drag to reorder; Alt+Up / Alt+Down does the same from the
+                                // keyboard (WCAG 2.5.7: dragging has a keyboard path).
                                 draggable: true,
                                 onclick: move |_| select_space(ui, this.clone()),
+                                onkeydown: move |e| {
+                                    // Shift+F10 / the Menu key: the keyboard right-click.
+                                    if crate::a11y::is_context_menu_key(&e) {
+                                        e.prevent_default();
+                                        let space = key_space.clone();
+                                        spawn(async move {
+                                            let (x, y) = crate::focused_anchor().await;
+                                            ui.space_menu.clone().set(Some(SpaceMenu { space, x, y }));
+                                        });
+                                        return;
+                                    }
+                                    if e.modifiers().alt() {
+                                        let up = match e.key() {
+                                            Key::ArrowUp => Some(true),
+                                            Key::ArrowDown => Some(false),
+                                            _ => None,
+                                        };
+                                        if let Some(up) = up {
+                                            e.prevent_default();
+                                            move_space(ui, &key_space, up);
+                                        }
+                                    }
+                                },
                                 oncontextmenu: move |e| {
                                     e.prevent_default();
                                     let p = e.client_coordinates();

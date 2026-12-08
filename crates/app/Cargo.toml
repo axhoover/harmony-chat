@@ -75,18 +75,23 @@ open = "=5.3.5"
 # Already in the lockfile (via url/reqwest), so this direct dep adds NO new crate.
 form_urlencoded = "=1.2.3"
 
-# Best-effort GitHub "latest release" version CHECK (#94 v0). Pinned to the version iroh
+# The update check and download (#94): the signed manifest + the release asset from
+# GitHub Releases, with the "latest release" tag as the fallback. Pinned to the version iroh
 # already pulls into the lockfile transitively, so this direct dep adds NO new crate.
 # `rustls-no-provider` reuses the EXISTING ring-backed rustls + platform-verifier iroh
 # already enabled (the plain `rustls` feature would pull aws-lc-rs, a new crate); NO
-# native-tls. `json` decodes the release JSON. The fetch is a thin, infallible-from-the-
-# user's-view startup task.
+# native-tls. `json` decodes the release JSON. Every fetch is infallible from the user's
+# view; what may be installed is decided by `harmony-updater`, not by the transport.
 reqwest = { version = "=0.13.4", default-features = false, features = ["rustls-no-provider", "json"] }
 # `rustls-no-provider` (above) needs the PROCESS-default rustls crypto provider installed at
 # runtime; we install ring up front in `main` so the update check has one regardless of
 # whether iroh installs it. Pinned to the in-tree version + the ring feature already enabled,
 # so this direct dep adds NO new crate.
 rustls = { version = "=0.23.47", default-features = false, features = ["ring"] }
+
+# In-app updates (DEFERRED.md #94): the signed manifest, the verified download and the
+# per-OS install. Does no networking itself; `updates.rs` fetches with `reqwest` above.
+harmony-updater.workspace = true
 
 # Screen-share sender pipeline (milestone screen-share): the app builds a `ScreenBackend`
 # (macOS ScreenCaptureKit capture) and injects it via `spawn_with_screen`; the encode/mux
@@ -98,6 +103,10 @@ arboard = { version = "3.6.1", default-features = false }
 # Keychain, Windows Credential Manager, Linux Secret Service over pure-Rust zbus).
 keyring = "4.2.0"
 zeroize = "1.9.0"
+# OS notifications for new messages (Settings → Notifications): D-Bus over the zbus 5
+# keyring already uses on Linux/BSD, NSUserNotification on macOS, WinRT toasts on Windows.
+# 4.18.0, not 4.19: 4.19 moves to zbus 6, which would put a second zbus in the tree.
+notify-rust = { version = "=4.18.0", default-features = false, features = ["z"] }
 
 [dev-dependencies]
 tempfile = "3.27.0"
