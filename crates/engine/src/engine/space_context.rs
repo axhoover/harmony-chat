@@ -124,7 +124,10 @@ pub fn authorize_context_change(
                 let mut bumped = before.clone();
                 bumped.uses = bumped.uses.saturating_add(1);
                 used += 1;
-                if bumped != *invite || used > 1 {
+                // A use counts only on an invite that still had one left (expiry
+                // needs a clock and stays with the admitter; the count does not).
+                let had_room = before.max_uses.is_none_or(|max| before.uses < max);
+                if bumped != *invite || used > 1 || !had_room {
                     return Err(ContextRefusal::Invites);
                 }
             }
@@ -199,15 +202,20 @@ pub fn authorize_commit(
     newcomers.sort();
     newcomers.dedup();
     // At most one invite gains a use per commit (the context rule above).
-    let invite_used = new.invites.iter().any(|invite| {
-        old.invites
+    let used_invite = old.invites.iter().find(|before| {
+        new.invites
             .iter()
-            .any(|before| before.key == invite.key && before.uses != invite.uses)
+            .any(|invite| before.key == invite.key && before.uses != invite.uses)
     });
+    let invite_used = used_invite.is_some();
+    // A use of an approval-mode invite admits nobody by itself: its newcomer must
+    // also consume an approval (as the honest admitter's commit does), or a
+    // modified client could skip the approval step.
+    let covered_by_invite = used_invite.is_some_and(|invite| !invite.approval);
     let consumed =
         |account: &IdentityId| old.approved.contains(account) && !new.approved.contains(account);
     let uncovered = newcomers.iter().filter(|a| !consumed(a)).count();
-    if !admits && uncovered > usize::from(invite_used) {
+    if !admits && uncovered > usize::from(covered_by_invite) {
         return Err(ContextRefusal::Admission);
     }
     if invite_used && newcomers.is_empty() {

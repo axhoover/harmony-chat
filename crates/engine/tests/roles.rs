@@ -781,6 +781,40 @@ mod guard {
     }
 
     #[test]
+    fn a_used_up_or_approval_mode_invite_admits_nobody_by_itself() {
+        // A use past the invite's limit is refused (max_uses is 2 in `invite`).
+        let mut full = base();
+        full.invites.push(invite(9, OWNER));
+        full.invites[0].uses = 2;
+        let mut over = full.clone();
+        over.invites[0].uses = 3;
+        assert_eq!(check(&full, &over, NOBODY), Err(ContextRefusal::Invites));
+        assert_eq!(
+            commit(&full, &over, NOBODY, &[newcomer(50)], &[]),
+            Err(ContextRefusal::Invites)
+        );
+
+        // An approval-mode invite's use covers a newcomer only together with the
+        // approval the same commit consumes.
+        let mut old = base();
+        let mut gated = invite(9, OWNER);
+        gated.approval = true;
+        old.invites.push(gated);
+        let mut used = old.clone();
+        used.invites[0].uses = 1;
+        assert_eq!(
+            commit(&old, &used, NOBODY, &[newcomer(50)], &[]),
+            Err(ContextRefusal::Admission)
+        );
+        let mut approved = old.clone();
+        approved.approved.push(who(50));
+        assert_eq!(
+            commit(&approved, &used, NOBODY, &[newcomer(50)], &[]),
+            Ok(())
+        );
+    }
+
+    #[test]
     fn a_new_member_needs_an_invite_use_an_approval_or_an_admitter() {
         let mut old = base();
         old.invites.push(invite(9, OWNER));
