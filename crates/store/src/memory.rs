@@ -19,14 +19,14 @@ pub struct MemoryStore {
     /// `BTreeMap` yields the `(logical, MessageId)` total order directly.
     messages: BTreeMap<Vec<u8>, Message>,
     /// Each space's group-state entries, by OpenMLS storage key.
-    group_state: BTreeMap<String, BTreeMap<Vec<u8>, Vec<u8>>>,
-    pending_commits: BTreeMap<String, Vec<u8>>,
-    relay_marks: BTreeMap<String, Vec<RelayMark>>,
+    group_state: BTreeMap<[u8; 32], BTreeMap<Vec<u8>, Vec<u8>>>,
+    pending_commits: BTreeMap<[u8; 32], Vec<u8>>,
+    relay_marks: BTreeMap<[u8; 32], Vec<RelayMark>>,
     /// Keyed by the same composite byte key as `RedbStore` (`media_counter_key`).
     media_counters: BTreeMap<Vec<u8>, u64>,
     profiles: BTreeMap<[u8; 32], ProfileRecord>,
-    space_peers: BTreeMap<String, Vec<u8>>,
-    space_topic_keys: BTreeMap<String, [u8; 32]>,
+    space_peers: BTreeMap<[u8; 32], Vec<u8>>,
+    space_topic_keys: BTreeMap<[u8; 32], [u8; 32]>,
     accounts: BTreeMap<[u8; 32], Vec<u8>>,
     /// Keyed by the same `membership_key` as `RedbStore`.
     membership: BTreeMap<Vec<u8>, Vec<u8>>,
@@ -148,7 +148,7 @@ impl GroupStateStore for MemoryStore {
         write: GroupStateWrite<'_>,
         pending_commit: Option<&[u8]>,
     ) -> Result<(), StoreError> {
-        let entries = self.group_state.entry(space.0.clone()).or_default();
+        let entries = self.group_state.entry(space.0).or_default();
         if write.replace {
             entries.clear();
         }
@@ -160,8 +160,7 @@ impl GroupStateStore for MemoryStore {
         }
         match pending_commit {
             Some(record) => {
-                self.pending_commits
-                    .insert(space.0.clone(), record.to_vec());
+                self.pending_commits.insert(space.0, record.to_vec());
             }
             None => {
                 self.pending_commits.remove(&space.0);
@@ -187,11 +186,7 @@ impl GroupStateStore for MemoryStore {
     }
 
     fn list_spaces(&self) -> Result<Vec<SpaceId>, StoreError> {
-        Ok(self
-            .group_state
-            .keys()
-            .map(|k| SpaceId(k.clone()))
-            .collect())
+        Ok(self.group_state.keys().map(|k| SpaceId(*k)).collect())
     }
 
     fn delete_state(&mut self, space: &SpaceId) -> Result<(), StoreError> {
@@ -203,7 +198,7 @@ impl GroupStateStore for MemoryStore {
 
 impl SpacePeerStore for MemoryStore {
     fn save_peers(&mut self, space: &SpaceId, blob: &[u8]) -> Result<(), StoreError> {
-        self.space_peers.insert(space.0.clone(), blob.to_vec());
+        self.space_peers.insert(space.0, blob.to_vec());
         Ok(())
     }
 
@@ -219,7 +214,7 @@ impl SpacePeerStore for MemoryStore {
 
 impl SpaceTopicStore for MemoryStore {
     fn save_topic_key(&mut self, space: &SpaceId, key: &[u8; 32]) -> Result<(), StoreError> {
-        self.space_topic_keys.insert(space.0.clone(), *key);
+        self.space_topic_keys.insert(space.0, *key);
         Ok(())
     }
 
@@ -276,7 +271,7 @@ impl MembershipStore for MemoryStore {
 
 impl RelayMarkStore for MemoryStore {
     fn save_marks(&mut self, space: &SpaceId, marks: &[RelayMark]) -> Result<(), StoreError> {
-        self.relay_marks.insert(space.0.clone(), marks.to_vec());
+        self.relay_marks.insert(space.0, marks.to_vec());
         Ok(())
     }
 
@@ -288,7 +283,7 @@ impl RelayMarkStore for MemoryStore {
         Ok(self
             .relay_marks
             .iter()
-            .map(|(k, v)| (SpaceId(k.clone()), v.clone()))
+            .map(|(k, v)| (SpaceId(*k), v.clone()))
             .collect())
     }
 

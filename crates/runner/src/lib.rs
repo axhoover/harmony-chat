@@ -504,6 +504,9 @@ pub enum RunnerError {
     Join(String),
     #[error("cannot join channel {0:?}: no bootstrap peer to invite us")]
     NoInviter(SpaceId),
+    /// No contact of an invite answered a preview request in time.
+    #[error("no member answered for space {0:?}")]
+    NoAnswer(SpaceId),
     /// A space we are a member of has no persisted gossip topic key, so its
     /// overlay cannot be derived (DEFERRED.md #105). Never papered over with a
     /// guessable name-only topic.
@@ -689,9 +692,34 @@ pub(crate) struct KxEnvelope {
 /// chooses a reliable carrier for them.
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) enum KxArtifact {
+    /// A join request: our KeyPackage, the proof that we hold an invite (signed
+    /// over this exact KeyPackage, DEFERRED.md #117), and the name and note a
+    /// member sees if the invite needs approval.
     KeyPackage {
         space: SpaceId,
         bytes: Vec<u8>,
+        invite: Option<harmony_account::invite::InviteProof>,
+        name: String,
+        note: String,
+    },
+    /// A member refused our join request (DEFERRED.md #117).
+    JoinRefused {
+        space: SpaceId,
+        reason: harmony_core_types::InviteRefusal,
+    },
+    /// Our join request waits for a member's approval (DEFERRED.md #117).
+    JoinPending { space: SpaceId },
+    /// Ask a member for the space's preview card, proving we hold a live invite
+    /// (signed over the space and OUR endpoint id, so it cannot be replayed by
+    /// another endpoint).
+    CardRequest {
+        space: SpaceId,
+        proof: harmony_account::invite::InviteProof,
+    },
+    /// The answer to a [`Self::CardRequest`].
+    CardResponse {
+        space: SpaceId,
+        card: harmony_core_types::SpaceCard,
     },
     /// The MLS Welcome for an admitted joiner, plus the space's gossip
     /// [`TopicKey`] (DEFERRED.md #105). The key rides HERE — addressed to the one
@@ -709,16 +737,10 @@ pub(crate) enum KxArtifact {
     /// A relay-framed catch-up REQUEST, addressed to a member. The receiver feeds
     /// `frame` to the engine and sends the resulting batch back to the envelope's
     /// `from` address.
-    CatchUpRequest {
-        space: SpaceId,
-        frame: Vec<u8>,
-    },
+    CatchUpRequest { space: SpaceId, frame: Vec<u8> },
     /// A relay-framed catch-up BATCH, addressed back to the requester, replayed
     /// in order by the engine.
-    CatchUpBatch {
-        space: SpaceId,
-        frame: Vec<u8>,
-    },
+    CatchUpBatch { space: SpaceId, frame: Vec<u8> },
 }
 
 /// One queued join request awaiting its turn to be added to a space.
@@ -740,7 +762,61 @@ pub(crate) struct PendingInvite {
     /// from the endpoint a mailbox Welcome is addressed to may redirect it
     /// (DEFERRED.md #8).
     pub(crate) sender: [u8; 32],
+    /// The joiner's proof that it holds an invite (DEFERRED.md #117), re-checked
+    /// when the add is issued (the invite may have been revoked meanwhile).
+    pub(crate) proof: Option<harmony_account::invite::InviteProof>,
 }
+
+/// What a pending join presents with its KeyPackage (DEFERRED.md #117): the
+/// invite's secret seed (from the link) and the name and note a member sees when
+/// the invite needs approval. Kept durably until the join completes.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JoinTicket {
+    /// The invite's 32-byte secret seed, if the link carried one.
+    pub invite: Option<[u8; 32]>,
+    /// How we introduce ourselves to an approving member.
+    pub name: String,
+    /// A short note for an approving member ("Sam from the meetup").
+    pub note: String,
+}
+
+impl std::fmt::Debug for JoinTicket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JoinTicket")
+            .field("invite", &self.invite.map(|_| "<secret>"))
+            .field("name", &self.name)
+            .field("note", &self.note)
+            .finish()
+    }
+}
+
+/// The options of a new invite (DEFERRED.md #117).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InviteOptions {
+    /// How long the invite admits, from now. `None` = no expiry.
+    pub valid_for_ms: Option<u64>,
+    /// The most accounts it admits. `None` = no limit.
+    pub max_uses: Option<u32>,
+    /// Each account it brings in must be approved by a member.
+    pub approval: bool,
+    /// A short note for the space's members.
+    pub label: String,
+}
+
+impl Default for InviteOptions {
+    /// Seven days, no use limit, no approval (the design's default admission).
+    fn default() -> Self {
+        Self {
+            valid_for_ms: Some(DEFAULT_INVITE_VALIDITY_MS),
+            max_uses: None,
+            approval: false,
+            label: String::new(),
+        }
+    }
+}
+
+/// How long a new invite admits by default (7 days).
+pub const DEFAULT_INVITE_VALIDITY_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 
 /// How a [`Command::SetProfile`] treats the avatar — a tri-state so editing a text
 /// field never silently drops an existing picture. `Keep` re-attaches the current
@@ -757,12 +833,40 @@ pub(crate) enum AvatarChange {
 pub(crate) enum Command {
     CreateSpace {
         space: SpaceId,
+        name: String,
         reply: oneshot::Sender<Result<(), RunnerError>>,
     },
     JoinSpace {
         space: SpaceId,
         bootstrap: Vec<PeerAddr>,
+        ticket: JoinTicket,
         reply: oneshot::Sender<Result<(), RunnerError>>,
+    },
+    /// Change `space`'s context (DEFERRED.md #117): checked now, committed as
+    /// soon as no other commit of ours is in flight.
+    EditSpaceContext {
+        space: SpaceId,
+        edit: harmony_core_types::ContextEdit,
+        reply: oneshot::Sender<Result<(), RunnerError>>,
+    },
+    /// Mint a new invite for `space` and add it to the context; replies with
+    /// its secret seed (for the link).
+    CreateInvite {
+        space: SpaceId,
+        options: InviteOptions,
+        reply: oneshot::Sender<Result<[u8; 32], RunnerError>>,
+    },
+    /// Read `space`'s current context.
+    SpaceContext {
+        space: SpaceId,
+        reply: oneshot::Sender<Option<harmony_core_types::SpaceContext>>,
+    },
+    /// Ask an invite's contacts for the space's preview card.
+    FetchSpaceCard {
+        space: SpaceId,
+        invite: [u8; 32],
+        contacts: Vec<PeerAddr>,
+        reply: oneshot::Sender<Result<harmony_core_types::SpaceCard, RunnerError>>,
     },
     LeaveSpace {
         space: SpaceId,
@@ -1142,6 +1246,8 @@ pub(crate) enum Internal {
         device: SignatureKey,
         delivered: bool,
     },
+    /// A space-card request for `space` got no answer in time (DEFERRED.md #117).
+    CardTimeout(SpaceId),
 }
 
 /// A cheap, cloneable async handle to a running [`Runner`]. The GUI drives the
@@ -1187,10 +1293,20 @@ impl RunnerHandle {
             .take()
     }
 
-    /// Found a brand-new space (we are its sole member) and subscribe its
-    /// overlay so others can reach us.
-    pub async fn create_space(&self, space: SpaceId) -> Result<(), RunnerError> {
-        self.request(|reply| Command::CreateSpace { space, reply })
+    /// Found a brand-new space called `name` under a fresh random 32-byte id (we
+    /// are its sole member) and subscribe its overlay so others can reach us.
+    /// Returns the new space's id.
+    pub async fn create_space(&self, name: &str) -> Result<SpaceId, RunnerError> {
+        let space = SpaceId(crate::loop_state::membership::random_bytes()?);
+        self.create_space_as(space.clone(), name).await?;
+        Ok(space)
+    }
+
+    /// [`Self::create_space`] under a caller-chosen id (tests and fixtures; a
+    /// real space takes a random one).
+    pub async fn create_space_as(&self, space: SpaceId, name: &str) -> Result<(), RunnerError> {
+        let name = name.to_string();
+        self.request(|reply| Command::CreateSpace { space, name, reply })
             .await?
     }
 
@@ -1205,12 +1321,91 @@ impl RunnerHandle {
         space: SpaceId,
         bootstrap: Vec<PeerAddr>,
     ) -> Result<(), RunnerError> {
+        self.join_space_with(space, bootstrap, JoinTicket::default())
+            .await
+    }
+
+    /// [`Self::join_space`] presenting `ticket` (the invite secret from the link,
+    /// and the name and note an approving member sees; DEFERRED.md #117). The
+    /// ticket is kept until the join completes, also across restarts.
+    pub async fn join_space_with(
+        &self,
+        space: SpaceId,
+        bootstrap: Vec<PeerAddr>,
+        ticket: JoinTicket,
+    ) -> Result<(), RunnerError> {
         self.request(|reply| Command::JoinSpace {
             space,
             bootstrap,
+            ticket,
             reply,
         })
         .await?
+    }
+
+    /// Change `space`'s context (name, description, tags, invites, approvals;
+    /// DEFERRED.md #117). Checked at once; the commit goes out as soon as no
+    /// other commit of ours is in flight, and the change shows as
+    /// [`EngineEvent::SpaceContextChanged`] once it lands.
+    pub async fn edit_space_context(
+        &self,
+        space: SpaceId,
+        edit: harmony_core_types::ContextEdit,
+    ) -> Result<(), RunnerError> {
+        self.request(|reply| Command::EditSpaceContext { space, edit, reply })
+            .await?
+    }
+
+    /// Mint a new invite for `space` with `options` and return its secret seed,
+    /// which goes into the link. Only the seed's public key enters the space.
+    pub async fn create_invite(
+        &self,
+        space: SpaceId,
+        options: InviteOptions,
+    ) -> Result<[u8; 32], RunnerError> {
+        self.request(|reply| Command::CreateInvite {
+            space,
+            options,
+            reply,
+        })
+        .await?
+    }
+
+    /// `space`'s current context, or `None` if we are not a member.
+    pub async fn space_context(
+        &self,
+        space: SpaceId,
+    ) -> Result<Option<harmony_core_types::SpaceContext>, RunnerError> {
+        self.request(|reply| Command::SpaceContext { space, reply })
+            .await
+    }
+
+    /// Ask an invite's `contacts` for `space`'s preview card (name, description,
+    /// member count), proving we hold the invite `invite` (its secret seed).
+    /// Resolves with the first answer, or [`RunnerError::NoAnswer`].
+    pub async fn fetch_space_card(
+        &self,
+        space: SpaceId,
+        invite: [u8; 32],
+        contacts: Vec<PeerAddr>,
+    ) -> Result<harmony_core_types::SpaceCard, RunnerError> {
+        self.request(|reply| Command::FetchSpaceCard {
+            space,
+            invite,
+            contacts,
+            reply,
+        })
+        .await?
+    }
+
+    /// Look up what `domain`'s `_harmony` TXT records say: the spaces it vouches
+    /// for and the invite links it publishes (domain-verified spaces, DEFERRED.md
+    /// #117). A plain DNS query off the loop; no peer is contacted.
+    pub async fn lookup_domain(
+        &self,
+        domain: &str,
+    ) -> Result<harmony_core_types::DomainRecords, RunnerError> {
+        Ok(harmony_transport::lookup_domain(domain).await?)
     }
 
     /// Leave `space`: tell the other members (a logged `Leave`, after which one
@@ -1925,6 +2120,7 @@ impl Runner {
                 mailbox_schedule: HashMap::new(),
                 mailbox_dirty: HashSet::new(),
             },
+            admission: crate::loop_state::admission::AdmissionState::default(),
             sync: crate::loop_state::sync::SyncState {
                 catch_up_peers: HashMap::new(),
                 catch_up_asks: crate::catch_up::CatchUpAsks::default(),
@@ -2117,7 +2313,7 @@ mod tests {
     /// provider is known.
     #[test]
     fn first_learned_peer_resolves_one_or_none() {
-        let ch = |s: &str| SpaceId(s.to_string());
+        let ch = |s: &str| SpaceId::from_label(s);
         let mut peers: HashMap<SpaceId, Vec<PeerAddr>> = HashMap::new();
         peers.insert(ch("general"), vec![addr(1), addr(2)]);
         peers.insert(ch("random"), vec![addr(3)]);

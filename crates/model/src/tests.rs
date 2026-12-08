@@ -22,7 +22,7 @@ fn id(tag: u8) -> MessageId {
 fn op(tag: u8, author: u8, logical: u64, content: Content) -> Message {
     Message {
         id: id(tag),
-        space: SpaceId("c".to_string()),
+        space: SpaceId::from_label("c"),
         author: who(author),
         time: SendTime {
             logical,
@@ -794,7 +794,44 @@ fn mixed_log() -> Vec<Message> {
             11,
             Content::Policy(harmony_core_types::PolicyChange::ShareHistory(false)),
         ),
+        // Join requests: DAVE asked twice (the newer wins), EVE asked and was
+        // declined after, FRANK was declined BEFORE his newer request (shown).
+        request(70, ALICE, 2, DAVE, "dave"),
+        request(71, BOB, 5, DAVE, "dave again"),
+        request(72, ALICE, 3, EVE, "eve"),
+        decline(73, BOB, 4, EVE),
+        decline(74, CAROL, 2, FRANK),
+        request(75, ALICE, 6, FRANK, "frank"),
     ]
+}
+
+const DAVE: u8 = 0xD0;
+const EVE: u8 = 0xE0;
+const FRANK: u8 = 0xF0;
+
+fn request(tag: u8, author: u8, logical: u64, account: u8, name: &str) -> Message {
+    op(
+        tag,
+        author,
+        logical,
+        Content::Admission(harmony_core_types::AdmissionOp::Request {
+            account: who(account),
+            name: name.to_string(),
+            note: String::new(),
+            invite: harmony_core_types::InviteKey([9; 32]),
+        }),
+    )
+}
+
+fn decline(tag: u8, author: u8, logical: u64, account: u8) -> Message {
+    op(
+        tag,
+        author,
+        logical,
+        Content::Admission(harmony_core_types::AdmissionOp::Decline {
+            account: who(account),
+        }),
+    )
 }
 
 #[test]
@@ -863,6 +900,17 @@ fn every_fold_is_independent_of_arrival_order() {
     );
     assert!(!reference.threads.contains_key(&id(98)));
     assert_eq!(reference.departures.lines.len(), 2);
+    let pending: Vec<_> = reference
+        .join_requests
+        .pending
+        .iter()
+        .map(|(account, r)| (account.clone(), r.name.as_str()))
+        .collect();
+    assert_eq!(
+        pending,
+        vec![(who(DAVE), "dave again"), (who(FRANK), "frank")],
+        "newest request wins; a later decline hides one"
+    );
     assert_eq!(reference.policy.history_stopped_by, Some(who(ALICE)));
     let me = who(ALICE);
     for seed in 0..200 {
@@ -902,6 +950,7 @@ type Views = (
     Polls,
     Threads,
     Departures,
+    JoinRequests,
     SpacePolicy,
 );
 
@@ -916,6 +965,7 @@ fn batch_views(ops: &[Message]) -> Views {
         fold_polls(ops),
         fold_threads(ops),
         fold_departures(ops),
+        fold_join_requests(ops),
         fold_policy(ops),
     )
 }
@@ -931,6 +981,7 @@ fn views(model: &SpaceModel) -> Views {
         model.polls.clone(),
         model.threads.clone(),
         model.departures.clone(),
+        model.join_requests.clone(),
         model.policy.clone(),
     )
 }

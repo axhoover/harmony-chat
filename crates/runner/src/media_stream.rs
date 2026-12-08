@@ -240,7 +240,7 @@ mod tests {
     use super::*;
 
     fn ch() -> SpaceId {
-        SpaceId("c".into())
+        SpaceId::from_label("c")
     }
     fn who(n: u8) -> IdentityId {
         IdentityId([n; 32])

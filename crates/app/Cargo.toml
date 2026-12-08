@@ -101,6 +101,7 @@ arboard = { version = "3.6.1", default-features = false }
 # Keychain, Windows Credential Manager, Linux Secret Service over pure-Rust zbus).
 keyring = "4.2.0"
 zeroize = "1.9.0"
+qrcode = { version = "0.15", default-features = false }
 # OS notifications for new messages (Settings → Notifications): D-Bus over the zbus 5
 # keyring already uses on Linux/BSD, NSUserNotification on macOS, WinRT toasts on Windows.
 # 4.18.0, not 4.19: 4.19 moves to zbus 6, which would put a second zbus in the tree.

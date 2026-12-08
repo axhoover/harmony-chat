@@ -72,7 +72,7 @@ pub(crate) const INBOUND_CAPACITY: usize = 1024;
 /// ever colliding with other BLAKE3 uses in the workspace (e.g. message ids in
 /// `core-types`). `v2` = the keyed derivation (DEFERRED.md #105); the keyless
 /// `v1` name-only topic was removed outright (no backward compatibility).
-pub(crate) const TOPIC_DOMAIN: &[u8] = b"harmony-channel-topic:v2\0";
+pub(crate) const TOPIC_DOMAIN: &[u8] = b"harmony-space-topic:v3\0";
 
 /// ALPN for the **direct, addressed** point-to-point delivery space (see
 /// [`IrohTransport::send_direct`]).
@@ -182,6 +182,7 @@ pub(crate) const MEDIA_MAX_INFLIGHT_STREAMS: usize = 64;
 pub(crate) const MAX_HANDSHAKE_MSG_BYTES: usize = harmony_attestation::MAX_ARTIFACT_BYTES;
 
 mod config;
+mod dns;
 mod error;
 mod iroh;
 mod link;
@@ -189,6 +190,7 @@ mod pq_tls;
 mod protocols;
 
 pub use config::{IncomingFrame, NetMode, PeerAddr, Transport};
+pub use dns::{lookup_domain, DOMAIN_LOOKUP_TIMEOUT};
 pub use error::TransportError;
 pub use iroh::IrohTransport;
 pub use link::{
@@ -220,18 +222,15 @@ impl std::fmt::Debug for TopicKey {
 }
 
 /// Derive the gossip [`TopicId`] for a space:
-/// `TopicId = BLAKE3-keyed(key, TOPIC_DOMAIN || space_id_utf8)`.
+/// `TopicId = BLAKE3-keyed(key, TOPIC_DOMAIN || space_id)`.
 ///
-/// Only peers that hold `key` compute this topic, so two unrelated spaces that
-/// share a name never meet, and a stranger cannot reach the overlay by guessing
-/// the name (DEFERRED.md #105). The name is still mixed in, so one key reused
-/// under two space names would still yield two topics. The name is the last
-/// (and only variable-length) input, so no length prefix is needed for an
-/// unambiguous encoding.
+/// Only peers that hold `key` compute this topic, so a stranger cannot reach the
+/// overlay by knowing the space id (DEFERRED.md #105). The 32-byte id is still mixed
+/// in, so one key reused under two spaces would still yield two topics.
 pub fn space_topic(space: &SpaceId, key: &TopicKey) -> TopicId {
     let mut hasher = blake3::Hasher::new_keyed(&key.0);
     hasher.update(TOPIC_DOMAIN);
-    hasher.update(space.0.as_bytes());
+    hasher.update(&space.0);
     TopicId::from_bytes(*hasher.finalize().as_bytes())
 }
 

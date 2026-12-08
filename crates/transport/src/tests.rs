@@ -22,7 +22,7 @@ fn key(byte: u8) -> TopicKey {
 }
 
 fn space(name: &str) -> SpaceId {
-    SpaceId(name.to_string())
+    SpaceId::from_label(name)
 }
 
 // --- Attestation test fixtures (fixed-key signers; deterministic) ---
@@ -626,10 +626,11 @@ fn topic_derivation_is_deterministic_and_distinct() {
     guess.update(b"general");
     assert_ne!(a1.as_bytes(), guess.finalize().as_bytes());
 
-    // Known answer: BLAKE3-keyed([1; 32], "harmony-channel-topic:v2\0" || "general").
+    // Known answer: BLAKE3-keyed([1; 32], "harmony-space-topic:v3\0" ||
+    // SpaceId::from_label("general")), i.e. "general" zero-padded to 32 bytes.
     assert_eq!(
         hex(a1.as_bytes()),
-        "e6ab9c08a11b7414277a7db6cf0029b87b608b15b04c5213e3c2fdba3a26307b",
+        "79bafd95a729cd41a4531fd1b91976f4d2e3688282981f7d4d837fced9ebcf68",
         "the topic derivation changed: every peer must agree on it"
     );
 }

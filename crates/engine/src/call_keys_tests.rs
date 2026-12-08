@@ -48,7 +48,7 @@ fn node(name: &str) -> Node {
 }
 
 fn space() -> SpaceId {
-    SpaceId("call".to_string())
+    SpaceId::from_label("call")
 }
 
 /// Small settle window so a single `tick` past the issue time finalizes; the passive
@@ -96,7 +96,7 @@ fn deliver_all(step: &EngineStep, to: &mut Node, from: &IdentityId, now_ms: u64)
 /// A founds `ch`, B publishes a key package, A adds B and ticks to finalize, B joins
 /// from the released welcome. Leaves A and B active at epoch 1, lock-step.
 fn found_and_add(a: &mut Node, b: &mut Node, ch: &SpaceId, now: u64) {
-    a.engine.create_space(ch).expect("create");
+    a.engine.create_space(ch, "test").expect("create");
     let published = b.engine.publish_key_package(ch).expect("publish kp");
     let kp = first_key_package(&published);
     a.engine.add_member(ch, &kp, now).expect("add b");
@@ -120,7 +120,7 @@ fn advance_epoch(node: &mut Node, ch: &SpaceId, now: u64) {
 fn initial_epoch_holds_base_key_and_local_kid() {
     let ch = space();
     let mut a = node("alice");
-    a.engine.create_space(&ch).expect("create");
+    a.engine.create_space(&ch, "test").expect("create");
 
     let epoch = a.engine.epoch(&ch).expect("active");
     assert_eq!(
@@ -148,7 +148,7 @@ fn initial_epoch_holds_base_key_and_local_kid() {
 fn own_commit_advances_epoch_and_rekeys() {
     let ch = space();
     let mut a = node("alice");
-    a.engine.create_space(&ch).expect("create");
+    a.engine.create_space(&ch, "test").expect("create");
 
     let epoch0 = a.engine.epoch(&ch).unwrap();
     let local_kid_0 = a.engine.call_keys(&ch).unwrap().1;
@@ -305,7 +305,7 @@ fn window_eviction_drops_old_epoch_base_keys() {
             ..config()
         },
     );
-    a.engine.create_space(&ch).expect("create");
+    a.engine.create_space(&ch, "test").expect("create");
 
     let epoch0 = a.engine.epoch(&ch).unwrap(); // 0
                                                // Protect a frame at epoch 0 while its base_key is still cached.
@@ -343,7 +343,7 @@ fn window_eviction_drops_old_epoch_base_keys() {
 fn leaving_a_space_drops_call_keys() {
     let ch = space();
     let mut a = node("alice");
-    a.engine.create_space(&ch).expect("create");
+    a.engine.create_space(&ch, "test").expect("create");
     assert!(a.engine.call_keys(&ch).is_some());
 
     a.engine.leave_space(&ch).expect("leave");
@@ -369,7 +369,7 @@ fn export_length_matches_the_configured_suite() {
             ..config()
         },
     );
-    gcm.engine.create_space(&ch).expect("create");
+    gcm.engine.create_space(&ch, "test").expect("create");
     {
         let (prot, kid, _) = gcm.engine.call_keys(&ch).unwrap();
         let base = prot.provider().base_key(0, kid).unwrap();
@@ -377,7 +377,7 @@ fn export_length_matches_the_configured_suite() {
     }
 
     let mut gcm256 = node_with("gcm256", config());
-    gcm256.engine.create_space(&ch).expect("create");
+    gcm256.engine.create_space(&ch, "test").expect("create");
     {
         let (prot, kid, _) = gcm256.engine.call_keys(&ch).unwrap();
         let base = prot.provider().base_key(0, kid).unwrap();
@@ -395,7 +395,7 @@ fn export_length_matches_the_configured_suite() {
             ..config()
         },
     );
-    ctr.engine.create_space(&ch).expect("create");
+    ctr.engine.create_space(&ch, "test").expect("create");
     {
         let (prot, kid, _) = ctr.engine.call_keys(&ch).unwrap();
         let base = prot.provider().base_key(0, kid).unwrap();

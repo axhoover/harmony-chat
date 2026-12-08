@@ -49,7 +49,7 @@ fn op(i: u64) -> Message {
     };
     Message {
         id: id(i),
-        space: SpaceId("general".into()),
+        space: SpaceId([7; 32]),
         author: IdentityId([(i % 50) as u8; 32]),
         time: SendTime {
             logical: i + 1,

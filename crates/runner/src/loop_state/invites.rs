@@ -72,6 +72,10 @@ pub(crate) struct JoinRetry {
     pub(crate) in_flight: bool,
     /// When the next request may go out.
     pub(crate) due: Instant,
+    /// Contacts that refused our invite (expired, used up, bad proof). The join
+    /// ends only once EVERY contact has refused, so one skewed or hostile
+    /// contact cannot end it.
+    pub(crate) refused: std::collections::BTreeSet<[u8; 32]>,
 }
 
 impl JoinRetry {
@@ -85,6 +89,7 @@ impl JoinRetry {
             unreachable: 0,
             in_flight: false,
             due: now,
+            refused: std::collections::BTreeSet::new(),
         })
     }
 
@@ -125,6 +130,21 @@ impl JoinRetry {
         };
     }
 
+    /// Contact `sender` refused our invite. Returns whether every contact has
+    /// now refused (the join should end); otherwise the next contact is asked
+    /// at once.
+    pub(crate) fn on_refused(&mut self, sender: [u8; 32], now: Instant) -> bool {
+        self.refused.insert(sender);
+        let all = self
+            .contacts
+            .iter()
+            .all(|c| self.refused.contains(&c.endpoint_pubkey));
+        if !all {
+            self.due = now;
+        }
+        all
+    }
+
     /// Put `contacts` (a re-pasted invite) at the front and ask again now.
     pub(crate) fn prefer(&mut self, contacts: Vec<PeerAddr>, now: Instant) {
         let mut merged = contacts;
@@ -133,6 +153,7 @@ impl JoinRetry {
         self.next = 0;
         self.unreachable = 0;
         self.due = now;
+        self.refused.clear();
     }
 }
 
@@ -199,6 +220,7 @@ impl LoopState {
     /// space's persisted contacts) and every undelivered Welcome.
     pub(crate) fn resume_membership<S: RunnerStore>(&mut self, engine: &mut Engine<S>) {
         let now = Instant::now();
+        self.load_join_tickets(engine);
         for space in engine.joining_spaces() {
             let contacts = self.load_persisted_peers(engine, &space);
             for peer in &contacts {
@@ -596,6 +618,19 @@ mod tests {
         retry.on_sent(true, t0);
         assert_eq!(retry.take_due(t0 + JOIN_WELCOME_WAIT / 2), None);
         assert_eq!(retry.take_due(t0 + JOIN_WELCOME_WAIT), Some(peer(2, 1)));
+    }
+
+    #[test]
+    fn a_join_ends_only_when_every_contact_refused() {
+        let now = Instant::now();
+        let mut retry = JoinRetry::new(vec![peer(1, 1), peer(2, 1)], now).expect("join");
+        retry.due = now + JOIN_WELCOME_WAIT;
+        assert!(!retry.on_refused(peer(1, 1).endpoint_pubkey, now));
+        assert_eq!(retry.due, now, "the next contact is asked at once");
+        assert!(!retry.on_refused(peer(1, 1).endpoint_pubkey, now));
+        assert!(retry.on_refused(peer(2, 1).endpoint_pubkey, now));
+        retry.prefer(vec![peer(3, 1)], now);
+        assert!(retry.refused.is_empty());
     }
 
     #[test]

@@ -22,9 +22,9 @@ use harmony_media_io::{
     frames_rms, AudioSink, AudioSource, NoiseSuppression, ToneSource, VoiceProcessing,
 };
 use harmony_runner::{
-    fresh_relay_instance, CallStats, DynMediaBackend, MediaBackend, MediaEvents, MediaTrackId,
-    RawFile, RawImage, Runner, RunnerConfig, RunnerError, RunnerHandle, StateEvents,
-    CALL_SCREEN_TRACK, CALL_VOICE_TRACK,
+    fresh_relay_instance, CallStats, DynMediaBackend, InviteOptions, JoinTicket, MediaBackend,
+    MediaEvents, MediaTrackId, RawFile, RawImage, Runner, RunnerConfig, RunnerError, RunnerHandle,
+    StateEvents, CALL_SCREEN_TRACK, CALL_VOICE_TRACK,
 };
 use harmony_store::{RedbStore, SpaceTopicStore};
 use harmony_transport::{IrohTransport, NetMode};
@@ -83,7 +83,54 @@ fn engine_config_settle(settle_window_ms: u64) -> EngineConfig {
 }
 
 fn space() -> SpaceId {
-    SpaceId("general".to_string())
+    SpaceId::from_label("general")
+}
+
+/// Invite seeds minted by [`found`], by (founder endpoint, space), so [`join`]
+/// can present the founder's invite (DEFERRED.md #117).
+type MintedInvite = ([u8; 32], SpaceId, [u8; 32]);
+static INVITES: Mutex<Vec<MintedInvite>> = Mutex::new(Vec::new());
+
+/// Found `ch` on `h` and open it with an unlimited invite, as the app does.
+async fn found(h: &RunnerHandle, ch: &SpaceId) -> Result<(), RunnerError> {
+    h.create_space_as(ch.clone(), "test").await?;
+    let seed = h
+        .create_invite(
+            ch.clone(),
+            InviteOptions {
+                valid_for_ms: None,
+                ..InviteOptions::default()
+            },
+        )
+        .await?;
+    let me = h.local_peer_addr().endpoint_pubkey;
+    INVITES.lock().unwrap().push((me, ch.clone(), seed));
+    Ok(())
+}
+
+/// Join `ch` via `bootstrap`, presenting the invite of the first contact that
+/// founded it with [`found`] (none: a reconnect or a linked device).
+async fn join(
+    h: &RunnerHandle,
+    ch: &SpaceId,
+    bootstrap: Vec<harmony_transport::PeerAddr>,
+) -> Result<(), RunnerError> {
+    let invite = {
+        let invites = INVITES.lock().unwrap();
+        bootstrap.iter().find_map(|peer| {
+            invites
+                .iter()
+                .rev()
+                .find(|(ep, space, _)| ep == &peer.endpoint_pubkey && space == ch)
+                .map(|(_, _, seed)| *seed)
+        })
+    };
+    let ticket = JoinTicket {
+        invite,
+        name: "joiner".into(),
+        note: String::new(),
+    };
+    h.join_space_with(ch.clone(), bootstrap, ticket).await
 }
 
 /// A spawned peer plus the on-disk paths needed to restart it from the SAME
@@ -312,11 +359,11 @@ async fn two_peers_live_message() {
     let ch = space();
     let a_addr = a.handle.local_peer_addr();
 
-    timeout(T, a.handle.create_space(ch.clone()))
+    timeout(T, found(&a.handle, &ch))
         .await
         .expect("create timeout")
         .expect("create ok");
-    timeout(T, b.handle.join_space(ch.clone(), vec![a_addr]))
+    timeout(T, join(&b.handle, &ch, vec![a_addr]))
         .await
         .expect("join timeout")
         .expect("join ok");
@@ -355,18 +402,14 @@ async fn shutdown_is_bounded_after_a_neighbour_vanishes() {
     let mut b_events = b.handle.events().expect("b events");
     let ch = space();
 
-    timeout(T, a.handle.create_space(ch.clone()))
+    timeout(T, found(&a.handle, &ch))
         .await
         .expect("create timeout")
         .expect("create ok");
-    timeout(
-        T,
-        b.handle
-            .join_space(ch.clone(), vec![a.handle.local_peer_addr()]),
-    )
-    .await
-    .expect("join timeout")
-    .expect("join ok");
+    timeout(T, join(&b.handle, &ch, vec![a.handle.local_peer_addr()]))
+        .await
+        .expect("join timeout")
+        .expect("join ok");
     wait_for(&mut b_events, "B joined (vanish)", |e| is_joined(e, &ch)).await;
     timeout(T, b.handle.send_op(ch.clone(), post("here"), None))
         .await
@@ -413,12 +456,12 @@ async fn offline_catch_up_capstone() {
 
     // A founds; B joins (inviter = A); C joins (inviter = A, also seeds B for
     // gossip). Only A receives each KeyPackage, so only A adds — no double-add.
-    timeout(T, a.handle.create_space(ch.clone()))
+    timeout(T, found(&a.handle, &ch))
         .await
         .expect("create timeout")
         .expect("create ok");
 
-    timeout(T, b.handle.join_space(ch.clone(), vec![a_addr.clone()]))
+    timeout(T, join(&b.handle, &ch, vec![a_addr.clone()]))
         .await
         .expect("b join timeout")
         .expect("b join ok");
@@ -426,8 +469,7 @@ async fn offline_catch_up_capstone() {
 
     timeout(
         T,
-        c.handle
-            .join_space(ch.clone(), vec![a_addr.clone(), b_addr.clone()]),
+        join(&c.handle, &ch, vec![a_addr.clone(), b_addr.clone()]),
     )
     .await
     .expect("c join timeout")
@@ -515,7 +557,7 @@ async fn offline_catch_up_capstone() {
 
     timeout(
         T,
-        c_handle.join_space(ch.clone(), vec![a_addr.clone(), b_addr.clone()]),
+        join(&c_handle, &ch, vec![a_addr.clone(), b_addr.clone()]),
     )
     .await
     .expect("c rejoin timeout")
@@ -605,11 +647,11 @@ async fn restart_continuity() {
     let mut b_events = b.handle.events().expect("b events");
     let a_addr = a.handle.local_peer_addr();
 
-    timeout(T, a.handle.create_space(ch.clone()))
+    timeout(T, found(&a.handle, &ch))
         .await
         .expect("create timeout")
         .expect("create ok");
-    timeout(T, b.handle.join_space(ch.clone(), vec![a_addr.clone()]))
+    timeout(T, join(&b.handle, &ch, vec![a_addr.clone()]))
         .await
         .expect("b join timeout")
         .expect("b join ok");
@@ -648,7 +690,7 @@ async fn restart_continuity() {
 
     // Reconnect the transport (B is already a member) and receive a NEW message
     // sent after the restart.
-    timeout(T, b.handle.join_space(ch.clone(), vec![a_addr]))
+    timeout(T, join(&b.handle, &ch, vec![a_addr]))
         .await
         .expect("rejoin timeout")
         .expect("rejoin ok");
@@ -696,11 +738,11 @@ async fn reconnect_after_restart_pulls_offline_messages() {
     let mut b_events = b.handle.events().expect("b events");
     let a_addr = a.handle.local_peer_addr();
 
-    timeout(T, a.handle.create_space(ch.clone()))
+    timeout(T, found(&a.handle, &ch))
         .await
         .expect("create timeout")
         .expect("create ok");
-    timeout(T, b.handle.join_space(ch.clone(), vec![a_addr.clone()]))
+    timeout(T, join(&b.handle, &ch, vec![a_addr.clone()]))
         .await
         .expect("b join timeout")
         .expect("b join ok");
@@ -737,7 +779,7 @@ async fn reconnect_after_restart_pulls_offline_messages() {
     // B reconnects exactly as harmony-app does: `join_space` with the remembered
     // bootstrap peer. Already a member, so this re-subscribes the overlay and pulls
     // catch-up over the direct space — no key-package/welcome dance.
-    timeout(T, b.handle.join_space(ch.clone(), vec![a_addr]))
+    timeout(T, join(&b.handle, &ch, vec![a_addr]))
         .await
         .expect("rejoin timeout")
         .expect("rejoin ok");
@@ -793,11 +835,11 @@ async fn reconnected_peer_can_still_send() {
     let mut b_events = b.handle.events().expect("b events");
     let a_addr = a.handle.local_peer_addr();
 
-    timeout(T, a.handle.create_space(ch.clone()))
+    timeout(T, found(&a.handle, &ch))
         .await
         .expect("create timeout")
         .expect("create ok");
-    timeout(T, b.handle.join_space(ch.clone(), vec![a_addr.clone()]))
+    timeout(T, join(&b.handle, &ch, vec![a_addr.clone()]))
         .await
         .expect("b join timeout")
         .expect("b join ok");
@@ -817,7 +859,7 @@ async fn reconnected_peer_can_still_send() {
     // Restart B and reconnect (replays join_channel like harmony-app does).
     let b = restart_peer(b).await;
     let mut b_events = b.handle.events().expect("b2 events");
-    timeout(T, b.handle.join_space(ch.clone(), vec![a_addr]))
+    timeout(T, join(&b.handle, &ch, vec![a_addr]))
         .await
         .expect("rejoin timeout")
         .expect("rejoin ok");
@@ -864,7 +906,7 @@ async fn send_without_a_peer_is_reported_failed() {
     let a = spawn_peer("alice").await;
     let mut a_events = a.handle.events().expect("a events");
     let ch = space();
-    timeout(T, a.handle.create_space(ch.clone()))
+    timeout(T, found(&a.handle, &ch))
         .await
         .expect("create timeout")
         .expect("create ok");
@@ -906,11 +948,11 @@ async fn send_with_a_connected_peer_is_reported_sent() {
     let mut b_events = b.handle.events().expect("b events");
     let a_addr = a.handle.local_peer_addr();
 
-    timeout(T, a.handle.create_space(ch.clone()))
+    timeout(T, found(&a.handle, &ch))
         .await
         .expect("create timeout")
         .expect("create ok");
-    timeout(T, b.handle.join_space(ch.clone(), vec![a_addr]))
+    timeout(T, join(&b.handle, &ch, vec![a_addr]))
         .await
         .expect("b join timeout")
         .expect("b join ok");
@@ -941,7 +983,7 @@ async fn delete_removes_a_failed_message() {
     let a = spawn_peer("alice").await;
     let mut a_events = a.handle.events().expect("a events");
     let ch = space();
-    timeout(T, a.handle.create_space(ch.clone()))
+    timeout(T, found(&a.handle, &ch))
         .await
         .expect("create timeout")
         .expect("create ok");
@@ -990,7 +1032,7 @@ async fn resend_reattempts_a_failed_message() {
     let a = spawn_peer("alice").await;
     let mut a_events = a.handle.events().expect("a events");
     let ch = space();
-    timeout(T, a.handle.create_space(ch.clone()))
+    timeout(T, found(&a.handle, &ch))
         .await
         .expect("create timeout")
         .expect("create ok");
@@ -1040,12 +1082,12 @@ async fn founder_reconnects_without_re_passing_peers() {
     let mut b_events = b.handle.events().expect("b events");
     let a_addr = a.handle.local_peer_addr();
 
-    timeout(T, a.handle.create_space(ch.clone()))
+    timeout(T, found(&a.handle, &ch))
         .await
         .expect("create timeout")
         .expect("create ok");
     // B joins → A receives B's KeyPackage and persists B's address.
-    timeout(T, b.handle.join_space(ch.clone(), vec![a_addr]))
+    timeout(T, join(&b.handle, &ch, vec![a_addr]))
         .await
         .expect("b join timeout")
         .expect("b join ok");
@@ -1072,7 +1114,7 @@ async fn founder_reconnects_without_re_passing_peers() {
     // PERSISTED member B; pre-fix this timed out, severed.
     let a = restart_peer(a).await;
     let mut a_events = a.handle.events().expect("a2 events");
-    timeout(T, a.handle.join_space(ch.clone(), Vec::new()))
+    timeout(T, join(&a.handle, &ch, Vec::new()))
         .await
         .expect("rejoin timeout")
         .expect("rejoin ok");
@@ -1106,11 +1148,11 @@ async fn connection_changed_is_emitted_on_join() {
     let mut b_events = b.handle.events().expect("b events");
     let a_addr = a.handle.local_peer_addr();
 
-    timeout(T, a.handle.create_space(ch.clone()))
+    timeout(T, found(&a.handle, &ch))
         .await
         .expect("create timeout")
         .expect("create ok");
-    timeout(T, b.handle.join_space(ch.clone(), vec![a_addr]))
+    timeout(T, join(&b.handle, &ch, vec![a_addr]))
         .await
         .expect("b join timeout")
         .expect("b join ok");
@@ -1186,15 +1228,15 @@ async fn welcome_carries_the_founders_topic_key() {
     let mut b_events = b.handle.events().expect("b events");
     let a_addr = a.handle.local_peer_addr();
 
-    timeout(T, a.handle.create_space(ch.clone()))
+    timeout(T, found(&a.handle, &ch))
         .await
         .expect("create timeout")
         .expect("create ok");
-    timeout(T, c.handle.create_space(ch.clone()))
+    timeout(T, found(&c.handle, &ch))
         .await
         .expect("c create timeout")
         .expect("c create ok");
-    timeout(T, b.handle.join_space(ch.clone(), vec![a_addr]))
+    timeout(T, join(&b.handle, &ch, vec![a_addr]))
         .await
         .expect("b join timeout")
         .expect("b join ok");
@@ -1228,7 +1270,7 @@ async fn a_joiner_sees_history_from_before_it_joined() {
     let a = spawn_peer("alice").await;
     let b = spawn_peer("bob").await;
     let mut b_events = b.handle.events().expect("b events");
-    timeout(T, a.handle.create_space(ch.clone()))
+    timeout(T, found(&a.handle, &ch))
         .await
         .expect("create timeout")
         .expect("create ok");
@@ -1239,14 +1281,10 @@ async fn a_joiner_sees_history_from_before_it_joined() {
     .await
     .expect("send timeout")
     .expect("send ok");
-    timeout(
-        T,
-        b.handle
-            .join_space(ch.clone(), vec![a.handle.local_peer_addr()]),
-    )
-    .await
-    .expect("join timeout")
-    .expect("join ok");
+    timeout(T, join(&b.handle, &ch, vec![a.handle.local_peer_addr()]))
+        .await
+        .expect("join timeout")
+        .expect("join ok");
     wait_for(&mut b_events, "B joined", |e| is_joined(e, &ch)).await;
     let history = timeout(T, b.handle.history(ch.clone()))
         .await
@@ -1268,7 +1306,7 @@ async fn rejoin_without_a_stored_topic_key_is_refused() {
     init_tracing();
     let ch = space();
     let a = spawn_peer("alice").await;
-    timeout(T, a.handle.create_space(ch.clone()))
+    timeout(T, found(&a.handle, &ch))
         .await
         .expect("create timeout")
         .expect("create ok");
@@ -1280,7 +1318,7 @@ async fn rejoin_without_a_stored_topic_key_is_refused() {
         store.delete_topic_key(&ch).expect("tamper: delete key");
     }
     let a = restart_peer(shell).await;
-    let result = timeout(T, a.handle.join_space(ch.clone(), Vec::new()))
+    let result = timeout(T, join(&a.handle, &ch, Vec::new()))
         .await
         .expect("rejoin timeout");
     assert!(
@@ -1344,11 +1382,11 @@ async fn reconnect_member_issues_no_add() {
     let mut b_events = b.handle.events().expect("b events");
     let a_addr = a.handle.local_peer_addr();
 
-    timeout(T, a.handle.create_space(ch.clone()))
+    timeout(T, found(&a.handle, &ch))
         .await
         .expect("create timeout")
         .expect("create ok");
-    timeout(T, b.handle.join_space(ch.clone(), vec![a_addr.clone()]))
+    timeout(T, join(&b.handle, &ch, vec![a_addr.clone()]))
         .await
         .expect("b join timeout")
         .expect("b join ok");
@@ -1372,7 +1410,11 @@ async fn reconnect_member_issues_no_add() {
         .await
         .expect("a epoch timeout")
         .expect("a epoch ok");
-    assert_eq!(epoch_before, Some(1), "epoch after the single add of B");
+    assert_eq!(
+        epoch_before,
+        Some(2),
+        "epoch after the invite commit and the single add of B"
+    );
     drop(b_events);
 
     // Restart B from disk alone, then RECONNECT (B is already a member). The
@@ -1380,7 +1422,7 @@ async fn reconnect_member_issues_no_add() {
     // path: resubscribe + catch-up, with NO key package and NO add.
     let b = restart_peer(b).await;
     let mut b_events = b.handle.events().expect("b2 events");
-    timeout(T, b.handle.join_space(ch.clone(), vec![a_addr]))
+    timeout(T, join(&b.handle, &ch, vec![a_addr]))
         .await
         .expect("rejoin timeout")
         .expect("rejoin ok");
@@ -1453,7 +1495,7 @@ async fn two_concurrent_joiners_are_both_admitted() {
     let mut c_events = c.handle.events().expect("c events");
     let a_addr = a.handle.local_peer_addr();
 
-    timeout(T, a.handle.create_space(ch.clone()))
+    timeout(T, found(&a.handle, &ch))
         .await
         .expect("create timeout")
         .expect("create ok");
@@ -1461,8 +1503,8 @@ async fn two_concurrent_joiners_are_both_admitted() {
     // B and C fire their join requests CONCURRENTLY — both publish a KeyPackage to
     // A, so A sees the two adds racing for its one in-flight commit slot.
     let (rb, rc) = tokio::join!(
-        timeout(T, b.handle.join_space(ch.clone(), vec![a_addr.clone()])),
-        timeout(T, c.handle.join_space(ch.clone(), vec![a_addr.clone()])),
+        timeout(T, join(&b.handle, &ch, vec![a_addr.clone()])),
+        timeout(T, join(&c.handle, &ch, vec![a_addr.clone()])),
     );
     rb.expect("b join timeout").expect("b join ok");
     rc.expect("c join timeout").expect("c join ok");
@@ -1479,20 +1521,21 @@ async fn two_concurrent_joiners_are_both_admitted() {
     })
     .await;
 
-    // Exactly two adds happened, in sequence: create(0) -> +first -> +second == 2.
-    // (Without serialization the second add is rejected; A would be at epoch 1.)
+    // Exactly two adds happened, in sequence: create(0) -> invite(1) -> +first ->
+    // +second == 3. (Without serialization the second add is rejected; A would be
+    // at epoch 2.)
     let a_epoch = timeout(T, a.handle.epoch(ch.clone()))
         .await
         .expect("a epoch timeout")
         .expect("a epoch ok");
     assert_eq!(
         a_epoch,
-        Some(2),
-        "two serialized adds advanced A to epoch 2"
+        Some(3),
+        "the invite commit and two serialized adds advanced A to epoch 3"
     );
 
     // The two adds are ordered, so one joiner was added SECOND (joining directly at
-    // epoch 2, in lock-step with A) and the other FIRST (joining at epoch 1). Which
+    // epoch 3, in lock-step with A) and the other FIRST (joining at epoch 2). Which
     // is which is nondeterministic, so discover it: the one already at A's epoch is
     // a fresh full-member that can talk to A live (like the capstone's C).
     let b_epoch = timeout(T, b.handle.epoch(ch.clone()))
@@ -1503,7 +1546,7 @@ async fn two_concurrent_joiners_are_both_admitted() {
         .await
         .expect("c epoch timeout")
         .expect("c epoch ok");
-    let (live_h, live_ev, lagging_h) = if b_epoch == Some(2) {
+    let (live_h, live_ev, lagging_h) = if b_epoch == Some(3) {
         (&b.handle, &mut b_events, &c.handle)
     } else {
         (&c.handle, &mut c_events, &b.handle)
@@ -1574,11 +1617,11 @@ async fn received_file_streams_into_the_store_with_progress() {
     let mut b_events = b.handle.events().expect("b events");
     let ch = space();
     let a_addr = a.handle.local_peer_addr();
-    timeout(T, a.handle.create_space(ch.clone()))
+    timeout(T, found(&a.handle, &ch))
         .await
         .expect("create timeout")
         .expect("create ok");
-    timeout(T, b.handle.join_space(ch.clone(), vec![a_addr]))
+    timeout(T, join(&b.handle, &ch, vec![a_addr]))
         .await
         .expect("join timeout")
         .expect("join ok");
@@ -1668,11 +1711,11 @@ async fn profile_propagates_over_the_wire() {
     let ch = space();
     let a_addr = a.handle.local_peer_addr();
 
-    timeout(T, a.handle.create_space(ch.clone()))
+    timeout(T, found(&a.handle, &ch))
         .await
         .expect("create timeout")
         .expect("create ok");
-    timeout(T, b.handle.join_space(ch.clone(), vec![a_addr]))
+    timeout(T, join(&b.handle, &ch, vec![a_addr]))
         .await
         .expect("join timeout")
         .expect("join ok");
@@ -1769,7 +1812,7 @@ async fn spaces_and_set_ttl() {
     );
 
     let ch = space();
-    timeout(T, a.handle.create_space(ch.clone()))
+    timeout(T, found(&a.handle, &ch))
         .await
         .expect("create timeout")
         .expect("create ok");
@@ -2065,11 +2108,11 @@ async fn open_peer_profile_refreshes_only_when_resolvable() {
     let ch = space();
     let a_addr = a.handle.local_peer_addr();
 
-    timeout(T, a.handle.create_space(ch.clone()))
+    timeout(T, found(&a.handle, &ch))
         .await
         .expect("create timeout")
         .expect("create ok");
-    timeout(T, b.handle.join_space(ch.clone(), vec![a_addr]))
+    timeout(T, join(&b.handle, &ch, vec![a_addr]))
         .await
         .expect("join timeout")
         .expect("join ok");
@@ -2258,11 +2301,11 @@ async fn avatar_auto_fetches_from_a_space_announce() {
     let ch = space();
     let a_addr = a.handle.local_peer_addr();
 
-    timeout(T, a.handle.create_space(ch.clone()))
+    timeout(T, found(&a.handle, &ch))
         .await
         .expect("create timeout")
         .expect("create ok");
-    timeout(T, b.handle.join_space(ch.clone(), vec![a_addr]))
+    timeout(T, join(&b.handle, &ch, vec![a_addr]))
         .await
         .expect("join timeout")
         .expect("join ok");
@@ -2342,11 +2385,11 @@ async fn avatar_auto_fetches_from_a_space_announce() {
 /// `SpaceJoined`.
 async fn found_and_join(a: &Peer, b: &Peer, b_events: &mut StateEvents, ch: &SpaceId) {
     let a_addr = a.handle.local_peer_addr();
-    timeout(T, a.handle.create_space(ch.clone()))
+    timeout(T, found(&a.handle, ch))
         .await
         .expect("create timeout")
         .expect("create ok");
-    timeout(T, b.handle.join_space(ch.clone(), vec![a_addr]))
+    timeout(T, join(&b.handle, ch, vec![a_addr]))
         .await
         .expect("join timeout")
         .expect("join ok");
@@ -2602,7 +2645,7 @@ async fn media_reaches_a_member_added_mid_call() {
         .expect("b start ok");
 
     // C joins (inviter = A) DURING the call, then starts its call.
-    timeout(T, c.handle.join_space(ch.clone(), vec![a_addr]))
+    timeout(T, join(&c.handle, &ch, vec![a_addr]))
         .await
         .expect("c join timeout")
         .expect("c join ok");
@@ -2662,7 +2705,7 @@ async fn media_send_forces_epoch_advance_after_restart() {
 
     // Restart B from the SAME store + keystore: it resumes `ch` at `epoch_before`.
     let b = restart_peer_cfg(b, cfg).await;
-    timeout(T, b.handle.join_space(ch.clone(), vec![a_addr]))
+    timeout(T, join(&b.handle, &ch, vec![a_addr]))
         .await
         .expect("b rejoin timeout")
         .expect("b rejoin ok");
@@ -2749,7 +2792,7 @@ async fn clean_restart_resumes_media_without_epoch_advance() {
 
     // Clean restart: the reservation is persisted, so B RESUMES its counter on revival.
     let b = restart_peer_cfg(b, cfg).await;
-    timeout(T, b.handle.join_space(ch.clone(), vec![a_addr]))
+    timeout(T, join(&b.handle, &ch, vec![a_addr]))
         .await
         .expect("b rejoin timeout")
         .expect("b rejoin ok");
@@ -3398,16 +3441,16 @@ async fn three_party_voice_mixes_both_speakers() {
     // so B learns C's address from C's catch-up request and can dial it for media).
     let a_addr = a.handle.local_peer_addr();
     let b_addr = b.handle.local_peer_addr();
-    timeout(T, a.handle.create_space(ch.clone()))
+    timeout(T, found(&a.handle, &ch))
         .await
         .expect("create timeout")
         .expect("create ok");
-    timeout(T, b.handle.join_space(ch.clone(), vec![a_addr.clone()]))
+    timeout(T, join(&b.handle, &ch, vec![a_addr.clone()]))
         .await
         .expect("b join timeout")
         .expect("b join ok");
     wait_for(&mut b_events, "B joined (mixer)", |e| is_joined(e, &ch)).await;
-    timeout(T, c.handle.join_space(ch.clone(), vec![a_addr, b_addr]))
+    timeout(T, join(&c.handle, &ch, vec![a_addr, b_addr]))
         .await
         .expect("c join timeout")
         .expect("c join ok");
@@ -3484,16 +3527,16 @@ async fn three_party_call_ui_speaking_and_local_volume() {
     // address for media) — identical bring-up to the mixer test.
     let a_addr = a.handle.local_peer_addr();
     let b_addr = b.handle.local_peer_addr();
-    timeout(T, a.handle.create_space(ch.clone()))
+    timeout(T, found(&a.handle, &ch))
         .await
         .expect("create timeout")
         .expect("create ok");
-    timeout(T, b.handle.join_space(ch.clone(), vec![a_addr.clone()]))
+    timeout(T, join(&b.handle, &ch, vec![a_addr.clone()]))
         .await
         .expect("b join timeout")
         .expect("b join ok");
     wait_for(&mut b_events, "B joined (call-ui)", |e| is_joined(e, &ch)).await;
-    timeout(T, c.handle.join_space(ch.clone(), vec![a_addr, b_addr]))
+    timeout(T, join(&c.handle, &ch, vec![a_addr, b_addr]))
         .await
         .expect("c join timeout")
         .expect("c join ok");
@@ -3561,7 +3604,7 @@ async fn a_linked_device_gets_history_joins_and_speaks_as_the_account() {
     let laptop = spawn_peer("alice").await;
     let ch = space();
     let mut laptop_events = laptop.handle.events().expect("laptop events");
-    timeout(T, laptop.handle.create_space(ch.clone()))
+    timeout(T, found(&laptop.handle, &ch))
         .await
         .expect("create timeout")
         .expect("create ok");
@@ -3636,13 +3679,10 @@ async fn a_linked_device_gets_history_joins_and_speaks_as_the_account() {
     .expect("transport");
     let (phone, _phone_join) = Runner::spawn(engine, transport, runner_config());
     let mut phone_events = phone.events().expect("phone events");
-    timeout(
-        T,
-        phone.join_space(ch.clone(), vec![state.bootstrap.clone()]),
-    )
-    .await
-    .expect("join timeout")
-    .expect("join ok");
+    timeout(T, join(&phone, &ch, vec![state.bootstrap.clone()]))
+        .await
+        .expect("join timeout")
+        .expect("join ok");
     wait_for(&mut phone_events, "phone joined", |e| is_joined(e, &ch)).await;
 
     timeout(T, phone.send_op(ch.clone(), post("hi from my phone"), None))
@@ -3938,7 +3978,7 @@ async fn leaving_notifies_the_others_and_removes_the_leaf() {
     let mut c_events = c.handle.events().expect("c events");
     found_and_join(&a, &b, &mut b_events, &ch).await;
     let a_addr = a.handle.local_peer_addr();
-    timeout(T, c.handle.join_space(ch.clone(), vec![a_addr]))
+    timeout(T, join(&c.handle, &ch, vec![a_addr]))
         .await
         .expect("join timeout")
         .expect("join ok");
@@ -4008,7 +4048,7 @@ async fn another_contact_admits_when_the_inviter_is_offline() {
     // The inviter goes offline before the invite is redeemed.
     let (_, a_down) = stop_peer(a).await;
 
-    timeout(T, c.handle.join_space(ch.clone(), vec![a_addr, b_addr]))
+    timeout(T, join(&c.handle, &ch, vec![a_addr, b_addr]))
         .await
         .expect("join timeout")
         .expect("join ok");
@@ -4049,12 +4089,12 @@ async fn a_join_survives_a_restart_of_the_joiner() {
     let c_secret = [42u8; 32];
     let c = spawn_peer_keyed("carol", c_secret, engine_config()).await;
     let mut a_events = a.handle.events().expect("a events");
-    timeout(T, a.handle.create_space(ch.clone()))
+    timeout(T, found(&a.handle, &ch))
         .await
         .expect("create timeout")
         .expect("create ok");
     let a_addr = a.handle.local_peer_addr();
-    timeout(T, c.handle.join_space(ch.clone(), vec![a_addr]))
+    timeout(T, join(&c.handle, &ch, vec![a_addr]))
         .await
         .expect("join timeout")
         .expect("join ok");
@@ -4092,4 +4132,172 @@ async fn a_join_survives_a_restart_of_the_joiner() {
     })
     .await;
     shutdown_all(vec![a, c]).await;
+}
+
+// =============================================================================
+// Invites v2 (DEFERRED.md #117)
+// =============================================================================
+
+/// A join with no invite is refused by the member asked, and the joiner hears
+/// why; a card request with a live invite returns the space's name and size.
+#[tokio::test]
+async fn invites_v2_refuse_without_invite_and_serve_a_card_with_one() {
+    init_tracing();
+    let ch = SpaceId([0x31; 32]);
+    let a = spawn_peer("alice").await;
+    let b = spawn_peer("bob").await;
+    let mut b_events = b.handle.events().expect("b events");
+    let a_addr = a.handle.local_peer_addr();
+
+    timeout(T, a.handle.create_space_as(ch.clone(), "Rust Club"))
+        .await
+        .expect("create timeout")
+        .expect("create ok");
+    let seed = timeout(
+        T,
+        a.handle.create_invite(ch.clone(), InviteOptions::default()),
+    )
+    .await
+    .expect("invite timeout")
+    .expect("invite ok");
+
+    // The card: name and one account, for a holder of the invite.
+    let card = timeout(
+        T,
+        b.handle
+            .fetch_space_card(ch.clone(), seed, vec![a_addr.clone()]),
+    )
+    .await
+    .expect("card timeout")
+    .expect("card ok");
+    assert_eq!(card.meta.name, "Rust Club");
+    assert_eq!(card.members, 1);
+
+    // No invite: refused, and told why.
+    timeout(T, b.handle.join_space(ch.clone(), vec![a_addr.clone()]))
+        .await
+        .expect("join timeout")
+        .expect("join ok");
+    wait_for(&mut b_events, "B refused", |e| {
+        matches!(
+            e,
+            EngineEvent::JoinRefused { space, reason: harmony_core_types::InviteRefusal::Unknown }
+                if space == &ch
+        )
+    })
+    .await;
+    assert_eq!(
+        timeout(T, b.handle.epoch(ch.clone()))
+            .await
+            .unwrap()
+            .unwrap(),
+        None,
+        "not a member"
+    );
+}
+
+/// An approval-mode invite holds the joiner, logs a join request a member sees,
+/// and admits the joiner once a member approves it.
+#[tokio::test]
+async fn invites_v2_approval_mode_admits_after_approval() {
+    init_tracing();
+    let ch = SpaceId([0x32; 32]);
+    let a = spawn_peer("alice").await;
+    let b = spawn_peer("bob").await;
+    let mut a_events = a.handle.events().expect("a events");
+    let mut b_events = b.handle.events().expect("b events");
+    let a_addr = a.handle.local_peer_addr();
+
+    timeout(T, a.handle.create_space_as(ch.clone(), "gated"))
+        .await
+        .expect("create timeout")
+        .expect("create ok");
+    let seed = timeout(
+        T,
+        a.handle.create_invite(
+            ch.clone(),
+            InviteOptions {
+                approval: true,
+                ..InviteOptions::default()
+            },
+        ),
+    )
+    .await
+    .expect("invite timeout")
+    .expect("invite ok");
+    wait_for(&mut a_events, "invite landed", |e| {
+        matches!(e, EngineEvent::SpaceContextChanged { space, context } if space == &ch && context.invites.len() == 1)
+    })
+    .await;
+
+    let ticket = JoinTicket {
+        invite: Some(seed),
+        name: "Bob".into(),
+        note: "from the meetup".into(),
+    };
+    timeout(
+        T,
+        b.handle
+            .join_space_with(ch.clone(), vec![a_addr.clone()], ticket.clone()),
+    )
+    .await
+    .expect("join timeout")
+    .expect("join ok");
+    wait_for(
+        &mut b_events,
+        "B awaits approval",
+        |e| matches!(e, EngineEvent::JoinAwaitingApproval { space } if space == &ch),
+    )
+    .await;
+    let request = wait_for(&mut a_events, "A logged the request", |e| {
+        matches!(e, EngineEvent::MessageReceived(m)
+            if matches!(m.content, Content::Admission(harmony_core_types::AdmissionOp::Request { .. })))
+    })
+    .await;
+    let EngineEvent::MessageReceived(m) = request else {
+        unreachable!()
+    };
+    let Content::Admission(harmony_core_types::AdmissionOp::Request {
+        account,
+        name,
+        note,
+        ..
+    }) = m.content
+    else {
+        unreachable!()
+    };
+    assert_eq!(account, b.id);
+    assert_eq!((name.as_str(), note.as_str()), ("Bob", "from the meetup"));
+
+    timeout(
+        T,
+        a.handle.edit_space_context(
+            ch.clone(),
+            harmony_core_types::ContextEdit::Approve(account),
+        ),
+    )
+    .await
+    .expect("approve timeout")
+    .expect("approve ok");
+    wait_for(&mut a_events, "approval landed", |e| {
+        matches!(e, EngineEvent::SpaceContextChanged { space, context } if space == &ch && context.approved.len() == 1)
+    })
+    .await;
+
+    // Ask again (the app's "ask again"; otherwise the next retry does it).
+    timeout(
+        T,
+        b.handle.join_space_with(ch.clone(), vec![a_addr], ticket),
+    )
+    .await
+    .expect("rejoin timeout")
+    .expect("rejoin ok");
+    wait_for(&mut b_events, "B joined", |e| is_joined(e, &ch)).await;
+    let context = timeout(T, b.handle.space_context(ch.clone()))
+        .await
+        .unwrap()
+        .unwrap()
+        .expect("a context");
+    assert!(context.approved.is_empty(), "the approval was consumed");
+    assert_eq!(context.invites[0].uses, 1);
 }

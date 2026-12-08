@@ -10,7 +10,7 @@ use super::app::SpaceLevelSelect;
 use super::index::{Section, SPACE_SECTIONS};
 use super::{ctl, Block, Frame, Row, Search, SectionBlock};
 use crate::state::{ChannelAction, ChannelPrompt, InvitePrompt, Ui};
-use crate::{file_asset, helpers, invite, profile};
+use crate::{file_asset, helpers, profile};
 
 /// The open space dialog, if any. Closes itself if the space goes away (left).
 #[component]
@@ -32,7 +32,7 @@ pub(crate) fn SpaceSettings() -> Element {
     };
     rsx! {
         Frame {
-            title: format!("{} settings", space.0),
+            title: format!("{} settings", helpers::space_label(ui, &space)),
             sections: SPACE_SECTIONS,
             on_close: move |_| ui.space_settings.clone().set(None),
             OverviewSection { space: space.clone() }
@@ -56,28 +56,13 @@ fn name_of(ui: Ui, identity: &IdentityId) -> String {
         .unwrap_or_else(|| profile::short_label(identity))
 }
 
-/// Build an invite link for `space` (our address plus a few recently seen members,
-/// so whoever is online can admit the joiner, DEFERRED.md #8), copy it and show the
-/// share dialog. The one place both the space menu and Space settings make invites.
+/// Open the invite dialog for `space` (`space_admin::InviteModal`): it lists the
+/// space's invites and makes a new one (expiry, use limit, approval) on request. The
+/// one place both the space menu and Space settings open invites.
 pub(crate) async fn open_invite(ui: Ui, space: SpaceId) {
-    let Some(session) = ui.session.peek().clone() else {
-        return;
-    };
-    let contacts = match session.handle.invite_contacts(space.clone()).await {
-        Ok(contacts) if !contacts.is_empty() => contacts,
-        _ => vec![session.local_addr.clone()],
-    };
-    match invite::encode(&invite::Invite {
-        space: space.clone(),
-        contacts,
-    }) {
-        Ok(link) => {
-            // Auto-copy on creation (the dialog also shows the link with a Copy button).
-            crate::copy_to_clipboard(link.clone());
-            ui.invite.clone().set(Some(InvitePrompt { space, link }));
-        }
-        Err(e) => tracing::warn!("could not encode invite: {e}"),
-    }
+    ui.invite
+        .clone()
+        .set(Some(InvitePrompt { space, link: None }));
 }
 
 /// A stable list key for a channel.
@@ -116,7 +101,7 @@ fn OverviewSection(space: SpaceId) -> Element {
             Block { id: "space-about",
                 dl { class: "space-facts",
                     dt { "Name" }
-                    dd { "{space.0}" }
+                    dd { "{helpers::space_label(ui, &space)}" }
                     dt { "Size" }
                     dd {
                         "{count(members, \"member\", \"members\")} · {count(channels, \"channel\", \"channels\")} · {count(emoji, \"custom emoji\", \"custom emoji\")}"
@@ -124,6 +109,9 @@ fn OverviewSection(space: SpaceId) -> Element {
                     dt { "Network" }
                     dd { "{connection}" }
                 }
+            }
+            Block { id: "space-profile",
+                crate::space_admin::SpaceProfileForm { key: "{space.to_hex()}", space: space.clone() }
             }
             Block { id: "space-encryption",
                 p { class: "settings-hint",
@@ -140,7 +128,7 @@ fn OverviewSection(space: SpaceId) -> Element {
                     onclick: move |_| {
                         spawn(open_invite(ui, invite_space.clone()));
                     },
-                    "Create invite link"
+                    "Invite people…"
                 }
             }
         }
@@ -388,10 +376,15 @@ fn MembersSection(space: SpaceId) -> Element {
 
 #[component]
 fn SpaceNotificationsSection(space: SpaceId) -> Element {
+    let ui = use_context::<Ui>();
     rsx! {
         SectionBlock { section: Section::SpaceNotifications,
             Row { id: "space-notify",
-                SpaceLevelSelect { space: space.0.clone(), id: ctl("space-notify") }
+                SpaceLevelSelect {
+                    space: space.to_hex(),
+                    name: helpers::space_label(ui, &space),
+                    id: ctl("space-notify"),
+                }
             }
         }
     }
@@ -405,8 +398,7 @@ fn RolesSection() -> Element {
                 ul { class: "planned-list",
                     li { "Roles with permissions (who can invite, manage channels, moderate)" }
                     li { "Moderation: remove others' messages, time out, remove or ban a member" }
-                    li { "Invite controls: expiry, use limits, approval before joining" }
-                    li { "Space profile: icon, description and rules" }
+                    li { "Space icon and rules" }
                 }
             }
         }

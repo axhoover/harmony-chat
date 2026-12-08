@@ -103,7 +103,7 @@ fn main() {
         .nth(1)
         .and_then(|s| s.parse().ok())
         .unwrap_or(500);
-    let ch = SpaceId("general".into());
+    let ch = SpaceId::from_label("general");
     let mut now = 1_000u64;
 
     let t = Instant::now();
@@ -114,7 +114,7 @@ fn main() {
         t.elapsed().as_secs_f64() * 1e3
     );
 
-    a.engine.create_space(&ch).unwrap();
+    a.engine.create_space(&ch, "test").unwrap();
     let pk = kp(&b.engine.publish_key_package(&ch).unwrap());
     a.engine.add_member(&ch, &pk, now).unwrap();
     now += 5_000;

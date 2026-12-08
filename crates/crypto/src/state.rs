@@ -148,7 +148,7 @@ impl SpaceGroup {
                 .map_err(|_| CryptoError::Mls("provider storage lock poisoned".into()))?;
             *storage = values.clone();
         }
-        let group_id = GroupId::from_slice(space.0.as_bytes());
+        let group_id = GroupId::from_slice(&space.0);
         let group = MlsGroup::load(provider.storage(), &group_id)
             .map_err(CryptoError::mls)?
             .ok_or_else(|| CryptoError::NotAMember(space.clone()))?;

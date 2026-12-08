@@ -59,14 +59,14 @@ impl Peer {
 }
 
 fn space() -> SpaceId {
-    SpaceId("general".to_string())
+    SpaceId::from_label("general")
 }
 
 /// Build a 2-member group: `a` creates the space and adds `b` via its
 /// published key package. Returns both live groups, in lock-step.
 fn two_member_group(a: &Peer, b: &Peer) -> (SpaceGroup, SpaceGroup) {
     let ch = space();
-    let mut group_a = SpaceGroup::create(&ch, &a.signer, &a.cred).expect("create");
+    let mut group_a = SpaceGroup::create(&ch, &a.signer, &a.cred, b"ctx").expect("create");
 
     let pending_b = PendingMember::new(&ch);
     let kp_b = pending_b
@@ -353,7 +353,7 @@ fn add_member_rejects_credential_signature_key_mismatch() {
     let attacker = Peer::new(9);
     let victim = Peer::new(2);
     let ch = space();
-    let mut group_a = SpaceGroup::create(&ch, &a.signer, &a.cred).expect("create");
+    let mut group_a = SpaceGroup::create(&ch, &a.signer, &a.cred, b"ctx").expect("create");
 
     // A KeyPackage that claims to be `victim` but is signed by the attacker's key.
     let kp_spoof = spoofed_key_package(&attacker, &victim);
@@ -416,7 +416,7 @@ fn joining_a_welcome_that_carries_a_spoofed_leaf_is_rejected() {
     let victim = Peer::new(7);
     let b = Peer::new(2);
     let ch = space();
-    let mut group_a = SpaceGroup::create(&ch, &a.signer, &a.cred).expect("create");
+    let mut group_a = SpaceGroup::create(&ch, &a.signer, &a.cred, b"ctx").expect("create");
 
     // A (malicious) seats a spoofed leaf into its OWN tree.
     let kp_spoof = spoofed_key_package(&attacker, &victim);
@@ -497,7 +497,7 @@ fn reprocessing_a_stale_commit_is_a_typed_error_and_changes_nothing() {
 fn persisted_state_round_trips_a_staged_pending_commit() {
     let a = Peer::new(1);
     let ch = space();
-    let mut group = SpaceGroup::create(&ch, &a.signer, &a.cred).expect("create");
+    let mut group = SpaceGroup::create(&ch, &a.signer, &a.cred, b"ctx").expect("create");
 
     // Stage a self-update WITHOUT merging it -> a pending commit now lives in the
     // provider storage that is persisted.
@@ -665,7 +665,7 @@ fn a_signer_that_does_not_match_the_credential_cannot_build_a_leaf() {
     let a = Peer::new(1);
     let b = Peer::new(2);
     assert!(matches!(
-        SpaceGroup::create(&space(), &a.signer, &b.cred),
+        SpaceGroup::create(&space(), &a.signer, &b.cred, b"ctx"),
         Err(CryptoError::LeafIdentityMismatch)
     ));
 }
@@ -1281,4 +1281,110 @@ fn the_provider_accepts_only_full_hybrid_signatures() {
     assert!(crypto
         .sign(SignatureScheme::MLDSA44, b"payload", &[0u8; 32])
         .is_err());
+}
+
+#[test]
+fn the_space_context_travels_in_the_welcome_and_changes_by_commit() {
+    let a = Peer::new(1);
+    let b = Peer::new(2);
+    let (mut group_a, mut group_b) = two_member_group(&a, &b);
+    // The founder's context reached the joiner inside its Welcome.
+    assert_eq!(group_a.space_context(), Some(&b"ctx"[..]));
+    assert_eq!(group_b.space_context(), Some(&b"ctx"[..]));
+
+    // A context change is a pending commit, applied by merge on the committer and
+    // by processing on everyone else.
+    let commit = group_a
+        .update_space_context(&a.signer, b"ctx-2")
+        .expect("stage context");
+    assert!(group_a.has_pending_commit());
+    assert_eq!(
+        group_a.space_context(),
+        Some(&b"ctx"[..]),
+        "not before merge"
+    );
+    group_a.merge_pending().expect("merge");
+    group_b.process_incoming(&commit).expect("b applies");
+    assert_eq!(group_a.space_context(), Some(&b"ctx-2"[..]));
+    assert_eq!(group_b.space_context(), Some(&b"ctx-2"[..]));
+    assert_eq!(group_a.epoch(), group_b.epoch());
+}
+
+#[test]
+fn an_add_can_carry_a_context_change_atomically() {
+    let a = Peer::new(1);
+    let b = Peer::new(2);
+    let c = Peer::new(3);
+    let (mut group_a, mut group_b) = two_member_group(&a, &b);
+    let pending_c = PendingMember::new(&space());
+    let kp_c = pending_c
+        .publish_key_package(&c.signer, &c.cred)
+        .expect("kp");
+    let (commit, welcome) = group_a
+        .add_member_with_context(&a.signer, &kp_c, Some(b"ctx-uses-1"))
+        .expect("add with context");
+    group_a.merge_pending().expect("merge");
+    group_b.process_incoming(&commit).expect("b applies");
+    let group_c = pending_c.join_from_welcome(&welcome).expect("c joins");
+    for g in [&group_a, &group_b, &group_c] {
+        assert_eq!(g.space_context(), Some(&b"ctx-uses-1"[..]));
+        assert_eq!(g.group_size(), 3);
+    }
+}
+
+#[test]
+fn a_context_change_the_guard_refuses_is_never_merged() {
+    let a = Peer::new(1);
+    let b = Peer::new(2);
+    let (mut group_a, mut group_b) = two_member_group(&a, &b);
+    group_b.set_context_guard(|_old, new, _committer| {
+        if new == Some(&b"forbidden"[..]) {
+            Err("no".into())
+        } else {
+            Ok(())
+        }
+    });
+    let epoch = group_b.epoch();
+    let commit = group_a
+        .update_space_context(&a.signer, b"forbidden")
+        .expect("stage");
+    assert!(matches!(
+        group_b.process_incoming(&commit),
+        Err(CryptoError::ContextRefused(_))
+    ));
+    assert_eq!(group_b.epoch(), epoch, "not merged");
+    assert_eq!(group_b.space_context(), Some(&b"ctx"[..]));
+}
+
+#[test]
+fn a_refused_competitor_never_enters_the_tie_break() {
+    // B has a valid commit in flight; A races a commit B's guard refuses. B must
+    // reject A's commit outright (not hand it to the resolver as a Conflict, where
+    // a lower hash would make B discard its own valid commit and then fail to apply
+    // the refused one), and keep its own pending commit.
+    let a = Peer::new(1);
+    let b = Peer::new(2);
+    let (mut group_a, mut group_b) = two_member_group(&a, &b);
+    group_b.set_context_guard(|_old, new, _committer| {
+        if new == Some(&b"forbidden"[..]) {
+            Err("no".into())
+        } else {
+            Ok(())
+        }
+    });
+    let epoch = group_b.epoch();
+    let _own = group_b
+        .update_space_context(&b.signer, b"ctx-b")
+        .expect("b stages");
+    let refused = group_a
+        .update_space_context(&a.signer, b"forbidden")
+        .expect("a stages");
+    assert!(matches!(
+        group_b.process_incoming(&refused),
+        Err(CryptoError::ContextRefused(_))
+    ));
+    assert!(group_b.has_pending_commit(), "b's own commit survives");
+    assert_eq!(group_b.epoch(), epoch);
+    group_b.merge_pending().expect("b merges its own commit");
+    assert_eq!(group_b.space_context(), Some(&b"ctx-b"[..]));
 }

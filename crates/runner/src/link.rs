@@ -375,7 +375,7 @@ mod tests {
     fn msg(i: u64, len: usize) -> Message {
         Message {
             id: MessageId([i as u8; 32]),
-            space: SpaceId("c".into()),
+            space: SpaceId::from_label("c"),
             author: IdentityId([0; 32]),
             time: SendTime {
                 logical: i,

@@ -146,7 +146,10 @@ const RECENT_MESSAGE_MS: u64 = 5 * 60_000;
 /// history) beside the Welcome; adds pins (`PIN` = 9), poll votes (`VOTE` = 10), the
 /// `thread` and `poll` fields of `Post`, and channel topics and arrangement
 /// (`ChannelChange::{Topic, Arrange}`).
-pub const PROTOCOL_VERSION: u32 = 17;
+/// 18 (invites v2, DEFERRED.md #117): 32-byte random `SpaceId`s (topic domain v3), the
+/// space context in MLS group-context extension 0xF0A1, and the `ADMISSION` content
+/// kind (8).
+pub const PROTOCOL_VERSION: u32 = 18;
 
 /// Bounded trust on a peer's ADVERTISED protocol version (mirrors
 /// [`EPOCH_BEHIND_LOOKAHEAD`]). A beat's `protocol` is self-asserted by the (authenticated)
@@ -590,6 +593,10 @@ pub struct Engine<S> {
     /// re-learns it from live frames (and a restarted peer's revived epoch is already
     /// current for what it holds).
     witnessed_epoch: HashMap<SpaceId, u64>,
+    /// The encoded space context we last reported per space
+    /// ([`EngineEvent::SpaceContextChanged`]), so the event fires only on a change.
+    /// In-memory only: the host reads [`Engine::space_context`] at startup.
+    context_seen: HashMap<SpaceId, Vec<u8>>,
     /// Last [`EngineEvent::SyncStateChanged`] value we emitted per space, so the
     /// sync-state event is FLIP-ONLY (like `SpeakingChanged`): we push it only when
     /// [`Self::is_syncing`] differs from this map (see [`Self::emit_sync_if_changed`]).
@@ -681,6 +688,7 @@ impl<S: EngineStore> Engine<S> {
         for space in store.list_spaces()? {
             let entries = store.load_state(&space)?;
             let mut group = SpaceGroup::load_state(&space, entries)?;
+            group.set_context_guard(space_context::context_guard);
             // Staged-commit revival (DEFERRED.md #6c). A commit we staged (via
             // add/remove/self_update) is saved with the group state, together with
             // its PendingCommitRecord, the moment it is staged; so a blob that comes
@@ -769,6 +777,7 @@ impl<S: EngineStore> Engine<S> {
             screen_share: HashMap::new(),
             peer_protocols: HashMap::new(),
             local_status: (PresenceState::Active, String::new()),
+            context_seen: HashMap::new(),
             last_expiry_sweep_ms: 0,
             pending_sends: HashMap::new(),
             witnessed_epoch: HashMap::new(),
@@ -1249,6 +1258,11 @@ mod lifecycle;
 mod ops;
 mod profile;
 mod signals;
+mod space_context;
+pub use space_context::{
+    authorize_context_change, decode_space_context, encode_space_context, AdmissionCheck,
+    ContextRefusal,
+};
 mod sync;
 mod testing;
 pub use bundle::NEWCOMER_HISTORY_OPS;

@@ -412,7 +412,8 @@ pub(crate) const ENTRIES: &[Entry] = &[
     // --- Space: overview ---
     e("space-about", S::SpaceOverview, "About", "", "name members channels summary"),
     e("space-encryption", S::SpaceOverview, "Encryption", "", "e2ee mls post-quantum security epoch keys"),
-    e("space-invite", S::SpaceOverview, "Invite people", "Anyone with the link can join while you are online.", "invite link share join add"),
+    e("space-profile", S::SpaceOverview, "Profile", "Name, description, tags and an optional domain. Members see these, and so does anyone holding a live invite.", "name rename description tags topic domain dns verified"),
+    e("space-invite", S::SpaceOverview, "Invite people", "Links expire after 7 days by default; you can limit uses, require approval or revoke a link.", "invite link share join add qr approval revoke expiry"),
     // --- Space: channels ---
     e("space-channels", S::SpaceChannels, "Channels", "Anyone can create a channel; only its creator can rename or delete it.", "channel create rename delete"),
     // --- Space: emoji ---

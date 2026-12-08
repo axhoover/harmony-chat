@@ -75,7 +75,7 @@ mod tests {
     use super::*;
 
     fn ch(name: &str) -> SpaceId {
-        SpaceId(name.to_string())
+        SpaceId::from_label(name)
     }
 
     #[test]
@@ -162,7 +162,7 @@ mod tests {
         let envelope = crate::KxEnvelope {
             from,
             artifact: crate::KxArtifact::CatchUpBatch {
-                space: SpaceId("\u{1D11E}".repeat(30)),
+                space: SpaceId([0xFF; 32]),
                 frame: vec![0xAB; CATCH_UP_DIRECT_BUDGET],
             },
         };
@@ -201,7 +201,7 @@ mod tests {
         let envelope = crate::KxEnvelope {
             from,
             artifact: crate::KxArtifact::Welcome {
-                space: SpaceId("\u{1D11E}".repeat(30)),
+                space: SpaceId([0xEE; 32]),
                 bytes: vec![0xAB; MAX_WELCOME_BYTES],
                 topic_key: crate::TopicKey([0xCD; 32]),
                 // A Welcome this large travels without the history bundle

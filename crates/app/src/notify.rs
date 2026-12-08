@@ -172,7 +172,7 @@ pub(crate) fn notify_post(
     let decision = decide(
         &settings,
         Arrival {
-            space: &space.0,
+            space: &space.to_hex(),
             mentions_me,
             sent_ms: message.time.wall_clock_ms,
             now_ms: now,
@@ -198,7 +198,7 @@ pub(crate) fn notify_post(
             .unwrap_or_default();
         let (title, body) = notification_text(
             &author,
-            &space.0,
+            &crate::helpers::space_label(ui, space),
             &channel_name,
             mentions_me,
             &message.content,

@@ -797,7 +797,7 @@ mod tests {
         use harmony_core_types::SendTime;
         let post = |n: u8| Message {
             id: MessageId([n; 32]),
-            space: SpaceId("s".to_string()),
+            space: SpaceId::from_label("s"),
             author: IdentityId([1; 32]),
             time: SendTime {
                 logical: u64::from(n),
@@ -822,7 +822,7 @@ mod tests {
         use harmony_core_types::SendTime;
         let make = |tag: u8, logical: u64, change: ChannelChange| Message {
             id: MessageId([tag; 32]),
-            space: SpaceId("s".to_string()),
+            space: SpaceId::from_label("s"),
             author: IdentityId([1; 32]),
             time: SendTime {
                 logical,

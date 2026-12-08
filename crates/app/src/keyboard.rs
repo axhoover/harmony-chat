@@ -244,7 +244,10 @@ pub(crate) fn run(ui: Ui, action: Action) {
             if let Some(space) = step(&spaces, current.as_ref(), action == Action::SpaceNext) {
                 crate::a11y::announce(
                     ui,
-                    crate::a11y::Announcement::polite(format!("Space {}", space.0)),
+                    crate::a11y::Announcement::polite(format!(
+                        "Space {}",
+                        crate::helpers::space_label(ui, &space)
+                    )),
                 );
                 select_space(ui, space);
             }
@@ -467,7 +470,11 @@ pub(crate) fn QuickSwitcher() -> Element {
                             .map(|c| SwitchTarget {
                                 space: space.clone(),
                                 channel: c.id,
-                                label: format!("#{} in {}", c.name, space.0),
+                                label: format!(
+                                    "#{} in {}",
+                                    c.name,
+                                    crate::helpers::space_label(ui, space)
+                                ),
                                 unread: per.get(&c.id).copied().unwrap_or(0),
                             })
                             .collect::<Vec<_>>()
@@ -537,7 +544,7 @@ pub(crate) fn QuickSwitcher() -> Element {
                             let target = t.clone();
                             rsx! {
                                 li {
-                                    key: "{t.space.0}-{t.label}",
+                                    key: "{t.space.to_hex()}-{t.label}",
                                     id: "qs-{i}",
                                     role: "option",
                                     "aria-selected": if i == chosen { "true" } else { "false" },
@@ -637,7 +644,7 @@ mod tests {
     #[test]
     fn switcher_filters_case_insensitively_and_puts_unread_first() {
         let t = |label: &str, unread| SwitchTarget {
-            space: SpaceId("s".into()),
+            space: SpaceId::from_label("s"),
             channel: ChannelId::GENERAL,
             label: label.into(),
             unread,

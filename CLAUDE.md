@@ -374,7 +374,7 @@ that still binds new work:
 - **Every logged message rides `KIND_CHAT` as `WireMessage { time, lifetime_ms, content_kind,
   content_body }`, and the RECEIVER derives its id, author and space.** `content_kind` is from
   the append-only `codec::content_kinds` registry (`POST`=0 / `EDIT`=1 / `DELETE`=2 /
-  `REACTION`=3 / `EMOJI`=4 / `CALL`=5 / `LEAVE`=6 / `CHANNEL`=7 / `PIN`=9 / `VOTE`=10 / `POLICY`=11, 8 reserved for `Admission`; renumbered at protocol v12 when
+  `REACTION`=3 / `EMOJI`=4 / `CALL`=5 / `LEAVE`=6 / `CHANNEL`=7 / `ADMISSION`=8 / `PIN`=9 / `VOTE`=10 / `POLICY`=11; renumbered at protocol v12 when
   Text/File/Mention/Reply merged into ONE `Post { text, mentions, reply_to, attachments, channel }`);
   a new `Content` variant takes
   the next number and adds an arm to `encode_content` + `decode_content`, plus a row in
@@ -424,7 +424,7 @@ that still binds new work:
   not per message (accepted for ephemeral state; chat keeps MLS's). This is the one new
   cryptographic construction in the core plan: treat changes to it like the attestation protocol.
 - **Peers advertise a protocol VERSION and the UI warns on skew.**
-  `harmony_engine::PROTOCOL_VERSION: u32` (= 17) is this build's wire generation; **BUMP IT ON
+  `harmony_engine::PROTOCOL_VERSION: u32` (= 18) is this build's wire generation; **BUMP IT ON
   EVERY WIRE-FORMAT CHANGE** (a new envelope or signal kind, a new `content_kinds` entry, any change
   to an existing wire struct). It is advertised as `MemberState::protocol` on every member-state
   beat (never logged, never relay-observed). On receipt the engine
@@ -435,7 +435,8 @@ that still binds new work:
   stamps a new database with `SCHEMA_VERSION` in the `meta` table and refuses any other version,
   or an unversioned database that holds data, with `StoreError::SchemaMismatch`. There are NO
   migrations or backfills: **BUMP `SCHEMA_VERSION` on any change to a stored layout**, including
-  any change to `Message`/`Content` (stored as postcard). (= 8: pins, poll votes, `Post.{thread,poll}`, channel topics/arrangement and `Content::Policy`; 7: the `CHANNEL_LINES` + `SPACE_META` indexes behind lazy history windows; 6: hybrid Ed25519 + ML-DSA-44 signature keys in stored state; 5: `Content::Leave` and the `MEMBERSHIP` table (see below); 4: B2's per-entry MLS state and `BLOB_REFS`; 3 added `Post.channel` and `Content::Channel`; 2 added the `Post` kind plus the index
+  any change to `Message`/`Content` (stored as postcard). (= 9: 32-byte `SpaceId` keys,
+  `Content::Admission`, the `JoinTicket` membership slot; 8: pins, poll votes, `Post.{thread,poll}`, channel topics/arrangement and `Content::Policy`; 7: the `CHANNEL_LINES` + `SPACE_META` indexes behind lazy history windows; 6: hybrid Ed25519 + ML-DSA-44 signature keys in stored state; 5: `Content::Leave` and the `MEMBERSHIP` table (see below); 4: B2's per-entry MLS state and `BLOB_REFS`; 3 added `Post.channel` and `Content::Channel`; 2 added the `Post` kind plus the index
   tables, `MESSAGE_IDS` (id → logical, so `get`/`remove` never scan), `TARGETS` (target → the edits,
   deletes and reactions that name it, `MessageLog::targeting`) and `BLOB_REFS` (blob hash → how many
   messages reference it, `MessageLog::blob_hashes`); and per-entry MLS group state (`GROUPS` +
@@ -454,8 +455,29 @@ that still binds new work:
   and every epoch advance prunes it (`prune_departures`). An inviter QUEUES a KeyPackage from a seated
   device that is departing (a returning device) until the old leaf is gone, instead of skipping it as a
   reconnect. `harmony-model` folds each `Leave` into a "left the space" line (`Departures`).
+- **Invites v2: random space ids, a space CONTEXT in the MLS group context, invite KEYS (#117).**
+  `SpaceId([u8; 32])` is random (OS RNG, `RunnerHandle::create_space(name)`); a name is display
+  only. `SpaceContext { meta, invites, approved, roles }` rides group-context extension
+  `crypto::SPACE_CONTEXT_EXTENSION` (0xF0A1, `[1] ‖ postcard`, listed in RequiredCapabilities):
+  every member agrees on it per epoch and a joiner gets it in the Welcome. Change it ONLY with
+  `Engine::edit_space_context(ContextEdit)` (a normal pending commit; the runner queues edits behind
+  the in-flight gate and re-originates one whose commit lost); every foreign change passes the
+  crypto `ContextGuard` → `authorize_context_change` before merge (THE roles hook; `roles` is opaque
+  here). An invite link carries a 32-byte seed of a `harmony-sig` hybrid key; the context lists its
+  `InviteKey` (BLAKE3 id of the public key). A joiner's KeyPackage request carries an `InviteProof`
+  signed over the space and BLAKE3(KeyPackage); `Engine::admission` decides Admit / NeedsApproval /
+  Refused (a new device of a member account needs no invite) and the runner re-checks at issue time;
+  `Engine::add_member_admitted` bumps `uses` and consumes the approval INSIDE the add commit. Approval
+  mode logs `Content::Admission(Request)` (folded by `harmony-model::fold_join_requests`) and a member
+  approves with `ContextEdit::Approve`. The joiner keeps a durable `JoinTicket` (MembershipSlot 3).
+  A link holder can fetch a `SpaceCard` preview with a proof over its own endpoint id.
+  Discovery has NO global index: the app's Discover dialog lists invite links posted in your
+  spaces, and a space's claimed `SpaceMeta.domain` is shown only when that domain's
+  `_harmony.<domain>` TXT records list the space (`core-types::domain`, looked up by
+  `transport::lookup_domain`); a domain's records may also publish invite links. A domain
+  label grants nothing in the space.
 - **Offline invites: several contacts, durable joins, a Welcome mailbox (#8).** An invite link is
-  `Invite { space, contacts }`: our address plus up to 3 recently learned members
+  `Invite { version, space, secret, name, contacts }`: our address plus up to 3 recently learned members
   (`RunnerHandle::invite_contacts`, `MAX_INVITE_CONTACTS`). Any member admits a joiner on its own, so
   the joiner's `JoinRetry` (`runner/src/loop_state/invites.rs`) asks ONE contact at a time (never
   several at once: racing adds collide), moves on when one is unreachable (`OUTREACH_TIMEOUT`), waits
@@ -697,8 +719,8 @@ that still binds new work:
   lists** (`Inline::TaskMarker(bool)` → a disabled checkbox); footnotes stay deferred (#18). Any
   new markdown feature MUST keep the transform TOTAL and the view element-only.
 - **Channel gossip topics are KEYED by a per-channel random secret (#105).** `transport::space_topic`
-  = `BLAKE3-keyed(TopicKey, "harmony-channel-topic:v2\0" ‖ name)` — never derive a topic from the
-  name alone. The founder's runner mints the 32-byte `TopicKey` (OS RNG) on create; it is persisted via
+  = `BLAKE3-keyed(TopicKey, "harmony-space-topic:v3\0" ‖ space id)` — never derive a topic from
+  the id alone. The founder's runner mints the 32-byte `TopicKey` (OS RNG) on create; it is persisted via
   `store::SpaceTopicStore` BEFORE the group state (so a revived member always has it) and deleted by
   `Engine::leave_space`; it reaches a joiner ONLY inside the direct-channel `KxArtifact::Welcome`
   (never in an invite link). A joiner subscribes the overlay on Welcome and holds the join step until

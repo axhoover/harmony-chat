@@ -20,6 +20,10 @@ pub enum CryptoError {
     /// operation is not a member.
     #[error("not a member of channel {0:?}")]
     NotAMember(SpaceId),
+    /// A foreign commit changed the space context in a way the host's
+    /// [`crate::ContextGuard`] refused; it was not merged.
+    #[error("space context change refused: {0}")]
+    ContextRefused(String),
     /// A stale / wrong-epoch Commit with no local pending Commit to contend it
     /// (a replay, or a Commit for an epoch we already passed). A *live*
     /// same-epoch collision against our own pending Commit is NOT this error —

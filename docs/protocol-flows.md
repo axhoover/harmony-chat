@@ -41,10 +41,39 @@ The founder is the only member and the only peer on the topic until someone join
 
 ## 2. Invite and join
 
-An invite link is `harmony://join/` ‖ base64url(postcard(`Invite { channel, contacts: Vec<PeerAddr> }`))
-(`crates/app/src/invite.rs`). The contacts are the inviter first, then up to three members it
-recently learned; each `PeerAddr` is an `EndpointId`, direct socket addresses, and relay URL.
-**The link holds no secret and no `IdentityId`.**
+An invite link is `harmony://join/` ‖ base64url(postcard(`Invite { version: 2, space, secret,
+name, contacts: Vec<PeerAddr> }`)) (`crates/app/src/invite.rs`). Since invites v2 (DEFERRED #117)
+`space` is a random 32-byte `SpaceId`, `secret` is the 32-byte seed of an INVITE KEY (a
+`harmony-sig` hybrid Ed25519 + ML-DSA-44 key pair), and `name` is only a display hint. The
+contacts are the inviter first, then up to three members it recently learned; each `PeerAddr` is
+an `EndpointId`, direct socket addresses, and relay URL. The link holds no `IdentityId` and no
+topic key.
+
+**The space context.** Every space carries a `SpaceContext { meta, invites, approved, roles }`
+in MLS group-context extension `0xF0A1` (`[1] ‖ postcard`, `crates/engine/src/engine/space_context.rs`),
+listed in the group's RequiredCapabilities so every leaf must support it. All members therefore
+agree on it per epoch, and a joiner receives it inside its Welcome. `invites` lists each live
+invite's `InviteKey` (BLAKE3 id of the hybrid public key), creator, expiry, use limit, use count,
+approval flag and label. A member changes it with a GroupContextExtensions commit
+(`Engine::edit_space_context`, a `ContextEdit` applied to the context as it stands when staged,
+so a commit that loses its epoch is re-originated by the runner without undoing the winner's
+change). Every foreign change passes `authorize_context_change` before it is merged (the roles
+hook; today it only refuses invalid contexts and any change to `roles`).
+
+**Admission.** The joiner's KeyPackage request carries `InviteProof { key, public, signature }`,
+a hybrid signature over `"harmony-invite-join:v1\0" ‖ space ‖ BLAKE3(KeyPackage)`, so the proof
+admits exactly that device. The admitter runs `Engine::admission`: a new device of an existing
+member account needs no invite; otherwise the proof must verify and the invite must be listed,
+unexpired and not used up (`Admit`), or flagged for approval (`NeedsApproval`), else `Refused`.
+An admitted add bumps the invite's `uses` (and consumes an approval) INSIDE the add commit, so
+the count is agreed with the membership change. A held joiner gets `JoinPending`; the admitter
+logs an `Admission::Request` op (content kind 8) that every member's model folds into a pending
+list; `ContextEdit::Approve` lets any member admit the account on its next ask; a logged
+`Admission::Decline` hides the request. A refused joiner gets `JoinRefused { reason }`.
+
+**Preview card.** Before joining, a link holder may send `CardRequest { space, proof }`, the
+proof signed over `"harmony-invite-card:v1\0" ‖ space ‖ requester EndpointId`. A member answers
+only that authenticated endpoint, only for a live invite, with `SpaceCard { meta, members }`.
 
 Since DEFERRED #8 the joiner asks ONE contact at a time and keeps asking (moving on when a
 contact is unreachable, backing off after a full round, resuming after a restart with the same
@@ -81,10 +110,10 @@ sequenceDiagram
 
 What is and is not checked along the way:
 
-- **Any member admits automatically.** `on_key_package` (`crates/runner/src/loop_state/membership.rs`)
-  adds any well-formed KeyPackage for a channel the inviter is in. There is no user prompt,
-  token, or allow-list. "Public channels everyone can join" is implemented literally: anyone
-  who can reach a member's `harmony/direct/0` endpoint with a channel name can join it.
+- **Any member admits a joiner that proves a live invite.** `on_key_package`
+  (`crates/runner/src/loop_state/membership.rs`) runs `Engine::admission` first and re-checks it
+  when the queued add is issued. Without approval mode there is still no prompt: a leaked link
+  admits anyone until it expires, is used up or is revoked.
 - **The Welcome goes to the address the joiner claimed** (`KxEnvelope.from`), not to the
   authenticated QUIC peer. Only the holder of the KeyPackage's private init key can use the
   Welcome, so this is not a confidentiality problem, but the `from` address is also stored
@@ -381,8 +410,11 @@ for its local echo, so no check is needed and none can be bypassed.
 
 ```
 postcard(KxEnvelope { from: PeerAddr, artifact: KxArtifact })
-KxArtifact = KeyPackage { channel, bytes } | Welcome { channel, bytes, topic_key }
-           | CatchUpRequest { channel, frame } | CatchUpBatch { channel, frame }
+KxArtifact = KeyPackage { space, bytes, invite: Option<InviteProof>, name, note }
+           | Welcome { space, bytes, topic_key }
+           | CatchUpRequest { space, frame } | CatchUpBatch { space, frame }
+           | JoinRefused { space, reason } | JoinPending { space }
+           | CardRequest { space, proof } | CardResponse { space, card }
 ```
 
 `from` is self-asserted. Two paths compare it to the QUIC peer's authenticated `EndpointId`:

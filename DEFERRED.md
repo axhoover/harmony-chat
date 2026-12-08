@@ -1140,3 +1140,46 @@ ephemeral skippable `KIND_TYPING` beat. See CLAUDE.md for the invariants. Limits
        history as fits.
      - A post may name a channel that does not exist (yet); it is kept and replicated but hidden,
        and it shows once a matching create arrives. A delete is final, so its posts stay hidden.
+
+## Invites v2 (see docs/protocol-flows.md §2)
+
+117. **Invites v2 is built; these parts are not.** Spaces have random 32-byte ids, a space
+     context in the MLS group context (name, description, tags, invites, approvals, a `roles`
+     slot), hybrid invite keys checked at admission, approval mode, and a preview card.
+     Not built yet:
+     - **Roles.** Any member may create or revoke an invite, approve a join, or rename the
+       space; `authorize_context_change` is the hook the roles work fills in.
+     - **Invite links shown again.** The seed is returned once when an invite is made and is
+       not stored, so an invite cannot be copied again later (make another, revoke the old).
+     - **Discover has one source.** The Discover dialog (`app/src/discover.rs`) lists spaces
+       whose invite links were posted in your spaces (plus an embed with a Join button under
+       any post that carries a link) and DOMAIN-VERIFIED spaces: a space may claim a domain
+       (`SpaceMeta.domain`), shown as "✓ example.org" only when `_harmony.<domain>` TXT lists
+       the space (`v=harmony1 space=<hex>`), and a domain may publish invites
+       (`v=harmony1 invite=<link>`) so people join by typing it (`core-types::domain`,
+       `transport::lookup_domain`). Not built: a contacts' showcase (spaces your contacts
+       choose to list, a new signed record), nearby spaces over mDNS, and subscribed curated
+       feeds with block lists. A shared link stays listed after its invite expires; the
+       preview then simply gets no answer. Domain checks use plain DNS over UDP (no DNSSEC,
+       no DoH), so an on-path attacker can fake the mark AND swap the invite behind "join by
+       typing a domain"; the app only warns when a domain's invite leads to a space the same
+       records do not list. DNSSEC validation or DoH is the real fix. Answers are cached for
+       5 minutes per view. "No TXT data" is recognised by the resolver's error text (harmless
+       if it changes: the lookup then shows no mark). Not tested against live DNS (the build
+       sandbox has none). Space names refuse check-mark glyphs so a name cannot imitate the
+       badge.
+     - **Space icon.** `SpaceMeta.icon` exists but has no picker; the rail shows the name.
+     - **Declines do not refuse.** A logged `Decline` hides the request; the joiner keeps
+       asking (and a later ask logs a fresh request) until its invite expires or is revoked.
+     - **A join waits for a retry after approval** (`JOIN_WELCOME_WAIT`, 90 s) unless the joiner
+       pastes the link again; the admitter does not hold the KeyPackage until approval lands.
+     - **The name hint of a pending join is not persisted;** after a restart a pending join
+       shows the short id until it completes.
+     - **The card is unsigned:** it is whatever the answering member reports. Any member can
+       lie about the name or size; the real context arrives with the Welcome.
+     - **Join-request spam.** Accounts cost nothing to make, so a holder of an approval-mode
+       invite can log one `Admission::Request` per fresh account per member per hour
+       (`JOIN_REQUEST_REPOST`). No per-invite cap on logged requests yet.
+     - **Context size.** At most 64 invites and 64 approvals; used-up invites, and invites expired
+       for over 7 days, are pruned by the next edit. A big context grows every commit and Welcome.
+

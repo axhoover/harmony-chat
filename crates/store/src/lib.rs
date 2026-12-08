@@ -39,14 +39,14 @@ pub use traits::*;
 // redb 4.x has no tuple-key impls, so the message-log key is a hand-built,
 // order-preserving byte string:
 //
-//     [channel_len: u32 BE][space utf8][logical: u64 BE][message_id: 32 bytes]
+//     [space_len: u32 BE][space id][logical: u64 BE][message_id: 32 bytes]
 //
 // Big-endian numerics make lexicographic byte order match numeric order. The
 // 4-byte space length prefix makes each space's keys a contiguous range, so
 // `history` is a single prefix range scan — correct even if a space name
 // happens to contain arbitrary bytes. Both store impls share this key.
 
-pub(crate) fn message_key(space: &str, logical: u64, id: &[u8; 32]) -> Vec<u8> {
+pub(crate) fn message_key(space: &[u8], logical: u64, id: &[u8; 32]) -> Vec<u8> {
     let mut key = space_prefix(space, 8 + 32);
     key.extend_from_slice(&logical.to_be_bytes());
     key.extend_from_slice(id);
@@ -56,8 +56,8 @@ pub(crate) fn message_key(space: &str, logical: u64, id: &[u8; 32]) -> Vec<u8> {
 /// `[space_len: u32 BE][space utf8]`, with room for `extra` more bytes: the
 /// shared prefix of every per-space key, so each space's keys form one
 /// contiguous range whatever bytes the space name holds.
-pub(crate) fn space_prefix(space: &str, extra: usize) -> Vec<u8> {
-    let chan = space.as_bytes();
+pub(crate) fn space_prefix(space: &[u8], extra: usize) -> Vec<u8> {
+    let chan = space;
     let mut key = Vec::with_capacity(4 + chan.len() + extra);
     key.extend_from_slice(&(chan.len() as u32).to_be_bytes());
     key.extend_from_slice(chan);
@@ -66,7 +66,7 @@ pub(crate) fn space_prefix(space: &str, extra: usize) -> Vec<u8> {
 
 /// Key of the redb id index: `space_prefix ‖ message_id`, valued by the message's
 /// logical clock, so a lookup by id rebuilds the [`message_key`] without a scan.
-pub(crate) fn id_index_key(space: &str, id: &[u8; 32]) -> Vec<u8> {
+pub(crate) fn id_index_key(space: &[u8], id: &[u8; 32]) -> Vec<u8> {
     let mut key = space_prefix(space, 32);
     key.extend_from_slice(id);
     key
@@ -76,7 +76,7 @@ pub(crate) fn id_index_key(space: &str, id: &[u8; 32]) -> Vec<u8> {
 /// entry per op that revises or reacts to `target_id` (see
 /// [`Content::target`](harmony_core_types::Content::target)). A prefix range scan
 /// over `space_prefix ‖ target_id` lists the target's dependants.
-pub(crate) fn target_index_key(space: &str, target: &[u8; 32], id: &[u8; 32]) -> Vec<u8> {
+pub(crate) fn target_index_key(space: &[u8], target: &[u8; 32], id: &[u8; 32]) -> Vec<u8> {
     let mut key = space_prefix(space, 64);
     key.extend_from_slice(target);
     key.extend_from_slice(id);
@@ -85,7 +85,7 @@ pub(crate) fn target_index_key(space: &str, target: &[u8; 32], id: &[u8; 32]) ->
 
 /// Key of the redb blob-reference index: `space_prefix ‖ blob_hash`, valued by
 /// how many stored messages of the space reference that blob.
-pub(crate) fn blob_ref_key(space: &str, hash: &[u8; 32]) -> Vec<u8> {
+pub(crate) fn blob_ref_key(space: &[u8], hash: &[u8; 32]) -> Vec<u8> {
     let mut key = space_prefix(space, 32);
     key.extend_from_slice(hash);
     key
@@ -109,20 +109,25 @@ pub fn feed_channel(content: &Content) -> Option<ChannelId> {
         | Content::Channel(_)
         | Content::Pin(_)
         | Content::Vote(_)
-        | Content::Policy(_) => None,
+        | Content::Policy(_)
+        | Content::Admission(_) => None,
     }
 }
 
 /// Whether `content` is a SPACE-WIDE op that every view of the space folds
 /// whatever window it shows: the channel list, the custom-emoji set, call
-/// presence, pins and the space's policy (history sharing). These are few next to posts, so they are always loaded whole.
+/// presence, pins, the space's policy (history sharing) and join requests. These are
+/// few next to posts, so they are always loaded whole.
 pub fn is_space_meta(content: &Content) -> bool {
     match content {
+        // Join requests and their answers (DEFERRED.md #117) are folded space-wide
+        // (the invite dialog's waiting list), so they load whole like the rest.
         Content::Channel(_)
         | Content::Emoji(_)
         | Content::Call(_)
         | Content::Pin(_)
-        | Content::Policy(_) => true,
+        | Content::Policy(_)
+        | Content::Admission(_) => true,
         Content::Post(_)
         | Content::Vote(_)
         | Content::Edit { .. }
@@ -138,7 +143,7 @@ pub fn is_space_meta(content: &Content) -> bool {
 /// scan over `space_prefix ‖ channel` lists that channel's lines in `(logical, id)`
 /// order, newest last.
 pub(crate) fn line_index_key(
-    space: &str,
+    space: &[u8],
     channel: &ChannelId,
     logical: u64,
     id: &[u8; 32],
@@ -153,7 +158,7 @@ pub(crate) fn line_index_key(
 /// Key of one OpenMLS storage entry of a space's group state:
 /// `space_prefix ‖ openmls_key`. A prefix range scan over [`space_prefix`]
 /// lists the space's whole state.
-pub(crate) fn group_entry_key(space: &str, entry: &[u8]) -> Vec<u8> {
+pub(crate) fn group_entry_key(space: &[u8], entry: &[u8]) -> Vec<u8> {
     let mut key = space_prefix(space, entry.len());
     key.extend_from_slice(entry);
     key
@@ -171,7 +176,7 @@ pub(crate) fn message_blob_hashes(message: &Message) -> std::collections::BTreeS
 }
 
 /// Inclusive `[lo, hi]` byte-key bounds covering exactly `space`'s messages.
-pub(crate) fn space_bounds(space: &str) -> (Vec<u8>, Vec<u8>) {
+pub(crate) fn space_bounds(space: &[u8]) -> (Vec<u8>, Vec<u8>) {
     (
         message_key(space, u64::MIN, &[0x00; 32]),
         message_key(space, u64::MAX, &[0xFF; 32]),
@@ -202,15 +207,15 @@ pub(crate) fn expiry_index_key(expires_at_ms: u64, message_key: &[u8]) -> Vec<u8
 /// Composite key for the media send-counter reservation table:
 ///
 /// ```text
-/// [channel_len: u32 BE][space utf8][epoch: u64 BE][kid: u64 BE]
+/// [space_len: u32 BE][space id][epoch: u64 BE][kid: u64 BE]
 /// ```
 ///
 /// Same hand-built, space-length-prefixed scheme as [`message_key`] (redb 4.x has
 /// no tuple-key impls). The length prefix keeps each space's keys unambiguous even
 /// if a space name contains arbitrary bytes; epoch+kid are big-endian only for a
 /// stable, total byte order (no range scan relies on it). Shared by both store impls.
-pub(crate) fn media_counter_key(space: &str, epoch: u64, kid: u64) -> Vec<u8> {
-    let chan = space.as_bytes();
+pub(crate) fn media_counter_key(space: &[u8], epoch: u64, kid: u64) -> Vec<u8> {
+    let chan = space;
     let mut key = Vec::with_capacity(4 + chan.len() + 8 + 8);
     key.extend_from_slice(&(chan.len() as u32).to_be_bytes());
     key.extend_from_slice(chan);
@@ -222,20 +227,32 @@ pub(crate) fn media_counter_key(space: &str, epoch: u64, kid: u64) -> Vec<u8> {
 /// Decode a stored message value. A row that does not decode is a typed error.
 /// The [`MembershipStore`] row key: `[slot tag][space utf8]`, so one slot's rows
 /// are a contiguous range in space-name order.
-pub(crate) fn membership_key(slot: MembershipSlot, space: &str) -> Vec<u8> {
+pub(crate) fn membership_key(slot: MembershipSlot, space: &[u8]) -> Vec<u8> {
     let mut key = Vec::with_capacity(1 + space.len());
     key.push(slot.tag());
-    key.extend_from_slice(space.as_bytes());
+    key.extend_from_slice(space);
     key
 }
 
-/// Split a [`membership_key`] back into its space name (the slot tag is the
-/// caller's range). A non-UTF-8 name is corruption.
+/// Split a [`membership_key`] back into its space id (the slot tag is the
+/// caller's range). A key of any other length is corruption.
 pub(crate) fn membership_space(key: &[u8]) -> Result<harmony_core_types::SpaceId, StoreError> {
-    let name = key.get(1..).unwrap_or_default();
-    String::from_utf8(name.to_vec())
+    key.get(1..)
+        .and_then(|id| <[u8; 32]>::try_from(id).ok())
         .map(harmony_core_types::SpaceId)
-        .map_err(|_| StoreError::Corrupt("membership row key is not UTF-8".into()))
+        .ok_or_else(|| StoreError::Corrupt("membership row key is not a space id".into()))
+}
+
+/// The key of a space in the string-keyed tables (groups, pending commits, relay
+/// cursors, peers, topic keys): its id in hex.
+pub(crate) fn space_str(space: &harmony_core_types::SpaceId) -> String {
+    space.to_hex()
+}
+
+/// Parse a [`space_str`] key back; anything else is corruption.
+pub(crate) fn space_from_str(key: &str) -> Result<harmony_core_types::SpaceId, StoreError> {
+    harmony_core_types::SpaceId::from_hex(key)
+        .ok_or_else(|| StoreError::Corrupt("space key is not a space id".into()))
 }
 
 pub(crate) fn decode_message(bytes: &[u8]) -> Result<Message, StoreError> {

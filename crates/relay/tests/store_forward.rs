@@ -26,7 +26,7 @@ use harmony_relay::{
 use harmony_store::RedbStore;
 
 fn space() -> SpaceId {
-    SpaceId("general".to_string())
+    SpaceId::from_label("general")
 }
 
 /// A [`RelayInstance`] no other call in this test binary returns, standing in for
@@ -143,8 +143,8 @@ fn request_cursors(relay: &Relay, space: &SpaceId) -> Vec<CatchUpCursor> {
 //    space Y; catch-up on Y returns Y's missing frames only, X unaffected.
 #[test]
 fn cursors_are_per_space_not_global() {
-    let x = SpaceId("x".to_string());
-    let y = SpaceId("y".to_string());
+    let x = SpaceId::from_label("x");
+    let y = SpaceId::from_label("y");
     let a = IdentityId([1; 32]);
 
     let mut server = relay();
@@ -403,7 +403,7 @@ fn cursors_survive_a_store_restart() {
     );
 
     // A space with no persisted cursors asks from the beginning of everyone.
-    assert!(request_cursors(&relay, &SpaceId("never-joined".to_string())).is_empty());
+    assert!(request_cursors(&relay, &SpaceId::from_label("never-joined")).is_empty());
 }
 
 // === 2. REPLAY ORDER, end-to-end through real crypto ===
@@ -453,7 +453,7 @@ fn two_member_group() -> (SpaceGroup, SpaceGroup, DeviceSigner, IdentityId) {
     let (a_id, a_cred) = device_of(&a_signer);
     let (_b_id, b_cred) = device_of(&b_signer);
 
-    let mut group_a = SpaceGroup::create(&ch, &a_signer, &a_cred).expect("create");
+    let mut group_a = SpaceGroup::create(&ch, &a_signer, &a_cred, b"ctx").expect("create");
     let pending_b = PendingMember::new(&ch);
     let kp_b = pending_b
         .publish_key_package(&b_signer, &b_cred)
@@ -532,8 +532,8 @@ fn replay_preserves_commit_before_app_frame_so_offline_peer_decrypts() {
 // ack marks, and catch-up cursor — while leaving a sibling space fully intact.
 #[test]
 fn forget_space_drops_only_that_space() {
-    let x = SpaceId("x".to_string());
-    let y = SpaceId("y".to_string());
+    let x = SpaceId::from_label("x");
+    let y = SpaceId::from_label("y");
     let a = IdentityId([1; 32]);
 
     let mut server = relay();
@@ -565,7 +565,7 @@ fn forget_space_drops_only_that_space() {
 
     // Idempotent: forgetting an already-forgotten (or never-seen) space is fine.
     server.forget_space(&x);
-    server.forget_space(&SpaceId("never".to_string()));
+    server.forget_space(&SpaceId::from_label("never"));
 }
 
 // === LOW-1: per-space buffer memory cap (mem-DoS backstop) ===

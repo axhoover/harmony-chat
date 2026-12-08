@@ -47,6 +47,8 @@ pub(crate) enum AccountAlert {
 pub(crate) enum Modal {
     None,
     AddSpace,
+    /// The Discover dialog: spaces shared in your spaces (`discover.rs`).
+    Discover,
 }
 
 /// An open right-click context menu on a space in the rail: which space and
@@ -106,7 +108,8 @@ pub(crate) struct ReactPicker {
 #[derive(Clone, PartialEq)]
 pub(crate) struct InvitePrompt {
     pub(crate) space: SpaceId,
-    pub(crate) link: String,
+    /// The link just made, or `None` while choosing a new invite's options.
+    pub(crate) link: Option<String>,
 }
 
 /// The message the composer is currently REPLYING to (a quoted-reply draft). Holds the
@@ -207,6 +210,14 @@ pub(crate) struct Ui {
     /// as "waiting" with a cancel button. Cleared on `SpaceJoined` /
     /// `SpaceLeft`.
     pub(crate) joining: Signal<Vec<SpaceId>>,
+    /// Each space's context (name, description, invites, approvals; DEFERRED.md
+    /// #117), from `SpaceContextChanged` and seeded at startup.
+    pub(crate) contexts: Signal<HashMap<SpaceId, harmony_core_types::SpaceContext>>,
+    /// The name an invite link suggested for a space we are still joining (shown
+    /// until its context arrives with the Welcome).
+    pub(crate) join_names: Signal<HashMap<SpaceId, String>>,
+    /// Why a pending join is stuck, per space: refused, or waiting for approval.
+    pub(crate) join_status: Signal<HashMap<SpaceId, String>>,
     pub(crate) messages: Signal<HashMap<SpaceId, Vec<Message>>>,
     /// Per-space folded view of `messages` (edits, deletes, reactions, the custom-emoji
     /// set, call lines), kept current ONE op at a time so a render never re-folds the
@@ -297,6 +308,16 @@ pub(crate) struct Ui {
     pub(crate) user_menu: Signal<Option<UserMenu>>,
     /// A generated invite link being shown for sharing, if any.
     pub(crate) invite: Signal<Option<InvitePrompt>>,
+    /// An invite link the next join dialog opens with (set by an invite embed
+    /// or the Discover dialog, taken by `AddSpaceModal`).
+    pub(crate) join_prefill: Signal<String>,
+    /// What each looked-up domain's `_harmony` TXT records say, by normalized
+    /// domain: `None` while the lookup runs, `Some(Err)` when it failed
+    /// (`discover::check_domain`). Kept for the session.
+    /// When each domain was last looked up (`discover::DOMAIN_CACHE_TTL`).
+    pub(crate) domain_checked: Signal<HashMap<String, std::time::Instant>>,
+    pub(crate) domains:
+        Signal<HashMap<String, Option<Result<harmony_core_types::DomainRecords, String>>>>,
     /// The open emoji REACT picker popover (M3 reactions), if any.
     pub(crate) react_picker: Signal<Option<ReactPicker>>,
     /// The message the composer is currently replying to (a quoted-reply draft), if

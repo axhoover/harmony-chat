@@ -88,11 +88,11 @@ fn post(text: &str) -> Content {
 
 #[test]
 fn a_newcomer_receives_channels_and_recent_history() {
-    let space = SpaceId("s".into());
+    let space = SpaceId::from_label("s");
     let mut a = node("alice");
     let mut b = node("bob");
     let mut c = node("carol");
-    a.engine.create_space(&space).expect("create");
+    a.engine.create_space(&space, "test").expect("create");
     // Bob joins first and talks, so the bundle carries more than one author.
     let state = admit(&mut a, &mut b, &space, 1_000);
     b.engine
@@ -234,10 +234,10 @@ fn a_newcomer_receives_channels_and_recent_history() {
 
 #[test]
 fn old_channels_survive_the_history_window() {
-    let space = SpaceId("s".into());
+    let space = SpaceId::from_label("s");
     let mut a = node("alice");
     let mut b = node("bob");
-    a.engine.create_space(&space).expect("create");
+    a.engine.create_space(&space, "test").expect("create");
     let create = a
         .engine
         .send_op(
@@ -272,12 +272,12 @@ fn old_channels_survive_the_history_window() {
 
 #[test]
 fn a_bundle_from_another_space_or_a_tampered_one_is_dropped() {
-    let s1 = SpaceId("one".into());
-    let s2 = SpaceId("two".into());
+    let s1 = SpaceId::from_label("one");
+    let s2 = SpaceId::from_label("two");
     let mut a = node("alice");
     let mut b = node("bob");
-    a.engine.create_space(&s1).expect("create");
-    a.engine.create_space(&s2).expect("create");
+    a.engine.create_space(&s1, "test").expect("create");
+    a.engine.create_space(&s2, "test").expect("create");
     a.engine
         .send_op(&s1, post("secret"), None, 500)
         .expect("post");
@@ -325,10 +325,10 @@ fn last_id(node: &Node, space: &SpaceId) -> harmony_core_types::MessageId {
 #[test]
 fn pins_polls_and_threads_are_checked_on_send_and_fold_on_the_peer() {
     use harmony_core_types::{ChannelId, PinChange, PinOp, Vote};
-    let space = SpaceId("s".into());
+    let space = SpaceId::from_label("s");
     let mut a = node("alice");
     let mut b = node("bob");
-    a.engine.create_space(&space).expect("create");
+    a.engine.create_space(&space, "test").expect("create");
     let _ = admit(&mut a, &mut b, &space, 1_000);
 
     let sent = a
@@ -469,10 +469,10 @@ fn pins_polls_and_threads_are_checked_on_send_and_fold_on_the_peer() {
 #[test]
 fn a_pinned_post_older_than_the_window_reaches_a_newcomer() {
     use harmony_core_types::{PinChange, PinOp};
-    let space = SpaceId("s".into());
+    let space = SpaceId::from_label("s");
     let mut a = node("alice");
     let mut b = node("bob");
-    a.engine.create_space(&space).expect("create");
+    a.engine.create_space(&space, "test").expect("create");
     a.engine
         .send_op(&space, post("rules"), None, 1_000)
         .expect("post");
@@ -510,10 +510,10 @@ fn a_pinned_post_older_than_the_window_reaches_a_newcomer() {
 #[test]
 fn a_space_that_stopped_sharing_history_sends_state_only() {
     use harmony_core_types::PolicyChange;
-    let space = SpaceId("s".into());
+    let space = SpaceId::from_label("s");
     let mut a = node("alice");
     let mut b = node("bob");
-    a.engine.create_space(&space).expect("create");
+    a.engine.create_space(&space, "test").expect("create");
     a.engine
         .send_op(
             &space,
