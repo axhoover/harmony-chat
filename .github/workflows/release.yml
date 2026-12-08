@@ -274,10 +274,13 @@ jobs:
           VERSION: ${{ needs.prepare.outputs.version }}
           ARCH: ${{ matrix.arch }}
         run: |
+          # dx leaves TWO .app trees: the build output (target/dx/<app>/release/macos/…) and
+          # the bundle (target/dx/<app>/bundle/macos/macos/…). Publish the bundle.
           mapfile_compat=()
-          while IFS= read -r line; do mapfile_compat+=("$line"); done < <(find target/dx -type d -name "*.app" -prune)
+          while IFS= read -r line; do mapfile_compat+=("$line"); done < <(find target/dx -type d -name "*.app" -path "*/bundle/macos/*" -prune)
           if [[ "${#mapfile_compat[@]}" -ne 1 ]]; then
-            echo "::error::Expected exactly one .app under target/dx, found ${#mapfile_compat[@]}."
+            echo "::error::Expected exactly one .app under target/dx/*/bundle/macos, found ${#mapfile_compat[@]}."
+            find target/dx -type d -name "*.app" -prune
             exit 1
           fi
           app="${mapfile_compat[0]}"
