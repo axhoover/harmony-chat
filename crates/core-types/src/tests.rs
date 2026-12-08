@@ -454,6 +454,9 @@ fn channel_changes_validate_and_round_trip() {
         ChannelChange::Create {
             name: " design ".to_string(),
         },
+        ChannelChange::CreateVoice {
+            name: "General".to_string(),
+        },
         ChannelChange::Rename {
             target: other,
             name: "design-2".to_string(),
@@ -479,6 +482,9 @@ fn channel_changes_validate_and_round_trip() {
     let bad = [
         ChannelChange::Create {
             name: "   ".to_string(),
+        },
+        ChannelChange::CreateVoice {
+            name: "bell\u{7}".to_string(),
         },
         ChannelChange::Create {
             name: "x".repeat(MAX_CHANNEL_NAME_CHARS + 1),

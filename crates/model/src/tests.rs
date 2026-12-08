@@ -110,6 +110,17 @@ fn channel_op(tag: u8, author: u8, logical: u64, change: ChannelChange) -> Messa
     op(tag, author, logical, Content::Channel(change))
 }
 
+fn create_voice(tag: u8, author: u8, logical: u64, name: &str) -> Message {
+    channel_op(
+        tag,
+        author,
+        logical,
+        ChannelChange::CreateVoice {
+            name: name.to_string(),
+        },
+    )
+}
+
 fn create(tag: u8, author: u8, logical: u64, name: &str) -> Message {
     channel_op(
         tag,
@@ -276,6 +287,37 @@ fn names(list: &ChannelList) -> Vec<String> {
 }
 
 // === Channels ===
+
+/// A voice channel is a channel like any other (listed, renamed, deleted, arranged)
+/// whose kind is fixed by its create op; `#general` and `Create` channels are text.
+#[test]
+fn a_voice_channel_is_listed_with_its_kind() {
+    use harmony_core_types::ChannelKind;
+    let ops = [
+        create(1, ALICE, 1, "design"),
+        create_voice(2, BOB, 2, " General "),
+        rename(3, ALICE, 5, 2, "Lounge"),
+        create_voice(4, BOB, 3, "gone"),
+        drop_channel(5, ALICE, 6, 4),
+    ];
+    let list = fold_channels(&ops);
+    assert_eq!(names(&list), vec!["general", "design", "Lounge"]);
+    let voice = ChannelId(id(2).0);
+    assert_eq!(list.get(&voice).map(|c| c.kind), Some(ChannelKind::Voice));
+    assert_eq!(
+        list.get(&ChannelId(id(1).0)).map(|c| c.kind),
+        Some(ChannelKind::Text)
+    );
+    assert!(list.is_voice(&voice));
+    // Text channels, `#general`, a deleted voice channel and an unknown id are not.
+    assert!(!list.is_voice(&ChannelId(id(1).0)));
+    assert!(!list.is_voice(&ChannelId::GENERAL));
+    assert!(!list.is_voice(&ChannelId(id(4).0)));
+    assert!(!list.is_voice(&ChannelId([99; 32])));
+    let mut reversed = ops.to_vec();
+    reversed.reverse();
+    assert_eq!(fold_channels(&reversed), list);
+}
 
 #[test]
 fn channels_list_general_first_then_by_creation() {
@@ -818,6 +860,8 @@ fn mixed_log() -> Vec<Message> {
         drop_channel(34, BOB, 9, 33),
         rename(35, ALICE, 1, 36, "before-its-create"),
         create(36, ALICE, 1, "x"),
+        create_voice(87, BOB, 4, "lounge"),
+        rename(88, ALICE, 10, 87, "lounge-2"),
         topic(62, ALICE, 7, 30, "all things design"),
         topic(63, BOB, 9, 30, "a newer topic"),
         topic(64, CAROL, 4, 0, "welcome"),
@@ -964,8 +1008,9 @@ fn every_fold_is_independent_of_arrival_order() {
         names(&reference.channels),
         // "x" (renamed before-its-create) was filed under "Work", after the
         // uncategorized channels.
-        vec!["general", "bob-renames", "before-its-create"]
+        vec!["general", "bob-renames", "lounge-2", "before-its-create"]
     );
+    assert!(reference.channels.is_voice(&ChannelId(id(87).0)));
     let design = reference
         .channels
         .get(&ChannelId(id(30).0))

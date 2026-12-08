@@ -77,6 +77,30 @@ pub(crate) fn channel_in_view_now(ui: Ui, space: &SpaceId) -> ChannelId {
     channel_in_view(&ui.selected_channel.peek(), &ui.models.peek(), space)
 }
 
+/// Whether `channel` is a VOICE channel of `space`: the only kind the app offers
+/// (and shows) a call in. Subscribes the caller.
+pub(crate) fn is_voice_channel(ui: Ui, space: &SpaceId, channel: &ChannelId) -> bool {
+    ui.models
+        .read()
+        .get(space)
+        .is_some_and(|model| model.channels.is_voice(channel))
+}
+
+/// The name every new space's first voice channel gets.
+pub(crate) const DEFAULT_VOICE_CHANNEL: &str = "General";
+
+/// Give a space we just founded its first voice channel, so a call can start
+/// without anyone creating one. Best-effort: a failure only means the founder
+/// creates it by hand.
+pub(crate) async fn add_default_voice_channel(session: &Session, space: &SpaceId) {
+    let create = Content::Channel(harmony_core_types::ChannelChange::CreateVoice {
+        name: DEFAULT_VOICE_CHANNEL.to_string(),
+    });
+    if let Err(e) = session.handle.send_op(space.clone(), create, None).await {
+        tracing::warn!(?space, "could not create the first voice channel: {e}");
+    }
+}
+
 /// The name of the channel in view in `space` (subscribes the caller, for a render).
 pub(crate) fn channel_name_in_view(ui: Ui, space: &SpaceId) -> String {
     let models = ui.models.read();
@@ -752,6 +776,16 @@ pub(crate) async fn start_call(mut ui: Ui, space: &SpaceId, channel: ChannelId) 
     let Some(session) = ui.session.peek().clone() else {
         return;
     };
+    // Calls live in voice channels only.
+    let voice = ui
+        .models
+        .peek()
+        .get(space)
+        .is_some_and(|model| model.channels.is_voice(&channel));
+    if !voice {
+        show_notice(ui, "Calls happen in voice channels.".to_string());
+        return;
+    }
     let current = ui.call_rooms.peek().get(space).copied();
     match current {
         Some(room) if room == channel => return,

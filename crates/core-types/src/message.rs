@@ -239,7 +239,7 @@ impl Post {
 /// id. APPEND-ONLY: a new change takes the next variant.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ChannelChange {
-    /// Create a text channel named `name`.
+    /// Create a TEXT channel named `name` ([`ChannelKind::Text`]).
     Create { name: String },
     /// Rename `target` to `name` (the newest rename by its creator wins).
     Rename {
@@ -279,6 +279,30 @@ pub enum ChannelChange {
         category: String,
         rank: i32,
     },
+    /// Create a VOICE channel named `name`: a channel like any other (it has an id,
+    /// a name and a feed), and the only kind that can hold a call
+    /// ([`ChannelKind::Voice`]). Renamed, deleted and arranged like a text channel.
+    CreateVoice { name: String },
+}
+
+/// What a channel is for. Fixed by the op that created it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ChannelKind {
+    /// Messages only ([`ChannelChange::Create`], and `#general`).
+    Text,
+    /// Messages and a call people can join ([`ChannelChange::CreateVoice`]).
+    Voice,
+}
+
+impl ChannelChange {
+    /// The name and kind of the channel this op creates, if it creates one.
+    pub fn creates(&self) -> Option<(&str, ChannelKind)> {
+        match self {
+            ChannelChange::Create { name } => Some((name, ChannelKind::Text)),
+            ChannelChange::CreateVoice { name } => Some((name, ChannelKind::Voice)),
+            _ => None,
+        }
+    }
 }
 
 /// A change to a space-wide policy, logged as [`Content::Policy`]. An append-only
@@ -414,7 +438,7 @@ impl Content {
             },
             Content::Emoji(change) => Ok(validate_custom_emoji(&change.name, &change.image)?),
             Content::Channel(change) => match change {
-                ChannelChange::Create { name } => {
+                ChannelChange::Create { name } | ChannelChange::CreateVoice { name } => {
                     crate::validate_channel_name(name)?;
                     Ok(())
                 }

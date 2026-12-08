@@ -216,7 +216,8 @@ Real-device audio cannot be CI-verified. After CI is green, a human runs this on
 **Windows:**
 1. Grant mic access: Settings → Privacy & security → Microphone → enable **"Let desktop apps
    access your microphone"** (the Windows analogue of macOS TCC). Without it, capture is silent.
-2. Two instances on one box: separate `HARMONY_DATA_DIR` each, same channel, both Call → audio
+2. Two instances on one box: separate `HARMONY_DATA_DIR` each, same VOICE channel (🔊 in the
+   channel list; a new space has "General"), both Join → audio
    both ways. (Native-rate device open lets them share one device; we never force 48 kHz.)
 3. **Cross-OS interop (headline):** one macOS + one Windows instance in the SAME call over
    `HARMONY_NET=internet`. Wire protocol is identical, so it exercises both audio backends at once.
@@ -528,8 +529,19 @@ that still binds new work:
   only when one of the people who linked it holds Manage space in it, so nobody can tuck
   someone else's space under this one. Parent members can see that a private channel exists and
   who was invited, not its name or content. Never decide access from the link fold.
-- **Every channel can hold its own CALL (a voice room); a member is in one per space (protocol
-  v20).** `CallEvent::{Join, Leave}` name `#general`'s call and `{JoinIn(ChannelId),
+- **Calls live in VOICE CHANNELS; a member is in one per space (protocol v20; Alex chose
+  Discord-style separate voice channels on 2026-12-08).** A channel has a KIND fixed by the op
+  that created it: `ChannelChange::Create` makes a text channel, `ChannelChange::CreateVoice` a
+  voice channel (`ChannelKind`, `ChannelView::kind`, `ChannelList::is_voice`; `#general` is
+  text). A voice channel is a channel like any other (id, name, feed, rename, delete, arrange)
+  that can also hold a call. The APP offers and shows a call only in a voice channel
+  (`helpers::start_call` refuses others, the rail lists the people in the call under the
+  channel's row, a text channel has no call button) and gives every space it founds a
+  "General" voice channel (`helpers::add_default_voice_channel`). The PROTOCOL does not enforce
+  the kind: a call op names any channel id (the engine does not look the channel up, as for a
+  post in an unknown channel), and `RunnerHandle::start_call(space)`, the `#general` room, stays
+  for tests and the hand tests; a room in a text channel is simply never shown (DEFERRED.md
+  #118). `CallEvent::{Join, Leave}` name `#general`'s call and `{JoinIn(ChannelId),
   LeaveIn(ChannelId)}` any other channel's (the general room has ONE encoding; `JoinIn(GENERAL)`
   is invalid). `harmony_model::fold_calls` keeps `rooms` (who is in which channel's call) and
   opens/closes call lines PER ROOM; a line shows in the feed of the channel its event names

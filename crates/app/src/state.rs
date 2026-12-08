@@ -67,6 +67,8 @@ pub(crate) type Typists = HashMap<IdentityId, (ChannelId, u64)>;
 #[derive(Clone, PartialEq)]
 pub(crate) enum ChannelAction {
     Create,
+    /// Create a voice channel (the only kind that holds a call).
+    CreateVoice,
     /// Rename the channel; the dialog starts from its current name.
     Rename(ChannelId, String),
     /// Delete the channel (named, for the confirmation).

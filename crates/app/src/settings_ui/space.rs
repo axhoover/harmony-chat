@@ -148,6 +148,7 @@ fn ChannelsSection(space: SpaceId) -> Element {
         .map(|m| m.channels.iter().cloned().collect())
         .unwrap_or_default();
     let create_space = space.clone();
+    let voice_space = space.clone();
     let can_manage = roles_ui::allowed(ui, &space, Permissions::MANAGE_CHANNELS);
     rsx! {
         SectionBlock { section: Section::SpaceChannels,
@@ -163,10 +164,15 @@ fn ChannelsSection(space: SpaceId) -> Element {
                             };
                             let (rename_space, delete_space) = (space.clone(), space.clone());
                             let (rename_ch, delete_ch) = (channel.clone(), channel.clone());
+                            let icon = if channel.kind == harmony_core_types::ChannelKind::Voice {
+                                "🔊"
+                            } else {
+                                "#"
+                            };
                             rsx! {
                                 li { key: "{channel_key(&channel.id)}", class: "settings-list-item",
                                     div { class: "settings-list-text",
-                                        span { class: "settings-list-name", "# {channel.name}" }
+                                        span { class: "settings-list-name", "{icon} {channel.name}" }
                                         span { class: "settings-hint", "{by}" }
                                     }
                                     if mine {
@@ -213,7 +219,18 @@ fn ChannelsSection(space: SpaceId) -> Element {
                             action: ChannelAction::Create,
                         }));
                     },
-                    "＋ Create channel"
+                    "＋ Create text channel"
+                }
+                button {
+                    class: "btn-ghost",
+                    disabled: !can_manage,
+                    onclick: move |_| {
+                        ui.channel_prompt.clone().set(Some(ChannelPrompt {
+                            space: voice_space.clone(),
+                            action: ChannelAction::CreateVoice,
+                        }));
+                    },
+                    "＋ Create voice channel"
                 }
             }
         }

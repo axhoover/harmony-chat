@@ -412,13 +412,13 @@ fn CallPanel() -> Element {
                 div { class: "call-panel-text",
                     strong { "In a call" }
                     if here {
-                        span { "{name} · #{room_name} · {people} here" }
+                        span { "{name} · 🔊 {room_name} · {people} here" }
                     } else {
                         button {
                             class: "call-panel-open",
                             title: "Go to the call",
                             onclick: move |_| select_space(ui, open_space.clone()),
-                            "{name} · #{room_name} · {people} here"
+                            "{name} · 🔊 {room_name} · {people} here"
                         }
                     }
                 }

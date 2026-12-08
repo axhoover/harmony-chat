@@ -5873,9 +5873,21 @@ kbd {
 }
 
 /* A channel with a live call: how many people are in it. */
-.rail-call {
-  flex: 0 0 auto;
-  font-size: 0.7857rem;
+.rail-voice-members-item {
+  list-style: none;
+}
+
+.rail-voice-members {
+  list-style: none;
+  margin: 0 0 4px;
+  padding: 0 8px 0 30px;
+}
+
+.rail-voice-member {
+  padding: 1px 0;
   color: var(--text-muted);
+  font-size: 0.8571rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
