@@ -233,8 +233,20 @@ pub(crate) fn InviteModal() -> Element {
 
     rsx! {
         div { class: "modal-scrim", onclick: close,
-            div { class: "modal modal-wide", onclick: move |e| e.stop_propagation(),
-                h3 { "Invite people to {name}" }
+            div {
+                class: "modal modal-wide",
+                id: "invite-dialog",
+                role: "dialog",
+                "aria-modal": "true",
+                "aria-labelledby": "invite-dialog-title",
+                onclick: move |e| e.stop_propagation(),
+                onkeydown: move |e| {
+                    if crate::a11y::is_escape(&e) {
+                        ui.invite.clone().set(None);
+                    }
+                },
+                crate::a11y::FocusScope { id: "invite-dialog", kind: crate::a11y::ScopeKind::Dialog }
+                h3 { id: "invite-dialog-title", "Invite people to {name}" }
                 if let Some(link) = prompt.link.clone() {
                     {
                         let copy_link = link.clone();

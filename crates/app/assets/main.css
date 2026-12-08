@@ -19,7 +19,18 @@
   --accent: #6d28d9;
   --accent-pressed: #5b21b6;
   --accent-soft: rgba(109, 40, 217, 0.15);
-  --danger: #e5484d;
+  --danger: #f2555a;
+  /* Accessibility tokens (WCAG 2.2 AA). Ratios are against --bg / --surface / --surface-2
+     and are asserted by the `theme_contrast` unit test, so a palette edit that breaks
+     one fails CI. */
+  --accent-text: #a78bfa; /* accent used AS TEXT: 7.1 / 6.6 / 6.2 : 1 */
+  --accent-strong: #b794f6;
+  --border-strong: #6b6b76; /* outlines that identify a control (fields): >= 3:1 */
+  --focus: #8ab4ff; /* the keyboard focus ring: >= 8:1 */
+  --danger-bg: #c93a3f; /* filled danger buttons: white text 5.1:1 */
+  --success: #3fb950;
+  --warn: #faa61a;
+  --ok: #3fb950;
 }
 
 [data-theme="light"] {
@@ -32,7 +43,15 @@
   --accent: #6d28d9;
   --accent-pressed: #5b21b6;
   --accent-soft: rgba(109, 40, 217, 0.15);
-  --danger: #d33;
+  --danger: #c62828;
+  --accent-text: #6d28d9;
+  --accent-strong: #5b21b6;
+  --border-strong: #8a8a94;
+  --focus: #1a56db;
+  --danger-bg: #c62828;
+  --success: #1a7f37;
+  --warn: #b45309;
+  --ok: #1a7f37;
 }
 
 /* System theme, light OS appearance: mirror the explicit light palette. */
@@ -47,12 +66,217 @@
     --accent: #6d28d9;
     --accent-pressed: #5b21b6;
     --accent-soft: rgba(109, 40, 217, 0.15);
-    --danger: #d33;
+    --danger: #c62828;
+    --accent-text: #6d28d9;
+    --accent-strong: #5b21b6;
+    --border-strong: #8a8a94;
+    --focus: #1a56db;
+    --danger-bg: #c62828;
+    --success: #1a7f37;
+    --warn: #b45309;
+    --ok: #1a7f37;
+  }
+}
+
+/* HIGH CONTRAST (WCAG 1.4.6 AAA text, 1.4.11 strong boundaries). Chosen explicitly
+   (`data-contrast="high"` on the root, set from Settings) or, when the person has
+   not chosen, by the OS "increase contrast" preference (`prefers-contrast: more`).
+   `data-contrast="standard"` opts out even when the OS asks for more. Dark is the
+   default high-contrast palette; a light theme gets the light one. */
+:root[data-contrast="high"],
+:root[data-contrast="high"] [data-theme] {
+  --bg: #000000;
+  --surface: #000000;
+  --surface-2: #0d0d0d;
+  --border: #b3b3b3;
+  --text: #ffffff;
+  --text-muted: #d9d9d9;
+  --accent: #6d28d9;
+  --accent-pressed: #5b21b6;
+  --accent-soft: rgba(167, 139, 250, 0.25);
+  --danger: #ff8a8d;
+  --accent-text: #c4b5fd;
+  --accent-strong: #c4b5fd;
+  --border-strong: #ffffff;
+  --focus: #ffd60a;
+  --danger-bg: #b4282d;
+  --success: #5fd47a;
+  --warn: #ffc14d;
+  --ok: #5fd47a;
+}
+
+:root[data-contrast="high"] [data-theme="light"] {
+  --bg: #ffffff;
+  --surface: #ffffff;
+  --surface-2: #f2f2f2;
+  --border: #4d4d4d;
+  --text: #000000;
+  --text-muted: #262626;
+  --accent: #4c1d95;
+  --accent-pressed: #3b0764;
+  --accent-soft: rgba(76, 29, 149, 0.15);
+  --danger: #a50e0e;
+  --accent-text: #4c1d95;
+  --accent-strong: #3b0764;
+  --border-strong: #000000;
+  --focus: #0040c1;
+  --danger-bg: #a50e0e;
+  --success: #0f5c24;
+  --warn: #7a3a00;
+  --ok: #0f5c24;
+}
+
+@media (prefers-color-scheme: light) {
+  :root[data-contrast="high"] [data-theme="system"] {
+    --bg: #ffffff;
+    --surface: #ffffff;
+    --surface-2: #f2f2f2;
+    --border: #4d4d4d;
+    --text: #000000;
+    --text-muted: #262626;
+    --accent: #4c1d95;
+    --accent-pressed: #3b0764;
+    --accent-soft: rgba(76, 29, 149, 0.15);
+    --danger: #a50e0e;
+    --accent-text: #4c1d95;
+    --accent-strong: #3b0764;
+    --border-strong: #000000;
+    --focus: #0040c1;
+    --danger-bg: #a50e0e;
+    --success: #0f5c24;
+    --warn: #7a3a00;
+    --ok: #0f5c24;
+  }
+}
+
+@media (prefers-contrast: more) {
+  :root:not([data-contrast]),
+  :root:not([data-contrast]) [data-theme] {
+    --bg: #000000;
+    --surface: #000000;
+    --surface-2: #0d0d0d;
+    --border: #b3b3b3;
+    --text: #ffffff;
+    --text-muted: #d9d9d9;
+    --accent: #6d28d9;
+    --accent-pressed: #5b21b6;
+    --accent-soft: rgba(167, 139, 250, 0.25);
+    --danger: #ff8a8d;
+    --accent-text: #c4b5fd;
+    --accent-strong: #c4b5fd;
+    --border-strong: #ffffff;
+    --focus: #ffd60a;
+    --danger-bg: #b4282d;
+    --success: #5fd47a;
+    --warn: #ffc14d;
+    --ok: #5fd47a;
+  }
+
+  :root:not([data-contrast]) [data-theme="light"] {
+    --bg: #ffffff;
+    --surface: #ffffff;
+    --surface-2: #f2f2f2;
+    --border: #4d4d4d;
+    --text: #000000;
+    --text-muted: #262626;
+    --accent: #4c1d95;
+    --accent-pressed: #3b0764;
+    --accent-soft: rgba(76, 29, 149, 0.15);
+    --danger: #a50e0e;
+    --accent-text: #4c1d95;
+    --accent-strong: #3b0764;
+    --border-strong: #000000;
+    --focus: #0040c1;
+    --danger-bg: #a50e0e;
+    --success: #0f5c24;
+    --warn: #7a3a00;
+    --ok: #0f5c24;
+  }
+}
+
+@media (prefers-contrast: more) and (prefers-color-scheme: light) {
+  :root:not([data-contrast]) [data-theme="system"] {
+    --bg: #ffffff;
+    --surface: #ffffff;
+    --surface-2: #f2f2f2;
+    --border: #4d4d4d;
+    --text: #000000;
+    --text-muted: #262626;
+    --accent: #4c1d95;
+    --accent-pressed: #3b0764;
+    --accent-soft: rgba(76, 29, 149, 0.15);
+    --danger: #a50e0e;
+    --accent-text: #4c1d95;
+    --accent-strong: #3b0764;
+    --border-strong: #000000;
+    --focus: #0040c1;
+    --danger-bg: #a50e0e;
+    --success: #0f5c24;
+    --warn: #7a3a00;
+    --ok: #0f5c24;
   }
 }
 
 * {
   box-sizing: border-box;
+}
+
+/* ===================== Keyboard focus (WCAG 2.4.7, 2.4.13) =====================
+   ONE visible ring for every focusable thing, shown for keyboard focus only
+   (`:focus-visible`), never removed. 2px solid, offset so it never merges with the
+   control's own border, in --focus (>= 8:1 on every theme surface). Do NOT add
+   `outline: none` anywhere: the `a11y_lint` test refuses it. */
+:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+/* Text fields show focus with the ring too, tight to the field. */
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible {
+  outline-offset: 0;
+}
+
+/* A focused row or message is never hidden under the sticky composer or a top bar
+   (WCAG 2.4.11). */
+.msg-line,
+.msg-group,
+.rail-channel,
+.rail-item,
+.member-row {
+  scroll-margin-block: 72px;
+}
+
+/* Text that exists only for screen readers (status words beside a coloured dot,
+   live-region announcements). The standard visually-hidden pattern. */
+.sr-only {
+  position: absolute !important;
+  width: 1px !important;
+  height: 1px !important;
+  padding: 0 !important;
+  margin: -1px !important;
+  overflow: hidden !important;
+  clip: rect(0, 0, 0, 0) !important;
+  white-space: nowrap !important;
+  border: 0 !important;
+}
+
+/* A "skip to messages" link: invisible until it receives keyboard focus. */
+.skip-link {
+  position: absolute;
+  left: 8px;
+  top: -48px;
+  z-index: 1000;
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--text);
+  border: 2px solid var(--focus);
+}
+
+.skip-link:focus {
+  top: 8px;
 }
 
 html,
@@ -62,11 +286,17 @@ body {
   height: 100%;
 }
 
+/* TEXT SIZE (WCAG 1.4.4): every font size is in rem, so this ONE root size scales
+   the whole app. `--text-scale` is set on the root from Settings (1 = 14px). */
+html {
+  font-size: calc(14px * var(--text-scale, 1));
+}
+
 body {
   font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
   background: var(--bg);
   color: var(--text);
-  font-size: 14px;
+  font-size: 1rem;
   line-height: 1.5;
   -webkit-font-smoothing: antialiased;
 }
@@ -96,17 +326,16 @@ select {
   font-size: inherit;
   color: var(--text);
   background: var(--bg);
-  border: 1px solid var(--border);
+  /* --border-strong: a field's outline is what identifies it (WCAG 1.4.11, >= 3:1). */
+  border: 1px solid var(--border-strong);
   border-radius: 8px;
   padding: 10px 12px;
-  outline: none;
   transition: border-color 0.15s ease, box-shadow 0.15s ease;
 }
 
 input:focus,
 select:focus {
-  border-color: var(--accent);
-  box-shadow: 0 0 0 3px var(--accent-soft);
+  border-color: var(--focus);
 }
 
 .btn-accent {
@@ -128,7 +357,7 @@ select:focus {
 }
 
 .btn-danger {
-  background: var(--danger);
+  background: var(--danger-bg);
   color: #fff;
   border-radius: 8px;
   padding: 10px 16px;
@@ -176,7 +405,7 @@ select:focus {
 }
 
 .gate-wordmark {
-  font-size: 28px;
+  font-size: 2rem;
   font-weight: 700;
   letter-spacing: -1px;
   margin: 0;
@@ -193,18 +422,18 @@ select:focus {
 
 .gate-error {
   color: var(--danger);
-  font-size: 13px;
+  font-size: 0.9286rem;
   min-height: 18px;
 }
 
 .gate-switch {
   color: var(--text-muted);
-  font-size: 13px;
+  font-size: 0.9286rem;
   text-align: center;
 }
 
 .gate-switch button {
-  color: var(--accent);
+  color: var(--accent-text);
   text-decoration: underline;
 }
 
@@ -213,7 +442,7 @@ select:focus {
   display: flex;
   align-items: center;
   gap: 8px;
-  font-size: 13px;
+  font-size: 0.9286rem;
   color: var(--text-muted);
 }
 
@@ -226,11 +455,11 @@ select:focus {
   flex-wrap: wrap;
   justify-content: center;
   gap: 4px 14px;
-  font-size: 13px;
+  font-size: 0.9286rem;
 }
 
 .btn-link {
-  color: var(--accent);
+  color: var(--accent-text);
   text-decoration: underline;
   padding: 0;
 }
@@ -259,7 +488,7 @@ select:focus {
 }
 
 .link-number {
-  font-size: 32px;
+  font-size: 2.2857rem;
   font-weight: 700;
   letter-spacing: 6px;
   text-align: center;
@@ -271,7 +500,7 @@ select:focus {
   position: fixed;
   left: 20px;
   bottom: 16px;
-  font-size: 12px;
+  font-size: 0.8571rem;
   color: var(--text-muted);
   padding: 6px 10px;
   border-radius: 8px;
@@ -297,7 +526,7 @@ select:focus {
   display: flex;
   align-items: center;
   justify-content: center;
-  font-size: 15px;
+  font-size: 1.0714rem;
   line-height: 1;
   opacity: 0.35;
   background: var(--surface-2);
@@ -338,14 +567,18 @@ select:focus {
 }
 
 .members-header {
+  margin: 0;
+  font-weight: inherit;
   padding: 14px 14px 8px;
   color: var(--text-muted);
-  font-size: 12px;
+  font-size: 0.8571rem;
   text-transform: uppercase;
   letter-spacing: 0.06em;
 }
 
 .members-list {
+  list-style: none;
+  margin: 0;
   flex: 1;
   overflow-y: auto;
   display: flex;
@@ -355,6 +588,9 @@ select:focus {
 }
 
 .member-row {
+  width: 100%;
+  text-align: left;
+  color: inherit;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -368,7 +604,7 @@ select:focus {
 }
 
 .member-name {
-  font-size: 14px;
+  font-size: 1rem;
   font-weight: 500;
   white-space: nowrap;
   overflow: hidden;
@@ -377,40 +613,61 @@ select:focus {
 
 .member-you {
   margin-left: 4px;
-  font-size: 11px;
+  font-size: 0.7857rem;
   color: var(--text-muted);
 }
 
-/* A small presence dot on a member row (online/offline/unknown), pinned right. */
+/* A small presence dot on a member row, pinned right. Each state has its own SHAPE
+   as well as its own colour (WCAG 1.4.1: never colour alone): online = filled disc,
+   away = crescent, do-not-disturb = disc with a bar, offline = hollow ring,
+   unknown = faint hollow ring. The row also carries the state as text for screen
+   readers (`.sr-only`). */
 .member-presence {
   margin-left: auto;
-  width: 9px;
-  height: 9px;
+  width: 10px;
+  height: 10px;
   border-radius: 50%;
   flex: 0 0 auto;
+  position: relative;
+  box-sizing: border-box;
 }
 
 .member-presence.online {
-  background: var(--ok, #3ba55d);
+  background: var(--ok);
 }
 
-/* Manual-status overlay colours, shown only while the member is online. */
+/* Manual-status overlays, shown only while the member is online. */
 .member-presence.away {
-  background: var(--warn, #faa61a);
+  background: var(--warn);
+  /* A crescent: a disc with a bite out of its top-left corner. */
+  -webkit-mask: radial-gradient(circle at 25% 25%, transparent 3px, #000 3.5px);
+  mask: radial-gradient(circle at 25% 25%, transparent 3px, #000 3.5px);
 }
 
 .member-presence.dnd {
-  background: var(--danger, #ed4245);
+  background: var(--danger);
+}
+
+.member-presence.dnd::after {
+  content: "";
+  position: absolute;
+  left: 2px;
+  right: 2px;
+  top: 4px;
+  height: 2px;
+  border-radius: 1px;
+  background: var(--surface);
 }
 
 .member-presence.offline {
-  background: var(--text-muted);
-  opacity: 0.5;
+  background: transparent;
+  border: 2px solid var(--text-muted);
 }
 
 .member-presence.unknown {
-  background: var(--text-muted);
-  opacity: 0.25;
+  background: transparent;
+  border: 2px dotted var(--text-muted);
+  opacity: 0.6;
 }
 
 /* The stacked identity block on a member row: the name (+ "you") above an optional
@@ -430,7 +687,7 @@ select:focus {
 
 /* The member's custom status message (one muted, ellipsised line under their name). */
 .member-status {
-  font-size: 11px;
+  font-size: 0.7857rem;
   color: var(--text-muted);
   white-space: nowrap;
   overflow: hidden;
@@ -471,13 +728,13 @@ select:focus {
   justify-content: space-between;
   padding: 4px 10px 10px;
   color: var(--text-muted);
-  font-size: 12px;
+  font-size: 0.8571rem;
   text-transform: uppercase;
   letter-spacing: 0.06em;
 }
 
 .rail-add {
-  font-size: 18px;
+  font-size: 1.2857rem;
   line-height: 1;
   width: 24px;
   height: 24px;
@@ -496,6 +753,21 @@ select:focus {
   display: flex;
   flex-direction: column;
   gap: 2px;
+}
+
+/* One space in the rail (role=listitem): its button, then its channels when open. */
+.rail-entry {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+/* The rail's section headings are real headings (screen-reader navigation) styled
+   exactly like the small uppercase labels they replaced. */
+.rail-heading {
+  margin: 0;
+  font: inherit;
+  color: inherit;
 }
 
 .rail-item {
@@ -547,7 +819,7 @@ select:focus {
 }
 
 .rail-joining-label {
-  font-size: 12px;
+  font-size: 0.8571rem;
   font-style: italic;
 }
 
@@ -564,7 +836,7 @@ select:focus {
 
 .rail-empty {
   color: var(--text-muted);
-  font-size: 13px;
+  font-size: 0.9286rem;
   padding: 10px;
   text-align: center;
 }
@@ -597,7 +869,7 @@ select:focus {
 }
 
 .wordmark {
-  font-size: 18px;
+  font-size: 1.2857rem;
   font-weight: 700;
   color: var(--text);
 }
@@ -610,16 +882,20 @@ select:focus {
 
 .topbar-channel {
   font-weight: 600;
+  /* A real <h1> (the page heading for screen readers), styled as before. */
+  margin: 0;
+  font-size: inherit;
+  line-height: inherit;
 }
 
 .topbar-epoch {
   color: var(--text-muted);
-  font-size: 12px;
+  font-size: 0.8571rem;
 }
 
 .topbar-conn {
   color: var(--text-muted);
-  font-size: 12px;
+  font-size: 0.8571rem;
 }
 
 /* Per-channel connection indicator dot (rail + topbar). */
@@ -630,21 +906,27 @@ select:focus {
   border-radius: 50%;
   margin-right: 6px;
   flex: 0 0 auto;
-  background: var(--text-muted, #8b8b93);
+  background: var(--text-muted);
 }
 
 .conn-dot.online {
-  background: var(--success, #3fb950);
+  background: var(--success);
   box-shadow: 0 0 0 2px rgba(63, 145, 80, 0.18);
 }
 
 .conn-dot.offline {
-  background: var(--danger, #e5534b);
+  background: var(--danger);
 }
 
 .conn-dot.unknown {
-  background: var(--text-muted, #8b8b93);
-  opacity: 0.5;
+  background: transparent;
+  border: 2px dotted var(--text-muted);
+}
+
+/* Offline: a hollow ring, so it differs from "connected" by shape, not just hue. */
+.conn-dot.offline {
+  background: transparent;
+  border: 2px solid var(--danger);
 }
 
 /* Push the voice-call controls to the right edge of the topbar. */
@@ -656,7 +938,7 @@ select:focus {
 .topbar-bell {
   position: relative;
   font: inherit;
-  font-size: 15px;
+  font-size: 1.0714rem;
   font-weight: 700;
   line-height: 1;
   width: 30px;
@@ -671,13 +953,13 @@ select:focus {
 }
 
 .topbar-bell:hover {
-  color: var(--text, #fff);
-  border-color: var(--accent, #7c3aed);
+  color: var(--text);
+  border-color: var(--accent);
 }
 
 .topbar-bell.has-mentions {
-  color: var(--accent-strong, #b794f6);
-  border-color: var(--accent, #7c3aed);
+  color: var(--accent-text);
+  border-color: var(--accent);
 }
 
 /* Small count badge on the bell. */
@@ -689,11 +971,11 @@ select:focus {
   height: 16px;
   padding: 0 4px;
   border-radius: 8px;
-  background: var(--accent-strong, #b794f6);
+  background: var(--accent-strong);
   color: #1a1a1f;
-  font-size: 10px;
+  font-size: 0.7143rem;
   font-weight: 800;
-  line-height: 16px;
+  line-height: 1.1429rem;
   text-align: center;
 }
 
@@ -707,7 +989,7 @@ select:focus {
   max-height: 70vh;
   display: flex;
   flex-direction: column;
-  background: var(--surface, #1e1e24);
+  background: var(--surface);
   border: 1px solid var(--border, rgba(255, 255, 255, 0.12));
   border-radius: 12px;
   box-shadow: 0 12px 40px rgba(0, 0, 0, 0.4);
@@ -716,6 +998,8 @@ select:focus {
 }
 
 .mention-inbox-head {
+  margin: 0;
+  font-size: inherit;
   padding: 12px 14px;
   font-weight: 700;
   border-bottom: 1px solid var(--border, rgba(255, 255, 255, 0.1));
@@ -724,7 +1008,7 @@ select:focus {
 .mention-inbox-empty {
   padding: 18px 14px;
   color: var(--text-muted);
-  font-size: 13px;
+  font-size: 0.9286rem;
 }
 
 .mention-inbox-list {
@@ -733,6 +1017,9 @@ select:focus {
 
 /* One mention row: channel · author on top, a one-line snippet below. */
 .mention-row {
+  display: block;
+  width: 100%;
+  text-align: left;
   padding: 9px 14px;
   border-bottom: 1px solid var(--border, rgba(255, 255, 255, 0.06));
   cursor: pointer;
@@ -744,7 +1031,7 @@ select:focus {
 
 /* An unread mention reads stronger (accent left border). */
 .mention-row.unread {
-  border-left: 3px solid var(--accent, #7c3aed);
+  border-left: 3px solid var(--accent);
   padding-left: 11px;
 }
 
@@ -752,12 +1039,12 @@ select:focus {
   display: flex;
   align-items: center;
   gap: 8px;
-  font-size: 12px;
+  font-size: 0.8571rem;
   margin-bottom: 2px;
 }
 
 .mention-row-channel {
-  color: var(--accent, #7c3aed);
+  color: var(--accent-text);
   font-weight: 600;
 }
 
@@ -769,14 +1056,14 @@ select:focus {
   width: 7px;
   height: 7px;
   border-radius: 50%;
-  background: var(--accent-strong, #b794f6);
+  background: var(--accent-strong);
   margin-left: auto;
   flex: 0 0 auto;
 }
 
 .mention-row-snippet {
-  font-size: 13px;
-  color: var(--text, #e6e6ea);
+  font-size: 0.9286rem;
+  color: var(--text);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -785,7 +1072,7 @@ select:focus {
 /* Voice call controls (milestone media-live). */
 .call-btn {
   font: inherit;
-  font-size: 13px;
+  font-size: 0.9286rem;
   padding: 5px 12px;
   border-radius: 6px;
   border: 1px solid var(--border);
@@ -795,35 +1082,35 @@ select:focus {
 }
 
 .call-btn:hover {
-  border-color: var(--accent, #4c7dff);
+  border-color: var(--accent);
 }
 
 .call-start {
-  border-color: var(--success, #3fb950);
-  color: var(--success, #3fb950);
+  border-color: var(--success);
+  color: var(--success);
 }
 
 .call-end {
-  border-color: var(--danger, #e5534b);
-  color: var(--danger, #e5534b);
+  border-color: var(--danger);
+  color: var(--danger);
 }
 
 .call-mute.muted {
-  background: var(--danger, #e5534b);
-  border-color: var(--danger, #e5534b);
+  background: var(--danger-bg);
+  border-color: var(--danger-bg);
   color: #fff;
 }
 
 /* Screen-share toggle (milestone screen-share); highlighted while actively sharing. */
 .call-screen.sharing {
-  background: var(--accent, #4c7dff);
-  border-color: var(--accent, #4c7dff);
+  background: var(--accent);
+  border-color: var(--accent);
   color: #fff;
 }
 
 .call-indicator {
-  color: var(--success, #3fb950);
-  font-size: 12px;
+  color: var(--success);
+  font-size: 0.8571rem;
   font-weight: 600;
   margin-right: 4px;
 }
@@ -847,7 +1134,7 @@ select:focus {
 
 .call-view-count {
   color: var(--text-muted);
-  font-size: 12px;
+  font-size: 0.8571rem;
 }
 
 .call-grid {
@@ -880,7 +1167,7 @@ select:focus {
 }
 
 .participant.speaking .participant-media {
-  box-shadow: 0 0 0 3px var(--success, #3fb950);
+  box-shadow: 0 0 0 3px var(--success);
 }
 
 /* A screen-sharing tile is wider and its media slot is a 16:9 video surface rather than a
@@ -926,7 +1213,7 @@ select:focus {
   right: 14px;
   z-index: 4001;
   font: inherit;
-  font-size: 13px;
+  font-size: 0.9286rem;
   padding: 6px 12px;
   border-radius: 8px;
   border: 1px solid rgba(255, 255, 255, 0.3);
@@ -948,7 +1235,7 @@ select:focus {
   top: 4px;
   right: 4px;
   font: inherit;
-  font-size: 12px;
+  font-size: 0.8571rem;
   line-height: 1;
   padding: 3px 6px;
   border-radius: 6px;
@@ -960,7 +1247,42 @@ select:focus {
   transition: opacity 120ms ease-in-out;
 }
 
+/* The fullscreen button sits left of expand. */
+.screen-fullscreen-btn {
+  right: 40px;
+}
+
+/* A remote tile's options button (volume + mute): the keyboard path to the menu
+   a mouse user opens by clicking the tile. Quiet until the tile is hovered or the
+   button is focused. */
+.participant {
+  position: relative;
+}
+
+.participant-menu-btn {
+  position: absolute;
+  top: 4px;
+  left: 4px;
+  min-width: 24px;
+  min-height: 24px;
+  border-radius: 6px;
+  color: var(--text-muted);
+  opacity: 0;
+  transition: opacity 120ms ease-in-out;
+}
+
+.participant:hover .participant-menu-btn,
+.participant:focus-within .participant-menu-btn {
+  opacity: 1;
+}
+
+.participant-menu-btn:hover {
+  background: var(--surface);
+  color: var(--text);
+}
+
 .participant-media:hover .screen-expand-btn,
+.participant-media:focus-within .screen-expand-btn,
 .participant.focused .screen-expand-btn {
   opacity: 1;
 }
@@ -989,7 +1311,7 @@ select:focus {
 }
 
 .participant-name {
-  font-size: 13px;
+  font-size: 0.9286rem;
   font-weight: 500;
   max-width: 100%;
   white-space: nowrap;
@@ -1011,7 +1333,7 @@ select:focus {
   position: absolute;
   right: -2px;
   bottom: -2px;
-  font-size: 12px;
+  font-size: 0.8571rem;
   line-height: 1;
   background: var(--surface);
   border-radius: 50%;
@@ -1019,14 +1341,14 @@ select:focus {
 }
 
 .participant-volume-label {
-  font-size: 11px;
+  font-size: 0.7857rem;
   color: var(--text-muted);
 }
 
 /* The call-scoped per-participant ping (estimated RTT over the media connection).
    Small + muted so it reads as a secondary hint beneath the name. */
 .participant-rtt {
-  font-size: 11px;
+  font-size: 0.7857rem;
   color: var(--text-muted);
 }
 
@@ -1043,7 +1365,7 @@ select:focus {
 .user-menu-volume-head {
   display: flex;
   justify-content: space-between;
-  font-size: 12px;
+  font-size: 0.8571rem;
   color: var(--text-muted);
   margin-bottom: 6px;
 }
@@ -1058,8 +1380,8 @@ select:focus {
 
 /* A toggle-style ghost button in its "on" state (e.g. audio self-test). */
 .btn-ghost.active {
-  border-color: var(--accent, #4c7dff);
-  color: var(--accent, #4c7dff);
+  border-color: var(--accent);
+  color: var(--accent-text);
 }
 
 /* Center feed */
@@ -1102,7 +1424,7 @@ select:focus {
   justify-content: center;
   color: #fff;
   font-weight: 700;
-  font-size: 16px;
+  font-size: 1.1429rem;
   user-select: none;
 }
 
@@ -1124,12 +1446,12 @@ select:focus {
 
 .msg-time {
   color: var(--text-muted);
-  font-size: 11px;
+  font-size: 0.7857rem;
 }
 
 .msg-status {
   color: var(--text-muted);
-  font-size: 11px;
+  font-size: 0.7857rem;
   font-style: italic;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1159,14 +1481,14 @@ select:focus {
 
 /* Failed: tint the text and surface the inline actions. */
 .msg-line.failed .msg-text {
-  color: var(--danger, #e5534b);
+  color: var(--danger);
 }
 
 /* A message that @-mentions YOU: a left accent bar + faint accent wash so the
    ping stands out in the feed. */
 .msg-line.mentioned-me {
-  background: color-mix(in srgb, var(--accent, #7c3aed) 8%, transparent);
-  border-left: 3px solid var(--accent, #7c3aed);
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
+  border-left: 3px solid var(--accent);
   border-radius: 4px;
   /* Keep the accent bar clear of the avatar circle: extend only a few px into the
      .msg-group gap (12px) rather than nearly all of it, so it no longer crowds the
@@ -1185,23 +1507,23 @@ select:focus {
 
 /* Small inline status tag ("sending…" / "not sent"). */
 .msg-tag {
-  font-size: 11px;
+  font-size: 0.7857rem;
   color: var(--text-dim, #8b8b93);
   white-space: nowrap;
 }
 
 .msg-tag.failed {
-  color: var(--danger, #e5534b);
+  color: var(--danger);
 }
 
 /* Inline Resend / Delete buttons on a failed line. */
 .msg-action {
-  font-size: 11px;
+  font-size: 0.7857rem;
   padding: 1px 8px;
   border-radius: 6px;
-  border: 1px solid var(--danger, #e5534b);
+  border: 1px solid var(--danger);
   background: transparent;
-  color: var(--danger, #e5534b);
+  color: var(--danger);
   cursor: pointer;
 }
 
@@ -1210,7 +1532,7 @@ select:focus {
 }
 
 .msg-action.ghost {
-  border-color: var(--border, #3a3a42);
+  border-color: var(--border);
   color: var(--text-dim, #8b8b93);
 }
 
@@ -1232,7 +1554,7 @@ select:focus {
   position: absolute;
   top: -12px;
   right: -4px;
-  font-size: 17px;
+  font-size: 1.2143rem;
   line-height: 1;
   padding: 4px 9px;
   border-radius: 8px;
@@ -1245,7 +1567,8 @@ select:focus {
   transition: opacity 0.1s ease;
 }
 
-.msg-line:hover .react-btn {
+.msg-line:hover .react-btn,
+.msg-line:focus-within .react-btn {
   opacity: 1;
 }
 
@@ -1260,7 +1583,7 @@ select:focus {
   position: absolute;
   top: -12px;
   right: 40px;
-  font-size: 15px;
+  font-size: 1.0714rem;
   line-height: 1;
   padding: 4px 9px;
   border-radius: 8px;
@@ -1272,7 +1595,8 @@ select:focus {
   transition: opacity 0.1s ease;
 }
 
-.msg-line:hover .reply-btn {
+.msg-line:hover .reply-btn,
+.msg-line:focus-within .reply-btn {
   opacity: 1;
 }
 
@@ -1300,18 +1624,18 @@ select:focus {
   max-width: 100%;
   padding: 2px 8px;
   border: none;
-  border-left: 2px solid var(--accent, #7c3aed);
+  border-left: 2px solid var(--accent);
   border-radius: 0 4px 4px 0;
-  background: color-mix(in srgb, var(--accent, #7c3aed) 7%, transparent);
+  background: color-mix(in srgb, var(--accent) 7%, transparent);
   color: var(--text-muted);
-  font-size: 12px;
+  font-size: 0.8571rem;
   text-align: left;
   cursor: pointer;
   overflow: hidden;
 }
 
 .reply-quote:hover {
-  background: color-mix(in srgb, var(--accent, #7c3aed) 14%, transparent);
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
 }
 
 .reply-quote-author {
@@ -1333,7 +1657,7 @@ select:focus {
   color: var(--text-dim, #8b8b93);
   font-style: italic;
   cursor: default;
-  border-left-color: var(--border, #3a3a42);
+  border-left-color: var(--border);
   background: transparent;
 }
 
@@ -1344,7 +1668,7 @@ select:focus {
 }
 
 @keyframes msg-flash-fade {
-  0% { background: color-mix(in srgb, var(--accent, #7c3aed) 30%, transparent); }
+  0% { background: color-mix(in srgb, var(--accent) 30%, transparent); }
   100% { background: transparent; }
 }
 
@@ -1361,7 +1685,7 @@ select:focus {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  font-size: 12px;
+  font-size: 0.8571rem;
   line-height: 1;
   padding: 4px 10px;
   border-radius: 12px;
@@ -1382,7 +1706,7 @@ select:focus {
 }
 
 .reaction-glyph {
-  font-size: 13px;
+  font-size: 0.9286rem;
 }
 
 .reaction-count {
@@ -1391,7 +1715,7 @@ select:focus {
 }
 
 .reaction-chip.mine .reaction-count {
-  color: var(--accent);
+  color: var(--accent-text);
 }
 
 /* ===================== React picker popover (M3) ===================== */
@@ -1421,7 +1745,7 @@ select:focus {
 }
 
 .react-picker-emoji {
-  font-size: 20px;
+  font-size: 1.4286rem;
   line-height: 1;
   padding: 4px;
   border: none;
@@ -1435,7 +1759,7 @@ select:focus {
 }
 
 .react-picker-empty {
-  font-size: 12px;
+  font-size: 0.8571rem;
   color: var(--text-muted);
   padding: 4px 2px;
 }
@@ -1467,10 +1791,10 @@ select:focus {
   align-items: center;
   gap: 10px;
   padding: 8px 12px;
-  border: 1px solid var(--border, #3a3a42);
+  border: 1px solid var(--border);
   border-radius: 10px;
   background: var(--surface, rgba(255, 255, 255, 0.03));
-  color: var(--text, #e8e8ea);
+  color: var(--text);
   text-decoration: none;
   max-width: 360px;
 }
@@ -1480,7 +1804,7 @@ select:focus {
 }
 
 .file-icon {
-  font-size: 22px;
+  font-size: 1.5714rem;
   line-height: 1;
 }
 
@@ -1491,26 +1815,26 @@ select:focus {
 }
 
 .file-name {
-  font-size: 14px;
+  font-size: 1rem;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
 .file-size {
-  font-size: 12px;
-  color: var(--text-muted, #8b8b93);
+  font-size: 0.8571rem;
+  color: var(--text-muted);
 }
 
 .file-dl {
   margin-left: auto;
-  font-size: 13px;
-  color: var(--accent, #7c3aed);
+  font-size: 0.9286rem;
+  color: var(--accent-text);
   white-space: nowrap;
 }
 
 .file-dl.btn {
-  border: 1px solid var(--accent, #7c3aed);
+  border: 1px solid var(--accent);
   border-radius: 6px;
   padding: 3px 10px;
   background: transparent;
@@ -1522,7 +1846,7 @@ select:focus {
 }
 
 .file-dl.loading {
-  color: var(--text-muted, #8b8b93);
+  color: var(--text-muted);
 }
 
 /* Transient notice toast (e.g. file-too-large), bottom-centred over the feed. */
@@ -1537,43 +1861,43 @@ select:focus {
   gap: 12px;
   max-width: 520px;
   padding: 10px 14px;
-  border: 1px solid var(--border, #3a3a42);
+  border: 1px solid var(--border);
   border-radius: 10px;
-  background: var(--surface, #1e1e24);
-  color: var(--text, #e8e8ea);
+  background: var(--surface);
+  color: var(--text);
   box-shadow: 0 6px 24px rgba(0, 0, 0, 0.35);
 }
 
 .toast-msg {
-  font-size: 14px;
+  font-size: 1rem;
 }
 
 .toast-close {
   border: none;
   background: transparent;
-  color: var(--text-muted, #8b8b93);
+  color: var(--text-muted);
   cursor: pointer;
-  font-size: 13px;
+  font-size: 0.9286rem;
   line-height: 1;
 }
 
 .toast-close:hover {
-  color: var(--text, #e8e8ea);
+  color: var(--text);
 }
 
 /* Composer attach button (the paperclip left of the input). */
 .composer-attach {
-  font-size: 20px;
+  font-size: 1.4286rem;
   line-height: 1;
   padding: 0 8px;
   background: transparent;
   border: none;
   cursor: pointer;
-  color: var(--text-muted, #8b8b93);
+  color: var(--text-muted);
 }
 
 .composer-attach:hover {
-  color: var(--text, #e8e8ea);
+  color: var(--text);
 }
 
 /* ===================== Markdown render ===================== */
@@ -1622,7 +1946,7 @@ select:focus {
 
 .md-pre {
   background: var(--surface-2, rgba(255, 255, 255, 0.06));
-  border: 1px solid var(--border, #3a3a42);
+  border: 1px solid var(--border);
   border-radius: 8px;
   padding: 8px 10px;
   margin: 4px 0;
@@ -1636,10 +1960,10 @@ select:focus {
 }
 
 .md-quote {
-  border-left: 3px solid var(--border, #3a3a42);
+  border-left: 3px solid var(--border);
   margin: 4px 0;
   padding: 2px 0 2px 10px;
-  color: var(--text-muted, #b6b6bf);
+  color: var(--text-muted);
 }
 
 .md-list {
@@ -1661,7 +1985,7 @@ select:focus {
 
 .md-table th,
 .md-table td {
-  border: 1px solid var(--border, #3a3a42);
+  border: 1px solid var(--border);
   padding: 3px 8px;
   text-align: left;
 }
@@ -1681,7 +2005,7 @@ select:focus {
 /* Links: a click-handled span (NOT an <a href>), so the webview never navigates;
    the click opens the system browser. Styled to read as a link. */
 .md-link {
-  color: var(--accent, #7c3aed);
+  color: var(--accent-text);
   cursor: pointer;
   text-decoration: underline;
 }
@@ -1693,16 +2017,16 @@ select:focus {
 /* @-mention chip (the whole `@Name` run). A subtle accent pill; `.me` (a mention
    of the local identity) is stronger so you can spot being pinged at a glance. */
 .md-mention {
-  color: var(--accent, #7c3aed);
-  background: color-mix(in srgb, var(--accent, #7c3aed) 16%, transparent);
+  color: var(--accent-text);
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
   border-radius: 4px;
   padding: 0 3px;
   font-weight: 600;
 }
 
 .md-mention.me {
-  color: var(--accent-strong, #b794f6);
-  background: color-mix(in srgb, var(--accent, #7c3aed) 30%, transparent);
+  color: var(--accent-text);
+  background: color-mix(in srgb, var(--accent) 30%, transparent);
 }
 
 /* GFM footnotes (display-only). A reference is a small superscript `[n]` link; the
@@ -1714,7 +2038,7 @@ select:focus {
 }
 
 .md-fnref span {
-  color: var(--accent, #7c3aed);
+  color: var(--accent-text);
   cursor: pointer;
 }
 
@@ -1746,7 +2070,7 @@ select:focus {
 }
 
 .md-fndef-num {
-  color: var(--accent, #7c3aed);
+  color: var(--accent-text);
   font-variant-numeric: tabular-nums;
   flex: 0 0 auto;
 }
@@ -1763,7 +2087,7 @@ select:focus {
 }
 
 .md-fndef-back {
-  color: var(--accent, #7c3aed);
+  color: var(--accent-text);
   cursor: pointer;
   flex: 0 0 auto;
 }
@@ -1799,8 +2123,8 @@ select:focus {
   bottom: calc(100% - 4px);
   max-height: 220px;
   overflow-y: auto;
-  background: var(--surface, #1f1f25);
-  border: 1px solid var(--border, #3a3a42);
+  background: var(--surface);
+  border: 1px solid var(--border);
   border-radius: 10px;
   padding: 4px;
   box-shadow: 0 6px 24px rgba(0, 0, 0, 0.35);
@@ -1834,20 +2158,20 @@ select:focus {
   width: 18px;
   flex-shrink: 0;
   text-align: center;
-  font-size: 18px;
+  font-size: 1.2857rem;
   line-height: 1;
 }
 
 .autocomplete-label {
   color: var(--text);
-  font-size: 14px;
+  font-size: 1rem;
 }
 
 /* The `:shortcode:` label on an emoji row reads as secondary to its glyph. */
 .autocomplete-glyph + .autocomplete-label {
   color: var(--text-muted);
   font-family: ui-monospace, monospace;
-  font-size: 13px;
+  font-size: 0.9286rem;
 }
 
 /* Multiline message box: grows with content (rows set in Rust), Enter sends and
@@ -1859,6 +2183,7 @@ select:focus {
      input/select rule), so set it explicitly — otherwise it renders near-black on
      the dark surface and is unreadable. */
   color: var(--text);
+  border: 1px solid var(--border-strong);
   border-radius: 10px;
   padding: 12px 14px;
   font: inherit;
@@ -1886,10 +2211,10 @@ select:focus {
   gap: 7px;
   padding: 5px 11px;
   border-radius: 999px;
-  background: var(--surface, #1f1f25);
-  border: 1px solid var(--border, #3a3a42);
+  background: var(--surface);
+  border: 1px solid var(--border);
   color: var(--text-muted);
-  font-size: 12px;
+  font-size: 0.8571rem;
   box-shadow: 0 4px 16px rgba(0, 0, 0, 0.3);
   z-index: 20;
 }
@@ -1899,7 +2224,7 @@ select:focus {
   width: 8px;
   height: 8px;
   border-radius: 50%;
-  background: var(--accent, #6d28d9);
+  background: var(--accent);
   animation: composer-sync-pulse 1s ease-in-out infinite;
 }
 
@@ -1926,10 +2251,10 @@ select:focus {
   gap: 8px;
   padding: 6px 10px;
   border-radius: 8px;
-  background: var(--surface, #1f1f25);
-  border: 1px solid var(--border, #3a3a42);
+  background: var(--surface);
+  border: 1px solid var(--border);
   color: var(--text-muted);
-  font-size: 12px;
+  font-size: 0.8571rem;
   box-shadow: 0 4px 16px rgba(0, 0, 0, 0.3);
   z-index: 20;
 }
@@ -1949,15 +2274,15 @@ select:focus {
   border: none;
   color: var(--text-muted);
   cursor: pointer;
-  font-size: 12px;
+  font-size: 0.8571rem;
   line-height: 1;
   padding: 2px 4px;
   border-radius: 4px;
 }
 
 .composer-version-dismiss:hover {
-  background: var(--border, #3a3a42);
-  color: var(--text, #e8e8ea);
+  background: var(--border);
+  color: var(--text);
 }
 
 /* In-app "a newer build is available" banner (#94 v0). Mirrors the peer-version
@@ -1975,10 +2300,10 @@ select:focus {
   gap: 8px;
   padding: 6px 10px;
   border-radius: 8px;
-  background: var(--surface, #1f1f25);
-  border: 1px solid var(--border, #3a3a42);
+  background: var(--surface);
+  border: 1px solid var(--border);
   color: var(--text-muted);
-  font-size: 12px;
+  font-size: 0.8571rem;
   box-shadow: 0 4px 16px rgba(0, 0, 0, 0.3);
   /* Above the shell content, but BELOW the modal overlays (50) / settings popup (60)
      / toasts so an open modal calmly covers this passive notice. */
@@ -1995,23 +2320,24 @@ select:focus {
 }
 
 .update-banner-link {
-  color: var(--accent, #7c9cff);
+  padding: 0;
+  color: var(--accent-text);
   cursor: pointer;
   text-decoration: underline;
 }
 
 .update-banner-link:hover {
-  color: var(--text, #e8e8ea);
+  color: var(--text);
 }
 
 /* "Restart to update": the one action on a verified download. */
 .update-banner-action {
   flex: 0 0 auto;
-  background: var(--accent, #7c9cff);
+  background: var(--accent);
   border: none;
   color: #fff;
   cursor: pointer;
-  font-size: 12px;
+  font-size: 0.8571rem;
   font-weight: 600;
   padding: 4px 10px;
   border-radius: 6px;
@@ -2021,26 +2347,21 @@ select:focus {
   filter: brightness(1.1);
 }
 
-.update-banner-action:focus-visible {
-  outline: 2px solid var(--text, #e8e8ea);
-  outline-offset: 2px;
-}
-
 .update-banner-dismiss {
   flex: 0 0 auto;
   background: transparent;
   border: none;
   color: var(--text-muted);
   cursor: pointer;
-  font-size: 12px;
+  font-size: 0.8571rem;
   line-height: 1;
   padding: 2px 4px;
   border-radius: 4px;
 }
 
 .update-banner-dismiss:hover {
-  background: var(--border, #3a3a42);
-  color: var(--text, #e8e8ea);
+  background: var(--border);
+  color: var(--text);
 }
 
 /* Quoted-reply banner above the composer: "Replying to <author>: <snippet>  ✕".
@@ -2056,11 +2377,11 @@ select:focus {
   gap: 8px;
   padding: 6px 10px;
   border-radius: 8px;
-  border: 1px solid var(--border, #3a3a42);
-  border-left: 3px solid var(--accent, #7c3aed);
-  background: var(--surface, #1f1f25);
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--accent);
+  background: var(--surface);
   color: var(--text-muted);
-  font-size: 12px;
+  font-size: 0.8571rem;
   box-shadow: 0 4px 16px rgba(0, 0, 0, 0.3);
   z-index: 25;
 }
@@ -2088,15 +2409,15 @@ select:focus {
   border: none;
   color: var(--text-muted);
   cursor: pointer;
-  font-size: 12px;
+  font-size: 0.8571rem;
   line-height: 1;
   padding: 2px 4px;
   border-radius: 4px;
 }
 
 .composer-reply-cancel:hover {
-  background: var(--border, #3a3a42);
-  color: var(--text, #e8e8ea);
+  background: var(--border);
+  color: var(--text);
 }
 
 /* ===================== Settings panel ===================== */
@@ -2134,7 +2455,7 @@ select:focus {
 
 .settings-hint {
   color: var(--text-muted);
-  font-size: 12px;
+  font-size: 0.8571rem;
   margin-top: 2px;
 }
 
@@ -2143,7 +2464,7 @@ select:focus {
 }
 
 .badge-soon {
-  font-size: 10px;
+  font-size: 0.7143rem;
   text-transform: uppercase;
   letter-spacing: 0.05em;
   background: var(--surface-2);
@@ -2162,7 +2483,7 @@ select:focus {
 .connstr input {
   flex: 1;
   font-family: "Courier New", ui-monospace, monospace;
-  font-size: 12px;
+  font-size: 0.8571rem;
 }
 
 .swatch {
@@ -2210,7 +2531,7 @@ select:focus {
 /* A long channel name truncates rather than ballooning the menu width. */
 .context-menu-label {
   padding: 6px 10px;
-  font-size: 12px;
+  font-size: 0.8571rem;
   color: var(--text-muted);
   border-bottom: 1px solid var(--border);
   margin-bottom: 4px;
@@ -2257,15 +2578,14 @@ select:focus {
 
 .modal textarea {
   font-family: "Courier New", ui-monospace, monospace;
-  font-size: 12px;
+  font-size: 0.8571rem;
   resize: vertical;
   min-height: 70px;
   background: var(--bg);
-  border: 1px solid var(--border);
+  border: 1px solid var(--border-strong);
   border-radius: 8px;
   padding: 10px 12px;
   color: var(--text);
-  outline: none;
 }
 
 .modal-actions {
@@ -2277,7 +2597,7 @@ select:focus {
 
 .modal-error {
   color: var(--danger);
-  font-size: 13px;
+  font-size: 0.9286rem;
   min-height: 16px;
 }
 
@@ -2303,8 +2623,8 @@ select:focus {
 }
 
 .copied {
-  color: var(--accent);
-  font-size: 12px;
+  color: var(--accent-text);
+  font-size: 0.8571rem;
 }
 
 /* ===================== Avatars & profile card ===================== */
@@ -2331,6 +2651,10 @@ select:focus {
 
 .msg-author.clickable {
   cursor: pointer;
+  /* A real <button> (keyboard + screen reader) that looks like the name text. */
+  padding: 0;
+  font: inherit;
+  font-weight: 600;
 }
 
 .msg-author.clickable:hover {
@@ -2354,7 +2678,7 @@ select:focus {
   justify-content: center;
   color: #fff;
   font-weight: 700;
-  font-size: 22px;
+  font-size: 1.5714rem;
   user-select: none;
 }
 
@@ -2400,7 +2724,7 @@ select:focus {
   justify-content: center;
   color: #fff;
   font-weight: 700;
-  font-size: 28px;
+  font-size: 2rem;
   user-select: none;
 }
 
@@ -2432,14 +2756,14 @@ select:focus {
 }
 
 .profile-card-name {
-  font-size: 18px;
+  font-size: 1.2857rem;
   font-weight: 700;
   word-break: break-word;
 }
 
 .profile-card-hash {
   color: var(--text-muted);
-  font-size: 12px;
+  font-size: 0.8571rem;
 }
 
 .profile-card-status {
@@ -2450,7 +2774,7 @@ select:focus {
 
 .profile-card-note {
   color: var(--text-muted);
-  font-size: 12px;
+  font-size: 0.8571rem;
   font-style: italic;
 }
 
@@ -2464,7 +2788,7 @@ select:focus {
 
 /* Live-call chip on a channel row (📞 or 📞 N). Sits before the unread badge. */
 .rail-call {
-  font-size: 12px;
+  font-size: 0.8571rem;
   line-height: 1;
   color: var(--text-muted);
   flex-shrink: 0;
@@ -2478,9 +2802,9 @@ select:focus {
   border-radius: 9px;
   background: var(--accent);
   color: #fff;
-  font-size: 11px;
+  font-size: 0.7857rem;
   font-weight: 700;
-  line-height: 18px;
+  line-height: 1.2857rem;
   text-align: center;
   flex-shrink: 0;
 }
@@ -2492,11 +2816,11 @@ select:focus {
   height: 18px;
   padding: 0 5px;
   border-radius: 9px;
-  background: var(--accent-strong, #b794f6);
+  background: var(--accent-strong);
   color: #1a1a1f;
-  font-size: 11px;
+  font-size: 0.7857rem;
   font-weight: 800;
-  line-height: 18px;
+  line-height: 1.2857rem;
   text-align: center;
   flex-shrink: 0;
 }
@@ -2517,16 +2841,16 @@ select:focus {
   justify-content: space-between;
   padding: 4px 6px 2px 10px;
   color: var(--text-muted);
-  font-size: 11px;
+  font-size: 0.7857rem;
   text-transform: uppercase;
   letter-spacing: 0.06em;
 }
 
 .rail-channel-add {
-  font-size: 15px;
+  font-size: 1.0714rem;
   line-height: 1;
-  width: 20px;
-  height: 20px;
+  width: 24px;
+  height: 24px;
   border-radius: 5px;
   color: var(--text-muted);
 }
@@ -2536,6 +2860,27 @@ select:focus {
   color: var(--text);
 }
 
+.rail-channel-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+/* The row's main area: a real button that fills the row (keyboard + screen reader). */
+.rail-channel-open {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0;
+  text-align: left;
+  color: inherit;
+}
+
 .rail-channel {
   display: flex;
   align-items: center;
@@ -2543,7 +2888,7 @@ select:focus {
   padding: 5px 8px 5px 10px;
   border-radius: 6px;
   color: var(--text-muted);
-  font-size: 14px;
+  font-size: 1rem;
   cursor: pointer;
   transition: background 0.12s ease, color 0.12s ease;
 }
@@ -2565,16 +2910,19 @@ select:focus {
 
 /* Rename / delete, for the channel's creator only; shown on hover. */
 .rail-channel-tool {
-  display: none;
-  font-size: 12px;
+  /* Hidden at rest with OPACITY (never display:none, which would take it out of
+     the tab order); revealed on row hover or keyboard focus. */
+  opacity: 0;
+  font-size: 0.8571rem;
   line-height: 1;
   padding: 2px 4px;
   border-radius: 4px;
   color: var(--text-muted);
 }
 
-.rail-channel:hover .rail-channel-tool {
-  display: inline-block;
+.rail-channel:hover .rail-channel-tool,
+.rail-channel:focus-within .rail-channel-tool {
+  opacity: 1;
 }
 
 .rail-channel-tool:hover {
@@ -2592,7 +2940,7 @@ select:focus {
   gap: 8px;
   padding: 6px 0;
   color: var(--text-muted);
-  font-size: 12px;
+  font-size: 0.8571rem;
   font-style: italic;
 }
 
@@ -2623,7 +2971,7 @@ select:focus {
 
 .settings-modal-head h2 {
   margin: 0;
-  font-size: 18px;
+  font-size: 1.2857rem;
 }
 
 /* A generous hit area for the close control (the glyph stays modest, the clickable
@@ -2634,7 +2982,7 @@ select:focus {
   margin: -4px -8px -4px 0;
   border-radius: 10px;
   color: var(--text-muted);
-  font-size: 17px;
+  font-size: 1.2143rem;
   line-height: 1;
   cursor: pointer;
   transition: background 0.12s ease, color 0.12s ease;
@@ -2727,7 +3075,7 @@ select:focus {
 .file-progress-bar {
   display: block;
   height: 100%;
-  background: var(--accent, #7c3aed);
+  background: var(--accent);
   transition: width 0.2s linear;
 }
 
@@ -2757,11 +3105,13 @@ select:focus {
 .autocomplete-custom-emoji + .autocomplete-label {
   color: var(--text-muted);
   font-family: ui-monospace, monospace;
-  font-size: 13px;
+  font-size: 0.9286rem;
 }
 
 .react-picker-section {
-  font-size: 11px;
+  margin: 0;
+  font-size: inherit;
+  font-size: 0.7857rem;
   text-transform: uppercase;
   letter-spacing: 0.04em;
   color: var(--text-muted);
@@ -2789,8 +3139,8 @@ select:focus {
   padding: 0;
   border: none;
   border-radius: 50%;
-  font-size: 11px;
-  line-height: 16px;
+  font-size: 0.7857rem;
+  line-height: 1.1429rem;
   background: var(--surface-2);
   color: var(--text-muted);
   cursor: pointer;
@@ -2798,13 +3148,13 @@ select:focus {
 }
 
 .react-picker-custom:hover .react-picker-remove,
-.react-picker-remove:focus-visible {
+.react-picker-custom:focus-within .react-picker-remove {
   opacity: 1;
 }
 
 .react-picker-add {
   align-self: flex-start;
-  font-size: 13px;
+  font-size: 0.9286rem;
 }
 
 /* "Show older messages": the top of a windowed feed (FEED_WINDOW_MESSAGES). */
@@ -2816,7 +3166,7 @@ select:focus {
   border-radius: 999px;
   background: transparent;
   color: var(--text-muted);
-  font-size: 12px;
+  font-size: 0.8571rem;
   cursor: pointer;
 }
 
@@ -2830,7 +3180,7 @@ select:focus {
 .delete-btn {
   position: absolute;
   top: -12px;
-  font-size: 15px;
+  font-size: 1.0714rem;
   line-height: 1;
   padding: 4px 9px;
   border-radius: 8px;
@@ -2851,7 +3201,9 @@ select:focus {
 }
 
 .msg-line:hover .edit-btn,
-.msg-line:hover .delete-btn {
+.msg-line:hover .delete-btn,
+.msg-line:focus-within .edit-btn,
+.msg-line:focus-within .delete-btn {
   opacity: 1;
 }
 
@@ -2867,7 +3219,7 @@ select:focus {
 
 /* "(edited)" after an edited body. */
 .msg-edited {
-  font-size: 11px;
+  font-size: 0.7857rem;
   color: var(--text-muted);
   margin-left: 4px;
   align-self: flex-end;
@@ -2889,14 +3241,13 @@ select:focus {
   font: inherit;
   color: var(--text);
   background: var(--surface-2);
-  border: 1px solid var(--accent);
+  border: 1px solid var(--border-strong);
   border-radius: 8px;
   padding: 8px 10px;
-  outline: none;
 }
 
 .edit-hint {
-  font-size: 11px;
+  font-size: 0.7857rem;
   color: var(--text-muted);
 }
 
@@ -2905,7 +3256,7 @@ select:focus {
   padding: 0;
   border: none;
   background: none;
-  color: var(--accent);
+  color: var(--accent-text);
   cursor: pointer;
 }
 
@@ -2924,18 +3275,18 @@ select:focus {
   border-radius: 8px;
   border: 1px solid var(--danger);
   background: var(--surface-2);
-  font-size: 12px;
+  font-size: 0.8571rem;
   color: var(--text);
 }
 
 .msg-action.danger {
-  background: var(--danger);
+  background: var(--danger-bg);
   color: #fff;
 }
 
 .msg-action.danger:hover {
   filter: brightness(1.1);
-  background: var(--danger);
+  background: var(--danger-bg);
 }
 
 /* ===================== Typing indicator ===================== */
@@ -2948,7 +3299,7 @@ select:focus {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  font-size: 12px;
+  font-size: 0.8571rem;
   color: var(--text-muted);
   pointer-events: none;
   z-index: 10;
@@ -2996,7 +3347,7 @@ select:focus {
 
 .share-picker-section {
   margin: 8px 0 8px;
-  font-size: 12px;
+  font-size: 0.8571rem;
   font-weight: 700;
   letter-spacing: 0.04em;
   text-transform: uppercase;
@@ -3049,12 +3400,12 @@ select:focus {
 }
 
 .share-card-placeholder {
-  font-size: 32px;
+  font-size: 2.2857rem;
   opacity: 0.5;
 }
 
 .share-card-title {
-  font-size: 13px;
+  font-size: 0.9286rem;
   font-weight: 600;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -3062,7 +3413,7 @@ select:focus {
 }
 
 .share-card-app {
-  font-size: 12px;
+  font-size: 0.8571rem;
   color: var(--text-muted);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -3083,7 +3434,7 @@ select:focus {
 
 .modal-subhead {
   margin: 6px 0 0;
-  font-size: 13px;
+  font-size: 0.9286rem;
   font-weight: 600;
   color: var(--text-muted);
   text-transform: uppercase;
@@ -3094,7 +3445,7 @@ select:focus {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  font-size: 13px;
+  font-size: 0.9286rem;
   color: var(--text-muted);
 }
 
@@ -3123,7 +3474,7 @@ select:focus {
 
 .form-error {
   color: var(--danger);
-  font-size: 13px;
+  font-size: 0.9286rem;
   margin: 0;
 }
 
@@ -3181,13 +3532,258 @@ select:focus {
 
 .invite-row-meta {
   flex-basis: 100%;
-  font-size: 12px;
+  font-size: 0.8571rem;
   color: var(--text-muted);
 }
 
 .invite-row .btn-accent,
 .invite-row .btn-ghost {
   padding: 6px 12px;
+
+/* =====================================================================
+   ACCESSIBILITY PREFERENCES
+   Every hook below is set on the ROOT element (document.documentElement) by the
+   app from Settings, or comes from the OS through a media query. Nothing here
+   changes layout for a person who has set nothing.
+   ===================================================================== */
+
+/* --- Target size (WCAG 2.5.8): every small icon button gets a 24x24 hit area. --- */
+.rail-channel-tool,
+.rail-channel-add,
+.toast-close,
+.update-banner-dismiss,
+.composer-reply-cancel,
+.composer-version-dismiss,
+.rail-joining-cancel,
+.react-picker-remove {
+  min-width: 24px;
+  min-height: 24px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.react-picker-remove {
+  width: 24px;
+  height: 24px;
+  line-height: 1.7143rem;
+}
+
+/* --- Reduced motion (WCAG 2.3.3, 2.2.2). `data-motion="reduced"` forces it,
+   `data-motion="full"` opts out, and with no attribute the OS setting decides.
+   Continuous animations stop; state changes stay instant instead of animated. --- */
+:root[data-motion="reduced"] *,
+:root[data-motion="reduced"] *::before,
+:root[data-motion="reduced"] *::after {
+  animation-duration: 0.001ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.001ms !important;
+  scroll-behavior: auto !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root:not([data-motion="full"]) *,
+  :root:not([data-motion="full"]) *::before,
+  :root:not([data-motion="full"]) *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* The two looping indicators get a STATIC form rather than a frozen mid-frame. */
+:root[data-motion="reduced"] .typing-dots span,
+:root[data-motion="reduced"] .composer-sync {
+  opacity: 1 !important;
+  transform: none !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root:not([data-motion="full"]) .typing-dots span,
+  :root:not([data-motion="full"]) .composer-sync {
+    opacity: 1 !important;
+    transform: none !important;
+  }
+}
+
+/* --- Links: always underlined when asked (and in high contrast), so a link is
+   never identified by colour alone (WCAG 1.4.1). --- */
+:root[data-underline-links="true"] .md-link,
+:root[data-underline-links="true"] a,
+:root[data-contrast="high"] .md-link,
+:root[data-contrast="high"] a {
+  text-decoration: underline !important;
+}
+
+/* --- Reading comfort (WCAG 1.4.12): spacing the person chose, applied to message
+   text. Defaults reproduce today's look exactly. --- */
+.msg-text {
+  letter-spacing: var(--letter-spacing, normal);
+  word-spacing: var(--word-spacing, normal);
+  line-height: var(--line-height, 1.5);
+}
+
+/* --- Name colours off: authors and members in the plain text colour, for people
+   who find many hues noisy or whose chosen colours are hard to read. --- */
+:root[data-name-colors="off"] .msg-author,
+:root[data-name-colors="off"] .member-name,
+:root[data-name-colors="off"] .participant-name,
+:root[data-name-colors="off"] .context-menu-label {
+  color: var(--text) !important;
+}
+
+/* --- Windows High Contrast / forced colours (WCAG 1.4.11): author colours are
+   replaced by the OS palette, so anything drawn ONLY with a background (status
+   dots, the speaking ring, selection, badges) needs a border or outline the OS
+   will paint. --- */
+@media (forced-colors: active) {
+  .member-presence,
+  .conn-dot,
+  .rail-dot,
+  .rail-unread,
+  .rail-mention,
+  .topbar-bell-badge {
+    forced-color-adjust: none;
+    border: 2px solid CanvasText;
+  }
+
+  .member-presence.online,
+  .conn-dot.online {
+    background: CanvasText;
+  }
+
+  .member-presence.away {
+    background: linear-gradient(90deg, CanvasText 50%, Canvas 50%);
+  }
+
+  .participant.speaking .participant-media {
+    outline: 3px solid Highlight;
+    outline-offset: 2px;
+  }
+
+  .rail-item.selected,
+  .rail-channel.selected,
+  .autocomplete-item.active,
+  .reaction-chip.mine {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+
+  :focus-visible {
+    outline: 2px solid Highlight;
+  }
+}
+
+/* --- Member-chosen name colours (WCAG 1.4.3). The app writes two readable variants
+   of each person's colour as custom properties (`a11y::name_style`): one for dark
+   surfaces, one for light. This picks the one for the active theme. --- */
+[style*="--name-dark"] {
+  color: var(--name-dark);
+}
+
+[data-theme="light"] [style*="--name-dark"] {
+  color: var(--name-light);
+}
+
+@media (prefers-color-scheme: light) {
+  [data-theme="system"] [style*="--name-dark"] {
+    color: var(--name-light);
+  }
+}
+
+/* High contrast: dark palette unless the theme is light (mirrors the token rules). */
+:root[data-contrast="high"] [data-theme="dark"] [style*="--name-dark"] {
+  color: var(--name-dark);
+}
+
+/* ===================== Keyboard shortcut sheet + quick switcher ===================== */
+.shortcut-sheet {
+  width: min(640px, 92vw);
+  max-height: 80vh;
+  overflow-y: auto;
+}
+
+.shortcut-table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 8px 0 12px;
+}
+
+.shortcut-table th,
+.shortcut-table td {
+  text-align: left;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--border);
+  vertical-align: top;
+}
+
+.shortcut-table th {
+  color: var(--text-muted);
+  font-weight: 600;
+  font-size: 0.8571rem;
+}
+
+kbd {
+  font-family: "Courier New", ui-monospace, monospace;
+  font-size: 0.8571rem;
+  padding: 1px 6px;
+  border: 1px solid var(--border-strong);
+  border-radius: 4px;
+  background: var(--surface-2);
+  white-space: nowrap;
+}
+
+.quick-switcher {
+  width: min(520px, 92vw);
+}
+
+.quick-switcher input {
+  width: 100%;
+}
+
+.quick-switcher-list {
+  list-style: none;
+  margin: 10px 0 0;
+  padding: 0;
+  max-height: 50vh;
+  overflow-y: auto;
+}
+
+.quick-switcher-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  cursor: pointer;
+}
+
+.quick-switcher-item.active,
+.quick-switcher-item:hover {
+  background: var(--accent-soft);
+}
+
+@media (forced-colors: active) {
+  .quick-switcher-item.active {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+}
+
+/* A message line focused from the keyboard (arrow keys in the message list). */
+.msg-line:focus-visible {
+  outline-offset: 0;
+  border-radius: 6px;
+}
+
+/* The palette variables live on .app-root ([data-theme]), so text must take its
+   colour here: inheriting body's colour gave the dark palette's light grey to
+   every heading in the light theme. */
+.app-root {
+  color: var(--text);
+}
 
 /* ===================== Settings dialogs (settings_ui) =====================
    Shared by your settings and a space's settings: a search box over a grouped
@@ -3211,7 +3807,7 @@ select:focus {
 }
 
 .settings-search-count {
-  font-size: 11px;
+  font-size: 0.7857rem;
   color: var(--text-muted);
   padding: 0 4px;
 }
@@ -3224,7 +3820,7 @@ select:focus {
 }
 
 .settings-nav-heading {
-  font-size: 11px;
+  font-size: 0.7857rem;
   font-weight: 700;
   text-transform: uppercase;
   letter-spacing: 0.06em;
@@ -3271,7 +3867,7 @@ select:focus {
 
 .settings-block-title {
   margin: 0;
-  font-size: 13px;
+  font-size: 0.9286rem;
   font-weight: 600;
   color: var(--text);
 }
@@ -3305,7 +3901,7 @@ select:focus {
   text-align: right;
   font-variant-numeric: tabular-nums;
   color: var(--text-muted);
-  font-size: 12px;
+  font-size: 0.8571rem;
 }
 
 /* Lists inside a settings block: channels, emoji, members. */
@@ -3386,7 +3982,7 @@ select:focus {
 }
 
 .badge {
-  font-size: 11px;
+  font-size: 0.7857rem;
   padding: 1px 6px;
   border-radius: 4px;
   background: var(--surface);
@@ -3406,21 +4002,21 @@ select:focus {
 
 .join-preview-name {
   font-weight: 600;
-  font-size: 15px;
+  font-size: 1.0714rem;
 }
 
 .join-preview-desc {
-  font-size: 13px;
+  font-size: 0.9286rem;
 }
 
 .join-preview-meta,
 .join-preview.muted {
-  font-size: 12px;
+  font-size: 0.8571rem;
   color: var(--text-muted);
 }
 
 .join-preview-tags {
-  font-size: 12px;
+  font-size: 0.8571rem;
   color: var(--accent);
 }
 
@@ -3431,7 +4027,7 @@ select:focus {
 }
 
 .rail-actions .rail-add {
-  font-size: 15px;
+  font-size: 1.0714rem;
 }
 
 .invite-embed {
@@ -3454,7 +4050,7 @@ select:focus {
 }
 
 .invite-embed-kicker {
-  font-size: 11px;
+  font-size: 0.7857rem;
   text-transform: uppercase;
   letter-spacing: 0.05em;
   color: var(--text-muted);
@@ -3502,7 +4098,7 @@ select:focus {
 }
 
 .discover-card-source {
-  font-size: 12px;
+  font-size: 0.8571rem;
   color: var(--text-muted);
 }
 
@@ -3515,7 +4111,7 @@ select:focus {
 .discover-empty {
   padding: 18px 4px;
   color: var(--text-muted);
-  font-size: 13px;
+  font-size: 0.9286rem;
 }
 
 /* Domain-verified spaces. */
@@ -3526,7 +4122,7 @@ select:focus {
   align-items: center;
   gap: 6px;
   align-self: flex-start;
-  font-size: 12px;
+  font-size: 0.8571rem;
   padding: 2px 8px;
   border-radius: 999px;
   border: 1px solid var(--success, #3fb950);
@@ -3547,7 +4143,7 @@ select:focus {
 }
 
 .invite-embed-warning {
-  font-size: 12px;
+  font-size: 0.8571rem;
   color: var(--warning, #d29922);
 }
 
@@ -3576,7 +4172,7 @@ select:focus {
 
 .domain-record {
   flex: 1;
-  font-size: 12px;
+  font-size: 0.8571rem;
   padding: 6px 8px;
   border-radius: 6px;
   background: var(--surface-2);
@@ -3622,7 +4218,7 @@ select:focus {
 
 .shortcut-table kbd {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 12px;
+  font-size: 0.8571rem;
   padding: 2px 6px;
   border: 1px solid var(--border);
   border-bottom-width: 2px;
@@ -3633,7 +4229,7 @@ select:focus {
 
 .account-id,
 .data-path {
-  font-size: 12px;
+  font-size: 0.8571rem;
   word-break: break-all;
   user-select: all;
   flex: 1 1 auto;
@@ -3642,62 +4238,6 @@ select:focus {
 /* A muted space (notify level Nothing) dims its name in the rail. */
 .rail-item.muted .rail-name {
   opacity: 0.55;
-}
-
-/* ===================== Settings hooks: interim CSS =====================
-   Settings → Accessibility writes these hooks on <html> (see Settings::root_hooks).
-   This is the minimal styling so each control works today; the accessibility work
-   owns the full treatment (rem-based text scaling, high-contrast palette) and may
-   replace this block. */
-
-.app-root {
-  zoom: var(--text-scale, 1);
-  /* The palette variables live on .app-root ([data-theme]), so text must take its
-     colour here: inheriting body's colour gave the dark palette's light grey to
-     every heading in the light theme. */
-  color: var(--text);
-}
-
-:root[data-motion="reduced"] *,
-:root[data-motion="reduced"] *::before,
-:root[data-motion="reduced"] *::after {
-  animation-duration: 0.001ms !important;
-  animation-iteration-count: 1 !important;
-  transition-duration: 0.001ms !important;
-  scroll-behavior: auto !important;
-}
-
-@media (prefers-reduced-motion: reduce) {
-  :root:not([data-motion="full"]) *,
-  :root:not([data-motion="full"]) *::before,
-  :root:not([data-motion="full"]) *::after {
-    animation-duration: 0.001ms !important;
-    animation-iteration-count: 1 !important;
-    transition-duration: 0.001ms !important;
-    scroll-behavior: auto !important;
-  }
-}
-
-:root[data-underline-links="true"] .md-link,
-:root[data-underline-links="true"] .update-banner-link {
-  text-decoration: underline;
-}
-
-.msg-text {
-  letter-spacing: var(--letter-spacing, 0);
-  word-spacing: var(--word-spacing, 0);
-  line-height: var(--line-height, 1.5);
-}
-
-:root[data-contrast="high"] .app-root {
-  --text-muted: var(--text);
-  --border: var(--text-muted);
-}
-
-/* Coloured names off: author names use the plain text colour (overrides the inline
-   per-person colour). */
-:root[data-name-colors="off"] .msg-author {
-  color: var(--text) !important;
 }
 
 /* Settings on/off controls render as switches (still native checkboxes, so keyboard,
@@ -3773,11 +4313,12 @@ select:focus {
   right: 160px;
 }
 .msg-line:hover .line-tools,
+.msg-line:focus-within .line-tools,
 .line-tools:focus-within {
   opacity: 1;
 }
 .line-tool {
-  font-size: 14px;
+  font-size: 1rem;
   line-height: 1;
   padding: 4px 8px;
   border-radius: 8px;
@@ -3794,7 +4335,7 @@ select:focus {
 
 .msg-pinned {
   flex-basis: 100%;
-  font-size: 11px;
+  font-size: 0.7857rem;
   color: var(--text-muted);
 }
 
@@ -3809,7 +4350,7 @@ select:focus {
   border-radius: 8px;
   border: 1px solid var(--border);
   background: var(--surface-2);
-  font-size: 12px;
+  font-size: 0.8571rem;
   cursor: pointer;
 }
 .thread-chip:hover {
@@ -3838,7 +4379,7 @@ select:focus {
 }
 .poll-hint,
 .poll-foot {
-  font-size: 11px;
+  font-size: 0.7857rem;
   color: var(--text-muted);
 }
 .poll-option {
@@ -3883,7 +4424,7 @@ select:focus {
   overflow-wrap: anywhere;
 }
 .poll-count {
-  font-size: 12px;
+  font-size: 0.8571rem;
   color: var(--text-muted);
   white-space: nowrap;
 }
@@ -3900,7 +4441,7 @@ select:focus {
   display: flex;
   gap: 8px;
   align-items: center;
-  font-size: 13px;
+  font-size: 0.9286rem;
   color: var(--text-muted);
 }
 .poll-modal-multi input {
@@ -3964,7 +4505,7 @@ select:focus {
   font-weight: 600;
 }
 .thread-time {
-  font-size: 11px;
+  font-size: 0.7857rem;
   color: var(--text-muted);
 }
 .thread-text {
@@ -3973,11 +4514,11 @@ select:focus {
 }
 .thread-jump {
   margin-top: 4px;
-  font-size: 12px;
+  font-size: 0.8571rem;
   color: var(--accent);
 }
 .thread-divider {
-  font-size: 11px;
+  font-size: 0.7857rem;
   text-transform: uppercase;
   letter-spacing: 0.06em;
   color: var(--text-muted);
@@ -4033,7 +4574,7 @@ select:focus {
   color: var(--text);
 }
 .pin-row-text {
-  font-size: 13px;
+  font-size: 0.9286rem;
   color: var(--text-muted);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -4060,13 +4601,12 @@ select:focus {
   border: 1px solid var(--border);
   background: var(--bg);
   color: var(--text);
-  font-size: 13px;
+  font-size: 0.9286rem;
   transition: width 0.15s ease;
 }
 .topbar-search:focus {
   width: 280px;
   border-color: var(--accent);
-  outline: none;
 }
 .search-panel {
   right: 16px;
@@ -4094,7 +4634,7 @@ select:focus {
   width: 100%;
   margin-top: 8px;
   padding: 2px 6px;
-  font-size: 11px;
+  font-size: 0.7857rem;
   font-weight: 700;
   text-transform: uppercase;
   letter-spacing: 0.06em;
@@ -4119,10 +4659,10 @@ select:focus {
   padding-left: 10px;
   border-left: 1px solid var(--border);
   color: var(--text-muted);
-  font-size: 13px;
+  font-size: 0.9286rem;
 }
 .modal-label {
-  font-size: 12px;
+  font-size: 0.8571rem;
   color: var(--text-muted);
   margin-bottom: -8px;
 }
