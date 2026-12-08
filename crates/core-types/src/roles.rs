@@ -61,11 +61,10 @@ impl Permissions {
     pub const MANAGE_INVITES: Permissions = Permissions(1 << 4);
     /// Approve requests to join.
     pub const ADMIT_MEMBERS: Permissions = Permissions(1 << 5);
-    // Bit 6 is reserved for removing (kicking) a lower-ranked member.
-    /// Delete other members' messages.
     /// Remove a lower-ranked member from the space (all their devices). They can
     /// come back with a valid invite.
     pub const KICK_MEMBERS: Permissions = Permissions(1 << 6);
+    /// Delete other members' messages, and pin or unpin messages.
     pub const MANAGE_MESSAGES: Permissions = Permissions(1 << 7);
     // Bit 8 is reserved for removing other members' custom emoji.
     /// Post messages.
@@ -657,6 +656,14 @@ pub fn permission_for(content: &Content) -> Permissions {
         Content::Call(CallEvent::Join) => Permissions::JOIN_CALLS,
         Content::Channel(_) => Permissions::MANAGE_CHANNELS,
         Content::Moderate { .. } => Permissions::MANAGE_MESSAGES,
+        // Pins are shared channel state, so pinning and unpinning are moderation.
+        Content::Pin(_) => Permissions::MANAGE_MESSAGES,
+        // A vote is a light response like a reaction; withdrawing it (no
+        // choices) takes something back.
+        Content::Vote(vote) if vote.choices.is_empty() => Permissions::NONE,
+        Content::Vote(_) => Permissions::ADD_REACTIONS,
+        // Space-wide policy (what newcomers are shown) is a space setting.
+        Content::Policy(_) => Permissions::MANAGE_SPACE,
         // Logging a request to join is open to any member (whoever the joiner
         // reached relays it); declining one is an admission decision.
         Content::Admission(crate::AdmissionOp::Request { .. }) => Permissions::NONE,

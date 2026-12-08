@@ -334,10 +334,18 @@ pub(crate) fn DiscoverModal() -> Element {
         div { class: "modal-scrim", onclick: close,
             div {
                 class: "modal modal-wide discover",
+                id: "discover-dialog",
                 role: "dialog",
-                "aria-label": "Discover spaces",
+                "aria-modal": "true",
+                "aria-labelledby": "discover-dialog-title",
                 onclick: move |e| e.stop_propagation(),
-                h3 { "Discover spaces" }
+                onkeydown: move |e| {
+                    if crate::a11y::is_escape(&e) {
+                        ui.modal.clone().set(Modal::None);
+                    }
+                },
+                crate::a11y::FocusScope { id: "discover-dialog", kind: crate::a11y::ScopeKind::Dialog }
+                h3 { id: "discover-dialog-title", "Discover spaces" }
                 p { class: "settings-hint",
                     "Spaces whose invite links were shared in your spaces. There is no global directory: everything here was posted by someone you share a space with."
                 }

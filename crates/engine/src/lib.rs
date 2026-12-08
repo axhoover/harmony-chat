@@ -65,7 +65,7 @@ pub use config::{
 pub use engine::{
     apply_context_edit, authorize_commit, authorize_context_change, decode_roles,
     decode_space_context, encode_roles, encode_space_context, AdmissionCheck, ContextRefusal,
-    Engine, EngineStore, PROTOCOL_VERSION, ROLES_VERSION,
+    Engine, EngineStore, NEWCOMER_HISTORY_OPS, PROTOCOL_VERSION, ROLES_VERSION,
 };
 pub use types::*;
 

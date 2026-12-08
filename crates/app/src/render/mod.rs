@@ -104,10 +104,20 @@ fn render_footnotes(key: usize, defs: &[markdown::FootnoteDef]) -> Element {
                     span {
                         class: "md-fndef-back",
                         role: "link",
+                        tabindex: "0",
                         title: "Back to reference",
+                        "aria-label": "Back to footnote reference {def.number}",
                         onclick: {
                             let anchor = format!("fnref-{}", def.number);
                             move |_| jump_to_anchor(anchor.clone())
+                        },
+                        onkeydown: {
+                            let anchor = format!("fnref-{}", def.number);
+                            move |e: KeyboardEvent| {
+                                if e.key() == Key::Enter {
+                                    jump_to_anchor(anchor.clone());
+                                }
+                            }
                         },
                         "↩"
                     }
@@ -202,10 +212,21 @@ fn render_inline(inline: &Inline) -> Element {
         Inline::Strike(children) => rsx! { del { { render_inlines(children) } } },
         Inline::Link { href, children } => {
             let href = href.clone();
+            let key_href = href.clone();
             rsx! {
+                // A span with link semantics (the webview must never navigate), made
+                // keyboard-operable: focusable, and Enter opens it like a click.
                 span {
                     class: "md-link",
                     role: "link",
+                    tabindex: "0",
+                    onkeydown: move |e: KeyboardEvent| {
+                        if e.key() == Key::Enter {
+                            if let Err(err) = open::that(&key_href) {
+                                tracing::warn!("failed to open link {key_href}: {err}");
+                            }
+                        }
+                    },
                     // Hover shows the full destination even when the display is
                     // shortened to `host/…`.
                     title: "{href}",
@@ -242,7 +263,17 @@ fn render_inline(inline: &Inline) -> Element {
                 sup { id: "fnref-{number}", class: "md-fnref",
                     span {
                         role: "link",
+                        tabindex: "0",
                         title: "Footnote {name}",
+                        "aria-label": "Footnote {number}",
+                        onkeydown: {
+                            let anchor = anchor.clone();
+                            move |e: KeyboardEvent| {
+                                if e.key() == Key::Enter {
+                                    jump_to_anchor(anchor.clone());
+                                }
+                            }
+                        },
                         onclick: move |_| jump_to_anchor(anchor.clone()),
                         "[{number}]"
                     }

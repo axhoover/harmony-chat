@@ -368,3 +368,29 @@ fn granting_a_role_never_hands_out_a_permission_you_lack() {
     // The administrator holds everything, so may grant any role below them.
     assert!(attempt(&t, 2, grant(9, 1)).is_ok());
 }
+
+#[test]
+fn pins_votes_and_policy_have_their_own_rows() {
+    use crate::{permission_for, Content, MessageId, PinChange, PinOp, PolicyChange, Vote};
+    let target = MessageId([7; 32]);
+    for op in [PinOp::Add, PinOp::Remove] {
+        let pin = Content::Pin(PinChange {
+            target: target.clone(),
+            op,
+        });
+        assert_eq!(permission_for(&pin), Permissions::MANAGE_MESSAGES);
+    }
+    let vote = |choices: Vec<u8>| {
+        Content::Vote(Vote {
+            poll: target.clone(),
+            choices,
+        })
+    };
+    assert_eq!(permission_for(&vote(vec![1])), Permissions::ADD_REACTIONS);
+    // Withdrawing a vote takes something back, which needs nothing.
+    assert_eq!(permission_for(&vote(vec![])), Permissions::NONE);
+    assert_eq!(
+        permission_for(&Content::Policy(PolicyChange::ShareHistory(false))),
+        Permissions::MANAGE_SPACE
+    );
+}

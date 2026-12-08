@@ -125,7 +125,7 @@ pub(crate) fn read_marker(
 
 /// Mark `channel` of `space` read: clear its unread and mention badges and advance
 /// its durable watermark to the newest logical clock loaded for the space.
-pub(crate) fn view_channel(ui: Ui, space: &SpaceId, channel: ChannelId) {
+pub(crate) fn view_channel(mut ui: Ui, space: &SpaceId, channel: ChannelId) {
     for mut map in [ui.unread, ui.mentions] {
         let mut map = map.write();
         if let Some(per_channel) = map.get_mut(space) {
@@ -141,7 +141,27 @@ pub(crate) fn view_channel(ui: Ui, space: &SpaceId, channel: ChannelId) {
         .get(space)
         .map(|msgs| msgs.iter().map(|m| m.time.logical).max().unwrap_or(0))
         .unwrap_or(0);
+    // Remember where the reader left off, for the feed's "new" divider (R3), unless
+    // this is the channel already in view (a re-open must not move the divider).
+    let marker = read_marker(&ui.settings.peek().last_read, space, &channel);
+    let already = ui
+        .new_since
+        .peek()
+        .as_ref()
+        .is_some_and(|(s, c, _)| s == space && *c == channel);
+    if !already {
+        let next = new_divider_marker(marker, high).map(|m| (space.clone(), channel, m));
+        ui.new_since.set(next);
+    }
     mark_read(ui, space, &channel, high);
+}
+
+/// The watermark the "new" divider should sit above when a channel opens with read
+/// marker `marker` and newest loaded clock `high`: `None` when nothing is new, or
+/// when the channel was never read at all (a fresh join would put the divider above
+/// the whole history). PURE.
+pub(crate) fn new_divider_marker(marker: u64, high: u64) -> Option<u64> {
+    (marker > 0 && high > marker).then_some(marker)
 }
 
 /// The sum of a space's per-channel counts over the channels it still lists,
@@ -514,6 +534,44 @@ pub(crate) fn reorder_spaces(mut ui: Ui, src: &SpaceId, target: &SpaceId) {
     persist_space_order(ui);
 }
 
+/// Move `src` one place up or down the rail (the keyboard twin of drag-to-reorder),
+/// persist the order, announce the new position, and keep focus on the moved space.
+pub(crate) fn move_space(mut ui: Ui, src: &SpaceId, up: bool) {
+    let list = ui.spaces.peek().clone();
+    let Some(next) = step_space(&list, src, up) else {
+        return;
+    };
+    let position = next.iter().position(|s| s == src).map_or(0, |i| i + 1);
+    let total = next.len();
+    ui.spaces.set(next);
+    persist_space_order(ui);
+    crate::a11y::announce(
+        ui,
+        crate::a11y::Announcement::polite(format!(
+            "{} moved to position {position} of {total}",
+            space_label(ui, src)
+        )),
+    );
+}
+
+/// The rail order with `src` swapped one step up or down. `None` when it is already
+/// at that end, or not in the list. Pure.
+pub(crate) fn step_space(list: &[SpaceId], src: &SpaceId, up: bool) -> Option<Vec<SpaceId>> {
+    let from = list.iter().position(|s| s == src)?;
+    let to = if up {
+        from.checked_sub(1)?
+    } else {
+        let to = from + 1;
+        if to >= list.len() {
+            return None;
+        }
+        to
+    };
+    let mut next = list.to_vec();
+    next.swap(from, to);
+    Some(next)
+}
+
 /// Persist the current rail order (space ids as hex, in order) to settings.json so it
 /// is restored on the next launch. A no-op if the order is unchanged.
 pub(crate) fn persist_space_order(mut ui: Ui) {
@@ -564,6 +622,8 @@ pub(crate) async fn refresh_members(mut ui: Ui, handle: &RunnerHandle, space: &S
 /// message it set, so it never wipes a newer toast early.
 pub(crate) fn show_notice(mut ui: Ui, message: String) {
     ui.notice.set(Some(message.clone()));
+    // The toast is visual only; screen readers hear it through the live region.
+    crate::a11y::announce(ui, crate::a11y::Announcement::polite(message.clone()));
     spawn(async move {
         tokio::time::sleep(std::time::Duration::from_secs(6)).await;
         if ui.notice.peek().as_deref() == Some(message.as_str()) {
@@ -629,7 +689,9 @@ pub(crate) async fn refresh_presence(mut ui: Ui, handle: &RunnerHandle, space: &
 /// it into the map (best effort). The view includes any locally-held avatar bytes.
 pub(crate) async fn refresh_profile_view(mut ui: Ui, handle: &RunnerHandle, identity: &IdentityId) {
     if let Ok(Some(view)) = handle.profile_view(identity.clone()).await {
-        ui.profiles.write().insert(identity.clone(), view);
+        ui.profiles
+            .write()
+            .insert(identity.clone(), crate::verify::displayable(view));
     }
 }
 
@@ -886,7 +948,9 @@ pub(crate) fn open_profile_card(mut ui: Ui, identity: IdentityId) {
         match session.handle.open_peer_profile(identity.clone()).await {
             Ok(opened) => {
                 if let Some(view) = opened.view {
-                    ui.profiles.write().insert(identity.clone(), view);
+                    ui.profiles
+                        .write()
+                        .insert(identity.clone(), crate::verify::displayable(view));
                 }
                 // Reflect whether a refresh is actually in flight (spinner) — but
                 // only if the card is still on this identity.
@@ -966,44 +1030,6 @@ pub(crate) fn format_rtt(rtt_ms: u32) -> String {
     }
 }
 
-/// Parse the leading `major.minor.patch` numeric core of a version-ish string into a
-/// comparable triple. Tolerates a leading `v`/`V`, ignores any `-prerelease`/`+build`
-/// suffix (compares only the numeric core), and treats a missing component as `0`
-/// (`"0.2"` → `[0, 2, 0]`). Returns `None` for an empty string or any non-numeric
-/// component, so a garbage value never compares as a real version. Pure helper behind
-/// [`remote_is_newer`].
-fn parse_version_core(raw: &str) -> Option<[u64; 3]> {
-    let trimmed = raw.trim();
-    // Tolerate a leading `v` / `V` (GitHub tags are usually `vX.Y.Z`).
-    let without_v = trimmed.strip_prefix(['v', 'V']).unwrap_or(trimmed);
-    // Compare only the numeric core: drop any `-prerelease` / `+build` suffix.
-    let core = without_v.split(['-', '+']).next().unwrap_or("");
-    if core.is_empty() {
-        return None;
-    }
-    let mut out = [0u64; 3];
-    // Only the first three dotted components matter; extras are ignored.
-    for (slot, part) in out.iter_mut().zip(core.split('.')) {
-        *slot = part.parse::<u64>().ok()?;
-    }
-    Some(out)
-}
-
-/// Whether a remote GitHub Release `tag` names a build NEWER than the running one
-/// (#94 v0). Both sides are reduced to their leading `major.minor.patch` integers via
-/// [`parse_version_core`] (so `v0.2.0`, `0.2`, and `0.2.0-rc1` all normalise sanely),
-/// then compared numerically; returns `true` ONLY when the remote is strictly greater.
-/// A malformed/empty remote (or an unparseable local) yields `false` so the update
-/// banner never nags on garbage. Pure + unit-tested; the live fetch passes the running
-/// `env!("CARGO_PKG_VERSION")` as `local`.
-pub(crate) fn remote_is_newer(local: &str, remote_tag: &str) -> bool {
-    let (Some(remote), Some(local)) = (parse_version_core(remote_tag), parse_version_core(local))
-    else {
-        return false;
-    };
-    remote > local
-}
-
 /// The GitHub "new issue" repo base for bug reports.
 pub(crate) const BUG_REPORT_BASE: &str = "https://github.com/axhoover/harmony-chat/issues/new";
 
@@ -1035,6 +1061,14 @@ pub(crate) fn build_bug_report_url(version: &str, protocol: u32, os: &str, arch:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_divider_only_when_something_was_read_before_and_more_arrived() {
+        assert_eq!(new_divider_marker(0, 10), None, "never read: no divider");
+        assert_eq!(new_divider_marker(10, 10), None, "nothing new");
+        assert_eq!(new_divider_marker(12, 10), None, "marker ahead of history");
+        assert_eq!(new_divider_marker(7, 10), Some(7));
+    }
     use harmony_core_types::{MessageId, Post, SendTime};
 
     const ME: [u8; 32] = [9; 32];
@@ -1232,64 +1266,6 @@ mod tests {
     }
 
     #[test]
-    fn remote_is_newer_detects_a_higher_release() {
-        // A strictly-greater remote core, at each position.
-        assert!(remote_is_newer("0.1.0", "0.2.0"));
-        assert!(remote_is_newer("1.2.3", "1.2.4"));
-        assert!(remote_is_newer("1.2.3", "2.0.0"));
-        assert!(remote_is_newer("0.9.9", "1.0.0"));
-    }
-
-    #[test]
-    fn remote_is_newer_false_when_equal_or_older() {
-        // Equal -> not newer (no nag when you're current).
-        assert!(!remote_is_newer("1.2.3", "1.2.3"));
-        // Older remote -> not newer.
-        assert!(!remote_is_newer("1.2.3", "1.2.2"));
-        assert!(!remote_is_newer("2.0.0", "1.9.9"));
-    }
-
-    #[test]
-    fn remote_is_newer_tolerates_v_prefix() {
-        // A leading `v`/`V` (GitHub's usual tag shape) is stripped before comparing.
-        assert!(remote_is_newer("0.1.0", "v0.2.0"));
-        assert!(remote_is_newer("v0.1.0", "v0.2.0"));
-        assert!(!remote_is_newer("v0.2.0", "V0.2.0"));
-    }
-
-    #[test]
-    fn remote_is_newer_handles_differing_component_counts() {
-        // A missing component counts as 0, so `0.2` == `0.2.0` (not newer).
-        assert!(!remote_is_newer("0.2.0", "0.2"));
-        assert!(!remote_is_newer("0.2", "0.2.0"));
-        // But `0.2` is still older than `0.2.1`.
-        assert!(remote_is_newer("0.2", "0.2.1"));
-        // Extra components beyond patch are ignored.
-        assert!(!remote_is_newer("0.2.0", "0.2.0.9"));
-    }
-
-    #[test]
-    fn remote_is_newer_ignores_prerelease_and_build_suffix() {
-        // Only the numeric core is compared; a `-rc`/`+build` suffix is dropped.
-        assert!(remote_is_newer("0.1.0", "0.2.0-rc1"));
-        assert!(!remote_is_newer("0.2.0", "0.2.0-rc1"));
-        assert!(!remote_is_newer("0.2.0", "0.2.0+build.7"));
-    }
-
-    #[test]
-    fn remote_is_newer_false_on_malformed_or_empty_remote() {
-        // Garbage / empty remote never nags.
-        assert!(!remote_is_newer("0.1.0", ""));
-        assert!(!remote_is_newer("0.1.0", "   "));
-        assert!(!remote_is_newer("0.1.0", "v"));
-        assert!(!remote_is_newer("0.1.0", "latest"));
-        assert!(!remote_is_newer("0.1.0", "abc.def"));
-        assert!(!remote_is_newer("0.1.0", "1.x.0"));
-        // A malformed LOCAL is likewise treated conservatively (no banner).
-        assert!(!remote_is_newer("not-a-version", "9.9.9"));
-    }
-
-    #[test]
     fn bug_report_url_is_prefilled_and_encoded() {
         let url = build_bug_report_url("1.2.3", 3, "macos", "aarch64");
         // Points at the repo's new-issue endpoint, labelled `bug`.
@@ -1306,5 +1282,23 @@ mod tests {
             "no raw spaces: {url}"
         );
         assert!(!url.contains('\n'), "no raw newlines: {url}");
+    }
+
+    #[test]
+    fn step_space_swaps_with_a_neighbour_and_stops_at_the_ends() {
+        let (a, b, c) = (
+            SpaceId::from_label("a"),
+            SpaceId::from_label("b"),
+            SpaceId::from_label("c"),
+        );
+        let list = vec![a.clone(), b.clone(), c.clone()];
+        assert_eq!(
+            step_space(&list, &b, true),
+            Some(vec![b.clone(), a.clone(), c.clone()])
+        );
+        assert_eq!(step_space(&list, &b, false), Some(vec![a, c, b]));
+        assert_eq!(step_space(&list, &list[0], true), None);
+        assert_eq!(step_space(&list, &list[2], false), None);
+        assert_eq!(step_space(&list, &SpaceId::from_label("x"), true), None);
     }
 }

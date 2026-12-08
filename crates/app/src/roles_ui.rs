@@ -14,8 +14,8 @@ use harmony_core_types::{
 };
 
 use crate::helpers::{show_notice, space_label};
-use crate::profile;
 use crate::state::Ui;
+use crate::{a11y, profile};
 
 /// `space`'s role table as of the last context we saw. A space whose context has
 /// not arrived yet has the empty table; one whose roles this build cannot read is
@@ -184,9 +184,17 @@ pub(crate) fn RolesModal() -> Element {
         div { class: "modal-scrim", onclick: close,
             div {
                 class: "modal roles-modal",
+                id: "roles-modal",
                 role: "dialog",
+                "aria-modal": "true",
                 "aria-label": "Roles",
                 onclick: move |e| e.stop_propagation(),
+                onkeydown: move |e| {
+                    if a11y::is_escape(&e) {
+                        ui.roles_modal.clone().set(None);
+                    }
+                },
+                a11y::FocusScope { id: "roles-modal", kind: a11y::ScopeKind::Dialog }
                 div { class: "roles-head",
                     h3 { "Roles — {space_label(ui, &space)}" }
                     button { class: "btn-ghost", onclick: close, "Close" }

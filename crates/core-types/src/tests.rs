@@ -434,6 +434,11 @@ fn post_round_trips() {
         reply_to: Some(MessageId([9u8; 32])),
         attachments: vec![file_ref()],
         channel: ChannelId([7u8; 32]),
+        thread: Some(MessageId([3u8; 32])),
+        poll: Some(Box::new(PollSpec {
+            options: vec!["a".to_string(), "b".to_string()],
+            multi: true,
+        })),
     });
     let bytes = postcard::to_allocvec(&content).expect("serialize");
     assert_eq!(postcard::from_bytes::<Content>(&bytes), Ok(content));
@@ -568,6 +573,42 @@ fn file_ref_rejects_invalid_fields() {
     f.mime = "video/mp4".to_string();
     assert!(f.is_video());
     assert!(!f.is_image());
+}
+
+/// A poll needs a question and 2 to 10 distinct, trimmed, short options; a vote
+/// lists distinct options in increasing order.
+#[test]
+fn polls_and_votes_validate() {
+    let ok = |opts: &[&str]| {
+        Content::Post(
+            Post::text("q?").with_poll(opts.iter().map(|o| o.to_string()).collect(), false),
+        )
+        .validate()
+    };
+    assert!(ok(&["a", "b"]).is_ok());
+    assert!(ok(&["a"]).is_err());
+    assert!(ok(&["a", "a"]).is_err());
+    assert!(ok(&["a", " b"]).is_err());
+    assert!(ok(&["a", ""]).is_err());
+    assert!(ok(&["a", "b\u{7}"]).is_err());
+    assert!(ok(&["a", &"x".repeat(MAX_POLL_OPTION_CHARS + 1)]).is_err());
+    let eleven: Vec<String> = (0..11).map(|i| i.to_string()).collect();
+    let refs: Vec<&str> = eleven.iter().map(String::as_str).collect();
+    assert!(ok(&refs).is_err());
+    let no_question = Content::Post(Post::text(" ").with_poll(vec!["a".into(), "b".into()], false));
+    assert!(no_question.validate().is_err());
+    let vote = |choices: Vec<u8>| {
+        Content::Vote(Vote {
+            poll: MessageId([1; 32]),
+            choices,
+        })
+        .validate()
+    };
+    assert!(vote(vec![]).is_ok());
+    assert!(vote(vec![0, 3]).is_ok());
+    assert!(vote(vec![3, 0]).is_err());
+    assert!(vote(vec![1, 1]).is_err());
+    assert!(vote(vec![10]).is_err());
 }
 
 #[test]

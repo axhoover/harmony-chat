@@ -137,7 +137,7 @@ pub(crate) fn SharePicker() -> Element {
         None => rsx! { p { class: "settings-hint", "Looking for screens and windows…" } },
         Some(Err(e)) => {
             let text = list_error_text(e);
-            rsx! { p { class: "modal-error share-picker-error", "{text}" } }
+            rsx! { p { class: "modal-error share-picker-error", role: "alert", "{text}" } }
         }
         Some(Ok(list)) if list.is_empty() => rsx! {
             p { class: "settings-hint", "Nothing to share was found." }
@@ -200,8 +200,18 @@ pub(crate) fn SharePicker() -> Element {
         div { class: "modal-scrim", onclick: close,
             div {
                 class: "modal share-picker",
+                id: "share-dialog",
+                role: "dialog",
+                "aria-modal": "true",
+                "aria-labelledby": "share-dialog-title",
                 onclick: move |e| e.stop_propagation(),
-                h3 { "Share your screen" }
+                onkeydown: move |e| {
+                    if crate::a11y::is_escape(&e) {
+                        ui.share_picker.set(None);
+                    }
+                },
+                crate::a11y::FocusScope { id: "share-dialog", kind: crate::a11y::ScopeKind::Dialog }
+                h3 { id: "share-dialog-title", "Share your screen" }
                 p { class: "settings-hint",
                     "Pick a whole screen, or one window so the rest of your desktop stays private."
                 }
@@ -246,13 +256,15 @@ fn SourceCard(
         button {
             class: "{class}",
             title: "{source.title}",
+            // A single-choice set of cards: the pressed state is the selection.
+            "aria-pressed": if selected { "true" } else { "false" },
             onclick: move |_| on_select.call(id),
             ondoubleclick: move |_| share(ui, space.clone(), id),
             div { class: "share-card-thumb",
                 if let Some(url) = thumb {
                     img { src: "{url}", alt: "" }
                 } else {
-                    span { class: "share-card-placeholder", "{placeholder}" }
+                    span { class: "share-card-placeholder", "aria-hidden": "true", "{placeholder}" }
                 }
             }
             div { class: "share-card-title", "{source.title}" }

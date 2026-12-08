@@ -168,6 +168,54 @@ pub(crate) struct StatusView {
 pub(crate) struct OfflineNotice {
     pub(crate) wall_clock_ms: u64,
     pub(crate) identity: IdentityId,
+    /// What happened. Besides "went offline", the account events of a member
+    /// (redesign R7) use the same local, session-only feed line.
+    pub(crate) kind: NoticeKind,
+}
+
+/// The kind of a local feed notice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NoticeKind {
+    /// The member's presence flipped from online to offline.
+    WentOffline,
+    /// The member's account root key was rotated (a recovery, or a planned rotation).
+    KeyChanged,
+    /// The account root of a member we had VERIFIED was rotated, so the mark was
+    /// dropped (R11): a thief holding their recovery phrase could have done it.
+    VerifiedKeyChanged,
+    /// The member signed out (revoked) this many of their devices.
+    DevicesRemoved(usize),
+    /// Two incompatible histories of the member's account were seen: someone else
+    /// may hold their recovery phrase.
+    AccountForked,
+}
+
+impl NoticeKind {
+    /// The feed text for a member named `name`.
+    pub(crate) fn text(self, name: &str) -> String {
+        match self {
+            NoticeKind::WentOffline => format!("{name} went offline"),
+            NoticeKind::KeyChanged => {
+                format!("{name}'s account key changed. Their earlier messages are still theirs.")
+            }
+            NoticeKind::VerifiedKeyChanged => format!(
+                "{name}'s account key changed, so they are no longer marked verified. Ask them whether they made this change, then verify them again."
+            ),
+            NoticeKind::DevicesRemoved(1) => format!("{name} signed out one of their devices"),
+            NoticeKind::DevicesRemoved(n) => format!("{name} signed out {n} of their devices"),
+            NoticeKind::AccountForked => format!(
+                "Warning: two different versions of {name}'s account exist. Someone else may have their recovery phrase. Verify them again in person."
+            ),
+        }
+    }
+
+    /// Whether the line should stand out (a possible compromise).
+    pub(crate) fn is_warning(self) -> bool {
+        matches!(
+            self,
+            NoticeKind::AccountForked | NoticeKind::VerifiedKeyChanged
+        )
+    }
 }
 
 /// UI delivery state for one of OUR OWN messages. Absent from the map = settled
@@ -282,15 +330,23 @@ pub(crate) struct Ui {
     /// version); it lights up once a future build bumps `PROTOCOL_VERSION` in a mixed
     /// deployment.
     pub(crate) version_ahead: Signal<HashSet<SpaceId>>,
-    /// A newer GitHub Release than the running build, from the best-effort startup
-    /// version check (#94 v0): `Some((tag, html_url))` drives a non-blocking, dismissible
-    /// "update available" banner that links to the release page. `None` = up to date, the
-    /// check failed / found no releases, or the user dismissed it for the session. NOT
-    /// persisted — the one-shot check re-runs each launch (a periodic / manual re-check is
-    /// deferred, #94). DISTINCT from [`Self::version_ahead`], which warns about a newer
-    /// PEER (a wire-protocol skew); this is about a newer BUILD existing upstream.
-    pub(crate) update_available: Signal<Option<(String, String)>>,
+    /// What the app knows about a newer release (#94): nothing, a release to install by
+    /// hand, a verified download waiting for a restart, or an install in progress. Drives
+    /// the top update banner and Settings → Updates. NOT persisted: the check runs again
+    /// on every launch (a download from an earlier launch is found and reused). DISTINCT
+    /// from [`Self::version_ahead`], which warns about a newer PEER (a wire-protocol
+    /// skew); this is about a newer BUILD existing upstream.
+    pub(crate) update: Signal<crate::updates::UpdateState>,
+    /// One line about the last update check, shown in Settings → Updates.
+    pub(crate) update_status: Signal<String>,
+    /// Whether an update check is running (disables "Check for updates").
+    pub(crate) update_checking: Signal<bool>,
+    /// The version whose banner the person dismissed this session, if any.
+    pub(crate) update_dismissed: Signal<Option<String>>,
     pub(crate) show_settings: Signal<bool>,
+    /// The space whose settings dialog is open, if any (the space's right-click menu
+    /// → Space settings…).
+    pub(crate) space_settings: Signal<Option<SpaceId>>,
     pub(crate) modal: Signal<Modal>,
     /// The open click-to-view peer profile card, if any.
     pub(crate) profile_card: Signal<Option<ProfileCard>>,
@@ -300,8 +356,6 @@ pub(crate) struct Ui {
     pub(crate) user_menu: Signal<Option<UserMenu>>,
     /// A generated invite link being shown for sharing, if any.
     pub(crate) invite: Signal<Option<InvitePrompt>>,
-    /// The space whose settings dialog is open, if any.
-    pub(crate) space_settings: Signal<Option<SpaceId>>,
     /// The space whose Roles dialog is open.
     pub(crate) roles_modal: Signal<Option<SpaceId>>,
     /// An invite link the next join dialog opens with (set by an invite embed
@@ -320,6 +374,8 @@ pub(crate) struct Ui {
     /// any. Set by the ↩ hover affordance on a message; rendered as a banner above the
     /// composer textarea; cleared on send / ✕ / Esc / space switch.
     pub(crate) replying_to: Signal<Option<ReplyTarget>>,
+    /// The open thread panel, pinned-messages popover and poll dialog.
+    pub(crate) community: Signal<crate::community::Panels>,
     /// The message being edited in place, if any. Cleared on save, Esc, or a
     /// space switch.
     pub(crate) editing: Signal<Option<EditDraft>>,
@@ -354,6 +410,13 @@ pub(crate) struct Ui {
     /// global popover listing recent @-mentions across all spaces; a row click
     /// jumps to the message. Toggled by the header bell control.
     pub(crate) mention_inbox: Signal<bool>,
+    /// The space-info popover under the top bar (R1) is open.
+    pub(crate) status_popover: Signal<bool>,
+    /// Narrow windows (R13): the channel list (and, narrower still, the space rail)
+    /// is a drawer over the feed; this says whether it is open.
+    pub(crate) nav_drawer: Signal<bool>,
+    /// Narrow windows (R13): the members list is a drawer from the right.
+    pub(crate) members_drawer: Signal<bool>,
     /// Per-space set of identities currently IN the space's voice call, folded
     /// from the propagated [`CallEvent`] stream (`Join` inserts, `Leave` removes). A
     /// non-empty set means a call is live; its size is the participant count. Drives
@@ -408,6 +471,10 @@ pub(crate) struct Ui {
     /// feed window). Starts at [`crate::FEED_WINDOW_MESSAGES`], grows a page per
     /// "Show older messages", and resets when a space is selected.
     pub(crate) feed_window: Signal<usize>,
+    /// Where the "new since you were last here" divider goes (R3): the channel's
+    /// read watermark as it stood just BEFORE the channel was last opened, kept while
+    /// that channel stays in view. `None` = no divider (nothing was unread).
+    pub(crate) new_since: Signal<Option<(SpaceId, ChannelId, u64)>>,
     /// The `(space, channel)` feeds whose store holds lines OLDER than any we have
     /// loaded (the app loads one page per channel, then a page per "Show older
     /// messages" once the loaded ones are all shown). Absent = nothing older.
@@ -421,4 +488,12 @@ pub(crate) struct Ui {
     /// Bumped whenever our account's device set may have changed, so the
     /// Settings device list re-reads it.
     pub(crate) devices_rev: Signal<u64>,
+    /// Screen-reader announcements waiting for the next flush (see [`crate::a11y`]).
+    pub(crate) announcements: Signal<Vec<crate::a11y::Announcement>>,
+    /// The keyboard shortcut sheet (Ctrl/Cmd+/) is open.
+    pub(crate) shortcut_sheet: Signal<bool>,
+    /// The quick switcher (Ctrl/Cmd+K) is open.
+    pub(crate) quick_switcher: Signal<bool>,
+    /// The webview zoom factor (Ctrl/Cmd +/-/0), 1.0 = 100%. Session-only.
+    pub(crate) zoom: Signal<f64>,
 }

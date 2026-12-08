@@ -71,10 +71,11 @@ const SCHEMA_VERSION_KEY: &str = "schema_version";
 /// `Content::Channel`; 4 per-entry MLS state and `BLOB_REFS`; 5 `Content::Leave` and the
 /// `MEMBERSHIP` table; 6 hybrid Ed25519 + ML-DSA-44 keys in the stored MLS state, account
 /// records and profiles; 7 the `CHANNEL_LINES` and `SPACE_META` indexes (lazy history windows);
-/// 8 32-byte `SpaceId`s in every key, `Content::Admission` and the `JoinTicket` membership
-/// slot (DEFERRED.md #117); 9 `Content::Moderate` and `ChannelChange::Private` (roles and
+/// 8 pins, poll votes, `Post.{thread,poll}`, channel topics/arrangement and `Content::Policy`;
+/// 9 32-byte `SpaceId`s in every key, `Content::Admission` and the `JoinTicket` membership
+/// slot (DEFERRED.md #117); 10 `Content::Moderate` and `ChannelChange::Private` (roles and
 /// private channels, DEFERRED.md #118).
-pub const SCHEMA_VERSION: u64 = 9;
+pub const SCHEMA_VERSION: u64 = 10;
 /// Per-space relay catch-up cursor sets (trust-model F1). Key is the space
 /// name; value is the cursors in saved order, each a fixed
 /// [`RELAY_MARK_RECORD_LEN`]-byte record (see [`encode_relay_marks`]). The table
