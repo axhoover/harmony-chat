@@ -92,6 +92,12 @@ pub enum Content {
     /// A request to join the space, or a member's answer to one: see
     /// [`AdmissionOp`].
     Admission(AdmissionOp),
+    /// A member with the manage-messages permission removes SOMEONE ELSE'S post
+    /// (`target`) for everyone. Unlike [`Content::Delete`] it needs no link to the
+    /// target's author: the engine only stores one whose author held the permission
+    /// in the epoch it was sent, so a logged `Moderate` always counts, in either
+    /// arrival order.
+    Moderate { target: MessageId },
     /// A placeholder for a wire content kind this build does NOT understand (or a
     /// body that does not decode canonically), produced ONLY on decode, so a future
     /// op kind renders as a visible "unsupported message" line instead of vanishing.
@@ -160,7 +166,7 @@ pub struct Vote {
 }
 
 /// Pin or unpin a post in its channel, carried in a [`Content::Pin`]. Per target
-/// the pin op with the greatest order wins. Any member may pin until roles land.
+/// the pin op with the greatest order wins. Pinning needs Manage messages (`permission_for`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PinChange {
     /// The pinned (or unpinned) post; its channel is the pin's channel.
@@ -226,11 +232,11 @@ impl Post {
     }
 }
 
-/// A change to a space's channel list, logged as [`Content::Channel`]. Any member
-/// may create a channel; only a channel's creator may rename or delete it, and the
-/// built-in [`ChannelId::GENERAL`](crate::ChannelId::GENERAL) can be neither. The
-/// fold (`harmony-model`) applies these rules, so an op that breaks them is ignored
-/// by every peer alike. A created channel's id is the creating op's id.
+/// A change to a space's channel list, logged as [`Content::Channel`]. Each needs
+/// the Manage channels permission, which every member's engine checks before the
+/// op is logged; the built-in [`ChannelId::GENERAL`](crate::ChannelId::GENERAL)
+/// can be neither renamed nor deleted. A created channel's id is the creating op's
+/// id. APPEND-ONLY: a new change takes the next variant.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ChannelChange {
     /// Create a text channel named `name`.
@@ -242,6 +248,22 @@ pub enum ChannelChange {
     },
     /// Delete `target`: it leaves the channel list and its posts stop showing.
     Delete { target: crate::ChannelId },
+    /// Link the PRIVATE channel `space` into this space and tell `invited` they
+    /// may join it. A private channel is a space of its own (its own MLS group,
+    /// so only its members can read it); this op is only the pointer that lets the
+    /// invited accounts find it and lists it under this space for its members.
+    /// Being named here admits nobody: the private channel's own context must
+    /// approve the account. Repeating the op for the same `space` invites more
+    /// people (the fold unions `invited`) and refreshes `contacts`.
+    Private {
+        space: crate::SpaceId,
+        /// Accounts told to join (at most [`MAX_PRIVATE_INVITED`], no repeats).
+        invited: Vec<crate::IdentityId>,
+        /// Transport addresses of members of `space` who can admit a joiner,
+        /// each an opaque encoding the shell understands (at most
+        /// [`MAX_PRIVATE_CONTACTS`], each at most [`MAX_PRIVATE_CONTACT_BYTES`]).
+        contacts: Vec<Vec<u8>>,
+    },
     /// Set `target`'s one-line topic (empty clears it). The newest topic by
     /// `target`'s creator wins; `#general`'s topic may be set by any member until
     /// roles land.
@@ -264,12 +286,20 @@ pub enum ChannelChange {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PolicyChange {
     /// Whether members share the space's recent history with a newcomer (the state
-    /// bundle beside its Welcome). On by default. Until roles land, any member may
+    /// bundle beside its Welcome). On by default. A member who may manage the space may
     /// switch it OFF and it then stays off (`harmony-model`'s `fold_policy`); a
     /// `ShareHistory(true)` is refused on send and ignored by the fold, so nobody
     /// can widen what newcomers see against another member's choice.
     ShareHistory(bool),
 }
+
+/// The most accounts one [`ChannelChange::Private`] op may invite (more people
+/// take another op).
+pub const MAX_PRIVATE_INVITED: usize = 32;
+/// The most admitting contacts one [`ChannelChange::Private`] op may carry.
+pub const MAX_PRIVATE_CONTACTS: usize = 3;
+/// The most bytes one such contact may take.
+pub const MAX_PRIVATE_CONTACT_BYTES: usize = 384;
 
 /// Why a [`Content`] failed validation ([`Content::validate`]).
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
@@ -292,6 +322,8 @@ pub enum ContentError {
     ChannelTopic(#[from] crate::ChannelTopicError),
     #[error("the general channel cannot be renamed or deleted")]
     GeneralChannel,
+    #[error("a private channel link invites too many or repeated accounts, or has bad contacts")]
+    PrivateLink,
     #[error("a join request's name or note is too long or holds a control character")]
     JoinRequestText,
     #[error("invalid poll: {0}")]
@@ -412,6 +444,26 @@ impl Content {
                     crate::validate_category_name(category)?;
                     Ok(())
                 }
+                ChannelChange::Private {
+                    invited, contacts, ..
+                } => {
+                    let repeats = invited
+                        .iter()
+                        .enumerate()
+                        .any(|(i, account)| invited[..i].contains(account));
+                    let bad_contact = contacts
+                        .iter()
+                        .any(|c| c.is_empty() || c.len() > MAX_PRIVATE_CONTACT_BYTES);
+                    if invited.len() > MAX_PRIVATE_INVITED
+                        || repeats
+                        || contacts.len() > MAX_PRIVATE_CONTACTS
+                        || bad_contact
+                        || (!invited.is_empty() && contacts.is_empty())
+                    {
+                        return Err(ContentError::PrivateLink);
+                    }
+                    Ok(())
+                }
             },
             Content::Admission(AdmissionOp::Request { name, note, .. }) => {
                 let bad = |s: &str, max: usize| {
@@ -423,6 +475,7 @@ impl Content {
                 Ok(())
             }
             Content::Delete { .. }
+            | Content::Moderate { .. }
             | Content::Call(_)
             | Content::Pin(_)
             | Content::Policy(_)
@@ -477,12 +530,14 @@ impl Content {
             .map(|post| (post.text.as_str(), post.mentions.as_slice()))
     }
 
-    /// The op this content revises or reacts to (an edit's, delete's or reaction's
-    /// target), which the store indexes so the target's dependants are found without
+    /// The op this content revises or reacts to (an edit's, delete's, moderator
+    /// removal's or reaction's target), which the store indexes so the target's dependants are found without
     /// a scan. A reply's quoted post is not a target: deleting it leaves the reply.
     pub fn target(&self) -> Option<&MessageId> {
         match self {
-            Content::Edit { target, .. } | Content::Delete { target } => Some(target),
+            Content::Edit { target, .. }
+            | Content::Delete { target }
+            | Content::Moderate { target } => Some(target),
             Content::Reaction(reaction) => Some(&reaction.target),
             Content::Pin(change) => Some(&change.target),
             Content::Vote(vote) => Some(&vote.poll),

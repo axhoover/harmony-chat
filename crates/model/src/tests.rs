@@ -217,6 +217,60 @@ fn arrange(tag: u8, author: u8, logical: u64, target: u8, category: &str, rank: 
     )
 }
 
+fn private(
+    tag: u8,
+    author: u8,
+    logical: u64,
+    space: u8,
+    invited: &[u8],
+    contact: Option<u8>,
+) -> Message {
+    channel_op(
+        tag,
+        author,
+        logical,
+        ChannelChange::Private {
+            space: SpaceId([space; 32]),
+            invited: invited.iter().map(|a| who(*a)).collect(),
+            contacts: contact.map(|c| vec![c; 8]).into_iter().collect(),
+        },
+    )
+}
+
+/// Private links: one entry per linked space, ordered by its oldest link; the
+/// invitees of every link are united; the newest link with contacts supplies them.
+#[test]
+fn private_links_unite_invitees_and_keep_the_newest_contacts() {
+    let log = [
+        private(3, BOB, 9, 70, &[CAROL], Some(2)),
+        private(1, ALICE, 4, 70, &[BOB], Some(1)),
+        private(2, ALICE, 2, 71, &[CAROL], Some(5)),
+        // A later link with no contacts invites nobody new and keeps the contacts.
+        private(4, ALICE, 12, 70, &[], None),
+        // An invalid link (invitees but nobody to ask) changes nothing.
+        private(5, ALICE, 13, 72, &[BOB], None),
+    ];
+    let list = fold_channels(&log);
+    assert_eq!(names(&list), vec!["general"]);
+    assert_eq!(
+        list.private().to_vec(),
+        vec![
+            PrivateLink {
+                space: SpaceId([71; 32]),
+                linked_by: vec![who(ALICE)],
+                invited: vec![who(CAROL)],
+                contacts: vec![vec![5; 8]],
+            },
+            PrivateLink {
+                space: SpaceId([70; 32]),
+                linked_by: vec![who(ALICE), who(BOB)],
+                invited: vec![who(BOB), who(CAROL)],
+                contacts: vec![vec![2; 8]],
+            },
+        ]
+    );
+}
+
 fn names(list: &ChannelList) -> Vec<String> {
     list.iter().map(|c| c.name.clone()).collect()
 }
@@ -236,7 +290,9 @@ fn channels_list_general_first_then_by_creation() {
 }
 
 #[test]
-fn only_the_creator_renames_or_deletes_and_the_newest_rename_wins() {
+fn any_logged_rename_or_delete_counts_and_the_newest_rename_wins() {
+    // Who MAY change channels is the engine's check (the manage-channels
+    // permission); an op that reached the log counts, whoever sent it.
     let log = vec![
         create(1, ALICE, 1, "design"),
         rename(2, BOB, 9, 1, "bob-was-here"),
@@ -245,15 +301,11 @@ fn only_the_creator_renames_or_deletes_and_the_newest_rename_wins() {
         create(5, BOB, 2, "random"),
         drop_channel(6, ALICE, 7, 5),
     ];
-    assert_eq!(
-        names(&fold_channels(&log)),
-        vec!["general", "newest", "random"]
-    );
-    // Bob deletes his own channel: gone for good, even if renamed afterwards.
+    assert_eq!(names(&fold_channels(&log)), vec!["general", "bob-was-here"]);
+    // A deleted channel is gone for good, even if renamed afterwards.
     let mut log = log;
-    log.push(drop_channel(7, BOB, 8, 5));
     log.push(rename(8, BOB, 9, 5, "back"));
-    assert_eq!(names(&fold_channels(&log)), vec!["general", "newest"]);
+    assert_eq!(names(&fold_channels(&log)), vec!["general", "bob-was-here"]);
 }
 
 #[test]
@@ -734,7 +786,7 @@ fn mixed_log() -> Vec<Message> {
         rename(35, ALICE, 1, 36, "before-its-create"),
         create(36, ALICE, 1, "x"),
         topic(62, ALICE, 7, 30, "all things design"),
-        topic(63, BOB, 9, 30, "not bob's channel"),
+        topic(63, BOB, 9, 30, "a newer topic"),
         topic(64, CAROL, 4, 0, "welcome"),
         arrange(65, ALICE, 7, 36, "Work", -1),
         arrange(66, ALICE, 2, 36, "Old", 5),
@@ -764,6 +816,9 @@ fn mixed_log() -> Vec<Message> {
         reply_in(57, CAROL, 9, 1, "again"),
         reply_in(58, ALICE, 10, 54, "nested"),
         reply_in(59, ALICE, 3, 98, "orphan"),
+        private(80, ALICE, 5, 70, &[BOB], Some(1)),
+        private(81, BOB, 5, 70, &[CAROL], Some(2)),
+        private(82, CAROL, 2, 71, &[ALICE], Some(3)),
         op(27, BOB, 12, Content::Post(Post::default())),
         op(
             28,
@@ -802,6 +857,8 @@ fn mixed_log() -> Vec<Message> {
         decline(73, BOB, 4, EVE),
         decline(74, CAROL, 2, FRANK),
         request(75, ALICE, 6, FRANK, "frank"),
+        op(76, BOB, 12, Content::Moderate { target: id(77) }),
+        text(77, CAROL, 15, "removed by a moderator"),
     ]
 }
 
@@ -855,6 +912,10 @@ fn every_fold_is_independent_of_arrival_order() {
         !reference.revisions.is_deleted(&id(1)),
         "carol cannot delete alice's"
     );
+    assert!(
+        reference.revisions.is_deleted(&id(77)),
+        "a moderator removed carol's, before it arrived"
+    );
     assert_eq!(reference.reactions.get(&id(1)).map(Vec::len), Some(1));
     assert_eq!(
         reference.emoji.get("parrot").map(|e| e.owner.clone()),
@@ -865,13 +926,13 @@ fn every_fold_is_independent_of_arrival_order() {
         names(&reference.channels),
         // "x" (renamed before-its-create) was filed under "Work", after the
         // uncategorized channels.
-        vec!["general", "design-2", "before-its-create"]
+        vec!["general", "bob-renames", "before-its-create"]
     );
     let design = reference
         .channels
         .get(&ChannelId(id(30).0))
         .expect("design");
-    assert_eq!(design.topic, "all things design");
+    assert_eq!(design.topic, "a newer topic");
     let general = reference
         .channels
         .get(&ChannelId::GENERAL)
@@ -1064,13 +1125,29 @@ fn deltas_name_what_changed() {
         model.apply(&create(8, ALICE, 9, "design")),
         vec![Delta::ChannelsChanged]
     );
-    assert!(
-        model.apply(&rename(9, BOB, 10, 8, "nope")).is_empty(),
-        "a foreign rename changes nothing"
+    assert_eq!(
+        model.apply(&rename(9, BOB, 10, 8, "renamed")),
+        vec![Delta::ChannelsChanged],
+        "any logged rename counts"
     );
+    // A moderator's removal hides someone else's post.
+    assert_eq!(
+        model.apply(&text(10, BOB, 11, "spam")),
+        vec![Delta::PostInserted(id(10))]
+    );
+    assert_eq!(
+        model.apply(&op(11, ALICE, 12, Content::Moderate { target: id(10) })),
+        vec![Delta::PostChanged(id(10))]
+    );
+    assert!(model.revisions.is_deleted(&id(10)));
+    assert!(fold_revisions(&[
+        op(11, ALICE, 12, Content::Moderate { target: id(10) }),
+        text(10, BOB, 11, "spam"),
+    ])
+    .is_deleted(&id(10)));
     // Erasing the post removes it and everything that hung off it.
     assert_eq!(model.erase(&id(1)), vec![Delta::PostRemoved(id(1))]);
-    assert!(model.reactions.is_empty() && model.revisions.deleted.is_empty());
+    assert!(model.reactions.is_empty() && !model.revisions.is_deleted(&id(1)));
     // Erasing something the model never held is a no-op.
     assert!(model.erase(&id(99)).is_empty());
 }
@@ -1188,7 +1265,6 @@ fn search_finds_current_text_newest_first_and_skips_deleted_posts() {
         design,
         in_design,
         poll(14, ALICE, 11, &["pizza", "lunch box"], false),
-        drop_channel(15, BOB, 12, 10), // not the creator: ignored
     ];
     // Edits are searched as they read now; the deleted post is gone; newest first.
     assert_eq!(found(&ops, "lunch"), vec![id(14), id(7), id(13), id(1)]);
@@ -1231,7 +1307,7 @@ fn search_finds_mentions_of_me_and_skips_deleted_channels() {
 // === Channel topics, categories and order ===
 
 #[test]
-fn topics_and_arrangement_come_from_the_creator_and_order_the_list() {
+fn the_newest_topic_and_arrangement_win_and_order_the_list() {
     let ops = vec![
         create(1, ALICE, 1, "a"),
         create(2, ALICE, 2, "b"),
@@ -1241,12 +1317,13 @@ fn topics_and_arrangement_come_from_the_creator_and_order_the_list() {
         arrange(5, ALICE, 5, 2, "Games", 2),
         arrange(6, BOB, 6, 3, "  Games ", 1),
         arrange(7, BOB, 7, 4, "Art", 9),
-        // Not the creator: ignored.
-        arrange(8, ALICE, 8, 4, "", 0),
+        // An older arrangement loses, whoever sent it (the engine already
+        // checked that each author may manage channels).
+        arrange(8, ALICE, 6, 4, "", 0),
         topic(9, ALICE, 9, 1, "  first topic "),
         topic(10, ALICE, 10, 1, "second topic"),
-        topic(11, BOB, 11, 1, "bob's"),
-        // Anyone may set #general's topic; the newest wins.
+        topic(11, BOB, 8, 1, "an older one"),
+        // #general has a topic too; the newest wins.
         topic(12, BOB, 12, 0, "hi"),
         topic(13, CAROL, 13, 0, "hello"),
     ];

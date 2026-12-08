@@ -287,12 +287,39 @@ pub struct SpaceGroup {
     context_guard: Option<ContextGuard>,
 }
 
-/// The host's rule for a foreign commit that changes the space context:
-/// `(old context, new context, committer account)`, each context as its encoded
-/// bytes (`None`: none). `Err(reason)` refuses the commit, which is then never
-/// merged. Every member runs the same rule on the same agreed state, so they all
-/// accept or all refuse.
-pub type ContextGuard = fn(Option<&[u8]>, Option<&[u8]>, &IdentityId) -> Result<(), String>;
+/// The host's rule for EVERY foreign commit, run before it is merged (and before
+/// it may enter a conflict tie-break). `Err(reason)` refuses the commit, which is
+/// then never merged. Every member runs the same rule on the same agreed state
+/// (the group as of the commit's epoch plus the commit itself), so they all accept
+/// or all refuse.
+pub type ContextGuard = fn(&CommitChange<'_>) -> Result<(), String>;
+
+/// What a foreign commit would do, for the [`ContextGuard`]: its change to the
+/// space context and to the membership. Everything here is derived from the
+/// commit and the agreed group state, never from local knowledge.
+#[derive(Debug)]
+pub struct CommitChange<'a> {
+    /// The space context before the commit (encoded bytes; `None`: none).
+    pub old_context: Option<&'a [u8]>,
+    /// The space context the commit installs.
+    pub new_context: Option<&'a [u8]>,
+    /// The account of the device that made the commit.
+    pub committer: &'a IdentityId,
+    /// One entry per leaf the commit adds.
+    pub added: &'a [AddedLeaf],
+    /// The account of each leaf the commit removes.
+    pub removed: &'a [IdentityId],
+}
+
+/// A leaf a commit adds ([`CommitChange::added`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AddedLeaf {
+    /// The account its verified device credential names.
+    pub account: IdentityId,
+    /// Whether that account already had a leaf before the commit (a new device
+    /// of a member, as opposed to a new member).
+    pub already_member: bool,
+}
 
 /// `signature key -> credential bytes ->` the device they verified as. Nested so
 /// a lookup borrows both byte strings (no allocation on the hit path, which runs
@@ -1049,11 +1076,41 @@ impl SpaceGroup {
                     .extensions()
                     .unknown(SPACE_CONTEXT_EXTENSION)
                     .map(|u| u.0.as_slice());
-                if new_context != self.space_context() {
-                    if let Some(guard) = self.context_guard {
-                        guard(self.space_context(), new_context, &originator)
-                            .map_err(CryptoError::ContextRefused)?;
+                // The guard also sees whom the commit adds and removes, so a
+                // modified client cannot seat or evict a leaf the space's rules
+                // do not allow (it is consulted for EVERY foreign commit).
+                if let Some(guard) = self.context_guard {
+                    let mut added = Vec::new();
+                    for add in staged.add_proposals() {
+                        let leaf = add.add_proposal().key_package().leaf_node();
+                        let account = self
+                            .verify_leaf(leaf.credential(), leaf.signature_key().as_slice())?
+                            .identity;
+                        let already_member = self.is_member(&account);
+                        added.push(AddedLeaf {
+                            account,
+                            already_member,
+                        });
                     }
+                    let mut removed = Vec::new();
+                    for remove in staged.remove_proposals() {
+                        let member = self
+                            .group
+                            .member_at(remove.remove_proposal().removed())
+                            .ok_or(CryptoError::LeafIdentityMismatch)?;
+                        removed.push(
+                            self.verify_leaf(&member.credential, &member.signature_key)?
+                                .identity,
+                        );
+                    }
+                    guard(&CommitChange {
+                        old_context: self.space_context(),
+                        new_context,
+                        committer: &originator,
+                        added: &added,
+                        removed: &removed,
+                    })
+                    .map_err(CryptoError::ContextRefused)?;
                 }
                 // Both checks run BEFORE the conflict hand-off below: a competitor
                 // that harmony would refuse must never enter the tie-break. If it

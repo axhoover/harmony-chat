@@ -307,10 +307,15 @@ fn approval_mode_holds_a_joiner_until_a_member_approves_and_the_add_consumes_it(
         }
     );
 
-    // Bob approves; Alice (any member) then admits Carol on her next request.
+    // Bob has no role, so he may not approve (admit-members); the owner does.
+    assert!(bob
+        .engine
+        .edit_space_context(&ch, &ContextEdit::Approve(carol.id.clone()), 39_000)
+        .is_err());
+    // Alice approves; any member (here Alice) then admits Carol on her next request.
     edit(
-        &mut bob,
-        &mut [&mut alice],
+        &mut alice,
+        &mut [&mut bob],
         ContextEdit::Approve(carol.id.clone()),
         40_000,
     );

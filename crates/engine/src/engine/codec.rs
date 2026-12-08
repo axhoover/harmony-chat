@@ -75,6 +75,7 @@ pub(super) mod content_kinds {
     pub(in crate::engine) const PIN: u32 = 9; // postcard(PinChange)
     pub(in crate::engine) const VOTE: u32 = 10; // postcard(Vote)
     pub(in crate::engine) const POLICY: u32 = 11; // postcard(PolicyChange)
+    pub(in crate::engine) const MODERATE: u32 = 12; // postcard(MessageId)
 }
 
 /// Body of a [`Content::Edit`].
@@ -115,6 +116,7 @@ pub(super) fn encode_content(content: &Content) -> Result<(u32, Vec<u8>), Engine
         Content::Policy(change) => (k::POLICY, postcard_body(change)?),
         Content::Leave => (k::LEAVE, Vec::new()),
         Content::Admission(op) => (k::ADMISSION, postcard_body(op)?),
+        Content::Moderate { target } => (k::MODERATE, postcard_body(target)?),
         Content::Unknown { kind, raw } => (*kind, raw.clone()),
     })
 }
@@ -144,6 +146,9 @@ pub(super) fn decode_content(content_kind: u32, content_body: Vec<u8>) -> Conten
         k::LEAVE => Ok(Content::Leave),
         k::ADMISSION => {
             decode_body::<harmony_core_types::AdmissionOp>(&content_body).map(Content::Admission)
+        }
+        k::MODERATE => {
+            decode_body::<MessageId>(&content_body).map(|target| Content::Moderate { target })
         }
         _ => Err(EngineError::UnsendableContent(content_kind)),
     };
@@ -449,6 +454,11 @@ mod payload_codec_tests {
                 category: "Games".to_string(),
                 rank: -3,
             }),
+            Content::Channel(ChannelChange::Private {
+                space: SpaceId([8; 32]),
+                invited: vec![IdentityId([4u8; 32])],
+                contacts: vec![vec![1, 2, 3]],
+            }),
             Content::Edit {
                 target: target.clone(),
                 text: "fixed".to_string(),
@@ -469,6 +479,9 @@ mod payload_codec_tests {
             }),
             Content::Call(CallEvent::Join),
             Content::Leave,
+            Content::Moderate {
+                target: MessageId([7; 32]),
+            },
         ]
     }
 
@@ -492,9 +505,12 @@ mod payload_codec_tests {
             .iter()
             .map(|c| encode_content(c).expect("encode").0)
             .collect();
-        // The five channel changes share 7; 8 is reserved for `Admission`; pins
-        // are 9, votes 10 and policies 11.
-        assert_eq!(kinds, vec![0, 9, 10, 11, 7, 7, 7, 7, 7, 1, 2, 3, 4, 5, 6]);
+        // The six channel changes share 7; 8 is reserved for `Admission`; pins
+        // are 9, votes 10, policies 11 and moderator removals 12.
+        assert_eq!(
+            kinds,
+            vec![0, 9, 10, 11, 7, 7, 7, 7, 7, 7, 1, 2, 3, 4, 5, 6, 12]
+        );
     }
 
     /// A `Leave` has an EMPTY body; any trailing bytes make it non-canonical, so it

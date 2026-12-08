@@ -137,7 +137,7 @@ impl Section {
                 "Choose what makes Harmony notify you. Setting your availability to Do not disturb silences everything."
             }
             Section::SpaceRoles => {
-                "Roles, permissions and moderation tools are coming. Today every member can invite, create channels and add emoji, and only the creator of a channel or emoji can change it."
+                "Roles decide who can invite, manage channels, remove messages and remove members. The owner and anyone with Manage roles can change them."
             }
             _ => "",
         }

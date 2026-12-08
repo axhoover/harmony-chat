@@ -35,6 +35,7 @@ impl<S: EngineStore> Engine<S> {
             return Err(EngineError::UnsendableContent(*kind));
         }
         content.validate()?;
+        self.check_permitted(space, &content)?;
         match &content {
             Content::Edit { target, .. } => {
                 let original = self.own_revisable(space, target, "edit", now_ms)?;
@@ -63,9 +64,19 @@ impl<S: EngineStore> Engine<S> {
                     Ok(step)
                 })
             }
+            Content::Moderate { target } => {
+                let original = self.moderatable(space, target, now_ms)?;
+                let lifetime = remaining_lifetime(&original, now_ms);
+                self.batched(|engine| {
+                    let mut step =
+                        engine.send_content_unbatched(space, content, lifetime, now_ms)?;
+                    engine.erase_deleted(space, &original, &mut step)?;
+                    Ok(step)
+                })
+            }
             Content::Policy(PolicyChange::ShareHistory(true)) => Err(EngineError::BadTarget {
                 action: "share history with new members again",
-                reason: "once switched off it stays off until roles land",
+                reason: "once switched off it stays off",
             }),
             Content::Pin(change) => {
                 self.live_post(space, &change.target, "pin", now_ms)?;
@@ -127,6 +138,39 @@ impl<S: EngineStore> Engine<S> {
         }
     }
 
+    /// The post `target` from our log, if a moderator may remove it: still there,
+    /// a chat line, and SOMEONE ELSE'S (our own posts are deleted with
+    /// [`Content::Delete`]); otherwise [`EngineError::NotRevisable`].
+    fn moderatable(
+        &self,
+        space: &SpaceId,
+        target: &MessageId,
+        now_ms: u64,
+    ) -> Result<Message, EngineError> {
+        const ACTION: &str = "remove";
+        let original = self
+            .store
+            .get(space, target)?
+            .filter(|m| !m.is_expired(now_ms))
+            .ok_or(EngineError::NotRevisable {
+                action: ACTION,
+                reason: "it is not in this channel's history",
+            })?;
+        if original.author == self.me {
+            return Err(EngineError::NotRevisable {
+                action: ACTION,
+                reason: "it is your own message; delete it instead",
+            });
+        }
+        if !original.content.is_chat_line() {
+            return Err(EngineError::NotRevisable {
+                action: ACTION,
+                reason: "only chat messages can be removed",
+            });
+        }
+        Ok(original)
+    }
+
     /// The post `target` from our log if it is there, unexpired and a post;
     /// otherwise [`EngineError::BadTarget`] for `action`.
     fn live_post(
@@ -174,9 +218,10 @@ impl<S: EngineStore> Engine<S> {
     /// Erase a deleted message `target` from `space`'s log, together with every
     /// [`Content::Edit`] of it by its author, and surface one
     /// [`EngineEvent::MessageDeleted`] per erased row. The [`Content::Delete`] itself
-    /// stays logged, so a later redelivery of the target is still hidden (the app
-    /// folds it away). Only called once the delete's author is known to be the
-    /// target's author.
+    /// (or the moderator's [`Content::Moderate`]) stays logged, so a later
+    /// redelivery of the target is still hidden (the app folds it away). Only called
+    /// once the delete's author is known to be the target's author, or the removal
+    /// is a permitted moderator's.
     pub(super) fn erase_deleted(
         &mut self,
         space: &SpaceId,
@@ -206,8 +251,9 @@ impl<S: EngineStore> Engine<S> {
     }
 
     /// Whether `message` is a post, or an edit of a post, that its author has
-    /// already deleted: a [`Content::Delete`] by the same author targeting it is in
-    /// our log (found through the store's targets index). The receive path drops
+    /// already deleted or a moderator has removed: a [`Content::Delete`] by the same
+    /// author, or any [`Content::Moderate`], targeting it is in our log (found
+    /// through the store's targets index). The receive path drops
     /// such a message instead of logging it, so a delete erases its target whatever
     /// order the two arrive in.
     pub(super) fn already_deleted(
@@ -224,7 +270,12 @@ impl<S: EngineStore> Engine<S> {
             .store
             .targeting(space, target)?
             .iter()
-            .any(|m| m.author == message.author && matches!(m.content, Content::Delete { .. })))
+            .any(|m| match m.content {
+                Content::Delete { .. } => m.author == message.author,
+                // Logged only if its author was permitted, so it always counts.
+                Content::Moderate { .. } => true,
+                _ => false,
+            }))
     }
 
     /// Shared send body for any [`Content`] once [`Self::send_op`] checked it: tick

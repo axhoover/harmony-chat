@@ -451,11 +451,10 @@ impl LoopState {
         let context = engine
             .space_context(&space)
             .ok_or_else(|| harmony_engine::EngineError::NoSpaceContext(space.clone()))?;
-        context.apply(&edit, now_ms()).map_err(|e| {
-            RunnerError::Engine(harmony_engine::EngineError::InvalidSpaceContext(
-                e.to_string(),
-            ))
-        })?;
+        // The engine applies the edit (it owns the roles slot's encoding) and
+        // checks that OUR roles allow it, so a refusal reaches the caller now
+        // instead of being dropped when the queued edit is committed.
+        engine.check_context_edit(&context, &edit, now_ms())?;
         self.admission
             .edits
             .entry(space.clone())

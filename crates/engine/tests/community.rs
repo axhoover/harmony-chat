@@ -5,7 +5,9 @@
 //! Community features: the admitter's STATE BUNDLE (history for new members), and
 //! the send-side checks and propagation of pins, polls and threads.
 
-use harmony_core_types::{ChannelChange, Content, IdentityId, Post, SpaceId};
+use harmony_core_types::{
+    ChannelChange, Content, ContextEdit, IdentityId, Permissions, Post, RolesEdit, SpaceId,
+};
 use harmony_engine::{
     Engine, EngineConfig, EngineError, EngineEvent, EngineStep, KeyExchange, RelayInstance,
     NEWCOMER_HISTORY_OPS,
@@ -82,6 +84,24 @@ fn admit(admitter: &mut Node, joiner: &mut Node, space: &SpaceId, now: u64) -> O
     state
 }
 
+/// The owner `owner` gives every member `extra` on top of the defaults (the commit
+/// is delivered to `peer` and settles on both).
+fn let_everyone(owner: &mut Node, peer: &mut Node, space: &SpaceId, extra: Permissions, now: u64) {
+    let grant = owner
+        .engine
+        .edit_space_context(
+            space,
+            &ContextEdit::Roles(RolesEdit::SetEveryone {
+                permissions: Permissions(Permissions::DEFAULT_EVERYONE.0 | extra.0),
+            }),
+            now,
+        )
+        .expect("grant");
+    deliver(&grant, peer, now);
+    owner.engine.tick(now + 5_000).expect("tick");
+    peer.engine.tick(now + 5_000).expect("tick");
+}
+
 fn post(text: &str) -> Content {
     Content::Post(Post::text(text))
 }
@@ -98,6 +118,8 @@ fn a_newcomer_receives_channels_and_recent_history() {
     b.engine
         .apply_state_bundle(&space, &state.expect("bundle"), 7_000)
         .expect("apply empty");
+    // Bob admits Carol below with no invite, which needs Admit members.
+    let_everyone(&mut a, &mut b, &space, Permissions::ADMIT_MEMBERS, 7_500);
     let create = a
         .engine
         .send_op(
@@ -330,6 +352,8 @@ fn pins_polls_and_threads_are_checked_on_send_and_fold_on_the_peer() {
     let mut b = node("bob");
     a.engine.create_space(&space, "test").expect("create");
     let _ = admit(&mut a, &mut b, &space, 1_000);
+    // Pinning needs Manage messages; the owner lets everyone pin here.
+    let_everyone(&mut a, &mut b, &space, Permissions::MANAGE_MESSAGES, 7_000);
 
     let sent = a
         .engine
@@ -506,7 +530,7 @@ fn a_pinned_post_older_than_the_window_reaches_a_newcomer() {
 
 /// With history sharing switched off, a newcomer gets the space's state (channels
 /// and the policy itself, so it honours it too) but no posts. Switching it back on
-/// is refused until roles land.
+/// is refused (DEFERRED.md #118: it moves into the space context).
 #[test]
 fn a_space_that_stopped_sharing_history_sends_state_only() {
     use harmony_core_types::PolicyChange;

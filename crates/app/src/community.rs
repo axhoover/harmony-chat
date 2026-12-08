@@ -153,7 +153,8 @@ fn send(ui: Ui, space: SpaceId, content: Content, failed: &'static str) {
     });
 }
 
-/// The 📌 and 🧵 hover buttons of a line. `own` shifts them left of ✎ / 🗑.
+/// The 📌 and 🧵 hover buttons of a line. `own` shifts them left of ✎ / 🗑. The
+/// pin button shows only when `can_pin` (pinning needs Manage messages).
 #[component]
 pub(crate) fn LineTools(
     space: SpaceId,
@@ -161,6 +162,7 @@ pub(crate) fn LineTools(
     own: bool,
     pinned: bool,
     threadable: bool,
+    can_pin: bool,
 ) -> Element {
     let ui = use_context::<Ui>();
     let class = if own { "line-tools own" } else { "line-tools" };
@@ -181,15 +183,17 @@ pub(crate) fn LineTools(
                     "🧵"
                 }
             }
-            button {
-                class: if pinned { "line-tool on" } else { "line-tool" },
-                title: if pinned { "Unpin" } else { "Pin to this channel" },
-                onclick: move |_| {
-                    let op = if pinned { PinOp::Remove } else { PinOp::Add };
-                    let change = PinChange { target: pin_id.clone(), op };
-                    send(ui, pin_space.clone(), Content::Pin(change), "Couldn't change the pin");
-                },
-                "📌"
+            if can_pin {
+                button {
+                    class: if pinned { "line-tool on" } else { "line-tool" },
+                    title: if pinned { "Unpin" } else { "Pin to this channel" },
+                    onclick: move |_| {
+                        let op = if pinned { PinOp::Remove } else { PinOp::Add };
+                        let change = PinChange { target: pin_id.clone(), op };
+                        send(ui, pin_space.clone(), Content::Pin(change), "Couldn't change the pin");
+                    },
+                    "📌"
+                }
             }
         }
     }
@@ -472,6 +476,8 @@ pub(crate) fn PinsPanel() -> Element {
         return rsx! {};
     };
     let channel = channel_in_view_now(ui, &space);
+    let can_pin =
+        crate::roles_ui::allowed(ui, &space, harmony_core_types::Permissions::MANAGE_MESSAGES);
     let settings = ui.settings.read();
     let my_name = local_display_name(&settings, &session.username);
     drop(settings);
@@ -508,7 +514,7 @@ pub(crate) fn PinsPanel() -> Element {
             div { class: "mention-inbox-head", "📌 Pinned messages" }
             if pinned.is_empty() {
                 div { class: "mention-inbox-empty",
-                    "Nothing is pinned in this channel yet. Hover a message and press 📌."
+                    "Nothing is pinned in this channel yet. Members who can manage messages pin one by hovering it and pressing 📌."
                 }
             }
             div { class: "mention-inbox-list",
@@ -533,17 +539,19 @@ pub(crate) fn PinsPanel() -> Element {
                                     }
                                     div { class: "pin-row-text", "{post.text}" }
                                 }
-                                button {
-                                    class: "pin-row-unpin",
-                                    title: "Unpin",
-                                    onclick: move |_| {
-                                        let change = PinChange {
-                                            target: unpin_id.clone(),
-                                            op: PinOp::Remove,
-                                        };
-                                        send(ui, unpin_space.clone(), Content::Pin(change), "Couldn't unpin");
-                                    },
-                                    "✕"
+                                if can_pin {
+                                    button {
+                                        class: "pin-row-unpin",
+                                        title: "Unpin",
+                                        onclick: move |_| {
+                                            let change = PinChange {
+                                                target: unpin_id.clone(),
+                                                op: PinOp::Remove,
+                                            };
+                                            send(ui, unpin_space.clone(), Content::Pin(change), "Couldn't unpin");
+                                        },
+                                        "✕"
+                                    }
                                 }
                             }
                         }
@@ -676,8 +684,8 @@ pub(crate) fn PollModal(space: SpaceId) -> Element {
     }
 }
 
-/// The space's "share recent history with new members" switch. On by default; any
-/// member may switch it off, and it then stays off until roles land (see
+/// The space's "share recent history with new members" switch. On by default; a
+/// member who may manage the space may switch it off, and it then stays off (see
 /// `harmony_model::SpacePolicy`). Space settings can mount this block as is.
 #[component]
 pub(crate) fn HistorySharing(space: SpaceId) -> Element {
@@ -703,6 +711,8 @@ pub(crate) fn HistorySharing(space: SpaceId) -> Element {
         }
     });
     let stop_space = space.clone();
+    let may_change =
+        crate::roles_ui::allowed(ui, &space, harmony_core_types::Permissions::MANAGE_SPACE);
     rsx! {
         div { class: "history-sharing",
             div { class: "history-sharing-state",
@@ -715,9 +725,14 @@ pub(crate) fn HistorySharing(space: SpaceId) -> Element {
             if let Some(who) = stopped_by {
                 div { class: "settings-hint", "Switched off by {who}." }
             }
-            if policy.share_history {
+            if policy.share_history && !may_change {
                 div { class: "settings-hint",
-                    "Any member can switch this off. It then stays off for everyone until roles let an admin turn it back on."
+                    "Members who can manage the space can switch this off."
+                }
+            }
+            if policy.share_history && may_change {
+                div { class: "settings-hint",
+                    "Once switched off, it stays off for everyone."
                 }
                 if *confirming.read() {
                     div { class: "modal-actions",

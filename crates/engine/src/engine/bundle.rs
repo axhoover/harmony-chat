@@ -72,7 +72,7 @@ impl<S: EngineStore> Engine<S> {
         let mut entries = Vec::new();
         let mut used = 0usize;
         // A member switched history sharing off (`PolicyChange::ShareHistory(false)`,
-        // sticky until roles): the newcomer gets the space's state only.
+        // sticky; needs Manage space): the newcomer gets the space's state only.
         let share_history = !live.iter().any(|m| {
             matches!(
                 m.content,

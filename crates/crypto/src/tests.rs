@@ -1337,7 +1337,8 @@ fn a_context_change_the_guard_refuses_is_never_merged() {
     let a = Peer::new(1);
     let b = Peer::new(2);
     let (mut group_a, mut group_b) = two_member_group(&a, &b);
-    group_b.set_context_guard(|_old, new, _committer| {
+    group_b.set_context_guard(|change| {
+        let new = change.new_context;
         if new == Some(&b"forbidden"[..]) {
             Err("no".into())
         } else {
@@ -1365,7 +1366,8 @@ fn a_refused_competitor_never_enters_the_tie_break() {
     let a = Peer::new(1);
     let b = Peer::new(2);
     let (mut group_a, mut group_b) = two_member_group(&a, &b);
-    group_b.set_context_guard(|_old, new, _committer| {
+    group_b.set_context_guard(|change| {
+        let new = change.new_context;
         if new == Some(&b"forbidden"[..]) {
             Err("no".into())
         } else {
@@ -1387,4 +1389,81 @@ fn a_refused_competitor_never_enters_the_tie_break() {
     assert_eq!(group_b.epoch(), epoch);
     group_b.merge_pending().expect("b merges its own commit");
     assert_eq!(group_b.space_context(), Some(&b"ctx-b"[..]));
+}
+
+/// The guard is told whom a foreign commit adds (and whether the account is new)
+/// and whose leaf it removes, and a refusal keeps the commit from merging.
+#[test]
+fn the_guard_sees_adds_and_removes_and_can_refuse_them() {
+    // The guard is a plain `fn`, so the account it should see is kept here (only
+    // this test uses it).
+    static NEWCOMER: std::sync::Mutex<Option<IdentityId>> = std::sync::Mutex::new(None);
+    fn newcomer() -> IdentityId {
+        NEWCOMER
+            .lock()
+            .expect("lock")
+            .clone()
+            .expect("set by the test")
+    }
+    let a = Peer::new(1);
+    let b = Peer::new(2);
+    let c = Peer::new(3);
+    *NEWCOMER.lock().expect("lock") = Some(c.identity.clone());
+    let (mut group_a, mut group_b) = two_member_group(&a, &b);
+    let pending_c = PendingMember::new(&space());
+    let kp_c = pending_c
+        .publish_key_package(&c.signer, &c.cred)
+        .expect("kp");
+
+    // Refuse a commit that adds a NEW account.
+    group_b.set_context_guard(|change| {
+        if change.added.iter().any(|leaf| !leaf.already_member) {
+            Err("no newcomers".into())
+        } else {
+            Ok(())
+        }
+    });
+    let epoch = group_b.epoch();
+    let (add, _welcome) = group_a.add_member(&a.signer, &kp_c).expect("add c");
+    assert!(matches!(
+        group_b.process_incoming(&add),
+        Err(CryptoError::ContextRefused(_))
+    ));
+    assert_eq!(group_b.epoch(), epoch, "the add was not merged");
+    assert_eq!(group_b.group_size(), 2);
+
+    // Let the add through, checking what the guard is shown.
+    group_b.set_context_guard(|change| {
+        let expected = [AddedLeaf {
+            account: newcomer(),
+            already_member: false,
+        }];
+        if change.added == expected && change.removed.is_empty() {
+            Ok(())
+        } else {
+            Err(format!("unexpected change: {change:?}"))
+        }
+    });
+    group_b.process_incoming(&add).expect("b applies the add");
+    group_a.merge_pending().expect("a merges");
+    assert_eq!(group_b.group_size(), 3);
+
+    // Refuse a commit that removes C's leaf.
+    group_b.set_context_guard(|change| {
+        if change.removed == [newcomer()] && change.added.is_empty() {
+            Err("c stays".into())
+        } else {
+            Ok(())
+        }
+    });
+    let epoch = group_b.epoch();
+    let remove = group_a
+        .remove_member(&a.signer, &c.identity)
+        .expect("remove c");
+    assert!(matches!(
+        group_b.process_incoming(&remove),
+        Err(CryptoError::ContextRefused(_))
+    ));
+    assert_eq!(group_b.epoch(), epoch, "the removal was not merged");
+    assert_eq!(group_b.group_size(), 3);
 }

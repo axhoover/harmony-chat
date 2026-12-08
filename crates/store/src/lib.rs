@@ -110,7 +110,8 @@ pub fn feed_channel(content: &Content) -> Option<ChannelId> {
         | Content::Pin(_)
         | Content::Vote(_)
         | Content::Policy(_)
-        | Content::Admission(_) => None,
+        | Content::Admission(_)
+        | Content::Moderate { .. } => None,
     }
 }
 
@@ -133,6 +134,7 @@ pub fn is_space_meta(content: &Content) -> bool {
         | Content::Edit { .. }
         | Content::Delete { .. }
         | Content::Reaction(_)
+        | Content::Moderate { .. }
         | Content::Leave
         | Content::Unknown { .. } => false,
     }

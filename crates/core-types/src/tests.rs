@@ -459,6 +459,16 @@ fn channel_changes_validate_and_round_trip() {
             name: "design-2".to_string(),
         },
         ChannelChange::Delete { target: other },
+        ChannelChange::Private {
+            space: SpaceId([9u8; 32]),
+            invited: vec![IdentityId([1u8; 32]), IdentityId([2u8; 32])],
+            contacts: vec![vec![7u8; 40]],
+        },
+        ChannelChange::Private {
+            space: SpaceId([9u8; 32]),
+            invited: Vec::new(),
+            contacts: Vec::new(),
+        },
     ];
     for change in ok {
         let content = Content::Channel(change);
@@ -482,6 +492,30 @@ fn channel_changes_validate_and_round_trip() {
         },
         ChannelChange::Delete {
             target: ChannelId::GENERAL,
+        },
+        // Invited people need someone to ask.
+        ChannelChange::Private {
+            space: SpaceId([9u8; 32]),
+            invited: vec![IdentityId([1u8; 32])],
+            contacts: Vec::new(),
+        },
+        // No repeats.
+        ChannelChange::Private {
+            space: SpaceId([9u8; 32]),
+            invited: vec![IdentityId([1u8; 32]), IdentityId([1u8; 32])],
+            contacts: vec![vec![7u8; 40]],
+        },
+        ChannelChange::Private {
+            space: SpaceId([9u8; 32]),
+            invited: (0..=MAX_PRIVATE_INVITED as u8)
+                .map(|i| IdentityId([i; 32]))
+                .collect(),
+            contacts: vec![vec![7u8; 40]],
+        },
+        ChannelChange::Private {
+            space: SpaceId([9u8; 32]),
+            invited: Vec::new(),
+            contacts: vec![vec![7u8; MAX_PRIVATE_CONTACT_BYTES + 1]],
         },
     ];
     for change in bad {

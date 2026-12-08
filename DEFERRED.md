@@ -1095,9 +1095,7 @@ ephemeral skippable `KIND_TYPING` beat. See CLAUDE.md for the invariants. Limits
 
 116. **Channels are a first cut: no roles, no private channels, one call per space.** A space is
      one MLS group and its channels are `Content::Channel` ops (protocol v14). Not built yet:
-     - **Roles.** Only a channel's creator may rename or delete it; nobody can moderate a channel
-       or another member's posts. The plan is roles in an MLS group-context extension, so the
-       membership-gating ones are fixed per epoch (core-architecture.md §8).
+     - **Roles** are built (#118 below).
      - **Private channels.** Every member of a space receives every channel's traffic. A private
        channel would be a separate MLS group scoped to the space.
      - **Per-channel voice.** The call is space-wide (call lines show in `#general`); a voice
@@ -1147,8 +1145,7 @@ ephemeral skippable `KIND_TYPING` beat. See CLAUDE.md for the invariants. Limits
      context in the MLS group context (name, description, tags, invites, approvals, a `roles`
      slot), hybrid invite keys checked at admission, approval mode, and a preview card.
      Not built yet:
-     - **Roles.** Any member may create or revoke an invite, approve a join, or rename the
-       space; `authorize_context_change` is the hook the roles work fills in.
+     - **Roles** now gate the context (#118 below).
      - **Invite links shown again.** The seed is returned once when an invite is made and is
        not stored, so an invite cannot be copied again later (make another, revoke the old).
      - **Discover has one source.** The Discover dialog (`app/src/discover.rs`) lists spaces
@@ -1183,3 +1180,51 @@ ephemeral skippable `KIND_TYPING` beat. See CLAUDE.md for the invariants. Limits
      - **Context size.** At most 64 invites and 64 approvals; used-up invites, and invites expired
        for over 7 days, are pruned by the next edit. A big context grows every commit and Welcome.
 
+## Roles and permissions (see CLAUDE.md "Roles and permissions")
+
+118. **Roles are built; these parts are not.** A space has an owner, ranked roles with
+     permissions and colours, and an `everyone` set, all in the space context's `roles` slot;
+     every member's engine checks each context change and each logged op against it. Not built
+     or knowingly loose:
+     - **Ban.** Kick is built (`Engine::remove_member`, Remove members permission, checked
+       by every member on the commit), but a kicked account can come back with any valid
+       invite. A ban needs a list in the context that admission and `authorize_commit` refuse.
+     - **A departed or revoked device of ANOTHER account is removed only by someone who may
+       kick it** (the owner, or a higher-ranked member with Remove members), because every
+       member must be able to check a removal without local knowledge. While no such member
+       is online the leaf stays (it still receives keys). Carrying the revocation record in
+       the commit would let any member remove a revoked leaf.
+     - **Manage emoji and share screen** bits are reserved (8, 15) but nothing checks them: only
+       an emoji's adder can remove it, and anyone in a call may share.
+     - **Join calls gates the logged `Call` op only.** The media plane does not check it, so a
+       modified client can still send audio to a call it could not announce.
+     - **An owner cannot leave a space that has other members** until they transfer
+       ownership (`EngineError::OwnerMustTransfer`); the app only reports the refusal, it
+       does not walk them through the transfer. An owner whose every device is lost recovers
+       the account (identity v2) rather than the space choosing a new owner.
+     - **Assignments of members who left stay in the table** (they are harmless and capped at
+       `MAX_ROLE_MEMBERS` = 256 accounts, 50 roles); nothing prunes them yet.
+     - **Any member may still drop an invite that has an expiry or is used up,** because the
+       check has no clock. (Counting an invite use, and dropping an approval, now need the
+       matching add in the same commit.)
+     - **No per-channel overrides.** Permissions are space-wide; private channels (#116) will
+       bring a per-channel audience.
+     - **The newcomer history bundle and device-link history are not re-checked** against the
+       roles of the epoch each op was sent in (that table is gone). They are only as trustworthy
+       as the member who supplied them, which is already the stated rule for bundles.
+     - **Switching newcomer history back on.** `PolicyChange::ShareHistory(false)` now needs
+       Manage space, but the policy is still a folded op that stays off once set. Making it
+       reversible means moving it into the space context (authority must not come from a fold a
+       bundle can feed), which is a context-layout change of its own.
+     - **A bundle's ops are not filtered by the CURRENT role table on receipt,** on purpose:
+       a channel created by a member who has since lost Manage channels must still reach a
+       newcomer, or the newcomer's channel list would differ from everyone else's. The admitter
+       can name any author anyway, so the check would add no security.
+     - **Private channels are a first cut** (`ChannelChange::Private`): the parent space's
+       members can see that a private channel exists and who was invited to it (not its name
+       or content); there is no unlink op; and membership is managed in the private channel's
+       own space (approve to add, kick to remove).
+     - **Role changes are commits,** so they share the one-commit-at-a-time gate (#5): two
+       managers editing at once means one edit is re-originated by the runner after the other.
+     - **No audit log** of who changed which role or removed which message (the `Moderate` op
+       names its author, but the app shows nothing).

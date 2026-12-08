@@ -46,6 +46,25 @@ impl<S: EngineStore> Engine<S> {
         if !self.device_is_valid(&device.identity, &device.device_key) {
             return Err(EngineError::DeviceNotValid);
         }
+        // Never make an add our peers would refuse (`authorize_commit` is the
+        // rule each of them applies): a new account needs an invite use or a
+        // consumed approval in `context`, or our admit-members permission.
+        if let Some(SpaceEntry::Active(active)) = self.spaces.get(space) {
+            let old = self.space_context(space).unwrap_or_default();
+            let new = match context.as_deref() {
+                Some(bytes) => super::space_context::decode_space_context(bytes)?,
+                None => old.clone(),
+            };
+            let added = [harmony_crypto::AddedLeaf {
+                account: device.identity.clone(),
+                already_member: active.group.is_member(&device.identity),
+            }];
+            if super::space_context::authorize_commit(&old, &new, &self.me, &added, &[]).is_err() {
+                return Err(EngineError::NotPermitted {
+                    needed: harmony_core_types::Permissions::ADMIT_MEMBERS,
+                });
+            }
+        }
         let commit = {
             // Direct field access (not a `&mut self` helper) so `self.signer` can
             // be borrowed disjointly from `self.spaces`.
@@ -81,14 +100,22 @@ impl<S: EngineStore> Engine<S> {
         Ok(step)
     }
 
-    /// Remove a member by their identity. Stages a PENDING commit, like
-    /// [`Engine::add_member`].
+    /// Remove a member (every device of the account `identity`) from the space:
+    /// a kick. Needs [`Permissions::KICK_MEMBERS`](harmony_core_types::Permissions::KICK_MEMBERS)
+    /// and a higher rank than the member, which every other member checks before
+    /// applying the commit (`authorize_commit`). Stages a PENDING commit, like
+    /// [`Engine::add_member`]. The removed member can rejoin with a valid invite.
     pub fn remove_member(
         &mut self,
         space: &SpaceId,
         identity: &IdentityId,
         now_ms: u64,
     ) -> Result<EngineStep, EngineError> {
+        if !self.role_table(space).may_remove(&self.me, identity) {
+            return Err(EngineError::NotPermitted {
+                needed: harmony_core_types::Permissions::KICK_MEMBERS,
+            });
+        }
         let commit = {
             let active = match self.spaces.get_mut(space) {
                 Some(SpaceEntry::Active(a)) => a,

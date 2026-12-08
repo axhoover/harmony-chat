@@ -12,6 +12,7 @@ mod file;
 mod identity;
 mod message;
 mod profile;
+mod roles;
 mod sigkey;
 mod space;
 mod space_context;
@@ -21,6 +22,7 @@ pub use file::*;
 pub use identity::*;
 pub use message::*;
 pub use profile::*;
+pub use roles::*;
 pub use sigkey::*;
 pub use space::*;
 pub use space_context::*;
@@ -62,5 +64,7 @@ pub(crate) mod hex {
     }
 }
 
+#[cfg(test)]
+mod roles_tests;
 #[cfg(test)]
 mod tests;

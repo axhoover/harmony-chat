@@ -73,8 +73,9 @@ const SCHEMA_VERSION_KEY: &str = "schema_version";
 /// records and profiles; 7 the `CHANNEL_LINES` and `SPACE_META` indexes (lazy history windows);
 /// 8 pins, poll votes, `Post.{thread,poll}`, channel topics/arrangement and `Content::Policy`;
 /// 9 32-byte `SpaceId`s in every key, `Content::Admission` and the `JoinTicket` membership
-/// slot (DEFERRED.md #117).
-pub const SCHEMA_VERSION: u64 = 9;
+/// slot (DEFERRED.md #117); 10 `Content::Moderate` and `ChannelChange::Private` (roles and
+/// private channels, DEFERRED.md #118).
+pub const SCHEMA_VERSION: u64 = 10;
 /// Per-space relay catch-up cursor sets (trust-model F1). Key is the space
 /// name; value is the cursors in saved order, each a fixed
 /// [`RELAY_MARK_RECORD_LEN`]-byte record (see [`encode_relay_marks`]). The table

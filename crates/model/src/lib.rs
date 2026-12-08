@@ -36,7 +36,7 @@ mod search;
 mod unread;
 
 pub use calls::{fold_calls, CallFold, CallLine};
-pub use channels::{fold_channels, ChannelList, ChannelView};
+pub use channels::{fold_channels, ChannelList, ChannelView, PrivateLink};
 pub use community::{
     fold_pins, fold_polls, fold_threads, PinView, Pins, PollTally, Polls, ThreadView, Threads,
 };

@@ -1,16 +1,18 @@
 //! A space's settings dialog (the space's right-click menu → Space settings…):
-//! overview, channels, emoji, members, this space's notifications, the planned roles
-//! and moderation, and leaving. Everything here is either local (notifications) or an
-//! op any member may already send; nothing needs a role yet.
+//! overview, channels, emoji, members, this space's notifications, roles and
+//! moderation, and leaving. Controls a member's roles do not allow are hidden
+//! (`roles_ui::allowed`); the engine of every member is what enforces them.
 
 use dioxus::prelude::*;
-use harmony_core_types::{ChannelId, Content, EmojiChange, IdentityId, ReactionOp, SpaceId};
+use harmony_core_types::{
+    ChannelId, Content, EmojiChange, IdentityId, Permissions, ReactionOp, SpaceId,
+};
 
 use super::app::SpaceLevelSelect;
 use super::index::{Section, SPACE_SECTIONS};
 use super::{ctl, Block, Frame, Row, Search, SectionBlock};
 use crate::state::{ChannelAction, ChannelPrompt, InvitePrompt, Ui};
-use crate::{file_asset, helpers, profile};
+use crate::{file_asset, helpers, profile, roles_ui};
 
 /// The open space dialog, if any. Closes itself if the space goes away (left).
 #[component]
@@ -40,7 +42,7 @@ pub(crate) fn SpaceSettings() -> Element {
             EmojiSection { space: space.clone() }
             MembersSection { space: space.clone() }
             SpaceNotificationsSection { space: space.clone() }
-            RolesSection {}
+            RolesSection { space: space.clone() }
             LeaveSection { space }
         }
     }
@@ -146,15 +148,14 @@ fn ChannelsSection(space: SpaceId) -> Element {
         .map(|m| m.channels.iter().cloned().collect())
         .unwrap_or_default();
     let create_space = space.clone();
+    let can_manage = roles_ui::allowed(ui, &space, Permissions::MANAGE_CHANNELS);
     rsx! {
         SectionBlock { section: Section::SpaceChannels,
             Block { id: "space-channels",
                 ul { class: "settings-list",
                     for channel in channels {
                         {
-                            let mine = channel.id != ChannelId::GENERAL
-                                && me.is_some()
-                                && channel.creator == me;
+                            let mine = channel.id != ChannelId::GENERAL && can_manage;
                             let by = match &channel.creator {
                                 None => "Built in".to_string(),
                                 Some(id) if Some(id) == me.as_ref() => "Created by you".to_string(),
@@ -199,9 +200,13 @@ fn ChannelsSection(space: SpaceId) -> Element {
                         }
                     }
                 }
+                if !can_manage {
+                    p { class: "settings-hint", "Creating and changing channels needs the Manage channels permission." }
+                }
                 button {
                     id: ctl("space-channels"),
                     class: "btn-ghost",
+                    disabled: !can_manage,
                     onclick: move |_| {
                         ui.channel_prompt.clone().set(Some(ChannelPrompt {
                             space: create_space.clone(),
@@ -391,14 +396,34 @@ fn SpaceNotificationsSection(space: SpaceId) -> Element {
 }
 
 #[component]
-fn RolesSection() -> Element {
+fn RolesSection(space: SpaceId) -> Element {
+    let ui = use_context::<Ui>();
+    let table = roles_ui::role_table(ui, &space);
+    let owner = table.owner.as_ref().map_or_else(
+        || "nobody (every member may do everything)".to_string(),
+        |id| name_of(ui, id),
+    );
+    let manages = roles_ui::allowed(ui, &space, Permissions::MANAGE_ROLES);
+    let open_space = space.clone();
     rsx! {
         SectionBlock { section: Section::SpaceRoles,
             Block { id: "space-roles",
+                p { class: "settings-hint",
+                    "Owner: {owner} · {count(table.roles.len(), \"role\", \"roles\")}"
+                }
+                button {
+                    id: ctl("space-roles"),
+                    class: "btn-ghost",
+                    // The Roles dialog replaces this one (one dialog at a time).
+                    onclick: move |_| {
+                        ui.space_settings.clone().set(None);
+                        ui.roles_modal.clone().set(Some(open_space.clone()));
+                    },
+                    if manages { "Manage roles…" } else { "View roles…" }
+                }
                 ul { class: "planned-list",
-                    li { "Roles with permissions (who can invite, manage channels, moderate)" }
-                    li { "Moderation: remove others' messages, time out, remove or ban a member" }
-                    li { "Space icon and rules" }
+                    li { "Planned: time out or ban a member" }
+                    li { "Planned: space icon and rules" }
                 }
             }
         }

@@ -43,13 +43,23 @@ impl<S: EngineStore> Engine<S> {
     /// and is not echoed into our log (which is about to be purged). Best-effort:
     /// a member that never receives it, live or through another member's catch-up
     /// buffer, keeps our leaf until someone else removes it.
+    ///
+    /// The OWNER of a space with other members is refused
+    /// ([`EngineError::OwnerMustTransfer`]): transfer ownership first.
     pub fn announce_leave(
         &mut self,
         space: &SpaceId,
         now_ms: u64,
     ) -> Result<EngineStep, EngineError> {
-        if !matches!(self.spaces.get(space), Some(SpaceEntry::Active(_))) {
-            return Err(EngineError::NotJoined(space.clone()));
+        let others = match self.spaces.get(space) {
+            Some(SpaceEntry::Active(a)) => a.group.members().iter().any(|m| m != &self.me),
+            _ => return Err(EngineError::NotJoined(space.clone())),
+        };
+        // Nobody else may remove the owner's devices (every member refuses such
+        // a commit), so an owner who simply left would stay seated for good and
+        // the space would have no one to run it: hand it over first.
+        if others && self.role_table(space).is_owner(&self.me) {
+            return Err(EngineError::OwnerMustTransfer);
         }
         let content = Content::Leave;
         let logical = self.clock.tick();

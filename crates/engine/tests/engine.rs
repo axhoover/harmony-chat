@@ -1363,6 +1363,26 @@ fn loser_re_originates_its_membership_intent() {
     let mut a = node("alice");
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000);
+    // Adding a newcomer with no invite needs the admit-members permission (every
+    // member checks it on the commit), so the owner gives it to everyone first.
+    let everyone = harmony_core_types::Permissions(
+        harmony_core_types::Permissions::DEFAULT_EVERYONE.0
+            | harmony_core_types::Permissions::ADMIT_MEMBERS.0,
+    );
+    let grant = a
+        .engine
+        .edit_space_context(
+            &ch,
+            &harmony_core_types::ContextEdit::Roles(harmony_core_types::RolesEdit::SetEveryone {
+                permissions: everyone,
+            }),
+            2_000,
+        )
+        .expect("alice lets everyone admit");
+    deliver_all(&grant, &mut b, &a.id, 2_000);
+    b.engine.tick(3_010).expect("b settles");
+    a.engine.tick(4_000).expect("a finalizes");
+    assert_eq!(a.engine.epoch(&ch), b.engine.epoch(&ch));
 
     // Two newcomers publish key packages.
     let mut carol = node("carol");
@@ -1408,9 +1428,9 @@ fn loser_re_originates_its_membership_intent() {
         }
     );
 
-    // The loser converged onto the winner's epoch (2), and its own add did NOT
+    // The loser converged onto the winner's epoch (3), and its own add did NOT
     // take effect yet.
-    assert_eq!(loser.engine.epoch(&ch), Some(2));
+    assert_eq!(loser.engine.epoch(&ch), Some(3));
 
     // The HOST chooses to re-originate the intent on the new epoch; now it lands.
     loser
@@ -1419,7 +1439,7 @@ fn loser_re_originates_its_membership_intent() {
         .expect("re-issue add");
     let refinal = loser.engine.tick(9_000).expect("tick");
     assert_eq!(count(&refinal, is_finalized), 1);
-    assert_eq!(loser.engine.epoch(&ch), Some(3));
+    assert_eq!(loser.engine.epoch(&ch), Some(4));
 }
 
 // === 5. Catch-up on rejoin ===

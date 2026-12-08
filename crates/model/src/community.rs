@@ -3,7 +3,7 @@
 //! `tests.rs` checks the two agree.
 //!
 //! - **Pins.** A [`Content::Pin`] pins or unpins a post. Per target, the pin op with
-//!   the greatest [`OrderKey`] wins (any member may pin until roles land). A pin of
+//!   the greatest [`OrderKey`] wins (the engine only stores a pin from a member who may manage messages). A pin of
 //!   a missing, invalid or deleted post shows nothing.
 //! - **Polls.** A post with a [`harmony_core_types::PollSpec`] is a poll. Each
 //!   `(poll, voter)` is single-writer: of the voter's votes that FIT the poll (every

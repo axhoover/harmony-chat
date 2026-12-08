@@ -148,6 +148,8 @@ pub enum SpaceContextError {
     Roles,
     #[error("text contains a control character")]
     ControlChar,
+    #[error("a roles edit is applied by the engine, not here")]
+    RolesEdit,
     #[error("not a valid domain name")]
     Domain,
 }
@@ -346,6 +348,10 @@ pub enum ContextEdit {
     Approve(IdentityId),
     /// Take back an approval not used yet.
     Unapprove(IdentityId),
+    /// Change the space's roles. The roles slot is opaque here, so
+    /// [`SpaceContext::apply`] refuses this edit: the engine, which owns the slot's
+    /// encoding, applies it.
+    Roles(crate::RolesEdit),
 }
 
 impl SpaceContext {
@@ -367,6 +373,7 @@ impl SpaceContext {
                 }
             }
             ContextEdit::Unapprove(account) => next.approved.retain(|a| a != account),
+            ContextEdit::Roles(_) => return Err(SpaceContextError::RolesEdit),
         }
         next.validate()?;
         Ok(next)

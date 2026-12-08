@@ -3138,6 +3138,39 @@ async fn leaving_a_space_stops_captured_audio() {
 
     wait_for_frames(&b_played, 5).await;
 
+    // A founded the space, and an owner must hand it over before leaving.
+    assert!(matches!(
+        timeout(T, a.handle.leave_space(ch.clone()))
+            .await
+            .expect("leave timeout"),
+        Err(harmony_runner::RunnerError::Engine(
+            harmony_engine::EngineError::OwnerMustTransfer
+        ))
+    ));
+    timeout(
+        T,
+        a.handle.edit_space_context(
+            ch.clone(),
+            harmony_core_types::ContextEdit::Roles(
+                harmony_core_types::RolesEdit::TransferOwnership { to: b.id.clone() },
+            ),
+        ),
+    )
+    .await
+    .expect("transfer timeout")
+    .expect("transfer ok");
+    timeout(T, async {
+        loop {
+            let table = a.handle.role_table(ch.clone()).await.expect("role table");
+            if table.is_owner(&b.id) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the transfer lands");
+
     // A leaves the space entirely: do_leave -> do_end_call drops the MediaCallIo.
     timeout(T, a.handle.leave_space(ch.clone()))
         .await

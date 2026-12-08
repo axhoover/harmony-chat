@@ -443,19 +443,42 @@ impl<S: EngineStore> Engine<S> {
         if invalid.is_empty() {
             return Ok(());
         }
+        // Every member refuses a removal its committer may not make
+        // (`authorize_commit`: one's own account's leaves, or a lower-ranked
+        // account's with the kick permission), so the designee is chosen among
+        // those who MAY: for the first affected account anyone can act on, the
+        // lowest-leaf valid device of that account, else the lowest-leaf valid
+        // device allowed to remove it. An account nobody here may remove (an owner
+        // who left without handing the space over) keeps its leaves.
+        let table = self.role_table(space);
         let mut affected: Vec<&IdentityId> = invalid.iter().map(|(_, d)| &d.identity).collect();
         affected.sort();
-        let first = affected.first().copied();
-        let designee = valid
-            .iter()
-            .filter(|(_, d)| Some(&d.identity) == first)
-            .min_by_key(|(leaf, _)| *leaf)
-            .or_else(|| valid.iter().min_by_key(|(leaf, _)| *leaf))
-            .map(|(_, d)| &d.device_key);
+        affected.dedup();
+        let designee = affected.iter().find_map(|account| {
+            valid
+                .iter()
+                .filter(|(_, d)| &d.identity == *account)
+                .min_by_key(|(leaf, _)| *leaf)
+                .or_else(|| {
+                    valid
+                        .iter()
+                        .filter(|(_, d)| table.may_remove(&d.identity, account))
+                        .min_by_key(|(leaf, _)| *leaf)
+                })
+                .map(|(_, d)| &d.device_key)
+        });
         if designee != Some(&self.device_key) {
             return Ok(());
         }
-        let keys: Vec<SignatureKey> = invalid.iter().map(|(_, d)| d.device_key.clone()).collect();
+        // We remove what WE may remove; anything else waits for its own designee.
+        let keys: Vec<SignatureKey> = invalid
+            .iter()
+            .filter(|(_, d)| table.may_remove(&self.me, &d.identity))
+            .map(|(_, d)| d.device_key.clone())
+            .collect();
+        if keys.is_empty() {
+            return Ok(());
+        }
         let commit = {
             let active = match self.spaces.get_mut(space) {
                 Some(SpaceEntry::Active(a)) => a,

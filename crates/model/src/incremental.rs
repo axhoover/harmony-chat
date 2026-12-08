@@ -90,7 +90,8 @@ struct EditOp {
 #[derive(Clone, Debug, Default)]
 struct TargetOps {
     edits: BTreeMap<OrderKey, EditOp>,
-    deletes: BTreeMap<OrderKey, IdentityId>,
+    /// `None` marks a moderator's removal, which counts whoever wrote the post.
+    deletes: BTreeMap<OrderKey, Option<IdentityId>>,
     reactions: BTreeMap<OrderKey, (EmojiRef, IdentityId, ReactionOp)>,
     pins: BTreeMap<OrderKey, (IdentityId, PinOp)>,
     votes: BTreeMap<OrderKey, (IdentityId, Vec<u8>)>,
@@ -248,7 +249,15 @@ impl SpaceModel {
                     .entry(target.clone())
                     .or_default()
                     .deletes
-                    .insert(key, op.author.clone());
+                    .insert(key, Some(op.author.clone()));
+                Slot::Delete(target.clone())
+            }
+            Content::Moderate { target } => {
+                self.targets
+                    .entry(target.clone())
+                    .or_default()
+                    .deletes
+                    .insert(key, None);
                 Slot::Delete(target.clone())
             }
             Content::Reaction(reaction) => {
@@ -536,7 +545,10 @@ impl SpaceModel {
     fn recompute_target(&mut self, target: &MessageId) -> bool {
         let (edit, deleted, groups) = match (self.posts.get(target), self.targets.get(target)) {
             (Some(post), Some(ops)) => {
-                let deleted = ops.deletes.values().any(|author| *author == post.author);
+                let deleted = ops
+                    .deletes
+                    .values()
+                    .any(|author| author.as_ref().is_none_or(|a| *a == post.author));
                 let edit = if deleted || !post.editable {
                     None
                 } else {

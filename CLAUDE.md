@@ -374,7 +374,7 @@ that still binds new work:
 - **Every logged message rides `KIND_CHAT` as `WireMessage { time, lifetime_ms, content_kind,
   content_body }`, and the RECEIVER derives its id, author and space.** `content_kind` is from
   the append-only `codec::content_kinds` registry (`POST`=0 / `EDIT`=1 / `DELETE`=2 /
-  `REACTION`=3 / `EMOJI`=4 / `CALL`=5 / `LEAVE`=6 / `CHANNEL`=7 / `ADMISSION`=8 / `PIN`=9 / `VOTE`=10 / `POLICY`=11; renumbered at protocol v12 when
+  `REACTION`=3 / `EMOJI`=4 / `CALL`=5 / `LEAVE`=6 / `CHANNEL`=7 / `ADMISSION`=8 / `PIN`=9 / `VOTE`=10 / `POLICY`=11 / `MODERATE`=12; renumbered at protocol v12 when
   Text/File/Mention/Reply merged into ONE `Post { text, mentions, reply_to, attachments, channel }`);
   a new `Content` variant takes
   the next number and adds an arm to `encode_content` + `decode_content`, plus a row in
@@ -424,7 +424,7 @@ that still binds new work:
   not per message (accepted for ephemeral state; chat keeps MLS's). This is the one new
   cryptographic construction in the core plan: treat changes to it like the attestation protocol.
 - **Peers advertise a protocol VERSION and the UI warns on skew.**
-  `harmony_engine::PROTOCOL_VERSION: u32` (= 18) is this build's wire generation; **BUMP IT ON
+  `harmony_engine::PROTOCOL_VERSION: u32` (= 19) is this build's wire generation; **BUMP IT ON
   EVERY WIRE-FORMAT CHANGE** (a new envelope or signal kind, a new `content_kinds` entry, any change
   to an existing wire struct). It is advertised as `MemberState::protocol` on every member-state
   beat (never logged, never relay-observed). On receipt the engine
@@ -435,8 +435,8 @@ that still binds new work:
   stamps a new database with `SCHEMA_VERSION` in the `meta` table and refuses any other version,
   or an unversioned database that holds data, with `StoreError::SchemaMismatch`. There are NO
   migrations or backfills: **BUMP `SCHEMA_VERSION` on any change to a stored layout**, including
-  any change to `Message`/`Content` (stored as postcard). (= 9: 32-byte `SpaceId` keys,
-  `Content::Admission`, the `JoinTicket` membership slot; 8: pins, poll votes, `Post.{thread,poll}`, channel topics/arrangement and `Content::Policy`; 7: the `CHANNEL_LINES` + `SPACE_META` indexes behind lazy history windows; 6: hybrid Ed25519 + ML-DSA-44 signature keys in stored state; 5: `Content::Leave` and the `MEMBERSHIP` table (see below); 4: B2's per-entry MLS state and `BLOB_REFS`; 3 added `Post.channel` and `Content::Channel`; 2 added the `Post` kind plus the index
+  any change to `Message`/`Content` (stored as postcard). (= 10: `Content::Moderate` and `ChannelChange::Private`; 9: 32-byte `SpaceId` keys,
+  `Content::Admission`, the `JoinTicket` membership slot; 8: pins, poll votes, `Post.{thread,poll}`, channel topics/arrangement and `Content::Policy`; 7: the `CHANNEL_LINES` + `SPACE_META` indexes behind lazy history windows; 6: hybrid Ed25519 + ML-DSA-44
   tables, `MESSAGE_IDS` (id → logical, so `get`/`remove` never scan), `TARGETS` (target → the edits,
   deletes and reactions that name it, `MessageLog::targeting`) and `BLOB_REFS` (blob hash → how many
   messages reference it, `MessageLog::blob_hashes`); and per-entry MLS group state (`GROUPS` +
@@ -476,6 +476,44 @@ that still binds new work:
   `_harmony.<domain>` TXT records list the space (`core-types::domain`, looked up by
   `transport::lookup_domain`); a domain's records may also publish invite links. A domain
   label grants nothing in the space.
+- **Roles and permissions live in the space context; the ENGINE gates every logged op (#118).**
+  The context's `roles` slot holds `[ROLES_VERSION=1] ‖ postcard(RoleTable)` (`core-types/src/roles.rs`,
+  PURE): one `owner` (every permission, rank 0), `roles` in RANK order (highest first), `everyone`
+  (what a member with no role may do), and per-account assignments. `Permissions` is a `u64` bit set
+  with APPEND-ONLY bits (never renumber; `ADMINISTRATOR` implies all). The founder's
+  `create_space` writes `RoleTable::founded_by(me)`; an EMPTY slot means "everyone may do
+  everything", and a slot this build cannot read is `RoleTable::sealed()` (nothing that needs a
+  permission is allowed). Change it ONLY with `ContextEdit::Roles(RolesEdit)` through
+  `edit_space_context`; every member's `authorize_context_change` re-derives what the COMMITTER
+  could do under the OLD table (`RoleTable::authorize_change`: Manage roles, only strictly BELOW
+  your own rank, never granting a permission you lack, role ids never reused, only the owner
+  transfers ownership) and also gates the rest of the context (Manage space for the name, Create
+  invites / Manage invites, Admit members for approvals). A logged op needs
+  `roles::permission_for(&Content)` (the ONE table: add a row with every new `Content` variant):
+  `send_op` refuses with `EngineError::NotPermitted`, a queued send is re-checked when it is
+  flushed, and the INBOUND path drops an op its author was not allowed to send (never stored, a
+  `Warning`). Because `max_past_epochs` is 0 a message decrypts only in the epoch it was sent in,
+  and the roles are part of that epoch's group context, so every member judges an op against the
+  SAME table: an op in the log WAS permitted, and `harmony-model` folds need no role knowledge.
+  NEVER derive authority from folded ops (a newcomer's history bundle carries no author
+  signatures); authority is the MLS group context only. A moderator removes someone else's message
+  with `Content::Moderate { target }` (kind `MODERATE`=12, needs Manage messages; erases like a
+  `Delete` and hides in either arrival order). The app's Roles dialog (`app/src/roles_ui.rs`)
+  only hides controls; it decides nothing.
+- **Every member checks WHOM a commit adds or removes (`authorize_commit`, #118).** The crypto
+  guard (`crypto::ContextGuard`) runs on EVERY foreign commit, before the merge and before the
+  conflict tie-break, with a `CommitChange` (old and new context, committer, `added` leaves with
+  whether the account is new, `removed` accounts) built only from the commit and the agreed group
+  state. A NEW account must be covered by an approval the same commit consumes, by the ONE invite
+  use it counts, or by the committer's Admit members; an invite use or a dropped approval with no
+  matching add is refused; a removal needs `RoleTable::may_remove` (one's own account's devices,
+  or Remove members (`KICK_MEMBERS`) plus a strictly higher rank; the owner's leaves only by the
+  owner). So invites and kicks are enforced by every member, not by the admitter's honesty. The
+  engine applies the SAME rule to its own adds and to `Engine::remove_member` (the kick) so an
+  honest client never makes a commit its peers refuse, and the designated remover of revoked /
+  departed leaves (`remove_revoked_leaves`) is chosen among members who MAY remove them. An OWNER
+  of a space with other members cannot leave (`EngineError::OwnerMustTransfer`): transfer first.
+  The rule must stay deterministic: no clock, no local knowledge (revocations, departures).
 - **Offline invites: several contacts, durable joins, a Welcome mailbox (#8).** An invite link is
   `Invite { version, space, secret, name, contacts }`: our address plus up to 3 recently learned members
   (`RunnerHandle::invite_contacts`, `MAX_INVITE_CONTACTS`). Any member admits a joiner on its own, so
@@ -529,12 +567,12 @@ that still binds new work:
   channel (`Post.channel`, default GENERAL); edits, deletes and reactions follow their target,
   custom emoji and calls are space-wide (ONE call per space for now), and `TypingBeat.channel`
   names where someone types. The fold (`harmony_model::fold_channels`, kept incrementally as
-  `SpaceModel::channels`) collects creates FIRST, then honours a rename/delete ONLY from the
-  target's creator (until roles land); the newest rename by `OrderKey` wins, a delete is
+  `SpaceModel::channels`) collects creates FIRST, then honours every logged rename/delete (the ENGINE
+  already refused one from a member without Manage channels, see roles below); the newest rename by `OrderKey` wins, a delete is
   permanent, and either still applies when it arrives before its create. `ChannelChange::Topic
   { target, topic }` (≤ `MAX_CHANNEL_TOPIC_CHARS` = 120) and `ChannelChange::Arrange { target,
-  category, rank }` (protocol v17) follow the same creator-only, newest-wins rule (any member may
-  set `#general`'s topic; `#general` cannot be arranged and stays first). The list is ordered
+  category, rank }` (protocol v17) follow the same newest-wins rule and need Manage channels too
+  (`#general` cannot be arranged and stays first). The list is ordered
   `#general`, uncategorized, then each category (placed at its first channel's `(rank, create
   order)`), and by `(rank, create order)` inside a group. A post in a deleted or
   unknown channel is stored and replicated but never shown. Unread and mentions are PER CHANNEL
@@ -560,13 +598,13 @@ that still binds new work:
   MLS-authenticated, and NEVER derive authorization (roles, bans, private-channel membership)
   from a fold a bundle can feed (DEFERRED.md #116). A space can switch post history off with
   `Content::Policy(PolicyChange::ShareHistory(false))` (content kind `POLICY`=11, space state):
-  until roles, any member may switch it off and it stays off (`harmony_model::fold_policy`;
+  a member with Manage space may switch it off and it stays off (`harmony_model::fold_policy`;
   `send_op` refuses `ShareHistory(true)`); the bundle then carries state ops only. The runner
   drops the bundle when Welcome + bundle would exceed one direct message
   (`welcome_state_that_fits`).
 - **Pins, polls and threads are logged ops folded in `harmony-model` (protocol v17).**
   `Content::Pin(PinChange { target, op })` (content kind `PIN`=9) pins/unpins a live post; per
-  target the pin op with the greatest `OrderKey` wins and any member may pin until roles land.
+  target the pin op with the greatest `OrderKey` wins; pinning and unpinning need Manage messages.
   A poll is a `Post` with `poll: Some(PollSpec { options (2..=10, ≤ 55 chars), multi })` whose
   text is the question; `Content::Vote(Vote { poll, choices })` (`VOTE`=10, choices strictly
   increasing) is single-writer per `(poll, voter)`: the newest vote that FITS the poll counts,
