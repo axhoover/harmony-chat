@@ -1,8 +1,8 @@
 //! Putting a verified download where the running app is, and starting it.
 //!
 //! No paid signing certificate is involved on any OS, and none is needed for an update:
-//! what proves a download is ours is the release-key signature over the manifest plus the
-//! manifest's SHA-256 of the file (see the crate docs). Per OS:
+//! the download must match the size and SHA-256 that the release's manifest (fetched over
+//! HTTPS from GitHub) names for it (see the crate docs). Per OS:
 //!
 //! - **macOS**: the asset is a zip of `Harmony.app`. It is unpacked NEXT TO the installed
 //!   bundle (same volume), checked (bundle identifier, version, code seal), and exchanged

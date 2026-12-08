@@ -3312,7 +3312,7 @@ dependencies = [
 
 [[package]]
 name = "harmony-account"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "harmony-core-types",
@@ -3325,7 +3325,7 @@ dependencies = [
 
 [[package]]
 name = "harmony-app"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "arboard",
  "base64 0.22.1",
@@ -3367,7 +3367,7 @@ dependencies = [
 
 [[package]]
 name = "harmony-attestation"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "harmony-account",
  "harmony-core-types",
@@ -3379,7 +3379,7 @@ dependencies = [
 
 [[package]]
 name = "harmony-core-types"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "postcard",
  "serde",
@@ -3388,7 +3388,7 @@ dependencies = [
 
 [[package]]
 name = "harmony-crypto"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "chacha20poly1305",
  "harmony-account",
@@ -3404,7 +3404,7 @@ dependencies = [
 
 [[package]]
 name = "harmony-engine"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "harmony-account",
@@ -3427,7 +3427,7 @@ dependencies = [
 
 [[package]]
 name = "harmony-identity"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "argon2",
  "bip39",
@@ -3449,7 +3449,7 @@ dependencies = [
 
 [[package]]
 name = "harmony-media-core"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "harmony-core-types",
  "thiserror 2.0.21",
@@ -3457,7 +3457,7 @@ dependencies = [
 
 [[package]]
 name = "harmony-media-cpal"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "cpal",
  "harmony-media-io",
@@ -3470,7 +3470,7 @@ dependencies = [
 
 [[package]]
 name = "harmony-media-io"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "opus",
  "sonora",
@@ -3479,7 +3479,7 @@ dependencies = [
 
 [[package]]
 name = "harmony-media-keys"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "harmony-account",
  "harmony-core-types",
@@ -3493,7 +3493,7 @@ dependencies = [
 
 [[package]]
 name = "harmony-media-sframe"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "aes 0.8.4",
  "aes-gcm",
@@ -3510,21 +3510,21 @@ dependencies = [
 
 [[package]]
 name = "harmony-model"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "harmony-core-types",
 ]
 
 [[package]]
 name = "harmony-ordering"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "harmony-relay"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "harmony-account",
@@ -3540,7 +3540,7 @@ dependencies = [
 
 [[package]]
 name = "harmony-runner"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "harmony-account",
@@ -3565,7 +3565,7 @@ dependencies = [
 
 [[package]]
 name = "harmony-screen"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "objc2-core-foundation",
  "objc2-core-media",
@@ -3580,7 +3580,7 @@ dependencies = [
 
 [[package]]
 name = "harmony-sig"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "ed25519-dalek 2.2.0",
@@ -3592,7 +3592,7 @@ dependencies = [
 
 [[package]]
 name = "harmony-store"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "harmony-account",
  "harmony-core-types",
@@ -3606,7 +3606,7 @@ dependencies = [
 
 [[package]]
 name = "harmony-transport"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "bytes",
@@ -3628,9 +3628,8 @@ dependencies = [
 
 [[package]]
 name = "harmony-updater"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
- "harmony-sig",
  "hex",
  "serde",
  "serde_json",
@@ -11093,13 +11092,10 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
- "harmony-sig",
  "harmony-updater",
- "hex",
- "rand_core 0.6.4",
  "serde_json",
  "tempfile",
 ]

@@ -846,33 +846,31 @@ ephemeral skippable `KIND_TYPING` beat. See CLAUDE.md for the invariants. Limits
     skipping/placeholder-ing + warning) remains future work and ties into #61 (attestation carries a `v1`
     token but has no negotiation). The in-app AUTO-UPDATE the banner nudges toward shipped as #94.
 
-94. **In-app SELF-UPDATE shipped (signed manifest + verified download + in-place install); hardening
-    and store-grade signing are still deferred.** Full description: `docs/releasing.md`. A release is
+94. **In-app SELF-UPDATE shipped (manifest + verified download + in-place install, NO signing key by
+    Alex's choice); hardening and store-grade signing are still deferred.** Full description: `docs/releasing.md`. A release is
     cut by bumping the workspace version on `main`; `.github/workflows/release.yml` builds macOS
-    (both arches), Windows (MSI) and Linux (AppImage + deb), then signs `harmony-update.json` (version
-    + per-target asset name, size, SHA-256) with the hybrid Ed25519 + ML-DSA-44 RELEASE KEY (`harmony-sig`; `HARMONY_RELEASE_KEY`
-    secret; public half in `crates/updater/src/release_key.rs`). The app (`crates/app/src/updates.rs`
-    + the new `harmony-updater` crate) checks on start and every 6 h, verifies the manifest under a
-    compiled-in key, moves only to a strictly newer version, downloads this platform's asset in the
+    (both arches), Windows (MSI) and Linux (AppImage + deb), then writes `harmony-update.json` (version
+    + per-target asset name, size, SHA-256). There is no release key (Alex, 2026-12-08, the same as
+    their FreeTube fork): the manifest is trusted because it comes over HTTPS from GitHub (requests
+    and redirects held to GitHub hosts), so anyone who can publish a release can ship an update. The app (`crates/app/src/updates.rs`
+    + the new `harmony-updater` crate) checks on start and every 6 h, reads the manifest, moves only to a strictly newer version, downloads this platform's asset in the
     background (cut off at the promised size, kept only if size + SHA-256 match), and offers
     "Restart to update": macOS swaps the app bundle, Linux renames the AppImage, Windows runs the MSI
     from a helper script after the app exits. Settings → Updates has "Download updates automatically"
-    (default on) and "Check for updates". With no release key in the build, no manifest on the newest
-    release, a `.deb` install or a development build, it falls back to the v0 behaviour (a banner
+    (default on) and "Check for updates". With no manifest on the newest release, a `.deb` install or a development build, it falls back to the v0 behaviour (a banner
     that links to the release page; the link is now built from the parsed version, never taken from
     the API response). STILL DEFERRED:
     (a) the per-OS install has NOT been run on real machines yet (CI cannot): the hand test in
         `docs/releasing.md` must pass on macOS, Windows and Linux after the first release;
     (b) paid code signing (Apple Developer ID + notarization, Windows Authenticode), which removes the
         first-install Gatekeeper / SmartScreen warning (updates do not need it); same gap as #29;
-    (c) freshness: a party that can block or replay GitHub's answers can freeze an app on an old
-        version (never move it to an unsigned or older one). Needs signed expiry, TUF-style;
-    (d) key roles: one release key, online as a CI secret, manual rotation. An offline root key that
-        delegates to the CI key would survive a CI compromise;
-    (e) a hybrid Ed25519 + ML-DSA release signature, following #107;
-    (f) applying a downloaded update automatically at the next launch or quit (today it waits for the
+    (c) freshness: a party that can block GitHub can keep an app on an old version;
+    (d) a release signing key (removed 2026-12-08 by Alex's choice; a working hybrid version is in
+        PR #33's history): it would make a compromised GitHub account, token or workflow unable to
+        ship an update on its own;
+    (e) applying a downloaded update automatically at the next launch or quit (today it waits for the
         "Restart to update" click), a download progress bar, and release notes in the app;
-    (g) Linux arm64 / Windows arm64 targets, a signed apt repository for the `.deb`, and a Windows
+    (f) Linux arm64 / Windows arm64 targets, a signed apt repository for the `.deb`, and a Windows
         installer that does not need elevation (per-user NSIS/MSIX).
 
 ## Latency / ping

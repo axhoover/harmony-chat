@@ -45,8 +45,6 @@ fn main() -> anyhow::Result<()> {
     let argument = std::env::args().nth(2);
     match task.as_str() {
         "ci" => run_ci(),
-        "release-keygen" => release::keygen(argument.as_deref()),
-        "release-check-key" => release::check_key(),
         "release-manifest" => release::manifest(argument.as_deref()),
         "release-verify" => release::verify(argument.as_deref()),
         "release-version" => {
@@ -55,8 +53,8 @@ fn main() -> anyhow::Result<()> {
         }
         other => {
             eprintln!(
-                "unknown task: {other:?}. available: ci, release-keygen, release-check-key, \
-                 release-manifest, release-verify, release-version"
+                "unknown task: {other:?}. available: ci, release-manifest, release-verify, \
+                 release-version"
             );
             std::process::exit(2);
         }
