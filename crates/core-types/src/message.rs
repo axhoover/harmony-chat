@@ -451,6 +451,12 @@ impl Content {
     /// sends a newcomer ALL of these, however old, beside the Welcome, plus only a
     /// window of recent conversation (`harmony-engine`'s state bundle). A new state
     /// kind MUST be added here, or newcomers will never see it.
+    ///
+    /// [`Content::Admission`] is deliberately NOT space state: invites, their uses and
+    /// approvals live in the MLS group context (agreed per epoch, and in the Welcome
+    /// itself), and a join request is a transient prompt the joiner re-logs while it
+    /// waits, so a newcomer sees open requests within the repost interval. Nothing is
+    /// ever authorized from the join-request fold.
     pub fn is_space_state(&self) -> bool {
         matches!(
             self,
