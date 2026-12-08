@@ -844,28 +844,36 @@ ephemeral skippable `KIND_TYPING` beat. See CLAUDE.md for the invariants. Limits
     **STILL DEFERRED (the upgrade beyond the ladder).** Sender-side DOWN-CONVERSION / capability NEGOTIATION
     (a sender avoids or transcodes a feature a specific receiver can't parse, rather than only the receiver
     skipping/placeholder-ing + warning) remains future work and ties into #61 (attestation carries a `v1`
-    token but has no negotiation). The in-app AUTO-UPDATE the banner nudges toward is still #94 (gated on the
-    repo being PUBLIC + per-OS packaging/signing).
+    token but has no negotiation). The in-app AUTO-UPDATE the banner nudges toward shipped as #94.
 
-94. **In-app update CHECK v0 SHIPPED; the full self-update (download + verify + self-replace) is still
-    deferred.** The repo is now PUBLIC, so the cheap v0 is in: on startup (once a session is up) the app
-    fires a best-effort GET against the GitHub "latest release" API
-    (`/repos/axhoover/harmony-chat/releases/latest`, UA `harmony-chat`, ~10 s timeout) and, when the
-    release `tag_name` is numerically newer than the built `env!("CARGO_PKG_VERSION")`, shows a
-    non-blocking, dismissible "Harmony {tag} is available — update" banner whose link opens the release
-    page in the system browser (`open::that`, the same path markdown links use). The version compare is a
-    PURE, unit-tested helper (`crates/app/src/helpers.rs::remote_is_newer`: tolerates a leading `v`, ignores
-    `-prerelease`/`+build`, treats a missing component as 0, malformed/empty → no nag); the fetch is a thin
-    runtime task (`crates/app/src/main.rs::check_for_update`) that swallows EVERY failure to a debug log
-    (network error / timeout / 404-no-releases / rate-limit / bad JSON show nothing). App-side only — no
-    engine/runner/wire change; `reqwest` is a direct dep reusing the lockfile's existing ring-rustls stack
-    (no new crates). The banner is a TOP-anchored app overlay so it never overlaps #93's bottom-anchored
-    peer-version banner. STILL DEFERRED: (a) the true self-update — download the per-OS artifact,
-    SIGNATURE-VERIFY it, and self-replace (a packaged updater such as `cargo-dist` + `axoupdater`, Sparkle
-    on macOS, MSIX on Windows — the running binary cannot trivially replace itself; an unsigned self-replace
-    is a Gatekeeper / SmartScreen + supply-chain hazard, same gap as #29); GATED on per-OS PACKAGING +
-    code-signing / notarization the project does not have yet. And (b) a PERIODIC re-check + a manual
-    "check now" button — v0 checks exactly ONCE per launch.
+94. **In-app SELF-UPDATE shipped (signed manifest + verified download + in-place install); hardening
+    and store-grade signing are still deferred.** Full description: `docs/releasing.md`. A release is
+    cut by bumping the workspace version on `main`; `.github/workflows/release.yml` builds macOS
+    (both arches), Windows (MSI) and Linux (AppImage + deb), then signs `harmony-update.json` (version
+    + per-target asset name, size, SHA-256) with the hybrid Ed25519 + ML-DSA-44 RELEASE KEY (`harmony-sig`; `HARMONY_RELEASE_KEY`
+    secret; public half in `crates/updater/src/release_key.rs`). The app (`crates/app/src/updates.rs`
+    + the new `harmony-updater` crate) checks on start and every 6 h, verifies the manifest under a
+    compiled-in key, moves only to a strictly newer version, downloads this platform's asset in the
+    background (cut off at the promised size, kept only if size + SHA-256 match), and offers
+    "Restart to update": macOS swaps the app bundle, Linux renames the AppImage, Windows runs the MSI
+    from a helper script after the app exits. Settings → Updates has "Download updates automatically"
+    (default on) and "Check for updates". With no release key in the build, no manifest on the newest
+    release, a `.deb` install or a development build, it falls back to the v0 behaviour (a banner
+    that links to the release page; the link is now built from the parsed version, never taken from
+    the API response). STILL DEFERRED:
+    (a) the per-OS install has NOT been run on real machines yet (CI cannot): the hand test in
+        `docs/releasing.md` must pass on macOS, Windows and Linux after the first release;
+    (b) paid code signing (Apple Developer ID + notarization, Windows Authenticode), which removes the
+        first-install Gatekeeper / SmartScreen warning (updates do not need it); same gap as #29;
+    (c) freshness: a party that can block or replay GitHub's answers can freeze an app on an old
+        version (never move it to an unsigned or older one). Needs signed expiry, TUF-style;
+    (d) key roles: one release key, online as a CI secret, manual rotation. An offline root key that
+        delegates to the CI key would survive a CI compromise;
+    (e) a hybrid Ed25519 + ML-DSA release signature, following #107;
+    (f) applying a downloaded update automatically at the next launch or quit (today it waits for the
+        "Restart to update" click), a download progress bar, and release notes in the app;
+    (g) Linux arm64 / Windows arm64 targets, a signed apt repository for the `.deb`, and a Windows
+        installer that does not need elevation (per-user NSIS/MSIX).
 
 ## Latency / ping
 
@@ -1094,12 +1102,41 @@ ephemeral skippable `KIND_TYPING` beat. See CLAUDE.md for the invariants. Limits
        channel would be a separate MLS group scoped to the space.
      - **Per-channel voice.** The call is space-wide (call lines show in `#general`); a voice
        channel would key the call by `(space, channel)` on the media plane.
-     - **Ordering and categories.** Channels list `#general` first, then by creation; there is no
-       reordering, no categories, and no un-delete.
+     - **Ordering and categories: first cut shipped (protocol 17).** `ChannelChange::{Topic,
+       Arrange}`, creator-only until roles. No un-delete; a category has no settings of its own.
      - **Lazy windows: BUILT** (store schema 5). The app loads the space-wide ops plus the newest
        page of each channel and pages older ones in on "Show older messages". Residuals: the
        mention inbox lists only mentions in loaded pages (the badge still counts every unread
        one, up to `BADGE_SCAN_LINES`); there is no search across unloaded history; and messages
-       that arrive during a session stay loaded until restart.
+       that arrive during a session stay loaded until restart. Community features: the pins
+       panel lists only pinned posts that are loaded, a thread shows only the replies in loaded
+       pages of its channel, and search covers loaded history only.
+     - **History for new members: first cut shipped (protocol 17).** The admitter sends a sealed
+       state bundle beside the Welcome (all space-state ops + the newest 500 other ops). A
+       per-space switch (`PolicyChange::ShareHistory`, content kind 11) turns post history off:
+       until roles, ANY member may switch it off and it stays off (privacy-safe direction; an
+       honest admitter then sends state only, a malicious one could ignore it, as it could leak
+       history by any other means). Security review of PR #35 (2026-12-07), still open:
+       - **Forged history spreads.** Bundle ops carry no signature of their original author, so
+         the admitter can invent posts and state attributed to anyone. Once stored they cannot be
+         told from MLS-authenticated ops (the "shared by X" notice is one line, not a per-message
+         mark), and when the newcomer later admits someone, or links a device, it re-bundles them,
+         so a forgery is re-vouched by an honest member. Cheap mitigation: store a provenance flag
+         on bundle-applied ops, render them as shared, and do not re-bundle ops not received
+         under MLS (or keep the original voucher). Real fix: ship each op's original MLS
+         FramedContent signature by the author's leaf so a newcomer verifies authorship itself.
+       - **Never derive authorization from bundle ops.** Roles, bans and private-channel
+         membership must live in the MLS group context (`SpaceContext`) or in MLS-authenticated
+         ops only, never in a fold a bundle can feed.
+       - **Filter by access once private channels land.** `state_bundle_body` takes the newest
+         ops across ALL channels; the private-channels PR must exclude channels the newcomer
+         cannot read, or the bundle widens access.
+       - **Lamport jumps.** `apply_state_bundle` observes each entry's logical clock before any
+         check, so an admitter can push the newcomer's clock near `u64::MAX` (as one live message
+         from any member already can). A sanity bound on logical-clock jumps would cover both.
+       Also not built: per-op author signatures (the joiner trusts the admitter for pre-join history); file BYTES
+       for attachments in that history are fetched on demand, not auto-fetched; and a member
+       admitted while the bundle exceeds its 752 KiB budget gets the state ops and as much recent
+       history as fits.
      - A post may name a channel that does not exist (yet); it is kept and replicated but hidden,
        and it shows once a matching create arrives. A delete is final, so its posts stay hidden.

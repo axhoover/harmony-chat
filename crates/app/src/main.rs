@@ -24,17 +24,21 @@
 
 mod a11y;
 mod account;
+mod community;
 mod connstr;
 mod custom_emoji;
 mod endpoint_key;
 mod invite;
 mod keyboard;
+mod notify;
 mod paths;
 mod profile;
 mod render;
 mod revisions;
 mod settings;
+mod settings_ui;
 mod typing;
+mod updates;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::AtomicBool;
@@ -46,16 +50,16 @@ use dioxus::prelude::*;
 use harmony_core_types::{
     CallEvent, ChannelChange, ChannelId, Content, EmojiChange, EmojiRef, FileRef, IdentityId,
     Message, MessageId, Post, PresenceState, Reaction, ReactionOp, SpaceId, MAX_FILE_BYTES,
-    MAX_POST_TEXT_BYTES, STATUS_CUSTOM_MAX_SCALARS,
+    MAX_POST_TEXT_BYTES,
 };
 use harmony_engine::{Engine, EngineConfig, EngineEvent};
 use harmony_identity::Keystore;
-use harmony_media_cpal::{input_devices, output_devices, CpalBackend, DeviceSelection};
-use harmony_runner::{AvatarImage, ProfileView, RawFile, RawImage, Runner, RunnerConfig};
+use harmony_media_cpal::{CpalBackend, DeviceSelection};
+use harmony_runner::{AvatarImage, ProfileView, RawFile, Runner, RunnerConfig};
 use harmony_store::RedbStore;
 use harmony_transport::{IrohTransport, NetMode};
 
-use settings::{CallIndicatorStyle, Settings, Theme, DEFAULT_VOLUME_PERCENT, MAX_VOLUME_PERCENT};
+use settings::{CallIndicatorStyle, Settings, DEFAULT_VOLUME_PERCENT, MAX_VOLUME_PERCENT};
 
 /// Copy `text` to the OS clipboard. Uses the NATIVE clipboard (`arboard`) directly
 /// rather than the webview's `navigator.clipboard.writeText`, which is permission-gated
@@ -188,8 +192,12 @@ fn App() -> Element {
         joining: use_signal(Vec::new),
         syncing: use_signal(HashSet::new),
         version_ahead: use_signal(HashSet::new),
-        update_available: use_signal(|| None),
+        update: use_signal(updates::UpdateState::default),
+        update_status: use_signal(String::new),
+        update_checking: use_signal(|| false),
+        update_dismissed: use_signal(|| None),
         show_settings: use_signal(|| false),
+        space_settings: use_signal(|| None),
         modal: use_signal(|| Modal::None),
         profile_card: use_signal(|| None),
         space_menu: use_signal(|| None),
@@ -197,6 +205,7 @@ fn App() -> Element {
         invite: use_signal(|| None),
         react_picker: use_signal(|| None),
         replying_to: use_signal(|| None),
+        community: use_signal(community::Panels::default),
         editing: use_signal(|| None),
         delete_confirm: use_signal(|| None),
         typing: use_signal(HashMap::new),
@@ -298,18 +307,19 @@ fn App() -> Element {
         }
     });
 
-    // Best-effort "newer release available" check (#94 v0): fire ONCE, after a session
-    // is up (so it never shows on the unlock gate). Hits the public GitHub Releases API;
-    // on a newer tag it populates `update_available`, which drives the dismissible banner
-    // below. Every failure path is silent (debug log) — it never blocks startup, never
-    // surfaces an error. A periodic / manual re-check is deferred (DEFERRED.md #94).
-    let mut update_checked = use_signal(|| false);
+    // Updates (#94): once a session is up (so nothing shows on the unlock gate), check
+    // for a newer release now and then every `RECHECK_INTERVAL`. With "Download updates
+    // automatically" on, a newer release is downloaded and verified in the background and
+    // the banner offers a one-click restart; otherwise the banner links to the release
+    // page. Every failure is quiet (a log line and a status line in Settings).
+    let mut update_loop_started = use_signal(|| false);
     use_effect(move || {
-        if ui.session.read().is_some() && !update_checked() {
-            update_checked.set(true);
+        if ui.session.read().is_some() && !update_loop_started() {
+            update_loop_started.set(true);
             spawn(async move {
-                if let Some(found) = check_for_update().await {
-                    ui.update_available.clone().set(Some(found));
+                loop {
+                    run_update_check(ui).await;
+                    tokio::time::sleep(updates::RECHECK_INTERVAL).await;
                 }
             });
         }
@@ -399,6 +409,16 @@ fn App() -> Element {
         });
     });
 
+    // Accessibility hooks (Settings → Accessibility): data attributes and CSS variables
+    // on the document root, which `assets/main.css` reads. Re-runs on any settings
+    // change; the script holds only fixed strings and formatted numbers.
+    use_effect(move || {
+        let js = ui.settings.read().root_hooks().script();
+        spawn(async move {
+            let _ = document::eval(&js).await;
+        });
+    });
+
     let theme_attr = ui.settings.read().theme.data_attr();
 
     rsx! {
@@ -429,71 +449,67 @@ fn App() -> Element {
 }
 
 // ============================================================================
-// In-app update CHECK (#94 v0): a best-effort GitHub-Releases version check
+// In-app updates (#94): the UI side. The logic is in `updates.rs` + `harmony-updater`.
 // ============================================================================
 
-/// GitHub's unauthenticated "latest release" endpoint for the public repo. v0 only
-/// READS the tag; download / self-replace / signing stay deferred (DEFERRED.md #94).
-const RELEASES_API_URL: &str = "https://api.github.com/repos/axhoover/harmony-chat/releases/latest";
-
-/// The slice of the GitHub release JSON we care about: the tag to compare and the
-/// page to link to. Unknown fields are ignored by serde.
-#[derive(serde::Deserialize)]
-struct GithubRelease {
-    tag_name: String,
-    html_url: String,
+/// Run one update check and publish its result. Skipped while another check or an
+/// install is running. A check that finds NOTHING never takes away a download that is
+/// already verified and waiting (a later check may simply have failed to reach GitHub).
+async fn run_update_check(ui: Ui) {
+    if *ui.update_checking.peek()
+        || matches!(*ui.update.peek(), updates::UpdateState::Installing { .. })
+    {
+        return;
+    }
+    ui.update_checking.clone().set(true);
+    ui.update_status
+        .clone()
+        .set("Checking for updates…".to_string());
+    let auto_download = ui.settings.peek().auto_update;
+    let result = updates::check(auto_download).await;
+    let keep_ready = matches!(*ui.update.peek(), updates::UpdateState::Ready(_))
+        && result.state == updates::UpdateState::None;
+    if !keep_ready && *ui.update.peek() != result.state {
+        ui.update.clone().set(result.state);
+    }
+    ui.update_status.clone().set(result.status);
+    ui.update_checking.clone().set(false);
 }
 
-/// Best-effort check for a newer published build (#94 v0). Hits the public GitHub
-/// Releases API with the UA GitHub requires; on success, returns `Some((tag, html_url))`
-/// ONLY when the latest release tag is numerically newer than this build (per
-/// [`remote_is_newer`]). EVERY failure path — network error, timeout, a 404 (no releases
-/// yet), a rate-limit 403, or unparseable JSON — returns `None`, logged at debug, so the
-/// check is invisible to the user unless there is genuinely a newer version. Infallible
-/// from the caller's view: no `unwrap`/`expect`, no error surfaced.
-async fn check_for_update() -> Option<(String, String)> {
-    let client = match reqwest::Client::builder()
-        // GitHub returns 403 without a User-Agent.
-        .user_agent("harmony-chat")
-        .timeout(std::time::Duration::from_secs(10))
-        .build()
-    {
-        Ok(client) => client,
-        Err(e) => {
-            tracing::debug!("update check: client build failed: {e}");
-            return None;
+/// Install the verified download and restart into it. The order matters: the new version
+/// is put in place FIRST (the app is still fully usable if that fails), THEN the session
+/// is shut down so the new process can open the store, THEN the new version is started
+/// and this process exits.
+async fn install_update(ui: Ui, ready: updates::ReadyUpdate) {
+    let version = ready.version;
+    ui.update.clone().set(updates::UpdateState::Installing {
+        version: version.to_string(),
+    });
+    let fall_back = |message: String| {
+        tracing::warn!("update install failed: {message}");
+        ui.update.clone().set(updates::UpdateState::Available {
+            version: version.to_string(),
+            url: harmony_updater::release_page_url(&version),
+        });
+        ui.update_status.clone().set(message.clone());
+        show_notice(ui, message);
+    };
+    let relaunch = match updates::install(ready).await {
+        Ok(relaunch) => relaunch,
+        Err(message) => {
+            fall_back(format!("The update was not installed: {message}"));
+            return;
         }
     };
-    let response = match client
-        .get(RELEASES_API_URL)
-        .header("Accept", "application/vnd.github+json")
-        .send()
-        .await
-    {
-        Ok(response) => response,
-        Err(e) => {
-            tracing::debug!("update check: request failed: {e}");
-            return None;
-        }
-    };
-    // A 404 (no releases yet), a 403 (rate-limited), anything non-2xx -> no banner.
-    if !response.status().is_success() {
-        tracing::debug!("update check: non-success status {}", response.status());
-        return None;
+    if let Some(session) = ui.session.peek().clone() {
+        session.handle.shutdown().await;
+        // `shutdown` only ASKS the runner to stop; give it a moment to close the store
+        // before another process opens it.
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     }
-    let release = match response.json::<GithubRelease>().await {
-        Ok(release) => release,
-        Err(e) => {
-            tracing::debug!("update check: response did not parse: {e}");
-            return None;
-        }
-    };
-    if remote_is_newer(env!("CARGO_PKG_VERSION"), &release.tag_name) {
-        tracing::info!(tag = %release.tag_name, "a newer Harmony release is available");
-        Some((release.tag_name, release.html_url))
-    } else {
-        tracing::debug!(tag = %release.tag_name, "update check: already up to date");
-        None
+    match updates::launch(relaunch).await {
+        Ok(()) => std::process::exit(0),
+        Err(message) => fall_back(format!("{message} Quit Harmony and open it again.")),
     }
 }
 
@@ -964,6 +980,9 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                     .peek()
                     .get(&space)
                     .is_some_and(|v| v.iter().any(|m| m.id == id));
+                // A copy for the new-message notification, taken only when one could
+                // fire (a fresh post from someone else), before the message moves.
+                let notify_copy = (is_chat && !is_own && !already_present).then(|| message.clone());
                 add_space_message(ui, &space, message);
                 // Fold a call presence signal into the per-space participant set
                 // (drives the rail's active-call indicator + count).
@@ -1018,6 +1037,9 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                             viewing,
                             mentions_me,
                         );
+                    }
+                    if let Some(fresh) = &notify_copy {
+                        notify::notify_post(ui, &space, channel, viewing, fresh, mentions_me);
                     }
                     if viewing {
                         mark_read(ui, &space, &channel, logical);
@@ -1332,6 +1354,24 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
             // START only lifts that grace: the tile itself still appears on the first frame.
             // The runner ended OUR share itself (the shared window was closed): flip the
             // Share button back and say why. The viewers were already told.
+            EngineEvent::HistoryShared { space, from, count } => {
+                // The admitter's state bundle landed after we joined: its messages are
+                // already in the history the held `SpaceJoined` reloads. Say who vouched
+                // for that history (its authors did not sign it).
+                let who = ui
+                    .profiles
+                    .read()
+                    .get(&from)
+                    .map(|p| p.display_name.clone())
+                    .unwrap_or_else(|| profile::short_label(&from));
+                tracing::info!(?space, count, "applied a history bundle from {who}");
+                if count > 0 {
+                    show_notice(
+                        ui,
+                        format!("Earlier messages and channels were shared with you by {who}."),
+                    );
+                }
+            }
             EngineEvent::ScreenShareEnded { space } => {
                 ui.sharing.write().remove(&space);
                 if ui.focused_share.peek().as_ref().map(|(c, _)| c) == Some(&space) {
@@ -2092,6 +2132,14 @@ fn Shell() -> Element {
     // members sidebar stay mounted behind it. The members column shows whenever a
     // space is selected; the grid collapses it to zero otherwise (see `.shell`).
     let with_members = ui.selected.read().is_some();
+    let thread_here = {
+        let selected = ui.selected.read();
+        ui.community
+            .read()
+            .thread
+            .as_ref()
+            .is_some_and(|(space, _)| selected.as_ref() == Some(space))
+    };
     let shell_class = if with_members {
         "shell with-members"
     } else {
@@ -2109,16 +2157,39 @@ fn Shell() -> Element {
             TopBar {}
             Feed {}
             if with_members {
-                Members {}
+                // An open thread of the selected space takes the members column.
+                if thread_here {
+                    community::ThreadPanel {}
+                } else {
+                    Members {}
+                }
             }
+        }
+        if ui.community.read().pins {
+            community::PinsPanel {}
+        }
+        if ui.community.read().search_open {
+            community::SearchPanel {}
+        }
+        if let Some((space, channel)) = ui.community.read().channel_edit.clone() {
+            community::ChannelEditModal { space, channel }
+        }
+        if let Some(space) = ui.community.read().history.clone() {
+            community::HistorySharingModal { space }
+        }
+        if let Some(space) = ui.community.read().poll.clone() {
+            community::PollModal { space }
         }
         // Non-blocking "a newer build is available" banner (#94 v0). A top overlay so it
         // never overlaps the composer's bottom-anchored peer-version banner (#93).
-        if ui.update_available.read().is_some() {
+        if *ui.update.read() != updates::UpdateState::None {
             UpdateBanner {}
         }
         if show_settings {
-            SettingsPopup {}
+            settings_ui::UserSettings {}
+        }
+        if ui.space_settings.read().is_some() {
+            settings_ui::SpaceSettings {}
         }
         if *ui.modal.read() == Modal::AddSpace {
             AddSpaceModal {}
@@ -2195,45 +2266,73 @@ fn Toast() -> Element {
     }
 }
 
-/// The non-blocking "a newer build is available" banner (#94 v0). Mirrors the
-/// peer-version banner's muted/info look + dismiss behavior (see `.composer-version`),
-/// but is a top-anchored APP banner (the newer build is global, not space-scoped) so
-/// the two never overlap. Reads `update_available` (`Some((tag, html_url))`); "update"
-/// opens the release page in the system browser via the same [`open::that`] path the
-/// markdown links use, and ✕ hides it for the session.
+/// The non-blocking update banner (#94). Mirrors the peer-version banner's muted look
+/// (see `.composer-version`), but is a top-anchored APP banner (a newer build is global,
+/// not space-scoped) so the two never overlap. Three shapes, from [`updates::UpdateState`]:
+/// a verified download offers "Restart to update"; a release this copy cannot install by
+/// itself links to its page (opened in the system browser via the same [`open::that`]
+/// path markdown links use); an install in progress says so. ✕ hides the banner for that
+/// version until the next launch; Settings → Updates still shows it.
 #[component]
 fn UpdateBanner() -> Element {
     let ui = use_context::<Ui>();
-    let Some((tag, url)) = ui.update_available.read().clone() else {
-        return rsx! {};
+    let state = ui.update.read().clone();
+    let version = match &state {
+        updates::UpdateState::None => return rsx! {},
+        updates::UpdateState::Available { version, .. }
+        | updates::UpdateState::Installing { version } => version.clone(),
+        updates::UpdateState::Ready(ready) => ready.version.to_string(),
     };
+    if ui.update_dismissed.read().as_deref() == Some(version.as_str())
+        && !matches!(state, updates::UpdateState::Installing { .. })
+    {
+        return rsx! {};
+    }
     rsx! {
-        div { class: "update-banner", role: "region", "aria-label": "Update available",
+        div { class: "update-banner", role: "status",
             span { class: "update-banner-icon", "aria-hidden": "true", "⬆" }
-            span { class: "update-banner-text",
-                "Harmony {tag} is available — "
-                button {
-                    class: "update-banner-link",
-                    title: "{url}",
-                    onclick: {
-                        let url = url.clone();
-                        move |_| {
-                            // Open in the system default browser; the webview never
-                            // navigates. A failure is logged, never panicked.
-                            if let Err(e) = open::that(&url) {
-                                tracing::warn!("failed to open release page {url}: {e}");
-                            }
+            match state {
+                updates::UpdateState::Ready(ready) => rsx! {
+                    span { class: "update-banner-text", "Harmony {version} is ready to install." }
+                    button {
+                        class: "update-banner-action",
+                        title: "Install the update and restart Harmony",
+                        onclick: move |_| {
+                            let ready = ready.clone();
+                            spawn(async move { install_update(ui, ready).await });
+                        },
+                        "Restart to update"
+                    }
+                },
+                updates::UpdateState::Available { url, .. } => rsx! {
+                    span { class: "update-banner-text",
+                        "Harmony {version} is available — "
+                        button {
+                            class: "update-banner-link",
+                            title: "{url}",
+                            onclick: move |_| {
+                                // Open in the system default browser; the webview never
+                                // navigates. A failure is logged, never panicked.
+                                if let Err(e) = open::that(&url) {
+                                    tracing::warn!("failed to open release page {url}: {e}");
+                                }
+                            },
+                            "update"
                         }
-                    },
-                    "update"
-                }
+                    }
+                },
+                _ => rsx! {
+                    span { class: "update-banner-text", "Installing Harmony {version}…" }
+                },
             }
-            button {
-                class: "update-banner-dismiss",
-                title: "Dismiss",
-                "aria-label": "Dismiss update notice",
-                onclick: move |_| ui.update_available.clone().set(None),
-                "✕"
+            if !matches!(*ui.update.read(), updates::UpdateState::Installing { .. }) {
+                button {
+                    class: "update-banner-dismiss",
+                    title: "Dismiss",
+                    "aria-label": "Dismiss update notice",
+                    onclick: move |_| ui.update_dismissed.clone().set(Some(version.clone())),
+                    "✕"
+                }
             }
         }
     }
@@ -2250,6 +2349,7 @@ fn Rail() -> Element {
     let mentions = ui.mentions.read().clone();
     let call_participants = ui.call_participants.read().clone();
     let call_indicator = ui.settings.read().call_indicator;
+    let notify_levels = ui.settings.read().clone();
     let models = ui.models.read();
     let chosen = ui.selected_channel.read();
 
@@ -2317,10 +2417,23 @@ fn Rail() -> Element {
                         let model = models.get(space);
                         let in_view = is_selected
                             .then(|| channel_in_view(&chosen, &models, space));
-                        let unread_count = space_badge(unread.get(space), model, in_view);
+                        // The space's notify level hides badges (Settings → Notifications):
+                        // `@mentions` keeps only the mention badge, a muted space shows none.
+                        let (show_unread, show_mentions) =
+                            notify_levels.notify_level_for(&space.0).badges();
+                        let unread_count = if show_unread {
+                            space_badge(unread.get(space), model, in_view)
+                        } else {
+                            0
+                        };
                         // Unread MENTIONS (#89): a distinct accent `@` badge, summed the
                         // same way.
-                        let mention_count = space_badge(mentions.get(space), model, in_view);
+                        let mention_count = if show_mentions {
+                            space_badge(mentions.get(space), model, in_view)
+                        } else {
+                            0
+                        };
+                        let muted = !show_unread && !show_mentions;
                         // A non-empty participant set => a live call; its size is the count.
                         let call_count = call_participants.get(space).map_or(0, |s| s.len());
                         let mut item_class = String::from("rail-item");
@@ -2332,6 +2445,9 @@ fn Rail() -> Element {
                         }
                         if unread_count > 0 {
                             item_class.push_str(" unread");
+                        }
+                        if muted {
+                            item_class.push_str(" muted");
                         }
                         let (dot_class, dot_title) = conn_indicator(connections.get(space).copied());
                         let call_chip = call_chip_text(call_indicator, call_count);
@@ -2464,6 +2580,8 @@ fn ChannelRows(space: SpaceId) -> Element {
     let unread = unread.get(&space);
     let mentions = mentions.get(&space);
     let create_space = space.clone();
+    // Categories folded shut in the rail (local, per session).
+    let mut collapsed_categories = use_signal(std::collections::BTreeSet::<String>::new);
 
     rsx! {
         div { class: "rail-channels",
@@ -2483,9 +2601,21 @@ fn ChannelRows(space: SpaceId) -> Element {
                 }
             }
             ul { class: "rail-channel-list", "aria-labelledby": "rail-channels-heading",
-            for channel in model.channels.iter() {
+            for (index, channel) in model.channels.iter().enumerate() {
                 {
                     let id = channel.id;
+                    // A category header before the first channel of each category
+                    // (the list is grouped by category already).
+                    let header = (!channel.category.is_empty()
+                        && model.channels.iter().nth(index.wrapping_sub(1)).map(|p| &p.category)
+                            != Some(&channel.category))
+                        .then(|| channel.category.clone());
+                    let collapsed = !channel.category.is_empty()
+                        && collapsed_categories.read().contains(&channel.category);
+                    let toggle_category = channel.category.clone();
+                    let can_edit = (channel.creator.is_some() && channel.creator == me)
+                        || id.is_general();
+                    let edit_space = space.clone();
                     let is_open = id == in_view;
                     let unread_count = if is_open {
                         0
@@ -2518,9 +2648,27 @@ fn ChannelRows(space: SpaceId) -> Element {
                     };
                     let label = a11y::channel_label(&name, mention_count, unread_count);
                     rsx! {
+                        if let Some(name) = header {
+                            li { key: "cat-{name}", class: "rail-category-item",
+                                button {
+                                    class: "rail-category",
+                                    "aria-expanded": "{!collapsed}",
+                                    onclick: move |_| {
+                                        let mut set = collapsed_categories.write();
+                                        if !set.remove(&toggle_category) {
+                                            set.insert(toggle_category.clone());
+                                        }
+                                    },
+                                    span { class: "rail-category-caret", "aria-hidden": "true", if collapsed { "▸" } else { "▾" } }
+                                    "{name}"
+                                }
+                            }
+                        }
+                        if !collapsed || is_open {
                         li {
                             key: "{short_hex(&id.0)}",
                             class: "{class}",
+                            title: "{channel.topic}",
                             // The row's main area is a real button (keyboard + screen
                             // reader); the creator's tools sit beside it, not inside it.
                             button {
@@ -2569,6 +2717,20 @@ fn ChannelRows(space: SpaceId) -> Element {
                                     "✕"
                                 }
                             }
+                            if can_edit {
+                                button {
+                                    class: "rail-channel-tool",
+                                    title: "Channel settings: topic, category, position",
+                                    "aria-label": "Settings for #{name}",
+                                    onclick: move |e| {
+                                        e.stop_propagation();
+                                        let mut panels = ui.community;
+                                        panels.write().channel_edit = Some((edit_space.clone(), id));
+                                    },
+                                    "⚙"
+                                }
+                            }
+                        }
                         }
                     }
                 }
@@ -2713,6 +2875,7 @@ fn ChannelModal(prompt: ChannelPrompt) -> Element {
 fn TopBar() -> Element {
     let ui = use_context::<Ui>();
     let selected = ui.selected.read().clone();
+    let selected_for_pins = selected.is_some();
     let epoch = selected
         .as_ref()
         .and_then(|ch| ui.epochs.read().get(ch).copied());
@@ -2741,12 +2904,23 @@ fn TopBar() -> Element {
                 {
                     let (dot_class, label) = conn_indicator(connected);
                     let channel = channel_name_in_view(ui, &space);
+                    let topic = {
+                        let in_view = channel_in_view_now(ui, &space);
+                        ui.models
+                            .read()
+                            .get(&space)
+                            .and_then(|m| m.channels.get(&in_view).map(|c| c.topic.clone()))
+                            .unwrap_or_default()
+                    };
                     rsx! {
                         span { class: "{dot_class}", "aria-hidden": "true" }
                         // The open channel is the page's main heading.
                         h1 { class: "topbar-channel",
                             span { class: "sr-only", "#{channel} in {space.0}" }
                             span { "aria-hidden": "true", "{space.0}  ·  # {channel}" }
+                        }
+                        if !topic.is_empty() {
+                            span { class: "topbar-topic", title: "{topic}", "{topic}" }
                         }
                         span { class: "topbar-conn", "{label}" }
                     }
@@ -2761,6 +2935,23 @@ fn TopBar() -> Element {
             } else {
                 span { class: "topbar-epoch", "no space selected" }
                 div { class: "topbar-spacer" }
+            }
+            // Local search over the selected space, then the channel's pins.
+            if selected_for_pins {
+                community::SearchBox {}
+            }
+            if selected_for_pins {
+                button {
+                    class: "topbar-bell",
+                    title: "Pinned messages",
+                    "aria-label": "Pinned messages",
+                    onclick: move |_| {
+                        let mut panels = ui.community;
+                        let open = panels.peek().pins;
+                        panels.write().pins = !open;
+                    },
+                    "📌"
+                }
             }
             // The mentions-inbox bell (#89): toggles the aggregated "your mentions"
             // panel. A small accent badge shows the total unread mention count.
@@ -3955,6 +4146,11 @@ fn content_snippet(content: &Content) -> String {
             format!("renamed a channel to #{name}")
         }
         Content::Channel(ChannelChange::Delete { .. }) => "deleted a channel".to_string(),
+        Content::Channel(ChannelChange::Topic { .. }) => "set a channel topic".to_string(),
+        Content::Channel(ChannelChange::Arrange { .. }) => "moved a channel".to_string(),
+        Content::Pin(_) => "pinned a message".to_string(),
+        Content::Vote(_) => "voted in a poll".to_string(),
+        Content::Policy(_) => "changed a space setting".to_string(),
         Content::Leave => "left the space".to_string(),
     };
     raw.split_whitespace().collect::<Vec<_>>().join(" ")
@@ -4041,6 +4237,8 @@ struct Line {
     emoji: Vec<custom_emoji::SpaceEmoji>,
     /// What the local user may do to this line and how it reads now.
     revise: LineRevise,
+    /// Pinned tag, poll card and thread chip (see [`community::LineExtras`]).
+    extras: community::LineExtras,
 }
 
 /// The edit/delete view-state of one line: whether it is ours (✎ / 🗑 shown),
@@ -4127,6 +4325,9 @@ fn short_hex(bytes: &[u8; 32]) -> String {
 /// channel's render cost and webview DOM size bounded instead of growing with its
 /// whole history.
 pub(crate) const FEED_WINDOW_MESSAGES: usize = 150;
+
+/// How many recent messages a newcomer is shared, for the settings text.
+pub(crate) const NEWCOMER_HISTORY_LABEL: usize = harmony_engine::NEWCOMER_HISTORY_OPS;
 
 /// Widen the feed window by one page of older messages, keeping the message the user
 /// is looking at in place: the newly rendered history appears ABOVE it, so without
@@ -4358,6 +4559,7 @@ fn Feed() -> Element {
                                                 reactions: line.reactions.clone(),
                                                 emoji: line.emoji.clone(),
                                                 revise: line.revise.clone(),
+                                                extras: line.extras.clone(),
                                             }
                                         }
                                     }
@@ -4531,6 +4733,7 @@ fn MsgLine(
     /// Whether this is NOT the first line of its group (no visual header of its own).
     #[props(default)]
     continued: bool,
+    extras: community::LineExtras,
 ) -> Element {
     let ui = use_context::<Ui>();
     let sr_author = author.clone();
@@ -4580,6 +4783,15 @@ fn MsgLine(
             // visual group header is only on the first line).
             if continued {
                 span { class: "sr-only", "{sr_author}, {time}: " }
+            }
+            if !editing_here && send.is_none() {
+                community::LineTools {
+                    space: space.clone(),
+                    id: id.clone(),
+                    own: revise.own,
+                    pinned: extras.pinned,
+                    threadable: extras.threadable,
+                }
             }
             if editing_here {
                 EditBox {
@@ -4635,6 +4847,7 @@ fn MsgLine(
                 if revise.edited {
                     span { class: "msg-edited", title: "This message was edited", "(edited)" }
                 }
+                community::LineExtrasView { space: space.clone(), id: id.clone(), extras }
             }
             if confirming_delete {
                 DeleteConfirm { space: space.clone(), id: id.clone() }
@@ -5683,6 +5896,19 @@ fn Composer(space: SpaceId) -> Element {
                 onclick: move |_| attach.call(()),
                 "📎"
             }
+            button {
+                class: "composer-attach",
+                title: "Create a poll",
+                "aria-label": "Create a poll",
+                onclick: {
+                    let space = space.clone();
+                    move |_| {
+                        let mut panels = ui.community;
+                        panels.write().poll = Some(space.clone());
+                    }
+                },
+                "📊"
+            }
             textarea {
                 id: "{COMPOSER_INPUT_ID}",
                 class: "composer-input",
@@ -5776,934 +6002,6 @@ fn Composer(space: SpaceId) -> Element {
                 },
             }
             button { class: "btn-accent", onclick: move |_| send.call(()), "Send" }
-        }
-    }
-}
-
-// ============================================================================
-// Settings popup
-// ============================================================================
-
-/// The settings categories, in nav order. Each maps to one content section; only
-/// the active one renders. The popup highlights the active item.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SettingsCategory {
-    Appearance,
-    Profile,
-    Devices,
-    Audio,
-    Delivery,
-    Advanced,
-    Connection,
-}
-
-impl SettingsCategory {
-    /// Stable anchor-id suffix: each section's DOM id is `settings-{key}`, used both
-    /// to scroll a clicked category into view and to recover the active category
-    /// from the scroll-spy listener.
-    fn key(self) -> &'static str {
-        match self {
-            SettingsCategory::Appearance => "appearance",
-            SettingsCategory::Profile => "profile",
-            SettingsCategory::Devices => "devices",
-            SettingsCategory::Audio => "audio",
-            SettingsCategory::Delivery => "delivery",
-            SettingsCategory::Advanced => "advanced",
-            SettingsCategory::Connection => "connection",
-        }
-    }
-
-    /// Recover a category from a section DOM id (`settings-{key}`), for scroll-spy.
-    fn from_anchor(id: &str) -> Option<Self> {
-        let key = id.strip_prefix("settings-")?;
-        SETTINGS_CATEGORIES
-            .iter()
-            .find(|(c, _)| c.key() == key)
-            .map(|(c, _)| *c)
-    }
-}
-
-/// Nav order + labels for the settings popup's category list.
-const SETTINGS_CATEGORIES: &[(SettingsCategory, &str)] = &[
-    (SettingsCategory::Appearance, "Appearance"),
-    (SettingsCategory::Profile, "Profile"),
-    (SettingsCategory::Devices, "Devices"),
-    (SettingsCategory::Audio, "Audio & video"),
-    (SettingsCategory::Delivery, "Delivery"),
-    (SettingsCategory::Advanced, "Advanced"),
-    (SettingsCategory::Connection, "Connection"),
-];
-
-/// The Settings popup: a centered modal over the dimmed chat (scrim click or the X
-/// closes it). All sections render CONTIGUOUSLY in one scrollable pane; the left
-/// category nav scrolls a clicked section into view, and a scroll-spy listener
-/// highlights whichever section is currently in view — so the user can click OR
-/// scroll. All protocol/persistence logic stays in the callbacks — the GUI only
-/// renders and routes.
-#[component]
-fn SettingsPopup() -> Element {
-    let ui = use_context::<Ui>();
-    let Some(session) = ui.session.read().clone() else {
-        return rsx! {};
-    };
-    let settings = ui.settings.read().clone();
-    let conn = connstr::encode(&session.local_addr).unwrap_or_default();
-    let mut copied = use_signal(|| false);
-    // A raw image the user chose but has not saved yet (bytes + filename for the
-    // hint). Staged here until "Save picture" sends it through `set_own_profile`.
-    let mut staged_avatar = use_signal(|| None::<RawImage>);
-    let mut staged_name = use_signal(|| None::<String>);
-    // The runner's typed validation error for the profile, rendered inline. The
-    // GUI never re-implements the caps — it just shows what the runner returns.
-    let mut profile_error = use_signal(String::new);
-    // The runner's typed validation error for the MANUAL status (custom-message cap),
-    // rendered inline beneath the availability picker. Like `profile_error`, the GUI
-    // surfaces what the runner returns rather than re-implementing the cap.
-    let mut status_error = use_signal(String::new);
-    // Our own currently-saved avatar (round-tripped back into the profile map), to
-    // preview the live picture next to the editor.
-    let own_avatar = ui
-        .profiles
-        .read()
-        .get(&session.me)
-        .and_then(|p| p.avatar.clone());
-
-    // Persist a new settings value: update the signal AND write the JSON file.
-    let mut settings_sig = ui.settings;
-    let apply = use_callback(move |new: Settings| {
-        settings_sig.set(new.clone());
-        if let Some(path) = paths::settings_path() {
-            if let Err(e) = settings::save(&path, &new) {
-                tracing::warn!("could not save settings: {e}");
-            }
-        }
-    });
-
-    // Push the local profile (name/colour/status) onto the wire so peers learn it.
-    // Fired on COMMIT (onchange) of a profile field — not per keystroke — so we do
-    // not bump our profile version and re-announce on every character. Reads the
-    // latest settings (already updated by the field's oninput -> `apply`). `None`
-    // KEEPS the avatar (a text edit must never drop the picture); the runner's
-    // typed validation error (if any) is surfaced inline.
-    let push_profile = use_callback(move |_: ()| {
-        let current = ui.settings.peek().clone();
-        let Some(session) = ui.session.peek().clone() else {
-            return;
-        };
-        let name = local_display_name(&current, &session.username);
-        spawn(async move {
-            match session
-                .handle
-                .set_own_profile(name, current.status, current.message_color, None)
-                .await
-            {
-                Ok(()) => profile_error.set(String::new()),
-                Err(e) => profile_error.set(format!("{e}")),
-            }
-        });
-    });
-
-    // Push our MANUAL presence status (state + custom) onto the wire so peers colour
-    // our dot + show the message. Fired on COMMIT of the picker / custom field (reads
-    // the latest settings, already updated by `apply`). Distinct from `push_profile`:
-    // the manual status is the ephemeral availability overlay, not the signed bio.
-    let push_status = use_callback(move |_: ()| {
-        let current = ui.settings.peek().clone();
-        let Some(session) = ui.session.peek().clone() else {
-            return;
-        };
-        spawn(async move {
-            match session
-                .handle
-                .set_status(current.status_state, current.status_custom.clone())
-                .await
-            {
-                Ok(()) => status_error.set(String::new()),
-                Err(e) => status_error.set(format!("{e}")),
-            }
-        });
-    });
-
-    // Open a native file picker, read the chosen image bytes, and stage them. All
-    // errors become UI state (a cleared selection / inline note) — never a panic.
-    let choose_avatar = use_callback(move |_: ()| {
-        spawn(async move {
-            let Some(file) = rfd::AsyncFileDialog::new()
-                .add_filter("Images", &["png", "jpg", "jpeg", "webp", "gif"])
-                .set_title("Choose a profile picture")
-                .pick_file()
-                .await
-            else {
-                return; // user cancelled
-            };
-            let name = file.file_name();
-            let mime_hint = name
-                .rsplit_once('.')
-                .map(|(_, ext)| ext.to_ascii_lowercase());
-            let bytes = file.read().await;
-            staged_name.set(Some(name));
-            staged_avatar.set(Some(RawImage { bytes, mime_hint }));
-            profile_error.set(String::new());
-        });
-    });
-
-    // Save the staged picture: normalize + serve happens in the runner; a typed
-    // error (bad/oversize image, or field caps) is surfaced inline.
-    let save_avatar = use_callback(move |_: ()| {
-        let Some(raw) = staged_avatar.peek().clone() else {
-            return;
-        };
-        let current = ui.settings.peek().clone();
-        let Some(session) = ui.session.peek().clone() else {
-            return;
-        };
-        let name = local_display_name(&current, &session.username);
-        spawn(async move {
-            match session
-                .handle
-                .set_own_profile(name, current.status, current.message_color, Some(raw))
-                .await
-            {
-                Ok(()) => {
-                    staged_avatar.set(None);
-                    staged_name.set(None);
-                    profile_error.set(String::new());
-                }
-                Err(e) => profile_error.set(format!("{e}")),
-            }
-        });
-    });
-
-    // Transient status line for the custom-CSS controls (e.g. "Imported 1.2 KB").
-    let mut css_note = use_signal(String::new);
-
-    // Import a stylesheet: read the chosen file as text, persist it, light it up.
-    let import_css = use_callback(move |_: ()| {
-        let mut custom_css = ui.custom_css;
-        spawn(async move {
-            let Some(file) = rfd::AsyncFileDialog::new()
-                .add_filter("CSS", &["css"])
-                .set_title("Import a custom stylesheet")
-                .pick_file()
-                .await
-            else {
-                return; // cancelled
-            };
-            let text = String::from_utf8_lossy(&file.read().await).into_owned();
-            let Some(path) = paths::custom_css_path() else {
-                css_note.set("No data directory available".to_string());
-                return;
-            };
-            if let Err(e) = settings::save_custom_css(&path, &text) {
-                css_note.set(format!("Could not save: {e}"));
-                return;
-            }
-            let len = text.len();
-            custom_css.set(text);
-            // Importing implicitly enables it (otherwise nothing visible happens).
-            let mut next = ui.settings.peek().clone();
-            next.custom_css_enabled = true;
-            apply.call(next);
-            css_note.set(format!("Imported {len} bytes"));
-        });
-    });
-
-    // Remove the custom stylesheet entirely and turn the feature off.
-    let clear_css = use_callback(move |_: ()| {
-        let mut custom_css = ui.custom_css;
-        if let Some(path) = paths::custom_css_path() {
-            if let Err(e) = settings::clear_custom_css(&path) {
-                css_note.set(format!("Could not clear: {e}"));
-                return;
-            }
-        }
-        custom_css.set(String::new());
-        let mut next = ui.settings.peek().clone();
-        next.custom_css_enabled = false;
-        apply.call(next);
-        css_note.set("Cleared".to_string());
-    });
-
-    // Download a stylesheet to a user-chosen file. `default` picks the bundled
-    // theme (a template) vs the user's current custom CSS.
-    let download_css = use_callback(move |default: bool| {
-        let (suggested, contents) = if default {
-            ("harmony-default-theme.css", DEFAULT_CSS_TEXT.to_string())
-        } else {
-            ("harmony-custom.css", ui.custom_css.peek().clone())
-        };
-        spawn(async move {
-            let Some(file) = rfd::AsyncFileDialog::new()
-                .add_filter("CSS", &["css"])
-                .set_file_name(suggested)
-                .set_title("Save stylesheet")
-                .save_file()
-                .await
-            else {
-                return; // cancelled
-            };
-            match file.write(contents.as_bytes()).await {
-                Ok(()) => css_note.set(format!("Saved {}", file.file_name())),
-                Err(e) => css_note.set(format!("Could not save: {e}")),
-            }
-        });
-    });
-
-    let ttl_days = settings.ttl_ms as f64 / 86_400_000.0;
-    let has_custom_css = !ui.custom_css.read().is_empty();
-    // Which category the nav highlights — driven by a click OR the scroll-spy below.
-    let mut category = use_signal(|| SettingsCategory::Appearance);
-    let cat = *category.read();
-    // Enumerate audio devices ONCE per open (not per render): every section now
-    // renders contiguously, so an unrelated re-render — a profile keystroke, a
-    // scroll-spy tick — must not re-probe the OS device list.
-    let device_lists = use_signal(|| (input_devices(), output_devices()));
-
-    // Scroll-spy: attach a scroll listener to the content pane that reports the id of
-    // the section currently in view, so the nav highlight follows free scrolling (not
-    // just clicks). Defensive: if the DOM is not ready or the space closes it simply
-    // no-ops. Set the category only on a CHANGE to avoid churn on every scroll pixel.
-    use_future(move || async move {
-        let mut eval = document::eval(
-            "requestAnimationFrame(() => { \
-               const c = document.querySelector('.settings-content'); \
-               if (!c) return; \
-               const report = () => { \
-                 const top = c.getBoundingClientRect().top; \
-                 const secs = c.querySelectorAll('.settings-anchor'); \
-                 let active = null; \
-                 for (const s of secs) { \
-                   if (s.getBoundingClientRect().bottom > top + 80) { active = s.id; break; } \
-                 } \
-                 if (!active && secs.length) active = secs[secs.length - 1].id; \
-                 if (active) dioxus.send(active); \
-               }; \
-               c.addEventListener('scroll', report); \
-               report(); \
-             });",
-        );
-        while let Ok(id) = eval.recv::<String>().await {
-            if let Some(next) = SettingsCategory::from_anchor(&id) {
-                if *category.peek() != next {
-                    category.set(next);
-                }
-            }
-        }
-    });
-
-    rsx! {
-        div {
-            class: "modal-scrim",
-            onclick: move |_| ui.show_settings.clone().set(false),
-            div {
-                class: "modal settings-modal",
-                onclick: move |e| e.stop_propagation(),
-                div { class: "settings-modal-head",
-                    h2 { "Settings" }
-                    button {
-                        class: "settings-close",
-                        title: "Close settings",
-                        onclick: move |_| ui.show_settings.clone().set(false),
-                        "✕"
-                    }
-                }
-                div { class: "settings-modal-body",
-                    nav { class: "settings-nav",
-                        for (item , label) in SETTINGS_CATEGORIES.iter().copied() {
-                            button {
-                                key: "{label}",
-                                class: if cat == item { "settings-nav-item active" } else { "settings-nav-item" },
-                                onclick: move |_| {
-                                    // Highlight immediately, then smooth-scroll the section into view.
-                                    category.set(item);
-                                    let anchor = item.key();
-                                    spawn(async move {
-                                        let js = format!(
-                                            "document.getElementById('settings-{anchor}')\
-                                             ?.scrollIntoView({{behavior:'smooth',block:'start'}});"
-                                        );
-                                        let _ = document::eval(&js).await;
-                                    });
-                                },
-                                "{label}"
-                            }
-                        }
-                    }
-                    div { class: "settings-content",
-
-            // --- Appearance ---
-            div { id: "settings-appearance", class: "settings-anchor",
-            div { class: "settings-section",
-                h3 { "Appearance" }
-                div { class: "settings-row",
-                    label { "Theme" }
-                    select {
-                        value: settings.theme.select_value(),
-                        onchange: move |e| {
-                            let mut next = ui.settings.peek().clone();
-                            next.theme = Theme::from_select(&e.value());
-                            apply.call(next);
-                        },
-                        option { value: "dark", "Dark" }
-                        option { value: "light", "Light" }
-                        option { value: "system", "System (follow OS)" }
-                    }
-                }
-                div { class: "settings-row",
-                    label {
-                        "Space call indicator"
-                        div { class: "settings-hint",
-                            "How an active voice call shows on a space in the sidebar."
-                        }
-                    }
-                    select {
-                        value: settings.call_indicator.select_value(),
-                        onchange: move |e| {
-                            let mut next = ui.settings.peek().clone();
-                            next.call_indicator = CallIndicatorStyle::from_select(&e.value());
-                            apply.call(next);
-                        },
-                        option { value: "icon", "Icon only" }
-                        option { value: "count", "Icon + participant count" }
-                        option { value: "none", "No indicator" }
-                    }
-                }
-            }
-            }
-
-            // --- Profile (broadcast to peers via set_profile) ---
-            div { id: "settings-profile", class: "settings-anchor",
-            div { class: "settings-section",
-                h3 { "Profile" }
-                p { class: "settings-hint",
-                    "Your name, colour, and status are shown on your messages and broadcast to peers in your spaces."
-                }
-                div { class: "settings-row",
-                    label { "Display name" }
-                    input {
-                        r#type: "text",
-                        placeholder: "{session.username}",
-                        value: "{settings.display_name}",
-                        autocomplete: "off",
-                        "autocorrect": "off",
-                        "autocapitalize": "off",
-                        spellcheck: false,
-                        oninput: move |e| {
-                            let mut next = ui.settings.peek().clone();
-                            next.display_name = e.value();
-                            apply.call(next);
-                        },
-                        onchange: move |_| push_profile.call(()),
-                    }
-                }
-                div { class: "settings-row",
-                    label { "Message colour" }
-                    div { class: "connstr",
-                        div { class: "swatch", style: "background:{settings.message_color}" }
-                        input {
-                            r#type: "color",
-                            value: "{settings.message_color}",
-                            oninput: move |e| {
-                                let mut next = ui.settings.peek().clone();
-                                next.message_color = e.value();
-                                apply.call(next);
-                            },
-                            onchange: move |_| push_profile.call(()),
-                        }
-                    }
-                }
-                div { class: "settings-row",
-                    label { "Status" }
-                    input {
-                        r#type: "text",
-                        placeholder: "What you're up to (optional)",
-                        value: "{settings.status}",
-                        autocomplete: "off",
-                        "autocorrect": "off",
-                        "autocapitalize": "off",
-                        spellcheck: false,
-                        oninput: move |e| {
-                            let mut next = ui.settings.peek().clone();
-                            next.status = e.value();
-                            apply.call(next);
-                        },
-                        onchange: move |_| push_profile.call(()),
-                    }
-                }
-                // --- Availability (the EPHEMERAL manual presence overlay; distinct
-                // from the signed profile bio above) ---
-                div { class: "settings-row",
-                    label {
-                        "Availability"
-                        div { class: "settings-hint",
-                            "A live status overlay (Active / Away / Do not disturb) shown on your presence dot. Separate from your profile status above."
-                        }
-                    }
-                    div { class: "status-picker",
-                        select {
-                            class: "status-state-select",
-                            value: "{settings::status_state_select_value(settings.status_state)}",
-                            onchange: move |e| {
-                                let mut next = ui.settings.peek().clone();
-                                next.status_state = settings::status_state_from_select(&e.value());
-                                apply.call(next);
-                                push_status.call(());
-                            },
-                            for state in settings::STATUS_STATES.iter().copied() {
-                                option {
-                                    value: "{settings::status_state_select_value(state)}",
-                                    selected: state == settings.status_state,
-                                    "{settings::status_state_label(state)}"
-                                }
-                            }
-                        }
-                        input {
-                            class: "status-custom-input",
-                            r#type: "text",
-                            placeholder: "Custom status (optional)",
-                            value: "{settings.status_custom}",
-                            maxlength: "{STATUS_CUSTOM_MAX_SCALARS}",
-                            autocomplete: "off",
-                            "autocorrect": "off",
-                            "autocapitalize": "off",
-                            spellcheck: false,
-                            oninput: move |e| {
-                                let mut next = ui.settings.peek().clone();
-                                next.status_custom = e.value();
-                                apply.call(next);
-                            },
-                            onchange: move |_| push_status.call(()),
-                        }
-                    }
-                }
-                if !status_error.read().is_empty() {
-                    div { class: "modal-error", "{status_error}" }
-                }
-                div { class: "settings-row",
-                    label {
-                        "Profile picture"
-                        div { class: "settings-hint",
-                            "PNG/JPEG/WebP/GIF; centre-cropped & downscaled to 256², ≤256 KiB."
-                        }
-                    }
-                    div { class: "avatar-picker",
-                        // Preview the currently-SAVED avatar (round-tripped through the
-                        // profile cache) or the fallback initial circle.
-                        match own_avatar.clone() {
-                            Some(image) => {
-                                let uri = file_asset::avatar_src(&image);
-                                rsx! { img { class: "avatar-preview avatar-img", src: "{uri}", alt: "avatar" } }
-                            }
-                            None => {
-                                let label = local_display_name(&settings, &session.username);
-                                let initial = profile::avatar_initial(&label, &session.me);
-                                let color = settings.message_color.clone();
-                                rsx! { div { class: "avatar-preview", style: "background:{color}", "{initial}" } }
-                            }
-                        }
-                        div { class: "avatar-picker-actions",
-                            button {
-                                class: "btn-ghost",
-                                onclick: move |_| choose_avatar.call(()),
-                                "Choose image…"
-                            }
-                            if staged_avatar.read().is_some() {
-                                button {
-                                    class: "btn-accent",
-                                    onclick: move |_| save_avatar.call(()),
-                                    "Save picture"
-                                }
-                            }
-                        }
-                    }
-                }
-                if let Some(name) = staged_name.read().clone() {
-                    div { class: "settings-hint", "Selected (not yet saved): {name}" }
-                }
-                if !profile_error.read().is_empty() {
-                    div { class: "modal-error", "{profile_error}" }
-                }
-                div { class: "settings-row disabled",
-                    label {
-                        "Custom emoji"
-                        span { class: "badge-soon", "coming soon" }
-                    }
-                    button { class: "btn-ghost", disabled: true, "Manage…" }
-                }
-            }
-            }
-
-            // --- Devices (identity v2) ---
-            div { id: "settings-devices", class: "settings-anchor",
-                account::DevicesSection {}
-                div { class: "settings-section", account::SignOutRow {} }
-            }
-
-            // --- Audio ---
-            div { id: "settings-audio", class: "settings-anchor",
-            {
-                let self_test_on = *ui.self_test.read();
-                // Device lists are enumerated ONCE per open (see `device_lists`), not
-                // re-probed on every contiguous-pane re-render.
-                let (inputs, outputs) = device_lists.read().clone();
-                let input_value = settings.input_device.clone().unwrap_or_default();
-                let output_value = settings.output_device.clone().unwrap_or_default();
-                rsx! {
-                    div { class: "settings-section",
-                        h3 { "Audio & video" }
-                        p { class: "settings-hint",
-                            "Self-test plays your microphone straight back through your speaker (no network), with the voice processing below applied, so you can hear what others will hear. Turn it off before joining a call (both share the one device)."
-                        }
-                        div { class: "settings-row",
-                            label { "Audio self-test" }
-                            button {
-                                class: if self_test_on { "btn-ghost active" } else { "btn-ghost" },
-                                onclick: move |_| toggle_self_test(ui),
-                                if self_test_on { "Stop self-test" } else { "Start self-test" }
-                            }
-                        }
-                        div { class: "settings-row",
-                            label {
-                                "Microphone"
-                                div { class: "settings-hint", "Applies to your next call." }
-                            }
-                            select {
-                                value: "{input_value}",
-                                onchange: move |e| {
-                                    let v = e.value();
-                                    let selected = if v.is_empty() { None } else { Some(v) };
-                                    if let Some(session) = ui.session.peek().clone() {
-                                        update_device_selection(&session.devices, true, selected.clone());
-                                    }
-                                    let mut next = ui.settings.peek().clone();
-                                    next.input_device = selected;
-                                    apply.call(next);
-                                },
-                                option { value: "", selected: input_value.is_empty(), "System default" }
-                                for name in inputs {
-                                    option { value: "{name}", selected: name == input_value, "{name}" }
-                                }
-                            }
-                        }
-                        div { class: "settings-row",
-                            label {
-                                "Speaker"
-                                div { class: "settings-hint", "Applies to your next call." }
-                            }
-                            select {
-                                value: "{output_value}",
-                                onchange: move |e| {
-                                    let v = e.value();
-                                    let selected = if v.is_empty() { None } else { Some(v) };
-                                    if let Some(session) = ui.session.peek().clone() {
-                                        update_device_selection(&session.devices, false, selected.clone());
-                                    }
-                                    let mut next = ui.settings.peek().clone();
-                                    next.output_device = selected;
-                                    apply.call(next);
-                                },
-                                option { value: "", selected: output_value.is_empty(), "System default" }
-                                for name in outputs {
-                                    option { value: "{name}", selected: name == output_value, "{name}" }
-                                }
-                            }
-                        }
-                        div { class: "settings-row",
-                            label {
-                                "Echo cancellation"
-                                div { class: "settings-hint",
-                                    "Keeps others from hearing themselves when you use speakers instead of headphones."
-                                }
-                            }
-                            input {
-                                r#type: "checkbox",
-                                checked: settings.echo_cancellation,
-                                onchange: move |e| {
-                                    let mut next = ui.settings.peek().clone();
-                                    next.echo_cancellation = e.checked();
-                                    push_voice_processing(ui, next.voice_processing());
-                                    apply.call(next);
-                                },
-                            }
-                        }
-                        div { class: "settings-row",
-                            label {
-                                "Noise suppression"
-                                div { class: "settings-hint",
-                                    "Filters steady background noise such as fans, hum and hiss from your mic."
-                                }
-                            }
-                            select {
-                                value: "{settings.noise_suppression.select_value()}",
-                                onchange: move |e| {
-                                    let mut next = ui.settings.peek().clone();
-                                    next.noise_suppression = crate::settings::NoiseLevel::from_select(&e.value());
-                                    push_voice_processing(ui, next.voice_processing());
-                                    apply.call(next);
-                                },
-                                for (level , value , label) in crate::settings::NoiseLevel::OPTIONS {
-                                    option {
-                                        value: "{value}",
-                                        selected: level == settings.noise_suppression,
-                                        "{label}"
-                                    }
-                                }
-                            }
-                        }
-                        div { class: "settings-row",
-                            label {
-                                "Automatic gain"
-                                div { class: "settings-hint",
-                                    "Evens out your mic level so you are not too quiet or too loud."
-                                }
-                            }
-                            input {
-                                r#type: "checkbox",
-                                checked: settings.auto_gain,
-                                onchange: move |e| {
-                                    let mut next = ui.settings.peek().clone();
-                                    next.auto_gain = e.checked();
-                                    push_voice_processing(ui, next.voice_processing());
-                                    apply.call(next);
-                                },
-                            }
-                        }
-                        div { class: "settings-row",
-                            label {
-                                "Screen-share resolution"
-                                div { class: "settings-hint",
-                                    "Higher looks sharper but uses more CPU + bandwidth. Applies to your next share."
-                                }
-                            }
-                            select {
-                                value: "{settings.screen_max_height}",
-                                onchange: move |e| {
-                                    let Ok(h) = e.value().parse::<u32>() else { return };
-                                    let mut next = ui.settings.peek().clone();
-                                    next.screen_max_height = h;
-                                    let fps = next.screen_fps;
-                                    apply.call(next);
-                                    if let Some(session) = ui.session.peek().clone() {
-                                        spawn(async move {
-                                            if let Err(e) = session
-                                                .handle
-                                                .set_screen_quality(harmony_runner::ScreenQuality {
-                                                    max_height: h,
-                                                    fps,
-                                                })
-                                                .await
-                                            {
-                                                tracing::warn!("set_screen_quality failed: {e}");
-                                            }
-                                        });
-                                    }
-                                },
-                                for (value , label) in crate::settings::SCREEN_HEIGHT_OPTIONS.iter().copied() {
-                                    option {
-                                        value: "{value}",
-                                        selected: value == settings.screen_max_height,
-                                        "{label}"
-                                    }
-                                }
-                            }
-                        }
-                        div { class: "settings-row",
-                            label { "Screen-share frame rate" }
-                            select {
-                                value: "{settings.screen_fps}",
-                                onchange: move |e| {
-                                    let Ok(f) = e.value().parse::<u32>() else { return };
-                                    let mut next = ui.settings.peek().clone();
-                                    next.screen_fps = f;
-                                    let h = next.screen_max_height;
-                                    apply.call(next);
-                                    if let Some(session) = ui.session.peek().clone() {
-                                        spawn(async move {
-                                            if let Err(e) = session
-                                                .handle
-                                                .set_screen_quality(harmony_runner::ScreenQuality {
-                                                    max_height: h,
-                                                    fps: f,
-                                                })
-                                                .await
-                                            {
-                                                tracing::warn!("set_screen_quality failed: {e}");
-                                            }
-                                        });
-                                    }
-                                },
-                                for (value , label) in crate::settings::SCREEN_FPS_OPTIONS.iter().copied() {
-                                    option {
-                                        value: "{value}",
-                                        selected: value == settings.screen_fps,
-                                        "{label}"
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            }
-
-            // --- Delivery ---
-            div { id: "settings-delivery", class: "settings-anchor",
-            div { class: "settings-section",
-                h3 { "Delivery" }
-                div { class: "settings-row",
-                    label {
-                        "Show when I'm typing"
-                        div { class: "settings-hint",
-                            "Members of a channel see “typing…” while you write a message there."
-                        }
-                    }
-                    input {
-                        r#type: "checkbox",
-                        checked: settings.show_typing,
-                        onchange: move |e| {
-                            let mut next = ui.settings.peek().clone();
-                            next.show_typing = e.checked();
-                            apply.call(next);
-                        },
-                    }
-                }
-                div { class: "settings-row",
-                    label {
-                        "Message buffer TTL (days)"
-                        div { class: "settings-hint",
-                            "How long this peer stores & forwards messages for offline members."
-                        }
-                    }
-                    input {
-                        r#type: "number",
-                        min: "0",
-                        step: "0.5",
-                        value: "{ttl_days}",
-                        onchange: move |e| {
-                            let Ok(days) = e.value().parse::<f64>() else { return };
-                            if days < 0.0 {
-                                return;
-                            }
-                            let ms = (days * 86_400_000.0) as u64;
-                            let mut next = ui.settings.peek().clone();
-                            next.ttl_ms = ms;
-                            apply.call(next);
-                            if let Some(session) = ui.session.peek().clone() {
-                                spawn(async move {
-                                    if let Err(e) = session.handle.set_ttl_ms(ms).await {
-                                        tracing::warn!("set_ttl_ms failed: {e}");
-                                    }
-                                });
-                            }
-                        },
-                    }
-                }
-                div { class: "settings-row",
-                    label {
-                        "Auto-delete my messages"
-                        div { class: "settings-hint",
-                            "Messages you send disappear for everyone after this long. The choice rides with each message."
-                        }
-                    }
-                    select {
-                        value: crate::settings::lifetime_key(settings.message_lifetime_ms),
-                        onchange: move |e| {
-                            let mut next = ui.settings.peek().clone();
-                            next.message_lifetime_ms = crate::settings::lifetime_from_key(&e.value());
-                            apply.call(next);
-                        },
-                        for (key , label , _) in crate::settings::MESSAGE_LIFETIME_PRESETS {
-                            option { value: "{key}", "{label}" }
-                        }
-                    }
-                }
-            }
-            }
-
-            // --- Custom CSS (display-only; layered over the bundled theme) ---
-            div { id: "settings-advanced", class: "settings-anchor",
-            div { class: "settings-section",
-                h3 { "Custom CSS" }
-                p { class: "settings-hint",
-                    "Advanced: layer your own stylesheet over the built-in theme. Download the default theme as a starting point, edit it, and import it back. Bad rules can break the layout — use Clear to revert."
-                }
-                div { class: "settings-row",
-                    label {
-                        "Enable custom CSS"
-                        div { class: "settings-hint", "Apply your imported stylesheet." }
-                    }
-                    input {
-                        r#type: "checkbox",
-                        checked: settings.custom_css_enabled,
-                        disabled: !has_custom_css,
-                        onchange: move |e| {
-                            let mut next = ui.settings.peek().clone();
-                            next.custom_css_enabled = e.checked();
-                            apply.call(next);
-                        },
-                    }
-                }
-                div { class: "settings-row",
-                    label { "Stylesheet" }
-                    div { class: "css-actions",
-                        button {
-                            class: "btn-ghost",
-                            onclick: move |_| import_css.call(()),
-                            "Import CSS file…"
-                        }
-                        button {
-                            class: "btn-ghost",
-                            onclick: move |_| download_css.call(true),
-                            "Download default theme"
-                        }
-                        if has_custom_css {
-                            button {
-                                class: "btn-ghost",
-                                onclick: move |_| download_css.call(false),
-                                "Download current"
-                            }
-                            button {
-                                class: "btn-ghost",
-                                onclick: move |_| clear_css.call(()),
-                                "Clear"
-                            }
-                        }
-                    }
-                }
-                if !css_note.read().is_empty() {
-                    div { class: "settings-hint", "{css_note}" }
-                }
-            }
-            }
-
-            // --- Connectivity ---
-            div { id: "settings-connection", class: "settings-anchor",
-            div { class: "settings-section",
-                h3 { "Your connection string" }
-                p { class: "settings-hint",
-                    "Share this so another person can add you to a space. Paste theirs when you join. On the internet, peers on the same LAN (or reachable by EndpointId) can also find each other automatically; this string is the manual fallback."
-                }
-                div { class: "connstr",
-                    input { r#type: "text", readonly: true, value: "{conn}" }
-                    button {
-                        class: "btn-ghost",
-                        onclick: move |_| {
-                            let value = conn.clone();
-                            copied.set(true);
-                            copy_to_clipboard(value);
-                        },
-                        "Copy"
-                    }
-                    if copied() {
-                        span { class: "copied", "copied" }
-                    }
-                }
-            }
-            }
-
-                    }
-                }
-            }
         }
     }
 }
@@ -6992,13 +6290,18 @@ fn SpaceMenuOverlay() -> Element {
     };
     let close = move |_| ui.space_menu.clone().set(None);
     // One clone per action closure (each is a `move` closure; `SpaceId` is not Copy).
-    let (label_space, invite_space, leave_space) =
-        (menu.space.clone(), menu.space.clone(), menu.space.clone());
     let (up_space, down_space) = (menu.space.clone(), menu.space.clone());
     let position = ui.spaces.read().iter().position(|s| s == &menu.space);
     let count = ui.spaces.read().len();
     let can_up = position.is_some_and(|i| i > 0);
     let can_down = position.is_some_and(|i| i + 1 < count);
+    let (label_space, invite_space, leave_space, settings_space, history_space) = (
+        menu.space.clone(),
+        menu.space.clone(),
+        menu.space.clone(),
+        menu.space.clone(),
+        menu.space.clone(),
+    );
     let (x, y) = (menu.x, menu.y);
 
     rsx! {
@@ -7045,37 +6348,30 @@ fn SpaceMenuOverlay() -> Element {
                     class: "context-menu-item",
                     role: "menuitem",
                     onclick: move |_| {
-                        let Some(session) = ui.session.peek().clone() else {
-                            return;
-                        };
+                        ui.space_settings.clone().set(Some(settings_space.clone()));
+                        ui.space_menu.clone().set(None);
+                    },
+                    "Space settings…"
+                }
+                button {
+                    class: "context-menu-item",
+                    onclick: move |_| {
                         let space = invite_space.clone();
                         ui.space_menu.clone().set(None);
-                        spawn(async move {
-                            // Our address plus a few recently seen members, so the
-                            // joiner is admitted by whoever is online (DEFERRED.md #8).
-                            let contacts = match session
-                                .handle
-                                .invite_contacts(space.clone())
-                                .await
-                            {
-                                Ok(contacts) if !contacts.is_empty() => contacts,
-                                _ => vec![session.local_addr.clone()],
-                            };
-                            match invite::encode(&invite::Invite {
-                                space: space.clone(),
-                                contacts,
-                            }) {
-                                Ok(link) => {
-                                    // Auto-copy to the clipboard on creation (the modal still
-                                    // shows the link + a Copy button as a fallback).
-                                    copy_to_clipboard(link.clone());
-                                    ui.invite.clone().set(Some(InvitePrompt { space, link }));
-                                }
-                                Err(e) => tracing::warn!("could not encode invite: {e}"),
-                            }
-                        });
+                        // `spawn_forever`: closing the menu unmounts this scope, which
+                        // would cancel a task spawned in it.
+                        dioxus::core::spawn_forever(settings_ui::space::open_invite(ui, space));
                     },
                     "Create invite link"
+                }
+                button {
+                    class: "context-menu-item",
+                    onclick: move |_| {
+                        let mut panels = ui.community;
+                        panels.write().history = Some(history_space.clone());
+                        ui.space_menu.clone().set(None);
+                    },
+                    "History for new members…"
                 }
                 button {
                     class: "context-menu-item danger",
@@ -7741,18 +7037,22 @@ fn feed_scroll_js(force: bool) -> String {
 /// Offline notices timed before the first shown message are dropped with them.
 /// Whether `message` is a line of `channel`'s feed: a post in that channel, or (in
 /// `#general` only) a call line, a "left the space" line or an unsupported-message
-/// placeholder. Edits,
-/// deletes, reactions, emoji and channel changes are never lines; they fold onto
-/// their targets wherever those are shown. PURE.
+/// placeholder. Edits, deletes, reactions, emoji, channel changes, pins and votes are
+/// never lines; they fold onto their targets wherever those are shown. Thread replies
+/// show only in the thread panel. PURE.
 fn shows_in_channel(message: &Message, channel: &ChannelId) -> bool {
     match &message.content {
-        Content::Post(post) => post.channel == *channel,
+        // A thread reply shows in its thread's panel, not in the channel feed.
+        Content::Post(post) => post.channel == *channel && post.thread.is_none(),
         Content::Call(_) | Content::Leave | Content::Unknown { .. } => channel.is_general(),
         Content::Reaction(_)
         | Content::Emoji(_)
         | Content::Edit { .. }
         | Content::Delete { .. }
-        | Content::Channel(_) => false,
+        | Content::Channel(_)
+        | Content::Pin(_)
+        | Content::Vote(_)
+        | Content::Policy(_) => false,
     }
 }
 
@@ -7946,7 +7246,10 @@ fn build_feed(
             | Content::Emoji(_)
             | Content::Edit { .. }
             | Content::Delete { .. }
-            | Content::Channel(_) => continue,
+            | Content::Channel(_)
+            | Content::Pin(_)
+            | Content::Vote(_)
+            | Content::Policy(_) => continue,
             Content::Leave => continue,
         };
         // Send status applies only to our own messages; a peer's is always normal. An
@@ -7981,6 +7284,7 @@ fn build_feed(
                 None => Vec::new(),
             },
             revise,
+            extras: community::line_extras(model, message, me, name_of),
         };
 
         if current_author.as_ref() == Some(&message.author) {
@@ -8269,6 +7573,8 @@ mod tests {
             reply_to: Some(MessageId([1; 32])),
             attachments: vec![file.clone()],
             channel: ChannelId::GENERAL,
+            thread: None,
+            poll: None,
         });
         let mut empty = msg(1_200, 3, 3, "");
         empty.content = Content::Post(Post::default());
@@ -8594,9 +7900,50 @@ mod tests {
                 Content::Edit { .. } => "<edit>",
                 Content::Delete { .. } => "<delete>",
                 Content::Channel(_) => "<channel>",
+                Content::Pin(_) => "<pin>",
+                Content::Vote(_) => "<vote>",
+                Content::Policy(_) => "<policy>",
                 Content::Leave => "<leave>",
             })
             .collect()
+    }
+
+    /// A thread reply stays out of the channel feed; its root shows a "1 reply" chip,
+    /// pins mark their post, and a poll's tally reaches its card.
+    #[test]
+    fn threads_pins_and_polls_fold_onto_their_feed_lines() {
+        let me = IdentityId([0; 32]);
+        let root = msg(1_000, 1, 1, "root");
+        let mut reply = msg(1_100, 2, 2, "in thread");
+        reply.content = Content::Post(Post::text("in thread").in_thread(root.id.clone()));
+        let mut poll = msg(1_200, 3, 3, "lunch?");
+        poll.content =
+            Content::Post(Post::text("lunch?").with_poll(vec!["yes".into(), "no".into()], false));
+        let mut pin = msg(1_300, 4, 4, "");
+        pin.content = Content::Pin(harmony_core_types::PinChange {
+            target: root.id.clone(),
+            op: harmony_core_types::PinOp::Add,
+        });
+        let mut vote = msg(1_400, 5, 5, "");
+        vote.content = Content::Vote(harmony_core_types::Vote {
+            poll: poll.id.clone(),
+            choices: vec![1],
+        });
+        let list = vec![root.clone(), reply.clone(), poll.clone(), pin, vote];
+        let general = ChannelId::GENERAL;
+        assert!(shows_in_channel(&root, &general));
+        assert!(!shows_in_channel(&reply, &general));
+        let model = harmony_model::SpaceModel::build(&list);
+        let name = |_: &IdentityId| "me".to_string();
+        let root_extras = community::line_extras(&model, &root, &me, name);
+        assert!(root_extras.pinned && root_extras.threadable);
+        assert_eq!(root_extras.thread.map(|t| t.replies), Some(1));
+        let poll_card = community::line_extras(&model, &poll, &me, name)
+            .poll
+            .expect("a poll card");
+        assert_eq!(poll_card.counts, vec![0, 1]);
+        assert_eq!(poll_card.mine, vec![1]);
+        assert!(!community::line_extras(&model, &reply, &me, name).threadable);
     }
 
     #[test]

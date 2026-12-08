@@ -878,6 +878,12 @@ mod tests {
             ("share_picker.rs", include_str!("share_picker.rs")),
             ("render/mod.rs", include_str!("render/mod.rs")),
             ("keyboard.rs", include_str!("keyboard.rs")),
+            ("community.rs", include_str!("community.rs")),
+            ("helpers.rs", include_str!("helpers.rs")),
+            ("settings_ui/mod.rs", include_str!("settings_ui/mod.rs")),
+            ("settings_ui/app.rs", include_str!("settings_ui/app.rs")),
+            ("settings_ui/space.rs", include_str!("settings_ui/space.rs")),
+            ("settings_ui/user.rs", include_str!("settings_ui/user.rs")),
         ];
         for (file, src) in sources {
             let lines: Vec<&str> = src.lines().collect();

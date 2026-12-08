@@ -702,6 +702,9 @@ pub(crate) enum KxArtifact {
         space: SpaceId,
         bytes: Vec<u8>,
         topic_key: TopicKey,
+        /// The admitter's sealed state bundle (space state + recent history the
+        /// newcomer cannot decrypt), opened by `Engine::apply_state_bundle`.
+        state: Option<Vec<u8>>,
     },
     /// A relay-framed catch-up REQUEST, addressed to a member. The receiver feeds
     /// `frame` to the engine and sends the resulting batch back to the envelope's

@@ -7,8 +7,8 @@ use harmony_account::{AccountRecord, AccountState, DeviceStatus, MergeOutcome};
 use harmony_core_types::{
     validate_status_custom, AccountAnnounce, AppPayload, AvatarRef, CallEvent, ChannelChange,
     ChannelId, Content, DeviceId, EmojiChange, FileRef, IdentityId, MemberState, Message,
-    MessageId, Post, PresenceState, ProfileRecord, Reaction, SendTime, Signal, SignatureKey,
-    SpaceId, TypingBeat, MAX_MESSAGE_CONTENT_BYTES,
+    MessageId, PinChange, PolicyChange, Post, PresenceState, ProfileRecord, Reaction, SendTime,
+    Signal, SignatureKey, SpaceId, TypingBeat, Vote, MAX_MESSAGE_CONTENT_BYTES,
 };
 use harmony_crypto::{
     device_in_key_package, frame_meta, signer_from_device, CryptoError, DeviceCredential,
@@ -142,7 +142,11 @@ const RECENT_MESSAGE_MS: u64 = 5 * 60_000;
 /// 16 made every signature hybrid Ed25519 + ML-DSA-44 (`harmony-sig`): MLS leaves,
 /// signals, account logs, device certs, revocations, profiles and attestation
 /// (DEFERRED.md #107).
-pub const PROTOCOL_VERSION: u32 = 16;
+/// 17 sends a newcomer the admitter's sealed STATE BUNDLE (space state + recent
+/// history) beside the Welcome; adds pins (`PIN` = 9), poll votes (`VOTE` = 10), the
+/// `thread` and `poll` fields of `Post`, and channel topics and arrangement
+/// (`ChannelChange::{Topic, Arrange}`).
+pub const PROTOCOL_VERSION: u32 = 17;
 
 /// Bounded trust on a peer's ADVERTISED protocol version (mirrors
 /// [`EPOCH_BEHIND_LOOKAHEAD`]). A beat's `protocol` is self-asserted by the (authenticated)
@@ -1235,6 +1239,7 @@ fn save_group_state<S: EngineStore>(
 }
 
 mod accounts;
+mod bundle;
 mod call;
 mod codec;
 mod commit;
@@ -1246,6 +1251,7 @@ mod profile;
 mod signals;
 mod sync;
 mod testing;
+pub use bundle::NEWCOMER_HISTORY_OPS;
 use call::*;
 use codec::*;
 use commit::*;

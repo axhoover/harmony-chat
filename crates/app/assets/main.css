@@ -2330,6 +2330,23 @@ select:focus {
   color: var(--text);
 }
 
+/* "Restart to update": the one action on a verified download. */
+.update-banner-action {
+  flex: 0 0 auto;
+  background: var(--accent);
+  border: none;
+  color: #fff;
+  cursor: pointer;
+  font-size: 0.8571rem;
+  font-weight: 600;
+  padding: 4px 10px;
+  border-radius: 6px;
+}
+
+.update-banner-action:hover {
+  filter: brightness(1.1);
+}
+
 .update-banner-dismiss {
   flex: 0 0 auto;
   background: transparent;
@@ -2978,7 +2995,7 @@ select:focus {
 
 .settings-modal-body {
   display: grid;
-  grid-template-columns: 180px 1fr;
+  grid-template-columns: 216px 1fr;
   min-height: 0;
   flex: 1;
 }
@@ -3643,4 +3660,712 @@ kbd {
 .msg-line:focus-visible {
   outline-offset: 0;
   border-radius: 6px;
+}
+
+/* The palette variables live on .app-root ([data-theme]), so text must take its
+   colour here: inheriting body's colour gave the dark palette's light grey to
+   every heading in the light theme. */
+.app-root {
+  color: var(--text);
+}
+
+/* ===================== Settings dialogs (settings_ui) =====================
+   Shared by your settings and a space's settings: a search box over a grouped
+   section nav, and every section stacked in one scrolling pane. */
+
+.settings-search {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-bottom: 8px;
+}
+
+.settings-search input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+}
+
+.settings-search-count {
+  font-size: 0.7857rem;
+  color: var(--text-muted);
+  padding: 0 4px;
+}
+
+.settings-nav-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-top: 10px;
+}
+
+.settings-nav-heading {
+  font-size: 0.7857rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text-muted);
+  padding: 0 12px 4px;
+}
+
+.settings-intro {
+  margin: 4px 0 8px;
+}
+
+/* A row: label and hint on the left, the control on the right. */
+.settings-row-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1 1 0;
+}
+
+/* The control keeps its natural width; the label column takes the squeeze. */
+.settings-row-control {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  flex: 0 0 auto;
+  max-width: 60%;
+}
+
+.settings-row-control button,
+.settings-block-body button {
+  white-space: nowrap;
+}
+
+.settings-row-control input[type="text"],
+.settings-row-control select {
+  max-width: 280px;
+}
+
+/* A full-width setting: a small heading, its hint, then a list or buttons. */
+.settings-block {
+  margin: 16px 0;
+}
+
+.settings-block-title {
+  margin: 0;
+  font-size: 0.9286rem;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.settings-block-body {
+  margin-top: 8px;
+}
+
+.settings-block-body > .settings-row:first-child {
+  margin-top: 0;
+}
+
+.settings-empty {
+  padding: 32px 0;
+  color: var(--text-muted);
+  text-align: center;
+}
+
+.pref-slider {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.pref-slider input[type="range"] {
+  width: 180px;
+}
+
+.pref-slider-value {
+  min-width: 56px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+  font-size: 0.8571rem;
+}
+
+/* Lists inside a settings block: channels, emoji, members. */
+.settings-list {
+  list-style: none;
+  margin: 0 0 10px;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  overflow: hidden;
+}
+
+.settings-list:empty {
+  display: none;
+}
+
+.settings-list-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 12px;
+}
+
+.settings-list-item + .settings-list-item {
+  border-top: 1px solid var(--border);
+}
+
+.settings-list-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.settings-list-name {
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: left;
+}
+
+.settings-list-actions {
+  display: flex;
+  gap: 6px;
+}
+
+.settings-list-item .member-presence {
+  margin-left: 0;
+}
+
+.emoji-preview {
+  width: 28px;
+  height: 28px;
+  object-fit: contain;
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-muted);
+}
+
+.link-button {
+  background: none;
+  border: none;
+  padding: 0;
+  color: inherit;
+  cursor: pointer;
+  font: inherit;
+}
+
+.link-button:hover {
+  text-decoration: underline;
+}
+
+.btn-ghost.danger {
+  color: var(--danger);
+}
+
+.space-facts {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 6px 16px;
+  margin: 0;
+}
+
+.space-facts dt {
+  color: var(--text-muted);
+}
+
+.space-facts dd {
+  margin: 0;
+}
+
+.planned-list {
+  margin: 0;
+  padding-left: 20px;
+  color: var(--text-muted);
+  line-height: 1.7;
+}
+
+.shortcut-table {
+  border-collapse: collapse;
+  width: 100%;
+}
+
+.shortcut-table td {
+  padding: 6px 0;
+  border-bottom: 1px solid var(--border);
+  vertical-align: top;
+}
+
+.shortcut-table td:first-child {
+  width: 40%;
+  padding-right: 16px;
+}
+
+.shortcut-table kbd {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.8571rem;
+  padding: 2px 6px;
+  border: 1px solid var(--border);
+  border-bottom-width: 2px;
+  border-radius: 5px;
+  background: var(--surface-2);
+  white-space: nowrap;
+}
+
+.account-id,
+.data-path {
+  font-size: 0.8571rem;
+  word-break: break-all;
+  user-select: all;
+  flex: 1 1 auto;
+}
+
+/* A muted space (notify level Nothing) dims its name in the rail. */
+.rail-item.muted .rail-name {
+  opacity: 0.55;
+}
+
+/* Settings on/off controls render as switches (still native checkboxes, so keyboard,
+   labels and screen readers work unchanged). */
+.settings-modal input[type="checkbox"] {
+  appearance: none;
+  -webkit-appearance: none;
+  position: relative;
+  flex: 0 0 auto;
+  width: 40px;
+  height: 22px;
+  padding: 0;
+  margin: 0;
+  border: none;
+  border-radius: 11px;
+  background: var(--border);
+  cursor: pointer;
+  transition: background 0.15s ease;
+}
+
+.settings-modal input[type="checkbox"]::before {
+  content: "";
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: #fff;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.3);
+  transition: transform 0.15s ease;
+}
+
+.settings-modal input[type="checkbox"]:checked {
+  background: var(--accent);
+}
+
+.settings-modal input[type="checkbox"]:checked::before {
+  transform: translateX(18px);
+}
+
+.settings-modal input[type="checkbox"]:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.settings-modal input[type="checkbox"]:focus-visible {
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.settings-modal .settings-row-control select,
+.settings-modal .settings-row-control input[type="text"],
+.settings-modal .settings-row-control input[type="number"] {
+  padding: 7px 10px;
+}
+
+.settings-modal .settings-block-body .settings-row select {
+  padding: 7px 10px;
+}
+
+/* ===================== Pins, polls and threads (community bundle 2) ===================== */
+/* 📌 / 🧵 hover tools: a small group left of ↩ (and left of ✎ / 🗑 on own lines). */
+.line-tools {
+  position: absolute;
+  top: -12px;
+  right: 80px;
+  display: flex;
+  gap: 4px;
+  opacity: 0;
+  transition: opacity 0.1s ease;
+}
+.line-tools.own {
+  right: 160px;
+}
+.msg-line:hover .line-tools,
+.msg-line:focus-within .line-tools,
+.line-tools:focus-within {
+  opacity: 1;
+}
+.line-tool {
+  font-size: 1rem;
+  line-height: 1;
+  padding: 4px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text-muted);
+  cursor: pointer;
+}
+.line-tool:hover,
+.line-tool.on {
+  color: var(--text);
+  border-color: var(--accent);
+}
+
+.msg-pinned {
+  flex-basis: 100%;
+  font-size: 0.7857rem;
+  color: var(--text-muted);
+}
+
+/* "N replies" chip under a thread root. */
+.thread-chip {
+  flex-basis: auto;
+  display: inline-flex;
+  align-items: baseline;
+  gap: 8px;
+  margin-top: 4px;
+  padding: 4px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  font-size: 0.8571rem;
+  cursor: pointer;
+}
+.thread-chip:hover {
+  border-color: var(--accent);
+}
+.thread-chip-count {
+  color: var(--accent);
+  font-weight: 600;
+}
+.thread-chip-last {
+  color: var(--text-muted);
+}
+
+/* Poll card: one bar per option; the bar width is the option's share of voters. */
+.poll-card {
+  flex-basis: 100%;
+  max-width: 440px;
+  margin-top: 6px;
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.poll-hint,
+.poll-foot {
+  font-size: 0.7857rem;
+  color: var(--text-muted);
+}
+.poll-option {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 34px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text);
+  text-align: left;
+  overflow: hidden;
+  cursor: pointer;
+}
+.poll-option:hover {
+  border-color: var(--accent);
+}
+.poll-option.chosen {
+  border-color: var(--accent);
+}
+.poll-bar {
+  position: absolute;
+  inset: 0 auto 0 0;
+  background: var(--accent-soft);
+  pointer-events: none;
+}
+.poll-mark,
+.poll-label,
+.poll-count {
+  position: relative;
+}
+.poll-mark {
+  width: 14px;
+  color: var(--accent);
+  font-weight: 700;
+}
+.poll-label {
+  flex: 1;
+  overflow-wrap: anywhere;
+}
+.poll-count {
+  font-size: 0.8571rem;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.poll-modal-row {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+.poll-modal-remove {
+  flex: none;
+}
+.poll-modal-multi {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  font-size: 0.9286rem;
+  color: var(--text-muted);
+}
+.poll-modal-multi input {
+  width: auto;
+}
+
+/* Thread panel: takes the members column while open. */
+.thread-panel {
+  grid-area: members;
+  background: var(--surface);
+  border-left: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  overflow: hidden;
+}
+.shell.with-members:has(.thread-panel) {
+  grid-template-columns: 240px 1fr 340px;
+}
+.thread-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--border);
+}
+.thread-title {
+  font-weight: 700;
+}
+.thread-close {
+  color: var(--text-muted);
+  padding: 2px 6px;
+  border-radius: 6px;
+}
+.thread-close:hover {
+  color: var(--text);
+  background: var(--surface-2);
+}
+.thread-scroll {
+  flex: 1;
+  overflow-y: auto;
+  padding: 10px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.thread-root {
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--border);
+}
+.thread-root.deleted {
+  color: var(--text-muted);
+  font-style: italic;
+}
+.thread-meta {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+}
+.thread-author {
+  font-weight: 600;
+}
+.thread-time {
+  font-size: 0.7857rem;
+  color: var(--text-muted);
+}
+.thread-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.thread-jump {
+  margin-top: 4px;
+  font-size: 0.8571rem;
+  color: var(--accent);
+}
+.thread-divider {
+  font-size: 0.7857rem;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text-muted);
+}
+.thread-composer {
+  display: flex;
+  gap: 6px;
+  padding: 10px;
+  border-top: 1px solid var(--border);
+}
+.thread-input {
+  flex: 1;
+  resize: none;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 10px;
+  color: var(--text);
+  font: inherit;
+}
+.thread-send {
+  align-self: flex-end;
+}
+
+/* Pinned-messages popover (same frame as the mentions inbox). */
+.pins-panel {
+  position: fixed;
+  top: 52px;
+  right: 60px;
+  width: 380px;
+  max-width: calc(100vw - 32px);
+  max-height: 70vh;
+  display: flex;
+  flex-direction: column;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.4);
+  overflow: hidden;
+  z-index: 61;
+}
+.pin-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 9px 10px 9px 14px;
+  border-bottom: 1px solid var(--border);
+}
+.pin-row-main {
+  flex: 1;
+  min-width: 0;
+  text-align: left;
+  color: var(--text);
+}
+.pin-row-text {
+  font-size: 0.9286rem;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+}
+.pin-row-unpin {
+  color: var(--text-muted);
+  padding: 2px 6px;
+  border-radius: 6px;
+}
+.pin-row-unpin:hover {
+  color: var(--danger);
+}
+
+/* Local search (community bundle 3): a compact box in the top bar, results in the
+   pins-panel frame. */
+.topbar-search {
+  width: 200px;
+  max-width: 28vw;
+  padding: 5px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+  font-size: 0.9286rem;
+  transition: width 0.15s ease;
+}
+.topbar-search:focus {
+  width: 280px;
+  border-color: var(--accent);
+}
+.search-panel {
+  right: 16px;
+  width: 440px;
+}
+.search-row {
+  width: 100%;
+  display: block;
+  background: none;
+  border-left: none;
+  border-right: none;
+  border-top: none;
+  cursor: pointer;
+}
+.search-row:hover,
+.search-row:focus-visible {
+  background: var(--surface-2);
+}
+
+/* Channel categories, topics and settings (community bundle 4). */
+.rail-category {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  width: 100%;
+  margin-top: 8px;
+  padding: 2px 6px;
+  font-size: 0.7857rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text-muted);
+  text-align: left;
+  background: none;
+  border: none;
+  cursor: pointer;
+}
+.rail-category:hover {
+  color: var(--text);
+}
+.rail-category-caret {
+  width: 10px;
+}
+.topbar-topic {
+  min-width: 0;
+  max-width: 36ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding-left: 10px;
+  border-left: 1px solid var(--border);
+  color: var(--text-muted);
+  font-size: 0.9286rem;
+}
+.modal-label {
+  font-size: 0.8571rem;
+  color: var(--text-muted);
+  margin-bottom: -8px;
+}
+.channel-edit-move {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+/* "History for new members" switch. */
+.history-sharing {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.btn-accent.danger {
+  background: var(--danger);
 }
