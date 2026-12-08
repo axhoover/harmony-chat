@@ -1218,6 +1218,49 @@ async fn welcome_carries_the_founders_topic_key() {
     assert_ne!(a_key, c_key, "same-named channels get independent keys");
 }
 
+/// History for new members: what the founder posted BEFORE the joiner was admitted
+/// (which the joiner can never decrypt) reaches it in the state bundle beside the
+/// Welcome, and is in its history by the time `SpaceJoined` fires.
+#[tokio::test]
+async fn a_joiner_sees_history_from_before_it_joined() {
+    init_tracing();
+    let ch = space();
+    let a = spawn_peer("alice").await;
+    let b = spawn_peer("bob").await;
+    let mut b_events = b.handle.events().expect("b events");
+    timeout(T, a.handle.create_space(ch.clone()))
+        .await
+        .expect("create timeout")
+        .expect("create ok");
+    timeout(
+        T,
+        a.handle.send_op(ch.clone(), post("before you came"), None),
+    )
+    .await
+    .expect("send timeout")
+    .expect("send ok");
+    timeout(
+        T,
+        b.handle
+            .join_space(ch.clone(), vec![a.handle.local_peer_addr()]),
+    )
+    .await
+    .expect("join timeout")
+    .expect("join ok");
+    wait_for(&mut b_events, "B joined", |e| is_joined(e, &ch)).await;
+    let history = timeout(T, b.handle.history(ch.clone()))
+        .await
+        .expect("history timeout")
+        .expect("history ok");
+    assert!(
+        history.iter().any(|m| m
+            .content
+            .post()
+            .is_some_and(|p| p.text == "before you came")),
+        "the pre-join post arrived in the state bundle"
+    );
+}
+
 /// A member whose stored topic key is missing is REFUSED on rejoin with a typed
 /// error, never silently dropped onto some other (guessable) topic.
 #[tokio::test]

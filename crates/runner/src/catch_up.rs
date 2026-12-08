@@ -204,6 +204,9 @@ mod tests {
                 space: SpaceId("\u{1D11E}".repeat(30)),
                 bytes: vec![0xAB; MAX_WELCOME_BYTES],
                 topic_key: crate::TopicKey([0xCD; 32]),
+                // A Welcome this large travels without the history bundle
+                // (`welcome_state_that_fits` drops it).
+                state: None,
             },
         };
         let encoded = postcard::to_allocvec(&envelope).expect("encode");

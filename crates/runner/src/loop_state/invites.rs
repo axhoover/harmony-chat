@@ -177,6 +177,9 @@ pub(crate) struct MailboxEntry {
     pub(crate) welcome: Vec<u8>,
     /// The space's gossip topic key, sent beside the Welcome (#105).
     pub(crate) topic_key: [u8; 32],
+    /// The sealed state bundle sent beside the Welcome (space state + recent
+    /// history; sealed to the Welcome's epoch, so it stays valid with it).
+    pub(crate) state: Option<Vec<u8>>,
     /// Where to deliver it: the joiner's latest reply address. Only an ask from
     /// this same endpoint can change it.
     pub(crate) dest: PeerAddr,
@@ -310,11 +313,13 @@ impl LoopState {
         dest: PeerAddr,
         welcome: Vec<u8>,
         topic_key: TopicKey,
+        state: Option<Vec<u8>>,
     ) {
         let entry = MailboxEntry {
             device: device.clone(),
             welcome,
             topic_key: topic_key.0,
+            state,
             dest,
             expires_ms: now_ms().saturating_add(MAILBOX_TTL_MS),
         };
@@ -492,6 +497,7 @@ impl LoopState {
                 space: space.clone(),
                 bytes: entry.welcome,
                 topic_key: TopicKey(entry.topic_key),
+                state: entry.state,
             },
             OUTREACH_BACKOFF,
             Some(Box::new(move |delivered| Internal::MailboxDelivered {

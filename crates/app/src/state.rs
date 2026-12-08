@@ -300,6 +300,8 @@ pub(crate) struct Ui {
     /// any. Set by the ↩ hover affordance on a message; rendered as a banner above the
     /// composer textarea; cleared on send / ✕ / Esc / space switch.
     pub(crate) replying_to: Signal<Option<ReplyTarget>>,
+    /// The open thread panel, pinned-messages popover and poll dialog.
+    pub(crate) community: Signal<crate::community::Panels>,
     /// The message being edited in place, if any. Cleared on save, Esc, or a
     /// space switch.
     pub(crate) editing: Signal<Option<EditDraft>>,
