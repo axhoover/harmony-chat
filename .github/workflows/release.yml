@@ -192,6 +192,31 @@ jobs:
         if: matrix.platform == 'macos'
         run: echo "DEVELOPER_DIR=$(ls -d /Applications/Xcode_26*.app | sort -V | tail -1)/Contents/Developer" >> "$GITHUB_ENV"
 
+      # macOS: `dx bundle` strips the binary with the toolchain's own rust-objcopy, which (as of
+      # Rust 1.100) loads @rpath/libLLVM.dylib from `lib/rustlib/<host>/lib`, where rustup does
+      # not put it; dx only sets LD_LIBRARY_PATH, which macOS ignores. Link the toolchain's
+      # libLLVM there, and fail here in seconds (not after the whole build) if it still won't run.
+      - name: Make rust-objcopy runnable (macOS)
+        if: matrix.platform == 'macos'
+        shell: bash
+        run: |
+          sysroot="$(rustc --print sysroot)"
+          host="$(rustc -vV | sed -n 's/^host: //p')"
+          objcopy="${sysroot}/lib/rustlib/${host}/bin/rust-objcopy"
+          if ! "$objcopy" --version > /dev/null 2>&1; then
+            libllvm="${sysroot}/lib/libLLVM.dylib"
+            if [[ ! -e "$libllvm" ]]; then
+              libllvm="$(find "${sysroot}/lib" -maxdepth 1 -name 'libLLVM*.dylib' | head -n 1)"
+            fi
+            if [[ -z "$libllvm" || ! -e "$libllvm" ]]; then
+              echo "::error::No libLLVM*.dylib in ${sysroot}/lib for rust-objcopy."
+              ls -la "${sysroot}/lib"
+              exit 1
+            fi
+            ln -sf "$libllvm" "${sysroot}/lib/rustlib/${host}/lib/libLLVM.dylib"
+          fi
+          "$objcopy" --version
+
       - name: Linux system deps
         if: matrix.platform == 'linux'
         uses: ./.github/actions/linux-deps
