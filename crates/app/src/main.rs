@@ -22,12 +22,14 @@
 //! [`RunnerHandle::events`] receiver and folds each event into signals; UI
 //! actions call handle methods via `spawn`. The UI thread never blocks.
 
+mod a11y;
 mod account;
 mod community;
 mod connstr;
 mod custom_emoji;
 mod endpoint_key;
 mod invite;
+mod keyboard;
 mod notify;
 mod paths;
 mod profile;
@@ -46,8 +48,8 @@ use dioxus::desktop::{use_asset_handler, Config, LogicalSize, WindowBuilder};
 use dioxus::prelude::*;
 
 use harmony_core_types::{
-    ChannelChange, ChannelId, Content, EmojiChange, EmojiRef, FileRef, IdentityId, Message,
-    MessageId, Post, PresenceState, Reaction, ReactionOp, SpaceId, MAX_FILE_BYTES,
+    CallEvent, ChannelChange, ChannelId, Content, EmojiChange, EmojiRef, FileRef, IdentityId,
+    Message, MessageId, Post, PresenceState, Reaction, ReactionOp, SpaceId, MAX_FILE_BYTES,
     MAX_POST_TEXT_BYTES,
 };
 use harmony_engine::{Engine, EngineConfig, EngineEvent};
@@ -230,6 +232,10 @@ fn App() -> Element {
         reply_targets: use_signal(HashMap::new),
         account_alert: use_signal(|| None),
         devices_rev: use_signal(|| 0),
+        announcements: use_signal(Vec::new),
+        shortcut_sheet: use_signal(|| false),
+        quick_switcher: use_signal(|| false),
+        zoom: use_signal(|| 1.0),
     };
     use_context_provider(|| ui);
 
@@ -341,32 +347,16 @@ fn App() -> Element {
         }
     });
 
-    // Global "open Settings" shortcut: ⌘, on macOS / Ctrl+, elsewhere, the
-    // platform convention for Preferences. We install ONE document-level keydown
-    // listener via `document::eval` (a root-element `onkeydown` would miss key
-    // presses while focus is on the body) that posts back over the eval space;
-    // this future stays alive holding the eval, so the listener keeps firing.
+    // App-wide keyboard shortcuts and navigation (see `keyboard`): ONE document-level
+    // keydown listener installed via `document::eval` (a root-element `onkeydown`
+    // would miss key presses while focus is on the body). It moves focus itself and
+    // posts app actions back by name; this future stays alive holding the eval, so
+    // the listener keeps firing.
     use_future(move || async move {
-        let mut eval = document::eval(
-            "window.addEventListener('keydown', (e) => { \
-               if ((e.metaKey || e.ctrlKey) && e.key === ',') { \
-                 e.preventDefault(); dioxus.send('settings'); \
-               } else if (e.key === 'F2') { \
-                 e.preventDefault(); dioxus.send('bug'); \
-               } \
-             });",
-        );
-        // Each message is one shortcut press. Settings is session-only (there is no
-        // Settings panel on the unlock gate); the bug report works anywhere.
-        while let Ok(action) = eval.recv::<String>().await {
-            match action.as_str() {
-                "settings" => {
-                    if ui.session.peek().is_some() {
-                        ui.show_settings.clone().set(true);
-                    }
-                }
-                "bug" => open_bug_report(),
-                _ => {}
+        let mut eval = document::eval(keyboard::GLOBAL_KEYS_JS);
+        while let Ok(name) = eval.recv::<String>().await {
+            if let Some(action) = keyboard::Action::parse(&name) {
+                keyboard::run(ui, action);
             }
         }
     });
@@ -386,7 +376,8 @@ fn App() -> Element {
             "(() => {{ if (document.getElementById('harmony-base-css')) return; \
              const el = document.createElement('style'); el.id = 'harmony-base-css'; \
              el.textContent = {css_literal}; \
-             document.head.insertBefore(el, document.head.firstChild); }})()"
+             document.head.insertBefore(el, document.head.firstChild); \
+             document.documentElement.lang = 'en'; }})()"
         );
         spawn(async move {
             let _ = document::eval(&js).await;
@@ -433,6 +424,12 @@ fn App() -> Element {
     rsx! {
         document::Stylesheet { href: CSS }
         div { class: "app-root", "data-theme": theme_attr,
+            // Screen-reader live regions; mounted first and always, so they exist
+            // before anything is announced into them.
+            a11y::Announcer {}
+            if *ui.shortcut_sheet.read() {
+                keyboard::ShortcutSheet {}
+            }
             if ui.session.read().is_some() {
                 Shell {}
             } else {
@@ -443,6 +440,7 @@ fn App() -> Element {
             button {
                 class: "bug-report-fab",
                 title: "Report a bug (F2)",
+                "aria-label": "Report a bug (F2)",
                 onclick: move |_| open_bug_report(),
                 "🐛"
             }
@@ -973,6 +971,8 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 // The channel whose unread badge this counts toward: a post's own
                 // channel; an unsupported placeholder shows in #general.
                 let channel = post_channel(&message).unwrap_or(ChannelId::GENERAL);
+                // What a screen reader hears for this line, captured before the move.
+                let spoken = content_snippet(&message.content);
                 // Distinguish a FRESH local send from a re-receive (catch-up of our
                 // own old message already in the log) so only fresh sends go grey.
                 let already_present = ui
@@ -988,6 +988,15 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 // (drives the rail's active-call indicator + count).
                 if let Some(kind) = call_kind {
                     fold_call_event(ui, &space, &author, kind);
+                    // Tell a screen reader who came and went, while WE are in that call.
+                    if !is_own && !already_present && ui.calls.peek().contains(&space) {
+                        let name = spoken_name(ui, &author);
+                        let text = match kind {
+                            CallEvent::Join => format!("{name} joined the call"),
+                            CallEvent::Leave => format!("{name} left the call"),
+                        };
+                        a11y::announce(ui, a11y::Announcement::polite(text));
+                    }
                 }
                 // A message from someone ends their "typing…" indicator at once.
                 if !is_own && !already_present {
@@ -1018,6 +1027,17 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 if is_chat && !is_own {
                     let viewing = ui.selected.peek().as_ref() == Some(&space)
                         && channel_in_view_now(ui, &space) == channel;
+                    if !already_present {
+                        announce_message(
+                            ui,
+                            &space,
+                            &channel,
+                            &author,
+                            &spoken,
+                            viewing,
+                            mentions_me,
+                        );
+                    }
                     if let Some(fresh) = &notify_copy {
                         notify::notify_post(ui, &space, channel, viewing, fresh, mentions_me);
                     }
@@ -1072,6 +1092,7 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                     );
                 }
                 ui.send_status.write().insert(message, SendStatus::Failed);
+                a11y::announce(ui, a11y::Announcement::urgent("Message not sent"));
             }
             EngineEvent::Typing {
                 space,
@@ -1225,6 +1246,10 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
             // or we are catching up). Toggle the composer's non-blocking "Syncing…"
             // indicator. Flip-only from the engine, so this writes at most once per flip.
             EngineEvent::SyncStateChanged { space, syncing } => {
+                if ui.selected.peek().as_ref() == Some(&space) {
+                    let text = if syncing { "Syncing" } else { "Up to date" };
+                    a11y::announce(ui, a11y::Announcement::polite(text).grouped("sync changes"));
+                }
                 if syncing {
                     ui.syncing.write().insert(space);
                 } else {
@@ -1383,6 +1408,15 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 identity,
                 sharing,
             } => {
+                if identity != session.me && ui.calls.peek().contains(&space) {
+                    let name = spoken_name(ui, &identity);
+                    let text = if sharing {
+                        format!("{name} started sharing their screen")
+                    } else {
+                        format!("{name} stopped sharing their screen")
+                    };
+                    a11y::announce(ui, a11y::Announcement::polite(text));
+                }
                 if sharing {
                     screen_stopped.remove(&(space, identity));
                 } else {
@@ -1818,7 +1852,7 @@ fn Gate() -> Element {
         }
     };
     rsx! {
-        div { class: "gate",
+        main { class: "gate",
             div { class: "gate-card",
                 h1 { class: "gate-wordmark mono", "harmony" }
                 p { class: "gate-sub", "{sub}" }
@@ -1828,7 +1862,7 @@ fn Gate() -> Element {
                             "On a device that is already signed in, open Settings → Devices and paste this code. It works once and expires in 5 minutes."
                         }
                         div { class: "connstr",
-                            input { r#type: "text", readonly: true, value: "{code}" }
+                            input { r#type: "text", readonly: true, "aria-label": "Link code", value: "{code}" }
                             button {
                                 class: "btn-ghost",
                                 onclick: move |_| copy_to_clipboard(code.clone()),
@@ -1868,9 +1902,10 @@ fn Gate() -> Element {
                             input {
                                 r#type: "text",
                                 placeholder: "username",
+                                "aria-label": "Username",
                                 value: "{username}",
                                 autofocus: true,
-                                autocomplete: "off",
+                                autocomplete: "username",
                                 "autocorrect": "off",
                                 "autocapitalize": "off",
                                 spellcheck: false,
@@ -1882,6 +1917,7 @@ fn Gate() -> Element {
                             textarea {
                                 class: "recovery-input mono",
                                 placeholder: "recovery phrase (24 words)",
+                                "aria-label": "Recovery phrase, 24 words",
                                 value: "{phrase_input}",
                                 autocomplete: "off",
                                 spellcheck: false,
@@ -1891,6 +1927,9 @@ fn Gate() -> Element {
                         input {
                             r#type: "password",
                             placeholder: if current == GateMode::Unlock { "password" } else { "new password for this device" },
+                            "aria-label": if current == GateMode::Unlock { "Password" } else { "New password for this device" },
+                            // Lets a password manager fill it (WCAG 3.3.8: no memory test).
+                            autocomplete: if current == GateMode::Unlock { "current-password" } else { "new-password" },
                             value: "{password}",
                             oninput: move |e| password.set(e.value()),
                             onkeydown: move |e| if e.key() == Key::Enter { submit.call(()); },
@@ -1903,7 +1942,7 @@ fn Gate() -> Element {
                             }
                             "Stay signed in on this device"
                         }
-                        div { class: "gate-error", "{error}" }
+                        div { class: "gate-error", role: "alert", "{error}" }
                         button {
                             class: "btn-accent",
                             disabled: busy(),
@@ -1950,14 +1989,27 @@ fn Gate() -> Element {
             div {
                 class: "modal-scrim",
                 onclick: move |_| if !resetting() { show_reset.set(false); },
-                div { class: "modal", onclick: move |e| e.stop_propagation(),
-                    h3 { "Reset account?" }
+                div {
+                    class: "modal",
+                    id: "reset-dialog",
+                    role: "alertdialog",
+                    "aria-modal": "true",
+                    "aria-labelledby": "reset-dialog-title",
+                    onclick: move |e| e.stop_propagation(),
+                    onkeydown: move |e| {
+                        if a11y::is_escape(&e) && !resetting() {
+                            show_reset.set(false);
+                        }
+                    },
+                    a11y::FocusScope { id: "reset-dialog", kind: a11y::ScopeKind::Dialog }
+                    h3 { id: "reset-dialog-title", "Reset account?" }
                     p { class: "settings-hint",
                         "This permanently deletes EVERYTHING stored on this device: your identity keystore, every space and all message history, your settings, and downloaded files. It cannot be undone and your messages cannot be recovered without a backup. Other members of your spaces are not affected."
                     }
                     input {
                         r#type: "text",
                         placeholder: "Type DELETE to confirm",
+                        "aria-label": "Type DELETE to confirm",
                         value: "{confirm_text}",
                         autofocus: true,
                         autocomplete: "off",
@@ -1967,7 +2019,7 @@ fn Gate() -> Element {
                         oninput: move |e| confirm_text.set(e.value()),
                         onkeydown: move |e| if e.key() == Key::Enter { do_reset.call(()); },
                     }
-                    div { class: "modal-error", "{reset_error}" }
+                    div { class: "modal-error", role: "alert", "{reset_error}" }
                     div { class: "modal-actions",
                         button {
                             class: "btn-ghost",
@@ -2094,6 +2146,12 @@ fn Shell() -> Element {
         "shell"
     };
     rsx! {
+        // Keyboard users land here first: one key press skips the rail.
+        button {
+            class: "skip-link",
+            onclick: move |_| a11y::focus_id(COMPOSER_INPUT_ID),
+            "Skip to message composer"
+        }
         div { class: "{shell_class}",
             Rail {}
             TopBar {}
@@ -2157,6 +2215,9 @@ fn Shell() -> Element {
         if *ui.mention_inbox.read() {
             MentionInbox {}
         }
+        if *ui.quick_switcher.read() {
+            keyboard::QuickSwitcher {}
+        }
         // Exit-fullscreen control, shown over the full-window video overlay.
         if ui.fullscreen_share.read().is_some() {
             button {
@@ -2191,11 +2252,13 @@ fn Toast() -> Element {
         return rsx! {};
     };
     rsx! {
+        // Spoken through the live region (show_notice), so the toast itself is not one.
         div { class: "toast",
             span { class: "toast-msg", "{message}" }
             button {
                 class: "toast-close",
                 title: "Dismiss",
+                "aria-label": "Dismiss notice",
                 onclick: move |_| ui.notice.clone().set(None),
                 "✕"
             }
@@ -2227,7 +2290,7 @@ fn UpdateBanner() -> Element {
     }
     rsx! {
         div { class: "update-banner", role: "status",
-            span { class: "update-banner-icon", "⬆" }
+            span { class: "update-banner-icon", "aria-hidden": "true", "⬆" }
             match state {
                 updates::UpdateState::Ready(ready) => rsx! {
                     span { class: "update-banner-text", "Harmony {version} is ready to install." }
@@ -2244,9 +2307,8 @@ fn UpdateBanner() -> Element {
                 updates::UpdateState::Available { url, .. } => rsx! {
                     span { class: "update-banner-text",
                         "Harmony {version} is available — "
-                        span {
+                        button {
                             class: "update-banner-link",
-                            role: "link",
                             title: "{url}",
                             onclick: move |_| {
                                 // Open in the system default browser; the webview never
@@ -2267,6 +2329,7 @@ fn UpdateBanner() -> Element {
                 button {
                     class: "update-banner-dismiss",
                     title: "Dismiss",
+                    "aria-label": "Dismiss update notice",
                     onclick: move |_| ui.update_dismissed.clone().set(Some(version.clone())),
                     "✕"
                 }
@@ -2291,17 +2354,18 @@ fn Rail() -> Element {
     let chosen = ui.selected_channel.read();
 
     rsx! {
-        div { class: "rail",
+        nav { class: "rail", "aria-label": "Spaces and channels",
             div { class: "rail-header",
-                span { "Spaces" }
+                h2 { class: "rail-heading", id: "rail-spaces-heading", "Spaces" }
                 button {
                     class: "rail-add",
                     title: "Create or join a space",
+                    "aria-label": "Create or join a space",
                     onclick: move |_| ui.modal.clone().set(Modal::AddSpace),
                     "+"
                 }
             }
-            div { class: "rail-list",
+            div { class: "rail-list", role: "list", "aria-labelledby": "rail-spaces-heading",
                 if spaces.is_empty() && joining.is_empty() {
                     div { class: "rail-empty", "No spaces yet.\nUse ＋ to start one." }
                 }
@@ -2313,13 +2377,15 @@ fn Rail() -> Element {
                             div {
                                 key: "joining-{space.0}",
                                 class: "rail-item rail-joining",
+                                role: "listitem",
                                 title: "Waiting for a member of #{space.0} to come online. The join continues in the background, also after a restart.",
-                                span { class: "rail-hash", "#" }
+                                span { class: "rail-hash", "aria-hidden": "true", "#" }
                                 span { class: "rail-name", "{space.0}" }
                                 span { class: "rail-joining-label", "waiting…" }
                                 button {
                                     class: "rail-joining-cancel",
                                     title: "Cancel this join",
+                                    "aria-label": "Cancel joining {space.0}",
                                     onclick: move |e| {
                                         e.stop_propagation();
                                         let Some(session) = ui.session.peek().clone() else {
@@ -2390,13 +2456,50 @@ fn Rail() -> Element {
                         } else {
                             unread_count.to_string()
                         };
+                        let label = a11y::space_label(
+                            &space.0,
+                            dot_title,
+                            call_count,
+                            mention_count,
+                            unread_count,
+                        );
+                        let key_space = space.clone();
                         rsx! {
+                            div { key: "space-{space.0}", class: "rail-entry", role: "listitem",
                             button {
-                                key: "space-{space.0}",
                                 class: "{item_class}",
+                                "aria-label": "{label}",
+                                "aria-expanded": if is_selected { "true" } else { "false" },
+                                "aria-keyshortcuts": "Alt+ArrowUp Alt+ArrowDown",
                                 // Drag to reorder; the order persists (see `reorder_spaces`).
+                                // Alt+Up / Alt+Down does the same from the keyboard (WCAG
+                                // 2.5.7: dragging always has a single-pointer/keyboard path).
                                 draggable: true,
                                 onclick: move |_| select_space(ui, this.clone()),
+                                "aria-haspopup": "menu",
+                                onkeydown: move |e| {
+                                    // Shift+F10 / the Menu key: the keyboard right-click.
+                                    if a11y::is_context_menu_key(&e) {
+                                        e.prevent_default();
+                                        let space = key_space.clone();
+                                        spawn(async move {
+                                            let (x, y) = focused_anchor().await;
+                                            ui.space_menu.clone().set(Some(SpaceMenu { space, x, y }));
+                                        });
+                                        return;
+                                    }
+                                    if e.modifiers().alt() {
+                                        let up = match e.key() {
+                                            Key::ArrowUp => Some(true),
+                                            Key::ArrowDown => Some(false),
+                                            _ => None,
+                                        };
+                                        if let Some(up) = up {
+                                            e.prevent_default();
+                                            move_space(ui, &key_space, up);
+                                        }
+                                    }
+                                },
                                 // Right-click: open the space context menu (e.g. to
                                 // create an invite link) anchored at the cursor.
                                 oncontextmenu: move |e| {
@@ -2444,14 +2547,17 @@ fn Rail() -> Element {
                             if is_selected {
                                 ChannelRows { key: "channels-{space.0}", space: space.clone() }
                             }
+                            }
                         }
                     }
                 }
             }
             button {
                 class: "rail-gear",
+                "aria-keyshortcuts": "Control+Comma Meta+Comma",
                 onclick: move |_| ui.show_settings.clone().set(true),
-                "⚙  Settings"
+                span { "aria-hidden": "true", "⚙  " }
+                "Settings"
             }
         }
     }
@@ -2480,10 +2586,11 @@ fn ChannelRows(space: SpaceId) -> Element {
     rsx! {
         div { class: "rail-channels",
             div { class: "rail-channels-head",
-                span { "Channels" }
+                h3 { class: "rail-heading", id: "rail-channels-heading", "Channels" }
                 button {
                     class: "rail-channel-add",
                     title: "Create a channel",
+                    "aria-label": "Create a channel",
                     onclick: move |_| {
                         ui.channel_prompt.clone().set(Some(ChannelPrompt {
                             space: create_space.clone(),
@@ -2493,6 +2600,7 @@ fn ChannelRows(space: SpaceId) -> Element {
                     "+"
                 }
             }
+            ul { class: "rail-channel-list", "aria-labelledby": "rail-channels-heading",
             for (index, channel) in model.channels.iter().enumerate() {
                 {
                     let id = channel.id;
@@ -2538,29 +2646,37 @@ fn ChannelRows(space: SpaceId) -> Element {
                     } else {
                         unread_count.to_string()
                     };
+                    let label = a11y::channel_label(&name, mention_count, unread_count);
                     rsx! {
                         if let Some(name) = header {
-                            button {
-                                key: "cat-{name}",
-                                class: "rail-category",
-                                "aria-expanded": "{!collapsed}",
-                                onclick: move |_| {
-                                    let mut set = collapsed_categories.write();
-                                    if !set.remove(&toggle_category) {
-                                        set.insert(toggle_category.clone());
-                                    }
-                                },
-                                span { class: "rail-category-caret", if collapsed { "▸" } else { "▾" } }
-                                "{name}"
+                            li { key: "cat-{name}", class: "rail-category-item",
+                                button {
+                                    class: "rail-category",
+                                    "aria-expanded": "{!collapsed}",
+                                    onclick: move |_| {
+                                        let mut set = collapsed_categories.write();
+                                        if !set.remove(&toggle_category) {
+                                            set.insert(toggle_category.clone());
+                                        }
+                                    },
+                                    span { class: "rail-category-caret", "aria-hidden": "true", if collapsed { "▸" } else { "▾" } }
+                                    "{name}"
+                                }
                             }
                         }
                         if !collapsed || is_open {
-                        div {
+                        li {
                             key: "{short_hex(&id.0)}",
                             class: "{class}",
                             title: "{channel.topic}",
-                            onclick: move |_| select_channel(ui, open_space.clone(), id),
-                            span { class: "rail-hash", "#" }
+                            // The row's main area is a real button (keyboard + screen
+                            // reader); the creator's tools sit beside it, not inside it.
+                            button {
+                                class: "rail-channel-open",
+                                "aria-label": "{label}",
+                                "aria-current": if is_open { "page" } else { "false" },
+                                onclick: move |_| select_channel(ui, open_space.clone(), id),
+                            span { class: "rail-hash", "aria-hidden": "true", "#" }
                             span { class: "rail-name", title: "{name}", "{name}" }
                             if mention_count > 0 {
                                 span {
@@ -2572,10 +2688,12 @@ fn ChannelRows(space: SpaceId) -> Element {
                             if unread_count > 0 {
                                 span { class: "rail-unread", title: "{unread_count} unread", "{unread_label}" }
                             }
+                            }
                             if mine {
                                 button {
                                     class: "rail-channel-tool",
                                     title: "Rename channel",
+                                    "aria-label": "Rename #{name}",
                                     onclick: move |e| {
                                         e.stop_propagation();
                                         ui.channel_prompt.clone().set(Some(ChannelPrompt {
@@ -2588,6 +2706,7 @@ fn ChannelRows(space: SpaceId) -> Element {
                                 button {
                                     class: "rail-channel-tool",
                                     title: "Delete channel",
+                                    "aria-label": "Delete #{name}",
                                     onclick: move |e| {
                                         e.stop_propagation();
                                         ui.channel_prompt.clone().set(Some(ChannelPrompt {
@@ -2602,6 +2721,7 @@ fn ChannelRows(space: SpaceId) -> Element {
                                 button {
                                     class: "rail-channel-tool",
                                     title: "Channel settings: topic, category, position",
+                                    "aria-label": "Settings for #{name}",
                                     onclick: move |e| {
                                         e.stop_propagation();
                                         let mut panels = ui.community;
@@ -2614,6 +2734,7 @@ fn ChannelRows(space: SpaceId) -> Element {
                         }
                     }
                 }
+            }
             }
         }
     }
@@ -2695,8 +2816,20 @@ fn ChannelModal(prompt: ChannelPrompt) -> Element {
 
     rsx! {
         div { class: "modal-scrim", onclick: close,
-            div { class: "modal", onclick: move |e| e.stop_propagation(),
-                h3 { "{title}" }
+            div {
+                class: "modal",
+                id: "channel-dialog",
+                role: "dialog",
+                "aria-modal": "true",
+                "aria-labelledby": "channel-dialog-title",
+                onclick: move |e| e.stop_propagation(),
+                onkeydown: move |e| {
+                    if a11y::is_escape(&e) {
+                        ui.channel_prompt.clone().set(None);
+                    }
+                },
+                a11y::FocusScope { id: "channel-dialog", kind: a11y::ScopeKind::Dialog }
+                h3 { id: "channel-dialog-title", "{title}" }
                 if deleting {
                     div { class: "settings-hint",
                         "The channel and its messages disappear for everyone. This cannot be undone."
@@ -2705,6 +2838,7 @@ fn ChannelModal(prompt: ChannelPrompt) -> Element {
                     input {
                         r#type: "text",
                         placeholder: "channel name (e.g. design)",
+                        "aria-label": "Channel name",
                         value: "{name}",
                         maxlength: "{harmony_core_types::MAX_CHANNEL_NAME_CHARS}",
                         autofocus: true,
@@ -2721,7 +2855,7 @@ fn ChannelModal(prompt: ChannelPrompt) -> Element {
                     }
                 }
                 if !error.read().is_empty() {
-                    div { class: "modal-error", "{error}" }
+                    div { class: "modal-error", role: "alert", "{error}" }
                 }
                 div { class: "modal-actions",
                     button { class: "btn-ghost", onclick: close, "Cancel" }
@@ -2763,9 +2897,9 @@ fn TopBar() -> Element {
     };
 
     rsx! {
-        div { class: "topbar",
-            span { class: "wordmark mono", "harmony" }
-            div { class: "topbar-divider" }
+        header { class: "topbar",
+            span { class: "wordmark mono", "aria-hidden": "true", "harmony" }
+            div { class: "topbar-divider", "aria-hidden": "true" }
             if let Some(space) = selected {
                 {
                     let (dot_class, label) = conn_indicator(connected);
@@ -2779,8 +2913,12 @@ fn TopBar() -> Element {
                             .unwrap_or_default()
                     };
                     rsx! {
-                        span { class: "{dot_class}" }
-                        span { class: "topbar-channel", "{space.0}  ·  # {channel}" }
+                        span { class: "{dot_class}", "aria-hidden": "true" }
+                        // The open channel is the page's main heading.
+                        h1 { class: "topbar-channel",
+                            span { class: "sr-only", "#{channel} in {space.0}" }
+                            span { "aria-hidden": "true", "{space.0}  ·  # {channel}" }
+                        }
                         if !topic.is_empty() {
                             span { class: "topbar-topic", title: "{topic}", "{topic}" }
                         }
@@ -2820,6 +2958,8 @@ fn TopBar() -> Element {
             button {
                 class: if total_mentions > 0 { "topbar-bell has-mentions" } else { "topbar-bell" },
                 title: "Your mentions",
+                "aria-label": if total_mentions > 0 { format!("Your mentions, {total_mentions} unread") } else { "Your mentions".to_string() },
+                "aria-expanded": if *ui.mention_inbox.read() { "true" } else { "false" },
                 onclick: move |_| {
                     let open = *ui.mention_inbox.peek();
                     ui.mention_inbox.clone().set(!open);
@@ -2841,6 +2981,7 @@ fn TopBar() -> Element {
 #[component]
 fn MentionInbox() -> Element {
     let ui = use_context::<Ui>();
+    a11y::use_focus_scope("mention-inbox", a11y::ScopeKind::Menu);
     let Some(session) = ui.session.read().clone() else {
         return rsx! {};
     };
@@ -2873,9 +3014,17 @@ fn MentionInbox() -> Element {
             onclick: move |_| ui.mention_inbox.clone().set(false),
             div {
                 class: "mention-inbox",
+                id: "mention-inbox",
+                role: "dialog",
+                "aria-labelledby": "mention-inbox-head",
                 // A click inside the panel must not bubble to the scrim (which closes it).
                 onclick: move |e| e.stop_propagation(),
-                div { class: "mention-inbox-head", "Your mentions" }
+                onkeydown: move |e| {
+                    if a11y::is_escape(&e) {
+                        ui.mention_inbox.clone().set(false);
+                    }
+                },
+                h2 { class: "mention-inbox-head", id: "mention-inbox-head", "Your mentions" }
                 if entries.is_empty() {
                     div { class: "mention-inbox-empty", "No mentions yet." }
                 }
@@ -2895,7 +3044,7 @@ fn MentionInbox() -> Element {
                                 "mention-row"
                             };
                             rsx! {
-                                div {
+                                button {
                                     key: "{entry.message_id.0:?}",
                                     class: "{row_class}",
                                     title: "Jump to message",
@@ -2918,7 +3067,9 @@ fn MentionInbox() -> Element {
                                         span { class: "mention-row-channel", "{entry.space.0} · # {channel_name}" }
                                         span { class: "mention-row-author", "{name_of(&entry.author)}" }
                                         if entry.unread {
-                                            span { class: "mention-row-dot", title: "Unread" }
+                                            span { class: "mention-row-dot", title: "Unread",
+                                                span { class: "sr-only", "unread" }
+                                            }
                                         }
                                     }
                                     div { class: "mention-row-snippet", "{entry.snippet}" }
@@ -2948,6 +3099,7 @@ fn CallControls(space: SpaceId) -> Element {
             button {
                 class: "call-btn call-start",
                 title: "Start a voice call",
+                "aria-label": "Start a voice call",
                 onclick: move |_| {
                     let ch = ch.clone();
                     spawn(async move { start_call(ui, &ch).await });
@@ -2976,10 +3128,17 @@ fn CallControls(space: SpaceId) -> Element {
         ("call-btn call-screen", "🖥 Share", "Share your screen")
     };
     rsx! {
-        span { class: "call-indicator", title: "Voice call active", "● in call" }
+        span { class: "call-indicator", title: "Voice call active",
+            span { "aria-hidden": "true", "● " }
+            "in call"
+        }
         button {
             class: "{mute_class}",
             title: "{mute_title}",
+            // A toggle: a stable name plus its pressed state ("Mute microphone, pressed").
+            "aria-label": "Mute microphone",
+            "aria-pressed": if muted { "true" } else { "false" },
+            "aria-keyshortcuts": "Control+Shift+M Meta+Shift+M",
             onclick: move |_| toggle_mute(ui),
             "{mute_label}"
         }
@@ -2987,6 +3146,7 @@ fn CallControls(space: SpaceId) -> Element {
             button {
                 class: "{share_class}",
                 title: "{share_title}",
+                "aria-label": "{share_title}",
                 onclick: move |_| {
                     let ch = ch_share.clone();
                     if sharing {
@@ -3002,6 +3162,7 @@ fn CallControls(space: SpaceId) -> Element {
         button {
             class: "call-btn call-end",
             title: "End the voice call",
+            "aria-label": "Leave the voice call",
             onclick: move |_| {
                 let ch = ch_end.clone();
                 spawn(async move { end_call(ui, &ch).await });
@@ -3027,6 +3188,35 @@ fn call_chip_text(style: CallIndicatorStyle, count: usize) -> Option<String> {
 
 /// Map a space's known connectivity to a CSS dot class + human label.
 /// `None` = not yet known (just opened / connecting).
+/// Open the per-user menu anchored under whatever has keyboard focus (the menu button
+/// that opened it), for keyboard and screen-reader users who have no cursor position.
+fn open_user_menu_at_focus(ui: Ui, identity: IdentityId) {
+    spawn(async move {
+        let (x, y) = focused_anchor().await;
+        ui.user_menu.clone().set(Some(UserMenu { identity, x, y }));
+    });
+}
+
+/// The bottom-left corner of the focused element, in viewport coordinates, for
+/// anchoring a popup opened from the keyboard. Falls back to a fixed point.
+async fn focused_anchor() -> (f64, f64) {
+    let js = "const el = document.activeElement;               if (!el || el === document.body) return [160, 160];               const r = el.getBoundingClientRect(); return [r.left, r.bottom + 4];";
+    match document::eval(js).await {
+        Ok(v) => {
+            let x = v
+                .get(0)
+                .and_then(serde_json::Value::as_f64)
+                .unwrap_or(160.0);
+            let y = v
+                .get(1)
+                .and_then(serde_json::Value::as_f64)
+                .unwrap_or(160.0);
+            (x, y)
+        }
+        Err(_) => (160.0, 160.0),
+    }
+}
+
 fn conn_indicator(connected: Option<bool>) -> (&'static str, &'static str) {
     match connected {
         Some(true) => ("conn-dot online", "connected"),
@@ -3043,10 +3233,11 @@ fn AvatarCircle(color: String, initial: char, avatar: Option<AvatarImage>) -> El
     match avatar {
         Some(image) => {
             let uri = file_asset::avatar_src(&image);
-            rsx! { img { class: "avatar avatar-img", src: "{uri}", alt: "avatar" } }
+            // Decorative: an avatar always sits beside the person's name.
+            rsx! { img { class: "avatar avatar-img", src: "{uri}", alt: "" } }
         }
         None => rsx! {
-            div { class: "avatar", style: "background:{color}", "{initial}" }
+            div { class: "avatar", style: "background:{color}", "aria-hidden": "true", "{initial}" }
         },
     }
 }
@@ -3119,13 +3310,15 @@ fn Participant(
         } else {
             tile_class.to_string()
         };
+        let self_label = a11y::participant_label(&name, true, speaking, sharing, None, None);
         return rsx! {
-            div { class: "{self_class}",
+            div { class: "{self_class}", role: "group", "aria-label": "{self_label}",
                 div { class: "participant-media",
                     if sharing {
                         video {
                             class: "{video_class}",
                             id: "harmony-screen-{screen_hex}",
+                            "aria-label": "Preview of your screen share",
                             autoplay: true,
                             muted: true,
                             playsinline: true,
@@ -3137,12 +3330,14 @@ fn Participant(
                         AvatarCircle { color: color.clone(), initial, avatar }
                     }
                 }
-                div { class: "participant-name", style: "color:{color}",
+                div { class: "participant-name", style: "{a11y::name_style(&color)}",
                     if sharing { "{name} (you · sharing)" } else { "{name}" }
                 }
                 button {
                     class: "{self_mute_class}",
                     title: "{self_mute_title}",
+                    "aria-label": "Mute microphone",
+                    "aria-pressed": if muted { "true" } else { "false" },
                     onclick: move |_| toggle_mute(ui),
                     "{self_mute_label}"
                 }
@@ -3157,6 +3352,23 @@ fn Participant(
     let ctx_id = identity.clone();
     let expand_id = identity.clone();
     let expand_ch = space.clone();
+    let menu_id = identity.clone();
+    let fs_button_id = identity.clone();
+    let volume_state = if muted_local {
+        Some("muted for you".to_string())
+    } else if volume_percent != DEFAULT_VOLUME_PERCENT {
+        Some(format!("volume {volume_percent}%"))
+    } else {
+        None
+    };
+    let tile_label = a11y::participant_label(
+        &name,
+        false,
+        speaking,
+        sharing,
+        volume_state.as_deref(),
+        ping.map(format_rtt).as_deref(),
+    );
     let mut classes = String::from(tile_class);
     classes.push_str(" participant-clickable");
     if sharing {
@@ -3168,6 +3380,10 @@ fn Participant(
     rsx! {
         div {
             class: "{classes}",
+            // The tile is a labelled group; its keyboard entry point is the options
+            // button below (a whole-tile click stays as the mouse shortcut).
+            role: "group",
+            "aria-label": "{tile_label}",
             title: "Click to adjust volume or mute",
             onclick: move |e| {
                 let p = e.client_coordinates();
@@ -3187,6 +3403,7 @@ fn Participant(
                     video {
                         class: "{video_class}",
                         id: "harmony-screen-{screen_hex}",
+                        "aria-label": "{name}'s screen",
                         autoplay: true,
                         muted: true,
                         playsinline: true,
@@ -3194,11 +3411,25 @@ fn Participant(
                         onclick: move |e| e.stop_propagation(),
                         ondoubleclick: move |_| toggle_fullscreen_share(ui, fs_remote.clone()),
                     }
+                    // Fullscreen without a double-click (WCAG 2.1.1 / 2.5.7-style: every
+                    // gesture has a plain button).
+                    button {
+                        class: "screen-expand-btn screen-fullscreen-btn",
+                        title: "Fullscreen",
+                        "aria-label": "Show {name}'s screen fullscreen",
+                        onclick: move |e| {
+                            e.stop_propagation();
+                            toggle_fullscreen_share(ui, fs_button_id.clone());
+                        },
+                        "⛶"
+                    }
                     // Expand/minimize into the theater view (double-click the video for true
                     // OS fullscreen). `stop_propagation` so it doesn't open the volume menu.
                     button {
                         class: "screen-expand-btn",
                         title: if focused { "Minimize (double-click video for fullscreen)" } else { "Expand (double-click video for fullscreen)" },
+                        "aria-label": if focused { format!("Shrink {name}'s screen") } else { format!("Enlarge {name}'s screen") },
+                        "aria-pressed": if focused { "true" } else { "false" },
                         onclick: move |e| {
                             e.stop_propagation();
                             let mut fs = ui.focused_share;
@@ -3211,10 +3442,22 @@ fn Participant(
                     AvatarCircle { color: color.clone(), initial, avatar }
                 }
                 if muted_local {
-                    span { class: "participant-muted-badge", title: "Muted for you", "🔇" }
+                    span { class: "participant-muted-badge", title: "Muted for you", "aria-hidden": "true", "🔇" }
                 }
             }
-            div { class: "participant-name", style: "color:{color}", "{name}" }
+            div { class: "participant-name", style: "{a11y::name_style(&color)}", "{name}" }
+            // Keyboard / screen-reader path to the volume-and-mute menu.
+            button {
+                class: "participant-menu-btn",
+                title: "Volume and mute",
+                "aria-label": "Volume and mute for {name}",
+                "aria-haspopup": "menu",
+                onclick: move |e| {
+                    e.stop_propagation();
+                    open_user_menu_at_focus(ui, menu_id.clone());
+                },
+                "⋯"
+            }
             // A small, muted call ping (estimated RTT over the media connection). Shown
             // only once a sample has arrived; absent before then (and for our own tile).
             if let Some(rtt_ms) = ping {
@@ -3240,6 +3483,7 @@ fn Participant(
 #[component]
 fn UserMenuOverlay() -> Element {
     let ui = use_context::<Ui>();
+    a11y::use_focus_scope("user-menu", a11y::ScopeKind::Menu);
     let Some(menu) = ui.user_menu.read().clone() else {
         return rsx! {};
     };
@@ -3296,10 +3540,19 @@ fn UserMenuOverlay() -> Element {
             oncontextmenu: move |e| { e.prevent_default(); ui.user_menu.clone().set(None); },
             div {
                 class: "context-menu user-menu",
+                id: "user-menu",
+                // A small non-modal dialog (it holds a slider, which a role=menu may not).
+                role: "dialog",
+                "aria-label": "Options for {name}",
                 style: "left: max(8px, min({x}px, calc(100vw - 280px))); top: max(8px, min({y}px, calc(100vh - 220px)))",
                 // Keep the menu open while interacting (slider drag, mute toggle).
                 onclick: move |e| e.stop_propagation(),
-                div { class: "context-menu-label", style: "color:{color}", "{name}" }
+                onkeydown: move |e| {
+                    if a11y::is_escape(&e) {
+                        ui.user_menu.clone().set(None);
+                    }
+                },
+                div { class: "context-menu-label", style: "{a11y::name_style(&color)}", "aria-hidden": "true", "{name}" }
                 button {
                     class: "context-menu-item",
                     onclick: move |_| {
@@ -3315,14 +3568,17 @@ fn UserMenuOverlay() -> Element {
                             toggle_fullscreen_share(ui, fs_id.clone());
                             ui.user_menu.clone().set(None);
                         },
-                        "⛶ Fullscreen"
+                        span { "aria-hidden": "true", "⛶ " }
+                        "Fullscreen"
                     }
                 }
                 if is_self {
                     button {
                         class: "context-menu-item",
+                        "aria-pressed": if muted_mic { "true" } else { "false" },
                         onclick: move |_| toggle_mute(ui),
-                        if muted_mic { "🔇 Unmute microphone" } else { "🎙 Mute microphone" }
+                        span { "aria-hidden": "true", if muted_mic { "🔇 " } else { "🎙 " } }
+                        if muted_mic { "Unmute microphone" } else { "Mute microphone" }
                     }
                 } else {
                     button {
@@ -3331,15 +3587,18 @@ fn UserMenuOverlay() -> Element {
                             let target = if muted_local { DEFAULT_VOLUME_PERCENT } else { 0 };
                             set_participant_volume(ui, mute_id.clone(), target);
                         },
-                        if muted_local { "🔊 Unmute for me" } else { "🔇 Mute for me" }
+                        span { "aria-hidden": "true", if muted_local { "🔊 " } else { "🔇 " } }
+                        if muted_local { "Unmute for me" } else { "Mute for me" }
                     }
                     div { class: "user-menu-volume",
                         div { class: "user-menu-volume-head",
-                            span { "Volume" }
-                            span { class: "mono", "{percent}%" }
+                            label { r#for: "user-menu-volume", "Volume" }
+                            span { class: "mono", "aria-hidden": "true", "{percent}%" }
                         }
                         input {
                             class: "user-menu-slider",
+                            id: "user-menu-volume",
+                            "aria-valuetext": "{a11y::volume_text(percent)}",
                             r#type: "range",
                             min: "0",
                             max: "{MAX_VOLUME_PERCENT}",
@@ -3395,6 +3654,7 @@ fn default_react_emoji() -> Vec<EmojiCandidate> {
 #[component]
 fn ReactPickerOverlay() -> Element {
     let ui = use_context::<Ui>();
+    a11y::use_focus_scope("react-picker", a11y::ScopeKind::Dialog);
     let Some(picker) = ui.react_picker.read().clone() else {
         return rsx! {};
     };
@@ -3434,11 +3694,20 @@ fn ReactPickerOverlay() -> Element {
             oncontextmenu: move |e| { e.prevent_default(); ui.react_picker.clone().set(None); },
             div {
                 class: "react-picker",
+                id: "react-picker",
+                role: "dialog",
+                "aria-label": "Add a reaction",
                 style: "left: max(8px, min({x}px, calc(100vw - 320px))); top: max(8px, min({y}px, calc(100vh - 360px)))",
                 // Keep the picker open while interacting (typing / clicking).
                 onclick: move |e| e.stop_propagation(),
+                onkeydown: move |e| {
+                    if a11y::is_escape(&e) {
+                        ui.react_picker.clone().set(None);
+                    }
+                },
                 input {
                     class: "react-picker-search",
+                    "aria-label": "Search emoji",
                     r#type: "text",
                     placeholder: "Search emoji…",
                     autofocus: true,
@@ -3455,7 +3724,7 @@ fn ReactPickerOverlay() -> Element {
                     },
                 }
                 if !customs.is_empty() {
-                    div { class: "react-picker-section", "Space emoji" }
+                    h3 { class: "react-picker-section", "Space emoji" }
                     div { class: "react-picker-grid",
                         for e in customs.iter() {
                             {
@@ -3497,6 +3766,7 @@ fn ReactPickerOverlay() -> Element {
                                             button {
                                                 class: "react-picker-remove",
                                                 title: "Remove :{e.name}: from this space",
+                                                "aria-label": "Remove :{e.name}: from this space",
                                                 onclick: move |ev| {
                                                     ev.stop_propagation();
                                                     let Some(session) = ui.session.peek().clone() else {
@@ -3567,6 +3837,7 @@ fn ReactPickerOverlay() -> Element {
                 button {
                     class: "react-picker-add btn-ghost",
                     title: "Upload a PNG, GIF, WebP or JPEG (up to 256 KB); its file name becomes :name:",
+                    "aria-label": "Add a custom emoji to this space",
                     onclick: move |_| {
                         let Some(session) = ui.session.peek().clone() else {
                             return;
@@ -3701,14 +3972,16 @@ fn CallView(space: SpaceId) -> Element {
     };
 
     rsx! {
-        div { class: "call-view",
+        section { class: "call-view", "aria-labelledby": "call-view-heading",
             div { class: "call-view-header",
-                span { class: "call-indicator", "● in call" }
+                h2 { class: "sr-only", id: "call-view-heading", "Voice call" }
+                span { class: "call-indicator", "aria-hidden": "true", "● in call" }
                 span { class: "call-view-count", "{count} in call" }
                 if focused_id.is_some() {
                     button {
                         class: "call-btn call-unexpand",
                         title: "Back to the participant grid",
+                        "aria-label": "Back to the participant grid",
                         onclick: move |_| ui.focused_share.clone().set(None),
                         "🗗 Minimize"
                     }
@@ -4194,12 +4467,23 @@ fn Feed() -> Element {
     // (per-user volume + active-speaker indicators); it renders nothing otherwise.
     let in_call = ui.calls.read().contains(&space);
 
+    let feed_label = format!("Messages in #{}", channel_name_in_view(ui, &space));
     rsx! {
-        div { class: "feed-wrap",
+        main { class: "feed-wrap", id: "main",
             if in_call {
                 CallView { space: space.clone() }
             }
-            div { class: "feed",
+            // The message history. A `log` for screen-reader navigation, but NOT a live
+            // region: new messages are spoken through the announcer instead, which
+            // summarises catch-up bursts and stays quiet for "show older" and channel
+            // switches. Focusable so it can be scrolled from the keyboard.
+            div {
+                class: "feed",
+                id: "message-feed",
+                role: "log",
+                "aria-live": "off",
+                "aria-label": "{feed_label}",
+                tabindex: "0",
                 if older > 0 || older_in_store {
                     button {
                         class: "feed-older",
@@ -4231,9 +4515,12 @@ fn Feed() -> Element {
                             let key = item.key();
                             rsx! {
                                 div { key: "{key}", class: "msg-group",
+                                    // Mouse shortcut only: the author name below is the
+                                    // keyboard / screen-reader way to the same profile.
                                     div {
                                         class: "avatar-click",
                                         title: "View profile",
+                                        "aria-hidden": "true",
                                         onclick: move |_| open_profile_card(ui, on_avatar.clone()),
                                         AvatarCircle {
                                             color: group.color.clone(),
@@ -4243,10 +4530,11 @@ fn Feed() -> Element {
                                     }
                                     div { class: "msg-body",
                                         div { class: "msg-head",
-                                            span {
+                                            button {
                                                 class: "msg-author clickable",
-                                                style: "color:{group.color}",
+                                                style: "{a11y::name_style(&group.color)}",
                                                 title: "{group.status}",
+                                                "aria-haspopup": "dialog",
                                                 onclick: move |_| open_profile_card(ui, on_name.clone()),
                                                 "{group.name}"
                                             }
@@ -4257,9 +4545,11 @@ fn Feed() -> Element {
                                                 span { class: "msg-time mono", "{line.time}" }
                                             }
                                         }
-                                        for line in group.lines.iter() {
+                                        for (n, line) in group.lines.iter().enumerate() {
                                             MsgLine {
                                                 key: "{line.id.0:?}",
+                                                time: line.time.clone(),
+                                                continued: n > 0,
                                                 space: space.clone(),
                                                 id: line.id.clone(),
                                                 author: group.name.clone(),
@@ -4326,9 +4616,9 @@ fn Members() -> Element {
     let count = roster.len();
 
     rsx! {
-        div { class: "members",
-            div { class: "members-header", "Members — {count}" }
-            div { class: "members-list",
+        aside { class: "members", "aria-labelledby": "members-heading",
+            h2 { class: "members-header", id: "members-heading", "Members — {count}" }
+            ul { class: "members-list",
                 for identity in roster.iter() {
                     {
                         let is_me = identity == &session.me;
@@ -4368,12 +4658,21 @@ fn Members() -> Element {
                         let (dot_class, dot_title) = member_dot(online, Some(manual_state));
                         // Show the custom message ONLY while online and non-empty.
                         let show_custom = online == Some(true) && !custom.is_empty();
+                        let on_key = identity.clone();
                         rsx! {
-                            div {
-                                key: "{identity.0:?}",
+                            li { key: "{identity.0:?}", class: "member-item",
+                            button {
                                 class: "member-row",
                                 title: "Click to view profile · right-click for volume/mute",
+                                "aria-haspopup": "dialog",
                                 onclick: move |_| open_profile_card(ui, on_click.clone()),
+                                // Shift+F10 / the Menu key opens the volume menu from the keyboard.
+                                onkeydown: move |e| {
+                                    if a11y::is_context_menu_key(&e) {
+                                        e.prevent_default();
+                                        open_user_menu_at_focus(ui, on_key.clone());
+                                    }
+                                },
                                 // Right-click opens the per-user menu (volume + mute),
                                 // anchored at the cursor — Discord-style.
                                 oncontextmenu: move |e| {
@@ -4392,7 +4691,7 @@ fn Members() -> Element {
                                 }
                                 div { class: "member-id",
                                     div { class: "member-name-row",
-                                        span { class: "member-name", style: "color:{color}", "{name}" }
+                                        span { class: "member-name", style: "{a11y::name_style(&color)}", "{name}" }
                                         if is_me {
                                             span { class: "member-you", "you" }
                                         }
@@ -4401,7 +4700,9 @@ fn Members() -> Element {
                                         span { class: "member-status", title: "{custom}", "{custom}" }
                                     }
                                 }
-                                span { class: "{dot_class}", title: "{dot_title}" }
+                                span { class: "{dot_class}", title: "{dot_title}", "aria-hidden": "true" }
+                                span { class: "sr-only", "{a11y::presence_words(dot_title)}" }
+                            }
                             }
                         }
                     }
@@ -4426,9 +4727,17 @@ fn MsgLine(
     reactions: Vec<ReactionChip>,
     emoji: Vec<custom_emoji::SpaceEmoji>,
     revise: LineRevise,
+    /// This line's time, for the screen-reader prefix of a continuation line.
+    #[props(default)]
+    time: String,
+    /// Whether this is NOT the first line of its group (no visual header of its own).
+    #[props(default)]
+    continued: bool,
     extras: community::LineExtras,
 ) -> Element {
     let ui = use_context::<Ui>();
+    let sr_author = author.clone();
+    let reply_label = author.clone();
     // Editing this line in place / confirming its delete.
     let editing_here = ui.editing.read().as_ref().is_some_and(|d| d.id == id);
     let confirming_delete = ui.delete_confirm.read().as_ref() == Some(&id);
@@ -4467,69 +4776,13 @@ fn MsgLine(
     let reply_id = id.clone();
     let reply_snippet = truncate_snippet(&line_body_snippet(&body), REPLY_SNIPPET_MAX);
     rsx! {
-        div { id: "{anchor}", class: "{line_class}",
-            // Hover affordances (top-right): delete 🗑 and edit ✎ on our own lines,
-            // then reply ↩ and the react ☺ picker. Shift-click on 🗑 skips the confirm.
-            if revise.own && !editing_here {
-                button {
-                    class: "delete-btn",
-                    title: "Delete for everyone (Shift-click to skip the confirm)",
-                    onclick: move |e| {
-                        if e.modifiers().shift() {
-                            delete_for_everyone(ui, delete_ch.clone(), delete_ask_id.clone());
-                        } else {
-                            ui.delete_confirm.clone().set(Some(delete_ask_id.clone()));
-                        }
-                    },
-                    "🗑"
-                }
-            }
-            if revise.own && revise.editable && !editing_here {
-                button {
-                    class: "edit-btn",
-                    title: "Edit",
-                    onclick: move |_| {
-                        ui.editing
-                            .clone()
-                            .set(Some(EditDraft {
-                                space: edit_ch.clone(),
-                                id: edit_id.clone(),
-                                text: edit_text.clone(),
-                            }));
-                    },
-                    "✎"
-                }
-            }
-            button {
-                class: "reply-btn",
-                title: "Reply",
-                onclick: move |_| {
-                    ui.replying_to
-                        .clone()
-                        .set(Some(ReplyTarget {
-                            space: reply_ch.clone(),
-                            id: reply_id.clone(),
-                            author: author.clone(),
-                            snippet: reply_snippet.clone(),
-                        }));
-                },
-                "↩"
-            }
-            button {
-                class: "react-btn",
-                title: "Add reaction",
-                onclick: move |e| {
-                    let p = e.client_coordinates();
-                    ui.react_picker
-                        .clone()
-                        .set(Some(ReactPicker {
-                            space: react_ch.clone(),
-                            target: react_id.clone(),
-                            x: p.x,
-                            y: p.y,
-                        }));
-                },
-                "☺"
+        // Focusable by script (tabindex -1): the message list's arrow keys move
+        // between lines (see `keyboard`), and R / E / + / Delete act on the focused one.
+        div { id: "{anchor}", class: "{line_class}", tabindex: "-1",
+            // Screen readers: a continuation line names its author and time (the
+            // visual group header is only on the first line).
+            if continued {
+                span { class: "sr-only", "{sr_author}, {time}: " }
             }
             if !editing_here && send.is_none() {
                 community::LineTools {
@@ -4614,6 +4867,7 @@ fn MsgLine(
                         span { class: "msg-tag failed", "not sent" }
                         button {
                             class: "msg-action",
+                            "aria-label": "Resend message",
                             onclick: move |_| {
                                 let Some(session) = ui.session.peek().clone() else {
                                     return;
@@ -4629,6 +4883,7 @@ fn MsgLine(
                         }
                         button {
                             class: "msg-action ghost",
+                            "aria-label": "Discard unsent message",
                             onclick: move |_| {
                                 let Some(session) = ui.session.peek().clone() else {
                                     return;
@@ -4687,11 +4942,14 @@ fn MsgLine(
                                 "reaction-chip"
                             };
                             let tip = chip.reactors.join(", ");
+                            let chip_aria = a11y::reaction_label(&chip_label, chip.count, chip.reacted_by_me);
                             rsx! {
                                 button {
                                     key: "{chip_key}",
                                     class: "{chip_class}",
                                     title: "{tip}",
+                                    "aria-label": "{chip_aria}",
+                                    "aria-pressed": if chip.reacted_by_me { "true" } else { "false" },
                                     onclick: move |_| {
                                         let Some(session) = ui.session.peek().clone() else {
                                             return;
@@ -4725,6 +4983,83 @@ fn MsgLine(
                         }
                     }
                 }
+            }
+            // Line actions come AFTER the content in reading order (they are
+            // positioned at the top-right by CSS), so a screen reader hears the
+            // message first. Revealed on hover OR keyboard focus.
+            // Hover/focus affordances (top-right): delete 🗑 and edit ✎ on our own
+            // lines, then reply ↩ and the react ☺ picker. Shift-click on 🗑 skips the
+            // confirm.
+            if revise.own && !editing_here {
+                button {
+                    class: "delete-btn",
+                    title: "Delete for everyone (Shift-click to skip the confirm)",
+                    "aria-label": "Delete message for everyone",
+                    onclick: move |e| {
+                        if e.modifiers().shift() {
+                            delete_for_everyone(ui, delete_ch.clone(), delete_ask_id.clone());
+                        } else {
+                            ui.delete_confirm.clone().set(Some(delete_ask_id.clone()));
+                        }
+                    },
+                    "🗑"
+                }
+            }
+            if revise.own && revise.editable && !editing_here {
+                button {
+                    class: "edit-btn",
+                    title: "Edit",
+                    "aria-label": "Edit message",
+                    onclick: move |_| {
+                        ui.editing
+                            .clone()
+                            .set(Some(EditDraft {
+                                space: edit_ch.clone(),
+                                id: edit_id.clone(),
+                                text: edit_text.clone(),
+                            }));
+                    },
+                    "✎"
+                }
+            }
+            button {
+                class: "reply-btn",
+                title: "Reply",
+                "aria-label": "Reply to {reply_label}",
+                onclick: move |_| {
+                    ui.replying_to
+                        .clone()
+                        .set(Some(ReplyTarget {
+                            space: reply_ch.clone(),
+                            id: reply_id.clone(),
+                            author: author.clone(),
+                            snippet: reply_snippet.clone(),
+                        }));
+                },
+                "↩"
+            }
+            button {
+                class: "react-btn",
+                title: "Add reaction",
+                "aria-label": "Add reaction",
+                "aria-haspopup": "dialog",
+                onclick: move |e| {
+                    let p = e.client_coordinates();
+                    let (space, target) = (react_ch.clone(), react_id.clone());
+                    // From the keyboard there is no pointer position: anchor under
+                    // the focused button instead.
+                    if p.x == 0.0 && p.y == 0.0 {
+                        spawn(async move {
+                            let (x, y) = focused_anchor().await;
+                            ui.react_picker.clone().set(Some(ReactPicker { space, target, x, y }));
+                        });
+                    } else {
+                        ui.react_picker
+                            .clone()
+                            .set(Some(ReactPicker { space, target, x: p.x, y: p.y }));
+                    }
+                },
+                "☺"
             }
         }
     }
@@ -4850,6 +5185,8 @@ fn EditBox(
             textarea {
                 id: "{EDIT_INPUT_ID}",
                 class: "edit-input",
+                "aria-label": "Edit message",
+                "aria-describedby": "edit-hint",
                 value: "{value}",
                 rows: "{rows}",
                 spellcheck: false,
@@ -4868,7 +5205,7 @@ fn EditBox(
                     }
                 },
             }
-            div { class: "edit-hint",
+            div { class: "edit-hint", id: "edit-hint",
                 "Esc to "
                 button {
                     class: "link-btn",
@@ -4887,15 +5224,27 @@ fn EditBox(
 fn DeleteConfirm(space: SpaceId, id: MessageId) -> Element {
     let ui = use_context::<Ui>();
     rsx! {
-        div { class: "delete-confirm",
-            span { "Delete this message for everyone?" }
+        div {
+            class: "delete-confirm",
+            id: "delete-confirm",
+            role: "alertdialog",
+            "aria-labelledby": "delete-confirm-title",
+            onkeydown: move |e| {
+                if a11y::is_escape(&e) {
+                    ui.delete_confirm.clone().set(None);
+                }
+            },
+            a11y::FocusScope { id: "delete-confirm", kind: a11y::ScopeKind::Dialog }
+            span { id: "delete-confirm-title", "Delete this message for everyone?" }
             button {
                 class: "msg-action danger",
                 onclick: move |_| delete_for_everyone(ui, space.clone(), id.clone()),
                 "Delete"
             }
+            // Focus starts on the safe choice.
             button {
                 class: "msg-action ghost",
+                autofocus: true,
                 onclick: move |_| ui.delete_confirm.clone().set(None),
                 "Cancel"
             }
@@ -5050,7 +5399,7 @@ fn FileAttachment(space: SpaceId, id: MessageId, file: FileRef) -> Element {
         }
         if file.is_video() {
             return rsx! {
-                video { class: "file-video", controls: true, src: file_asset::file_src(&hash, &file.mime, file.size) }
+                video { class: "file-video", controls: true, "aria-label": "{file.name}", src: file_asset::file_src(&hash, &file.mime, file.size) }
             };
         }
         // Everything else: a card whose native Save… streams the blob to disk in
@@ -5059,7 +5408,7 @@ fn FileAttachment(space: SpaceId, id: MessageId, file: FileRef) -> Element {
         let save_size = file.size;
         return rsx! {
             div { class: "file-card",
-                span { class: "file-icon", "{icon}" }
+                span { class: "file-icon", "aria-hidden": "true", "{icon}" }
                 span { class: "file-meta",
                     span { class: "file-name", "{file.name}" }
                     span { class: "file-size", "{size}" }
@@ -5067,6 +5416,7 @@ fn FileAttachment(space: SpaceId, id: MessageId, file: FileRef) -> Element {
                 button {
                     class: "file-dl btn",
                     onclick: move |_| save_file_to_disk(ui, hash, save_name.clone(), save_size),
+                    "aria-label": "Save {file.name}",
                     "Save…"
                 }
             }
@@ -5107,6 +5457,7 @@ fn FileAttachment(space: SpaceId, id: MessageId, file: FileRef) -> Element {
                         "aria-valuemin": "0",
                         "aria-valuemax": "100",
                         "aria-valuenow": "{pct}",
+                        "aria-label": "Downloading {file.name}",
                         span { class: "file-progress-bar", style: "width: {pct}%" }
                     }
                 }
@@ -5455,6 +5806,7 @@ fn Composer(space: SpaceId) -> Element {
                     button {
                         class: "composer-reply-cancel",
                         title: "Cancel reply",
+                        "aria-label": "Cancel reply",
                         onclick: move |_| ui.replying_to.clone().set(None),
                         "✕"
                     }
@@ -5463,14 +5815,15 @@ fn Composer(space: SpaceId) -> Element {
             // Cross-version "newer peer — update" banner, floated above the input
             // (anchored by the relative composer). Dismissible; never blocks input.
             if version_ahead {
-                div { class: "composer-version",
-                    span { class: "composer-version-icon", "⚠" }
+                div { class: "composer-version", role: "status",
+                    span { class: "composer-version-icon", "aria-hidden": "true", "⚠" }
                     span { class: "composer-version-text",
                         "A peer is on a newer version of Harmony — update to stay compatible."
                     }
                     button {
                         class: "composer-version-dismiss",
                         title: "Dismiss",
+                        "aria-label": "Dismiss version notice",
                         onclick: {
                             let space = space.clone();
                             let mut version_ahead = ui.version_ahead;
@@ -5485,7 +5838,7 @@ fn Composer(space: SpaceId) -> Element {
             // "X is typing…", floated above the input's top-left edge.
             if let Some(label) = typing_line.clone() {
                 div { class: "composer-typing",
-                    span { class: "typing-dots",
+                    span { class: "typing-dots", "aria-hidden": "true",
                         span {}
                         span {}
                         span {}
@@ -5497,7 +5850,7 @@ fn Composer(space: SpaceId) -> Element {
             // composer). Shown only while the epoch is settling.
             if syncing {
                 div { class: "composer-sync",
-                    span { class: "composer-sync-dot" }
+                    span { class: "composer-sync-dot", "aria-hidden": "true" }
                     "Syncing space… messages will send when ready."
                 }
             }
@@ -5505,10 +5858,13 @@ fn Composer(space: SpaceId) -> Element {
             // list ABOVE the input (anchored by `.composer { position: relative }`).
             // Only shown when open.
             if menu_open() {
-                div { class: "autocomplete-menu",
+                div { class: "autocomplete-menu", id: "composer-ac", role: "listbox", "aria-label": "Suggestions",
                     for (i, item) in candidates.read().iter().enumerate() {
                         div {
                             key: "{i}",
+                            id: "composer-ac-{i}",
+                            role: "option",
+                            "aria-selected": if i == selected_idx() { "true" } else { "false" },
                             class: if i == selected_idx() { "autocomplete-item active" } else { "autocomplete-item" },
                             onmouseenter: move |_| selected_idx.set(i),
                             // Select on mousedown (BEFORE the textarea blurs) and keep
@@ -5519,10 +5875,10 @@ fn Composer(space: SpaceId) -> Element {
                             },
                             match &item.lead {
                                 AcLead::Dot(color) => rsx! {
-                                    span { class: "autocomplete-dot", style: "background:{color}" }
+                                    span { class: "autocomplete-dot", style: "background:{color}", "aria-hidden": "true" }
                                 },
                                 AcLead::Glyph(glyph) => rsx! {
-                                    span { class: "autocomplete-glyph", "{glyph}" }
+                                    span { class: "autocomplete-glyph", "aria-hidden": "true", "{glyph}" }
                                 },
                                 AcLead::Image(src) => rsx! {
                                     img { class: "autocomplete-custom-emoji", src: "{src}", alt: "" }
@@ -5536,6 +5892,7 @@ fn Composer(space: SpaceId) -> Element {
             button {
                 class: "composer-attach",
                 title: "Attach a file",
+                "aria-label": "Attach a file",
                 onclick: move |_| attach.call(()),
                 "📎"
             }
@@ -5556,6 +5913,12 @@ fn Composer(space: SpaceId) -> Element {
                 id: "{COMPOSER_INPUT_ID}",
                 class: "composer-input",
                 placeholder: "Message #{channel_name}  (Shift+Enter for a new line)",
+                "aria-label": "Message #{channel_name}",
+                // The @ / : suggestion list, announced via the active option
+                // (WAI-ARIA autocomplete on a textbox).
+                "aria-autocomplete": "list",
+                "aria-controls": if menu_open() { "composer-ac" } else { "" },
+                "aria-activedescendant": if menu_open() { format!("composer-ac-{}", selected_idx()) } else { String::new() },
                 value: "{draft}",
                 rows: "{rows}",
                 autocomplete: "off",
@@ -5746,11 +6109,24 @@ fn AddSpaceModal() -> Element {
 
     rsx! {
         div { class: "modal-scrim", onclick: close,
-            div { class: "modal", onclick: move |e| e.stop_propagation(),
-                h3 { "Add a space" }
+            div {
+                class: "modal",
+                id: "add-space-dialog",
+                role: "dialog",
+                "aria-modal": "true",
+                "aria-labelledby": "add-space-dialog-title",
+                onclick: move |e| e.stop_propagation(),
+                onkeydown: move |e| {
+                    if a11y::is_escape(&e) {
+                        ui.modal.clone().set(Modal::None);
+                    }
+                },
+                a11y::FocusScope { id: "add-space-dialog", kind: a11y::ScopeKind::Dialog }
+                h3 { id: "add-space-dialog-title", "Add a space" }
                 div { class: "tabs",
                     button {
                         class: if tab() == 0 { "tab active" } else { "tab" },
+                        "aria-pressed": if tab() == 0 { "true" } else { "false" },
                         onclick: move |_| {
                             tab.set(0);
                             error.set(String::new());
@@ -5759,6 +6135,7 @@ fn AddSpaceModal() -> Element {
                     }
                     button {
                         class: if tab() == 1 { "tab active" } else { "tab" },
+                        "aria-pressed": if tab() == 1 { "true" } else { "false" },
                         onclick: move |_| {
                             tab.set(1);
                             error.set(String::new());
@@ -5769,6 +6146,7 @@ fn AddSpaceModal() -> Element {
                 input {
                     r#type: "text",
                     placeholder: "space name (e.g. friends)",
+                    "aria-label": "Space name",
                     value: "{name}",
                     maxlength: "30",
                     autofocus: true,
@@ -5781,6 +6159,7 @@ fn AddSpaceModal() -> Element {
                 if tab() == 1 {
                     textarea {
                         placeholder: "paste an invite link, or a peer's connection string",
+                        "aria-label": "Invite link or connection string",
                         value: "{conn}",
                         autocomplete: "off",
                         "autocorrect": "off",
@@ -5792,7 +6171,7 @@ fn AddSpaceModal() -> Element {
                         "An invite link fills in the space for you. With a plain connection string, also enter the space name above."
                     }
                 }
-                div { class: "modal-error", "{error}" }
+                div { class: "modal-error", role: "alert", "{error}" }
                 div { class: "modal-actions",
                     button { class: "btn-ghost", onclick: close, "Cancel" }
                     button {
@@ -5846,13 +6225,25 @@ fn ProfileCardPanel() -> Element {
 
     rsx! {
         div { class: "modal-scrim", onclick: close,
-            div { class: "modal profile-card", onclick: move |e| e.stop_propagation(),
+            div {
+                class: "modal profile-card",
+                id: "profile-dialog",
+                role: "dialog",
+                "aria-modal": "true",
+                "aria-labelledby": "profile-dialog-title",
+                onclick: move |e| e.stop_propagation(),
+                onkeydown: move |e| {
+                    if a11y::is_escape(&e) {
+                        ui.profile_card.clone().set(None);
+                    }
+                },
+                a11y::FocusScope { id: "profile-dialog", kind: a11y::ScopeKind::Dialog }
                 div { class: "profile-card-head",
                     div { class: "card-avatar-wrap",
                         match avatar {
                             Some(image) => {
                                 let uri = file_asset::avatar_src(&image);
-                                rsx! { img { class: "card-avatar avatar-img", src: "{uri}", alt: "avatar" } }
+                                rsx! { img { class: "card-avatar avatar-img", src: "{uri}", alt: "" } }
                             }
                             None => rsx! {
                                 div { class: "card-avatar", style: "background:{color}", "{initial}" }
@@ -5863,7 +6254,7 @@ fn ProfileCardPanel() -> Element {
                         }
                     }
                     div { class: "profile-card-id",
-                        div { class: "profile-card-name", style: "color:{color}", "{name}" }
+                        div { class: "profile-card-name", id: "profile-dialog-title", style: "{a11y::name_style(&color)}", "{name}" }
                         div { class: "profile-card-hash mono", "{id_label}" }
                     }
                 }
@@ -5893,11 +6284,17 @@ fn ProfileCardPanel() -> Element {
 #[component]
 fn SpaceMenuOverlay() -> Element {
     let ui = use_context::<Ui>();
+    a11y::use_focus_scope("space-menu", a11y::ScopeKind::Menu);
     let Some(menu) = ui.space_menu.read().clone() else {
         return rsx! {};
     };
     let close = move |_| ui.space_menu.clone().set(None);
     // One clone per action closure (each is a `move` closure; `SpaceId` is not Copy).
+    let (up_space, down_space) = (menu.space.clone(), menu.space.clone());
+    let position = ui.spaces.read().iter().position(|s| s == &menu.space);
+    let count = ui.spaces.read().len();
+    let can_up = position.is_some_and(|i| i > 0);
+    let can_down = position.is_some_and(|i| i + 1 < count);
     let (label_space, invite_space, leave_space, settings_space, history_space) = (
         menu.space.clone(),
         menu.space.clone(),
@@ -5911,13 +6308,45 @@ fn SpaceMenuOverlay() -> Element {
         div { class: "context-menu-scrim", onclick: close, oncontextmenu: move |e| { e.prevent_default(); ui.space_menu.clone().set(None); },
             div {
                 class: "context-menu",
+                id: "space-menu",
+                role: "menu",
+                "aria-label": "{label_space.0} options",
                 // Clamp into the viewport so the menu (and its bottom "Leave" item)
                 // is never pushed off-screen when right-clicking low/near an edge.
-                style: "left: max(8px, min({x}px, calc(100vw - 270px))); top: max(8px, min({y}px, calc(100vh - 140px)))",
+                style: "left: max(8px, min({x}px, calc(100vw - 270px))); top: max(8px, min({y}px, calc(100vh - 200px)))",
                 onclick: move |e| e.stop_propagation(),
-                div { class: "context-menu-label", "# {label_space.0}" }
+                onkeydown: move |e| {
+                    if a11y::is_escape(&e) {
+                        ui.space_menu.clone().set(None);
+                    }
+                },
+                div { class: "context-menu-label", "aria-hidden": "true", "# {label_space.0}" }
+                // Keyboard / single-click twin of drag-to-reorder (WCAG 2.5.7).
+                if can_up {
+                    button {
+                        class: "context-menu-item",
+                        role: "menuitem",
+                        onclick: move |_| {
+                            move_space(ui, &up_space, true);
+                            ui.space_menu.clone().set(None);
+                        },
+                        "Move up"
+                    }
+                }
+                if can_down {
+                    button {
+                        class: "context-menu-item",
+                        role: "menuitem",
+                        onclick: move |_| {
+                            move_space(ui, &down_space, false);
+                            ui.space_menu.clone().set(None);
+                        },
+                        "Move down"
+                    }
+                }
                 button {
                     class: "context-menu-item",
+                    role: "menuitem",
                     onclick: move |_| {
                         ui.space_settings.clone().set(Some(settings_space.clone()));
                         ui.space_menu.clone().set(None);
@@ -5946,6 +6375,7 @@ fn SpaceMenuOverlay() -> Element {
                 }
                 button {
                     class: "context-menu-item danger",
+                    role: "menuitem",
                     onclick: move |_| {
                         // Confirm first (leaving deletes local history).
                         ui.leave_confirm.clone().set(Some(leave_space.clone()));
@@ -5971,8 +6401,20 @@ fn LeaveModal() -> Element {
 
     rsx! {
         div { class: "modal-scrim", onclick: close,
-            div { class: "modal", onclick: move |e| e.stop_propagation(),
-                h3 { "Leave #{space.0}?" }
+            div {
+                class: "modal",
+                id: "leave-dialog",
+                role: "dialog",
+                "aria-modal": "true",
+                "aria-labelledby": "leave-dialog-title",
+                onclick: move |e| e.stop_propagation(),
+                onkeydown: move |e| {
+                    if a11y::is_escape(&e) {
+                        ui.leave_confirm.clone().set(None);
+                    }
+                },
+                a11y::FocusScope { id: "leave-dialog", kind: a11y::ScopeKind::Dialog }
+                h3 { id: "leave-dialog-title", "Leave #{space.0}?" }
                 p { class: "settings-hint",
                     "You'll stop receiving messages and your local history for this space will be deleted. Others in the space are not affected. You can re-join later with an invite link."
                 }
@@ -6019,13 +6461,25 @@ fn InviteModal() -> Element {
 
     rsx! {
         div { class: "modal-scrim", onclick: close,
-            div { class: "modal", onclick: move |e| e.stop_propagation(),
-                h3 { "Invite to #{prompt.space.0}" }
+            div {
+                class: "modal",
+                id: "invite-dialog",
+                role: "dialog",
+                "aria-modal": "true",
+                "aria-labelledby": "invite-dialog-title",
+                onclick: move |e| e.stop_propagation(),
+                onkeydown: move |e| {
+                    if a11y::is_escape(&e) {
+                        ui.invite.clone().set(None);
+                    }
+                },
+                a11y::FocusScope { id: "invite-dialog", kind: a11y::ScopeKind::Dialog }
+                h3 { id: "invite-dialog-title", "Invite to #{prompt.space.0}" }
                 p { class: "settings-hint",
                     "Share this link. Anyone with it can join the space. It lists you and a few other members, and the join completes as soon as one of you is online."
                 }
                 div { class: "connstr",
-                    input { r#type: "text", readonly: true, value: "{prompt.link}" }
+                    input { r#type: "text", readonly: true, "aria-label": "Invite link", value: "{prompt.link}" }
                     button {
                         class: "btn-ghost",
                         onclick: move |_| {
@@ -6886,6 +7340,60 @@ fn build_feed(
 /// Format a wall-clock millisecond timestamp as local `HH:MM`. This is also the
 /// primary feed sort key (see [`display_key`]), so the displayed times read in
 /// order; the logical clock + id are deterministic tie-breaks beneath it.
+/// A member's name as a screen reader should say it: their display name, else the
+/// short id label the UI shows.
+fn spoken_name(ui: Ui, identity: &IdentityId) -> String {
+    if let Some(session) = ui.session.peek().as_ref() {
+        if &session.me == identity {
+            return local_display_name(&ui.settings.peek(), &session.username);
+        }
+    }
+    ui.profiles
+        .peek()
+        .get(identity)
+        .map(|p| p.display_name.clone())
+        .filter(|n| !n.trim().is_empty())
+        .unwrap_or_else(|| profile::short_label(identity))
+}
+
+/// A channel's name (without `#`), for announcements. Falls back to "general".
+fn spoken_channel(ui: Ui, space: &SpaceId, channel: &ChannelId) -> String {
+    ui.models
+        .peek()
+        .get(space)
+        .and_then(|model| model.channels.get(channel))
+        .map_or_else(|| ChannelId::GENERAL_NAME.to_string(), |c| c.name.clone())
+}
+
+/// Announce one incoming chat line. In the open channel it is read politely
+/// ("Alex: lunch?"), grouped so a catch-up burst becomes "14 new messages in
+/// #general". Elsewhere only a mention of us is spoken, and urgently; ordinary
+/// traffic in other channels shows up as the channel's unread count instead.
+fn announce_message(
+    ui: Ui,
+    space: &SpaceId,
+    channel: &ChannelId,
+    author: &IdentityId,
+    snippet: &str,
+    viewing: bool,
+    mentions_me: bool,
+) {
+    let name = spoken_name(ui, author);
+    let channel_name = spoken_channel(ui, space, channel);
+    if viewing {
+        a11y::announce(
+            ui,
+            a11y::Announcement::polite(format!("{name}: {snippet}"))
+                .grouped(format!("new messages in #{channel_name}")),
+        );
+    } else if mentions_me {
+        a11y::announce(
+            ui,
+            a11y::Announcement::urgent(format!("{name} mentioned you in #{channel_name}")),
+        );
+    }
+}
+
 fn fmt_time(wall_clock_ms: u64) -> String {
     i64::try_from(wall_clock_ms)
         .ok()
