@@ -7,32 +7,12 @@ tooling is `xtask/src/release.rs`; everything that decides what an app may insta
 `crates/app/src/updates.rs` and the `UpdateBanner` / Settings → Updates in
 `crates/app/src/main.rs`.
 
-## One-time setup (maintainer)
+## No setup needed
 
-Releases are signed with a **release key**: a `harmony-sig` hybrid Ed25519 + ML-DSA-44 key
-(the same signature scheme as everything else in Harmony, DEFERRED #107), derived from one
-32-byte seed. The private key (the seed) never enters the repository.
-
-1. Make the key (once):
-
-   ```bash
-   cargo xtask release-keygen
-   ```
-
-   This writes the private key to `~/.config/harmony/release-key` (mode 0600; 64 hex
-   characters, the seed) and adds the public key (2 688 hex characters) to
-   `crates/updater/src/release_key.rs`.
-2. Commit `crates/updater/src/release_key.rs`.
-3. Add the content of `~/.config/harmony/release-key` as the repository secret
-   `HARMONY_RELEASE_KEY` (GitHub: Settings → Secrets and variables → Actions). Better: an
-   ENVIRONMENT secret of an environment named `release` whose deployment branches are
-   limited to `main` and `v*` tags, so a workflow edited on another branch cannot read it.
-4. Back the key file up somewhere offline. Whoever holds it can make every installed
-   Harmony install a build; if it is lost, installed apps can never be updated in place
-   again (people would reinstall by hand from the release page).
-
-Until steps 1 to 3 are done, the app only links to the release page (it has no key to
-verify anything with) and the release workflow refuses to publish.
+There is no signing key and no secret to configure (Alex, 2026-12-08). Releases work the
+same way as in Alex's FreeTube fork: the builds are not signed with a paid certificate,
+the update manifest is not signed, and a person approves Harmony once on first launch.
+See "What this trusts" below for what that gives up.
 
 ## Making a release
 
@@ -45,34 +25,31 @@ That is all. The workflow runs on every push to `main` that touches `Cargo.toml`
 ```mermaid
 flowchart TD
   P[prepare, Linux] -->|version already released| S[stop, a few seconds]
-  P -->|new version| K[check HARMONY_RELEASE_KEY against release_key.rs]
-  K --> D[create DRAFT release v&lt;version&gt;]
+  P -->|new version| D[create DRAFT release v&lt;version&gt;]
   D --> B1[build: Linux AppImage + deb]
   D --> B2[build: macOS Apple silicon]
   D --> B3[build: macOS Intel]
   D --> B4[build: Windows MSI]
   B1 & B2 & B3 & B4 --> U[hand files to publish as workflow artifacts]
-  U --> M[publish, Linux: hash, write + sign harmony-update.json, upload all to the draft]
+  U --> M[publish, Linux: hash, write harmony-update.json, upload all to the draft]
   M --> R[un-draft, mark as latest]
 ```
 
 - `prepare` stops in seconds when a published release `v<version>` exists, so the macOS
-  and Windows builds run only for a new version. It checks the key before any build starts.
+  and Windows builds run only for a new version.
 - The build jobs run the most third-party code (build scripts, `dx`, `cargo-binstall`), so
-  they get a READ-ONLY token and never see the release key; they hand their files to
-  `publish` as workflow artifacts, and `publish` hashes, signs and uploads everything.
-- The key is only ever in the environment of a step that RUNS an already-built `xtask`
-  binary, never one that compiles (a dependency's build script or proc macro never sees it).
+  they get a READ-ONLY token; they hand their files to `publish` as workflow artifacts, and
+  only `publish` hashes and uploads to the release.
 - A release is built only from a commit on `main`: a `v*` tag on any other commit is refused.
-- The release stays a draft until every platform is uploaded and the manifest is signed.
+- The release stays a draft until every platform is uploaded and the manifest is written.
   An app never sees a half-published release, and a failed run leaves only a draft (the
   next run deletes it and starts over).
 - It can also be started by hand (Actions → release → Run workflow), or by pushing a
   `v<version>` tag on the commit whose `Cargo.toml` carries that version.
 
 To check a published release by hand: download its assets into a folder and run
-`cargo xtask release-verify <folder>` (the manifest signature and every listed asset), or
-`sha256sum --check SHA256SUMS` (integrity only).
+`cargo xtask release-verify <folder>` (the manifest and every asset it lists), or
+`sha256sum --check SHA256SUMS`.
 
 ## What a release contains
 
@@ -82,7 +59,7 @@ To check a published release by hand: download its assets into a folder and run
 | `Harmony-<v>-windows-x86_64.msi` | Windows installer |
 | `Harmony-<v>-linux-x86_64.AppImage` | Linux, updates itself |
 | `Harmony-<v>-linux-amd64.deb` | Linux package, updated by installing the next package |
-| `harmony-update.json`, `harmony-update.json.sig` | the signed update manifest |
+| `harmony-update.json` | the update manifest the app reads |
 | `SHA256SUMS`, `THIRD-PARTY-LICENSES.html` | checksums, attribution |
 
 The manifest (`crates/updater/src/manifest.rs`):
@@ -98,21 +75,19 @@ The manifest (`crates/updater/src/manifest.rs`):
 }
 ```
 
-The signature file is the hex of `harmony_sig::SigningKey::sign("harmony-update-manifest:v1\0" ‖ M)`
-(Ed25519 ‖ ML-DSA-44, 2 484 bytes; BOTH halves must verify), where `M` is the exact bytes
-of `harmony-update.json` and the key is the release key.
-
 ## What the app does
 
 Once a session is open, and then every 6 hours, the app:
 
-1. Fetches `harmony-update.json` and its `.sig` from
-   `github.com/axhoover/harmony-chat/releases/latest/download/`.
-2. Verifies the signature under a public key compiled into the build, BEFORE parsing.
+1. Fetches `harmony-update.json` over HTTPS from
+   `github.com/axhoover/harmony-chat/releases/latest/download/` (a fixed URL; every request
+   and redirect must stay on HTTPS to `github.com`, `api.github.com` or a
+   `*.githubusercontent.com` host, or it is refused).
+2. Parses and validates it (size cap, strict field formats).
 3. Stops unless the manifest's version is strictly newer than its own.
 4. With Settings → Updates → "Download updates automatically" on (the default), in a
    release build that can replace itself: downloads this platform's asset from a URL it
-   builds itself from the verified version and file name, cuts the download off at the
+   builds itself from the manifest's version and file name, cuts the download off at the
    promised size, and keeps it only if size and SHA-256 match.
 5. Shows "Harmony X is ready to install — Restart to update". On click it verifies the
    file again, puts it in place, shuts the session down, starts the new version and exits.
@@ -131,33 +106,42 @@ link.
 
 ## What this trusts, and what it does not
 
-- **Trusted:** the release key, and the build that the workflow produced from `main`.
-- **Not trusted:** TLS, GitHub's servers, the network. Whoever serves the bytes, an app
-  installs only a manifest signed by the release key and only a file with the SHA-256 that
-  manifest names. A manifest cannot name a URL or a path.
-- **No downgrade, no reinstall:** an app only ever moves to a strictly newer version.
-- **Freshness is NOT guaranteed.** A party that can block or replay GitHub's answers can
-  keep an app on an old version (a freeze attack). It cannot move the app to anything the
-  key did not sign. Closing this needs signed expiry timestamps (as in
-  [TUF](https://theupdateframework.io/); Samuel et al., "Survivable Key Compromise in
-  Software Update Systems", CCS 2010) and is left for later.
-- **One key, online in CI.** The release key is a repository secret, so a compromise of
-  the repository's Actions (or of a maintainer account) is a compromise of updates. TUF
-  splits this into offline root and online signing roles; here rotation is manual
-  (`release_key.rs` explains the order).
-- **Post-quantum from the first key.** The release key is a long-lived trust anchor baked
-  into every installed copy (CNSA 2.0 puts software signing first in its transition), so it
-  uses `harmony-sig`'s hybrid from the start: a forger must break both Ed25519 and
-  ML-DSA-44.
+Alex chose (2026-12-08) to drop the release signing key and do it the way their FreeTube
+fork does: unsigned builds, approved once on first launch, with the GitHub release as the
+source of truth. That is a real trade-off, written down here so it is a decision and not an
+accident.
+
+- **Trusted: HTTPS to github.com, and everyone who can publish a release on
+  `axhoover/harmony-chat`.** That is Alex's GitHub account (and its sessions and tokens),
+  the release workflow, and anything that can push to `main` or change a workflow. Any of
+  those can ship code that every installed Harmony downloads and runs at the next restart.
+  The SHA-256 in the manifest only proves the download is the file the manifest names; the
+  same publisher writes both.
+- **What a release key would have added:** a second factor that lives outside GitHub. With
+  it, a compromised account, token or workflow could publish a release, but installed apps
+  would refuse it without the key. Without it, GitHub account security IS update security:
+  use two-factor authentication (a hardware key if possible), keep branch protection on
+  `main`, and keep the number of tokens and apps with write access small.
+- **What it still blocks:** a network attacker without a trusted TLS certificate for
+  github.com (requests and redirects are held to GitHub's hosts over HTTPS), a corrupted
+  or truncated download (size + SHA-256), a downgrade or reinstall (strictly newer only),
+  a manifest that points elsewhere (URLs are built from the version and a validated file
+  name, never read from the manifest), a build from an unreviewed branch (releases are
+  built only from `main`), and the third-party code in the build jobs writing the release
+  (read-only token).
+- **Freshness is NOT guaranteed.** A party that can block GitHub can keep an app on an old
+  version. Accepted.
 - **No paid code-signing certificate.** macOS Gatekeeper and Windows SmartScreen warn on
   the FIRST install from a browser download (right-click → Open; "More info" → "Run
   anyway"). Updates the app installs itself do not go through that check: macOS only
-  assesses quarantined files, and the app does not quarantine its own downloads. A
-  Developer ID / Authenticode certificate would remove the first-install warning and is
-  independent of the update signature.
+  assesses quarantined files, and the app does not quarantine its own downloads.
 - The staging folder (`<data dir>/updates`) is writable by the user's other programs. The
-  staged file is verified again right before it is installed; a program that can win that
+  staged file is checked again right before it is installed; a program that can win that
   race could already replace the app itself.
+- **If you want the key back later:** it is a contained change (a detached signature next
+  to the manifest, a public key compiled into the app, a secret in the workflow; see PR #33
+  for a working version). Builds released before it would need one more unsigned update to
+  learn the key.
 
 ## Hand test (CI cannot do this)
 

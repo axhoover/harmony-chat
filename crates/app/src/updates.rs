@@ -2,21 +2,21 @@
 //! `harmony-updater` to install.
 //!
 //! This module is the NETWORK half and the glue; every decision about what may be
-//! installed lives in `harmony-updater` (signed manifest, strict version order, size and
-//! SHA-256 of the download, per-OS install). Nothing here trusts what a server says:
-//! the manifest is used only after its release-key signature verified, download URLs are
-//! built from the verified version (never read from a response), and the release page
-//! link is built the same way.
+//! installed lives in `harmony-updater` (manifest checks, strict version order, size and
+//! SHA-256 of the download, per-OS install). There is no release signing key (Alex,
+//! 2026-12-08, as in the FreeTube fork and CCwiki's unsigned builds): the manifest is
+//! trusted because it comes over HTTPS from a fixed github.com URL, and every request and
+//! redirect is held to GitHub's own hosts ([`is_github_host`]). Download URLs are built
+//! from the parsed version (never read from a response), and so is the release-page link.
 //!
-//! When this build has no release key yet, or the newest release carries no manifest,
-//! the check falls back to the tag-only comparison (#94 v0), which can only ever show a
-//! link to the release page.
+//! When the newest release carries no manifest, the check falls back to the tag-only
+//! comparison (#94 v0), which can only ever show a link to the release page.
 
 use std::path::PathBuf;
 use std::time::Duration;
 
 use harmony_updater::install::{self, InstallKind, InstallSupport, Relaunch};
-use harmony_updater::manifest::{MAX_MANIFEST_BYTES, MAX_SIGNATURE_FILE_BYTES};
+use harmony_updater::manifest::MAX_MANIFEST_BYTES;
 use harmony_updater::stage::{self, StagedDownload};
 use harmony_updater::{Asset, Decision, UpdateError, Version};
 
@@ -34,7 +34,7 @@ const RELEASES_API_URL: &str = "https://api.github.com/repos/axhoover/harmony-ch
 /// GitHub answers 403 without a User-Agent. Generic on purpose: it names the app, never
 /// the person or the device.
 const USER_AGENT: &str = "harmony-chat";
-/// Time allowed for each small request (manifest, signature, tag).
+/// Time allowed for each small request (manifest, tag).
 const SMALL_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 /// A download fails only when NO bytes arrive for this long, not on total time.
 const DOWNLOAD_STALL_TIMEOUT: Duration = Duration::from_secs(60);
@@ -100,18 +100,6 @@ async fn check_inner(auto_download: bool) -> CheckResult {
         return quiet("The update check could not start.");
     };
 
-    let keys = match harmony_updater::release_key::trusted_keys() {
-        Ok(keys) => keys,
-        Err(e) => {
-            tracing::warn!("update check: {e}");
-            Vec::new()
-        }
-    };
-    if keys.is_empty() {
-        tracing::debug!("update check: no release key in this build; tag-only check");
-        return tag_only_check(&client, &running).await;
-    }
-
     let manifest_bytes = match fetch_small(
         &client,
         &harmony_updater::manifest_url(),
@@ -125,24 +113,13 @@ async fn check_inner(auto_download: bool) -> CheckResult {
             return tag_only_check(&client, &running).await;
         }
     };
-    let signature = match fetch_small(
-        &client,
-        &harmony_updater::signature_url(),
-        MAX_SIGNATURE_FILE_BYTES,
-    )
-    .await
-    {
-        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
-        Err(e) => {
-            tracing::warn!("update check: the manifest has no signature: {e}");
-            return quiet("The newest release could not be verified, so it was ignored.");
-        }
-    };
-    let manifest = match harmony_updater::verify_manifest(&manifest_bytes, &signature, &keys) {
+    let manifest = match harmony_updater::parse_manifest(&manifest_bytes) {
         Ok(manifest) => manifest,
         Err(e) => {
             tracing::warn!("update check: {e}");
-            return quiet("The newest release could not be verified, so it was ignored.");
+            return quiet(
+                "The newest release's update information could not be read, so it was ignored.",
+            );
         }
     };
 
@@ -209,9 +186,38 @@ fn quiet(status: &str) -> CheckResult {
     }
 }
 
+/// Whether `host` is one of GitHub's own: `github.com`, `api.github.com`, or a
+/// `*.githubusercontent.com` asset host (where release downloads are redirected). With no
+/// release signature, these hosts (over HTTPS) are the trust anchor, so a redirect
+/// anywhere else is refused.
+pub(crate) fn is_github_host(host: &str) -> bool {
+    let host = host.to_ascii_lowercase();
+    host == "github.com"
+        || host == "api.github.com"
+        || host
+            .strip_suffix(".githubusercontent.com")
+            .is_some_and(|label| !label.is_empty() && !label.contains('.'))
+}
+
+/// Whether a request (or a redirect) may go to `url`: HTTPS to a GitHub host only.
+fn is_allowed_url(url: &reqwest::Url) -> bool {
+    url.scheme() == "https" && url.host_str().is_some_and(is_github_host)
+}
+
 fn http_client() -> Option<reqwest::Client> {
+    let redirects = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            attempt.error("too many redirects")
+        } else if is_allowed_url(attempt.url()) {
+            attempt.follow()
+        } else {
+            attempt.error("redirect away from GitHub refused")
+        }
+    });
     reqwest::Client::builder()
         .user_agent(USER_AGENT)
+        .redirect(redirects)
+        .https_only(true)
         .connect_timeout(SMALL_REQUEST_TIMEOUT)
         .read_timeout(DOWNLOAD_STALL_TIMEOUT)
         .build()
@@ -418,6 +424,36 @@ mod tests {
     fn the_running_build_has_a_release_version() {
         // The update path compares against it; the workspace version must stay X.Y.Z.
         assert!(running_version().is_some());
+    }
+
+    #[test]
+    fn only_github_hosts_are_trusted() {
+        for host in [
+            "github.com",
+            "GitHub.com",
+            "api.github.com",
+            "objects.githubusercontent.com",
+            "release-assets.githubusercontent.com",
+        ] {
+            assert!(is_github_host(host), "{host}");
+        }
+        for host in [
+            "",
+            "evil.com",
+            "github.com.evil.com",
+            "evilgithub.com",
+            "githubusercontent.com",
+            ".githubusercontent.com",
+            "a.b.githubusercontent.com",
+            "githubusercontent.com.evil.com",
+            "gist.github.com.evil",
+        ] {
+            assert!(!is_github_host(host), "{host}");
+        }
+        let url = |u: &str| reqwest::Url::parse(u).unwrap();
+        assert!(is_allowed_url(&url(&harmony_updater::manifest_url())));
+        assert!(!is_allowed_url(&url("http://github.com/x")));
+        assert!(!is_allowed_url(&url("https://evil.com/x")));
     }
 
     #[test]

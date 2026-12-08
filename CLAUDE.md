@@ -122,13 +122,13 @@ Media plane (SEPARATE from and PARALLEL to the message plane):
 
 Shell / tooling:
 - `app`         — Dioxus (`dioxus-desktop`) GUI. Thin: it drives `runner`, holds no protocol logic.
-- `updater`     — `harmony-updater`: the signed UPDATE MANIFEST (hybrid `harmony-sig` release key, domain-separated),
-                  the verified staged download (size + SHA-256) and the per-OS in-place install. NO
+- `updater`     — `harmony-updater`: the UPDATE MANIFEST (unsigned by Alex's choice; trusted via HTTPS to
+                  GitHub, docs/releasing.md), the verified staged download (size + SHA-256) and the per-OS in-place install. NO
                   networking (the app fetches and feeds it bytes) and NO protocol crate: it depends on
                   none of the planes. EVERY decision about what may be installed lives here.
-- `xtask`       — dev task runner (`ci`) + release tooling (`release-keygen`, `release-check-key`,
-                  `release-manifest`, `release-verify`), which reuses `updater`'s manifest code so what
-                  CI signs is by construction what the app accepts.
+- `xtask`       — dev task runner (`ci`) + release tooling (`release-manifest`, `release-verify`),
+                  which reuses `updater`'s manifest code so what CI publishes is by construction what
+                  the app accepts.
 
 ## The three things this design gets wrong if you're not careful
 1. **MLS needs a single agreed Commit order; we have no central orderer.**
@@ -330,19 +330,18 @@ MUST run this). Mirrors the macOS checklist; the Windows-specific deltas:**
   runs on pushes to `main` that touch `Cargo.toml` and stops in seconds if `v<version>` is already
   published, so macOS/Windows build minutes are spent ONLY on a new version. Versions are exactly
   `major.minor.patch` (`harmony_updater::Version` is strict; a suffix would be refused by the app).
-- **The GitHub release IS the update feed, and the trust anchor is the RELEASE KEY, not TLS or GitHub.**
-  `publish` signs `harmony-update.json` (version + per-target asset name, size, SHA-256) with the
-  `HARMONY_RELEASE_KEY` secret (a `harmony-sig` HYBRID key, like every other signature); the
-  secret is only in the env of a step that RUNS the prebuilt xtask (never a `cargo` build), and the
-  build jobs have a read-only token; the app accepts a manifest only under a public key in
-  `crates/updater/src/release_key.rs`. Load-bearing rules, each unit-tested in `harmony-updater`:
-  verify the signature over the raw bytes BEFORE parsing; install only a STRICTLY NEWER version;
-  never take a URL or a path from a manifest or a server response (URLs are built from the verified
-  version + a validated file name); cut a download off at the promised size and keep it only if size
-  and SHA-256 match; verify the staged file AGAIN right before installing. Treat a change to any of
-  these like a change to the attestation protocol.
-- **Never remove or replace a key in `TRUSTED_RELEASE_KEYS` casually:** every installed copy that trusts
-  only that key would refuse every later update (rotation order is in `release_key.rs`).
+- **The GitHub release IS the update feed, and there is NO release signing key (Alex, 2026-12-08,
+  as in their FreeTube fork).** Builds are unsigned (approved once on first launch) and
+  `harmony-update.json` (version + per-target asset name, size, SHA-256) is NOT signed: the trust
+  anchor is HTTPS to GitHub plus everyone who can publish a release on the repo, so GitHub account
+  and branch-protection hygiene IS update security (trade-off written up in docs/releasing.md). Do
+  not re-add a key without asking Alex. Build jobs have a read-only token; only `publish` writes the
+  release; releases are built only from `main`. Load-bearing rules, unit-tested in `harmony-updater`
+  and `crates/app/src/updates.rs`: every update request and redirect stays on HTTPS to a GitHub host
+  (`updates::is_github_host`); install only a STRICTLY NEWER version; never take a URL or a path from
+  a manifest or a server response (URLs are built from the manifest's version + a validated file
+  name); cut a download off at the promised size and keep it only if size and SHA-256 match; verify
+  the staged file AGAIN right before installing.
 - **Asset names are a contract** between the workflow and `harmony_updater::target::asset_name`
   (`Harmony-<v>-<target>.<ext>`); so is the macOS bundle identifier (`install::BUNDLE_IDENTIFIER` ==
   `crates/app/Dioxus.toml` `[bundle] identifier`, checked by the workflow before it publishes).

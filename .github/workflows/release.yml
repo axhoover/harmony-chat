@@ -11,23 +11,24 @@
 #   Harmony-<version>-macos-aarch64.zip      Harmony-<version>-macos-x86_64.zip
 #   Harmony-<version>-windows-x86_64.msi     Harmony-<version>-linux-x86_64.AppImage
 #   Harmony-<version>-linux-amd64.deb        THIRD-PARTY-LICENSES.html
-#   harmony-update.json + harmony-update.json.sig   (the signed update manifest)
+#   harmony-update.json   (the update manifest the app reads)
 #   SHA256SUMS
 #
-# SIGNING: no paid certificate. `publish` signs the manifest (version + each asset's size
-# and SHA-256) with the hybrid Ed25519 + ML-DSA-44 release key (`harmony-sig`) in the
-# HARMONY_RELEASE_KEY secret; the app installs nothing that does not verify under the
-# public half committed in crates/updater/src/release_key.rs. `prepare` checks the secret
-# against that file FIRST, so a missing or wrong key fails before any build minutes are
-# spent.
+# NO SIGNING KEY (Alex, 2026-12-08, the same way as the FreeTube fork and CCwiki's unsigned
+# builds): the builds carry no paid certificate and the manifest is not signed. A person
+# approves Harmony once on first launch (macOS: right-click > Open; Windows SmartScreen:
+# More info > Run anyway); the app's own updates then install without asking. The app
+# trusts `harmony-update.json` because it is fetched over HTTPS from this repository's
+# newest published release on github.com, and checks each download's size and SHA-256
+# against it. Whoever can publish a release here can therefore ship an update to every
+# installed copy, so this workflow keeps the publishing path narrow:
 #
 # WHO HOLDS WHAT: the build jobs run the most third-party code (build scripts, dx,
-# cargo-binstall), so they get a READ-ONLY token and never see the secret; they hand their
-# files to `publish` as workflow artifacts. The secret is only ever in the environment of
-# a step that RUNS an already-built xtask binary: no `cargo build` (and so no dependency's
-# build script or proc macro) ever runs with it.
+# cargo-binstall), so they get a READ-ONLY token; they hand their files to `publish` as
+# workflow artifacts, and only `publish` writes to the release. A release is only ever
+# built from a commit on main.
 #
-# The release is a DRAFT until every platform is uploaded and the manifest is signed, so
+# The release is a DRAFT until every platform is uploaded and the manifest is written, so
 # the app never sees a half-published release.
 name: release
 
@@ -95,25 +96,8 @@ jobs:
       - run: rustc --version
         if: steps.existing.outputs.skip == 'false'
 
-      # Built WITHOUT the secret in the environment; the next step only runs the binary.
-      - name: Build the release tooling
-        if: steps.existing.outputs.skip == 'false'
-        run: cargo build --locked -p xtask
-
-      - name: Check the release key
-        if: steps.existing.outputs.skip == 'false'
-        shell: bash
-        env:
-          HARMONY_RELEASE_KEY: ${{ secrets.HARMONY_RELEASE_KEY }}
-        run: |
-          if [[ -z "$HARMONY_RELEASE_KEY" ]]; then
-            echo "::error::The HARMONY_RELEASE_KEY secret is not set. Run 'cargo xtask release-keygen' once, commit crates/updater/src/release_key.rs, and add the key file's content under Settings > Secrets and variables > Actions. See docs/releasing.md."
-            exit 1
-          fi
-          ./target/debug/xtask release-check-key
-
-      # The release tooling and the updater are what make a release trustworthy; the full
-      # suite already ran in ci.yml on this commit.
+      # The release tooling and the updater decide what an installed app will accept; the
+      # full suite already ran in ci.yml on this commit.
       - name: Test the updater and the release tooling
         if: steps.existing.outputs.skip == 'false'
         run: cargo test --locked -p harmony-updater -p xtask
@@ -135,7 +119,7 @@ jobs:
               done
 
           # A release is only ever built from a commit on main: a `v*` tag pushed on any
-          # other commit (an unreviewed branch) is refused before anything is signed.
+          # other commit (an unreviewed branch) is refused before anything is built.
           ancestry="$(gh api "repos/${GITHUB_REPOSITORY}/compare/main...${GITHUB_SHA}" --jq '.status')"
           if [[ "$ancestry" != "identical" && "$ancestry" != "behind" ]]; then
             echo "::error::${GITHUB_SHA} is not on main (compare status '${ancestry}'). Releases are built only from main."
@@ -154,9 +138,9 @@ jobs:
           {
             echo 'Downloads: `macos-aarch64` for Apple silicon Macs, `macos-x86_64` for Intel Macs, `windows-x86_64` for Windows, and the `.AppImage` or `.deb` for Linux.'
             echo
-            echo 'An installed Harmony updates itself from this release: it checks `harmony-update.json` against the release key before it installs anything. Only the AppImage updates itself on Linux.'
+            echo 'An installed Harmony updates itself from this release: it checks each download against the size and SHA-256 in `harmony-update.json` before it installs anything. Only the AppImage updates itself on Linux.'
             echo
-            echo 'These builds are not signed with a paid certificate. On first install macOS asks you to right-click > Open (or allow the app under System Settings > Privacy & Security) and Windows SmartScreen asks you to choose "More info" > "Run anyway".'
+            echo 'These builds are not signed with a paid certificate. On first launch macOS asks you to right-click > Open (or allow the app under System Settings > Privacy & Security) and Windows SmartScreen asks you to choose "More info" > "Run anyway".'
           } > "$notes"
 
           release_id="$(gh api "repos/${GITHUB_REPOSITORY}/releases" \
@@ -346,17 +330,11 @@ jobs:
           done
           ls -la dist
 
-      # Built WITHOUT the secret in the environment; the next step only runs the binary.
-      - name: Build the release tooling
-        run: cargo build --locked -p xtask
-
-      # Hashes every asset, writes harmony-update.json + .sig + SHA256SUMS, and verifies the
-      # result with the committed public key, exactly as the app will. Fails if any
-      # platform's asset is missing: a release is published whole or not at all.
-      - name: Sign the update manifest
-        env:
-          HARMONY_RELEASE_KEY: ${{ secrets.HARMONY_RELEASE_KEY }}
-        run: ./target/debug/xtask release-manifest dist
+      # Hashes every asset, writes harmony-update.json + SHA256SUMS, and reads the manifest
+      # back exactly as the app will. Fails if any platform's asset is missing: a release is
+      # published whole or not at all.
+      - name: Write the update manifest
+        run: cargo run --locked -p xtask -- release-manifest dist
 
       - name: Upload the manifest and publish
         shell: bash
@@ -368,8 +346,8 @@ jobs:
           cd dist
           # Every file, the platform builds first and the manifest last (all into the
           # still-DRAFT release, so nothing is visible until the PATCH below).
-          for name in $(ls | grep -v -x -e harmony-update.json -e harmony-update.json.sig -e SHA256SUMS) \
-                      SHA256SUMS harmony-update.json.sig harmony-update.json; do
+          for name in $(ls | grep -v -x -e harmony-update.json -e SHA256SUMS) \
+                      SHA256SUMS harmony-update.json; do
             curl --fail-with-body --silent --show-error \
               --request POST \
               --header "Authorization: Bearer ${GH_TOKEN}" \

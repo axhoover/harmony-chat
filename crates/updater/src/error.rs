@@ -6,16 +6,8 @@ use std::path::PathBuf;
 /// except [`UpdateError::Swap`], which says so in its message.
 #[derive(Debug, thiserror::Error)]
 pub enum UpdateError {
-    #[error("this build has no release key, so it cannot verify an update")]
-    NoReleaseKey,
-    #[error("the release key {0:?}… in this build is not a valid hybrid public key")]
-    BadReleaseKey(String),
     #[error("the update manifest is larger than {max} bytes")]
     ManifestTooLarge { max: usize },
-    #[error("the update manifest's signature file is not one hybrid signature in hex")]
-    MalformedSignature,
-    #[error("the update manifest's signature does not verify against Harmony's release key")]
-    BadSignature,
     #[error("the update manifest could not be read: {0}")]
     MalformedManifest(String),
     #[error("the update manifest has format {found}, and this build reads format {expected}")]
@@ -28,8 +20,6 @@ pub enum UpdateError {
     WrongSize { expected: u64, found: u64 },
     #[error("the download's SHA-256 does not match the one the release promised")]
     WrongDigest,
-    #[error("the release key could not sign the manifest")]
-    Signing,
     #[error("{context}: {source}")]
     Io {
         context: String,

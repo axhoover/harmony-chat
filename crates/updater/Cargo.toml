@@ -5,13 +5,9 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
-description = "Signed update manifests, verified downloads and in-place install for the Harmony app."
+description = "Update manifests, verified downloads and in-place install for the Harmony app."
 
 [dependencies]
-# The release signature is harmony's ONE signature scheme, the hybrid Ed25519 + ML-DSA-44
-# of `harmony-sig` (CLAUDE.md: no signature bypasses it). A release key is a long-lived
-# trust anchor compiled into every installed copy, so it is post-quantum from the start.
-harmony-sig.workspace = true
 # SHA-256 of each release asset (the digest every OS can check with its stock tools).
 sha2 = "=0.10.9"
 hex = "=0.4.3"

@@ -117,7 +117,7 @@ warnings`, `cargo test --workspace`, `cargo deny check advisories bans sources
 licenses`.
 
 Releases are built and published by CI when the workspace version changes on `main`, and
-installed apps update themselves from them after checking a signed manifest; see
+installed apps update themselves from them (unsigned builds, approved once on first launch); see
 [docs/releasing.md](docs/releasing.md).
 
 To try a two-peer call on one machine, run two instances with separate data dirs in
