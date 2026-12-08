@@ -5852,3 +5852,11 @@ kbd {
   flex-direction: column;
   gap: 2px;
 }
+
+/* A channel with a live call: how many people are in it. */
+.rail-call {
+  flex: 0 0 auto;
+  font-size: 0.7857rem;
+  color: var(--text-muted);
+  white-space: nowrap;
+}

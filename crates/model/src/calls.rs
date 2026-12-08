@@ -1,13 +1,14 @@
 //! Call presence, folded from a space's [`Content::Call`] ops.
 //!
-//! Walking the valid ops in [`OrderKey`](crate::OrderKey) order, a `Join` adds its
-//! author to the call and a `Leave` removes them. Only two transitions earn a line in
-//! the feed: the join that OPENS the call (nobody was in it) and the leave that CLOSES
-//! it (the last member left). Interior joins and leaves stay silent.
+//! Every channel can hold its own call (a room). Walking the valid ops in
+//! [`OrderKey`](crate::OrderKey) order, a join puts its author in the room its event
+//! names and a leave takes them out of it. Only two transitions earn a line in that
+//! channel's feed: the join that OPENS the room's call (nobody was in it) and the
+//! leave that CLOSES it (the last member left). Interior joins and leaves stay silent.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use harmony_core_types::{CallEvent, Content, IdentityId, Message, MessageId};
+use harmony_core_types::{CallEvent, ChannelId, Content, IdentityId, Message, MessageId};
 
 use crate::ordered_valid;
 
@@ -20,13 +21,27 @@ pub enum CallLine {
     Ended,
 }
 
-/// The call state of one space.
+/// The call state of one space: every channel can hold its own call (a room).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CallFold {
-    /// The call ops that open or close the call, by op id.
+    /// The call ops that open or close a room's call, by op id. Each shows in the
+    /// feed of the channel its event names.
     pub lines: HashMap<MessageId, CallLine>,
-    /// Who is in the call after every op.
+    /// Everyone in any call of the space after every op.
     pub participants: BTreeSet<IdentityId>,
+    /// Which channel's call each participant is in (same keys as `participants`).
+    pub rooms: BTreeMap<IdentityId, ChannelId>,
+}
+
+impl CallFold {
+    /// Who is in `channel`'s call, sorted.
+    pub fn in_room(&self, channel: &ChannelId) -> Vec<IdentityId> {
+        self.rooms
+            .iter()
+            .filter(|(_, room)| *room == channel)
+            .map(|(who, _)| who.clone())
+            .collect()
+    }
 }
 
 /// Fold `ops` (one space's ops, in ANY order) into its [`CallFold`].
@@ -43,25 +58,28 @@ pub fn fold_calls(ops: &[Message]) -> CallFold {
 
 /// Walk valid call events, already in [`OrderKey`](crate::OrderKey) order, into the
 /// call state. Shared by the batch fold and the incremental model.
+///
+/// A member is in at most one room: a join elsewhere moves them (silently leaving
+/// the old room), and a leave counts only for the room they are in.
 pub(crate) fn fold_call_events<'a>(
     events: impl Iterator<Item = (&'a MessageId, &'a IdentityId, CallEvent)>,
 ) -> CallFold {
     let mut out = CallFold::default();
     for (id, author, event) in events {
-        match event {
-            CallEvent::Join => {
-                if out.participants.is_empty() {
-                    out.lines
-                        .insert(id.clone(), CallLine::Started(author.clone()));
-                }
-                out.participants.insert(author.clone());
+        let room = event.channel();
+        let occupied = |rooms: &BTreeMap<IdentityId, ChannelId>| rooms.values().any(|r| *r == room);
+        if event.is_join() {
+            if !occupied(&out.rooms) {
+                out.lines
+                    .insert(id.clone(), CallLine::Started(author.clone()));
             }
-            CallEvent::Leave => {
-                let was_active = !out.participants.is_empty();
-                out.participants.remove(author);
-                if was_active && out.participants.is_empty() {
-                    out.lines.insert(id.clone(), CallLine::Ended);
-                }
+            out.rooms.insert(author.clone(), room);
+            out.participants.insert(author.clone());
+        } else if out.rooms.get(author) == Some(&room) {
+            out.rooms.remove(author);
+            out.participants.remove(author);
+            if !occupied(&out.rooms) {
+                out.lines.insert(id.clone(), CallLine::Ended);
             }
         }
     }

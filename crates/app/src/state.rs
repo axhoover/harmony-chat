@@ -2,7 +2,7 @@
 //! components read and write via `use_context`, plus the small modal/card/status
 //! enums. One canonical home so every component sees the same context types.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
@@ -422,11 +422,14 @@ pub(crate) struct Ui {
     pub(crate) nav_drawer: Signal<bool>,
     /// Narrow windows (R13): the members list is a drawer from the right.
     pub(crate) members_drawer: Signal<bool>,
-    /// Per-space set of identities currently IN the space's voice call, folded
-    /// from the propagated [`CallEvent`] stream (`Join` inserts, `Leave` removes). A
-    /// non-empty set means a call is live; its size is the participant count. Drives
-    /// the rail's active-call indicator (style per [`CallIndicatorStyle`]).
-    pub(crate) call_participants: Signal<HashMap<SpaceId, BTreeSet<IdentityId>>>,
+    /// Per space, who is currently in a voice call and in WHICH channel's call (its
+    /// room), folded from the propagated [`CallEvent`] stream (a join inserts, a
+    /// leave of that room removes). A non-empty map means a call is live; its size
+    /// is the space's participant count. Drives the rail's active-call indicator
+    /// (style per [`CallIndicatorStyle`]) and the per-channel call markers.
+    pub(crate) call_participants: Signal<HashMap<SpaceId, BTreeMap<IdentityId, ChannelId>>>,
+    /// The channel whose call WE are in, per space we are in a call in (`calls`).
+    pub(crate) call_rooms: Signal<HashMap<SpaceId, ChannelId>>,
     /// Per-space set of identities currently SPEAKING in the call, updated live from
     /// `EngineEvent::SpeakingChanged` (debounced runner-side VAD). Drives the call
     /// view's per-participant speaking ring. Cleared for a space on end_call / leave.

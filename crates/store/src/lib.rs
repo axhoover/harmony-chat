@@ -101,7 +101,9 @@ pub(crate) fn blob_ref_key(space: &[u8], hash: &[u8; 32]) -> Vec<u8> {
 pub fn feed_channel(content: &Content) -> Option<ChannelId> {
     match content {
         Content::Post(post) => Some(post.channel),
-        Content::Call(_) | Content::Leave | Content::Unknown { .. } => Some(ChannelId::GENERAL),
+        // A call line shows in the channel whose call it is about.
+        Content::Call(event) => Some(event.channel()),
+        Content::Leave | Content::Unknown { .. } => Some(ChannelId::GENERAL),
         Content::Edit { .. }
         | Content::Delete { .. }
         | Content::Reaction(_)

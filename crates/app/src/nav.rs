@@ -393,11 +393,18 @@ fn CallPanel() -> Element {
     let Some(space) = ui.calls.read().iter().next().cloned() else {
         return rsx! {};
     };
-    let people = ui
-        .call_participants
-        .read()
-        .get(&space)
-        .map_or(0, |s| s.len());
+    let room = ui.call_rooms.read().get(&space).copied();
+    let people = room.map_or(0, |room| call_room_members(ui, &space, &room).len());
+    let room_name = {
+        let models = ui.models.read();
+        room.and_then(|room| {
+            models
+                .get(&space)
+                .and_then(|m| m.channels.get(&room))
+                .map(|c| c.name.clone())
+        })
+        .unwrap_or_else(|| harmony_core_types::ChannelId::GENERAL_NAME.to_string())
+    };
     let open_space = space.clone();
     let here = ui.selected.read().as_ref() == Some(&space);
     let name = crate::space_label(ui, &space);
@@ -408,13 +415,13 @@ fn CallPanel() -> Element {
                 div { class: "call-panel-text",
                     strong { "In a call" }
                     if here {
-                        span { "{name} · {people} here" }
+                        span { "{name} · #{room_name} · {people} here" }
                     } else {
                         button {
                             class: "call-panel-open",
                             title: "Go to the call",
                             onclick: move |_| select_space(ui, open_space.clone()),
-                            "{name} · {people} here"
+                            "{name} · #{room_name} · {people} here"
                         }
                     }
                 }

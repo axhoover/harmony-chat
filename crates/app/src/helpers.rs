@@ -2,7 +2,7 @@
 //! display fold, notices, and the small `Ui`-mutating actions. No `rsx!` here —
 //! these are functions over the shared state in `crate::state`.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 
@@ -496,24 +496,44 @@ pub(crate) fn drop_space_messages(mut ui: Ui, space: &SpaceId) {
     ui.messages.write().remove(space);
 }
 
-/// Fold a propagated [`CallEvent`] into the per-space call-participant set: `Join`
-/// adds the author, `Leave` removes them; an empty set drops the key (no active call).
-/// This is how every peer learns who is in a space's call from the message rail.
+/// Fold a propagated [`CallEvent`] into the per-space call participants: a join
+/// puts the author in the room (channel) the event names, a leave of the room they
+/// are in removes them; an empty map drops the key (no active call). This is how
+/// every peer learns who is in which call from the message rail.
 pub(crate) fn fold_call_event(mut ui: Ui, space: &SpaceId, author: &IdentityId, kind: CallEvent) {
     let mut map = ui.call_participants.write();
-    match kind {
-        CallEvent::Join => {
-            map.entry(space.clone()).or_default().insert(author.clone());
+    let room = kind.channel();
+    if kind.is_join() {
+        map.entry(space.clone())
+            .or_default()
+            .insert(author.clone(), room);
+    } else if let Some(rooms) = map.get_mut(space) {
+        if rooms.get(author) == Some(&room) {
+            rooms.remove(author);
         }
-        CallEvent::Leave => {
-            if let Some(set) = map.get_mut(space) {
-                set.remove(author);
-                if set.is_empty() {
-                    map.remove(space);
-                }
-            }
+        if rooms.is_empty() {
+            map.remove(space);
         }
     }
+}
+
+/// Who is in the call of `channel` in `space`, sorted (subscribes the caller).
+pub(crate) fn call_room_members(
+    ui: Ui,
+    space: &SpaceId,
+    channel: &ChannelId,
+) -> BTreeSet<IdentityId> {
+    ui.call_participants
+        .read()
+        .get(space)
+        .map(|rooms| {
+            rooms
+                .iter()
+                .filter(|(_, room)| *room == channel)
+                .map(|(who, _)| who.clone())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Reorder the rail by moving `src` to `target`'s position, then persist the new
@@ -710,13 +730,22 @@ pub(crate) fn clear_card_fetching(mut ui: Ui, identity: &IdentityId) {
 // Voice call controls — the GUI only drives the handle.
 // ============================================================================
 
-/// Start a voice call on `space`: ask the runner to start it (dial + attest the
-/// other members), then mark it in-call locally and ensure we begin unmuted. A
-/// failure surfaces as a toast; no protocol logic lives here.
-pub(crate) async fn start_call(mut ui: Ui, space: &SpaceId) {
+/// Start (or join) the voice call of `channel` in `space`: ask the runner to start
+/// it (dial + attest the other members), then mark it in-call locally and ensure we
+/// begin unmuted. We are in one call per space: a call in another channel of
+/// `space` is ended first. A failure surfaces as a toast; no protocol logic lives
+/// here.
+pub(crate) async fn start_call(mut ui: Ui, space: &SpaceId, channel: ChannelId) {
     let Some(session) = ui.session.peek().clone() else {
         return;
     };
+    let current = ui.call_rooms.peek().get(space).copied();
+    match current {
+        Some(room) if room == channel => return,
+        // Moving rooms: clear the old call's local markers (speaking, shares).
+        Some(_) => end_call(ui, space).await,
+        None => {}
+    }
     // A call shares the one audio device with the self-test monitor; stop it first so it
     // cannot echo into the call (defends the case of starting a call without first closing
     // Settings — the normal close path is already covered by Shell's auto-stop effect).
@@ -724,9 +753,10 @@ pub(crate) async fn start_call(mut ui: Ui, space: &SpaceId) {
         ui.self_test.set(false);
         let _ = session.handle.stop_self_test().await;
     }
-    match session.handle.start_call(space.clone()).await {
+    match session.handle.start_call_in(space.clone(), channel).await {
         Ok(()) => {
             ui.calls.write().insert(space.clone());
+            ui.call_rooms.write().insert(space.clone(), channel);
             // A fresh call begins unmuted (keep the flag and the UI mirror in step).
             session.muted.store(false, Ordering::Relaxed);
             ui.muted.set(false);
@@ -752,6 +782,7 @@ pub(crate) async fn end_call(mut ui: Ui, space: &SpaceId) {
         let _ = session.handle.end_call(space.clone()).await;
     }
     ui.calls.write().remove(space);
+    ui.call_rooms.write().remove(space);
     ui.speaking.write().remove(space);
     // Per-participant pings are call-scoped; drop them so no stale ping lingers. Keyed
     // by identity, so clear the whole map (a call is single-instance in practice).

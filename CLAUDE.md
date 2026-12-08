@@ -424,7 +424,7 @@ that still binds new work:
   not per message (accepted for ephemeral state; chat keeps MLS's). This is the one new
   cryptographic construction in the core plan: treat changes to it like the attestation protocol.
 - **Peers advertise a protocol VERSION and the UI warns on skew.**
-  `harmony_engine::PROTOCOL_VERSION: u32` (= 19) is this build's wire generation; **BUMP IT ON
+  `harmony_engine::PROTOCOL_VERSION: u32` (= 20) is this build's wire generation; **BUMP IT ON
   EVERY WIRE-FORMAT CHANGE** (a new envelope or signal kind, a new `content_kinds` entry, any change
   to an existing wire struct). It is advertised as `MemberState::protocol` on every member-state
   beat (never logged, never relay-observed). On receipt the engine
@@ -435,7 +435,7 @@ that still binds new work:
   stamps a new database with `SCHEMA_VERSION` in the `meta` table and refuses any other version,
   or an unversioned database that holds data, with `StoreError::SchemaMismatch`. There are NO
   migrations or backfills: **BUMP `SCHEMA_VERSION` on any change to a stored layout**, including
-  any change to `Message`/`Content` (stored as postcard). (= 10: `Content::Moderate` and `ChannelChange::Private`; 9: 32-byte `SpaceId` keys,
+  any change to `Message`/`Content` (stored as postcard). (= 11: `CallEvent::{JoinIn, LeaveIn}`; 10: `Content::Moderate` and `ChannelChange::Private`; 9: 32-byte `SpaceId` keys,
   `Content::Admission`, the `JoinTicket` membership slot; 8: pins, poll votes, `Post.{thread,poll}`, channel topics/arrangement and `Content::Policy`; 7: the `CHANNEL_LINES` + `SPACE_META` indexes behind lazy history windows; 6: hybrid Ed25519 + ML-DSA-44
   tables, `MESSAGE_IDS` (id → logical, so `get`/`remove` never scan), `TARGETS` (target → the edits,
   deletes and reactions that name it, `MessageLog::targeting`) and `BLOB_REFS` (blob hash → how many
@@ -526,6 +526,20 @@ that still binds new work:
   only when one of the people who linked it holds Manage space in it, so nobody can tuck
   someone else's space under this one. Parent members can see that a private channel exists and
   who was invited, not its name or content. Never decide access from the link fold.
+- **Every channel can hold its own CALL (a voice room); a member is in one per space (protocol
+  v20).** `CallEvent::{Join, Leave}` name `#general`'s call and `{JoinIn(ChannelId),
+  LeaveIn(ChannelId)}` any other channel's (the general room has ONE encoding; `JoinIn(GENERAL)`
+  is invalid). `harmony_model::fold_calls` keeps `rooms` (who is in which channel's call) and
+  opens/closes call lines PER ROOM; a line shows in the feed of the channel its event names
+  (`store::feed_channel`). `RunnerHandle::start_call_in(space, channel)` joins a room (ending a
+  call in another channel of that space first); `start_call(space)` is `#general`'s. The MEDIA
+  plane is unchanged and still per SPACE (one key schedule, one set of media connections): the
+  runner learns each member's room from the logged call ops (`call::note_call_op`, newest op
+  per author by `(logical, id)`) and DROPS inbound voice and screen frames from a member known
+  to be in another room (`LoopState::drop_other_rooms`), before decode, mix or display. A room
+  is a courtesy, NOT a confidentiality boundary: every member of the space holds the media
+  keys and a member in any call still receives the frames. Use a private channel (its own
+  space, so its own call and keys) when a call must be private.
 - **Offline invites: several contacts, durable joins, a Welcome mailbox (#8).** An invite link is
   `Invite { version, space, secret, name, contacts }`: our address plus up to 3 recently learned members
   (`RunnerHandle::invite_contacts`, `MAX_INVITE_CONTACTS`). Any member admits a joiner on its own, so
@@ -577,7 +591,7 @@ that still binds new work:
   (content kind `CHANNEL`=7); names pass `validate_channel_name` (trimmed, 1 to
   `MAX_CHANNEL_NAME_CHARS` = 30 chars, no control chars) on send AND on fold. ONLY `Post` carries a
   channel (`Post.channel`, default GENERAL); edits, deletes and reactions follow their target,
-  custom emoji and calls are space-wide (ONE call per space for now), and `TypingBeat.channel`
+  custom emoji are space-wide, a call names its channel (see the call-per-channel rule below), and `TypingBeat.channel`
   names where someone types. The fold (`harmony_model::fold_channels`, kept incrementally as
   `SpaceModel::channels`) collects creates FIRST, then honours every logged rename/delete (the ENGINE
   already refused one from a member without Manage channels, see roles below); the newest rename by `OrderKey` wins, a delete is
@@ -589,8 +603,8 @@ that still binds new work:
   order)`), and by `(rank, create order)` inside a group. A post in a deleted or
   unknown channel is stored and replicated but never shown. Unread and mentions are PER CHANNEL
   (`unread_in_channel` / `mentions_in_channel`; the app keeps one `Settings.last_read` watermark
-  per (space, channel) and sums listed channels for the rail badge). Call lines, offline notices
-  and unsupported placeholders render in `#general`. The app's long-paste fallback uses
+  per (space, channel) and sums listed channels for the rail badge). Offline notices
+  and unsupported placeholders render in `#general`; a call line renders in its call's channel. The app's long-paste fallback uses
   `MAX_POST_TEXT_BYTES` (the content cap less room for the channel id and other post fields).
 - **A newcomer gets the space's STATE and recent HISTORY in a sealed bundle beside its Welcome
   (protocol v17).** A joiner cannot decrypt anything from before its first epoch, so when an add

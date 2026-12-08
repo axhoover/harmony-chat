@@ -28,7 +28,7 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::{CallEvent, Content, IdentityId, ReactionOp};
+use crate::{Content, IdentityId, ReactionOp};
 
 /// Most roles in one space.
 pub const MAX_ROLES: usize = 50;
@@ -653,7 +653,7 @@ pub fn permission_for(content: &Content) -> Permissions {
             ReactionOp::Add => Permissions::ADD_EMOJI,
             ReactionOp::Remove => Permissions::NONE,
         },
-        Content::Call(CallEvent::Join) => Permissions::JOIN_CALLS,
+        Content::Call(event) if event.is_join() => Permissions::JOIN_CALLS,
         Content::Channel(_) => Permissions::MANAGE_CHANNELS,
         Content::Moderate { .. } => Permissions::MANAGE_MESSAGES,
         // Pins are shared channel state, so pinning and unpinning are moderation.
@@ -668,9 +668,8 @@ pub fn permission_for(content: &Content) -> Permissions {
         // reached relays it); declining one is an admission decision.
         Content::Admission(crate::AdmissionOp::Request { .. }) => Permissions::NONE,
         Content::Admission(crate::AdmissionOp::Decline { .. }) => Permissions::ADMIT_MEMBERS,
-        Content::Delete { .. }
-        | Content::Call(CallEvent::Leave)
-        | Content::Leave
-        | Content::Unknown { .. } => Permissions::NONE,
+        Content::Delete { .. } | Content::Call(_) | Content::Leave | Content::Unknown { .. } => {
+            Permissions::NONE
+        }
     }
 }

@@ -474,9 +474,16 @@ impl Content {
                 }
                 Ok(())
             }
+            Content::Call(event) => match event {
+                CallEvent::JoinIn(channel) | CallEvent::LeaveIn(channel)
+                    if channel.is_general() =>
+                {
+                    Err(ContentError::GeneralChannel)
+                }
+                _ => Ok(()),
+            },
             Content::Delete { .. }
             | Content::Moderate { .. }
-            | Content::Call(_)
             | Content::Pin(_)
             | Content::Policy(_)
             | Content::Leave
@@ -694,12 +701,55 @@ pub struct Reaction {
 
 /// A voice-call presence transition, carried in a [`Content::Call`] message. The
 /// author is the [`Message`] author, so "X started a call" needs no extra field.
+///
+/// Every channel of a space can hold its own call (a voice ROOM named by the
+/// channel's id); a member is in at most one room of a space at a time. `Join` /
+/// `Leave` name `#general`'s room, `JoinIn` / `LeaveIn` any other channel's. The
+/// general room has ONE encoding: `JoinIn(GENERAL)` / `LeaveIn(GENERAL)` are
+/// invalid ([`ContentError::GeneralChannel`]).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum CallEvent {
-    /// The author joined (or opened) the space's call.
+    /// The author joined (or opened) the call in `#general`.
     Join,
-    /// The author left the space's call.
+    /// The author left the call in `#general`.
     Leave,
+    /// The author joined (or opened) the call in this channel.
+    JoinIn(crate::ChannelId),
+    /// The author left the call in this channel.
+    LeaveIn(crate::ChannelId),
+}
+
+impl CallEvent {
+    /// The event for joining the call in `channel`.
+    pub fn join(channel: crate::ChannelId) -> Self {
+        if channel.is_general() {
+            CallEvent::Join
+        } else {
+            CallEvent::JoinIn(channel)
+        }
+    }
+
+    /// The event for leaving the call in `channel`.
+    pub fn leave(channel: crate::ChannelId) -> Self {
+        if channel.is_general() {
+            CallEvent::Leave
+        } else {
+            CallEvent::LeaveIn(channel)
+        }
+    }
+
+    /// The channel whose call this is about.
+    pub fn channel(&self) -> crate::ChannelId {
+        match self {
+            CallEvent::Join | CallEvent::Leave => crate::ChannelId::GENERAL,
+            CallEvent::JoinIn(channel) | CallEvent::LeaveIn(channel) => *channel,
+        }
+    }
+
+    /// Whether this is a join (else a leave).
+    pub fn is_join(&self) -> bool {
+        matches!(self, CallEvent::Join | CallEvent::JoinIn(_))
+    }
 }
 
 /// A message as it lives in the local log, after decryption.

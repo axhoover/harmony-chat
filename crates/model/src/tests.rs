@@ -658,6 +658,36 @@ fn only_the_opening_join_and_closing_leave_earn_lines() {
     );
 }
 
+/// Every channel holds its own call: lines open and close per room, a member is in
+/// one room at a time, and a leave counts only for the room they are in.
+#[test]
+fn each_channel_has_its_own_call() {
+    let room = ChannelId(id(30).0);
+    let list = vec![
+        call(1, ALICE, 1, CallEvent::Join),
+        call(2, BOB, 2, CallEvent::JoinIn(room)), // opens the room's call
+        call(3, CAROL, 3, CallEvent::JoinIn(room)),
+        call(4, BOB, 4, CallEvent::Leave), // not in #general: ignored
+        call(5, CAROL, 5, CallEvent::Join), // moves to #general
+        call(6, BOB, 6, CallEvent::LeaveIn(room)), // closes the room's call
+        call(7, ALICE, 7, CallEvent::Leave),
+    ];
+    let calls = fold_calls(&list);
+    assert_eq!(
+        calls.lines.get(&id(1)),
+        Some(&CallLine::Started(who(ALICE)))
+    );
+    assert_eq!(calls.lines.get(&id(2)), Some(&CallLine::Started(who(BOB))));
+    assert_eq!(calls.lines.get(&id(6)), Some(&CallLine::Ended));
+    assert_eq!(calls.lines.len(), 3, "#general's call is still open");
+    assert_eq!(calls.in_room(&ChannelId::GENERAL), vec![who(CAROL)]);
+    assert!(calls.in_room(&room).is_empty());
+    assert_eq!(
+        calls.participants.iter().cloned().collect::<Vec<_>>(),
+        vec![who(CAROL)]
+    );
+}
+
 // === Departures (DEFERRED.md #35) ===
 
 #[test]
@@ -777,6 +807,9 @@ fn mixed_log() -> Vec<Message> {
         call(23, ALICE, 4, CallEvent::Leave),
         call(24, BOB, 5, CallEvent::Leave),
         call(25, CAROL, 6, CallEvent::Join),
+        call(84, ALICE, 7, CallEvent::JoinIn(ChannelId([30; 32]))),
+        call(85, BOB, 8, CallEvent::JoinIn(ChannelId([30; 32]))),
+        call(86, ALICE, 9, CallEvent::LeaveIn(ChannelId([30; 32]))),
         file(26, BOB, 11),
         create(30, ALICE, 3, "design"),
         rename(31, BOB, 8, 30, "bob-renames"),
@@ -921,7 +954,12 @@ fn every_fold_is_independent_of_arrival_order() {
         reference.emoji.get("parrot").map(|e| e.owner.clone()),
         Some(who(BOB))
     );
-    assert_eq!(reference.calls.lines.len(), 3);
+    // #general: started, ended, started again; channel 30's room: started.
+    assert_eq!(reference.calls.lines.len(), 4);
+    assert_eq!(
+        reference.calls.in_room(&ChannelId([30; 32])),
+        vec![who(BOB)]
+    );
     assert_eq!(
         names(&reference.channels),
         // "x" (renamed before-its-create) was filed under "Work", after the

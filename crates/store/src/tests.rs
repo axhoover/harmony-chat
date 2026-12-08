@@ -1585,6 +1585,15 @@ fn window_rows(ch: &SpaceId, other_space: &SpaceId, design: ChannelId) -> Vec<Me
         }),
     ));
     rows.push(at(42, Content::Call(CallEvent::Join)));
+    // A call in another channel is a line of THAT channel's feed.
+    assert_eq!(
+        feed_channel(&Content::Call(CallEvent::JoinIn(ChannelId([7; 32])))),
+        Some(ChannelId([7; 32]))
+    );
+    assert_eq!(
+        feed_channel(&Content::Call(CallEvent::Leave)),
+        Some(ChannelId::GENERAL)
+    );
     rows.push(at(
         43,
         Content::Unknown {

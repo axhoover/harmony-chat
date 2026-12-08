@@ -56,8 +56,8 @@ use dioxus::desktop::{use_asset_handler, Config, LogicalSize, WindowBuilder};
 use dioxus::prelude::*;
 
 use harmony_core_types::{
-    CallEvent, ChannelChange, ChannelId, Content, EmojiChange, EmojiRef, FileRef, IdentityId,
-    Message, MessageId, Post, PresenceState, Reaction, ReactionOp, SpaceId, MAX_FILE_BYTES,
+    ChannelChange, ChannelId, Content, EmojiChange, EmojiRef, FileRef, IdentityId, Message,
+    MessageId, Post, PresenceState, Reaction, ReactionOp, SpaceId, MAX_FILE_BYTES,
     MAX_POST_TEXT_BYTES,
 };
 use harmony_engine::{Engine, EngineConfig, EngineEvent};
@@ -236,6 +236,7 @@ fn App() -> Element {
         mentions: use_signal(HashMap::new),
         mention_inbox: use_signal(|| false),
         call_participants: use_signal(HashMap::new),
+        call_rooms: use_signal(HashMap::new),
         speaking: use_signal(HashMap::new),
         rtt: use_signal(HashMap::new),
         muted: use_signal(|| false),
@@ -1016,11 +1017,13 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 if let Some(kind) = call_kind {
                     fold_call_event(ui, &space, &author, kind);
                     // Tell a screen reader who came and went, while WE are in that call.
-                    if !is_own && !already_present && ui.calls.peek().contains(&space) {
+                    let my_room = ui.call_rooms.peek().get(&space).copied();
+                    if !is_own && !already_present && my_room == Some(kind.channel()) {
                         let name = spoken_name(ui, &author);
-                        let text = match kind {
-                            CallEvent::Join => format!("{name} joined the call"),
-                            CallEvent::Leave => format!("{name} left the call"),
+                        let text = if kind.is_join() {
+                            format!("{name} joined the call")
+                        } else {
+                            format!("{name} left the call")
                         };
                         a11y::announce(ui, a11y::Announcement::polite(text));
                     }
@@ -1203,6 +1206,7 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 ui.typing.write().remove(&space);
                 forget_read_markers(ui, &space);
                 ui.call_participants.write().remove(&space);
+                ui.call_rooms.write().remove(&space);
                 ui.speaking.write().remove(&space);
                 // Call-scoped per-participant pings; clear them (keyed by identity).
                 ui.rtt.write().clear();
@@ -2485,6 +2489,13 @@ fn ChannelRows(space: SpaceId) -> Element {
     let mentions = mentions.get(&space);
     let create_space = space.clone();
     let private_space = space.clone();
+    // Who is in which channel's call (a 🔊 marker on the channel's row).
+    let call_rooms = ui
+        .call_participants
+        .read()
+        .get(&space)
+        .cloned()
+        .unwrap_or_default();
     // While one of this space's private channels is open, none of its own
     // channels is the one in view.
     let this_space_open = ui.selected.read().as_ref() == Some(&space);
@@ -2572,7 +2583,11 @@ fn ChannelRows(space: SpaceId) -> Element {
                     } else {
                         unread_count.to_string()
                     };
-                    let label = a11y::channel_label(&name, mention_count, unread_count);
+                    let in_call_here = call_rooms.values().filter(|room| **room == id).count();
+                    let mut label = a11y::channel_label(&name, mention_count, unread_count);
+                    if in_call_here > 0 {
+                        label.push_str(&format!(", {in_call_here} in a call"));
+                    }
                     rsx! {
                         if let Some(name) = header {
                             li { key: "cat-{name}", class: "rail-category-item",
@@ -2604,6 +2619,14 @@ fn ChannelRows(space: SpaceId) -> Element {
                                 onclick: move |_| select_channel(ui, open_space.clone(), id),
                             span { class: "rail-hash", "aria-hidden": "true", "#" }
                             span { class: "rail-name", title: "{name}", "{name}" }
+                            if in_call_here > 0 {
+                                span {
+                                    class: "rail-call",
+                                    title: "{in_call_here} in a call here",
+                                    "aria-hidden": "true",
+                                    "🔊 {in_call_here}"
+                                }
+                            }
                             if mention_count > 0 {
                                 span {
                                     class: "rail-mention",
@@ -2884,6 +2907,10 @@ fn TopBar() -> Element {
                         // (R10), which stays visible in every space.
                         if !ui.calls.read().contains(&space) {
                             CallControls { space }
+                        } else {
+                            // In a call in ANOTHER channel of this space: offer to
+                            // move to this channel's call.
+                            MoveCallHere { space }
                         }
                     }
                 }
@@ -3060,6 +3087,30 @@ fn StatusPopover() -> Element {
     }
 }
 
+/// Shown in the top bar while we are in a call in another channel of `space` than
+/// the one in view: one button that moves us to this channel's call.
+#[component]
+fn MoveCallHere(space: SpaceId) -> Element {
+    let ui = use_context::<Ui>();
+    let in_view = channel_in_view(&ui.selected_channel.read(), &ui.models.read(), &space);
+    if ui.call_rooms.read().get(&space) == Some(&in_view) {
+        return rsx! {};
+    }
+    let title = "Leave your current call and join this channel's";
+    rsx! {
+        button {
+            class: "call-btn call-start",
+            title: "{title}",
+            "aria-label": "{title}",
+            onclick: move |_| {
+                let space = space.clone();
+                spawn(async move { start_call(ui, &space, in_view).await });
+            },
+            "📞 Move call here"
+        }
+    }
+}
+
 /// Voice-call controls in the space header: a Call button
 /// when idle, or an "in call" indicator + Mute + End when a call is active. Thin —
 /// it only drives the [`RunnerHandle`] via the [`start_call`]/[`end_call`]/
@@ -3072,16 +3123,25 @@ fn CallControls(space: SpaceId) -> Element {
 
     if !in_call {
         let ch = space.clone();
+        // Every channel has its own call; this starts or joins the one of the
+        // channel in view.
+        let here = !call_room_members(ui, &space, &channel_in_view_now(ui, &space)).is_empty();
+        let (label, title) = if here {
+            ("📞 Join call", "Join this channel's voice call")
+        } else {
+            ("📞 Call", "Start a voice call in this channel")
+        };
         return rsx! {
             button {
                 class: "call-btn call-start",
-                title: "Start a voice call",
-                "aria-label": "Start a voice call",
+                title: "{title}",
+                "aria-label": "{title}",
                 onclick: move |_| {
                     let ch = ch.clone();
-                    spawn(async move { start_call(ui, &ch).await });
+                    let room = channel_in_view_now(ui, &ch);
+                    spawn(async move { start_call(ui, &ch, room).await });
                 },
-                "📞 Call"
+                "{label}"
             }
         };
     }
@@ -3909,12 +3969,11 @@ fn CallView(space: SpaceId) -> Element {
     let Some(session) = ui.session.read().clone() else {
         return rsx! {};
     };
-    let participants = ui
-        .call_participants
-        .read()
-        .get(&space)
-        .cloned()
-        .unwrap_or_default();
+    // Only the people in OUR room (the channel whose call we are in).
+    let Some(room) = ui.call_rooms.read().get(&space).copied() else {
+        return rsx! {};
+    };
+    let participants = call_room_members(ui, &space, &room);
     if participants.is_empty() {
         return rsx! {};
     }
@@ -7334,7 +7393,9 @@ fn shows_in_channel(message: &Message, channel: &ChannelId) -> bool {
     match &message.content {
         // A thread reply shows in its thread's panel, not in the channel feed.
         Content::Post(post) => post.channel == *channel && post.thread.is_none(),
-        Content::Call(_) | Content::Leave | Content::Unknown { .. } => channel.is_general(),
+        // A call line shows in the channel whose call it is about.
+        Content::Call(event) => event.channel() == *channel,
+        Content::Leave | Content::Unknown { .. } => channel.is_general(),
         Content::Reaction(_)
         | Content::Emoji(_)
         | Content::Edit { .. }
