@@ -946,6 +946,8 @@ pub(crate) enum Command {
     /// + attest a media connection to every current other member.
     StartCall {
         space: SpaceId,
+        /// The channel whose call (voice room) to join.
+        channel: ChannelId,
         reply: oneshot::Sender<Result<(), RunnerError>>,
     },
     /// End the media call on `space`: drop its tracks and tear down every media
@@ -1582,8 +1584,25 @@ impl RunnerHandle {
     /// member. Frames sent via [`Self::send_media`] then fan out over those
     /// connections. [`RunnerError::Engine`] (`NotJoined`) if we are not an active member.
     pub async fn start_call(&self, space: SpaceId) -> Result<(), RunnerError> {
-        self.request(|reply| Command::StartCall { space, reply })
-            .await?
+        self.start_call_in(space, ChannelId::GENERAL).await
+    }
+
+    /// [`Self::start_call`] in the call of `channel` (every channel of a space can
+    /// hold its own call, a voice ROOM). We are in at most one room per space: a
+    /// call already active in another channel of `space` is ended first. Only
+    /// members of the same room hear and see each other; a room is NOT a
+    /// confidentiality boundary (every member of the space holds the media keys).
+    pub async fn start_call_in(
+        &self,
+        space: SpaceId,
+        channel: ChannelId,
+    ) -> Result<(), RunnerError> {
+        self.request(|reply| Command::StartCall {
+            space,
+            channel,
+            reply,
+        })
+        .await?
     }
 
     /// End the media call on `space`: drop its local tracks and tear down every media
@@ -2153,6 +2172,8 @@ impl Runner {
             },
             call: crate::loop_state::call::CallState {
                 media_spaces: HashSet::new(),
+                rooms: HashMap::new(),
+                peer_rooms: HashMap::new(),
                 media_peers: HashMap::new(),
                 media_rekey_pending: HashMap::new(),
                 media_reserved: BTreeMap::new(),

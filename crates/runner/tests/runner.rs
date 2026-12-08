@@ -3328,6 +3328,74 @@ async fn call_stats_track_sent_and_received() {
     timeout(T, b.join).await.expect("b ended").expect("b clean");
 }
 
+/// A call per channel: a member in ANOTHER channel's call of the same space is not
+/// heard. A transmits a tone in room X; B, in `#general`'s call, decodes none of it;
+/// once B moves to room X the tone arrives.
+#[tokio::test]
+async fn a_call_in_another_channel_is_not_heard() {
+    use harmony_core_types::{CallEvent, ChannelId};
+    init_tracing();
+    let a_played: SharedFrames = Arc::new(Mutex::new(Vec::new()));
+    let b_played: SharedFrames = Arc::new(Mutex::new(Vec::new()));
+    let a = spawn_peer_with_media("alice", tone_backend(Arc::clone(&a_played))).await;
+    let b = spawn_peer_with_media("bob", listen_backend(Arc::clone(&b_played))).await;
+    let mut b_events = b.handle.events().expect("b events");
+    let ch = space();
+    let room = ChannelId([7; 32]);
+
+    found_and_join(&a, &b, &mut b_events, &ch).await;
+    timeout(T, a.handle.start_call_in(ch.clone(), room))
+        .await
+        .expect("a start")
+        .expect("a start ok");
+    // B learns which room A is in from the logged call op, BEFORE it joins a call
+    // (a member whose room is not known yet is let through).
+    wait_for(&mut b_events, "B sees A join room X", |e| {
+        matches!(e, EngineEvent::MessageReceived(m)
+            if m.content == Content::Call(CallEvent::JoinIn(room)))
+    })
+    .await;
+    timeout(T, b.handle.start_call(ch.clone()))
+        .await
+        .expect("b start")
+        .expect("b start ok");
+
+    // A is transmitting, and B (in #general's call) decodes none of it.
+    wait_for_call_stats(&a.handle, &ch, |s| s.frames_sent > 25).await;
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    let b_stats = b
+        .handle
+        .call_stats(ch.clone())
+        .await
+        .expect("call_stats")
+        .expect("b is in a call");
+    assert_eq!(
+        b_stats.frames_recv, 0,
+        "a member of another room must not be heard: {b_stats:?}"
+    );
+    assert!(
+        b_played
+            .lock()
+            .expect("lock")
+            .iter()
+            .all(|f| frames_rms(std::slice::from_ref(f)) < 50.0),
+        "nothing but silence reached B's speaker"
+    );
+
+    // B moves to room X: the same tone now arrives.
+    timeout(T, b.handle.start_call_in(ch.clone(), room))
+        .await
+        .expect("b move")
+        .expect("b move ok");
+    let b_recv = wait_for_call_stats(&b.handle, &ch, |s| s.frames_recv > 0).await;
+    assert_eq!(b_recv.decode_errors, 0, "no decode errors: {b_recv:?}");
+
+    a.handle.shutdown().await;
+    b.handle.shutdown().await;
+    timeout(T, a.join).await.expect("a ended").expect("a clean");
+    timeout(T, b.join).await.expect("b ended").expect("b clean");
+}
+
 /// Poll `call_stats(space)` until `pred` holds (or the budget elapses), returning
 /// the satisfying snapshot. Mirrors `wait_for_frames`' poll-over-a-budget style.
 async fn wait_for_call_stats(

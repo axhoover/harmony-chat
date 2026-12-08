@@ -8,6 +8,13 @@ pub(crate) struct CallState {
     /// by [`LoopState::do_end_call`] / leave). Drives outbound dispatch, inbound space
     /// attribution, and which spaces get media connections established.
     pub(crate) media_spaces: HashSet<SpaceId>,
+    /// The voice ROOM (the channel whose call) we are in, per media-active space.
+    pub(crate) rooms: HashMap<SpaceId, ChannelId>,
+    /// Which room each member of a space is in, from the newest logged
+    /// [`Content::Call`] op of each author (see [`note_call_op`]): the op's order
+    /// key, and `Some(room)` after a join or `None` after a leave. Media from a
+    /// member KNOWN to be in another room is dropped ([`LoopState::drop_other_rooms`]).
+    pub(crate) peer_rooms: HashMap<SpaceId, HashMap<IdentityId, PeerRoom>>,
     /// Per-media-active-space: the OTHER DEVICES we have dialed a media connection to
     /// (each MLS leaf is its own media peer), with the account each belongs to. Diffed
     /// against the live roster each tick (and on reconnect) so a new device is connected
@@ -193,6 +200,75 @@ pub(crate) struct VadState {
     pub(crate) last_loud_ms: u64,
 }
 
+/// What a roster sync leaves for its caller, which holds the engine mutably.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct CallFollowUps {
+    /// Spaces where a new account joined while we are in a call: log our join again.
+    pub(crate) announce: Vec<SpaceId>,
+    /// Spaces where another device of our account joined another room: hang up here.
+    pub(crate) taken_over: Vec<SpaceId>,
+}
+
+/// A member's newest call op: its order key `(logical, id)` and the room it left
+/// them in (`None` after a leave).
+pub(crate) type PeerRoom = (u64, MessageId, Option<ChannelId>);
+
+/// Fold one logged op into `rooms` if it is a valid [`Content::Call`]: per author
+/// the op with the greatest `(logical, id)` wins, so the result does not depend on
+/// arrival order. PURE.
+///
+/// TRUST: feed it only ops that arrived under MLS from their author (the live
+/// stream, our own sends, the store). The engine keeps call ops out of a
+/// newcomer's history bundle in both directions (`engine::bundle`), because a
+/// bundle's ops are vouched for by one member only: a forged "X joined another
+/// room" with a huge clock would otherwise silence X here.
+///
+/// ONE ROOM PER ACCOUNT: a logged op names its author's ACCOUNT, not a device, so
+/// two devices of one account cannot sit in two rooms of a space. The device whose
+/// join is older hangs up ([`LoopState::sync_all_media_connections`]).
+pub(crate) fn note_call_op(rooms: &mut HashMap<IdentityId, PeerRoom>, op: &Message) {
+    let Content::Call(event) = &op.content else {
+        return;
+    };
+    if op.content.validate().is_err() {
+        return;
+    }
+    let newer = rooms
+        .get(&op.author)
+        .is_none_or(|(logical, id, _)| (op.time.logical, &op.id.0) > (*logical, &id.0));
+    if newer {
+        let room = event.is_join().then(|| event.channel());
+        rooms.insert(op.author.clone(), (op.time.logical, op.id.clone(), room));
+    }
+}
+
+/// Whether media from `sender` belongs to another room than `mine`: true only when
+/// their newest call op is a join of a DIFFERENT channel. A member we know nothing
+/// about (their join has not arrived yet) is let through, so audio is never lost
+/// to a late op; rooms are a courtesy, not a confidentiality boundary. PURE.
+pub(crate) fn in_other_room(
+    rooms: Option<&HashMap<IdentityId, PeerRoom>>,
+    sender: &IdentityId,
+    mine: ChannelId,
+) -> bool {
+    rooms
+        .and_then(|rooms| rooms.get(sender))
+        .and_then(|(_, _, room)| *room)
+        .is_some_and(|room| room != mine)
+}
+
+/// Whether the roster gained an ACCOUNT (not just another device of a known one, and
+/// not a device of ours): someone who could not read the join we logged earlier. PURE.
+pub(crate) fn new_account_joined(
+    previous: &BTreeMap<DeviceId, IdentityId>,
+    current: &BTreeMap<DeviceId, IdentityId>,
+    me: &IdentityId,
+) -> bool {
+    current
+        .values()
+        .any(|owner| owner != me && !previous.values().any(|known| known == owner))
+}
+
 /// RMS (root-mean-square) energy of a decoded PCM frame on the i16 scale. `0.0` for an
 /// empty frame. Accumulates squares in `f64` so a full 960-sample peak frame never
 /// overflows (960 · 32767² ≈ 1e12, far inside f64's exact-integer range).
@@ -369,12 +445,31 @@ impl LoopState {
         &mut self,
         engine: &mut Engine<S>,
         space: SpaceId,
+        channel: ChannelId,
     ) -> Result<(), RunnerError> {
         if engine.epoch(&space).is_none() {
             return Err(RunnerError::Engine(harmony_engine::EngineError::NotJoined(
                 space,
             )));
         }
+        // One room per space: moving to another channel's call leaves this one first.
+        match self.call.rooms.get(&space) {
+            Some(room) if *room == channel => return Ok(()),
+            Some(_) => self.do_end_call(engine, space.clone()).await,
+            None => {}
+        }
+        // Who is already in which room, from the log (a restart forgets the map).
+        // Every call op in the store arrived under MLS: bundles never carry one.
+        match engine.space_meta(&space) {
+            Ok(ops) => {
+                let rooms = self.call.peer_rooms.entry(space.clone()).or_default();
+                for op in &ops {
+                    note_call_op(rooms, op);
+                }
+            }
+            Err(e) => tracing::warn!(error = %e, ?space, "could not read the call ops"),
+        }
+        self.call.rooms.insert(space.clone(), channel);
         self.call.media_spaces.insert(space.clone());
         // Register the shared call layout so frames can be both sent and received
         // (media-core's track-kind namespace is call-global).
@@ -423,7 +518,8 @@ impl LoopState {
         // Announce our presence in the call on the message plane (best-effort) so
         // every peer learns a call is active and who is in it (see
         // [`Self::emit_call_event`]). The local echo also updates our own indicator.
-        self.emit_call_event(engine, &space, CallEvent::Join).await;
+        self.emit_call_event(engine, &space, CallEvent::join(channel))
+            .await;
         self.call
             .media_peers
             .insert(space, members.into_iter().collect());
@@ -441,7 +537,14 @@ impl LoopState {
         if self.call.media_spaces.remove(&space) {
             // Broadcast the Leave BEFORE tearing down (the space is still joined here,
             // and on `do_leave` the MLS leave happens after this returns).
-            self.emit_call_event(engine, &space, CallEvent::Leave).await;
+            let room = self
+                .call
+                .rooms
+                .get(&space)
+                .copied()
+                .unwrap_or(ChannelId::GENERAL);
+            self.emit_call_event(engine, &space, CallEvent::leave(room))
+                .await;
             if let Err(e) = engine.remove_local_track(&space, CALL_VOICE_TRACK) {
                 tracing::debug!(error = %e, ?space, "could not remove voice track");
             }
@@ -449,6 +552,7 @@ impl LoopState {
                 tracing::debug!(error = %e, ?space, "could not remove screen track");
             }
         }
+        self.call.rooms.remove(&space);
         if let Some(peers) = self.call.media_peers.remove(&space) {
             for device in peers.into_keys() {
                 let transport = Arc::clone(&self.transport);
@@ -736,13 +840,23 @@ impl LoopState {
     /// call down entirely if the space is no longer active (left). Called every tick —
     /// a membership change surfaces as an event that carries no identity, so the runner
     /// diffs the roster here instead. Steady state (no change) does no work.
-    pub(crate) fn sync_all_media_connections<S: RunnerStore>(&mut self, engine: &Engine<S>) {
+    ///
+    /// Returns what the caller (which holds the engine mutably) must still do: see
+    /// [`CallFollowUps`].
+    pub(crate) fn sync_all_media_connections<S: RunnerStore>(
+        &mut self,
+        engine: &Engine<S>,
+    ) -> CallFollowUps {
         let spaces: Vec<SpaceId> = self.call.media_spaces.iter().cloned().collect();
         let mut speaking_events: Vec<EngineEvent> = Vec::new();
+        let mut follow_ups = CallFollowUps::default();
+        let me = engine.identity().clone();
         for space in spaces {
             // Space no longer active (we left it): drop the call.
             if engine.epoch(&space).is_none() {
                 self.call.media_spaces.remove(&space);
+                self.call.rooms.remove(&space);
+                self.call.peer_rooms.remove(&space);
                 self.call.media_io.remove(&space);
                 self.screen.screen_io.remove(&space);
                 self.call.call_stats.remove(&space);
@@ -772,8 +886,25 @@ impl LoopState {
                 .filter(|d| !previous.contains_key(*d))
                 .copied()
                 .collect();
+            // A NEW ACCOUNT joined the space mid-call: it cannot read the join we
+            // logged before its first epoch (and its history bundle carries no call
+            // ops), so say again which room we are in.
+            let newcomer = new_account_joined(&previous, &current, &me);
+            if newcomer {
+                follow_ups.announce.push(space.clone());
+            }
             if !added.is_empty() {
                 self.media_connect_members(&space, added.into_iter());
+            }
+            if let Some(rooms) = self.call.peer_rooms.get_mut(&space) {
+                // Forget the rooms of accounts that are no longer members.
+                rooms.retain(|who, _| *who == me || current.values().any(|owner| owner == who));
+                // Our account's newest call op joins ANOTHER room than the one this
+                // device is in: another of our devices took the call there.
+                let mine = self.call.rooms.get(&space).copied();
+                if mine.is_some_and(|mine| in_other_room(Some(rooms), &me, mine)) {
+                    follow_ups.taken_over.push(space.clone());
+                }
             }
             let departed: Vec<(DeviceId, IdentityId)> = previous
                 .into_iter()
@@ -818,6 +949,28 @@ impl LoopState {
             self.call.media_peers.insert(space, current);
         }
         self.drain_events(speaking_events);
+        follow_ups
+    }
+
+    /// Carry out what [`Self::sync_all_media_connections`] found: announce our room
+    /// again where a new account joined, and hang up where another device of our
+    /// account took the call to another room (one room per account, see
+    /// [`note_call_op`]).
+    pub(crate) async fn follow_up_calls<S: RunnerStore>(
+        &mut self,
+        engine: &mut Engine<S>,
+        follow_ups: CallFollowUps,
+    ) {
+        for space in follow_ups.taken_over {
+            self.do_end_call(engine, space.clone()).await;
+            self.drain_events(vec![EngineEvent::CallMovedToAnotherDevice { space }]);
+        }
+        for space in follow_ups.announce {
+            if let Some(room) = self.call.rooms.get(&space).copied() {
+                self.emit_call_event(engine, &space, CallEvent::join(room))
+                    .await;
+            }
+        }
     }
 
     /// Dispatch one [`OutboundMedia`] over the attested media carrier: send the SAME
@@ -1022,6 +1175,52 @@ impl LoopState {
             }
             Err(e) => tracing::warn!(error = %e, "self-test codec init failed"),
         }
+    }
+
+    /// Fold every logged call op among `events` into [`CallState::peer_rooms`].
+    pub(crate) fn note_call_ops(&mut self, events: &[EngineEvent]) {
+        for event in events {
+            if let EngineEvent::MessageReceived(message) = event {
+                if matches!(message.content, Content::Call(_)) {
+                    let rooms = self
+                        .call
+                        .peer_rooms
+                        .entry(message.space.clone())
+                        .or_default();
+                    note_call_op(rooms, message);
+                }
+            }
+        }
+    }
+
+    /// Drop inbound media frames (voice and screen) from members who are in ANOTHER
+    /// voice room of the same space than ours, so only our room is heard and seen.
+    pub(crate) fn drop_other_rooms(&self, events: &mut Vec<EngineEvent>) {
+        if self.call.rooms.is_empty() {
+            return;
+        }
+        events.retain(|event| match event {
+            EngineEvent::MediaFrame { space, sender, .. } => match self.call.rooms.get(space) {
+                Some(mine) => !in_other_room(self.call.peer_rooms.get(space), sender, *mine),
+                None => true,
+            },
+            // A lost frame names only the device: conceal nothing for a member of
+            // another room either.
+            EngineEvent::MediaLoss { space, device, .. } => {
+                let owner = self
+                    .call
+                    .media_peers
+                    .get(space)
+                    .and_then(|peers| peers.get(device));
+                match (self.call.rooms.get(space), owner) {
+                    (Some(mine), Some(owner)) => {
+                        !in_other_room(self.call.peer_rooms.get(space), owner, *mine)
+                    }
+                    _ => true,
+                }
+            }
+            _ => true,
+        });
     }
 
     /// Decode inbound VOICE frames/losses and STAGE the resulting PCM per sender for the

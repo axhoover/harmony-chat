@@ -454,6 +454,9 @@ fn channel_changes_validate_and_round_trip() {
         ChannelChange::Create {
             name: " design ".to_string(),
         },
+        ChannelChange::CreateVoice {
+            name: "General".to_string(),
+        },
         ChannelChange::Rename {
             target: other,
             name: "design-2".to_string(),
@@ -479,6 +482,9 @@ fn channel_changes_validate_and_round_trip() {
     let bad = [
         ChannelChange::Create {
             name: "   ".to_string(),
+        },
+        ChannelChange::CreateVoice {
+            name: "bell\u{7}".to_string(),
         },
         ChannelChange::Create {
             name: "x".repeat(MAX_CHANNEL_NAME_CHARS + 1),
@@ -540,6 +546,28 @@ fn call_event_round_trips() {
         ));
     }
     assert_ne!(CallEvent::Join, CallEvent::Leave);
+    // A call in another channel names it; the general room has ONE encoding.
+    let room = crate::ChannelId([9; 32]);
+    assert_eq!(CallEvent::join(room), CallEvent::JoinIn(room));
+    assert_eq!(CallEvent::leave(room), CallEvent::LeaveIn(room));
+    assert_eq!(CallEvent::join(crate::ChannelId::GENERAL), CallEvent::Join);
+    assert_eq!(
+        CallEvent::leave(crate::ChannelId::GENERAL),
+        CallEvent::Leave
+    );
+    assert_eq!(CallEvent::JoinIn(room).channel(), room);
+    assert_eq!(CallEvent::Leave.channel(), crate::ChannelId::GENERAL);
+    assert!(CallEvent::JoinIn(room).is_join() && !CallEvent::LeaveIn(room).is_join());
+    assert!(Content::Call(CallEvent::JoinIn(room)).validate().is_ok());
+    for event in [
+        CallEvent::JoinIn(crate::ChannelId::GENERAL),
+        CallEvent::LeaveIn(crate::ChannelId::GENERAL),
+    ] {
+        assert_eq!(
+            Content::Call(event).validate(),
+            Err(ContentError::GeneralChannel)
+        );
+    }
 }
 
 #[test]

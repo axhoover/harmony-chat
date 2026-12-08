@@ -2,7 +2,7 @@
 //! display fold, notices, and the small `Ui`-mutating actions. No `rsx!` here —
 //! these are functions over the shared state in `crate::state`.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 
@@ -75,6 +75,30 @@ pub(crate) fn channel_in_view(
 /// [`channel_in_view`] over the live state, without subscribing the caller.
 pub(crate) fn channel_in_view_now(ui: Ui, space: &SpaceId) -> ChannelId {
     channel_in_view(&ui.selected_channel.peek(), &ui.models.peek(), space)
+}
+
+/// Whether `channel` is a VOICE channel of `space`: the only kind the app offers
+/// (and shows) a call in. Subscribes the caller.
+pub(crate) fn is_voice_channel(ui: Ui, space: &SpaceId, channel: &ChannelId) -> bool {
+    ui.models
+        .read()
+        .get(space)
+        .is_some_and(|model| model.channels.is_voice(channel))
+}
+
+/// The name every new space's first voice channel gets.
+pub(crate) const DEFAULT_VOICE_CHANNEL: &str = "General";
+
+/// Give a space we just founded its first voice channel, so a call can start
+/// without anyone creating one. Best-effort: a failure only means the founder
+/// creates it by hand.
+pub(crate) async fn add_default_voice_channel(session: &Session, space: &SpaceId) {
+    let create = Content::Channel(harmony_core_types::ChannelChange::CreateVoice {
+        name: DEFAULT_VOICE_CHANNEL.to_string(),
+    });
+    if let Err(e) = session.handle.send_op(space.clone(), create, None).await {
+        tracing::warn!(?space, "could not create the first voice channel: {e}");
+    }
 }
 
 /// The name of the channel in view in `space` (subscribes the caller, for a render).
@@ -496,24 +520,57 @@ pub(crate) fn drop_space_messages(mut ui: Ui, space: &SpaceId) {
     ui.messages.write().remove(space);
 }
 
-/// Fold a propagated [`CallEvent`] into the per-space call-participant set: `Join`
-/// adds the author, `Leave` removes them; an empty set drops the key (no active call).
-/// This is how every peer learns who is in a space's call from the message rail.
-pub(crate) fn fold_call_event(mut ui: Ui, space: &SpaceId, author: &IdentityId, kind: CallEvent) {
+/// Fold a propagated [`CallEvent`] into the per-space call participants: a join
+/// puts the author in the room (channel) the event names, a leave of the room they
+/// are in removes them; an empty map drops the key (no active call). This is how
+/// every peer learns who is in which call from the message rail.
+///
+/// Returns whether anything changed: a member already in a room says so again when
+/// a newcomer joins the space (the runner's re-announce), which is not news.
+pub(crate) fn fold_call_event(
+    mut ui: Ui,
+    space: &SpaceId,
+    author: &IdentityId,
+    kind: CallEvent,
+) -> bool {
     let mut map = ui.call_participants.write();
-    match kind {
-        CallEvent::Join => {
-            map.entry(space.clone()).or_default().insert(author.clone());
+    let room = kind.channel();
+    if kind.is_join() {
+        map.entry(space.clone())
+            .or_default()
+            .insert(author.clone(), room)
+            != Some(room)
+    } else if let Some(rooms) = map.get_mut(space) {
+        let left = rooms.get(author) == Some(&room);
+        if left {
+            rooms.remove(author);
         }
-        CallEvent::Leave => {
-            if let Some(set) = map.get_mut(space) {
-                set.remove(author);
-                if set.is_empty() {
-                    map.remove(space);
-                }
-            }
+        if rooms.is_empty() {
+            map.remove(space);
         }
+        left
+    } else {
+        false
     }
+}
+
+/// Who is in the call of `channel` in `space`, sorted (subscribes the caller).
+pub(crate) fn call_room_members(
+    ui: Ui,
+    space: &SpaceId,
+    channel: &ChannelId,
+) -> BTreeSet<IdentityId> {
+    ui.call_participants
+        .read()
+        .get(space)
+        .map(|rooms| {
+            rooms
+                .iter()
+                .filter(|(_, room)| *room == channel)
+                .map(|(who, _)| who.clone())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Reorder the rail by moving `src` to `target`'s position, then persist the new
@@ -710,13 +767,32 @@ pub(crate) fn clear_card_fetching(mut ui: Ui, identity: &IdentityId) {
 // Voice call controls — the GUI only drives the handle.
 // ============================================================================
 
-/// Start a voice call on `space`: ask the runner to start it (dial + attest the
-/// other members), then mark it in-call locally and ensure we begin unmuted. A
-/// failure surfaces as a toast; no protocol logic lives here.
-pub(crate) async fn start_call(mut ui: Ui, space: &SpaceId) {
+/// Start (or join) the voice call of `channel` in `space`: ask the runner to start
+/// it (dial + attest the other members), then mark it in-call locally and ensure we
+/// begin unmuted. We are in one call per space: a call in another channel of
+/// `space` is ended first. A failure surfaces as a toast; no protocol logic lives
+/// here.
+pub(crate) async fn start_call(mut ui: Ui, space: &SpaceId, channel: ChannelId) {
     let Some(session) = ui.session.peek().clone() else {
         return;
     };
+    // Calls live in voice channels only.
+    let voice = ui
+        .models
+        .peek()
+        .get(space)
+        .is_some_and(|model| model.channels.is_voice(&channel));
+    if !voice {
+        show_notice(ui, "Calls happen in voice channels.".to_string());
+        return;
+    }
+    let current = ui.call_rooms.peek().get(space).copied();
+    match current {
+        Some(room) if room == channel => return,
+        // Moving rooms: clear the old call's local markers (speaking, shares).
+        Some(_) => end_call(ui, space).await,
+        None => {}
+    }
     // A call shares the one audio device with the self-test monitor; stop it first so it
     // cannot echo into the call (defends the case of starting a call without first closing
     // Settings — the normal close path is already covered by Shell's auto-stop effect).
@@ -724,9 +800,10 @@ pub(crate) async fn start_call(mut ui: Ui, space: &SpaceId) {
         ui.self_test.set(false);
         let _ = session.handle.stop_self_test().await;
     }
-    match session.handle.start_call(space.clone()).await {
+    match session.handle.start_call_in(space.clone(), channel).await {
         Ok(()) => {
             ui.calls.write().insert(space.clone());
+            ui.call_rooms.write().insert(space.clone(), channel);
             // A fresh call begins unmuted (keep the flag and the UI mirror in step).
             session.muted.store(false, Ordering::Relaxed);
             ui.muted.set(false);
@@ -747,11 +824,18 @@ pub(crate) async fn start_call(mut ui: Ui, space: &SpaceId) {
 
 /// End the voice call on `space`: tear it down in the runner and clear the local
 /// in-call + speaking + screen-share markers. Idempotent.
-pub(crate) async fn end_call(mut ui: Ui, space: &SpaceId) {
+pub(crate) async fn end_call(ui: Ui, space: &SpaceId) {
     if let Some(session) = ui.session.peek().clone() {
         let _ = session.handle.end_call(space.clone()).await;
     }
+    clear_call_ui(ui, space);
+}
+
+/// Forget this device's call on `space` in the UI (the runner has already ended it,
+/// or is told to by [`end_call`]).
+pub(crate) fn clear_call_ui(mut ui: Ui, space: &SpaceId) {
     ui.calls.write().remove(space);
+    ui.call_rooms.write().remove(space);
     ui.speaking.write().remove(space);
     // Per-participant pings are call-scoped; drop them so no stale ping lingers. Keyed
     // by identity, so clear the whole map (a call is single-instance in practice).

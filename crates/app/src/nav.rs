@@ -60,9 +60,26 @@ pub(crate) fn space_color(name: &str) -> String {
 #[component]
 pub(crate) fn SpaceRail() -> Element {
     let ui = use_context::<Ui>();
-    let spaces = ui.spaces.read().clone();
-    let joining = ui.joining.read().clone();
+    // A private channel is listed under its parent space, not in the rail.
+    let family = crate::private_channels::family_now(ui);
+    let all_spaces = ui.spaces.read().clone();
+    let spaces: Vec<SpaceId> = all_spaces
+        .iter()
+        .filter(|s| !family.contains_key(*s))
+        .cloned()
+        .collect();
+    let joining: Vec<SpaceId> = ui
+        .joining
+        .read()
+        .iter()
+        .filter(|s| !family.contains_key(*s))
+        .cloned()
+        .collect();
     let selected = ui.selected.read().clone();
+    // The rail highlights the parent while one of its private channels is open.
+    let selected_top = selected
+        .as_ref()
+        .map(|s| family.get(s).unwrap_or(s).clone());
     let unread = ui.unread.read().clone();
     let mentions = ui.mentions.read().clone();
     let calls = ui.call_participants.read().clone();
@@ -117,9 +134,25 @@ pub(crate) fn SpaceRail() -> Element {
                 }
                 for space in spaces.iter() {
                     {
-                        let is_selected = selected.as_ref() == Some(space);
+                        let is_selected = selected_top.as_ref() == Some(space);
                         let model = models.get(space);
-                        let in_view = is_selected.then(|| channel_in_view(&chosen, &models, space));
+                        // The channel in view reads as zero, but only while this
+                        // space itself (not one of its private channels) is open.
+                        let in_view = (selected.as_ref() == Some(space))
+                            .then(|| channel_in_view(&chosen, &models, space));
+                        // Its private channels' counts show on its icon (the one
+                        // that is open reads as zero).
+                        let (child_unread, child_mentions) = all_spaces
+                            .iter()
+                            .filter(|c| family.get(*c) == Some(space) && selected.as_ref() != Some(*c))
+                            .fold((0u32, 0u32), |(u, m), c| {
+                                let (show_u, show_m) =
+                                    settings.notify_level_for(&c.to_hex()).badges();
+                                let model = models.get(c);
+                                let add_u = if show_u { space_badge(unread.get(c), model, None) } else { 0 };
+                                let add_m = if show_m { space_badge(mentions.get(c), model, None) } else { 0 };
+                                (u.saturating_add(add_u), m.saturating_add(add_m))
+                            });
                         // The space's notify level hides badges (Settings → Notifications):
                         // `@mentions` keeps only the mention badge, a muted space shows none.
                         let (show_unread, show_mentions) =
@@ -128,12 +161,14 @@ pub(crate) fn SpaceRail() -> Element {
                             space_badge(unread.get(space), model, in_view)
                         } else {
                             0
-                        };
+                        }
+                        .saturating_add(child_unread);
                         let mention_count = if show_mentions {
                             space_badge(mentions.get(space), model, in_view)
                         } else {
                             0
-                        };
+                        }
+                        .saturating_add(child_mentions);
                         let muted = !show_unread && !show_mentions;
                         let call_count = calls.get(space).map_or(0, |s| s.len());
                         // The person's call-indicator preference decides whether the
@@ -273,7 +308,13 @@ pub(crate) fn SpaceRail() -> Element {
 #[component]
 pub(crate) fn SidePane() -> Element {
     let ui = use_context::<Ui>();
-    let selected = ui.selected.read().clone();
+    // An open private channel shows its parent's pane (it is a row in it).
+    let family = crate::private_channels::family_now(ui);
+    let selected = ui
+        .selected
+        .read()
+        .as_ref()
+        .map(|s| family.get(s).unwrap_or(s).clone());
     rsx! {
         div { class: "side-pane",
             match selected {
@@ -349,11 +390,18 @@ fn CallPanel() -> Element {
     let Some(space) = ui.calls.read().iter().next().cloned() else {
         return rsx! {};
     };
-    let people = ui
-        .call_participants
-        .read()
-        .get(&space)
-        .map_or(0, |s| s.len());
+    let room = ui.call_rooms.read().get(&space).copied();
+    let people = room.map_or(0, |room| call_room_members(ui, &space, &room).len());
+    let room_name = {
+        let models = ui.models.read();
+        room.and_then(|room| {
+            models
+                .get(&space)
+                .and_then(|m| m.channels.get(&room))
+                .map(|c| c.name.clone())
+        })
+        .unwrap_or_else(|| harmony_core_types::ChannelId::GENERAL_NAME.to_string())
+    };
     let open_space = space.clone();
     let here = ui.selected.read().as_ref() == Some(&space);
     let name = crate::space_label(ui, &space);
@@ -364,13 +412,13 @@ fn CallPanel() -> Element {
                 div { class: "call-panel-text",
                     strong { "In a call" }
                     if here {
-                        span { "{name} · {people} here" }
+                        span { "{name} · 🔊 {room_name} · {people} here" }
                     } else {
                         button {
                             class: "call-panel-open",
                             title: "Go to the call",
                             onclick: move |_| select_space(ui, open_space.clone()),
-                            "{name} · {people} here"
+                            "{name} · 🔊 {room_name} · {people} here"
                         }
                     }
                 }

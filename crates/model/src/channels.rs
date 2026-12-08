@@ -25,7 +25,7 @@ use std::collections::{BTreeSet, HashMap};
 
 use harmony_core_types::{
     validate_category_name, validate_channel_name, validate_channel_topic, ChannelChange,
-    ChannelId, Content, IdentityId, Message, MessageId, SpaceId,
+    ChannelId, ChannelKind, Content, IdentityId, Message, MessageId, SpaceId,
 };
 
 use crate::{order_key, ordered_valid, OrderKey};
@@ -44,6 +44,8 @@ pub struct ChannelView {
     pub category: String,
     /// Its rank within the category (lower first).
     pub rank: i32,
+    /// Text, or voice (the only kind that holds a call). `#general` is text.
+    pub kind: ChannelKind,
 }
 
 /// A space's channels in display order: [`ChannelId::GENERAL`] first, then the rest
@@ -64,6 +66,7 @@ impl Default for ChannelList {
                 topic: String::new(),
                 category: String::new(),
                 rank: 0,
+                kind: ChannelKind::Text,
             }],
             private: Vec::new(),
         }
@@ -88,6 +91,13 @@ pub struct PrivateLink {
 }
 
 impl ChannelList {
+    /// Whether `channel` is a listed VOICE channel (the only kind that holds a call).
+    pub fn is_voice(&self, channel: &ChannelId) -> bool {
+        self.channels
+            .iter()
+            .any(|view| view.id == *channel && view.kind == ChannelKind::Voice)
+    }
+
     /// The channels in display order (never empty: `#general` is always first).
     pub fn iter(&self) -> impl Iterator<Item = &ChannelView> {
         self.channels.iter()
@@ -139,6 +149,7 @@ pub(crate) fn fold_channel_changes<'a>(
     struct Made {
         created: OrderKey,
         creator: IdentityId,
+        kind: ChannelKind,
         name: String,
         renamed: Option<OrderKey>,
         deleted: bool,
@@ -149,14 +160,15 @@ pub(crate) fn fold_channel_changes<'a>(
     let mut general_topic: Option<(OrderKey, String)> = None;
     let mut made: HashMap<ChannelId, Made> = HashMap::new();
     for (order, id, author, change) in &changes {
-        if let ChannelChange::Create { name } = change {
+        if let Some((name, kind)) = change.creates() {
             // Validated already; the trimmed form is what every client shows.
-            let name = validate_channel_name(name).unwrap_or_else(|_| name.clone());
+            let name = validate_channel_name(name).unwrap_or_else(|_| name.to_string());
             made.insert(
                 ChannelId::created_by(id),
                 Made {
                     created: *order,
                     creator: (*author).clone(),
+                    kind,
                     name,
                     renamed: None,
                     deleted: false,
@@ -168,7 +180,7 @@ pub(crate) fn fold_channel_changes<'a>(
     }
     for (order, _, _, change) in &changes {
         match change {
-            ChannelChange::Create { .. } => {}
+            ChannelChange::Create { .. } | ChannelChange::CreateVoice { .. } => {}
             ChannelChange::Rename { target, name } => {
                 if let Some(channel) = made.get_mut(target) {
                     let newer = channel.renamed.is_none_or(|last| *order > last);
@@ -284,6 +296,7 @@ pub(crate) fn fold_channel_changes<'a>(
                     topic: m.topic.map(|(_, t)| t).unwrap_or_default(),
                     category,
                     rank,
+                    kind: m.kind,
                 },
             )
         })

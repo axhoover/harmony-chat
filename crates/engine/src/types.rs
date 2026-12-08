@@ -577,6 +577,11 @@ pub enum EngineEvent {
     /// also yields our own [`Self::ScreenShareChanged`]). RUNNER-emitted and LOCAL, like
     /// [`Self::SpeakingChanged`]; lets the app flip its Share button back and say why.
     ScreenShareEnded { space: SpaceId },
+    /// OUR call on `space` ended on THIS device because another device of our account
+    /// joined a call in another channel of the space (an account is in one voice room
+    /// per space). RUNNER-emitted and LOCAL, like [`Self::ScreenShareEnded`]; lets the
+    /// app clear its call controls and say why.
+    CallMovedToAnotherDevice { space: SpaceId },
     /// A membership change on `space` (an add, removal or key update) was refused
     /// because its commit or Welcome would not fit its carrier
     /// ([`EngineError::CommitTooLarge`]): the space has outgrown what one change can

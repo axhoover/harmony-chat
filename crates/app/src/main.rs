@@ -37,6 +37,7 @@ mod nav;
 mod notify;
 mod onboarding;
 mod paths;
+mod private_channels;
 mod profile;
 mod render;
 mod revisions;
@@ -55,8 +56,8 @@ use dioxus::desktop::{use_asset_handler, Config, LogicalSize, WindowBuilder};
 use dioxus::prelude::*;
 
 use harmony_core_types::{
-    CallEvent, ChannelChange, ChannelId, Content, EmojiChange, EmojiRef, FileRef, IdentityId,
-    Message, MessageId, Post, PresenceState, Reaction, ReactionOp, SpaceId, MAX_FILE_BYTES,
+    ChannelChange, ChannelId, Content, EmojiChange, EmojiRef, FileRef, IdentityId, Message,
+    MessageId, Post, PresenceState, Reaction, ReactionOp, SpaceId, MAX_FILE_BYTES,
     MAX_POST_TEXT_BYTES,
 };
 use harmony_engine::{Engine, EngineConfig, EngineEvent};
@@ -216,6 +217,8 @@ fn App() -> Element {
         invite: use_signal(|| None),
         space_settings: use_signal(|| None),
         roles_modal: use_signal(|| None),
+        private_prompt: use_signal(|| None),
+        private_asked: use_signal(HashSet::new),
         join_prefill: use_signal(String::new),
         domains: use_signal(HashMap::new),
         domain_checked: use_signal(HashMap::new),
@@ -233,6 +236,7 @@ fn App() -> Element {
         mentions: use_signal(HashMap::new),
         mention_inbox: use_signal(|| false),
         call_participants: use_signal(HashMap::new),
+        call_rooms: use_signal(HashMap::new),
         speaking: use_signal(HashMap::new),
         rtt: use_signal(HashMap::new),
         muted: use_signal(|| false),
@@ -1011,13 +1015,15 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 // Fold a call presence signal into the per-space participant set
                 // (drives the rail's active-call indicator + count).
                 if let Some(kind) = call_kind {
-                    fold_call_event(ui, &space, &author, kind);
+                    let changed = fold_call_event(ui, &space, &author, kind);
                     // Tell a screen reader who came and went, while WE are in that call.
-                    if !is_own && !already_present && ui.calls.peek().contains(&space) {
+                    let my_room = ui.call_rooms.peek().get(&space).copied();
+                    if changed && !is_own && !already_present && my_room == Some(kind.channel()) {
                         let name = spoken_name(ui, &author);
-                        let text = match kind {
-                            CallEvent::Join => format!("{name} joined the call"),
-                            CallEvent::Leave => format!("{name} left the call"),
+                        let text = if kind.is_join() {
+                            format!("{name} joined the call")
+                        } else {
+                            format!("{name} left the call")
                         };
                         a11y::announce(ui, a11y::Announcement::polite(text));
                     }
@@ -1200,6 +1206,7 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 ui.typing.write().remove(&space);
                 forget_read_markers(ui, &space);
                 ui.call_participants.write().remove(&space);
+                ui.call_rooms.write().remove(&space);
                 ui.speaking.write().remove(&space);
                 // Call-scoped per-participant pings; clear them (keyed by identity).
                 ui.rtt.write().clear();
@@ -1430,6 +1437,14 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 show_notice(
                     ui,
                     "Screen share ended: the shared window was closed.".to_string(),
+                );
+            }
+            EngineEvent::CallMovedToAnotherDevice { space } => {
+                helpers::clear_call_ui(ui, &space);
+                show_notice(
+                    ui,
+                    "This call ended here: another of your devices joined a call in a different channel."
+                        .to_string(),
                 );
             }
             EngineEvent::MembershipChangeTooLarge { what, len, .. } => {
@@ -2353,6 +2368,9 @@ fn Shell() -> Element {
         if ui.roles_modal.read().is_some() {
             roles_ui::RolesModal {}
         }
+        if ui.private_prompt.read().is_some() {
+            private_channels::PrivateModal {}
+        }
         if ui.leave_confirm.read().is_some() {
             LeaveModal {}
         }
@@ -2478,6 +2496,18 @@ fn ChannelRows(space: SpaceId) -> Element {
     let unread = unread.get(&space);
     let mentions = mentions.get(&space);
     let create_space = space.clone();
+    let voice_space = space.clone();
+    let private_space = space.clone();
+    // Who is in which voice channel's call (listed under the channel's row).
+    let call_rooms = ui
+        .call_participants
+        .read()
+        .get(&space)
+        .cloned()
+        .unwrap_or_default();
+    // While one of this space's private channels is open, none of its own
+    // channels is the one in view.
+    let this_space_open = ui.selected.read().as_ref() == Some(&space);
     // Creating, renaming and deleting a channel all need Manage channels; every
     // member's engine enforces it, this only hides controls that would be refused.
     let can_manage =
@@ -2492,8 +2522,8 @@ fn ChannelRows(space: SpaceId) -> Element {
                 if can_manage {
                 button {
                     class: "rail-channel-add",
-                    title: "Create a channel",
-                    "aria-label": "Create a channel",
+                    title: "Create a text channel",
+                    "aria-label": "Create a text channel",
                     onclick: move |_| {
                         ui.channel_prompt.clone().set(Some(ChannelPrompt {
                             space: create_space.clone(),
@@ -2501,6 +2531,30 @@ fn ChannelRows(space: SpaceId) -> Element {
                         }));
                     },
                     "+"
+                }
+                button {
+                    class: "rail-channel-add",
+                    title: "Create a voice channel",
+                    "aria-label": "Create a voice channel",
+                    onclick: move |_| {
+                        ui.channel_prompt.clone().set(Some(ChannelPrompt {
+                            space: voice_space.clone(),
+                            action: ChannelAction::CreateVoice,
+                        }));
+                    },
+                    "🔊"
+                }
+                button {
+                    class: "rail-channel-add",
+                    title: "Create a private channel",
+                    "aria-label": "Create a private channel",
+                    onclick: move |_| {
+                        ui.private_prompt.clone().set(Some(private_channels::PrivatePrompt {
+                            parent: private_space.clone(),
+                            channel: None,
+                        }));
+                    },
+                    "🔒"
                 }
                 }
             }
@@ -2520,7 +2574,7 @@ fn ChannelRows(space: SpaceId) -> Element {
                     // Topic, category and position need Manage channels too.
                     let can_edit = can_manage;
                     let edit_space = space.clone();
-                    let is_open = id == in_view;
+                    let is_open = this_space_open && id == in_view;
                     let unread_count = if is_open {
                         0
                     } else {
@@ -2550,7 +2604,26 @@ fn ChannelRows(space: SpaceId) -> Element {
                     } else {
                         unread_count.to_string()
                     };
-                    let label = a11y::channel_label(&name, mention_count, unread_count);
+                    let is_voice = channel.kind == harmony_core_types::ChannelKind::Voice;
+                    // Who is in this voice channel's call, listed under its row.
+                    let in_call: Vec<(String, String)> = if is_voice {
+                        call_rooms
+                            .iter()
+                            .filter(|(_, room)| **room == id)
+                            .map(|(who, _)| (short_hex(&who.0).to_string(), roles_ui::display_name(ui, who)))
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    let in_call_here = in_call.len();
+                    let icon = if is_voice { "🔊" } else { "#" };
+                    let mut label = a11y::channel_label(&name, mention_count, unread_count);
+                    if is_voice {
+                        label = format!("Voice channel {label}");
+                    }
+                    if in_call_here > 0 {
+                        label.push_str(&format!(", {in_call_here} in the call"));
+                    }
                     rsx! {
                         if let Some(name) = header {
                             li { key: "cat-{name}", class: "rail-category-item",
@@ -2580,7 +2653,7 @@ fn ChannelRows(space: SpaceId) -> Element {
                                 "aria-label": "{label}",
                                 "aria-current": if is_open { "page" } else { "false" },
                                 onclick: move |_| select_channel(ui, open_space.clone(), id),
-                            span { class: "rail-hash", "aria-hidden": "true", "#" }
+                            span { class: "rail-hash", "aria-hidden": "true", "{icon}" }
                             span { class: "rail-name", title: "{name}", "{name}" }
                             if mention_count > 0 {
                                 span {
@@ -2635,11 +2708,27 @@ fn ChannelRows(space: SpaceId) -> Element {
                                 }
                             }
                         }
+                        // Discord-style: the people in a voice channel's call sit
+                        // under its row.
+                        if in_call_here > 0 {
+                            li {
+                                key: "{short_hex(&id.0)}-call",
+                                class: "rail-voice-members-item",
+                                ul {
+                                    class: "rail-voice-members",
+                                    "aria-label": "In the call in {name}",
+                                    for (key, who) in in_call.iter() {
+                                        li { key: "{key}", class: "rail-voice-member", "{who}" }
+                                    }
+                                }
+                            }
+                        }
                         }
                     }
                 }
             }
             }
+            private_channels::PrivateRows { parent: space.clone() }
         }
     }
 }
@@ -2660,7 +2749,8 @@ fn ChannelModal(prompt: ChannelPrompt) -> Element {
     let close = move |_| ui.channel_prompt.clone().set(None);
     let deleting = matches!(prompt.action, ChannelAction::Delete(..));
     let (title, button_label) = match &prompt.action {
-        ChannelAction::Create => ("Create a channel".to_string(), "Create"),
+        ChannelAction::Create => ("Create a text channel".to_string(), "Create"),
+        ChannelAction::CreateVoice => ("Create a voice channel".to_string(), "Create"),
         ChannelAction::Rename(_, old) => (format!("Rename #{old}"), "Rename"),
         ChannelAction::Delete(_, old) => (format!("Delete #{old}?"), "Delete"),
     };
@@ -2673,7 +2763,7 @@ fn ChannelModal(prompt: ChannelPrompt) -> Element {
         }
         let change = match &action {
             ChannelAction::Delete(target, _) => ChannelChange::Delete { target: *target },
-            ChannelAction::Create | ChannelAction::Rename(..) => {
+            ChannelAction::Create | ChannelAction::CreateVoice | ChannelAction::Rename(..) => {
                 let valid = match harmony_core_types::validate_channel_name(&name.peek()) {
                     Ok(valid) => valid,
                     Err(e) => {
@@ -2686,6 +2776,7 @@ fn ChannelModal(prompt: ChannelPrompt) -> Element {
                         target: *target,
                         name: valid,
                     },
+                    ChannelAction::CreateVoice => ChannelChange::CreateVoice { name: valid },
                     _ => ChannelChange::Create { name: valid },
                 }
             }
@@ -2695,7 +2786,7 @@ fn ChannelModal(prompt: ChannelPrompt) -> Element {
         };
         busy.set(true);
         let space = space.clone();
-        let creating = matches!(action, ChannelAction::Create);
+        let creating = matches!(action, ChannelAction::Create | ChannelAction::CreateVoice);
         let mut ui = ui;
         spawn(async move {
             match session
@@ -2861,6 +2952,10 @@ fn TopBar() -> Element {
                         // (R10), which stays visible in every space.
                         if !ui.calls.read().contains(&space) {
                             CallControls { space }
+                        } else {
+                            // In a call in ANOTHER channel of this space: offer to
+                            // move to this channel's call.
+                            MoveCallHere { space }
                         }
                     }
                 }
@@ -3037,6 +3132,31 @@ fn StatusPopover() -> Element {
     }
 }
 
+/// Shown in the top bar while we are in a call in another channel of `space` than
+/// the one in view: one button that moves us to this channel's call.
+#[component]
+fn MoveCallHere(space: SpaceId) -> Element {
+    let ui = use_context::<Ui>();
+    let in_view = channel_in_view(&ui.selected_channel.read(), &ui.models.read(), &space);
+    if ui.call_rooms.read().get(&space) == Some(&in_view) || !is_voice_channel(ui, &space, &in_view)
+    {
+        return rsx! {};
+    }
+    let title = "Leave your current call and join this voice channel's";
+    rsx! {
+        button {
+            class: "call-btn call-start",
+            title: "{title}",
+            "aria-label": "{title}",
+            onclick: move |_| {
+                let space = space.clone();
+                spawn(async move { start_call(ui, &space, in_view).await });
+            },
+            "📞 Move call here"
+        }
+    }
+}
+
 /// Voice-call controls in the space header: a Call button
 /// when idle, or an "in call" indicator + Mute + End when a call is active. Thin —
 /// it only drives the [`RunnerHandle`] via the [`start_call`]/[`end_call`]/
@@ -3049,16 +3169,28 @@ fn CallControls(space: SpaceId) -> Element {
 
     if !in_call {
         let ch = space.clone();
+        // Calls live in VOICE channels: a text channel has no call button.
+        let in_view = channel_in_view(&ui.selected_channel.read(), &ui.models.read(), &space);
+        if !is_voice_channel(ui, &space, &in_view) {
+            return rsx! {};
+        }
+        let here = !call_room_members(ui, &space, &in_view).is_empty();
+        let (label, title) = if here {
+            ("📞 Join call", "Join this voice channel's call")
+        } else {
+            ("📞 Join", "Join this voice channel (starts its call)")
+        };
         return rsx! {
             button {
                 class: "call-btn call-start",
-                title: "Start a voice call",
-                "aria-label": "Start a voice call",
+                title: "{title}",
+                "aria-label": "{title}",
                 onclick: move |_| {
                     let ch = ch.clone();
-                    spawn(async move { start_call(ui, &ch).await });
+                    let room = channel_in_view_now(ui, &ch);
+                    spawn(async move { start_call(ui, &ch, room).await });
                 },
-                "📞 Call"
+                "{label}"
             }
         };
     }
@@ -3886,12 +4018,11 @@ fn CallView(space: SpaceId) -> Element {
     let Some(session) = ui.session.read().clone() else {
         return rsx! {};
     };
-    let participants = ui
-        .call_participants
-        .read()
-        .get(&space)
-        .cloned()
-        .unwrap_or_default();
+    // Only the people in OUR room (the channel whose call we are in).
+    let Some(room) = ui.call_rooms.read().get(&space).copied() else {
+        return rsx! {};
+    };
+    let participants = call_room_members(ui, &space, &room);
     if participants.is_empty() {
         return rsx! {};
     }
@@ -4097,6 +4228,9 @@ fn content_snippet(content: &Content) -> String {
         Content::Delete { .. } => "deleted a message".to_string(),
         Content::Moderate { .. } => "removed a message".to_string(),
         Content::Channel(ChannelChange::Create { name }) => format!("created #{name}"),
+        Content::Channel(ChannelChange::CreateVoice { name }) => {
+            format!("created the voice channel {name}")
+        }
         Content::Channel(ChannelChange::Rename { name, .. }) => {
             format!("renamed a channel to #{name}")
         }
@@ -6241,6 +6375,7 @@ fn AddSpaceModal() -> Element {
             spawn(async move {
                 match session.handle.create_space(&valid).await {
                     Ok(space) => {
+                        helpers::add_default_voice_channel(&session, &space).await;
                         if let Ok(Some(context)) = session.handle.space_context(space.clone()).await
                         {
                             ui.contexts.write().insert(space.clone(), context);
@@ -6739,11 +6874,21 @@ fn LeaveModal() -> Element {
                             // and Dioxus would cancel the task spawned in its scope,
                             // dropping the leave before it reaches the runner (the bug
                             // that made "Leave" do nothing). Mirror `AddSpaceModal`.
+                            // Leaving a private channel: its old invitation must
+                            // not pull this device back in.
+                            let was_private =
+                                private_channels::family_now(ui).contains_key(&space);
                             spawn(async move {
-                                if let Err(e) = session.handle.leave_space(space).await {
-                                    tracing::warn!("leave failed: {e}");
-                                    // E.g. the owner must hand the space over first.
-                                    show_notice(ui, format!("Couldn't leave: {e}"));
+                                match session.handle.leave_space(space.clone()).await {
+                                    Ok(()) if was_private => {
+                                        private_channels::remember_left(ui, &space);
+                                    }
+                                    Ok(()) => {}
+                                    Err(e) => {
+                                        tracing::warn!("leave failed: {e}");
+                                        // E.g. the owner must hand the space over first.
+                                        show_notice(ui, format!("Couldn't leave: {e}"));
+                                    }
                                 }
                                 ui.leave_confirm.clone().set(None);
                             });
@@ -7301,7 +7446,9 @@ fn shows_in_channel(message: &Message, channel: &ChannelId) -> bool {
     match &message.content {
         // A thread reply shows in its thread's panel, not in the channel feed.
         Content::Post(post) => post.channel == *channel && post.thread.is_none(),
-        Content::Call(_) | Content::Leave | Content::Unknown { .. } => channel.is_general(),
+        // A call line shows in the channel whose call it is about.
+        Content::Call(event) => event.channel() == *channel,
+        Content::Leave | Content::Unknown { .. } => channel.is_general(),
         Content::Reaction(_)
         | Content::Emoji(_)
         | Content::Edit { .. }

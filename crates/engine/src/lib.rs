@@ -97,6 +97,8 @@ pub(crate) fn test_relay_instance() -> RelayInstance {
 }
 
 #[cfg(test)]
+mod bundle_tests;
+#[cfg(test)]
 mod call_keys_tests;
 #[cfg(test)]
 mod media_lane_tests;
