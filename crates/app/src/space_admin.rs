@@ -495,13 +495,11 @@ pub(crate) fn JoinRequests(space: SpaceId) -> Element {
     }
 }
 
-/// The space settings dialog: name, description, tags.
+/// The space's profile (name, description, tags, claimed domain), edited in Space
+/// settings → Overview. Saving is a space-context commit every member applies.
 #[component]
-pub(crate) fn SpaceSettingsModal() -> Element {
+pub(crate) fn SpaceProfileForm(space: SpaceId) -> Element {
     let ui = use_context::<Ui>();
-    let Some(space) = ui.space_settings.read().clone() else {
-        return rsx! {};
-    };
     let current: SpaceContext = ui.contexts.read().get(&space).cloned().unwrap_or_default();
     let initial = current.meta.clone();
     let mut name = use_signal(|| initial.name.clone());
@@ -510,7 +508,7 @@ pub(crate) fn SpaceSettingsModal() -> Element {
     let mut domain = use_signal(|| initial.domain.clone().unwrap_or_default());
     let mut error = use_signal(String::new);
     let mut busy = use_signal(|| false);
-    let close = move |_| ui.space_settings.clone().set(None);
+    let mut saved = use_signal(|| false);
 
     let shown_space = space.clone();
     let saved_domain = initial.domain.clone();
@@ -545,6 +543,7 @@ pub(crate) fn SpaceSettingsModal() -> Element {
             return;
         }
         let space = space.clone();
+        saved.set(false);
         busy.set(true);
         spawn(async move {
             match session
@@ -552,7 +551,11 @@ pub(crate) fn SpaceSettingsModal() -> Element {
                 .edit_space_context(space, ContextEdit::SetMeta(meta))
                 .await
             {
-                Ok(()) => ui.space_settings.clone().set(None),
+                Ok(()) => {
+                    error.set(String::new());
+                    saved.set(true);
+                    busy.set(false);
+                }
                 Err(e) => {
                     error.set(e.to_string());
                     busy.set(false);
@@ -562,9 +565,8 @@ pub(crate) fn SpaceSettingsModal() -> Element {
     };
 
     rsx! {
-        div { class: "modal-scrim", onclick: close,
-            div { class: "modal", onclick: move |e| e.stop_propagation(),
-                h3 { "Space settings" }
+        div { class: "space-profile",
+            div {
                 label { class: "field",
                     span { "Name" }
                     input {
@@ -627,14 +629,13 @@ pub(crate) fn SpaceSettingsModal() -> Element {
                         }
                     }
                 }
-                p { class: "settings-hint",
-                    "Members see these, and so does anyone holding a live invite (as the preview before joining). Changes reach every member with the next commit."
-                }
                 if !error().is_empty() {
                     p { class: "form-error", role: "alert", "{error}" }
                 }
                 div { class: "modal-actions",
-                    button { class: "btn-ghost", onclick: close, "Cancel" }
+                    if saved() {
+                        span { class: "settings-hint", role: "status", "Saved." }
+                    }
                     button {
                         class: "btn-accent",
                         disabled: busy(),

@@ -29,11 +29,13 @@ mod custom_emoji;
 mod discover;
 mod endpoint_key;
 mod invite;
+mod notify;
 mod paths;
 mod profile;
 mod render;
 mod revisions;
 mod settings;
+mod settings_ui;
 mod typing;
 mod updates;
 
@@ -47,16 +49,16 @@ use dioxus::prelude::*;
 use harmony_core_types::{
     ChannelChange, ChannelId, Content, EmojiChange, EmojiRef, FileRef, IdentityId, Message,
     MessageId, Post, PresenceState, Reaction, ReactionOp, SpaceId, MAX_FILE_BYTES,
-    MAX_POST_TEXT_BYTES, STATUS_CUSTOM_MAX_SCALARS,
+    MAX_POST_TEXT_BYTES,
 };
 use harmony_engine::{Engine, EngineConfig, EngineEvent};
 use harmony_identity::Keystore;
-use harmony_media_cpal::{input_devices, output_devices, CpalBackend, DeviceSelection};
-use harmony_runner::{AvatarImage, ProfileView, RawFile, RawImage, Runner, RunnerConfig};
+use harmony_media_cpal::{CpalBackend, DeviceSelection};
+use harmony_runner::{AvatarImage, ProfileView, RawFile, Runner, RunnerConfig};
 use harmony_store::RedbStore;
 use harmony_transport::{IrohTransport, NetMode};
 
-use settings::{CallIndicatorStyle, Settings, Theme, DEFAULT_VOLUME_PERCENT, MAX_VOLUME_PERCENT};
+use settings::{CallIndicatorStyle, Settings, DEFAULT_VOLUME_PERCENT, MAX_VOLUME_PERCENT};
 
 /// Copy `text` to the OS clipboard. Uses the NATIVE clipboard (`arboard`) directly
 /// rather than the webview's `navigator.clipboard.writeText`, which is permission-gated
@@ -419,6 +421,16 @@ fn App() -> Element {
              if (!el) {{ el = document.createElement('style'); el.id = 'harmony-user-css'; \
              document.head.appendChild(el); }} el.textContent = {css_literal}; }})()"
         );
+        spawn(async move {
+            let _ = document::eval(&js).await;
+        });
+    });
+
+    // Accessibility hooks (Settings → Accessibility): data attributes and CSS variables
+    // on the document root, which `assets/main.css` reads. Re-runs on any settings
+    // change; the script holds only fixed strings and formatted numbers.
+    use_effect(move || {
+        let js = ui.settings.read().root_hooks().script();
         spawn(async move {
             let _ = document::eval(&js).await;
         });
@@ -980,6 +992,9 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                     .peek()
                     .get(&space)
                     .is_some_and(|v| v.iter().any(|m| m.id == id));
+                // A copy for the new-message notification, taken only when one could
+                // fire (a fresh post from someone else), before the message moves.
+                let notify_copy = (is_chat && !is_own && !already_present).then(|| message.clone());
                 add_space_message(ui, &space, message);
                 // Fold a call presence signal into the per-space participant set
                 // (drives the rail's active-call indicator + count).
@@ -1015,6 +1030,9 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 if is_chat && !is_own {
                     let viewing = ui.selected.peek().as_ref() == Some(&space)
                         && channel_in_view_now(ui, &space) == channel;
+                    if let Some(fresh) = &notify_copy {
+                        notify::notify_post(ui, &space, channel, viewing, fresh, mentions_me);
+                    }
                     if viewing {
                         mark_read(ui, &space, &channel, logical);
                     } else {
@@ -2147,7 +2165,10 @@ fn Shell() -> Element {
             UpdateBanner {}
         }
         if show_settings {
-            SettingsPopup {}
+            settings_ui::UserSettings {}
+        }
+        if ui.space_settings.read().is_some() {
+            settings_ui::SpaceSettings {}
         }
         if *ui.modal.read() == Modal::AddSpace {
             AddSpaceModal {}
@@ -2187,7 +2208,6 @@ fn Shell() -> Element {
         }
         if ui.invite.read().is_some() {
             space_admin::InviteModal {}
-            space_admin::SpaceSettingsModal {}
         }
         if ui.leave_confirm.read().is_some() {
             LeaveModal {}
@@ -2306,6 +2326,7 @@ fn Rail() -> Element {
     let mentions = ui.mentions.read().clone();
     let call_participants = ui.call_participants.read().clone();
     let call_indicator = ui.settings.read().call_indicator;
+    let notify_levels = ui.settings.read().clone();
     let models = ui.models.read();
     let chosen = ui.selected_channel.read();
 
@@ -2387,10 +2408,23 @@ fn Rail() -> Element {
                         let model = models.get(space);
                         let in_view = is_selected
                             .then(|| channel_in_view(&chosen, &models, space));
-                        let unread_count = space_badge(unread.get(space), model, in_view);
+                        // The space's notify level hides badges (Settings → Notifications):
+                        // `@mentions` keeps only the mention badge, a muted space shows none.
+                        let (show_unread, show_mentions) =
+                            notify_levels.notify_level_for(&space.to_hex()).badges();
+                        let unread_count = if show_unread {
+                            space_badge(unread.get(space), model, in_view)
+                        } else {
+                            0
+                        };
                         // Unread MENTIONS (#89): a distinct accent `@` badge, summed the
                         // same way.
-                        let mention_count = space_badge(mentions.get(space), model, in_view);
+                        let mention_count = if show_mentions {
+                            space_badge(mentions.get(space), model, in_view)
+                        } else {
+                            0
+                        };
+                        let muted = !show_unread && !show_mentions;
                         // A non-empty participant set => a live call; its size is the count.
                         let call_count = call_participants.get(space).map_or(0, |s| s.len());
                         let mut item_class = String::from("rail-item");
@@ -2402,6 +2436,9 @@ fn Rail() -> Element {
                         }
                         if unread_count > 0 {
                             item_class.push_str(" unread");
+                        }
+                        if muted {
+                            item_class.push_str(" muted");
                         }
                         let (dot_class, dot_title) = conn_indicator(connections.get(space).copied());
                         let call_chip = call_chip_text(call_indicator, call_count);
@@ -5679,934 +5716,6 @@ fn Composer(space: SpaceId) -> Element {
 }
 
 // ============================================================================
-// Settings popup
-// ============================================================================
-
-/// The settings categories, in nav order. Each maps to one content section; only
-/// the active one renders. The popup highlights the active item.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SettingsCategory {
-    Appearance,
-    Profile,
-    Devices,
-    Audio,
-    Delivery,
-    Advanced,
-    Connection,
-}
-
-impl SettingsCategory {
-    /// Stable anchor-id suffix: each section's DOM id is `settings-{key}`, used both
-    /// to scroll a clicked category into view and to recover the active category
-    /// from the scroll-spy listener.
-    fn key(self) -> &'static str {
-        match self {
-            SettingsCategory::Appearance => "appearance",
-            SettingsCategory::Profile => "profile",
-            SettingsCategory::Devices => "devices",
-            SettingsCategory::Audio => "audio",
-            SettingsCategory::Delivery => "delivery",
-            SettingsCategory::Advanced => "advanced",
-            SettingsCategory::Connection => "connection",
-        }
-    }
-
-    /// Recover a category from a section DOM id (`settings-{key}`), for scroll-spy.
-    fn from_anchor(id: &str) -> Option<Self> {
-        let key = id.strip_prefix("settings-")?;
-        SETTINGS_CATEGORIES
-            .iter()
-            .find(|(c, _)| c.key() == key)
-            .map(|(c, _)| *c)
-    }
-}
-
-/// Nav order + labels for the settings popup's category list.
-const SETTINGS_CATEGORIES: &[(SettingsCategory, &str)] = &[
-    (SettingsCategory::Appearance, "Appearance"),
-    (SettingsCategory::Profile, "Profile"),
-    (SettingsCategory::Devices, "Devices"),
-    (SettingsCategory::Audio, "Audio & video"),
-    (SettingsCategory::Delivery, "Delivery"),
-    (SettingsCategory::Advanced, "Advanced"),
-    (SettingsCategory::Connection, "Connection"),
-];
-
-/// The Settings popup: a centered modal over the dimmed chat (scrim click or the X
-/// closes it). All sections render CONTIGUOUSLY in one scrollable pane; the left
-/// category nav scrolls a clicked section into view, and a scroll-spy listener
-/// highlights whichever section is currently in view — so the user can click OR
-/// scroll. All protocol/persistence logic stays in the callbacks — the GUI only
-/// renders and routes.
-#[component]
-fn SettingsPopup() -> Element {
-    let ui = use_context::<Ui>();
-    let Some(session) = ui.session.read().clone() else {
-        return rsx! {};
-    };
-    let settings = ui.settings.read().clone();
-    let conn = connstr::encode(&session.local_addr).unwrap_or_default();
-    let mut copied = use_signal(|| false);
-    // A raw image the user chose but has not saved yet (bytes + filename for the
-    // hint). Staged here until "Save picture" sends it through `set_own_profile`.
-    let mut staged_avatar = use_signal(|| None::<RawImage>);
-    let mut staged_name = use_signal(|| None::<String>);
-    // The runner's typed validation error for the profile, rendered inline. The
-    // GUI never re-implements the caps — it just shows what the runner returns.
-    let mut profile_error = use_signal(String::new);
-    // The runner's typed validation error for the MANUAL status (custom-message cap),
-    // rendered inline beneath the availability picker. Like `profile_error`, the GUI
-    // surfaces what the runner returns rather than re-implementing the cap.
-    let mut status_error = use_signal(String::new);
-    // Our own currently-saved avatar (round-tripped back into the profile map), to
-    // preview the live picture next to the editor.
-    let own_avatar = ui
-        .profiles
-        .read()
-        .get(&session.me)
-        .and_then(|p| p.avatar.clone());
-
-    // Persist a new settings value: update the signal AND write the JSON file.
-    let mut settings_sig = ui.settings;
-    let apply = use_callback(move |new: Settings| {
-        settings_sig.set(new.clone());
-        if let Some(path) = paths::settings_path() {
-            if let Err(e) = settings::save(&path, &new) {
-                tracing::warn!("could not save settings: {e}");
-            }
-        }
-    });
-
-    // Push the local profile (name/colour/status) onto the wire so peers learn it.
-    // Fired on COMMIT (onchange) of a profile field — not per keystroke — so we do
-    // not bump our profile version and re-announce on every character. Reads the
-    // latest settings (already updated by the field's oninput -> `apply`). `None`
-    // KEEPS the avatar (a text edit must never drop the picture); the runner's
-    // typed validation error (if any) is surfaced inline.
-    let push_profile = use_callback(move |_: ()| {
-        let current = ui.settings.peek().clone();
-        let Some(session) = ui.session.peek().clone() else {
-            return;
-        };
-        let name = local_display_name(&current, &session.username);
-        spawn(async move {
-            match session
-                .handle
-                .set_own_profile(name, current.status, current.message_color, None)
-                .await
-            {
-                Ok(()) => profile_error.set(String::new()),
-                Err(e) => profile_error.set(format!("{e}")),
-            }
-        });
-    });
-
-    // Push our MANUAL presence status (state + custom) onto the wire so peers colour
-    // our dot + show the message. Fired on COMMIT of the picker / custom field (reads
-    // the latest settings, already updated by `apply`). Distinct from `push_profile`:
-    // the manual status is the ephemeral availability overlay, not the signed bio.
-    let push_status = use_callback(move |_: ()| {
-        let current = ui.settings.peek().clone();
-        let Some(session) = ui.session.peek().clone() else {
-            return;
-        };
-        spawn(async move {
-            match session
-                .handle
-                .set_status(current.status_state, current.status_custom.clone())
-                .await
-            {
-                Ok(()) => status_error.set(String::new()),
-                Err(e) => status_error.set(format!("{e}")),
-            }
-        });
-    });
-
-    // Open a native file picker, read the chosen image bytes, and stage them. All
-    // errors become UI state (a cleared selection / inline note) — never a panic.
-    let choose_avatar = use_callback(move |_: ()| {
-        spawn(async move {
-            let Some(file) = rfd::AsyncFileDialog::new()
-                .add_filter("Images", &["png", "jpg", "jpeg", "webp", "gif"])
-                .set_title("Choose a profile picture")
-                .pick_file()
-                .await
-            else {
-                return; // user cancelled
-            };
-            let name = file.file_name();
-            let mime_hint = name
-                .rsplit_once('.')
-                .map(|(_, ext)| ext.to_ascii_lowercase());
-            let bytes = file.read().await;
-            staged_name.set(Some(name));
-            staged_avatar.set(Some(RawImage { bytes, mime_hint }));
-            profile_error.set(String::new());
-        });
-    });
-
-    // Save the staged picture: normalize + serve happens in the runner; a typed
-    // error (bad/oversize image, or field caps) is surfaced inline.
-    let save_avatar = use_callback(move |_: ()| {
-        let Some(raw) = staged_avatar.peek().clone() else {
-            return;
-        };
-        let current = ui.settings.peek().clone();
-        let Some(session) = ui.session.peek().clone() else {
-            return;
-        };
-        let name = local_display_name(&current, &session.username);
-        spawn(async move {
-            match session
-                .handle
-                .set_own_profile(name, current.status, current.message_color, Some(raw))
-                .await
-            {
-                Ok(()) => {
-                    staged_avatar.set(None);
-                    staged_name.set(None);
-                    profile_error.set(String::new());
-                }
-                Err(e) => profile_error.set(format!("{e}")),
-            }
-        });
-    });
-
-    // Transient status line for the custom-CSS controls (e.g. "Imported 1.2 KB").
-    let mut css_note = use_signal(String::new);
-
-    // Import a stylesheet: read the chosen file as text, persist it, light it up.
-    let import_css = use_callback(move |_: ()| {
-        let mut custom_css = ui.custom_css;
-        spawn(async move {
-            let Some(file) = rfd::AsyncFileDialog::new()
-                .add_filter("CSS", &["css"])
-                .set_title("Import a custom stylesheet")
-                .pick_file()
-                .await
-            else {
-                return; // cancelled
-            };
-            let text = String::from_utf8_lossy(&file.read().await).into_owned();
-            let Some(path) = paths::custom_css_path() else {
-                css_note.set("No data directory available".to_string());
-                return;
-            };
-            if let Err(e) = settings::save_custom_css(&path, &text) {
-                css_note.set(format!("Could not save: {e}"));
-                return;
-            }
-            let len = text.len();
-            custom_css.set(text);
-            // Importing implicitly enables it (otherwise nothing visible happens).
-            let mut next = ui.settings.peek().clone();
-            next.custom_css_enabled = true;
-            apply.call(next);
-            css_note.set(format!("Imported {len} bytes"));
-        });
-    });
-
-    // Remove the custom stylesheet entirely and turn the feature off.
-    let clear_css = use_callback(move |_: ()| {
-        let mut custom_css = ui.custom_css;
-        if let Some(path) = paths::custom_css_path() {
-            if let Err(e) = settings::clear_custom_css(&path) {
-                css_note.set(format!("Could not clear: {e}"));
-                return;
-            }
-        }
-        custom_css.set(String::new());
-        let mut next = ui.settings.peek().clone();
-        next.custom_css_enabled = false;
-        apply.call(next);
-        css_note.set("Cleared".to_string());
-    });
-
-    // Download a stylesheet to a user-chosen file. `default` picks the bundled
-    // theme (a template) vs the user's current custom CSS.
-    let download_css = use_callback(move |default: bool| {
-        let (suggested, contents) = if default {
-            ("harmony-default-theme.css", DEFAULT_CSS_TEXT.to_string())
-        } else {
-            ("harmony-custom.css", ui.custom_css.peek().clone())
-        };
-        spawn(async move {
-            let Some(file) = rfd::AsyncFileDialog::new()
-                .add_filter("CSS", &["css"])
-                .set_file_name(suggested)
-                .set_title("Save stylesheet")
-                .save_file()
-                .await
-            else {
-                return; // cancelled
-            };
-            match file.write(contents.as_bytes()).await {
-                Ok(()) => css_note.set(format!("Saved {}", file.file_name())),
-                Err(e) => css_note.set(format!("Could not save: {e}")),
-            }
-        });
-    });
-
-    let ttl_days = settings.ttl_ms as f64 / 86_400_000.0;
-    let has_custom_css = !ui.custom_css.read().is_empty();
-    // Which category the nav highlights — driven by a click OR the scroll-spy below.
-    let mut category = use_signal(|| SettingsCategory::Appearance);
-    let cat = *category.read();
-    // Enumerate audio devices ONCE per open (not per render): every section now
-    // renders contiguously, so an unrelated re-render — a profile keystroke, a
-    // scroll-spy tick — must not re-probe the OS device list.
-    let device_lists = use_signal(|| (input_devices(), output_devices()));
-
-    // Scroll-spy: attach a scroll listener to the content pane that reports the id of
-    // the section currently in view, so the nav highlight follows free scrolling (not
-    // just clicks). Defensive: if the DOM is not ready or the space closes it simply
-    // no-ops. Set the category only on a CHANGE to avoid churn on every scroll pixel.
-    use_future(move || async move {
-        let mut eval = document::eval(
-            "requestAnimationFrame(() => { \
-               const c = document.querySelector('.settings-content'); \
-               if (!c) return; \
-               const report = () => { \
-                 const top = c.getBoundingClientRect().top; \
-                 const secs = c.querySelectorAll('.settings-anchor'); \
-                 let active = null; \
-                 for (const s of secs) { \
-                   if (s.getBoundingClientRect().bottom > top + 80) { active = s.id; break; } \
-                 } \
-                 if (!active && secs.length) active = secs[secs.length - 1].id; \
-                 if (active) dioxus.send(active); \
-               }; \
-               c.addEventListener('scroll', report); \
-               report(); \
-             });",
-        );
-        while let Ok(id) = eval.recv::<String>().await {
-            if let Some(next) = SettingsCategory::from_anchor(&id) {
-                if *category.peek() != next {
-                    category.set(next);
-                }
-            }
-        }
-    });
-
-    rsx! {
-        div {
-            class: "modal-scrim",
-            onclick: move |_| ui.show_settings.clone().set(false),
-            div {
-                class: "modal settings-modal",
-                onclick: move |e| e.stop_propagation(),
-                div { class: "settings-modal-head",
-                    h2 { "Settings" }
-                    button {
-                        class: "settings-close",
-                        title: "Close settings",
-                        onclick: move |_| ui.show_settings.clone().set(false),
-                        "✕"
-                    }
-                }
-                div { class: "settings-modal-body",
-                    nav { class: "settings-nav",
-                        for (item , label) in SETTINGS_CATEGORIES.iter().copied() {
-                            button {
-                                key: "{label}",
-                                class: if cat == item { "settings-nav-item active" } else { "settings-nav-item" },
-                                onclick: move |_| {
-                                    // Highlight immediately, then smooth-scroll the section into view.
-                                    category.set(item);
-                                    let anchor = item.key();
-                                    spawn(async move {
-                                        let js = format!(
-                                            "document.getElementById('settings-{anchor}')\
-                                             ?.scrollIntoView({{behavior:'smooth',block:'start'}});"
-                                        );
-                                        let _ = document::eval(&js).await;
-                                    });
-                                },
-                                "{label}"
-                            }
-                        }
-                    }
-                    div { class: "settings-content",
-
-            // --- Appearance ---
-            div { id: "settings-appearance", class: "settings-anchor",
-            div { class: "settings-section",
-                h3 { "Appearance" }
-                div { class: "settings-row",
-                    label { "Theme" }
-                    select {
-                        value: settings.theme.select_value(),
-                        onchange: move |e| {
-                            let mut next = ui.settings.peek().clone();
-                            next.theme = Theme::from_select(&e.value());
-                            apply.call(next);
-                        },
-                        option { value: "dark", "Dark" }
-                        option { value: "light", "Light" }
-                        option { value: "system", "System (follow OS)" }
-                    }
-                }
-                div { class: "settings-row",
-                    label {
-                        "Space call indicator"
-                        div { class: "settings-hint",
-                            "How an active voice call shows on a space in the sidebar."
-                        }
-                    }
-                    select {
-                        value: settings.call_indicator.select_value(),
-                        onchange: move |e| {
-                            let mut next = ui.settings.peek().clone();
-                            next.call_indicator = CallIndicatorStyle::from_select(&e.value());
-                            apply.call(next);
-                        },
-                        option { value: "icon", "Icon only" }
-                        option { value: "count", "Icon + participant count" }
-                        option { value: "none", "No indicator" }
-                    }
-                }
-            }
-            }
-
-            // --- Profile (broadcast to peers via set_profile) ---
-            div { id: "settings-profile", class: "settings-anchor",
-            div { class: "settings-section",
-                h3 { "Profile" }
-                p { class: "settings-hint",
-                    "Your name, colour, and status are shown on your messages and broadcast to peers in your spaces."
-                }
-                div { class: "settings-row",
-                    label { "Display name" }
-                    input {
-                        r#type: "text",
-                        placeholder: "{session.username}",
-                        value: "{settings.display_name}",
-                        autocomplete: "off",
-                        "autocorrect": "off",
-                        "autocapitalize": "off",
-                        spellcheck: false,
-                        oninput: move |e| {
-                            let mut next = ui.settings.peek().clone();
-                            next.display_name = e.value();
-                            apply.call(next);
-                        },
-                        onchange: move |_| push_profile.call(()),
-                    }
-                }
-                div { class: "settings-row",
-                    label { "Message colour" }
-                    div { class: "connstr",
-                        div { class: "swatch", style: "background:{settings.message_color}" }
-                        input {
-                            r#type: "color",
-                            value: "{settings.message_color}",
-                            oninput: move |e| {
-                                let mut next = ui.settings.peek().clone();
-                                next.message_color = e.value();
-                                apply.call(next);
-                            },
-                            onchange: move |_| push_profile.call(()),
-                        }
-                    }
-                }
-                div { class: "settings-row",
-                    label { "Status" }
-                    input {
-                        r#type: "text",
-                        placeholder: "What you're up to (optional)",
-                        value: "{settings.status}",
-                        autocomplete: "off",
-                        "autocorrect": "off",
-                        "autocapitalize": "off",
-                        spellcheck: false,
-                        oninput: move |e| {
-                            let mut next = ui.settings.peek().clone();
-                            next.status = e.value();
-                            apply.call(next);
-                        },
-                        onchange: move |_| push_profile.call(()),
-                    }
-                }
-                // --- Availability (the EPHEMERAL manual presence overlay; distinct
-                // from the signed profile bio above) ---
-                div { class: "settings-row",
-                    label {
-                        "Availability"
-                        div { class: "settings-hint",
-                            "A live status overlay (Active / Away / Do not disturb) shown on your presence dot. Separate from your profile status above."
-                        }
-                    }
-                    div { class: "status-picker",
-                        select {
-                            class: "status-state-select",
-                            value: "{settings::status_state_select_value(settings.status_state)}",
-                            onchange: move |e| {
-                                let mut next = ui.settings.peek().clone();
-                                next.status_state = settings::status_state_from_select(&e.value());
-                                apply.call(next);
-                                push_status.call(());
-                            },
-                            for state in settings::STATUS_STATES.iter().copied() {
-                                option {
-                                    value: "{settings::status_state_select_value(state)}",
-                                    selected: state == settings.status_state,
-                                    "{settings::status_state_label(state)}"
-                                }
-                            }
-                        }
-                        input {
-                            class: "status-custom-input",
-                            r#type: "text",
-                            placeholder: "Custom status (optional)",
-                            value: "{settings.status_custom}",
-                            maxlength: "{STATUS_CUSTOM_MAX_SCALARS}",
-                            autocomplete: "off",
-                            "autocorrect": "off",
-                            "autocapitalize": "off",
-                            spellcheck: false,
-                            oninput: move |e| {
-                                let mut next = ui.settings.peek().clone();
-                                next.status_custom = e.value();
-                                apply.call(next);
-                            },
-                            onchange: move |_| push_status.call(()),
-                        }
-                    }
-                }
-                if !status_error.read().is_empty() {
-                    div { class: "modal-error", "{status_error}" }
-                }
-                div { class: "settings-row",
-                    label {
-                        "Profile picture"
-                        div { class: "settings-hint",
-                            "PNG/JPEG/WebP/GIF; centre-cropped & downscaled to 256², ≤256 KiB."
-                        }
-                    }
-                    div { class: "avatar-picker",
-                        // Preview the currently-SAVED avatar (round-tripped through the
-                        // profile cache) or the fallback initial circle.
-                        match own_avatar.clone() {
-                            Some(image) => {
-                                let uri = file_asset::avatar_src(&image);
-                                rsx! { img { class: "avatar-preview avatar-img", src: "{uri}", alt: "avatar" } }
-                            }
-                            None => {
-                                let label = local_display_name(&settings, &session.username);
-                                let initial = profile::avatar_initial(&label, &session.me);
-                                let color = settings.message_color.clone();
-                                rsx! { div { class: "avatar-preview", style: "background:{color}", "{initial}" } }
-                            }
-                        }
-                        div { class: "avatar-picker-actions",
-                            button {
-                                class: "btn-ghost",
-                                onclick: move |_| choose_avatar.call(()),
-                                "Choose image…"
-                            }
-                            if staged_avatar.read().is_some() {
-                                button {
-                                    class: "btn-accent",
-                                    onclick: move |_| save_avatar.call(()),
-                                    "Save picture"
-                                }
-                            }
-                        }
-                    }
-                }
-                if let Some(name) = staged_name.read().clone() {
-                    div { class: "settings-hint", "Selected (not yet saved): {name}" }
-                }
-                if !profile_error.read().is_empty() {
-                    div { class: "modal-error", "{profile_error}" }
-                }
-                div { class: "settings-row disabled",
-                    label {
-                        "Custom emoji"
-                        span { class: "badge-soon", "coming soon" }
-                    }
-                    button { class: "btn-ghost", disabled: true, "Manage…" }
-                }
-            }
-            }
-
-            // --- Devices (identity v2) ---
-            div { id: "settings-devices", class: "settings-anchor",
-                account::DevicesSection {}
-                div { class: "settings-section", account::SignOutRow {} }
-            }
-
-            // --- Audio ---
-            div { id: "settings-audio", class: "settings-anchor",
-            {
-                let self_test_on = *ui.self_test.read();
-                // Device lists are enumerated ONCE per open (see `device_lists`), not
-                // re-probed on every contiguous-pane re-render.
-                let (inputs, outputs) = device_lists.read().clone();
-                let input_value = settings.input_device.clone().unwrap_or_default();
-                let output_value = settings.output_device.clone().unwrap_or_default();
-                rsx! {
-                    div { class: "settings-section",
-                        h3 { "Audio & video" }
-                        p { class: "settings-hint",
-                            "Self-test plays your microphone straight back through your speaker (no network), with the voice processing below applied, so you can hear what others will hear. Turn it off before joining a call (both share the one device)."
-                        }
-                        div { class: "settings-row",
-                            label { "Audio self-test" }
-                            button {
-                                class: if self_test_on { "btn-ghost active" } else { "btn-ghost" },
-                                onclick: move |_| toggle_self_test(ui),
-                                if self_test_on { "Stop self-test" } else { "Start self-test" }
-                            }
-                        }
-                        div { class: "settings-row",
-                            label {
-                                "Microphone"
-                                div { class: "settings-hint", "Applies to your next call." }
-                            }
-                            select {
-                                value: "{input_value}",
-                                onchange: move |e| {
-                                    let v = e.value();
-                                    let selected = if v.is_empty() { None } else { Some(v) };
-                                    if let Some(session) = ui.session.peek().clone() {
-                                        update_device_selection(&session.devices, true, selected.clone());
-                                    }
-                                    let mut next = ui.settings.peek().clone();
-                                    next.input_device = selected;
-                                    apply.call(next);
-                                },
-                                option { value: "", selected: input_value.is_empty(), "System default" }
-                                for name in inputs {
-                                    option { value: "{name}", selected: name == input_value, "{name}" }
-                                }
-                            }
-                        }
-                        div { class: "settings-row",
-                            label {
-                                "Speaker"
-                                div { class: "settings-hint", "Applies to your next call." }
-                            }
-                            select {
-                                value: "{output_value}",
-                                onchange: move |e| {
-                                    let v = e.value();
-                                    let selected = if v.is_empty() { None } else { Some(v) };
-                                    if let Some(session) = ui.session.peek().clone() {
-                                        update_device_selection(&session.devices, false, selected.clone());
-                                    }
-                                    let mut next = ui.settings.peek().clone();
-                                    next.output_device = selected;
-                                    apply.call(next);
-                                },
-                                option { value: "", selected: output_value.is_empty(), "System default" }
-                                for name in outputs {
-                                    option { value: "{name}", selected: name == output_value, "{name}" }
-                                }
-                            }
-                        }
-                        div { class: "settings-row",
-                            label {
-                                "Echo cancellation"
-                                div { class: "settings-hint",
-                                    "Keeps others from hearing themselves when you use speakers instead of headphones."
-                                }
-                            }
-                            input {
-                                r#type: "checkbox",
-                                checked: settings.echo_cancellation,
-                                onchange: move |e| {
-                                    let mut next = ui.settings.peek().clone();
-                                    next.echo_cancellation = e.checked();
-                                    push_voice_processing(ui, next.voice_processing());
-                                    apply.call(next);
-                                },
-                            }
-                        }
-                        div { class: "settings-row",
-                            label {
-                                "Noise suppression"
-                                div { class: "settings-hint",
-                                    "Filters steady background noise such as fans, hum and hiss from your mic."
-                                }
-                            }
-                            select {
-                                value: "{settings.noise_suppression.select_value()}",
-                                onchange: move |e| {
-                                    let mut next = ui.settings.peek().clone();
-                                    next.noise_suppression = crate::settings::NoiseLevel::from_select(&e.value());
-                                    push_voice_processing(ui, next.voice_processing());
-                                    apply.call(next);
-                                },
-                                for (level , value , label) in crate::settings::NoiseLevel::OPTIONS {
-                                    option {
-                                        value: "{value}",
-                                        selected: level == settings.noise_suppression,
-                                        "{label}"
-                                    }
-                                }
-                            }
-                        }
-                        div { class: "settings-row",
-                            label {
-                                "Automatic gain"
-                                div { class: "settings-hint",
-                                    "Evens out your mic level so you are not too quiet or too loud."
-                                }
-                            }
-                            input {
-                                r#type: "checkbox",
-                                checked: settings.auto_gain,
-                                onchange: move |e| {
-                                    let mut next = ui.settings.peek().clone();
-                                    next.auto_gain = e.checked();
-                                    push_voice_processing(ui, next.voice_processing());
-                                    apply.call(next);
-                                },
-                            }
-                        }
-                        div { class: "settings-row",
-                            label {
-                                "Screen-share resolution"
-                                div { class: "settings-hint",
-                                    "Higher looks sharper but uses more CPU + bandwidth. Applies to your next share."
-                                }
-                            }
-                            select {
-                                value: "{settings.screen_max_height}",
-                                onchange: move |e| {
-                                    let Ok(h) = e.value().parse::<u32>() else { return };
-                                    let mut next = ui.settings.peek().clone();
-                                    next.screen_max_height = h;
-                                    let fps = next.screen_fps;
-                                    apply.call(next);
-                                    if let Some(session) = ui.session.peek().clone() {
-                                        spawn(async move {
-                                            if let Err(e) = session
-                                                .handle
-                                                .set_screen_quality(harmony_runner::ScreenQuality {
-                                                    max_height: h,
-                                                    fps,
-                                                })
-                                                .await
-                                            {
-                                                tracing::warn!("set_screen_quality failed: {e}");
-                                            }
-                                        });
-                                    }
-                                },
-                                for (value , label) in crate::settings::SCREEN_HEIGHT_OPTIONS.iter().copied() {
-                                    option {
-                                        value: "{value}",
-                                        selected: value == settings.screen_max_height,
-                                        "{label}"
-                                    }
-                                }
-                            }
-                        }
-                        div { class: "settings-row",
-                            label { "Screen-share frame rate" }
-                            select {
-                                value: "{settings.screen_fps}",
-                                onchange: move |e| {
-                                    let Ok(f) = e.value().parse::<u32>() else { return };
-                                    let mut next = ui.settings.peek().clone();
-                                    next.screen_fps = f;
-                                    let h = next.screen_max_height;
-                                    apply.call(next);
-                                    if let Some(session) = ui.session.peek().clone() {
-                                        spawn(async move {
-                                            if let Err(e) = session
-                                                .handle
-                                                .set_screen_quality(harmony_runner::ScreenQuality {
-                                                    max_height: h,
-                                                    fps: f,
-                                                })
-                                                .await
-                                            {
-                                                tracing::warn!("set_screen_quality failed: {e}");
-                                            }
-                                        });
-                                    }
-                                },
-                                for (value , label) in crate::settings::SCREEN_FPS_OPTIONS.iter().copied() {
-                                    option {
-                                        value: "{value}",
-                                        selected: value == settings.screen_fps,
-                                        "{label}"
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            }
-
-            // --- Delivery ---
-            div { id: "settings-delivery", class: "settings-anchor",
-            div { class: "settings-section",
-                h3 { "Delivery" }
-                div { class: "settings-row",
-                    label {
-                        "Show when I'm typing"
-                        div { class: "settings-hint",
-                            "Members of a channel see “typing…” while you write a message there."
-                        }
-                    }
-                    input {
-                        r#type: "checkbox",
-                        checked: settings.show_typing,
-                        onchange: move |e| {
-                            let mut next = ui.settings.peek().clone();
-                            next.show_typing = e.checked();
-                            apply.call(next);
-                        },
-                    }
-                }
-                div { class: "settings-row",
-                    label {
-                        "Message buffer TTL (days)"
-                        div { class: "settings-hint",
-                            "How long this peer stores & forwards messages for offline members."
-                        }
-                    }
-                    input {
-                        r#type: "number",
-                        min: "0",
-                        step: "0.5",
-                        value: "{ttl_days}",
-                        onchange: move |e| {
-                            let Ok(days) = e.value().parse::<f64>() else { return };
-                            if days < 0.0 {
-                                return;
-                            }
-                            let ms = (days * 86_400_000.0) as u64;
-                            let mut next = ui.settings.peek().clone();
-                            next.ttl_ms = ms;
-                            apply.call(next);
-                            if let Some(session) = ui.session.peek().clone() {
-                                spawn(async move {
-                                    if let Err(e) = session.handle.set_ttl_ms(ms).await {
-                                        tracing::warn!("set_ttl_ms failed: {e}");
-                                    }
-                                });
-                            }
-                        },
-                    }
-                }
-                div { class: "settings-row",
-                    label {
-                        "Auto-delete my messages"
-                        div { class: "settings-hint",
-                            "Messages you send disappear for everyone after this long. The choice rides with each message."
-                        }
-                    }
-                    select {
-                        value: crate::settings::lifetime_key(settings.message_lifetime_ms),
-                        onchange: move |e| {
-                            let mut next = ui.settings.peek().clone();
-                            next.message_lifetime_ms = crate::settings::lifetime_from_key(&e.value());
-                            apply.call(next);
-                        },
-                        for (key , label , _) in crate::settings::MESSAGE_LIFETIME_PRESETS {
-                            option { value: "{key}", "{label}" }
-                        }
-                    }
-                }
-            }
-            }
-
-            // --- Custom CSS (display-only; layered over the bundled theme) ---
-            div { id: "settings-advanced", class: "settings-anchor",
-            div { class: "settings-section",
-                h3 { "Custom CSS" }
-                p { class: "settings-hint",
-                    "Advanced: layer your own stylesheet over the built-in theme. Download the default theme as a starting point, edit it, and import it back. Bad rules can break the layout — use Clear to revert."
-                }
-                div { class: "settings-row",
-                    label {
-                        "Enable custom CSS"
-                        div { class: "settings-hint", "Apply your imported stylesheet." }
-                    }
-                    input {
-                        r#type: "checkbox",
-                        checked: settings.custom_css_enabled,
-                        disabled: !has_custom_css,
-                        onchange: move |e| {
-                            let mut next = ui.settings.peek().clone();
-                            next.custom_css_enabled = e.checked();
-                            apply.call(next);
-                        },
-                    }
-                }
-                div { class: "settings-row",
-                    label { "Stylesheet" }
-                    div { class: "css-actions",
-                        button {
-                            class: "btn-ghost",
-                            onclick: move |_| import_css.call(()),
-                            "Import CSS file…"
-                        }
-                        button {
-                            class: "btn-ghost",
-                            onclick: move |_| download_css.call(true),
-                            "Download default theme"
-                        }
-                        if has_custom_css {
-                            button {
-                                class: "btn-ghost",
-                                onclick: move |_| download_css.call(false),
-                                "Download current"
-                            }
-                            button {
-                                class: "btn-ghost",
-                                onclick: move |_| clear_css.call(()),
-                                "Clear"
-                            }
-                        }
-                    }
-                }
-                if !css_note.read().is_empty() {
-                    div { class: "settings-hint", "{css_note}" }
-                }
-            }
-            }
-
-            // --- Connectivity ---
-            div { id: "settings-connection", class: "settings-anchor",
-            div { class: "settings-section",
-                h3 { "Your connection string" }
-                p { class: "settings-hint",
-                    "Share this so another person can add you to a space. Paste theirs when you join. On the internet, peers on the same LAN (or reachable by EndpointId) can also find each other automatically; this string is the manual fallback."
-                }
-                div { class: "connstr",
-                    input { r#type: "text", readonly: true, value: "{conn}" }
-                    button {
-                        class: "btn-ghost",
-                        onclick: move |_| {
-                            let value = conn.clone();
-                            copied.set(true);
-                            copy_to_clipboard(value);
-                        },
-                        "Copy"
-                    }
-                    if copied() {
-                        span { class: "copied", "copied" }
-                    }
-                }
-            }
-            }
-
-                    }
-                }
-            }
-        }
-    }
-}
-
-// ============================================================================
 // Create / join modal
 // ============================================================================
 
@@ -7068,7 +6177,7 @@ fn SpaceMenuOverlay() -> Element {
                         ui.space_menu.clone().set(None);
                         ui.space_settings.clone().set(Some(settings_space.clone()));
                     },
-                    "Space settings"
+                    "Space settings…"
                 }
                 button {
                     class: "context-menu-item",

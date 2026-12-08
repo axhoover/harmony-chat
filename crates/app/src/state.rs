@@ -296,6 +296,9 @@ pub(crate) struct Ui {
     /// The version whose banner the person dismissed this session, if any.
     pub(crate) update_dismissed: Signal<Option<String>>,
     pub(crate) show_settings: Signal<bool>,
+    /// The space whose settings dialog is open, if any (the space's right-click menu
+    /// → Space settings…).
+    pub(crate) space_settings: Signal<Option<SpaceId>>,
     pub(crate) modal: Signal<Modal>,
     /// The open click-to-view peer profile card, if any.
     pub(crate) profile_card: Signal<Option<ProfileCard>>,
@@ -305,8 +308,6 @@ pub(crate) struct Ui {
     pub(crate) user_menu: Signal<Option<UserMenu>>,
     /// A generated invite link being shown for sharing, if any.
     pub(crate) invite: Signal<Option<InvitePrompt>>,
-    /// The space whose settings dialog is open, if any.
-    pub(crate) space_settings: Signal<Option<SpaceId>>,
     /// An invite link the next join dialog opens with (set by an invite embed
     /// or the Discover dialog, taken by `AddSpaceModal`).
     pub(crate) join_prefill: Signal<String>,
