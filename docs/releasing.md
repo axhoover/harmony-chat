@@ -168,6 +168,13 @@ after any change to `crates/updater/src/install.rs`. It needs two consecutive re
    page and nothing is downloaded (`<data dir>/updates` stays empty).
 5. `cargo run -p harmony-app` (a development build) with `B` published: at most the link,
    never a download.
+6. **App icon** (the chord ring, made by `scripts/app-icon/generate.py`): it shows centred
+   and crisp in the Dock, Finder and Cmd+Tab on macOS (inset like the other icons, not
+   larger); on the taskbar, Start menu, Explorer and Settings → Apps on Windows; and in the
+   launcher and window switcher on Linux. After an update the Dock or Explorer can keep the
+   old icon cached until the app (or the Dock, `killall Dock`) restarts. The MSI's entry in
+   Settings → Apps may show a generic icon: dx sets that one only from
+   `[bundle.windows] icon_path`, which this repo leaves unset.
 
 Note: an instance started with `HARMONY_DATA_DIR` set restarts with it on Linux and
 Windows; on macOS `open` does not pass the environment, so the restarted app uses the
