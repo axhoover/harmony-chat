@@ -327,10 +327,13 @@ MUST run this). Mirrors the macOS checklist; the Windows-specific deltas:**
 6. **Echo cancellation:** same as the Windows audio item 6 above (speakers, no echo with AEC on).
 
 ## Releases and in-app updates (docs/releasing.md, DEFERRED.md #94)
-- **A release is cut by bumping `[workspace.package] version` on `main`.** `.github/workflows/release.yml`
-  runs on pushes to `main` that touch `Cargo.toml` and stops in seconds if `v<version>` is already
-  published, so macOS/Windows build minutes are spent ONLY on a new version. Versions are exactly
-  `major.minor.patch` (`harmony_updater::Version` is strict; a suffix would be refused by the app).
+- **A release is cut BY HAND (Alex, 2026-12-10): Actions → release → Run workflow on `main`, with a
+  bump of `patch` (default) / `minor` / `major`.** Merges do NOT release. The version is the newest
+  PUBLISHED release moved up by that bump (`cargo xtask release-next`, unit-tested), or
+  `[workspace.package] version` if that was set higher by hand; a pushed `v<x.y.z>` tag on main
+  releases that exact version. Nothing is committed (`main` only takes PRs): the build jobs stamp the
+  version into `Cargo.toml` before building, so `Cargo.toml` may lag the released number. Versions are
+  exactly `major.minor.patch` (`harmony_updater::Version` is strict; a suffix would be refused by the app).
 - **The GitHub release IS the update feed, and there is NO release signing key (Alex, 2026-12-08,
   as in their FreeTube fork).** Builds are unsigned (approved once on first launch) and
   `harmony-update.json` (version + per-target asset name, size, SHA-256) is NOT signed: the trust

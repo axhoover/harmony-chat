@@ -848,7 +848,7 @@ ephemeral skippable `KIND_TYPING` beat. See CLAUDE.md for the invariants. Limits
 
 94. **In-app SELF-UPDATE shipped (manifest + verified download + in-place install, NO signing key by
     Alex's choice); hardening and store-grade signing are still deferred.** Full description: `docs/releasing.md`. A release is
-    cut by bumping the workspace version on `main`; `.github/workflows/release.yml` builds macOS
+    cut by hand (Actions → release → Run workflow, bump patch/minor/major); `.github/workflows/release.yml` builds macOS
     (both arches), Windows (MSI) and Linux (AppImage + deb), then writes `harmony-update.json` (version
     + per-target asset name, size, SHA-256). There is no release key (Alex, 2026-12-08, the same as
     their FreeTube fork): the manifest is trusted because it comes over HTTPS from GitHub (requests
