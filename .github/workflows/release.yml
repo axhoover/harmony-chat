@@ -1,11 +1,15 @@
 # Builds Harmony for macOS (Apple silicon + Intel), Windows and Linux and publishes a
 # GitHub Release that the app's updater reads (docs/releasing.md, DEFERRED.md #94).
 #
-# HOW A RELEASE HAPPENS: bump `version` under `[workspace.package]` in Cargo.toml and merge
-# to main. This workflow runs on every push to main that touches Cargo.toml; `prepare`
-# reads the version and stops in seconds when a release `v<version>` already exists, so
-# only a NEW version starts the macOS/Windows builds. It can also be started by hand
-# (Actions > release > Run workflow) or by pushing a `v<version>` tag on that commit.
+# HOW A RELEASE HAPPENS: by hand, when you want one (Alex, 2026-12-10: not on every merge).
+# Actions > release > Run workflow, on main, and pick the bump: `patch` (the default,
+# 0.2.0 -> 0.2.1), `minor` (0.2.x -> 0.3.0) or `major` (0.x.y -> 1.0.0). The version is the
+# newest published release moved up by that bump (`cargo xtask release-next`), so nothing
+# has to be committed first: `main` is protected, and the number lives in the release tag.
+# The build jobs stamp it into Cargo.toml before building, so the app, the bundle and the
+# installer all carry it. To give a release an exact number, set `[workspace.package]
+# version` higher than every release (a normal PR) and run the workflow: the higher number
+# wins. Pushing a `v<major.minor.patch>` tag on a commit of main releases that version too.
 #
 # WHAT IS PUBLISHED, under fixed names the app relies on (crates/updater/src/target.rs):
 #   Harmony-<version>-macos-aarch64.zip      Harmony-<version>-macos-x86_64.zip
@@ -34,10 +38,14 @@ name: release
 
 on:
   push:
-    branches: [main]
-    paths: ["Cargo.toml"]
     tags: ["v[0-9]*"]
   workflow_dispatch:
+    inputs:
+      bump:
+        description: "Which part of the version to move up"
+        type: choice
+        options: [patch, minor, major]
+        default: patch
 
 permissions: {}
 
@@ -52,7 +60,6 @@ env:
 
 jobs:
   prepare:
-    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -63,20 +70,30 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Read the version
+      - name: Pick the version
         id: version
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUMP: ${{ inputs.bump || 'patch' }}
         run: |
-          version="$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version *= *"\(.*\)"/\1/p' Cargo.toml)"
-          if [[ ! "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
-            echo "::error::The workspace version '${version}' is not major.minor.patch."
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            version="${GITHUB_REF_NAME#v}"
+          elif [[ "$GITHUB_REF" == refs/heads/main ]]; then
+            # Every published release's tag (drafts left by a failed run do not count).
+            gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
+              --jq '.[] | select(.draft | not) | .tag_name' > "${RUNNER_TEMP}/released-tags"
+            version="$(cargo run --locked --quiet -p xtask -- release-next "$BUMP" "${RUNNER_TEMP}/released-tags")"
+          else
+            echo "::error::Releases are made from main (or a v<version> tag), not ${GITHUB_REF}."
             exit 1
           fi
-          if [[ "$GITHUB_REF" == refs/tags/* && "$GITHUB_REF_NAME" != "v${version}" ]]; then
-            echo "::error::Tag ${GITHUB_REF_NAME} does not match the workspace version ${version}."
+          if [[ ! "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::The version '${version}' is not major.minor.patch."
             exit 1
           fi
           echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "Releasing Harmony ${version}." >> "$GITHUB_STEP_SUMMARY"
 
       - name: Stop if this version is already released
         id: existing
@@ -235,6 +252,23 @@ jobs:
 
       - run: dx --version
 
+      # The release number lives in the tag, not in a commit (main is protected), so write it
+      # into the workspace version here; the app, the macOS bundle and the MSI read it from
+      # there. Cargo updates the workspace entries in Cargo.lock by itself on the build.
+      - name: Stamp the release version
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          sed -i.bak '/^\[workspace\.package\]/,/^\[/s/^version *= *".*"/version = "'"${VERSION}"'"/' Cargo.toml
+          rm Cargo.toml.bak
+          stamped="$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version *= *"\(.*\)"/\1/p' Cargo.toml)"
+          if [[ "$stamped" != "$VERSION" ]]; then
+            echo "::error::Could not set the workspace version to ${VERSION} (Cargo.toml says '${stamped}')."
+            exit 1
+          fi
+          echo "Building version ${stamped}."
+
       # HARMONY_RELEASE_BUILD marks this binary as a release build: only such a build
       # replaces itself with an update (crates/app/src/updates.rs).
       - name: Bundle (optimized)
@@ -362,7 +396,9 @@ jobs:
       # back exactly as the app will. Fails if any platform's asset is missing: a release is
       # published whole or not at all.
       - name: Write the update manifest
-        run: cargo run --locked -p xtask -- release-manifest dist
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: cargo run --locked -p xtask -- release-manifest dist "$VERSION"
 
       - name: Upload the manifest and publish
         shell: bash

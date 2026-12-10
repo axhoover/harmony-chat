@@ -4,12 +4,15 @@
 //! is trusted because it is published on this repository's GitHub Releases by the release
 //! workflow. See `docs/releasing.md`.
 //!
-//! - `cargo xtask release-manifest <dir>`: hash this version's update assets in `dir`,
-//!   write `harmony-update.json` + `SHA256SUMS` there, and read the manifest back exactly
-//!   as the app will.
+//! - `cargo xtask release-next <patch|minor|major> <tags-file>`: print the version the next
+//!   release gets, from the tags already released (one per line in `tags-file`).
+//! - `cargo xtask release-manifest <dir> [version]`: hash that version's update assets in
+//!   `dir` (default: the workspace version), write `harmony-update.json` + `SHA256SUMS`
+//!   there, and read the manifest back exactly as the app will.
 //! - `cargo xtask release-verify <dir>`: check a downloaded release's manifest and every
 //!   asset it lists (size and SHA-256).
-//! - `cargo xtask release-version`: print the workspace version.
+//! - `cargo xtask release-version`: print the workspace version (what a local build
+//!   reports; a release may carry a higher one, see `next_version`).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -28,6 +31,89 @@ pub fn workspace_version() -> anyhow::Result<Version> {
     let text = env!("CARGO_PKG_VERSION");
     Version::parse(text)
         .with_context(|| format!("the workspace version {text:?} is not major.minor.patch"))
+}
+
+/// Which part of the version a release moves up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Bump {
+    Patch,
+    Minor,
+    Major,
+}
+
+impl Bump {
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "patch" => Some(Self::Patch),
+            "minor" => Some(Self::Minor),
+            "major" => Some(Self::Major),
+            _ => None,
+        }
+    }
+
+    /// `version` moved up by this bump (lower parts reset to 0).
+    pub fn apply(self, version: Version) -> anyhow::Result<Version> {
+        let next = |part: u64| {
+            part.checked_add(1)
+                .context("the version cannot go any higher")
+        };
+        Ok(match self {
+            Self::Patch => Version {
+                patch: next(version.patch)?,
+                ..version
+            },
+            Self::Minor => Version {
+                major: version.major,
+                minor: next(version.minor)?,
+                patch: 0,
+            },
+            Self::Major => Version {
+                major: next(version.major)?,
+                minor: 0,
+                patch: 0,
+            },
+        })
+    }
+}
+
+/// The version the next release gets.
+///
+/// `released` are the tags of releases already published; only strict `v<major.minor.patch>`
+/// tags count (an old `v0.1.0-pre` is ignored). The next version is the highest of them
+/// moved up by `bump`. If the workspace version is higher than every release, it was set on
+/// purpose (say to `1.0.0` for a big release), so it wins when it is higher than the bump
+/// too. With no release yet, the first is the workspace version itself.
+pub fn next_version<'a>(
+    released: impl IntoIterator<Item = &'a str>,
+    bump: Bump,
+    workspace: Version,
+) -> anyhow::Result<Version> {
+    let latest = released
+        .into_iter()
+        .filter_map(|tag| tag.trim().strip_prefix('v').and_then(Version::parse))
+        .max();
+    let Some(latest) = latest else {
+        return Ok(workspace);
+    };
+    let bumped = bump.apply(latest)?;
+    Ok(if workspace > latest {
+        bumped.max(workspace)
+    } else {
+        bumped
+    })
+}
+
+/// `release-next <patch|minor|major> <tags-file>`.
+pub fn next(bump: Option<&str>, tags_file: Option<&str>) -> anyhow::Result<()> {
+    const USAGE: &str = "usage: cargo xtask release-next <patch|minor|major> <tags-file>";
+    let bump = Bump::parse(bump.context(USAGE)?).context(USAGE)?;
+    let path = tags_file.context(USAGE)?;
+    let tags = fs::read_to_string(path).with_context(|| format!("could not read {path}"))?;
+    println!(
+        "{}",
+        next_version(tags.lines(), bump, workspace_version()?)?
+    );
+    Ok(())
 }
 
 /// Build the manifest for `version` from the assets in `dir`. Every known target's asset
@@ -93,9 +179,14 @@ pub fn write_manifest(version: &Version, dir: &Path) -> anyhow::Result<Manifest>
 }
 
 /// `release-manifest <dir>`.
-pub fn manifest(dir: Option<&str>) -> anyhow::Result<()> {
-    let dir = PathBuf::from(dir.context("usage: cargo xtask release-manifest <dir>")?);
-    let version = workspace_version()?;
+pub fn manifest(dir: Option<&str>, version: Option<&str>) -> anyhow::Result<()> {
+    let dir = PathBuf::from(dir.context("usage: cargo xtask release-manifest <dir> [version]")?);
+    let version = match version {
+        Some(text) => {
+            Version::parse(text).with_context(|| format!("{text:?} is not major.minor.patch"))?
+        }
+        None => workspace_version()?,
+    };
     let manifest = write_manifest(&version, &dir)?;
     // Read it back and check it the way the app will.
     verify_dir(&dir)?;
@@ -197,6 +288,74 @@ mod tests {
         fs::remove_file(dir.path().join(name)).unwrap();
         assert!(write_manifest(&V, dir.path()).is_err());
         assert!(!dir.path().join(MANIFEST_NAME).exists());
+    }
+
+    fn v(text: &str) -> Version {
+        Version::parse(text).unwrap()
+    }
+
+    #[test]
+    fn the_next_release_moves_the_newest_one_up() {
+        let tags = ["v0.1.0-pre", "v0.1.1", "v0.2.0", "not-a-tag", ""];
+        let workspace = v("0.2.0");
+        assert_eq!(
+            next_version(tags, Bump::Patch, workspace).unwrap(),
+            v("0.2.1")
+        );
+        assert_eq!(
+            next_version(tags, Bump::Minor, workspace).unwrap(),
+            v("0.3.0")
+        );
+        assert_eq!(
+            next_version(tags, Bump::Major, workspace).unwrap(),
+            v("1.0.0")
+        );
+        // Numeric, not text, order: 0.10.0 is newer than 0.9.4.
+        let tags = ["v0.9.4", "v0.10.0"];
+        assert_eq!(
+            next_version(tags, Bump::Patch, workspace).unwrap(),
+            v("0.10.1")
+        );
+    }
+
+    #[test]
+    fn a_workspace_version_set_higher_by_hand_wins() {
+        let tags = ["v0.2.0"];
+        let workspace = v("1.0.0");
+        assert_eq!(
+            next_version(tags, Bump::Patch, workspace).unwrap(),
+            v("1.0.0")
+        );
+        // ...unless the bump asked for goes further still.
+        let workspace = v("0.3.0");
+        assert_eq!(
+            next_version(tags, Bump::Major, workspace).unwrap(),
+            v("1.0.0")
+        );
+        // A workspace version at or below the newest release is just the base it was.
+        let workspace = v("0.1.0");
+        assert_eq!(
+            next_version(tags, Bump::Patch, workspace).unwrap(),
+            v("0.2.1")
+        );
+    }
+
+    #[test]
+    fn the_first_release_is_the_workspace_version() {
+        let tags: [&str; 0] = [];
+        assert_eq!(
+            next_version(tags, Bump::Minor, v("0.2.0")).unwrap(),
+            v("0.2.0")
+        );
+    }
+
+    #[test]
+    fn bumps_parse_from_their_names_only() {
+        assert_eq!(Bump::parse("patch"), Some(Bump::Patch));
+        assert_eq!(Bump::parse("minor"), Some(Bump::Minor));
+        assert_eq!(Bump::parse("major"), Some(Bump::Major));
+        assert_eq!(Bump::parse("Patch"), None);
+        assert_eq!(Bump::parse(""), None);
     }
 
     #[test]

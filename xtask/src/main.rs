@@ -43,9 +43,11 @@ const CI_GATES: &[(&str, &[&str])] = &[
 fn main() -> anyhow::Result<()> {
     let task = std::env::args().nth(1).unwrap_or_default();
     let argument = std::env::args().nth(2);
+    let second = std::env::args().nth(3);
     match task.as_str() {
         "ci" => run_ci(),
-        "release-manifest" => release::manifest(argument.as_deref()),
+        "release-manifest" => release::manifest(argument.as_deref(), second.as_deref()),
+        "release-next" => release::next(argument.as_deref(), second.as_deref()),
         "release-verify" => release::verify(argument.as_deref()),
         "release-version" => {
             println!("{}", release::workspace_version()?);
@@ -53,8 +55,8 @@ fn main() -> anyhow::Result<()> {
         }
         other => {
             eprintln!(
-                "unknown task: {other:?}. available: ci, release-manifest, release-verify, \
-                 release-version"
+                "unknown task: {other:?}. available: ci, release-next, release-manifest, \
+                 release-verify, release-version"
             );
             std::process::exit(2);
         }

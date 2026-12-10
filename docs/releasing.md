@@ -16,17 +16,35 @@ See "What this trusts" below for what that gives up.
 
 ## Making a release
 
-1. Bump `version` under `[workspace.package]` in `Cargo.toml` (and let `Cargo.lock`
-   follow, e.g. `cargo check`). Versions are exactly `major.minor.patch`.
-2. Merge to `main`.
+Releases are made by hand, when you want one (Alex, 2026-12-10: not on every merge, so
+macOS and Windows build minutes go only to versions people will install):
 
-That is all. The workflow runs on every push to `main` that touches `Cargo.toml`:
+1. On GitHub: **Actions → release → Run workflow**, branch `main`.
+2. Pick the bump: **patch** (the default: `0.2.0` → `0.2.1`, for everyday releases),
+   **minor** (`0.2.3` → `0.3.0`) or **major** (`0.9.1` → `1.0.0`).
+3. Run it. About 1¾ hours later (the Intel Mac build is the slowest) the release is
+   published and installed copies offer the update.
+
+The version is the newest PUBLISHED release moved up by the bump you picked
+(`cargo xtask release-next`; strict `v<major.minor.patch>` tags only, drafts ignored).
+Nothing is committed for it: `main` only takes pull requests, so the number lives in the
+release's tag, and each build job writes it into `[workspace.package] version` just
+before it builds (so the app, the macOS bundle and the MSI all carry it).
+
+Two ways to choose an exact number instead:
+
+- Set `[workspace.package] version` in `Cargo.toml` higher than every release (a normal
+  PR), then run the workflow: a hand-set version that is higher than the bump wins. A
+  version at or below the newest release is ignored, so `Cargo.toml` never has to be
+  kept in step. (It is also the version a local `cargo run` build reports.)
+- Push a `v<major.minor.patch>` tag on a commit of `main`: that version is released.
 
 ```mermaid
 flowchart TD
-  P[prepare, Linux] -->|version already released| S[stop, a few seconds]
+  W[Run workflow on main: patch / minor / major] --> P
+  P[prepare, Linux: newest release + bump = version] -->|version already released| S[stop, a few seconds]
   P -->|new version| D[create DRAFT release v&lt;version&gt;]
-  D --> B1[build: Linux AppImage + deb]
+  D --> B1[build: stamp the version, then Linux AppImage + deb]
   D --> B2[build: macOS Apple silicon]
   D --> B3[build: macOS Intel]
   D --> B4[build: Windows MSI]
@@ -35,8 +53,8 @@ flowchart TD
   M --> R[un-draft, mark as latest]
 ```
 
-- `prepare` stops in seconds when a published release `v<version>` exists, so the macOS
-  and Windows builds run only for a new version.
+- `prepare` picks the version and stops in seconds if a published release `v<version>`
+  already exists (only possible for a pushed tag).
 - The build jobs run the most third-party code (build scripts, `dx`, `cargo-binstall`), so
   they get a READ-ONLY token; they hand their files to `publish` as workflow artifacts, and
   only `publish` hashes and uploads to the release.
@@ -44,8 +62,6 @@ flowchart TD
 - The release stays a draft until every platform is uploaded and the manifest is written.
   An app never sees a half-published release, and a failed run leaves only a draft (the
   next run deletes it and starts over).
-- It can also be started by hand (Actions → release → Run workflow), or by pushing a
-  `v<version>` tag on the commit whose `Cargo.toml` carries that version.
 
 To check a published release by hand: download its assets into a folder and run
 `cargo xtask release-verify <folder>` (the manifest and every asset it lists), or
