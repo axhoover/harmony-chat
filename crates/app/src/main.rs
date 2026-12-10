@@ -98,8 +98,9 @@ const CSS: Asset = asset!("/assets/main.css");
 const DEFAULT_CSS_TEXT: &str = include_str!("../assets/main.css");
 
 /// The app icon, embedded at compile time. The 512² PNG is plenty for an OS
-/// window/taskbar icon (the 1024² master + the `.svg` are kept for `dx bundle`,
-/// which generates the platform formats — see `Dioxus.toml`).
+/// window/taskbar icon; the bundles get their own per-platform files (`.icns`,
+/// `.ico`, PNG sizes, `.svg`), all made by `scripts/app-icon/generate.py` (see
+/// `Dioxus.toml`).
 const ICON_PNG: &[u8] = include_bytes!("../assets/icon-512.png");
 
 /// Decode [`ICON_PNG`] into a window icon. Best-effort: a bad/undecodable icon
