@@ -40,13 +40,14 @@ pub(crate) enum Section {
     Advanced,
     Updates,
     SpaceOverview,
+    SpaceRoles,
+    SpaceMembers,
+    SpaceInvites,
     SpaceChannels,
     SpaceEmoji,
-    SpaceMembers,
     SpaceNotifications,
-    SpaceRoles,
     SpaceRelay,
-    SpaceLeave,
+    SpaceDanger,
 }
 
 /// The user dialog's sections, in nav order.
@@ -63,16 +64,19 @@ pub(crate) const USER_SECTIONS: &[Section] = &[
     Section::Updates,
 ];
 
-/// The space dialog's sections, in nav order.
+/// The space dialog's sections, in nav order (Discord's server settings order:
+/// the space itself, its people, its parts, your own preference, then the
+/// irreversible actions last).
 pub(crate) const SPACE_SECTIONS: &[Section] = &[
     Section::SpaceOverview,
+    Section::SpaceRoles,
+    Section::SpaceMembers,
+    Section::SpaceInvites,
     Section::SpaceChannels,
     Section::SpaceEmoji,
-    Section::SpaceMembers,
     Section::SpaceNotifications,
-    Section::SpaceRoles,
     Section::SpaceRelay,
-    Section::SpaceLeave,
+    Section::SpaceDanger,
 ];
 
 impl Section {
@@ -95,8 +99,9 @@ impl Section {
             Section::SpaceMembers => "space-members",
             Section::SpaceNotifications => "space-notifications",
             Section::SpaceRoles => "space-roles",
+            Section::SpaceInvites => "space-invites",
+            Section::SpaceDanger => "space-danger",
             Section::SpaceRelay => "space-relay",
-            Section::SpaceLeave => "space-leave",
         }
     }
 
@@ -118,9 +123,10 @@ impl Section {
             Section::SpaceEmoji => "Emoji",
             Section::SpaceMembers => "Members",
             Section::SpaceNotifications => "Notifications",
-            Section::SpaceRoles => "Roles & moderation",
+            Section::SpaceRoles => "Roles",
+            Section::SpaceInvites => "Invites",
+            Section::SpaceDanger => "Danger zone",
             Section::SpaceRelay => "Relay",
-            Section::SpaceLeave => "Leave space",
         }
     }
 
@@ -143,6 +149,12 @@ impl Section {
             Section::SpaceRoles => {
                 "Roles decide who can invite, manage channels, remove messages and remove members. The owner and anyone with Manage roles can change them."
             }
+            Section::SpaceMembers => {
+                "Changes here reach members who are offline when they next connect: nobody needs to be online at the same time."
+            }
+            Section::SpaceDanger => {
+                "These cannot be undone. Each one reaches every member, including those offline right now, when they next connect."
+            }
             Section::SpaceRelay => {
                 "An optional always-on folder (for example a Nextcloud share link) that keeps this space's sealed messages, so members need not be online at the same time."
             }
@@ -158,7 +170,8 @@ impl Section {
             Section::Notifications => "alerts",
             Section::Accessibility => "a11y",
             Section::Updates => "upgrade",
-            Section::SpaceRoles => "admin permissions",
+            Section::SpaceRoles => "admin permissions moderation",
+            Section::SpaceDanger => "owner",
             Section::SpaceRelay => "nextcloud webdav server offline store forward always on",
             _ => "",
         }
@@ -421,17 +434,20 @@ pub(crate) const ENTRIES: &[Entry] = &[
     e("space-about", S::SpaceOverview, "About", "", "name members channels summary"),
     e("space-encryption", S::SpaceOverview, "Encryption", "", "e2ee mls post-quantum security epoch keys"),
     e("space-profile", S::SpaceOverview, "Profile", "Name, description, tags and an optional domain. Members see these, and so does anyone holding a live invite.", "name rename description tags topic domain dns verified"),
-    e("space-invite", S::SpaceOverview, "Invite people", "Links expire after 7 days by default; you can limit uses, require approval or revoke a link.", "invite link share join add qr approval revoke expiry"),
+    // --- Space: roles ---
+    e("space-owner", S::SpaceRoles, "Owner", "The owner can do everything, and is the only one who can hand the space over or delete it.", "owner ownership admin"),
+    e("space-roles", S::SpaceRoles, "Roles", "Highest first. A role can only be managed by someone whose own highest role is above it.", "roles permissions rank colour color everyone grant"),
+    // --- Space: members ---
+    e("space-members", S::SpaceMembers, "Members", "", "people member roster online remove kick owner"),
+    // --- Space: invites ---
+    e("space-invite", S::SpaceInvites, "Invite people", "Links expire after 7 days by default; you can limit uses, require approval or revoke a link.", "invite link share join add qr approval revoke expiry"),
+    e("space-invite-list", S::SpaceInvites, "Active invites", "", "invite links revoke requests approve decline waiting"),
     // --- Space: channels ---
-    e("space-channels", S::SpaceChannels, "Channels", "Anyone can create a channel; only its creator can rename or delete it.", "channel create rename delete"),
+    e("space-channels", S::SpaceChannels, "Channels", "Creating, renaming and deleting channels needs the Manage channels permission.", "channel create rename delete voice text"),
     // --- Space: emoji ---
     e("space-emoji", S::SpaceEmoji, "Custom emoji", "Shared with everyone in the space. Only the person who added an emoji can remove it.", "emoji emote sticker upload"),
-    // --- Space: members ---
-    e("space-members", S::SpaceMembers, "Members", "", "people member roster online"),
     // --- Space: notifications ---
     e("space-notify", S::SpaceNotifications, "Notify me about", "Overrides your default from Settings → Notifications for this space.", "mute mentions all nothing"),
-    // --- Space: roles ---
-    e("space-roles", S::SpaceRoles, "Planned", "", "roles permissions moderation ban kick admin"),
     // --- Space: relay ---
     e("relay-status", S::SpaceRelay, "Status", "", "relay health working offline"),
     e("relay-setup", S::SpaceRelay, "Set up a relay", "", "nextcloud share link folder empty dedicated"),
@@ -441,13 +457,27 @@ pub(crate) const ENTRIES: &[Entry] = &[
     e("relay-max", S::SpaceRelay, "Size limit (MB)", "Members stop writing at this size and delete the oldest files first. Set a Nextcloud quota as well: anyone holding the link can still fill the folder.", "size quota limit full space megabytes"),
     e("relay-advanced", S::SpaceRelay, "Other WebDAV server", "", "webdav login user password advanced"),
     e("relay-save", S::SpaceRelay, "Save", "Nothing is saved unless the folder holds only Harmony's files.", "test save remove"),
-    // --- Space: leave ---
+    // --- Space: danger zone ---
+    e(
+        "space-transfer",
+        S::SpaceDanger,
+        "Transfer ownership",
+        "Make another member the owner. They need not be online: the change waits for them, and they become owner when they next connect. You keep your roles but can no longer undo this yourself.",
+        "owner ownership hand over give transfer offline",
+    ),
+    e(
+        "space-delete",
+        S::SpaceDanger,
+        "Delete space",
+        "Deletes the space and its history for every member, including those offline now (they get it when they next connect). Nobody can join it again. Private channels inside are separate spaces and are not deleted.",
+        "delete remove destroy close shut down",
+    ),
     e(
         "space-leave",
-        S::SpaceLeave,
+        S::SpaceDanger,
         "Leave this space",
         "You stop receiving its messages and this device deletes its history. Others are not affected; you can rejoin with an invite.",
-        "leave quit exit delete",
+        "leave quit exit",
     ),
 ];
 

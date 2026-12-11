@@ -857,20 +857,28 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
     if let Ok(spaces) = session.handle.spaces().await {
         // Restore the user's preferred rail order (drag-to-reorder, persisted).
         let spaces = apply_space_order(spaces, &ui.settings.peek().space_order);
+        let mut shown = Vec::with_capacity(spaces.len());
         for ch in &spaces {
             if let Err(e) = session.handle.join_space(ch.clone(), Vec::new()).await {
                 tracing::warn!(space = ?ch, error = %e, "could not reconnect channel on restart");
             }
             // The space's name, invites and approvals (DEFERRED.md #117).
             if let Ok(Some(context)) = session.handle.space_context(ch.clone()).await {
+                // A deleted space (DEFERRED.md #119) stays connected, so the runner
+                // keeps relaying its deletion, but it is never shown.
+                if context.deleted.is_some() {
+                    continue;
+                }
                 ui.contexts.write().insert(ch.clone(), context);
             }
+            shown.push(ch.clone());
             // The space-wide ops plus the newest page of each channel, never the
             // whole history (DEFERRED.md #113 lazy windows); badges are recomputed
             // from each channel's lines past its watermark, so they survive a restart.
             load_space_window(ui, &session.handle, ch, &session.me).await;
             refresh_epoch(ui, &session.handle, ch).await;
         }
+        let spaces = shown;
         if ui.selected.peek().is_none() {
             if let Some(first) = spaces.first() {
                 select_space(ui, first.clone());
@@ -965,6 +973,20 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
             Some(event) = media.recv() => event,
             else => break,
         };
+        // A deleted space (DEFERRED.md #119) leaves the interface at once, as if
+        // we had left it; the runner keeps it, hidden, to relay the deletion, and
+        // its real `SpaceLeft` comes later (a no-op by then).
+        if let EngineEvent::SpaceDeleted { space, deletion } = &event {
+            if ui.spaces.peek().contains(space) {
+                let name = space_label(ui, space);
+                let by = if Some(&deletion.by) == ui.session.peek().as_ref().map(|s| &s.me) {
+                    "You".to_string()
+                } else {
+                    roles_ui::display_name(ui, &deletion.by)
+                };
+                show_notice(ui, format!("{by} deleted the space {name}."));
+            }
+        }
         match event {
             EngineEvent::MessageReceived(message) => {
                 let space = message.space.clone();
@@ -1162,6 +1184,7 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                     harmony_core_types::InviteRefusal::Expired => "invite expired",
                     harmony_core_types::InviteRefusal::UsedUp => "invite used up",
                     harmony_core_types::InviteRefusal::BadProof => "invite refused",
+                    harmony_core_types::InviteRefusal::SpaceDeleted => "this space was deleted",
                 };
                 ui.join_status.write().insert(space, text.to_string());
             }
@@ -1186,7 +1209,7 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                     select_space(ui, space);
                 }
             }
-            EngineEvent::SpaceLeft(space) => {
+            EngineEvent::SpaceLeft(space) | EngineEvent::SpaceDeleted { space, .. } => {
                 // Drop every trace of the left space from the UI; if it was the
                 // selected one, fall back to the first remaining space (or none).
                 ui.spaces.write().retain(|c| c != &space);
@@ -6892,6 +6915,52 @@ fn LeaveModal() -> Element {
     };
     let close = move |_| ui.leave_confirm.clone().set(None);
     let confirm_space = space.clone();
+    let settings_space = space.clone();
+    // The owner of a space with other members cannot simply leave (nobody else
+    // may remove the owner): point them at the Danger zone instead of failing.
+    let must_hand_over = ui.session.read().as_ref().is_some_and(|session| {
+        roles_ui::role_table(ui, &space).is_owner(&session.me)
+            && ui
+                .members
+                .read()
+                .get(&space)
+                .is_some_and(|m| m.iter().any(|id| id != &session.me))
+    });
+    if must_hand_over {
+        return rsx! {
+            div { class: "modal-scrim", onclick: close,
+                div {
+                    class: "modal",
+                    id: "leave-dialog",
+                    role: "dialog",
+                    "aria-modal": "true",
+                    "aria-labelledby": "leave-dialog-title",
+                    onclick: move |e| e.stop_propagation(),
+                    onkeydown: move |e| {
+                        if a11y::is_escape(&e) {
+                            ui.leave_confirm.clone().set(None);
+                        }
+                    },
+                    a11y::FocusScope { id: "leave-dialog", kind: a11y::ScopeKind::Dialog }
+                    h3 { id: "leave-dialog-title", "You own {space_label(ui, &space)}" }
+                    p { class: "settings-hint",
+                        "Before you leave, make another member the owner (they don't need to be online), or delete the space for everyone. Both are in Space settings → Danger zone."
+                    }
+                    div { class: "modal-actions",
+                        button { class: "btn-ghost", onclick: close, "Cancel" }
+                        button {
+                            class: "btn-accent",
+                            onclick: move |_| {
+                                ui.leave_confirm.clone().set(None);
+                                ui.space_settings.clone().set(Some(settings_space.clone()));
+                            },
+                            "Open Space settings"
+                        }
+                    }
+                }
+            }
+        };
+    }
 
     rsx! {
         div { class: "modal-scrim", onclick: close,

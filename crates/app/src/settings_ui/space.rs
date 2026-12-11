@@ -1,11 +1,16 @@
-//! A space's settings dialog (the space's right-click menu → Space settings…):
-//! overview, channels, emoji, members, this space's notifications, roles and
-//! moderation, and leaving. Controls a member's roles do not allow are hidden
-//! (`roles_ui::allowed`); the engine of every member is what enforces them.
+//! A space's settings dialog (the space's right-click menu → Space settings…),
+//! laid out like a Discord server's: overview, roles, members, invites, channels,
+//! emoji, this space's notifications, and a danger zone (transfer ownership,
+//! delete the space, leave). Controls a member's roles do not allow are hidden or
+//! disabled (`roles_ui::allowed`); the engine of every member is what enforces
+//! them.
+//!
+//! Every change here is a commit or a logged op, so it reaches members who are
+//! offline when they next connect: nothing needs the other person online.
 
 use dioxus::prelude::*;
 use harmony_core_types::{
-    ChannelId, Content, EmojiChange, IdentityId, Permissions, ReactionOp, SpaceId,
+    ChannelId, Content, EmojiChange, IdentityId, Permissions, ReactionOp, RolesEdit, SpaceId,
 };
 
 use super::app::SpaceLevelSelect;
@@ -38,13 +43,14 @@ pub(crate) fn SpaceSettings() -> Element {
             sections: SPACE_SECTIONS,
             on_close: move |_| ui.space_settings.clone().set(None),
             OverviewSection { space: space.clone() }
+            RolesSection { space: space.clone() }
+            MembersSection { space: space.clone() }
+            InvitesSection { space: space.clone() }
             ChannelsSection { space: space.clone() }
             EmojiSection { space: space.clone() }
-            MembersSection { space: space.clone() }
             SpaceNotificationsSection { space: space.clone() }
-            RolesSection { space: space.clone() }
             super::relay::RelaySection { space: space.clone() }
-            LeaveSection { space }
+            DangerSection { space }
         }
     }
 }
@@ -98,7 +104,6 @@ fn OverviewSection(space: SpaceId) -> Element {
         Some(false) => "No member reachable right now; messages wait until someone is",
         None => "Connecting…",
     };
-    let invite_space = space.clone();
     rsx! {
         SectionBlock { section: Section::SpaceOverview,
             Block { id: "space-about",
@@ -124,14 +129,51 @@ fn OverviewSection(space: SpaceId) -> Element {
                     p { class: "settings-hint", "Key generation {epoch}." }
                 }
             }
+        }
+    }
+}
+
+#[component]
+fn InvitesSection(space: SpaceId) -> Element {
+    let ui = use_context::<Ui>();
+    let can_invite = roles_ui::allowed(ui, &space, Permissions::CREATE_INVITES);
+    let invites = ui
+        .contexts
+        .read()
+        .get(&space)
+        .map(|c| c.invites.clone())
+        .unwrap_or_default();
+    let now = crate::screen::now_ms();
+    let invite_space = space.clone();
+    rsx! {
+        SectionBlock { section: Section::SpaceInvites,
             Row { id: "space-invite",
                 button {
                     id: ctl("space-invite"),
                     class: "btn-accent",
+                    disabled: !can_invite,
+                    title: if can_invite { "" } else { "Needs the Create invites permission" },
                     onclick: move |_| {
                         spawn(open_invite(ui, invite_space.clone()));
                     },
-                    "Invite people…"
+                    "Create invite link…"
+                }
+            }
+            Block { id: "space-invite-list",
+                crate::space_admin::JoinRequests { space: space.clone() }
+                if invites.is_empty() {
+                    p { class: "settings-hint", "No active invites." }
+                } else {
+                    ul { class: "invite-list",
+                        for entry in invites {
+                            crate::space_admin::InviteRow {
+                                key: "{crate::space_admin::hex(&entry.key.0)}",
+                                space: space.clone(),
+                                entry: entry.clone(),
+                                now,
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -344,7 +386,9 @@ fn MembersSection(space: SpaceId) -> Element {
     // higher rank; every member's
     // engine checks the commit, this only hides a button that would be refused.
     let table = roles_ui::role_table(ui, &space);
+    let i_own = me.as_ref().is_some_and(|me| table.is_owner(me));
     let mut confirming = use_signal(|| None::<IdentityId>);
+    let mut handing = use_signal(|| None::<IdentityId>);
     // (name, id, online?, dot class, dot title, is me)
     let mut rows: Vec<(String, IdentityId, bool, &'static str, &'static str, bool)> = members
         .iter()
@@ -389,24 +433,80 @@ fn MembersSection(space: SpaceId) -> Element {
                             let (card_id, ask_id, remove_id) = (id.clone(), id.clone(), id.clone());
                             let remove_space = space.clone();
                             let remove_name = name.clone();
+                            let is_owner = table.is_owner(&id);
+                            let role_names: Vec<String> = table
+                                .roles_of(&id)
+                                .iter()
+                                .filter_map(|r| table.role(*r).map(|r| r.name.clone()))
+                                .collect();
+                            let name_color = roles_ui::member_color(&table, &id)
+                                .unwrap_or_else(|| "var(--text)".to_string());
+                            let can_hand = i_own && !is_me;
+                            let offering = handing.read().as_ref() == Some(&id);
+                            let (hand_id, give_id, give_space, give_name) =
+                                (id.clone(), id.clone(), space.clone(), name.clone());
                             rsx! {
                                 li { key: "{profile::identity_hex(&id)}", class: "settings-list-item",
                                     div { class: "settings-list-text",
-                                        button {
-                                            class: "link-button settings-list-name",
-                                            onclick: move |_| helpers::open_profile_card(ui, card_id.clone()),
-                                            "{name}"
+                                        span { class: "settings-list-name",
+                                            button {
+                                                class: "link-button",
+                                                style: "color:{name_color}",
+                                                onclick: move |_| helpers::open_profile_card(ui, card_id.clone()),
+                                                "{name}"
+                                            }
+                                            if is_owner {
+                                                span { class: "role-owner", title: "Owns this space", "Owner" }
+                                            }
                                         }
                                         span { class: "settings-hint",
                                             if is_me { "You · {status}" } else { "{status}" }
+                                            if !role_names.is_empty() {
+                                                " · {role_names.join(\", \")}"
+                                            }
                                         }
                                     }
-                                    if removable && !asking {
+                                    if can_hand && offering {
                                         div { class: "settings-list-actions",
+                                            span { class: "settings-hint",
+                                                "{give_name} becomes the owner, now or when they next connect. You can't undo this yourself."
+                                            }
+                                            button {
+                                                class: "btn-ghost",
+                                                onclick: move |_| handing.set(None),
+                                                "Cancel"
+                                            }
+                                            button {
+                                                class: "btn-danger",
+                                                "aria-label": "Confirm making {give_name} the owner",
+                                                onclick: move |_| {
+                                                    handing.set(None);
+                                                    transfer_ownership(ui, give_space.clone(), give_id.clone(), give_name.clone());
+                                                },
+                                                "Make owner"
+                                            }
+                                        }
+                                    }
+                                    if removable && !asking && !offering {
+                                        div { class: "settings-list-actions",
+                                            if can_hand {
+                                                button {
+                                                    class: "btn-ghost",
+                                                    "aria-label": "Make {name} the owner of this space",
+                                                    onclick: move |_| {
+                                                        confirming.set(None);
+                                                        handing.set(Some(hand_id.clone()));
+                                                    },
+                                                    "Make owner"
+                                                }
+                                            }
                                             button {
                                                 class: "btn-ghost danger",
                                                 "aria-label": "Remove {name} from this space",
-                                                onclick: move |_| confirming.set(Some(ask_id.clone())),
+                                                onclick: move |_| {
+                                                    handing.set(None);
+                                                    confirming.set(Some(ask_id.clone()));
+                                                },
                                                 "Remove"
                                             }
                                         }
@@ -456,6 +556,46 @@ fn remove_member(ui: Ui, space: SpaceId, identity: IdentityId, name: String) {
     });
 }
 
+/// Make `to` the owner of `space`: a roles commit every member applies, now or
+/// whenever they next connect, so `to` need not be online.
+fn transfer_ownership(ui: Ui, space: SpaceId, to: IdentityId, name: String) {
+    let Some(session) = ui.session.peek().clone() else {
+        return;
+    };
+    // Not a task of this dialog's scope: closing the dialog must not cancel it.
+    dioxus::core::spawn_forever(async move {
+        let edit = harmony_core_types::ContextEdit::Roles(RolesEdit::TransferOwnership { to });
+        match session.handle.edit_space_context(space, edit).await {
+            Ok(()) => helpers::show_notice(
+                ui,
+                format!("{name} is the owner now. They'll see it when they next connect."),
+            ),
+            Err(e) => helpers::show_notice(ui, format!("Couldn't hand the space over: {e}")),
+        }
+    });
+}
+
+/// Delete `space` for everyone (owner only).
+fn delete_space(ui: Ui, space: SpaceId) {
+    let Some(session) = ui.session.peek().clone() else {
+        return;
+    };
+    dioxus::core::spawn_forever(async move {
+        if let Err(e) = session.handle.delete_space(space).await {
+            helpers::show_notice(ui, format!("Couldn't delete the space: {e}"));
+        }
+        // On success the space leaves the interface once the deletion lands
+        // (`EngineEvent::SpaceDeleted`), which also closes this dialog.
+    });
+}
+
+/// Whether `typed` names `name` closely enough to confirm deleting it: the same
+/// text, ignoring surrounding spaces and letter case.
+pub(crate) fn confirms_name(typed: &str, name: &str) -> bool {
+    let typed = typed.trim();
+    !typed.is_empty() && typed.to_lowercase() == name.trim().to_lowercase()
+}
+
 #[component]
 fn SpaceNotificationsSection(space: SpaceId) -> Element {
     let ui = use_context::<Ui>();
@@ -477,49 +617,165 @@ fn RolesSection(space: SpaceId) -> Element {
     let ui = use_context::<Ui>();
     let table = roles_ui::role_table(ui, &space);
     let owner = table.owner.as_ref().map_or_else(
-        || "nobody (every member may do everything)".to_string(),
+        || "Nobody (every member may do everything)".to_string(),
         |id| name_of(ui, id),
     );
-    let manages = roles_ui::allowed(ui, &space, Permissions::MANAGE_ROLES);
-    let open_space = space.clone();
     rsx! {
         SectionBlock { section: Section::SpaceRoles,
+            Row { id: "space-owner",
+                span { id: ctl("space-owner"), class: "settings-value", "{owner}" }
+            }
             Block { id: "space-roles",
-                p { class: "settings-hint",
-                    "Owner: {owner} · {count(table.roles.len(), \"role\", \"roles\")}"
-                }
-                button {
-                    id: ctl("space-roles"),
-                    class: "btn-ghost",
-                    // The Roles dialog replaces this one (one dialog at a time).
-                    onclick: move |_| {
-                        ui.space_settings.clone().set(None);
-                        ui.roles_modal.clone().set(Some(open_space.clone()));
-                    },
-                    if manages { "Manage roles…" } else { "View roles…" }
-                }
-                ul { class: "planned-list",
-                    li { "Planned: time out or ban a member" }
-                    li { "Planned: space icon and rules" }
-                }
+                roles_ui::RolesEditor { space }
             }
         }
     }
 }
 
+/// Transfer ownership, delete the space, leave it: the actions that cannot be
+/// undone, last and in red, each behind a confirmation.
 #[component]
-fn LeaveSection(space: SpaceId) -> Element {
+fn DangerSection(space: SpaceId) -> Element {
     let ui = use_context::<Ui>();
+    let me = ui.session.read().as_ref().map(|s| s.me.clone());
+    let table = roles_ui::role_table(ui, &space);
+    let i_own = me.as_ref().is_some_and(|me| table.is_owner(me));
+    let members = ui.members.read().get(&space).cloned().unwrap_or_default();
+    let mut others: Vec<(String, IdentityId)> = members
+        .iter()
+        .filter(|id| Some(*id) != me.as_ref())
+        .map(|id| (name_of(ui, id), id.clone()))
+        .collect();
+    others.sort_by_key(|(name, _)| name.to_lowercase());
+    let owner_name = table
+        .owner
+        .as_ref()
+        .map_or_else(|| "the owner".to_string(), |id| name_of(ui, id));
+    let space_name = helpers::space_label(ui, &space);
+
+    let mut heir = use_signal(|| None::<IdentityId>);
+    let mut confirm_transfer = use_signal(|| false);
+    let mut confirm_delete = use_signal(|| false);
+    let mut typed = use_signal(String::new);
+    // The picked heir must still be a member.
+    let picked = heir().filter(|id| others.iter().any(|(_, o)| o == id));
+    let picked_name = picked
+        .as_ref()
+        .map(|id| name_of(ui, id))
+        .unwrap_or_default();
+    let named = confirms_name(&typed(), &space_name);
+    let must_hand_over = i_own && !others.is_empty();
+
+    let (transfer_space, delete_space_id, leave_space) =
+        (space.clone(), space.clone(), space.clone());
     rsx! {
-        SectionBlock { section: Section::SpaceLeave,
+        SectionBlock { section: Section::SpaceDanger,
+            Row { id: "space-transfer",
+                if !i_own {
+                    span { class: "settings-hint", "Only the owner, {owner_name}, can do this." }
+                } else if others.is_empty() {
+                    span { class: "settings-hint", "Invite someone first: there is nobody to hand the space to." }
+                } else if confirm_transfer() && picked.is_some() {
+                    div { class: "danger-confirm",
+                        span { class: "settings-hint",
+                            "Make {picked_name} the owner of {space_name}? If they are offline, it takes effect for them when they next connect."
+                        }
+                        button { class: "btn-ghost", onclick: move |_| confirm_transfer.set(false), "Cancel" }
+                        button {
+                            class: "btn-danger",
+                            onclick: move |_| {
+                                if let Some(to) = heir() {
+                                    confirm_transfer.set(false);
+                                    heir.set(None);
+                                    transfer_ownership(ui, transfer_space.clone(), to.clone(), name_of(ui, &to));
+                                }
+                            },
+                            "Transfer ownership"
+                        }
+                    }
+                } else {
+                    div { class: "danger-confirm",
+                        select {
+                            id: ctl("space-transfer"),
+                            "aria-label": "New owner",
+                            onchange: move |e| {
+                                heir.set(crate::profile::identity_from_hex(&e.value()));
+                            },
+                            option { value: "", selected: picked.is_none(), "Choose a member…" }
+                            for (name , id) in others.iter() {
+                                option {
+                                    value: "{crate::profile::identity_hex(id)}",
+                                    selected: picked.as_ref() == Some(id),
+                                    "{name}"
+                                }
+                            }
+                        }
+                        button {
+                            class: "btn-ghost danger",
+                            disabled: picked.is_none(),
+                            onclick: move |_| confirm_transfer.set(true),
+                            "Transfer…"
+                        }
+                    }
+                }
+            }
+            Row { id: "space-delete",
+                if !i_own {
+                    span { class: "settings-hint", "Only the owner, {owner_name}, can do this." }
+                } else if confirm_delete() {
+                    div { class: "danger-confirm",
+                        label { class: "settings-hint", r#for: ctl("space-delete"),
+                            "Type the space's name, {space_name}, to delete it for everyone."
+                        }
+                        input {
+                            id: ctl("space-delete"),
+                            r#type: "text",
+                            autocomplete: "off",
+                            value: "{typed}",
+                            oninput: move |e| typed.set(e.value()),
+                        }
+                        button {
+                            class: "btn-ghost",
+                            onclick: move |_| {
+                                confirm_delete.set(false);
+                                typed.set(String::new());
+                            },
+                            "Cancel"
+                        }
+                        button {
+                            class: "btn-danger",
+                            disabled: !named,
+                            onclick: move |_| {
+                                confirm_delete.set(false);
+                                typed.set(String::new());
+                                delete_space(ui, delete_space_id.clone());
+                            },
+                            "Delete for everyone"
+                        }
+                    }
+                } else {
+                    button {
+                        id: ctl("space-delete"),
+                        class: "btn-danger",
+                        onclick: move |_| confirm_delete.set(true),
+                        "Delete space…"
+                    }
+                }
+            }
             Row { id: "space-leave",
-                button {
-                    id: ctl("space-leave"),
-                    class: "btn-danger",
-                    // The confirmation dialog does the leaving; this dialog closes
-                    // itself once the space is gone.
-                    onclick: move |_| ui.leave_confirm.clone().set(Some(space.clone())),
-                    "Leave space…"
+                if must_hand_over {
+                    span { class: "settings-hint",
+                        "You own this space. Transfer ownership or delete the space first."
+                    }
+                } else {
+                    button {
+                        id: ctl("space-leave"),
+                        class: "btn-danger",
+                        // The confirmation dialog does the leaving; this dialog closes
+                        // itself once the space is gone.
+                        onclick: move |_| ui.leave_confirm.clone().set(Some(leave_space.clone())),
+                        "Leave space…"
+                    }
                 }
             }
         }
@@ -529,6 +785,15 @@ fn LeaveSection(space: SpaceId) -> Element {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deleting_needs_the_space_name_typed() {
+        assert!(confirms_name("Book club", "Book club"));
+        assert!(confirms_name("  book CLUB ", "Book club"));
+        assert!(!confirms_name("", ""));
+        assert!(!confirms_name("Book", "Book club"));
+        assert!(!confirms_name("Book club!", "Book club"));
+    }
 
     #[test]
     fn counts_pick_the_noun_form() {

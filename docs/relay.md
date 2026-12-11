@@ -68,7 +68,7 @@ topic-key seal, and a topic-key holder who left still cannot read later MLS epoc
 The server sees: the number of spaces (one folder each, named by a keyed tag, not the
 space id), how many runs and devices write (folder and file names are random or keyed
 tags), file sizes, and when files are written and read. It does NOT see content, names,
-member identities, or which tag belongs to whom. See DEFERRED.md #119 for the metadata
+member identities, or which tag belongs to whom. See DEFERRED.md #120 for the metadata
 that remains.
 
 ## 3. Layout
@@ -193,7 +193,7 @@ member who can manage the space gets a feed line saying so whenever someone leav
 removed from a space with a relay. Members who were offline during the change cannot use
 the old link any more; they learn the new one from the first member they meet online (§5).
 
-Rotating automatically is future work (DEFERRED.md #119): it needs either the Nextcloud
+Rotating automatically is future work (DEFERRED.md #120): it needs either the Nextcloud
 sharing API with an account credential (which this design refuses to put in a space) or
 an owner's device acting on removal, and a per-epoch key for the outer seal so a removed
 member also loses the frame boundaries.

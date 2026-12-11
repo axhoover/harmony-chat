@@ -52,6 +52,11 @@ impl LoopState {
         space: &SpaceId,
         online: bool,
     ) {
+        // A deleted space is hidden while it relays its deletion: nobody is
+        // shown online there (DEFERRED.md #119).
+        if online && engine.space_deletion(space).is_some() {
+            return;
+        }
         let now = now_ms();
         match engine.send_member_state(space, online, now) {
             Ok(step) => {

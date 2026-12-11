@@ -193,8 +193,7 @@ impl<S: EngineStore> Engine<S> {
         step: &mut EngineStep,
     ) -> Result<(), EngineError> {
         // Observe the WINNER so catch-up serves the converged commit, not a loser.
-        self.relay
-            .observe(space, &committer, now_ms, FrameKind::Commit, commit_bytes);
+        self.observe_commit(space, &committer, now_ms, commit_bytes)?;
         self.persist_group(space)?;
         // Epoch advanced: re-key the call plane and recompute KIDs from the new roster.
         self.epoch_advanced(space, step)?;
@@ -309,6 +308,30 @@ impl<S: EngineStore> Engine<S> {
         Ok(())
     }
 
+    /// Buffer a COMMIT frame for store-and-forward and keep it on disk too
+    /// (DEFERRED.md #119): a member that missed a commit can decrypt nothing after
+    /// it, so the commit must outlive a restart of the peer buffering it, or an
+    /// admin change made while the others were offline could be lost with the
+    /// only copy. The durable buffer tracks the relay's (oldest-first) prunes.
+    pub(super) fn observe_commit(
+        &mut self,
+        space: &SpaceId,
+        origin: &IdentityId,
+        now_ms: u64,
+        bytes: Vec<u8>,
+    ) -> Result<(), EngineError> {
+        let durable = self.relay.relay_enabled().then(|| bytes.clone());
+        self.relay
+            .observe(space, origin, now_ms, FrameKind::Commit, bytes);
+        if let Some(bytes) = durable {
+            self.store.append_relay_commit(space, now_ms, &bytes)?;
+            // The byte cap may have evicted an old commit to make room.
+            let kept = self.relay.buffered_commits(space);
+            self.store.trim_relay_commits(space, kept)?;
+        }
+        Ok(())
+    }
+
     /// Finalize a single uncontested pending commit: merge it, buffer it, persist
     /// the new group state, and release any held Welcome.
     pub(super) fn finalize_pending(
@@ -335,8 +358,7 @@ impl<S: EngineStore> Engine<S> {
                 invitee,
             )
         };
-        self.relay
-            .observe(space, &self.me, now_ms, FrameKind::Commit, commit_bytes);
+        self.observe_commit(space, &self.me.clone(), now_ms, commit_bytes)?;
         self.persist_group(space)?;
         // Epoch advanced (uncontested commit finalized): re-key the call plane.
         self.epoch_advanced(space, step)?;
@@ -379,6 +401,13 @@ impl<S: EngineStore> Engine<S> {
         // Departed leaves this commit removed are no longer owed a removal.
         self.prune_departures(space)?;
         self.emit_context_if_changed(space, step);
+        // A deleted space keeps no history (DEFERRED.md #119). Idempotent; runs
+        // only on an epoch change, which a deleted space no longer has but for a
+        // removal.
+        if self.deleted.contains_key(space) {
+            self.store.clear_space(space)?;
+            self.pending_sends.remove(space);
+        }
         Ok(())
     }
 }

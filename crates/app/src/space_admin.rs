@@ -351,13 +351,13 @@ pub(crate) fn InviteModal() -> Element {
     }
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// One live invite with its Revoke button.
 #[component]
-fn InviteRow(space: SpaceId, entry: InviteEntry, now: u64) -> Element {
+pub(crate) fn InviteRow(space: SpaceId, entry: InviteEntry, now: u64) -> Element {
     let ui = use_context::<Ui>();
     let mut busy = use_signal(|| false);
     let title = if entry.label.is_empty() {

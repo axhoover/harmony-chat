@@ -135,7 +135,19 @@ impl<S: EngineStore> Engine<S> {
                 SpaceEntry::Joining(_) => None,
             })
             .collect();
+        let before: Vec<(SpaceId, usize)> = rosters
+            .keys()
+            .map(|space| (space.clone(), self.relay.buffered_commits(space)))
+            .collect();
         self.relay.prune(now_ms, &rosters);
+        // Keep the durable commit buffer (DEFERRED.md #119) in step, writing only
+        // when a commit was actually pruned (a tick must not cost a write).
+        for (space, was) in before {
+            let now = self.relay.buffered_commits(&space);
+            if now < was {
+                self.store.trim_relay_commits(&space, now)?;
+            }
+        }
 
         // Sweep stale presence: a member whose last beat aged past the freshness
         // window flips offline (a silent death with no goodbye). Collect first so we
@@ -605,8 +617,7 @@ impl<S: EngineStore> Engine<S> {
             } => {
                 // Our own commit won; buffer OUR commit bytes (not the loser's
                 // incoming frame) as the epoch-advancing frame.
-                self.relay
-                    .observe(space, &self.me, now_ms, FrameKind::Commit, commit_bytes);
+                self.observe_commit(space, &self.me.clone(), now_ms, commit_bytes)?;
                 self.persist_group(space)?;
                 // Epoch advanced (our commit won): re-key the call plane.
                 self.epoch_advanced(space, step)?;
@@ -638,8 +649,7 @@ impl<S: EngineStore> Engine<S> {
             LiveAction::Lost { committer, intent } => {
                 // `mls` IS the winning foreign commit (crypto returns the inbound
                 // frame verbatim as foreign_commit); buffer it to serve onward.
-                self.relay
-                    .observe(space, &committer, now_ms, FrameKind::Commit, mls);
+                self.observe_commit(space, &committer, now_ms, mls)?;
                 self.persist_group(space)?;
                 // Epoch advanced (to the winner, though our commit lost): re-key the
                 // call plane so we hold the new epoch's base_key + KIDs too.

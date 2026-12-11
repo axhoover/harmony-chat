@@ -111,7 +111,7 @@ pub(crate) fn can_manage_index(
 }
 
 /// Ask the runner to commit one roles edit; a refusal shows as a notice.
-fn commit(ui: Ui, space: SpaceId, edit: RolesEdit) {
+pub(crate) fn commit(ui: Ui, space: SpaceId, edit: RolesEdit) {
     let Some(session) = ui.session.peek().clone() else {
         return;
     };
@@ -158,28 +158,10 @@ enum Pane {
 #[component]
 pub(crate) fn RolesModal() -> Element {
     let ui = use_context::<Ui>();
-    let mut pane = use_signal(|| Pane::Members);
     let Some(space) = ui.roles_modal.read().clone() else {
         return rsx! {};
     };
-    let Some(me) = ui.session.read().as_ref().map(|s| s.me.clone()) else {
-        return rsx! {};
-    };
-    let table = role_table(ui, &space);
-    let is_owner = table.is_owner(&me);
-    let mine = table.permissions_of(&me);
-    let rank = table.rank_of(&me);
-    let manages = is_owner || mine.contains(Permissions::MANAGE_ROLES);
     let close = move |_| ui.roles_modal.clone().set(None);
-    // A role deleted under us (by anyone) falls back to the members pane.
-    let showing = match pane() {
-        Pane::Role(id) if table.role(id).is_none() => Pane::Members,
-        other => other,
-    };
-    let can_add = manages && table.roles.len() < MAX_ROLES;
-    let add_space = space.clone();
-    let count = table.roles.len();
-
     rsx! {
         div { class: "modal-scrim", onclick: close,
             div {
@@ -199,6 +181,38 @@ pub(crate) fn RolesModal() -> Element {
                     h3 { "Roles — {space_label(ui, &space)}" }
                     button { class: "btn-ghost", onclick: close, "Close" }
                 }
+                RolesEditor { space }
+            }
+        }
+    }
+}
+
+/// The whole roles editor of `space` (a nav of Members, the roles in rank order
+/// and Everyone, and the selected pane). Shown in the Roles dialog and inline in
+/// Space settings → Roles.
+#[component]
+pub(crate) fn RolesEditor(space: SpaceId) -> Element {
+    let ui = use_context::<Ui>();
+    let mut pane = use_signal(|| Pane::Members);
+    let Some(me) = ui.session.read().as_ref().map(|s| s.me.clone()) else {
+        return rsx! {};
+    };
+    let table = role_table(ui, &space);
+    let is_owner = table.is_owner(&me);
+    let mine = table.permissions_of(&me);
+    let rank = table.rank_of(&me);
+    let manages = is_owner || mine.contains(Permissions::MANAGE_ROLES);
+    // A role deleted under us (by anyone) falls back to the members pane.
+    let showing = match pane() {
+        Pane::Role(id) if table.role(id).is_none() => Pane::Members,
+        other => other,
+    };
+    let can_add = manages && table.roles.len() < MAX_ROLES;
+    let add_space = space.clone();
+    let count = table.roles.len();
+
+    rsx! {
+            div { class: "roles-editor",
                 if !manages {
                     p { class: "settings-hint",
                         "You can look, but changing roles needs the Manage roles permission."
@@ -319,7 +333,6 @@ pub(crate) fn RolesModal() -> Element {
                     }
                 }
             }
-        }
     }
 }
 
@@ -529,7 +542,7 @@ fn MembersPane(space: SpaceId) -> Element {
                             }
                             if is_owner && !owner {
                                 if asking {
-                                    span { class: "role-delete-ask", "Hand the space to {name}? You cannot undo this yourself." }
+                                    span { class: "role-delete-ask", "Hand the space to {name}? They need not be online: it takes effect for them when they next connect. You cannot undo this yourself." }
                                     button {
                                         class: "btn-ghost danger",
                                         onclick: move |_| {

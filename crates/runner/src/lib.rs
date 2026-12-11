@@ -856,6 +856,12 @@ pub(crate) enum Command {
         edit: harmony_core_types::ContextEdit,
         reply: oneshot::Sender<Result<(), RunnerError>>,
     },
+    /// Delete `space` for everyone (owner only, DEFERRED.md #119): a queued
+    /// context edit naming us and now.
+    DeleteSpace {
+        space: SpaceId,
+        reply: oneshot::Sender<Result<(), RunnerError>>,
+    },
     /// Mint a new invite for `space` and add it to the context; replies with
     /// its secret seed (for the link).
     CreateInvite {
@@ -1212,6 +1218,9 @@ pub(crate) enum Command {
 /// when every [`RunnerHandle`] drops, the command space closes and the loop
 /// exits.
 pub(crate) enum Internal {
+    /// `space` was deleted by its owner (DEFERRED.md #119): end any call there
+    /// and drop queued edits and adds; the space itself lingers to relay.
+    SpaceDeleted(SpaceId),
     /// Connectivity for `space` is up; issue a catch-up request now.
     CatchUp(SpaceId),
     /// The overlay a Welcome just subscribed has connected (or the wait timed
@@ -1382,6 +1391,17 @@ impl RunnerHandle {
         edit: harmony_core_types::ContextEdit,
     ) -> Result<(), RunnerError> {
         self.request(|reply| Command::EditSpaceContext { space, edit, reply })
+            .await?
+    }
+
+    /// DELETE `space` for every member (owner only; final; DEFERRED.md #119). A
+    /// context edit like any other, queued behind a commit in flight: once it
+    /// lands, every member (now, or whenever they catch up) gets
+    /// [`EngineEvent::SpaceDeleted`], erases the history and hides the space; the
+    /// runner keeps relaying the deletion for the relay's retention window, then
+    /// forgets the space ([`EngineEvent::SpaceLeft`]).
+    pub async fn delete_space(&self, space: SpaceId) -> Result<(), RunnerError> {
+        self.request(|reply| Command::DeleteSpace { space, reply })
             .await?
     }
 
@@ -2197,6 +2217,7 @@ impl Runner {
             last_protect_refresh_ms: 0,
             membership: crate::loop_state::membership::MembershipState {
                 welcome_dest: HashMap::new(),
+                deleted_seen: HashMap::new(),
                 topic_keys: HashMap::new(),
                 held_joins: HashMap::new(),
                 pending_invites: HashMap::new(),
