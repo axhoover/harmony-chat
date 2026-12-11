@@ -1263,7 +1263,7 @@ mod codec;
 mod commit;
 mod departures;
 mod depot;
-pub use depot::{DepotApplied, DepotFrame, DEPOT_COMMIT_WINDOW_MS};
+pub use depot::{depot_frame_is_commit, DepotApplied, DepotFrame, DEPOT_COMMIT_WINDOW_MS};
 mod inbound;
 mod lifecycle;
 mod ops;

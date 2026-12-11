@@ -2,7 +2,7 @@
 //! drives (prepare, upload, list, fetch, acks, prune, probe). Every decision is in
 //! the pure modules; this only moves sealed bytes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use crate::backend::{BackendError, DepotBackend};
@@ -10,12 +10,24 @@ use crate::layout::{
     is_depot_root_entry, parse_ack_name, parse_frame_name, AckFile, DepotKeys, FrameFile, RunId,
     Tag, NOTE_FILE, NOTE_TEXT,
 };
-use crate::prune::{AckEntry, PrunePlan};
+use crate::prune::{plan_prune, AckEntry, CommitFiles, PrunePlan, PrunePolicy};
 use crate::reader::{FileInfo, Listing, RunListing};
 use crate::DepotError;
 
 /// Most foreign names reported by [`DepotError::NotDedicated`].
 const MAX_FOREIGN_NAMES: usize = 5;
+
+/// A listed name we may join onto a path: one plain segment, nothing that could
+/// climb out of the folder or be read as a query.
+fn is_safe_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && name.len() <= 255
+        && !name
+            .chars()
+            .any(|c| matches!(c, '/' | '\\' | '?' | '#' | '%') || c.is_control())
+}
 
 /// A fetched frame file.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -94,8 +106,28 @@ impl DepotClient {
     /// Upload `file` as `run`'s `seq`th file (idempotent: a retry of the same
     /// `(run, seq)` replaces it). Recreates the folders once if they are gone
     /// (another member pruned an empty run folder).
-    pub async fn upload(&self, run: &RunId, seq: u64, file: &FrameFile) -> Result<(), DepotError> {
+    ///
+    /// `used_bytes` is what the folder held at the last listing and `max_bytes`
+    /// its cap: an upload that would pass the cap is refused (`FolderFull`).
+    pub async fn upload(
+        &self,
+        run: &RunId,
+        seq: u64,
+        file: &FrameFile,
+        used_bytes: u64,
+        max_bytes: u64,
+    ) -> Result<(), DepotError> {
         let sealed = self.keys.seal_frames(run, seq, file)?;
+        if sealed.len() > crate::MAX_STORED_FILE_BYTES {
+            return Err(DepotError::FileTooLarge(sealed.len()));
+        }
+        if used_bytes.saturating_add(sealed.len() as u64) > max_bytes {
+            const MB: u64 = 1024 * 1024;
+            return Err(DepotError::FolderFull {
+                used_mb: used_bytes.div_ceil(MB),
+                cap_mb: max_bytes / MB,
+            });
+        }
         let path = self.keys.frame_path(run, seq);
         match self.backend.put(&path, sealed.clone()).await {
             Err(BackendError::Conflict) | Err(BackendError::NotFound) => {
@@ -157,10 +189,18 @@ impl DepotClient {
                                     seq,
                                     FileInfo {
                                         modified_ms: e.modified_ms,
+                                        size: e.size,
                                     },
                                 )
                             })
                         })
+                        .collect(),
+                    junk: files
+                        .entries
+                        .iter()
+                        .filter(|e| e.is_dir || parse_frame_name(&e.name).is_none())
+                        .filter(|e| is_safe_name(&e.name))
+                        .map(|e| (e.name.clone(), e.size))
                         .collect(),
                 },
             );
@@ -170,8 +210,13 @@ impl DepotClient {
 
     /// Fetch and open `run`'s `seq`th file.
     pub async fn fetch(&self, run: &RunId, seq: u64) -> Result<Fetched, DepotError> {
-        let Some(sealed) = self.backend.get(&self.keys.frame_path(run, seq)).await? else {
-            return Ok(Fetched::Missing);
+        let sealed = match self.backend.get(&self.keys.frame_path(run, seq)).await {
+            Ok(Some(sealed)) => sealed,
+            Ok(None) => return Ok(Fetched::Missing),
+            // Bigger than any Harmony client writes: nothing in it to wait for
+            // (pruning deletes it).
+            Err(BackendError::TooLarge(_)) => return Ok(Fetched::Unreadable),
+            Err(e) => return Err(e.into()),
         };
         Ok(match self.keys.open_frames(run, seq, &sealed) {
             Ok(file) => Fetched::File(file),
@@ -228,6 +273,66 @@ impl DepotClient {
         }
     }
 
+    /// Plan and carry out a prune of the folder as `listing` shows it: read the
+    /// acks, open up to `inspect_limit` expired files whose contents `known` does
+    /// not cover (`is_commit` says whether a frame is an MLS commit), plan again
+    /// and delete. Returns the plan carried out and what is now known about the
+    /// listed files (keep it for the next prune).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn prune_folder(
+        &self,
+        listing: &Listing,
+        roster: &BTreeSet<Tag>,
+        own_run: RunId,
+        server_now_ms: u64,
+        policy: PrunePolicy,
+        known: &CommitFiles,
+        inspect_limit: usize,
+        is_commit: impl Fn(&[u8]) -> bool,
+    ) -> Result<(PrunePlan, CommitFiles), DepotError> {
+        let acks = self.read_acks().await?;
+        // Forget files that are gone.
+        let mut commits: CommitFiles = known
+            .iter()
+            .filter(|((run, seq), _)| {
+                listing
+                    .runs
+                    .get(run)
+                    .is_some_and(|r| r.files.contains_key(seq))
+            })
+            .map(|(k, v)| (*k, *v))
+            .collect();
+        let plan = |commits: &CommitFiles| {
+            plan_prune(
+                listing,
+                &acks,
+                roster,
+                own_run,
+                server_now_ms,
+                policy,
+                commits,
+            )
+        };
+        let mut planned = plan(&commits);
+        if !planned.inspect.is_empty() {
+            for (run, seq) in planned.inspect.iter().take(inspect_limit) {
+                let holds = match self.fetch(run, *seq).await? {
+                    Fetched::File(file) => file.frames.iter().any(|f| is_commit(f)),
+                    Fetched::Missing | Fetched::Unreadable => false,
+                };
+                commits.insert((*run, *seq), holds);
+            }
+            planned = plan(&commits);
+        }
+        if !planned.is_empty() {
+            self.prune(&planned).await?;
+        }
+        for file in &planned.files {
+            commits.remove(file);
+        }
+        Ok((planned, commits))
+    }
+
     /// Carry out a prune plan; returns how many deletions succeeded.
     pub async fn prune(&self, plan: &PrunePlan) -> Result<usize, DepotError> {
         let mut done = 0;
@@ -244,6 +349,14 @@ impl DepotClient {
         for tag in &plan.acks {
             self.backend.delete(&self.keys.ack_path(tag)).await?;
             done += 1;
+        }
+        for (run, name) in &plan.junk {
+            if is_safe_name(name) {
+                self.backend
+                    .delete(&format!("{}{name}", self.keys.run_dir(run)))
+                    .await?;
+                done += 1;
+            }
         }
         Ok(done)
     }
@@ -273,7 +386,6 @@ impl DepotClient {
 mod tests {
     use super::*;
     use crate::backend::MemoryBackend;
-    use crate::prune::plan_prune;
     use crate::reader::Reader;
 
     fn client(backend: &Arc<MemoryBackend>, topic: u8) -> DepotClient {
@@ -326,11 +438,17 @@ mod tests {
         alice.prepare(&alice_run).await.expect("prepare");
         backend.set_now(1_000);
         alice
-            .upload(&alice_run, 1, &file(alice_dev, &[b"hi", b"there"]))
+            .upload(
+                &alice_run,
+                1,
+                &file(alice_dev, &[b"hi", b"there"]),
+                0,
+                u64::MAX,
+            )
             .await
             .expect("up");
         alice
-            .upload(&alice_run, 2, &file(alice_dev, &[b"again"]))
+            .upload(&alice_run, 2, &file(alice_dev, &[b"again"]), 0, u64::MAX)
             .await
             .expect("up");
 
@@ -373,7 +491,19 @@ mod tests {
         let acks = alice.read_acks().await.expect("acks");
         assert_eq!(acks.len(), 2);
         let roster = [alice_dev, bob_dev].into_iter().collect();
-        let plan = plan_prune(&listing, &acks, &roster, alice_run, 1_000, 1_000_000);
+        let policy = PrunePolicy {
+            retention_ms: 1_000_000,
+            max_bytes: u64::MAX,
+        };
+        let plan = plan_prune(
+            &listing,
+            &acks,
+            &roster,
+            alice_run,
+            1_000,
+            policy,
+            &BTreeMap::new(),
+        );
         assert_eq!(plan.files, vec![(alice_run, 1), (alice_run, 2)]);
         assert_eq!(alice.prune(&plan).await.expect("prune"), 2);
         let (after, _) = bob.list(&listing, true).await.expect("list");
@@ -396,7 +526,7 @@ mod tests {
         let one = client(&backend, 1);
         let run = RunId([3; 16]);
         one.prepare(&run).await.expect("prepare");
-        one.upload(&run, 1, &file(Tag([1; 16]), &[b"x"]))
+        one.upload(&run, 1, &file(Tag([1; 16]), &[b"x"]), 0, u64::MAX)
             .await
             .expect("up");
         // Plant the same bytes under another space's folder: they do not open there.
@@ -418,7 +548,7 @@ mod tests {
             .delete(&one.keys().run_dir(&run))
             .await
             .expect("delete");
-        one.upload(&run, 2, &file(Tag([1; 16]), &[b"y"]))
+        one.upload(&run, 2, &file(Tag([1; 16]), &[b"y"]), 0, u64::MAX)
             .await
             .expect("re-up");
         assert!(matches!(
@@ -433,14 +563,20 @@ mod tests {
         let c = client(&backend, 1);
         let run = RunId([3; 16]);
         c.prepare(&run).await.expect("prepare");
-        c.upload(&run, 1, &file(Tag([1; 16]), &[b"x"]))
+        c.upload(&run, 1, &file(Tag([1; 16]), &[b"x"]), 0, u64::MAX)
             .await
             .expect("up");
         let (first, _) = c.list(&Listing::default(), true).await.expect("list");
         // A stale cached copy with the same ETag is reused as is.
         let mut cached = first.clone();
         if let Some(r) = cached.runs.get_mut(&run) {
-            r.files.insert(99, FileInfo { modified_ms: None });
+            r.files.insert(
+                99,
+                FileInfo {
+                    modified_ms: None,
+                    size: None,
+                },
+            );
         }
         let (second, _) = c.list(&cached, true).await.expect("list");
         assert!(second.runs[&run].files.contains_key(&99));
@@ -449,7 +585,7 @@ mod tests {
         assert!(!fresh.runs[&run].files.contains_key(&99));
         // A changed folder is listed afresh.
         backend.set_now(5);
-        c.upload(&run, 2, &file(Tag([1; 16]), &[b"y"]))
+        c.upload(&run, 2, &file(Tag([1; 16]), &[b"y"]), 0, u64::MAX)
             .await
             .expect("up");
         let (third, _) = c.list(&cached, true).await.expect("list");
@@ -457,6 +593,101 @@ mod tests {
             third.runs[&run].files.keys().copied().collect::<Vec<_>>(),
             vec![1, 2]
         );
+    }
+
+    #[tokio::test]
+    async fn uploads_stop_at_the_cap_and_junk_and_sizes_are_listed() {
+        let backend = Arc::new(MemoryBackend::new());
+        let c = client(&backend, 1);
+        let run = RunId([3; 16]);
+        c.prepare(&run).await.expect("prepare");
+        c.upload(&run, 1, &file(Tag([1; 16]), &[b"x"]), 0, 1 << 20)
+            .await
+            .expect("fits");
+        assert!(matches!(
+            c.upload(
+                &run,
+                2,
+                &file(Tag([1; 16]), &[b"y"]),
+                (1 << 20) - 10,
+                1 << 20
+            )
+            .await,
+            Err(DepotError::FolderFull { .. })
+        ));
+        backend.plant(&format!("{}movie.mkv", c.keys().run_dir(&run)), &[0; 50]);
+        let (listing, _) = c.list(&Listing::default(), false).await.expect("list");
+        let r = &listing.runs[&run];
+        assert!(r.files[&1].size.is_some_and(|s| s > 0));
+        assert_eq!(r.junk, vec![("movie.mkv".to_string(), Some(50))]);
+        assert!(listing.total_bytes() > 50);
+        let plan = PrunePlan {
+            junk: vec![(run, "movie.mkv".into())],
+            ..PrunePlan::default()
+        };
+        c.prune(&plan).await.expect("prune");
+        let (listing, _) = c.list(&Listing::default(), false).await.expect("list");
+        assert!(listing.runs[&run].junk.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_expired_commit_file_is_kept_for_a_device_that_is_away() {
+        let backend = Arc::new(MemoryBackend::new());
+        let c = client(&backend, 1);
+        let run = RunId([3; 16]);
+        let (me, away) = (Tag([1; 16]), Tag([2; 16]));
+        c.prepare(&run).await.expect("prepare");
+        // File 1 holds a "commit" (here: a frame starting with C), file 2 does not.
+        c.upload(&run, 1, &file(me, &[b"Commit"]), 0, u64::MAX)
+            .await
+            .expect("up");
+        c.upload(&run, 2, &file(me, &[b"post"]), 0, u64::MAX)
+            .await
+            .expect("up");
+        let is_commit = |f: &[u8]| f.first() == Some(&b'C');
+        let (listing, _) = c.list(&Listing::default(), false).await.expect("list");
+        let roster: BTreeSet<Tag> = [me, away].into_iter().collect();
+        let policy = PrunePolicy {
+            retention_ms: 10,
+            max_bytes: u64::MAX,
+        };
+        // 100 ms later both are past the retention; `away` never read them.
+        let (done, known) = c
+            .prune_folder(
+                &listing,
+                &roster,
+                RunId([9; 16]),
+                100,
+                policy,
+                &BTreeMap::new(),
+                8,
+                is_commit,
+            )
+            .await
+            .expect("prune");
+        assert_eq!(done.files, vec![(run, 2)]);
+        assert_eq!(known, [((run, 1), true)].into());
+        let (after, _) = c.list(&listing, false).await.expect("list");
+        assert_eq!(
+            after.runs[&run].files.keys().copied().collect::<Vec<_>>(),
+            vec![1]
+        );
+        // A second prune needs to open nothing.
+        let (done, again) = c
+            .prune_folder(
+                &after,
+                &roster,
+                RunId([9; 16]),
+                200,
+                policy,
+                &known,
+                0,
+                is_commit,
+            )
+            .await
+            .expect("prune");
+        assert!(done.is_empty());
+        assert_eq!(again, known);
     }
 
     #[tokio::test]

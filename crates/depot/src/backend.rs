@@ -21,6 +21,8 @@ pub struct Entry {
     pub is_dir: bool,
     pub etag: Option<String>,
     pub modified_ms: Option<u64>,
+    /// A file's size in bytes, if the server reported it.
+    pub size: Option<u64>,
 }
 
 /// A folder's children, plus what the server said about itself.
@@ -179,19 +181,21 @@ impl DepotBackend for MemoryBackend {
                             .unwrap_or_default()
                             .to_string(),
                         is_dir: true,
+                        size: None,
                         // Changes whenever something inside changes.
                         etag: Some(format!("{change}")),
                         modified_ms: Some(*modified),
                     });
                 }
             }
-            for (path, (_, modified)) in &state.files {
+            for (path, (bytes, modified)) in &state.files {
                 if parent_of(path) == dir {
                     entries.push(Entry {
                         name: path.rsplit('/').next().unwrap_or_default().to_string(),
                         is_dir: false,
                         etag: None,
                         modified_ms: Some(*modified),
+                        size: Some(bytes.len() as u64),
                     });
                 }
             }

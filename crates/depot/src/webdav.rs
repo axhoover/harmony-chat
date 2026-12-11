@@ -18,13 +18,13 @@ use crate::backend::{BackendError, BoxFuture, DepotBackend, DirListing, Entry};
 /// Most bytes of a PROPFIND answer we read.
 pub const MAX_LISTING_BYTES: usize = 16 * 1024 * 1024;
 /// Most bytes of a file we read (a sealed frame file is at most ~1 MiB).
-pub const MAX_FILE_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_FILE_BYTES: usize = crate::MAX_STORED_FILE_BYTES;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const USER_AGENT: &str = "harmony-relay";
 
 const PROPFIND_BODY: &str = r#"<?xml version="1.0" encoding="utf-8"?>
-<d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:getetag/><d:getlastmodified/></d:prop></d:propfind>"#;
+<d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:getetag/><d:getlastmodified/><d:getcontentlength/></d:prop></d:propfind>"#;
 
 /// A WebDAV folder as a [`DepotBackend`].
 pub struct WebDavBackend {
@@ -224,6 +224,7 @@ struct RawResponse {
     is_dir: bool,
     etag: Option<String>,
     modified_ms: Option<u64>,
+    size: Option<u64>,
 }
 
 /// Parse a PROPFIND `Depth: 1` multistatus into the folder's CHILDREN. The
@@ -291,6 +292,7 @@ pub fn parse_multistatus(xml: &[u8]) -> Result<Vec<Entry>, BackendError> {
                     }
                     "getetag" => prop.etag = Some(text.trim().trim_matches('"').to_string()),
                     "getlastmodified" => prop.modified_ms = http_date_ms(&text),
+                    "getcontentlength" => prop.size = text.trim().parse().ok(),
                     "status" if parent == Some("propstat") => {
                         prop.ok = text
                             .split_whitespace()
@@ -304,6 +306,7 @@ pub fn parse_multistatus(xml: &[u8]) -> Result<Vec<Entry>, BackendError> {
                                 r.is_dir |= prop.is_dir;
                                 r.etag = r.etag.take().or(prop.etag.take());
                                 r.modified_ms = r.modified_ms.or(prop.modified_ms);
+                                r.size = r.size.or(prop.size);
                             }
                         }
                     }
@@ -344,6 +347,7 @@ pub fn parse_multistatus(xml: &[u8]) -> Result<Vec<Entry>, BackendError> {
             is_dir: r.is_dir || r.href.ends_with('/'),
             etag: if r.ok { r.etag } else { None },
             modified_ms: if r.ok { r.modified_ms } else { None },
+            size: if r.ok { r.size } else { None },
         })
         .collect())
 }
@@ -376,6 +380,7 @@ mod tests {
   <d:propstat><d:prop>
     <d:resourcetype/>
     <d:getlastmodified>Fri, 11 Dec 2026 18:00:02 GMT</d:getlastmodified>
+    <d:getcontentlength>1234</d:getcontentlength>
   </d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>
   <d:propstat><d:prop><d:getetag/></d:prop><d:status>HTTP/1.1 404 Not Found</d:status></d:propstat>
  </d:response>
@@ -407,6 +412,7 @@ mod tests {
         assert!(!entries[1].is_dir);
         assert_eq!(entries[1].etag, None);
         assert!(entries[1].modified_ms.is_some());
+        assert_eq!(entries[1].size, Some(1234));
     }
 
     #[test]

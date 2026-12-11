@@ -1260,6 +1260,9 @@ ephemeral skippable `KIND_TYPING` beat. See CLAUDE.md for the invariants. Limits
      pruning, the server-clock commit window. Not built or knowingly loose:
      - **Joins do not go through the relay.** A KeyPackage request, the Welcome and its topic
        key still need the joiner and one member online together (#8). Members only.
+     - **Messages, unlike commits, still expire.** A device away for longer than the
+       retention rejoins the conversation but does not get the messages it missed from the
+       relay (only from a peer's store-and-forward buffer, if one still holds them).
      - **The upload queue is in memory.** A frame that could not be uploaded (relay down)
        is lost if the app quits before the relay is back; in `DepotOnly` mode that message is
        then never delivered. A durable outbox would fix it.
@@ -1267,9 +1270,23 @@ ephemeral skippable `KIND_TYPING` beat. See CLAUDE.md for the invariants. Limits
        sizes and timing (docs/relay.md §2). No padding or cover traffic.
      - **Commits stored after the 15 s window are stale** (docs/relay.md §4), the #6 boundary.
      - **No read-only or public-read setting**: everyone needs write access to send.
-     - **A departed member keeps the share link** and old topic key: they can still see file
-       sizes and timing, fill or wipe the folder (liveness), not read later epochs. Rotating
-       the topic key and the share link on removal is not automatic.
+     - **A departed or removed member keeps the share link** and the old topic key
+       (docs/relay.md §7): they cannot read anything sent after, but can still see file sizes
+       and timing, open the outer seal, and delete or fill the folder (availability, not
+       confidentiality). Today a member with Manage space gets a feed line on each removal and
+       replaces the link by hand (new link for the same folder, delete the old one). FUTURE
+       WORK to close it: rotate the link automatically on removal (needs the Nextcloud sharing
+       API with an account credential, which must never go into the space, so it would run on
+       an owner's device that keeps that credential locally), and derive the outer seal from
+       the current MLS epoch's exporter instead of the topic key so a removed member also loses
+       the frame boundaries.
+     - **The size cap only binds Harmony clients.** Anyone holding the link can fill the
+       folder with another tool; members then delete what is over the cap and fall back to
+       peers, but the real limit is a Nextcloud quota on the share owner's account.
+     - **A device that never returns pins commit files** (they stay until every roster device
+       read them, so a long-absent device can catch up) until it is removed from the space or
+       the size cap needs the room; the cap wins, so a device away while the folder was full
+       may still be stranded and must catch up from a peer.
      - **A deleted space's relay is not cleaned up** (the folder stays until retention).
      - **The relay is per space, not per private channel** (each private channel is its own
        space and needs its own relay).

@@ -12,8 +12,8 @@ use harmony_core_types::{
     Admission, Content, ContextEdit, IdentityId, InviteEntry, Post, SpaceId, SpaceMeta,
 };
 use harmony_engine::{
-    DepotFrame, Engine, EngineConfig, EngineEvent, EngineStep, KeyExchange, RelayInstance,
-    DEPOT_COMMIT_WINDOW_MS, TAG_LIVE,
+    depot_frame_is_commit, DepotFrame, Engine, EngineConfig, EngineEvent, EngineStep, KeyExchange,
+    RelayInstance, DEPOT_COMMIT_WINDOW_MS, TAG_LIVE,
 };
 use harmony_identity::Keystore;
 use harmony_store::MemoryStore;
@@ -185,6 +185,10 @@ fn a_commit_and_the_post_after_it_apply_in_epoch_order_whatever_order_they_arriv
     let commit = rename(&mut alice, "renamed", 100_000);
     alice.engine.tick(200_000).unwrap(); // finalized
     let post_bytes = post(&mut alice, "after", 200_001);
+    // Pruning tells them apart from the cleartext framing alone.
+    assert!(depot_frame_is_commit(&commit));
+    assert!(!depot_frame_is_commit(&post_bytes));
+    assert!(!depot_frame_is_commit(b"garbage"));
 
     // The relay lists the post first; its clock is past the commit's window.
     let frames = [frame(&post_bytes, 300_000), frame(&commit, 200_000)];

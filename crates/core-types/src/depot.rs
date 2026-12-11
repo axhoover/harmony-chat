@@ -26,6 +26,12 @@ pub const MIN_DEPOT_RETENTION_DAYS: u16 = 1;
 pub const MAX_DEPOT_RETENTION_DAYS: u16 = 365;
 /// The default retention.
 pub const DEFAULT_DEPOT_RETENTION_DAYS: u16 = 30;
+/// Smallest size cap of a space's depot folder, in MiB.
+pub const MIN_DEPOT_MAX_MB: u32 = 16;
+/// Largest size cap of a space's depot folder, in MiB (64 GiB).
+pub const MAX_DEPOT_MAX_MB: u32 = 65_536;
+/// The default size cap, in MiB.
+pub const DEFAULT_DEPOT_MAX_MB: u32 = 512;
 
 /// How a space with a depot moves its messages.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -58,8 +64,12 @@ pub struct DepotConfig {
     /// How messages move.
     pub mode: DepotMode,
     /// Days after which any member deletes a file even if not every device has
-    /// read it.
+    /// read it. A file holding a commit stays until every device has it (a
+    /// device away for longer must still be able to follow the group).
     pub retention_days: u16,
+    /// The folder's size cap in MiB: members' clients stop writing at it and
+    /// delete the oldest files to get under it.
+    pub max_mb: u32,
 }
 
 impl std::fmt::Debug for DepotConfig {
@@ -74,6 +84,7 @@ impl std::fmt::Debug for DepotConfig {
             )
             .field("mode", &self.mode)
             .field("retention_days", &self.retention_days)
+            .field("max_mb", &self.max_mb)
             .finish()
     }
 }
@@ -98,6 +109,8 @@ pub enum DepotConfigError {
     ControlChar,
     #[error("the retention must be {MIN_DEPOT_RETENTION_DAYS} to {MAX_DEPOT_RETENTION_DAYS} days")]
     Retention,
+    #[error("the size limit must be {MIN_DEPOT_MAX_MB} to {MAX_DEPOT_MAX_MB} MB")]
+    MaxSize,
 }
 
 impl DepotConfig {
@@ -109,7 +122,13 @@ impl DepotConfig {
             password: String::new(),
             mode: DepotMode::default(),
             retention_days: DEFAULT_DEPOT_RETENTION_DAYS,
+            max_mb: DEFAULT_DEPOT_MAX_MB,
         }
+    }
+
+    /// The size cap in bytes.
+    pub fn max_bytes(&self) -> u64 {
+        u64::from(self.max_mb) * 1024 * 1024
     }
 
     /// Check the limits and the URL's shape (no network).
@@ -131,6 +150,9 @@ impl DepotConfig {
         }
         if !(MIN_DEPOT_RETENTION_DAYS..=MAX_DEPOT_RETENTION_DAYS).contains(&self.retention_days) {
             return Err(DepotConfigError::Retention);
+        }
+        if !(MIN_DEPOT_MAX_MB..=MAX_DEPOT_MAX_MB).contains(&self.max_mb) {
+            return Err(DepotConfigError::MaxSize);
         }
         let (scheme, rest) = self.url.split_once("://").ok_or(DepotConfigError::Scheme)?;
         let authority = rest.split('/').next().unwrap_or_default();
@@ -201,6 +223,7 @@ pub fn nextcloud_share_config(link: &str, share_password: &str) -> Option<DepotC
         password: share_password.to_string(),
         mode: DepotMode::default(),
         retention_days: DEFAULT_DEPOT_RETENTION_DAYS,
+        max_mb: DEFAULT_DEPOT_MAX_MB,
     };
     config.validate().ok().map(|()| config)
 }
@@ -285,6 +308,11 @@ mod tests {
         config.retention_days = MAX_DEPOT_RETENTION_DAYS + 1;
         assert_eq!(config.validate(), Err(DepotConfigError::Retention));
         config.retention_days = 7;
+        config.max_mb = MIN_DEPOT_MAX_MB - 1;
+        assert_eq!(config.validate(), Err(DepotConfigError::MaxSize));
+        config.max_mb = MAX_DEPOT_MAX_MB + 1;
+        assert_eq!(config.validate(), Err(DepotConfigError::MaxSize));
+        config.max_mb = DEFAULT_DEPOT_MAX_MB;
         config.password = "x".repeat(MAX_DEPOT_PASSWORD_BYTES + 1);
         assert_eq!(config.validate(), Err(DepotConfigError::TooLong));
     }

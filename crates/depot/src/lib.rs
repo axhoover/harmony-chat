@@ -25,7 +25,7 @@ pub mod webdav;
 pub use backend::{BackendError, DepotBackend, DirListing, Entry, MemoryBackend};
 pub use client::{DepotClient, Fetched};
 pub use layout::{AckFile, DepotKeys, FrameFile, RunId, Tag, NOTE_FILE};
-pub use prune::{plan_prune, AckEntry, PrunePlan};
+pub use prune::{plan_prune, AckEntry, CommitFiles, PrunePlan, PrunePolicy};
 pub use reader::{FrameKey, Listing, Reader};
 pub use webdav::WebDavBackend;
 
@@ -34,6 +34,11 @@ use thiserror::Error;
 /// Most bytes of frames one upload carries (a sealed file stays well under the
 /// WebDAV backend's read cap).
 pub const MAX_UPLOAD_BYTES: usize = 1024 * 1024;
+
+/// Largest file a client stores or reads (a full upload of frames, sealed, fits
+/// with room to spare). A bigger file is nobody's: readers skip it and pruning
+/// deletes it.
+pub const MAX_STORED_FILE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Errors from the depot.
 #[derive(Debug, Error)]
@@ -56,4 +61,11 @@ pub enum DepotError {
     Rng(String),
     #[error("the relay returned different bytes than were written")]
     ProbeMismatch,
+    /// The space's folder is at its size cap; nothing more is written until
+    /// pruning makes room.
+    #[error("the relay folder is full ({used_mb} of {cap_mb} MB); it frees up as members read what is there")]
+    FolderFull { used_mb: u64, cap_mb: u64 },
+    /// One upload would be larger than any client may store.
+    #[error("a relay file would be {0} bytes, over the limit")]
+    FileTooLarge(usize),
 }

@@ -15,10 +15,11 @@
 
 use harmony_core_types::{DepotConfig, DepotMode};
 use harmony_depot::{
-    plan_prune, AckFile, BackendError, DepotBackend, DepotClient, DepotError, DepotKeys, Fetched,
-    FrameFile, Listing, Reader, RunId, Tag, WebDavBackend, MAX_UPLOAD_BYTES,
+    AckFile, BackendError, DepotBackend, DepotClient, DepotError, DepotKeys, Fetched, FrameFile,
+    Listing, PrunePolicy, Reader, RunId, Tag, WebDavBackend, MAX_UPLOAD_BYTES,
 };
-use harmony_engine::{DepotFrame, DepotStatus};
+use harmony_engine::{depot_frame_is_commit, DepotFrame, DepotStatus};
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::*;
 
@@ -40,6 +41,10 @@ pub(crate) const DEPOT_PRUNE_INTERVAL: Duration = Duration::from_secs(6 * 60 * 6
 pub(crate) const DEPOT_FIRST_PRUNE: Duration = Duration::from_secs(120);
 /// Every this many polls the listing is redone without the ETag shortcut.
 pub(crate) const DEPOT_FULL_LIST_EVERY: u32 = 15;
+/// Most expired files one prune opens to learn whether they hold a commit.
+pub(crate) const DEPOT_INSPECT_PER_JOB: usize = 64;
+
+use harmony_depot::CommitFiles;
 
 /// A function that opens the backend a depot config names.
 pub type DepotBackendFn =
@@ -113,6 +118,10 @@ pub(crate) struct DepotLink {
     last_ack: Option<Instant>,
     next_prune: Instant,
     status: DepotStatus,
+    /// Expired files pruning opened, and whether each holds a commit.
+    commits: CommitFiles,
+    /// The last upload was refused at the folder's size cap: prune at once.
+    full: bool,
 }
 
 impl DepotLink {
@@ -121,6 +130,13 @@ impl DepotLink {
             DepotMode::DepotOnly => DEPOT_POLL_ONLY,
             DepotMode::DepotAndPeers => DEPOT_POLL_WITH_PEERS,
         }
+    }
+
+    /// The last exchange failed (down, refused, full, or the link was replaced
+    /// in Nextcloud): even Relay only falls back to peers until it works again,
+    /// so a member who missed the change to a new link can still learn it.
+    pub(crate) fn failing(&self) -> bool {
+        matches!(self.status, DepotStatus::Failing { .. })
     }
 
     pub(crate) fn healthy(&self, now: Instant) -> bool {
@@ -152,6 +168,10 @@ pub(crate) struct DepotJobResult {
     fetched: Vec<(RunId, u64, Fetched)>,
     acked: Option<Vec<(RunId, u64)>>,
     pruned: bool,
+    /// What pruning learned about expired files (replaces the link's map).
+    commits: Option<CommitFiles>,
+    /// The upload was refused at the size cap.
+    full: bool,
     error: Option<String>,
 }
 
@@ -169,7 +189,12 @@ struct DepotJob {
     reuse_listing: bool,
     reader: Reader,
     ack: Option<Vec<(RunId, u64)>>,
-    prune: Option<(std::collections::BTreeSet<Tag>, u64)>,
+    max_bytes: u64,
+    /// Who must read a file before it goes, the space's limits, and what
+    /// earlier prunes learned. Used when a prune is due, or at once when the
+    /// folder is full.
+    prune: (BTreeSet<Tag>, PrunePolicy, CommitFiles),
+    prune_due: bool,
 }
 
 impl DepotJob {
@@ -184,6 +209,8 @@ impl DepotJob {
             fetched: Vec::new(),
             acked: None,
             pruned: false,
+            commits: None,
+            full: false,
             error: None,
         };
         if let Err(e) = self.steps(&mut out).await {
@@ -202,11 +229,25 @@ impl DepotJob {
             let own = self.client.read_own_ack(&self.device).await?;
             out.restored = Some(own.map(|a| a.cursors).unwrap_or_default());
         }
+        // A full folder stops our writes, not our reading and pruning.
+        let mut full = None;
         if let Some((seq, file)) = &self.upload {
-            self.client.upload(&self.run, *seq, file).await?;
-            out.uploaded = Some(*seq);
+            let used = self.previous.total_bytes();
+            match self
+                .client
+                .upload(&self.run, *seq, file, used, self.max_bytes)
+                .await
+            {
+                Ok(()) => out.uploaded = Some(*seq),
+                Err(e @ DepotError::FolderFull { .. }) => {
+                    out.full = true;
+                    full = Some(e);
+                }
+                Err(e) => return Err(e),
+            }
         }
-        let (listing, server_now) = self.client.list(&self.previous, self.reuse_listing).await?;
+        let (mut listing, server_now) =
+            self.client.list(&self.previous, self.reuse_listing).await?;
         let mut reader = self.reader.clone();
         if let Some(restored) = &out.restored {
             reader.restore(restored);
@@ -225,17 +266,49 @@ impl DepotJob {
                 .await?;
             out.acked = Some(cursors.clone());
         }
-        if let (Some((roster, retention_ms)), Some(server_now)) = (&self.prune, server_now) {
-            let acks = self.client.read_acks().await?;
-            let plan = plan_prune(&listing, &acks, roster, self.run, server_now, *retention_ms);
-            if !plan.is_empty() {
-                let removed = self.client.prune(&plan).await?;
-                tracing::debug!(space = ?self.space, removed, "relay: pruned");
+        if let (true, Some(server_now)) = (self.prune_due || full.is_some(), server_now) {
+            let (roster, policy, known) = &self.prune;
+            let (done, commits) = self
+                .client
+                .prune_folder(
+                    &listing,
+                    roster,
+                    self.run,
+                    server_now,
+                    *policy,
+                    known,
+                    DEPOT_INSPECT_PER_JOB,
+                    depot_frame_is_commit,
+                )
+                .await?;
+            if !done.is_empty() {
+                tracing::debug!(space = ?self.space, files = done.files.len(), "relay: pruned");
             }
+            listing.forget(&done);
+            out.commits = Some(commits);
             out.pruned = true;
+            // The folder was full: try the upload again now that there may be room.
+            if let (Some(_), Some((seq, file))) = (&full, &self.upload) {
+                match self
+                    .client
+                    .upload(&self.run, *seq, file, listing.total_bytes(), self.max_bytes)
+                    .await
+                {
+                    Ok(()) => {
+                        out.uploaded = Some(*seq);
+                        out.full = false;
+                        full = None;
+                    }
+                    Err(e @ DepotError::FolderFull { .. }) => full = Some(e),
+                    Err(e) => return Err(e),
+                }
+            }
         }
         out.listing = Some((listing, server_now));
-        Ok(())
+        match full {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 }
 
@@ -310,6 +383,8 @@ impl LoopState {
             last_ack: None,
             next_prune: now + DEPOT_FIRST_PRUNE,
             status: DepotStatus::Connecting,
+            commits: BTreeMap::new(),
+            full: false,
         };
         if let Some(old) = old {
             // Same run, new folder or login: keep numbering and what is queued.
@@ -383,6 +458,11 @@ impl LoopState {
     }
 
     /// The depot mode of `space`, if it has a depot.
+    /// Whether `space`'s depot is configured but currently failing.
+    pub(crate) fn depot_failing(&self, space: &SpaceId) -> bool {
+        self.depot.links.get(space).is_some_and(DepotLink::failing)
+    }
+
     pub(crate) fn depot_mode(&self, space: &SpaceId) -> Option<DepotMode> {
         self.depot.links.get(space).map(|l| l.config.mode)
     }
@@ -394,7 +474,7 @@ impl LoopState {
         match self.depot.links.get_mut(space) {
             Some(link) => {
                 link.next_at = link.next_at.min(now);
-                link.config.mode == DepotMode::DepotOnly || link.healthy(now)
+                (link.config.mode == DepotMode::DepotOnly && !link.failing()) || link.healthy(now)
             }
             None => false,
         }
@@ -469,7 +549,7 @@ impl LoopState {
             .map(|(s, _)| s.clone())
             .collect();
         for space in spaces {
-            let roster: std::collections::BTreeSet<Tag> = {
+            let roster: BTreeSet<Tag> = {
                 let Some(link) = self.depot.links.get(&space) else {
                     continue;
                 };
@@ -516,12 +596,19 @@ impl LoopState {
                 && link
                     .last_ack
                     .is_none_or(|at| now.saturating_duration_since(at) >= DEPOT_ACK_INTERVAL);
-            let prune = (now >= link.next_prune).then(|| {
-                (
-                    roster,
-                    u64::from(link.config.retention_days) * 24 * 60 * 60 * 1000,
-                )
-            });
+            let prune_due = now >= link.next_prune || link.full;
+            let prune = (
+                roster,
+                PrunePolicy {
+                    retention_ms: u64::from(link.config.retention_days) * 24 * 60 * 60 * 1000,
+                    max_bytes: link.config.max_bytes(),
+                },
+                if prune_due {
+                    link.commits.clone()
+                } else {
+                    CommitFiles::new()
+                },
+            );
             link.polls = link.polls.wrapping_add(1);
             link.busy = true;
             let job = DepotJob {
@@ -537,7 +624,9 @@ impl LoopState {
                 reuse_listing: link.polls % DEPOT_FULL_LIST_EVERY != 0,
                 reader: link.reader.clone(),
                 ack: ack_due.then_some(ack_cursors),
+                max_bytes: link.config.max_bytes(),
                 prune,
+                prune_due,
             };
             let internal = self.internal_tx.clone();
             self.tasks.spawn(async move {
@@ -592,6 +681,10 @@ impl LoopState {
             if result.pruned {
                 link.next_prune = now + DEPOT_PRUNE_INTERVAL;
             }
+            if let Some(commits) = result.commits.clone() {
+                link.commits = commits;
+            }
+            link.full = result.full;
         }
         // Sends: with a depot, the upload is the delivery confirmation.
         let mut events: Vec<EngineEvent> = sent
@@ -601,13 +694,18 @@ impl LoopState {
                 message,
             })
             .collect();
+        let reason = if result.full {
+            "the relay folder is full; it keeps trying as space frees up"
+        } else {
+            "couldn't reach the relay yet; it keeps trying"
+        };
         events.extend(
             failed
                 .into_iter()
                 .map(|message| EngineEvent::MessageSendFailed {
                     space: space.clone(),
                     message,
-                    reason: "couldn't reach the relay yet; it keeps trying".into(),
+                    reason: reason.into(),
                 }),
         );
         self.drain_events(events);

@@ -1162,10 +1162,12 @@ impl LoopState {
         let origin = out.origin;
         // Relays (docs/relay.md): every live frame of ours also goes to the space's
         // depot, whose upload then confirms the send (other members may all be
-        // offline). In Relay only mode messages and catch-up skip gossip entirely.
+        // offline). In Relay only mode messages and catch-up skip gossip while the
+        // relay works; while it fails they fall back to peers.
         let mut origin = origin;
         if let Some(mode) = self.depot_mode(&space) {
-            let relay_only = mode == harmony_core_types::DepotMode::DepotOnly;
+            let relay_only =
+                mode == harmony_core_types::DepotMode::DepotOnly && !self.depot_failing(&space);
             match out.frame.split_first() {
                 Some((&harmony_engine::TAG_LIVE, mls)) => {
                     self.depot_enqueue(&space, mls, origin.take());

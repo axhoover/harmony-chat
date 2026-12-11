@@ -437,7 +437,8 @@ pub(crate) const ENTRIES: &[Entry] = &[
     e("relay-setup", S::SpaceRelay, "Set up a relay", "", "nextcloud share link folder empty dedicated"),
     e("relay-link", S::SpaceRelay, "Share link", "A Nextcloud folder share link with upload and editing allowed.", "nextcloud url link password public"),
     e("relay-mode", S::SpaceRelay, "Mode", "Relay and peers keeps working if the relay goes down. Relay only sends everything through the relay.", "mode peer p2p only both"),
-    e("relay-retention", S::SpaceRelay, "Keep files for (days)", "Files are deleted once every member has read them, or after this many days.", "retention days prune delete expire"),
+    e("relay-retention", S::SpaceRelay, "Keep files for (days)", "Files are deleted once every member has read them, or after this many days. Membership changes are kept until every device has them, so a device away for longer can still catch up.", "retention days prune delete expire"),
+    e("relay-max", S::SpaceRelay, "Size limit (MB)", "Members stop writing at this size and delete the oldest files first. Set a Nextcloud quota as well: anyone holding the link can still fill the folder.", "size quota limit full space megabytes"),
     e("relay-advanced", S::SpaceRelay, "Other WebDAV server", "", "webdav login user password advanced"),
     e("relay-save", S::SpaceRelay, "Save", "Nothing is saved unless the folder holds only Harmony's files.", "test save remove"),
     // --- Space: leave ---

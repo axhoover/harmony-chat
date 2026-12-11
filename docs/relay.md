@@ -18,10 +18,12 @@ Changing it needs **Manage space** (`ContextEdit::SetDepot`, checked by every me
 `authorize_context_change`). `DepotConfig { url, username, password, mode, retention_days }`:
 
 - `mode`: `DepotAndPeers` (default: relay AND the usual peer-to-peer gossip, so either can
-  fail) or `DepotOnly` (chat frames go only through the relay; presence and typing signals
-  and joins still go peer to peer).
+  fail) or `DepotOnly` (chat frames go only through the relay while it works; presence and
+  typing signals and joins still go peer to peer, and while the relay FAILS everything falls
+  back to peers, see §5).
 - `retention_days` (1 to 365, default 30): files older than this are deleted even if a
-  member never read them.
+  member never read them, EXCEPT files holding a commit (§6).
+- `max_mb` (16 to 65 536, default 512): the folder's size cap (§6).
 - The URL must be `https://` (plain `http://` only to loopback, for tests). Its `Debug`
   output never shows the password.
 
@@ -118,23 +120,80 @@ on the new epoch. This is the same boundary as CLAUDE.md "Deferred boundary" (#6
   `EngineEvent::DepotStatusChanged { space, status }` (flip-only) drives the app's line.
 - If the relay is down in `DepotAndPeers`, nothing changes for members online together.
   Frames that could not be uploaded stay queued in memory and are retried.
+- While the relay FAILS (down, refused, full, or its link was deleted), `DepotOnly` behaves
+  like `DepotAndPeers`: chat frames are gossiped too and peer-to-peer catch-up runs. That
+  is how a member who was offline while the link was replaced learns the new one: it
+  catches up from any member online at the same time, applies the commit that changed
+  the context, and moves to the new link.
 
-## 6. Pruning
+## 6. Pruning and the size cap
 
-Every 6 h (first 2 min after start) a client plans a prune (`plan_prune`, pure):
+Every 6 h (first 2 min after start), and at once when an upload was refused at the cap,
+a client plans a prune (`plan_prune`, pure) and carries it out (`DepotClient::prune_folder`):
 
-- a frame file is deleted once every CURRENT roster device's ack covers it, or once it is
-  older than the retention (server clock);
+- a frame file is deleted once every CURRENT roster device's ack covers it;
+- a file older than the retention (server clock) is deleted too, UNLESS it holds a
+  commit. A device that was away longer than the retention still needs every commit to
+  follow the group from its old epoch to the current one: without them it could never
+  decrypt anything again. So the pruner OPENS each expired, unread file (at most 64 per
+  prune, remembering the answer) and keeps the ones that hold a commit
+  (`depot_frame_is_commit`, from the MLS framing) until every roster device has read
+  them. The returning device then misses the old MESSAGES (their files are gone) but
+  rejoins the conversation. A device that never returns keeps commit files pinned until
+  it is removed from the space (or the cap needs the room);
+- over the size cap (`max_mb`), the oldest files go first, commit files last, until the
+  folder fits. The cap wins over the pins: a full relay helps nobody;
+- a file larger than any client writes (4 MiB) and anything in a run folder that is not a
+  frame file are deleted at once (readers skip them);
 - an empty run folder is deleted after a 1-day grace (never our own run);
 - the ack file of a device that is no longer in the roster is deleted after the retention.
 
+A writer refuses an upload that would take the folder past the cap (the last listing's
+size plus the file): it prunes in the same exchange and tries once more. If the folder is
+still full, the send shows "the relay folder is full" and stays queued, and the space falls
+back to peers (§5). The cap holds honest and buggy clients to a size; it cannot stop
+someone who holds the link and writes with another tool. For that, give the share's
+owner account a Nextcloud quota (or use a dedicated Nextcloud user for relays).
+
 Deletions race harmlessly: a missing file is treated as settled by readers.
 
-## 7. Trust
+## 7. Trust and threat model
 
 The relay is never trusted for authority or integrity beyond what MLS gives: a frame from
 it is processed exactly like one from gossip (MLS decrypt, sender binding, roles gate).
-A malicious or broken server can withhold, delay, replay or delete files (liveness only),
-and can see the metadata in §2. Anyone holding the share link can fill or wipe the folder;
-that too is liveness only. A member who leaves keeps the link and the old topic key until
-a member with Manage space replaces the relay (DEFERRED.md #119).
+
+**The server operator** (whoever runs the Nextcloud) can withhold, delay, replay or delete
+files (liveness only) and sees the metadata in §2. It cannot read or forge messages.
+
+**Anyone holding the share link** (every member, and anyone a member passes it to) can list,
+download, add, change and delete files in that one folder. What they get depends on what
+else they hold:
+
+| | A stranger with only the link | A member who LEFT or was REMOVED (link + old topic key) |
+|---|---|---|
+| Read messages sent after they left | no | **no**: those are MLS-encrypted to epochs they are not in |
+| Read messages from before they left | no | only what they could already read as a member |
+| Open the outer seal (see frame boundaries, which file is an ack) | no | yes (the topic key does not change on removal today) |
+| See folder names, file sizes and timing | yes | yes |
+| Forge a message or a membership change | no | no (MLS signatures and the roles gate) |
+| Delete or overwrite files, fill the folder | **yes** | **yes** |
+| Reach anything outside that folder | no | no |
+
+So removing someone from a space protects the CONTENT of everything after, as it always
+did, but NOT the relay's AVAILABILITY: a removed member keeps a working link and can
+disrupt the relay (delete pending files so members who were offline miss them, or fill
+the folder until uploads stop) and keep watching its traffic pattern. Members online
+together still reach each other peer to peer, and a relay that fails makes even Relay only
+fall back to peers (§5), so the worst case is losing the "nobody needs to be online at the
+same time" convenience, not messages between members who meet.
+
+To close it by hand today: in Nextcloud, make a NEW share link for the SAME folder (its
+files stay), delete the old link, and paste the new link in Space settings → Relay. A
+member who can manage the space gets a feed line saying so whenever someone leaves or is
+removed from a space with a relay. Members who were offline during the change cannot use
+the old link any more; they learn the new one from the first member they meet online (§5).
+
+Rotating automatically is future work (DEFERRED.md #119): it needs either the Nextcloud
+sharing API with an account credential (which this design refuses to put in a space) or
+an owner's device acting on removal, and a per-epoch key for the outer seal so a removed
+member also loses the frame boundaries.

@@ -10,7 +10,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use harmony_core_types::{Content, ContextEdit, DepotConfig, DepotMode, IdentityId, Post, SpaceId};
+use harmony_core_types::{
+    Content, ContextEdit, DepotConfig, DepotMode, IdentityId, Post, SpaceId, MIN_DEPOT_MAX_MB,
+};
 use harmony_depot::{DepotBackend, MemoryBackend, NOTE_FILE};
 use harmony_engine::{DepotStatus, Engine, EngineConfig, EngineEvent};
 use harmony_identity::Keystore;
@@ -460,4 +462,60 @@ async fn a_commit_and_the_posts_after_it_arrive_in_order_through_the_relay() {
     .await;
     b2.handle.shutdown().await;
     timeout(T, b2.join).await.expect("b2 ended").expect("clean");
+}
+
+/// A folder pushed past its size cap (here a hostile 20 MB file in a run folder
+/// of the space) stops uploads; that prunes at once, deleting what no Harmony
+/// client writes, and the message then lands and is read.
+#[tokio::test]
+async fn a_full_relay_refuses_uploads_until_pruning_makes_room() {
+    let relay = Arc::new(MemoryBackend::new());
+    let (ch, a, _a_events, b, mut b_events) = space_with_relay(&relay, DepotMode::DepotOnly).await;
+    // A tighter cap than the default.
+    a.handle
+        .edit_space_context(
+            ch.clone(),
+            ContextEdit::SetDepot(Some(DepotConfig {
+                max_mb: MIN_DEPOT_MAX_MB,
+                ..relay_config(DepotMode::DepotOnly)
+            })),
+        )
+        .await
+        .expect("cap");
+    a.handle
+        .send_op(ch.clone(), post("first"), None)
+        .await
+        .expect("send");
+    wait_for(&mut b_events, "B got the first post", |e| {
+        is_text(e, "first")
+    })
+    .await;
+    let writers = relay
+        .file_paths()
+        .into_iter()
+        .find_map(|p| p.find("/w/").map(|i| p[..i + 3].to_string()))
+        .expect("a run folder");
+    let junk = format!("{writers}{}/0000000000000001.hd", "ab".repeat(16));
+    relay.plant(&junk, &vec![0u8; 20 * 1024 * 1024]);
+    // Let A list the folder (a poll every 5 s in Relay only mode).
+    tokio::time::sleep(std::time::Duration::from_secs(11)).await;
+
+    a.handle
+        .send_op(ch.clone(), post("second"), None)
+        .await
+        .expect("send");
+    // The upload is refused at the cap, which prunes at once (the first regular
+    // prune is minutes away), and the retry in the same exchange lands.
+    wait_for(&mut b_events, "B gets it once the relay has room", |e| {
+        is_text(e, "second")
+    })
+    .await;
+    assert!(
+        !relay.file_paths().contains(&junk),
+        "the oversized file was pruned"
+    );
+    a.handle.shutdown().await;
+    b.handle.shutdown().await;
+    timeout(T, a.join).await.expect("a ended").expect("clean");
+    timeout(T, b.join).await.expect("b ended").expect("clean");
 }

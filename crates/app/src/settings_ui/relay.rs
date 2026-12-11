@@ -11,7 +11,8 @@
 use dioxus::prelude::*;
 use harmony_core_types::{
     nextcloud_share_config, ContextEdit, DepotConfig, DepotMode, Permissions, SpaceId,
-    DEFAULT_DEPOT_RETENTION_DAYS, MAX_DEPOT_RETENTION_DAYS, MIN_DEPOT_RETENTION_DAYS,
+    DEFAULT_DEPOT_MAX_MB, DEFAULT_DEPOT_RETENTION_DAYS, MAX_DEPOT_MAX_MB, MAX_DEPOT_RETENTION_DAYS,
+    MIN_DEPOT_MAX_MB, MIN_DEPOT_RETENTION_DAYS,
 };
 use harmony_engine::DepotStatus;
 
@@ -27,6 +28,7 @@ pub(crate) fn config_from_form(
     advanced: Option<(&str, &str, &str)>,
     mode: DepotMode,
     retention_days: u16,
+    max_mb: u32,
     current: Option<&DepotConfig>,
 ) -> Result<DepotConfig, String> {
     let mut config =
@@ -43,13 +45,14 @@ pub(crate) fn config_from_form(
                     .to_string()
             })?
         } else if let Some(current) = current {
-            // Only the mode or retention changed: keep the saved folder and login.
+            // Only the mode or a limit changed: keep the saved folder and login.
             current.clone()
         } else {
             return Err("Paste the folder's share link first.".into());
         };
     config.mode = mode;
     config.retention_days = retention_days;
+    config.max_mb = max_mb;
     config.validate().map_err(|e| e.to_string())?;
     Ok(config)
 }
@@ -96,16 +99,19 @@ pub(crate) fn RelaySection(space: SpaceId) -> Element {
         .map_or(DEFAULT_DEPOT_RETENTION_DAYS, |c| c.retention_days);
     let mut mode = use_signal(|| initial_mode);
     let mut days = use_signal(|| initial_days.to_string());
+    let initial_mb = current.as_ref().map_or(DEFAULT_DEPOT_MAX_MB, |c| c.max_mb);
+    let mut max_mb = use_signal(|| initial_mb.to_string());
     let mut message = use_signal(String::new);
     let mut busy = use_signal(|| false);
 
     let status_line = status_text(status.as_ref(), current.is_some());
     let where_line = current.as_ref().map(|c| {
         format!(
-            "Relay at {} · {} · files kept up to {} days",
+            "Relay at {} · {} · files kept up to {} days · at most {} MB",
             c.host(),
             mode_label(c.mode),
-            c.retention_days
+            c.retention_days,
+            c.max_mb
         )
     });
 
@@ -120,6 +126,15 @@ pub(crate) fn RelaySection(space: SpaceId) -> Element {
             _ => {
                 message.set(format!(
                     "Keep files for {MIN_DEPOT_RETENTION_DAYS} to {MAX_DEPOT_RETENTION_DAYS} days."
+                ));
+                return;
+            }
+        };
+        let cap = match max_mb.peek().trim().parse::<u32>() {
+            Ok(m) if (MIN_DEPOT_MAX_MB..=MAX_DEPOT_MAX_MB).contains(&m) => m,
+            _ => {
+                message.set(format!(
+                    "The size limit must be {MIN_DEPOT_MAX_MB} to {MAX_DEPOT_MAX_MB} MB."
                 ));
                 return;
             }
@@ -139,6 +154,7 @@ pub(crate) fn RelaySection(space: SpaceId) -> Element {
                 .map(|(a, b, c)| (a.as_str(), b.as_str(), c.as_str())),
             *mode.peek(),
             retention,
+            cap,
             saved.as_ref(),
         ) {
             Ok(config) => config,
@@ -220,6 +236,9 @@ pub(crate) fn RelaySection(space: SpaceId) -> Element {
                     p { class: "settings-hint",
                         "Everyone in the space can use this link, so it reaches only that one folder, never the rest of your account. What Harmony stores there is sealed: the folder's owner sees only unreadable files."
                     }
+                    p { class: "settings-hint",
+                        "Someone who leaves or is removed keeps the link: they cannot read messages, but they can still see the folder and change or delete its files. To shut them out, make a new share link for the SAME folder, delete the old link, and paste the new one here. Members who were offline meanwhile pick it up from other members."
+                    }
                 }
                 Row { id: "relay-link",
                     div { class: "relay-fields",
@@ -263,6 +282,16 @@ pub(crate) fn RelaySection(space: SpaceId) -> Element {
                         max: "{MAX_DEPOT_RETENTION_DAYS}",
                         value: "{days}",
                         oninput: move |e| days.set(e.value()),
+                    }
+                }
+                Row { id: "relay-max",
+                    input {
+                        id: ctl("relay-max"),
+                        r#type: "number",
+                        min: "{MIN_DEPOT_MAX_MB}",
+                        max: "{MAX_DEPOT_MAX_MB}",
+                        value: "{max_mb}",
+                        oninput: move |e| max_mb.set(e.value()),
                     }
                 }
                 Block { id: "relay-advanced",
@@ -346,6 +375,7 @@ mod tests {
             None,
             DepotMode::DepotOnly,
             7,
+            DEFAULT_DEPOT_MAX_MB,
             None,
         )
         .expect("config");
@@ -371,6 +401,7 @@ mod tests {
             )),
             DepotMode::DepotAndPeers,
             30,
+            DEFAULT_DEPOT_MAX_MB,
             None,
         )
         .expect_err("refused");
@@ -381,17 +412,35 @@ mod tests {
             None,
             DepotMode::DepotAndPeers,
             30,
+            DEFAULT_DEPOT_MAX_MB,
             None
         )
         .is_err());
-        assert!(config_from_form("", "", None, DepotMode::DepotAndPeers, 30, None).is_err());
+        assert!(config_from_form(
+            "",
+            "",
+            None,
+            DepotMode::DepotAndPeers,
+            30,
+            DEFAULT_DEPOT_MAX_MB,
+            None
+        )
+        .is_err());
     }
 
     #[test]
     fn with_nothing_typed_the_saved_folder_keeps_and_only_the_mode_changes() {
         let saved = DepotConfig::new("https://dav.example.com/h");
-        let config =
-            config_from_form("", "", None, DepotMode::DepotOnly, 9, Some(&saved)).expect("config");
+        let config = config_from_form(
+            "",
+            "",
+            None,
+            DepotMode::DepotOnly,
+            9,
+            DEFAULT_DEPOT_MAX_MB,
+            Some(&saved),
+        )
+        .expect("config");
         assert_eq!(config.url, saved.url);
         assert_eq!(config.mode, DepotMode::DepotOnly);
         assert_eq!(config.retention_days, 9);

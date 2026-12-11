@@ -581,8 +581,14 @@ that still binds new work:
   the HTTP client never follows redirects; `DepotConfig`'s `Debug` hides the password. Files are
   sealed under a key derived from the TOPIC key, with the path as AAD. Commits read from the
   folder apply only after `DEPOT_COMMIT_WINDOW_MS` of SERVER time since the epoch's first stored
-  commit, min hash wins. `DepotMode::DepotOnly` skips gossip for chat frames and catch-up; a
-  healthy relay also stands in for the periodic catch-up. Residuals: DEFERRED.md #119.
+  commit, min hash wins. `DepotMode::DepotOnly` skips gossip for chat frames and catch-up WHILE
+  THE RELAY WORKS (a failing relay falls back to peers, which is how a member who missed a link
+  change learns the new one); a healthy relay also stands in for the periodic catch-up. Pruning
+  (`plan_prune`, pure) NEVER drops a file holding a commit just for age: it stays until every
+  roster device has read it (`depot_frame_is_commit`), so a long-absent device can still follow
+  the group; only the size cap (`DepotConfig::max_mb`, oldest first, commit files last) beats
+  that. A removed member keeps the share link (availability, not confidentiality: docs/relay.md
+  §7). Residuals: DEFERRED.md #119.
 - **Offline invites: several contacts, durable joins, a Welcome mailbox (#8).** An invite link is
   `Invite { version, space, secret, name, contacts }`: our address plus up to 3 recently learned members
   (`RunnerHandle::invite_contacts`, `MAX_INVITE_CONTACTS`). Any member admits a joiner on its own, so

@@ -35,6 +35,14 @@ use super::*;
 /// finalizes.
 pub const DEPOT_COMMIT_WINDOW_MS: u64 = 15_000;
 
+/// Whether a frame read from (or written to) the depot is an MLS commit, from
+/// its cleartext framing alone (no key needed). Pruning keeps files holding one
+/// until every device has read them, so a device that was away longer than the
+/// retention can still follow the group (docs/relay.md §6).
+pub fn depot_frame_is_commit(mls: &[u8]) -> bool {
+    frame_meta(mls).is_ok_and(|meta| meta.is_commit)
+}
+
 /// One frame read from a depot.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DepotFrame {

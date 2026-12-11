@@ -21,6 +21,8 @@ pub const MAX_HELD_BYTES: usize = 32 * 1024 * 1024;
 pub struct FileInfo {
     /// The server's modification time (ms), if it reported one.
     pub modified_ms: Option<u64>,
+    /// Its size in bytes, if the server reported it.
+    pub size: Option<u64>,
 }
 
 /// One writer run's folder in a listing.
@@ -33,12 +35,48 @@ pub struct RunListing {
     pub modified_ms: Option<u64>,
     /// Its frame files by sequence number.
     pub files: BTreeMap<u64, FileInfo>,
+    /// Entries of the run folder that are not frame files (nobody running
+    /// Harmony writes them; pruning deletes them), with their sizes.
+    pub junk: Vec<(String, Option<u64>)>,
 }
 
 /// Every writer run of a space's depot folder.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Listing {
     pub runs: BTreeMap<RunId, RunListing>,
+}
+
+impl Listing {
+    /// Drop what a prune deleted, so the listing shows the folder as it is now.
+    pub fn forget(&mut self, plan: &crate::prune::PrunePlan) {
+        for (run, seq) in &plan.files {
+            if let Some(r) = self.runs.get_mut(run) {
+                r.files.remove(seq);
+            }
+        }
+        for (run, name) in &plan.junk {
+            if let Some(r) = self.runs.get_mut(run) {
+                r.junk.retain(|(n, _)| n != name);
+            }
+        }
+        for run in &plan.runs {
+            self.runs.remove(run);
+        }
+    }
+
+    /// Bytes the listed frame and junk files take (unknown sizes count as 0).
+    pub fn total_bytes(&self) -> u64 {
+        self.runs
+            .values()
+            .flat_map(|r| {
+                r.files
+                    .values()
+                    .map(|f| f.size)
+                    .chain(r.junk.iter().map(|(_, size)| *size))
+            })
+            .map(|size| size.unwrap_or(0))
+            .fold(0u64, u64::saturating_add)
+    }
 }
 
 /// One frame handed to the engine: where it came from and its bytes.
@@ -264,10 +302,12 @@ mod tests {
                                         *s,
                                         FileInfo {
                                             modified_ms: Some(*s),
+                                            size: None,
                                         },
                                     )
                                 })
                                 .collect(),
+                            junk: Vec::new(),
                         },
                     )
                 })

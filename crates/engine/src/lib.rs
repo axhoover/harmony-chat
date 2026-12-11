@@ -64,9 +64,9 @@ pub use config::{
 };
 pub use engine::{
     apply_context_edit, authorize_commit, authorize_context_change, decode_roles,
-    decode_space_context, encode_roles, encode_space_context, AdmissionCheck, ContextRefusal,
-    DepotApplied, DepotFrame, Engine, EngineStore, DEPOT_COMMIT_WINDOW_MS, NEWCOMER_HISTORY_OPS,
-    PROTOCOL_VERSION, ROLES_VERSION,
+    decode_space_context, depot_frame_is_commit, encode_roles, encode_space_context,
+    AdmissionCheck, ContextRefusal, DepotApplied, DepotFrame, Engine, EngineStore,
+    DEPOT_COMMIT_WINDOW_MS, NEWCOMER_HISTORY_OPS, PROTOCOL_VERSION, ROLES_VERSION,
 };
 /// The relay frame tags, so a host can tell a live MLS frame from a catch-up
 /// control frame without depending on `harmony-relay`.

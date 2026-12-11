@@ -1233,8 +1233,10 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 }
             }
             EngineEvent::MembershipChanged { space } | EngineEvent::CommitFinalized { space } => {
+                let before = ui.members.peek().get(&space).cloned().unwrap_or_default();
                 refresh_epoch(ui, &session.handle, &space).await;
                 refresh_members(ui, &session.handle, &space).await;
+                note_relay_link_holders(ui, &space, &before);
             }
             EngineEvent::CommitRejected { space, .. } => {
                 // Rollback != intent: the engine never auto-retries. We just
@@ -6816,6 +6818,50 @@ fn open_invite(ui: Ui, space: SpaceId) {
 
 /// Add a local feed notice about `identity` (redesign R7) to every space we know
 /// them in. Session-only, like the "went offline" lines.
+/// Members who left `space` (or were removed) still hold its relay share link:
+/// tell the members who can replace it (docs/relay.md §7). Local feed lines only.
+fn note_relay_link_holders(ui: Ui, space: &SpaceId, before: &[IdentityId]) {
+    let has_relay = ui
+        .contexts
+        .peek()
+        .get(space)
+        .is_some_and(|c| c.depot.is_some());
+    if !has_relay || !roles_ui::allowed(ui, space, harmony_core_types::Permissions::MANAGE_SPACE) {
+        return;
+    }
+    let gone = relay_link_holders(
+        before,
+        ui.members.peek().get(space).map_or(&[][..], Vec::as_slice),
+    );
+    if gone.is_empty() {
+        return;
+    }
+    let now = screen::now_ms();
+    let mut notices = ui.offline_notices;
+    let mut notices = notices.write();
+    let lines = notices.entry(space.clone()).or_default();
+    for identity in gone {
+        lines.push(OfflineNotice {
+            wall_clock_ms: now,
+            identity,
+            kind: NoticeKind::RelayLinkHeld,
+        });
+    }
+}
+
+/// The accounts in `before` that are not in `after` (pure).
+fn relay_link_holders(before: &[IdentityId], after: &[IdentityId]) -> Vec<IdentityId> {
+    if after.is_empty() {
+        // An empty roster is "not loaded" (or we left), not "everyone left".
+        return Vec::new();
+    }
+    before
+        .iter()
+        .filter(|id| !after.contains(id))
+        .cloned()
+        .collect()
+}
+
 fn push_member_notice(ui: Ui, identity: &IdentityId, kind: NoticeKind) {
     let spaces: Vec<SpaceId> = ui
         .members
@@ -7897,6 +7943,23 @@ fn fmt_time(wall_clock_ms: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn whoever_left_still_holds_the_relay_link() {
+        let (a, b, c) = (
+            IdentityId([1; 32]),
+            IdentityId([2; 32]),
+            IdentityId([3; 32]),
+        );
+        let before = [a.clone(), b.clone(), c.clone()];
+        assert_eq!(
+            super::relay_link_holders(&before, &[a.clone(), c.clone()]),
+            vec![b.clone()]
+        );
+        assert!(super::relay_link_holders(&before, &before).is_empty());
+        // An empty roster is "not loaded", never "everyone left".
+        assert!(super::relay_link_holders(&before, &[]).is_empty());
+    }
+
     use super::*;
     use harmony_core_types::{
         CallEvent, Content, EmojiRef, IdentityId, Reaction, ReactionOp, SendTime,
