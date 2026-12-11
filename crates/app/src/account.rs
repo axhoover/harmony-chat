@@ -42,17 +42,93 @@ pub(crate) fn decode_link_code(text: &str) -> Result<LinkCode, String> {
 /// The service name entries live under in the OS secret store.
 const KEYCHAIN_SERVICE: &str = "harmony-chat";
 
-/// The OS secret store (macOS Keychain, Windows Credential Manager, the Linux
-/// Secret Service) behind "stay signed in". Where no store is available, `get`
-/// reports nothing (the password path still works) and `put` fails with a
-/// readable error.
+/// Where "stay signed in" keeps its secret.
+///
+/// - Windows and Linux: the OS secret store (Windows Credential Manager, the Linux Secret
+///   Service), through [`KeyringStore`].
+/// - macOS: a file in the data folder that only this user can read
+///   ([`harmony_identity::FileSecretStore`], `<data dir>/signed-in/`), NOT the Keychain.
+///   The Keychain lets an app that is not signed with an Apple-issued certificate in by its
+///   code hash, and every update has a new one, so it asked for the keychain password after
+///   every update, even after "Always Allow" (the same fix as Alex's FreeTube fork, PR 12).
+///   A secret an older build put in the Keychain is moved to the file on the first unlock
+///   (one last keychain prompt) and deleted from the Keychain.
+///
+/// Where no store is available, `get` reports nothing (the password path still works) and
+/// `put` fails with a readable error.
 pub(crate) struct OsSecretStore;
+
+#[cfg(not(target_os = "macos"))]
+impl SecretStore for OsSecretStore {
+    fn put(&self, entry: &str, secret: &[u8; 32]) -> Result<(), IdentityError> {
+        KeyringStore.put(entry, secret)
+    }
+
+    fn get(&self, entry: &str) -> Result<Option<Zeroizing<[u8; 32]>>, IdentityError> {
+        KeyringStore.get(entry)
+    }
+
+    fn delete(&self, entry: &str) -> Result<(), IdentityError> {
+        KeyringStore.delete(entry)
+    }
+}
+
+/// The folder "stay signed in" secrets live in on macOS.
+#[cfg(target_os = "macos")]
+fn signed_in_store() -> Result<harmony_identity::FileSecretStore, IdentityError> {
+    crate::paths::data_dir()
+        .map(|dir| harmony_identity::FileSecretStore::new(dir.join("signed-in")))
+        .ok_or_else(|| IdentityError::Keychain("no data directory".into()))
+}
+
+#[cfg(target_os = "macos")]
+impl SecretStore for OsSecretStore {
+    fn put(&self, entry: &str, secret: &[u8; 32]) -> Result<(), IdentityError> {
+        signed_in_store()?.put(entry, secret)
+    }
+
+    fn get(&self, entry: &str) -> Result<Option<Zeroizing<[u8; 32]>>, IdentityError> {
+        let files = signed_in_store()?;
+        if let Some(secret) = files.get(entry)? {
+            return Ok(Some(secret));
+        }
+        // Saved by an older build: read it from the Keychain once (this asks for the
+        // keychain password one last time), keep it in the file, and drop the Keychain
+        // copy. If the Keychain refuses (e.g. "Deny"), fall back to the password.
+        let secret = match KeyringStore.get(entry) {
+            Ok(Some(secret)) => secret,
+            Ok(None) => return Ok(None),
+            Err(e) => {
+                tracing::warn!("stay signed in: could not read the old keychain entry: {e}");
+                return Ok(None);
+            }
+        };
+        files.put(entry, &secret)?;
+        if let Err(e) = KeyringStore.delete(entry) {
+            tracing::warn!("stay signed in: could not remove the old keychain entry: {e}");
+        }
+        Ok(Some(secret))
+    }
+
+    fn delete(&self, entry: &str) -> Result<(), IdentityError> {
+        signed_in_store()?.delete(entry)?;
+        // An entry an older build left in the Keychain (deleting a missing one asks nothing).
+        if let Err(e) = KeyringStore.delete(entry) {
+            tracing::warn!("stay signed in: could not remove the old keychain entry: {e}");
+        }
+        Ok(())
+    }
+}
+
+/// The OS secret store through the `keyring` crate (macOS Keychain, Windows Credential
+/// Manager, the Linux Secret Service). On macOS only old entries are read and removed.
+struct KeyringStore;
 
 fn keychain_err(e: keyring::Error) -> IdentityError {
     IdentityError::Keychain(e.to_string())
 }
 
-impl SecretStore for OsSecretStore {
+impl SecretStore for KeyringStore {
     fn put(&self, entry: &str, secret: &[u8; 32]) -> Result<(), IdentityError> {
         keyring::Entry::new(KEYCHAIN_SERVICE, entry)
             .map_err(keychain_err)?
