@@ -324,7 +324,13 @@ Decided with the design in [identity.md](identity.md) §9–10:
   device can certify or revoke devices until the owner recovers with the phrase.
 - **A leaked recovery phrase is full account compromise**: it derives every future root.
 - **"Stay signed in"** puts a keystore-unlocking secret in the OS secret store, so an
-  attacker with the user's OS session unlocks the keystore without the password.
+  attacker with the user's OS session unlocks the keystore without the password. On
+  macOS the secret is a file in the data folder (`signed-in/`, readable only by the user)
+  rather than the Keychain, because the Keychain knows an ad-hoc-sealed app only by its
+  code hash and asked for the keychain password after every update (2026-12-11, as in
+  Alex's FreeTube fork). The cost: any program running as the user can read that file
+  without the Keychain's "allow?" prompt. Someone who wants the stronger protection leaves
+  "stay signed in" off and types the password.
 - **Revocation is not instant**: peers drop a revoked device's frames once they hold the
   updated record, which reaches them through channels they share with the account; leaves
   are removed later by the designated member (DEFERRED #111).

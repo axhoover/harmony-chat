@@ -926,7 +926,9 @@ ephemeral skippable `KIND_TYPING` beat. See CLAUDE.md for the invariants. Limits
 
 98. **DONE (identity v2)** — "stay signed in": an opt-in keychain factor whose KEK is a random secret
     in the OS secret store (`keyring` 4: macOS Keychain, Windows Credential Manager, Linux Secret
-    Service over pure-Rust zbus). The gate checkbox enables it; unchecking it on a password unlock
+    Service over pure-Rust zbus; on macOS a user-only file `<data dir>/signed-in/<entry>` instead,
+    `harmony_identity::FileSecretStore`, since 2026-12-11: the Keychain asked for the password
+    after every update of an ad-hoc-sealed build, see docs/trust-model.md F18). The gate checkbox enables it; unchecking it on a password unlock
     removes it; Settings → Devices → "Sign out and quit" deletes the secret without unlocking
     (`LockedKeystore::forget_keychain`). Where no secret store exists the app falls back to the
     password. Trade-off stated in docs/trust-model.md F18.
