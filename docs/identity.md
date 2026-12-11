@@ -308,8 +308,11 @@ fetched lazily by hash as now.
 
 Password (Argon2id) stays the base factor. Two additions:
 
-- **"Stay signed in"** (DEFERRED #98): an OS-keychain factor whose KEK lives in the macOS
-  Keychain, Windows Credential Manager or Linux Secret Service (`keyring` crate). Opt-in.
+- **"Stay signed in"** (DEFERRED #98): an OS-keychain factor whose KEK lives in Windows
+  Credential Manager or the Linux Secret Service (`keyring` crate) and, on macOS, in a file
+  only the user can read (`<data dir>/signed-in/`, `FileSecretStore`): the macOS Keychain
+  identifies an app without an Apple-issued signature by its code hash, so every update asked
+  for the keychain password again (docs/trust-model.md F18). Opt-in.
 - **Passkey** (DEFERRED #10): kept as a factor type, still stubbed. A synced platform
   passkey on macOS requires the app to declare a `webcredentials` associated domain whose
   `apple-app-site-association` file names the app, and the relying-party id is that domain

@@ -41,7 +41,7 @@ mod secret;
 pub use crate::attest::KeystoreAttestationSigner;
 pub use crate::error::IdentityError;
 pub use crate::format::{FactorId, FactorInfo, FactorKind};
-pub use crate::keychain::{MemorySecretStore, SecretStore};
+pub use crate::keychain::{FileSecretStore, MemorySecretStore, SecretStore};
 pub use crate::phrase::RecoveryPhrase;
 pub use crate::prf::{PlatformPrfEvaluator, PrfEvaluator, PrfOutput};
 pub use crate::profile::verify_profile;
