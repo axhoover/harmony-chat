@@ -243,7 +243,8 @@ device names will be noisy — see DEFERRED.md).
 3. A wrong / expired (>5 min) code fails cleanly on both sides; "No, cancel" on either side aborts.
 4. Remove the second device from the first: the second shows "This device was signed out"; peers stop
    showing its messages; "Erase this device and quit" wipes it.
-5. **Stay signed in** checked → relaunch skips the password (macOS Keychain / Windows Credential
+5. **Stay signed in** checked → relaunch skips the password (macOS: a user-only file in
+   `<data dir>/signed-in/`, never the Keychain, so updates ask nothing / Windows Credential
    Manager / Linux Secret Service); Settings → Devices → "Sign out and quit" → relaunch asks again.
 6. **Recover with phrase** on a fresh data dir with the phrase from step 1, then rejoin a channel by
    invite → once the old devices see the rotated record (they share that channel) they are signed out.
