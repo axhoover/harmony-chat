@@ -3403,6 +3403,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "harmony-depot"
+version = "0.2.0"
+dependencies = [
+ "blake3",
+ "chacha20poly1305",
+ "harmony-core-types",
+ "httpdate",
+ "postcard",
+ "quick-xml 0.42.0",
+ "rand_core 0.6.4",
+ "reqwest",
+ "rustls",
+ "serde",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "harmony-engine"
 version = "0.2.0"
 dependencies = [
@@ -3545,6 +3564,7 @@ dependencies = [
  "blake3",
  "harmony-account",
  "harmony-core-types",
+ "harmony-depot",
  "harmony-engine",
  "harmony-identity",
  "harmony-media-io",

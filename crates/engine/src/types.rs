@@ -272,6 +272,20 @@ pub enum FileEffect {
     FetchFile { provider: PeerHint, file: FileRef },
 }
 
+/// How a space's relay (depot) is doing, as the runner reports it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DepotStatus {
+    /// The space has no relay.
+    Off,
+    /// Configured; the first exchange has not finished yet.
+    Connecting,
+    /// The last exchange with the relay succeeded.
+    Ok,
+    /// The relay cannot be used (unreachable, refused the login, or the folder
+    /// holds files Harmony did not put there). The runner keeps retrying.
+    Failing { error: String },
+}
+
 /// Events the engine surfaces up to the UI.
 #[derive(Debug)]
 pub enum EngineEvent {
@@ -391,6 +405,9 @@ pub enum EngineEvent {
         space: SpaceId,
         context: harmony_core_types::SpaceContext,
     },
+    /// RUNNER-emitted: the health of `space`'s relay (its depot, `docs/relay.md`),
+    /// on every CHANGE (flip-only, like `SyncStateChanged`).
+    DepotStatusChanged { space: SpaceId, status: DepotStatus },
     /// RUNNER-emitted: a member refused our request to join `space` (DEFERRED.md
     /// #117). For `Unknown` the join keeps asking (a contact may not have seen
     /// the invite yet), once per refusal. Any other reason is reported only once

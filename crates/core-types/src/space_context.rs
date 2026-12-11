@@ -61,6 +61,9 @@ pub struct SpaceContext {
     /// Reserved for roles (a later change defines its encoding). Empty today, and
     /// kept unchanged by every edit this crate makes.
     pub roles: Vec<u8>,
+    /// The space's depot (an always-on store-and-forward folder, shown as
+    /// "Relay"), if it has one. Changing it needs Manage space.
+    pub depot: Option<crate::DepotConfig>,
 }
 
 /// A space's descriptive metadata.
@@ -152,6 +155,8 @@ pub enum SpaceContextError {
     RolesEdit,
     #[error("not a valid domain name")]
     Domain,
+    #[error(transparent)]
+    Depot(#[from] crate::DepotConfigError),
 }
 
 fn has_control(s: &str) -> bool {
@@ -249,6 +254,9 @@ impl SpaceContext {
         }
         if self.roles.len() > MAX_ROLES_BYTES {
             return Err(SpaceContextError::Roles);
+        }
+        if let Some(depot) = &self.depot {
+            depot.validate()?;
         }
         Ok(())
     }
@@ -352,6 +360,8 @@ pub enum ContextEdit {
     /// [`SpaceContext::apply`] refuses this edit: the engine, which owns the slot's
     /// encoding, applies it.
     Roles(crate::RolesEdit),
+    /// Set or clear the space's depot ([`SpaceContext::depot`]).
+    SetDepot(Option<crate::DepotConfig>),
 }
 
 impl SpaceContext {
@@ -374,6 +384,7 @@ impl SpaceContext {
             }
             ContextEdit::Unapprove(account) => next.approved.retain(|a| a != account),
             ContextEdit::Roles(_) => return Err(SpaceContextError::RolesEdit),
+            ContextEdit::SetDepot(depot) => next.depot = depot.clone(),
         }
         next.validate()?;
         Ok(next)

@@ -7,6 +7,7 @@
 //! Types are grouped by domain into submodules and re-exported flat, so callers
 //! keep using `harmony_core_types::{IdentityId, Message, ProfileRecord, ...}`.
 
+mod depot;
 mod domain;
 mod file;
 mod identity;
@@ -17,6 +18,7 @@ mod sigkey;
 mod space;
 mod space_context;
 
+pub use depot::*;
 pub use domain::*;
 pub use file::*;
 pub use identity::*;

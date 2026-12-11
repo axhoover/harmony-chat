@@ -202,6 +202,7 @@ fn App() -> Element {
         connections: use_signal(HashMap::new),
         joining: use_signal(Vec::new),
         contexts: use_signal(HashMap::new),
+        depot_status: use_signal(HashMap::new),
         join_names: use_signal(HashMap::new),
         join_status: use_signal(HashMap::new),
         syncing: use_signal(HashSet::new),
@@ -1152,6 +1153,9 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
             EngineEvent::SpaceContextChanged { space, context } => {
                 ui.contexts.write().insert(space, context);
             }
+            EngineEvent::DepotStatusChanged { space, status } => {
+                ui.depot_status.write().insert(space, status);
+            }
             EngineEvent::JoinRefused { space, reason } => {
                 let text = match reason {
                     harmony_core_types::InviteRefusal::Unknown => "invite not recognised yet…",
@@ -1188,6 +1192,7 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 ui.spaces.write().retain(|c| c != &space);
                 ui.joining.write().retain(|c| c != &space);
                 ui.contexts.write().remove(&space);
+                ui.depot_status.write().remove(&space);
                 ui.join_names.write().remove(&space);
                 ui.join_status.write().remove(&space);
                 drop_space_messages(ui, &space);

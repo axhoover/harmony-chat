@@ -43,6 +43,7 @@ pub(crate) fn SpaceSettings() -> Element {
             MembersSection { space: space.clone() }
             SpaceNotificationsSection { space: space.clone() }
             RolesSection { space: space.clone() }
+            super::relay::RelaySection { space: space.clone() }
             LeaveSection { space }
         }
     }

@@ -153,7 +153,8 @@ const RECENT_MESSAGE_MS: u64 = 5 * 60_000;
 /// permission checks on every logged op, every member checking whom a commit adds
 /// or removes, the `MODERATE` content kind (12) and `ChannelChange::Private`.
 /// 20: a call per channel (`CallEvent::{JoinIn, LeaveIn}` inside the `CALL` body).
-pub const PROTOCOL_VERSION: u32 = 20;
+/// 21: the space context's `depot` slot (an always-on WebDAV relay, `docs/relay.md`).
+pub const PROTOCOL_VERSION: u32 = 21;
 
 /// Bounded trust on a peer's ADVERTISED protocol version (mirrors
 /// [`EPOCH_BEHIND_LOOKAHEAD`]). A beat's `protocol` is self-asserted by the (authenticated)
@@ -1261,6 +1262,8 @@ mod call;
 mod codec;
 mod commit;
 mod departures;
+mod depot;
+pub use depot::{DepotApplied, DepotFrame, DEPOT_COMMIT_WINDOW_MS};
 mod inbound;
 mod lifecycle;
 mod ops;

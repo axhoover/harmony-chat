@@ -470,6 +470,9 @@ pub struct RunnerConfig {
     /// disables the shim (no persistence, no re-serve). STOPGAP pending the durable
     /// `FsStore` (DEFERRED.md); see [`LoopState::reserve_own_avatar`].
     pub avatar_dir: Option<std::path::PathBuf>,
+    /// Builds a relay's storage backend from its config (`docs/relay.md`). The
+    /// default speaks WebDAV; tests inject an in-memory backend.
+    pub depot_backends: DepotBackends,
 }
 
 impl Default for RunnerConfig {
@@ -483,6 +486,7 @@ impl Default for RunnerConfig {
             presence_interval: DEFAULT_PRESENCE_INTERVAL,
             command_buffer: DEFAULT_BUFFER,
             avatar_dir: None,
+            depot_backends: DepotBackends::default(),
         }
     }
 }
@@ -492,6 +496,9 @@ impl Default for RunnerConfig {
 /// [`RunnerError::Recv`] rather than an unwrap.
 #[derive(Debug, Error)]
 pub enum RunnerError {
+    /// A relay (depot) could not be used; the text is for the person.
+    #[error("{0}")]
+    Depot(String),
     #[error("transport error: {0}")]
     Transport(#[from] TransportError),
     #[error("engine error: {0}")]
@@ -860,6 +867,18 @@ pub(crate) enum Command {
     SpaceContext {
         space: SpaceId,
         reply: oneshot::Sender<Option<harmony_core_types::SpaceContext>>,
+    },
+    /// Try a relay config for `space` without saving it (docs/relay.md): the
+    /// folder must be dedicated to Harmony and writable.
+    TestDepot {
+        space: SpaceId,
+        config: harmony_core_types::DepotConfig,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    /// The current health of `space`'s relay.
+    DepotStatus {
+        space: SpaceId,
+        reply: oneshot::Sender<harmony_engine::DepotStatus>,
     },
     /// Ask an invite's contacts for the space's preview card.
     FetchSpaceCard {
@@ -1245,6 +1264,8 @@ pub(crate) enum Internal {
     /// Another device of our account left `space`: leave it here too, without
     /// sending a second `Leave`.
     LeaveQuietly(SpaceId),
+    /// A relay (depot) exchange finished (`loop_state::depot`).
+    DepotDone(Box<crate::loop_state::depot::DepotJobResult>),
     /// Whether a pending join's KeyPackage reached the contact it was sent to
     /// (DEFERRED.md #8).
     JoinRequestSent { space: SpaceId, delivered: bool },
@@ -1385,6 +1406,35 @@ impl RunnerHandle {
         space: SpaceId,
     ) -> Result<Option<harmony_core_types::SpaceContext>, RunnerError> {
         self.request(|reply| Command::SpaceContext { space, reply })
+            .await
+    }
+
+    /// Try a relay (depot) config for `space` without saving it: checks that the
+    /// folder holds nothing but Harmony's files, then creates the space's folder
+    /// and writes, reads back and deletes a test file. `Err` carries a sentence
+    /// for the person. Save it afterwards with
+    /// `edit_space_context(space, ContextEdit::SetDepot(Some(config)))`.
+    pub async fn test_depot(
+        &self,
+        space: SpaceId,
+        config: harmony_core_types::DepotConfig,
+    ) -> Result<(), RunnerError> {
+        self.request(|reply| Command::TestDepot {
+            space,
+            config,
+            reply,
+        })
+        .await?
+        .map_err(RunnerError::Depot)
+    }
+
+    /// The current health of `space`'s relay (changes also arrive as
+    /// [`EngineEvent::DepotStatusChanged`]).
+    pub async fn depot_status(
+        &self,
+        space: SpaceId,
+    ) -> Result<harmony_engine::DepotStatus, RunnerError> {
+        self.request(|reply| Command::DepotStatus { space, reply })
             .await
     }
 
@@ -2195,6 +2245,10 @@ impl Runner {
                 screen_generation: 0,
                 screen_quality: ScreenQuality::default(),
             },
+            depot: crate::loop_state::depot::DepotState {
+                backends: config.depot_backends,
+                ..Default::default()
+            },
         };
 
         let peer: String = local_addr
@@ -2241,6 +2295,7 @@ pub use crate::media_stream::{
 /// The receiving end of the runner's lossless state stream ([`RunnerHandle::events`]).
 pub type StateEvents = mpsc::UnboundedReceiver<EngineEvent>;
 pub use crate::catch_up::fresh_relay_instance;
+pub use crate::loop_state::depot::DepotBackends;
 use crate::loop_state::{run_loop, LoopState};
 
 /// Per-call observability counters, exposed by [`RunnerHandle::call_stats`]. A plain

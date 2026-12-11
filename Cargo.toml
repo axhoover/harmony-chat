@@ -42,6 +42,7 @@ harmony-media-cpal = { path = "crates/media-cpal" }
 harmony-screen     = { path = "crates/screen" }
 harmony-runner     = { path = "crates/runner" }
 harmony-updater    = { path = "crates/updater" }
+harmony-depot      = { path = "crates/depot" }
 
 # Workspace-wide lints; every crate opts in with `[lints] workspace = true`.
 [workspace.lints.clippy]

@@ -263,6 +263,8 @@ pub(crate) struct Ui {
     /// Each space's context (name, description, invites, approvals; DEFERRED.md
     /// #117), from `SpaceContextChanged` and seeded at startup.
     pub(crate) contexts: Signal<HashMap<SpaceId, harmony_core_types::SpaceContext>>,
+    /// Each space's relay health (`EngineEvent::DepotStatusChanged`, docs/relay.md).
+    pub(crate) depot_status: Signal<HashMap<SpaceId, harmony_engine::DepotStatus>>,
     /// The name an invite link suggested for a space we are still joining (shown
     /// until its context arrives with the Welcome).
     pub(crate) join_names: Signal<HashMap<SpaceId, String>>,

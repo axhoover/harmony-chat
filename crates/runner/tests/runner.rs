@@ -69,6 +69,7 @@ fn runner_config() -> RunnerConfig {
         presence_interval: Duration::from_secs(3600),
         command_buffer: 256,
         avatar_dir: None,
+        depot_backends: Default::default(),
     }
 }
 

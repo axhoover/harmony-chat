@@ -1250,3 +1250,24 @@ ephemeral skippable `KIND_TYPING` beat. See CLAUDE.md for the invariants. Limits
        managers editing at once means one edit is re-originated by the runner after the other.
      - **No audit log** of who changed which role or removed which message (the `Moderate` op
        names its author, but the app shows nothing).
+
+## Space relay (see docs/relay.md)
+
+119. **The always-on relay is a first cut.** Built: one WebDAV folder per space (Nextcloud
+     share link or a generic login), sealed under the topic key, both modes, acks and
+     pruning, the server-clock commit window. Not built or knowingly loose:
+     - **Joins do not go through the relay.** A KeyPackage request, the Welcome and its topic
+       key still need the joiner and one member online together (#8). Members only.
+     - **The upload queue is in memory.** A frame that could not be uploaded (relay down)
+       is lost if the app quits before the relay is back; in `DepotOnly` mode that message is
+       then never delivered. A durable outbox would fix it.
+     - **Metadata.** The server sees per-space folders, how many runs and devices write,
+       sizes and timing (docs/relay.md §2). No padding or cover traffic.
+     - **Commits stored after the 15 s window are stale** (docs/relay.md §4), the #6 boundary.
+     - **No read-only or public-read setting**: everyone needs write access to send.
+     - **A departed member keeps the share link** and old topic key: they can still see file
+       sizes and timing, fill or wipe the folder (liveness), not read later epochs. Rotating
+       the topic key and the share link on removal is not automatic.
+     - **A deleted space's relay is not cleaned up** (the folder stays until retention).
+     - **The relay is per space, not per private channel** (each private channel is its own
+       space and needs its own relay).

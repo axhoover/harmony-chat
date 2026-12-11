@@ -166,6 +166,15 @@ winner with no coordinator. The resolver rolls back the *failed commit*, not the
 *intent* (re-originating is the caller's choice). (2) **Store-and-forward:** every online
 peer buffers the ordered encrypted stream and replays it to peers that were offline.
 
+### `depot` — the optional always-on relay folder (docs/relay.md)
+A space may name one WebDAV folder (a Nextcloud share link) in its context. Every member
+writes its chat frames there, sealed under a key derived from the topic key, one
+append-only run folder per writer, and reads everyone else's; acks drive pruning. The
+folder is a dumb mailbox: commit order comes from a server-clock window plus the same
+min-hash rule as the resolver (`Engine::apply_depot_frames`), and authority still comes
+only from MLS. `harmony-depot` holds the sealing, layout, reader cursors, prune plan and
+the WebDAV client; the runner's `depot` service drives it.
+
 ### `ordering` — Lamport clock
 Pure, deterministic causal ordering of the display log by logical clock + `MessageId`
 tie-break. No wall-clock time.

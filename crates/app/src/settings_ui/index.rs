@@ -45,6 +45,7 @@ pub(crate) enum Section {
     SpaceMembers,
     SpaceNotifications,
     SpaceRoles,
+    SpaceRelay,
     SpaceLeave,
 }
 
@@ -70,6 +71,7 @@ pub(crate) const SPACE_SECTIONS: &[Section] = &[
     Section::SpaceMembers,
     Section::SpaceNotifications,
     Section::SpaceRoles,
+    Section::SpaceRelay,
     Section::SpaceLeave,
 ];
 
@@ -93,6 +95,7 @@ impl Section {
             Section::SpaceMembers => "space-members",
             Section::SpaceNotifications => "space-notifications",
             Section::SpaceRoles => "space-roles",
+            Section::SpaceRelay => "space-relay",
             Section::SpaceLeave => "space-leave",
         }
     }
@@ -116,6 +119,7 @@ impl Section {
             Section::SpaceMembers => "Members",
             Section::SpaceNotifications => "Notifications",
             Section::SpaceRoles => "Roles & moderation",
+            Section::SpaceRelay => "Relay",
             Section::SpaceLeave => "Leave space",
         }
     }
@@ -139,6 +143,9 @@ impl Section {
             Section::SpaceRoles => {
                 "Roles decide who can invite, manage channels, remove messages and remove members. The owner and anyone with Manage roles can change them."
             }
+            Section::SpaceRelay => {
+                "An optional always-on folder (for example a Nextcloud share link) that keeps this space's sealed messages, so members need not be online at the same time."
+            }
             _ => "",
         }
     }
@@ -152,6 +159,7 @@ impl Section {
             Section::Accessibility => "a11y",
             Section::Updates => "upgrade",
             Section::SpaceRoles => "admin permissions",
+            Section::SpaceRelay => "nextcloud webdav server offline store forward always on",
             _ => "",
         }
     }
@@ -424,6 +432,14 @@ pub(crate) const ENTRIES: &[Entry] = &[
     e("space-notify", S::SpaceNotifications, "Notify me about", "Overrides your default from Settings → Notifications for this space.", "mute mentions all nothing"),
     // --- Space: roles ---
     e("space-roles", S::SpaceRoles, "Planned", "", "roles permissions moderation ban kick admin"),
+    // --- Space: relay ---
+    e("relay-status", S::SpaceRelay, "Status", "", "relay health working offline"),
+    e("relay-setup", S::SpaceRelay, "Set up a relay", "", "nextcloud share link folder empty dedicated"),
+    e("relay-link", S::SpaceRelay, "Share link", "A Nextcloud folder share link with upload and editing allowed.", "nextcloud url link password public"),
+    e("relay-mode", S::SpaceRelay, "Mode", "Relay and peers keeps working if the relay goes down. Relay only sends everything through the relay.", "mode peer p2p only both"),
+    e("relay-retention", S::SpaceRelay, "Keep files for (days)", "Files are deleted once every member has read them, or after this many days.", "retention days prune delete expire"),
+    e("relay-advanced", S::SpaceRelay, "Other WebDAV server", "", "webdav login user password advanced"),
+    e("relay-save", S::SpaceRelay, "Save", "Nothing is saved unless the folder holds only Harmony's files.", "test save remove"),
     // --- Space: leave ---
     e(
         "space-leave",
@@ -573,6 +589,7 @@ mod tests {
             include_str!("user.rs"),
             include_str!("app.rs"),
             include_str!("space.rs"),
+            include_str!("relay.rs"),
         ];
         let mut rendered = HashSet::new();
         for src in sources {

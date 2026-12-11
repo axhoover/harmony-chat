@@ -30,6 +30,11 @@ impl LoopState {
     /// we first wait for a neighbor (bounded by `connectivity_timeout`) — the
     /// ordering the milestone sketch calls for.
     pub(crate) fn schedule_catch_up(&mut self, space: SpaceId) {
+        // With a healthy relay (or in Relay only mode) the relay IS the catch-up
+        // path: poll it now and send no P2P request (docs/relay.md).
+        if self.depot_covers_catch_up(&space) {
+            return;
+        }
         let direct = self.sync.catch_up_peers.contains_key(&space);
         let transport = Arc::clone(&self.transport);
         let internal = self.internal_tx.clone();

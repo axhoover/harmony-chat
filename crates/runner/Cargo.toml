@@ -36,6 +36,8 @@ harmony-media-io.workspace = true
 # path voice uses. Only the seam (trait + encoder) is named here; the real macOS capture
 # backend lives in the app. Codec/mux are cross-platform; capture is macOS-gated in-crate.
 harmony-screen.workspace = true
+# Relays (docs/relay.md): a space's optional always-on WebDAV store-and-forward folder.
+harmony-depot.workspace = true
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "sync", "time"] }
 tracing.workspace = true
 thiserror.workspace = true
@@ -59,6 +61,7 @@ image = { version = "=0.25.10", default-features = false, features = [
 # The capstone is a REAL multi-peer end-to-end over loopback: real IrohTransport
 # (offline iroh config), real RedbStore in tempdirs, real keystores.
 [dev-dependencies]
+harmony-depot.workspace = true
 harmony-identity.workspace = true
 harmony-store.workspace = true
 # Enable the synthetic audio backends (`ToneSource`/`RecordingSink`) for the
