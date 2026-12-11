@@ -75,14 +75,28 @@ const SCHEMA_VERSION_KEY: &str = "schema_version";
 /// 9 32-byte `SpaceId`s in every key, `Content::Admission` and the `JoinTicket` membership
 /// slot (DEFERRED.md #117); 10 `Content::Moderate` and `ChannelChange::Private` (roles and
 /// private channels, DEFERRED.md #118); 11 `CallEvent::{JoinIn, LeaveIn}` (a call line is
-/// indexed under the channel whose call it is about).
-pub const SCHEMA_VERSION: u64 = 11;
+/// indexed under the channel whose call it is about); 12 the `RELAY_COMMITS` durable
+/// commit buffer.
+pub const SCHEMA_VERSION: u64 = 12;
 /// Per-space relay catch-up cursor sets (trust-model F1). Key is the space
 /// name; value is the cursors in saved order, each a fixed
 /// [`RELAY_MARK_RECORD_LEN`]-byte record (see [`encode_relay_marks`]). The table
 /// name is new: the old single-`u64` `relay_marks` table is not read (no
 /// backward compatibility; a stale one in an old DB file is simply ignored).
 const RELAY_CURSORS: TableDefinition<&str, &[u8]> = TableDefinition::new("relay_cursors");
+
+/// Each space's durable store-and-forward COMMIT buffer (DEFERRED.md #119). Key is
+/// `space (32) ‖ order (u64 BE)`, the order rising per space in append order; the
+/// value is `buffered_at_ms (u64 BE) ‖ the frame's bytes`.
+const RELAY_COMMITS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("relay_commits");
+
+/// The [`RELAY_COMMITS`] key of `space`'s commit number `order`.
+fn relay_commit_key(space: &SpaceId, order: u64) -> [u8; 40] {
+    let mut key = [0u8; 40];
+    key[..32].copy_from_slice(&space.0);
+    key[32..].copy_from_slice(&order.to_be_bytes());
+    key
+}
 
 /// Bytes per persisted [`RelayMark`]: the 16-byte instance id, then the `u64`
 /// seq big-endian.
@@ -204,6 +218,7 @@ impl RedbStore {
             txn.open_table(GROUP_ENTRIES).map_err(backend)?;
             txn.open_table(PENDING_COMMITS).map_err(backend)?;
             txn.open_table(RELAY_CURSORS).map_err(backend)?;
+            txn.open_table(RELAY_COMMITS).map_err(backend)?;
             txn.open_table(MEDIA_COUNTERS).map_err(backend)?;
             txn.open_table(PROFILES).map_err(backend)?;
             txn.open_table(ACCOUNTS).map_err(backend)?;
@@ -1112,6 +1127,94 @@ impl RelayMarkStore for RedbStore {
             Ok(((), true))
         })
     }
+
+    fn append_relay_commit(
+        &mut self,
+        space: &SpaceId,
+        buffered_at_ms: u64,
+        bytes: &[u8],
+    ) -> Result<(), StoreError> {
+        self.write(|txn| {
+            let mut table = txn.open_table(RELAY_COMMITS).map_err(backend)?;
+            let (lo, hi) = (
+                relay_commit_key(space, 0),
+                relay_commit_key(space, u64::MAX),
+            );
+            let last = table
+                .range(lo.as_slice()..=hi.as_slice())
+                .map_err(backend)?
+                .next_back()
+                .transpose()
+                .map_err(backend)?
+                .map(|(key, _)| relay_commit_order(key.value()))
+                .transpose()?;
+            let order = match last {
+                Some(order) => order
+                    .checked_add(1)
+                    .ok_or_else(|| StoreError::Corrupt("relay commit order overflow".into()))?,
+                None => 0,
+            };
+            let mut value = Vec::with_capacity(8 + bytes.len());
+            value.extend_from_slice(&buffered_at_ms.to_be_bytes());
+            value.extend_from_slice(bytes);
+            table
+                .insert(relay_commit_key(space, order).as_slice(), value.as_slice())
+                .map_err(backend)?;
+            Ok(((), true))
+        })
+    }
+
+    fn trim_relay_commits(&mut self, space: &SpaceId, keep: usize) -> Result<(), StoreError> {
+        self.write(|txn| {
+            let mut table = txn.open_table(RELAY_COMMITS).map_err(backend)?;
+            let (lo, hi) = (
+                relay_commit_key(space, 0),
+                relay_commit_key(space, u64::MAX),
+            );
+            let keys: Vec<Vec<u8>> = table
+                .range(lo.as_slice()..=hi.as_slice())
+                .map_err(backend)?
+                .map(|entry| entry.map(|(key, _)| key.value().to_vec()).map_err(backend))
+                .collect::<Result<_, _>>()?;
+            let drop = keys.len().saturating_sub(keep);
+            for key in &keys[..drop] {
+                table.remove(key.as_slice()).map_err(backend)?;
+            }
+            Ok(((), drop > 0))
+        })
+    }
+
+    fn list_relay_commits(&self) -> Result<Vec<crate::SpaceCommits>, StoreError> {
+        with_read_txn!(self, |txn| {
+            let table = txn.open_table(RELAY_COMMITS).map_err(backend)?;
+            let mut out: Vec<crate::SpaceCommits> = Vec::new();
+            for entry in table.iter().map_err(backend)? {
+                let (key, value) = entry.map_err(backend)?;
+                let (key, value) = (key.value(), value.value());
+                let (Some(space), Some((at, bytes))) = (
+                    key.get(..32).and_then(|s| <[u8; 32]>::try_from(s).ok()),
+                    value.split_first_chunk::<8>(),
+                ) else {
+                    return Err(StoreError::Corrupt("malformed relay commit row".into()));
+                };
+                let space = SpaceId(space);
+                let item = (u64::from_be_bytes(*at), bytes.to_vec());
+                match out.last_mut() {
+                    Some((last, items)) if *last == space => items.push(item),
+                    _ => out.push((space, vec![item])),
+                }
+            }
+            Ok(out)
+        })
+    }
+}
+
+/// The order number in a [`RELAY_COMMITS`] key.
+fn relay_commit_order(key: &[u8]) -> Result<u64, StoreError> {
+    key.get(32..)
+        .and_then(|tail| <[u8; 8]>::try_from(tail).ok())
+        .map(u64::from_be_bytes)
+        .ok_or_else(|| StoreError::Corrupt("malformed relay commit key".into()))
 }
 
 impl MediaCounterStore for RedbStore {

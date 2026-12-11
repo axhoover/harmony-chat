@@ -165,6 +165,9 @@ lexicographically smallest — every peer hashes identical bytes and picks the s
 winner with no coordinator. The resolver rolls back the *failed commit*, not the user's
 *intent* (re-originating is the caller's choice). (2) **Store-and-forward:** every online
 peer buffers the ordered encrypted stream and replays it to peers that were offline.
+Commits in that buffer also go to disk (the store's `RELAY_COMMITS`) and are re-buffered
+at startup, so a commit (an ownership transfer, a deletion, a kick) made while every
+other member was offline still reaches them after its author restarts (DEFERRED.md #119).
 
 ### `ordering` — Lamport clock
 Pure, deterministic causal ordering of the display log by logical clock + `MessageId`
@@ -172,7 +175,8 @@ tie-break. No wall-clock time.
 
 ### `store` — durable log + persisted MLS state
 A `redb`-backed durable, ordered message log plus persisted MLS group state (one row per
-OpenMLS storage entry, so a ratchet step rewrites only the entry it changed), relay marks,
+OpenMLS storage entry, so a ratchet step rewrites only the entry it changed), relay marks
+and buffered commits,
 learned-peer address books, and the profile cache. Defines the
 `MessageLog`/`GroupStateStore`/`RelayMarkStore`/`SpacePeerStore`/`SpaceTopicStore`/`ProfileStore`
 traits; ships a `RedbStore` and an in-memory `MemoryStore` for tests. A `WriteBatch`

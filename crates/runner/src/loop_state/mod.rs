@@ -277,6 +277,14 @@ impl LoopState {
             Command::EditSpaceContext { space, edit, reply } => {
                 let _ = reply.send(self.queue_context_edit(engine, space, edit).await);
             }
+            Command::DeleteSpace { space, reply } => {
+                let edit =
+                    harmony_core_types::ContextEdit::Delete(harmony_core_types::SpaceDeletion {
+                        by: engine.identity().clone(),
+                        at_ms: now_ms(),
+                    });
+                let _ = reply.send(self.queue_context_edit(engine, space, edit).await);
+            }
             Command::CreateInvite {
                 space,
                 options,
@@ -970,6 +978,11 @@ impl LoopState {
                 delivered,
             } => self.on_mailbox_delivered(engine, &space, device, delivered),
             Internal::CardTimeout(space) => self.on_card_timeout(&space),
+            Internal::SpaceDeleted(space) => {
+                self.do_end_call(engine, space.clone()).await;
+                self.admission.forget_space(&space);
+                self.membership.pending_invites.remove(&space);
+            }
             Internal::LeaveQuietly(space) => {
                 if let Err(e) = self.do_leave(engine, space.clone(), false).await {
                     tracing::warn!(error = %e, space = ?space, "could not follow our account's leave");
@@ -1008,6 +1021,9 @@ impl LoopState {
         self.pump_all_invites(engine).await;
         // Context edits (DEFERRED.md #117) wait for the same in-flight gate.
         self.pump_context_edits(engine).await;
+        // Deleted spaces (DEFERRED.md #119): forget each once it has relayed its
+        // deletion long enough.
+        self.pump_deleted_spaces(engine).await;
         // Offline invites (DEFERRED.md #8): ask the next contact of each pending
         // join that is due, and redeliver each due undelivered Welcome.
         self.pump_joins(engine).await;
@@ -1093,6 +1109,16 @@ impl LoopState {
                     space,
                     intent: harmony_engine::CommitIntent::UpdateContext { edit },
                 } => self.admission.requeue_edit(space, edit.clone()),
+                // A deleted space (DEFERRED.md #119): hang up and stop sharing
+                // there now; the space itself lingers, hidden, to relay.
+                EngineEvent::SpaceDeleted { space, .. }
+                    if self
+                        .internal_tx
+                        .try_send(Internal::SpaceDeleted(space.clone()))
+                        .is_err() =>
+                {
+                    tracing::warn!(space = ?space, "could not queue a deleted space's hang-up");
+                }
                 EngineEvent::AccountLeftSpace(space)
                     if self
                         .internal_tx

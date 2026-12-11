@@ -22,6 +22,8 @@ pub struct MemoryStore {
     group_state: BTreeMap<[u8; 32], BTreeMap<Vec<u8>, Vec<u8>>>,
     pending_commits: BTreeMap<[u8; 32], Vec<u8>>,
     relay_marks: BTreeMap<[u8; 32], Vec<RelayMark>>,
+    /// Each space's durable commit buffer, oldest first.
+    relay_commits: BTreeMap<[u8; 32], Vec<(u64, Vec<u8>)>>,
     /// Keyed by the same composite byte key as `RedbStore` (`media_counter_key`).
     media_counters: BTreeMap<Vec<u8>, u64>,
     profiles: BTreeMap<[u8; 32], ProfileRecord>,
@@ -290,6 +292,37 @@ impl RelayMarkStore for MemoryStore {
     fn delete_marks(&mut self, space: &SpaceId) -> Result<(), StoreError> {
         self.relay_marks.remove(&space.0);
         Ok(())
+    }
+
+    fn append_relay_commit(
+        &mut self,
+        space: &SpaceId,
+        buffered_at_ms: u64,
+        bytes: &[u8],
+    ) -> Result<(), StoreError> {
+        self.relay_commits
+            .entry(space.0)
+            .or_default()
+            .push((buffered_at_ms, bytes.to_vec()));
+        Ok(())
+    }
+
+    fn trim_relay_commits(&mut self, space: &SpaceId, keep: usize) -> Result<(), StoreError> {
+        if keep == 0 {
+            self.relay_commits.remove(&space.0);
+        } else if let Some(commits) = self.relay_commits.get_mut(&space.0) {
+            let drop = commits.len().saturating_sub(keep);
+            commits.drain(..drop);
+        }
+        Ok(())
+    }
+
+    fn list_relay_commits(&self) -> Result<Vec<crate::SpaceCommits>, StoreError> {
+        Ok(self
+            .relay_commits
+            .iter()
+            .map(|(k, v)| (SpaceId(*k), v.clone()))
+            .collect())
     }
 }
 

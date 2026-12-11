@@ -214,6 +214,7 @@ impl<S: EngineStore> Engine<S> {
         // Drop in-memory membership and per-space bookkeeping.
         self.spaces.remove(space);
         self.context_seen.remove(space);
+        self.deleted.remove(space);
         self.dirty_groups.remove(space);
         self.behind.remove(space);
         self.witnessed_epoch.remove(space);
@@ -230,6 +231,7 @@ impl<S: EngineStore> Engine<S> {
         self.store.clear_space(space)?;
         self.store.delete_state(space)?;
         self.store.delete_marks(space)?;
+        self.store.trim_relay_commits(space, 0)?;
         self.store.delete_peers(space)?;
         self.store.delete_topic_key(space)?;
         self.forget_departures(space)?;

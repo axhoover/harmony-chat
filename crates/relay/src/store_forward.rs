@@ -50,15 +50,21 @@
 //! (only when the batch advanced its cursor, so a stale duplicate cannot loop).
 //! DEFERRED.md #103.
 //!
-//! # Buffers are memory-only; only cursors persist (a deliberate choice)
-//! The per-space frame buffers live in memory; only the tiny cursor sets are
-//! persisted. Store-and-forward is best-effort and redundant across every
-//! online peer, so a restarted peer simply re-buffers live traffic going forward
-//! and serves less history — any other still-online peer covers the gap.
-//! Persisting opaque buffers durably on every [`Relay::observe`] would add heavy
-//! per-frame write amplification on top of the message log and group-state
-//! snapshots for no correctness gain. The cursors, by contrast, MUST survive
-//! restart, so those alone are persisted. Because a restart starts a NEW
+//! # Application frames are memory-only; commits and cursors persist
+//! The per-space frame buffers live in memory, and the tiny cursor sets are
+//! persisted. COMMIT frames are the exception (DEFERRED.md #119): the engine
+//! also writes each one it buffers to the store and [`Relay::load_commits`]
+//! re-buffers them at startup, because a member who misses a commit can decrypt
+//! nothing after it, and an admin change made while every other member was
+//! offline would otherwise die with its author's restart. Commits are rare and
+//! small next to the message traffic.
+//!
+//! Application frames are best-effort and redundant across every online peer, so
+//! a restarted peer simply re-buffers live traffic going forward and serves less
+//! history; any other still-online peer covers the gap. Persisting every one on
+//! [`Relay::observe`] would add heavy per-frame write amplification on top of the
+//! message log and group-state snapshots. The cursors MUST survive restart.
+//! Because a restart starts a NEW
 //! [`RelayInstance`], nobody's cursor for the old run is ever compared against
 //! the new run's numbering.
 //!
@@ -782,6 +788,46 @@ impl Relay {
         self.spaces.remove(space);
         self.acked.remove(space);
         self.cursors.remove(space);
+    }
+
+    /// How many COMMIT frames this node buffers for `space`. The engine keeps
+    /// its durable commit buffer ([`RelayMarkStore::append_relay_commit`]) at
+    /// this length: commits leave the buffer oldest first (ack threshold, TTL and
+    /// eviction all drop a prefix), so the durable rows to keep are the newest.
+    pub fn buffered_commits(&self, space: &SpaceId) -> usize {
+        self.spaces.get(space).map_or(0, |buf| {
+            buf.entries
+                .iter()
+                .filter(|e| e.kind == FrameKind::Commit)
+                .count()
+        })
+    }
+
+    /// Re-buffer every space's durable COMMIT frames at startup
+    /// (DEFERRED.md #119), oldest first, before any live frame. Each gets a fresh
+    /// seq in THIS run (cursors are per run, so a requester simply re-fetches
+    /// them and skips what it already applied) and keeps its original
+    /// `buffered_at_ms`, so the TTL still counts from when it was first buffered.
+    /// Nobody has acked them in this run, so they stay until every roster member
+    /// acks past them or the TTL reaps them. A no-op when buffering is disabled.
+    pub fn load_commits(&mut self, store: &impl RelayMarkStore) -> Result<(), StoreForwardError> {
+        if !self.enabled {
+            return Ok(());
+        }
+        for (space, commits) in store.list_relay_commits()? {
+            let buf = self.spaces.entry(space).or_default();
+            for (buffered_at_ms, bytes) in commits {
+                buf.next_seq += 1;
+                buf.buffered_bytes = buf.buffered_bytes.saturating_add(bytes.len());
+                buf.entries.push_back(Entry {
+                    seq: buf.next_seq,
+                    buffered_at_ms,
+                    kind: FrameKind::Commit,
+                    bytes,
+                });
+            }
+        }
+        Ok(())
     }
 }
 

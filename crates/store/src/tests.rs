@@ -1726,3 +1726,60 @@ fn every_removal_cleans_the_window_indexes() {
     store.clear_space(&ch).expect("clear");
     assert_eq!(store.test_window_index_lens().expect("lens"), (1, 0));
 }
+
+/// The durable commit buffer (DEFERRED.md #119): commits list per space in append
+/// order, trimming keeps the NEWEST, appending after a trim continues the order,
+/// and `keep == 0` empties a space without touching another.
+fn exercise_relay_commits<S: RelayMarkStore>(store: &mut S) {
+    let a = SpaceId::from_label("alpha");
+    let b = SpaceId::from_label("beta");
+    assert!(store.list_relay_commits().expect("empty").is_empty());
+    for i in 0..4u8 {
+        store
+            .append_relay_commit(&a, 100 + u64::from(i), &[i; 3])
+            .expect("append");
+    }
+    store.append_relay_commit(&b, 7, b"b").expect("append b");
+    store.trim_relay_commits(&a, 2).expect("trim");
+    store
+        .append_relay_commit(&a, 200, b"new")
+        .expect("append after trim");
+    let listed = store.list_relay_commits().expect("list");
+    let get = |space: &SpaceId| {
+        listed
+            .iter()
+            .find(|(s, _)| s == space)
+            .map(|(_, c)| c.clone())
+            .unwrap_or_default()
+    };
+    assert_eq!(
+        get(&a),
+        vec![
+            (102, vec![2u8; 3]),
+            (103, vec![3u8; 3]),
+            (200, b"new".to_vec())
+        ]
+    );
+    assert_eq!(get(&b), vec![(7, b"b".to_vec())]);
+    // Keeping more than there are is a no-op.
+    store.trim_relay_commits(&b, 10).expect("trim none");
+    store.trim_relay_commits(&a, 0).expect("empty a");
+    let listed = store.list_relay_commits().expect("list");
+    assert_eq!(listed, vec![(b.clone(), vec![(7, b"b".to_vec())])]);
+}
+
+#[test]
+fn relay_commits_append_trim_and_survive_reopen() {
+    exercise_relay_commits(&mut MemoryStore::new());
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("store.redb");
+    {
+        let mut store = RedbStore::open(&path).expect("open");
+        exercise_relay_commits(&mut store);
+    }
+    let reopened = RedbStore::open(&path).expect("reopen");
+    assert_eq!(
+        reopened.list_relay_commits().expect("list after reopen"),
+        vec![(SpaceId::from_label("beta"), vec![(7, b"b".to_vec())])]
+    );
+}

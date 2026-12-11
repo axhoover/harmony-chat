@@ -427,7 +427,7 @@ that still binds new work:
   not per message (accepted for ephemeral state; chat keeps MLS's). This is the one new
   cryptographic construction in the core plan: treat changes to it like the attestation protocol.
 - **Peers advertise a protocol VERSION and the UI warns on skew.**
-  `harmony_engine::PROTOCOL_VERSION: u32` (= 20) is this build's wire generation; **BUMP IT ON
+  `harmony_engine::PROTOCOL_VERSION: u32` (= 21) is this build's wire generation; **BUMP IT ON
   EVERY WIRE-FORMAT CHANGE** (a new envelope or signal kind, a new `content_kinds` entry, any change
   to an existing wire struct). It is advertised as `MemberState::protocol` on every member-state
   beat (never logged, never relay-observed). On receipt the engine
@@ -438,7 +438,7 @@ that still binds new work:
   stamps a new database with `SCHEMA_VERSION` in the `meta` table and refuses any other version,
   or an unversioned database that holds data, with `StoreError::SchemaMismatch`. There are NO
   migrations or backfills: **BUMP `SCHEMA_VERSION` on any change to a stored layout**, including
-  any change to `Message`/`Content` (stored as postcard). (= 11: `CallEvent::{JoinIn, LeaveIn}`; 10: `Content::Moderate` and `ChannelChange::Private`; 9: 32-byte `SpaceId` keys,
+  any change to `Message`/`Content` (stored as postcard). (= 12: the `RELAY_COMMITS` durable commit buffer; 11: `CallEvent::{JoinIn, LeaveIn}`; 10: `Content::Moderate` and `ChannelChange::Private`; 9: 32-byte `SpaceId` keys,
   `Content::Admission`, the `JoinTicket` membership slot; 8: pins, poll votes, `Post.{thread,poll}`, channel topics/arrangement and `Content::Policy`; 7: the `CHANNEL_LINES` + `SPACE_META` indexes behind lazy history windows; 6: hybrid Ed25519 + ML-DSA-44
   tables, `MESSAGE_IDS` (id → logical, so `get`/`remove` never scan), `TARGETS` (target → the edits,
   deletes and reactions that name it, `MessageLog::targeting`) and `BLOB_REFS` (blob hash → how many
@@ -517,6 +517,28 @@ that still binds new work:
   departed leaves (`remove_revoked_leaves`) is chosen among members who MAY remove them. An OWNER
   of a space with other members cannot leave (`EngineError::OwnerMustTransfer`): transfer first.
   The rule must stay deterministic: no clock, no local knowledge (revocations, departures).
+- **The owner can hand a space over or DELETE it, and neither needs anyone else online (#119).**
+  Ownership moves by `RolesEdit::TransferOwnership` (owner only, a normal roles commit). A
+  deletion is `ContextEdit::Delete(SpaceDeletion { by, at_ms })` (`Engine::delete_space`,
+  `RunnerHandle::delete_space`): `authorize_context_change` lets only the OWNER set
+  `SpaceContext::deleted`, in their own name, and refuses ANY later change to a deleted
+  context; `authorize_commit` refuses every add, and `SpaceContext::admission` /
+  `Engine::admission` refuse every join (`InviteRefusal::SpaceDeleted`). On applying it (now, or
+  whenever a member catches up) the engine erases the space's log (`clear_space`, in
+  `epoch_advanced`), refuses and drops every op in it (`permitted` → `EngineError::SpaceDeleted`)
+  and emits `EngineEvent::SpaceDeleted` once. The app hides the space at once; the runner keeps
+  it joined, hidden and silent (no beats), for the relay retention window measured from the
+  earlier of `at_ms` and first sight (`pump_deleted_spaces`), so members who were offline still
+  pull the deletion, then forgets it locally (`do_leave(.., notify = false)`, no `Leave` op).
+  Private channels are their own spaces and are not deleted with the parent.
+- **COMMIT frames in the store-and-forward buffer are DURABLE (#119).** Every commit the relay
+  buffers goes through `Engine::observe_commit`, which also appends it to the store's
+  `RELAY_COMMITS` (`RelayMarkStore::append_relay_commit`), and every prune that drops commits
+  trims the durable rows to the relay's count (commits always leave oldest first, so the rows
+  kept are the newest). `Relay::load_commits` re-buffers them at startup with fresh seqs and
+  their ORIGINAL `buffered_at_ms` (the TTL still counts from then). Without it, an admin change
+  made while everyone else was offline died with its author's restart. Application frames stay
+  memory-only. A tick that prunes nothing must write nothing.
 - **A PRIVATE channel is a space of its own, linked from its parent (#118).** Only an MLS group
   keeps content from members who are not in it, so a private channel is a separate space; the
   parent only logs a pointer, `ChannelChange::Private { space, invited, contacts }` (needs Manage

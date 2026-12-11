@@ -10,6 +10,11 @@ pub(crate) struct MembershipState {
     /// routes — because invites are serialized one at a time (see
     /// [`LoopState::pending_invites`]).
     pub(crate) welcome_dest: HashMap<SpaceId, PeerAddr>,
+    /// Per DELETED space (DEFERRED.md #119), when this run first saw it deleted
+    /// (wall-clock ms). It is forgotten once the relay retention has passed since
+    /// the earlier of that and the deleter's own timestamp, so a deleter's clock
+    /// that runs ahead cannot keep it around.
+    pub(crate) deleted_seen: HashMap<SpaceId, u64>,
     /// Per-space gossip [`TopicKey`] (DEFERRED.md #105) for every space whose
     /// overlay we are subscribed to: exactly the key handed to
     /// [`IrohTransport::join_space`], so the key we give a newcomer in its
@@ -406,6 +411,40 @@ impl LoopState {
         let step = engine.leave_space(&space)?;
         self.drain(step).await;
         Ok(())
+    }
+
+    /// Forget every deleted space whose time to relay its deletion is up
+    /// (DEFERRED.md #119). Members who were offline get the deletion through
+    /// catch-up, so a deleted space stays joined, hidden, for the relay's
+    /// retention window, the longest any buffered frame is served anyway. It goes
+    /// at once when nobody else is left to tell, or when we do not relay.
+    pub(crate) async fn pump_deleted_spaces<S: RunnerStore>(&mut self, engine: &mut Engine<S>) {
+        let now = now_ms();
+        let mut due = Vec::new();
+        for (space, deletion) in engine.deleted_spaces() {
+            let seen = *self
+                .membership
+                .deleted_seen
+                .entry(space.clone())
+                .or_insert(now);
+            let alone = engine
+                .members(&space)
+                .iter()
+                .all(|member| member == engine.identity());
+            let expired = match engine.relay_retention() {
+                Some(retention) => now.saturating_sub(deletion.at_ms.min(seen)) >= retention,
+                None => true,
+            };
+            if alone || expired {
+                due.push(space);
+            }
+        }
+        for space in due {
+            self.membership.deleted_seen.remove(&space);
+            if let Err(e) = self.do_leave(engine, space.clone(), false).await {
+                tracing::warn!(error = %e, space = ?space, "could not forget a deleted space");
+            }
+        }
     }
 
     /// Insert `peer` into `space`'s learned set, deduped by endpoint key (the

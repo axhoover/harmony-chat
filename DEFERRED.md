@@ -1197,8 +1197,8 @@ ephemeral skippable `KIND_TYPING` beat. See CLAUDE.md for the invariants. Limits
      - **Join calls gates the logged `Call` op only.** The media plane does not check it, so a
        modified client can still send audio to a call it could not announce.
      - **An owner cannot leave a space that has other members** until they transfer
-       ownership (`EngineError::OwnerMustTransfer`); the app only reports the refusal, it
-       does not walk them through the transfer. An owner whose every device is lost recovers
+       ownership or delete the space (`EngineError::OwnerMustTransfer`); the app's Leave dialog
+       sends them to Space settings → Danger zone (#119). An owner whose every device is lost recovers
        the account (identity v2) rather than the space choosing a new owner.
      - **Assignments of members who left stay in the table** (they are harmless and capped at
        `MAX_ROLE_MEMBERS` = 256 accounts, 50 roles); nothing prunes them yet.
@@ -1250,3 +1250,34 @@ ephemeral skippable `KIND_TYPING` beat. See CLAUDE.md for the invariants. Limits
        managers editing at once means one edit is re-originated by the runner after the other.
      - **No audit log** of who changed which role or removed which message (the `Moderate` op
        names its author, but the app shows nothing).
+
+## Space administration (see CLAUDE.md "Deleting a space" and "durable commit buffer")
+
+119. **Async ownership transfer and space deletion are built; these parts are not.**
+     Ownership moves by an ordinary roles commit, so the new owner need not be online; a
+     space is deleted by the owner's `ContextEdit::Delete` (`SpaceContext::deleted`, final,
+     checked by every member); and COMMIT frames survive a restart of the peer buffering
+     them (`RELAY_COMMITS`, store schema 12), so a change made while everyone else was
+     offline is not lost when its author quits. Not built or knowingly loose:
+     - **Offline past the relay TTL (3 days).** A member who misses a commit for longer than
+       every buffering peer's TTL can never catch up (unchanged from before; it needs a
+       re-add). A deleted space lingers, hidden, for exactly that window and is then
+       forgotten, so a member who comes back later than that sits in a dead space whose
+       history it still holds, stuck "Catching up". A periodic re-announce of the deletion
+       or a "this space looks abandoned" prompt would cover it.
+     - **A deletion is honest-client erasure.** Every member's app wipes the history it
+       holds, but a modified client keeps whatever it saved, and blobs other members already
+       fetched stay in their blob stores until the GC drops the unreferenced bytes.
+     - **Private channels are not deleted with their parent.** Each is its own space with its
+       own owner; the owner deletes it separately.
+     - **The linger clock is the earlier of the deleter's timestamp and when this device first
+       saw the deletion in this run;** a restart during the window restarts "first seen", so
+       the window can stretch by up to one window per restart when the deleter's clock runs
+       slow. It never shrinks below what the deleter's clock says.
+     - **Only commits are durable in the relay buffer.** Application frames stay memory-only
+       (redundant across online peers, and most of the traffic): a message sent while
+       everyone else is offline still needs its author online when the others come back.
+     - **Concurrent admin changes across a partition** (two commits at one epoch made while
+       apart) are the multi-commit boundary (#6): the later arrival is dropped as stale and
+       its author must redo it.
+

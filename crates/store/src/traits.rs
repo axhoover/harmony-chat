@@ -131,14 +131,18 @@ pub struct RelayMark {
     pub seq: u64,
 }
 
+/// One space's durable commit buffer, oldest first, as `(buffered_at_ms, bytes)`
+/// ([`RelayMarkStore::list_relay_commits`]).
+pub type SpaceCommits = (SpaceId, Vec<(u64, Vec<u8>)>);
+
 /// Durable per-space store-and-forward catch-up cursors for `harmony-relay`.
 ///
 /// A space holds a small ordered SET of [`RelayMark`]s, one per responder run
 /// this node has caught up from (most recently used first). On rejoin the relay
 /// sends them all and each responder resumes from its own entry, so persisting
 /// them means a restarted peer does NOT re-request history it already applied.
-/// The opaque per-space frame buffers themselves are intentionally NOT
-/// persisted (memory-only in the relay). Cursors are per space; they never
+/// Of the opaque per-space frame buffers only COMMIT frames are persisted
+/// (see [`Self::append_relay_commit`]). Cursors are per space; they never
 /// conflate progress across spaces.
 pub trait RelayMarkStore {
     /// Replace `space`'s cursor set with `marks` (in the given order). One
@@ -156,6 +160,29 @@ pub trait RelayMarkStore {
     /// Delete `space`'s cursor set. Idempotent: a missing set is a no-op. Used
     /// when leaving a space so a re-join later starts catch-up afresh.
     fn delete_marks(&mut self, space: &SpaceId) -> Result<(), StoreError>;
+
+    /// Append one buffered COMMIT frame to `space`'s durable commit buffer, after
+    /// every commit appended before it. `buffered_at_ms` is when the relay first
+    /// buffered it (the TTL counts from there, across restarts).
+    ///
+    /// Application frames stay memory-only; commits are rare and an offline
+    /// member who missed one can decrypt nothing after it, so they survive a
+    /// restart of the peer buffering them (async admin changes, DEFERRED.md #119).
+    fn append_relay_commit(
+        &mut self,
+        space: &SpaceId,
+        buffered_at_ms: u64,
+        bytes: &[u8],
+    ) -> Result<(), StoreError>;
+
+    /// Keep only the NEWEST `keep` commits of `space`'s durable commit buffer
+    /// (the relay prunes and evicts commits oldest first, so what it still holds
+    /// is always a suffix). `keep == 0` empties it. Idempotent.
+    fn trim_relay_commits(&mut self, space: &SpaceId, keep: usize) -> Result<(), StoreError>;
+
+    /// Every space's durable commit buffer, each oldest first, as
+    /// `(buffered_at_ms, bytes)`.
+    fn list_relay_commits(&self) -> Result<Vec<SpaceCommits>, StoreError>;
 }
 
 /// Durable per-`(space, epoch, kid)` SFrame **send-counter reservation** for the
