@@ -67,6 +67,10 @@ pub enum ContextRefusal {
     Unmatched,
     #[error("the commit removes a member its author may not remove")]
     Removal,
+    #[error("the space was deleted: its context is final and it admits nobody")]
+    Deleted,
+    #[error("only the owner may delete the space, in their own name")]
+    Delete,
 }
 
 /// Whether `committer` may change the space context from `old` to `new`, judged by
@@ -84,6 +88,10 @@ pub enum ContextRefusal {
 ///   member HERE (the add commit that admits the account consumes it), and
 ///   [`authorize_commit`] then requires that the account really is added.
 ///
+/// - deletion (DEFERRED.md #119): only the OWNER (anyone, in a table with no
+///   owner) may set [`SpaceContext::deleted`], naming themselves as `by`; once it
+///   is set, the context never changes again.
+///
 /// It must stay deterministic: every member runs it on the same agreed state and
 /// must reach the same answer. No clock, no local state.
 pub fn authorize_context_change(
@@ -92,12 +100,23 @@ pub fn authorize_context_change(
     committer: &IdentityId,
 ) -> Result<(), ContextRefusal> {
     use harmony_core_types::Permissions;
+    if old.deleted.is_some() && new != old {
+        return Err(ContextRefusal::Deleted);
+    }
     new.validate()
         .map_err(|e| ContextRefusal::Invalid(e.to_string()))?;
     // An old table we cannot read is sealed: nobody may change anything.
     let table = super::roles::decode_roles(&old.roles)
         .unwrap_or_else(|_| harmony_core_types::RoleTable::sealed());
     let mine = table.permissions_of(committer);
+
+    if let Some(deletion) = &new.deleted {
+        // `old.deleted` is None here (a deleted context never changes).
+        let owner = table.is_owner(committer) || table.owner.is_none();
+        if !owner || deletion.by != *committer {
+            return Err(ContextRefusal::Delete);
+        }
+    }
 
     if new.roles != old.roles {
         let next =
@@ -187,6 +206,10 @@ pub fn authorize_commit(
     use harmony_core_types::Permissions;
     if new != old {
         authorize_context_change(old, new, committer)?;
+    }
+    // A deleted space admits nobody, whatever the commit claims.
+    if (old.deleted.is_some() || new.deleted.is_some()) && !added.is_empty() {
+        return Err(ContextRefusal::Deleted);
     }
     let table = super::roles::decode_roles(&old.roles)
         .unwrap_or_else(|_| harmony_core_types::RoleTable::sealed());
@@ -372,6 +395,39 @@ impl<S: EngineStore> Engine<S> {
         Ok(step)
     }
 
+    /// DELETE `space` for every member (DEFERRED.md #119): stage the commit that
+    /// marks its context deleted. Only the owner may (every member checks it), and
+    /// it is final. Like any context edit it is pending until it finalizes; once it
+    /// does (here or on any member, whenever they catch up) the space's history
+    /// is erased, nothing more is sent or stored, nobody is admitted, and
+    /// [`EngineEvent::SpaceDeleted`] fires. The host keeps the space joined but
+    /// hidden for a while, so it keeps relaying the deletion, then forgets it.
+    pub fn delete_space(
+        &mut self,
+        space: &SpaceId,
+        now_ms: u64,
+    ) -> Result<EngineStep, EngineError> {
+        let edit = ContextEdit::Delete(harmony_core_types::SpaceDeletion {
+            by: self.me.clone(),
+            at_ms: now_ms,
+        });
+        self.edit_space_context(space, &edit, now_ms)
+    }
+
+    /// Whether `space` was deleted, and by whom / when.
+    pub fn space_deletion(&self, space: &SpaceId) -> Option<&harmony_core_types::SpaceDeletion> {
+        self.deleted.get(space)
+    }
+
+    /// Every deleted space we are still joined to (hidden, relaying the
+    /// deletion), with its deletion record.
+    pub fn deleted_spaces(&self) -> Vec<(SpaceId, harmony_core_types::SpaceDeletion)> {
+        self.deleted
+            .iter()
+            .map(|(space, deletion)| (space.clone(), deletion.clone()))
+            .collect()
+    }
+
     /// What to do with a request to join `space` with `key_package`, carrying
     /// `proof` that the joiner holds an invite (or none).
     ///
@@ -396,6 +452,12 @@ impl<S: EngineStore> Engine<S> {
             device: device.device_key.clone(),
             admission,
         };
+        // A deleted space admits nobody, not even a new device of a member.
+        if self.deleted.contains_key(space) {
+            return Ok(check(Admission::Refused(
+                harmony_core_types::InviteRefusal::SpaceDeleted,
+            )));
+        }
         // A new device of a member account needs no invite, but only while that
         // account still has a leaf that is NOT departing: an account that left
         // (every leaf departing) comes back through an invite like anyone else.
@@ -489,11 +551,22 @@ impl<S: EngineStore> Engine<S> {
         let bytes = bytes.to_vec();
         match decode_space_context(&bytes) {
             Ok(context) => {
+                let newly_deleted = match &context.deleted {
+                    Some(deletion) if !self.deleted.contains_key(space) => Some(deletion.clone()),
+                    _ => None,
+                };
                 step.events.push(EngineEvent::SpaceContextChanged {
                     space: space.clone(),
                     context,
                 });
                 self.context_seen.insert(space.clone(), bytes);
+                if let Some(deletion) = newly_deleted {
+                    self.deleted.insert(space.clone(), deletion.clone());
+                    step.events.push(EngineEvent::SpaceDeleted {
+                        space: space.clone(),
+                        deletion,
+                    });
+                }
             }
             Err(e) => step.events.push(EngineEvent::Warning(format!(
                 "unreadable space context: {e}"

@@ -61,6 +61,20 @@ pub struct SpaceContext {
     /// Reserved for roles (a later change defines its encoding). Empty today, and
     /// kept unchanged by every edit this crate makes.
     pub roles: Vec<u8>,
+    /// Set once the owner DELETED the space (DEFERRED.md #119). Final: a deleted
+    /// context accepts no further change and admits nobody, and every member
+    /// erases the space's history once it applies the deleting commit.
+    pub deleted: Option<SpaceDeletion>,
+}
+
+/// Who deleted a space, and when (by their clock; shown, and used to bound how
+/// long members keep relaying the deletion to members who were offline).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpaceDeletion {
+    /// The account that deleted it (must be the committer, and the owner).
+    pub by: IdentityId,
+    /// Wall-clock ms on the deleter's device.
+    pub at_ms: u64,
 }
 
 /// A space's descriptive metadata.
@@ -112,6 +126,8 @@ pub enum InviteRefusal {
     UsedUp,
     #[error("the invite proof does not verify")]
     BadProof,
+    #[error("this space was deleted")]
+    SpaceDeleted,
 }
 
 /// What a space does with a request to join.
@@ -152,6 +168,8 @@ pub enum SpaceContextError {
     RolesEdit,
     #[error("not a valid domain name")]
     Domain,
+    #[error("this space was deleted and can no longer change")]
+    Deleted,
 }
 
 fn has_control(s: &str) -> bool {
@@ -271,6 +289,9 @@ impl SpaceContext {
         invite: Option<&InviteKey>,
         now_ms: u64,
     ) -> Admission {
+        if self.deleted.is_some() {
+            return Admission::Refused(InviteRefusal::SpaceDeleted);
+        }
         if self.is_approved(account) {
             return Admission::Admit {
                 invite: invite.copied().filter(|k| self.invite(k).is_some()),
@@ -352,12 +373,18 @@ pub enum ContextEdit {
     /// [`SpaceContext::apply`] refuses this edit: the engine, which owns the slot's
     /// encoding, applies it.
     Roles(crate::RolesEdit),
+    /// Delete the space for everyone. Only the owner may, naming themselves in
+    /// `by`; it is final ([`SpaceContext::deleted`]).
+    Delete(SpaceDeletion),
 }
 
 impl SpaceContext {
     /// The context after `edit`, with expired and used-up invites dropped. Fails if
     /// the result breaks a limit.
     pub fn apply(&self, edit: &ContextEdit, now_ms: u64) -> Result<Self, SpaceContextError> {
+        if self.deleted.is_some() {
+            return Err(SpaceContextError::Deleted);
+        }
         let mut next = self.pruned(now_ms);
         match edit {
             ContextEdit::SetMeta(meta) => next.meta = meta.clone(),
@@ -374,6 +401,7 @@ impl SpaceContext {
             }
             ContextEdit::Unapprove(account) => next.approved.retain(|a| a != account),
             ContextEdit::Roles(_) => return Err(SpaceContextError::RolesEdit),
+            ContextEdit::Delete(deletion) => next.deleted = Some(deletion.clone()),
         }
         next.validate()?;
         Ok(next)
@@ -395,6 +423,38 @@ mod tests {
             approval: false,
             label: String::new(),
         }
+    }
+
+    #[test]
+    fn a_deleted_context_refuses_every_edit_and_admits_nobody() {
+        let mut context = SpaceContext::new("club".into());
+        context.invites = vec![invite(1, None, None, 0)];
+        let deletion = SpaceDeletion {
+            by: IdentityId([7; 32]),
+            at_ms: 5,
+        };
+        let deleted = context
+            .apply(&ContextEdit::Delete(deletion.clone()), 10)
+            .expect("delete applies");
+        assert_eq!(deleted.deleted, Some(deletion.clone()));
+        assert_eq!(
+            deleted.apply(&ContextEdit::Approve(IdentityId([1; 32])), 10),
+            Err(SpaceContextError::Deleted)
+        );
+        assert_eq!(
+            deleted.apply(&ContextEdit::Delete(deletion), 10),
+            Err(SpaceContextError::Deleted)
+        );
+        // The invite that admitted before admits nobody now.
+        let key = InviteKey([1; 32]);
+        assert_eq!(
+            context.admission(&IdentityId([2; 32]), Some(&key), 10),
+            Admission::Admit { invite: Some(key) }
+        );
+        assert_eq!(
+            deleted.admission(&IdentityId([2; 32]), Some(&key), 10),
+            Admission::Refused(InviteRefusal::SpaceDeleted)
+        );
     }
 
     #[test]

@@ -37,6 +37,10 @@ impl<S: EngineStore> Engine<S> {
         author: &IdentityId,
         content: &Content,
     ) -> bool {
+        // A deleted space takes no op from anyone (DEFERRED.md #119).
+        if self.deleted.contains_key(space) {
+            return false;
+        }
         let needed = permission_for(content);
         needed.is_empty() || self.role_table(space).allows(author, needed)
     }
@@ -47,6 +51,9 @@ impl<S: EngineStore> Engine<S> {
         space: &SpaceId,
         content: &Content,
     ) -> Result<(), EngineError> {
+        if self.deleted.contains_key(space) {
+            return Err(EngineError::SpaceDeleted(space.clone()));
+        }
         if self.permitted(space, &self.me, content) {
             Ok(())
         } else {

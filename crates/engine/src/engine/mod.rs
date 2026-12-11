@@ -153,7 +153,9 @@ const RECENT_MESSAGE_MS: u64 = 5 * 60_000;
 /// permission checks on every logged op, every member checking whom a commit adds
 /// or removes, the `MODERATE` content kind (12) and `ChannelChange::Private`.
 /// 20: a call per channel (`CallEvent::{JoinIn, LeaveIn}` inside the `CALL` body).
-pub const PROTOCOL_VERSION: u32 = 20;
+/// 21: `SpaceContext::deleted` (the owner deletes a space for everyone, DEFERRED.md
+/// #119).
+pub const PROTOCOL_VERSION: u32 = 21;
 
 /// Bounded trust on a peer's ADVERTISED protocol version (mirrors
 /// [`EPOCH_BEHIND_LOOKAHEAD`]). A beat's `protocol` is self-asserted by the (authenticated)
@@ -604,6 +606,10 @@ pub struct Engine<S> {
     /// ([`EngineEvent::SpaceContextChanged`]), so the event fires only on a change.
     /// In-memory only: the host reads [`Engine::space_context`] at startup.
     context_seen: HashMap<SpaceId, Vec<u8>>,
+    /// Spaces whose agreed context says they were DELETED (DEFERRED.md #119), from
+    /// the context itself (so it survives a restart with the group state). In a
+    /// deleted space no op is sent, stored or shown, and nobody is admitted.
+    deleted: HashMap<SpaceId, harmony_core_types::SpaceDeletion>,
     /// Last [`EngineEvent::SyncStateChanged`] value we emitted per space, so the
     /// sync-state event is FLIP-ONLY (like `SpeakingChanged`): we push it only when
     /// [`Self::is_syncing`] differs from this map (see [`Self::emit_sync_if_changed`]).
@@ -683,6 +689,9 @@ impl<S: EngineStore> Engine<S> {
 
         let mut relay = Relay::with_config(relay_instance, config.relay_enabled, config.ttl_ms);
         relay.load_cursors(&store)?;
+        // Commits we buffered before a restart (DEFERRED.md #119), so a member
+        // who missed one can still pull it from us.
+        relay.load_commits(&store)?;
 
         let mut clock = LamportClock::new();
         let mut spaces = HashMap::new();
@@ -785,6 +794,7 @@ impl<S: EngineStore> Engine<S> {
             peer_protocols: HashMap::new(),
             local_status: (PresenceState::Active, String::new()),
             context_seen: HashMap::new(),
+            deleted: HashMap::new(),
             last_expiry_sweep_ms: 0,
             pending_sends: HashMap::new(),
             role_overrides: HashMap::new(),
@@ -802,6 +812,9 @@ impl<S: EngineStore> Engine<S> {
         let mut scratch = EngineStep::default();
         for space in engine.active_spaces() {
             engine.sync_roster_accounts(&space, &mut scratch)?;
+            if let Some(deletion) = engine.space_context(&space).and_then(|c| c.deleted) {
+                engine.deleted.insert(space, deletion);
+            }
         }
         Ok(engine)
     }
@@ -983,6 +996,13 @@ impl<S: EngineStore> Engine<S> {
     /// keys COMMIT retention (a member who joined but never originated must still be
     /// able to pull the commit they missed); the engine also uses it internally
     /// when pruning. See `harmony_relay::Relay::prune` and CLAUDE.md.
+    /// Whether this peer buffers and serves catch-up for others, and for how long
+    /// (ms) a buffered frame is kept. The host keeps a deleted space (hidden)
+    /// that long so the deletion still reaches members who were offline.
+    pub fn relay_retention(&self) -> Option<u64> {
+        self.relay.relay_enabled().then(|| self.relay.ttl_ms())
+    }
+
     pub fn members(&self, space: &SpaceId) -> Vec<IdentityId> {
         match self.spaces.get(space) {
             Some(SpaceEntry::Active(a)) => a.group.members(),

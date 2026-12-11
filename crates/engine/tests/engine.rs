@@ -4919,8 +4919,12 @@ fn direct_catch_up_is_byte_bounded_and_completes_through_follow_ups() {
     let mut got = EngineStep::default();
     let mut batches = 0;
     while let Some(batch) = b.engine.answer_catch_up(&ch, &frame).expect("answer") {
+        // B's restart re-buffered the add commits from its durable commit buffer
+        // (DEFERRED.md #119). They come first, and each is bigger than this tiny
+        // budget, so each is served alone (a frame never splits); every window of
+        // posts after them fits.
         assert!(
-            batch.len() <= budget,
+            batch.len() <= budget || texts(&got).is_empty(),
             "batch {batches} is {} bytes",
             batch.len()
         );

@@ -391,6 +391,15 @@ pub enum EngineEvent {
         space: SpaceId,
         context: harmony_core_types::SpaceContext,
     },
+    /// `space` was DELETED by its owner (DEFERRED.md #119): emitted once, when we
+    /// first apply the deleting commit (or create the deletion ourselves). Its
+    /// history is already erased from our log. The space stays joined, HIDDEN,
+    /// for a while so we keep relaying the deletion to members who were offline;
+    /// the host then forgets it ([`crate::Engine::deleted_spaces`]).
+    SpaceDeleted {
+        space: SpaceId,
+        deletion: harmony_core_types::SpaceDeletion,
+    },
     /// RUNNER-emitted: a member refused our request to join `space` (DEFERRED.md
     /// #117). For `Unknown` the join keeps asking (a contact may not have seen
     /// the invite yet), once per refusal. Any other reason is reported only once
@@ -706,8 +715,14 @@ pub enum EngineError {
         needed: harmony_core_types::Permissions,
     },
     /// The owner of a space that has other members tried to leave it.
-    #[error("you own this space: make someone else the owner before you leave")]
+    #[error(
+        "you own this space: make someone else the owner, or delete the space, before you leave"
+    )]
     OwnerMustTransfer,
+    /// The space was deleted by its owner (DEFERRED.md #119): nothing more can be
+    /// sent to it, and it admits nobody.
+    #[error("this space was deleted")]
+    SpaceDeleted(SpaceId),
     #[error("invalid profile: {0}")]
     InvalidProfile(String),
     #[error("not joined to channel {0:?}")]

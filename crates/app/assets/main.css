@@ -5891,3 +5891,43 @@ kbd {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+/* --- Space settings: inline roles editor and danger zone (DEFERRED.md #119) --- */
+.roles-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.settings-block .roles-editor .roles-body {
+  height: min(30rem, 60vh);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px;
+}
+
+.settings-value {
+  color: var(--text);
+}
+
+.settings-list-actions {
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+}
+
+.danger-confirm {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+#settings-space-danger .settings-section {
+  border: 1px solid var(--danger);
+  border-radius: 8px;
+  padding: 12px 16px;
+}
