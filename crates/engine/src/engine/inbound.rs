@@ -681,6 +681,11 @@ pub(super) enum FrameSource {
     Live,
     /// A frame replayed from a store-and-forward catch-up batch.
     CatchUp,
+    /// A frame read from the space's depot (`Engine::apply_depot_frames`). Like
+    /// `CatchUp` it is applied at once (the depot path picks an epoch's winning
+    /// commit itself), but our OWN commit read back proves nothing: we uploaded
+    /// it ourselves, before anyone applied it.
+    Depot,
 }
 
 /// Phase-1 outcome of [`Engine::process_live`]: an owned summary computed under

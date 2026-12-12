@@ -62,6 +62,12 @@ Message plane:
                   blob GC keep-set without decoding the history.
 - `relay`       — commit-conflict RESOLVER + store-and-forward (every online peer =
                   partial Delivery Service).
+- `depot`       — `harmony-depot`: the optional always-on RELAY FOLDER of a space (docs/relay.md;
+                  "Relay" in the UI, not the `relay` crate above). Sealing under a topic-key-derived key,
+                  the folder layout (one append-only run folder per writer + per-device ack files), reader
+                  cursors, the pure prune plan, and a WebDAV client (no redirects, size caps). The runner's
+                  `loop_state/depot.rs` service drives it; the engine applies what it reads with
+                  `Engine::apply_depot_frames`.
 - `transport`   — iroh endpoint, iroh-gossip channels, iroh-blobs files, media carrier.
 - `engine`      — headless sans-io client core that wires it all together.
 - `model`       — `harmony-model`: PURE, order-independent folds of a channel's op log into what a
@@ -428,7 +434,7 @@ that still binds new work:
   not per message (accepted for ephemeral state; chat keeps MLS's). This is the one new
   cryptographic construction in the core plan: treat changes to it like the attestation protocol.
 - **Peers advertise a protocol VERSION and the UI warns on skew.**
-  `harmony_engine::PROTOCOL_VERSION: u32` (= 21) is this build's wire generation; **BUMP IT ON
+  `harmony_engine::PROTOCOL_VERSION: u32` (= 22) is this build's wire generation; **BUMP IT ON
   EVERY WIRE-FORMAT CHANGE** (a new envelope or signal kind, a new `content_kinds` entry, any change
   to an existing wire struct). It is advertised as `MemberState::protocol` on every member-state
   beat (never logged, never relay-observed). On receipt the engine
@@ -586,6 +592,25 @@ that still binds new work:
   call. Rooms are per ACCOUNT, not per device (an op names its author's account): when another
   device of our account joins another room, this device hangs up
   (`EngineEvent::CallMovedToAnotherDevice`).
+- **A space may have ONE always-on relay folder (`SpaceContext.depot`, protocol v22, docs/relay.md).**
+  It is a dumb WebDAV mailbox, never a member and never an authority: frames from it are
+  processed like gossip (MLS decrypt, sender binding, roles gate). Changing it needs Manage space
+  (`ContextEdit::SetDepot`, checked in `authorize_context_change`). SAFETY RULES (Alex, 2026-12-11),
+  never relax them: a Nextcloud ACCOUNT URL (`/remote.php/`) is refused by `DepotConfig::validate`
+  (only a folder SHARE LINK, user `anonymous`, `nextcloud_share_config`); every client refuses to
+  write into a folder holding anything but Harmony's entries (`DepotClient::check_root`,
+  `DepotError::NotDedicated`), and the app saves only after `RunnerHandle::test_depot` passes;
+  the HTTP client never follows redirects; `DepotConfig`'s `Debug` hides the password. Files are
+  sealed under a key derived from the TOPIC key, with the path as AAD. Commits read from the
+  folder apply only after `DEPOT_COMMIT_WINDOW_MS` of SERVER time since the epoch's first stored
+  commit, min hash wins. `DepotMode::DepotOnly` skips gossip for chat frames and catch-up WHILE
+  THE RELAY WORKS (a failing relay falls back to peers, which is how a member who missed a link
+  change learns the new one); a healthy relay also stands in for the periodic catch-up. Pruning
+  (`plan_prune`, pure) NEVER drops a file holding a commit just for age: it stays until every
+  roster device has read it (`depot_frame_is_commit`), so a long-absent device can still follow
+  the group; only the size cap (`DepotConfig::max_mb`, oldest first, commit files last) beats
+  that. A removed member keeps the share link (availability, not confidentiality: docs/relay.md
+  §7). Residuals: DEFERRED.md #120.
 - **Offline invites: several contacts, durable joins, a Welcome mailbox (#8).** An invite link is
   `Invite { version, space, secret, name, contacts }`: our address plus up to 3 recently learned members
   (`RunnerHandle::invite_contacts`, `MAX_INVITE_CONTACTS`). Any member admits a joiner on its own, so

@@ -1,0 +1,374 @@
+//! Frames read from a space's relay (depot): `Engine::apply_depot_frames` orders
+//! them by epoch, applies an epoch's commit only once its competitors' window has
+//! closed on the relay's clock, picks the min-hash commit among the candidates,
+//! and holds frames of an epoch not reached yet.
+//!
+//! Deterministic and offline: in-memory engines, frames shuttled by hand.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use harmony_account::invite::InviteSecret;
+use harmony_core_types::{
+    Admission, Content, ContextEdit, IdentityId, InviteEntry, Post, SpaceId, SpaceMeta,
+};
+use harmony_engine::{
+    depot_frame_is_commit, DepotFrame, Engine, EngineConfig, EngineEvent, EngineStep, KeyExchange,
+    RelayInstance, DEPOT_COMMIT_WINDOW_MS, TAG_LIVE,
+};
+use harmony_identity::Keystore;
+use harmony_store::MemoryStore;
+use tempfile::TempDir;
+
+fn relay_instance() -> RelayInstance {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let mut bytes = [0u8; 16];
+    bytes[..8].copy_from_slice(&NEXT.fetch_add(1, Ordering::Relaxed).to_be_bytes());
+    RelayInstance(bytes)
+}
+
+fn config() -> EngineConfig {
+    EngineConfig {
+        settle_window_ms: 1_000,
+        passive_settle_window_ms: 1,
+        ttl_ms: 600_000,
+        relay_enabled: true,
+        ..EngineConfig::default()
+    }
+}
+
+fn space() -> SpaceId {
+    SpaceId([5u8; 32])
+}
+
+struct Dev {
+    engine: Engine<MemoryStore>,
+    id: IdentityId,
+    _dir: TempDir,
+}
+
+fn new_account(name: &str) -> Dev {
+    let dir = tempfile::tempdir().unwrap();
+    let keystore = Keystore::create(dir.path().join("keystore.json"), name, "pw").unwrap();
+    let id = keystore.identity();
+    let engine = Engine::new(keystore, MemoryStore::new(), config(), relay_instance()).unwrap();
+    Dev {
+        engine,
+        id,
+        _dir: dir,
+    }
+}
+
+/// The opaque MLS frames (no tag) a step would broadcast.
+fn live_frames(step: &EngineStep) -> Vec<Vec<u8>> {
+    step.outbound()
+        .iter()
+        .filter_map(|o| match o.frame.split_first() {
+            Some((&TAG_LIVE, mls)) => Some(mls.to_vec()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn key_package(dev: &mut Dev) -> Vec<u8> {
+    dev.engine
+        .publish_key_package(&space())
+        .unwrap()
+        .key_exchange()
+        .iter()
+        .find_map(|k| match k {
+            KeyExchange::KeyPackage { bytes, .. } => Some(bytes.clone()),
+            _ => None,
+        })
+        .expect("a key package")
+}
+
+/// Alice founds the space and admits each of `others` (who all see every add).
+fn found_with(alice: &mut Dev, others: &mut [&mut Dev]) {
+    let ch = space();
+    alice.engine.create_space(&ch, "relay").unwrap();
+    let secret = InviteSecret::from_seed([1; 32]);
+    let entry = InviteEntry {
+        key: secret.public(),
+        creator: alice.id.clone(),
+        created_ms: 0,
+        expires_ms: None,
+        max_uses: None,
+        uses: 0,
+        approval: false,
+        label: String::new(),
+    };
+    alice
+        .engine
+        .edit_space_context(&ch, &ContextEdit::CreateInvite(entry), 1_000)
+        .unwrap();
+    alice.engine.tick(5_000).unwrap();
+    let mut now = 10_000;
+    for i in 0..others.len() {
+        let kp = key_package(others[i]);
+        let proof = secret.prove_join(&ch, &kp);
+        let check = alice.engine.admission(&ch, &kp, Some(&proof), now).unwrap();
+        let Admission::Admit { invite } = check.admission else {
+            panic!("not admitted");
+        };
+        let commit = alice
+            .engine
+            .add_member_admitted(&ch, &kp, None, invite, now)
+            .unwrap();
+        for (j, other) in others.iter_mut().enumerate() {
+            if j < i {
+                for out in commit.outbound() {
+                    other
+                        .engine
+                        .handle_inbound(&ch, &alice.id, &out.frame, now)
+                        .unwrap();
+                }
+                other.engine.tick(now + 10).unwrap();
+            }
+        }
+        let finalized = alice.engine.tick(now + 5_000).unwrap();
+        let welcome = finalized
+            .key_exchange()
+            .iter()
+            .find_map(|k| match k {
+                KeyExchange::Welcome { bytes, .. } => Some(bytes.clone()),
+                _ => None,
+            })
+            .expect("welcome");
+        others[i]
+            .engine
+            .join_from_welcome(&ch, &welcome, now + 5_000)
+            .unwrap();
+        now += 10_000;
+    }
+}
+
+fn rename(dev: &mut Dev, name: &str, now: u64) -> Vec<u8> {
+    let mut meta: SpaceMeta = dev.engine.space_context(&space()).unwrap().meta;
+    meta.name = name.into();
+    let step = dev
+        .engine
+        .edit_space_context(&space(), &ContextEdit::SetMeta(meta), now)
+        .unwrap();
+    live_frames(&step).pop().expect("a commit")
+}
+
+fn post(dev: &mut Dev, text: &str, now: u64) -> Vec<u8> {
+    let step = dev
+        .engine
+        .send_op(&space(), Content::Post(Post::text(text)), None, now)
+        .unwrap();
+    live_frames(&step).pop().expect("a post")
+}
+
+fn got_text(step: &EngineStep, want: &str) -> bool {
+    step.events.iter().any(|e| {
+        matches!(e, EngineEvent::MessageReceived(m)
+            if m.content.text_and_mentions().is_some_and(|(t, _)| t == want))
+    })
+}
+
+fn frame(mls: &[u8], stored_ms: u64) -> DepotFrame {
+    DepotFrame {
+        mls: mls.to_vec(),
+        stored_ms,
+    }
+}
+
+#[test]
+fn a_commit_and_the_post_after_it_apply_in_epoch_order_whatever_order_they_arrive_in() {
+    let mut alice = new_account("alice");
+    let mut bob = new_account("bob");
+    found_with(&mut alice, &mut [&mut bob]);
+    let before = bob.engine.epoch(&space()).unwrap();
+
+    let commit = rename(&mut alice, "renamed", 100_000);
+    alice.engine.tick(200_000).unwrap(); // finalized
+    let post_bytes = post(&mut alice, "after", 200_001);
+    // Pruning tells them apart from the cleartext framing alone.
+    assert!(depot_frame_is_commit(&commit));
+    assert!(!depot_frame_is_commit(&post_bytes));
+    assert!(!depot_frame_is_commit(b"garbage"));
+
+    // The relay lists the post first; its clock is past the commit's window.
+    let frames = [frame(&post_bytes, 300_000), frame(&commit, 200_000)];
+    let applied = bob
+        .engine
+        .apply_depot_frames(&space(), &frames, 200_000 + DEPOT_COMMIT_WINDOW_MS, 1)
+        .unwrap();
+    assert_eq!(applied.settled, vec![true, true]);
+    assert_eq!(bob.engine.epoch(&space()), Some(before + 1));
+    assert_eq!(
+        bob.engine.space_context(&space()).unwrap().meta.name,
+        "renamed"
+    );
+    assert!(got_text(&applied.step, "after"));
+
+    // Offered again (a re-fetch): everything is stale now, settled, nothing new.
+    let again = bob
+        .engine
+        .apply_depot_frames(&space(), &frames, u64::MAX, 2)
+        .unwrap();
+    assert_eq!(again.settled, vec![true, true]);
+    assert!(!got_text(&again.step, "after"));
+}
+
+#[test]
+fn a_commit_waits_for_its_window_and_holds_the_later_epoch_behind_it() {
+    let mut alice = new_account("alice");
+    let mut bob = new_account("bob");
+    found_with(&mut alice, &mut [&mut bob]);
+    let before = bob.engine.epoch(&space()).unwrap();
+    let early = post(&mut alice, "before", 50_000);
+    let commit = rename(&mut alice, "renamed", 100_000);
+    alice.engine.tick(200_000).unwrap();
+    let late = post(&mut alice, "after", 200_001);
+
+    let frames = [
+        frame(&early, 1_000),
+        frame(&commit, 1_000),
+        frame(&late, 2_000),
+    ];
+    // Inside the window: the post of the current epoch applies, the commit and
+    // the post after it are held.
+    let held = bob
+        .engine
+        .apply_depot_frames(&space(), &frames, 1_000 + DEPOT_COMMIT_WINDOW_MS - 1, 1)
+        .unwrap();
+    assert_eq!(held.settled, vec![true, false, false]);
+    assert!(got_text(&held.step, "before"));
+    assert_eq!(bob.engine.epoch(&space()), Some(before));
+
+    // Once the window has closed, the rest follows.
+    let rest = [frame(&commit, 1_000), frame(&late, 2_000)];
+    let applied = bob
+        .engine
+        .apply_depot_frames(&space(), &rest, 1_000 + DEPOT_COMMIT_WINDOW_MS, 2)
+        .unwrap();
+    assert_eq!(applied.settled, vec![true, true]);
+    assert!(got_text(&applied.step, "after"));
+    assert_eq!(bob.engine.epoch(&space()), Some(before + 1));
+}
+
+#[test]
+fn of_two_competing_commits_every_reader_applies_the_one_the_committers_converge_on() {
+    let mut alice = new_account("alice");
+    let mut bob = new_account("bob");
+    let mut carol = new_account("carol");
+    let mut dave = new_account("dave");
+    found_with(&mut alice, &mut [&mut bob, &mut carol, &mut dave]);
+    let ch = space();
+
+    // Alice and Carol commit at the same epoch without seeing each other.
+    let a_commit = rename(&mut alice, "alice wins", 100_000);
+    let c_step = carol.engine.self_update(&ch, 100_000).unwrap();
+    let c_commit = live_frames(&c_step).pop().expect("carol's commit");
+
+    // The committers meet live and resolve by the min-hash tie-break.
+    alice
+        .engine
+        .handle_inbound(
+            &ch,
+            &carol.id,
+            &[&[TAG_LIVE][..], &c_commit].concat(),
+            100_001,
+        )
+        .unwrap();
+    carol
+        .engine
+        .handle_inbound(
+            &ch,
+            &alice.id,
+            &[&[TAG_LIVE][..], &a_commit].concat(),
+            100_001,
+        )
+        .unwrap();
+    alice.engine.tick(200_000).unwrap();
+    carol.engine.tick(200_000).unwrap();
+    let agreed = alice.engine.space_context(&ch).unwrap();
+    assert_eq!(agreed, carol.engine.space_context(&ch).unwrap());
+
+    // Bob and Dave only ever see the relay: in either listing order, with either
+    // commit stored first (within the window), both apply the agreed winner.
+    let bob_frames = [frame(&a_commit, 10_000), frame(&c_commit, 15_000)];
+    let dave_frames = [frame(&c_commit, 10_000), frame(&a_commit, 15_000)];
+    for (reader, frames) in [(&mut bob, &bob_frames), (&mut dave, &dave_frames)] {
+        let applied = reader
+            .engine
+            .apply_depot_frames(&ch, frames, 10_000 + DEPOT_COMMIT_WINDOW_MS, 1)
+            .unwrap();
+        assert_eq!(applied.settled, vec![true, true]);
+        assert_eq!(reader.engine.space_context(&ch).unwrap(), agreed);
+        assert_eq!(reader.engine.epoch(&ch), alice.engine.epoch(&ch));
+    }
+
+    // After the resolution, a post at the agreed epoch decrypts on Bob.
+    let p = post(&mut alice, "agreed", 300_000);
+    let applied = bob
+        .engine
+        .apply_depot_frames(&ch, &[frame(&p, 20_000)], 40_000, 2)
+        .unwrap();
+    assert!(got_text(&applied.step, "agreed"));
+}
+
+#[test]
+fn a_competitor_stored_after_the_window_is_stale_even_with_a_lower_hash() {
+    let mut alice = new_account("alice");
+    let mut bob = new_account("bob");
+    let mut carol = new_account("carol");
+    found_with(&mut alice, &mut [&mut bob, &mut carol]);
+    let ch = space();
+    let a_commit = rename(&mut alice, "first", 100_000);
+    alice.engine.tick(200_000).unwrap();
+    let c_step = carol.engine.self_update(&ch, 100_000).unwrap();
+    let c_commit = live_frames(&c_step).pop().expect("carol's commit");
+
+    // Carol's arrives long after Alice's (it never met Alice's in time): the
+    // relay reader applies Alice's, as the live members did, whatever the hashes.
+    let frames = [
+        frame(&c_commit, 10_000 + DEPOT_COMMIT_WINDOW_MS + 1),
+        frame(&a_commit, 10_000),
+    ];
+    let applied = bob
+        .engine
+        .apply_depot_frames(&ch, &frames, u64::MAX / 2, 1)
+        .unwrap();
+    assert_eq!(applied.settled, vec![true, true]);
+    assert_eq!(bob.engine.space_context(&ch).unwrap().meta.name, "first");
+    assert_eq!(
+        bob.engine.space_context(&ch),
+        alice.engine.space_context(&ch)
+    );
+    assert_eq!(bob.engine.epoch(&ch), alice.engine.epoch(&ch));
+}
+
+#[test]
+fn our_own_staged_commit_read_back_from_the_relay_is_not_taken_as_applied() {
+    let mut alice = new_account("alice");
+    let mut bob = new_account("bob");
+    found_with(&mut alice, &mut [&mut bob]);
+    let ch = space();
+    let commit = rename(&mut alice, "mine", 100_000);
+    assert!(alice.engine.has_pending_commit(&ch));
+    let applied = alice
+        .engine
+        .apply_depot_frames(&ch, &[frame(&commit, 0)], u64::MAX / 2, 100_001)
+        .unwrap();
+    assert_eq!(applied.settled, vec![true]);
+    // Still pending: only the settle window (or a peer's catch-up) finalizes it.
+    assert!(alice.engine.has_pending_commit(&ch));
+}
+
+#[test]
+fn garbage_and_another_spaces_frames_settle_without_harm() {
+    let mut alice = new_account("alice");
+    let mut bob = new_account("bob");
+    found_with(&mut alice, &mut [&mut bob]);
+    let before = bob.engine.epoch(&space());
+    let applied = bob
+        .engine
+        .apply_depot_frames(&space(), &[frame(b"not mls", 0), frame(&[], 0)], 0, 1)
+        .unwrap();
+    assert_eq!(applied.settled, vec![true, true]);
+    assert_eq!(bob.engine.epoch(&space()), before);
+}

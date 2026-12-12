@@ -57,6 +57,8 @@ pub enum ContextRefusal {
         "changing the space's name, description, icon or tags needs the manage-space permission"
     )]
     Meta,
+    #[error("changing the space's relay needs the manage-space permission")]
+    Depot,
     #[error("that change to the invites is not permitted")]
     Invites,
     #[error("approving a request to join needs the admit-members permission")]
@@ -77,7 +79,7 @@ pub enum ContextRefusal {
 /// the role table in `old` (the roles of the epoch the commit was made in).
 ///
 /// - `roles`: [`RoleTable::authorize_change`](harmony_core_types::RoleTable::authorize_change).
-/// - metadata: needs `MANAGE_SPACE`.
+/// - metadata and the depot (relay): need `MANAGE_SPACE`.
 /// - invites: a NEW invite needs `CREATE_INVITES`, must name the committer as its
 ///   creator and start at zero uses. REMOVING one needs `MANAGE_INVITES`, unless the
 ///   committer created it, it is used up, or it carries an expiry (expired invites
@@ -125,6 +127,9 @@ pub fn authorize_context_change(
     }
     if new.meta != old.meta && !mine.contains(Permissions::MANAGE_SPACE) {
         return Err(ContextRefusal::Meta);
+    }
+    if new.depot != old.depot && !mine.contains(Permissions::MANAGE_SPACE) {
+        return Err(ContextRefusal::Depot);
     }
 
     let mut used = 0u32;

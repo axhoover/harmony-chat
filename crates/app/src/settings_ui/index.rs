@@ -46,6 +46,7 @@ pub(crate) enum Section {
     SpaceChannels,
     SpaceEmoji,
     SpaceNotifications,
+    SpaceRelay,
     SpaceDanger,
 }
 
@@ -74,6 +75,7 @@ pub(crate) const SPACE_SECTIONS: &[Section] = &[
     Section::SpaceChannels,
     Section::SpaceEmoji,
     Section::SpaceNotifications,
+    Section::SpaceRelay,
     Section::SpaceDanger,
 ];
 
@@ -99,6 +101,7 @@ impl Section {
             Section::SpaceRoles => "space-roles",
             Section::SpaceInvites => "space-invites",
             Section::SpaceDanger => "space-danger",
+            Section::SpaceRelay => "space-relay",
         }
     }
 
@@ -123,6 +126,7 @@ impl Section {
             Section::SpaceRoles => "Roles",
             Section::SpaceInvites => "Invites",
             Section::SpaceDanger => "Danger zone",
+            Section::SpaceRelay => "Relay",
         }
     }
 
@@ -151,6 +155,9 @@ impl Section {
             Section::SpaceDanger => {
                 "These cannot be undone. Each one reaches every member, including those offline right now, when they next connect."
             }
+            Section::SpaceRelay => {
+                "An optional always-on folder (for example a Nextcloud share link) that keeps this space's sealed messages, so members need not be online at the same time."
+            }
             _ => "",
         }
     }
@@ -165,6 +172,7 @@ impl Section {
             Section::Updates => "upgrade",
             Section::SpaceRoles => "admin permissions moderation",
             Section::SpaceDanger => "owner",
+            Section::SpaceRelay => "nextcloud webdav server offline store forward always on",
             _ => "",
         }
     }
@@ -440,6 +448,15 @@ pub(crate) const ENTRIES: &[Entry] = &[
     e("space-emoji", S::SpaceEmoji, "Custom emoji", "Shared with everyone in the space. Only the person who added an emoji can remove it.", "emoji emote sticker upload"),
     // --- Space: notifications ---
     e("space-notify", S::SpaceNotifications, "Notify me about", "Overrides your default from Settings → Notifications for this space.", "mute mentions all nothing"),
+    // --- Space: relay ---
+    e("relay-status", S::SpaceRelay, "Status", "", "relay health working offline"),
+    e("relay-setup", S::SpaceRelay, "Set up a relay", "", "nextcloud share link folder empty dedicated"),
+    e("relay-link", S::SpaceRelay, "Share link", "A Nextcloud folder share link with upload and editing allowed.", "nextcloud url link password public"),
+    e("relay-mode", S::SpaceRelay, "Mode", "Relay and peers keeps working if the relay goes down. Relay only sends everything through the relay.", "mode peer p2p only both"),
+    e("relay-retention", S::SpaceRelay, "Keep files for (days)", "Files are deleted once every member has read them, or after this many days. Membership changes are kept until every device has them, so a device away for longer can still catch up.", "retention days prune delete expire"),
+    e("relay-max", S::SpaceRelay, "Size limit (MB)", "Members stop writing at this size and delete the oldest files first. Set a Nextcloud quota as well: anyone holding the link can still fill the folder.", "size quota limit full space megabytes"),
+    e("relay-advanced", S::SpaceRelay, "Other WebDAV server", "", "webdav login user password advanced"),
+    e("relay-save", S::SpaceRelay, "Save", "Nothing is saved unless the folder holds only Harmony's files.", "test save remove"),
     // --- Space: danger zone ---
     e(
         "space-transfer",
@@ -603,6 +620,7 @@ mod tests {
             include_str!("user.rs"),
             include_str!("app.rs"),
             include_str!("space.rs"),
+            include_str!("relay.rs"),
         ];
         let mut rendered = HashSet::new();
         for src in sources {

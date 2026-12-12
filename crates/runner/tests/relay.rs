@@ -1,0 +1,521 @@
+// Integration tests are test-only code; clippy's allow-*-in-tests does not reach
+// `tests/` (rust-clippy#13981), so opt this file out of the panic-family denies.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+//! RELAY (depot) end-to-end tests (`docs/relay.md`): real runners, real iroh, real
+//! redb, and ONE shared in-memory WebDAV stand-in as the space's relay. The crux:
+//! two members who are never online at the same time still exchange messages.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use harmony_core_types::{
+    Content, ContextEdit, DepotConfig, DepotMode, IdentityId, Post, SpaceId, MIN_DEPOT_MAX_MB,
+};
+use harmony_depot::{DepotBackend, MemoryBackend, NOTE_FILE};
+use harmony_engine::{DepotStatus, Engine, EngineConfig, EngineEvent};
+use harmony_identity::Keystore;
+use harmony_runner::{
+    fresh_relay_instance, DepotBackends, InviteOptions, JoinTicket, Runner, RunnerConfig,
+    RunnerHandle, StateEvents,
+};
+use harmony_store::RedbStore;
+use harmony_transport::{IrohTransport, NetMode};
+use tempfile::TempDir;
+use tokio::task::JoinHandle;
+use tokio::time::timeout;
+
+const T: Duration = Duration::from_secs(30);
+const PASSWORD: &str = "correct horse battery staple";
+
+fn engine_config() -> EngineConfig {
+    EngineConfig {
+        settle_window_ms: 50,
+        passive_settle_window_ms: 50,
+        ttl_ms: 600_000,
+        relay_enabled: true,
+        ..EngineConfig::default()
+    }
+}
+
+fn runner_config(relay: &Arc<MemoryBackend>) -> RunnerConfig {
+    let relay = Arc::clone(relay);
+    RunnerConfig {
+        tick_interval: Duration::from_millis(50),
+        connectivity_timeout: Duration::from_secs(15),
+        catch_up_attempts: 5,
+        catch_up_interval: Duration::from_millis(300),
+        send_ack_timeout: Duration::from_secs(2),
+        presence_interval: Duration::from_secs(3600),
+        command_buffer: 256,
+        avatar_dir: None,
+        depot_backends: DepotBackends(Arc::new(move |_config: &DepotConfig| {
+            Ok(Arc::clone(&relay) as Arc<dyn DepotBackend>)
+        })),
+    }
+}
+
+struct Peer {
+    handle: RunnerHandle,
+    join: JoinHandle<()>,
+    id: IdentityId,
+    keystore_path: PathBuf,
+    store_path: PathBuf,
+    _dir: TempDir,
+}
+
+async fn spawn_peer(name: &str, relay: &Arc<MemoryBackend>) -> Peer {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let keystore_path = dir.path().join("keystore.json");
+    let store_path = dir.path().join("store.redb");
+    let keystore = Keystore::create(&keystore_path, name, PASSWORD).expect("keystore");
+    let id = keystore.identity();
+    start(keystore, &store_path, relay)
+        .await
+        .into_peer(id, keystore_path, store_path, dir)
+}
+
+struct Started(RunnerHandle, JoinHandle<()>);
+
+impl Started {
+    fn into_peer(
+        self,
+        id: IdentityId,
+        keystore_path: PathBuf,
+        store_path: PathBuf,
+        dir: TempDir,
+    ) -> Peer {
+        Peer {
+            handle: self.0,
+            join: self.1,
+            id,
+            keystore_path,
+            store_path,
+            _dir: dir,
+        }
+    }
+}
+
+async fn start(keystore: Keystore, store_path: &PathBuf, relay: &Arc<MemoryBackend>) -> Started {
+    let store = RedbStore::open(store_path).expect("store");
+    let engine = Engine::new(
+        keystore,
+        store,
+        engine_config(),
+        fresh_relay_instance().expect("rng"),
+    )
+    .expect("engine");
+    let transport = IrohTransport::spawn(
+        NetMode::Local,
+        None,
+        Arc::new(engine.keystore().attestation_signer().expect("signer")),
+    )
+    .await
+    .expect("transport");
+    let (handle, join) = Runner::spawn(engine, transport, runner_config(relay));
+    Started(handle, join)
+}
+
+async fn stop(peer: &mut Option<Peer>) -> Peer {
+    let peer = peer.take().expect("peer running");
+    peer.handle.shutdown().await;
+    timeout(T, peer.join)
+        .await
+        .expect("task ended")
+        .expect("no panic");
+    Peer {
+        handle: peer.handle,
+        join: tokio::spawn(async {}),
+        ..peer
+    }
+}
+
+async fn restart(peer: Peer, relay: &Arc<MemoryBackend>) -> Peer {
+    let keystore = Keystore::open(&peer.keystore_path)
+        .expect("reopen keystore")
+        .unlock_with_password(PASSWORD)
+        .expect("unlock");
+    start(keystore, &peer.store_path, relay).await.into_peer(
+        peer.id,
+        peer.keystore_path,
+        peer.store_path,
+        peer._dir,
+    )
+}
+
+async fn wait_for(
+    rx: &mut StateEvents,
+    label: &str,
+    pred: impl Fn(&EngineEvent) -> bool,
+) -> EngineEvent {
+    timeout(T, async {
+        loop {
+            match rx.recv().await {
+                Some(ev) if pred(&ev) => return ev,
+                Some(_) => continue,
+                None => panic!("event stream closed before {label}"),
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {label}"))
+}
+
+fn is_text(ev: &EngineEvent, want: &str) -> bool {
+    matches!(ev, EngineEvent::MessageReceived(m)
+        if m.content.text_and_mentions().is_some_and(|(t, _)| t == want))
+}
+
+fn post(text: &str) -> Content {
+    Content::Post(Post::text(text))
+}
+
+fn relay_config(mode: DepotMode) -> DepotConfig {
+    DepotConfig {
+        mode,
+        ..DepotConfig::new("https://relay.test/harmony")
+    }
+}
+
+/// A founds, B joins live, and A puts a relay on the space. Returns both peers
+/// with their event streams.
+async fn space_with_relay(
+    relay: &Arc<MemoryBackend>,
+    mode: DepotMode,
+) -> (SpaceId, Peer, StateEvents, Peer, StateEvents) {
+    let ch = SpaceId::from_label("relay");
+    let a = spawn_peer("alice", relay).await;
+    let b = spawn_peer("bob", relay).await;
+    let mut a_events = a.handle.events().expect("a events");
+    let mut b_events = b.handle.events().expect("b events");
+
+    a.handle
+        .create_space_as(ch.clone(), "test")
+        .await
+        .expect("create");
+    let seed = a
+        .handle
+        .create_invite(
+            ch.clone(),
+            InviteOptions {
+                valid_for_ms: None,
+                ..InviteOptions::default()
+            },
+        )
+        .await
+        .expect("invite");
+    b.handle
+        .join_space_with(
+            ch.clone(),
+            vec![a.handle.local_peer_addr()],
+            JoinTicket {
+                invite: Some(seed),
+                name: "bob".into(),
+                note: String::new(),
+            },
+        )
+        .await
+        .expect("join");
+    wait_for(
+        &mut b_events,
+        "B joined",
+        |e| matches!(e, EngineEvent::SpaceJoined(c) if c == &ch),
+    )
+    .await;
+
+    // The relay is tested, then saved (as the app does).
+    timeout(T, a.handle.test_depot(ch.clone(), relay_config(mode)))
+        .await
+        .expect("test timeout")
+        .expect("relay usable");
+    a.handle
+        .edit_space_context(ch.clone(), ContextEdit::SetDepot(Some(relay_config(mode))))
+        .await
+        .expect("set relay");
+    for (events, who) in [(&mut a_events, "A"), (&mut b_events, "B")] {
+        wait_for(events, &format!("{who} sees the relay working"), |e| {
+            matches!(
+                e,
+                EngineEvent::DepotStatusChanged {
+                    status: DepotStatus::Ok,
+                    ..
+                }
+            )
+        })
+        .await;
+    }
+    (ch, a, a_events, b, b_events)
+}
+
+/// The headline: in Relay only mode, B is offline while A posts, then A goes
+/// offline and B comes back. They are NEVER online together, yet B gets the post
+/// from the relay alone; and B's reply reaches A the same way.
+#[tokio::test]
+async fn members_never_online_together_exchange_messages_through_the_relay() {
+    let relay = Arc::new(MemoryBackend::new());
+    let (ch, a, mut a_events, b, b_events) = space_with_relay(&relay, DepotMode::DepotOnly).await;
+    drop(b_events);
+    let b_identity = b.id.clone();
+    let mut a = Some(a);
+    let mut b = Some(b);
+
+    // B goes offline.
+    let b_off = stop(&mut b).await;
+
+    // A posts; the UPLOAD confirms it (nobody else is online).
+    a.as_ref()
+        .expect("a")
+        .handle
+        .send_op(ch.clone(), post("left at the relay"), None)
+        .await
+        .expect("send");
+    wait_for(&mut a_events, "A's post reached the relay", |e| {
+        matches!(e, EngineEvent::MessageSent { .. })
+    })
+    .await;
+    // Only sealed files went to the relay: no plaintext anywhere.
+    for path in relay.file_paths() {
+        let bytes = relay.get(&path).await.expect("get").expect("present");
+        if path != NOTE_FILE {
+            assert!(
+                !bytes
+                    .windows(b"left at the relay".len())
+                    .any(|w| w == b"left at the relay"),
+                "plaintext in {path}"
+            );
+        }
+    }
+
+    // A goes offline; B comes back with nobody else online.
+    let a_off = stop(&mut a).await;
+    let b2 = restart(b_off, &relay).await;
+    let mut b_events = b2.handle.events().expect("b2 events");
+    wait_for(&mut b_events, "B got the post from the relay", |e| {
+        is_text(e, "left at the relay")
+    })
+    .await;
+
+    // B answers and goes offline; A comes back and reads it.
+    b2.handle
+        .send_op(ch.clone(), post("got it"), None)
+        .await
+        .expect("reply");
+    wait_for(&mut b_events, "B's reply reached the relay", |e| {
+        matches!(e, EngineEvent::MessageSent { .. })
+    })
+    .await;
+    let mut b = Some(b2);
+    let _ = stop(&mut b).await;
+    let a2 = restart(a_off, &relay).await;
+    let mut a_events = a2.handle.events().expect("a2 events");
+    let ev = wait_for(&mut a_events, "A got the reply", |e| is_text(e, "got it")).await;
+    if let EngineEvent::MessageReceived(m) = ev {
+        assert_eq!(m.author, b_identity);
+    }
+    a2.handle.shutdown().await;
+    timeout(T, a2.join).await.expect("a2 ended").expect("clean");
+}
+
+/// A relay folder that holds someone else's files is never written to: the test
+/// refuses it, and so does a link started from a context that names it anyway.
+#[tokio::test]
+async fn a_folder_with_other_files_is_refused() {
+    let relay = Arc::new(MemoryBackend::new());
+    relay.plant("FreeTube/playlists.db", b"private");
+    let ch = SpaceId::from_label("refused");
+    let a = spawn_peer("alice", &relay).await;
+    let mut a_events = a.handle.events().expect("events");
+    a.handle
+        .create_space_as(ch.clone(), "test")
+        .await
+        .expect("create");
+    let err = a
+        .handle
+        .test_depot(ch.clone(), relay_config(DepotMode::DepotAndPeers))
+        .await
+        .expect_err("refused");
+    assert!(err.to_string().contains("FreeTube"), "{err}");
+
+    a.handle
+        .edit_space_context(
+            ch.clone(),
+            ContextEdit::SetDepot(Some(relay_config(DepotMode::DepotAndPeers))),
+        )
+        .await
+        .expect("saved anyway");
+    wait_for(&mut a_events, "the link refuses the folder", |e| {
+        matches!(e, EngineEvent::DepotStatusChanged { status: DepotStatus::Failing { error }, .. }
+            if error.contains("other files"))
+    })
+    .await;
+    assert_eq!(
+        relay.file_paths(),
+        vec!["FreeTube/playlists.db".to_string()]
+    );
+    // And a Nextcloud ACCOUNT address is refused outright.
+    let err = a
+        .handle
+        .test_depot(
+            ch.clone(),
+            DepotConfig::new("https://cloud.example.com/remote.php/dav/files/alex/harmony"),
+        )
+        .await
+        .expect_err("account url");
+    assert!(err.to_string().contains("ACCOUNT"), "{err}");
+    a.handle.shutdown().await;
+    timeout(T, a.join).await.expect("ended").expect("clean");
+}
+
+/// With peers too, a relay that goes down costs nothing: messages still flow over
+/// gossip, and the relay catches up once it is back.
+#[tokio::test]
+async fn with_peers_a_relay_outage_falls_back_to_gossip() {
+    let relay = Arc::new(MemoryBackend::new());
+    let (ch, a, mut a_events, b, mut b_events) =
+        space_with_relay(&relay, DepotMode::DepotAndPeers).await;
+    relay.set_down(true);
+    a.handle
+        .send_op(ch.clone(), post("over gossip"), None)
+        .await
+        .expect("send");
+    wait_for(&mut b_events, "B got it over gossip", |e| {
+        is_text(e, "over gossip")
+    })
+    .await;
+    wait_for(&mut a_events, "A sees the relay failing", |e| {
+        matches!(
+            e,
+            EngineEvent::DepotStatusChanged {
+                status: DepotStatus::Failing { .. },
+                ..
+            }
+        )
+    })
+    .await;
+    relay.set_down(false);
+    wait_for(
+        &mut a_events,
+        "the queued upload lands once the relay is back",
+        |e| matches!(e, EngineEvent::MessageSent { .. }),
+    )
+    .await;
+    a.handle.shutdown().await;
+    b.handle.shutdown().await;
+    timeout(T, a.join).await.expect("a ended").expect("clean");
+    timeout(T, b.join).await.expect("b ended").expect("clean");
+}
+
+/// A COMMIT travels through the relay too: while B is offline A renames the space
+/// (a commit) and posts at the new epoch; with A offline, B applies the commit
+/// from the relay (once its competitors' window has closed by the relay's clock)
+/// and then decrypts the post.
+#[tokio::test]
+async fn a_commit_and_the_posts_after_it_arrive_in_order_through_the_relay() {
+    let relay = Arc::new(MemoryBackend::new());
+    relay.set_now(1_000_000);
+    let (ch, a, mut a_events, b, b_events) = space_with_relay(&relay, DepotMode::DepotOnly).await;
+    drop(b_events);
+    let mut a = Some(a);
+    let mut b = Some(b);
+    let b_off = stop(&mut b).await;
+
+    let handle = &a.as_ref().expect("a").handle;
+    let mut meta = handle
+        .space_context(ch.clone())
+        .await
+        .expect("context")
+        .expect("some")
+        .meta;
+    meta.name = "renamed".into();
+    handle
+        .edit_space_context(ch.clone(), ContextEdit::SetMeta(meta))
+        .await
+        .expect("rename");
+    wait_for(&mut a_events, "A's rename committed", |e| {
+        matches!(e, EngineEvent::SpaceContextChanged { context, .. } if context.meta.name == "renamed")
+    })
+    .await;
+    handle
+        .send_op(ch.clone(), post("after the rename"), None)
+        .await
+        .expect("send");
+    wait_for(&mut a_events, "A's post reached the relay", |e| {
+        matches!(e, EngineEvent::MessageSent { .. })
+    })
+    .await;
+    let _ = stop(&mut a).await;
+
+    // The relay's clock moves past the commit window; B comes back alone.
+    relay.set_now(1_000_000 + 60_000);
+    let b2 = restart(b_off, &relay).await;
+    let mut b_events = b2.handle.events().expect("b2 events");
+    wait_for(&mut b_events, "B applied the rename from the relay", |e| {
+        matches!(e, EngineEvent::SpaceContextChanged { context, .. } if context.meta.name == "renamed")
+    })
+    .await;
+    wait_for(
+        &mut b_events,
+        "B decrypted the post at the new epoch",
+        |e| is_text(e, "after the rename"),
+    )
+    .await;
+    b2.handle.shutdown().await;
+    timeout(T, b2.join).await.expect("b2 ended").expect("clean");
+}
+
+/// A folder pushed past its size cap (here a hostile 20 MB file in a run folder
+/// of the space) stops uploads; that prunes at once, deleting what no Harmony
+/// client writes, and the message then lands and is read.
+#[tokio::test]
+async fn a_full_relay_refuses_uploads_until_pruning_makes_room() {
+    let relay = Arc::new(MemoryBackend::new());
+    let (ch, a, _a_events, b, mut b_events) = space_with_relay(&relay, DepotMode::DepotOnly).await;
+    // A tighter cap than the default.
+    a.handle
+        .edit_space_context(
+            ch.clone(),
+            ContextEdit::SetDepot(Some(DepotConfig {
+                max_mb: MIN_DEPOT_MAX_MB,
+                ..relay_config(DepotMode::DepotOnly)
+            })),
+        )
+        .await
+        .expect("cap");
+    a.handle
+        .send_op(ch.clone(), post("first"), None)
+        .await
+        .expect("send");
+    wait_for(&mut b_events, "B got the first post", |e| {
+        is_text(e, "first")
+    })
+    .await;
+    let writers = relay
+        .file_paths()
+        .into_iter()
+        .find_map(|p| p.find("/w/").map(|i| p[..i + 3].to_string()))
+        .expect("a run folder");
+    let junk = format!("{writers}{}/0000000000000001.hd", "ab".repeat(16));
+    relay.plant(&junk, &vec![0u8; 20 * 1024 * 1024]);
+    // Let A list the folder (a poll every 5 s in Relay only mode).
+    tokio::time::sleep(std::time::Duration::from_secs(11)).await;
+
+    a.handle
+        .send_op(ch.clone(), post("second"), None)
+        .await
+        .expect("send");
+    // The upload is refused at the cap, which prunes at once (the first regular
+    // prune is minutes away), and the retry in the same exchange lands.
+    wait_for(&mut b_events, "B gets it once the relay has room", |e| {
+        is_text(e, "second")
+    })
+    .await;
+    assert!(
+        !relay.file_paths().contains(&junk),
+        "the oversized file was pruned"
+    );
+    a.handle.shutdown().await;
+    b.handle.shutdown().await;
+    timeout(T, a.join).await.expect("a ended").expect("clean");
+    timeout(T, b.join).await.expect("b ended").expect("clean");
+}

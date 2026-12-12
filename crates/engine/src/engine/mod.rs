@@ -155,7 +155,8 @@ const RECENT_MESSAGE_MS: u64 = 5 * 60_000;
 /// 20: a call per channel (`CallEvent::{JoinIn, LeaveIn}` inside the `CALL` body).
 /// 21: `SpaceContext::deleted` (the owner deletes a space for everyone, DEFERRED.md
 /// #119).
-pub const PROTOCOL_VERSION: u32 = 21;
+/// 22: the space context's `depot` slot (an always-on WebDAV relay, `docs/relay.md`).
+pub const PROTOCOL_VERSION: u32 = 22;
 
 /// Bounded trust on a peer's ADVERTISED protocol version (mirrors
 /// [`EPOCH_BEHIND_LOOKAHEAD`]). A beat's `protocol` is self-asserted by the (authenticated)
@@ -1281,6 +1282,8 @@ mod call;
 mod codec;
 mod commit;
 mod departures;
+mod depot;
+pub use depot::{depot_frame_is_commit, DepotApplied, DepotFrame, DEPOT_COMMIT_WINDOW_MS};
 mod inbound;
 mod lifecycle;
 mod ops;

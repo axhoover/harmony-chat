@@ -16,6 +16,7 @@
 
 pub(crate) mod app;
 pub(crate) mod index;
+pub(crate) mod relay;
 pub(crate) mod space;
 pub(crate) mod user;
 

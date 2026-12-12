@@ -49,6 +49,7 @@ pub(crate) fn SpaceSettings() -> Element {
             ChannelsSection { space: space.clone() }
             EmojiSection { space: space.clone() }
             SpaceNotificationsSection { space: space.clone() }
+            super::relay::RelaySection { space: space.clone() }
             DangerSection { space }
         }
     }

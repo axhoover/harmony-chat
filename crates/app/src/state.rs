@@ -190,6 +190,9 @@ pub(crate) enum NoticeKind {
     /// Two incompatible histories of the member's account were seen: someone else
     /// may hold their recovery phrase.
     AccountForked,
+    /// The member left or was removed from a space that has a relay: they still
+    /// hold its share link (shown to members who can change the relay).
+    RelayLinkHeld,
 }
 
 impl NoticeKind {
@@ -207,6 +210,9 @@ impl NoticeKind {
             NoticeKind::DevicesRemoved(n) => format!("{name} signed out {n} of their devices"),
             NoticeKind::AccountForked => format!(
                 "Warning: two different versions of {name}'s account exist. Someone else may have their recovery phrase. Verify them again in person."
+            ),
+            NoticeKind::RelayLinkHeld => format!(
+                "{name} is no longer in this space but still has the relay's share link. They cannot read messages, but they can still see the folder and change or delete its files. To shut them out, make a new share link for the same folder in Nextcloud, delete the old link, and paste the new one in Space settings → Relay."
             ),
         }
     }
@@ -263,6 +269,8 @@ pub(crate) struct Ui {
     /// Each space's context (name, description, invites, approvals; DEFERRED.md
     /// #117), from `SpaceContextChanged` and seeded at startup.
     pub(crate) contexts: Signal<HashMap<SpaceId, harmony_core_types::SpaceContext>>,
+    /// Each space's relay health (`EngineEvent::DepotStatusChanged`, docs/relay.md).
+    pub(crate) depot_status: Signal<HashMap<SpaceId, harmony_engine::DepotStatus>>,
     /// The name an invite link suggested for a space we are still joining (shown
     /// until its context arrives with the Welcome).
     pub(crate) join_names: Signal<HashMap<SpaceId, String>>,

@@ -45,6 +45,7 @@ use crate::*;
 
 pub(crate) mod admission;
 pub(crate) mod call;
+pub(crate) mod depot;
 mod files;
 pub(crate) mod invites;
 pub(crate) mod membership;
@@ -96,6 +97,8 @@ pub(crate) struct LoopState {
     pub(crate) call: call::CallState,
     /// Screen share: the capture backend, per-share workers and the next share's quality.
     pub(crate) screen: screen::ScreenState,
+    /// Each space's relay (depot): outbox, read state, jobs (`docs/relay.md`).
+    pub(crate) depot: depot::DepotState,
 }
 
 /// Real wall clock as milliseconds since the Unix epoch — the impure time source
@@ -194,6 +197,8 @@ pub(crate) async fn run_loop<S: RunnerStore>(
     // Offline invites (DEFERRED.md #8): resume joins still waiting for a Welcome
     // and Welcomes not delivered yet.
     state.resume_membership(&mut engine);
+    // Relays (docs/relay.md): start a link for every space whose context names one.
+    state.sync_all_depots(&engine);
 
     loop {
         // The earliest instant any media-active space next needs servicing (a due
@@ -294,6 +299,14 @@ impl LoopState {
             }
             Command::SpaceContext { space, reply } => {
                 let _ = reply.send(engine.space_context(&space));
+            }
+            Command::TestDepot {
+                space,
+                config,
+                reply,
+            } => self.do_test_depot(engine, space, config, reply),
+            Command::DepotStatus { space, reply } => {
+                let _ = reply.send(self.depot_status(&space));
             }
             Command::FetchSpaceCard {
                 space,
@@ -894,6 +907,7 @@ impl LoopState {
                 }
             },
             Internal::OverlayReady(space) => self.on_overlay_ready(space).await,
+            Internal::DepotDone(result) => self.on_depot_done(engine, result).await,
             Internal::SendOutcome {
                 space,
                 message,
@@ -1028,6 +1042,8 @@ impl LoopState {
         // join that is due, and redeliver each due undelivered Welcome.
         self.pump_joins(engine).await;
         self.pump_mailbox(engine);
+        // Relays: start a due exchange with each space's depot (detached).
+        self.pump_depots(engine);
         // Keep each active call's media connections in step with its live roster: dial
         // a newly-added member, `disconnect_media` a departed one (a membership change
         // surfaces as an event but carries no identity, so we diff the roster here).
@@ -1101,6 +1117,11 @@ impl LoopState {
                 EngineEvent::BehindDetected { space, .. } => {
                     self.schedule_catch_up(space.clone());
                 }
+                // A context change may add, change or remove the space's relay.
+                EngineEvent::SpaceContextChanged { space, .. } => {
+                    self.depot.dirty.insert(space.clone());
+                }
+                EngineEvent::SpaceLeft(space) => self.forget_depot(space),
                 // Leaving is per account: follow another device's leave (after this
                 // step's effects, from the loop, which owns the engine).
                 // A context edit whose commit lost its epoch is re-originated on
@@ -1165,6 +1186,25 @@ impl LoopState {
     async fn broadcast(&mut self, out: Outbound) {
         let space = out.space;
         let origin = out.origin;
+        // Relays (docs/relay.md): every live frame of ours also goes to the space's
+        // depot, whose upload then confirms the send (other members may all be
+        // offline). In Relay only mode messages and catch-up skip gossip while the
+        // relay works; while it fails they fall back to peers.
+        let mut origin = origin;
+        if let Some(mode) = self.depot_mode(&space) {
+            let relay_only =
+                mode == harmony_core_types::DepotMode::DepotOnly && !self.depot_failing(&space);
+            match out.frame.split_first() {
+                Some((&harmony_engine::TAG_LIVE, mls)) => {
+                    self.depot_enqueue(&space, mls, origin.take());
+                    if relay_only {
+                        return;
+                    }
+                }
+                Some((&harmony_engine::TAG_RELAY, _)) if relay_only => return,
+                _ => {}
+            }
+        }
         let result = self.transport.broadcast(&space, out.frame).await;
         if let Err(e) = &result {
             tracing::warn!(error = %e, space = ?space, "broadcast failed");

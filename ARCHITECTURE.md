@@ -169,6 +169,15 @@ Commits in that buffer also go to disk (the store's `RELAY_COMMITS`) and are re-
 at startup, so a commit (an ownership transfer, a deletion, a kick) made while every
 other member was offline still reaches them after its author restarts (DEFERRED.md #119).
 
+### `depot` — the optional always-on relay folder (docs/relay.md)
+A space may name one WebDAV folder (a Nextcloud share link) in its context. Every member
+writes its chat frames there, sealed under a key derived from the topic key, one
+append-only run folder per writer, and reads everyone else's; acks drive pruning. The
+folder is a dumb mailbox: commit order comes from a server-clock window plus the same
+min-hash rule as the resolver (`Engine::apply_depot_frames`), and authority still comes
+only from MLS. `harmony-depot` holds the sealing, layout, reader cursors, prune plan and
+the WebDAV client; the runner's `depot` service drives it.
+
 ### `ordering` — Lamport clock
 Pure, deterministic causal ordering of the display log by logical clock + `MessageId`
 tie-break. No wall-clock time.
