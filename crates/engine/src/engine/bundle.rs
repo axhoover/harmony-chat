@@ -173,6 +173,39 @@ impl<S: EngineStore> Engine<S> {
         }
     }
 
+    /// `space`'s topic key sealed under the current epoch's newcomer exporter, for
+    /// a Welcome that may travel through the relay folder. `None` (with a
+    /// [`EngineEvent::Warning`] on a failure) when there is no key to seal.
+    pub(super) fn sealed_newcomer_key(
+        &mut self,
+        space: &SpaceId,
+        step: &mut EngineStep,
+    ) -> Option<Vec<u8>> {
+        let key = match self.store.load_topic_key(space) {
+            Ok(Some(key)) => key,
+            Ok(None) => return None,
+            Err(e) => {
+                step.events.push(EngineEvent::Warning(format!(
+                    "could not read the topic key of {space:?} for a newcomer: {e}"
+                )));
+                return None;
+            }
+        };
+        let sealed = match self.spaces.get(space) {
+            Some(SpaceEntry::Active(a)) => a.group.seal_newcomer_secret(&key),
+            _ => return None,
+        };
+        match sealed {
+            Ok(sealed) => Some(sealed),
+            Err(e) => {
+                step.events.push(EngineEvent::Warning(format!(
+                    "could not seal the topic key for a newcomer to {space:?}: {e}"
+                )));
+                None
+            }
+        }
+    }
+
     /// Apply a state bundle an admitting member sent beside our Welcome to `space`.
     ///
     /// Every op it holds that we lack is appended (ids recomputed from the wire

@@ -367,12 +367,14 @@ impl<S: EngineStore> Engine<S> {
         });
         if let Some(bytes) = welcome {
             let state = self.sealed_state_bundle(space, now_ms, step);
+            let newcomer_key = self.sealed_newcomer_key(space, step);
             step.push(KeyExchange::Welcome {
                 space: space.clone(),
                 bytes,
                 route: welcome_route,
                 state,
                 invitee,
+                newcomer_key,
             });
         }
         // An uncontested add just finalized: re-announce so the new member learns

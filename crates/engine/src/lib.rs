@@ -107,4 +107,6 @@ mod call_keys_tests;
 #[cfg(test)]
 mod media_lane_tests;
 #[cfg(test)]
+mod newcomer_tests;
+#[cfg(test)]
 mod revive_tests;

@@ -215,6 +215,12 @@ pub enum KeyExchange {
         /// KeyPackage), so the host can keep the Welcome in a mailbox and resend
         /// it when that device asks again (DEFERRED.md #8).
         invitee: Option<harmony_core_types::SignatureKey>,
+        /// The space's topic key SEALED under this Welcome's epoch (the newcomer
+        /// exporter, `crypto/src/newcomer.rs`), for a Welcome delivered through a
+        /// channel the newcomer does not hold privately (the relay folder). Opened
+        /// by [`Engine::join_from_sealed_welcome`]. `None` if no topic key is stored
+        /// or sealing failed (a direct delivery does not need it).
+        newcomer_key: Option<Vec<u8>>,
     },
 }
 
