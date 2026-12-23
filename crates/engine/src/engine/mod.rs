@@ -156,7 +156,11 @@ const RECENT_MESSAGE_MS: u64 = 5 * 60_000;
 /// 21: `SpaceContext::deleted` (the owner deletes a space for everyone, DEFERRED.md
 /// #119).
 /// 22: the space context's `depot` slot (an always-on WebDAV relay, `docs/relay.md`).
-pub const PROTOCOL_VERSION: u32 = 22;
+/// 23: joins through the relay folder (`docs/relay.md` §8): per-invite join folders
+/// (`harmony_depot::join`), the topic key sealed for a newcomer under the Welcome
+/// epoch's exporter (`crypto/src/newcomer.rs`), and invite links (version 3) that
+/// may carry the relay link.
+pub const PROTOCOL_VERSION: u32 = 23;
 
 /// Bounded trust on a peer's ADVERTISED protocol version (mirrors
 /// [`EPOCH_BEHIND_LOOKAHEAD`]). A beat's `protocol` is self-asserted by the (authenticated)
