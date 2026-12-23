@@ -737,6 +737,10 @@ pub enum EngineError {
         /// What sending it needs ([`harmony_core_types::permission_for`]).
         needed: harmony_core_types::Permissions,
     },
+    /// A call join named a channel that is not a voice channel of the space
+    /// (calls live only in voice channels).
+    #[error("calls happen only in voice channels")]
+    NotAVoiceChannel(harmony_core_types::ChannelId),
     /// The owner of a space that has other members tried to leave it.
     #[error(
         "you own this space: make someone else the owner, or delete the space, before you leave"

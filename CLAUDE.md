@@ -434,7 +434,7 @@ that still binds new work:
   not per message (accepted for ephemeral state; chat keeps MLS's). This is the one new
   cryptographic construction in the core plan: treat changes to it like the attestation protocol.
 - **Peers advertise a protocol VERSION and the UI warns on skew.**
-  `harmony_engine::PROTOCOL_VERSION: u32` (= 23) is this build's wire generation; **BUMP IT ON
+  `harmony_engine::PROTOCOL_VERSION: u32` (= 24) is this build's wire generation; **BUMP IT ON
   EVERY WIRE-FORMAT CHANGE** (a new envelope or signal kind, a new `content_kinds` entry, any change
   to an existing wire struct). It is advertised as `MemberState::protocol` on every member-state
   beat (never logged, never relay-observed). On receipt the engine
@@ -445,7 +445,7 @@ that still binds new work:
   stamps a new database with `SCHEMA_VERSION` in the `meta` table and refuses any other version,
   or an unversioned database that holds data, with `StoreError::SchemaMismatch`. There are NO
   migrations or backfills: **BUMP `SCHEMA_VERSION` on any change to a stored layout**, including
-  any change to `Message`/`Content` (stored as postcard). (= 13: relay joins (`JoinTicket.relay`, relay-routed mailbox Welcomes and pending-add routes); 12: the `RELAY_COMMITS` durable commit buffer; 11: `CallEvent::{JoinIn, LeaveIn}`; 10: `Content::Moderate` and `ChannelChange::Private`; 9: 32-byte `SpaceId` keys,
+  any change to `Message`/`Content` (stored as postcard). (= 14: relay joins (`JoinTicket.{relay, topic_check}`, relay-routed mailbox Welcomes and pending-add routes); 13: `CallEvent::{Join, Leave}(ChannelId)` and `SpaceContext::banned`; 12: the `RELAY_COMMITS` durable commit buffer; 11: `CallEvent::{JoinIn, LeaveIn}`; 10: `Content::Moderate` and `ChannelChange::Private`; 9: 32-byte `SpaceId` keys,
   `Content::Admission`, the `JoinTicket` membership slot; 8: pins, poll votes, `Post.{thread,poll}`, channel topics/arrangement and `Content::Policy`; 7: the `CHANNEL_LINES` + `SPACE_META` indexes behind lazy history windows; 6: hybrid Ed25519 + ML-DSA-44
   tables, `MESSAGE_IDS` (id → logical, so `get`/`remove` never scan), `TARGETS` (target → the edits,
   deletes and reactions that name it, `MessageLog::targeting`) and `BLOB_REFS` (blob hash → how many
@@ -507,9 +507,26 @@ that still binds new work:
   SAME table: an op in the log WAS permitted, and `harmony-model` folds need no role knowledge.
   NEVER derive authority from folded ops (a newcomer's history bundle carries no author
   signatures); authority is the MLS group context only. A moderator removes someone else's message
-  with `Content::Moderate { target }` (kind `MODERATE`=12, needs Manage messages; erases like a
-  `Delete` and hides in either arrival order). The app's Roles dialog (`app/src/roles_ui.rs`)
-  only hides controls; it decides nothing.
+  with `Content::Moderate { target, author }` (kind `MODERATE`=12): `permitted` checks
+  `RoleTable::may_moderate` (Manage messages AND a strictly higher rank than `author`, so never
+  the owner's or a higher role's post), and the removal counts only against a target whose REAL
+  author is `author` (engine erasure, `already_deleted`, and the `harmony-model` folds), so it
+  erases like a `Delete` and hides in either arrival order. The app's Roles dialog
+  (`app/src/roles_ui.rs`) only hides controls; it decides nothing.
+- **Bans live in the space context (`SpaceContext::banned`, protocol v23).** `ContextEdit::Ban(
+  BanEntry { account, by, at_ms })` / `Unban(account)`; `Engine::ban_member` / `unban_member`, or
+  the app's Space settings → Members. `authorize_context_change`: a NEW ban needs
+  `RoleTable::may_ban` (`BAN_MEMBERS` = bit 16 and a strictly higher rank; never oneself or the
+  owner) and `by` == the committer; an existing entry never changes in place; lifting one needs
+  `BAN_MEMBERS`. `edit_space_context` puts every banned account that still has a leaf into the
+  SAME commit as Remove proposals (`SpaceGroup::update_space_context_removing`), so no epoch has
+  the account banned yet seated, and `authorize_commit` lets anyone remove a leaf of an account
+  banned in the new context. `authorize_commit` refuses ANY add of a leaf (new account or new
+  device) of an account banned in the old OR new context, and `SpaceContext::admission` /
+  `Engine::admission` refuse with `InviteRefusal::Banned` before approvals or the new-device
+  path; a banned account cannot be approved (`SpaceContext::validate`). So a ban holds whatever
+  path a KeyPackage takes (direct, relay folder), enforced by every member. A ban does not reach
+  the space's private channels (each is its own space).
 - **Every member checks WHOM a commit adds or removes (`authorize_commit`, #118).** The crypto
   guard (`crypto::ContextGuard`) runs on EVERY foreign commit, before the merge and before the
   conflict tie-break, with a `CommitChange` (old and new context, committer, `added` leaves with
@@ -565,24 +582,24 @@ that still binds new work:
   only when one of the people who linked it holds Manage space in it, so nobody can tuck
   someone else's space under this one. Parent members can see that a private channel exists and
   who was invited, not its name or content. Never decide access from the link fold.
-- **Calls live in VOICE CHANNELS; a member is in one per space (protocol v20; Alex chose
-  Discord-style separate voice channels on 2026-12-08).** A channel has a KIND fixed by the op
-  that created it: `ChannelChange::Create` makes a text channel, `ChannelChange::CreateVoice` a
-  voice channel (`ChannelKind`, `ChannelView::kind`, `ChannelList::is_voice`; `#general` is
-  text). A voice channel is a channel like any other (id, name, feed, rename, delete, arrange)
-  that can also hold a call. The APP offers and shows a call only in a voice channel
-  (`helpers::start_call` refuses others, the rail lists the people in the call under the
-  channel's row, a text channel has no call button) and gives every space it founds a
-  "General" voice channel (`helpers::add_default_voice_channel`). The PROTOCOL does not enforce
-  the kind: a call op names any channel id (the engine does not look the channel up, as for a
-  post in an unknown channel), and `RunnerHandle::start_call(space)`, the `#general` room, stays
-  for tests and the hand tests; a room in a text channel is simply never shown (DEFERRED.md
-  #118). `CallEvent::{Join, Leave}` name `#general`'s call and `{JoinIn(ChannelId),
-  LeaveIn(ChannelId)}` any other channel's (the general room has ONE encoding; `JoinIn(GENERAL)`
-  is invalid). `harmony_model::fold_calls` keeps `rooms` (who is in which channel's call) and
-  opens/closes call lines PER ROOM; a line shows in the feed of the channel its event names
-  (`store::feed_channel`). `RunnerHandle::start_call_in(space, channel)` joins a room (ending a
-  call in another channel of that space first); `start_call(space)` is `#general`'s. The MEDIA
+- **Calls live in VOICE CHANNELS; a member is in one per space (protocol v20, ENFORCED since v23;
+  Alex chose Discord-style separate voice channels on 2026-12-08).** A channel has a KIND fixed
+  by the op that created it: `ChannelChange::Create` makes a text channel,
+  `ChannelChange::CreateVoice` a voice channel (`ChannelKind`, `ChannelView::kind`,
+  `ChannelList::is_voice`; `#general` is text). A voice channel is a channel like any other (id,
+  name, feed, rename, delete, arrange) that also holds a call. `CallEvent::{Join, Leave}(ChannelId)`
+  names the voice channel; one naming `#general` fails `Content::validate`. The ENGINE refuses to
+  send a `Join` in anything but a listed voice channel (`Engine::is_voice_channel`, a fold of the
+  space-meta ops; `EngineError::NotAVoiceChannel`; a `Leave` may name any non-general channel so a
+  member can leave a voice channel deleted under them), and `harmony_model::fold_calls` IGNORES a
+  join in a channel that is not a listed voice channel (it does not even move its author), so
+  every view agrees whatever a modified sender logs; the inbound path does not drop such an op
+  (that would depend on arrival order). `RunnerHandle::start_call(space, channel)` checks the kind
+  first and joins a room (ending a call in another channel of that space first); there is no
+  `#general` room. The app shows calls only in voice channels and gives every space it founds a
+  "General" voice channel (`helpers::add_default_voice_channel`). `harmony_model::fold_calls`
+  keeps `rooms` (who is in which channel's call) and opens/closes call lines PER ROOM; a line
+  shows in the feed of the channel its event names (`store::feed_channel`). The MEDIA
   plane is unchanged and still per SPACE (one key schedule, one set of media connections): the
   runner learns each member's room from the logged call ops (`call::note_call_op`, newest op
   per author by `(logical, id)`) and DROPS inbound voice and screen frames from a member known
@@ -616,7 +633,7 @@ that still binds new work:
   the group; only the size cap (`DepotConfig::max_mb`, oldest first, commit files last) beats
   that. A removed member keeps the share link (availability, not confidentiality: docs/relay.md
   §7). Residuals: DEFERRED.md #120.
-  **Joins through the relay (protocol v23, docs/relay.md §8).** An invite link (version 3) may
+  **Joins through the relay (protocol v24, docs/relay.md §8).** An invite link (version 3) may
   carry the relay link (`DepotAccess`; on by default per invite, Alex 2026-12-23, with a switch
   for public links). The joiner leaves its request in the invite's own join folder
   (`harmony_depot::join`, names and seal key from space id + invite key id); members scan the

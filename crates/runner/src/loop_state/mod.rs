@@ -1387,16 +1387,16 @@ mod tests {
             lifetime_ms: None,
         };
         let ops = [
-            op(1, 1, 1, CallEvent::Join),
-            op(2, 2, 2, CallEvent::JoinIn(room(7))),
-            op(3, 3, 3, CallEvent::JoinIn(room(7))),
-            op(4, 3, 5, CallEvent::LeaveIn(room(7))),
-            // Invalid (the general room has one encoding): ignored.
-            op(5, 1, 9, CallEvent::JoinIn(ChannelId::GENERAL)),
+            op(1, 1, 1, CallEvent::Join(room(6))),
+            op(2, 2, 2, CallEvent::Join(room(7))),
+            op(3, 3, 3, CallEvent::Join(room(7))),
+            op(4, 3, 5, CallEvent::Leave(room(7))),
+            // Invalid (#general is a text channel): ignored.
+            op(5, 1, 9, CallEvent::Join(ChannelId::GENERAL)),
             // Not a call op: ignored.
             Message {
                 content: Content::Leave,
-                ..op(6, 2, 10, CallEvent::Join)
+                ..op(6, 2, 10, CallEvent::Join(room(6)))
             },
         ];
         let fold = |ops: &[Message]| {
@@ -1410,20 +1410,17 @@ mod tests {
         let mut reversed = ops.to_vec();
         reversed.reverse();
         assert_eq!(rooms, fold(&reversed), "arrival order must not matter");
-        assert_eq!(
-            rooms.get(&who(1)).map(|r| r.2),
-            Some(Some(ChannelId::GENERAL))
-        );
+        assert_eq!(rooms.get(&who(1)).map(|r| r.2), Some(Some(room(6))));
         assert_eq!(rooms.get(&who(2)).map(|r| r.2), Some(Some(room(7))));
         assert_eq!(rooms.get(&who(3)).map(|r| r.2), Some(None));
-        // In room 7: the #general member is filtered, the roommate is not; someone
+        // In room 7: the room-6 member is filtered, the roommate is not; someone
         // who left, or whom we know nothing about, is let through.
         assert!(in_other_room(Some(&rooms), &who(1), room(7)));
         assert!(!in_other_room(Some(&rooms), &who(2), room(7)));
         assert!(!in_other_room(Some(&rooms), &who(3), room(7)));
         assert!(!in_other_room(Some(&rooms), &who(9), room(7)));
         assert!(!in_other_room(None, &who(1), room(7)));
-        assert!(in_other_room(Some(&rooms), &who(2), ChannelId::GENERAL));
+        assert!(in_other_room(Some(&rooms), &who(2), room(6)));
     }
 
     /// One room per account: when the newest call op of OUR account joins another
@@ -1448,17 +1445,17 @@ mod tests {
         };
         let mut rooms = HashMap::new();
         // This device joined room 7.
-        note_call_op(&mut rooms, &op(1, 10, CallEvent::JoinIn(room(7))));
+        note_call_op(&mut rooms, &op(1, 10, CallEvent::Join(room(7))));
         assert!(!in_other_room(Some(&rooms), &me, room(7)));
         // An OLDER join elsewhere by our other device arrives late: nothing happens.
-        note_call_op(&mut rooms, &op(2, 5, CallEvent::JoinIn(room(8))));
+        note_call_op(&mut rooms, &op(2, 5, CallEvent::Join(room(8))));
         assert!(!in_other_room(Some(&rooms), &me, room(7)));
         // A NEWER one: the call moved to that device.
-        note_call_op(&mut rooms, &op(3, 11, CallEvent::JoinIn(room(8))));
+        note_call_op(&mut rooms, &op(3, 11, CallEvent::Join(room(8))));
         assert!(in_other_room(Some(&rooms), &me, room(7)));
         // The leave this device then logs settles it (and the other device, in room
         // 8, sees no reason to hang up).
-        note_call_op(&mut rooms, &op(4, 12, CallEvent::LeaveIn(room(7))));
+        note_call_op(&mut rooms, &op(4, 12, CallEvent::Leave(room(7))));
         assert!(!in_other_room(Some(&rooms), &me, room(7)));
         assert!(!in_other_room(Some(&rooms), &me, room(8)));
     }

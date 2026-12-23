@@ -1584,15 +1584,12 @@ fn window_rows(ch: &SpaceId, other_space: &SpaceId, design: ChannelId) -> Vec<Me
             op: ReactionOp::Add,
         }),
     ));
-    rows.push(at(42, Content::Call(CallEvent::Join)));
-    // A call in another channel is a line of THAT channel's feed.
+    // A call line is a line of the channel whose call it is about (the store
+    // does not know channel kinds; voice-only is the engine's and the fold's rule).
+    rows.push(at(42, Content::Call(CallEvent::Join(design))));
     assert_eq!(
-        feed_channel(&Content::Call(CallEvent::JoinIn(ChannelId([7; 32])))),
+        feed_channel(&Content::Call(CallEvent::Leave(ChannelId([7; 32])))),
         Some(ChannelId([7; 32]))
-    );
-    assert_eq!(
-        feed_channel(&Content::Call(CallEvent::Leave)),
-        Some(ChannelId::GENERAL)
     );
     rows.push(at(
         43,
@@ -1631,8 +1628,8 @@ fn windowed_reads_agree_with_the_reference_scan_and_tile_the_channel() {
         redb.append(m.clone()).expect("append");
     }
     for store in [&mem as &dyn MessageLog, &redb as &dyn MessageLog] {
-        // #general: posts not divisible by 3, then the call line and the placeholder.
-        let general: Vec<u64> = (2..=40).filter(|n| n % 3 != 0).chain([42, 43]).collect();
+        // #general: posts not divisible by 3, then the placeholder.
+        let general: Vec<u64> = (2..=40).filter(|n| n % 3 != 0).chain([43]).collect();
         let mut paged = Vec::new();
         let mut before: Option<Message> = None;
         loop {
@@ -1656,7 +1653,7 @@ fn windowed_reads_agree_with_the_reference_scan_and_tile_the_channel() {
         assert_eq!(paged, general);
         assert_eq!(
             clocks(&store.channel_lines(&ch, &design, None, 3).expect("design")),
-            vec![33, 36, 39]
+            vec![36, 39, 42]
         );
         assert_eq!(
             clocks(
@@ -1664,7 +1661,7 @@ fn windowed_reads_agree_with_the_reference_scan_and_tile_the_channel() {
                     .channel_lines_after(&ch, &design, 30, 100)
                     .expect("after")
             ),
-            vec![33, 36, 39]
+            vec![33, 36, 39, 42]
         );
         assert_eq!(
             clocks(
@@ -1672,7 +1669,7 @@ fn windowed_reads_agree_with_the_reference_scan_and_tile_the_channel() {
                     .channel_lines_after(&ch, &ChannelId::GENERAL, 38, 2)
                     .expect("after")
             ),
-            vec![40, 42]
+            vec![40, 43]
         );
         assert!(store
             .channel_lines_after(&ch, &design, u64::MAX, 10)

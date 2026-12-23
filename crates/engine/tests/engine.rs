@@ -234,7 +234,9 @@ fn two_party_happy_path() {
 
 /// A call presence signal ([`Content::Call`]) rides the SAME rail as chat: it
 /// local-echoes on the sender, propagates to the peer with the authenticated author,
-/// and lands in the durable log — so every peer can fold who is in a call.
+/// and lands in the durable log — so every peer can fold who is in a call. Calls
+/// live only in VOICE channels: a join anywhere else is refused before anything is
+/// sent.
 #[test]
 fn call_event_propagates_like_chat() {
     let ch = space();
@@ -242,10 +244,56 @@ fn call_event_propagates_like_chat() {
     let mut b = node("bob");
     found_and_add(&mut a, &mut b, &ch, 1_000);
 
+    // No voice channel yet: a join in #general (text) is invalid, and a join in a
+    // channel that does not exist, or a TEXT channel, is refused.
+    let made = a
+        .engine
+        .send_op(
+            &ch,
+            Content::Channel(ChannelChange::Create {
+                name: "chat".into(),
+            }),
+            None,
+            2_000,
+        )
+        .expect("create a text channel");
+    deliver_all(&made, &mut b, &a.id, 2_000);
+    let text_ch = ChannelId::created_by(&sent_id(&made));
+    assert!(matches!(
+        a.engine.send_op(
+            &ch,
+            Content::Call(CallEvent::Join(ChannelId::GENERAL)),
+            None,
+            2_100
+        ),
+        Err(EngineError::InvalidContent(_))
+    ));
+    for channel in [text_ch, ChannelId([0x77; 32])] {
+        assert!(matches!(
+            a.engine
+                .send_op(&ch, Content::Call(CallEvent::Join(channel)), None, 2_100),
+            Err(EngineError::NotAVoiceChannel(c)) if c == channel
+        ));
+    }
+
+    let made = a
+        .engine
+        .send_op(
+            &ch,
+            Content::Channel(ChannelChange::CreateVoice {
+                name: "lounge".into(),
+            }),
+            None,
+            3_000,
+        )
+        .expect("create a voice channel");
+    deliver_all(&made, &mut b, &a.id, 3_000);
+    let voice = ChannelId::created_by(&sent_id(&made));
+
     // A "joins the call": the local echo is a Content::Call(Join) authored by A.
     let sent = a
         .engine
-        .send_op(&ch, Content::Call(CallEvent::Join), None, 5_000)
+        .send_op(&ch, Content::Call(CallEvent::Join(voice)), None, 5_000)
         .expect("send call join");
     let echoed = sent.events.iter().find_map(|e| match e {
         EngineEvent::MessageReceived(m) => Some(m),
@@ -253,7 +301,7 @@ fn call_event_propagates_like_chat() {
     });
     let echoed = echoed.expect("local echo");
     assert_eq!(echoed.author, a.id);
-    assert!(matches!(echoed.content, Content::Call(CallEvent::Join)));
+    assert_eq!(echoed.content, Content::Call(CallEvent::Join(voice)));
 
     // B receives it with the MLS-verified author and the same content.
     let got = deliver_all(&sent, &mut b, &a.id, 5_000);
@@ -266,12 +314,45 @@ fn call_event_propagates_like_chat() {
         })
         .expect("delivered");
     assert_eq!(got.author, a.id);
-    assert!(matches!(got.content, Content::Call(CallEvent::Join)));
+    assert_eq!(got.content, Content::Call(CallEvent::Join(voice)));
 
-    // B's durable log holds exactly the one call event.
+    // B's durable log holds the two channels and the one call event, which its
+    // model folds into the voice channel's room.
     let history = b.engine.history(&ch).expect("history");
-    assert_eq!(history.len(), 1);
-    assert!(matches!(history[0].content, Content::Call(CallEvent::Join)));
+    assert_eq!(history.len(), 3);
+    let model = harmony_model::SpaceModel::build(&history);
+    assert_eq!(model.calls.in_room(&voice), vec![a.id.clone()]);
+
+    // A leave may name the channel even once it is gone (deleted under the caller).
+    let gone = a
+        .engine
+        .send_op(
+            &ch,
+            Content::Channel(ChannelChange::Delete { target: voice }),
+            None,
+            6_000,
+        )
+        .expect("delete the voice channel");
+    deliver_all(&gone, &mut b, &a.id, 6_000);
+    a.engine
+        .send_op(&ch, Content::Call(CallEvent::Leave(voice)), None, 6_100)
+        .expect("leave a deleted voice channel's call");
+    assert!(matches!(
+        a.engine
+            .send_op(&ch, Content::Call(CallEvent::Join(voice)), None, 6_200),
+        Err(EngineError::NotAVoiceChannel(_))
+    ));
+}
+
+/// The id of the op `step` local-echoed.
+fn sent_id(step: &EngineStep) -> MessageId {
+    step.events
+        .iter()
+        .find_map(|e| match e {
+            EngineEvent::MessageReceived(m) => Some(m.id.clone()),
+            _ => None,
+        })
+        .expect("a local echo")
 }
 
 /// Spaces: a channel is made by a logged `Channel` op (no commit), and a post into

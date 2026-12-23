@@ -26,6 +26,9 @@ pub const MAX_INVITES: usize = 64;
 pub const MAX_INVITE_LABEL_CHARS: usize = 40;
 /// Most accounts approved to join and not yet admitted.
 pub const MAX_APPROVED: usize = 64;
+/// Most accounts a space can ban (each entry costs ~72 bytes in every commit
+/// and Welcome, which carry the whole context).
+pub const MAX_BANS: usize = 256;
 /// Most bytes in the opaque roles slot.
 pub const MAX_ROLES_BYTES: usize = 16 * 1024;
 /// Most characters in the note a joiner sends with a request to join.
@@ -64,10 +67,26 @@ pub struct SpaceContext {
     /// The space's depot (an always-on store-and-forward folder, shown as
     /// "Relay"), if it has one. Changing it needs Manage space.
     pub depot: Option<crate::DepotConfig>,
+    /// Accounts BANNED from the space, oldest first. A banned account is admitted
+    /// by nobody (no invite, approval or Admit members lets it in), none of its
+    /// devices may be added, and the commit that bans it also removes its leaves.
+    /// Unbanning takes it off the list; it then needs a new invite like anyone.
+    pub banned: Vec<BanEntry>,
     /// Set once the owner DELETED the space (DEFERRED.md #119). Final: a deleted
     /// context accepts no further change and admits nobody, and every member
     /// erases the space's history once it applies the deleting commit.
     pub deleted: Option<SpaceDeletion>,
+}
+
+/// One banned account.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BanEntry {
+    /// The banned account.
+    pub account: IdentityId,
+    /// Who banned it (must be the committer of the banning commit).
+    pub by: IdentityId,
+    /// Wall-clock ms on the banner's device (shown only).
+    pub at_ms: u64,
 }
 
 /// Who deleted a space, and when (by their clock; shown, and used to bound how
@@ -131,6 +150,8 @@ pub enum InviteRefusal {
     BadProof,
     #[error("this space was deleted")]
     SpaceDeleted,
+    #[error("you are banned from this space")]
+    Banned,
 }
 
 /// What a space does with a request to join.
@@ -175,6 +196,12 @@ pub enum SpaceContextError {
     Depot(#[from] crate::DepotConfigError),
     #[error("this space was deleted and can no longer change")]
     Deleted,
+    #[error("at most {MAX_BANS} banned accounts")]
+    TooManyBans,
+    #[error("an account is banned twice")]
+    DuplicateBan,
+    #[error("a banned account cannot be approved to join")]
+    BannedApproved,
 }
 
 fn has_control(s: &str) -> bool {
@@ -273,6 +300,18 @@ impl SpaceContext {
         if self.roles.len() > MAX_ROLES_BYTES {
             return Err(SpaceContextError::Roles);
         }
+        if self.banned.len() > MAX_BANS {
+            return Err(SpaceContextError::TooManyBans);
+        }
+        let mut banned = std::collections::BTreeSet::new();
+        for ban in &self.banned {
+            if !banned.insert(&ban.account) {
+                return Err(SpaceContextError::DuplicateBan);
+            }
+        }
+        if self.approved.iter().any(|a| banned.contains(a)) {
+            return Err(SpaceContextError::BannedApproved);
+        }
         if let Some(depot) = &self.depot {
             depot.validate()?;
         }
@@ -282,6 +321,16 @@ impl SpaceContext {
     /// The live invite with `key`.
     pub fn invite(&self, key: &InviteKey) -> Option<&InviteEntry> {
         self.invites.iter().find(|i| &i.key == key)
+    }
+
+    /// Whether `account` is banned.
+    pub fn is_banned(&self, account: &IdentityId) -> bool {
+        self.ban(account).is_some()
+    }
+
+    /// The ban on `account`, if any.
+    pub fn ban(&self, account: &IdentityId) -> Option<&BanEntry> {
+        self.banned.iter().find(|b| &b.account == account)
     }
 
     /// Whether `account` was approved to join.
@@ -299,6 +348,9 @@ impl SpaceContext {
     ) -> Admission {
         if self.deleted.is_some() {
             return Admission::Refused(InviteRefusal::SpaceDeleted);
+        }
+        if self.is_banned(account) {
+            return Admission::Refused(InviteRefusal::Banned);
         }
         if self.is_approved(account) {
             return Admission::Admit {
@@ -383,6 +435,13 @@ pub enum ContextEdit {
     Roles(crate::RolesEdit),
     /// Set or clear the space's depot ([`SpaceContext::depot`]).
     SetDepot(Option<crate::DepotConfig>),
+    /// Ban an account: nobody can admit it while the ban stands, and the banning
+    /// commit removes its devices. Needs Ban members and a strictly higher rank
+    /// than the account; `by` must be the committer. Takes back any approval.
+    Ban(BanEntry),
+    /// Lift the ban on an account (needs Ban members). It can then join again
+    /// with a new invite.
+    Unban(IdentityId),
     /// Delete the space for everyone. Only the owner may, naming themselves in
     /// `by`; it is final ([`SpaceContext::deleted`]).
     Delete(SpaceDeletion),
@@ -412,6 +471,13 @@ impl SpaceContext {
             ContextEdit::Unapprove(account) => next.approved.retain(|a| a != account),
             ContextEdit::Roles(_) => return Err(SpaceContextError::RolesEdit),
             ContextEdit::SetDepot(depot) => next.depot = depot.clone(),
+            ContextEdit::Ban(ban) => {
+                if !next.is_banned(&ban.account) {
+                    next.banned.push(ban.clone());
+                }
+                next.approved.retain(|a| a != &ban.account);
+            }
+            ContextEdit::Unban(account) => next.banned.retain(|b| &b.account != account),
             ContextEdit::Delete(deletion) => next.deleted = Some(deletion.clone()),
         }
         next.validate()?;
@@ -466,6 +532,78 @@ mod tests {
             deleted.admission(&IdentityId([2; 32]), Some(&key), 10),
             Admission::Refused(InviteRefusal::SpaceDeleted)
         );
+    }
+
+    #[test]
+    fn a_banned_account_is_admitted_by_nothing_and_loses_its_approval() {
+        let mut context = SpaceContext::new("club".into());
+        context.invites = vec![invite(1, None, None, 0)];
+        let key = InviteKey([1; 32]);
+        let mallory = IdentityId([3; 32]);
+        context = context
+            .apply(&ContextEdit::Approve(mallory.clone()), 10)
+            .expect("approve");
+        let ban = BanEntry {
+            account: mallory.clone(),
+            by: IdentityId([7; 32]),
+            at_ms: 11,
+        };
+        let banned = context
+            .apply(&ContextEdit::Ban(ban.clone()), 11)
+            .expect("ban applies");
+        assert!(banned.is_banned(&mallory));
+        assert!(
+            !banned.is_approved(&mallory),
+            "the ban takes back the approval"
+        );
+        for invite in [Some(&key), None] {
+            assert_eq!(
+                banned.admission(&mallory, invite, 12),
+                Admission::Refused(InviteRefusal::Banned)
+            );
+        }
+        // Banning twice keeps one entry; approving a banned account is refused.
+        let again = banned
+            .apply(&ContextEdit::Ban(ban), 12)
+            .expect("idempotent");
+        assert_eq!(again.banned.len(), 1);
+        assert_eq!(
+            banned.apply(&ContextEdit::Approve(mallory.clone()), 12),
+            Err(SpaceContextError::BannedApproved)
+        );
+        // Unbanning lets the invite admit again.
+        let lifted = banned
+            .apply(&ContextEdit::Unban(mallory.clone()), 13)
+            .expect("unban");
+        assert_eq!(
+            lifted.admission(&mallory, Some(&key), 14),
+            Admission::Admit { invite: Some(key) }
+        );
+        // Someone else is unaffected by the ban.
+        assert_eq!(
+            banned.admission(&IdentityId([4; 32]), Some(&key), 12),
+            Admission::Admit { invite: Some(key) }
+        );
+    }
+
+    #[test]
+    fn the_ban_list_is_capped_and_has_no_duplicates() {
+        let entry = |n: u16| BanEntry {
+            account: {
+                let mut id = [0u8; 32];
+                id[..2].copy_from_slice(&n.to_le_bytes());
+                IdentityId(id)
+            },
+            by: IdentityId([0xff; 32]),
+            at_ms: 0,
+        };
+        let mut context = SpaceContext::new("club".into());
+        context.banned = (0..MAX_BANS as u16).map(entry).collect();
+        assert_eq!(context.validate(), Ok(()));
+        context.banned.push(entry(MAX_BANS as u16));
+        assert_eq!(context.validate(), Err(SpaceContextError::TooManyBans));
+        context.banned = vec![entry(1), entry(1)];
+        assert_eq!(context.validate(), Err(SpaceContextError::DuplicateBan));
     }
 
     #[test]

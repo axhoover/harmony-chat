@@ -1185,6 +1185,7 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                     harmony_core_types::InviteRefusal::UsedUp => "invite used up",
                     harmony_core_types::InviteRefusal::BadProof => "invite refused",
                     harmony_core_types::InviteRefusal::SpaceDeleted => "this space was deleted",
+                    harmony_core_types::InviteRefusal::Banned => "you are banned from this space",
                 };
                 ui.join_status.write().insert(space, text.to_string());
             }
@@ -4371,6 +4372,8 @@ struct Line {
 struct LineRevise {
     /// The local user wrote it (so they may delete it, and edit it if `editable`).
     own: bool,
+    /// Who wrote it (a moderator's removal names them, and needs to outrank them).
+    author: IdentityId,
     /// Its kind can be edited (text, mention or reply).
     editable: bool,
     /// It shows an "(edited)" tag.
@@ -4974,10 +4977,14 @@ fn MsgLine(
     let editing_here = ui.editing.read().as_ref().is_some_and(|d| d.id == id);
     let confirming_delete = ui.delete_confirm.read().as_ref() == Some(&id);
     // A settled line of someone else's can be removed by a member who may manage
-    // messages (the engine checks again, on every member).
+    // messages and outranks its author (the engine checks again, on every member).
     let may_manage_messages =
         roles_ui::allowed(ui, &space, harmony_core_types::Permissions::MANAGE_MESSAGES);
-    let can_moderate = !revise.own && send.is_none() && may_manage_messages;
+    let may_moderate = ui.session.read().as_ref().is_some_and(|session| {
+        roles_ui::role_table(ui, &space).may_moderate(&session.me, &revise.author)
+    });
+    let can_moderate = !revise.own && send.is_none() && may_moderate;
+    let delete_author = revise.author.clone();
     let own_line = revise.own;
     let edit_ch = space.clone();
     let edit_id = id.clone();
@@ -5103,7 +5110,12 @@ fn MsgLine(
                 community::LineExtrasView { space: space.clone(), id: id.clone(), extras }
             }
             if confirming_delete {
-                DeleteConfirm { space: space.clone(), id: id.clone(), own: revise.own }
+                DeleteConfirm {
+                    space: space.clone(),
+                    id: id.clone(),
+                    author: revise.author.clone(),
+                    own: revise.own,
+                }
             }
             match send {
                 // R8: say where the message is, in peer-to-peer terms. With no server,
@@ -5286,7 +5298,13 @@ fn MsgLine(
                     },
                     onclick: move |e| {
                         if e.modifiers().shift() {
-                            delete_for_everyone(ui, delete_ch.clone(), delete_ask_id.clone(), own_line);
+                            delete_for_everyone(
+                                ui,
+                                delete_ch.clone(),
+                                delete_ask_id.clone(),
+                                delete_author.clone(),
+                                own_line,
+                            );
                         } else {
                             ui.delete_confirm.clone().set(Some(delete_ask_id.clone()));
                         }
@@ -5356,7 +5374,7 @@ fn MsgLine(
 
 /// Delete a message for everyone, reporting a failure as a toast: our `own` one
 /// with a `Delete`, someone else's (as a moderator) with a `Moderate`.
-fn delete_for_everyone(ui: Ui, space: SpaceId, id: MessageId, own: bool) {
+fn delete_for_everyone(ui: Ui, space: SpaceId, id: MessageId, author: IdentityId, own: bool) {
     ui.delete_confirm.clone().set(None);
     let Some(session) = ui.session.peek().clone() else {
         return;
@@ -5369,7 +5387,7 @@ fn delete_for_everyone(ui: Ui, space: SpaceId, id: MessageId, own: bool) {
                 if own {
                     Content::Delete { target: id }
                 } else {
-                    Content::Moderate { target: id }
+                    Content::Moderate { target: id, author }
                 },
                 None,
             )
@@ -5520,7 +5538,7 @@ fn EditBox(
 /// The inline "delete for everyone?" confirm shown under a line: our `own`, or
 /// someone else's when we may manage messages.
 #[component]
-fn DeleteConfirm(space: SpaceId, id: MessageId, own: bool) -> Element {
+fn DeleteConfirm(space: SpaceId, id: MessageId, author: IdentityId, own: bool) -> Element {
     let ui = use_context::<Ui>();
     let (ask, verb) = if own {
         ("Delete this message for everyone?", "Delete")
@@ -5542,7 +5560,9 @@ fn DeleteConfirm(space: SpaceId, id: MessageId, own: bool) -> Element {
             span { id: "delete-confirm-title", "{ask}" }
             button {
                 class: "msg-action danger",
-                onclick: move |_| delete_for_everyone(ui, space.clone(), id.clone(), own),
+                onclick: move |_| {
+                    delete_for_everyone(ui, space.clone(), id.clone(), author.clone(), own)
+                },
                 "{verb}"
             }
             // Focus starts on the safe choice.
@@ -7562,9 +7582,9 @@ fn feed_scroll_js(force: bool) -> String {
 /// see [`FEED_WINDOW_MESSAGES`]); earlier ones still feed the call-state, reaction and
 /// reply-preview folds, so a shown line renders exactly as it would in a full build.
 /// Offline notices timed before the first shown message are dropped with them.
-/// Whether `message` is a line of `channel`'s feed: a post in that channel, or (in
-/// `#general` only) a call line, a "left the space" line or an unsupported-message
-/// placeholder. Edits, deletes, reactions, emoji, channel changes, pins and votes are
+/// Whether `message` is a line of `channel`'s feed: a post in that channel, a call
+/// line of that (voice) channel's call, or (in `#general` only) a "left the space"
+/// line or an unsupported-message placeholder. Edits, deletes, reactions, emoji, channel changes, pins and votes are
 /// never lines; they fold onto their targets wherever those are shown. Thread replies
 /// show only in the thread panel. PURE.
 fn shows_in_channel(message: &Message, channel: &ChannelId) -> bool {
@@ -7695,7 +7715,8 @@ fn build_feed(
             }
             notice_idx += 1;
         }
-        // Only this channel's lines (call lines and placeholders live in #general).
+        // Only this channel's lines (a call line lives in its voice channel;
+        // placeholders and "left" lines in #general).
         if !shows_in_channel(message, &channel) {
             continue;
         }
@@ -7827,6 +7848,7 @@ fn build_feed(
         };
         let revise = LineRevise {
             own,
+            author: message.author.clone(),
             editable: message.content.is_editable(),
             edited: edit.is_some(),
             send_id,
@@ -8109,6 +8131,34 @@ mod tests {
         assert!(save_chunks(100, 0).is_empty());
     }
 
+    /// The voice channel the call tests use: created by [`voice_channel_op`].
+    const VOICE: ChannelId = ChannelId([0x55; 32]);
+
+    /// The op that creates [`VOICE`] (calls happen only in voice channels).
+    fn voice_channel_op() -> Message {
+        Message {
+            id: MessageId(VOICE.0),
+            space: SpaceId::from_label("general"),
+            author: IdentityId([0; 32]),
+            time: SendTime {
+                logical: 0,
+                wall_clock_ms: 0,
+            },
+            content: Content::Channel(harmony_core_types::ChannelChange::CreateVoice {
+                name: "lounge".into(),
+            }),
+            lifetime_ms: None,
+        }
+    }
+
+    /// `message` (a post) moved into [`VOICE`]'s feed.
+    fn in_voice(mut message: Message) -> Message {
+        if let Content::Post(post) = &mut message.content {
+            post.channel = VOICE;
+        }
+        message
+    }
+
     fn call_msg(wall_ms: u64, logical: u64, id: u8, author: u8, kind: CallEvent) -> Message {
         Message {
             id: MessageId([id; 32]),
@@ -8133,11 +8183,12 @@ mod tests {
         let profiles = HashMap::new();
         let send_status = HashMap::new();
         let list = vec![
-            call_msg(1_000, 1, 10, 1, CallEvent::Join), // opens the call -> "started"
-            call_msg(1_100, 2, 11, 2, CallEvent::Join), // interior join -> silent
-            msg(1_200, 3, 12, "hi"),                    // one author group
-            call_msg(1_300, 4, 13, 1, CallEvent::Leave), // call still active -> silent
-            call_msg(1_400, 5, 14, 2, CallEvent::Leave), // closes the call -> "ended"
+            voice_channel_op(),
+            call_msg(1_000, 1, 10, 1, CallEvent::Join(VOICE)), // opens the call -> "started"
+            call_msg(1_100, 2, 11, 2, CallEvent::Join(VOICE)), // interior join -> silent
+            in_voice(msg(1_200, 3, 12, "hi")),                 // one author group
+            call_msg(1_300, 4, 13, 1, CallEvent::Leave(VOICE)), // call still active -> silent
+            call_msg(1_400, 5, 14, 2, CallEvent::Leave(VOICE)), // closes the call -> "ended"
         ];
         let items = build_feed(
             &list,
@@ -8150,7 +8201,7 @@ mod tests {
             &profiles,
             &send_status,
             &[],
-            ChannelId::GENERAL,
+            VOICE,
             0,
             None,
             None,
@@ -8502,14 +8553,17 @@ mod tests {
         let profiles = HashMap::new();
         let send_status = HashMap::new();
         let list = vec![
-            msg(1_000, 1, 1, "hidden one"),
+            in_voice(msg(1_000, 1, 1, "hidden one")),
             // Opens a call BEFORE the window ...
-            call_msg(2_000, 2, 2, 5, CallEvent::Join),
-            msg(3_000, 3, 3, "hidden two"),
-            msg(4_000, 4, 4, "shown one"),
+            call_msg(2_000, 2, 2, 5, CallEvent::Join(VOICE)),
+            in_voice(msg(3_000, 3, 3, "hidden two")),
+            in_voice(msg(4_000, 4, 4, "shown one")),
             // ... which closes INSIDE it: "Call ended" must still be detected.
-            call_msg(5_000, 5, 5, 5, CallEvent::Leave),
-            msg(6_000, 6, 6, "shown two"),
+            call_msg(5_000, 5, 5, 5, CallEvent::Leave(VOICE)),
+            in_voice(msg(6_000, 6, 6, "shown two")),
+            // The voice channel's create (a line of no feed) comes last so the
+            // window indexes above stay put.
+            voice_channel_op(),
         ];
         let notices = vec![
             // Before the window: dropped with the hidden messages.
@@ -8537,7 +8591,7 @@ mod tests {
                 &profiles,
                 &send_status,
                 &notices,
-                ChannelId::GENERAL,
+                VOICE,
                 first,
                 None,
                 None,
@@ -8649,7 +8703,7 @@ mod tests {
     }
 
     #[test]
-    fn a_channel_feed_shows_its_own_posts_and_general_keeps_call_lines() {
+    fn a_channel_feed_shows_its_own_posts_and_a_voice_channel_its_call_lines() {
         let me = IdentityId([1; 32]);
         let design = ChannelId([7; 32]);
         let mut in_design = msg(1_100, 2, 2, "in design");
@@ -8657,8 +8711,13 @@ mod tests {
             post.channel = design;
         }
         let mut call = msg(1_050, 3, 3, "");
-        call.content = Content::Call(CallEvent::Join);
-        let list = vec![msg(1_000, 1, 1, "in general"), call, in_design];
+        call.content = Content::Call(CallEvent::Join(VOICE));
+        let list = vec![
+            voice_channel_op(),
+            msg(1_000, 1, 1, "in general"),
+            call,
+            in_design,
+        ];
         let model = harmony_model::SpaceModel::build(&list);
         let lines = |channel: ChannelId| -> Vec<String> {
             build_feed(
@@ -8695,15 +8754,18 @@ mod tests {
             })
             .collect()
         };
-        let general = lines(ChannelId::GENERAL);
-        assert_eq!(general.len(), 2);
-        assert_eq!(general[0], "in general");
-        assert!(general[1].ends_with("started a call"));
+        assert_eq!(lines(ChannelId::GENERAL), vec!["in general".to_string()]);
+        let voice = lines(VOICE);
+        assert_eq!(voice.len(), 1);
+        assert!(voice[0].ends_with("started a call"));
         assert_eq!(lines(design), vec!["in design".to_string()]);
         // The window counts only the channel's own lines.
         assert_eq!(feed_window_start(&list, &design, 1), (0, 0));
-        assert_eq!(feed_window_start(&list, &ChannelId::GENERAL, 1), (1, 1));
-        assert_eq!(feed_window_start(&list, &ChannelId::GENERAL, 0), (3, 2));
+        assert_eq!(feed_window_start(&list, &ChannelId::GENERAL, 1), (0, 0));
+        assert_eq!(feed_window_start(&list, &ChannelId::GENERAL, 0), (4, 1));
+        // The call line is the voice channel's only line.
+        assert_eq!(feed_window_start(&list, &VOICE, 1), (0, 0));
+        assert_eq!(feed_window_start(&list, &VOICE, 0), (4, 1));
     }
 
     /// R3: a long pause or a new day starts a new author header, a day divider
@@ -9167,7 +9229,7 @@ mod tests {
             // Two chat targets (ids 1, 2) and a non-chat call target (id 9).
             msg(1_000, 1, 1, "hello"),
             msg(2_000, 2, 2, "world"),
-            call_msg(3_000, 3, 9, 0, CallEvent::Join),
+            call_msg(3_000, 3, 9, 0, CallEvent::Join(VOICE)),
             // 👍 on target 1: 10 adds, 11 adds then removes (toggle off), 12 adds.
             reaction_msg(20, 10, 1, "👍", ReactionOp::Add),
             reaction_msg(21, 11, 1, "👍", ReactionOp::Add),
@@ -9306,7 +9368,7 @@ mod tests {
         captioned.attachments.push(file);
         assert_eq!(content_snippet(&Content::Post(captioned)), "see attached");
         assert_eq!(
-            content_snippet(&Content::Call(CallEvent::Join)),
+            content_snippet(&Content::Call(CallEvent::Join(VOICE))),
             "started a call"
         );
     }

@@ -93,11 +93,16 @@ pub enum Content {
     /// [`AdmissionOp`].
     Admission(AdmissionOp),
     /// A member with the manage-messages permission removes SOMEONE ELSE'S post
-    /// (`target`) for everyone. Unlike [`Content::Delete`] it needs no link to the
-    /// target's author: the engine only stores one whose author held the permission
-    /// in the epoch it was sent, so a logged `Moderate` always counts, in either
+    /// (`target`, written by `author`) for everyone. The engine only stores one
+    /// whose sender held the permission AND outranked `author` in the epoch it was
+    /// sent ([`crate::RoleTable::may_moderate`]), and it counts only against a
+    /// target whose real author IS `author` (as a `Delete` counts only against its
+    /// own author's post), so a logged `Moderate` is judged the same in either
     /// arrival order.
-    Moderate { target: MessageId },
+    Moderate {
+        target: MessageId,
+        author: crate::IdentityId,
+    },
     /// A placeholder for a wire content kind this build does NOT understand (or a
     /// body that does not decode canonically), produced ONLY on decode, so a future
     /// op kind renders as a visible "unsupported message" line instead of vanishing.
@@ -344,7 +349,7 @@ pub enum ContentError {
     ChannelName(#[from] crate::ChannelNameError),
     #[error("invalid channel topic: {0}")]
     ChannelTopic(#[from] crate::ChannelTopicError),
-    #[error("the general channel cannot be renamed or deleted")]
+    #[error("the general channel cannot be renamed, deleted or hold a call")]
     GeneralChannel,
     #[error("a private channel link invites too many or repeated accounts, or has bad contacts")]
     PrivateLink,
@@ -498,14 +503,10 @@ impl Content {
                 }
                 Ok(())
             }
-            Content::Call(event) => match event {
-                CallEvent::JoinIn(channel) | CallEvent::LeaveIn(channel)
-                    if channel.is_general() =>
-                {
-                    Err(ContentError::GeneralChannel)
-                }
-                _ => Ok(()),
-            },
+            Content::Call(event) if event.channel().is_general() => {
+                Err(ContentError::GeneralChannel)
+            }
+            Content::Call(_) => Ok(()),
             Content::Delete { .. }
             | Content::Moderate { .. }
             | Content::Pin(_)
@@ -568,7 +569,7 @@ impl Content {
         match self {
             Content::Edit { target, .. }
             | Content::Delete { target }
-            | Content::Moderate { target } => Some(target),
+            | Content::Moderate { target, .. } => Some(target),
             Content::Reaction(reaction) => Some(&reaction.target),
             Content::Pin(change) => Some(&change.target),
             Content::Vote(vote) => Some(&vote.poll),
@@ -726,53 +727,31 @@ pub struct Reaction {
 /// A voice-call presence transition, carried in a [`Content::Call`] message. The
 /// author is the [`Message`] author, so "X started a call" needs no extra field.
 ///
-/// Every channel of a space can hold its own call (a voice ROOM named by the
-/// channel's id); a member is in at most one room of a space at a time. `Join` /
-/// `Leave` name `#general`'s room, `JoinIn` / `LeaveIn` any other channel's. The
-/// general room has ONE encoding: `JoinIn(GENERAL)` / `LeaveIn(GENERAL)` are
-/// invalid ([`ContentError::GeneralChannel`]).
+/// Calls live in VOICE channels (`ChannelChange::CreateVoice`): each voice channel
+/// holds its own call (a ROOM named by the channel's id), and a member is in at
+/// most one room of a space at a time. `#general` is a text channel, so a call
+/// event naming it is invalid ([`ContentError::GeneralChannel`]). Whether another
+/// channel is a voice channel depends on the space's channel ops: the engine
+/// refuses to SEND a join anywhere else, and the call fold ignores one.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum CallEvent {
-    /// The author joined (or opened) the call in `#general`.
-    Join,
-    /// The author left the call in `#general`.
-    Leave,
-    /// The author joined (or opened) the call in this channel.
-    JoinIn(crate::ChannelId),
-    /// The author left the call in this channel.
-    LeaveIn(crate::ChannelId),
+    /// The author joined (or opened) the call in this voice channel.
+    Join(crate::ChannelId),
+    /// The author left the call in this voice channel.
+    Leave(crate::ChannelId),
 }
 
 impl CallEvent {
-    /// The event for joining the call in `channel`.
-    pub fn join(channel: crate::ChannelId) -> Self {
-        if channel.is_general() {
-            CallEvent::Join
-        } else {
-            CallEvent::JoinIn(channel)
-        }
-    }
-
-    /// The event for leaving the call in `channel`.
-    pub fn leave(channel: crate::ChannelId) -> Self {
-        if channel.is_general() {
-            CallEvent::Leave
-        } else {
-            CallEvent::LeaveIn(channel)
-        }
-    }
-
     /// The channel whose call this is about.
     pub fn channel(&self) -> crate::ChannelId {
         match self {
-            CallEvent::Join | CallEvent::Leave => crate::ChannelId::GENERAL,
-            CallEvent::JoinIn(channel) | CallEvent::LeaveIn(channel) => *channel,
+            CallEvent::Join(channel) | CallEvent::Leave(channel) => *channel,
         }
     }
 
     /// Whether this is a join (else a leave).
     pub fn is_join(&self) -> bool {
-        matches!(self, CallEvent::Join | CallEvent::JoinIn(_))
+        matches!(self, CallEvent::Join(_))
     }
 }
 

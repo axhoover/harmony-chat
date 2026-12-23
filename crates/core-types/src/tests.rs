@@ -301,7 +301,7 @@ fn content_validation_table() {
     let ok = |c: Content| assert_eq!(c.validate(), Ok(()));
     ok(Content::Post(Post::text("hi")));
     ok(Content::Post(Post::file(file_ref())));
-    ok(Content::Call(CallEvent::Join));
+    ok(Content::Call(CallEvent::Join(crate::ChannelId([5; 32]))));
     ok(Content::Leave);
     ok(Content::Unknown {
         kind: 99,
@@ -534,34 +534,25 @@ fn channel_changes_validate_and_round_trip() {
 }
 
 /// A call event round-trips through postcard (its wire encoding inside a message),
-/// and `Join`/`Leave` are distinct.
+/// names its voice channel, and can never name `#general` (a text channel).
 #[test]
 fn call_event_round_trips() {
-    for kind in [CallEvent::Join, CallEvent::Leave] {
+    let room = crate::ChannelId([9; 32]);
+    for kind in [CallEvent::Join(room), CallEvent::Leave(room)] {
         let content = Content::Call(kind);
         let bytes = postcard::to_allocvec(&content).expect("serialize");
         assert!(matches!(
             postcard::from_bytes::<Content>(&bytes),
             Ok(Content::Call(k)) if k == kind
         ));
+        assert_eq!(kind.channel(), room);
     }
-    assert_ne!(CallEvent::Join, CallEvent::Leave);
-    // A call in another channel names it; the general room has ONE encoding.
-    let room = crate::ChannelId([9; 32]);
-    assert_eq!(CallEvent::join(room), CallEvent::JoinIn(room));
-    assert_eq!(CallEvent::leave(room), CallEvent::LeaveIn(room));
-    assert_eq!(CallEvent::join(crate::ChannelId::GENERAL), CallEvent::Join);
-    assert_eq!(
-        CallEvent::leave(crate::ChannelId::GENERAL),
-        CallEvent::Leave
-    );
-    assert_eq!(CallEvent::JoinIn(room).channel(), room);
-    assert_eq!(CallEvent::Leave.channel(), crate::ChannelId::GENERAL);
-    assert!(CallEvent::JoinIn(room).is_join() && !CallEvent::LeaveIn(room).is_join());
-    assert!(Content::Call(CallEvent::JoinIn(room)).validate().is_ok());
+    assert_ne!(CallEvent::Join(room), CallEvent::Leave(room));
+    assert!(CallEvent::Join(room).is_join() && !CallEvent::Leave(room).is_join());
+    assert!(Content::Call(CallEvent::Join(room)).validate().is_ok());
     for event in [
-        CallEvent::JoinIn(crate::ChannelId::GENERAL),
-        CallEvent::LeaveIn(crate::ChannelId::GENERAL),
+        CallEvent::Join(crate::ChannelId::GENERAL),
+        CallEvent::Leave(crate::ChannelId::GENERAL),
     ] {
         assert_eq!(
             Content::Call(event).validate(),
