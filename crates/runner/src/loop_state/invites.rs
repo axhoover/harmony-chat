@@ -196,14 +196,18 @@ pub(crate) struct MailboxEntry {
     pub(crate) device: SignatureKey,
     /// The Welcome bytes.
     pub(crate) welcome: Vec<u8>,
-    /// The space's gossip topic key, sent beside the Welcome (#105).
-    pub(crate) topic_key: [u8; 32],
+    /// The space's gossip topic key, sent beside a DIRECT Welcome (#105). A
+    /// relay Welcome carries `newcomer_key` instead (and may have no plain key).
+    pub(crate) topic_key: Option<[u8; 32]>,
     /// The sealed state bundle sent beside the Welcome (space state + recent
     /// history; sealed to the Welcome's epoch, so it stays valid with it).
     pub(crate) state: Option<Vec<u8>>,
-    /// Where to deliver it: the joiner's latest reply address. Only an ask from
-    /// this same endpoint can change it.
-    pub(crate) dest: PeerAddr,
+    /// Where to deliver it: the joiner's latest reply address (only an ask from
+    /// this same endpoint can change it), or its request in the relay folder.
+    pub(crate) dest: crate::WelcomeRoute,
+    /// The topic key sealed under the Welcome's epoch: what goes into the relay
+    /// folder instead of `topic_key` (docs/relay.md §8).
+    pub(crate) newcomer_key: Option<Vec<u8>>,
     /// Wall-clock ms after which the entry is dropped.
     pub(crate) expires_ms: u64,
 }
@@ -222,6 +226,7 @@ impl LoopState {
         let now = Instant::now();
         self.load_join_tickets(engine);
         for space in engine.joining_spaces() {
+            self.start_depot_join(engine, &space);
             let contacts = self.load_persisted_peers(engine, &space);
             for peer in &contacts {
                 self.remember_peer(&space, peer.clone());
@@ -328,21 +333,24 @@ impl LoopState {
     /// Keep a Welcome we just issued for `device` in the mailbox and deliver it.
     /// Called from `drain`, which has no engine, so the mailbox is only marked
     /// dirty here; [`Self::flush_mailbox`] writes it right after the handler.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn post_welcome(
         &mut self,
         space: SpaceId,
         device: SignatureKey,
-        dest: PeerAddr,
+        dest: crate::WelcomeRoute,
         welcome: Vec<u8>,
-        topic_key: TopicKey,
+        topic_key: Option<TopicKey>,
         state: Option<Vec<u8>>,
+        newcomer_key: Option<Vec<u8>>,
     ) {
         let entry = MailboxEntry {
             device: device.clone(),
             welcome,
-            topic_key: topic_key.0,
+            topic_key: topic_key.map(|k| k.0),
             state,
             dest,
+            newcomer_key,
             expires_ms: now_ms().saturating_add(MAILBOX_TTL_MS),
         };
         let entries = self.membership.mailbox.entry(space.clone()).or_default();
@@ -365,16 +373,21 @@ impl LoopState {
     }
 
     /// A seated device asked to join again: if its Welcome is still in our
-    /// mailbox and the ask came from the SAME endpoint it was addressed to,
-    /// resend it now to the (possibly new) reply address. Returns whether a
-    /// Welcome was found. Only the original endpoint can redirect it, so a
-    /// replayed KeyPackage cannot pull the Welcome or topic key elsewhere.
+    /// mailbox, deliver it again now. Returns whether a Welcome was found.
+    ///
+    /// - A DIRECT ask redirects a direct entry only when it comes from the SAME
+    ///   endpoint the Welcome was addressed to, so a replayed KeyPackage cannot
+    ///   pull the Welcome or the topic key (sent in the clear to the endpoint)
+    ///   elsewhere. It never redirects a relay entry to a direct address.
+    /// - A RELAY ask may move any entry into the relay folder: there the topic
+    ///   key goes sealed and the Welcome opens only with the KeyPackage's private
+    ///   keys, so nothing leaks whoever asked.
     pub(crate) fn resend_welcome<S: RunnerStore>(
         &mut self,
         engine: &mut Engine<S>,
         space: &SpaceId,
         device: SignatureKey,
-        reply: PeerAddr,
+        route: crate::WelcomeRoute,
         sender: [u8; 32],
     ) -> bool {
         let Some(entry) = self
@@ -385,12 +398,27 @@ impl LoopState {
         else {
             return false;
         };
-        if reply.endpoint_pubkey != sender || entry.dest.endpoint_pubkey != sender {
-            tracing::warn!(space = ?space, "welcome re-request from another endpoint; ignored");
-            return true;
-        }
-        let changed = entry.dest != reply;
-        entry.dest = reply;
+        let changed = match (&entry.dest, route) {
+            (crate::WelcomeRoute::Direct(dest), crate::WelcomeRoute::Direct(reply)) => {
+                if reply.endpoint_pubkey != sender || dest.endpoint_pubkey != sender {
+                    tracing::warn!(space = ?space, "welcome re-request from another endpoint; ignored");
+                    return true;
+                }
+                let changed = *dest != reply;
+                entry.dest = crate::WelcomeRoute::Direct(reply);
+                changed
+            }
+            (_, relay @ crate::WelcomeRoute::Relay { .. }) => {
+                if entry.newcomer_key.is_none() {
+                    tracing::warn!(space = ?space, "welcome has no sealed topic key; not moved to the relay");
+                    return true;
+                }
+                let changed = entry.dest != relay;
+                entry.dest = relay;
+                changed
+            }
+            (crate::WelcomeRoute::Relay { .. }, crate::WelcomeRoute::Direct(_)) => false,
+        };
         if changed {
             self.persist_mailbox(engine, space);
         }
@@ -457,7 +485,24 @@ impl LoopState {
         device: SignatureKey,
         delivered: bool,
     ) {
-        if delivered {
+        // A Welcome written into the relay folder stays in the mailbox until it
+        // expires: a scan that finds the request still unanswered (the file was
+        // deleted) writes it again (docs/relay.md §8).
+        let in_relay = self.membership.mailbox.get(space).is_some_and(|entries| {
+            entries
+                .iter()
+                .any(|e| e.device == device && matches!(e.dest, crate::WelcomeRoute::Relay { .. }))
+        });
+        if delivered && in_relay {
+            if let Some(schedule) = self
+                .membership
+                .mailbox_schedule
+                .get_mut(&(space.clone(), device))
+            {
+                schedule.in_flight = false;
+                schedule.due = Instant::now() + Duration::from_millis(MAILBOX_TTL_MS);
+            }
+        } else if delivered {
             if let Some(entries) = self.membership.mailbox.get_mut(space) {
                 entries.retain(|e| e.device != device);
             }
@@ -513,21 +558,41 @@ impl LoopState {
         };
         schedule.in_flight = true;
         let report_space = space.clone();
-        self.direct_send_reporting(
-            entry.dest,
-            KxArtifact::Welcome {
-                space: space.clone(),
-                bytes: entry.welcome,
-                topic_key: TopicKey(entry.topic_key),
-                state: entry.state,
-            },
-            OUTREACH_BACKOFF,
-            Some(Box::new(move |delivered| Internal::MailboxDelivered {
-                space: report_space,
-                device,
-                delivered,
-            })),
-        );
+        match (entry.dest, entry.topic_key) {
+            (crate::WelcomeRoute::Direct(dest), Some(topic_key)) => self.direct_send_reporting(
+                dest,
+                KxArtifact::Welcome {
+                    space: space.clone(),
+                    bytes: entry.welcome,
+                    topic_key: TopicKey(topic_key),
+                    state: entry.state,
+                },
+                OUTREACH_BACKOFF,
+                Some(Box::new(move |delivered| Internal::MailboxDelivered {
+                    space: report_space,
+                    device,
+                    delivered,
+                })),
+            ),
+            (crate::WelcomeRoute::Direct(_), None) => {
+                tracing::warn!(space = ?space, "mailbox welcome without a topic key; not sent");
+                let _ = self.internal_tx.try_send(Internal::MailboxDelivered {
+                    space: report_space,
+                    device,
+                    delivered: false,
+                });
+            }
+            (crate::WelcomeRoute::Relay { invite, request }, _) => {
+                let welcome = entry
+                    .newcomer_key
+                    .map(|newcomer_key| harmony_depot::JoinWelcome {
+                        welcome: entry.welcome,
+                        newcomer_key,
+                        state: entry.state,
+                    });
+                self.depot_post_welcome(space, device, invite, request, welcome);
+            }
+        }
     }
 
     /// Write `space`'s mailbox (an empty one deletes the row).

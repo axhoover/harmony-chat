@@ -77,8 +77,10 @@ const SCHEMA_VERSION_KEY: &str = "schema_version";
 /// private channels, DEFERRED.md #118); 11 `CallEvent::{JoinIn, LeaveIn}` (a call line is
 /// indexed under the channel whose call it is about); 12 the `RELAY_COMMITS` durable
 /// commit buffer; 13 `CallEvent::{Join, Leave}(ChannelId)` (calls only in voice
-/// channels) and `SpaceContext::banned` in the stored MLS group context.
-pub const SCHEMA_VERSION: u64 = 13;
+/// channels) and `SpaceContext::banned` in the stored MLS group context; 14 relay joins (the runner's `JoinTicket` holds the invite's relay
+/// link and topic check, a mailbox Welcome may be routed into the relay folder, and the
+/// pending add's route names either; docs/relay.md §8).
+pub const SCHEMA_VERSION: u64 = 14;
 /// Per-space relay catch-up cursor sets (trust-model F1). Key is the space
 /// name; value is the cursors in saved order, each a fixed
 /// [`RELAY_MARK_RECORD_LEN`]-byte record (see [`encode_relay_marks`]). The table

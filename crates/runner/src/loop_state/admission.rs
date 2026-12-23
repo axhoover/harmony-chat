@@ -186,6 +186,7 @@ impl LoopState {
             .get_mut(&space)
             .is_some_and(|retry| retry.on_refused(sender, Instant::now()));
         if all_refused {
+            self.withdraw_depot_join(&space);
             self.membership.joins.remove(&space);
             self.membership.keypackage_dest.remove(&space);
             self.drop_join_ticket(engine, &space);
@@ -380,7 +381,7 @@ impl LoopState {
 
     /// Log a request to join (shown to members as a pending request), at most
     /// once per account per [`JOIN_REQUEST_REPOST`] from this member.
-    async fn log_join_request<S: RunnerStore>(
+    pub(crate) async fn log_join_request<S: RunnerStore>(
         &mut self,
         engine: &mut Engine<S>,
         space: &SpaceId,

@@ -215,6 +215,12 @@ pub enum KeyExchange {
         /// KeyPackage), so the host can keep the Welcome in a mailbox and resend
         /// it when that device asks again (DEFERRED.md #8).
         invitee: Option<harmony_core_types::SignatureKey>,
+        /// The space's topic key SEALED under this Welcome's epoch (the newcomer
+        /// exporter, `crypto/src/newcomer.rs`), for a Welcome delivered through a
+        /// channel the newcomer does not hold privately (the relay folder). Opened
+        /// by [`Engine::join_from_sealed_welcome`]. `None` if no topic key is stored
+        /// or sealing failed (a direct delivery does not need it).
+        newcomer_key: Option<Vec<u8>>,
     },
 }
 
@@ -769,6 +775,11 @@ pub enum EngineError {
     NoSpaceContext(SpaceId),
     #[error("no pending key package for channel {0:?}")]
     NotJoining(SpaceId),
+    /// A relay Welcome's topic key does not match the invite's check: the
+    /// Welcome is for a group someone else made, not the invited space
+    /// (docs/relay.md §8).
+    #[error("this welcome is not for the space the invite names: {0:?}")]
+    NotTheInvitedSpace(SpaceId),
     #[error("a commit is already in flight for channel {0:?}; finalize or resolve it first")]
     CommitInFlight(SpaceId),
     /// A commit (or the Welcome of an add) came out bigger than its carrier can

@@ -196,6 +196,61 @@ impl DepotConfig {
     }
 }
 
+/// Just enough of a space's depot to REACH it: its URL and login, without the
+/// space's settings. An invite link carries this (docs/relay.md §8) so a newcomer
+/// can leave its join request in the relay folder while no member is online. It
+/// is the same share link every member already holds.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DepotAccess {
+    pub url: String,
+    pub username: String,
+    pub password: String,
+}
+
+impl std::fmt::Debug for DepotAccess {
+    // Never print the password (tickets and invites are logged at debug).
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DepotAccess")
+            .field("url", &self.url)
+            .field("username", &self.username)
+            .field(
+                "password",
+                &if self.password.is_empty() { "" } else { "***" },
+            )
+            .finish()
+    }
+}
+
+impl DepotAccess {
+    /// A config to open a backend with: this login and every setting at its
+    /// default (a joiner reads and writes only its join folder, so the space's
+    /// mode, retention and size cap do not apply).
+    pub fn to_config(&self) -> DepotConfig {
+        DepotConfig {
+            username: self.username.clone(),
+            password: self.password.clone(),
+            ..DepotConfig::new(self.url.clone())
+        }
+    }
+
+    /// The same checks as [`DepotConfig::validate`]: an access read from an
+    /// invite link is untrusted input.
+    pub fn validate(&self) -> Result<(), DepotConfigError> {
+        self.to_config().validate()
+    }
+}
+
+impl DepotConfig {
+    /// The URL and login of this depot (what an invite link carries).
+    pub fn access(&self) -> DepotAccess {
+        DepotAccess {
+            url: self.url.clone(),
+            username: self.username.clone(),
+            password: self.password.clone(),
+        }
+    }
+}
+
 /// `path` with every `%XX` escape decoded, repeatedly until none is left (so a
 /// double escape cannot hide a segment either). `None` for a malformed escape or
 /// a result that is not UTF-8.
@@ -389,5 +444,32 @@ mod tests {
         assert!(nextcloud_share_config("https://cloud.example.com/f/123", "").is_none());
         assert!(nextcloud_share_config("https://cloud.example.com/s/", "").is_none());
         assert!(nextcloud_share_config("http://cloud.example.com/s/abc", "").is_none());
+    }
+
+    #[test]
+    fn an_invites_relay_access_hides_its_password_and_is_validated() {
+        let mut config = DepotConfig::new("https://cloud.example.com/public.php/dav/files/abc");
+        config.username = "anonymous".into();
+        config.password = "hunter2".into();
+        config.mode = DepotMode::DepotOnly;
+        let access = config.access();
+        assert!(!format!("{access:?}").contains("hunter2"));
+        assert_eq!(access.validate(), Ok(()));
+        let back = access.to_config();
+        assert_eq!(back.url, config.url);
+        assert_eq!(back.password, "hunter2");
+        // Settings are not carried: a joiner uses the defaults.
+        assert_eq!(back.mode, DepotMode::default());
+        // An account URL or plain http to another host is refused, as for a config.
+        let account = DepotAccess {
+            url: "https://cloud.example.com/remote.php/dav/files/alex".into(),
+            ..access.clone()
+        };
+        assert_eq!(account.validate(), Err(DepotConfigError::AccountUrl));
+        let plain = DepotAccess {
+            url: "http://cloud.example.com/s/abc".into(),
+            ..access
+        };
+        assert_eq!(plain.validate(), Err(DepotConfigError::Scheme));
     }
 }

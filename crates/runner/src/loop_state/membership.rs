@@ -9,7 +9,7 @@ pub(crate) struct MembershipState {
     /// one entry per space — set when an add is issued, cleared when its Welcome
     /// routes — because invites are serialized one at a time (see
     /// [`LoopState::pending_invites`]).
-    pub(crate) welcome_dest: HashMap<SpaceId, PeerAddr>,
+    pub(crate) welcome_dest: HashMap<SpaceId, crate::WelcomeRoute>,
     /// Per DELETED space (DEFERRED.md #119), when this run first saw it deleted
     /// (wall-clock ms). It is forgotten once the relay retention has passed since
     /// the earlier of that and the deleter's own timestamp, so a deleter's clock
@@ -235,6 +235,9 @@ impl LoopState {
         // Welcome arrives, also across restarts (DEFERRED.md #8). The ticket (the
         // invite secret and our note, #117) is kept with it.
         self.set_join_ticket(engine, &space, ticket);
+        // With a relay link in the invite, the request also waits in the relay
+        // folder, so a member can admit us while we are offline (docs/relay.md §8).
+        self.start_depot_join(engine, &space);
         self.start_join(engine, space, bootstrap).await
     }
 
@@ -257,11 +260,25 @@ impl LoopState {
             tracing::warn!(space = ?space, "welcome for a channel we are already in; ignored");
             return;
         }
+        // An invite carries a check on the real space's topic key: anyone who
+        // saw our KeyPackage could welcome it into a group of its own, and that
+        // Welcome is refused here (docs/relay.md §8).
+        if let Some(check) = self
+            .admission
+            .tickets
+            .get(&space)
+            .and_then(|t| t.topic_check)
+        {
+            if harmony_depot::topic_check(&topic_key.0, &space.0) != check {
+                tracing::warn!(space = ?space, "welcome for another group than the invited space; ignored");
+                return;
+            }
+        }
         if let Err(e) = engine.save_topic_key(&space, &topic_key.0) {
             tracing::warn!(error = %e, space = ?space, "could not persist topic key; welcome not applied");
             return;
         }
-        let mut step = match engine.join_from_welcome(&space, &welcome, now_ms()) {
+        let step = match engine.join_from_welcome(&space, &welcome, now_ms()) {
             Ok(step) => step,
             Err(e) => {
                 if let Err(del) = engine.delete_topic_key(&space) {
@@ -271,6 +288,21 @@ impl LoopState {
                 return;
             }
         };
+        self.finish_join(engine, space, step, topic_key, state)
+            .await;
+    }
+
+    /// Everything after the engine joined `space` from a Welcome (direct, or
+    /// from the relay folder): apply the state bundle, subscribe the overlay,
+    /// end the pending join, and hold the join step until the overlay connects.
+    pub(crate) async fn finish_join<S: RunnerStore>(
+        &mut self,
+        engine: &mut Engine<S>,
+        space: SpaceId,
+        mut step: harmony_engine::EngineStep,
+        topic_key: TopicKey,
+        state: Option<Vec<u8>>,
+    ) {
         // The admitter's state bundle: the space's channels, emoji and recent
         // history, which we could never decrypt (they predate our epoch). Its
         // messages are in the store before the held `SpaceJoined` drains, and the
@@ -300,7 +332,12 @@ impl LoopState {
             tracing::warn!(error = %e, space = ?space, "joined from welcome but could not subscribe the overlay");
         }
         self.membership.topic_keys.insert(space.clone(), topic_key);
-        // The pending join is done (DEFERRED.md #8), and its ticket (#117).
+        // The pending join is done (DEFERRED.md #8), and its ticket (#117), and
+        // its request in the relay folder (docs/relay.md §8).
+        self.withdraw_depot_join(&space);
+        // Start the space's relay link now, so even our first post goes there
+        // (a space that has a relay may have nobody else online).
+        self.sync_depot(engine, &space);
         self.membership.joins.remove(&space);
         self.drop_join_ticket(engine, &space);
         self.membership.keypackage_dest.remove(&space);
@@ -614,7 +651,13 @@ impl LoopState {
         if engine.has_device(&space, &invitee) && !engine.is_departing(&space, &invitee) {
             // A device we seated but whose Welcome has not reached it yet asks
             // again (DEFERRED.md #8): resend it from the mailbox.
-            if self.resend_welcome(engine, &space, invitee, reply, sender) {
+            if self.resend_welcome(
+                engine,
+                &space,
+                invitee,
+                crate::WelcomeRoute::Direct(reply),
+                sender,
+            ) {
                 return;
             }
             tracing::info!(
@@ -636,23 +679,34 @@ impl LoopState {
         // A joiner retries its request until it is seated (DEFERRED.md #8), so a
         // queued request from the same device is REPLACED by the newest one (its
         // current KeyPackage and reply address), never queued twice.
+        let request = PendingInvite {
+            invitee,
+            key_package,
+            route: crate::WelcomeRoute::Direct(reply),
+            sender,
+            proof: request.proof,
+        };
+        self.queue_admitted(engine, &space, request).await;
+    }
+
+    /// Queue an admitted joiner's add (replacing a queued request from the same
+    /// device: a joiner retries until it is seated), then pump.
+    pub(crate) async fn queue_admitted<S: RunnerStore>(
+        &mut self,
+        engine: &mut Engine<S>,
+        space: &SpaceId,
+        request: PendingInvite,
+    ) {
         let queue = self
             .membership
             .pending_invites
             .entry(space.clone())
             .or_default();
-        let request = PendingInvite {
-            invitee,
-            key_package,
-            reply,
-            sender,
-            proof: request.proof,
-        };
         match queue.iter_mut().find(|q| q.invitee == request.invitee) {
             Some(queued) => *queued = request,
             None => queue.push_back(request),
         }
-        self.pump_invites(engine, &space).await;
+        self.pump_invites(engine, space).await;
     }
 
     /// Issue the next queued add for `space`, if any, AS LONG AS no membership
@@ -717,7 +771,7 @@ impl LoopState {
                     engine,
                     space,
                     invite.invitee,
-                    invite.reply,
+                    invite.route,
                     invite.sender,
                 ) {
                     // Seated, and no Welcome of ours is waiting for it (DEFERRED.md
@@ -751,13 +805,13 @@ impl LoopState {
             // Welcome is still pending.
             self.membership
                 .welcome_dest
-                .insert(space.clone(), invite.reply.clone());
+                .insert(space.clone(), invite.route.clone());
             // The route rides the engine's durable pending-commit record too, so the
             // Welcome still finds the invitee if we restart before it finalizes.
             match engine.add_member_admitted(
                 space,
                 &invite.key_package,
-                Some(crate::encode_peer(&invite.reply)),
+                Some(invite.route.hint()),
                 invite_key,
                 now_ms(),
             ) {
@@ -852,23 +906,50 @@ impl LoopState {
                 route,
                 state,
                 invitee,
+                newcomer_key,
             } => {
                 let state = welcome_state_that_fits(&space, bytes.len(), state);
-                match self
+                let Some(dest) = self
                     .membership
                     .welcome_dest
                     .remove(&space)
-                    .or_else(|| route.as_ref().and_then(crate::decode_peer))
-                {
-                    // The newcomer needs the space's topic key to reach the overlay
-                    // (#105); hand out exactly the key we are subscribed under.
-                    Some(dest) => {
-                        match (self.membership.topic_keys.get(&space).cloned(), invitee) {
-                            // Keep it in the mailbox until delivered (DEFERRED.md #8).
-                            (Some(topic_key), Some(device)) => {
-                                self.post_welcome(space, device, dest, bytes, topic_key, state);
-                            }
-                            (Some(topic_key), None) => self.direct_send(
+                    .or_else(|| route.as_ref().and_then(crate::WelcomeRoute::from_hint))
+                else {
+                    tracing::warn!(space = ?space, "no invitee recorded for welcome; cannot route");
+                    return;
+                };
+                // The newcomer needs the space's topic key to reach the overlay
+                // (#105); hand out exactly the key we are subscribed under. A
+                // relay Welcome carries it sealed (`newcomer_key`) instead.
+                let topic_key = self.membership.topic_keys.get(&space).cloned();
+                if topic_key.is_none() && matches!(dest, crate::WelcomeRoute::Direct(_)) {
+                    tracing::error!(space = ?space, "no topic key for a channel we admitted into; welcome not sent");
+                    return;
+                }
+                match (dest, invitee) {
+                    // Keep it in the mailbox until delivered (DEFERRED.md #8).
+                    (dest, Some(device)) => {
+                        if matches!(dest, crate::WelcomeRoute::Relay { .. })
+                            && newcomer_key.is_none()
+                        {
+                            // Never put the topic key in the relay folder in the
+                            // clear: without a sealed copy the Welcome cannot go there.
+                            tracing::warn!(space = ?space, "no sealed topic key; relay welcome not sent");
+                            return;
+                        }
+                        self.post_welcome(
+                            space,
+                            device,
+                            dest,
+                            bytes,
+                            topic_key,
+                            state,
+                            newcomer_key,
+                        );
+                    }
+                    (crate::WelcomeRoute::Direct(dest), None) => {
+                        if let Some(topic_key) = topic_key {
+                            self.direct_send(
                                 dest,
                                 KxArtifact::Welcome {
                                     space,
@@ -876,14 +957,11 @@ impl LoopState {
                                     topic_key,
                                     state,
                                 },
-                            ),
-                            (None, _) => {
-                                tracing::error!(space = ?space, "no topic key for a channel we admitted into; welcome not sent");
-                            }
+                            );
                         }
                     }
-                    None => {
-                        tracing::warn!(space = ?space, "no invitee recorded for welcome; cannot route");
+                    (crate::WelcomeRoute::Relay { .. }, None) => {
+                        tracing::warn!(space = ?space, "relay welcome without an invitee; not sent");
                     }
                 }
             }

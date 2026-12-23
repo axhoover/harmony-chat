@@ -39,8 +39,14 @@ fn engine_config() -> EngineConfig {
     }
 }
 
-fn runner_config(relay: &Arc<MemoryBackend>) -> RunnerConfig {
+fn memory_backends(relay: &Arc<MemoryBackend>) -> DepotBackends {
     let relay = Arc::clone(relay);
+    DepotBackends(Arc::new(move |_config: &DepotConfig| {
+        Ok(Arc::clone(&relay) as Arc<dyn DepotBackend>)
+    }))
+}
+
+fn runner_config_with(depot_backends: DepotBackends) -> RunnerConfig {
     RunnerConfig {
         tick_interval: Duration::from_millis(50),
         connectivity_timeout: Duration::from_secs(15),
@@ -50,9 +56,7 @@ fn runner_config(relay: &Arc<MemoryBackend>) -> RunnerConfig {
         presence_interval: Duration::from_secs(3600),
         command_buffer: 256,
         avatar_dir: None,
-        depot_backends: DepotBackends(Arc::new(move |_config: &DepotConfig| {
-            Ok(Arc::clone(&relay) as Arc<dyn DepotBackend>)
-        })),
+        depot_backends,
     }
 }
 
@@ -66,12 +70,16 @@ struct Peer {
 }
 
 async fn spawn_peer(name: &str, relay: &Arc<MemoryBackend>) -> Peer {
+    spawn_peer_with(name, memory_backends(relay)).await
+}
+
+async fn spawn_peer_with(name: &str, backends: DepotBackends) -> Peer {
     let dir = tempfile::tempdir().expect("tempdir");
     let keystore_path = dir.path().join("keystore.json");
     let store_path = dir.path().join("store.redb");
     let keystore = Keystore::create(&keystore_path, name, PASSWORD).expect("keystore");
     let id = keystore.identity();
-    start(keystore, &store_path, relay)
+    start_with(keystore, &store_path, backends)
         .await
         .into_peer(id, keystore_path, store_path, dir)
 }
@@ -97,7 +105,7 @@ impl Started {
     }
 }
 
-async fn start(keystore: Keystore, store_path: &PathBuf, relay: &Arc<MemoryBackend>) -> Started {
+async fn start_with(keystore: Keystore, store_path: &PathBuf, backends: DepotBackends) -> Started {
     let store = RedbStore::open(store_path).expect("store");
     let engine = Engine::new(
         keystore,
@@ -113,7 +121,7 @@ async fn start(keystore: Keystore, store_path: &PathBuf, relay: &Arc<MemoryBacke
     )
     .await
     .expect("transport");
-    let (handle, join) = Runner::spawn(engine, transport, runner_config(relay));
+    let (handle, join) = Runner::spawn(engine, transport, runner_config_with(backends));
     Started(handle, join)
 }
 
@@ -132,16 +140,17 @@ async fn stop(peer: &mut Option<Peer>) -> Peer {
 }
 
 async fn restart(peer: Peer, relay: &Arc<MemoryBackend>) -> Peer {
+    restart_with(peer, memory_backends(relay)).await
+}
+
+async fn restart_with(peer: Peer, backends: DepotBackends) -> Peer {
     let keystore = Keystore::open(&peer.keystore_path)
         .expect("reopen keystore")
         .unlock_with_password(PASSWORD)
         .expect("unlock");
-    start(keystore, &peer.store_path, relay).await.into_peer(
-        peer.id,
-        peer.keystore_path,
-        peer.store_path,
-        peer._dir,
-    )
+    start_with(keystore, &peer.store_path, backends)
+        .await
+        .into_peer(peer.id, peer.keystore_path, peer.store_path, peer._dir)
 }
 
 async fn wait_for(
@@ -213,6 +222,8 @@ async fn space_with_relay(
                 invite: Some(seed),
                 name: "bob".into(),
                 note: String::new(),
+                relay: None,
+                topic_check: None,
             },
         )
         .await
@@ -518,4 +529,488 @@ async fn a_full_relay_refuses_uploads_until_pruning_makes_room() {
     b.handle.shutdown().await;
     timeout(T, a.join).await.expect("a ended").expect("clean");
     timeout(T, b.join).await.expect("b ended").expect("clean");
+}
+
+/// The join folders' files of one kind in the relay (`<join tag>/<kind>/<id>.hd`;
+/// a space folder's frame files sit one level deeper, `<space>/w/<run>/<seq>.hd`).
+fn join_files(relay: &MemoryBackend, kind: &str) -> Vec<String> {
+    relay
+        .file_paths()
+        .into_iter()
+        .filter(|p| {
+            let parts: Vec<&str> = p.split('/').collect();
+            parts.len() == 3 && parts[1] == kind
+        })
+        .collect()
+}
+
+fn join_requests(relay: &MemoryBackend) -> Vec<String> {
+    join_files(relay, "r")
+}
+
+async fn wait_until(label: &str, mut done: impl FnMut() -> bool) {
+    timeout(T, async {
+        while !done() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {label}"));
+}
+
+/// The headline of relay joins (docs/relay.md §8): C holds an invite that carries
+/// the relay link, and NOBODY is online when C asks. C's request waits in the
+/// relay; A comes online later (C is gone by then) and admits C there; A leaves
+/// again and C comes back to find its Welcome. C and A are never online together,
+/// yet C joins, with the space's history, and can post.
+#[tokio::test]
+async fn a_newcomer_joins_through_the_relay_while_nobody_is_online() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_test_writer()
+        .try_init();
+    let relay = Arc::new(MemoryBackend::new());
+    let (ch, a, mut a_events, b, b_events) =
+        space_with_relay(&relay, DepotMode::DepotAndPeers).await;
+    drop(b_events);
+    a.handle
+        .send_op(ch.clone(), post("before you came"), None)
+        .await
+        .expect("post");
+    let seed = a
+        .handle
+        .create_invite(
+            ch.clone(),
+            InviteOptions {
+                valid_for_ms: None,
+                ..InviteOptions::default()
+            },
+        )
+        .await
+        .expect("invite");
+    wait_for(&mut a_events, "the invite landed", |e| {
+        // B's invite is the first.
+        matches!(e, EngineEvent::SpaceContextChanged { space, context }
+            if space == &ch && context.invites.len() == 2)
+    })
+    .await;
+    let topic_check = a
+        .handle
+        .invite_check(ch.clone())
+        .await
+        .expect("invite check")
+        .expect("A holds the topic key");
+    let a_addr = a.handle.local_peer_addr();
+    let mut a = Some(a);
+    let mut b = Some(b);
+    let a_off = stop(&mut a).await;
+    let _b_off = stop(&mut b).await;
+
+    // C asks while nobody is online: its request waits in the relay.
+    let c = spawn_peer("carol", &relay).await;
+    let c_id = c.id.clone();
+    c.handle
+        .join_space_with(
+            ch.clone(),
+            vec![a_addr],
+            JoinTicket {
+                invite: Some(seed),
+                name: "carol".into(),
+                note: "from the relay".into(),
+                relay: Some(relay_config(DepotMode::DepotAndPeers).access()),
+                topic_check: Some(topic_check),
+            },
+        )
+        .await
+        .expect("join");
+    wait_until("C's request in the relay", || {
+        !join_requests(&relay).is_empty()
+    })
+    .await;
+    // The request is sealed: neither the name nor the note is readable.
+    for path in join_requests(&relay) {
+        let bytes = relay.get(&path).await.expect("get").expect("present");
+        assert!(!bytes.windows(14).any(|w| w == b"from the relay"));
+    }
+    let mut c = Some(c);
+    let c_off = stop(&mut c).await;
+
+    // A comes back alone and admits C from the relay.
+    let a2 = restart(a_off, &relay).await;
+    wait_until("A's welcome in the relay", || {
+        !join_files(&relay, "w").is_empty()
+    })
+    .await;
+    let mut a = Some(a2);
+    let _a_off = stop(&mut a).await;
+
+    // C comes back alone, finds its Welcome and joins.
+    let c2 = restart(c_off, &relay).await;
+    let mut c_events = c2.handle.events().expect("c events");
+    wait_for(
+        &mut c_events,
+        "C joined through the relay",
+        |e| matches!(e, EngineEvent::SpaceJoined(s) if s == &ch),
+    )
+    .await;
+    let history = c2.handle.history(ch.clone()).await.expect("history");
+    assert!(
+        history.iter().any(|m| m
+            .content
+            .text_and_mentions()
+            .is_some_and(|(t, _)| t == "before you came")),
+        "the shared history came with the welcome"
+    );
+    // C's request is gone from the relay once it is in.
+    wait_until("C's request withdrawn", || join_requests(&relay).is_empty()).await;
+    c2.handle
+        .send_op(ch.clone(), post("hello from carol"), None)
+        .await
+        .expect("C can post");
+    wait_for(&mut c_events, "C's post reached the relay", |e| {
+        matches!(e, EngineEvent::MessageSent { .. })
+    })
+    .await;
+    assert!(c2
+        .handle
+        .members(ch.clone())
+        .await
+        .expect("members")
+        .contains(&c_id));
+    c2.handle.shutdown().await;
+    timeout(T, c2.join).await.expect("c2 ended").expect("clean");
+}
+
+async fn wait_long(rx: &mut StateEvents, label: &str, pred: impl Fn(&EngineEvent) -> bool) {
+    timeout(Duration::from_secs(120), async {
+        loop {
+            match rx.recv().await {
+                Some(ev) if pred(&ev) => return,
+                Some(_) => continue,
+                None => panic!("event stream closed before {label}"),
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {label}"));
+}
+
+/// An invite that needs approval, used through the relay while TWO members scan
+/// it: the request shows as waiting for approval, a member approves, and exactly
+/// one of the two admits (the claim), with C never reachable directly (its only
+/// contact is gone).
+#[tokio::test]
+async fn an_approval_invite_through_the_relay_with_two_members_scanning() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_test_writer()
+        .try_init();
+    let relay = Arc::new(MemoryBackend::new());
+    // The relay's clock runs (commits read from it apply once its commit window
+    // has passed by the SERVER's clock).
+    let clock = {
+        let relay = Arc::clone(&relay);
+        tokio::spawn(async move {
+            let start = std::time::Instant::now();
+            loop {
+                let elapsed = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+                relay.set_now(1_000_000 + elapsed);
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+    };
+    let (ch, a, mut a_events, b, b_events) = space_with_relay(&relay, DepotMode::DepotOnly).await;
+    let seed = a
+        .handle
+        .create_invite(
+            ch.clone(),
+            InviteOptions {
+                valid_for_ms: None,
+                approval: true,
+                ..InviteOptions::default()
+            },
+        )
+        .await
+        .expect("invite");
+    wait_for(&mut a_events, "the invite landed", |e| {
+        matches!(e, EngineEvent::SpaceContextChanged { space, context }
+            if space == &ch && context.invites.len() == 2)
+    })
+    .await;
+    let topic_check = a
+        .handle
+        .invite_check(ch.clone())
+        .await
+        .expect("invite check")
+        .expect("A holds the topic key");
+    // C's only listed contact is gone, so only the relay can carry its request.
+    let gone = spawn_peer("dave", &relay).await;
+    let gone_addr = gone.handle.local_peer_addr();
+    let mut gone = Some(gone);
+    let _ = stop(&mut gone).await;
+
+    let c = spawn_peer("carol", &relay).await;
+    let mut c_events = c.handle.events().expect("c events");
+    c.handle
+        .join_space_with(
+            ch.clone(),
+            vec![gone_addr],
+            JoinTicket {
+                invite: Some(seed),
+                name: "carol".into(),
+                note: "let me in".into(),
+                relay: Some(relay_config(DepotMode::DepotOnly).access()),
+                topic_check: Some(topic_check),
+            },
+        )
+        .await
+        .expect("join");
+    wait_long(
+        &mut c_events,
+        "C told it waits for approval",
+        |e| matches!(e, EngineEvent::JoinAwaitingApproval { space } if space == &ch),
+    )
+    .await;
+    // A member logged the request for the others to see.
+    let requested = |e: &EngineEvent| matches!(e, EngineEvent::MessageReceived(m) if matches!(m.content, Content::Admission(_)));
+    wait_long(&mut a_events, "a request logged", requested).await;
+    a.handle
+        .edit_space_context(ch.clone(), ContextEdit::Approve(c.id.clone()))
+        .await
+        .expect("approve");
+    wait_long(
+        &mut c_events,
+        "C joined after approval",
+        |e| matches!(e, EngineEvent::SpaceJoined(s) if s == &ch),
+    )
+    .await;
+    // Both members agree C is in (one add, applied by both).
+    drop(b_events);
+    for (peer, who) in [(&a, "A"), (&b, "B")] {
+        timeout(Duration::from_secs(60), async {
+            loop {
+                let members = peer.handle.members(ch.clone()).await.expect("members");
+                if members.contains(&c.id) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{who} never saw C as a member"));
+    }
+    // Exactly one Welcome was written.
+    assert_eq!(join_files(&relay, "w").len(), 0, "C withdrew it once in");
+    for peer in [a, b, c] {
+        peer.handle.shutdown().await;
+        timeout(T, peer.join).await.expect("ended").expect("clean");
+    }
+    clock.abort();
+}
+
+/// The relay-join headline against a REAL WebDAV server (ignored by default; CI has
+/// none). Run with a dedicated, empty folder:
+///
+/// ```text
+/// HARMONY_TEST_WEBDAV_URL=http://127.0.0.1:8899/relay/ HARMONY_TEST_WEBDAV_USER=anonymous \
+/// HARMONY_TEST_WEBDAV_PASSWORD=... cargo test -p harmony-runner --test relay -- --ignored real_webdav
+/// ```
+///
+/// A founds a space with that relay, B joins live; then everyone goes offline. C
+/// asks to join through the relay, goes offline; A comes back alone and admits C;
+/// A goes offline; C comes back alone and joins; C posts; B comes back alone and
+/// reads it. Nobody but A and B in the first step is ever online together.
+#[tokio::test]
+#[ignore = "needs a real WebDAV server: set HARMONY_TEST_WEBDAV_URL"]
+async fn real_webdav_a_newcomer_joins_while_nobody_is_online() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_test_writer()
+        .try_init();
+    let url = std::env::var("HARMONY_TEST_WEBDAV_URL").expect("HARMONY_TEST_WEBDAV_URL");
+    let config = DepotConfig {
+        username: std::env::var("HARMONY_TEST_WEBDAV_USER").unwrap_or_default(),
+        password: std::env::var("HARMONY_TEST_WEBDAV_PASSWORD").unwrap_or_default(),
+        mode: DepotMode::DepotOnly,
+        ..DepotConfig::new(url)
+    };
+    let backends = DepotBackends::default();
+    let a = spawn_peer_with("alice", backends.clone()).await;
+    let b = spawn_peer_with("bob", backends.clone()).await;
+    let mut a_events = a.handle.events().expect("a events");
+    let mut b_events = b.handle.events().expect("b events");
+    let ch = a.handle.create_space("real relay").await.expect("create");
+    let seed = a
+        .handle
+        .create_invite(
+            ch.clone(),
+            InviteOptions {
+                valid_for_ms: None,
+                ..InviteOptions::default()
+            },
+        )
+        .await
+        .expect("invite");
+    b.handle
+        .join_space_with(
+            ch.clone(),
+            vec![a.handle.local_peer_addr()],
+            JoinTicket {
+                invite: Some(seed),
+                name: "bob".into(),
+                note: String::new(),
+                relay: None,
+                topic_check: None,
+            },
+        )
+        .await
+        .expect("join");
+    wait_for(
+        &mut b_events,
+        "B joined",
+        |e| matches!(e, EngineEvent::SpaceJoined(c) if c == &ch),
+    )
+    .await;
+    timeout(T, a.handle.test_depot(ch.clone(), config.clone()))
+        .await
+        .expect("test timeout")
+        .expect("relay usable");
+    a.handle
+        .edit_space_context(ch.clone(), ContextEdit::SetDepot(Some(config.clone())))
+        .await
+        .expect("set relay");
+    for (events, who) in [(&mut a_events, "A"), (&mut b_events, "B")] {
+        wait_for(events, &format!("{who} sees the relay working"), |e| {
+            matches!(
+                e,
+                EngineEvent::DepotStatusChanged {
+                    status: DepotStatus::Ok,
+                    ..
+                }
+            )
+        })
+        .await;
+    }
+    a.handle
+        .send_op(ch.clone(), post("before carol"), None)
+        .await
+        .expect("post");
+    wait_for(&mut a_events, "A's post reached the relay", |e| {
+        matches!(e, EngineEvent::MessageSent { .. })
+    })
+    .await;
+    let seed = a
+        .handle
+        .create_invite(
+            ch.clone(),
+            InviteOptions {
+                valid_for_ms: None,
+                ..InviteOptions::default()
+            },
+        )
+        .await
+        .expect("invite");
+    wait_for(&mut a_events, "the invite landed", |e| {
+        matches!(e, EngineEvent::SpaceContextChanged { space, context }
+            if space == &ch && context.invites.len() == 2)
+    })
+    .await;
+    // Let B read the invite commit from the relay before everyone leaves.
+    tokio::time::sleep(Duration::from_secs(25)).await;
+    let topic_check = a
+        .handle
+        .invite_check(ch.clone())
+        .await
+        .expect("invite check")
+        .expect("A holds the topic key");
+    let a_addr = a.handle.local_peer_addr();
+    drop(a_events);
+    drop(b_events);
+    let mut a = Some(a);
+    let mut b = Some(b);
+    let a_off = stop(&mut a).await;
+    let b_off = stop(&mut b).await;
+
+    let c = spawn_peer_with("carol", backends.clone()).await;
+    c.handle
+        .join_space_with(
+            ch.clone(),
+            vec![a_addr],
+            JoinTicket {
+                invite: Some(seed),
+                name: "carol".into(),
+                note: "via the real relay".into(),
+                relay: Some(config.access()),
+                topic_check: Some(topic_check),
+            },
+        )
+        .await
+        .expect("join");
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let mut c = Some(c);
+    let c_off = stop(&mut c).await;
+
+    // A comes back alone, admits C, and goes again once the Welcome is out.
+    let a2 = restart_with(a_off, backends.clone()).await;
+    let a2_id = a2.id.clone();
+    let mut members_seen = false;
+    for _ in 0..120 {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        if a2.handle.members(ch.clone()).await.expect("members").len() >= 3 {
+            members_seen = true;
+            break;
+        }
+    }
+    assert!(members_seen, "A admitted C from the relay");
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let mut a = Some(a2);
+    let _ = stop(&mut a).await;
+
+    // C comes back alone and joins from the relay.
+    let c2 = restart_with(c_off, backends.clone()).await;
+    let mut c_events = c2.handle.events().expect("c events");
+    wait_for(
+        &mut c_events,
+        "C joined through the relay",
+        |e| matches!(e, EngineEvent::SpaceJoined(s) if s == &ch),
+    )
+    .await;
+    let history = c2.handle.history(ch.clone()).await.expect("history");
+    assert!(history.iter().any(|m| m
+        .content
+        .text_and_mentions()
+        .is_some_and(|(t, _)| t == "before carol")));
+    assert!(c2
+        .handle
+        .members(ch.clone())
+        .await
+        .expect("members")
+        .contains(&a2_id));
+    c2.handle
+        .send_op(ch.clone(), post("carol was here"), None)
+        .await
+        .expect("post");
+    wait_for(&mut c_events, "C's post reached the relay", |e| {
+        matches!(e, EngineEvent::MessageSent { .. })
+    })
+    .await;
+    let mut c = Some(c2);
+    let _ = stop(&mut c).await;
+
+    // B comes back alone and reads C's post from the relay.
+    let b2 = restart_with(b_off, backends).await;
+    let mut b_events = b2.handle.events().expect("b events");
+    timeout(Duration::from_secs(90), async {
+        loop {
+            match b_events.recv().await {
+                Some(e) if is_text(&e, "carol was here") => break,
+                Some(_) => continue,
+                None => panic!("closed"),
+            }
+        }
+    })
+    .await
+    .expect("B read C's post");
+    b2.handle.shutdown().await;
+    timeout(T, b2.join).await.expect("b2 ended").expect("clean");
 }

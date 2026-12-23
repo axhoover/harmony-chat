@@ -168,7 +168,11 @@ pub const MAX_LOGICAL: u64 = 1 << 48;
 /// `InviteRefusal::Banned`, the `BAN_MEMBERS` permission bit) and calls only in
 /// voice channels (`CallEvent` is `Join(ChannelId)` / `Leave(ChannelId)`; the
 /// `#general` room is gone).
-pub const PROTOCOL_VERSION: u32 = 23;
+/// 24: joins through the relay folder (`docs/relay.md` §8): per-invite join folders
+/// (`harmony_depot::join`), the topic key sealed for a newcomer under the Welcome
+/// epoch's exporter (`crypto/src/newcomer.rs`), and invite links (version 3) that
+/// may carry the relay link and always carry a check on the topic key.
+pub const PROTOCOL_VERSION: u32 = 24;
 
 /// Bounded trust on a peer's ADVERTISED protocol version (mirrors
 /// [`EPOCH_BEHIND_LOOKAHEAD`]). A beat's `protocol` is self-asserted by the (authenticated)

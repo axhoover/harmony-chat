@@ -197,3 +197,88 @@ Rotating automatically is future work (DEFERRED.md #120): it needs either the Ne
 sharing API with an account credential (which this design refuses to put in a space) or
 an owner's device acting on removal, and a per-epoch key for the outer seal so a removed
 member also loses the frame boundaries.
+
+## 8. Joining through the relay
+
+Without a relay, a newcomer needs one listed member online at the same time to be
+admitted (DEFERRED.md #8). With one, the join request and the Welcome wait in the folder.
+
+**The invite.** An invite link (version 3) may carry the space's relay link
+(`DepotAccess`: URL and login, never the space's settings). The invite dialog includes it
+by default when the space has a relay, with a switch to leave it out (Alex, 2026-12-23).
+The joiner checks it like a space's relay (`DepotAccess::validate`: https, never a
+Nextcloud account URL) and drops it if it fails.
+
+**The join folder.** Each invite has its own folder at the relay root,
+`<join tag>/{r,c,s,w}/<request>.hd`, where every name and the seal key derive from the space
+id AND the invite's key id (`harmony_depot::join::JoinKeys`). The joiner has both from its
+link; members have both from the space context. A join tag looks like a space folder, so
+the folder stays "dedicated", and the joiner runs the same dedicated-folder check before
+its first write.
+
+1. The joiner writes its request (`r/`): its KeyPackage, the invite proof over it, and the
+   name and note an approving member sees. The request id is a keyed hash of the
+   KeyPackage, so the joiner's re-sends (the same persisted KeyPackage) keep one name. It
+   keeps asking its direct contacts too; whichever path admits it first wins.
+2. Every member whose relay works scans the folders of the space's live invites (every
+   30 s in Relay only mode, every minute with peers) and runs a request through the SAME
+   checks as a direct one: `Engine::admission` now and again when the add is issued, then
+   the add commit, which every member authorizes (`authorize_commit`). Waiting for approval
+   logs the request in the space once (the first member to leave a `Pending` status) and a
+   refusal leaves a `Refused` status.
+3. To admit, a member writes a CLAIM (`c/`) with a fresh nonce, waits 5 s, and goes on only
+   if its claim is still the one there, so two members polling at once do not both add the
+   joiner (the single-concurrent-commit invariant, CLAUDE.md). A claim younger than 10 min
+   holds off everyone else; an older one is deleted.
+4. Once its add commit finalizes, the member writes the Welcome (`w/`) from its durable
+   Welcome mailbox, and rewrites it for the mailbox's 7 days whenever a scan finds the
+   request still unanswered.
+5. The joiner reads its Welcome, joins (`Engine::join_from_sealed_welcome`), applies the
+   state bundle, starts the space's relay link at once (so its first post goes there), and
+   deletes everything about its request. Requests and Welcomes older than 7 days, and junk
+   that does not open, are deleted by any member.
+
+**What is sealed, and from whom.** Join files are sealed under the invite-derived key, so
+the folder's operator and anyone with only the share link learn nothing but sizes and
+timing. Everyone who holds the INVITE can open them, so nothing in them may be secret from
+an invite holder:
+
+- the request shows the joiner's account and device and its name and note: what the member
+  it reaches sees anyway;
+- the Welcome is MLS-encrypted to the joiner's KeyPackage;
+- the topic key never goes there in the clear: the admitter's engine seals it under an MLS
+  exporter of the Welcome's epoch (`"harmony newcomer secret v1"`, `crypto/src/newcomer.rs`),
+  which only members of that epoch can derive. The joiner opens it from the joined group
+  before anything is persisted and saves it before the group state;
+- the state bundle is sealed to the Welcome's epoch, as always;
+- a status or a claim carries no authority. A joiner shows a status but never ends its join
+  on one; a forged claim only delays the join until it goes stale.
+
+**A Welcome into the wrong group.** A KeyPackage can be welcomed into ANY MLS group, and the
+joiner's KeyPackage sits in the join folder, so an invite holder could write a Welcome into
+a group of its own that claims to be the space, and the joiner would then post there. The
+same holds on the direct path for any contact the joiner asks (checking the Welcome's group
+id would not help: a fake group can pick the space id as its group id). So EVERY invite
+link carries `topic_check` = BLAKE3 derive-key (`"harmony-chat 2026-12-23 invite topic check
+v1"`, topic key ‖ space id) (`harmony_depot::topic_check`, `RunnerHandle::invite_check`,
+`JoinTicket::topic_check`), and the joiner accepts a Welcome, from the relay or a direct
+one, only if its topic key matches (the runner's `on_welcome` for direct Welcomes;
+`Engine::join_from_sealed_welcome`'s check, `EngineError::NotTheInvitedSpace`, for relay
+ones); a refused Welcome leaves the join pending. The check reveals nothing about the topic
+key, and only someone who knows the key (a member, or a removed member: residual,
+DEFERRED.md #120) can build a fake group that passes it. Joins with no invite link (a
+private channel's approved invitee, a linked device) carry no check.
+
+**What a leaked invite allows.** Before relay joins, a leaked invite let its holder ask to
+join (and be admitted, unless the invite needs approval) and see the space's card. With the
+relay link in it, the holder can also do what a removed member can (§7): reach the folder,
+delete or fill it, and watch sizes and timing. It still cannot read anything: every file is
+sealed under the topic key (which reaches only admitted members) or the invite key (which
+protects only join requests), and a Welcome into a group of its own fails the invite's
+topic check (above). Revoking the invite stops members from reading its join
+folder, but does NOT take back the relay link: if an invite with the relay link leaked,
+replace the share link (§7). For a link you post publicly (the Discover list, a domain's
+records), turn the switch off.
+
+Residuals are in DEFERRED.md #120.
+

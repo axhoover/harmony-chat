@@ -6399,6 +6399,10 @@ fn AddSpaceModal() -> Element {
                 invite: Some(inv.secret),
                 name: my_name,
                 note: note.peek().trim().to_string(),
+                // The relay link, if the inviter included it (docs/relay.md §8).
+                relay: inv.relay.clone(),
+                // Refuse a Welcome into any group but the invited space.
+                topic_check: Some(inv.topic_check),
             };
             busy.set(true);
             let mut ui = ui;

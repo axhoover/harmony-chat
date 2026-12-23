@@ -1304,8 +1304,31 @@ ephemeral skippable `KIND_TYPING` beat. See CLAUDE.md for the invariants. Limits
 120. **The always-on relay is a first cut.** Built: one WebDAV folder per space (Nextcloud
      share link or a generic login), sealed under the topic key, both modes, acks and
      pruning, the server-clock commit window. Not built or knowingly loose:
-     - **Joins do not go through the relay.** A KeyPackage request, the Welcome and its topic
-       key still need the joiner and one member online together (#8). Members only.
+     - **Joins through the relay (docs/relay.md §8) are built, with these limits:**
+       - An invite that carries the relay link (on by default, Alex 2026-12-23) gives whoever
+         holds the invite what a removed member has: they can reach the folder (delete or fill
+         it, see sizes and timing), never read it. Revoking the invite does not take the link
+         back; replace the share link by hand if a link leaked. Invites posted publicly should
+         leave it out (the switch in the invite dialog).
+       - Every invite's topic-key check stops an invite holder or contact from welcoming the
+         joiner into a fake group, but NOT someone who knows the topic key (a removed member
+         who also sees the joiner's KeyPackage). Joins with no invite link (a private
+         channel's approved invitee, a linked device) carry no check.
+       - Statuses ("waiting for approval", "refused") and claims in a join folder are hints
+         anyone holding the invite could forge. A forged status only changes what the joiner's
+         screen says; a forged claim delays the join until it goes stale (10 min).
+       - Members read only the join folders of LIVE invites (the newest 8 per space). A
+         request left under a revoked or expired invite stays until its joiner withdraws it
+         (a few KB). Join folders do not count toward the space folder's size cap.
+       - Two members admitting at once is narrowed by a claim with a 5 s settle check, not
+         ruled out (WebDAV has no atomic create); a race, or a direct admitter racing a relay
+         admitter, is the ordinary two-commit conflict the resolver settles; three or more is
+         the #6 boundary.
+       - The Welcome in the folder is rewritten from the admitter's mailbox for 7 days. If the
+         admitter never comes back and someone deletes the Welcome file, the seated joiner
+         cannot get in until it does (no other member holds that Welcome).
+       - The relay's operator learns the joiner's address and when it polls, as it does for
+         members.
      - **Messages, unlike commits, still expire.** A device away for longer than the
        retention rejoins the conversation but does not get the messages it missed from the
        relay (only from a peer's store-and-forward buffer, if one still holds them).
