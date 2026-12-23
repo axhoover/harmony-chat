@@ -807,21 +807,22 @@ impl LoopState {
         space: &SpaceId,
         members: impl Iterator<Item = DeviceId>,
     ) {
-        let candidates = self
+        let learned = self
             .sync
             .catch_up_peers
             .get(space)
             .cloned()
             .unwrap_or_default();
-        if candidates.is_empty() {
-            // No learned address for this space yet: unreachable for media until one
-            // is learned (a later reconnect / direct envelope fills the book).
-            return;
-        }
         for member in members {
             let transport = Arc::clone(&self.transport);
-            let candidates = candidates.clone();
+            let learned = learned.clone();
+            let space = space.clone();
             self.tasks.spawn(async move {
+                // The learned book holds only peers we exchanged a direct message
+                // with; add the space's gossip neighbours, so two members who each
+                // joined through someone else can still reach each other.
+                let candidates =
+                    with_neighbors(learned, transport.space_neighbor_addrs(&space).await);
                 for addr in candidates {
                     match transport.connect_media(&addr, member).await {
                         Ok(()) => return, // attested as the expected member
@@ -1440,4 +1441,21 @@ impl LoopState {
         // Emit only the flips (never per tick), after the media_io/speaking borrows end.
         self.drain_events(speaking_events);
     }
+}
+
+/// The media dial candidates: every `learned` peer first (they answered us
+/// directly), then each gossip neighbour not already among them. PURE.
+pub(crate) fn with_neighbors(
+    mut learned: Vec<PeerAddr>,
+    neighbors: Vec<PeerAddr>,
+) -> Vec<PeerAddr> {
+    for peer in neighbors {
+        if !learned
+            .iter()
+            .any(|p| p.endpoint_pubkey == peer.endpoint_pubkey)
+        {
+            learned.push(peer);
+        }
+    }
+    learned
 }

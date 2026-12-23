@@ -1546,6 +1546,24 @@ mod tests {
         assert_eq!(media_restore_action(None), MediaRestore::GateRekey);
     }
 
+    /// Media dial candidates: learned peers first, then gossip neighbours not
+    /// already among them (deduped by endpoint key).
+    #[test]
+    fn media_candidates_add_unknown_gossip_neighbours_after_learned_peers() {
+        use crate::loop_state::call::with_neighbors;
+        let peer = |k: u8, port: u16| PeerAddr {
+            endpoint_pubkey: [k; 32],
+            direct_addrs: vec![std::net::SocketAddr::from(([127, 0, 0, 1], port))],
+            relay_url: None,
+        };
+        let out = with_neighbors(vec![peer(1, 1)], vec![peer(1, 9), peer(2, 2)]);
+        assert_eq!(out, vec![peer(1, 1), peer(2, 2)]);
+        assert_eq!(
+            with_neighbors(Vec::new(), vec![peer(3, 3)]),
+            vec![peer(3, 3)]
+        );
+    }
+
     /// A roster change owes the space one beat (after a short delay), so a
     /// newcomer whose arrival beat we missed still learns we are online.
     #[test]
