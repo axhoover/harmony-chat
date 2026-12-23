@@ -56,6 +56,10 @@ const ENDPOINT_CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
 struct SpaceState {
     /// Sender half of the gossip topic, used by [`Transport::broadcast`].
     sender: GossipSender,
+    /// The topic's current direct gossip neighbours, kept by the draining task.
+    /// Their addresses are what [`IrohTransport::space_neighbor_addrs`] offers as
+    /// dial candidates (see there).
+    neighbors: Arc<Mutex<Vec<iroh::EndpointId>>>,
     /// Flips to `true` once the topic has at least one neighbor. Lets callers
     /// await connectivity (see [`IrohTransport::wait_joined`]) instead of
     /// sleeping before a first broadcast.
@@ -365,6 +369,8 @@ impl IrohTransport {
         let (joined_tx, joined_rx) = watch::channel(false);
         let inbound_tx = self.inbound_tx.clone();
         let space_id = space.clone();
+        let neighbors: Arc<Mutex<Vec<iroh::EndpointId>>> = Arc::default();
+        let task_neighbors = Arc::clone(&neighbors);
 
         // Drain this topic's gossip stream into the shared inbound space,
         // tracking connectivity as we go.
@@ -380,6 +386,9 @@ impl IrohTransport {
                 // neighbor, false at 0. Drives both `wait_joined` and the live
                 // per-space connection indicator (`connection_status`). Only emit
                 // on an actual transition so watchers are not woken spuriously.
+                if matches!(event, Event::NeighborUp(_) | Event::NeighborDown(_)) {
+                    *lock(&task_neighbors) = receiver.neighbors().collect();
+                }
                 let connected = receiver.neighbors().next().is_some();
                 if *joined_tx.borrow() != connected {
                     tracing::debug!(
@@ -414,6 +423,7 @@ impl IrohTransport {
             space.clone(),
             SpaceState {
                 sender,
+                neighbors,
                 joined: joined_rx,
                 task: task.abort_handle(),
             },
@@ -421,6 +431,43 @@ impl IrohTransport {
             old.task.abort();
         }
         Ok(())
+    }
+
+    /// The addresses of `space`'s current direct gossip neighbours, as far as this
+    /// endpoint knows them (from the live gossip connection). A member we never
+    /// exchanged a direct message with is still usually a gossip neighbour, so the
+    /// runner offers these as extra dial candidates for a media connection: with
+    /// only the learned-peer book, two members who each joined through someone
+    /// else had no address for each other and could not hear each other in a call
+    /// (found with three instances). Self-asserted like every candidate; the media
+    /// attestation decides who is on the other end.
+    pub async fn space_neighbor_addrs(&self, space: &SpaceId) -> Vec<PeerAddr> {
+        let ids = match lock(&self.spaces).get(space) {
+            Some(state) => lock(&state.neighbors).clone(),
+            None => return Vec::new(),
+        };
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            let mut direct_addrs = Vec::new();
+            let mut relay_url = None;
+            if let Some(info) = self.endpoint.remote_info(id).await {
+                for addr in info.addrs() {
+                    match addr.addr() {
+                        iroh::TransportAddr::Ip(ip) => direct_addrs.push(*ip),
+                        iroh::TransportAddr::Relay(url) if relay_url.is_none() => {
+                            relay_url = Some(url.to_string());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            out.push(PeerAddr {
+                endpoint_pubkey: *id.as_bytes(),
+                direct_addrs,
+                relay_url,
+            });
+        }
+        out
     }
 
     /// Leave `space`'s overlay: stop draining its gossip stream and drop our
