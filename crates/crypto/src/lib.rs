@@ -38,6 +38,7 @@ use openmls::prelude::Ciphersuite;
 mod bundle;
 mod error;
 mod group;
+mod newcomer;
 mod provider;
 mod signal;
 mod state;
@@ -50,6 +51,7 @@ pub use group::{
     SpaceGroup, SPACE_CONTEXT_EXTENSION,
 };
 pub use harmony_account::{DeviceCredential, VerifiedDevice};
+pub use newcomer::{NEWCOMER_EXPORTER_LABEL, NEWCOMER_SEALED_LEN};
 pub use provider::{DeviceSigner, HarmonyProvider, HybridCrypto};
 pub use signal::{OpenedSignal, MAX_SIGNAL_BODY, SIGNAL_EXPORTER_LABEL};
 pub use state::{StateDelta, StateEntries};

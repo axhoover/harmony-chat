@@ -80,6 +80,10 @@ pub(crate) struct DepotState {
     pub(crate) dirty: HashSet<SpaceId>,
     /// Bumped per new link, so a job's result for a replaced link is ignored.
     pub(crate) generation: u64,
+    /// Pending joins that also wait in a relay folder (`depot_join`).
+    pub(crate) joins: HashMap<SpaceId, super::depot_join::JoinerLink>,
+    /// Per space: the scan of its invites' join folders (`depot_join`).
+    pub(crate) scans: HashMap<SpaceId, super::depot_join::MemberScan>,
 }
 
 /// One outbox entry: a live MLS frame (no tag), and the message it carries.
@@ -98,8 +102,8 @@ struct Upload {
 }
 
 pub(crate) struct DepotLink {
-    config: DepotConfig,
-    client: DepotClient,
+    pub(crate) config: DepotConfig,
+    pub(crate) client: DepotClient,
     device: Tag,
     reader: Reader,
     generation: u64,

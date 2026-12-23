@@ -46,6 +46,7 @@ use crate::*;
 pub(crate) mod admission;
 pub(crate) mod call;
 pub(crate) mod depot;
+pub(crate) mod depot_join;
 mod files;
 pub(crate) mod invites;
 pub(crate) mod membership;
@@ -299,6 +300,14 @@ impl LoopState {
             }
             Command::SpaceContext { space, reply } => {
                 let _ = reply.send(engine.space_context(&space));
+            }
+            Command::InviteCheck { space, reply } => {
+                let check = engine
+                    .topic_key(&space)
+                    .ok()
+                    .flatten()
+                    .map(|key| harmony_depot::topic_check(&key, &space.0));
+                let _ = reply.send(check);
             }
             Command::TestDepot {
                 space,
@@ -908,6 +917,9 @@ impl LoopState {
             },
             Internal::OverlayReady(space) => self.on_overlay_ready(space).await,
             Internal::DepotDone(result) => self.on_depot_done(engine, result).await,
+            Internal::DepotJoinPolled(poll) => self.on_depot_join_polled(engine, *poll).await,
+            Internal::DepotJoinScanned(result) => self.on_depot_join_scanned(engine, *result).await,
+            Internal::DepotJoinClaimed(result) => self.on_depot_join_claimed(engine, *result).await,
             Internal::SendOutcome {
                 space,
                 message,
@@ -1044,6 +1056,10 @@ impl LoopState {
         self.pump_mailbox(engine);
         // Relays: start a due exchange with each space's depot (detached).
         self.pump_depots(engine);
+        // Joins through the relay folder (docs/relay.md §8): a pending join looks
+        // for its Welcome; members answer requests left there.
+        self.pump_depot_joins(engine);
+        self.pump_depot_join_scans(engine);
         // Keep each active call's media connections in step with its live roster: dial
         // a newly-added member, `disconnect_media` a departed one (a membership change
         // surfaces as an event but carries no identity, so we diff the roster here).
@@ -1121,7 +1137,10 @@ impl LoopState {
                 EngineEvent::SpaceContextChanged { space, .. } => {
                     self.depot.dirty.insert(space.clone());
                 }
-                EngineEvent::SpaceLeft(space) => self.forget_depot(space),
+                EngineEvent::SpaceLeft(space) => {
+                    self.forget_depot(space);
+                    self.forget_depot_joins(space);
+                }
                 // Leaving is per account: follow another device's leave (after this
                 // step's effects, from the loop, which owns the engine).
                 // A context edit whose commit lost its epoch is re-originated on

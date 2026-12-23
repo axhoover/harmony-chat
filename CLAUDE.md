@@ -434,7 +434,7 @@ that still binds new work:
   not per message (accepted for ephemeral state; chat keeps MLS's). This is the one new
   cryptographic construction in the core plan: treat changes to it like the attestation protocol.
 - **Peers advertise a protocol VERSION and the UI warns on skew.**
-  `harmony_engine::PROTOCOL_VERSION: u32` (= 23) is this build's wire generation; **BUMP IT ON
+  `harmony_engine::PROTOCOL_VERSION: u32` (= 24) is this build's wire generation; **BUMP IT ON
   EVERY WIRE-FORMAT CHANGE** (a new envelope or signal kind, a new `content_kinds` entry, any change
   to an existing wire struct). It is advertised as `MemberState::protocol` on every member-state
   beat (never logged, never relay-observed). On receipt the engine
@@ -445,7 +445,7 @@ that still binds new work:
   stamps a new database with `SCHEMA_VERSION` in the `meta` table and refuses any other version,
   or an unversioned database that holds data, with `StoreError::SchemaMismatch`. There are NO
   migrations or backfills: **BUMP `SCHEMA_VERSION` on any change to a stored layout**, including
-  any change to `Message`/`Content` (stored as postcard). (= 13: `CallEvent::{Join, Leave}(ChannelId)` and `SpaceContext::banned`; 12: the `RELAY_COMMITS` durable commit buffer; 11: `CallEvent::{JoinIn, LeaveIn}`; 10: `Content::Moderate` and `ChannelChange::Private`; 9: 32-byte `SpaceId` keys,
+  any change to `Message`/`Content` (stored as postcard). (= 14: relay joins (`JoinTicket.{relay, topic_check}`, relay-routed mailbox Welcomes and pending-add routes); 13: `CallEvent::{Join, Leave}(ChannelId)` and `SpaceContext::banned`; 12: the `RELAY_COMMITS` durable commit buffer; 11: `CallEvent::{JoinIn, LeaveIn}`; 10: `Content::Moderate` and `ChannelChange::Private`; 9: 32-byte `SpaceId` keys,
   `Content::Admission`, the `JoinTicket` membership slot; 8: pins, poll votes, `Post.{thread,poll}`, channel topics/arrangement and `Content::Policy`; 7: the `CHANNEL_LINES` + `SPACE_META` indexes behind lazy history windows; 6: hybrid Ed25519 + ML-DSA-44
   tables, `MESSAGE_IDS` (id → logical, so `get`/`remove` never scan), `TARGETS` (target → the edits,
   deletes and reactions that name it, `MessageLog::targeting`) and `BLOB_REFS` (blob hash → how many
@@ -633,8 +633,21 @@ that still binds new work:
   the group; only the size cap (`DepotConfig::max_mb`, oldest first, commit files last) beats
   that. A removed member keeps the share link (availability, not confidentiality: docs/relay.md
   §7). Residuals: DEFERRED.md #120.
+  **Joins through the relay (protocol v24, docs/relay.md §8).** An invite link (version 3) may
+  carry the relay link (`DepotAccess`; on by default per invite, Alex 2026-12-23, with a switch
+  for public links). The joiner leaves its request in the invite's own join folder
+  (`harmony_depot::join`, names and seal key from space id + invite key id); members scan the
+  live invites' folders (`loop_state/depot_join.rs`), run the SAME `Engine::admission` and add
+  path as a direct request, CLAIM before adding (5 s settle) so two members do not both add,
+  and write the Welcome from the durable mailbox (`WelcomeRoute::Relay`). The topic key NEVER
+  goes into the folder in the clear: it rides sealed under the Welcome epoch's exporter
+  (`KeyExchange::Welcome::newcomer_key`, `Engine::join_from_sealed_welcome`). Statuses and
+  claims in a join folder are unauthenticated hints: never end a join or decide anything on one.
+  Anyone who sees a joiner's KeyPackage can welcome it into a FAKE group, so EVERY invite link
+  carries `topic_check` (`RunnerHandle::invite_check`, `harmony_depot::topic_check`) and the
+  joiner accepts a Welcome (direct or relay) only if its topic key matches (join kept pending).
 - **Offline invites: several contacts, durable joins, a Welcome mailbox (#8).** An invite link is
-  `Invite { version, space, secret, name, contacts }`: our address plus up to 3 recently learned members
+  `Invite { version, space, secret, name, contacts, relay, topic_check }`: our address plus up to 3 recently learned members
   (`RunnerHandle::invite_contacts`, `MAX_INVITE_CONTACTS`). Any member admits a joiner on its own, so
   the joiner's `JoinRetry` (`runner/src/loop_state/invites.rs`) asks ONE contact at a time (never
   several at once: racing adds collide), moves on when one is unreachable (`OUTREACH_TIMEOUT`), waits

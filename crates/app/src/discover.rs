@@ -504,6 +504,8 @@ mod tests {
                 direct_addrs: Vec::new(),
                 relay_url: None,
             }],
+            relay: None,
+            topic_check: [3; 32],
         })
         .expect("encode")
     }
