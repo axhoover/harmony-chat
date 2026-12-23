@@ -389,6 +389,26 @@ fn MembersSection(space: SpaceId) -> Element {
     let i_own = me.as_ref().is_some_and(|me| table.is_owner(me));
     let mut confirming = use_signal(|| None::<IdentityId>);
     let mut handing = use_signal(|| None::<IdentityId>);
+    let mut banning = use_signal(|| None::<IdentityId>);
+    // Banning needs Ban members and a higher rank; lifting a ban needs Ban members.
+    let may_unban = me.as_ref().is_some_and(|me| {
+        table.owner.is_none()
+            || table
+                .permissions_of(me)
+                .contains(harmony_core_types::Permissions::BAN_MEMBERS)
+    });
+    let context = ui.contexts.read().get(&space).cloned().unwrap_or_default();
+    let bans: Vec<(String, IdentityId, String)> = context
+        .banned
+        .iter()
+        .map(|ban| {
+            (
+                name_of(ui, &ban.account),
+                ban.account.clone(),
+                name_of(ui, &ban.by),
+            )
+        })
+        .collect();
     // (name, id, online?, dot class, dot title, is me)
     let mut rows: Vec<(String, IdentityId, bool, &'static str, &'static str, bool)> = members
         .iter()
@@ -429,7 +449,12 @@ fn MembersSection(space: SpaceId) -> Element {
                         {
                             let removable = !is_me
                                 && me.as_ref().is_some_and(|me| table.may_remove(me, &id));
+                            let bannable = !is_me
+                                && me.as_ref().is_some_and(|me| table.may_ban(me, &id));
                             let asking = confirming.read().as_ref() == Some(&id);
+                            let asking_ban = banning.read().as_ref() == Some(&id);
+                            let (ban_ask_id, ban_id, ban_space, ban_name) =
+                                (id.clone(), id.clone(), space.clone(), name.clone());
                             let (card_id, ask_id, remove_id) = (id.clone(), id.clone(), id.clone());
                             let remove_space = space.clone();
                             let remove_name = name.clone();
@@ -487,7 +512,7 @@ fn MembersSection(space: SpaceId) -> Element {
                                             }
                                         }
                                     }
-                                    if removable && !asking && !offering {
+                                    if (removable || bannable) && !asking && !offering && !asking_ban {
                                         div { class: "settings-list-actions",
                                             if can_hand {
                                                 button {
@@ -500,14 +525,50 @@ fn MembersSection(space: SpaceId) -> Element {
                                                     "Make owner"
                                                 }
                                             }
+                                            if removable {
+                                                button {
+                                                    class: "btn-ghost danger",
+                                                    "aria-label": "Remove {name} from this space",
+                                                    onclick: move |_| {
+                                                        handing.set(None);
+                                                        banning.set(None);
+                                                        confirming.set(Some(ask_id.clone()));
+                                                    },
+                                                    "Remove"
+                                                }
+                                            }
+                                            if bannable {
+                                                button {
+                                                    class: "btn-ghost danger",
+                                                    "aria-label": "Ban {name} from this space",
+                                                    onclick: move |_| {
+                                                        handing.set(None);
+                                                        confirming.set(None);
+                                                        banning.set(Some(ban_ask_id.clone()));
+                                                    },
+                                                    "Ban"
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if bannable && asking_ban {
+                                        div { class: "settings-list-actions",
+                                            span { class: "settings-hint",
+                                                "{ban_name} is removed now and can't rejoin, even with an invite, until someone lifts the ban. Private channels have their own bans."
+                                            }
                                             button {
-                                                class: "btn-ghost danger",
-                                                "aria-label": "Remove {name} from this space",
+                                                class: "btn-ghost",
+                                                onclick: move |_| banning.set(None),
+                                                "Cancel"
+                                            }
+                                            button {
+                                                class: "btn-danger",
+                                                "aria-label": "Confirm banning {ban_name}",
                                                 onclick: move |_| {
-                                                    handing.set(None);
-                                                    confirming.set(Some(ask_id.clone()));
+                                                    banning.set(None);
+                                                    ban_member(ui, ban_space.clone(), ban_id.clone(), ban_name.clone());
                                                 },
-                                                "Remove"
+                                                "Ban from space"
                                             }
                                         }
                                     }
@@ -537,8 +598,78 @@ fn MembersSection(space: SpaceId) -> Element {
                     }
                 }
             }
+            Block { id: "space-bans",
+                if bans.is_empty() {
+                    p { class: "settings-hint", "Nobody is banned." }
+                } else {
+                    ul { class: "settings-list",
+                        for (name , id , by) in bans {
+                            {
+                                let (unban_id, unban_space, unban_name) =
+                                    (id.clone(), space.clone(), name.clone());
+                                rsx! {
+                                    li { key: "{profile::identity_hex(&id)}", class: "settings-list-item",
+                                        div { class: "settings-list-text",
+                                            span { class: "settings-list-name", "{name}" }
+                                            span { class: "settings-hint", "Banned by {by}" }
+                                        }
+                                        if may_unban {
+                                            div { class: "settings-list-actions",
+                                                button {
+                                                    class: "btn-ghost",
+                                                    "aria-label": "Lift the ban on {name}",
+                                                    onclick: move |_| unban_member(ui, unban_space.clone(), unban_id.clone(), unban_name.clone()),
+                                                    "Unban"
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
+}
+
+/// Ban `identity` from `space`: one commit that lists the account as banned and
+/// removes its devices; every member checks we were allowed to.
+fn ban_member(ui: Ui, space: SpaceId, identity: IdentityId, name: String) {
+    let Some(session) = ui.session.peek().clone() else {
+        return;
+    };
+    let ban = harmony_core_types::BanEntry {
+        account: identity,
+        by: session.me.clone(),
+        at_ms: crate::screen::now_ms(),
+    };
+    // Not a task of this dialog's scope: closing the dialog must not cancel it.
+    dioxus::core::spawn_forever(async move {
+        let edit = harmony_core_types::ContextEdit::Ban(ban);
+        match session.handle.edit_space_context(space, edit).await {
+            Ok(()) => helpers::show_notice(ui, format!("Banned {name} from the space.")),
+            Err(e) => helpers::show_notice(ui, format!("Couldn't ban {name}: {e}")),
+        }
+    });
+}
+
+/// Lift the ban on `identity` in `space` (they can then join with a new invite).
+fn unban_member(ui: Ui, space: SpaceId, identity: IdentityId, name: String) {
+    let Some(session) = ui.session.peek().clone() else {
+        return;
+    };
+    dioxus::core::spawn_forever(async move {
+        let edit = harmony_core_types::ContextEdit::Unban(identity);
+        match session.handle.edit_space_context(space, edit).await {
+            Ok(()) => helpers::show_notice(
+                ui,
+                format!("Lifted the ban on {name}. They need a new invite to come back."),
+            ),
+            Err(e) => helpers::show_notice(ui, format!("Couldn't lift the ban on {name}: {e}")),
+        }
+    });
 }
 
 /// Remove `identity` (every device of that account) from `space`. The runner makes

@@ -800,7 +800,7 @@ pub(crate) async fn start_call(mut ui: Ui, space: &SpaceId, channel: ChannelId) 
         ui.self_test.set(false);
         let _ = session.handle.stop_self_test().await;
     }
-    match session.handle.start_call_in(space.clone(), channel).await {
+    match session.handle.start_call(space.clone(), channel).await {
         Ok(()) => {
             ui.calls.write().insert(space.clone());
             ui.call_rooms.write().insert(space.clone(), channel);

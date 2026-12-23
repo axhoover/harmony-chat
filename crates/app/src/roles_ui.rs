@@ -88,13 +88,20 @@ pub(crate) fn permission_text(name: &str) -> (&'static str, &'static str) {
             "Remove members",
             "Remove lower-ranked members from the space. They can rejoin with an invite.",
         ),
-        "manage_messages" => ("Manage messages", "Remove other people's messages."),
+        "ban_members" => (
+            "Ban members",
+            "Ban lower-ranked members (they can't rejoin until unbanned) and lift bans.",
+        ),
+        "manage_messages" => (
+            "Manage messages",
+            "Remove lower-ranked members' messages, and pin messages.",
+        ),
         "send_messages" => ("Send messages", "Post and edit messages."),
         "add_reactions" => ("Add reactions", "React to messages."),
         "attach_files" => ("Attach files", "Attach files and images to messages."),
         "add_emoji" => ("Add emoji", "Add custom emoji to the space."),
         "create_invites" => ("Create invites", "Create invite links."),
-        "join_calls" => ("Join calls", "Join the space's voice call."),
+        "join_calls" => ("Join calls", "Join calls in the space's voice channels."),
         _ => ("Unknown permission", ""),
     }
 }

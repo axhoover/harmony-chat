@@ -45,8 +45,14 @@ impl CallFold {
 }
 
 /// Fold `ops` (one space's ops, in ANY order) into its [`CallFold`].
+///
+/// Only VOICE channels hold calls: a join naming any other channel (a text
+/// channel, a deleted or unknown one) is ignored, so the voice-only rule holds
+/// for every client's view whatever a modified sender logs.
 pub fn fold_calls(ops: &[Message]) -> CallFold {
+    let channels = crate::channels::fold_channels(ops);
     fold_call_events(
+        &channels,
         ordered_valid(ops)
             .into_iter()
             .filter_map(|op| match &op.content {
@@ -60,13 +66,18 @@ pub fn fold_calls(ops: &[Message]) -> CallFold {
 /// call state. Shared by the batch fold and the incremental model.
 ///
 /// A member is in at most one room: a join elsewhere moves them (silently leaving
-/// the old room), and a leave counts only for the room they are in.
+/// the old room), and a leave counts only for the room they are in. A join in a
+/// channel that is not a listed voice channel of `channels` is skipped.
 pub(crate) fn fold_call_events<'a>(
+    channels: &crate::ChannelList,
     events: impl Iterator<Item = (&'a MessageId, &'a IdentityId, CallEvent)>,
 ) -> CallFold {
     let mut out = CallFold::default();
     for (id, author, event) in events {
         let room = event.channel();
+        if event.is_join() && !channels.is_voice(&room) {
+            continue;
+        }
         let occupied = |rooms: &BTreeMap<IdentityId, ChannelId>| rooms.values().any(|r| *r == room);
         if event.is_join() {
             if !occupied(&out.rooms) {

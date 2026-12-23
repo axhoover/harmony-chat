@@ -394,3 +394,36 @@ fn pins_votes_and_policy_have_their_own_rows() {
         Permissions::MANAGE_SPACE
     );
 }
+
+#[test]
+fn banning_needs_ban_members_and_a_higher_rank() {
+    let mut t = table();
+    // The owner bans anyone else, never themselves.
+    assert!(t.may_ban(&id(1), &id(2)) && t.may_ban(&id(1), &id(9)));
+    assert!(!t.may_ban(&id(1), &id(1)));
+    // An administrator (every permission) bans below their rank, not the owner.
+    assert!(t.may_ban(&id(2), &id(3)));
+    assert!(!t.may_ban(&id(2), &id(1)));
+    // The mod lacks Ban members.
+    assert!(!t.may_ban(&id(3), &id(4)));
+    // With it, still only strictly below their own rank.
+    t = t
+        .apply(&RolesEdit::UpdateRole {
+            id: RoleId(1),
+            name: "mod".into(),
+            color: None,
+            permissions: Permissions::BAN_MEMBERS,
+        })
+        .unwrap();
+    assert!(t.may_ban(&id(3), &id(4)) && t.may_ban(&id(3), &id(9)));
+    assert!(!t.may_ban(&id(3), &id(2)));
+    assert!(!t.may_ban(&id(3), &id(3)));
+    // Ownerless: anyone bans anyone else.
+    let ownerless = RoleTable::default();
+    assert!(ownerless.may_ban(&id(5), &id(6)) && !ownerless.may_ban(&id(5), &id(5)));
+    // Banning is a named, enforced permission, off for `everyone` by default.
+    assert!(Permissions::NAMED
+        .iter()
+        .any(|(p, name)| *p == Permissions::BAN_MEMBERS && *name == "ban_members"));
+    assert!(!Permissions::DEFAULT_EVERYONE.contains(Permissions::BAN_MEMBERS));
+}
