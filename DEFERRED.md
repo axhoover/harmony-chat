@@ -1295,10 +1295,10 @@ ephemeral skippable `KIND_TYPING` beat. See CLAUDE.md for the invariants. Limits
          it, see sizes and timing), never read it. Revoking the invite does not take the link
          back; replace the share link by hand if a link leaked. Invites posted publicly should
          leave it out (the switch in the invite dialog).
-       - The invite's topic-key check stops an invite holder from welcoming the joiner into a
-         fake group, but NOT someone who knows the topic key (a removed member who also holds
-         the invite). An invite without the relay link has no check, and its direct path still
-         takes a Welcome from whichever contact answers (as before relay joins).
+       - Every invite's topic-key check stops an invite holder or contact from welcoming the
+         joiner into a fake group, but NOT someone who knows the topic key (a removed member
+         who also sees the joiner's KeyPackage). Joins with no invite link (a private
+         channel's approved invitee, a linked device) carry no check.
        - Statuses ("waiting for approval", "refused") and claims in a join folder are hints
          anyone holding the invite could forge. A forged status only changes what the joiner's
          screen says; a forged claim delays the join until it goes stale (10 min).

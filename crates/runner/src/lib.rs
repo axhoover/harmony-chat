@@ -814,7 +814,13 @@ pub struct JoinTicket {
     /// The space's relay folder, if the invite link carried it (docs/relay.md
     /// §8): the join request also waits there, so a member who comes online
     /// later can admit us while we are offline.
-    pub relay: Option<harmony_core_types::InviteRelay>,
+    pub relay: Option<harmony_core_types::DepotAccess>,
+    /// The invite's check on the space's topic key
+    /// ([`harmony_depot::topic_check`]): a Welcome, direct or from the relay,
+    /// whose topic key does not match is refused, since anyone who sees our
+    /// KeyPackage could welcome it into a group of its own (docs/relay.md §8).
+    /// `None` only for joins with no invite (no check is made).
+    pub topic_check: Option<[u8; 32]>,
 }
 
 impl std::fmt::Debug for JoinTicket {
@@ -824,6 +830,7 @@ impl std::fmt::Debug for JoinTicket {
             .field("name", &self.name)
             .field("note", &self.note)
             .field("relay", &self.relay)
+            .field("topic_check", &self.topic_check.is_some())
             .finish()
     }
 }
@@ -905,11 +912,11 @@ pub(crate) enum Command {
         space: SpaceId,
         reply: oneshot::Sender<Option<harmony_core_types::SpaceContext>>,
     },
-    /// What an invite to `space` carries for a join through its relay, if it
-    /// has one (docs/relay.md §8).
-    InviteRelay {
+    /// The check every invite to `space` carries on its topic key, if we hold
+    /// the key (docs/relay.md §8).
+    InviteCheck {
         space: SpaceId,
-        reply: oneshot::Sender<Option<harmony_core_types::InviteRelay>>,
+        reply: oneshot::Sender<Option<[u8; 32]>>,
     },
     /// Try a relay config for `space` without saving it (docs/relay.md): the
     /// folder must be dedicated to Harmony and writable.
@@ -1473,15 +1480,11 @@ impl RunnerHandle {
             .await
     }
 
-    /// What an invite link to `space` should carry so a newcomer can join through
-    /// the space's relay while nobody is online (docs/relay.md §8): the relay's
-    /// share link and a check on the space's topic key. `None` if the space has
-    /// no relay.
-    pub async fn invite_relay(
-        &self,
-        space: SpaceId,
-    ) -> Result<Option<harmony_core_types::InviteRelay>, RunnerError> {
-        self.request(|reply| Command::InviteRelay { space, reply })
+    /// The check an invite link to `space` carries on the space's topic key
+    /// ([`harmony_depot::topic_check`]), so the joiner refuses a Welcome into
+    /// any other group (docs/relay.md §8). `None` if we hold no topic key for it.
+    pub async fn invite_check(&self, space: SpaceId) -> Result<Option<[u8; 32]>, RunnerError> {
+        self.request(|reply| Command::InviteCheck { space, reply })
             .await
     }
 

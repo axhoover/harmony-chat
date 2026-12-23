@@ -301,16 +301,13 @@ impl LoopState {
             Command::SpaceContext { space, reply } => {
                 let _ = reply.send(engine.space_context(&space));
             }
-            Command::InviteRelay { space, reply } => {
-                let relay = engine
-                    .space_context(&space)
-                    .and_then(|c| c.depot)
-                    .zip(engine.topic_key(&space).ok().flatten())
-                    .map(|(depot, topic_key)| harmony_core_types::InviteRelay {
-                        access: depot.access(),
-                        topic_check: harmony_depot::topic_check(&topic_key, &space.0),
-                    });
-                let _ = reply.send(relay);
+            Command::InviteCheck { space, reply } => {
+                let check = engine
+                    .topic_key(&space)
+                    .ok()
+                    .flatten()
+                    .map(|key| harmony_depot::topic_check(&key, &space.0));
+                let _ = reply.send(check);
             }
             Command::TestDepot {
                 space,

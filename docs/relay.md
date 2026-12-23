@@ -256,17 +256,18 @@ an invite holder:
 
 **A Welcome into the wrong group.** A KeyPackage can be welcomed into ANY MLS group, and the
 joiner's KeyPackage sits in the join folder, so an invite holder could write a Welcome into
-a group of its own that claims to be the space, and the joiner would then post there. So an
-invite with the relay link also carries `topic_check` = BLAKE3 derive-key
-(`"harmony-chat 2026-12-23 invite topic check v1"`, topic key ‖ space id)
-(`harmony_core_types::InviteRelay`, `harmony_depot::topic_check`), and the joiner accepts a
-Welcome, from the relay or a direct one, only if the topic key it opens matches
-(`Engine::join_from_sealed_welcome`'s check refuses with `EngineError::NotTheInvitedSpace`
-and leaves the join pending). The check reveals nothing about the topic key, and only
-someone who knows the key (a member, or a removed member: residual, DEFERRED.md #120) can
-build a fake group that passes it. An invite WITHOUT the relay link has no check; its
-direct path accepts a Welcome from whichever contact answers, as before (relay joins add no
-new exposure there).
+a group of its own that claims to be the space, and the joiner would then post there. The
+same holds on the direct path for any contact the joiner asks (checking the Welcome's group
+id would not help: a fake group can pick the space id as its group id). So EVERY invite
+link carries `topic_check` = BLAKE3 derive-key (`"harmony-chat 2026-12-23 invite topic check
+v1"`, topic key ‖ space id) (`harmony_depot::topic_check`, `RunnerHandle::invite_check`,
+`JoinTicket::topic_check`), and the joiner accepts a Welcome, from the relay or a direct
+one, only if its topic key matches (the runner's `on_welcome` for direct Welcomes;
+`Engine::join_from_sealed_welcome`'s check, `EngineError::NotTheInvitedSpace`, for relay
+ones); a refused Welcome leaves the join pending. The check reveals nothing about the topic
+key, and only someone who knows the key (a member, or a removed member: residual,
+DEFERRED.md #120) can build a fake group that passes it. Joins with no invite link (a
+private channel's approved invitee, a linked device) carry no check.
 
 **What a leaked invite allows.** Before relay joins, a leaked invite let its holder ask to
 join (and be admitted, unless the invite needs approval) and see the space's card. With the

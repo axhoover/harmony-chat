@@ -505,6 +505,7 @@ mod tests {
                 relay_url: None,
             }],
             relay: None,
+            topic_check: [3; 32],
         })
         .expect("encode")
     }

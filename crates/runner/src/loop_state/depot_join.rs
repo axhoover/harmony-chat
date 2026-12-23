@@ -125,11 +125,14 @@ impl LoopState {
         let Some(ticket) = self.admission.tickets.get(space) else {
             return;
         };
-        let (Some(relay), Some(seed)) = (ticket.relay.clone(), ticket.invite) else {
+        // Without the invite's topic check a Welcome from the folder could never
+        // be accepted, so there is no point waiting there.
+        let (Some(relay), Some(seed), Some(_)) =
+            (ticket.relay.clone(), ticket.invite, ticket.topic_check)
+        else {
             return;
         };
-        let Some(client) =
-            self.join_client(space, &relay.access, InviteSecret::from_seed(seed).public())
+        let Some(client) = self.join_client(space, &relay, InviteSecret::from_seed(seed).public())
         else {
             return;
         };
@@ -368,9 +371,9 @@ impl LoopState {
             .admission
             .tickets
             .get(&space)
-            .and_then(|t| t.relay.as_ref())
-            .map(|r| r.topic_check)
+            .and_then(|t| t.topic_check)
         else {
+            tracing::warn!(space = ?space, "relay welcome but the invite has no topic check; ignored");
             return;
         };
         let space_bytes = space.0;

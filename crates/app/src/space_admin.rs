@@ -185,7 +185,10 @@ pub(crate) fn InviteModal() -> Element {
             label: label.peek().trim().to_string(),
         };
         let space = create_space.clone();
-        let via_relay = has_relay && *via_relay.peek();
+        let relay = depot
+            .as_ref()
+            .filter(|_| *via_relay.peek())
+            .map(|d| d.access());
         busy.set(true);
         error.set(String::new());
         spawn(async move {
@@ -195,17 +198,14 @@ pub(crate) fn InviteModal() -> Element {
                     .create_invite(space.clone(), options)
                     .await
                     .map_err(|e| e.to_string())?;
-                // The relay link and a check on the space's topic key, so the
-                // joiner cannot be welcomed into anyone else's group.
-                let relay = if via_relay {
-                    session
-                        .handle
-                        .invite_relay(space.clone())
-                        .await
-                        .map_err(|e| e.to_string())?
-                } else {
-                    None
-                };
+                // A check on the space's topic key, so the joiner cannot be
+                // welcomed into anyone else's group (docs/relay.md §8).
+                let topic_check = session
+                    .handle
+                    .invite_check(space.clone())
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| "this space has no topic key yet".to_string())?;
                 // Our address plus a few recently seen members, so the joiner is
                 // admitted by whoever is online (DEFERRED.md #8).
                 let contacts = match session.handle.invite_contacts(space.clone()).await {
@@ -219,6 +219,7 @@ pub(crate) fn InviteModal() -> Element {
                     name: space_label(ui, &space),
                     contacts,
                     relay,
+                    topic_check,
                 })
                 .map_err(|e| e.to_string())
             }
