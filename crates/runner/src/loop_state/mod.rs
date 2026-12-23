@@ -1117,6 +1117,11 @@ impl LoopState {
                 EngineEvent::BehindDetected { space, .. } => {
                     self.schedule_catch_up(space.clone());
                 }
+                // Someone else's commit changed the roster: owe the space a beat so
+                // a newcomer whose arrival beat we missed still learns we are here.
+                EngineEvent::MembershipChanged { space } => {
+                    self.signals.owed_beat_ms.insert(space.clone(), now_ms());
+                }
                 // A context change may add, change or remove the space's relay.
                 EngineEvent::SpaceContextChanged { space, .. } => {
                     self.depot.dirty.insert(space.clone());
@@ -1539,6 +1544,22 @@ mod tests {
         assert_eq!(media_restore_action(Some(0)), MediaRestore::ResumeAt(0));
         // No reservation (legacy DB / never sent this epoch) -> the epoch-advance fallback.
         assert_eq!(media_restore_action(None), MediaRestore::GateRekey);
+    }
+
+    /// A roster change owes the space one beat (after a short delay), so a
+    /// newcomer whose arrival beat we missed still learns we are online.
+    #[test]
+    fn a_beat_is_owed_after_the_roster_grows_until_one_answers_it() {
+        use crate::loop_state::signals::{owed_beat_due, MEMBER_ADDED_BEAT_DELAY_MS as D};
+        // Not yet: the newcomer may still be joining.
+        assert!(!owed_beat_due(1_000, None, 1_000 + D - 1));
+        // Due once the delay has passed and we have not beaten since.
+        assert!(owed_beat_due(1_000, None, 1_000 + D));
+        assert!(owed_beat_due(1_000, Some(900), 1_000 + D));
+        // A beat sent before the newcomer could hear it does not count...
+        assert!(owed_beat_due(1_000, Some(1_000 + D - 1), 1_000 + D + 10));
+        // ...one sent after the delay does.
+        assert!(!owed_beat_due(1_000, Some(1_000 + D), 1_000 + D + 10));
     }
 
     /// The typing-beat throttle: first keystroke beats, repeats wait for the

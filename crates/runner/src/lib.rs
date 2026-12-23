@@ -2240,6 +2240,7 @@ impl Runner {
                 last_beat_ms: HashMap::new(),
                 last_self_msg_ms: HashMap::new(),
                 last_typing_ms: HashMap::new(),
+                owed_beat_ms: HashMap::new(),
             },
             call: crate::loop_state::call::CallState {
                 media_spaces: HashSet::new(),

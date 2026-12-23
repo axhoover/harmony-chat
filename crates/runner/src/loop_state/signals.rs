@@ -18,6 +18,28 @@ pub(crate) struct SignalState {
     /// Per-space wall-clock ms of the last typing beat WE sent there (the throttle
     /// anchor for [`Command::Typing`]; see [`should_send_typing`]).
     pub(crate) last_typing_ms: HashMap<SpaceId, u64>,
+    /// Per-space wall-clock ms at which the roster grew (another member's commit
+    /// added someone) and we have not beaten since: the next presence sweep beats
+    /// there once [`MEMBER_ADDED_BEAT_DELAY_MS`] has passed. A newcomer's own
+    /// arrival beat can reach us while we are still one epoch behind (before we
+    /// apply its add), and is then dropped; without this nobody answered it and
+    /// the newcomer and we saw each other as "unknown" until the 5-minute
+    /// heartbeat (seen with four instances).
+    pub(crate) owed_beat_ms: HashMap<SpaceId, u64>,
+}
+
+/// How long after the roster grows before we beat there (see
+/// [`SignalState::owed_beat_ms`]): long enough for the newcomer to finish its
+/// join and subscribe to the space.
+pub(crate) const MEMBER_ADDED_BEAT_DELAY_MS: u64 = 5_000;
+
+/// Pure: whether a beat owed since `owed_ms` (see [`SignalState::owed_beat_ms`])
+/// is due at `now_ms`, given our last beat on the space at `last_beat_ms`. A beat
+/// sent after the roster grew already answered the newcomer.
+pub(crate) fn owed_beat_due(owed_ms: u64, last_beat_ms: Option<u64>, now_ms: u64) -> bool {
+    let answered =
+        last_beat_ms.is_some_and(|last| last >= owed_ms.saturating_add(MEMBER_ADDED_BEAT_DELAY_MS));
+    !answered && now_ms.saturating_sub(owed_ms) >= MEMBER_ADDED_BEAT_DELAY_MS
 }
 
 /// Pure decision for whether a keystroke on a space should send a typing beat:
@@ -91,8 +113,15 @@ impl LoopState {
                         .copied()
                         .unwrap_or(0),
                 );
-            if now.saturating_sub(last) >= gap {
+            let owed = self.signals.owed_beat_ms.get(&space).copied();
+            let owed_due = owed.is_some_and(|owed| {
+                owed_beat_due(owed, self.signals.last_beat_ms.get(&space).copied(), now)
+            });
+            if owed_due || now.saturating_sub(last) >= gap {
                 self.beat_space(engine, &space, true).await;
+            }
+            if owed.is_some_and(|owed| now.saturating_sub(owed) >= MEMBER_ADDED_BEAT_DELAY_MS) {
+                self.signals.owed_beat_ms.remove(&space);
             }
         }
     }
