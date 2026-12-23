@@ -372,3 +372,53 @@ fn garbage_and_another_spaces_frames_settle_without_harm() {
     assert_eq!(applied.settled, vec![true, true]);
     assert_eq!(bob.engine.epoch(&space()), before);
 }
+
+/// Anyone who can write to the folder and seal for it (a member, or a former
+/// member: the seal key comes from the space's topic key, which never changes)
+/// can store a frame whose cleartext framing claims to be a commit at the
+/// current epoch but that fails authentication. That frame must not open a
+/// window that then discards the REAL commit stored after it: if no commit of
+/// the window applies, later commits stay candidates.
+#[test]
+fn a_forged_commit_cannot_make_a_reader_discard_the_real_one() {
+    let mut alice = new_account("alice");
+    let mut bob = new_account("bob");
+    found_with(&mut alice, &mut [&mut bob]);
+    let ch = space();
+    let before = bob.engine.epoch(&ch).unwrap();
+    let commit = rename(&mut alice, "real", 100_000);
+    alice.engine.tick(200_000).unwrap();
+
+    // Same framing (group id, epoch, commit content type), broken signature.
+    let mut forged = commit.clone();
+    let last = forged.len() - 1;
+    forged[last] ^= 0x01;
+    assert!(depot_frame_is_commit(&forged));
+
+    let frames = [
+        frame(&forged, 10_000),
+        frame(&commit, 10_000 + DEPOT_COMMIT_WINDOW_MS + 1),
+    ];
+    let first = bob
+        .engine
+        .apply_depot_frames(&ch, &frames, 10_000 + 2 * DEPOT_COMMIT_WINDOW_MS + 2, 1)
+        .unwrap();
+    // The forged frame is settled (tried, refused); the real one is either
+    // applied now or still held for its own window, never thrown away.
+    assert!(first.settled[0]);
+    let applied = if bob.engine.epoch(&ch) == Some(before + 1) {
+        assert!(first.settled[1]);
+        true
+    } else {
+        assert!(!first.settled[1], "the real commit was discarded");
+        let again = bob
+            .engine
+            .apply_depot_frames(&ch, &frames[1..], u64::MAX / 2, 2)
+            .unwrap();
+        assert_eq!(again.settled, vec![true]);
+        true
+    };
+    assert!(applied);
+    assert_eq!(bob.engine.epoch(&ch), Some(before + 1));
+    assert_eq!(bob.engine.space_context(&ch).unwrap().meta.name, "real");
+}

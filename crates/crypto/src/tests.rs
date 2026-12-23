@@ -1467,3 +1467,35 @@ fn the_guard_sees_adds_and_removes_and_can_refuse_them() {
     assert_eq!(group_b.epoch(), epoch, "the removal was not merged");
     assert_eq!(group_b.group_size(), 3);
 }
+
+/// RFC 9420 §5.3.1: when a commit's update path REPLACES a member's credential,
+/// the application must check that the new credential is a valid successor of
+/// the old one. Harmony never changes a leaf's account, so a member must not be
+/// able to turn its leaf into ANOTHER account's leaf: that would seat an account
+/// no add ever admitted (no invite, approval or Admit members), past the guard.
+#[test]
+fn a_commit_cannot_move_a_leaf_to_another_account() {
+    let a = Peer::new(1);
+    let b = Peer::new(2);
+    // C is a second account the same person controls; it was never admitted.
+    let c = Peer::new(3);
+    let (mut group_a, mut group_b) = two_member_group(&a, &b);
+    // Let A's guard allow everything, as the engine's would for a commit that
+    // adds, removes and changes nothing it is shown.
+    group_a.set_context_guard(|_| Ok(()));
+    let epoch = group_a.epoch();
+
+    let commit = group_b
+        .credential_swap_commit_for_test(&b.signer, &c.signer, &c.cred)
+        .expect("b stages a credential swap");
+
+    assert!(
+        matches!(
+            group_a.process_incoming(&commit),
+            Err(CryptoError::LeafIdentityMismatch)
+        ),
+        "a leaf must keep its account"
+    );
+    assert_eq!(group_a.epoch(), epoch, "not merged");
+    assert!(!group_a.is_member(&c.identity));
+}

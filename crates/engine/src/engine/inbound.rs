@@ -536,6 +536,17 @@ impl<S: EngineStore> Engine<S> {
                         if message.is_expired(now_ms) {
                             return Ok(());
                         }
+                        // Stamped past any honest clock (F8): never stored and
+                        // never observed, so it cannot pin our clock.
+                        if message.time.logical > MAX_LOGICAL {
+                            step.events.push(EngineEvent::Dropped {
+                                space: space.clone(),
+                                reason: format!(
+                                    "op from {sender:?} stamped past the largest Lamport time"
+                                ),
+                            });
+                            return Ok(());
+                        }
                         // A post (or an edit of one) whose author already deleted it
                         // arrived after the delete (catch-up reorders): never log or
                         // surface it, so erasure holds in either arrival order.
