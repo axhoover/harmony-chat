@@ -118,6 +118,14 @@ const PRESENCE_STALE_MS: u64 = 11 * 60_000;
 /// long gone); only fresh traffic implies the sender is here now.
 const RECENT_MESSAGE_MS: u64 = 5 * 60_000;
 
+/// The largest Lamport time an op may carry (docs/trust-model.md F8). An honest
+/// clock only ever moves one step per op seen or sent, so it never comes near
+/// 2^48; an op stamped beyond it is dropped on receipt (live, catch-up, relay or
+/// history bundle) and never observed, so nobody can saturate every member's
+/// clock at `u64::MAX`, where all later ops would tie and a forged op would win
+/// every "newest wins" fold for good.
+pub const MAX_LOGICAL: u64 = 1 << 48;
+
 /// This build's wire-protocol generation — the value advertised in every
 /// [`MemberState`] beat and compared against inbound ones to detect skew
 /// (Compat-M3, DEFERRED.md #93). A peer that advertises a version GREATER than this

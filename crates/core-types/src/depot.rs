@@ -162,11 +162,17 @@ impl DepotConfig {
         // A Nextcloud/ownCloud ACCOUNT endpoint reaches the whole account with
         // the account's credentials. Every member gets these credentials, so only
         // a folder-scoped share link is accepted (see `nextcloud_share_config`).
-        let path = rest
-            .split_once('/')
-            .map_or("", |(_, p)| p)
+        // The server decodes percent-escapes before it routes (`remote%2Ephp` IS
+        // `remote.php` to nginx and Apache), and Nextcloud's own rewrite rules send
+        // `/remote/…` to `remote.php`, so judge the DECODED path and refuse both.
+        let path = rest.split_once('/').map_or("", |(_, p)| p);
+        let path = percent_decode(path)
+            .ok_or(DepotConfigError::UrlParts)?
             .to_ascii_lowercase();
-        if path.split('/').any(|segment| segment == "remote.php") {
+        if path
+            .split('/')
+            .any(|segment| segment == "remote.php" || segment == "remote")
+        {
             return Err(DepotConfigError::AccountUrl);
         }
         let host = host_of(authority);
@@ -188,6 +194,34 @@ impl DepotConfig {
             .map_or(self.url.as_str(), |(_, r)| r);
         host_of(rest.split('/').next().unwrap_or_default())
     }
+}
+
+/// `path` with every `%XX` escape decoded, repeatedly until none is left (so a
+/// double escape cannot hide a segment either). `None` for a malformed escape or
+/// a result that is not UTF-8.
+fn percent_decode(path: &str) -> Option<String> {
+    let mut current = path.to_string();
+    // Each round shortens the string, so this ends; the bound is a backstop.
+    for _ in 0..8 {
+        if !current.contains('%') {
+            return Some(current);
+        }
+        let bytes = current.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%' {
+                let hex = current.get(i + 1..i + 3)?;
+                out.push(u8::from_str_radix(hex, 16).ok()?);
+                i += 3;
+            } else {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+        current = String::from_utf8(out).ok()?;
+    }
+    None
 }
 
 /// The host part of an `authority` (`host[:port]`, `[v6]:port`).
@@ -284,6 +318,12 @@ mod tests {
         for bad in [
             "https://cloud.example.com/remote.php/dav/files/alex/harmony",
             "https://cloud.example.com/nextcloud/remote.php/webdav/harmony",
+            // The same endpoint behind a percent-escape (decoded by the server
+            // before routing), a double escape, or Nextcloud's `/remote/` rewrite.
+            "https://cloud.example.com/remote%2Ephp/dav/files/alex/harmony",
+            "https://cloud.example.com/REMOTE%2ePHP/dav/files/alex/harmony",
+            "https://cloud.example.com/remote%252ephp/dav/files/alex/harmony",
+            "https://cloud.example.com/remote/dav/files/alex/harmony",
             "https://cloud.example.com/REMOTE.PHP/dav",
         ] {
             assert_eq!(

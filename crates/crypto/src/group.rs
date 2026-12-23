@@ -1089,6 +1089,13 @@ impl SpaceGroup {
                 // impersonating leaf is REJECTED outright and our state is never
                 // advanced onto a spoofed-identity epoch.
                 verify_staged_commit_bindings(&staged)?;
+                // RFC 9420 §5.3.1: a commit that REPLACES a credential must leave
+                // a valid successor, by the application's rule. Harmony's rule is
+                // that a leaf never changes account, so a member cannot turn its
+                // own leaf into another account's (which would seat an account no
+                // add admitted, past the guard), and only the proposal types
+                // harmony itself sends may ride a commit.
+                self.verify_commit_shape(&staged, &originator)?;
                 // A commit that changes the space context must pass the host's
                 // guard (the engine's authorization rule) BEFORE we adopt it.
                 let new_context = staged
@@ -1170,6 +1177,55 @@ impl SpaceGroup {
         }
     }
 
+    /// Refuse a foreign commit whose update path moves the committer's leaf to
+    /// another account, or that carries a proposal type harmony never sends
+    /// (Update, PreSharedKey, ReInit, ExternalInit, ...: a ReInit alone would end
+    /// the group for everyone). Called before the guard and the tie-break.
+    fn verify_commit_shape(
+        &self,
+        staged: &StagedCommit,
+        committer: &IdentityId,
+    ) -> Result<(), CryptoError> {
+        if let Some(leaf) = staged.update_path_leaf_node() {
+            let device = self.verify_leaf(leaf.credential(), leaf.signature_key().as_slice())?;
+            if &device.identity != committer {
+                return Err(CryptoError::LeafIdentityMismatch);
+            }
+        }
+        // A context change may rewrite only the space context: every other
+        // group-context extension (the required capabilities that make a joiner
+        // understand the space context) stays exactly as it was.
+        let others = |extensions: &Extensions<GroupContext>| -> Vec<Extension> {
+            extensions
+                .iter()
+                .filter(|e| e.extension_type() != ExtensionType::Unknown(SPACE_CONTEXT_EXTENSION))
+                .cloned()
+                .collect()
+        };
+        if others(staged.group_context().extensions()) != others(self.group.extensions()) {
+            return Err(CryptoError::ContextRefused(
+                "a commit may change only the space context extension".into(),
+            ));
+        }
+        for queued in staged.queued_proposals() {
+            let allowed = matches!(
+                queued.proposal(),
+                openmls::prelude::Proposal::Add(_)
+                    | openmls::prelude::Proposal::Remove(_)
+                    | openmls::prelude::Proposal::GroupContextExtensions(_)
+            );
+            if !allowed {
+                // A typed refusal the engine drops gracefully (never aborting a
+                // catch-up batch), like any other commit the rules refuse.
+                return Err(CryptoError::ContextRefused(format!(
+                    "a commit may not carry a {:?} proposal",
+                    queued.proposal().proposal_type()
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Derive the MLS-authenticated sender's verified device (account + device
     /// key) AND re-verify the binding on its leaf (SECURITY #1, defense-in-depth
     /// at the point of use).
@@ -1225,6 +1281,34 @@ fn verify_staged_commit_bindings(staged: &StagedCommit) -> Result<(), CryptoErro
 
 #[cfg(test)]
 impl SpaceGroup {
+    /// TEST-ONLY: stage a self-update whose update path REPLACES our leaf's
+    /// credential with `credential` (signed by `new_signer`), as a modified client
+    /// could, and return the commit bytes. Our own state keeps the commit pending.
+    pub(crate) fn credential_swap_commit_for_test(
+        &mut self,
+        old_signer: &DeviceSigner,
+        new_signer: &DeviceSigner,
+        credential: &DeviceCredential,
+    ) -> Result<Vec<u8>, CryptoError> {
+        let bundle = self
+            .group
+            .self_update_with_new_signer(
+                &self.provider,
+                old_signer,
+                openmls::prelude::NewSignerBundle {
+                    signer: new_signer,
+                    credential_with_key: credential_with_key(new_signer, credential)?,
+                },
+                LeafNodeParameters::default(),
+            )
+            .map_err(CryptoError::mls)?;
+        bundle
+            .into_messages()
+            .0
+            .tls_serialize_detached()
+            .map_err(CryptoError::mls)
+    }
+
     /// TEST-ONLY: add a member and merge the commit WITHOUT the #1 leaf-identity
     /// binding gate, simulating a MODIFIED/malicious client that seats a leaf whose
     /// credential != signature_key (an impersonating leaf). Mirrors

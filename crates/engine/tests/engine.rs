@@ -5959,3 +5959,47 @@ fn history_page_returns_a_window_with_its_dependants_and_says_when_more_remain()
         .expect("empty");
     assert!(empty.messages.is_empty() && !empty.more);
 }
+
+/// F8 (docs/trust-model.md): a member could stamp an op with a Lamport time near
+/// `u64::MAX`. Every receiver's clock would saturate there, so every later op
+/// would carry the same time and order by id alone, and the forged op would win
+/// every "newest wins" fold (renames, topics, pins) for good. An op stamped past
+/// [`harmony_engine::MAX_LOGICAL`] is dropped, and the clock does not move.
+#[test]
+fn an_op_from_the_far_future_is_dropped_and_does_not_pin_the_clock() {
+    let ch = space();
+    let mut a = node("alice");
+    let mut b = node("bob");
+    found_and_add(&mut a, &mut b, &ch, 1_000);
+
+    let forged = Message {
+        id: MessageId([0u8; 32]),
+        space: ch.clone(),
+        author: a.id.clone(),
+        time: harmony_core_types::SendTime {
+            logical: u64::MAX - 1,
+            wall_clock_ms: 6_000,
+        },
+        content: Content::Post(Post::text("from the end of time")),
+        lifetime_ms: None,
+    };
+    let frame = a
+        .engine
+        .encrypt_payload_for_test(&ch, &AppPayload::Chat(forged))
+        .expect("encrypt");
+    deliver_all(&one(frame), &mut b, &a.id, 6_000);
+    assert!(
+        b.engine.history(&ch).expect("history").is_empty(),
+        "the far-future op is not stored"
+    );
+
+    // Bob's next op is stamped from his own clock, far below the cap.
+    let sent = b
+        .engine
+        .send_op(&ch, Content::Post(Post::text("still sane")), None, 7_000)
+        .expect("send");
+    let mine = b.engine.history(&ch).expect("history");
+    assert_eq!(mine.len(), 1);
+    assert!(mine[0].time.logical < harmony_engine::MAX_LOGICAL);
+    let _ = sent;
+}
